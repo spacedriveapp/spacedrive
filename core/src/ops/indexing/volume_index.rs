@@ -1604,6 +1604,22 @@ impl VolumeIndex {
 		self.resolve_source(path).map(|located| located.record.id)
 	}
 
+	/// The library that registered the source owning `path`, when one did.
+	/// The innermost registered source wins, as it does for
+	/// [`Self::source_id_for`]. Work for a source, such as its hashing pass,
+	/// belongs in this library's job queue, whichever library opened first.
+	pub fn library_for(&self, path: &Path) -> Option<Uuid> {
+		let libraries = self.libraries.lock();
+		libraries
+			.iter()
+			.filter_map(|attached| {
+				let record = attached.registry.resolve(path)?;
+				Some((record.root.as_os_str().len(), attached.library))
+			})
+			.max_by_key(|(depth, _)| *depth)
+			.and_then(|(_, library)| library)
+	}
+
 	/// A registered source's current absolute root, by id.
 	///
 	/// The registry is the authority: the library row stores the root
@@ -5345,6 +5361,16 @@ pub(crate) mod tests {
 			);
 			assert_eq!(cache.sources().len(), 2, "load order {order:?}");
 			assert!(cache.sources().iter().all(|source| source.attached));
+			assert_eq!(
+				cache.library_for(&first_root.path().join("a/b.txt")),
+				Some(first_id),
+				"load order {order:?}"
+			);
+			assert_eq!(
+				cache.library_for(&second_root.path().join("c.txt")),
+				Some(second_id),
+				"load order {order:?}"
+			);
 			assert_eq!(
 				cache.source_id_for(second_root.path()),
 				cache.sources_of(second_id).first().map(|source| source.id)

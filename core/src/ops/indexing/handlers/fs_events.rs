@@ -175,11 +175,19 @@ impl FsEventHandler {
 					if roots.is_empty() {
 						continue;
 					}
-					let libraries = context.libraries().await.get_open_libraries().await;
-					let Some(library) = libraries.first() else {
-						continue;
-					};
+					let libraries = context.libraries().await;
 					for root in roots {
+						// The pass is queued in the library that registered the
+						// source, so its job rows and progress show there. A
+						// source registered before any library opened has no
+						// owner and takes the first open one.
+						let library = match context.volume_index().library_for(&root) {
+							Some(id) => libraries.get_library(id).await,
+							None => libraries.get_open_libraries().await.into_iter().next(),
+						};
+						let Some(library) = library else {
+							continue;
+						};
 						let job = ContentIdentityJob::background(root.clone());
 						// A pass still running claims what changed as it goes.
 						// The root stays dirty so anything it missed is picked
@@ -211,7 +219,7 @@ impl FsEventHandler {
 							// A rename or a change hashing already knows can
 							// still leave text to read, such as a file renamed
 							// to an extension the text index reads.
-							content_text::index_text_soon(library, &root, true).await;
+							content_text::index_text_soon(&library, &root, true).await;
 							continue;
 						}
 						if let Err(e) = library
