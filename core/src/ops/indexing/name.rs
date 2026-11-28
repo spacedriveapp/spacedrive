@@ -91,6 +91,13 @@ impl NameCache {
 	}
 }
 
+/// Written as the list of names, under one lock and without copying them.
+impl serde::Serialize for NameCache {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		serializer.collect_seq(self.inner.lock().iter())
+	}
+}
+
 impl Default for NameCache {
 	fn default() -> Self {
 		Self::new()

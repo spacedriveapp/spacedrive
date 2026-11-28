@@ -81,6 +81,10 @@ CREATE TABLE IF NOT EXISTS record (
     UNIQUE (type, external_id)
 );
 CREATE INDEX IF NOT EXISTS idx_record_type ON record(type);
+-- The hashing queue. Without it a pending count reads every file in the
+-- source, which the watcher asks for every few seconds while changes flow.
+CREATE INDEX IF NOT EXISTS idx_record_unidentified ON record(type, content_id)
+    WHERE content_id IS NULL;
 CREATE UNIQUE INDEX IF NOT EXISTS idx_record_sibling ON record(parent_uuid, title);
 
 CREATE TABLE IF NOT EXISTS directory_path (

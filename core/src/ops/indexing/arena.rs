@@ -229,19 +229,27 @@ impl Arena {
 
 	/// Every path at or below `root`, deepest first.
 	///
-	/// Driven from `path_index` rather than by walking children, so an entry
-	/// whose parent link was already severed is still collected — otherwise a
-	/// second pass over the same subtree would find it resident and treat it as
-	/// a live duplicate.
+	/// Walks the subtree's own child links, so a delete or rename costs the
+	/// subtree rather than the arena. Paths come from `id_to_path`, which
+	/// `rename` relies on: it calls this after renaming the node, while the
+	/// subtree is still indexed under its old paths.
 	fn descendant_paths(&self, root: &Path) -> Vec<PathBuf> {
-		let mut paths: Vec<PathBuf> = self
-			.path_index
-			.keys()
-			.filter(|candidate| candidate.starts_with(root))
-			.cloned()
-			.collect();
-		paths.sort_by_key(|path| std::cmp::Reverse(path.components().count()));
-		paths
+		let Some(&root_id) = self.path_index.get(root) else {
+			return Vec::new();
+		};
+		let mut pending = vec![(root_id, 0usize)];
+		let mut paths = Vec::new();
+		while let Some((id, depth)) = pending.pop() {
+			let Some(path) = self.id_to_path.get(&id) else {
+				continue;
+			};
+			paths.push((depth, path.clone()));
+			if let Some(node) = self.arena.get(id) {
+				pending.extend(node.children.iter().map(|&child| (child, depth + 1)));
+			}
+		}
+		paths.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+		paths.into_iter().map(|(_, path)| path).collect()
 	}
 
 	/// Ensures a directory exists, creating all missing ancestors recursively.
