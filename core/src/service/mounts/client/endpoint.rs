@@ -32,12 +32,13 @@ use bytes::Bytes;
 use chrono::{DateTime, Utc};
 use futures::StreamExt;
 use reqwest::{header, Response, StatusCode};
-use serde_json::Value;
+use serde_json::{json, Value};
 use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use super::{Change, RemoteNode, Transport, TOKEN_REFUSED};
+use super::{Change, Landed, RemoteNode, Transport, TOKEN_REFUSED};
+use crate::service::agent_mcp::MOUNT_HEADER;
 use crate::service::mounts::vfs::{MountError, NodeKind};
 
 /// Entries per listing page, the most the endpoint answers.
@@ -68,6 +69,8 @@ pub struct EndpointTransport {
 	token: String,
 	changes: broadcast::Sender<Change>,
 	stream: JoinHandle<()>,
+	/// The node said this client may write back, and it is on this machine.
+	writable: bool,
 }
 
 impl Drop for EndpointTransport {
@@ -113,10 +116,9 @@ impl EndpointTransport {
 			return Err(ConnectError::NoEndpoint);
 		}
 		let spaces: Value = ok_json(response).await.map_err(ConnectError::Refused)?;
-		let ids: Vec<&str> = spaces
-			.as_array()
-			.into_iter()
-			.flatten()
+		let listed: Vec<&Value> = spaces.as_array().into_iter().flatten().collect();
+		let ids: Vec<&str> = listed
+			.iter()
 			.filter_map(|space| space["id"].as_str())
 			.collect();
 		let id = match (space, ids.as_slice()) {
@@ -139,12 +141,25 @@ impl EndpointTransport {
 				))))
 			}
 		};
+		// The node offers writes only to a direct loopback request, which a
+		// URL naming another host can never be.
+		let loopback = match root.host() {
+			Some(url::Host::Ipv4(ip)) => ip.is_loopback(),
+			Some(url::Host::Ipv6(ip)) => ip.is_loopback(),
+			Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
+			None => false,
+		};
+		let writable = loopback
+			&& listed
+				.iter()
+				.find(|space| space["id"].as_str() == Some(id.as_str()))
+				.is_some_and(|space| space["mount_writes"].as_bool() == Some(true));
 		let mut base = root;
 		base.path_segments_mut()
 			.map_err(|_| bad_url(url, "not a base URL"))?
 			.push(&id);
 
-		info!(space = %id, "mounting over the space endpoint");
+		info!(space = %id, writable, "mounting over the space endpoint");
 		let (changes, _) = broadcast::channel(1024);
 		let stream = tokio::spawn(follow(
 			http.clone(),
@@ -158,7 +173,20 @@ impl EndpointTransport {
 			token: token.to_string(),
 			changes,
 			stream,
+			writable,
 		})
+	}
+
+	/// Call a write tool, marked as coming from a mount.
+	async fn write_tool(&self, name: &str, arguments: Value) -> Result<Landed, MountError> {
+		let request = self
+			.http
+			.post(route(&self.base, "tools", name))
+			.bearer_auth(&self.token)
+			.header(MOUNT_HEADER, "1")
+			.header(header::CONTENT_TYPE, "application/json")
+			.body(arguments.to_string());
+		landed(send(request).await?).await
 	}
 
 	async fn get(
@@ -254,6 +282,32 @@ fn refusal(status: StatusCode, body: &Value) -> MountError {
 	}
 }
 
+/// The outcome of a write, or the kernel-level meaning of its refusal.
+async fn landed(response: Response) -> Result<Landed, MountError> {
+	let status = response.status();
+	let body = json_body(response).await;
+	if !status.is_success() {
+		let message = body["error"]["message"].as_str().unwrap_or("refused");
+		return Err(match status {
+			StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => {
+				MountError::Stale(message.to_string())
+			}
+			StatusCode::PAYLOAD_TOO_LARGE => MountError::TooLarge,
+			status => refusal(status, &body),
+		});
+	}
+	let text = |value: &Value| value.as_str().map(str::to_string);
+	Ok(Landed {
+		requested: text(&body["requested"]).unwrap_or_default(),
+		path: text(&body["state"]["path"]).unwrap_or_default(),
+		content_hash: text(&body["state"]["content_hash"]),
+		conflict: body["conflict"].as_bool().unwrap_or(false),
+		undo: body["undo"]
+			.as_str()
+			.and_then(|id| uuid::Uuid::parse_str(id).ok()),
+	})
+}
+
 fn node(value: &Value) -> RemoteNode {
 	RemoteNode {
 		kind: match value["kind"].as_str() {
@@ -336,6 +390,62 @@ impl Transport for EndpointTransport {
 
 	fn changes(&self) -> Option<broadcast::Receiver<Change>> {
 		Some(self.changes.subscribe())
+	}
+
+	fn writable(&self) -> bool {
+		self.writable
+	}
+
+	async fn content_hash(&self, path: &str) -> Result<Option<String>, MountError> {
+		let request = self
+			.http
+			.post(route(&self.base, "tools", "stat"))
+			.bearer_auth(&self.token)
+			.header(header::CONTENT_TYPE, "application/json")
+			.body(json!({ "path": path }).to_string());
+		match ok_json(send(request).await?).await {
+			Ok(stat) => Ok(stat["content_hash"].as_str().map(str::to_string)),
+			Err(MountError::NotFound) => Ok(None),
+			Err(err) => Err(err),
+		}
+	}
+
+	async fn write_file(
+		&self,
+		path: &str,
+		bytes: Bytes,
+		expect: Option<&str>,
+	) -> Result<Landed, MountError> {
+		let mut request = self
+			.http
+			.put(route(&self.base, "files", path))
+			.bearer_auth(&self.token)
+			.header(MOUNT_HEADER, "1")
+			.body(bytes);
+		if let Some(hash) = expect {
+			request = request.header(header::IF_MATCH, format!("\"{hash}\""));
+		}
+		landed(send(request).await?).await
+	}
+
+	async fn make_dir(&self, path: &str) -> Result<Landed, MountError> {
+		self.write_tool("make_dir", json!({ "path": path })).await
+	}
+
+	async fn move_path(&self, from: &str, to: &str, expect: &str) -> Result<Landed, MountError> {
+		self.write_tool(
+			"move",
+			json!({ "path": from, "to": to, "expect": { "content_hash": expect } }),
+		)
+		.await
+	}
+
+	async fn delete(&self, path: &str, expect: &str) -> Result<Landed, MountError> {
+		self.write_tool(
+			"delete",
+			json!({ "path": path, "expect": { "content_hash": expect } }),
+		)
+		.await
 	}
 }
 

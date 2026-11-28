@@ -2,8 +2,10 @@
 //!
 //! `sd mount` mounts a folder lent by a grant from any Spacedrive node. The
 //! thin client needs no library, no pairing and no daemon on this machine:
-//! the node's URL and a grant token are enough. The mount is read-only. It
-//! runs in the foreground and unmounts on Ctrl-C, on SIGTERM, or when the
+//! the node's URL and a grant token are enough. The mount is read-only
+//! unless the node is on this machine and has `agent_mcp.mount_writes` on,
+//! in which case every write goes through the node's write tools and can be
+//! undone there. It runs in the foreground and unmounts on Ctrl-C, on SIGTERM, or when the
 //! node stops accepting the token.
 //!
 //! Linux mounts through FUSE. macOS has no FUSE without a kernel extension,
@@ -54,8 +56,13 @@ pub async fn run(args: MountArgs) -> Result<()> {
 	)
 	.await?;
 	let mounted = frontend::mount(fs.clone(), &dir).await?;
+	let access = if sd_core::service::mounts::vfs::MountFs::writable(&*fs) {
+		"read-write"
+	} else {
+		"read-only"
+	};
 	println!(
-		"Mounted {} at {} (read-only). Press Ctrl-C to unmount.",
+		"Mounted {} at {} ({access}). Press Ctrl-C to unmount.",
 		args.url,
 		dir.display()
 	);
@@ -70,12 +77,17 @@ pub async fn run(args: MountArgs) -> Result<()> {
 		eprintln!("The node no longer accepts the grant token; unmounting");
 	}
 	frontend::unmount(mounted, &dir).await;
+	let unsent = if grant_ended {
+		Ok(())
+	} else {
+		fs.flush_all().await
+	};
 	fs.close().await;
 	println!("Unmounted {}", dir.display());
 	if grant_ended {
 		anyhow::bail!("the grant was revoked or expired");
 	}
-	Ok(())
+	unsent.map_err(|err| anyhow::anyhow!("some writes did not reach the node: {err}"))
 }
 
 #[cfg(all(target_os = "linux", feature = "fuse"))]

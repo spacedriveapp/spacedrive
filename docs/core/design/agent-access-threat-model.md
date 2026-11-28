@@ -127,6 +127,32 @@ agents.
   opens the TCP connection, not the user's process, and the user id inside
   each call is whatever the client claims. macOS `LOCAL_PEERCRED` works only
   on Unix domain sockets, and `mount_nfs` speaks TCP or UDP.
+- F8. A writable thin mount (`sd mount` with `agent_mcp.mount_writes` on)
+  turns ordinary file calls into agent writes. Any program of the mounting
+  user can then change the granted folder through the mount, without an
+  agent client, and a mount that wrote without the write tools would skip the
+  grant check, protected files and the journal.
+  Mitigated: mount writes are off by default. The node offers them only when
+  the key is on, the grant can write, and the request is a direct local
+  request: a loopback bind, a loopback Host and no proxy header, the test
+  writes over the network already use. The client writes only when its URL
+  names loopback and the node offers writes. Every mount write is a
+  `write_file`, `make_dir`, `move` or `delete` call on the node, so it is
+  authorized, refused for protected files, journaled under the grant and
+  undoable. File bytes travel through `PUT /v1/spaces/<id>/files/<path>`,
+  which needs the mount header and the same checks, is capped at 64 MiB, and
+  names the content hash it replaces, so a stale send cannot overwrite a
+  newer version; it lands as a conflict copy instead. Bytes waiting to be
+  sent sit in a temporary file readable only by the mounting user.
+  `core/tests/agent_rest_test.rs` checks that the node refuses a mount
+  upload and a mount write tool call carrying a proxy header or a foreign
+  Host, and `core/tests/mount_client_test.rs` checks that a mount is
+  read-only while the key is off, that protected files are refused, that a
+  stale write keeps both versions, and that a mount write can be undone.
+  What is left: while the key is on, any process of the mounting user that
+  can reach the mount writes with the grant's authority. That user can
+  already read the grant token from the mount command's environment, so the
+  mount adds no reach a local process of that user lacks.
 
 The WebDAV `loopback_only` middleware is the pattern to reuse: it refuses a
 non-loopback Host, which stops DNS rebinding, and answers CORS only for local

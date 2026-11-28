@@ -3,8 +3,13 @@
 //! An item goes to the platform's trash where the volume has one, and the
 //! location it lands at is recorded so it can be put back. On macOS that is
 //! `NSFileManager`'s trash call, which answers with the resulting URL; on
-//! Windows and Linux the `trash` crate lists the trash afterward and the item
-//! is found by its original path. On Linux the location is the item itself
+//! Windows the `trash` crate lists the trash afterward and the item is found
+//! by its original path. On Linux the item is found as the new entry in the
+//! trash folders that can take it, the home trash and the trash at the top
+//! of the item's own mount, read before and after. Listing the whole trash
+//! would probe every mount on the machine, and one that is slow or waiting
+//! on this process, such as a mount this machine serves, would stall the
+//! call. On Linux the location is the item itself
 //! under the freedesktop `Trash/files` directory, and its `Trash/info`
 //! companion is derived from that and goes when the item is restored or
 //! purged. A volume with no trash of its own, a
@@ -207,7 +212,115 @@ fn empty_os() -> io::Result<()> {
 	}
 }
 
-#[cfg(any(target_os = "windows", target_os = "linux"))]
+#[cfg(target_os = "linux")]
+fn trash_os(path: &Path) -> io::Result<Option<PathBuf>> {
+	let (folders, topdir) = trash_folders_for(path);
+	let entries = || -> std::collections::HashSet<PathBuf> {
+		folders
+			.iter()
+			.filter_map(|folder| std::fs::read_dir(folder.join("files")).ok())
+			.flatten()
+			.filter_map(|entry| entry.ok().map(|entry| entry.path()))
+			.collect()
+	};
+	let before = entries();
+	trash::delete(path).map_err(|error| io::Error::other(error.to_string()))?;
+	// Another program may trash something meanwhile, so the new entry is
+	// the one whose trashinfo names this path.
+	Ok(entries()
+		.into_iter()
+		.filter(|entry| !before.contains(entry))
+		.find(|entry| trashed_from(entry).is_some_and(|original| topdir.join(original) == path)))
+}
+
+/// The original path a freedesktop trash entry's `.trashinfo` records,
+/// absolute or relative to the mount's top directory. Joining it to that
+/// directory gives the full path either way.
+#[cfg(target_os = "linux")]
+fn trashed_from(entry: &Path) -> Option<PathBuf> {
+	use std::os::unix::ffi::OsStringExt;
+	let info = std::fs::read_to_string(trash_info_path(entry)?).ok()?;
+	let encoded = info
+		.lines()
+		.find_map(|line| line.strip_prefix("Path="))?
+		.as_bytes();
+	let mut decoded = Vec::with_capacity(encoded.len());
+	let mut i = 0;
+	while i < encoded.len() {
+		let hex = encoded
+			.get(i + 1..i + 3)
+			.and_then(|digits| std::str::from_utf8(digits).ok())
+			.and_then(|digits| u8::from_str_radix(digits, 16).ok());
+		match (encoded[i], hex) {
+			(b'%', Some(byte)) => {
+				decoded.push(byte);
+				i += 3;
+			}
+			(byte, _) => {
+				decoded.push(byte);
+				i += 1;
+			}
+		}
+	}
+	Some(PathBuf::from(std::ffi::OsString::from_vec(decoded)))
+}
+
+/// The freedesktop trash folders the `trash` crate may move `path` into:
+/// the home trash, and the per-user trash folders at the top of the mount
+/// that holds `path`, with that mount's top directory.
+#[cfg(target_os = "linux")]
+fn trash_folders_for(path: &Path) -> (Vec<PathBuf>, PathBuf) {
+	let mut folders = Vec::new();
+	let data_home = std::env::var_os("XDG_DATA_HOME")
+		.filter(|value| !value.is_empty())
+		.map(PathBuf::from)
+		.or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")));
+	if let Some(data_home) = data_home {
+		folders.push(data_home.join("Trash"));
+	}
+	let mounts = std::fs::read_to_string("/proc/self/mounts").unwrap_or_default();
+	let topdir = mounts
+		.lines()
+		.filter_map(|line| line.split(' ').nth(1))
+		.map(unescape_mount_path)
+		.filter(|mount| path.starts_with(mount))
+		.max_by_key(|mount| mount.as_os_str().len())
+		.unwrap_or_else(|| PathBuf::from("/"));
+	let uid = unsafe { libc::getuid() };
+	folders.push(topdir.join(".Trash").join(uid.to_string()));
+	folders.push(topdir.join(format!(".Trash-{uid}")));
+	(folders, topdir)
+}
+
+/// A mount point as `/proc/self/mounts` writes it, with space, tab, newline
+/// and backslash escaped as three octal digits.
+#[cfg(target_os = "linux")]
+fn unescape_mount_path(field: &str) -> PathBuf {
+	use std::os::unix::ffi::OsStringExt;
+	let bytes = field.as_bytes();
+	let mut out = Vec::with_capacity(bytes.len());
+	let mut i = 0;
+	while i < bytes.len() {
+		let octal = bytes.get(i + 1..i + 4).and_then(|digits| {
+			std::str::from_utf8(digits)
+				.ok()
+				.and_then(|digits| u8::from_str_radix(digits, 8).ok())
+		});
+		match (bytes[i], octal) {
+			(b'\\', Some(byte)) => {
+				out.push(byte);
+				i += 4;
+			}
+			(byte, _) => {
+				out.push(byte);
+				i += 1;
+			}
+		}
+	}
+	PathBuf::from(std::ffi::OsString::from_vec(out))
+}
+
+#[cfg(target_os = "windows")]
 fn trash_os(path: &Path) -> io::Result<Option<PathBuf>> {
 	// Deletion times have one-second resolution, so two trashings of the same
 	// path within a second tie; the new item is the one absent before.
@@ -374,6 +487,16 @@ fn empty_os() -> io::Result<()> {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[cfg(target_os = "linux")]
+	#[test]
+	fn mount_paths_are_unescaped() {
+		assert_eq!(
+			unescape_mount_path("/mnt/my\\040disk\\134x"),
+			PathBuf::from("/mnt/my disk\\x")
+		);
+		assert_eq!(unescape_mount_path("/"), PathBuf::from("/"));
+	}
 
 	#[test]
 	fn a_spacedrive_trash_location_is_told_apart() {

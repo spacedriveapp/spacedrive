@@ -107,9 +107,10 @@ two cannot drift.
 
 | Method and path | What it does |
 | --- | --- |
-| `GET /v1/spaces` | The spaces this token reaches: `[{ id, name, caps, expires_at }]`. |
+| `GET /v1/spaces` | The spaces this token reaches: `[{ id, name, caps, expires_at, mount_writes }]`. |
 | `GET /v1/spaces/<space>/tools` | The tool table, the same JSON as MCP `tools/list`. |
 | `POST /v1/spaces/<space>/tools/<tool>` | Run one tool. The body is the tool's arguments, the same object MCP `tools/call` takes. |
+| `PUT /v1/spaces/<space>/files/<path>` | Write a whole file for a mount client. See Writes. |
 
 A tool call answers 200 with the tool's structured output, the object MCP
 returns as `structuredContent`. A tool that fails answers with the status from
@@ -277,11 +278,26 @@ next read, never wrong bytes.
 
 ## Writes
 
-Writes are not part of the block protocol yet. A mount that writes uses the
-write tools through REST (`write_file`, `make_dir`, `move`, `delete`), with
-the `content_hash` it read as the precondition. Writable grants over a
-non-loopback address stay off until the outside security review in the threat
-model passes.
+A mount writes through the same write tools an agent calls (`write_file`,
+`make_dir`, `move`, `delete`), so every mount write is authorized against the
+grant, checked against protected files, journaled and undoable like any agent
+write. Mount writes are off unless the node sets `agent_mcp.mount_writes`, and
+then only for a request made directly on loopback. Writes over a non-loopback
+address stay off until the outside security review in the threat model passes.
+
+A mount client marks its requests with the `X-Spacedrive-Mount` header. While
+`agent_mcp.mount_writes` is off, the node refuses a write tool call that
+carries it with 403. `GET /v1/spaces` reports `mount_writes: true` for a
+space when a mount client may write to it: the token can write, the request
+came directly on loopback and the key is on.
+
+A tool call body is capped at 64 KiB, so a mount sends file bytes with
+`PUT /v1/spaces/<space>/files/<path>` instead. The body is the whole file, up
+to 64 MiB, and the request must carry `X-Spacedrive-Mount`. `If-Match` names
+the content hash the client read: the node replaces the file only if it still
+has that hash and answers 412 otherwise. Without `If-Match` the node creates
+the file and never replaces one; a taken name gets a conflict name. The answer
+is the `write_file` result, with the undo id.
 
 ## Exposure
 

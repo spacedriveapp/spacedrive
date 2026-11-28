@@ -84,6 +84,11 @@ pub struct AgentMcpConfig {
 	/// hour. Must be greater than 0.
 	#[serde(default = "default_agent_mcp_block_bytes_per_hour")]
 	pub block_bytes_per_hour: u64,
+	/// Whether a thin mount client on this machine may write back through
+	/// the space endpoint. Writes still need a writable grant and a direct
+	/// loopback request, so a network listener stays read-only.
+	#[serde(default)]
+	pub mount_writes: bool,
 }
 
 fn default_agent_mcp_listen() -> String {
@@ -103,6 +108,7 @@ impl Default for AgentMcpConfig {
 			tls_key: None,
 			host_names: Vec::new(),
 			block_bytes_per_hour: default_agent_mcp_block_bytes_per_hour(),
+			mount_writes: false,
 		}
 	}
 }

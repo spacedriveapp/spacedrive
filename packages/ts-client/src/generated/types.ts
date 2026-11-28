@@ -116,7 +116,11 @@ host_names: string[];
 /**
  * Bytes block reads may return per grant per hour.
  */
-block_bytes_per_hour: number };
+block_bytes_per_hour: number; 
+/**
+ * Whether a thin mount client on this machine may write back.
+ */
+mount_writes: boolean };
 
 /**
  * Per-library inference settings.
@@ -7073,6 +7077,11 @@ agent_mcp_host_names?: string[] | null;
  * Must be greater than 0. Applies at restart.
  */
 agent_mcp_block_bytes_per_hour?: number | null; 
+/**
+ * Whether a thin mount client on this machine may write back through
+ * the space endpoint. Applies to the next write.
+ */
+agent_mcp_mount_writes?: boolean | null; 
 /**
  * Whether networking is enabled
  */

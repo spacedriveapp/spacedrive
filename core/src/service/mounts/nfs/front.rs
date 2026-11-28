@@ -21,7 +21,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use nfsserve::nfs::{fattr3, nfs_fh3, post_op_attr};
+use nfsserve::nfs::{fattr3, nfs_fh3, post_op_attr, post_op_fh3};
 use nfsserve::vfs::NFSFileSystem;
 use nfsserve::xdr::XDR;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -33,7 +33,16 @@ use super::server::{Export, NfsAdapter};
 
 const NFS_PROGRAM: u32 = 100003;
 const NFS_VERSION: u32 = 3;
+const WRITE: u32 = 7;
+const CREATE: u32 = 8;
+/// `createmode3` GUARDED: fail with EXIST when the name is taken.
+const GUARDED: u32 = 1;
 const READDIR: u32 = 16;
+const COMMIT: u32 = 21;
+/// `stable_how` UNSTABLE: the client must COMMIT before it counts on the bytes.
+const UNSTABLE: u32 = 0;
+/// `stable_how` FILE_SYNC: the bytes and the file's metadata are durable.
+const FILE_SYNC: u32 = 2;
 const MOUNT_PROGRAM: u32 = 100005;
 const MOUNT_VERSION: u32 = 3;
 const MOUNTPROC_NULL: u32 = 0;
@@ -127,6 +136,14 @@ async fn connection(
 				}
 				continue;
 			}
+			if let Some(call) = DataCall::parse(call.clone(), &adapter) {
+				let adapter = adapter.clone();
+				let replies = replies.clone();
+				tokio::spawn(async move {
+					let _ = replies.send(call.answer(&adapter).await).await;
+				});
+				continue;
+			}
 			let Some(call) = ReaddirCall::parse(call) else {
 				write_record(&mut server_write, &record).await?;
 				continue;
@@ -176,6 +193,7 @@ async fn write_record(stream: &mut (impl AsyncWrite + Unpin), record: &[u8]) -> 
 	stream.write_all(&framed).await
 }
 
+#[derive(Clone)]
 struct Reader<'a> {
 	data: &'a [u8],
 }
@@ -206,6 +224,7 @@ impl Reader<'_> {
 }
 
 /// The header of an RPC call and a reader over its arguments.
+#[derive(Clone)]
 struct Call<'a> {
 	xid: u32,
 	program: u32,
@@ -395,5 +414,149 @@ impl Page {
 			dir_attr,
 			result: Err(status),
 		}
+	}
+}
+
+/// A WRITE or COMMIT to a writable mount, answered here. nfsserve
+/// acknowledges every WRITE as FILE_SYNC, but the backend holds written
+/// bytes until it sends them to the node. An UNSTABLE WRITE is acknowledged
+/// as such and the client's COMMIT, on close or fsync, waits for the send; a
+/// stable WRITE waits for the send before it answers FILE_SYNC.
+enum DataCall {
+	Write {
+		xid: u32,
+		fh: Vec<u8>,
+		offset: u64,
+		stable: u32,
+		data: Vec<u8>,
+	},
+	Commit {
+		xid: u32,
+		fh: Vec<u8>,
+	},
+	/// nfsserve checks a GUARDED name and then calls the same create as
+	/// UNCHECKED, which opens an existing file, so a file made in between
+	/// would be truncated. Answered here, the check and the create are one.
+	GuardedCreate {
+		xid: u32,
+		dir: Vec<u8>,
+		name: Vec<u8>,
+	},
+}
+
+impl DataCall {
+	fn parse(call: Call<'_>, adapter: &NfsAdapter) -> Option<Self> {
+		if (call.program, call.version) != (NFS_PROGRAM, NFS_VERSION) || !adapter.writable() {
+			return None;
+		}
+		let xid = call.xid;
+		let mut reader = call.args;
+		match call.procedure {
+			WRITE => {
+				let fh = reader.opaque()?.to_vec();
+				let offset = reader.u64()?;
+				reader.u32()?;
+				let stable = reader.u32()?;
+				let data = reader.opaque()?.to_vec();
+				Some(Self::Write {
+					xid,
+					fh,
+					offset,
+					stable,
+					data,
+				})
+			}
+			COMMIT => Some(Self::Commit {
+				xid,
+				fh: reader.opaque()?.to_vec(),
+			}),
+			CREATE => {
+				let dir = reader.opaque()?.to_vec();
+				let name = reader.opaque()?.to_vec();
+				if reader.u32()? != GUARDED {
+					return None;
+				}
+				Some(Self::GuardedCreate { xid, dir, name })
+			}
+			_ => None,
+		}
+	}
+
+	/// The whole reply record. A failure carries empty `wcc_data`.
+	async fn answer(self, adapter: &NfsAdapter) -> Vec<u8> {
+		let (xid, result) = match self {
+			Self::GuardedCreate { xid, dir, name } => {
+				let made = async {
+					let dir = adapter.fh_to_id(&nfs_fh3 { data: dir })?;
+					adapter.create_new(dir, &name.into()).await
+				};
+				let mut out = reply_header(xid, 0);
+				match made.await {
+					Ok((id, attr)) => {
+						out.extend_from_slice(&0u32.to_be_bytes());
+						let _ = post_op_fh3::handle(adapter.id_to_fh(id)).serialize(&mut out);
+						let _ = post_op_attr::attributes(attr).serialize(&mut out);
+					}
+					Err(status) => out.extend_from_slice(&(status as u32).to_be_bytes()),
+				}
+				out.extend_from_slice(&0u32.to_be_bytes());
+				out.extend_from_slice(&0u32.to_be_bytes());
+				return out;
+			}
+			Self::Write {
+				xid,
+				fh,
+				offset,
+				stable,
+				data,
+			} => {
+				// A stable write waits for the node, so the reply never
+				// promises more than happened.
+				let written = async {
+					let id = adapter.fh_to_id(&nfs_fh3 { data: fh })?;
+					let attr = adapter.write(id, offset, &data).await?;
+					if stable == UNSTABLE {
+						return Ok((attr, UNSTABLE));
+					}
+					adapter.commit(id).await?;
+					Ok((attr, FILE_SYNC))
+				};
+				(
+					xid,
+					written
+						.await
+						.map(|(attr, committed)| Some((attr, data.len() as u32, committed))),
+				)
+			}
+			Self::Commit { xid, fh } => {
+				let committed = async {
+					let id = adapter.fh_to_id(&nfs_fh3 { data: fh })?;
+					adapter.commit(id).await
+				};
+				(xid, committed.await.map(|()| None))
+			}
+		};
+		let mut out = reply_header(xid, 0);
+		match result {
+			Ok(written) => {
+				out.extend_from_slice(&0u32.to_be_bytes());
+				out.extend_from_slice(&0u32.to_be_bytes());
+				match written {
+					Some((attr, count, committed)) => {
+						let _ = post_op_attr::attributes(attr).serialize(&mut out);
+						out.extend_from_slice(&count.to_be_bytes());
+						out.extend_from_slice(&committed.to_be_bytes());
+					}
+					None => out.extend_from_slice(&0u32.to_be_bytes()),
+				}
+				out.extend_from_slice(&adapter.serverid());
+			}
+			Err(status) => {
+				out.extend_from_slice(&(status as u32).to_be_bytes());
+				out.extend_from_slice(&0u32.to_be_bytes());
+				out.extend_from_slice(&0u32.to_be_bytes());
+			}
+		}
+		out
 	}
 }

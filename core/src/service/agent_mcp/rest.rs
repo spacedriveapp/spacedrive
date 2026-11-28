@@ -34,8 +34,8 @@ use std::{
 };
 
 use axum::{
-	body::{Bytes, HttpBody},
-	extract::{rejection::BytesRejection, ConnectInfo, State},
+	body::{Body, Bytes, HttpBody},
+	extract::{ConnectInfo, State},
 	http::{header, HeaderMap, HeaderValue, Method, StatusCode, Uri},
 	response::{IntoResponse, Response},
 	routing::any,
@@ -77,6 +77,24 @@ pub const SPACES_PATH: &str = "/v1/spaces";
 pub const BLOCK_SIZE: u64 = 1024 * 1024;
 /// The most one block read answers.
 pub const MAX_READ_BYTES: u64 = 8 * BLOCK_SIZE;
+/// Marks a write a thin mount client sends, which needs
+/// `agent_mcp.mount_writes` on as well as everything an agent's write needs.
+pub const MOUNT_HEADER: &str = "x-spacedrive-mount";
+/// The most one upload carries, the cap every agent write has.
+pub const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
+const MOUNT_WRITES_OFF: &str =
+	"mount writes are off; turn them on with: sd-cli config set agent_mcp.mount_writes true";
+
+/// Whether thin mount clients may write back. Read from disk so a change
+/// through the config op applies to the next request.
+async fn mount_writes(context: &CoreContext) -> bool {
+	let data_dir = context.data_dir.clone();
+	tokio::task::spawn_blocking(move || crate::config::AppConfig::load_from(&data_dir))
+		.await
+		.ok()
+		.and_then(Result::ok)
+		.is_some_and(|config| config.agent_mcp.mount_writes)
+}
 
 pub(super) fn routes() -> Router<Arc<Endpoint>> {
 	Router::new()
@@ -95,6 +113,7 @@ enum Route {
 	List { space: String, path: String },
 	Blocks { space: String, path: String },
 	Events { space: String },
+	Files { space: String, path: String },
 }
 
 impl Route {
@@ -127,6 +146,10 @@ impl Route {
 				path: decode_path(tail)?,
 			},
 			"events" if tail.is_empty() => Self::Events { space },
+			"files" => Self::Files {
+				space,
+				path: decode_path(tail)?,
+			},
 			_ => return Err(not_found()),
 		})
 	}
@@ -134,6 +157,7 @@ impl Route {
 	fn method(&self) -> Method {
 		match self {
 			Self::Tool { .. } => Method::POST,
+			Self::Files { .. } => Method::PUT,
 			_ => Method::GET,
 		}
 	}
@@ -181,7 +205,7 @@ async fn handle(
 	method: Method,
 	uri: Uri,
 	headers: HeaderMap,
-	body: Result<Bytes, BytesRejection>,
+	body: Body,
 ) -> Response {
 	let started = Instant::now();
 	let ip = peer.ip();
@@ -267,7 +291,7 @@ async fn serve(
 	method: Method,
 	uri: &Uri,
 	headers: &HeaderMap,
-	body: Result<Bytes, BytesRejection>,
+	body: Body,
 	audit: &Audit,
 ) -> Result<Response, Response> {
 	screen(endpoint, &method, headers, uri)?;
@@ -288,10 +312,10 @@ async fn serve(
 	let route = Route::parse(uri.path())?;
 	if method != route.method() {
 		let mut response = error(StatusCode::METHOD_NOT_ALLOWED, "method not allowed");
-		let allow = if route.method() == Method::POST {
-			"POST"
-		} else {
-			"GET"
+		let allow = match route.method() {
+			Method::POST => "POST",
+			Method::PUT => "PUT",
+			_ => "GET",
 		};
 		response
 			.headers_mut()
@@ -313,7 +337,18 @@ async fn serve(
 				.await?;
 			Ok(json_ok(json!({ "tools": tools::definitions() })))
 		}
-		Route::Tool { space, name } => request.tool(&space, &name, body).await,
+		Route::Tool { space, name } => {
+			let body = axum::body::to_bytes(body, endpoint.limits.max_body_bytes)
+				.await
+				.map_err(|_| {
+					error(
+						StatusCode::PAYLOAD_TOO_LARGE,
+						"the body is larger than the endpoint accepts",
+					)
+				})?;
+			request.tool(&space, &name, body).await
+		}
+		Route::Files { space, path } => request.upload(&space, &path, body).await,
 		Route::Stat { space, path } => {
 			let scope = request
 				.space_scope(&space, "rest.stat", &path, GrantCap::Read, None, None)
@@ -665,28 +700,20 @@ impl Request<'_> {
 				.map_err(unavailable)?
 				.name
 		};
+		// A mount writes back only where every write it sends would pass.
+		let mount_writes = grant.caps == GrantCap::ReadWrite
+			&& self.endpoint.direct_local_request(self.headers)
+			&& mount_writes(&self.endpoint.context).await;
 		Ok(json_ok(json!([{
 			"id": scope.space_id,
 			"name": name,
 			"caps": grant.caps.as_str(),
 			"expires_at": timestamp(grant.expires_at),
+			"mount_writes": mount_writes,
 		}])))
 	}
 
-	async fn tool(
-		&self,
-		space: &str,
-		name: &str,
-		body: Result<Bytes, BytesRejection>,
-	) -> Result<Response, Response> {
-		let body = body.map_err(|rejection| {
-			let status = rejection.status();
-			if status == StatusCode::PAYLOAD_TOO_LARGE {
-				error(status, "the body is larger than the endpoint accepts")
-			} else {
-				error(StatusCode::BAD_REQUEST, "the body could not be read")
-			}
-		})?;
+	async fn tool(&self, space: &str, name: &str, body: Bytes) -> Result<Response, Response> {
 		let arguments: Value = if body.iter().all(u8::is_ascii_whitespace) {
 			json!({})
 		} else {
@@ -699,7 +726,80 @@ impl Request<'_> {
 				"the body is the tool's arguments object",
 			));
 		}
-		let tool = Tool::parse(name);
+		self.run_tool(space, name, Tool::parse(name), arguments)
+			.await
+	}
+
+	/// A whole file from a mount client: the raw bytes as `write_file`'s
+	/// content, with `If-Match` as its content hash precondition.
+	///
+	/// The body can be far larger than a tool call's, so it is read only
+	/// once the request could write at all: a direct local request from a
+	/// mount client with mount writes on. Nobody else can make the endpoint
+	/// buffer one. The write itself is the `write_file` tool call, with the
+	/// same authorization, precondition, journal and undo.
+	async fn upload(&self, space: &str, path: &str, body: Body) -> Result<Response, Response> {
+		if !self.headers.contains_key(MOUNT_HEADER) {
+			return Err(error(
+				StatusCode::FORBIDDEN,
+				"uploads are for mount clients; agents use the write_file tool",
+			));
+		}
+		if let Some(reason) = self
+			.endpoint
+			.network_write_refused(GrantCap::ReadWrite, self.headers)
+		{
+			return Err(error(StatusCode::FORBIDDEN, reason));
+		}
+		if !mount_writes(&self.endpoint.context).await {
+			return Err(error(StatusCode::FORBIDDEN, MOUNT_WRITES_OFF));
+		}
+		let expect = match self.headers.get(header::IF_MATCH) {
+			None => None,
+			Some(value) => Some(
+				value
+					.to_str()
+					.ok()
+					.map(|value| value.trim().trim_matches('"'))
+					.filter(|hash| !hash.is_empty() && hash.bytes().all(|b| b.is_ascii_hexdigit()))
+					.ok_or_else(|| {
+						error(
+							StatusCode::BAD_REQUEST,
+							"If-Match must be the content hash you read",
+						)
+					})?
+					.to_string(),
+			),
+		};
+		let bytes = axum::body::to_bytes(body, MAX_UPLOAD_BYTES)
+			.await
+			.map_err(|_| {
+				error(
+					StatusCode::PAYLOAD_TOO_LARGE,
+					"one write carries at most 64 MiB",
+				)
+			})?;
+		use base64::Engine as _;
+		let mut arguments = json!({
+			"path": path,
+			"content": base64::engine::general_purpose::STANDARD.encode(&bytes),
+			"encoding": "base64",
+		});
+		if let Some(hash) = expect {
+			arguments["expect"] = json!({ "content_hash": hash });
+		}
+		self.run_tool(space, "write_file", Some(Tool::WriteFile), arguments)
+			.await
+	}
+
+	/// Authorize and run one tool call, the part `tool` and `upload` share.
+	async fn run_tool(
+		&self,
+		space: &str,
+		name: &str,
+		tool: Option<Tool>,
+		arguments: Value,
+	) -> Result<Response, Response> {
 		let path = match tool {
 			Some(tool) => tools::target_path(tool, &arguments)
 				.map_err(|message| error(StatusCode::BAD_REQUEST, &message))?,
@@ -724,6 +824,12 @@ impl Request<'_> {
 			.await?;
 		if let Some(reason) = self.endpoint.network_write_refused(cap, self.headers) {
 			return Err(error(StatusCode::FORBIDDEN, reason));
+		}
+		if cap == GrantCap::ReadWrite
+			&& self.headers.contains_key(MOUNT_HEADER)
+			&& !mount_writes(&self.endpoint.context).await
+		{
+			return Err(error(StatusCode::FORBIDDEN, MOUNT_WRITES_OFF));
 		}
 		let Some(tool) = tool else {
 			return Err(error(StatusCode::NOT_FOUND, "no such tool"));

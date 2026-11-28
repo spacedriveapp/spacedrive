@@ -9,7 +9,8 @@ grant. The machine that mounts needs no library, no pairing and no running
 daemon. It needs the node's URL and the grant token. Programs then use plain
 file calls on the folder, and bytes are fetched only where they are read.
 
-The mount is read-only.
+The mount is read-only, unless the node runs on the same machine and allows
+mount writes. See Writes.
 
 ## Requirements
 
@@ -71,8 +72,8 @@ page has the details.
 
 The granted folder's contents, at the root of the mount. Files and
 directories appear with their sizes and times. Symlinks, devices and sockets
-do not appear. Writes, renames and deletes fail with `EROFS` (on macOS,
-`EROFS` or `EACCES`).
+do not appear. On a read-only mount, writes, renames and deletes fail with
+`EROFS` (on macOS, `EROFS` or `EACCES`).
 
 The node checks the token on every request and records each one in the
 grant's audit log. The client also asks the node every 5 seconds whether the
@@ -110,6 +111,43 @@ Over MCP there is no change feed, so attributes and listings are trusted for
 one second.
 
 A file opened after a change always reads the new bytes.
+
+## Writes
+
+A mount writes back only when both of these hold:
+
+- The URL names the node on this machine (`127.0.0.1`, `::1` or `localhost`)
+  and the grant can write.
+- The node has mount writes on: `sd config set agent_mcp.mount_writes true`.
+  It is off by default and needs no restart.
+
+`sd mount` prints `read-write` or `read-only` when it mounts.
+
+Every write goes through the node's agent write tools, so it is checked
+against the grant and the protected files, recorded in the journal, and can be
+undone with `files.undo` like an agent's write. A protected file, such as
+`.env` or `AGENTS.md`, cannot be created, changed, moved or deleted, and the
+call fails with `EACCES`.
+
+A program's writes to a file are held on this machine in a file readable only
+by you, and read back at once. The whole file is sent to the node when the
+program closes or syncs it, or after two seconds without a write. `close`
+and `fsync` wait for the node to answer, so an error reaches the program. On
+macOS the NFS server acknowledges writes as unstable, and the system's NFS
+client sends a COMMIT on `close` and `fsync`, which waits for the node.
+`sd mount` sends anything still held before it exits.
+One file can be at most 64 MiB.
+
+The send names the content hash the file had when the program started
+writing. If the file changed on the node in the meantime, the node keeps its
+version under the name and the mount's bytes land beside it as
+`name (agent conflict N).ext`. The mount logs where.
+
+Creating a file, making a directory, renaming and deleting are sent at once.
+A rename onto an existing file, the way editors save, replaces that file's
+bytes and moves the source to the trash, as two journaled writes. Removing a
+directory that still holds something fails with `ENOTEMPTY`. Deletes move
+files to the node's trash.
 
 ## Limits
 

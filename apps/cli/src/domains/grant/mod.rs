@@ -409,6 +409,7 @@ mod tests {
 			tls_key: None,
 			host_names: Vec::new(),
 			block_bytes_per_hour: sd_core::service::agent_mcp::DEFAULT_BLOCK_BYTES_PER_HOUR,
+			mount_writes: false,
 		}
 	}
 

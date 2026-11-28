@@ -1109,3 +1109,101 @@ async fn requests_route_by_the_space_a_grant_resolves_to() -> anyhow::Result<()>
 	harness.shutdown().await?;
 	Ok(())
 }
+
+/// Mount writes are for a client on the node's own machine. With the key on,
+/// a direct loopback upload lands, and the node refuses the same upload, and
+/// a write tool call from a mount client, when a proxy header or a
+/// non-loopback Host says the request may have come from elsewhere. The
+/// space listing tells such a client it may not write.
+#[tokio::test]
+async fn mount_writes_need_a_direct_local_request() -> anyhow::Result<()> {
+	const NETWORK_WRITES_OFF: &str = "writes over the network are off until the security review";
+	let harness = IndexingHarnessBuilder::new("rest_mount_writes_local")
+		.disable_watcher()
+		.build()
+		.await?;
+	let tracked = harness.create_test_dir("tracked").await?;
+	tracked.write_file("shared/notes.md", "first").await?;
+	tracked.track().await?;
+	let context = harness.core.context.clone();
+	let shared = std::fs::canonicalize(harness.temp_path())?.join("tracked/shared");
+	let mut config = sd_core::config::AppConfig::load_from(&context.data_dir)?;
+	config.agent_mcp.mount_writes = true;
+	config.save()?;
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+	let bound = agent_mcp::serve(context.clone(), listener, limits())?;
+	let base = format!("http://{bound}");
+	let token = grant(&harness, &shared, GrantCap::ReadWrite).await?.token;
+	let http = reqwest::Client::new();
+	let list = |headers: Vec<(&'static str, String)>| {
+		let mut request = http.get(format!("{base}/v1/spaces")).bearer_auth(&token);
+		for (name, value) in headers {
+			request = request.header(name, value);
+		}
+		request.send()
+	};
+	let spaces: Value = serde_json::from_slice(&list(vec![]).await?.bytes().await?)?;
+	let space = spaces[0]["id"].as_str().unwrap().to_string();
+	assert_eq!(
+		spaces[0]["mount_writes"],
+		json!(true),
+		"a direct loopback client may write"
+	);
+
+	let hash = blake3::hash(b"first").to_hex().to_string();
+	let upload = |path: &str, body: &'static str, headers: Vec<(&'static str, String)>| {
+		let mut request = http
+			.put(format!("{base}/v1/spaces/{space}/files/{path}"))
+			.bearer_auth(&token)
+			.header(agent_mcp::MOUNT_HEADER, "1")
+			.header(header::IF_MATCH, format!("\"{hash}\""))
+			.body(body);
+		for (name, value) in headers {
+			request = request.header(name, value);
+		}
+		request.send()
+	};
+
+	let mut remote: Vec<(&'static str, String)> = vec![("host", "nas.example.test".to_string())];
+	for name in [
+		"forwarded",
+		"x-forwarded-for",
+		"x-forwarded-host",
+		"x-real-ip",
+	] {
+		remote.push((name, "203.0.113.7".to_string()));
+	}
+	for header in &remote {
+		let listed: Value =
+			serde_json::from_slice(&list(vec![header.clone()]).await?.bytes().await?)?;
+		// A foreign Host may be refused outright; either way no listing offers writes.
+		assert_ne!(listed[0]["mount_writes"], json!(true), "{}", header.0);
+
+		let refused = upload("notes.md", "from elsewhere", vec![header.clone()]).await?;
+		assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{}", header.0);
+		let body: Value = serde_json::from_slice(&refused.bytes().await?)?;
+		// A foreign Host is refused before the write check, as any other call.
+		if header.0 != "host" {
+			assert_eq!(body["error"]["message"], NETWORK_WRITES_OFF, "{}", header.0);
+		}
+
+		let refused = http
+			.post(format!("{base}/v1/spaces/{space}/tools/write_file"))
+			.bearer_auth(&token)
+			.header(agent_mcp::MOUNT_HEADER, "1")
+			.header(header.0, header.1.clone())
+			.header(header::CONTENT_TYPE, "application/json")
+			.body(json!({ "path": "made.md", "content": "from elsewhere" }).to_string())
+			.send()
+			.await?;
+		assert_eq!(refused.status(), StatusCode::FORBIDDEN, "{}", header.0);
+	}
+	assert_eq!(std::fs::read_to_string(shared.join("notes.md"))?, "first");
+	assert!(!shared.join("made.md").exists());
+
+	let landed = upload("notes.md", "second", vec![]).await?;
+	assert_eq!(landed.status(), StatusCode::OK);
+	assert_eq!(std::fs::read_to_string(shared.join("notes.md"))?, "second");
+	Ok(())
+}
