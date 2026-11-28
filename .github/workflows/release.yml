@@ -457,16 +457,19 @@ jobs:
       # SD_GIT_SHA gives both the same version line. The standalone CLI
       # binaries ship no codec framework, so they keep the default feature
       # set. ort has no ONNX Runtime build for Intel Macs, so that daemon
-      # leaves out local inference and keeps the cloud caption provider.
+      # leaves out local inference and keeps the cloud caption provider. The
+      # bundled CLI gets the mount frontend the platform supports, the same
+      # one the standalone CLI ships, so `sd mount` works from the app.
       - name: Select daemon features
         shell: bash
         env:
           FEATURES: ${{ inputs.dry_run == true && inputs.features || '' }}
           FOOTAGE: ${{ matrix.settings.target == 'x86_64-apple-darwin' && 'footage-without-onnx' || 'footage' }}
+          MOUNT: ${{ matrix.settings.os == 'darwin' && 'sd-cli/nfs' || 'sd-cli/fuse' }}
         run: |
           set -euo pipefail
           set -f
-          list="sd-core/$FOOTAGE"
+          list="sd-core/$FOOTAGE,$MOUNT"
           for feature in ${FEATURES//,/ }; do
             if ! [[ "$feature" =~ ^[a-z0-9-]+$ ]]; then
               echo "::error::Invalid feature name: $feature"
