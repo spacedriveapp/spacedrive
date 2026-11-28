@@ -350,8 +350,22 @@ impl Inner {
 		Ok(self.path(parent).ok_or(Errno::ENOENT)?.join(name))
 	}
 
-	/// Keep the kernel's numbers for what was renamed pointing at it.
+	/// Keep the kernel's numbers, and files open for writing, for what was
+	/// renamed pointing at it.
 	fn moved(&self, from: &Path, to: &Path) {
+		if let Ok(mut files) = self.files.lock() {
+			for handle in files.values_mut() {
+				if let OpenHandle::Write(path) = handle {
+					if let Ok(rest) = path.strip_prefix(from) {
+						*path = if rest.as_os_str().is_empty() {
+							to.to_path_buf()
+						} else {
+							to.join(rest)
+						};
+					}
+				}
+			}
+		}
 		if let Ok(mut inodes) = self.inodes.lock() {
 			for node in inodes.nodes.values_mut() {
 				if let Ok(rest) = node.path.strip_prefix(from) {

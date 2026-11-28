@@ -33,7 +33,11 @@ use super::server::{Export, NfsAdapter};
 
 const NFS_PROGRAM: u32 = 100003;
 const NFS_VERSION: u32 = 3;
+const WRITE: u32 = 7;
 const READDIR: u32 = 16;
+const COMMIT: u32 = 21;
+/// `stable_how` UNSTABLE: the client must COMMIT before it counts on the bytes.
+const UNSTABLE: u32 = 0;
 const MOUNT_PROGRAM: u32 = 100005;
 const MOUNT_VERSION: u32 = 3;
 const MOUNTPROC_NULL: u32 = 0;
@@ -127,6 +131,14 @@ async fn connection(
 				}
 				continue;
 			}
+			if let Some(call) = DataCall::parse(call.clone(), &adapter) {
+				let adapter = adapter.clone();
+				let replies = replies.clone();
+				tokio::spawn(async move {
+					let _ = replies.send(call.answer(&adapter).await).await;
+				});
+				continue;
+			}
 			let Some(call) = ReaddirCall::parse(call) else {
 				write_record(&mut server_write, &record).await?;
 				continue;
@@ -176,6 +188,7 @@ async fn write_record(stream: &mut (impl AsyncWrite + Unpin), record: &[u8]) -> 
 	stream.write_all(&framed).await
 }
 
+#[derive(Clone)]
 struct Reader<'a> {
 	data: &'a [u8],
 }
@@ -206,6 +219,7 @@ impl Reader<'_> {
 }
 
 /// The header of an RPC call and a reader over its arguments.
+#[derive(Clone)]
 struct Call<'a> {
 	xid: u32,
 	program: u32,
@@ -395,5 +409,102 @@ impl Page {
 			dir_attr,
 			result: Err(status),
 		}
+	}
+}
+
+/// A WRITE or COMMIT to a writable mount, answered here. nfsserve
+/// acknowledges every WRITE as FILE_SYNC, but the backend holds written
+/// bytes until it sends them to the node, so a WRITE is acknowledged as
+/// UNSTABLE and the client's COMMIT, on close or fsync, waits for the send.
+enum DataCall {
+	Write {
+		xid: u32,
+		fh: Vec<u8>,
+		offset: u64,
+		data: Vec<u8>,
+	},
+	Commit {
+		xid: u32,
+		fh: Vec<u8>,
+	},
+}
+
+impl DataCall {
+	fn parse(call: Call<'_>, adapter: &NfsAdapter) -> Option<Self> {
+		if (call.program, call.version) != (NFS_PROGRAM, NFS_VERSION) || !adapter.writable() {
+			return None;
+		}
+		let xid = call.xid;
+		let mut reader = call.args;
+		match call.procedure {
+			WRITE => {
+				let fh = reader.opaque()?.to_vec();
+				let offset = reader.u64()?;
+				reader.u32()?;
+				reader.u32()?;
+				let data = reader.opaque()?.to_vec();
+				Some(Self::Write {
+					xid,
+					fh,
+					offset,
+					data,
+				})
+			}
+			COMMIT => Some(Self::Commit {
+				xid,
+				fh: reader.opaque()?.to_vec(),
+			}),
+			_ => None,
+		}
+	}
+
+	/// The whole reply record. A failure carries empty `wcc_data`.
+	async fn answer(self, adapter: &NfsAdapter) -> Vec<u8> {
+		let (xid, result) = match self {
+			Self::Write {
+				xid,
+				fh,
+				offset,
+				data,
+			} => {
+				let written = async {
+					let id = adapter.fh_to_id(&nfs_fh3 { data: fh })?;
+					adapter.write(id, offset, &data).await
+				};
+				(
+					xid,
+					written.await.map(|attr| Some((attr, data.len() as u32))),
+				)
+			}
+			Self::Commit { xid, fh } => {
+				let committed = async {
+					let id = adapter.fh_to_id(&nfs_fh3 { data: fh })?;
+					adapter.commit(id).await
+				};
+				(xid, committed.await.map(|()| None))
+			}
+		};
+		let mut out = reply_header(xid, 0);
+		match result {
+			Ok(written) => {
+				out.extend_from_slice(&0u32.to_be_bytes());
+				out.extend_from_slice(&0u32.to_be_bytes());
+				match written {
+					Some((attr, count)) => {
+						let _ = post_op_attr::attributes(attr).serialize(&mut out);
+						out.extend_from_slice(&count.to_be_bytes());
+						out.extend_from_slice(&UNSTABLE.to_be_bytes());
+					}
+					None => out.extend_from_slice(&0u32.to_be_bytes()),
+				}
+				out.extend_from_slice(&adapter.serverid());
+			}
+			Err(status) => {
+				out.extend_from_slice(&(status as u32).to_be_bytes());
+				out.extend_from_slice(&0u32.to_be_bytes());
+				out.extend_from_slice(&0u32.to_be_bytes());
+			}
+		}
+		out
 	}
 }

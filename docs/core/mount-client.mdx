@@ -131,10 +131,11 @@ call fails with `EACCES`.
 
 A program's writes to a file are held on this machine in a file readable only
 by you, and read back at once. The whole file is sent to the node when the
-program closes it, or after two seconds without a write. On Linux, `close`
-and `fsync` wait for the node to answer, so an error reaches the program. NFS
-has no close, so on macOS the bytes are sent once the file goes quiet, and an
-error is only logged. `sd mount` sends anything still held before it exits.
+program closes or syncs it, or after two seconds without a write. `close`
+and `fsync` wait for the node to answer, so an error reaches the program. On
+macOS the NFS server acknowledges writes as unstable, and the system's NFS
+client sends a COMMIT on `close` and `fsync`, which waits for the node.
+`sd mount` sends anything still held before it exits.
 One file can be at most 64 MiB.
 
 The send names the content hash the file had when the program started

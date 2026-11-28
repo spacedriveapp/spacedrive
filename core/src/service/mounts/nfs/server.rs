@@ -340,6 +340,20 @@ impl NfsAdapter {
 		}
 	}
 
+	pub(super) fn writable(&self) -> bool {
+		self.inner.writable
+	}
+
+	/// Make what was written to `id` durable on the backend, for COMMIT.
+	pub(super) async fn commit(&self, id: fileid3) -> Result<(), nfsstat3> {
+		let path = self.path(id)?;
+		self.inner
+			.fs
+			.flush(&path)
+			.await
+			.map_err(|err| nfs_error(&err))
+	}
+
 	/// The path of `name` in `dir`, when it is one a write may name.
 	fn child(&self, dir: fileid3, name: &filename3) -> Result<PathBuf, nfsstat3> {
 		if !self.inner.writable {

@@ -214,7 +214,7 @@ fn empty_os() -> io::Result<()> {
 
 #[cfg(target_os = "linux")]
 fn trash_os(path: &Path) -> io::Result<Option<PathBuf>> {
-	let folders = trash_folders_for(path);
+	let (folders, topdir) = trash_folders_for(path);
 	let entries = || -> std::collections::HashSet<PathBuf> {
 		folders
 			.iter()
@@ -230,11 +230,12 @@ fn trash_os(path: &Path) -> io::Result<Option<PathBuf>> {
 	Ok(entries()
 		.into_iter()
 		.filter(|entry| !before.contains(entry))
-		.find(|entry| trashed_from(entry).is_some_and(|original| path.ends_with(original))))
+		.find(|entry| trashed_from(entry).is_some_and(|original| topdir.join(original) == path)))
 }
 
 /// The original path a freedesktop trash entry's `.trashinfo` records,
-/// absolute or relative to the mount's top directory.
+/// absolute or relative to the mount's top directory. Joining it to that
+/// directory gives the full path either way.
 #[cfg(target_os = "linux")]
 fn trashed_from(entry: &Path) -> Option<PathBuf> {
 	use std::os::unix::ffi::OsStringExt;
@@ -266,9 +267,9 @@ fn trashed_from(entry: &Path) -> Option<PathBuf> {
 
 /// The freedesktop trash folders the `trash` crate may move `path` into:
 /// the home trash, and the per-user trash folders at the top of the mount
-/// that holds `path`.
+/// that holds `path`, with that mount's top directory.
 #[cfg(target_os = "linux")]
-fn trash_folders_for(path: &Path) -> Vec<PathBuf> {
+fn trash_folders_for(path: &Path) -> (Vec<PathBuf>, PathBuf) {
 	let mut folders = Vec::new();
 	let data_home = std::env::var_os("XDG_DATA_HOME")
 		.filter(|value| !value.is_empty())
@@ -288,7 +289,7 @@ fn trash_folders_for(path: &Path) -> Vec<PathBuf> {
 	let uid = unsafe { libc::getuid() };
 	folders.push(topdir.join(".Trash").join(uid.to_string()));
 	folders.push(topdir.join(format!(".Trash-{uid}")));
-	folders
+	(folders, topdir)
 }
 
 /// A mount point as `/proc/self/mounts` writes it, with space, tab, newline

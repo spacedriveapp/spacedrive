@@ -2,11 +2,13 @@
 //!
 //! A writable thin mount holds what a program writes to a file in a staging
 //! file on this machine and sends the whole file to the node when the
-//! program closes it, or after two seconds without a write. The send names
-//! the content hash the file had when staging began, so the node refuses it
-//! as stale if the file changed there in the meantime. A refused send is not
-//! lost: the staged bytes go up again as a create, which the node keeps
-//! beside the original under a conflict name, and the mount logs where.
+//! program closes or syncs it, or after two seconds without a write. The
+//! send names the content hash the file had when staging began, so the node
+//! refuses it as stale if the file changed there in the meantime. A refused
+//! send is not lost: the staged bytes go up again as a create, which the
+//! node keeps beside the original under a conflict name, and the mount logs
+//! where. Staged bytes are dropped only once the node has them, or once it
+//! refuses them for good.
 //!
 //! Every send is one `write_file` call on the node, so it is authorized,
 //! checked against protected files, journaled and undoable like any agent
@@ -32,7 +34,7 @@ use crate::service::mounts::provider::{
 use crate::service::mounts::vfs::{MountError, MountFs, NodeAttr, NodeKind};
 
 /// How long a file goes without a write before its bytes are sent anyway,
-/// for frontends such as NFS that never say a file was closed.
+/// for frontends such as NFS that may never say a file was closed.
 pub(super) const QUIET: Duration = Duration::from_secs(2);
 /// The most one write carries, the node's limit for every agent write.
 const MAX_FILE: u64 = 64 * 1024 * 1024;
@@ -54,6 +56,15 @@ struct Staged {
 	opens: u32,
 }
 
+impl Staged {
+	fn changed(&mut self) {
+		self.dirty = true;
+		self.generation += 1;
+		self.touched = Instant::now();
+		self.modified = SystemTime::now();
+	}
+}
+
 /// The files a writable mount is writing, and the writes that landed.
 /// Staging files are made in the system's temporary directory, readable
 /// only by this user.
@@ -71,6 +82,42 @@ fn io(err: std::io::Error) -> MountError {
 	MountError::Unavailable(format!("staging file: {err}"))
 }
 
+/// Run staging file I/O off the async workers.
+async fn blocking<T: Send + 'static>(
+	work: impl FnOnce() -> std::io::Result<T> + Send + 'static,
+) -> Result<T, MountError> {
+	tokio::task::spawn_blocking(work)
+		.await
+		.map_err(|err| MountError::Unavailable(format!("staging file: {err}")))?
+		.map_err(io)
+}
+
+async fn new_file() -> Result<Arc<NamedTempFile>, MountError> {
+	Ok(Arc::new(blocking(NamedTempFile::new).await?))
+}
+
+async fn read_all(file: Arc<NamedTempFile>) -> Result<Bytes, MountError> {
+	blocking(move || {
+		let mut bytes = Vec::new();
+		file.reopen()?.read_to_end(&mut bytes)?;
+		Ok(Bytes::from(bytes))
+	})
+	.await
+}
+
+async fn write_at(file: Arc<NamedTempFile>, offset: u64, data: Vec<u8>) -> Result<(), MountError> {
+	blocking(move || {
+		let mut handle = file.reopen()?;
+		handle.seek(SeekFrom::Start(offset))?;
+		handle.write_all(&data)
+	})
+	.await
+}
+
+async fn set_len(file: Arc<NamedTempFile>, size: u64) -> Result<(), MountError> {
+	blocking(move || file.as_file().set_len(size)).await
+}
+
 fn staged_attr(staged: &Staged, valid_for: Duration) -> NodeAttr {
 	NodeAttr {
 		kind: NodeKind::File,
@@ -82,11 +129,14 @@ fn staged_attr(staged: &Staged, valid_for: Duration) -> NodeAttr {
 	}
 }
 
-fn read_all(file: &NamedTempFile) -> Result<Bytes, MountError> {
-	let mut handle = file.reopen().map_err(io)?;
-	let mut bytes = Vec::new();
-	handle.read_to_end(&mut bytes).map_err(io)?;
-	Ok(Bytes::from(bytes))
+/// `path` with its `from` prefix swapped for `to`, when it is at or under `from`.
+fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
+	let rest = path.strip_prefix(from).ok()?;
+	Some(if rest.as_os_str().is_empty() {
+		to.to_path_buf()
+	} else {
+		to.join(rest)
+	})
 }
 
 impl RemoteFs {
@@ -149,32 +199,33 @@ impl RemoteFs {
 	async fn stage(&self, path: &Path, truncate: bool) -> Result<Staged, MountError> {
 		let wire = wire_path(path)?;
 		let base = self.checked(self.transport.content_hash(&wire).await)?;
-		let mut file = NamedTempFile::new().map_err(io)?;
+		let file = new_file().await?;
 		let mut size = 0;
 		if base.is_some() && !truncate {
 			let opened = self.open_remote(path).await?;
-			let total = match opened.provider.stat(&opened.target).await {
-				Ok(stat) => stat.size,
-				Err(err) => return Err(err.into()),
-			};
+			let total = opened
+				.provider
+				.stat(&opened.target)
+				.await
+				.map_err(MountError::from)?
+				.size;
 			if total > MAX_FILE {
 				return Err(MountError::TooLarge);
 			}
-			let mut offset = 0;
-			while offset < total {
+			while size < total {
 				let chunk = opened
-					.read(offset, (total - offset).min(4 << 20) as u32)
+					.read(size, (total - size).min(4 << 20) as u32)
 					.await?;
 				if chunk.is_empty() {
 					break;
 				}
-				file.write_all(&chunk).map_err(io)?;
-				offset += chunk.len() as u64;
+				let len = chunk.len() as u64;
+				write_at(file.clone(), size, chunk).await?;
+				size += len;
 			}
-			size = offset;
 		}
 		Ok(Staged {
-			file: Arc::new(file),
+			file,
 			size,
 			base,
 			dirty: truncate,
@@ -187,17 +238,23 @@ impl RemoteFs {
 
 	/// Send every file with unsent bytes, as an unmount needs.
 	pub async fn flush_all(&self) -> Result<(), MountError> {
+		self.flush_where(|_, _| true).await
+	}
+
+	/// Send the dirty files `pick` selects, and answer with the last
+	/// failure.
+	async fn flush_where(&self, pick: impl Fn(&Path, &Staged) -> bool) -> Result<(), MountError> {
 		let dirty: Vec<PathBuf> = {
 			let files = self.staging.files.lock().await;
 			files
 				.iter()
-				.filter(|(_, staged)| staged.dirty)
+				.filter(|(path, staged)| staged.dirty && pick(path, staged))
 				.map(|(path, _)| path.clone())
 				.collect()
 		};
 		let mut result = Ok(());
 		for path in dirty {
-			if let Err(err) = MountFs::flush(self, &path).await {
+			if let Err(err) = self.write_flush(&path).await {
 				warn!(path = %path.display(), %err, "could not send a file's bytes to the node");
 				result = Err(err);
 			}
@@ -207,25 +264,19 @@ impl RemoteFs {
 
 	/// Send files no program has written for [`QUIET`].
 	pub(super) async fn flush_quiet(&self) {
-		let quiet: Vec<PathBuf> = {
-			let files = self.staging.files.lock().await;
-			files
-				.iter()
-				.filter(|(_, staged)| staged.dirty && staged.touched.elapsed() >= QUIET)
-				.map(|(path, _)| path.clone())
-				.collect()
-		};
-		for path in quiet {
-			if let Err(err) = MountFs::flush(self, &path).await {
-				warn!(path = %path.display(), %err, "could not send a file's bytes to the node");
-			}
-		}
+		let _ = self
+			.flush_where(|_, staged| staged.touched.elapsed() >= QUIET)
+			.await;
 	}
 
 	/// The whole file at `path` as it reads through this mount now.
 	async fn whole(&self, path: &Path) -> Result<Bytes, MountError> {
-		if let Some(staged) = self.staging.files.lock().await.get(path) {
-			return read_all(&staged.file);
+		let staged = {
+			let files = self.staging.files.lock().await;
+			files.get(path).map(|staged| staged.file.clone())
+		};
+		if let Some(file) = staged {
+			return read_all(file).await;
 		}
 		let opened = self.open_remote(path).await?;
 		let total = opened
@@ -257,7 +308,7 @@ impl RemoteFs {
 			return Err(MountError::Stale(format!("{wire} already exists")));
 		}
 		let staged = Staged {
-			file: Arc::new(NamedTempFile::new().map_err(io)?),
+			file: new_file().await?,
 			size: 0,
 			base,
 			dirty: false,
@@ -299,12 +350,9 @@ impl RemoteFs {
 		let staged = files.get_mut(path).ok_or(MountError::NotFound)?;
 		staged.opens += 1;
 		if truncate && staged.size > 0 {
-			staged.file.as_file().set_len(0).map_err(io)?;
+			set_len(staged.file.clone(), 0).await?;
 			staged.size = 0;
-			staged.dirty = true;
-			staged.generation += 1;
-			staged.touched = Instant::now();
-			staged.modified = SystemTime::now();
+			staged.changed();
 		}
 		Ok(())
 	}
@@ -321,14 +369,9 @@ impl RemoteFs {
 		}
 		let mut files = self.staged(path, false).await?;
 		let staged = files.get_mut(path).ok_or(MountError::NotFound)?;
-		let mut handle = staged.file.as_file();
-		handle.seek(SeekFrom::Start(offset)).map_err(io)?;
-		handle.write_all(data).map_err(io)?;
+		write_at(staged.file.clone(), offset, data.to_vec()).await?;
 		staged.size = staged.size.max(end);
-		staged.dirty = true;
-		staged.generation += 1;
-		staged.touched = Instant::now();
-		staged.modified = SystemTime::now();
+		staged.changed();
 		Ok(staged_attr(staged, self.valid_for))
 	}
 
@@ -343,19 +386,32 @@ impl RemoteFs {
 		let mut files = self.staged(path, size == 0).await?;
 		let staged = files.get_mut(path).ok_or(MountError::NotFound)?;
 		if staged.size != size {
-			staged.file.as_file().set_len(size).map_err(io)?;
+			set_len(staged.file.clone(), size).await?;
 			staged.size = size;
-			staged.dirty = true;
-			staged.generation += 1;
-			staged.touched = Instant::now();
-			staged.modified = SystemTime::now();
+			staged.changed();
 		}
 		Ok(staged_attr(staged, self.valid_for))
 	}
 
+	/// Retire what a send carried: the entry goes once nothing newer was
+	/// written and no program holds it open.
+	async fn sent(&self, path: &Path, generation: u64, base: Option<String>) {
+		let mut files = self.staging.files.lock().await;
+		let Some(staged) = files.get_mut(path) else {
+			return;
+		};
+		staged.base = base;
+		if staged.generation == generation {
+			staged.dirty = false;
+			if staged.opens == 0 {
+				files.remove(path);
+			}
+		}
+	}
+
 	pub(super) async fn write_flush(&self, path: &Path) -> Result<(), MountError> {
 		let _send = self.staging.sends.lock().await;
-		let (bytes, base, generation) = {
+		let (file, base, generation) = {
 			let mut files = self.staging.files.lock().await;
 			let Some(staged) = files.get(path) else {
 				return Ok(());
@@ -366,12 +422,9 @@ impl RemoteFs {
 				}
 				return Ok(());
 			}
-			(
-				read_all(&staged.file)?,
-				staged.base.clone(),
-				staged.generation,
-			)
+			(staged.file.clone(), staged.base.clone(), staged.generation)
 		};
+		let bytes = read_all(file).await?;
 		let wire = wire_path(path)?;
 		let sent = self.checked(
 			self.transport
@@ -380,23 +433,15 @@ impl RemoteFs {
 		);
 		let outcome = match sent {
 			Ok(landed) => {
-				let mut files = self.staging.files.lock().await;
-				if let Some(staged) = files.get_mut(path) {
-					staged.base = landed.content_hash.clone();
-					if staged.generation == generation {
-						staged.dirty = false;
-						if staged.opens == 0 {
-							files.remove(path);
-						}
-					}
-				}
-				drop(files);
+				self.sent(path, generation, landed.content_hash.clone())
+					.await;
 				self.record(landed);
 				Ok(())
 			}
 			Err(MountError::Stale(reason)) => {
 				// Keep what was written here beside what the node has now.
-				self.staging.files.lock().await.remove(path);
+				// The staged bytes stay until the copy lands, and a later
+				// send of this file never replaces the node's version.
 				let copy = self.checked(self.transport.write_file(&wire, bytes, None).await)?;
 				warn!(
 					path = %wire,
@@ -404,6 +449,7 @@ impl RemoteFs {
 					%reason,
 					"the file changed on the node while it was written here; kept these bytes as a conflict copy"
 				);
+				self.sent(path, generation, None).await;
 				self.record(copy);
 				Ok(())
 			}
@@ -442,7 +488,9 @@ impl RemoteFs {
 	}
 
 	pub(super) async fn write_rename(&self, from: &Path, to: &Path) -> Result<(), MountError> {
-		self.write_flush(from).await?;
+		// Everything written under the source reaches the node before it
+		// moves, so the move carries it.
+		self.flush_where(|path, _| path.starts_with(from)).await?;
 		let (from_wire, to_wire) = (wire_path(from)?, wire_path(to)?);
 		let from_attr = MountFs::stat(self, from).await?;
 		let target = match MountFs::stat(self, to).await {
@@ -456,7 +504,15 @@ impl RemoteFs {
 			// and the source goes to the trash: two journaled writes.
 			Some(target) if !target.is_dir() && !from_attr.is_dir() => {
 				self.write_flush(to).await?;
+				// The source's version is fixed before its bytes are read, so
+				// the delete below trashes exactly what was copied.
+				let expect_from = self.hash_of(from).await?;
 				let bytes = self.whole(from).await?;
+				if blake3::hash(&bytes).to_hex().as_str() != expect_from {
+					return Err(MountError::Stale(format!(
+						"{from_wire} changed while it was renamed"
+					)));
+				}
 				let expect_to = self.hash_of(to).await?;
 				let landed = self.checked(
 					self.transport
@@ -464,7 +520,6 @@ impl RemoteFs {
 						.await,
 				)?;
 				self.record(landed);
-				let expect_from = self.hash_of(from).await?;
 				let landed = self.checked(self.transport.delete(&from_wire, &expect_from).await)?;
 				self.record(landed);
 			}
@@ -484,8 +539,20 @@ impl RemoteFs {
 			}
 		}
 		{
+			// Open files follow the rename, as they would on a local disk.
 			let mut files = self.staging.files.lock().await;
-			files.retain(|path, _| !path.starts_with(from) && !path.starts_with(to));
+			files.retain(|path, _| !path.starts_with(to));
+			let under: Vec<PathBuf> = files
+				.keys()
+				.filter(|path| path.starts_with(from))
+				.cloned()
+				.collect();
+			for path in under {
+				if let (Some(staged), Some(renamed)) = (files.remove(&path), moved(&path, from, to))
+				{
+					files.insert(renamed, staged);
+				}
+			}
 		}
 		self.touched(from);
 		self.touched(to);
@@ -500,9 +567,9 @@ impl RemoteFs {
 		if attr.is_dir() && !MountFs::list(self, path).await?.is_empty() {
 			return Err(MountError::NotEmpty);
 		}
-		self.staging.files.lock().await.remove(path);
 		let expect = self.hash_of(path).await?;
 		let landed = self.checked(self.transport.delete(&wire, &expect).await)?;
+		self.staging.files.lock().await.remove(path);
 		self.record(landed);
 		self.touched(path);
 		Ok(())
@@ -531,18 +598,17 @@ impl ByteProvider for StagedFile {
 		_target: &ByteTarget,
 		range: Range<u64>,
 	) -> Result<Bytes, ByteError> {
-		let mut handle = self
-			.file
-			.reopen()
-			.map_err(|err| ByteError::Io(err.to_string()))?;
-		handle
-			.seek(SeekFrom::Start(range.start))
-			.map_err(|err| ByteError::Io(err.to_string()))?;
-		let mut bytes = Vec::new();
-		handle
-			.take(range.end.saturating_sub(range.start))
-			.read_to_end(&mut bytes)
-			.map_err(|err| ByteError::Io(err.to_string()))?;
+		let file = self.file.clone();
+		let bytes = blocking(move || {
+			let mut handle = file.reopen()?;
+			handle.seek(SeekFrom::Start(range.start))?;
+			let mut bytes = Vec::new();
+			handle
+				.take(range.end.saturating_sub(range.start))
+				.read_to_end(&mut bytes)?;
+			Ok(bytes)
+		})
+		.await?;
 		Ok(Bytes::from(bytes))
 	}
 
@@ -552,5 +618,21 @@ impl ByteProvider for StagedFile {
 
 	fn max_read(&self) -> u64 {
 		4 * 1024 * 1024
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_rename_moves_everything_beneath_it() {
+		let (from, to) = (Path::new("a"), Path::new("b/c"));
+		assert_eq!(moved(Path::new("a"), from, to), Some(PathBuf::from("b/c")));
+		assert_eq!(
+			moved(Path::new("a/x/y.md"), from, to),
+			Some(PathBuf::from("b/c/x/y.md"))
+		);
+		assert_eq!(moved(Path::new("ab/x.md"), from, to), None);
 	}
 }
