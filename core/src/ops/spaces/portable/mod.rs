@@ -105,7 +105,14 @@ struct Record {
 	/// Absent from files written before spaces had protected patterns.
 	#[serde(default)]
 	protected: Vec<String>,
+	/// Absent from files written before spaces set their own retention.
+	#[serde(default = "default_retention")]
+	retention_days: u32,
 	created_at: String,
+}
+
+fn default_retention() -> u32 {
+	events::RETENTION_DAYS as u32
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -192,6 +199,7 @@ async fn export(
 		content_indexing: space.content_indexing,
 		versioning: space.versioning,
 		protected: space.protected.clone(),
+		retention_days: space.retention_days,
 		created_at: space.created_at.to_rfc3339(),
 	};
 	let set = |key: &'static str, value: String| {
@@ -474,6 +482,19 @@ async fn publish(
 	staged: &Path,
 ) -> Result<(Space, u64, SpaceFileCounts), ActionError> {
 	let internal = |e: &dyn std::fmt::Display| ActionError::Internal(e.to_string());
+	// Before the log and versions open, since opening prunes them.
+	let space = SpaceUpdateAction::from_input(SpaceUpdateInput {
+		id: space.id,
+		name: None,
+		content_indexing: None,
+		versioning: None,
+		protected: None,
+		retention_days: Some(record.retention_days),
+	})
+	.map_err(ActionError::InvalidInput)?
+	.execute(library.clone(), context.clone())
+	.await?
+	.space;
 	let folder = space
 		.path
 		.clone()
@@ -644,4 +665,19 @@ async fn clear(folder: &Path) -> std::io::Result<()> {
 		}
 	}
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn an_archive_from_before_retention_keeps_the_default() {
+		let record: Record = serde_json::from_str(
+			r#"{"id":"00000000-0000-0000-0000-000000000001","name":"Docs","content_indexing":true,"versioning":false,"created_at":"2026-11-27T00:00:00Z"}"#,
+		)
+		.unwrap();
+		assert_eq!(record.retention_days, 30);
+		assert!(record.protected.is_empty());
+	}
 }
