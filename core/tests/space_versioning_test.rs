@@ -724,7 +724,7 @@ async fn a_space_round_trips_through_an_sdspace_file() -> anyhow::Result<()> {
 		content_indexing: None,
 		versioning: None,
 		protected: Some(vec!["secrets/**".to_string()]),
-		retention_days: None,
+		retention_days: Some(90),
 	})
 	.map_err(anyhow::Error::msg)?
 	.execute(harness.library.clone(), harness.core.context.clone())
@@ -744,6 +744,7 @@ async fn a_space_round_trips_through_an_sdspace_file() -> anyhow::Result<()> {
 	assert_ne!(copy.space.id, project.id);
 	assert!(copy.space.versioning);
 	assert_eq!(copy.space.protected, ["secrets/**"]);
+	assert_eq!(copy.space.retention_days, 90);
 	assert_eq!(copy.summary.versions, 3);
 	let folder = copy.space.path.clone().expect("a folder");
 	assert_eq!(tokio::fs::read_to_string(folder.join("a.md")).await?, "a2");
