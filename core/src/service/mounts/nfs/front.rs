@@ -21,7 +21,7 @@ use std::io;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-use nfsserve::nfs::{fattr3, nfs_fh3, post_op_attr};
+use nfsserve::nfs::{fattr3, nfs_fh3, post_op_attr, post_op_fh3};
 use nfsserve::vfs::NFSFileSystem;
 use nfsserve::xdr::XDR;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -34,6 +34,9 @@ use super::server::{Export, NfsAdapter};
 const NFS_PROGRAM: u32 = 100003;
 const NFS_VERSION: u32 = 3;
 const WRITE: u32 = 7;
+const CREATE: u32 = 8;
+/// `createmode3` GUARDED: fail with EXIST when the name is taken.
+const GUARDED: u32 = 1;
 const READDIR: u32 = 16;
 const COMMIT: u32 = 21;
 /// `stable_how` UNSTABLE: the client must COMMIT before it counts on the bytes.
@@ -431,6 +434,14 @@ enum DataCall {
 		xid: u32,
 		fh: Vec<u8>,
 	},
+	/// nfsserve checks a GUARDED name and then calls the same create as
+	/// UNCHECKED, which opens an existing file, so a file made in between
+	/// would be truncated. Answered here, the check and the create are one.
+	GuardedCreate {
+		xid: u32,
+		dir: Vec<u8>,
+		name: Vec<u8>,
+	},
 }
 
 impl DataCall {
@@ -459,6 +470,14 @@ impl DataCall {
 				xid,
 				fh: reader.opaque()?.to_vec(),
 			}),
+			CREATE => {
+				let dir = reader.opaque()?.to_vec();
+				let name = reader.opaque()?.to_vec();
+				if reader.u32()? != GUARDED {
+					return None;
+				}
+				Some(Self::GuardedCreate { xid, dir, name })
+			}
 			_ => None,
 		}
 	}
@@ -466,6 +485,24 @@ impl DataCall {
 	/// The whole reply record. A failure carries empty `wcc_data`.
 	async fn answer(self, adapter: &NfsAdapter) -> Vec<u8> {
 		let (xid, result) = match self {
+			Self::GuardedCreate { xid, dir, name } => {
+				let made = async {
+					let dir = adapter.fh_to_id(&nfs_fh3 { data: dir })?;
+					adapter.create_new(dir, &name.into()).await
+				};
+				let mut out = reply_header(xid, 0);
+				match made.await {
+					Ok((id, attr)) => {
+						out.extend_from_slice(&0u32.to_be_bytes());
+						let _ = post_op_fh3::handle(adapter.id_to_fh(id)).serialize(&mut out);
+						let _ = post_op_attr::attributes(attr).serialize(&mut out);
+					}
+					Err(status) => out.extend_from_slice(&(status as u32).to_be_bytes()),
+				}
+				out.extend_from_slice(&0u32.to_be_bytes());
+				out.extend_from_slice(&0u32.to_be_bytes());
+				return out;
+			}
 			Self::Write {
 				xid,
 				fh,

@@ -354,6 +354,26 @@ impl NfsAdapter {
 			.map_err(|err| nfs_error(&err))
 	}
 
+	/// Make `name` in `dir` only while nothing has the name, for GUARDED
+	/// and EXCLUSIVE creates. The node never replaces on a create, so a file
+	/// that appears in between answers EXIST rather than being opened.
+	pub(super) async fn create_new(
+		&self,
+		dir: fileid3,
+		name: &filename3,
+	) -> Result<(fileid3, fattr3), nfsstat3> {
+		let path = self.child(dir, name)?;
+		if self.inner.fs.stat(&path).await.is_ok() {
+			return Err(nfsstat3::NFS3ERR_EXIST);
+		}
+		let node = self.inner.fs.create(&path).await.map_err(|err| match err {
+			MountError::Stale(_) => nfsstat3::NFS3ERR_EXIST,
+			err => nfs_error(&err),
+		})?;
+		let id = self.id(&path);
+		Ok((id, self.attr(id, &node)))
+	}
+
 	/// The path of `name` in `dir`, when it is one a write may name.
 	fn child(&self, dir: fileid3, name: &filename3) -> Result<PathBuf, nfsstat3> {
 		if !self.inner.writable {
@@ -651,8 +671,9 @@ impl NFSFileSystem for NfsAdapter {
 		attr: sattr3,
 	) -> Result<(fileid3, fattr3), nfsstat3> {
 		let path = self.child(dirid, filename)?;
-		// An UNCHECKED create of an existing file opens it, as open(2) with
-		// O_CREAT does, instead of making a new file beside it.
+		// Only UNCHECKED creates reach here; the front answers GUARDED ones.
+		// An existing file is opened, as open(2) with O_CREAT does, instead
+		// of making a new file beside it.
 		if let Ok(node) = self.inner.fs.stat(&path).await {
 			if !node.is_dir() {
 				let id = self.id(&path);
@@ -674,13 +695,7 @@ impl NFSFileSystem for NfsAdapter {
 		dirid: fileid3,
 		filename: &filename3,
 	) -> Result<fileid3, nfsstat3> {
-		let path = self.child(dirid, filename)?;
-		self.inner
-			.fs
-			.create(&path)
-			.await
-			.map_err(|err| nfs_error(&err))?;
-		Ok(self.id(&path))
+		Ok(self.create_new(dirid, filename).await?.0)
 	}
 
 	async fn mkdir(
