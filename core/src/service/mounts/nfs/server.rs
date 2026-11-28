@@ -648,9 +648,17 @@ impl NFSFileSystem for NfsAdapter {
 		&self,
 		dirid: fileid3,
 		filename: &filename3,
-		_attr: sattr3,
+		attr: sattr3,
 	) -> Result<(fileid3, fattr3), nfsstat3> {
 		let path = self.child(dirid, filename)?;
+		// An UNCHECKED create of an existing file opens it, as open(2) with
+		// O_CREAT does, instead of making a new file beside it.
+		if let Ok(node) = self.inner.fs.stat(&path).await {
+			if !node.is_dir() {
+				let id = self.id(&path);
+				return Ok((id, self.setattr(id, attr).await?));
+			}
+		}
 		let node = self
 			.inner
 			.fs
@@ -666,7 +674,13 @@ impl NFSFileSystem for NfsAdapter {
 		dirid: fileid3,
 		filename: &filename3,
 	) -> Result<fileid3, nfsstat3> {
-		Ok(self.create(dirid, filename, sattr3::default()).await?.0)
+		let path = self.child(dirid, filename)?;
+		self.inner
+			.fs
+			.create(&path)
+			.await
+			.map_err(|err| nfs_error(&err))?;
+		Ok(self.id(&path))
 	}
 
 	async fn mkdir(
