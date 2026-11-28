@@ -162,6 +162,7 @@ function SpaceSettingsDialog(props: SpaceSettingsProps) {
 	const [name, setName] = useState(space.name);
 	const [contentIndexing, setContentIndexing] = useState(space.content_indexing);
 	const [versioning, setVersioning] = useState(space.versioning);
+	const [retention, setRetention] = useState(String(space.retention_days));
 	const [confirmDelete, setConfirmDelete] = useState(false);
 	const [failure, setFailure] = useState<string | null>(null);
 	const update = useLibraryMutation('spaces.update', {
@@ -171,10 +172,14 @@ function SpaceSettingsDialog(props: SpaceSettingsProps) {
 		onSuccess: () => spaces.refetch()
 	});
 	const close = () => dialogManager.setState(props.id, {open: false});
+	const days = Number(retention);
+	const retentionValid = Number.isInteger(days) && days >= 1 && days <= 3650;
+	const retentionChanged = retentionValid && days !== space.retention_days;
 	const changed =
 		name.trim() !== space.name ||
 		contentIndexing !== space.content_indexing ||
-		versioning !== space.versioning;
+		versioning !== space.versioning ||
+		retentionChanged;
 
 	const submit = async () => {
 		if (!changed) return close();
@@ -186,7 +191,8 @@ function SpaceSettingsDialog(props: SpaceSettingsProps) {
 				content_indexing:
 					contentIndexing !== space.content_indexing ? contentIndexing : null,
 				versioning: versioning !== space.versioning ? versioning : null,
-				protected: null
+				protected: null,
+				retention_days: retentionChanged ? days : null
 			});
 			close();
 		} catch (error) {
@@ -212,7 +218,7 @@ function SpaceSettingsDialog(props: SpaceSettingsProps) {
 			title={`${space.name} settings`}
 			icon={<Planet size={20} weight="bold" />}
 			ctaLabel={changed ? 'Save' : 'Done'}
-			submitDisabled={update.isPending || !name.trim()}
+			submitDisabled={update.isPending || !name.trim() || !retentionValid}
 			loading={update.isPending}
 			onSubmit={form.handleSubmit(submit)}
 			onCancelled={close}
@@ -230,7 +236,14 @@ function SpaceSettingsDialog(props: SpaceSettingsProps) {
 
 				<ContentIndexing checked={contentIndexing} onChange={setContentIndexing} />
 
-				<SpaceVersioning space={space} checked={versioning} onChange={setVersioning} />
+				<SpaceVersioning
+					space={space}
+					checked={versioning}
+					onChange={setVersioning}
+					retention={retention}
+					onRetentionChange={setRetention}
+					retentionValid={retentionValid}
+				/>
 
 				<div className="bg-app-box rounded-md px-3 py-2">
 					<div className="text-ink text-sm">Protected from agents</div>
