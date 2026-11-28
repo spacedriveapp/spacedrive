@@ -38,6 +38,8 @@ const READDIR: u32 = 16;
 const COMMIT: u32 = 21;
 /// `stable_how` UNSTABLE: the client must COMMIT before it counts on the bytes.
 const UNSTABLE: u32 = 0;
+/// `stable_how` FILE_SYNC: the bytes and the file's metadata are durable.
+const FILE_SYNC: u32 = 2;
 const MOUNT_PROGRAM: u32 = 100005;
 const MOUNT_VERSION: u32 = 3;
 const MOUNTPROC_NULL: u32 = 0;
@@ -414,13 +416,15 @@ impl Page {
 
 /// A WRITE or COMMIT to a writable mount, answered here. nfsserve
 /// acknowledges every WRITE as FILE_SYNC, but the backend holds written
-/// bytes until it sends them to the node, so a WRITE is acknowledged as
-/// UNSTABLE and the client's COMMIT, on close or fsync, waits for the send.
+/// bytes until it sends them to the node. An UNSTABLE WRITE is acknowledged
+/// as such and the client's COMMIT, on close or fsync, waits for the send; a
+/// stable WRITE waits for the send before it answers FILE_SYNC.
 enum DataCall {
 	Write {
 		xid: u32,
 		fh: Vec<u8>,
 		offset: u64,
+		stable: u32,
 		data: Vec<u8>,
 	},
 	Commit {
@@ -441,12 +445,13 @@ impl DataCall {
 				let fh = reader.opaque()?.to_vec();
 				let offset = reader.u64()?;
 				reader.u32()?;
-				reader.u32()?;
+				let stable = reader.u32()?;
 				let data = reader.opaque()?.to_vec();
 				Some(Self::Write {
 					xid,
 					fh,
 					offset,
+					stable,
 					data,
 				})
 			}
@@ -465,15 +470,25 @@ impl DataCall {
 				xid,
 				fh,
 				offset,
+				stable,
 				data,
 			} => {
+				// A stable write waits for the node, so the reply never
+				// promises more than happened.
 				let written = async {
 					let id = adapter.fh_to_id(&nfs_fh3 { data: fh })?;
-					adapter.write(id, offset, &data).await
+					let attr = adapter.write(id, offset, &data).await?;
+					if stable == UNSTABLE {
+						return Ok((attr, UNSTABLE));
+					}
+					adapter.commit(id).await?;
+					Ok((attr, FILE_SYNC))
 				};
 				(
 					xid,
-					written.await.map(|attr| Some((attr, data.len() as u32))),
+					written
+						.await
+						.map(|(attr, committed)| Some((attr, data.len() as u32, committed))),
 				)
 			}
 			Self::Commit { xid, fh } => {
@@ -490,10 +505,10 @@ impl DataCall {
 				out.extend_from_slice(&0u32.to_be_bytes());
 				out.extend_from_slice(&0u32.to_be_bytes());
 				match written {
-					Some((attr, count)) => {
+					Some((attr, count, committed)) => {
 						let _ = post_op_attr::attributes(attr).serialize(&mut out);
 						out.extend_from_slice(&count.to_be_bytes());
-						out.extend_from_slice(&UNSTABLE.to_be_bytes());
+						out.extend_from_slice(&committed.to_be_bytes());
 					}
 					None => out.extend_from_slice(&0u32.to_be_bytes()),
 				}

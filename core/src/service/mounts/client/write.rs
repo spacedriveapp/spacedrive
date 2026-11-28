@@ -75,6 +75,10 @@ pub(super) struct Staging {
 	files: tokio::sync::Mutex<HashMap<PathBuf, Staged>>,
 	/// One send at a time, so two sends of one file never race.
 	sends: tokio::sync::Mutex<()>,
+	/// Refusals of sends nobody waited on, such as the quiet send, kept for
+	/// the next flush of that path: an NFS COMMIT must not succeed after
+	/// the bytes it covers were dropped.
+	refused: Mutex<HashMap<PathBuf, MountError>>,
 	landed: Mutex<VecDeque<Landed>>,
 }
 
@@ -340,6 +344,7 @@ impl RemoteFs {
 			}
 		}
 		let fresh = self.stage(path, truncate).await?;
+		self.forget_refusal(path);
 		let mut files = self.staging.files.lock().await;
 		files.entry(path.to_path_buf()).or_insert(fresh);
 		Ok(files)
@@ -409,12 +414,23 @@ impl RemoteFs {
 		}
 	}
 
+	fn forget_refusal(&self, path: &Path) {
+		let mut refused = self.staging.refused.lock().expect("refusals lock");
+		refused.retain(|refused, _| !refused.starts_with(path));
+	}
+
 	pub(super) async fn write_flush(&self, path: &Path) -> Result<(), MountError> {
 		let _send = self.staging.sends.lock().await;
 		let (file, base, generation) = {
 			let mut files = self.staging.files.lock().await;
 			let Some(staged) = files.get(path) else {
-				return Ok(());
+				let refused = self
+					.staging
+					.refused
+					.lock()
+					.expect("refusals lock")
+					.remove(path);
+				return refused.map_or(Ok(()), Err);
 			};
 			if !staged.dirty {
 				if staged.opens == 0 {
@@ -458,6 +474,11 @@ impl RemoteFs {
 				// Refused for good, such as a protected file: retrying
 				// cannot help, so the staged bytes go.
 				self.staging.files.lock().await.remove(path);
+				self.staging
+					.refused
+					.lock()
+					.expect("refusals lock")
+					.insert(path.to_path_buf(), err.clone());
 				Err(err)
 			}
 		};
@@ -554,6 +575,8 @@ impl RemoteFs {
 				}
 			}
 		}
+		self.forget_refusal(from);
+		self.forget_refusal(to);
 		self.touched(from);
 		self.touched(to);
 		Ok(())
@@ -570,6 +593,7 @@ impl RemoteFs {
 		let expect = self.hash_of(path).await?;
 		let landed = self.checked(self.transport.delete(&wire, &expect).await)?;
 		self.staging.files.lock().await.remove(path);
+		self.forget_refusal(path);
 		self.record(landed);
 		self.touched(path);
 		Ok(())
