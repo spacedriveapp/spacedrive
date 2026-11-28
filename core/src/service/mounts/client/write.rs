@@ -75,9 +75,9 @@ pub(super) struct Staging {
 	files: tokio::sync::Mutex<HashMap<PathBuf, Staged>>,
 	/// One send at a time, so two sends of one file never race.
 	sends: tokio::sync::Mutex<()>,
-	/// Refusals of sends nobody waited on, such as the quiet send, kept for
-	/// the next flush of that path: an NFS COMMIT must not succeed after
-	/// the bytes it covers were dropped.
+	/// Refusals of sends, kept for every later flush of that path until it
+	/// is written again: an NFS COMMIT must not succeed after the bytes it
+	/// covers were dropped.
 	refused: Mutex<HashMap<PathBuf, MountError>>,
 	landed: Mutex<VecDeque<Landed>>,
 }
@@ -424,12 +424,15 @@ impl RemoteFs {
 		let (file, base, generation) = {
 			let mut files = self.staging.files.lock().await;
 			let Some(staged) = files.get(path) else {
+				// The refusal stays until the path is written, removed or
+				// renamed, so a retried COMMIT never reads as success.
 				let refused = self
 					.staging
 					.refused
 					.lock()
 					.expect("refusals lock")
-					.remove(path);
+					.get(path)
+					.cloned();
 				return refused.map_or(Ok(()), Err);
 			};
 			if !staged.dirty {
