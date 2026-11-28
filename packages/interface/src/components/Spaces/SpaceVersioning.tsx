@@ -11,17 +11,23 @@ function message(error: unknown) {
 }
 
 /**
- * Versioning for a space: the toggle the settings form saves, and the kept
- * history, which outlives the toggle, with its snapshots and purge.
+ * Versioning for a space: the toggle and retention the settings form saves,
+ * and the kept history, which outlives the toggle, with its snapshots and purge.
  */
 export function SpaceVersioning({
 	space,
 	checked,
-	onChange
+	onChange,
+	retention,
+	onRetentionChange,
+	retentionValid
 }: {
 	space: Space;
 	checked: boolean;
 	onChange: (checked: boolean) => void;
+	retention: string;
+	onRetentionChange: (retention: string) => void;
+	retentionValid: boolean;
 }) {
 	const history = useLibraryQuery({
 		type: 'spaces.history',
@@ -57,12 +63,30 @@ export function SpaceVersioning({
 					Spacedrive captures the files already here in the background.
 				</div>
 			)}
+			{(kept || checked || !retentionValid) && (
+				<div>
+					<label className="text-ink-dull flex items-center gap-2 text-[11px]">
+						Keep versions for
+						<Input
+							size="sm"
+							type="number"
+							min={1}
+							max={3650}
+							className="w-20"
+							value={retention}
+							onChange={(event) => onRetentionChange(event.target.value)}
+						/>
+						days unless a snapshot pins them.
+					</label>
+					{!retentionValid && (
+						<div className="text-status-error mt-1 text-[11px]">
+							Enter a whole number of days from 1 to 3650.
+						</div>
+					)}
+				</div>
+			)}
 			{kept && history.data && (
 				<>
-					<div className="text-ink-dull text-[11px]">
-						Versions are kept {history.data.retention_days} days unless a
-						snapshot pins them.
-					</div>
 					<Snapshots
 						space={space}
 						snapshots={snapshots.data?.snapshots ?? []}
