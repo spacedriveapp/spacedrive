@@ -63,7 +63,7 @@ export function SpaceVersioning({
 					Spacedrive captures the files already here in the background.
 				</div>
 			)}
-			{(kept || checked) && (
+			{(kept || checked || !retentionValid) && (
 				<div>
 					<label className="text-ink-dull flex items-center gap-2 text-[11px]">
 						Keep versions for
