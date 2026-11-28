@@ -77,6 +77,20 @@ pub const SPACES_PATH: &str = "/v1/spaces";
 pub const BLOCK_SIZE: u64 = 1024 * 1024;
 /// The most one block read answers.
 pub const MAX_READ_BYTES: u64 = 8 * BLOCK_SIZE;
+/// Marks a write a thin mount client sends, which needs
+/// `agent_mcp.mount_writes` on as well as everything an agent's write needs.
+pub const MOUNT_HEADER: &str = "x-spacedrive-mount";
+
+/// Whether thin mount clients may write back. Read from disk so a change
+/// through the config op applies to the next request.
+async fn mount_writes(context: &CoreContext) -> bool {
+	let data_dir = context.data_dir.clone();
+	tokio::task::spawn_blocking(move || crate::config::AppConfig::load_from(&data_dir))
+		.await
+		.ok()
+		.and_then(Result::ok)
+		.is_some_and(|config| config.agent_mcp.mount_writes)
+}
 
 pub(super) fn routes() -> Router<Arc<Endpoint>> {
 	Router::new()
@@ -665,11 +679,16 @@ impl Request<'_> {
 				.map_err(unavailable)?
 				.name
 		};
+		// A mount writes back only where every write it sends would pass.
+		let mount_writes = grant.caps == GrantCap::ReadWrite
+			&& self.endpoint.direct_local_request(self.headers)
+			&& mount_writes(&self.endpoint.context).await;
 		Ok(json_ok(json!([{
 			"id": scope.space_id,
 			"name": name,
 			"caps": grant.caps.as_str(),
 			"expires_at": timestamp(grant.expires_at),
+			"mount_writes": mount_writes,
 		}])))
 	}
 
@@ -724,6 +743,15 @@ impl Request<'_> {
 			.await?;
 		if let Some(reason) = self.endpoint.network_write_refused(cap, self.headers) {
 			return Err(error(StatusCode::FORBIDDEN, reason));
+		}
+		if cap == GrantCap::ReadWrite
+			&& self.headers.contains_key(MOUNT_HEADER)
+			&& !mount_writes(&self.endpoint.context).await
+		{
+			return Err(error(
+				StatusCode::FORBIDDEN,
+				"mount writes are off; turn them on with: sd-cli config set agent_mcp.mount_writes true",
+			));
 		}
 		let Some(tool) = tool else {
 			return Err(error(StatusCode::NOT_FOUND, "no such tool"));

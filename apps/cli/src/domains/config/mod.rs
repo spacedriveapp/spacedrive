@@ -21,7 +21,7 @@ pub enum ConfigCmd {
 		/// backup.restore_trash_keep, mounts.fuse_enabled, mounts.nfs_enabled,
 		/// agent_mcp.enabled, agent_mcp.listen, agent_mcp.tls_cert,
 		/// agent_mcp.tls_key, agent_mcp.host_names,
-		/// agent_mcp.block_bytes_per_hour
+		/// agent_mcp.block_bytes_per_hour, agent_mcp.mount_writes
 		key: String,
 	},
 	/// Set a configuration value
@@ -35,7 +35,7 @@ pub enum ConfigCmd {
 		/// empty to clear),
 		/// agent_mcp.host_names (comma-separated, empty to clear),
 		/// agent_mcp.block_bytes_per_hour (bytes, or K/M/G suffix, greater
-		/// than 0)
+		/// than 0), agent_mcp.mount_writes (true/false)
 		key: String,
 		/// Configuration value
 		value: String,
@@ -56,6 +56,7 @@ const AGENT_MCP_TLS_CERT: &str = "agent_mcp.tls_cert";
 const AGENT_MCP_TLS_KEY: &str = "agent_mcp.tls_key";
 const AGENT_MCP_HOST_NAMES: &str = "agent_mcp.host_names";
 const AGENT_MCP_BLOCK_BYTES_PER_HOUR: &str = "agent_mcp.block_bytes_per_hour";
+const AGENT_MCP_MOUNT_WRITES: &str = "agent_mcp.mount_writes";
 
 fn show_path(path: &Option<PathBuf>) -> String {
 	path.as_ref()
@@ -163,6 +164,10 @@ pub async fn run(data_dir: PathBuf, socket_addr: String, cmd: ConfigCmd) -> Resu
 					AGENT_MCP_BLOCK_BYTES_PER_HOUR,
 					&daemon.agent_mcp.block_bytes_per_hour.to_string(),
 				]);
+				table.add_row(vec![
+					AGENT_MCP_MOUNT_WRITES,
+					&daemon.agent_mcp.mount_writes.to_string(),
+				]);
 			}
 
 			println!("{}", table);
@@ -237,6 +242,11 @@ pub async fn run(data_dir: PathBuf, socket_addr: String, cmd: ConfigCmd) -> Resu
 					.await?
 					.agent_mcp
 					.block_bytes_per_hour
+					.to_string(),
+				AGENT_MCP_MOUNT_WRITES => daemon_config(&socket_addr, &data_dir)
+					.await?
+					.agent_mcp
+					.mount_writes
 					.to_string(),
 				_ => return Err(anyhow::anyhow!("Unknown config key: {}", key)),
 			};
@@ -318,10 +328,14 @@ pub async fn run(data_dir: PathBuf, socket_addr: String, cmd: ConfigCmd) -> Resu
 			| AGENT_MCP_TLS_CERT
 			| AGENT_MCP_TLS_KEY
 			| AGENT_MCP_HOST_NAMES
-			| AGENT_MCP_BLOCK_BYTES_PER_HOUR => {
+			| AGENT_MCP_BLOCK_BYTES_PER_HOUR
+			| AGENT_MCP_MOUNT_WRITES => {
 				let mut input = UpdateAppConfigInput::default();
 				match key.as_str() {
 					AGENT_MCP_ENABLED => input.agent_mcp_enabled = Some(parse_bool(&value)?),
+					AGENT_MCP_MOUNT_WRITES => {
+						input.agent_mcp_mount_writes = Some(parse_bool(&value)?)
+					}
 					AGENT_MCP_LISTEN => input.agent_mcp_listen = Some(value.trim().to_string()),
 					AGENT_MCP_TLS_CERT => input.agent_mcp_tls_cert = Some(value.trim().to_string()),
 					AGENT_MCP_TLS_KEY => input.agent_mcp_tls_key = Some(value.trim().to_string()),

@@ -126,6 +126,8 @@ pub struct AgentMcpConfigOutput {
 	pub host_names: Vec<String>,
 	/// Bytes block reads may return per grant per hour.
 	pub block_bytes_per_hour: u64,
+	/// Whether a thin mount client on this machine may write back.
+	pub mount_writes: bool,
 }
 
 /// Logging configuration output
@@ -181,6 +183,7 @@ impl From<&AppConfig> for AppConfigOutput {
 				tls_key: config.agent_mcp.tls_key.clone(),
 				host_names: config.agent_mcp.host_names.clone(),
 				block_bytes_per_hour: config.agent_mcp.block_bytes_per_hour,
+				mount_writes: config.agent_mcp.mount_writes,
 			},
 			services: ServiceConfigOutput {
 				networking_enabled: config.services.networking_enabled,

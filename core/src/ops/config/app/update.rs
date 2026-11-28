@@ -87,6 +87,11 @@ pub struct UpdateAppConfigInput {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub agent_mcp_block_bytes_per_hour: Option<u64>,
 
+	/// Whether a thin mount client on this machine may write back through
+	/// the space endpoint. Applies to the next write.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub agent_mcp_mount_writes: Option<bool>,
+
 	/// Whether networking is enabled
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub networking_enabled: Option<bool>,
@@ -340,6 +345,13 @@ impl CoreAction for UpdateAppConfigAction {
 				config.agent_mcp.block_bytes_per_hour = bytes;
 				changes.push("agent_mcp_block_bytes_per_hour");
 				requires_restart = true;
+			}
+		}
+
+		if let Some(mount_writes) = self.input.agent_mcp_mount_writes {
+			if config.agent_mcp.mount_writes != mount_writes {
+				config.agent_mcp.mount_writes = mount_writes;
+				changes.push("agent_mcp_mount_writes");
 			}
 		}
 
