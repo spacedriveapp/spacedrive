@@ -669,6 +669,15 @@ jobs:
             echo "::error::The bundled CLI and daemon do not report the same version for $GITHUB_SHA"
             exit 1
           fi
+          # Nothing listens on port 9, so a CLI with a mount frontend fails to
+          # connect, while one without it refuses before trying.
+          mountpoint=$(mktemp -d)
+          out=$("$bin/sd-cli" mount http://127.0.0.1:9 "$mountpoint" --token sdg_check 2>&1 || true)
+          echo "sd mount: $out"
+          if grep -q "needs Linux with the fuse feature or macOS with the nfs feature" <<<"$out"; then
+            echo "::error::The bundled CLI was built without its mount frontend"
+            exit 1
+          fi
 
       - name: Package frontend
         if: ${{ runner.os == 'Linux' }}
