@@ -457,16 +457,19 @@ jobs:
       # SD_GIT_SHA gives both the same version line. The standalone CLI
       # binaries ship no codec framework, so they keep the default feature
       # set. ort has no ONNX Runtime build for Intel Macs, so that daemon
-      # leaves out local inference and keeps the cloud caption provider.
+      # leaves out local inference and keeps the cloud caption provider. The
+      # bundled CLI gets the mount frontend the platform supports, the same
+      # one the standalone CLI ships, so `sd mount` works from the app.
       - name: Select daemon features
         shell: bash
         env:
           FEATURES: ${{ inputs.dry_run == true && inputs.features || '' }}
           FOOTAGE: ${{ matrix.settings.target == 'x86_64-apple-darwin' && 'footage-without-onnx' || 'footage' }}
+          MOUNT: ${{ matrix.settings.os == 'darwin' && 'sd-cli/nfs' || 'sd-cli/fuse' }}
         run: |
           set -euo pipefail
           set -f
-          list="sd-core/$FOOTAGE"
+          list="sd-core/$FOOTAGE,$MOUNT"
           for feature in ${FEATURES//,/ }; do
             if ! [[ "$feature" =~ ^[a-z0-9-]+$ ]]; then
               echo "::error::Invalid feature name: $feature"
@@ -664,6 +667,15 @@ jobs:
           echo "sd-cli:    $cli"
           if [ "$daemon" != "$cli" ] || [ "$cli" != "$(jq -r .version apps/tauri/src-tauri/tauri.conf.json) ($GITHUB_SHA)" ]; then
             echo "::error::The bundled CLI and daemon do not report the same version for $GITHUB_SHA"
+            exit 1
+          fi
+          # Nothing listens on port 9, so a CLI with a mount frontend fails to
+          # connect, while one without it refuses before trying.
+          mountpoint=$(mktemp -d)
+          out=$("$bin/sd-cli" mount http://127.0.0.1:9 "$mountpoint" --token sdg_check 2>&1 || true)
+          echo "sd mount: $out"
+          if grep -q "needs Linux with the fuse feature or macOS with the nfs feature" <<<"$out"; then
+            echo "::error::The bundled CLI was built without its mount frontend"
             exit 1
           fi
 
