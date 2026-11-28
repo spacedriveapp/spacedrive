@@ -6,6 +6,11 @@
 //! it, is refused writes, sees changes made at the origin, and is refused
 //! once the grant is revoked.
 //!
+//! With `agent_mcp.mount_writes` on, a client on the node's own machine
+//! mounts read-write: what it writes lands through the write tools, a
+//! protected file is refused, a write against a file that changed on the
+//! node keeps both, and every write can be undone.
+//!
 //! Each scenario runs through the frontend `sd mount` uses on Linux, FUSE,
 //! and the one it uses on macOS, a localhost NFS server the system mounts.
 //! FUSE needs `/dev/fuse` and `fusermount3`; NFS needs `/sbin/mount_nfs` on
@@ -24,15 +29,23 @@ use std::time::Duration;
 
 use helpers::*;
 use sd_core::{
+	config::AppConfig,
 	infra::action::LibraryAction,
-	ops::grants::{
-		create::{CreateGrantAction, CreateGrantInput},
-		revoke::{RevokeGrantAction, RevokeGrantInput},
-		GrantCap,
+	ops::{
+		files::undo::UndoJob,
+		grants::{
+			create::{CreateGrantAction, CreateGrantInput},
+			revoke::{RevokeGrantAction, RevokeGrantInput},
+			GrantCap,
+		},
 	},
 	service::{
 		agent_mcp::{self, Limits},
-		mounts::{client, client::RemoteFs},
+		mounts::{
+			client,
+			client::RemoteFs,
+			vfs::{MountError, MountFs},
+		},
 	},
 };
 use tracing::warn;
@@ -472,5 +485,255 @@ async fn scenario(name: &str, over_mcp: bool, front: Front) -> anyhow::Result<()
 		names(&mnt).is_empty(),
 		"unmounting leaves the empty directory"
 	);
+	Ok(())
+}
+
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_loopback_mount_writes_back_over_fuse() -> anyhow::Result<()> {
+	write_scenario("mount_client_writes_fuse", Front::Fuse).await
+}
+
+#[cfg(feature = "nfs")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_loopback_mount_writes_back_over_nfs() -> anyhow::Result<()> {
+	write_scenario("mount_client_writes_nfs", Front::Nfs).await
+}
+
+fn origin_holds(path: std::path::PathBuf, want: &'static str) -> impl Fn() -> bool + Send + Sync {
+	move || std::fs::read_to_string(&path).ok().as_deref() == Some(want)
+}
+
+/// NFSv3 has no close, so its bytes reach the node once a file has been
+/// quiet for two seconds; FUSE sends them on close.
+async fn write_scenario(name: &str, front: Front) -> anyhow::Result<()> {
+	let _ = tracing_subscriber::fmt::try_init();
+	if let Some(reason) = front.skip_reason() {
+		warn!("Skipping: {reason}");
+		return Ok(());
+	}
+
+	let harness = IndexingHarnessBuilder::new(name).build().await?;
+	let tracked = harness.create_test_dir("tracked").await?;
+	tracked.write_file("shared/notes.md", "first").await?;
+	tracked.write_file("shared/.env", "SECRET=1").await?;
+	tracked.track().await?;
+	let context = harness.core.context.clone();
+	let base = std::fs::canonicalize(harness.temp_path())?;
+	let shared = base.join("tracked/shared");
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+	let bound = agent_mcp::serve(context.clone(), listener, Limits::default())?;
+	let url = format!("http://{bound}");
+	let grant = CreateGrantAction::from_input(CreateGrantInput {
+		path: shared.clone(),
+		caps: Some(GrantCap::ReadWrite),
+		ttl_seconds: None,
+		label: Some("writable mount".to_string()),
+		kind: None,
+		token_format: None,
+	})
+	.map_err(anyhow::Error::msg)?
+	.execute(harness.library.clone(), context.clone())
+	.await?;
+
+	// Off by default: even a writable grant mounts read-only, and the upload
+	// route refuses a mount client outright.
+	let fs = client::connect(&url, &grant.token, None, Some(base.join("cache"))).await?;
+	assert!(!fs.writable(), "mount writes are off by default");
+	assert!(matches!(
+		fs.create(Path::new("refused.md")).await,
+		Err(MountError::ReadOnly)
+	));
+	fs.close().await;
+	let spaces: serde_json::Value = serde_json::from_slice(
+		&reqwest::Client::new()
+			.get(format!("{url}/v1/spaces"))
+			.bearer_auth(&grant.token)
+			.send()
+			.await?
+			.bytes()
+			.await?,
+	)?;
+	let space = spaces[0]["id"].as_str().unwrap().to_string();
+	let refused = reqwest::Client::new()
+		.put(format!("{url}/v1/spaces/{space}/files/notes.md"))
+		.bearer_auth(&grant.token)
+		.header(agent_mcp::MOUNT_HEADER, "1")
+		.body("uploaded")
+		.send()
+		.await?;
+	assert_eq!(refused.status(), reqwest::StatusCode::FORBIDDEN);
+	assert_eq!(std::fs::read_to_string(shared.join("notes.md"))?, "first");
+
+	let mut config = AppConfig::load_from(&context.data_dir)?;
+	config.agent_mcp.mount_writes = true;
+	config.save()?;
+
+	let fs = client::connect(&url, &grant.token, None, Some(base.join("cache"))).await?;
+	assert!(
+		fs.writable(),
+		"a loopback client may write once the key is on"
+	);
+	let mnt = base.join("mnt");
+	std::fs::create_dir(&mnt)?;
+	let mnt = std::fs::canonicalize(&mnt)?;
+	let mounted = front.mount(fs.clone(), &mnt).await?;
+	let within = Duration::from_secs(10);
+
+	// A new file, and an overwrite of an existing one.
+	{
+		let mnt = mnt.clone();
+		blocking(move || {
+			std::fs::write(mnt.join("made.md"), "made here").unwrap();
+			std::fs::write(mnt.join("notes.md"), "second").unwrap();
+			assert_eq!(
+				std::fs::read_to_string(mnt.join("notes.md")).unwrap(),
+				"second",
+				"a written file reads back at once"
+			);
+		})
+		.await;
+	}
+	eventually(
+		within,
+		"a new file lands on the node",
+		origin_holds(shared.join("made.md"), "made here"),
+	)
+	.await;
+	eventually(
+		within,
+		"an overwrite lands on the node",
+		origin_holds(shared.join("notes.md"), "second"),
+	)
+	.await;
+
+	// An editor's save: write a temporary file, then rename it over the
+	// original.
+	{
+		let mnt = mnt.clone();
+		blocking(move || {
+			std::fs::write(mnt.join("notes.md.tmp"), "third").unwrap();
+			std::fs::rename(mnt.join("notes.md.tmp"), mnt.join("notes.md")).unwrap();
+		})
+		.await;
+	}
+	eventually(
+		within,
+		"a save through a temporary file replaces the original",
+		{
+			let shared = shared.clone();
+			move || {
+				std::fs::read_to_string(shared.join("notes.md"))
+					.ok()
+					.as_deref() == Some("third")
+					&& !shared.join("notes.md.tmp").exists()
+			}
+		},
+	)
+	.await;
+
+	// Every write is journaled, so the replace can be undone.
+	let replaced = fs
+		.landed()
+		.into_iter()
+		.rev()
+		.find(|landed| landed.requested == "notes.md")
+		.and_then(|landed| landed.undo)
+		.expect("the replace has an undo id");
+	let handle = harness
+		.library
+		.jobs()
+		.dispatch(UndoJob::new(replaced, None))
+		.await?;
+	tokio::time::timeout(Duration::from_secs(30), handle.wait())
+		.await
+		.expect("the undo finishes in time")?;
+	assert_eq!(
+		std::fs::read_to_string(shared.join("notes.md"))?,
+		"second",
+		"undo restores the bytes the write replaced"
+	);
+
+	// Directories, moves and deletes.
+	{
+		let mnt = mnt.clone();
+		blocking(move || {
+			std::fs::create_dir(mnt.join("drafts")).unwrap();
+			std::fs::rename(mnt.join("made.md"), mnt.join("drafts/made.md")).unwrap();
+			assert_eq!(
+				std::fs::read_to_string(mnt.join("drafts/made.md")).unwrap(),
+				"made here"
+			);
+			assert_eq!(
+				std::fs::remove_dir(mnt.join("drafts")).unwrap_err().kind(),
+				std::io::ErrorKind::DirectoryNotEmpty,
+				"rmdir keeps a directory that holds a file"
+			);
+			std::fs::remove_file(mnt.join("drafts/made.md")).unwrap();
+			std::fs::remove_dir(mnt.join("drafts")).unwrap();
+		})
+		.await;
+	}
+	assert!(!shared.join("drafts").exists() && !shared.join("made.md").exists());
+
+	// Protected files are refused, whichever call reaches them.
+	{
+		let mnt = mnt.clone();
+		blocking(move || {
+			assert_eq!(
+				os_error(std::fs::File::create(mnt.join(".env.local"))),
+				Some(EACCES),
+				"a protected name cannot be created"
+			);
+			assert_eq!(
+				os_error(std::fs::remove_file(mnt.join(".env"))),
+				Some(EACCES),
+				"a protected file cannot be deleted"
+			);
+		})
+		.await;
+	}
+	#[cfg(all(target_os = "linux", feature = "fuse"))]
+	if front == Front::Fuse {
+		let mnt = mnt.clone();
+		blocking(move || {
+			use std::io::Write;
+			let mut env = std::fs::File::create(mnt.join(".env")).unwrap();
+			env.write_all(b"SECRET=2").unwrap();
+			assert_eq!(
+				os_error(env.sync_all()),
+				Some(EACCES),
+				"an overwrite of a protected file fails when it is sent"
+			);
+		})
+		.await;
+	}
+	assert_eq!(std::fs::read_to_string(shared.join(".env"))?, "SECRET=1");
+	assert!(!shared.join(".env.local").exists());
+
+	// A write against bytes that changed on the node since it began keeps
+	// both: the node's edit under the name, this one beside it.
+	let notes = Path::new("notes.md");
+	fs.open_write(notes, false).await?;
+	fs.write(notes, 0, b"mount edit").await?;
+	std::fs::write(shared.join("notes.md"), "origin edit")?;
+	fs.flush(notes).await?;
+	fs.release(notes).await?;
+	let kept = fs.landed().pop().expect("the conflict copy landed");
+	assert!(kept.conflict, "the stale write was kept as a conflict copy");
+	assert_eq!(kept.path, "notes (agent conflict 1).md");
+	assert_eq!(
+		std::fs::read_to_string(shared.join("notes.md"))?,
+		"origin edit"
+	);
+	assert_eq!(
+		std::fs::read_to_string(shared.join("notes (agent conflict 1).md"))?,
+		"mount edit"
+	);
+
+	mounted.unmount(&mnt).await?;
+	fs.flush_all().await?;
+	fs.close().await;
 	Ok(())
 }

@@ -30,6 +30,7 @@
 
 pub mod endpoint;
 pub mod mcp;
+mod write;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -83,6 +84,22 @@ pub struct RemoteNode {
 	pub etag: Option<String>,
 }
 
+/// What one write left on the node, as its journal recorded it.
+#[derive(Debug, Clone)]
+pub struct Landed {
+	/// The path the write asked for, relative to the granted folder.
+	pub requested: String,
+	/// Where the result is. It differs from `requested` when a create
+	/// found the name taken and the node kept both.
+	pub path: String,
+	pub content_hash: Option<String>,
+	/// Whether the result took a conflict name.
+	pub conflict: bool,
+	/// Pass to `files.undo` as `job` to reverse the write. `None` when
+	/// the write changed nothing.
+	pub undo: Option<Uuid>,
+}
+
 /// What a transport's change feed reports, with paths relative to the
 /// granted folder.
 #[derive(Debug, Clone)]
@@ -128,6 +145,44 @@ pub trait Transport: Send + Sync + 'static {
 
 	/// Release what the node holds for this client, such as a session.
 	async fn close(&self) {}
+
+	/// Whether the node takes writes from this client. The calls below
+	/// answer [`MountError::ReadOnly`] when it does not.
+	fn writable(&self) -> bool {
+		false
+	}
+
+	/// The node's content hash of `path` now, the precondition a write
+	/// names. `None` when nothing is there.
+	async fn content_hash(&self, _path: &str) -> Result<Option<String>, MountError> {
+		Err(MountError::ReadOnly)
+	}
+
+	/// Write the whole file. With `expect` it replaces a file that still
+	/// has that content hash and is refused as stale otherwise; without it
+	/// it creates the file and never replaces anything.
+	async fn write_file(
+		&self,
+		_path: &str,
+		_bytes: Bytes,
+		_expect: Option<&str>,
+	) -> Result<Landed, MountError> {
+		Err(MountError::ReadOnly)
+	}
+
+	async fn make_dir(&self, _path: &str) -> Result<Landed, MountError> {
+		Err(MountError::ReadOnly)
+	}
+
+	/// Move `from` to `to` if `from` still has content hash `expect`.
+	async fn move_path(&self, _from: &str, _to: &str, _expect: &str) -> Result<Landed, MountError> {
+		Err(MountError::ReadOnly)
+	}
+
+	/// Move `path` to the trash if it still has content hash `expect`.
+	async fn delete(&self, _path: &str, _expect: &str) -> Result<Landed, MountError> {
+		Err(MountError::ReadOnly)
+	}
 }
 
 /// Mount `url` with `token`, picking the transport the URL speaks. The block
@@ -198,6 +253,7 @@ pub struct RemoteFs {
 	/// grant ended.
 	flushed_tx: watch::Sender<bool>,
 	valid_for: Duration,
+	staging: write::Staging,
 }
 
 impl RemoteFs {
@@ -217,7 +273,21 @@ impl RemoteFs {
 			} else {
 				VALID_FOR
 			},
+			staging: write::Staging::default(),
 		});
+		if fs.transport.writable() {
+			let fs = Arc::downgrade(&fs);
+			tokio::spawn(async move {
+				let mut tick = tokio::time::interval(write::QUIET / 4);
+				loop {
+					tick.tick().await;
+					let Some(fs) = fs.upgrade() else {
+						break;
+					};
+					fs.flush_quiet().await;
+				}
+			});
+		}
 		if let Some(mut feed) = feed {
 			let fs = Arc::downgrade(&fs);
 			tokio::spawn(async move {
@@ -389,6 +459,9 @@ fn attr(node: &RemoteNode, valid_for: Duration) -> Option<NodeAttr> {
 #[async_trait]
 impl MountFs for RemoteFs {
 	async fn stat(&self, path: &Path) -> Result<NodeAttr, MountError> {
+		if let Some(attr) = self.staged_stat(path).await {
+			return self.checked(Ok(attr));
+		}
 		if let Some(attr) = self.cached(path) {
 			return self.checked(Ok(attr));
 		}
@@ -412,6 +485,87 @@ impl MountFs for RemoteFs {
 	}
 
 	async fn open(&self, path: &Path) -> Result<OpenedFile, MountError> {
+		if let Some(provider) = self.staged_provider(path).await {
+			return self.checked(Ok(OpenedFile {
+				provider,
+				target: ByteTarget {
+					source_id: self.source,
+					path: path.to_path_buf(),
+				},
+			}));
+		}
+		self.open_remote(path).await
+	}
+
+	fn changes(&self) -> Option<broadcast::Receiver<PathBuf>> {
+		Some(self.changes.subscribe())
+	}
+
+	fn invalidated(&self, path: &Path) {
+		if path.as_os_str().is_empty() && self.ended.load(Ordering::SeqCst) {
+			self.flushed_tx.send_replace(true);
+		}
+	}
+
+	fn writable(&self) -> bool {
+		self.transport.writable()
+	}
+
+	async fn create(&self, path: &Path) -> Result<NodeAttr, MountError> {
+		self.writes()?;
+		self.write_create(path).await
+	}
+
+	async fn open_write(&self, path: &Path, truncate: bool) -> Result<(), MountError> {
+		self.writes()?;
+		self.write_open(path, truncate).await
+	}
+
+	async fn write(&self, path: &Path, offset: u64, data: &[u8]) -> Result<NodeAttr, MountError> {
+		self.writes()?;
+		self.write_at(path, offset, data).await
+	}
+
+	async fn truncate(&self, path: &Path, size: u64) -> Result<NodeAttr, MountError> {
+		self.writes()?;
+		self.write_truncate(path, size).await
+	}
+
+	async fn flush(&self, path: &Path) -> Result<(), MountError> {
+		self.write_flush(path).await
+	}
+
+	async fn release(&self, path: &Path) -> Result<(), MountError> {
+		self.write_release(path).await
+	}
+
+	async fn make_dir(&self, path: &Path) -> Result<NodeAttr, MountError> {
+		self.writes()?;
+		self.write_make_dir(path).await
+	}
+
+	async fn rename(&self, from: &Path, to: &Path) -> Result<(), MountError> {
+		self.writes()?;
+		self.write_rename(from, to).await
+	}
+
+	async fn remove(&self, path: &Path) -> Result<(), MountError> {
+		self.writes()?;
+		self.write_remove(path).await
+	}
+}
+
+impl RemoteFs {
+	/// Refuse a write before it reaches the node when the node takes none.
+	fn writes(&self) -> Result<(), MountError> {
+		if self.transport.writable() {
+			Ok(())
+		} else {
+			Err(MountError::ReadOnly)
+		}
+	}
+
+	async fn open_remote(&self, path: &Path) -> Result<OpenedFile, MountError> {
 		// An open always asks the node, so the cache key below names the
 		// bytes the node has now.
 		let (attr, node) = self.fresh_stat(path).await?;
@@ -442,16 +596,6 @@ impl MountFs for RemoteFs {
 				path: path.to_path_buf(),
 			},
 		})
-	}
-
-	fn changes(&self) -> Option<broadcast::Receiver<PathBuf>> {
-		Some(self.changes.subscribe())
-	}
-
-	fn invalidated(&self, path: &Path) {
-		if path.as_os_str().is_empty() && self.ended.load(Ordering::SeqCst) {
-			self.flushed_tx.send_replace(true);
-		}
 	}
 }
 

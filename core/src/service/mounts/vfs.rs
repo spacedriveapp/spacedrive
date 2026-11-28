@@ -120,6 +120,14 @@ pub enum MountError {
 	/// A file was asked to act as a directory, or the other way round.
 	NotADirectory,
 	IsADirectory,
+	/// The mount does not take writes.
+	ReadOnly,
+	/// A write named a version of the path that is no longer there.
+	Stale(String),
+	/// More bytes than one write carries.
+	TooLarge,
+	/// A directory to remove still holds something.
+	NotEmpty,
 }
 
 impl std::fmt::Display for MountError {
@@ -130,6 +138,10 @@ impl std::fmt::Display for MountError {
 			Self::Unavailable(reason) => write!(f, "unavailable: {reason}"),
 			Self::NotADirectory => write!(f, "not a directory"),
 			Self::IsADirectory => write!(f, "is a directory"),
+			Self::ReadOnly => write!(f, "read-only mount"),
+			Self::Stale(reason) => write!(f, "stale: {reason}"),
+			Self::TooLarge => write!(f, "too large for one write"),
+			Self::NotEmpty => write!(f, "directory not empty"),
 		}
 	}
 }
@@ -159,7 +171,7 @@ impl From<GrantError> for MountError {
 	}
 }
 
-/// A read-only tree a frontend can mount.
+/// A tree a frontend can mount, read-only unless [`MountFs::writable`].
 #[async_trait]
 pub trait MountFs: Send + Sync + 'static {
 	/// Attributes of `path`. The empty path is the mount's root, which is
@@ -185,6 +197,61 @@ pub trait MountFs: Send + Sync + 'static {
 	/// A frontend that subscribes to [`MountFs::changes`] must call it for
 	/// every path it receives, the root included.
 	fn invalidated(&self, _path: &Path) {}
+
+	/// Whether the calls below can succeed. A frontend mounts read-only
+	/// when this is false.
+	fn writable(&self) -> bool {
+		false
+	}
+
+	/// Create an empty file at `path` and open it for writing.
+	async fn create(&self, _path: &Path) -> Result<NodeAttr, MountError> {
+		Err(MountError::ReadOnly)
+	}
+
+	/// Open the file at `path` for writing, emptied first with `truncate`.
+	/// Each successful call is matched by one [`MountFs::release`].
+	async fn open_write(&self, _path: &Path, _truncate: bool) -> Result<(), MountError> {
+		Err(MountError::ReadOnly)
+	}
+
+	async fn write(
+		&self,
+		_path: &Path,
+		_offset: u64,
+		_data: &[u8],
+	) -> Result<NodeAttr, MountError> {
+		Err(MountError::ReadOnly)
+	}
+
+	async fn truncate(&self, _path: &Path, _size: u64) -> Result<NodeAttr, MountError> {
+		Err(MountError::ReadOnly)
+	}
+
+	/// Make what was written to `path` durable before returning, as
+	/// fsync(2) and close(2) expect.
+	async fn flush(&self, _path: &Path) -> Result<(), MountError> {
+		Ok(())
+	}
+
+	/// One open for writing ended.
+	async fn release(&self, _path: &Path) -> Result<(), MountError> {
+		Ok(())
+	}
+
+	async fn make_dir(&self, _path: &Path) -> Result<NodeAttr, MountError> {
+		Err(MountError::ReadOnly)
+	}
+
+	/// Move `from` to `to`, replacing a file at `to` as rename(2) does.
+	async fn rename(&self, _from: &Path, _to: &Path) -> Result<(), MountError> {
+		Err(MountError::ReadOnly)
+	}
+
+	/// Remove a file, or an empty directory.
+	async fn remove(&self, _path: &Path) -> Result<(), MountError> {
+		Err(MountError::ReadOnly)
+	}
 }
 
 /// A name a frontend may pass on: exactly one plain component.

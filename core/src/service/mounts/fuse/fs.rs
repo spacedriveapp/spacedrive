@@ -10,12 +10,18 @@
 //! long as the kernel remembers it and a listing can report one without
 //! allocating anything. Only looked-up paths are kept, and each is dropped
 //! when the kernel forgets it.
+//!
+//! A backend that takes writes is mounted read-write. Writes go to the
+//! backend by path, and close(2) and fsync(2) wait for the backend to make
+//! them durable, so an error the node returns reaches the program that
+//! wrote.
 
 use crate::service::mounts::vfs::{plain, MountError, MountFs, NodeAttr, NodeKind, OpenedFile};
 use fuser::{
 	BackgroundSession, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
-	Generation, INodeNo, LockOwner, MountOption, OpenAccMode, OpenFlags, ReplyAttr, ReplyData,
-	ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen, ReplyStatfs, Request,
+	Generation, INodeNo, LockOwner, MountOption, OpenAccMode, OpenFlags, Owner, RenameFlags,
+	ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
+	ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -57,10 +63,12 @@ impl Drop for Mounted {
 	}
 }
 
-/// Mount `fs` at `mountpoint`, read-only. The mount lasts until the returned
+/// Mount `fs` at `mountpoint`, read-write only when the backend takes
+/// writes. The mount lasts until the returned
 /// session is unmounted or dropped.
 pub async fn mount(fs: Arc<dyn MountFs>, mountpoint: &Path) -> std::io::Result<Mounted> {
 	let changes = fs.changes();
+	let writable = fs.writable();
 	let inner = Arc::new(Inner {
 		fs,
 		inodes: Mutex::new(Inodes::new()),
@@ -72,6 +80,7 @@ pub async fn mount(fs: Arc<dyn MountFs>, mountpoint: &Path) -> std::io::Result<M
 		uid: unsafe { libc::getuid() },
 		gid: unsafe { libc::getgid() },
 		mounted_at: SystemTime::now(),
+		writable,
 	});
 	let driver = SpacedriveFs {
 		inner: inner.clone(),
@@ -79,7 +88,11 @@ pub async fn mount(fs: Arc<dyn MountFs>, mountpoint: &Path) -> std::io::Result<M
 	};
 	let mut config = Config::default();
 	config.mount_options = vec![
-		MountOption::RO,
+		if writable {
+			MountOption::RW
+		} else {
+			MountOption::RO
+		},
 		MountOption::NoAtime,
 		MountOption::DefaultPermissions,
 		MountOption::FSName("spacedrive".to_string()),
@@ -246,12 +259,22 @@ struct Listed {
 struct Inner {
 	fs: Arc<dyn MountFs>,
 	inodes: Mutex<Inodes>,
-	files: Mutex<HashMap<u64, Arc<OpenedFile>>>,
+	files: Mutex<HashMap<u64, OpenHandle>>,
 	dirs: Mutex<HashMap<u64, Arc<Vec<Listed>>>>,
 	next_fh: AtomicU64,
 	uid: u32,
 	gid: u32,
 	mounted_at: SystemTime,
+	writable: bool,
+}
+
+/// What an open file handle reads from.
+#[derive(Clone)]
+enum OpenHandle {
+	Read(Arc<OpenedFile>),
+	/// Opened for writing: reads go to the backend each time, so they see
+	/// what this handle wrote.
+	Write(PathBuf),
 }
 
 struct SpacedriveFs {
@@ -266,6 +289,11 @@ fn errno(err: &MountError) -> Errno {
 		MountError::Unavailable(_) => Errno::EIO,
 		MountError::NotADirectory => Errno::ENOTDIR,
 		MountError::IsADirectory => Errno::EISDIR,
+		MountError::ReadOnly => Errno::EROFS,
+		// The path changed under the caller; reading it again resolves it.
+		MountError::Stale(_) => Errno::EBUSY,
+		MountError::TooLarge => Errno::EFBIG,
+		MountError::NotEmpty => Errno::ENOTEMPTY,
 	}
 }
 
@@ -299,10 +327,50 @@ impl Inner {
 		self.next_fh.fetch_add(1, Ordering::Relaxed)
 	}
 
+	fn handle(&self, fh: u64) -> Option<OpenHandle> {
+		self.files.lock().ok()?.get(&fh).cloned()
+	}
+
+	fn open_handle(&self, handle: OpenHandle) -> u64 {
+		let fh = self.next_fh();
+		if let Ok(mut files) = self.files.lock() {
+			files.insert(fh, handle);
+		}
+		fh
+	}
+
+	/// The path of `name` in `parent`, when it is one a write may name.
+	fn child(&self, parent: u64, name: &OsStr) -> Result<PathBuf, Errno> {
+		if !self.writable {
+			return Err(Errno::EROFS);
+		}
+		if !plain(name) {
+			return Err(Errno::EINVAL);
+		}
+		Ok(self.path(parent).ok_or(Errno::ENOENT)?.join(name))
+	}
+
+	/// Keep the kernel's numbers for what was renamed pointing at it.
+	fn moved(&self, from: &Path, to: &Path) {
+		if let Ok(mut inodes) = self.inodes.lock() {
+			for node in inodes.nodes.values_mut() {
+				if let Ok(rest) = node.path.strip_prefix(from) {
+					node.path = if rest.as_os_str().is_empty() {
+						to.to_path_buf()
+					} else {
+						to.join(rest)
+					};
+				}
+			}
+		}
+	}
+
 	fn attr(&self, ino: u64, node: &NodeAttr) -> FileAttr {
-		let (perm, nlink) = match node.kind {
-			NodeKind::File => (0o444, 1),
-			NodeKind::Directory => (0o555, 2),
+		let (perm, nlink) = match (node.kind, self.writable) {
+			(NodeKind::File, false) => (0o444, 1),
+			(NodeKind::Directory, false) => (0o555, 2),
+			(NodeKind::File, true) => (0o644, 1),
+			(NodeKind::Directory, true) => (0o755, 2),
 		};
 		let mtime = node.modified.unwrap_or(self.mounted_at);
 		FileAttr {
@@ -369,6 +437,45 @@ impl SpacedriveFs {
 	fn spawn(&self, task: impl Future<Output = ()> + Send + 'static) {
 		self.runtime.spawn(task);
 	}
+
+	/// Answer once what `fh` wrote is on the node.
+	fn durable(&self, fh: FileHandle, reply: ReplyEmpty) {
+		let Some(OpenHandle::Write(path)) = self.inner.handle(fh.0) else {
+			return reply.ok();
+		};
+		let inner = self.inner.clone();
+		self.spawn(async move {
+			match inner.fs.flush(&path).await {
+				Ok(()) => reply.ok(),
+				Err(err) => {
+					debug!(%err, "fuse flush could not send a file");
+					reply.error(errno(&err));
+				}
+			}
+		});
+	}
+
+	fn remove(&self, parent: INodeNo, name: &OsStr, kind: NodeKind, reply: ReplyEmpty) {
+		let path = match self.inner.child(parent.0, name) {
+			Ok(path) => path,
+			Err(err) => return reply.error(err),
+		};
+		let inner = self.inner.clone();
+		self.spawn(async move {
+			let removed = async {
+				match (kind, inner.fs.stat(&path).await?.kind) {
+					(NodeKind::File, NodeKind::Directory) => return Err(MountError::IsADirectory),
+					(NodeKind::Directory, NodeKind::File) => return Err(MountError::NotADirectory),
+					_ => {}
+				}
+				inner.fs.remove(&path).await
+			};
+			match removed.await {
+				Ok(()) => reply.ok(),
+				Err(err) => reply.error(errno(&err)),
+			}
+		});
+	}
 }
 
 impl Filesystem for SpacedriveFs {
@@ -415,7 +522,8 @@ impl Filesystem for SpacedriveFs {
 		_kill_suid_gid: bool,
 		reply: ReplyOpen,
 	) {
-		if flags.acc_mode() != OpenAccMode::O_RDONLY {
+		let writing = flags.acc_mode() != OpenAccMode::O_RDONLY;
+		if writing && !self.inner.writable {
 			return reply.error(Errno::EROFS);
 		}
 		let Some(path) = self.inner.path(ino.0) else {
@@ -423,12 +531,23 @@ impl Filesystem for SpacedriveFs {
 		};
 		let inner = self.inner.clone();
 		self.spawn(async move {
-			match inner.fs.open(&path).await {
-				Ok(file) => {
-					let fh = inner.next_fh();
-					if let Ok(mut files) = inner.files.lock() {
-						files.insert(fh, Arc::new(file));
-					}
+			let opened = if writing {
+				let truncate = flags.0 & libc::O_TRUNC != 0;
+				inner
+					.fs
+					.open_write(&path, truncate)
+					.await
+					.map(|()| OpenHandle::Write(path))
+			} else {
+				inner
+					.fs
+					.open(&path)
+					.await
+					.map(|file| OpenHandle::Read(Arc::new(file)))
+			};
+			match opened {
+				Ok(handle) => {
+					let fh = inner.open_handle(handle);
 					reply.opened(FileHandle(fh), FopenFlags::empty());
 				}
 				Err(err) => {
@@ -450,17 +569,16 @@ impl Filesystem for SpacedriveFs {
 		_lock_owner: Option<LockOwner>,
 		reply: ReplyData,
 	) {
-		let file = self
-			.inner
-			.files
-			.lock()
-			.ok()
-			.and_then(|files| files.get(&fh.0).cloned());
-		let Some(file) = file else {
+		let Some(handle) = self.inner.handle(fh.0) else {
 			return reply.error(Errno::EBADF);
 		};
+		let inner = self.inner.clone();
 		self.spawn(async move {
-			match file.read(offset, size).await {
+			let file = match handle {
+				OpenHandle::Read(file) => Ok(file),
+				OpenHandle::Write(path) => inner.fs.open(&path).await.map(Arc::new),
+			};
+			match async { file?.read(offset, size).await }.await {
 				Ok(bytes) => reply.data(&bytes),
 				Err(err) => {
 					debug!(%err, "fuse read failed");
@@ -474,11 +592,22 @@ impl Filesystem for SpacedriveFs {
 		&self,
 		_req: &Request,
 		_ino: INodeNo,
-		_fh: FileHandle,
+		fh: FileHandle,
 		_lock_owner: LockOwner,
 		reply: ReplyEmpty,
 	) {
-		reply.ok();
+		self.durable(fh, reply);
+	}
+
+	fn fsync(
+		&self,
+		_req: &Request,
+		_ino: INodeNo,
+		fh: FileHandle,
+		_datasync: bool,
+		reply: ReplyEmpty,
+	) {
+		self.durable(fh, reply);
 	}
 
 	fn release(
@@ -491,10 +620,197 @@ impl Filesystem for SpacedriveFs {
 		_flush: bool,
 		reply: ReplyEmpty,
 	) {
-		if let Ok(mut files) = self.inner.files.lock() {
-			files.remove(&fh.0);
+		let handle = match self.inner.files.lock() {
+			Ok(mut files) => files.remove(&fh.0),
+			Err(_) => None,
+		};
+		let Some(OpenHandle::Write(path)) = handle else {
+			return reply.ok();
+		};
+		let inner = self.inner.clone();
+		self.spawn(async move {
+			match inner.fs.release(&path).await {
+				Ok(()) => reply.ok(),
+				Err(err) => {
+					debug!(%err, "fuse release could not send a file");
+					reply.error(errno(&err));
+				}
+			}
+		});
+	}
+
+	fn create(
+		&self,
+		_req: &Request,
+		parent: INodeNo,
+		name: &OsStr,
+		_mode: u32,
+		_umask: u32,
+		_flags: i32,
+		_kill_suid_gid: bool,
+		_owner: Owner,
+		reply: ReplyCreate,
+	) {
+		let path = match self.inner.child(parent.0, name) {
+			Ok(path) => path,
+			Err(err) => return reply.error(err),
+		};
+		let inner = self.inner.clone();
+		self.spawn(async move {
+			let made = async {
+				let node = inner.fs.create(&path).await?;
+				inner.fs.open_write(&path, false).await?;
+				Ok::<_, MountError>(node)
+			};
+			match made.await {
+				Ok(node) => {
+					let ino = inner.remember(path.clone());
+					let fh = inner.open_handle(OpenHandle::Write(path));
+					reply.created(
+						&node.valid_for,
+						&inner.attr(ino, &node),
+						Generation(0),
+						FileHandle(fh),
+						FopenFlags::empty(),
+					);
+				}
+				Err(err) => reply.error(errno(&err)),
+			}
+		});
+	}
+
+	fn write(
+		&self,
+		_req: &Request,
+		_ino: INodeNo,
+		fh: FileHandle,
+		offset: u64,
+		data: &[u8],
+		_write_flags: WriteFlags,
+		_flags: OpenFlags,
+		_lock_owner: Option<LockOwner>,
+		reply: ReplyWrite,
+	) {
+		let Some(OpenHandle::Write(path)) = self.inner.handle(fh.0) else {
+			return reply.error(Errno::EBADF);
+		};
+		let inner = self.inner.clone();
+		let data = data.to_vec();
+		self.spawn(async move {
+			match inner.fs.write(&path, offset, &data).await {
+				Ok(_) => reply.written(data.len() as u32),
+				Err(err) => reply.error(errno(&err)),
+			}
+		});
+	}
+
+	fn setattr(
+		&self,
+		_req: &Request,
+		ino: INodeNo,
+		_mode: Option<u32>,
+		_uid: Option<u32>,
+		_gid: Option<u32>,
+		size: Option<u64>,
+		_atime: Option<TimeOrNow>,
+		_mtime: Option<TimeOrNow>,
+		_ctime: Option<SystemTime>,
+		_fh: Option<FileHandle>,
+		_crtime: Option<SystemTime>,
+		_chgtime: Option<SystemTime>,
+		_bkuptime: Option<SystemTime>,
+		_flags: Option<fuser::BsdFileFlags>,
+		_kill_suid_gid: bool,
+		reply: ReplyAttr,
+	) {
+		let Some(path) = self.inner.path(ino.0) else {
+			return reply.error(Errno::ENOENT);
+		};
+		if size.is_some() && !self.inner.writable {
+			return reply.error(Errno::EROFS);
 		}
-		reply.ok();
+		let inner = self.inner.clone();
+		// Only the size is the node's to change. Modes, owners and times
+		// are answered with what the node has, which keeps tools that set
+		// them after a copy working.
+		self.spawn(async move {
+			let node = match size {
+				Some(size) => inner.fs.truncate(&path, size).await,
+				None => inner.fs.stat(&path).await,
+			};
+			match node {
+				Ok(node) => reply.attr(&node.valid_for, &inner.attr(ino.0, &node)),
+				Err(err) => reply.error(errno(&err)),
+			}
+		});
+	}
+
+	fn mkdir(
+		&self,
+		_req: &Request,
+		parent: INodeNo,
+		name: &OsStr,
+		_mode: u32,
+		_umask: u32,
+		_owner: Owner,
+		reply: ReplyEntry,
+	) {
+		let path = match self.inner.child(parent.0, name) {
+			Ok(path) => path,
+			Err(err) => return reply.error(err),
+		};
+		let inner = self.inner.clone();
+		self.spawn(async move {
+			match inner.fs.make_dir(&path).await {
+				Ok(node) => {
+					let ino = inner.remember(path);
+					reply.entry(&node.valid_for, &inner.attr(ino, &node), Generation(0))
+				}
+				Err(err) => reply.error(errno(&err)),
+			}
+		});
+	}
+
+	fn unlink(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+		self.remove(parent, name, NodeKind::File, reply);
+	}
+
+	fn rmdir(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEmpty) {
+		self.remove(parent, name, NodeKind::Directory, reply);
+	}
+
+	fn rename(
+		&self,
+		_req: &Request,
+		parent: INodeNo,
+		name: &OsStr,
+		newparent: INodeNo,
+		newname: &OsStr,
+		flags: RenameFlags,
+		_owner: Option<Owner>,
+		reply: ReplyEmpty,
+	) {
+		// Exchanging two names, or refusing to replace, has no node call.
+		if !flags.is_empty() {
+			return reply.error(Errno::EINVAL);
+		}
+		let (from, to) = match (
+			self.inner.child(parent.0, name),
+			self.inner.child(newparent.0, newname),
+		) {
+			(Ok(from), Ok(to)) => (from, to),
+			(Err(err), _) | (_, Err(err)) => return reply.error(err),
+		};
+		let inner = self.inner.clone();
+		self.spawn(async move {
+			match inner.fs.rename(&from, &to).await {
+				Ok(()) => {
+					inner.moved(&from, &to);
+					reply.ok();
+				}
+				Err(err) => reply.error(errno(&err)),
+			}
+		});
 	}
 
 	fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {

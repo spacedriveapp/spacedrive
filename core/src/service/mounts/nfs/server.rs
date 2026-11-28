@@ -15,6 +15,10 @@
 //! and they expire after a short while either way, so a grant bound to the
 //! mount is asked again before long.
 //!
+//! A backend that takes writes is served read-write. NFSv3 has no close
+//! either, so the backend sends what was written once a file goes quiet;
+//! unmounting sends the rest.
+//!
 //! [`serve`] binds the adapter on 127.0.0.1 on a port the OS picks, behind a
 //! small front that fixes nfsserve's READDIR paging (see `front`), and
 //! [`mount`] and [`unmount`] ask the OS's own NFS client to attach it.
@@ -163,6 +167,24 @@ impl Ids {
 		self.ids.insert(path.to_path_buf(), id);
 		id
 	}
+
+	/// Give everything at or under `from` its id under `to`, after a
+	/// rename, and forget what `to` named before.
+	fn moved(&mut self, from: &Path, to: &Path) {
+		self.paths.retain(|_, path| !path.starts_with(to));
+		self.ids.retain(|path, _| !path.starts_with(to));
+		let moved: Vec<(fileid3, PathBuf)> = self
+			.paths
+			.iter()
+			.filter_map(|(id, path)| Some((*id, to.join(path.strip_prefix(from).ok()?))))
+			.collect();
+		for (id, path) in moved {
+			if let Some(old) = self.paths.insert(id, path.clone()) {
+				self.ids.remove(&old);
+			}
+			self.ids.insert(path, id);
+		}
+	}
 }
 
 /// One child of a listed directory, in listing order.
@@ -198,9 +220,10 @@ struct Inner {
 	/// Keys the tag on every file handle, so a handle is only good if this
 	/// server handed it out.
 	handle_key: [u8; 32],
+	writable: bool,
 }
 
-/// A [`MountFs`] answering NFSv3 calls, read-only.
+/// A [`MountFs`] answering NFSv3 calls.
 #[derive(Clone)]
 pub struct NfsAdapter {
 	inner: Arc<Inner>,
@@ -213,6 +236,12 @@ fn nfs_error(err: &MountError) -> nfsstat3 {
 		MountError::Unavailable(_) => nfsstat3::NFS3ERR_IO,
 		MountError::NotADirectory => nfsstat3::NFS3ERR_NOTDIR,
 		MountError::IsADirectory => nfsstat3::NFS3ERR_ISDIR,
+		MountError::ReadOnly => nfsstat3::NFS3ERR_ROFS,
+		// NFSv3 has no busy status, and STALE would make the client drop the
+		// handle.
+		MountError::Stale(_) => nfsstat3::NFS3ERR_IO,
+		MountError::TooLarge => nfsstat3::NFS3ERR_FBIG,
+		MountError::NotEmpty => nfsstat3::NFS3ERR_NOTEMPTY,
 	}
 }
 
@@ -263,7 +292,6 @@ impl NfsAdapter {
 		let (uid, gid) = owner();
 		Self {
 			inner: Arc::new(Inner {
-				fs,
 				ids: Mutex::new(Ids::new()),
 				listings: Mutex::new(HashMap::new()),
 				files: Mutex::new(Vec::new()),
@@ -272,6 +300,8 @@ impl NfsAdapter {
 				gid,
 				started: SystemTime::now(),
 				handle_key: secret(),
+				writable: fs.writable(),
+				fs,
 			}),
 		}
 	}
@@ -310,6 +340,18 @@ impl NfsAdapter {
 		}
 	}
 
+	/// The path of `name` in `dir`, when it is one a write may name.
+	fn child(&self, dir: fileid3, name: &filename3) -> Result<PathBuf, nfsstat3> {
+		if !self.inner.writable {
+			return Err(nfsstat3::NFS3ERR_ROFS);
+		}
+		let name = os_name(name);
+		if !plain(&name) {
+			return Err(nfsstat3::NFS3ERR_INVAL);
+		}
+		Ok(self.path(dir)?.join(name))
+	}
+
 	fn handle_tag(&self, id: fileid3) -> [u8; HANDLE_TAG] {
 		let hash = blake3::keyed_hash(&self.inner.handle_key, &id.to_le_bytes());
 		let mut tag = [0u8; HANDLE_TAG];
@@ -343,9 +385,11 @@ impl NfsAdapter {
 	}
 
 	fn attr(&self, id: fileid3, node: &NodeAttr) -> fattr3 {
-		let (ftype, mode, nlink) = match node.kind {
-			NodeKind::File => (ftype3::NF3REG, 0o444, 1),
-			NodeKind::Directory => (ftype3::NF3DIR, 0o555, 2),
+		let (ftype, mode, nlink) = match (node.kind, self.inner.writable) {
+			(NodeKind::File, false) => (ftype3::NF3REG, 0o444, 1),
+			(NodeKind::Directory, false) => (ftype3::NF3DIR, 0o555, 2),
+			(NodeKind::File, true) => (ftype3::NF3REG, 0o644, 1),
+			(NodeKind::Directory, true) => (ftype3::NF3DIR, 0o755, 2),
 		};
 		// A directory without a time, such as a source root, reports now: the
 		// client refreshes a cached listing only when the directory's mtime
@@ -498,7 +542,11 @@ impl NfsAdapter {
 #[async_trait]
 impl NFSFileSystem for NfsAdapter {
 	fn capabilities(&self) -> VFSCapabilities {
-		VFSCapabilities::ReadOnly
+		if self.inner.writable {
+			VFSCapabilities::ReadWrite
+		} else {
+			VFSCapabilities::ReadOnly
+		}
 	}
 
 	fn root_dir(&self) -> fileid3 {
@@ -539,8 +587,18 @@ impl NFSFileSystem for NfsAdapter {
 		Ok(self.attr(id, &node))
 	}
 
-	async fn setattr(&self, _id: fileid3, _setattr: sattr3) -> Result<fattr3, nfsstat3> {
-		Err(nfsstat3::NFS3ERR_ROFS)
+	/// Only the size is the node's to change; modes, owners and times are
+	/// answered with what the node has.
+	async fn setattr(&self, id: fileid3, setattr: sattr3) -> Result<fattr3, nfsstat3> {
+		if !self.inner.writable {
+			return Err(nfsstat3::NFS3ERR_ROFS);
+		}
+		let path = self.path(id)?;
+		let node = match setattr.size {
+			nfsserve::nfs::set_size3::size(size) => self.inner.fs.truncate(&path, size).await,
+			nfsserve::nfs::set_size3::Void => self.inner.fs.stat(&path).await,
+		};
+		Ok(self.attr(id, &node.map_err(|err| nfs_error(&err))?))
 	}
 
 	async fn read(
@@ -558,47 +616,88 @@ impl NFSFileSystem for NfsAdapter {
 		Ok((bytes, eof))
 	}
 
-	async fn write(&self, _id: fileid3, _offset: u64, _data: &[u8]) -> Result<fattr3, nfsstat3> {
-		Err(nfsstat3::NFS3ERR_ROFS)
+	async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
+		if !self.inner.writable {
+			return Err(nfsstat3::NFS3ERR_ROFS);
+		}
+		let path = self.path(id)?;
+		let node = self
+			.inner
+			.fs
+			.write(&path, offset, data)
+			.await
+			.map_err(|err| nfs_error(&err))?;
+		Ok(self.attr(id, &node))
 	}
 
 	async fn create(
 		&self,
-		_dirid: fileid3,
-		_filename: &filename3,
+		dirid: fileid3,
+		filename: &filename3,
 		_attr: sattr3,
 	) -> Result<(fileid3, fattr3), nfsstat3> {
-		Err(nfsstat3::NFS3ERR_ROFS)
+		let path = self.child(dirid, filename)?;
+		let node = self
+			.inner
+			.fs
+			.create(&path)
+			.await
+			.map_err(|err| nfs_error(&err))?;
+		let id = self.id(&path);
+		Ok((id, self.attr(id, &node)))
 	}
 
 	async fn create_exclusive(
 		&self,
-		_dirid: fileid3,
-		_filename: &filename3,
+		dirid: fileid3,
+		filename: &filename3,
 	) -> Result<fileid3, nfsstat3> {
-		Err(nfsstat3::NFS3ERR_ROFS)
+		Ok(self.create(dirid, filename, sattr3::default()).await?.0)
 	}
 
 	async fn mkdir(
 		&self,
-		_dirid: fileid3,
-		_dirname: &filename3,
+		dirid: fileid3,
+		dirname: &filename3,
 	) -> Result<(fileid3, fattr3), nfsstat3> {
-		Err(nfsstat3::NFS3ERR_ROFS)
+		let path = self.child(dirid, dirname)?;
+		let node = self
+			.inner
+			.fs
+			.make_dir(&path)
+			.await
+			.map_err(|err| nfs_error(&err))?;
+		let id = self.id(&path);
+		Ok((id, self.attr(id, &node)))
 	}
 
-	async fn remove(&self, _dirid: fileid3, _filename: &filename3) -> Result<(), nfsstat3> {
-		Err(nfsstat3::NFS3ERR_ROFS)
+	async fn remove(&self, dirid: fileid3, filename: &filename3) -> Result<(), nfsstat3> {
+		let path = self.child(dirid, filename)?;
+		self.inner
+			.fs
+			.remove(&path)
+			.await
+			.map_err(|err| nfs_error(&err))
 	}
 
 	async fn rename(
 		&self,
-		_from_dirid: fileid3,
-		_from_filename: &filename3,
-		_to_dirid: fileid3,
-		_to_filename: &filename3,
+		from_dirid: fileid3,
+		from_filename: &filename3,
+		to_dirid: fileid3,
+		to_filename: &filename3,
 	) -> Result<(), nfsstat3> {
-		Err(nfsstat3::NFS3ERR_ROFS)
+		let from = self.child(from_dirid, from_filename)?;
+		let to = self.child(to_dirid, to_filename)?;
+		self.inner
+			.fs
+			.rename(&from, &to)
+			.await
+			.map_err(|err| nfs_error(&err))?;
+		if let Ok(mut ids) = self.inner.ids.lock() {
+			ids.moved(&from, &to);
+		}
+		Ok(())
 	}
 
 	async fn readdir(
@@ -836,16 +935,18 @@ pub async fn serve(fs: Arc<dyn MountFs>) -> std::io::Result<NfsServer> {
 /// second, as the FUSE mount does for local sources, and a soft mount
 /// returns an error instead of hanging if the server goes away.
 #[cfg(target_os = "macos")]
-fn options(port: u16) -> String {
+fn options(port: u16, writable: bool) -> String {
 	// rdirplus lists directories with attributes in one call, so Finder and
 	// ls -l do not stat each entry separately.
-	format!("vers=3,tcp,port={port},mountport={port},locallocks,rdonly,soft,rdirplus,actimeo=1")
+	let access = if writable { "rw" } else { "rdonly" };
+	format!("vers=3,tcp,port={port},mountport={port},locallocks,{access},soft,rdirplus,actimeo=1")
 }
 
 #[cfg(all(unix, not(target_os = "macos")))]
-fn options(port: u16) -> String {
+fn options(port: u16, writable: bool) -> String {
+	let access = if writable { "rw" } else { "ro" };
 	format!(
-		"vers=3,tcp,port={port},mountport={port},mountproto=tcp,nolock,ro,soft,timeo=50,retrans=2,actimeo=1"
+		"vers=3,tcp,port={port},mountport={port},mountproto=tcp,nolock,{access},soft,timeo=50,retrans=2,actimeo=1"
 	)
 }
 
@@ -890,7 +991,7 @@ async fn run(program: &str, mut command: tokio::process::Command) -> std::io::Re
 #[cfg(unix)]
 pub async fn mount(server: &NfsServer, dir: &Path) -> std::io::Result<()> {
 	let source = format!("{}:{}", Ipv4Addr::LOCALHOST, server.export_path());
-	let options = options(server.port());
+	let options = options(server.port(), server.adapter.inner.writable);
 	let (program, mut command) = if cfg!(target_os = "macos") {
 		("mount_nfs", tokio::process::Command::new("/sbin/mount_nfs"))
 	} else {
