@@ -26,9 +26,11 @@
 //! `ephemeral.snapshot`. The snapshot goes back to being a cache with nothing
 //! durable in it, and all of its discard paths become harmless.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::ops::Bound::{Excluded, Included};
 use std::sync::Arc;
 
+use futures::TryStreamExt;
 use indexmap::IndexMap;
 use uuid::Uuid;
 
@@ -200,7 +202,9 @@ struct Binding {
 #[derive(Debug, Default)]
 pub struct Ledger {
 	bindings: HashMap<Uuid, Binding>,
-	by_path: HashMap<Arc<str>, Uuid>,
+	/// Ordered so a subtree is one range: a delete or rename of a folder
+	/// costs the folder, not the source.
+	by_path: BTreeMap<Arc<str>, Uuid>,
 	by_inode: HashMap<i64, Uuid>,
 	/// Bindings a sweep has not seen yet, or `None` when no sweep is running.
 	/// Held only for the duration of a walk, so the resting cost of a ledger
@@ -225,15 +229,24 @@ impl Ledger {
 				.map(|(uuid, path)| (uuid, Arc::from(path.as_str())))
 				.collect();
 
-		let rows: Vec<LedgerRow> = sqlx::query_as(
+		// Sized up front and streamed, so loading a large source never holds
+		// every row twice or doubles a map halfway through. Both would stay in
+		// the process as allocator high water long after the load.
+		let count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM facet_file")
+			.fetch_one(pool)
+			.await?;
+		let capacity = usize::try_from(count).unwrap_or_default();
+		let mut ledger = Self {
+			bindings: HashMap::with_capacity(capacity),
+			by_inode: HashMap::with_capacity(capacity),
+			..Self::default()
+		};
+		let mut rows = sqlx::query_as::<_, LedgerRow>(
 			"SELECT r.uuid, r.parent_uuid, r.title, f.size, f.mtime, f.inode
 			 FROM record r JOIN facet_file f ON f.record_uuid = r.uuid",
 		)
-		.fetch_all(pool)
-		.await?;
-
-		let mut ledger = Self::default();
-		for (uuid, parent_uuid, title, size, mtime, inode) in rows {
+		.fetch(pool);
+		while let Some((uuid, parent_uuid, title, size, mtime, inode)) = rows.try_next().await? {
 			let Some(external_id) =
 				external_id_of(&directories, uuid, parent_uuid, title.as_deref())
 			else {
@@ -449,15 +462,11 @@ impl Ledger {
 	/// Forget a path and everything under it, which is what a directory delete
 	/// comes to: one event in, a subtree out.
 	///
-	/// External ids are `/`-separated whatever wrote them, so the prefix test
-	/// holds on every platform. It is a scan of the path index, which a walk
-	/// would not tolerate and a delete does not care about.
 	pub fn forget_tree(&mut self, external_id: &str) -> Vec<Uuid> {
 		let gone: Vec<Uuid> = self
-			.by_path
-			.iter()
-			.filter(|(path, _)| under(path, external_id))
-			.map(|(_, uuid)| *uuid)
+			.subtree(external_id)
+			.into_iter()
+			.map(|(_, uuid)| uuid)
 			.collect();
 
 		for uuid in &gone {
@@ -479,14 +488,7 @@ impl Ledger {
 	/// moved. What has to change is this index, which holds full paths so that
 	/// resolution can ask about one without a join.
 	pub fn rename_tree(&mut self, from: &str, to: &str) {
-		let moving: Vec<(Arc<str>, Uuid)> = self
-			.by_path
-			.iter()
-			.filter(|(path, _)| under(path, from))
-			.map(|(path, uuid)| (path.clone(), *uuid))
-			.collect();
-
-		for (path, uuid) in moving {
+		for (path, uuid) in self.subtree(from) {
 			let rekeyed: Arc<str> = Arc::from(format!("{to}{}", &path[from.len()..]).as_str());
 			self.by_path.remove(&path);
 			if let Some(binding) = self.bindings.get_mut(&uuid) {
@@ -494,6 +496,22 @@ impl Ledger {
 			}
 			self.by_path.insert(rekeyed, uuid);
 		}
+	}
+
+	/// `root` and every path under it. External ids are `/`-separated
+	/// whatever wrote them, and `0` is the byte after `/`, so everything
+	/// under `root` sorts between `root/` and `root0`.
+	fn subtree(&self, root: &str) -> Vec<(Arc<str>, Uuid)> {
+		let (start, end) = (format!("{root}/"), format!("{root}0"));
+		self.by_path
+			.get_key_value(root)
+			.into_iter()
+			.chain(
+				self.by_path
+					.range::<str, _>((Included(start.as_str()), Excluded(end.as_str()))),
+			)
+			.map(|(path, uuid)| (path.clone(), *uuid))
+			.collect()
 	}
 
 	/// Forget a path. The watcher calls this on a delete it saw.

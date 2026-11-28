@@ -93,7 +93,130 @@ struct SerializableFileNode {
 	meta: super::types::PackedMetadata,
 }
 
-/// Internal implementation for saving snapshots (called from index.rs)
+/// Writes an [`IndexSnapshot`] straight from the live arena.
+///
+/// Building the owned snapshot first copied every path, name and node, about
+/// 700 MB at 2M files, on every save. The allocator kept that high water, so
+/// the daemon's RSS stepped up with each periodic save. The bytes are the
+/// same as serializing an `IndexSnapshot`: the fields go out in its order,
+/// and postcard writes no field names.
+struct SnapshotWriter<'a, P, U, K, R, N, S> {
+	source_id: Uuid,
+	root_path: &'a Path,
+	path_index: Counted<P>,
+	entry_uuids: Counted<U>,
+	content_kinds: Counted<K>,
+	stats: &'a IndexerStats,
+	cache: &'a NameCache,
+	registry: Counted<R>,
+	arena: Counted<N>,
+	stubs: Counted<S>,
+}
+
+impl<P, U, K, R, N, S> Serialize for SnapshotWriter<'_, P, U, K, R, N, S>
+where
+	for<'b> AsMap<'b, P>: Serialize,
+	for<'b> AsMap<'b, U>: Serialize,
+	for<'b> AsMap<'b, K>: Serialize,
+	Counted<R>: Serialize,
+	Counted<N>: Serialize,
+	Counted<S>: Serialize,
+{
+	fn serialize<Ser: serde::Serializer>(&self, serializer: Ser) -> Result<Ser::Ok, Ser::Error> {
+		use serde::ser::SerializeStruct;
+		let created_at_secs = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.map(|elapsed| elapsed.as_secs())
+			.unwrap_or_default();
+		let mut out = serializer.serialize_struct("IndexSnapshot", 12)?;
+		out.serialize_field("version", &SNAPSHOT_VERSION)?;
+		out.serialize_field("source_id", &self.source_id)?;
+		out.serialize_field("root_path", self.root_path)?;
+		out.serialize_field("created_at_secs", &created_at_secs)?;
+		out.serialize_field("path_index", &AsMap(&self.path_index))?;
+		out.serialize_field("entry_uuids", &AsMap(&self.entry_uuids))?;
+		out.serialize_field("content_kinds", &AsMap(&self.content_kinds))?;
+		out.serialize_field("stats", self.stats)?;
+		out.serialize_field("name_cache_strings", self.cache)?;
+		out.serialize_field("name_registry_map", &self.registry)?;
+		out.serialize_field("arena_entries", &self.arena)?;
+		out.serialize_field("stubs", &self.stubs)?;
+		out.end()
+	}
+}
+
+/// A [`SerializableFileNode`] borrowed from the arena.
+struct NodeWriter<'a, C> {
+	name: &'a str,
+	parent: super::types::MaybeEntryId,
+	children: Counted<C>,
+	meta: &'a super::types::PackedMetadata,
+}
+
+impl<C, CI> Serialize for NodeWriter<'_, C>
+where
+	C: Fn() -> CI,
+	CI: Iterator<Item = EntryId>,
+{
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		use serde::ser::SerializeStruct;
+		let mut out = serializer.serialize_struct("SerializableFileNode", 4)?;
+		out.serialize_field("name", self.name)?;
+		out.serialize_field("parent", &self.parent)?;
+		out.serialize_field("children", &self.children)?;
+		out.serialize_field("meta", self.meta)?;
+		out.end()
+	}
+}
+
+/// A sequence written from an iterator it can replay. postcard writes a
+/// length before the items, and a filtered iterator cannot say its length
+/// until it has been walked once.
+struct Counted<F> {
+	len: usize,
+	items: F,
+}
+
+impl<F: Fn() -> I, I: Iterator> Counted<F> {
+	fn new(items: F) -> Self {
+		Self {
+			len: items().count(),
+			items,
+		}
+	}
+}
+
+impl<F: Fn() -> I, I: Iterator<Item: Serialize>> Serialize for Counted<F> {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		use serde::ser::SerializeSeq;
+		let mut out = serializer.serialize_seq(Some(self.len))?;
+		for item in (self.items)() {
+			out.serialize_element(&item)?;
+		}
+		out.end()
+	}
+}
+
+/// Pairs from a [`Counted`] written as the map an `IndexSnapshot` holds.
+struct AsMap<'a, F>(&'a Counted<F>);
+
+impl<F, I, K, V> Serialize for AsMap<'_, F>
+where
+	F: Fn() -> I,
+	I: Iterator<Item = (K, V)>,
+	K: Serialize,
+	V: Serialize,
+{
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		use serde::ser::SerializeMap;
+		let mut out = serializer.serialize_map(Some(self.0.len))?;
+		for (key, value) in (self.0.items)() {
+			out.serialize_entry(&key, &value)?;
+		}
+		out.end()
+	}
+}
+
 /// A writer that keeps the first error it hit, for callers above it that
 /// replace the error with their own.
 struct Recording<W> {
@@ -132,7 +255,6 @@ pub(super) fn save_snapshot_impl(
 		fs::create_dir_all(parent).context("Failed to create snapshot directory")?;
 	}
 
-	// Get snapshot data from index
 	let (arena, cache, registry, path_index, entry_uuids, content_kinds, stats, stubs) =
 		index.snapshot_data();
 
@@ -140,61 +262,45 @@ pub(super) fn save_snapshot_impl(
 	// compact arena whether or not the session's arena was.
 	let projection = index.snapshot_projection();
 	let renumber = |id: EntryId| projection.get(id.as_usize()).copied().flatten();
-	fn remap_keys<V: Clone>(
-		ids: &HashMap<EntryId, V>,
-		renumber: impl Fn(EntryId) -> Option<EntryId>,
-	) -> HashMap<EntryId, V> {
-		ids.iter()
-			.filter_map(|(&id, value)| renumber(id).map(|new| (new, value.clone())))
-			.collect()
-	}
-
-	// Serialize name cache
-	let name_cache_strings: Vec<String> = cache.iter().collect();
-
-	// Serialize name registry
-	let name_registry_map: Vec<(String, Vec<EntryId>)> = registry
-		.export_map()
-		.into_iter()
-		.filter_map(|(name, ids)| {
-			let ids: Vec<EntryId> = ids.into_iter().filter_map(renumber).collect();
-			(!ids.is_empty()).then_some((name, ids))
-		})
-		.collect();
-
-	// Serialize arena entries (convert FileNode to SerializableFileNode)
-	let arena_entries: Vec<SerializableFileNode> = arena
-		.iter()
-		.map(|(_, node)| SerializableFileNode {
-			name: node.name().to_string(),
-			parent: node.parent().and_then(renumber).into(),
-			children: node.children.iter().copied().filter_map(renumber).collect(),
-			meta: node.meta,
-		})
-		.collect();
-
-	let snapshot = IndexSnapshot {
-		version: SNAPSHOT_VERSION,
+	let snapshot = SnapshotWriter {
 		source_id,
-		root_path: root_path.to_path_buf(),
-		created_at_secs: std::time::SystemTime::now()
-			.duration_since(std::time::UNIX_EPOCH)
-			.unwrap()
-			.as_secs(),
-		path_index: path_index
-			.iter()
-			.filter_map(|(path, &id)| renumber(id).map(|new| (path.clone(), new)))
-			.collect(),
-		entry_uuids: remap_keys(entry_uuids, renumber),
-		content_kinds: remap_keys(content_kinds, renumber),
-		stats: stats.clone(),
-		name_cache_strings,
-		name_registry_map,
-		arena_entries,
-		stubs: stubs
-			.iter()
-			.filter_map(|(&id, rollup)| renumber(id).map(|new| (new, rollup.bytes, rollup.files)))
-			.collect(),
+		root_path,
+		path_index: Counted::new(|| {
+			path_index
+				.iter()
+				.filter_map(|(path, &id)| renumber(id).map(|new| (path, new)))
+		}),
+		entry_uuids: Counted::new(|| {
+			entry_uuids
+				.iter()
+				.filter_map(|(&id, uuid)| renumber(id).map(|new| (new, uuid)))
+		}),
+		content_kinds: Counted::new(|| {
+			content_kinds
+				.iter()
+				.filter_map(|(&id, kind)| renumber(id).map(|new| (new, kind)))
+		}),
+		stats,
+		cache,
+		registry: Counted::new(|| {
+			registry.iter().filter_map(|(name, ids)| {
+				let ids = Counted::new(move || ids.iter().copied().filter_map(renumber));
+				(ids.len > 0).then_some((name, ids))
+			})
+		}),
+		arena: Counted::new(|| {
+			arena.iter().map(|(_, node)| NodeWriter {
+				name: node.name(),
+				parent: node.parent().and_then(renumber).into(),
+				children: Counted::new(move || node.children.iter().copied().filter_map(renumber)),
+				meta: &node.meta,
+			})
+		}),
+		stubs: Counted::new(|| {
+			stubs.iter().filter_map(|(&id, rollup)| {
+				renumber(id).map(|new| (new, rollup.bytes, rollup.files))
+			})
+		}),
 	};
 
 	// Write to a uniquely named temporary file first. The name must be unique

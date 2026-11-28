@@ -994,3 +994,34 @@ async fn a_sweep_that_saw_almost_nothing_is_refused() {
 		"the honest sweep removes what it did not see"
 	);
 }
+
+/// A subtree is the folder and what sits under it, never a sibling whose name
+/// starts the same way.
+#[test]
+fn a_subtree_leaves_siblings_that_share_its_prefix() {
+	let mut ledger = Ledger::default();
+	walk(
+		&mut ledger,
+		&[
+			("photos/a.jpg", 10, Some(1)),
+			("photos/2026/b.jpg", 20, Some(2)),
+			("photos 2/c.jpg", 30, Some(3)),
+			("photos0/d.jpg", 40, Some(4)),
+			("photosx.jpg", 50, Some(5)),
+		],
+	);
+	let kept = ["photos 2/c.jpg", "photos0/d.jpg", "photosx.jpg"];
+
+	ledger.rename_tree("photos", "archive");
+	assert!(ledger.uuid_of("archive/2026/b.jpg").is_some());
+	assert!(ledger.uuid_of("photos/a.jpg").is_none());
+	for path in kept {
+		assert!(ledger.uuid_of(path).is_some(), "{path} kept its path");
+	}
+
+	assert_eq!(ledger.forget_tree("archive").len(), 4);
+	assert!(ledger.uuid_of("archive/a.jpg").is_none());
+	for path in kept {
+		assert!(ledger.uuid_of(path).is_some(), "{path} survived the delete");
+	}
+}

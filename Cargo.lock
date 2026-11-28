@@ -12636,6 +12636,7 @@ dependencies = [
  "blake3",
  "chrono",
  "fastcdc",
+ "futures",
  "indexmap 2.11.4",
  "serde",
  "serde_json",
