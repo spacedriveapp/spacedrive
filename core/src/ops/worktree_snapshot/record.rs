@@ -709,7 +709,8 @@ mod tests {
 	fn golden_record_shape_is_pinned() {
 		let record = golden();
 		let json = serde_json::to_string_pretty(&record).unwrap();
-		let pinned = include_str!("testdata/golden_record_v1.json");
+		// A checkout may convert line endings, which is not a shape change.
+		let pinned = include_str!("testdata/golden_record_v1.json").replace("\r\n", "\n");
 		assert_eq!(
 			json.trim_end(),
 			pinned.trim_end(),

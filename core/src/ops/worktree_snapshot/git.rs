@@ -462,12 +462,29 @@ impl GitStream {
 mod tests {
 	use super::*;
 
-	fn runner() -> GitRunner {
-		GitRunner::new("/nonexistent", "/spool", Duration::from_secs(5))
+	fn spool() -> PathBuf {
+		std::env::temp_dir().join("sd-test-spool")
 	}
 
+	fn runner() -> GitRunner {
+		GitRunner::new("/nonexistent", spool(), Duration::from_secs(5))
+	}
+
+	/// Arguments starting with `/spool` name the test spool, which must be
+	/// absolute on every platform.
 	fn refused(args: &[&str]) -> bool {
-		matches!(runner().check(&os(args)), Err(CaptureError::GitRefused(_)))
+		let args: Vec<OsString> = args
+			.iter()
+			.map(|a| match a.strip_prefix("/spool") {
+				Some(rest) => {
+					let mut path = spool().into_os_string();
+					path.push(rest);
+					path
+				}
+				None => OsString::from(a),
+			})
+			.collect();
+		matches!(runner().check(&args), Err(CaptureError::GitRefused(_)))
 	}
 
 	#[test]
