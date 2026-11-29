@@ -56,6 +56,16 @@ pub fn root_accepted(judge: &Judge, fs: &ForkState, root: Hash) -> Option<bool> 
 	let w = judge.world;
 	let r = w.root(root)?;
 	let cur = fs.current()?;
+	// Root reader, Cross-head ordering item 5: a root on an invalid head must
+	// carry `supersedes` naming it.
+	if let Some(p) = r.prior.filter(|_| r.supersedes.is_none()) {
+		if root_accepted(judge, fs, p) == Some(false) {
+			return Some(false);
+		}
+	}
+	if r.supersedes.is_some_and(|s| Some(s) != r.prior) {
+		return Some(false);
+	}
 	let Some(cited) = w.get(r.cites).filter(|_| judge.is_valid(r.cites)) else {
 		return Some(false);
 	};
@@ -88,19 +98,20 @@ pub fn root_accepted(judge: &Judge, fs: &ForkState, root: Hash) -> Option<bool> 
 	} else {
 		return Some(false);
 	}
-	match removal_basis(judge, &line, &in_scope, r.author, v) {
+	match removal_basis(judge, &line, &recs, r.author, v) {
 		Some(b) => Some(r.number <= b),
 		None => Some(true),
 	}
 }
 
-/// The lowest `root_basis.version` among the versions that removed `author`
-/// above number `v` on the chosen line, and inside the resolved sets of the
-/// recoveries whose scope holds `v` (lowest applies).
+/// The lowest `root_basis.version` among the verified versions that removed
+/// `author` above number `v`: the chosen line and the resolved set of every
+/// recovery on it. Rule 8 counts any verified removal, so a removal made after
+/// the fork on the discarded branch bounds a pre-fork root too.
 fn removal_basis(
 	judge: &Judge,
 	line: &[Hash],
-	in_scope: &[&(Hash, u32, BTreeSet<Hash>)],
+	in_scope: &[(Hash, u32, BTreeSet<Hash>)],
 	author: DeviceId,
 	v: u32,
 ) -> Option<u32> {

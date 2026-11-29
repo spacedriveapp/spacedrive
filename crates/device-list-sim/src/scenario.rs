@@ -279,7 +279,17 @@ impl Sim {
 		if self.world.hosted && !self.world.committed.contains_key(&cites) {
 			return;
 		}
-		let r = self.make_root(w, Entry::fresh(w).sign, cites);
+		let mut r = self.make_root(w, Entry::fresh(w).sign, cites);
+		// The writer verifies the head first and repairs over one it rejects.
+		if let Some(head) = r.prior {
+			let judge = self.judge();
+			let fs = ForkState::compute(&judge);
+			match root_accepted(&judge, &fs, head) {
+				None => return,
+				Some(false) => r.supersedes = Some(head),
+				Some(true) => {}
+			}
+		}
 		let h = self.world.insert_root(r, true);
 		self.world.root_head = Some(h);
 	}
