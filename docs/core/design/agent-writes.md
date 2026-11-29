@@ -40,6 +40,7 @@ Bucket sources take writes under their own rules, in "Bucket sources" below.
 | Make a directory | `agent.make_dir` | None | An existing directory is the answer, unchanged. Anything else: conflict name. |
 | Move or rename | `agent.move` | Required, checked at `from`. Optional `replace`, checked at `to` | Conflict name at `to`, unless `replace` names the file there |
 | Delete | `agent.delete` | Required | Not applicable |
+| Set permission bits | `set_mode` tool | Required | Not applicable. Only the nine permission bits are set. |
 | Read state | `agent.stat` | None | Not applicable |
 
 Every operation takes the grant token and paths relative to the granted
@@ -168,6 +169,7 @@ in the job journal that `files.undo` reads. The write returns the id as
 | Move | `moved` | The item moves back. |
 | Move with `replace` | `trashed` for the replaced file, then `moved` | The item moves back and the replaced file returns. |
 | Delete | `trashed`, with the trash location | The item returns from the trash. |
+| Set permission bits | `attributes`, with the mode before and after | The mode goes back. |
 | Missing parent directories | `created` for each | Each goes to the trash. |
 
 Undo checks each effect's result before it reverses it. If a later write,

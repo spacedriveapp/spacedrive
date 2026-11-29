@@ -50,6 +50,9 @@ pub struct NodeAttr {
 	pub modified: Option<SystemTime>,
 	pub accessed: Option<SystemTime>,
 	pub created: Option<SystemTime>,
+	/// Permission bits the backend reports, or `None` for the frontend's
+	/// defaults.
+	pub mode: Option<u32>,
 	/// How long the kernel may trust this answer without asking again.
 	pub valid_for: Duration,
 }
@@ -62,6 +65,7 @@ impl NodeAttr {
 			modified: None,
 			accessed: None,
 			created: None,
+			mode: None,
 			valid_for,
 		}
 	}
@@ -135,6 +139,9 @@ pub enum MountError {
 	},
 	/// A create found the name taken and wrote nothing.
 	Exists,
+	/// A rename between a scratch directory and the rest of the mount, which
+	/// live in different places. Callers copy instead, as across volumes.
+	CrossDevice,
 }
 
 impl std::fmt::Display for MountError {
@@ -150,6 +157,7 @@ impl std::fmt::Display for MountError {
 			Self::TooLarge => write!(f, "too large for one write"),
 			Self::NotEmpty => write!(f, "directory not empty"),
 			Self::Exists => write!(f, "file exists"),
+			Self::CrossDevice => write!(f, "cross-device rename"),
 			Self::Fenced { current } => write!(
 				f,
 				"fenced: the space's authority epoch is now {current}; remount to write"
@@ -263,6 +271,21 @@ pub trait MountFs: Send + Sync + 'static {
 	/// Remove a file, or an empty directory.
 	async fn remove(&self, _path: &Path) -> Result<(), MountError> {
 		Err(MountError::ReadOnly)
+	}
+
+	/// Set the permission bits of `path`, as chmod(2) does.
+	async fn set_mode(&self, _path: &Path, _mode: u32) -> Result<NodeAttr, MountError> {
+		Err(MountError::ReadOnly)
+	}
+}
+
+/// The permission bits a frontend reports: the backend's when it gives them,
+/// never with write bits on a read-only mount, else `default`.
+pub fn permissions(default: u32, mode: Option<u32>, writable: bool) -> u32 {
+	match mode {
+		Some(mode) if writable => mode & 0o777,
+		Some(mode) => mode & 0o555,
+		None => default,
 	}
 }
 

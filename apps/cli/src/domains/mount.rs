@@ -12,9 +12,12 @@
 //! so there the client serves the folder over a localhost NFSv3 server and
 //! the system's own `mount_nfs` mounts it, unprivileged.
 //!
+//! `--scratch target` keeps a directory on this machine only, so a build
+//! writing thousands of files there never sends them to the node.
+//!
 //! ## Example
 //! ```bash
-//! SD_GRANT_TOKEN=sdg_... sd mount http://127.0.0.1:7765 ~/site
+//! SD_GRANT_TOKEN=sdg_... sd mount http://127.0.0.1:7765 ~/site --scratch target
 //! ```
 
 use std::path::PathBuf;
@@ -38,6 +41,10 @@ pub struct MountArgs {
 	/// Where to keep fetched blocks; defaults to the user's cache directory
 	#[arg(long)]
 	pub cache_dir: Option<PathBuf>,
+	/// A directory inside the mount to keep on this machine only, such as a
+	/// build's target. Nothing in it reaches the node. Repeat for more.
+	#[arg(long = "scratch", value_name = "DIR")]
+	pub scratch: Vec<PathBuf>,
 }
 
 #[cfg(any(
@@ -55,6 +62,7 @@ pub async fn run(args: MountArgs) -> Result<()> {
 		args.cache_dir,
 	)
 	.await?;
+	fs.set_scratch(&args.scratch).await?;
 	let mounted = frontend::mount(fs.clone(), &dir).await?;
 	let access = if sd_core::service::mounts::vfs::MountFs::writable(&*fs) {
 		"read-write"
@@ -84,6 +92,13 @@ pub async fn run(args: MountArgs) -> Result<()> {
 	};
 	fs.close().await;
 	println!("Unmounted {}", dir.display());
+	for kept in fs.fenced_writes() {
+		eprintln!(
+			"The space's authority moved on before {} was sent; its bytes are kept at {} for a day",
+			kept.path,
+			kept.kept_at.display()
+		);
+	}
 	if grant_ended {
 		anyhow::bail!("the grant was revoked or expired");
 	}

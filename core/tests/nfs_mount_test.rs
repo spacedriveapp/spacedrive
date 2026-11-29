@@ -137,6 +137,7 @@ impl MountFs for MemFs {
 			modified: Some(modified),
 			accessed: None,
 			created: None,
+			mode: None,
 			valid_for: Duration::from_secs(1),
 		})
 	}

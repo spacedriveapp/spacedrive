@@ -25,16 +25,16 @@ use super::{
 	conflict::conflict_name,
 	state::{self, check, stale},
 	ContentEncoding, DeleteInput, MakeDirInput, MoveInput, PathKind, PathState, Precondition,
-	StatInput, WriteError, WriteFileInput, WriteOutcome, MAX_WRITE_BYTES,
+	SetModeInput, StatInput, WriteError, WriteFileInput, WriteOutcome, MAX_WRITE_BYTES,
 };
 use crate::{
 	context::CoreContext,
 	infra::job::{
-		journal::{Effect, Subject},
+		journal::{Attributes, Effect, Subject},
 		types::JobId,
 	},
 	ops::{
-		files::trash,
+		files::{attributes_action::fs as attributes, trash},
 		grants::{
 			authorize, bucket::BucketUrl, protect::Protection, scope, Access, GrantCap, GrantError,
 			GrantScope,
@@ -662,6 +662,95 @@ pub async fn delete_in(
 		&scope.path,
 		false,
 		before,
+	)
+	.await
+}
+
+/// Set the permission bits of a file or directory, as chmod(2) does.
+///
+/// Tools that run inside a mount, git and build scripts among them, mark
+/// files executable, so the bits are a change like any other: preconditioned,
+/// journaled and undoable. Only the nine permission bits are set, and a
+/// sticky bit already on a directory stays. Setting the bits a path already
+/// has changes nothing and journals nothing.
+pub async fn set_mode(
+	context: &CoreContext,
+	input: SetModeInput,
+) -> Result<WriteOutcome, WriteError> {
+	set_mode_in(context, input, WriteTurn::own().await).await
+}
+
+/// [`set_mode`] in a turn the caller already holds.
+pub async fn set_mode_in(
+	context: &CoreContext,
+	input: SetModeInput,
+	turn: WriteTurn,
+) -> Result<WriteOutcome, WriteError> {
+	let scope = writable(context, &input.token, "agent.set_mode", &input.path).await?;
+	if Bucket::of(context, &scope).await?.is_some() {
+		return Err(WriteError::Invalid(
+			"bucket objects have no permission bits".to_string(),
+		));
+	}
+	let (current, metadata) =
+		state::read_until(context, &scope.root, &scope.path, turn.cancel.clone()).await?;
+	check(&input.expect, &current)?;
+	if !matches!(current.kind, Some(PathKind::File | PathKind::Directory)) {
+		return Err(WriteError::Invalid(format!(
+			"{} is not a regular file or directory",
+			current.path
+		)));
+	}
+	let metadata = metadata.ok_or_else(|| stale(current.clone()))?;
+	let before = attributes::read(&scope.path)
+		.await
+		.map_err(|e| WriteError::Io(format!("read the mode: {e}")))?
+		.mode
+		.ok_or_else(|| WriteError::Invalid("file modes are Unix only".to_string()))?;
+	let wanted = (input.mode & 0o777) | (before & 0o1000);
+	let id = Uuid::now_v7();
+	if wanted == before {
+		return finish(
+			context,
+			&scope,
+			agent(&scope),
+			id,
+			Vec::new(),
+			&scope.path,
+			false,
+			None,
+		)
+		.await;
+	}
+	unchanged(context, &scope, &current, &metadata, &turn).await?;
+	still_inside(&scope).await?;
+	turn.proceed()?;
+	space_events::claim(&[&scope.path]);
+	let to = Attributes {
+		mode: Some(wanted),
+		..Attributes::default()
+	};
+	attributes::apply(&scope.path, &to)
+		.await
+		.map_err(|e| WriteError::Io(format!("set the mode: {e}")))?;
+	let effects = vec![Effect::Attributes {
+		path: scope.path.clone(),
+		from: Attributes {
+			mode: Some(before),
+			..Attributes::default()
+		},
+		to,
+	}];
+	let hash = current.content_hash.clone();
+	finish(
+		context,
+		&scope,
+		agent(&scope),
+		id,
+		effects,
+		&scope.path,
+		false,
+		hash,
 	)
 	.await
 }

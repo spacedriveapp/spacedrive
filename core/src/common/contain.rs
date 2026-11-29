@@ -129,6 +129,8 @@ pub struct Stat {
 	/// The inode on Unix, so two files with the same size and time still
 	/// tell apart; 0 on Windows, where stable Rust does not expose it.
 	pub identity: u64,
+	/// The permission bits on Unix; `None` elsewhere.
+	pub mode: Option<u32>,
 }
 
 impl From<&std::fs::Metadata> for Stat {
@@ -153,6 +155,10 @@ impl From<&std::fs::Metadata> for Stat {
 			identity: std::os::unix::fs::MetadataExt::ino(meta),
 			#[cfg(not(unix))]
 			identity: 0,
+			#[cfg(unix)]
+			mode: Some(std::os::unix::fs::PermissionsExt::mode(&meta.permissions()) & 0o7777),
+			#[cfg(not(unix))]
+			mode: None,
 		}
 	}
 }
@@ -748,6 +754,7 @@ mod imp {
 				created,
 				readonly: raw.st_mode & 0o222 == 0,
 				identity: raw.st_ino,
+				mode: Some(u32::from(raw.st_mode) & 0o7777),
 			})
 		}
 	}

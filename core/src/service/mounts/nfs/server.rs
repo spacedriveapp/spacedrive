@@ -61,7 +61,9 @@ use tokio::sync::watch;
 use tokio::task::JoinHandle;
 use tracing::{debug, info};
 
-use crate::service::mounts::vfs::{plain, MountError, MountFs, NodeAttr, NodeKind, OpenedFile};
+use crate::service::mounts::vfs::{
+	permissions, plain, MountError, MountFs, NodeAttr, NodeKind, OpenedFile,
+};
 
 pub(super) const ROOT: fileid3 = 1;
 /// Open files kept between reads. Sequential readers touch one or two files
@@ -244,6 +246,7 @@ fn nfs_error(err: &MountError) -> nfsstat3 {
 		MountError::NotEmpty => nfsstat3::NFS3ERR_NOTEMPTY,
 		MountError::Fenced { .. } => nfsstat3::NFS3ERR_ROFS,
 		MountError::Exists => nfsstat3::NFS3ERR_EXIST,
+		MountError::CrossDevice => nfsstat3::NFS3ERR_XDEV,
 	}
 }
 
@@ -429,6 +432,7 @@ impl NfsAdapter {
 			(NodeKind::File, true) => (ftype3::NF3REG, 0o644, 1),
 			(NodeKind::Directory, true) => (ftype3::NF3DIR, 0o755, 2),
 		};
+		let mode = permissions(mode, node.mode, self.inner.writable);
 		// A directory without a time, such as a source root, reports now: the
 		// client refreshes a cached listing only when the directory's mtime
 		// moves, and these listings change without one.
@@ -632,6 +636,13 @@ impl NFSFileSystem for NfsAdapter {
 			return Err(nfsstat3::NFS3ERR_ROFS);
 		}
 		let path = self.path(id)?;
+		if let nfsserve::nfs::set_mode3::mode(mode) = setattr.mode {
+			self.inner
+				.fs
+				.set_mode(&path, mode)
+				.await
+				.map_err(|err| nfs_error(&err))?;
+		}
 		let node = match setattr.size {
 			nfsserve::nfs::set_size3::size(size) => self.inner.fs.truncate(&path, size).await,
 			nfsserve::nfs::set_size3::Void => self.inner.fs.stat(&path).await,

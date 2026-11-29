@@ -338,6 +338,10 @@ fn node(value: &Value) -> RemoteNode {
 		created: None,
 		accessed: None,
 		etag: value["etag"].as_str().map(str::to_string),
+		mode: value["mode"]
+			.as_u64()
+			.and_then(|mode| u32::try_from(mode).ok())
+			.map(|mode| mode & 0o777),
 	}
 }
 
@@ -472,6 +476,14 @@ impl Transport for EndpointTransport {
 		self.write_tool(
 			"delete",
 			json!({ "path": path, "expect": { "content_hash": expect } }),
+		)
+		.await
+	}
+
+	async fn set_mode(&self, path: &str, mode: u32, expect: &str) -> Result<Landed, MountError> {
+		self.write_tool(
+			"set_mode",
+			json!({ "path": path, "mode": mode, "expect": { "content_hash": expect } }),
 		)
 		.await
 	}

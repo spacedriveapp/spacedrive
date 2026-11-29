@@ -995,6 +995,9 @@ fn entry(path: String, meta: &Stat) -> Value {
 	if meta.kind == Kind::File {
 		value["etag"] = json!(etag_of(meta));
 	}
+	if let Some(mode) = meta.mode {
+		value["mode"] = json!(mode & 0o777);
+	}
 	value
 }
 
@@ -1541,6 +1544,7 @@ mod tests {
 			created: None,
 			readonly: false,
 			identity: 7,
+			mode: None,
 		};
 		let before = |secs| Some(UNIX_EPOCH - Duration::from_millis(secs));
 		assert_ne!(etag_of(&at(before(1500))), etag_of(&at(before(2500))));

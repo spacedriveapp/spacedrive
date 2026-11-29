@@ -30,7 +30,10 @@
 
 pub mod endpoint;
 pub mod mcp;
+mod scratch;
 mod write;
+
+pub use write::FencedWrite;
 
 use std::collections::HashMap;
 use std::ops::Range;
@@ -42,7 +45,7 @@ use std::time::{Duration, Instant, SystemTime};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use tokio::sync::{broadcast, watch};
-use tracing::{info, warn};
+use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use crate::infra::source_dirs::SourceDirs;
@@ -82,6 +85,8 @@ pub struct RemoteNode {
 	/// The node's version stamp for a file, sent back with every read so
 	/// blocks from two versions are never stitched into one.
 	pub etag: Option<String>,
+	/// Permission bits, when the node reports them.
+	pub mode: Option<u32>,
 }
 
 /// What a whole-file write may do with the name it is sent to.
@@ -204,6 +209,12 @@ pub trait Transport: Send + Sync + 'static {
 	async fn delete(&self, _path: &str, _expect: &str) -> Result<Landed, MountError> {
 		Err(MountError::ReadOnly)
 	}
+
+	/// Set the permission bits of `path` if it still has content hash
+	/// `expect`.
+	async fn set_mode(&self, _path: &str, _mode: u32, _expect: &str) -> Result<Landed, MountError> {
+		Err(MountError::ReadOnly)
+	}
 }
 
 /// Mount `url` with `token`, picking the transport the URL speaks. The block
@@ -231,6 +242,7 @@ pub async fn connect(
 		Some(dir) => dir,
 		None => default_cache_dir()?,
 	};
+	let dir = cache_dir.clone();
 	let dirs = tokio::task::spawn_blocking(move || -> anyhow::Result<SourceDirs> {
 		let dirs = SourceDirs::new(cache_dir.clone())?;
 		// Blocks are copies of granted files, so only this user may reach
@@ -250,7 +262,7 @@ pub async fn connect(
 	// One cache namespace per node URL and grant, so two mounts never read
 	// each other's blocks and a remount finds its own.
 	let source = Uuid::new_v5(&Uuid::NAMESPACE_URL, format!("{url}#{token}").as_bytes());
-	Ok(RemoteFs::new(transport, cache, source))
+	Ok(RemoteFs::new(transport, cache, source, dir))
 }
 
 fn default_cache_dir() -> Result<PathBuf, MountError> {
@@ -278,10 +290,20 @@ pub struct RemoteFs {
 	/// The space's epoch once the node refused a write as fenced. Every
 	/// later write is refused here without asking the node.
 	fenced: std::sync::OnceLock<u64>,
+	/// Directories kept on this machine alone, set before mounting.
+	scratch: std::sync::OnceLock<scratch::Scratch>,
+	/// Where this mount keeps what lives on this machine: the block cache,
+	/// scratch directories and writes kept after a fence.
+	dir: PathBuf,
 }
 
 impl RemoteFs {
-	pub fn new(transport: Arc<dyn Transport>, cache: Arc<BlockCache>, source: Uuid) -> Arc<Self> {
+	pub fn new(
+		transport: Arc<dyn Transport>,
+		cache: Arc<BlockCache>,
+		source: Uuid,
+		dir: PathBuf,
+	) -> Arc<Self> {
 		let feed = transport.changes();
 		let fs = Arc::new(Self {
 			transport,
@@ -299,7 +321,10 @@ impl RemoteFs {
 			},
 			staging: write::Staging::default(),
 			fenced: std::sync::OnceLock::new(),
+			scratch: std::sync::OnceLock::new(),
+			dir,
 		});
+		write::prune_fenced(fs.fenced_dir());
 		if fs.transport.writable() {
 			let fs = Arc::downgrade(&fs);
 			tokio::spawn(async move {
@@ -486,6 +511,7 @@ fn attr(node: &RemoteNode, valid_for: Duration) -> Option<NodeAttr> {
 		modified: node.modified,
 		accessed: node.accessed,
 		created: node.created,
+		mode: node.mode,
 		valid_for,
 	})
 }
@@ -493,6 +519,9 @@ fn attr(node: &RemoteNode, valid_for: Duration) -> Option<NodeAttr> {
 #[async_trait]
 impl MountFs for RemoteFs {
 	async fn stat(&self, path: &Path) -> Result<NodeAttr, MountError> {
+		if let Some(local) = self.scratch_of(path) {
+			return scratch::stat(&local, self.valid_for).await;
+		}
 		if let Some(attr) = self.staged_stat(path).await {
 			return self.checked(Ok(attr));
 		}
@@ -503,6 +532,9 @@ impl MountFs for RemoteFs {
 	}
 
 	async fn list(&self, path: &Path) -> Result<Vec<DirEntry>, MountError> {
+		if let Some(local) = self.scratch_of(path) {
+			return scratch::list(&local).await;
+		}
 		let children = self.checked(self.transport.list(&wire_path(path)?).await)?;
 		let mut entries = Vec::with_capacity(children.len());
 		for (name, node) in children {
@@ -515,18 +547,32 @@ impl MountFs for RemoteFs {
 			});
 			self.remember(path.join(&name), attr);
 		}
+		if let Some(scratch) = self.scratch.get() {
+			for name in scratch.children_of(path).await {
+				// A path the node has is tracked, and the node's is shown.
+				if entries.iter().any(|entry| entry.name == name) {
+					debug!(path = %path.join(&name).display(), "the node has a path named like a scratch directory; showing the node's");
+					continue;
+				}
+				entries.push(DirEntry {
+					name,
+					kind: NodeKind::Directory,
+				});
+			}
+		}
 		Ok(entries)
 	}
 
 	async fn open(&self, path: &Path) -> Result<OpenedFile, MountError> {
+		let target = ByteTarget {
+			source_id: self.source,
+			path: path.to_path_buf(),
+		};
+		if let Some(local) = self.scratch_of(path) {
+			return scratch::open(&local, target).await;
+		}
 		if let Some(provider) = self.staged_provider(path).await {
-			return self.checked(Ok(OpenedFile {
-				provider,
-				target: ByteTarget {
-					source_id: self.source,
-					path: path.to_path_buf(),
-				},
-			}));
+			return self.checked(Ok(OpenedFile { provider, target }));
 		}
 		self.open_remote(path).await
 	}
@@ -546,50 +592,125 @@ impl MountFs for RemoteFs {
 	}
 
 	async fn create(&self, path: &Path) -> Result<NodeAttr, MountError> {
+		if let Some(local) = self.scratch_of(path) {
+			return scratch::create(path, &local, self.valid_for).await;
+		}
 		self.writes()?;
 		self.write_create(path).await
 	}
 
 	async fn open_write(&self, path: &Path, truncate: bool) -> Result<(), MountError> {
+		if let Some(local) = self.scratch_of(path) {
+			return scratch::open_write(path, &local, truncate).await;
+		}
 		self.writes()?;
 		self.write_open(path, truncate).await
 	}
 
 	async fn write(&self, path: &Path, offset: u64, data: &[u8]) -> Result<NodeAttr, MountError> {
+		if let Some(local) = self.scratch_of(path) {
+			return scratch::write(path, &local, offset, data, self.valid_for).await;
+		}
 		self.writes()?;
 		self.write_at(path, offset, data).await
 	}
 
 	async fn truncate(&self, path: &Path, size: u64) -> Result<NodeAttr, MountError> {
+		if let Some(local) = self.scratch_of(path) {
+			return scratch::truncate(path, &local, size, self.valid_for).await;
+		}
 		self.writes()?;
 		self.write_truncate(path, size).await
 	}
 
 	async fn flush(&self, path: &Path) -> Result<(), MountError> {
+		if self.scratch_of(path).is_some() {
+			return Ok(());
+		}
 		self.write_flush(path).await
 	}
 
 	async fn release(&self, path: &Path) -> Result<(), MountError> {
+		if self.scratch_of(path).is_some() {
+			return Ok(());
+		}
 		self.write_release(path).await
 	}
 
 	async fn make_dir(&self, path: &Path) -> Result<NodeAttr, MountError> {
+		if let Some(local) = self.scratch_of(path) {
+			return scratch::make_dir(path, &local, self.valid_for).await;
+		}
 		self.writes()?;
 		self.write_make_dir(path).await
 	}
 
 	async fn rename(&self, from: &Path, to: &Path) -> Result<(), MountError> {
+		match (self.scratch_of(from), self.scratch_of(to)) {
+			(Some(from_local), Some(to_local)) => {
+				return scratch::rename(to, &from_local, &to_local).await
+			}
+			(None, None) => {}
+			_ => return Err(MountError::CrossDevice),
+		}
 		self.writes()?;
 		self.write_rename(from, to).await
 	}
 
 	async fn remove(&self, path: &Path) -> Result<(), MountError> {
+		if let Some(local) = self.scratch_of(path) {
+			return scratch::remove(&local).await;
+		}
 		self.writes()?;
 		self.write_remove(path).await
+	}
+
+	async fn set_mode(&self, path: &Path, mode: u32) -> Result<NodeAttr, MountError> {
+		if let Some(local) = self.scratch_of(path) {
+			return scratch::set_mode(path, &local, mode, self.valid_for).await;
+		}
+		self.writes()?;
+		self.write_set_mode(path, mode).await
 	}
 }
 
 impl RemoteFs {
+	/// Keep each of `roots`, directories relative to the mount, on this
+	/// machine alone, under the mount's cache directory. Call before
+	/// mounting. Refused on a
+	/// read-only mount, and for a root the node already has, since a scratch
+	/// directory must never hide tracked files.
+	pub async fn set_scratch(&self, roots: &[PathBuf]) -> Result<(), MountError> {
+		if roots.is_empty() {
+			return Ok(());
+		}
+		if !self.transport.writable() {
+			return Err(MountError::ReadOnly);
+		}
+		for root in roots {
+			match self.checked(self.transport.stat(&wire_path(root)?).await) {
+				Err(MountError::NotFound) => {}
+				Ok(_) => {
+					return Err(MountError::Denied(format!(
+						"{} is in the space, so it cannot be a scratch directory",
+						root.display()
+					)))
+				}
+				Err(err) => return Err(err),
+			}
+		}
+		let dir = self.dir.join("scratch").join(self.source.to_string());
+		let scratch = scratch::Scratch::new(roots, dir).await?;
+		info!(roots = ?scratch.roots(), "keeping scratch directories on this machine");
+		self.scratch
+			.set(scratch)
+			.map_err(|_| MountError::Denied("scratch directories are already set".to_string()))
+	}
+
+	fn scratch_of(&self, path: &Path) -> Option<PathBuf> {
+		self.scratch.get()?.local(path)
+	}
+
 	/// Refuse a write before it reaches the node when the node takes none.
 	fn writes(&self) -> Result<(), MountError> {
 		if !self.transport.writable() {

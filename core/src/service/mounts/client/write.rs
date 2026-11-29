@@ -40,6 +40,21 @@ pub(super) const QUIET: Duration = Duration::from_secs(2);
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// Writes kept for [`RemoteFs::landed`].
 const LANDED_KEPT: usize = 256;
+/// How long bytes kept after a fence stay on this machine.
+const FENCED_KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Bytes a program wrote that the node refused because the space's
+/// authority moved on. They are kept on this machine, outside the mount, so
+/// the work is not lost, and removed after a day.
+#[derive(Debug, Clone)]
+pub struct FencedWrite {
+	/// The path in the mount the bytes were written to.
+	pub path: String,
+	/// Where they are kept.
+	pub kept_at: PathBuf,
+	/// The space's authority epoch that refused them.
+	pub epoch: u64,
+}
 
 /// One file being written.
 struct Staged {
@@ -54,6 +69,8 @@ struct Staged {
 	touched: Instant,
 	modified: SystemTime,
 	opens: u32,
+	/// Permission bits to report while staged, as the node had them.
+	mode: Option<u32>,
 }
 
 impl Staged {
@@ -80,6 +97,33 @@ pub(super) struct Staging {
 	/// covers were dropped.
 	refused: Mutex<HashMap<PathBuf, MountError>>,
 	landed: Mutex<VecDeque<Landed>>,
+	fenced: Mutex<Vec<FencedWrite>>,
+}
+
+/// Remove what an earlier fence kept longer ago than [`FENCED_KEPT_FOR`].
+/// Runs off the async workers and never fails the caller.
+pub(super) fn prune_fenced(dir: PathBuf) {
+	let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+		return;
+	};
+	runtime.spawn_blocking(move || {
+		let Ok(entries) = std::fs::read_dir(&dir) else {
+			return;
+		};
+		for entry in entries.flatten() {
+			let old = entry
+				.metadata()
+				.and_then(|meta| meta.modified())
+				.ok()
+				.and_then(|at| at.elapsed().ok())
+				.is_some_and(|age| age > FENCED_KEPT_FOR);
+			if old {
+				if let Err(err) = std::fs::remove_dir_all(entry.path()) {
+					warn!(%err, "could not remove bytes kept after a fence");
+				}
+			}
+		}
+	});
 }
 
 fn io(err: std::io::Error) -> MountError {
@@ -129,6 +173,7 @@ fn staged_attr(staged: &Staged, valid_for: Duration) -> NodeAttr {
 		modified: Some(staged.modified),
 		accessed: None,
 		created: None,
+		mode: staged.mode,
 		valid_for,
 	}
 }
@@ -144,6 +189,75 @@ fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
 }
 
 impl RemoteFs {
+	/// The bytes kept on this machine because the node refused them after
+	/// the space's authority moved on, oldest first.
+	pub fn fenced_writes(&self) -> Vec<FencedWrite> {
+		self.staging
+			.fenced
+			.lock()
+			.map(|kept| kept.clone())
+			.unwrap_or_default()
+	}
+
+	/// The space's epoch once the node refused this mount's writes as
+	/// fenced.
+	pub fn fenced(&self) -> Option<u64> {
+		self.fenced.get().copied()
+	}
+
+	pub(super) fn fenced_dir(&self) -> PathBuf {
+		self.dir.join("fenced").join(self.source.to_string())
+	}
+
+	/// Move the staged bytes of `path` out of the mount into
+	/// [`RemoteFs::fenced_dir`], and refuse every later flush of it as
+	/// fenced. Nothing of them reaches the space.
+	async fn retain(&self, path: &Path, current: u64) -> MountError {
+		let refusal = MountError::Fenced { current };
+		let staged = self.staging.files.lock().await.remove(path);
+		self.staging
+			.refused
+			.lock()
+			.expect("refusals lock")
+			.insert(path.to_path_buf(), refusal.clone());
+		let Some(staged) = staged.filter(|staged| staged.dirty) else {
+			return refusal;
+		};
+		let Ok(wire) = wire_path(path) else {
+			return refusal;
+		};
+		let stamp = SystemTime::now()
+			.duration_since(SystemTime::UNIX_EPOCH)
+			.unwrap_or_default()
+			.as_millis();
+		let kept_at = self.fenced_dir().join(stamp.to_string()).join(&wire);
+		let (from, to) = (staged.file.clone(), kept_at.clone());
+		let kept = blocking(move || {
+			if let Some(parent) = to.parent() {
+				std::fs::create_dir_all(parent)?;
+			}
+			std::fs::copy(from.path(), &to).map(drop)
+		})
+		.await;
+		match kept {
+			Ok(()) => {
+				warn!(path = %wire, kept_at = %kept_at.display(), epoch = current, "the space's authority moved on before these bytes were sent; kept them on this machine for a day");
+				if let Ok(mut fenced) = self.staging.fenced.lock() {
+					fenced.push(FencedWrite {
+						path: wire,
+						kept_at,
+						epoch: current,
+					});
+				}
+			}
+			Err(err) => {
+				warn!(path = %wire, %err, "the space's authority moved on and the unsent bytes could not be kept");
+			}
+		}
+		self.touched(path);
+		refusal
+	}
+
 	/// The writes this mount sent that landed, oldest first, each with the
 	/// undo id the node journaled it under.
 	pub fn landed(&self) -> Vec<Landed> {
@@ -205,6 +319,14 @@ impl RemoteFs {
 		let base = self.checked(self.transport.content_hash(&wire).await)?;
 		let file = new_file().await?;
 		let mut size = 0;
+		let mode = match base {
+			Some(_) => self
+				.fresh_stat(path)
+				.await
+				.ok()
+				.and_then(|(attr, _)| attr.mode),
+			None => None,
+		};
 		if base.is_some() && !truncate {
 			let opened = self.open_remote(path).await?;
 			let total = opened
@@ -237,6 +359,7 @@ impl RemoteFs {
 			touched: Instant::now(),
 			modified: SystemTime::now(),
 			opens: 0,
+			mode,
 		})
 	}
 
@@ -268,9 +391,6 @@ impl RemoteFs {
 
 	/// Send files no program has written for [`QUIET`].
 	pub(super) async fn flush_quiet(&self) {
-		if self.fenced.get().is_some() {
-			return;
-		}
 		let _ = self
 			.flush_where(|_, staged| staged.touched.elapsed() >= QUIET)
 			.await;
@@ -300,6 +420,7 @@ impl RemoteFs {
 			touched: Instant::now(),
 			modified: SystemTime::now(),
 			opens: 0,
+			mode: None,
 		};
 		let attr = staged_attr(&staged, self.valid_for);
 		self.staging
@@ -410,7 +531,7 @@ impl RemoteFs {
 				.get(path)
 				.is_some_and(|staged| staged.dirty);
 			if dirty {
-				return Err(MountError::Fenced { current: *current });
+				return Err(self.retain(path, *current).await);
 			}
 		}
 		let (file, base, generation) = {
@@ -468,9 +589,10 @@ impl RemoteFs {
 				self.record(copy);
 				Ok(())
 			}
-			// Kept staged: the bytes are the program's work, and only the
-			// right to send them is gone.
-			Err(err @ (MountError::Unavailable(_) | MountError::Fenced { .. })) => Err(err),
+			// The bytes are the program's work, and only the right to send
+			// them is gone, so they are kept outside the mount.
+			Err(MountError::Fenced { current }) => Err(self.retain(path, current).await),
+			Err(err @ MountError::Unavailable(_)) => Err(err),
 			Err(err) => {
 				// Refused for good, such as a protected file: retrying
 				// cannot help, so the staged bytes go.
@@ -581,6 +703,31 @@ impl RemoteFs {
 		self.record(landed);
 		self.touched(path);
 		Ok(())
+	}
+}
+
+impl RemoteFs {
+	pub(super) async fn write_set_mode(
+		&self,
+		path: &Path,
+		mode: u32,
+	) -> Result<NodeAttr, MountError> {
+		let mode = mode & 0o777;
+		let current = MountFs::stat(self, path).await?;
+		// Copies and archives set the mode a file already has; that is no
+		// change and journals nothing.
+		if current.mode == Some(mode) {
+			return Ok(current);
+		}
+		let wire = wire_path(path)?;
+		let expect = self.hash_of(path).await?;
+		let landed = self.checked(self.transport.set_mode(&wire, mode, &expect).await)?;
+		self.record(landed);
+		if let Some(staged) = self.staging.files.lock().await.get_mut(path) {
+			staged.mode = Some(mode);
+		}
+		self.touched(path);
+		MountFs::stat(self, path).await
 	}
 }
 

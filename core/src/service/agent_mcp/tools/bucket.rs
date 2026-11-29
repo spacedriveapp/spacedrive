@@ -44,7 +44,12 @@ pub(super) async fn call(
 ) -> Option<Result<Output, String>> {
 	if matches!(
 		tool,
-		Tool::GetSkill | Tool::WriteFile | Tool::MakeDir | Tool::Move | Tool::Delete
+		Tool::GetSkill
+			| Tool::WriteFile
+			| Tool::MakeDir
+			| Tool::Move
+			| Tool::Delete
+			| Tool::SetMode
 	) {
 		return None;
 	}

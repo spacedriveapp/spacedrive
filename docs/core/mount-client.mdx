@@ -149,7 +149,10 @@ refuses the mount's next write and nothing lands. From then on the mount
 refuses every write itself with `EROFS` and still reads. Mount again to write
 under the new authority.
 
-Creating a file, making a directory, renaming and deleting are sent at once.
+Creating a file, making a directory, renaming, deleting and `chmod` are sent
+at once. `chmod` sets the nine permission bits on the node, so a script made
+executable in the mount is executable there, and `ls -l` shows the node's
+bits. Owners and times are not changed.
 Creating a file whose name was taken on the node in the meantime fails with
 `EEXIST` and writes nothing.
 A rename onto an existing file, the way editors save, replaces it in one
@@ -157,6 +160,24 @@ journaled write: the old file goes to the node's trash and one undo brings it
 back. Removing a
 directory that still holds something fails with `ENOTEMPTY`. Deletes move
 files to the node's trash.
+
+### Scratch directories
+
+`sd mount --scratch target` keeps the `target` directory of the mount on this
+machine only, under the cache directory. Repeat `--scratch` for more. A build
+writes thousands of files there, and none of them reaches the node: nothing in
+a scratch directory is journaled, versioned or undoable. The mount refuses a
+scratch directory the node already has, so tracked files are never hidden.
+Protected names such as `.env` are refused inside it too. Moving a file
+between a scratch directory and the rest of the mount fails with `EXDEV`,
+which `mv` answers by copying.
+
+### When authority moves on
+
+If the node refuses a write because the space's authority moved on, the bytes
+the program wrote are not lost. The mount keeps them under the cache
+directory, outside the mount, for a day, logs where, and `sd mount` lists them
+when it exits.
 
 ## Limits
 

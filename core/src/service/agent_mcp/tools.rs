@@ -49,7 +49,7 @@ use crate::{
 	ops::{
 		agent_write::{
 			self, ContentEncoding, DeleteInput, MakeDirInput, MoveInput, Precondition,
-			WriteFileInput,
+			SetModeInput, WriteFileInput,
 		},
 		grants::{
 			audit, authorize, create::owning_source, Access, AuditResult, GrantCap, GrantScope,
@@ -87,6 +87,7 @@ pub enum Tool {
 	MakeDir,
 	Move,
 	Delete,
+	SetMode,
 	ListChanges,
 	History,
 	Restore,
@@ -117,6 +118,7 @@ impl Tool {
 		Self::MakeDir,
 		Self::Move,
 		Self::Delete,
+		Self::SetMode,
 		Self::ListChanges,
 		Self::History,
 		Self::Restore,
@@ -147,6 +149,7 @@ impl Tool {
 			Self::MakeDir => "make_dir",
 			Self::Move => "move",
 			Self::Delete => "delete",
+			Self::SetMode => "set_mode",
 			Self::ListChanges => "list_changes",
 			Self::History => "history",
 			Self::Restore => "restore",
@@ -174,6 +177,7 @@ impl Tool {
 			| Self::MakeDir
 			| Self::Move
 			| Self::Delete
+			| Self::SetMode
 			| Self::Restore
 			| Self::Snapshot
 			| Self::PurgeHistory => GrantCap::ReadWrite,
@@ -488,13 +492,30 @@ pub fn definitions() -> Value {
 				"type": "object",
 				"properties": {
 					"path": path("The file or directory"),
-					"expect": expect,
-					"epoch": epoch,
+					"expect": expect.clone(),
+					"epoch": epoch.clone(),
 				},
 				"required": ["path", "expect"],
 				"additionalProperties": false,
 			},
 			"annotations": writes("Move to the trash", true),
+		},
+		{
+			"name": "set_mode",
+			"title": "Set permission bits",
+			"description": "Sets the Unix permission bits of a file or directory, as chmod does, for example 493 (0o755) to make a script executable. Only read, write and execute for owner, group and others are set. expect names what stat returned for 'path'. Setting the bits a path already has changes nothing.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"path": path("The file or directory"),
+					"mode": { "type": "integer", "minimum": 0, "maximum": 511, "description": "The permission bits, as a number." },
+					"expect": expect,
+					"epoch": epoch,
+				},
+				"required": ["path", "mode", "expect"],
+				"additionalProperties": false,
+			},
+			"annotations": writes("Set permission bits", false),
 		},
 		{
 			"name": "list_changes",
@@ -618,7 +639,7 @@ pub async fn call(
 		Tool::Read => blocking(move || read(&scope, args(arguments)?, &cancel)).await,
 		Tool::Glob => blocking(move || glob(&scope, args(arguments)?, &cancel)).await,
 		Tool::Grep => blocking(move || grep(&scope, args(arguments)?, &cancel)).await,
-		Tool::WriteFile | Tool::MakeDir | Tool::Move | Tool::Delete => {
+		Tool::WriteFile | Tool::MakeDir | Tool::Move | Tool::Delete | Tool::SetMode => {
 			write(context.clone(), token, tool, &scope, arguments, cancel).await
 		}
 		Tool::ListChanges => list_changes(&context, &scope, args(arguments)?).await,
@@ -1859,6 +1880,13 @@ struct DeleteArgs {
 	expect: Precondition,
 }
 
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetModeArgs {
+	mode: u32,
+	expect: Precondition,
+}
+
 /// The write tools call the same core operations as the `agent.*` actions,
 /// which check the token again for every path they touch, the destination of
 /// a move included.
@@ -1885,6 +1913,7 @@ async fn write(
 		MakeDir(MakeDirInput),
 		Move(MoveInput),
 		Delete(DeleteInput),
+		SetMode(SetModeInput),
 	}
 	let request = match tool {
 		Tool::WriteFile => {
@@ -1919,6 +1948,15 @@ async fn write(
 				expect: args.expect,
 			})
 		}
+		Tool::SetMode => {
+			let args: SetModeArgs = args(arguments)?;
+			Request::SetMode(SetModeInput {
+				token,
+				path,
+				mode: args.mode,
+				expect: args.expect,
+			})
+		}
 		_ => return Err("not a write tool".to_string()),
 	};
 	let turn = agent_write::WriteTurn::take(cancel).await;
@@ -1928,6 +1966,7 @@ async fn write(
 			Request::MakeDir(input) => agent_write::make_dir_in(&context, input, turn).await,
 			Request::Move(input) => agent_write::move_path_in(&context, input, turn).await,
 			Request::Delete(input) => agent_write::delete_in(&context, input, turn).await,
+			Request::SetMode(input) => agent_write::set_mode_in(&context, input, turn).await,
 		}
 	});
 	let outcome = task

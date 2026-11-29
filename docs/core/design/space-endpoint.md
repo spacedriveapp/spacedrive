@@ -146,7 +146,8 @@ A mount reads file bytes in fixed blocks and caches them by block.
 `kind` is `file`, `directory`, `symlink` or `other` (a FIFO, socket or
 device). A symlink inside the root is reported, never followed. Stat on a
 symlink whose target leaves the root answers 403; `list` still reports it as
-`symlink`. `etag` is present for files. `GET /v1/spaces/<space>/stat/` stats
+`symlink`. `etag` is present for files. `mode` carries the nine Unix
+permission bits where the node has them. `GET /v1/spaces/<space>/stat/` stats
 the root.
 
 ### List
@@ -279,7 +280,7 @@ next read, never wrong bytes.
 ## Writes
 
 A mount writes through the same write tools an agent calls (`write_file`,
-`make_dir`, `move`, `delete`), so every mount write is authorized against the
+`make_dir`, `move`, `delete`, `set_mode`), so every mount write is authorized against the
 grant, checked against protected files, journaled and undoable like any agent
 write. Mount writes are off unless the node sets `agent_mcp.mount_writes`, and
 then only for a request made directly on loopback. Writes over a non-loopback

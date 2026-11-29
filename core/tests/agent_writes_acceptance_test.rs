@@ -909,3 +909,66 @@ async fn an_exclusive_create_refuses_a_taken_name_and_writes_nothing() -> anyhow
 	harness.shutdown().await?;
 	Ok(())
 }
+
+/// Permission bits are a change like any other: preconditioned, journaled
+/// and undone. Only the nine permission bits are set, and setting the bits a
+/// file already has journals nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn set_mode_marks_a_file_executable_and_undoes() -> anyhow::Result<()> {
+	use std::os::unix::fs::PermissionsExt;
+
+	use sd_core::ops::agent_write::{set_mode, SetModeInput};
+
+	let harness = IndexingHarnessBuilder::new("agent_writes_set_mode")
+		.disable_watcher()
+		.build()
+		.await?;
+	let tracked = harness.create_test_dir("tracked").await?;
+	tracked.write_file("project/run.sh", "#!/bin/sh\n").await?;
+	tracked.track().await?;
+	let project = std::fs::canonicalize(harness.temp_path())?.join("tracked/project");
+	let script = project.join("run.sh");
+	std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o644))?;
+	let agent = Agent {
+		harness: &harness,
+		token: grant(&harness, &project, GrantCap::ReadWrite).await?,
+	};
+	let mode_of = |path: &Path| std::fs::metadata(path).unwrap().permissions().mode() & 0o7777;
+	let chmod = |mode: u32, expect: Precondition| {
+		set_mode(
+			&harness.core.context,
+			SetModeInput {
+				token: agent.token.clone(),
+				path: "run.sh".into(),
+				mode,
+				expect,
+			},
+		)
+	};
+
+	let stale_expect = Precondition {
+		revision: None,
+		content_hash: Some(blake3::hash(b"other").to_hex().to_string()),
+	};
+	let refused = chmod(0o755, stale_expect).await;
+	assert!(
+		matches!(refused, Err(WriteError::Stale { .. })),
+		"{refused:?}"
+	);
+	assert_eq!(mode_of(&script), 0o644);
+
+	let before = agent.stat("run.sh").await;
+	let changed = chmod(0o4755, hash(&before)).await?;
+	assert_eq!(mode_of(&script), 0o755, "set-user-id is never set");
+	let unchanged = chmod(0o755, hash(&before)).await?;
+	assert!(unchanged.undo.is_none(), "the same bits journal nothing");
+
+	let undone = undo(&harness, changed.undo.expect("journaled")).await;
+	assert_eq!(undone["reversed"], 1, "{undone}");
+	assert_eq!(mode_of(&script), 0o644);
+	assert_eq!(read(&script), "#!/bin/sh\n");
+
+	harness.shutdown().await?;
+	Ok(())
+}
