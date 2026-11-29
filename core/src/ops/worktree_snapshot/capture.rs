@@ -99,15 +99,42 @@ pub struct CaptureContext {
 pub struct StatKey {
 	pub size: u64,
 	pub mtime_ns: i128,
+	/// Status change time, which a rewrite that restores the old mtime
+	/// still moves. Zero where the platform has none.
+	pub ctime_ns: i128,
 	pub inode: u64,
+}
+
+impl StatKey {
+	fn newest_ns(&self) -> i128 {
+		self.mtime_ns.max(self.ctime_ns)
+	}
+}
+
+/// A committed head and the digest of the record it names.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CommittedHead {
+	pub record: ObjectId,
+	pub digest: ObjectId,
+	pub epoch: u64,
+	pub holder: String,
+}
+
+impl CommittedHead {
+	/// Whether a capture with this digest under `ctx` would change nothing.
+	/// A new epoch or holder must still commit, so that a handoff moves
+	/// authority even when no file changed.
+	fn same(&self, digest: ObjectId, ctx: &CaptureContext) -> bool {
+		self.digest == digest && self.epoch == ctx.epoch && self.holder == ctx.holder
+	}
 }
 
 /// State carried between captures of one entry. Losing it costs a full
 /// rehash, never correctness.
 #[derive(Debug, Clone, Default)]
 pub struct PriorState {
-	/// The last committed record id and its digest.
-	pub record: Option<(ObjectId, ObjectId)>,
+	/// The head this entry was last committed at, as far as this process knows.
+	pub committed: Option<CommittedHead>,
 	pub stat_cache: HashMap<RepoPath, (StatKey, ObjectId)>,
 	pub bundle: Option<Bundle>,
 	/// Key and object of the last stash pack.
@@ -161,6 +188,10 @@ pub enum CaptureError {
 	NotEncrypted,
 	#[error("io: {0}")]
 	Io(String),
+	/// The repository's history moved while capture read it. Nothing was
+	/// committed; capturing again picks up the new state.
+	#[error("concurrent change: {0}")]
+	ConcurrentChange(String),
 	#[error("cancelled")]
 	Cancelled,
 }
@@ -211,6 +242,7 @@ struct Run<'a> {
 	skipped: Vec<Skipped>,
 	warnings: HashSet<Warning>,
 	changes: Vec<FileChange>,
+	queued: Vec<(RepoPath, ChangeOrigin, bool)>,
 	pending: Vec<Pending>,
 	uploaded: u64,
 	reused: u64,
@@ -224,6 +256,7 @@ fn stat_key(meta: &std::fs::Metadata) -> StatKey {
 		StatKey {
 			size: meta.len(),
 			mtime_ns: meta.mtime() as i128 * 1_000_000_000 + meta.mtime_nsec() as i128,
+			ctime_ns: meta.ctime() as i128 * 1_000_000_000 + meta.ctime_nsec() as i128,
 			inode: meta.ino(),
 		}
 	}
@@ -238,6 +271,7 @@ fn stat_key(meta: &std::fs::Metadata) -> StatKey {
 		StatKey {
 			size: meta.len(),
 			mtime_ns,
+			ctime_ns: 0,
 			inode: 0,
 		}
 	}
@@ -295,6 +329,46 @@ fn hash_stable(path: &Path) -> std::io::Result<Option<(ObjectId, StatKey)>> {
 	Ok(None)
 }
 
+/// What one working-tree path is, read without following symlinks.
+enum Inspection {
+	Missing,
+	Unreadable(String),
+	Symlink(Vec<u8>),
+	Special { dir: bool },
+	TooLarge(u64),
+	Regular { key: StatKey, exec: bool },
+}
+
+fn inspect(abs: &Path, max_file_bytes: u64) -> Inspection {
+	let meta = match std::fs::symlink_metadata(abs) {
+		Ok(meta) => meta,
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Inspection::Missing,
+		Err(e) => return Inspection::Unreadable(e.to_string()),
+	};
+	let file_type = meta.file_type();
+	if file_type.is_symlink() {
+		return match link_target(abs) {
+			Ok(target) => Inspection::Symlink(target),
+			Err(e) => Inspection::Unreadable(e.to_string()),
+		};
+	}
+	if !file_type.is_file() {
+		return Inspection::Special {
+			dir: file_type.is_dir(),
+		};
+	}
+	if meta.len() > max_file_bytes {
+		return Inspection::TooLarge(meta.len());
+	}
+	if let Err(e) = std::fs::File::open(abs) {
+		return Inspection::Unreadable(e.to_string());
+	}
+	Inspection::Regular {
+		key: stat_key(&meta),
+		exec: is_exec(&meta),
+	}
+}
+
 impl<'a> Run<'a> {
 	fn skip(&mut self, path: RepoPath, reason: SkipReason, detail: Option<String>, matters: bool) {
 		if matters {
@@ -311,13 +385,49 @@ impl<'a> Run<'a> {
 		self.warnings.insert(warning);
 	}
 
-	/// Queues one working-tree path. `tracked` decides whether an unreadable
-	/// or vanished file makes the snapshot incomplete.
+	/// Queues one working-tree path for inspection. `important` decides
+	/// whether an unreadable or vanished file makes the snapshot incomplete.
 	fn add_file(&mut self, path: RepoPath, origin: ChangeOrigin, important: bool) {
-		let abs = self.layout.top.join(path.to_path());
-		let meta = match std::fs::symlink_metadata(&abs) {
-			Ok(meta) => meta,
-			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+		self.queued.push((path, origin, important));
+	}
+
+	/// Reads metadata for every queued path off the async workers, then
+	/// turns each into a change, a skip, or a file waiting to be hashed.
+	async fn inspect_queued(&mut self) -> Result<(), CaptureError> {
+		let queued = std::mem::take(&mut self.queued);
+		let top = self.layout.top.clone();
+		let max = self.opts.limits.max_file_bytes;
+		let paths: Vec<PathBuf> = queued
+			.iter()
+			.map(|(p, _, _)| top.join(p.to_path()))
+			.collect();
+		let found = tokio::task::spawn_blocking(move || {
+			paths
+				.into_iter()
+				.map(|abs| {
+					let inspection = inspect(&abs, max);
+					(abs, inspection)
+				})
+				.collect::<Vec<_>>()
+		})
+		.await
+		.map_err(|e| CaptureError::Io(e.to_string()))?;
+		for ((path, origin, important), (abs, inspection)) in queued.into_iter().zip(found) {
+			self.apply(path, origin, important, abs, inspection);
+		}
+		Ok(())
+	}
+
+	fn apply(
+		&mut self,
+		path: RepoPath,
+		origin: ChangeOrigin,
+		important: bool,
+		abs: PathBuf,
+		inspection: Inspection,
+	) {
+		match inspection {
+			Inspection::Missing => {
 				if origin == ChangeOrigin::Untracked || origin == ChangeOrigin::Carried {
 					self.skip(path, SkipReason::Vanished, None, important);
 				} else {
@@ -331,82 +441,64 @@ impl<'a> Run<'a> {
 						entry: None,
 					});
 				}
-				return;
 			}
-			Err(e) => {
-				self.skip(path, SkipReason::Unreadable, Some(e.to_string()), important);
-				return;
+			Inspection::Unreadable(e) => {
+				self.skip(path, SkipReason::Unreadable, Some(e), important)
 			}
-		};
-		let file_type = meta.file_type();
-		if file_type.is_symlink() {
-			match link_target(&abs) {
-				Ok(target) => {
-					let hash = ObjectId::of(&target);
-					self.changes.push(FileChange {
-						path,
-						origin,
-						entry: Some(FileEntry {
-							size: target.len() as u64,
-							kind: EntryKind::Symlink {
-								target: RepoPath(target),
-							},
-							hash,
-							content: None,
-						}),
-					});
-				}
-				Err(e) => self.skip(path, SkipReason::Unreadable, Some(e.to_string()), important),
+			Inspection::Symlink(target) => {
+				let hash = ObjectId::of(&target);
+				self.changes.push(FileChange {
+					path,
+					origin,
+					entry: Some(FileEntry {
+						size: target.len() as u64,
+						kind: EntryKind::Symlink {
+							target: RepoPath(target),
+						},
+						hash,
+						content: None,
+					}),
+				});
 			}
-			return;
-		}
-		if !file_type.is_file() {
-			let detail = file_type
-				.is_dir()
-				.then(|| "a directory, such as a nested repository".into());
-			self.skip(path, SkipReason::SpecialFile, detail, false);
-			return;
-		}
-		if meta.len() > self.opts.limits.max_file_bytes {
-			self.skip(
+			Inspection::Special { dir } => {
+				let detail = dir.then(|| "a directory, such as a nested repository".into());
+				self.skip(path, SkipReason::SpecialFile, detail, false);
+			}
+			Inspection::TooLarge(size) => self.skip(
 				path,
 				SkipReason::FileTooLarge,
-				Some(format!("{} bytes", meta.len())),
+				Some(format!("{size} bytes")),
 				true,
-			);
-			return;
+			),
+			Inspection::Regular { key, exec } => {
+				let cached = self
+					.prior
+					.stat_cache
+					.get(&path)
+					.filter(|(k, _)| {
+						*k == key && self.started_ns - key.newest_ns() > RACY_WINDOW_NS
+					})
+					.map(|(_, id)| *id);
+				self.changes.push(FileChange {
+					path: path.clone(),
+					origin,
+					entry: Some(FileEntry {
+						kind: EntryKind::Regular { exec },
+						size: key.size,
+						hash: ObjectId::default(),
+						content: None,
+					}),
+				});
+				self.pending.push(Pending {
+					change: self.changes.len() - 1,
+					path,
+					abs,
+					key,
+					size: key.size,
+					id: cached,
+				});
+			}
 		}
-		if let Err(e) = std::fs::File::open(&abs) {
-			self.skip(path, SkipReason::Unreadable, Some(e.to_string()), important);
-			return;
-		}
-		let key = stat_key(&meta);
-		let cached = self
-			.prior
-			.stat_cache
-			.get(&path)
-			.filter(|(k, _)| *k == key && self.started_ns - key.mtime_ns > RACY_WINDOW_NS)
-			.map(|(_, id)| *id);
-		self.changes.push(FileChange {
-			path: path.clone(),
-			origin,
-			entry: Some(FileEntry {
-				kind: EntryKind::Regular {
-					exec: is_exec(&meta),
-				},
-				size: meta.len(),
-				hash: ObjectId::default(),
-				content: None,
-			}),
-		});
-		self.pending.push(Pending {
-			change: self.changes.len() - 1,
-			path,
-			abs,
-			key,
-			size: meta.len(),
-			id: cached,
-		});
 	}
 
 	/// Hashes what the stat cache could not vouch for, then uploads what the
@@ -599,12 +691,13 @@ impl<'a> Run<'a> {
 		Ok(result.ok().map(|(id, size)| (id, size, target)))
 	}
 
-	/// Puts a spool file and returns its reference.
+	/// Puts a spool file and returns its reference, or `None` when uploading
+	/// it would pass the capture's new-content budget.
 	async fn put_spooled(
 		&mut self,
 		path: &Path,
 		kind: ObjectKind,
-	) -> Result<ObjectRef, CaptureError> {
+	) -> Result<Option<ObjectRef>, CaptureError> {
 		let owned = path.to_path_buf();
 		let (id, size) =
 			tokio::task::spawn_blocking(move || -> std::io::Result<(ObjectId, u64)> {
@@ -619,6 +712,10 @@ impl<'a> Run<'a> {
 		if self.store.missing(self.entry, &[id]).await?.is_empty() {
 			self.reused += size;
 		} else {
+			if self.new_bytes + size > self.opts.limits.max_total_bytes {
+				return Ok(None);
+			}
+			self.new_bytes += size;
 			let receipt = self
 				.store
 				.put(
@@ -635,7 +732,7 @@ impl<'a> Run<'a> {
 				self.uploaded += size;
 			}
 		}
-		Ok(ObjectRef { id, size })
+		Ok(Some(ObjectRef { id, size }))
 	}
 
 	/// Whether the store still holds an object a prior capture uploaded.
@@ -735,26 +832,38 @@ impl<'a> Run<'a> {
 		refs: Vec<String>,
 		commits: Vec<String>,
 		tips: &[(String, Oid)],
+		head: Option<&Oid>,
 	) -> Result<Option<Bundle>, CaptureError> {
 		let mut revs: Vec<String> = refs.clone();
 		revs.extend(commits.iter().cloned());
 		if revs.is_empty() {
 			return Ok(None);
 		}
+		let mut resolve = os(&["rev-parse"]);
+		resolve.extend(revs.iter().map(OsString::from));
+		let resolved = String::from_utf8_lossy(&self.git.run(&resolve).await?).into_owned();
+		let resolved: Vec<&str> = resolved.lines().collect();
+		let pinned = |name: &str| name == "HEAD" || name.starts_with("refs/heads/");
+		if let Some(head) = head {
+			for (name, oid) in revs.iter().zip(&resolved) {
+				if name == "HEAD" && *oid != head.as_str() {
+					return Err(CaptureError::ConcurrentChange(
+						"HEAD moved during capture".into(),
+					));
+				}
+			}
+		}
 		let mut count_args = os(&["rev-list", "--count"]);
-		count_args.extend(revs.iter().map(OsString::from));
+		count_args.extend(resolved.iter().map(OsString::from));
 		count_args.extend(os(&["--not", "--remotes", "--"]));
 		let commits_ahead = self.count(&count_args).await?;
 		if commits_ahead == 0 {
 			return Ok(None);
 		}
 
-		let mut resolve = os(&["rev-parse"]);
-		resolve.extend(revs.iter().map(OsString::from));
-		let resolved = String::from_utf8_lossy(&self.git.run(&resolve).await?).into_owned();
 		let mut inputs: Vec<String> = revs
 			.iter()
-			.zip(resolved.lines())
+			.zip(&resolved)
 			.map(|(name, oid)| format!("{name} {oid}"))
 			.collect();
 		inputs.sort();
@@ -836,8 +945,31 @@ impl<'a> Run<'a> {
 				}
 			}
 		}
+		for bundled in &bundle_refs {
+			let expected = revs
+				.iter()
+				.zip(&resolved)
+				.find(|(name, _)| **name == bundled.name && pinned(name));
+			if let Some((_, oid)) = expected {
+				if bundled.oid.as_str() != *oid {
+					return Err(CaptureError::ConcurrentChange(format!(
+						"{} moved during capture",
+						bundled.name
+					)));
+				}
+			}
+		}
 		let object = self.put_spooled(&path, ObjectKind::Bundle).await?;
 		let _ = std::fs::remove_file(&path);
+		let Some(object) = object else {
+			self.skip(
+				RepoPath::from("refs"),
+				SkipReason::UntrackedBudget,
+				Some("unpushed commits bundle is over the capture budget".into()),
+				true,
+			);
+			return Ok(None);
+		};
 		let bundle = Bundle {
 			object,
 			refs: bundle_refs,
@@ -930,15 +1062,29 @@ impl<'a> Run<'a> {
 			.await?;
 		let object = self.put_spooled(&path, ObjectKind::StashPack).await?;
 		let _ = std::fs::remove_file(&path);
-		Ok((stashes, Some(object), Some(key)))
+		if object.is_none() {
+			self.skip(
+				RepoPath::from("refs/stash"),
+				SkipReason::UntrackedBudget,
+				Some("stash pack is over the capture budget".into()),
+				true,
+			);
+			return Ok((stashes, None, None));
+		}
+		Ok((stashes, object, Some(key)))
 	}
 
-	/// Stores a staged blob from the object database.
+	/// Stores a staged blob from the object database, under the same
+	/// secret-name rule as the working file.
 	async fn staged_blob(
 		&mut self,
 		path: &RepoPath,
 		oid: &Oid,
 	) -> Result<Option<ObjectRef>, CaptureError> {
+		if let Verdict::Skip(reason) = self.selector.tracked(path) {
+			self.skip(path.clone(), reason, Some("staged content".into()), true);
+			return Ok(None);
+		}
 		let size_out = self.git.run_str(&["cat-file", "-s", oid.as_str()]).await?;
 		let size: u64 = String::from_utf8_lossy(&size_out)
 			.trim()
@@ -959,7 +1105,15 @@ impl<'a> Run<'a> {
 			.await?;
 		let object = self.put_spooled(&spooled, ObjectKind::FileContent).await?;
 		let _ = std::fs::remove_file(&spooled);
-		Ok(Some(object))
+		if object.is_none() {
+			self.skip(
+				path.clone(),
+				SkipReason::UntrackedBudget,
+				Some("staged blob is over the capture budget".into()),
+				true,
+			);
+		}
+		Ok(object)
 	}
 
 	async fn submodule_dirty(&self, path: &RepoPath) -> Result<(bool, bool), CaptureError> {
@@ -1028,13 +1182,23 @@ pub async fn capture(
 		skipped: Vec::new(),
 		warnings: HashSet::new(),
 		changes: Vec::new(),
+		queued: Vec::new(),
 		pending: Vec::new(),
 		uploaded: 0,
 		reused: 0,
 		new_bytes: 0,
 	};
 
-	if repo::lock_present(&run.layout) {
+	let layout = run.layout.clone();
+	let (locked, op) = tokio::task::spawn_blocking(move || {
+		(
+			repo::lock_present(&layout),
+			repo::operation_state(&layout.git_dir),
+		)
+	})
+	.await
+	.map_err(|e| CaptureError::Io(e.to_string()))?;
+	if locked {
 		run.warn(Warning::IndexLockPresent);
 	}
 	if run.layout.shallow {
@@ -1100,7 +1264,6 @@ pub async fn capture(
 		}
 	}
 
-	let op = repo::operation_state(&run.layout.git_dir);
 	if op.truncated {
 		run.warn(Warning::OperationStateTruncated);
 		run.complete = false;
@@ -1280,6 +1443,7 @@ pub async fn capture(
 		stream.finish().await?;
 	}
 
+	run.inspect_queued().await?;
 	run.upload_files().await?;
 	run.changes.sort_by(|a, b| a.path.cmp(&b.path));
 
@@ -1444,7 +1608,9 @@ pub async fn capture(
 			op_commits.push(oid.clone());
 		}
 	}
-	let unpushed = run.bundle(bundle_refs, op_commits, &tips).await?;
+	let unpushed = run
+		.bundle(bundle_refs, op_commits, &tips, head.oid())
+		.await?;
 	if unpushed.is_none() {
 		run.prior.bundle = None;
 	}
@@ -1518,7 +1684,7 @@ pub async fn capture(
 		entry_id: entry.id,
 		seq: ctx.seq,
 		epoch: ctx.epoch,
-		parent: run.prior.record.map(|(id, _)| id),
+		parent: run.prior.committed.as_ref().map(|c| c.record),
 		taken_at,
 		trigger: ctx.trigger,
 		actor: ctx.actor.clone(),
@@ -1543,8 +1709,9 @@ pub async fn capture(
 
 	let unchanged = run
 		.prior
-		.record
-		.is_some_and(|(_, digest)| digest == record.digest);
+		.committed
+		.as_ref()
+		.is_some_and(|c| c.same(record.digest, ctx));
 	let json = record.to_json();
 	let record_id = ObjectId::of(&json);
 	if !unchanged {
@@ -1585,7 +1752,16 @@ pub async fn commit(
 	store: &dyn SnapshotStore,
 ) -> Result<CommitOutcome, CaptureError> {
 	if captured.unchanged {
-		return Ok(CommitOutcome::Unchanged);
+		if prior
+			.committed
+			.as_ref()
+			.is_some_and(|c| c.same(captured.record.digest, ctx))
+		{
+			return Ok(CommitOutcome::Unchanged);
+		}
+		return Err(CaptureError::ConcurrentChange(
+			"the committed head changed since capture".into(),
+		));
 	}
 	let head = store
 		.commit_head(
@@ -1605,7 +1781,12 @@ pub async fn commit(
 			},
 		)
 		.await?;
-	prior.record = Some((captured.record_id, captured.record.digest));
+	prior.committed = Some(CommittedHead {
+		record: captured.record_id,
+		digest: captured.record.digest,
+		epoch: head.epoch,
+		holder: head.holder.clone(),
+	});
 	prior.stash_pack = match (captured.stash_key, captured.record.stash_pack) {
 		(Some(key), Some(object)) => Some((key, object)),
 		_ => None,
@@ -1614,6 +1795,10 @@ pub async fn commit(
 }
 
 /// Captures and commits against the entry's current head.
+///
+/// The stored head is authoritative. When `prior` does not describe it, as
+/// after a restart, the head's record is read back so the new record names
+/// it as parent and an unchanged worktree still commits nothing.
 pub async fn snapshot_once(
 	entry: &WorktreeEntry,
 	opts: &CaptureOptions,
@@ -1622,8 +1807,24 @@ pub async fn snapshot_once(
 	store: &dyn SnapshotStore,
 ) -> Result<CommitOutcome, CaptureError> {
 	let expect = match store.read_head(EntryKey(entry.id)).await? {
-		Some(head) => HeadExpect::Version(head.version),
-		None => HeadExpect::Absent,
+		Some(head) => {
+			if prior.committed.as_ref().map(|c| c.record) != Some(head.record) {
+				let bytes = read_object(store, entry.id, head.record).await?;
+				let record = WorktreeSnapshot::from_json(&bytes)
+					.map_err(|e| CaptureError::Io(format!("head record: {e}")))?;
+				prior.committed = Some(CommittedHead {
+					record: head.record,
+					digest: record.digest,
+					epoch: head.epoch,
+					holder: head.holder.clone(),
+				});
+			}
+			HeadExpect::Version(head.version)
+		}
+		None => {
+			prior.committed = None;
+			HeadExpect::Absent
+		}
 	};
 	let captured = capture(entry, opts, ctx, prior, store).await?;
 	commit(&captured, expect, ctx, prior, store).await

@@ -1237,3 +1237,151 @@ async fn heads_follow_the_authority_rules_through_capture() {
 		))
 	));
 }
+
+#[tokio::test]
+async fn staged_secret_bytes_never_upload_without_carry() {
+	let mut fx = Fixture::new();
+	fx.write(".env", "A=1\n");
+	fx.commit_all("env");
+	fx.git(&["push", "-q"]);
+	fx.write(".env", "STAGED_SECRET=1\n");
+	fx.git(&["add", ".env"]);
+	fx.write(".env", "WORKING_SECRET=1\n");
+	let captured = fx.capture().await;
+	let r = &captured.record;
+	let staged = r
+		.index
+		.iter()
+		.find(|i| i.path.as_bytes() == b".env")
+		.unwrap();
+	assert!(staged.blob.is_none());
+	assert!(!r.complete);
+	for id in &captured.referenced {
+		let bytes = fx.object(*id);
+		assert!(!bytes.windows(6).any(|w| w == b"SECRET") || *id == captured.record_id);
+	}
+	assert!(!String::from_utf8_lossy(&fx.object(captured.record_id)).contains("STAGED_SECRET"));
+}
+
+#[tokio::test]
+async fn rewrite_that_restores_the_mtime_is_still_seen() {
+	let mut fx = Fixture::new();
+	let path = fx.path("same-size.txt");
+	std::fs::write(&path, "aaaa\n").unwrap();
+	let set_old = || {
+		assert!(std::process::Command::new("touch")
+			.args(["-m", "-d", "2020-01-01 00:00:00", path.to_str().unwrap()])
+			.status()
+			.unwrap()
+			.success())
+	};
+	set_old();
+	let (first, _) = fx.snapshot().await;
+	std::thread::sleep(std::time::Duration::from_millis(20));
+	std::fs::write(&path, "bbbb\n").unwrap();
+	set_old();
+	let (second, outcome) = fx.snapshot().await;
+	assert!(matches!(outcome, CommitOutcome::Committed(_)));
+	assert_ne!(first.record.digest, second.record.digest);
+	let c = change(&second.record, "same-size.txt").unwrap();
+	assert_eq!(
+		fx.object(c.entry.as_ref().unwrap().content.unwrap().id),
+		b"bbbb\n"
+	);
+}
+
+#[tokio::test]
+async fn an_epoch_advance_commits_even_when_nothing_changed() {
+	let mut fx = Fixture::new();
+	fx.write("a.txt", "a\n");
+	let (_, first) = fx.snapshot().await;
+	let CommitOutcome::Committed(first) = first else {
+		panic!("expected a commit");
+	};
+	let mut ctx = fx.context();
+	ctx.epoch = first.epoch + 1;
+	ctx.holder = "device-b".into();
+	let outcome = snapshot_once(&fx.entry, &fx.opts, &ctx, &mut fx.prior, &fx.store)
+		.await
+		.unwrap();
+	let CommitOutcome::Committed(claimed) = outcome else {
+		panic!("an epoch advance must reach the store");
+	};
+	assert_eq!(
+		(claimed.epoch, claimed.holder.as_str()),
+		(first.epoch + 1, "device-b")
+	);
+	let again = snapshot_once(&fx.entry, &fx.opts, &ctx, &mut fx.prior, &fx.store)
+		.await
+		.unwrap();
+	assert_eq!(again, CommitOutcome::Unchanged);
+}
+
+#[tokio::test]
+async fn a_cold_prior_keeps_the_history_chain() {
+	let mut fx = Fixture::new();
+	fx.write("a.txt", "a\n");
+	let ctx = fx.context();
+	let CommitOutcome::Committed(first) = snapshot_once(
+		&fx.entry,
+		&fx.opts,
+		&ctx,
+		&mut Default::default(),
+		&fx.store,
+	)
+	.await
+	.unwrap() else {
+		panic!("expected a commit");
+	};
+	let ctx = fx.context();
+	let unchanged = snapshot_once(
+		&fx.entry,
+		&fx.opts,
+		&ctx,
+		&mut Default::default(),
+		&fx.store,
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		unchanged,
+		CommitOutcome::Unchanged,
+		"a restart alone commits nothing"
+	);
+	fx.write("a.txt", "b\n");
+	let ctx = fx.context();
+	let CommitOutcome::Committed(second) = snapshot_once(
+		&fx.entry,
+		&fx.opts,
+		&ctx,
+		&mut Default::default(),
+		&fx.store,
+	)
+	.await
+	.unwrap() else {
+		panic!("expected a commit");
+	};
+	let record = WorktreeSnapshot::from_json(&fx.object(second.record)).unwrap();
+	assert_eq!(record.parent, Some(first.record));
+}
+
+#[tokio::test]
+async fn spooled_objects_count_against_the_total_budget() {
+	let mut fx = Fixture::new();
+	let mut noise = vec![0u8; 64 * 1024];
+	blake3::Hasher::new()
+		.update(b"seed")
+		.finalize_xof()
+		.fill(&mut noise);
+	fx.write_bytes("README.md", &noise);
+	fx.git(&["stash", "push", "-q"]);
+	fx.opts.limits.max_total_bytes = 1024;
+	let r = fx.capture().await.record;
+	assert!(r.stash_pack.is_none());
+	assert_eq!(r.stashes.len(), 1);
+	assert_eq!(
+		skipped(&r, "refs/stash").unwrap().reason,
+		SkipReason::UntrackedBudget
+	);
+	assert!(!r.complete);
+}

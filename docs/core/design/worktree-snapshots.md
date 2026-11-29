@@ -44,7 +44,10 @@ are empty by default.
 
 Limits bound one capture. The defaults are 512 MiB per file, 50,000
 untracked files, 10,000 untracked files under one top-level directory, 4 GiB
-of new content and a 2 GiB bundle, with 60 seconds per git command. A
+of new content and a 2 GiB bundle, with 60 seconds per git command. The
+content budget covers everything a capture uploads: files, staged blobs, the
+bundle and the stash pack. Staged blobs follow the same secret-name rule as
+the working file. A
 top-level directory over its limit, such as a `node_modules` that is not
 ignored, is dropped whole and reported once. Untracked paths are read as a
 stream, so memory stays bounded by the per-directory limit.
@@ -136,8 +139,17 @@ it requires bumping `RECORD_FORMAT`. Paths that are valid UTF-8 serialize as
 strings and any other bytes as `{"b64": ...}`, so every name round trips.
 
 `digest` hashes the record with the sequence number, epoch, parent, time,
-trigger and actor blanked. Two captures of the same state have the same
-digest, and `commit` then writes nothing.
+trigger and actor blanked. When a capture has the same digest as the head it
+follows and runs at the same epoch and holder, `commit` writes nothing. A new
+epoch or holder always commits, so a handoff moves authority even when no
+file changed. `snapshot_once` reads the stored head first and, when the
+in-memory state does not describe it, loads that head's record, so a restart
+keeps the parent chain and still skips an unchanged commit.
+
+A file's hash is reused across captures only when its size, inode, mtime and
+ctime all match and both times are more than two seconds older than the
+capture. If `HEAD` moves between reading status and building the bundle,
+capture fails with `ConcurrentChange` and commits nothing.
 
 `status` holds the `git status --porcelain=v2 --branch` output a restore
 should reproduce, with the flags in `status::RECORDED_STATUS_ARGS`. It lists
