@@ -67,14 +67,14 @@ export function mountSnippet(setup: MountSetup): AgentSetupSnippet {
 		}
 	} else {
 		hint =
-			'Run on the machine that mounts. The mount is read-only; an agent there writes with the write tools.';
+			'Run on the machine that mounts. The mount is read-only, and the endpoint refuses writes that come from another machine.';
 	}
 	return {
 		id: 'mount',
 		label: 'Mount',
 		hint,
-		text: `mkdir -p ${dir}\nsd mount ${setup.url} --token-file ${MOUNT_TOKEN_FILE} ${dir}`,
-		shell: `(umask 077; printf '%s' '${setup.token}' > ${MOUNT_TOKEN_FILE})`,
+		text: `mkdir -p ${dir}\nsd mount '${setup.url}' --token-file ${MOUNT_TOKEN_FILE} ${dir}`,
+		shell: `(umask 077; set -C; rm -f ${MOUNT_TOKEN_FILE}; printf '%s' '${setup.token}' > ${MOUNT_TOKEN_FILE})`,
 		shellHint:
 			'First, on the same machine, save the token to a file only you can read. Keep this line out of files you commit.',
 		shellFirst: true,
