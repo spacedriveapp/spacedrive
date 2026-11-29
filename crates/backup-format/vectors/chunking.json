@@ -1,0 +1,65 @@
+{
+  "cdc": {
+    "chunk_lengths": [
+      1114779,
+      2374507,
+      1251621,
+      1001601,
+      549071
+    ],
+    "input": {
+      "len": 6291579,
+      "seeded_label": "cdc input"
+    },
+    "input_blake3_hex": "816a96b4d867f547afcc1a19ab1c68547730569345c79d81eee3a59e94f60c80"
+  },
+  "fastcdc": "fastcdc crate v2020 algorithm, normalization level 1, default gear table (seed 0); provisional",
+  "fixed": {
+    "chunk_lengths": [
+      8388608,
+      8388608,
+      3
+    ],
+    "input": {
+      "len": 16777219,
+      "pattern": "i mod 251"
+    },
+    "size": 8388608
+  },
+  "plans": [
+    {
+      "chunking": {
+        "avg": 1048576,
+        "kind": "cdc",
+        "max": 4194304,
+        "min": 262144
+      },
+      "size": 0
+    },
+    {
+      "chunking": {
+        "avg": 1048576,
+        "kind": "cdc",
+        "max": 4194304,
+        "min": 262144
+      },
+      "size": 1
+    },
+    {
+      "chunking": {
+        "avg": 1048576,
+        "kind": "cdc",
+        "max": 4194304,
+        "min": 262144
+      },
+      "size": 67108864
+    },
+    {
+      "chunking": {
+        "kind": "fixed",
+        "size": 8388608
+      },
+      "size": 67108865
+    }
+  ]
+}

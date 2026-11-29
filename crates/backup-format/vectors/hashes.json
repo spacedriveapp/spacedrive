@@ -1,0 +1,44 @@
+{
+  "hashes": [
+    {
+      "candidate_hex": null,
+      "confirmed_hex": "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      "input": {
+        "len": 0,
+        "pattern": "i mod 251"
+      }
+    },
+    {
+      "candidate_hex": "df2026157ecbc573",
+      "confirmed_hex": "b43670a52d1af24abdac5d2c3ed19ff4e62b60a618e823ad555888b1b0b91cff",
+      "input": {
+        "len": 1000,
+        "pattern": "i mod 251"
+      }
+    },
+    {
+      "candidate_hex": "c66a52267c7e5ee9",
+      "confirmed_hex": "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085",
+      "input": {
+        "len": 102400,
+        "pattern": "i mod 251"
+      }
+    },
+    {
+      "candidate_hex": "17f74805066119da",
+      "confirmed_hex": "cd6e6909a2c0672dc92e3b29f057547558147345290589966fdd79341d76cd98",
+      "input": {
+        "len": 102401,
+        "pattern": "i mod 251"
+      }
+    },
+    {
+      "candidate_hex": "2fefe50c344849fb",
+      "confirmed_hex": "89541f1047f7a56806fe16efda4c2cdc45f141c838e413019f0124189fa55232",
+      "input": {
+        "len": 1048583,
+        "pattern": "i mod 251"
+      }
+    }
+  ]
+}

@@ -261,8 +261,16 @@ impl Timestamp {
 			return Err(FormatError::InvalidTimestamp);
 		}
 		let field = |from: usize, to: usize| text[from..to].parse::<u32>().unwrap_or(u32::MAX);
-		let in_range = (1..=12).contains(&field(5, 7))
-			&& (1..=31).contains(&field(8, 10))
+		let (year, month) = (field(0, 4), field(5, 7));
+		let leap = year % 4 == 0 && (year % 100 != 0 || year % 400 == 0);
+		let days = match month {
+			1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+			4 | 6 | 9 | 11 => 30,
+			2 if leap => 29,
+			2 => 28,
+			_ => 0,
+		};
+		let in_range = (1..=days).contains(&field(8, 10))
 			&& field(11, 13) < 24
 			&& field(14, 16) < 60
 			&& field(17, 19) < 61;
@@ -342,10 +350,15 @@ mod tests {
 	#[test]
 	fn timestamp_spelling() {
 		assert!(Timestamp::parse("2026-11-24T08:00:00.000Z").is_ok());
+		assert!(Timestamp::parse("2028-02-29T08:00:00.000Z").is_ok());
+		assert!(Timestamp::parse("2000-02-29T08:00:00.000Z").is_ok());
 		for bad in [
 			"2026-11-24T08:00:00Z",
 			"2026-11-24T08:00:00.000+00:00",
 			"2026-13-24T08:00:00.000Z",
+			"2026-02-31T08:00:00.000Z",
+			"2026-02-29T08:00:00.000Z",
+			"2100-02-29T08:00:00.000Z",
 			"2026-11-24 08:00:00.000Z",
 		] {
 			assert!(Timestamp::parse(bad).is_err(), "{bad}");

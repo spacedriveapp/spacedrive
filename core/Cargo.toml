@@ -374,7 +374,7 @@ path = "src/bin/daemon.rs"
 iroh-relay        = { version = "0.95.1", features = ["server"] }
 pretty_assertions = "1.4"
 rcgen             = "0.14"
-# The backup bucket suite names the objects it writes.
+# The backup suites cross-check hashes and name the objects they write.
 sd-backup-format  = { path = "../crates/backup-format" }
 # The endpoint TLS suite needs a client that trusts a test root over rustls.
 reqwest-rustls    = { package = "reqwest", version = "0.12", default-features = false, features = ["rustls-tls"] }

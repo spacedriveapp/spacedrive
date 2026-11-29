@@ -118,6 +118,13 @@ impl<R: Read> Iterator for FixedCutter<R> {
 		if self.done {
 			return None;
 		}
+		if self.size == 0 {
+			self.done = true;
+			return Some(Err(io::Error::new(
+				io::ErrorKind::InvalidInput,
+				"fixed chunk size is zero",
+			)));
+		}
 		let mut buf = Vec::with_capacity(self.size);
 		match (&mut self.reader)
 			.take(self.size as u64)
@@ -315,6 +322,13 @@ mod tests {
 		for chunking in [plan_chunking(0), Chunking::Fixed { size: FIXED_SIZE }] {
 			assert_eq!(cut(io::empty(), &chunking).count(), 0);
 		}
+	}
+
+	#[test]
+	fn zero_fixed_size_fails_once() {
+		let mut cuts = cut(&b"abc"[..], &Chunking::Fixed { size: 0 });
+		assert!(cuts.next().unwrap().is_err());
+		assert!(cuts.next().is_none());
 	}
 
 	#[test]

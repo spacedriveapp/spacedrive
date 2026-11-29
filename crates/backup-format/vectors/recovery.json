@@ -1,0 +1,36 @@
+{
+  "blobs": [
+    {
+      "entropy_label": "recovery incarnation 1",
+      "keyring_plaintext": "{\"epochs\":[{\"epoch\":1,\"key\":\"fGluq_ScMrFn-yFJMxiasQKSndhSTN8gOpyEH97x-Sc\"},{\"epoch\":2,\"key\":\"0Ur4pf9mVUDHn93TZl6wNVyzCU-TdwZBxic8xAYWwj8\"}],\"format\":1,\"kind\":\"keyring\"}",
+      "path": "recovery/1/NDcIGvUfOs6dHqRhfbmp3w",
+      "record": {
+        "blob": "sQfoOpTmDefTyd7pQ0SImbhzCnL151Sk2bE7zFgRqyJJMdrKvX96Tll9Wl8GIUFFdvYWc326cQhq2r_q-MQ_tSBH8ic6rIErR0CLJW2qeDYObPcBRyvfNvWSt24LVLBZ2MoT3wqYBR16px8MwJFN8eDe1b1-tFyWqLlAuy8-71qxhjRZHqAyow5PDsdrozDvDFksqnT-gXRC-ii0R5AmqEBjli5uMaLTNM9HbW1L6kAm6Fd3aiFtthTp3QvA_NtjC8OkMPbjrlTXiINZhQo-Jg",
+        "epochs": [
+          1,
+          2
+        ],
+        "incarnation": 1,
+        "recovery_key_id": "NDcIGvUfOs6dHqRhfbmp3w"
+      }
+    },
+    {
+      "entropy_label": "recovery incarnation 2",
+      "keyring_plaintext": "{\"epochs\":[{\"epoch\":1,\"key\":\"pVD9XEOeYn1Z6xzXMi6TVbpRfRTJOs5GOL2eZ2ebusU\"}],\"format\":1,\"kind\":\"keyring\"}",
+      "path": "recovery/2/NDcIGvUfOs6dHqRhfbmp3w",
+      "record": {
+        "blob": "JfH6z2j63TEbcQvNrLhUrmE1XelQtTIGR9OLxmfijs6X--3629rreXl6pIue2vCCsPYokfVr0_QhqtnQ2r77NtP2jjG5fLGY775cEN_3gQtGy8_8d8y7zE3SBmJHwLQCIISqbg9nPjwVm6zFcQVwtefrAXD4gFpPSdReE1y_IKKRHK3K6wgUnAPASWMdwOwS",
+        "epochs": [
+          1
+        ],
+        "incarnation": 2,
+        "recovery_key_id": "NDcIGvUfOs6dHqRhfbmp3w"
+      }
+    }
+  ],
+  "keyring_serialization": "provisional",
+  "phrase": "pizza basket olympic almost sorry fiscal spray frost retire vast dress nothing bag donor omit future other salute stable volume mansion disorder boat truck",
+  "recovery_key_hex": "a5a26669036cf6af34baebb7fe350acb611882a69af49d17db4f7ae8747ec637",
+  "recovery_key_id": "NDcIGvUfOs6dHqRhfbmp3w",
+  "recovery_key_label": "recovery key"
+}
