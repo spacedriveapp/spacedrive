@@ -180,7 +180,9 @@ impl<'w> Judge<'w> {
 		};
 		let Some(ph) = v.parent else {
 			let ok = v.number == 1
+				&& v.aad == 1
 				&& v.recovers.is_none()
+				&& v.repairs.is_none()
 				&& v.entry(v.author).map(|e| e.sign) == Some(v.signed_with)
 				&& unique_keys(&v.devices);
 			return if ok {
@@ -197,16 +199,89 @@ impl<'w> Judge<'w> {
 			Verdict::NoVerdict => return Verdict::NoVerdict,
 			Verdict::Fault(_) => return Verdict::Fault("parent is a chain fault"),
 		}
+		if v.aad != parent.number + 1 {
+			// It opens only under a number some other held valid version gives.
+			let opens_elsewhere = self
+				.world
+				.versions()
+				.any(|(x, xv)| x != h && xv.number + 1 == v.aad && self.is_valid(x));
+			return if opens_elsewhere {
+				Verdict::Fault("rule 6(b): opened under a number its parent does not give")
+			} else {
+				Verdict::NoVerdict
+			};
+		}
+		if v.recovers.is_some() && v.repairs.is_some() {
+			return Verdict::Fault("carries both recovers and repairs");
+		}
 		if v.recovers.is_some() {
 			return self.check_recovery(h, v);
 		}
 		if parent.entry(v.author).map(|e| e.sign) != Some(v.signed_with) {
 			return Verdict::Fault("rule 1: signer not listed in parent");
 		}
+		if let Some(target) = v.repairs {
+			return self.check_repair(v, ph, parent, target);
+		}
 		if v.number != parent.number + 1 {
 			return Verdict::Fault("rule 6: number");
 		}
 		self.rule5(v, parent, &self.line_removed(ph))
+	}
+
+	/// The repair's category against its own parent `vh` only: `Some(true)`
+	/// for (i), `Some(false)` for (ii), `None` when the target is a valid
+	/// child (the repair fails) and `Err` when there is no verdict yet.
+	pub fn repair_category(&self, vh: Hash, target: Hash) -> Result<Option<bool>, ()> {
+		if !self.world.held(target) {
+			return Err(());
+		}
+		let v = self.world.get(vh).ok_or(())?;
+		let Some(t) = self.world.get(target) else {
+			return Ok(Some(false));
+		};
+		if t.aad != v.number + 1 || t.parent != Some(vh) {
+			return Ok(Some(false));
+		}
+		match self.verdict(target) {
+			Verdict::Valid => Ok(None),
+			Verdict::Fault(_) => Ok(Some(true)),
+			Verdict::NoVerdict => Err(()),
+		}
+	}
+
+	fn check_repair(&self, r: &Version, vh: Hash, v: &Version, target: Hash) -> Verdict {
+		let cat = match self.repair_category(vh, target) {
+			Err(()) => return Verdict::NoVerdict,
+			Ok(None) => return Verdict::Fault("repair: target is a valid child of its parent"),
+			Ok(Some(c)) => c,
+		};
+		let n_pos = if cat { v.number + 1 } else { v.number };
+		if r.number != v.number.max(n_pos) + 1 {
+			return Verdict::Fault("repair: number");
+		}
+		let attributed = if cat {
+			let key = self.world.get(target).unwrap().signed_with;
+			v.devices.iter().find(|e| e.sign == key).map(|e| e.id)
+		} else {
+			None
+		};
+		let expected: Vec<Entry> = v
+			.devices
+			.iter()
+			.filter(|e| Some(e.id) != attributed)
+			.copied()
+			.collect();
+		if r.devices != expected {
+			return Verdict::Fault("repair: removes other than the attributed device");
+		}
+		if attributed == Some(r.author) {
+			return Verdict::Fault("repair: signed by the attributed device");
+		}
+		if attributed.is_some() && r.root_basis.is_none() {
+			return Verdict::Fault("repair: case A without root_basis");
+		}
+		self.rule5(r, v, &self.line_removed(vh))
 	}
 
 	fn rule5(&self, v: &Version, parent: &Version, removed: &Removed) -> Verdict {

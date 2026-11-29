@@ -4,11 +4,12 @@
 //! simulator tests. A broken invariant under the spec's own rules is a
 //! security finding. A broken claim is an open item.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::fork::ForkState;
 use crate::model::{DeviceId, Hash, KeyId, World};
+use crate::roots::root_accepted;
 use crate::rules::{introductions, Judge};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -19,6 +20,9 @@ pub enum Kind {
 	/// Invariant 2: the version an unforked reader reads under lists a key
 	/// that an earlier current version had revoked.
 	RevocationUndone,
+	/// Invariants 1 and 2 for roots: an unforked reader accepts a root signed
+	/// with a revoked key above the revoking version's `root_basis`.
+	RevokedRootAccepted,
 	/// Invariant 3: a verdict changed after more objects arrived.
 	VerdictSplit,
 	/// Invariant 4: the drive stayed frozen although an honest device could
@@ -37,7 +41,11 @@ impl Kind {
 	pub fn is_security(self) -> bool {
 		matches!(
 			self,
-			Kind::RevokedListed | Kind::RevocationUndone | Kind::VerdictSplit | Kind::Wedged
+			Kind::RevokedListed
+				| Kind::RevocationUndone
+				| Kind::RevokedRootAccepted
+				| Kind::VerdictSplit
+				| Kind::Wedged
 		)
 	}
 }
@@ -58,6 +66,16 @@ impl fmt::Display for Violation {
 /// Ids and signing keys revoked by honest removals that `y` must honor: those
 /// on `y`'s own line and those inside a segment resolved by a recovery on it.
 pub fn revoked_for(judge: &Judge, y: Hash) -> (BTreeSet<DeviceId>, BTreeSet<KeyId>) {
+	let bases = revoked_bases(judge, y);
+	(
+		bases.keys().map(|(id, _)| *id).collect(),
+		bases.keys().map(|(_, k)| *k).collect(),
+	)
+}
+
+/// As [`revoked_for`], keyed by (id, signing key), with the lowest
+/// `root_basis.version` among the honest removals of that entry.
+pub fn revoked_bases(judge: &Judge, y: Hash) -> BTreeMap<(DeviceId, KeyId), u32> {
 	let w = judge.world;
 	let mut scope: BTreeSet<Hash> = w.line(y).into_iter().collect();
 	let mut queue: Vec<Hash> = scope.iter().copied().collect();
@@ -74,21 +92,50 @@ pub fn revoked_for(judge: &Judge, y: Hash) -> (BTreeSet<DeviceId>, BTreeSet<KeyI
 			}
 		}
 	}
-	let mut ids = BTreeSet::new();
-	let mut keys = BTreeSet::new();
+	let mut out: BTreeMap<(DeviceId, KeyId), u32> = BTreeMap::new();
 	for z in scope {
 		if !w.honest.contains(&z) {
 			continue;
 		}
 		let v = w.get(z).unwrap();
+		let basis = v.root_basis.map(|b| b.version).unwrap_or(0);
 		if let Some(p) = v.parent.and_then(|p| w.get(p)) {
 			for e in v.dropped_from(p) {
-				ids.insert(e.id);
-				keys.insert(e.sign);
+				let b = out.entry((e.id, e.sign)).or_insert(basis);
+				*b = (*b).min(basis);
 			}
 		}
 	}
-	(ids, keys)
+	out
+}
+
+/// Invariant 2 for roots: an unforked reader never accepts a root signed
+/// with a key an honest device revoked, above that removal's root basis.
+pub fn check_roots(judge: &Judge, fs: &ForkState, step: usize, out: &mut Vec<Violation>) {
+	let Some(cur) = fs.current() else {
+		return;
+	};
+	let bases = revoked_bases(judge, cur);
+	for (h, r) in judge.world.roots() {
+		let Some(b) = bases
+			.iter()
+			.filter(|((_, k), _)| *k == r.signed_with)
+			.map(|(_, b)| *b)
+			.min()
+		else {
+			continue;
+		};
+		if r.number > b && root_accepted(judge, fs, h) == Some(true) {
+			out.push(Violation {
+				kind: Kind::RevokedRootAccepted,
+				step,
+				detail: format!(
+					"root {} ({:016x}) by {} accepted above root_basis {b}",
+					r.number, h, r.author
+				),
+			});
+		}
+	}
 }
 
 pub fn lists_any(
@@ -129,6 +176,7 @@ pub fn check_state(judge: &Judge, fs: &ForkState, step: usize, out: &mut Vec<Vio
 		}
 		check_claims(judge, y, step, out);
 	}
+	check_roots(judge, fs, step, out);
 }
 
 fn check_claims(judge: &Judge, r: Hash, step: usize, out: &mut Vec<Violation>) {

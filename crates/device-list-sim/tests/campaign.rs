@@ -62,7 +62,7 @@ fn o1_closure_bound_counterexample() {
 /// Revocation undone with every signer honest (see recovery_membership.rs).
 #[test]
 fn nested_recovery_relist_counterexample() {
-	let s = "h2m1;A0.0;R0.0.2;A1.2;A1.1;S0.1;S0.2";
+	let s = "h2m1;A0.0;R0.0.2;A1.2;A1.1;S0.2;S0.2";
 	for rules in [Rules::REV13_LITERAL, Rules::REV13_SEGMENT] {
 		let out = run(rules, s);
 		assert!(

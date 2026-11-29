@@ -36,6 +36,15 @@ pub fn shrink(rules: Rules, sc: &Scenario, kind: Kind) -> Scenario {
 				}
 			}
 		}
+		if best.hosted {
+			let cand = Scenario {
+				hosted: false,
+				..best.clone()
+			};
+			if fails(rules, &cand, kind) {
+				best = cand;
+			}
+		}
 		for (h, m) in [
 			(best.honest.saturating_sub(1), best.hostile),
 			(best.honest, best.hostile.saturating_sub(1)),
@@ -46,6 +55,7 @@ pub fn shrink(rules: Rules, sc: &Scenario, kind: Kind) -> Scenario {
 			let cand = Scenario {
 				honest: h,
 				hostile: m,
+				hosted: best.hosted,
 				ops: best.ops.clone(),
 			};
 			if fails(rules, &cand, kind) {
@@ -183,6 +193,39 @@ fn smaller(op: &Op) -> Vec<Op> {
 					.map(|pref| Op::Resolve { w: *w, pref }),
 			);
 		}
+		Op::HonestRoot { w } => out.extend(lower(*w).into_iter().map(|w| Op::HonestRoot { w })),
+		Op::HostileRoot { k, c } => {
+			out.extend(lower(*k).into_iter().map(|k| Op::HostileRoot { k, c: *c }));
+			out.extend(lower(*c).into_iter().map(|c| Op::HostileRoot { k: *k, c }));
+		}
+		Op::Garbage { aid } => out.extend(lower(*aid).into_iter().map(|aid| Op::Garbage { aid })),
+		Op::Fault { k, p, kind } => {
+			for (k2, p2, kind2) in lower3(*k, *p, *kind) {
+				out.push(Op::Fault {
+					k: k2,
+					p: p2,
+					kind: kind2,
+				});
+			}
+		}
+		Op::HostileRepair { k, p, t } => {
+			for (k2, p2, t2) in lower3(*k, *p, *t) {
+				out.push(Op::HostileRepair {
+					k: k2,
+					p: p2,
+					t: t2,
+				});
+			}
+		}
+		Op::Repair { w } => out.extend(lower(*w).into_iter().map(|w| Op::Repair { w })),
+		Op::Serve { i } => out.extend(lower(*i).into_iter().map(|i| Op::Serve { i })),
 	}
+	out
+}
+
+fn lower3(a: u8, b: u8, c: u8) -> Vec<(u8, u8, u8)> {
+	let mut out: Vec<(u8, u8, u8)> = lower(a).into_iter().map(|x| (x, b, c)).collect();
+	out.extend(lower(b).into_iter().map(|x| (a, x, c)));
+	out.extend(lower(c).into_iter().map(|x| (a, b, x)));
 	out
 }
