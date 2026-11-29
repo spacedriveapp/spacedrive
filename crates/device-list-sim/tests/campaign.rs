@@ -1,3 +1,5 @@
+//! # Campaign tests
+//!
 //! Randomized runs and pinned shrunk scenarios. Each pinned string is the
 //! shrinker's output for a failure the campaign found; replay one with
 //! `cargo run -p sd-device-list-sim --bin dlsim -- replay <rules> <scenario>`.

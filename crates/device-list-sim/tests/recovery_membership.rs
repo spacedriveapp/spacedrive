@@ -1,4 +1,6 @@
-//! Recovery membership: the O-1 closure shape and the re-list shapes the
+//! # Recovery membership tests
+//!
+//! The O-1 closure shape and the re-list shapes the
 //! simulator found. Device 0 is D, 1 is E or F, and higher ids are added.
 
 use sd_device_list_sim::fork::ForkState;

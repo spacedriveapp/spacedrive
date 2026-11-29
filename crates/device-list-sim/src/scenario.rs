@@ -657,8 +657,11 @@ impl Sim {
 	/// is unforked or nobody honest can sign.
 	pub fn settle(&mut self, step: usize) -> Settled {
 		let start = self.clone();
-		for _ in 0..32 {
-			if !self.state().forked() {
+		// With the attacker silenced, each valid recovery replaces two tips by
+		// one; stop when a round makes no progress.
+		loop {
+			let tips = self.state().tips.len();
+			if tips <= 1 {
 				return Settled::Unforked;
 			}
 			let writers: Vec<DeviceId> = self.honest.iter().copied().collect();
@@ -666,6 +669,9 @@ impl Sim {
 				break;
 			}
 			self.check(step);
+			if self.state().tips.len() >= tips {
+				break;
+			}
 		}
 		let fs = self.state();
 		if !fs.forked() {

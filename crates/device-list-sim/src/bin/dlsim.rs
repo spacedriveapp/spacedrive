@@ -1,27 +1,40 @@
-//! Command line runner.
+//! # dlsim
 //!
-//! `dlsim campaign [runs] [first_seed] [i,j,..]` runs every rule set (or the listed ones) and prints the
-//! shrunk failures. `dlsim replay <rules> <scenario>` replays one scenario
-//! and prints its trace; `<rules>` is an index into `Rules::all()`.
+//! Command line runner for the simulator. `dlsim campaign [runs] [first_seed]
+//! [i,j,..]` runs every rule set, or the listed indices into `Rules::all()`,
+//! and logs each failure kind with its shrunk scenario. `dlsim replay <rules>
+//! <scenario>` replays one scenario under `Rules::all()[rules]` and logs its
+//! trace. Output goes through `tracing` at info level, without timestamps,
+//! so a shrunk scenario can be copied straight from the log.
+//!
+//! ```text
+//! dlsim replay 0 "h2m1;A0.0;R0.0.2;A1.2;A1.1;S0.1;S0.2"
+//! ```
 
 use sd_device_list_sim::campaign;
 use sd_device_list_sim::{Rules, Scenario, Sim};
+use tracing::{error, info};
 
 fn main() {
+	tracing_subscriber::fmt()
+		.without_time()
+		.with_target(false)
+		.with_level(false)
+		.init();
 	let args: Vec<String> = std::env::args().skip(1).collect();
 	match args.first().map(String::as_str) {
 		Some("replay") if args.len() == 3 => {
 			let rules = Rules::all()[args[1].parse::<usize>().expect("rules index")];
 			let sc: Scenario = args[2].parse().expect("scenario");
 			let out = Sim::run(rules, &sc);
-			println!("rules: {}", rules.label());
+			info!("rules: {}", rules.label());
 			for line in &out.log {
-				println!("  {line}");
+				info!("  {line}");
 			}
 			for v in &out.violations {
-				println!("  ! {v}");
+				info!("  ! {v}");
 			}
-			println!("settled: {:?}", out.settled);
+			info!("settled: {:?}", out.settled);
 		}
 		Some("campaign") => {
 			let runs = args.get(1).and_then(|a| a.parse().ok()).unwrap_or(2000);
@@ -35,7 +48,7 @@ fn main() {
 					continue;
 				}
 				let r = campaign::run(rules, first, runs);
-				println!(
+				info!(
 					"[{i}] {}: {} runs, {} unforked, {} no honest signer, {} dead end",
 					rules.label(),
 					r.runs,
@@ -44,13 +57,13 @@ fn main() {
 					r.dead_end
 				);
 				for (kind, f) in &r.found {
-					println!("    {kind:?} x{} (seed {}): {}", f.count, f.seed, f.shrunk);
-					println!("        {}", f.detail);
+					info!("    {kind:?} x{} (seed {}): {}", f.count, f.seed, f.shrunk);
+					info!("        {}", f.detail);
 				}
 			}
 		}
 		_ => {
-			eprintln!("usage: dlsim campaign [runs] [first_seed] | dlsim replay <rules> <scenario>")
+			error!("usage: dlsim campaign [runs] [first_seed] | dlsim replay <rules> <scenario>")
 		}
 	}
 }

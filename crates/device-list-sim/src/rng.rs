@@ -1,4 +1,14 @@
-//! SplitMix64. Small, fast and stable, so a seed means the same run forever.
+//! # Seeded randomness
+//!
+//! SplitMix64. It is small, fast and stable across Rust releases, so a seed
+//! means the same scenario forever.
+//!
+//! ```rust
+//! use sd_device_list_sim::rng::Rng;
+//!
+//! let (mut a, mut b) = (Rng::new(7), Rng::new(7));
+//! assert_eq!(a.next_u64(), b.next_u64());
+//! ```
 
 #[derive(Clone, Debug)]
 pub struct Rng(u64);
