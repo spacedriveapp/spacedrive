@@ -614,6 +614,7 @@ impl MountFs for RemoteFs {
 			return scratch::create(path, &local, self.valid_for).await;
 		}
 		self.writes()?;
+		self.scratch_free(path)?;
 		self.write_create(path).await
 	}
 
@@ -624,6 +625,7 @@ impl MountFs for RemoteFs {
 			return Ok(());
 		}
 		self.writes()?;
+		self.scratch_free(path)?;
 		self.write_open(path, truncate).await
 	}
 
@@ -737,6 +739,19 @@ impl RemoteFs {
 
 	fn scratch_bound(&self, path: &Path) -> Option<PathBuf> {
 		self.scratch.get()?.bound(path)
+	}
+
+	/// Handles reach the mount by path alone, so a node file cannot be
+	/// opened for writing while a handle from before the cutover still writes
+	/// the scratch file of the same name.
+	fn scratch_free(&self, path: &Path) -> Result<(), MountError> {
+		if self.scratch.get().is_some_and(|scratch| scratch.held(path)) {
+			return Err(MountError::Stale(format!(
+				"{} is still open as a scratch file; close it before writing the node's",
+				path.display()
+			)));
+		}
+		Ok(())
 	}
 
 	fn scratch_opened(&self, path: &Path) {

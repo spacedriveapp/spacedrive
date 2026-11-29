@@ -979,6 +979,10 @@ async fn a_mount_sets_modes_and_keeps_scratch_local() -> anyhow::Result<()> {
 	assert_eq!(fs.stat(Path::new("target/result.txt")).await?.size, 4);
 	let listed = fs.list(Path::new("target")).await?;
 	assert!(listed.iter().any(|entry| entry.name == "result.txt"));
+	assert!(
+		matches!(fs.open_write(held, false).await, Err(MountError::Stale(_))),
+		"the node's file cannot be opened while the scratch handle is open"
+	);
 	fs.write(held, 0, b"local output").await?;
 	fs.flush(held).await?;
 	fs.release(held).await?;
@@ -986,6 +990,8 @@ async fn a_mount_sets_modes_and_keeps_scratch_local() -> anyhow::Result<()> {
 		std::fs::read_to_string(shared.join("target/result.txt"))?,
 		"node"
 	);
+	fs.open_write(held, false).await?;
+	fs.release(held).await?;
 
 	fs.close().await;
 	harness.shutdown().await?;

@@ -135,9 +135,13 @@ impl Scratch {
 	/// or one a handle still holds open from before its root stopped being
 	/// scratch.
 	pub(super) fn bound(&self, path: &Path) -> Option<PathBuf> {
-		let held = self.open.lock().is_ok_and(|open| open.contains_key(path));
 		self.local(path)
-			.or_else(|| held.then(|| self.dir.join(path)))
+			.or_else(|| self.held(path).then(|| self.dir.join(path)))
+	}
+
+	/// Whether a handle still has the local file at `path` open for writing.
+	pub(super) fn held(&self, path: &Path) -> bool {
+		self.open.lock().is_ok_and(|open| open.contains_key(path))
 	}
 
 	pub(super) fn roots(&self) -> &[PathBuf] {
