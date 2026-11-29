@@ -12430,6 +12430,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "sd-device-list-sim"
+version = "0.1.0"
+
+[[package]]
 name = "sd-extension-ui"
 version = "0.1.0"
 dependencies = [
