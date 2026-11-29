@@ -11,12 +11,16 @@ use std::path::{Path, PathBuf};
 
 use helpers::*;
 use sd_core::{
-	infra::{api::Caller, daemon::rpc::execute_json_operation_with_context, event::Event},
+	infra::{
+		api::Caller, daemon::rpc::execute_json_operation_with_context,
+		db::entities::consent_prompt, event::Event,
+	},
 	ops::clients::{
 		gate::{self, RootRequest},
 		ClientIdentity, ConsentError, RootMode, MAX_OPEN_PROMPTS,
 	},
 };
+use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 use serde_json::{json, Value};
 use uuid::Uuid;
 
@@ -224,6 +228,29 @@ async fn roots_need_the_owners_consent_one_by_one() -> anyhow::Result<()> {
 		owner.check(&partial, &[(x.as_path(), RootMode::Read, false)]).await,
 		Err(ConsentError::Denied { path }) if path == text(&x)
 	));
+
+	// After the backoff the same request gets a fresh prompt, not the one
+	// whose denial is final.
+	let row = consent_prompt::Entity::find()
+		.filter(consent_prompt::Column::Uuid.eq(pair))
+		.one(harness.library.db().conn())
+		.await?
+		.expect("prompt row");
+	let mut aged: consent_prompt::ActiveModel = row.into();
+	aged.decided_at = Set(Some(chrono::Utc::now() - chrono::Duration::minutes(2)));
+	aged.update(harness.library.db().conn()).await?;
+	let again = required(
+		owner
+			.check(
+				&partial,
+				&[
+					(x.as_path(), RootMode::Read, false),
+					(y.as_path(), RootMode::Read, false),
+				],
+			)
+			.await,
+	);
+	assert_ne!(again, pair);
 
 	// Read does not cover read-write; Cloud needs its own approval.
 	let read_only = required(owner.check(&client, &[(&a, RootMode::Read, false)]).await);

@@ -132,7 +132,12 @@ pub async fn check(
 		.collect();
 	let same = |prompt: &&&consent_prompt::Model| {
 		let asked = store::roots_of(prompt);
-		asked.len() == missing.len()
+		// A denial is final, so a prompt holding one can never answer this
+		// request again; once the backoff ends the client gets a fresh one.
+		!asked
+			.iter()
+			.any(|root| root.verdict == Some(Verdict::Denied))
+			&& asked.len() == missing.len()
 			&& missing.iter().all(|m| {
 				asked
 					.iter()
