@@ -797,7 +797,11 @@ fn verify_chunking(_: &Fixture, v: &Value) -> Result<(), String> {
 		return Err("cdc cut points differ".into());
 	}
 	let fixed = &v["fixed"];
-	let size = fixed["size"].as_u64().ok_or("fixed size")? as u32;
+	let size =
+		u32::try_from(fixed["size"].as_u64().ok_or("fixed size")?).map_err(|e| e.to_string())?;
+	Chunking::Fixed { size }
+		.validate()
+		.map_err(|e| e.to_string())?;
 	let data = pattern(fixed["input"]["len"].as_u64().ok_or("fixed len")? as usize);
 	let cuts: Vec<Value> = chunk::cut(data.as_slice(), &Chunking::Fixed { size })
 		.map(|c| c.map(|c| json!(c.len())))
