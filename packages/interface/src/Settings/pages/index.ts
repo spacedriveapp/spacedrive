@@ -5,5 +5,6 @@ export { IndexerSettings } from './IndexerSettings';
 export { ServicesSettings } from './ServicesSettings';
 export { ModelsSettings } from './ModelsSettings';
 export { PrivacySettings } from './PrivacySettings';
+export { ConnectedAppsSettings } from './ConnectedAppsSettings';
 export { AdvancedSettings } from './AdvancedSettings';
 export { AboutSettings } from './AboutSettings';

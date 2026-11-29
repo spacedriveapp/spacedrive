@@ -3,6 +3,7 @@ import {ReactQueryDevtools} from '@tanstack/react-query-devtools';
 import {useEffect, useRef, useState} from 'react';
 import {RouterProvider} from 'react-router-dom';
 import {DndProvider} from './components/DndProvider';
+import {ClientConsentWatcher} from './components/modals/ClientConsentModal';
 import {DaemonDisconnectedOverlay} from './components/overlays/DaemonDisconnectedOverlay';
 import {DaemonStartupOverlay} from './components/overlays/DaemonStartupOverlay';
 import {
@@ -125,6 +126,7 @@ function ShellWithDaemonCheck() {
 						<ShellWithTabs />
 					</TabManagerProvider>
 					<Dialogs />
+					<ClientConsentWatcher />
 					<Toaster />
 					<UpdatePrompt />
 					<ReactQueryDevtools
@@ -166,6 +168,7 @@ export function Shell({client}: ShellProps) {
 								<ShellWithTabs />
 							</TabManagerProvider>
 							<Dialogs />
+							<ClientConsentWatcher />
 							<Toaster />
 							<ReactQueryDevtools
 								initialIsOpen={false}
