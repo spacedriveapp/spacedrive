@@ -9,15 +9,20 @@
 //! undoable, and it lists beside what the node has.
 //!
 //! A scratch directory never hides tracked files. The mount refuses one the
-//! node already has, and if the node gains a path of the same name later, its
-//! listing shows the node's. Protected names are refused inside a scratch
-//! directory too, so it is no way around the rules for `.env` or
-//! `AGENTS.md`.
+//! node already has, and once the mount sees the node gain a path at or under
+//! one, that directory stops being scratch for the rest of the mount: the
+//! node's files show and writes go to the node. What was in the local
+//! directory stays on disk under the cache. Protected names are refused
+//! inside a scratch directory too, so it is no way around the rules for
+//! `.env` or `AGENTS.md`.
 
+use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+use tracing::warn;
 
 use crate::ops::grants::protect::Protection;
 use crate::service::mounts::provider::{ByteTarget, LocalProvider};
@@ -29,6 +34,8 @@ pub(super) struct Scratch {
 	roots: Vec<PathBuf>,
 	/// Holds each root at its mount-relative path.
 	dir: PathBuf,
+	/// Roots the node turned out to have, which are no longer scratch.
+	tracked: Mutex<HashSet<PathBuf>>,
 }
 
 impl Scratch {
@@ -65,7 +72,37 @@ impl Scratch {
 		Ok(Self {
 			roots: checked,
 			dir,
+			tracked: Mutex::default(),
 		})
+	}
+
+	fn active(&self) -> impl Iterator<Item = &PathBuf> {
+		let tracked = self
+			.tracked
+			.lock()
+			.map(|tracked| tracked.clone())
+			.unwrap_or_default();
+		self.roots
+			.iter()
+			.filter(move |root| !tracked.contains(*root))
+	}
+
+	/// The scratch root at or above `path`, while it is still scratch.
+	pub(super) fn root_of(&self, path: &Path) -> Option<PathBuf> {
+		self.active().find(|root| path.starts_with(root)).cloned()
+	}
+
+	/// Stop treating `root` as scratch, because the node has a path there.
+	/// Answers whether this call changed anything.
+	pub(super) fn track(&self, root: &Path) -> bool {
+		let newly = self
+			.tracked
+			.lock()
+			.is_ok_and(|mut tracked| tracked.insert(root.to_path_buf()));
+		if newly {
+			warn!(root = %root.display(), "the node now has this path, so it is no longer a scratch directory; its local files stay in the cache");
+		}
+		newly
 	}
 
 	pub(super) fn roots(&self) -> &[PathBuf] {
@@ -74,16 +111,14 @@ impl Scratch {
 
 	/// Where `path` lives on this machine, when it is at or under a root.
 	pub(super) fn local(&self, path: &Path) -> Option<PathBuf> {
-		self.roots
-			.iter()
-			.any(|root| path.starts_with(root))
-			.then(|| self.dir.join(path))
+		self.root_of(path).map(|_| self.dir.join(path))
 	}
 
 	/// The roots directly inside `dir` that exist on this machine now.
 	pub(super) async fn children_of(&self, dir: &Path) -> Vec<OsString> {
 		let mut names = Vec::new();
-		for root in &self.roots {
+		let active: Vec<PathBuf> = self.active().cloned().collect();
+		for root in &active {
 			if root.parent() != Some(dir) {
 				continue;
 			}

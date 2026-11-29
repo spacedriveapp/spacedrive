@@ -45,7 +45,7 @@ use std::time::{Duration, Instant, SystemTime};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use tokio::sync::{broadcast, watch};
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::infra::source_dirs::SourceDirs;
@@ -370,6 +370,7 @@ impl RemoteFs {
 				PathBuf::new()
 			}
 			Change::Path(path) => {
+				self.scratch_tracked(&path);
 				if let Ok(mut attrs) = self.attrs.lock() {
 					attrs.remove(&path);
 					if let Some(parent) = path.parent() {
@@ -379,6 +380,7 @@ impl RemoteFs {
 				path
 			}
 			Change::Subtree(path) => {
+				self.scratch_tracked(&path);
 				if let Ok(mut attrs) = self.attrs.lock() {
 					attrs.retain(|cached, _| !cached.starts_with(&path));
 					if let Some(parent) = path.parent() {
@@ -520,7 +522,23 @@ fn attr(node: &RemoteNode, valid_for: Duration) -> Option<NodeAttr> {
 impl MountFs for RemoteFs {
 	async fn stat(&self, path: &Path) -> Result<NodeAttr, MountError> {
 		if let Some(local) = self.scratch_of(path) {
-			return scratch::stat(&local, self.valid_for).await;
+			// Every path under a root is reached through the root, so asking
+			// the node about the root alone catches one it gained since.
+			let is_root = self
+				.scratch
+				.get()
+				.and_then(|scratch| scratch.root_of(path))
+				.is_some_and(|root| root == path);
+			let tracked = is_root
+				&& match self.checked(self.transport.stat(&wire_path(path)?).await) {
+					Ok(node) => node.kind.is_some(),
+					Err(MountError::NotFound) => false,
+					Err(err) => return Err(err),
+				};
+			if !tracked {
+				return scratch::stat(&local, self.valid_for).await;
+			}
+			self.scratch_tracked(path);
 		}
 		if let Some(attr) = self.staged_stat(path).await {
 			return self.checked(Ok(attr));
@@ -551,7 +569,7 @@ impl MountFs for RemoteFs {
 			for name in scratch.children_of(path).await {
 				// A path the node has is tracked, and the node's is shown.
 				if entries.iter().any(|entry| entry.name == name) {
-					debug!(path = %path.join(&name).display(), "the node has a path named like a scratch directory; showing the node's");
+					self.scratch_tracked(&path.join(&name));
 					continue;
 				}
 				entries.push(DirEntry {
@@ -709,6 +727,24 @@ impl RemoteFs {
 
 	fn scratch_of(&self, path: &Path) -> Option<PathBuf> {
 		self.scratch.get()?.local(path)
+	}
+
+	/// The node has a path at or under the scratch root above `path`: from
+	/// now on the node's files show there, and the kernel is told to forget
+	/// what it cached of the local ones.
+	fn scratch_tracked(&self, path: &Path) {
+		let Some(scratch) = self.scratch.get() else {
+			return;
+		};
+		let Some(root) = scratch.root_of(path) else {
+			return;
+		};
+		if scratch.track(&root) {
+			if let Ok(mut attrs) = self.attrs.lock() {
+				attrs.retain(|cached, _| !cached.starts_with(&root));
+			}
+			let _ = self.changes.send(root);
+		}
 	}
 
 	/// Refuse a write before it reaches the node when the node takes none.

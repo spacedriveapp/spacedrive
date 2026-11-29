@@ -457,40 +457,27 @@ pub(super) async fn move_path(
 		.chain(conflict_names(&wanted, is_dir))
 		.take(CONFLICT_ATTEMPTS);
 
-	let mut effects = Vec::new();
-	if let Some(replace) = &replace {
-		let target = object(&to, &to.url, turn.cancel()).await?;
-		check(replace, &target.state)?;
-		if is_dir || target.state.kind != Some(PathKind::File) {
-			return Err(WriteError::Invalid(format!(
-				"only a file replaces a file; {} cannot replace {}",
-				current.state.path, target.state.path
-			)));
-		}
-		let Some(replaced) = files_bucket::object(backend, &to.url.key)
-			.await
-			.map_err(io)?
-			.filter(|replaced| Some(&replaced.etag) == target.etag.as_ref())
-		else {
-			return Err(stale(state(&to, turn.cancel()).await?));
-		};
-		turn.proceed()?;
-		match files_bucket::trash(backend, &replaced, id).await {
-			Ok(copy) => effects.push(trashed(&to.url, &replaced, &copy)),
-			Err(Refusal::Changed) => return Err(stale(state(&to, turn.cancel()).await?)),
-			Err(Refusal::Kept(_)) => {
-				return Err(WriteError::Partial {
-					message: format!(
-						"stale: {} changed while it was being replaced, so it is left as it is, and a copy is kept in the bucket at {}",
-						target.state.path,
-						files_bucket::trash_key(id, &replaced.key)
-					),
-					undo: None,
-				})
+	let replacing = match &replace {
+		Some(replace) => {
+			let target = object(&to, &to.url, turn.cancel()).await?;
+			check(replace, &target.state)?;
+			if is_dir || target.state.kind != Some(PathKind::File) {
+				return Err(WriteError::Invalid(format!(
+					"only a file replaces a file; {} cannot replace {}",
+					current.state.path, target.state.path
+				)));
 			}
-			Err(refusal) => return Err(failed(&to, refusal)),
+			let Some(replaced) = files_bucket::object(backend, &to.url.key)
+				.await
+				.map_err(io)?
+				.filter(|replaced| Some(&replaced.etag) == target.etag.as_ref())
+			else {
+				return Err(stale(state(&to, turn.cancel()).await?));
+			};
+			Some((target.state, replaced))
 		}
-	}
+		None => None,
+	};
 
 	if !is_dir {
 		let Some(source) = files_bucket::object(backend, &from.url.key)
@@ -498,60 +485,79 @@ pub(super) async fn move_path(
 			.map_err(io)?
 			.filter(|source| Some(&source.etag) == current.etag.as_ref())
 		else {
-			let undo = journal(context, library, Some(grant), id, &effects).await;
-			return Err(after_replace(
-				stale(state(&from, turn.cancel()).await?),
-				undo,
-			));
+			return Err(stale(state(&from, turn.cancel()).await?));
 		};
-		for candidate in candidates {
+		let mut effects = Vec::new();
+		if let Some((target, replaced)) = replacing {
 			turn.proceed()?;
-			let Some(url) = BucketUrl::parse(&candidate) else {
-				continue;
-			};
-			if files_bucket::occupied(backend, &url).await.map_err(io)? {
-				continue;
-			}
-			match files_bucket::relocate(backend, &source, &url.key).await {
-				Ok(copy) => {
-					effects.push(Effect::Moved {
-						from: from.url.path(),
-						to: url.path(),
-						subject: Some(copy.subject()),
-					});
-					let undo = journal(context, library, Some(grant), id, &effects).await;
-					return moved(&to, url, undo, turn).await;
+			match files_bucket::trash(backend, &replaced, id).await {
+				Ok(copy) => effects.push(trashed(&to.url, &replaced, &copy)),
+				Err(Refusal::Changed) => return Err(stale(state(&to, turn.cancel()).await?)),
+				Err(Refusal::Kept(_)) => {
+					return Err(WriteError::Partial {
+						message: format!(
+							"stale: {} changed while it was being replaced, so it is left as it is, and a copy is kept in the bucket at {}",
+							target.path,
+							files_bucket::trash_key(id, &replaced.key)
+						),
+						undo: None,
+					})
 				}
-				Err(Refusal::Taken) => continue,
-				Err(Refusal::Changed) => {
-					let undo = journal(context, library, Some(grant), id, &effects).await;
-					return Err(after_replace(
-						stale(state(&from, turn.cancel()).await?),
-						undo,
-					));
-				}
-				Err(Refusal::Kept(copy)) => {
-					effects.push(Effect::Created {
-						path: url.path(),
-						subject: copy.map(|copy| copy.subject()),
-					});
-					let undo = journal(context, library, Some(grant), id, &effects).await;
-					return Err(kept(&from, &url, undo));
-				}
-				Err(refusal) => {
-					let undo = journal(context, library, Some(grant), id, &effects).await;
-					return Err(after_replace(failed(&from, refusal), undo));
-				}
+				Err(refusal) => return Err(failed(&to, refusal)),
 			}
 		}
-		let undo = journal(context, library, Some(grant), id, &effects).await;
-		return Err(after_replace(
-			WriteError::Io(format!(
+		// Every exit from here on journals what landed, the replaced
+		// object's trashing included, so undo can bring it back.
+		let landed = async {
+			for candidate in candidates {
+				turn.proceed().map_err(MoveFailed::Refused)?;
+				let Some(url) = BucketUrl::parse(&candidate) else {
+					continue;
+				};
+				if files_bucket::occupied(backend, &url)
+					.await
+					.map_err(|error| MoveFailed::Refused(io(error)))?
+				{
+					continue;
+				}
+				match files_bucket::relocate(backend, &source, &url.key).await {
+					Ok(copy) => {
+						effects.push(Effect::Moved {
+							from: from.url.path(),
+							to: url.path(),
+							subject: Some(copy.subject()),
+						});
+						return Ok(url);
+					}
+					Err(Refusal::Taken) => continue,
+					Err(Refusal::Changed) => {
+						let now = state(&from, turn.cancel())
+							.await
+							.map_err(MoveFailed::Refused)?;
+						return Err(MoveFailed::Refused(stale(now)));
+					}
+					Err(Refusal::Kept(copy)) => {
+						effects.push(Effect::Created {
+							path: url.path(),
+							subject: copy.map(|copy| copy.subject()),
+						});
+						return Err(MoveFailed::Kept(url));
+					}
+					Err(refusal) => return Err(MoveFailed::Refused(failed(&from, refusal))),
+				}
+			}
+			Err(MoveFailed::Refused(WriteError::Io(format!(
 				"no free name beside {} after {CONFLICT_ATTEMPTS} tries",
 				to.shown(&to.url)
-			)),
-			undo,
-		));
+			))))
+		}
+		.await;
+		let undo = journal(context, library, Some(grant), id, &effects).await;
+		return match landed {
+			Ok(url) => moved(&to, url, undo, turn).await,
+			Err(MoveFailed::Kept(url)) => Err(kept(&from, &url, undo)),
+			Err(MoveFailed::Refused(refusal)) => Err(after_replace(refusal, undo)),
+		};
 	}
 
 	let (sources, markers) = prefix_objects(&from, turn).await?;
@@ -576,6 +582,7 @@ pub(super) async fn move_path(
 		return Err(stale(state(&from, turn.cancel()).await?));
 	}
 	turn.proceed()?;
+	let mut effects = Vec::new();
 	let mut left = Vec::new();
 	for source in &sources {
 		let relative = source.key[from.url.key.len()..].trim_start_matches('/');
@@ -795,6 +802,13 @@ fn trashed(url: &BucketUrl, source: &files_bucket::Object, copy: &files_bucket::
 		to: Some(files_bucket::path(url, &copy.key)),
 		subject: Some(copy.subject()),
 	}
+}
+
+/// Why a file move did not land.
+enum MoveFailed {
+	Refused(WriteError),
+	/// The source changed after its copy landed at this key, so both stay.
+	Kept(BucketUrl),
 }
 
 /// A refused move that had already put the file it was to replace in the

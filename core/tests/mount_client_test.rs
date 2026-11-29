@@ -966,6 +966,15 @@ async fn a_mount_sets_modes_and_keeps_scratch_local() -> anyhow::Result<()> {
 	assert!(fs.list(Path::new("target")).await?.is_empty());
 	assert!(!shared.join("target").exists());
 
+	// Once the node has the path, it is tracked: the node's files show and
+	// nothing is hidden behind the local directory.
+	std::fs::create_dir_all(shared.join("target"))?;
+	std::fs::write(shared.join("target/result.txt"), "node")?;
+	assert!(fs.stat(Path::new("target")).await?.is_dir());
+	assert_eq!(fs.stat(Path::new("target/result.txt")).await?.size, 4);
+	let listed = fs.list(Path::new("target")).await?;
+	assert!(listed.iter().any(|entry| entry.name == "result.txt"));
+
 	fs.close().await;
 	harness.shutdown().await?;
 	Ok(())

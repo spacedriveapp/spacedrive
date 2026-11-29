@@ -559,7 +559,7 @@ pub async fn move_path_in(
 		space_events::claim(&[&source, &target]);
 		let renamed = tokio::task::spawn_blocking(move || rename_noreplace(&source, &target))
 			.await
-			.map_err(|e| WriteError::Io(format!("move: {e}")))?;
+			.unwrap_or_else(|e| Err(std::io::Error::other(e)));
 		match renamed {
 			Ok(()) => break,
 			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {

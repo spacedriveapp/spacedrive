@@ -167,7 +167,9 @@ files to the node's trash.
 machine only, under the cache directory. Repeat `--scratch` for more. A build
 writes thousands of files there, and none of them reaches the node: nothing in
 a scratch directory is journaled, versioned or undoable. The mount refuses a
-scratch directory the node already has, so tracked files are never hidden.
+scratch directory the node already has, so tracked files are never hidden. If
+the node gains the directory later, the mount stops treating it as scratch
+and shows the node's files; the local ones stay in the cache directory.
 Protected names such as `.env` are refused inside it too. Moving a file
 between a scratch directory and the rest of the mount fails with `EXDEV`,
 which `mv` answers by copying.

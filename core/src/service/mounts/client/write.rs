@@ -214,16 +214,24 @@ impl RemoteFs {
 	/// fenced. Nothing of them reaches the space.
 	async fn retain(&self, path: &Path, current: u64) -> MountError {
 		let refusal = MountError::Fenced { current };
-		let staged = self.staging.files.lock().await.remove(path);
-		self.staging
-			.refused
-			.lock()
-			.expect("refusals lock")
-			.insert(path.to_path_buf(), refusal.clone());
-		let Some(staged) = staged.filter(|staged| staged.dirty) else {
-			return refusal;
+		let refuse_later = || {
+			self.staging
+				.refused
+				.lock()
+				.expect("refusals lock")
+				.insert(path.to_path_buf(), refusal.clone());
 		};
-		let Ok(wire) = wire_path(path) else {
+		let staged = self
+			.staging
+			.files
+			.lock()
+			.await
+			.get(path)
+			.filter(|staged| staged.dirty)
+			.map(|staged| (staged.file.clone(), staged.generation));
+		let (Some((file, generation)), Ok(wire)) = (staged, wire_path(path)) else {
+			self.staging.files.lock().await.remove(path);
+			refuse_later();
 			return refusal;
 		};
 		let stamp = SystemTime::now()
@@ -231,7 +239,7 @@ impl RemoteFs {
 			.unwrap_or_default()
 			.as_millis();
 		let kept_at = self.fenced_dir().join(stamp.to_string()).join(&wire);
-		let (from, to) = (staged.file.clone(), kept_at.clone());
+		let (from, to) = (file, kept_at.clone());
 		let kept = blocking(move || {
 			if let Some(parent) = to.parent() {
 				std::fs::create_dir_all(parent)?;
@@ -241,6 +249,18 @@ impl RemoteFs {
 		.await;
 		match kept {
 			Ok(()) => {
+				// The staging file goes only once its bytes are safe, and only
+				// if nothing newer was written while they were copied.
+				{
+					let mut files = self.staging.files.lock().await;
+					if files
+						.get(path)
+						.is_some_and(|staged| staged.generation == generation)
+					{
+						files.remove(path);
+					}
+				}
+				refuse_later();
 				warn!(path = %wire, kept_at = %kept_at.display(), epoch = current, "the space's authority moved on before these bytes were sent; kept them on this machine for a day");
 				if let Ok(mut fenced) = self.staging.fenced.lock() {
 					fenced.push(FencedWrite {
@@ -251,7 +271,9 @@ impl RemoteFs {
 				}
 			}
 			Err(err) => {
-				warn!(path = %wire, %err, "the space's authority moved on and the unsent bytes could not be kept");
+				// Left staged, so the next flush tries again and nothing is lost
+				// while this mount runs.
+				warn!(path = %wire, %err, "the space's authority moved on and the unsent bytes could not be kept yet; they stay staged");
 			}
 		}
 		self.touched(path);
