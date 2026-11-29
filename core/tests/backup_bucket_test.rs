@@ -18,7 +18,8 @@ use std::time::{Duration, SystemTime};
 use bytes::Bytes;
 use futures::TryStreamExt;
 use sd_backup::store::bucket::{BucketStore, ObjectBucket};
-use sd_backup::store::{BackupStore, CommitContext, CommitOutcome, Head};
+use sd_backup::store::{BackupStore, CommitContext, CommitOutcome, Head, ProbeStep, StoreError};
+use sd_backup::testing::{FaultBucket, RecordingBucket};
 use sd_backup_format::object::name_of;
 use sd_core::ops::backup::bucket::VolumeBucket;
 use sd_core::volume::{CloudBackend, VolumeBackend};
@@ -80,6 +81,52 @@ async fn backup_store_on_s3() {
 	same_holder_commits_have_one_winner(&live).await;
 	listings_report_a_creation_time(&live).await;
 	put_object_is_idempotent(&live).await;
+	a_server_that_ignores_conditions_is_refused(&live).await;
+	the_probe_writes_only_under_probe(&live).await;
+}
+
+/// The probe must catch a service that accepts the condition headers and
+/// ignores them. A real server enforces them, so the fault wrapper plays
+/// that service on top of it.
+async fn a_server_that_ignores_conditions_is_refused(live: &Live) {
+	let bucket = FaultBucket::new(VolumeBucket::new(live.backend.clone()));
+	bucket.ignore_conditions();
+	let prefix = format!("{}/ignores-conditions", live.prefix);
+	let store = BucketStore::new(bucket, &prefix);
+	let refused = store.probe().await;
+	assert!(
+		matches!(
+			refused,
+			Err(StoreError::ProbeFailed {
+				step: ProbeStep::RefuseSecondCreate,
+				..
+			})
+		),
+		"{refused:?}"
+	);
+	let left: Vec<_> = store
+		.bucket()
+		.list(&format!("{prefix}/"))
+		.try_collect()
+		.await
+		.unwrap();
+	assert!(left.is_empty(), "the refused probe left {left:?} behind");
+}
+
+async fn the_probe_writes_only_under_probe(live: &Live) {
+	let prefix = format!("{}/recorded", live.prefix);
+	let store = BucketStore::new(
+		RecordingBucket::new(VolumeBucket::new(live.backend.clone())),
+		&prefix,
+	);
+	store.probe().await.unwrap();
+	let probe = format!("{prefix}/probe/");
+	let requests = store.bucket().requests();
+	assert!(
+		requests.iter().all(|r| r.key.starts_with(&probe)),
+		"{requests:?}"
+	);
+	assert_eq!(store.bucket().puts_to(&probe).len(), 4);
 }
 
 async fn the_probe_passes(live: &Live) {
