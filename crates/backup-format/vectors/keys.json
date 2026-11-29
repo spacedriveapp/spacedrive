@@ -1,0 +1,50 @@
+{
+  "description": "Test keys. Each is BLAKE3 of the test vector prefix followed by its label. Public; never use for a real drive.",
+  "devices": [
+    {
+      "device_id": "laptop",
+      "signing_public_hex": "e6c460301799b6fcd00797ec48509def19c7fa516b8bfb9c4d879e17f8c61be8",
+      "signing_seed_hex": "9e0efb4a5b88a9388866b650ea1da1de11e853b8cb73314d3ee6eaca5518f840",
+      "signing_seed_label": "laptop signing",
+      "wrapping_public_hex": "7070b02a3a5eb54a2fb41f29ebaa614c14d425fdb031346790f03a7052b45853",
+      "wrapping_secret_hex": "66407d42aafb9cde779463d670027e1882c51c4f88e565882d7676910de17da6",
+      "wrapping_secret_label": "laptop wrapping"
+    },
+    {
+      "device_id": "phone",
+      "signing_public_hex": "c50c6ff3e707ed13c0fd229e135b71bd9f9a905dca42a7e634052499a2b48c49",
+      "signing_seed_hex": "5356fcb89f0ed5e9f42df2fb5624d3bf43ca1705c243ac81fb493293c37f2b98",
+      "signing_seed_label": "phone signing",
+      "wrapping_public_hex": "8e0cabb664b5256bca39ec804b5f349506671930173ae4ab26f5866d79d04579",
+      "wrapping_secret_hex": "cdc940df556e09b703f357a0c09a7d3e06b10f8dce8e68c3f914c0e1b356c986",
+      "wrapping_secret_label": "phone wrapping"
+    }
+  ],
+  "drive_id": "01938a5e-7c3b-7d4e-8f12-3456789abcde",
+  "drive_keys": [
+    {
+      "epoch": 1,
+      "k_filekey_hex": "8053653546657a350f627a7d39595ac637c8ccb592485361774f2532617dc0ed",
+      "k_index_hex": "094b999109d943e9f5e0334b97c5321cd3698b7a24f4f5dfe6491dd8cad23c15",
+      "k_name_hex": "562de9439108db1d57fb64c3af6e1304bdcb1361e157aad0dce5f1911d3e176e",
+      "key_hex": "7c696eabf49c32b167fb214933189ab102929dd8524cdf203a9c841fdef1f927",
+      "label": "drive key epoch 1"
+    },
+    {
+      "epoch": 2,
+      "k_filekey_hex": "79d5e37f4ed8bd8ec170611b2daca790e8c63efa9aa4ced5f05b568de1aca605",
+      "k_index_hex": "2f99f84e76c466506e274a83b95a48d5188a5f123363a4c7fa9a3a14ffec1e26",
+      "k_name_hex": "0484cee9ab1e1874898c361cd6cf4d7476ae7d750d10d0f1d46cfe9a735d045c",
+      "key_hex": "d14af8a5ff665540c79fddd3665eb0355cb3094f93770641c6273cc40616c23f",
+      "label": "drive key epoch 2"
+    }
+  ],
+  "file_key": {
+    "f_chunk_hex": "7ea614ec24741885dd5321395ebaf83a0741e9cd1652b6ce8284f414623b77d4",
+    "f_manifest_hex": "c4a1d90f2005be9bf51089bcca740cfb474b132e69112f93282e11c3137ce566",
+    "f_nonce_hex": "899f380a9a0ba7cf3707cc1162661c66a9ca84090c2d4da55e2032252d4316ef",
+    "key_hex": "8c1729ed0f16f342bfe8f7794c9856d1fae8280337790b01daa036ca8c84eac8",
+    "label": "file key"
+  },
+  "test_vector_prefix": "spacedrive test vector: "
+}

@@ -148,6 +148,20 @@ pub const CORE_TESTS: &[TestSuite] = &[
 	core("Sync catch-up test", &["--test", "sync_catchup_test"]),
 	core("Library join test", &["--test", "library_join_test"]),
 	core("Dedupe own hash test", &["--test", "dedupe_own_hash_test"]),
+	// The backup format crate: unit tests, the vectors_are_current check and
+	// the conformance pass over the checked-in vectors.
+	TestSuite {
+		name: "Backup format crate",
+		package: "sd-backup-format",
+		test_args: &[],
+		features: None,
+		group: Group::Integration,
+	},
+	// The format's content hashes against sd-core's.
+	core(
+		"Backup format hashes test",
+		&["--test", "backup_format_hashes_test"],
+	),
 	// R8 source runtime acceptance (docs/core/acceptance/source-runtime.md):
 	// the single-daemon rows, the two-process replication rows, and the
 	// store crate's own suites, which carry the store-level rows.

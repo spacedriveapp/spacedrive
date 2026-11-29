@@ -12388,6 +12388,7 @@ dependencies = [
  "rustls",
  "same-file",
  "sd-archive",
+ "sd-backup-format",
  "sd-bake",
  "sd-extension-ui",
  "sd-ffmpeg",
