@@ -1,15 +1,16 @@
+import {useCoreMutation, useCoreQuery} from '../../contexts/SpacedriveContext';
 import {
 	Section,
 	SectionRows,
 	SettingsNote,
 	SettingsPageContent,
 	SettingsSkeleton,
-	ToggleSettingItem,
-} from "../Layout";
-import { useAppConfig } from "../useConfig";
+	ToggleSettingItem
+} from '../Layout';
+import {useAppConfig} from '../useConfig';
 
 export function PrivacySettings() {
-	const { config, isLoading, update } = useAppConfig();
+	const {config, isLoading, update} = useAppConfig();
 
 	if (isLoading || !config) return <SettingsSkeleton />;
 
@@ -24,13 +25,15 @@ export function PrivacySettings() {
 						label="Anonymous Usage Data"
 						description="Help improve Spacedrive by sharing anonymous usage data"
 						value={config.telemetry_enabled}
-						onChange={(telemetry_enabled) => update({ telemetry_enabled })}
+						onChange={(telemetry_enabled) =>
+							update({telemetry_enabled})
+						}
 					/>
 				</SectionRows>
 				<SettingsNote>
-					We collect anonymous usage statistics to understand how Spacedrive is
-					used and to prioritize features. No personal data or file contents are
-					ever collected.{" "}
+					We collect anonymous usage statistics to understand how
+					Spacedrive is used and to prioritize features. No personal
+					data or file contents are ever collected.{' '}
 					<a
 						href="https://spacedrive.com/privacy"
 						target="_blank"
@@ -41,6 +44,63 @@ export function PrivacySettings() {
 					</a>
 				</SettingsNote>
 			</Section>
+			<PeerAgentWrites />
 		</SettingsPageContent>
+	);
+}
+
+/**
+ * Paired devices can run this device's operations, but not write through an
+ * agent grant unless the owner opts each one in here. Minting grants stays
+ * closed to every paired device.
+ */
+function PeerAgentWrites() {
+	const devices = useCoreQuery({
+		type: 'network.devices.list',
+		input: {connectedOnly: false}
+	});
+	const setAgentWrites = useCoreMutation('network.device.agent_writes', {
+		onSuccess: () => {
+			devices.refetch();
+		}
+	});
+
+	const paired = devices.data?.devices ?? [];
+
+	return (
+		<Section
+			title="Paired Device Agent Writes"
+			description="Let a paired device write files here with an agent grant minted on this device."
+		>
+			{paired.length > 0 && (
+				<SectionRows>
+					{paired.map((device) => (
+						<ToggleSettingItem
+							key={device.id}
+							label={device.name}
+							description={
+								device.allowRemoteAgentWrites
+									? 'Can write with a grant from this device'
+									: 'Cannot write files here'
+							}
+							value={device.allowRemoteAgentWrites}
+							disabled={setAgentWrites.isPending}
+							onChange={(allow) =>
+								setAgentWrites.mutate({
+									device_id: device.id,
+									allow
+								})
+							}
+						/>
+					))}
+				</SectionRows>
+			)}
+			<SettingsNote>
+				{paired.length === 0 ? 'No paired devices. ' : ''}A paired
+				device can never create, extend or revoke a grant on this
+				device, and the grant audit records each write it makes with its
+				device id.
+			</SettingsNote>
+		</Section>
 	);
 }

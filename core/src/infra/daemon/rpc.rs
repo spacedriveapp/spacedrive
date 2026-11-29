@@ -247,7 +247,14 @@ impl RpcServer {
 		json_payload: serde_json::Value,
 		core: &Arc<crate::Core>,
 	) -> Result<serde_json::Value, String> {
-		execute_json_operation_with_context(method, library_id, json_payload, &core.context).await
+		execute_json_operation_with_context(
+			method,
+			library_id,
+			json_payload,
+			&core.context,
+			crate::infra::api::Caller::Local,
+		)
+		.await
 	}
 
 	/// Check if an event should be forwarded to a connection based on filters
@@ -628,24 +635,46 @@ impl RpcServer {
 /// Execute a JSON operation against the registries with only a core context.
 /// The daemon socket, embedded hosts, and the remote-ops protocol all funnel
 /// through here, so an operation behaves identically however it arrived.
+///
+/// `caller` says who sent it. Every handler gets a session carrying it, and
+/// the handler runs inside [`Caller::scope`] so code with no session, such as
+/// a library action's body, attributes its effects to the same caller.
 pub async fn execute_json_operation_with_context(
 	method: &str,
 	library_id: Option<uuid::Uuid>,
 	json_payload: serde_json::Value,
 	context: &Arc<crate::context::CoreContext>,
+	caller: crate::infra::api::Caller,
 ) -> Result<serde_json::Value, String> {
 	tracing::debug!(
-		"[RPC Operation]: method={}, library_id={:?}",
+		"[RPC Operation]: method={}, library_id={:?}, caller={:?}",
 		method,
-		library_id
+		library_id,
+		caller
 	);
 	let device_id = context
 		.device_manager
 		.device_id()
 		.map_err(|e| e.to_string())?;
-	let base_session =
-		crate::infra::api::SessionContext::device_session(device_id, "Core Device".to_string());
+	let base_session = crate::infra::api::SessionContext::for_caller(device_id, caller);
+	caller
+		.scope(dispatch_json_operation(
+			method,
+			library_id,
+			json_payload,
+			context,
+			base_session,
+		))
+		.await
+}
 
+async fn dispatch_json_operation(
+	method: &str,
+	library_id: Option<uuid::Uuid>,
+	json_payload: serde_json::Value,
+	context: &Arc<crate::context::CoreContext>,
+	base_session: crate::infra::api::SessionContext,
+) -> Result<serde_json::Value, String> {
 	// Preflight: reads over an action's input, answered for a library
 	for handlers in [
 		&*crate::infra::wire::registry::LIBRARY_VALIDATES,
@@ -682,7 +711,7 @@ pub async fn execute_json_operation_with_context(
 
 	// Try core actions
 	if let Some(handler) = crate::infra::wire::registry::CORE_ACTIONS.get(method) {
-		return handler(context.clone(), json_payload).await;
+		return handler(context.clone(), base_session, json_payload).await;
 	}
 
 	Err(format!("Unknown method: {}", method))
@@ -699,13 +728,25 @@ async fn execute_targeted_operation(
 	core: &Arc<crate::Core>,
 ) -> Result<serde_json::Value, String> {
 	let Some(target) = device else {
-		return execute_json_operation_with_context(method, library_id, payload, &core.context)
-			.await;
+		return execute_json_operation_with_context(
+			method,
+			library_id,
+			payload,
+			&core.context,
+			crate::infra::api::Caller::Local,
+		)
+		.await;
 	};
 
 	let Some(device_id) = resolve_paired_device(&target, core).await? else {
-		return execute_json_operation_with_context(method, library_id, payload, &core.context)
-			.await;
+		return execute_json_operation_with_context(
+			method,
+			library_id,
+			payload,
+			&core.context,
+			crate::infra::api::Caller::Local,
+		)
+		.await;
 	};
 
 	crate::service::network::protocol::remote_ops::call(

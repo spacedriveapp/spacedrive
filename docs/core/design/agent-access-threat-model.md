@@ -21,7 +21,7 @@ spec must revisit this document.
 | Local process as that user | Anything the user can do, including connect to every loopback port and read the data directory. A coding agent with a shell is one of these. | Full. A grant does not constrain it. |
 | Other OS account or container on the host | Connect to loopback ports. On a NAS or shared Linux host this is a real actor. | Should be none. Today it gets full access (F1). |
 | Web page in the user's browser | Send HTTP to any loopback port, rebind its own DNS name to 127.0.0.1. Cannot read responses without CORS or a rebind. | None. |
-| Paired device | Run any registered op on this daemon over remote ops, and read every attached source over byterange. Authenticated by its Iroh node key. | High. Pairing is the trust boundary. |
+| Paired device | Run registered ops on this daemon over remote ops, and read every attached source over byterange. Authenticated by its Iroh node key. It cannot mint, extend or revoke a grant, undo or restore a change, or write through a grant unless the owner opted that device in (F9). | High. Pairing is the trust boundary, and it does not lend this device's grants. |
 | Agent holding a grant | Call the curated MCP tools with a bearer token. Assume its prompt can be steered by the files it reads and that its token can leak. | Only the grant: one subtree, read, until expiry or revocation. |
 | Network attacker | Reach any non-loopback listener, observe plaintext, replay what it observes, flood. | None. |
 
@@ -41,7 +41,7 @@ agents.
 | SMB share (`core/src/service/mounts/smb.rs`) | `127.0.0.1`, ephemeral port | One user, random password per start, or `SD_MOUNT_SMB_PASSWORD` | Same as WebDAV |
 | NFS mount (`core/src/service/mounts/nfs/`) | `127.0.0.1`, two ephemeral ports per mount (the front and nfsserve behind it) | A random export path per mount, honored for one MOUNT, and file handles tagged with a per-mount key | Read access to what the mount shows: every source, or the one folder a grant lends |
 | byterange (`core/src/service/network/protocol/byterange.rs`) | Iroh QUIC | Paired node key | Stat, ranged reads (8 MiB per request), snapshots and database exports of attached sources |
-| remote ops (`core/src/service/network/protocol/remote_ops.rs`) | Iroh QUIC | Paired node key | Every op in the registry and the log stream |
+| remote ops (`core/src/service/network/protocol/remote_ops.rs`) | Iroh QUIC | Paired node key | Every op in the registry except the peer policy's refused set (F9), and the log stream |
 | `sd-server` (`apps/server/src/main.rs`) | `127.0.0.1:8080` by default; `SD_HOST` widens it | HTTP Basic from `SD_AUTH`; release builds refuse to start without it unless set to `disabled` | `/rpc` proxies the whole registry, plus sidecars, thumbnails, extension bundles and the share |
 
 ### Findings
@@ -153,6 +153,25 @@ agents.
   can reach the mount writes with the grant's authority. That user can
   already read the grant token from the mount command's environment, so the
   mount adds no reach a local process of that user lacks.
+- F9. Remote ops served a paired device every op in the registry, so a
+  peer could mint a read-write grant here with `grants.create` and then write
+  with it through `agent.write_file`. The HTTP endpoint's direct-local test
+  never applied to this path, so "remote agent access is read-only" held for
+  the endpoint and not for the node.
+  Fixed: remote ops classify each method before it runs
+  (`peer_access` in `remote_ops.rs`). A peer can never call `grants.create`,
+  `grants.extend`, `grants.revoke`, `files.undo`, `spaces.restore` or the
+  opt-in switch itself. The agent write ops run only for a device the owner
+  opted in under Settings, Privacy, and still need a grant minted on this
+  device. Any other `agent.*` or `grants.*` op is refused unless it is listed
+  as a read. A peer's call runs with a session that names the peer, and the
+  grant audit records its device id. `core/tests/peer_policy_test.rs` checks
+  the refusals, the opt-in and the audit row; a unit test in `remote_ops.rs`
+  fails when an `agent.*` or `grants.*` op is registered without a
+  classification, and one in `byterange.rs` fails to compile when a request
+  is added without being marked read-only.
+  What is left: every other registered op, including deletes, moves and
+  copies, still runs for a paired device under pairing trust.
 
 The WebDAV `loopback_only` middleware is the pattern to reuse: it refuses a
 non-loopback Host, which stops DNS rebinding, and answers CORS only for local

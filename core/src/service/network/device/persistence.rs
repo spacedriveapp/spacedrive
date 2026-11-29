@@ -41,6 +41,10 @@ pub struct PersistedPairedDevice {
 	pub vouched_by: Option<Uuid>,
 	#[serde(default)]
 	pub vouched_at: Option<DateTime<Utc>>,
+	/// Whether this device may call the agent write ops over remote ops.
+	/// Off unless the owner turns it on, and reset when the device pairs again.
+	#[serde(default)]
+	pub allow_remote_agent_writes: bool,
 }
 
 /// Trust level for persistent connections
@@ -201,6 +205,7 @@ impl DevicePersistence {
 			pairing_type,
 			vouched_by,
 			vouched_at,
+			allow_remote_agent_writes: false,
 		};
 
 		devices.insert(device_id, paired_device);
@@ -291,6 +296,28 @@ impl DevicePersistence {
 		}
 
 		Ok(removed)
+	}
+
+	/// Whether a paired device may call the agent write ops over remote ops.
+	/// A device that is not paired may not.
+	pub async fn remote_agent_writes_allowed(&self, device_id: Uuid) -> Result<bool> {
+		Ok(self
+			.load_paired_devices()
+			.await?
+			.get(&device_id)
+			.is_some_and(|device| device.allow_remote_agent_writes))
+	}
+
+	/// Turn a paired device's remote agent writes on or off. Returns false
+	/// when the device is not paired.
+	pub async fn set_remote_agent_writes(&self, device_id: Uuid, allow: bool) -> Result<bool> {
+		let mut devices = self.load_paired_devices().await?;
+		let Some(device) = devices.get_mut(&device_id) else {
+			return Ok(false);
+		};
+		device.allow_remote_agent_writes = allow;
+		self.save_paired_devices(&devices).await?;
+		Ok(true)
 	}
 
 	/// Set device trust level

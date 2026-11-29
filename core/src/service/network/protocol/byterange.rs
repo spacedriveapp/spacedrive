@@ -1126,6 +1126,30 @@ impl super::ProtocolHandler for ByteRangeProtocolHandler {
 mod tests {
 	use super::*;
 
+	/// A paired device reaches byterange with no grant and no peer policy,
+	/// so every request must leave the serving device's files as they are.
+	/// The match has no wildcard: a new variant does not compile until it is
+	/// placed here, and one that changes files must not be.
+	#[test]
+	fn every_request_is_read_only() {
+		fn read_only(request: &ByteRangeRequest) -> bool {
+			match request {
+				ByteRangeRequest::Stat { .. }
+				| ByteRangeRequest::Read { .. }
+				| ByteRangeRequest::ListSources
+				| ByteRangeRequest::FetchSnapshot { .. }
+				| ByteRangeRequest::DeviceSummary
+				| ByteRangeRequest::FetchDatabase { .. }
+				| ByteRangeRequest::DeviceFacts
+				| ByteRangeRequest::FetchTiles { .. }
+				| ByteRangeRequest::FetchSidecars { .. }
+				| ByteRangeRequest::FetchSnapshotFrom { .. }
+				| ByteRangeRequest::FetchDatabaseFrom { .. } => true,
+			}
+		}
+		assert!(read_only(&ByteRangeRequest::ListSources));
+	}
+
 	/// A peer built before the header carried artifact identity sends only a
 	/// length. Its frames must keep decoding, with the identity fields
 	/// reading as absent rather than the frame failing.

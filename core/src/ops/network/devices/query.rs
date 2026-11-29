@@ -47,6 +47,9 @@ impl CoreQuery for ListPairedDevicesQuery {
 		let endpoint = networking.endpoint();
 
 		let device_registry = networking.device_registry();
+		let persistence = device_registry.read().await.persistence();
+		// The opt-in is a display detail here; an unreadable store shows it off.
+		let persisted = persistence.load_paired_devices().await.unwrap_or_default();
 		let registry = device_registry.read().await;
 
 		let all_devices = registry.get_all_devices();
@@ -93,6 +96,9 @@ impl CoreQuery for ListPairedDevicesQuery {
 					app_version: info.app_version.clone(),
 					is_connected: is_actually_connected,
 					last_seen: info.last_seen,
+					allow_remote_agent_writes: persisted
+						.get(&device_id)
+						.is_some_and(|device| device.allow_remote_agent_writes),
 				});
 			}
 		}
