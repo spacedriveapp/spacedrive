@@ -297,6 +297,7 @@ fn errno(err: &MountError) -> Errno {
 		// Unlike a stale write, retrying cannot help: the mount lost the right
 		// to write, as a filesystem remounted read-only does.
 		MountError::Fenced { .. } => Errno::EROFS,
+		MountError::Exists => Errno::EEXIST,
 	}
 }
 

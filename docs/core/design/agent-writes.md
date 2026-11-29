@@ -21,6 +21,8 @@ Writes are single-owner and write-through.
   The refusal carries the path's current state.
 - **Keep both.** A write that creates a path never replaces anything. If the
   name is taken, the new item gets a conflict name and both are kept.
+  An exclusive create, which `open(2)` with `O_EXCL` needs, is refused as
+  `exists` instead and writes nothing.
 - **No merging.** Spacedrive never combines two versions of a file. A stale
   write is refused, and the agent decides what to do after it reads again.
 
@@ -33,7 +35,7 @@ Bucket sources take writes under their own rules, in "Bucket sources" below.
 
 | Operation | Wire name | Precondition | When the target name is taken |
 |---|---|---|---|
-| Write a whole file | `agent.write_file` without `offset` | Optional. Absent means create. | Create: conflict name. Change: refused as stale if it does not match. |
+| Write a whole file | `agent.write_file` without `offset` | Optional. Absent means create. | Create: conflict name, or refused as `exists` with `exclusive`. Change: refused as stale if it does not match. |
 | Write a byte range | `agent.write_file` with `offset` | Required | Not applicable. The file must exist. |
 | Make a directory | `agent.make_dir` | None | An existing directory is the answer, unchanged. Anything else: conflict name. |
 | Move or rename | `agent.move` | Required, checked at `from`. Optional `replace`, checked at `to` | Conflict name at `to`, unless `replace` names the file there |
@@ -291,6 +293,8 @@ real S3-compatible server.
 | Byte range past the end, or without a precondition | Refused as invalid. |
 | Create at a free name | Lands with parents created. `conflict` is false. |
 | Create at a taken name, twice | Both files kept: `(agent conflict 1)`, then `(agent conflict 2)`. |
+| Exclusive create at a taken name | Refused as `exists`. Nothing is written, no conflict file. |
+| Exclusive create at a free name | Lands with parents created. |
 | Base64 content | Written as bytes. |
 | Make an existing directory | Unchanged, no undo id. |
 | Make a directory where a file is | Directory made under a conflict name. |

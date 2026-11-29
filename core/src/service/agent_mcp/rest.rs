@@ -775,6 +775,16 @@ impl Request<'_> {
 					.to_string(),
 			),
 		};
+		let exclusive = match self.headers.get(header::IF_NONE_MATCH) {
+			None => false,
+			Some(value) if value.as_bytes().trim_ascii() == b"*" && expect.is_none() => true,
+			Some(_) => {
+				return Err(error(
+					StatusCode::BAD_REQUEST,
+					"If-None-Match takes only *, for a create that refuses a taken name, and not with If-Match",
+				))
+			}
+		};
 		let epoch = match self.headers.get(EPOCH_HEADER) {
 			None => None,
 			Some(value) => Some(
@@ -809,6 +819,9 @@ impl Request<'_> {
 		}
 		if let Some(epoch) = epoch {
 			arguments["epoch"] = json!(epoch);
+		}
+		if exclusive {
+			arguments["exclusive"] = json!(true);
 		}
 		self.run_tool(space, "write_file", Some(Tool::WriteFile), arguments)
 			.await
@@ -883,6 +896,7 @@ impl Request<'_> {
 		drop(slot);
 		let output = match outcome {
 			Ok(Ok(output)) => output,
+			Ok(Err(message)) if message.starts_with("exists:") => return Err(taken(&message)),
 			Ok(Err(message)) => return Err(error(status_for(&message), &message)),
 			Err(_) => {
 				cancel.store(true, Ordering::Relaxed);
@@ -1283,6 +1297,15 @@ fn stale_epoch(current: u64) -> Response {
 	);
 	body["error"]["code"] = json!("stale_epoch");
 	body["error"]["epoch"] = json!(current);
+	let mut response = json_ok(body);
+	*response.status_mut() = StatusCode::CONFLICT;
+	response
+}
+
+/// An exclusive create whose name is taken. Nothing was written.
+fn taken(message: &str) -> Response {
+	let mut body = error_body(StatusCode::CONFLICT, message);
+	body["error"]["code"] = json!("exists");
 	let mut response = json_ok(body);
 	*response.status_mut() = StatusCode::CONFLICT;
 	response

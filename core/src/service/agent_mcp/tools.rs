@@ -441,6 +441,7 @@ pub fn definitions() -> Value {
 					"content": { "type": "string", "description": "The bytes to write, as UTF-8 text or base64." },
 					"encoding": { "type": "string", "enum": ["utf8", "base64"], "default": "utf8" },
 					"offset": { "type": "integer", "minimum": 0, "description": "Write content starting at this byte and keep the rest of the file. Needs expect." },
+					"exclusive": { "type": "boolean", "default": false, "description": "Create the file only if the name is free. If it is taken, the call fails as exists and writes nothing, instead of writing beside it." },
 					"expect": expect.clone(),
 					"epoch": epoch.clone(),
 				},
@@ -1839,6 +1840,8 @@ struct WriteArgs {
 	offset: Option<u64>,
 	#[serde(default)]
 	expect: Option<Precondition>,
+	#[serde(default)]
+	exclusive: bool,
 }
 
 #[derive(Deserialize)]
@@ -1893,6 +1896,7 @@ async fn write(
 				encoding: args.encoding,
 				offset: args.offset,
 				expect: args.expect,
+				exclusive: args.exclusive,
 			})
 		}
 		Tool::MakeDir => Request::MakeDir(MakeDirInput { token, path }),

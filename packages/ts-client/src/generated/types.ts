@@ -7779,7 +7779,14 @@ offset?: number | null;
 /**
  * What was read. Absent for a create, which never replaces anything.
  */
-expect?: Precondition | null };
+expect?: Precondition | null; 
+/**
+ * Create only if the name is free, as open(2) with `O_EXCL` does. A
+ * taken name refuses the write as [`WriteError::Exists`] and nothing
+ * is written, instead of the file landing under a conflict name. Needs
+ * `expect` absent.
+ */
+exclusive?: boolean };
 
 /**
  * What a write did.

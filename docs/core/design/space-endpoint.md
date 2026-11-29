@@ -296,7 +296,9 @@ A tool call body is capped at 64 KiB, so a mount sends file bytes with
 to 64 MiB, and the request must carry `X-Spacedrive-Mount`. `If-Match` names
 the content hash the client read: the node replaces the file only if it still
 has that hash and answers 412 otherwise. Without `If-Match` the node creates
-the file and never replaces one; a taken name gets a conflict name. The answer
+the file and never replaces one; a taken name gets a conflict name. With
+`If-None-Match: *` the node creates the file only while the name is free and
+answers 409 with code `exists` otherwise, writing nothing. The answer
 is the `write_file` result, with the undo id.
 
 A mount client takes the space's `epoch` from `GET /v1/spaces` when it mounts

@@ -1290,6 +1290,26 @@ async fn a_mount_upload_naming_an_old_epoch_is_refused() -> anyhow::Result<()> {
 	assert_eq!(landed.status(), StatusCode::OK);
 	assert_eq!(std::fs::read_to_string(shared.join("notes.md"))?, "third");
 
+	// If-None-Match: * creates only while the name is free.
+	let create_new = |path: &'static str| {
+		http.put(format!("{base}/v1/spaces/{}/files/{path}", space.id))
+			.bearer_auth(&token)
+			.header(agent_mcp::MOUNT_HEADER, "1")
+			.header(agent_mcp::EPOCH_HEADER, "1")
+			.header(header::IF_NONE_MATCH, "*")
+			.body("made")
+			.send()
+	};
+	let taken = create_new("notes.md").await?;
+	assert_eq!(taken.status(), StatusCode::CONFLICT);
+	let body: Value = serde_json::from_slice(&taken.bytes().await?)?;
+	assert_eq!(body["error"]["code"], json!("exists"));
+	assert_eq!(std::fs::read_to_string(shared.join("notes.md"))?, "third");
+	assert!(!shared.join("notes (agent conflict 1).md").exists());
+	let made = create_new("made.md").await?;
+	assert_eq!(made.status(), StatusCode::OK);
+	assert_eq!(std::fs::read_to_string(shared.join("made.md"))?, "made");
+
 	harness.shutdown().await?;
 	Ok(())
 }

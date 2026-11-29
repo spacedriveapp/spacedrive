@@ -405,6 +405,21 @@ async fn agents_read_grep_and_write_a_bucket_prefix_with_preconditions() -> anyh
 		"edited elsewhere\n"
 	);
 
+	// An exclusive create refuses a taken key and writes nothing.
+	let taken = agent
+		.fails(
+			"write_file",
+			json!({ "path": "notes.md", "content": "mine\n", "exclusive": true }),
+		)
+		.await;
+	assert!(taken.contains("exists"), "{taken}");
+	assert!(seed
+		.read(Path::new(&format!(
+			"{run}/project/notes (agent conflict 1).md"
+		)))
+		.await
+		.is_err());
+
 	// A create never replaces: the new object lands beside the old one.
 	let created = agent
 		.ok(

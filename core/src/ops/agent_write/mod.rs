@@ -36,6 +36,7 @@
 //! 		revision: None,
 //! 		content_hash: Some("9f86d0...".to_string()),
 //! 	}),
+//! 	exclusive: false,
 //! };
 //! match write_file(context, input).await {
 //! 	Ok(outcome) => tracing::info!(undo = ?outcome.undo, "written"),
@@ -179,6 +180,9 @@ pub enum WriteError {
 	},
 	#[error("{0} exists; name the revision or content hash you read to change it")]
 	PreconditionRequired(String),
+	/// An exclusive create found the name taken. Nothing was written.
+	#[error("exists: {0} is taken, and an exclusive create never writes beside it")]
+	Exists(String),
 	#[error("not found: {0}")]
 	NotFound(String),
 	#[error("invalid request: {0}")]
@@ -242,6 +246,12 @@ pub struct WriteFileInput {
 	/// What was read. Absent for a create, which never replaces anything.
 	#[serde(default)]
 	pub expect: Option<Precondition>,
+	/// Create only if the name is free, as open(2) with `O_EXCL` does. A
+	/// taken name refuses the write as [`WriteError::Exists`] and nothing
+	/// is written, instead of the file landing under a conflict name. Needs
+	/// `expect` absent.
+	#[serde(default)]
+	pub exclusive: bool,
 }
 
 /// Create a directory and any missing parents.

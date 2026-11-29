@@ -150,6 +150,8 @@ refuses every write itself with `EROFS` and still reads. Mount again to write
 under the new authority.
 
 Creating a file, making a directory, renaming and deleting are sent at once.
+Creating a file whose name was taken on the node in the meantime fails with
+`EEXIST` and writes nothing.
 A rename onto an existing file, the way editors save, replaces it in one
 journaled write: the old file goes to the node's trash and one undo brings it
 back. Removing a

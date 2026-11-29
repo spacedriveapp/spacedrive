@@ -243,6 +243,7 @@ fn nfs_error(err: &MountError) -> nfsstat3 {
 		MountError::TooLarge => nfsstat3::NFS3ERR_FBIG,
 		MountError::NotEmpty => nfsstat3::NFS3ERR_NOTEMPTY,
 		MountError::Fenced { .. } => nfsstat3::NFS3ERR_ROFS,
+		MountError::Exists => nfsstat3::NFS3ERR_EXIST,
 	}
 }
 
@@ -367,10 +368,12 @@ impl NfsAdapter {
 		if self.inner.fs.stat(&path).await.is_ok() {
 			return Err(nfsstat3::NFS3ERR_EXIST);
 		}
-		let node = self.inner.fs.create(&path).await.map_err(|err| match err {
-			MountError::Stale(_) => nfsstat3::NFS3ERR_EXIST,
-			err => nfs_error(&err),
-		})?;
+		let node = self
+			.inner
+			.fs
+			.create(&path)
+			.await
+			.map_err(|err| nfs_error(&err))?;
 		let id = self.id(&path);
 		Ok((id, self.attr(id, &node)))
 	}
@@ -681,12 +684,15 @@ impl NFSFileSystem for NfsAdapter {
 				return Ok((id, self.setattr(id, attr).await?));
 			}
 		}
-		let node = self
-			.inner
-			.fs
-			.create(&path)
-			.await
-			.map_err(|err| nfs_error(&err))?;
+		let node = match self.inner.fs.create(&path).await {
+			Ok(node) => node,
+			// Made on the node in between: opened, as above.
+			Err(MountError::Exists) => {
+				let id = self.id(&path);
+				return Ok((id, self.setattr(id, attr).await?));
+			}
+			Err(err) => return Err(nfs_error(&err)),
+		};
 		let id = self.id(&path);
 		Ok((id, self.attr(id, &node)))
 	}

@@ -66,6 +66,7 @@ impl Agent<'_> {
 				encoding: None,
 				offset,
 				expect,
+				exclusive: false,
 			},
 		)
 		.await
@@ -313,6 +314,7 @@ async fn agent_writes_are_fresh_keep_both_and_undoable() -> anyhow::Result<()> {
 			encoding: Some(ContentEncoding::Base64),
 			offset: None,
 			expect: None,
+			exclusive: false,
 		},
 	)
 	.await?;
@@ -501,6 +503,7 @@ async fn agent_writes_are_fresh_keep_both_and_undoable() -> anyhow::Result<()> {
 			encoding: None,
 			offset: None,
 			expect: None,
+			exclusive: false,
 		},
 		WriteTurn::take(given_up()).await,
 	)
@@ -844,6 +847,64 @@ async fn a_move_with_replace_takes_the_name_and_undoes_in_one_step() -> anyhow::
 	assert_eq!(undone["reversed"], 2, "{undone}");
 	assert_eq!(read(&project.join("notes.md")), "old");
 	assert_eq!(read(&project.join("save.tmp")), "new");
+
+	harness.shutdown().await?;
+	Ok(())
+}
+
+/// An exclusive create lands at a free name and refuses a taken one without
+/// writing anything: no conflict file, no parent directory, no event.
+#[tokio::test]
+async fn an_exclusive_create_refuses_a_taken_name_and_writes_nothing() -> anyhow::Result<()> {
+	let harness = IndexingHarnessBuilder::new("agent_writes_exclusive_create")
+		.disable_watcher()
+		.build()
+		.await?;
+	let tracked = harness.create_test_dir("tracked").await?;
+	tracked.write_file("project/notes.md", "kept").await?;
+	tracked.track().await?;
+	let project = std::fs::canonicalize(harness.temp_path())?.join("tracked/project");
+	let agent = Agent {
+		harness: &harness,
+		token: grant(&harness, &project, GrantCap::ReadWrite).await?,
+	};
+	let exclusive = |path: &str, expect: Option<Precondition>| {
+		write_file(
+			&harness.core.context,
+			WriteFileInput {
+				token: agent.token.clone(),
+				path: path.into(),
+				content: "new".to_string(),
+				encoding: None,
+				offset: None,
+				expect,
+				exclusive: true,
+			},
+		)
+	};
+
+	let taken = exclusive("notes.md", None).await;
+	assert!(
+		matches!(&taken, Err(WriteError::Exists(path)) if path == "notes.md"),
+		"{taken:?}"
+	);
+	assert_eq!(read(&project.join("notes.md")), "kept");
+	assert!(!project.join("notes (agent conflict 1).md").exists());
+
+	let notes = agent.stat("notes.md").await;
+	let mixed = exclusive("notes.md", Some(hash(&notes))).await;
+	assert!(matches!(mixed, Err(WriteError::Invalid(_))), "{mixed:?}");
+
+	let made = exclusive("fresh/new.md", None).await?;
+	assert!(!made.conflict);
+	assert_eq!(made.state.path, "fresh/new.md");
+	assert_eq!(read(&project.join("fresh/new.md")), "new");
+
+	let leftovers: Vec<_> = walk(&project)
+		.into_iter()
+		.filter(|path| path.to_string_lossy().contains("agent conflict"))
+		.collect();
+	assert!(leftovers.is_empty(), "{leftovers:?}");
 
 	harness.shutdown().await?;
 	Ok(())

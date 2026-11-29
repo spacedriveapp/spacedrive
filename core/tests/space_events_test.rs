@@ -101,6 +101,7 @@ async fn write(
 			encoding: None,
 			offset: None,
 			expect,
+			exclusive: false,
 		},
 	)
 	.await
@@ -520,6 +521,7 @@ async fn an_after_hash_is_a_per_file_precondition() -> anyhow::Result<()> {
 			encoding: None,
 			offset: None,
 			expect: Some(by_hash(&read_a)),
+			exclusive: false,
 		},
 	)
 	.await;

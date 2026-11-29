@@ -133,6 +133,8 @@ pub enum MountError {
 	Fenced {
 		current: u64,
 	},
+	/// A create found the name taken and wrote nothing.
+	Exists,
 }
 
 impl std::fmt::Display for MountError {
@@ -147,6 +149,7 @@ impl std::fmt::Display for MountError {
 			Self::Stale(reason) => write!(f, "stale: {reason}"),
 			Self::TooLarge => write!(f, "too large for one write"),
 			Self::NotEmpty => write!(f, "directory not empty"),
+			Self::Exists => write!(f, "file exists"),
 			Self::Fenced { current } => write!(
 				f,
 				"fenced: the space's authority epoch is now {current}; remount to write"

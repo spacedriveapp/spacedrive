@@ -246,11 +246,12 @@ pub(super) async fn write_file(
 	bytes: Vec<u8>,
 	offset: Option<u64>,
 	expect: Option<Precondition>,
+	exclusive: bool,
 	turn: &WriteTurn,
 ) -> Result<WriteOutcome, WriteError> {
 	let requested = bucket.shown(&bucket.url);
 	let Some(expect) = expect else {
-		let landed = create(&bucket, Bytes::from(bytes), turn).await?;
+		let landed = create(&bucket, Bytes::from(bytes), exclusive, turn).await?;
 		return outcome(&bucket, requested, landed, turn).await;
 	};
 
@@ -330,12 +331,19 @@ pub(super) async fn write_file(
 }
 
 /// Create the scope's key, or the first free conflict name beside it. The
-/// service decides what is free by refusing each taken name.
-async fn create(bucket: &Bucket, bytes: Bytes, turn: &WriteTurn) -> Result<BucketUrl, WriteError> {
+/// service decides what is free by refusing each taken name. An exclusive
+/// create tries the key alone and refuses it taken.
+async fn create(
+	bucket: &Bucket,
+	bytes: Bytes,
+	exclusive: bool,
+	turn: &WriteTurn,
+) -> Result<BucketUrl, WriteError> {
 	let wanted = bucket.url.path();
+	let attempts = if exclusive { 1 } else { CONFLICT_ATTEMPTS };
 	let candidates = std::iter::once(wanted.clone())
 		.chain(conflict_names(&wanted, false))
-		.take(CONFLICT_ATTEMPTS);
+		.take(attempts);
 	for candidate in candidates {
 		turn.proceed()?;
 		let Some(url) = BucketUrl::parse(&candidate) else {
@@ -356,6 +364,9 @@ async fn create(bucket: &Bucket, bytes: Bytes, turn: &WriteTurn) -> Result<Bucke
 			Err(VolumeError::PreconditionFailed(_)) => continue,
 			Err(error) => return Err(io(error)),
 		}
+	}
+	if exclusive {
+		return Err(WriteError::Exists(bucket.shown(&bucket.url)));
 	}
 	Err(WriteError::Io(format!(
 		"no free name beside {} after {CONFLICT_ATTEMPTS} tries",

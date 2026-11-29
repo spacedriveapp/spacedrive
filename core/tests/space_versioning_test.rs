@@ -144,6 +144,7 @@ async fn write(
 				revision: None,
 				content_hash: Some(hash),
 			}),
+			exclusive: false,
 		},
 	)
 	.await
@@ -1208,6 +1209,7 @@ async fn bench_versioning_overhead_on_a_gigabyte_folder() -> anyhow::Result<()> 
 						revision: None,
 						content_hash: Some(expect),
 					}),
+					exclusive: false,
 				},
 			)
 			.await

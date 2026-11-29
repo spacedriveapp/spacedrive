@@ -27,7 +27,7 @@ use bytes::Bytes;
 use tempfile::NamedTempFile;
 use tracing::{info, warn};
 
-use super::{wire_path, Landed, RemoteFs};
+use super::{wire_path, Landed, RemoteFs, WriteMode};
 use crate::service::mounts::provider::{
 	ByteError, ByteProvider, ByteStat, ByteTarget, ProviderClass,
 };
@@ -283,15 +283,14 @@ impl RemoteFs {
 
 	pub(super) async fn write_create(&self, path: &Path) -> Result<NodeAttr, MountError> {
 		let wire = wire_path(path)?;
-		let landed = self.checked(self.transport.write_file(&wire, Bytes::new(), None).await)?;
-		let taken = landed.path != wire;
+		let landed = self.checked(
+			self.transport
+				.write_file(&wire, Bytes::new(), WriteMode::CreateNew)
+				.await,
+		)?;
 		let base = landed.content_hash.clone();
 		self.record(landed);
 		self.touched(path);
-		if taken {
-			// Made beside a file that appeared under the name in between.
-			return Err(MountError::Stale(format!("{wire} already exists")));
-		}
 		let staged = Staged {
 			file: new_file().await?,
 			size: 0,
@@ -438,11 +437,11 @@ impl RemoteFs {
 		};
 		let bytes = read_all(file).await?;
 		let wire = wire_path(path)?;
-		let sent = self.checked(
-			self.transport
-				.write_file(&wire, bytes.clone(), base.as_deref())
-				.await,
-		);
+		let mode = match base.as_deref() {
+			Some(hash) => WriteMode::Replace(hash),
+			None => WriteMode::Create,
+		};
+		let sent = self.checked(self.transport.write_file(&wire, bytes.clone(), mode).await);
 		let outcome = match sent {
 			Ok(landed) => {
 				self.sent(path, generation, landed.content_hash.clone())
@@ -454,7 +453,11 @@ impl RemoteFs {
 				// Keep what was written here beside what the node has now.
 				// The staged bytes stay until the copy lands, and a later
 				// send of this file never replaces the node's version.
-				let copy = self.checked(self.transport.write_file(&wire, bytes, None).await)?;
+				let copy = self.checked(
+					self.transport
+						.write_file(&wire, bytes, WriteMode::Create)
+						.await,
+				)?;
 				warn!(
 					path = %wire,
 					kept_as = %copy.path,

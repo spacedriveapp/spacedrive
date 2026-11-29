@@ -132,10 +132,23 @@ pub async fn write_file_in(
 			"a byte-range write changes an existing file; name what you read in expect".to_string(),
 		));
 	}
+	if input.exclusive && input.expect.is_some() {
+		return Err(WriteError::Invalid(
+			"an exclusive create makes a new file; it cannot also name what you read".to_string(),
+		));
+	}
 
 	let scope = writable(context, &input.token, "agent.write_file", &input.path).await?;
 	if let Some(bucket) = Bucket::of(context, &scope).await? {
-		let outcome = bucket::write_file(bucket, bytes, input.offset, input.expect, &turn).await;
+		let outcome = bucket::write_file(
+			bucket,
+			bytes,
+			input.offset,
+			input.expect,
+			input.exclusive,
+			&turn,
+		)
+		.await;
 		relist(context, scope.library_id, &scope.path).await;
 		return outcome;
 	}
@@ -143,15 +156,22 @@ pub async fn write_file_in(
 		bytes,
 		offset: input.offset,
 	};
-	write_scoped(
-		context,
-		&scope,
-		agent(&scope),
-		fill,
-		input.expect.as_ref(),
-		turn,
-	)
-	.await
+	let expect = match (&input.expect, input.exclusive) {
+		(Some(expect), _) => Expect::Matches(expect),
+		(None, true) => Expect::Absent,
+		(None, false) => Expect::Create,
+	};
+	write_scoped(context, &scope, agent(&scope), fill, expect, turn).await
+}
+
+/// What a write expects at its path.
+enum Expect<'a> {
+	/// A create that keeps a taken name and lands beside it.
+	Create,
+	/// A create that refuses a taken name.
+	Absent,
+	/// A change to the file the precondition names.
+	Matches(&'a Precondition),
 }
 
 /// Where a write's new bytes come from.
@@ -211,7 +231,11 @@ pub async fn restore_in(
 			)))
 		}
 	};
-	write_scoped(context, scope, who, fill, expect.as_ref(), turn).await
+	let expect = match &expect {
+		Some(expect) => Expect::Matches(expect),
+		None => Expect::Create,
+	};
+	write_scoped(context, scope, who, fill, expect, turn).await
 }
 
 /// The attribution of a write made through a grant.
@@ -232,7 +256,7 @@ async fn write_scoped(
 	scope: &GrantScope,
 	who: Attribution,
 	fill: Fill,
-	expect: Option<&Precondition>,
+	expect: Expect<'_>,
 	turn: WriteTurn,
 ) -> Result<WriteOutcome, WriteError> {
 	let (current, metadata) =
@@ -241,7 +265,32 @@ async fn write_scoped(
 	let mut effects = Vec::new();
 
 	let (landed, conflict) = match expect {
-		None => {
+		Expect::Absent => {
+			if current.exists() {
+				return Err(WriteError::Exists(current.path));
+			}
+			turn.proceed()?;
+			let parents = make_parents(&scope.root, &scope.path).await?;
+			let mut staged = stage(context, &scope.path).await?;
+			fill_partial(staged.path(), fill, None).await?;
+			still_inside(&scope).await?;
+			space_events::claim(&[&scope.path]);
+			match staged.commit_new(&scope.path).await {
+				Ok(()) => {}
+				Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+					// Something took the name after the check. The parents this
+					// write made are empty, so they go too and nothing is left.
+					remove_made(&parents).await;
+					return Err(WriteError::Exists(current.path));
+				}
+				Err(e) => return Err(WriteError::Io(format!("commit: {e}"))),
+			}
+			effects.extend(parents);
+			let meta = std::fs::symlink_metadata(&scope.path).ok();
+			effects.push(Effect::created(scope.path.clone(), meta.as_ref()));
+			(scope.path.clone(), false)
+		}
+		Expect::Create => {
 			let wanted = if current.exists() {
 				conflict_name(&scope.path, false)
 			} else {
@@ -258,7 +307,7 @@ async fn write_scoped(
 			effects.push(Effect::created(landed.clone(), meta.as_ref()));
 			(landed, conflict)
 		}
-		Some(expect) => {
+		Expect::Matches(expect) => {
 			check(expect, &current)?;
 			match current.kind {
 				Some(PathKind::File) => {}
@@ -769,6 +818,16 @@ async fn make_parents(root: &Path, path: &Path) -> Result<Vec<Effect>, WriteErro
 		}
 	}
 	Ok(effects)
+}
+
+/// Take back the directories a refused write made, newest first. Each is
+/// removed only while it is empty.
+async fn remove_made(made: &[Effect]) {
+	for effect in made.iter().rev() {
+		if let Effect::Created { path, .. } = effect {
+			let _ = tokio::fs::remove_dir(path).await;
+		}
+	}
 }
 
 async fn stage(context: &CoreContext, destination: &Path) -> Result<StagedReceive, WriteError> {

@@ -84,6 +84,20 @@ pub struct RemoteNode {
 	pub etag: Option<String>,
 }
 
+/// What a whole-file write may do with the name it is sent to.
+#[derive(Debug, Clone, Copy)]
+pub enum WriteMode<'a> {
+	/// Replace a file that still has this content hash, and be refused as
+	/// stale otherwise.
+	Replace(&'a str),
+	/// Create the file. A taken name keeps what is there and the file lands
+	/// beside it under a conflict name.
+	Create,
+	/// Create the file only while the name is free, and be refused with
+	/// [`MountError::Exists`] otherwise, writing nothing.
+	CreateNew,
+}
+
 /// What one write left on the node, as its journal recorded it.
 #[derive(Debug, Clone)]
 pub struct Landed {
@@ -158,14 +172,12 @@ pub trait Transport: Send + Sync + 'static {
 		Err(MountError::ReadOnly)
 	}
 
-	/// Write the whole file. With `expect` it replaces a file that still
-	/// has that content hash and is refused as stale otherwise; without it
-	/// it creates the file and never replaces anything.
+	/// Write the whole file, as `mode` says.
 	async fn write_file(
 		&self,
 		_path: &str,
 		_bytes: Bytes,
-		_expect: Option<&str>,
+		_mode: WriteMode<'_>,
 	) -> Result<Landed, MountError> {
 		Err(MountError::ReadOnly)
 	}

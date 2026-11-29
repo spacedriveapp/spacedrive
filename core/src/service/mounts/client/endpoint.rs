@@ -37,7 +37,7 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use super::{Change, Landed, RemoteNode, Transport, TOKEN_REFUSED};
+use super::{Change, Landed, RemoteNode, Transport, WriteMode, TOKEN_REFUSED};
 use crate::service::agent_mcp::{EPOCH_HEADER, MOUNT_HEADER};
 use crate::service::mounts::vfs::{MountError, NodeKind};
 
@@ -300,6 +300,7 @@ async fn landed(response: Response) -> Result<Landed, MountError> {
 	if !status.is_success() {
 		let message = body["error"]["message"].as_str().unwrap_or("refused");
 		return Err(match status {
+			StatusCode::CONFLICT if body["error"]["code"] == "exists" => MountError::Exists,
 			StatusCode::CONFLICT if body["error"]["code"] == "stale_epoch" => MountError::Fenced {
 				current: body["error"]["epoch"].as_u64().unwrap_or_default(),
 			},
@@ -428,7 +429,7 @@ impl Transport for EndpointTransport {
 		&self,
 		path: &str,
 		bytes: Bytes,
-		expect: Option<&str>,
+		mode: WriteMode<'_>,
 	) -> Result<Landed, MountError> {
 		let mut request = self
 			.http
@@ -439,8 +440,12 @@ impl Transport for EndpointTransport {
 		if let Some(epoch) = self.epoch {
 			request = request.header(EPOCH_HEADER, epoch.to_string());
 		}
-		if let Some(hash) = expect {
-			request = request.header(header::IF_MATCH, format!("\"{hash}\""));
+		match mode {
+			WriteMode::Replace(hash) => {
+				request = request.header(header::IF_MATCH, format!("\"{hash}\""));
+			}
+			WriteMode::CreateNew => request = request.header(header::IF_NONE_MATCH, "*"),
+			WriteMode::Create => {}
 		}
 		landed(send(request).await?).await
 	}

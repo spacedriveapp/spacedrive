@@ -712,6 +712,16 @@ async fn write_scenario(name: &str, front: Front) -> anyhow::Result<()> {
 	assert_eq!(std::fs::read_to_string(shared.join(".env"))?, "SECRET=1");
 	assert!(!shared.join(".env.local").exists());
 
+	// A create that finds the name taken on the node answers EEXIST and
+	// writes nothing beside it.
+	std::fs::write(shared.join("taken.md"), "origin")?;
+	assert!(matches!(
+		fs.create(Path::new("taken.md")).await,
+		Err(MountError::Exists)
+	));
+	assert_eq!(std::fs::read_to_string(shared.join("taken.md"))?, "origin");
+	assert!(!shared.join("taken (agent conflict 1).md").exists());
+
 	// A write against bytes that changed on the node since it began keeps
 	// both: the node's edit under the name, this one beside it.
 	let notes = Path::new("notes.md");
