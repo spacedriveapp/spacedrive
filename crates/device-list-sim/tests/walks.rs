@@ -412,3 +412,25 @@ fn ended_walk_retries_on_a_new_read() {
 	assert_eq!(r.outcome(3), Some(Outcome::Valid));
 	assert!(r.sighted.contains(&3));
 }
+
+/// The retry does not join another head's ended walk: 4 joined 3's walk,
+/// both ended at the missing 2, and once 2 arrives reading 4 again opens it.
+#[test]
+fn retry_does_not_join_a_stale_ended_walk() {
+	let mut store = base();
+	store.put(3, Object::Version { parent: Some(2) });
+	store.put(4, Object::Version { parent: Some(3) });
+	let mut r = Reader::holding(&[1], false);
+	r.serve(3);
+	assert!(r.drain(&mut store, 1, 10));
+	r.serve(4);
+	assert!(r.drain(&mut store, 1, 10));
+	assert_eq!(r.outcome(4), Some(Outcome::Ended));
+	store.put(2, Object::Version { parent: Some(1) });
+	r.serve(4);
+	assert!(r.drain(&mut store, 1, 10));
+	assert_eq!(r.outcome(4), Some(Outcome::Valid));
+	assert_eq!(r.outcome(3), Some(Outcome::Ended));
+	r.serve(3);
+	assert_eq!(r.outcome(3), Some(Outcome::Valid));
+}

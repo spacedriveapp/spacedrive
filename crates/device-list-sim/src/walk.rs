@@ -160,8 +160,12 @@ impl Reader {
 		match self.outcomes.get(&head) {
 			Some(Outcome::Valid) => {}
 			Some(Outcome::Ended) => {
+				// An ended walk records no fact, so the retry must not join
+				// any ended walk whose missing name may have arrived since.
 				self.outcomes.remove(&head);
-				self.cache.walks.remove(&head);
+				self.cache
+					.walks
+					.retain(|_, w| w.done != Some(Outcome::Ended));
 				self.pending.insert(head);
 			}
 			None => {
