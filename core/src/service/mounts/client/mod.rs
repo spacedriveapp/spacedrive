@@ -175,7 +175,16 @@ pub trait Transport: Send + Sync + 'static {
 	}
 
 	/// Move `from` to `to` if `from` still has content hash `expect`.
-	async fn move_path(&self, _from: &str, _to: &str, _expect: &str) -> Result<Landed, MountError> {
+	/// With `replace` the file at `to` is replaced if it still has that
+	/// content hash; without it a taken `to` is kept and the item lands
+	/// beside it.
+	async fn move_path(
+		&self,
+		_from: &str,
+		_to: &str,
+		_expect: &str,
+		_replace: Option<&str>,
+	) -> Result<Landed, MountError> {
 		Err(MountError::ReadOnly)
 	}
 

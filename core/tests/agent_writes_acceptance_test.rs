@@ -95,6 +95,7 @@ impl Agent<'_> {
 				from: from.into(),
 				to: to.into(),
 				expect,
+				replace: None,
 			},
 		)
 		.await
@@ -534,6 +535,7 @@ async fn agent_writes_are_fresh_keep_both_and_undoable() -> anyhow::Result<()> {
 			from: "moved-b".into(),
 			to: "renamed-b".into(),
 			expect: hash(&moved_b),
+			replace: None,
 		},
 		WriteTurn::take(given_up()).await,
 	)
@@ -763,5 +765,86 @@ async fn protection_reaches_nested_spaces_nested_sources_and_move_destinations(
 		.move_to("staging", "elsewhere", hash(&agent.stat("staging").await))
 		.await?;
 	assert_eq!(read(&work.join("elsewhere/key.pem")), "pem");
+	Ok(())
+}
+
+/// A move that names what it read at its destination replaces the file
+/// there, as rename(2) does: the old file goes to the trash in the same
+/// journal row, and one undo puts both back. A destination that changed
+/// since it was read refuses the move, and only a file replaces a file.
+#[tokio::test]
+async fn a_move_with_replace_takes_the_name_and_undoes_in_one_step() -> anyhow::Result<()> {
+	let harness = IndexingHarnessBuilder::new("agent_writes_move_replace")
+		.disable_watcher()
+		.build()
+		.await?;
+	let tracked = harness.create_test_dir("tracked").await?;
+	tracked.write_file("project/save.tmp", "new").await?;
+	tracked.write_file("project/notes.md", "old").await?;
+	tracked.write_file("project/dir/x.md", "x").await?;
+	tracked.track().await?;
+	let project = std::fs::canonicalize(harness.temp_path())?.join("tracked/project");
+	let agent = Agent {
+		harness: &harness,
+		token: grant(&harness, &project, GrantCap::ReadWrite).await?,
+	};
+	let replace = |from: &str, to: &str, expect: Precondition, replace: Precondition| {
+		move_path(
+			&harness.core.context,
+			MoveInput {
+				token: agent.token.clone(),
+				from: from.into(),
+				to: to.into(),
+				expect,
+				replace: Some(replace),
+			},
+		)
+	};
+
+	// A destination that changed since it was read is left alone.
+	let source = agent.stat("save.tmp").await;
+	let read_before = agent.stat("notes.md").await;
+	std::fs::write(project.join("notes.md"), "edited")?;
+	let refused = replace("save.tmp", "notes.md", hash(&source), hash(&read_before)).await;
+	assert_eq!(
+		stale(&refused).content_hash,
+		agent.stat("notes.md").await.content_hash
+	);
+	assert_eq!(read(&project.join("save.tmp")), "new");
+	std::fs::write(project.join("notes.md"), "old")?;
+
+	// Only a file replaces a file.
+	let dir = agent.stat("dir").await;
+	let refused = replace(
+		"dir",
+		"notes.md",
+		hash(&dir),
+		hash(&agent.stat("notes.md").await),
+	)
+	.await;
+	assert!(
+		matches!(refused, Err(WriteError::Invalid(_))),
+		"{refused:?}"
+	);
+	let refused = replace("save.tmp", "dir", hash(&source), hash(&dir)).await;
+	assert!(
+		matches!(refused, Err(WriteError::Invalid(_))),
+		"{refused:?}"
+	);
+
+	let target = agent.stat("notes.md").await;
+	let moved = replace("save.tmp", "notes.md", hash(&source), hash(&target)).await?;
+	assert!(!moved.conflict);
+	assert_eq!(moved.requested, "notes.md");
+	assert_eq!(read(&project.join("notes.md")), "new");
+	assert!(!project.join("save.tmp").exists());
+	assert!(!project.join("notes (agent conflict 1).md").exists());
+
+	let undone = undo(&harness, moved.undo.expect("journaled")).await;
+	assert_eq!(undone["reversed"], 2, "{undone}");
+	assert_eq!(read(&project.join("notes.md")), "old");
+	assert_eq!(read(&project.join("save.tmp")), "new");
+
+	harness.shutdown().await?;
 	Ok(())
 }

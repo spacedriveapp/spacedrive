@@ -4500,7 +4500,14 @@ export type MoveInput = { token: string; from: string; to: string;
 /**
  * What was read at `from`.
  */
-expect: Precondition };
+expect: Precondition; 
+/**
+ * What was read at `to`, to replace the file there the way rename(2)
+ * does. The file at `to` must still match it, and goes to the trash in
+ * the same journal row as the move. Without it a taken `to` is kept and
+ * the item lands beside it under a conflict name.
+ */
+replace?: Precondition | null };
 
 /**
  * Where one focus group is currently looking.

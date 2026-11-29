@@ -495,6 +495,45 @@ async fn agents_read_grep_and_write_a_bucket_prefix_with_preconditions() -> anyh
 		None
 	);
 
+	// A move naming what it read at the target replaces the object there,
+	// as rename(2) does: the old object goes to the bucket's trash, and one
+	// undo brings both back. A replace that no longer matches is refused.
+	let alpha = agent.hash("moves/a.txt").await;
+	let beta = agent.hash("moves/b.txt").await;
+	let stale_replace = agent
+		.fails(
+			"move",
+			json!({ "path": "moves/a.txt", "to": "moves/b.txt", "expect": { "content_hash": alpha }, "replace": { "content_hash": alpha } }),
+		)
+		.await;
+	assert!(stale_replace.contains("stale"), "{stale_replace}");
+	assert_eq!(
+		object(&seed, &run, "project/moves/b.txt").await,
+		Some("beta\n".into())
+	);
+	let replaced = agent
+		.ok(
+			"move",
+			json!({ "path": "moves/a.txt", "to": "moves/b.txt", "expect": { "content_hash": alpha }, "replace": { "content_hash": beta } }),
+		)
+		.await;
+	assert_eq!(replaced["conflict"], json!(false), "{replaced}");
+	assert_eq!(
+		object(&seed, &run, "project/moves/b.txt").await,
+		Some("alpha\n".into())
+	);
+	assert_eq!(object(&seed, &run, "project/moves/a.txt").await, None);
+	let undone = undo(&harness, replaced["undo"].as_str().expect("an undo id")).await;
+	assert_eq!(undone["reversed"], json!(2), "{undone}");
+	assert_eq!(
+		object(&seed, &run, "project/moves/a.txt").await,
+		Some("alpha\n".into())
+	);
+	assert_eq!(
+		object(&seed, &run, "project/moves/b.txt").await,
+		Some("beta\n".into())
+	);
+
 	// A delete against a stale hash is refused and leaves the object.
 	let beta = agent.hash("moves/b.txt").await;
 	let stale_delete = agent

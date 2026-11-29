@@ -411,7 +411,9 @@ pub async fn make_dir_in(
 /// Move or rename a path within the grant, on one volume.
 ///
 /// `expect` is checked against `from`. A taken `to` is kept, and the item
-/// lands under a conflict name beside it.
+/// lands under a conflict name beside it, unless `replace` names what was
+/// read at `to`: then a file there that still matches goes to the trash and
+/// the item takes its name, as rename(2) does. Only a file replaces a file.
 pub async fn move_path(
 	context: &CoreContext,
 	input: MoveInput,
@@ -440,6 +442,7 @@ pub async fn move_path_in(
 			source,
 			target,
 			input.expect,
+			input.replace,
 			&turn,
 		)
 		.await;
@@ -459,7 +462,24 @@ pub async fn move_path_in(
 	}
 	let is_dir = metadata.is_dir();
 	let id = Uuid::now_v7();
-	let mut wanted = if std::fs::symlink_metadata(&to.path).is_ok() {
+	let replacing = match &input.replace {
+		Some(replace) => {
+			let (target, target_meta) =
+				state::read_until(context, &to.root, &to.path, turn.cancel.clone()).await?;
+			check(replace, &target)?;
+			if is_dir || target.kind != Some(PathKind::File) {
+				return Err(WriteError::Invalid(format!(
+					"only a file replaces a file; {} cannot replace {}",
+					current.path, target.path
+				)));
+			}
+			let target_meta = target_meta.ok_or_else(|| stale(target.clone()))?;
+			unchanged(context, &to, &target, &target_meta, &turn).await?;
+			Some(target_meta)
+		}
+		None => None,
+	};
+	let mut wanted = if replacing.is_none() && std::fs::symlink_metadata(&to.path).is_ok() {
 		conflict_name(&to.path, is_dir)
 	} else {
 		to.path.clone()
@@ -472,6 +492,19 @@ pub async fn move_path_in(
 	let mut effects = make_parents(&to.root, &wanted).await?;
 	still_inside(&from).await?;
 	still_inside(&to).await?;
+	let mut set_aside = None;
+	if let Some(target_meta) = &replacing {
+		space_events::claim(&[&to.path]);
+		let previous = trash::trash(&to.path, Some(&context.volume_manager), JobId(id))
+			.await
+			.map_err(|e| WriteError::Io(format!("set the replaced file aside: {e}")))?;
+		effects.push(Effect::trashed(
+			to.path.clone(),
+			previous.clone(),
+			Some(target_meta),
+		));
+		set_aside = Some(previous);
+	}
 	loop {
 		let (source, target) = (from.path.clone(), wanted.clone());
 		space_events::claim(&[&source, &target]);
@@ -483,12 +516,20 @@ pub async fn move_path_in(
 			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
 				wanted = conflict_name(&to.path, is_dir);
 			}
-			Err(e) if e.kind() == std::io::ErrorKind::CrossesDevices => {
-				return Err(WriteError::Invalid(
-					"agents move within one volume; this move crosses volumes".to_string(),
-				));
+			Err(e) => {
+				// Nothing moved, so the replaced file goes back where it was.
+				if let Some(Some(previous)) = &set_aside {
+					if let Err(restore) = trash::restore(previous, &to.path).await {
+						warn!(path = %to.path.display(), error = %restore, "could not put back a file a failed move set aside");
+					}
+				}
+				if e.kind() == std::io::ErrorKind::CrossesDevices {
+					return Err(WriteError::Invalid(
+						"agents move within one volume; this move crosses volumes".to_string(),
+					));
+				}
+				return Err(WriteError::Io(format!("move: {e}")));
 			}
-			Err(e) => return Err(WriteError::Io(format!("move: {e}"))),
 		}
 	}
 	let meta = std::fs::symlink_metadata(&wanted).ok();

@@ -150,8 +150,9 @@ refuses every write itself with `EROFS` and still reads. Mount again to write
 under the new authority.
 
 Creating a file, making a directory, renaming and deleting are sent at once.
-A rename onto an existing file, the way editors save, replaces that file's
-bytes and moves the source to the trash, as two journaled writes. Removing a
+A rename onto an existing file, the way editors save, replaces it in one
+journaled write: the old file goes to the node's trash and one undo brings it
+back. Removing a
 directory that still holds something fails with `ENOTEMPTY`. Deletes move
 files to the node's trash.
 

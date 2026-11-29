@@ -276,28 +276,6 @@ impl RemoteFs {
 			.await;
 	}
 
-	/// The whole file at `path` as it reads through this mount now.
-	async fn whole(&self, path: &Path) -> Result<Bytes, MountError> {
-		let staged = {
-			let files = self.staging.files.lock().await;
-			files.get(path).map(|staged| staged.file.clone())
-		};
-		if let Some(file) = staged {
-			return read_all(file).await;
-		}
-		let opened = self.open_remote(path).await?;
-		let total = opened
-			.provider
-			.stat(&opened.target)
-			.await
-			.map_err(MountError::from)?
-			.size;
-		if total > MAX_FILE {
-			return Err(MountError::TooLarge);
-		}
-		Ok(Bytes::from(opened.read(0, total as u32).await?))
-	}
-
 	async fn hash_of(&self, path: &Path) -> Result<String, MountError> {
 		self.checked(self.transport.content_hash(&wire_path(path)?).await)?
 			.ok_or(MountError::NotFound)
@@ -539,45 +517,28 @@ impl RemoteFs {
 			Err(MountError::NotFound) => None,
 			Err(err) => return Err(err),
 		};
-		match target {
+		let replace = match target {
 			// rename(2) replaces the target, which is how editors save. The
-			// node never replaces on a move, so the bytes replace the target
-			// and the source goes to the trash: two journaled writes.
+			// node trashes the target and moves the source onto its name in
+			// one journaled write. Bytes still held for the target land first,
+			// so the trash keeps what this mount last wrote there.
 			Some(target) if !target.is_dir() && !from_attr.is_dir() => {
 				self.write_flush(to).await?;
-				// The source's version is fixed before its bytes are read, so
-				// the delete below trashes exactly what was copied.
-				let expect_from = self.hash_of(from).await?;
-				let bytes = self.whole(from).await?;
-				if blake3::hash(&bytes).to_hex().as_str() != expect_from {
-					return Err(MountError::Stale(format!(
-						"{from_wire} changed while it was renamed"
-					)));
-				}
-				let expect_to = self.hash_of(to).await?;
-				let landed = self.checked(
-					self.transport
-						.write_file(&to_wire, bytes, Some(&expect_to))
-						.await,
-				)?;
-				self.record(landed);
-				let landed = self.checked(self.transport.delete(&from_wire, &expect_from).await)?;
-				self.record(landed);
+				Some(self.hash_of(to).await?)
 			}
 			Some(_) => return Err(MountError::Stale(format!("{to_wire} exists"))),
-			None => {
-				let expect = self.hash_of(from).await?;
-				let landed = self.checked(
-					self.transport
-						.move_path(&from_wire, &to_wire, &expect)
-						.await,
-				)?;
-				let kept_beside = landed.path != to_wire;
-				self.record(landed);
-				if kept_beside {
-					warn!(from = %from_wire, to = %to_wire, "the target appeared on the node; the move kept both");
-				}
-			}
+			None => None,
+		};
+		let expect = self.hash_of(from).await?;
+		let landed = self.checked(
+			self.transport
+				.move_path(&from_wire, &to_wire, &expect, replace.as_deref())
+				.await,
+		)?;
+		let kept_beside = landed.path != to_wire;
+		self.record(landed);
+		if kept_beside {
+			warn!(from = %from_wire, to = %to_wire, "the target appeared on the node; the move kept both");
 		}
 		{
 			// Open files follow the rename, as they would on a local disk.

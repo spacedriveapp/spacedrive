@@ -449,12 +449,18 @@ impl Transport for EndpointTransport {
 		self.write_tool("make_dir", json!({ "path": path })).await
 	}
 
-	async fn move_path(&self, from: &str, to: &str, expect: &str) -> Result<Landed, MountError> {
-		self.write_tool(
-			"move",
-			json!({ "path": from, "to": to, "expect": { "content_hash": expect } }),
-		)
-		.await
+	async fn move_path(
+		&self,
+		from: &str,
+		to: &str,
+		expect: &str,
+		replace: Option<&str>,
+	) -> Result<Landed, MountError> {
+		let mut arguments = json!({ "path": from, "to": to, "expect": { "content_hash": expect } });
+		if let Some(replace) = replace {
+			arguments["replace"] = json!({ "content_hash": replace });
+		}
+		self.write_tool("move", arguments).await
 	}
 
 	async fn delete(&self, path: &str, expect: &str) -> Result<Landed, MountError> {

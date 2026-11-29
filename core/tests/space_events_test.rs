@@ -374,6 +374,7 @@ async fn undoing_an_agent_move_is_one_event_by_the_person() -> anyhow::Result<()
 				revision: None,
 				content_hash: current.content_hash.clone(),
 			},
+			replace: None,
 		},
 	)
 	.await

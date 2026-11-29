@@ -36,7 +36,7 @@ Bucket sources take writes under their own rules, in "Bucket sources" below.
 | Write a whole file | `agent.write_file` without `offset` | Optional. Absent means create. | Create: conflict name. Change: refused as stale if it does not match. |
 | Write a byte range | `agent.write_file` with `offset` | Required | Not applicable. The file must exist. |
 | Make a directory | `agent.make_dir` | None | An existing directory is the answer, unchanged. Anything else: conflict name. |
-| Move or rename | `agent.move` | Required, checked at `from` | Conflict name at `to` |
+| Move or rename | `agent.move` | Required, checked at `from`. Optional `replace`, checked at `to` | Conflict name at `to`, unless `replace` names the file there |
 | Delete | `agent.delete` | Required | Not applicable |
 | Read state | `agent.stat` | None | Not applicable |
 
@@ -136,6 +136,13 @@ filesystem that does not support those calls, and other platforms, check for
 the name and then rename. If the name is taken at commit time, the write
 takes the next conflict name.
 
+A move with `replace` is the one write that takes a name that is in use, the
+way rename(2) does for editors, git and build tools. `replace` names what was
+read at `to`, and only a file replaces a file. The file at `to` goes to the
+trash, then the source is renamed into the freed name, both under the same
+journal id. If something takes the name in between, the source lands under a
+conflict name and the replaced file stays in the trash, which undo restores.
+
 When a write changes an existing file, the previous bytes go to the trash
 first and the staged file is renamed into the freed name. The two renames
 leave a short window in which the path is absent. If the second rename
@@ -157,6 +164,7 @@ in the job journal that `files.undo` reads. The write returns the id as
 | Create a file or directory | `created` | The item goes to the trash. |
 | Change a file | `replaced`, with the trashed previous bytes | The new file goes to the trash and the previous bytes return. |
 | Move | `moved` | The item moves back. |
+| Move with `replace` | `trashed` for the replaced file, then `moved` | The item moves back and the replaced file returns. |
 | Delete | `trashed`, with the trash location | The item returns from the trash. |
 | Missing parent directories | `created` for each | Each goes to the trash. |
 
@@ -288,6 +296,8 @@ real S3-compatible server.
 | Make a directory where a file is | Directory made under a conflict name. |
 | Move with an old precondition | Refused as stale. |
 | Move to a taken name | Moved under a conflict name. The target is kept. |
+| Move onto a file with `replace` naming it | The file takes the name; the old file goes to the trash. One undo reverses both. |
+| Move with a `replace` that no longer matches | Refused as stale. Nothing changes. |
 | Move a directory with its listing hash | Lands. |
 | Move a directory into itself | Refused. |
 | Delete with an old precondition | Refused as stale. The item is kept. |
