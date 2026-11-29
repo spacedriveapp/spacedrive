@@ -619,10 +619,14 @@ impl MountFs for RemoteFs {
 	}
 
 	async fn open_write(&self, path: &Path, truncate: bool) -> Result<(), MountError> {
-		if let Some(local) = self.scratch_of(path) {
-			scratch::open_write(path, &local, truncate).await?;
-			self.scratch_opened(path);
-			return Ok(());
+		if let Some(scratch) = self.scratch.get() {
+			if let Some(local) = scratch.reserve(path) {
+				let opened = scratch::open_write(path, &local, truncate).await;
+				if opened.is_err() {
+					scratch.closed(path);
+				}
+				return opened;
+			}
 		}
 		self.writes()?;
 		self.scratch_free(path)?;
@@ -752,12 +756,6 @@ impl RemoteFs {
 			)));
 		}
 		Ok(())
-	}
-
-	fn scratch_opened(&self, path: &Path) {
-		if let Some(scratch) = self.scratch.get() {
-			scratch.opened(path);
-		}
 	}
 
 	/// The node has a path at or under the scratch root above `path`: from

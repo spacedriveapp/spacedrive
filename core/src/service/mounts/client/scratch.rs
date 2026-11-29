@@ -110,10 +110,15 @@ impl Scratch {
 	}
 
 	/// A handle opened `path` for writing in the scratch directory.
-	pub(super) fn opened(&self, path: &Path) {
-		if let Ok(mut open) = self.open.lock() {
-			*open.entry(path.to_path_buf()).or_default() += 1;
-		}
+	/// Counts a write handle on `path` and answers its local file, if
+	/// `path` is still scratch. The count is taken under the same lock that
+	/// decides the route, so a cutover never lands between the two and a node
+	/// open on the path always sees the handle.
+	pub(super) fn reserve(&self, path: &Path) -> Option<PathBuf> {
+		let mut open = self.open.lock().ok()?;
+		let local = self.local(path)?;
+		*open.entry(path.to_path_buf()).or_default() += 1;
+		Some(local)
 	}
 
 	/// A handle on `path` closed. Answers whether it was a scratch handle.
@@ -391,4 +396,28 @@ pub(super) async fn set_mode(
 	#[cfg(not(unix))]
 	let _ = mode;
 	stat(local, valid_for).await
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn a_handle_reserved_before_a_cutover_stays_held() {
+		let dir = tempfile::tempdir().unwrap();
+		let scratch = Scratch::new(&["target".into()], dir.path().to_path_buf())
+			.await
+			.unwrap();
+		let path = Path::new("target/out");
+
+		assert!(scratch.reserve(path).is_some());
+		assert!(scratch.track(Path::new("target")));
+		assert!(scratch.held(path), "the open handle keeps its local file");
+		assert!(scratch.reserve(path).is_none(), "new opens go to the node");
+		assert!(scratch.bound(path).is_some());
+
+		assert!(scratch.closed(path));
+		assert!(!scratch.held(path));
+		assert!(scratch.bound(path).is_none());
+	}
 }
