@@ -302,7 +302,7 @@ async fn resolve_source(source: &Path, follow: bool) -> Result<PathBuf, String> 
 fn move_staged(staged: &Path, into: &Path) -> std::io::Result<()> {
 	match std::fs::rename(staged, into) {
 		Ok(()) => Ok(()),
-		Err(error) if error.raw_os_error() == Some(libc::EXDEV) => {
+		Err(error) if error.kind() == std::io::ErrorKind::CrossesDevices => {
 			std::fs::copy(staged, into).map(drop)
 		}
 		Err(error) => Err(error),
