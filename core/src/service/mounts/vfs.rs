@@ -128,6 +128,11 @@ pub enum MountError {
 	TooLarge,
 	/// A directory to remove still holds something.
 	NotEmpty,
+	/// The space's authority moved on after this mount was made, so no
+	/// write from it will be taken again. `current` is the space's epoch.
+	Fenced {
+		current: u64,
+	},
 }
 
 impl std::fmt::Display for MountError {
@@ -142,6 +147,10 @@ impl std::fmt::Display for MountError {
 			Self::Stale(reason) => write!(f, "stale: {reason}"),
 			Self::TooLarge => write!(f, "too large for one write"),
 			Self::NotEmpty => write!(f, "directory not empty"),
+			Self::Fenced { current } => write!(
+				f,
+				"fenced: the space's authority epoch is now {current}; remount to write"
+			),
 		}
 	}
 }

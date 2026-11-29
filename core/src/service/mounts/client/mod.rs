@@ -42,7 +42,7 @@ use std::time::{Duration, Instant, SystemTime};
 use async_trait::async_trait;
 use bytes::{Bytes, BytesMut};
 use tokio::sync::{broadcast, watch};
-use tracing::info;
+use tracing::{info, warn};
 use uuid::Uuid;
 
 use crate::infra::source_dirs::SourceDirs;
@@ -254,6 +254,9 @@ pub struct RemoteFs {
 	flushed_tx: watch::Sender<bool>,
 	valid_for: Duration,
 	staging: write::Staging,
+	/// The space's epoch once the node refused a write as fenced. Every
+	/// later write is refused here without asking the node.
+	fenced: std::sync::OnceLock<u64>,
 }
 
 impl RemoteFs {
@@ -274,6 +277,7 @@ impl RemoteFs {
 				VALID_FOR
 			},
 			staging: write::Staging::default(),
+			fenced: std::sync::OnceLock::new(),
 		});
 		if fs.transport.writable() {
 			let fs = Arc::downgrade(&fs);
@@ -389,8 +393,17 @@ impl RemoteFs {
 		if self.ended.load(Ordering::SeqCst) {
 			return Err(Self::refused());
 		}
-		if matches!(&result, Err(MountError::Denied(reason)) if reason == TOKEN_REFUSED) {
-			self.end();
+		match &result {
+			Err(MountError::Denied(reason)) if reason == TOKEN_REFUSED => self.end(),
+			Err(MountError::Fenced { current }) => {
+				if self.fenced.set(*current).is_ok() {
+					warn!(
+						epoch = current,
+						"the space's authority moved on; this mount takes no more writes"
+					);
+				}
+			}
+			_ => {}
 		}
 		result
 	}
@@ -558,10 +571,12 @@ impl MountFs for RemoteFs {
 impl RemoteFs {
 	/// Refuse a write before it reaches the node when the node takes none.
 	fn writes(&self) -> Result<(), MountError> {
-		if self.transport.writable() {
-			Ok(())
-		} else {
-			Err(MountError::ReadOnly)
+		if !self.transport.writable() {
+			return Err(MountError::ReadOnly);
+		}
+		match self.fenced.get() {
+			Some(current) => Err(MountError::Fenced { current: *current }),
+			None => Ok(()),
 		}
 	}
 

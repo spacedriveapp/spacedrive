@@ -294,6 +294,9 @@ fn errno(err: &MountError) -> Errno {
 		MountError::Stale(_) => Errno::EBUSY,
 		MountError::TooLarge => Errno::EFBIG,
 		MountError::NotEmpty => Errno::ENOTEMPTY,
+		// Unlike a stale write, retrying cannot help: the mount lost the right
+		// to write, as a filesystem remounted read-only does.
+		MountError::Fenced { .. } => Errno::EROFS,
 	}
 }
 

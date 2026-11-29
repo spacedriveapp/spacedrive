@@ -83,7 +83,7 @@ use tracing::{debug, error, info, warn};
 use crate::{config::AgentMcpConfig, context::CoreContext};
 
 pub use limits::Limits;
-pub use rest::MOUNT_HEADER;
+pub use rest::{EPOCH_HEADER, MOUNT_HEADER};
 
 /// The port the endpoint listens on unless the config names another.
 pub const DEFAULT_PORT: u16 = 7765;

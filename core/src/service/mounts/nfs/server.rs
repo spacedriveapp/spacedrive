@@ -242,6 +242,7 @@ fn nfs_error(err: &MountError) -> nfsstat3 {
 		MountError::Stale(_) => nfsstat3::NFS3ERR_IO,
 		MountError::TooLarge => nfsstat3::NFS3ERR_FBIG,
 		MountError::NotEmpty => nfsstat3::NFS3ERR_NOTEMPTY,
+		MountError::Fenced { .. } => nfsstat3::NFS3ERR_ROFS,
 	}
 }
 

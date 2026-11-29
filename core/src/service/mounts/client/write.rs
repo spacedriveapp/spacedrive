@@ -268,6 +268,9 @@ impl RemoteFs {
 
 	/// Send files no program has written for [`QUIET`].
 	pub(super) async fn flush_quiet(&self) {
+		if self.fenced.get().is_some() {
+			return;
+		}
 		let _ = self
 			.flush_where(|_, staged| staged.touched.elapsed() >= QUIET)
 			.await;
@@ -421,6 +424,18 @@ impl RemoteFs {
 
 	pub(super) async fn write_flush(&self, path: &Path) -> Result<(), MountError> {
 		let _send = self.staging.sends.lock().await;
+		if let Some(current) = self.fenced.get() {
+			let dirty = self
+				.staging
+				.files
+				.lock()
+				.await
+				.get(path)
+				.is_some_and(|staged| staged.dirty);
+			if dirty {
+				return Err(MountError::Fenced { current: *current });
+			}
+		}
 		let (file, base, generation) = {
 			let mut files = self.staging.files.lock().await;
 			let Some(staged) = files.get(path) else {
@@ -472,7 +487,9 @@ impl RemoteFs {
 				self.record(copy);
 				Ok(())
 			}
-			Err(err @ MountError::Unavailable(_)) => Err(err),
+			// Kept staged: the bytes are the program's work, and only the
+			// right to send them is gone.
+			Err(err @ (MountError::Unavailable(_) | MountError::Fenced { .. })) => Err(err),
 			Err(err) => {
 				// Refused for good, such as a protected file: retrying
 				// cannot help, so the staged bytes go.

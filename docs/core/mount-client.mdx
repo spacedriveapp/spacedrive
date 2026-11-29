@@ -143,6 +143,12 @@ writing. If the file changed on the node in the meantime, the node keeps its
 version under the name and the mount's bytes land beside it as
 `name (agent conflict N).ext`. The mount logs where.
 
+Every write names the space's authority epoch from when the mount was made.
+If authority over the space moves on, for example to another device, the node
+refuses the mount's next write and nothing lands. From then on the mount
+refuses every write itself with `EROFS` and still reads. Mount again to write
+under the new authority.
+
 Creating a file, making a directory, renaming and deleting are sent at once.
 A rename onto an existing file, the way editors save, replaces that file's
 bytes and moves the source to the trash, as two journaled writes. Removing a

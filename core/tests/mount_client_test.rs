@@ -737,3 +737,95 @@ async fn write_scenario(name: &str, front: Front) -> anyhow::Result<()> {
 	fs.close().await;
 	Ok(())
 }
+
+/// A writable mount names the authority epoch it was made under on every
+/// write. Once the space's authority moves on, the node refuses its next
+/// write as fenced and nothing lands; from then on the mount refuses every
+/// write itself and still reads. The frontends answer `EROFS`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mount_made_under_an_old_authority_epoch_cannot_write() -> anyhow::Result<()> {
+	use sd_core::{
+		domain::SpaceKind,
+		ops::spaces::{store::advance_authority_epoch, SpaceCreateAction, SpaceCreateInput},
+	};
+
+	let _ = tracing_subscriber::fmt::try_init();
+	let harness = IndexingHarnessBuilder::new("mount_client_epoch_fence")
+		.build()
+		.await?;
+	let tracked = harness.create_test_dir("tracked").await?;
+	tracked.write_file("shared/notes.md", "first").await?;
+	tracked.track().await?;
+	let context = harness.core.context.clone();
+	let base = std::fs::canonicalize(harness.temp_path())?;
+	let shared = base.join("tracked/shared");
+	let space = SpaceCreateAction::from_input(SpaceCreateInput {
+		name: Some("Shared".to_string()),
+		kind: SpaceKind::Folder,
+		path: Some(shared.clone()),
+		content_indexing: None,
+		protected: None,
+	})
+	.map_err(anyhow::Error::msg)?
+	.execute(harness.library.clone(), context.clone())
+	.await?
+	.space;
+	let mut config = AppConfig::load_from(&context.data_dir)?;
+	config.agent_mcp.mount_writes = true;
+	config.save()?;
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+	let bound = agent_mcp::serve(context.clone(), listener, Limits::default())?;
+	let url = format!("http://{bound}");
+	let grant = CreateGrantAction::from_input(CreateGrantInput {
+		path: shared.clone(),
+		caps: Some(GrantCap::ReadWrite),
+		ttl_seconds: None,
+		label: Some("fenced mount".to_string()),
+		kind: None,
+		token_format: None,
+	})
+	.map_err(anyhow::Error::msg)?
+	.execute(harness.library.clone(), context.clone())
+	.await?;
+
+	let fs = client::connect(&url, &grant.token, None, Some(base.join("cache"))).await?;
+	assert!(fs.writable());
+	let notes = Path::new("notes.md");
+	fs.open_write(notes, false).await?;
+	fs.write(notes, 0, b"second").await?;
+	fs.flush(notes).await?;
+	assert_eq!(std::fs::read_to_string(shared.join("notes.md"))?, "second");
+
+	// Authority moves on while the file is open with unsent bytes.
+	fs.write(notes, 0, b"stale!").await?;
+	advance_authority_epoch(&context, &space)
+		.await
+		.map_err(anyhow::Error::msg)?;
+	assert!(
+		matches!(
+			fs.flush(notes).await,
+			Err(MountError::Fenced { current: 1 })
+		),
+		"a write under the old epoch is refused"
+	);
+	assert_eq!(std::fs::read_to_string(shared.join("notes.md"))?, "second");
+	assert!(matches!(
+		fs.create(Path::new("later.md")).await,
+		Err(MountError::Fenced { current: 1 })
+	));
+	assert!(matches!(
+		fs.make_dir(Path::new("later")).await,
+		Err(MountError::Fenced { .. })
+	));
+	assert!(!shared.join("later.md").exists() && !shared.join("later").exists());
+	let _ = fs.release(notes).await;
+
+	// Reads still work.
+	let listed = fs.list(Path::new("")).await?;
+	assert!(listed.iter().any(|entry| entry.name == "notes.md"));
+
+	fs.close().await;
+	harness.shutdown().await?;
+	Ok(())
+}

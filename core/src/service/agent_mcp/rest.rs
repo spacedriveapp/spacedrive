@@ -80,6 +80,9 @@ pub const MAX_READ_BYTES: u64 = 8 * BLOCK_SIZE;
 /// Marks a write a thin mount client sends, which needs
 /// `agent_mcp.mount_writes` on as well as everything an agent's write needs.
 pub const MOUNT_HEADER: &str = "x-spacedrive-mount";
+/// The authority epoch an upload was made against, which the fence checks
+/// the way it checks a write tool's `epoch` argument.
+pub const EPOCH_HEADER: &str = "x-spacedrive-epoch";
 /// The most one upload carries, the cap every agent write has.
 pub const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 const MOUNT_WRITES_OFF: &str =
@@ -710,6 +713,7 @@ impl Request<'_> {
 			"caps": grant.caps.as_str(),
 			"expires_at": timestamp(grant.expires_at),
 			"mount_writes": mount_writes,
+			"epoch": scope.authority_epoch,
 		}])))
 	}
 
@@ -771,6 +775,21 @@ impl Request<'_> {
 					.to_string(),
 			),
 		};
+		let epoch = match self.headers.get(EPOCH_HEADER) {
+			None => None,
+			Some(value) => Some(
+				value
+					.to_str()
+					.ok()
+					.and_then(|value| value.trim().parse::<u64>().ok())
+					.ok_or_else(|| {
+						error(
+							StatusCode::BAD_REQUEST,
+							"X-Spacedrive-Epoch must be the authority epoch you write against",
+						)
+					})?,
+			),
+		};
 		let bytes = axum::body::to_bytes(body, MAX_UPLOAD_BYTES)
 			.await
 			.map_err(|_| {
@@ -787,6 +806,9 @@ impl Request<'_> {
 		});
 		if let Some(hash) = expect {
 			arguments["expect"] = json!({ "content_hash": hash });
+		}
+		if let Some(epoch) = epoch {
+			arguments["epoch"] = json!(epoch);
 		}
 		self.run_tool(space, "write_file", Some(Tool::WriteFile), arguments)
 			.await

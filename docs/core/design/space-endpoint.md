@@ -107,7 +107,7 @@ two cannot drift.
 
 | Method and path | What it does |
 | --- | --- |
-| `GET /v1/spaces` | The spaces this token reaches: `[{ id, name, caps, expires_at, mount_writes }]`. |
+| `GET /v1/spaces` | The spaces this token reaches: `[{ id, name, caps, expires_at, mount_writes, epoch }]`. `epoch` is the space's authority epoch now. |
 | `GET /v1/spaces/<space>/tools` | The tool table, the same JSON as MCP `tools/list`. |
 | `POST /v1/spaces/<space>/tools/<tool>` | Run one tool. The body is the tool's arguments, the same object MCP `tools/call` takes. |
 | `PUT /v1/spaces/<space>/files/<path>` | Write a whole file for a mount client. See Writes. |
@@ -298,6 +298,13 @@ the content hash the client read: the node replaces the file only if it still
 has that hash and answers 412 otherwise. Without `If-Match` the node creates
 the file and never replaces one; a taken name gets a conflict name. The answer
 is the `write_file` result, with the undo id.
+
+A mount client takes the space's `epoch` from `GET /v1/spaces` when it mounts
+and sends it with every write: as the `epoch` argument of a write tool call,
+and as the `X-Spacedrive-Epoch` header of an upload. It never refreshes it.
+Once the space's authority moves on, every write the mount sends answers 409
+`stale_epoch`, so a mount made under one authority cannot keep writing under
+the next. A malformed `X-Spacedrive-Epoch` answers 400.
 
 ## Exposure
 

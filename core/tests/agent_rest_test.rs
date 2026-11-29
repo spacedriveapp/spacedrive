@@ -1207,3 +1207,89 @@ async fn mount_writes_need_a_direct_local_request() -> anyhow::Result<()> {
 	assert_eq!(std::fs::read_to_string(shared.join("notes.md"))?, "second");
 	Ok(())
 }
+
+/// A mount client names the authority epoch it writes against in
+/// `X-Spacedrive-Epoch`, the epoch `GET /v1/spaces` reported. Once the
+/// space's authority moves on, an upload naming the old epoch is refused
+/// before anything is written.
+#[tokio::test]
+async fn a_mount_upload_naming_an_old_epoch_is_refused() -> anyhow::Result<()> {
+	let harness = IndexingHarnessBuilder::new("rest_mount_upload_epoch")
+		.disable_watcher()
+		.build()
+		.await?;
+	let tracked = harness.create_test_dir("tracked").await?;
+	tracked.write_file("shared/notes.md", "first").await?;
+	tracked.track().await?;
+	let context = harness.core.context.clone();
+	let shared = std::fs::canonicalize(harness.temp_path())?.join("tracked/shared");
+	let space = SpaceCreateAction::from_input(SpaceCreateInput {
+		name: Some("Shared".to_string()),
+		kind: SpaceKind::Folder,
+		path: Some(shared.clone()),
+		content_indexing: None,
+		protected: None,
+	})
+	.map_err(anyhow::Error::msg)?
+	.execute(harness.library.clone(), context.clone())
+	.await?
+	.space;
+	let mut config = sd_core::config::AppConfig::load_from(&context.data_dir)?;
+	config.agent_mcp.mount_writes = true;
+	config.save()?;
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+	let bound = agent_mcp::serve(context.clone(), listener, limits())?;
+	let base = format!("http://{bound}");
+	let token = grant(&harness, &shared, GrantCap::ReadWrite).await?.token;
+	let http = reqwest::Client::new();
+	let listed = || async {
+		let response = http
+			.get(format!("{base}/v1/spaces"))
+			.bearer_auth(&token)
+			.send()
+			.await
+			.unwrap();
+		serde_json::from_slice::<Value>(&response.bytes().await.unwrap()).unwrap()
+	};
+	let spaces = listed().await;
+	assert_eq!(spaces[0]["id"], json!(space.id.to_string()));
+	assert_eq!(spaces[0]["epoch"], json!(0));
+
+	let upload = |body: &'static str, expect: &'static str, epoch: &'static str| {
+		http.put(format!("{base}/v1/spaces/{}/files/notes.md", space.id))
+			.bearer_auth(&token)
+			.header(agent_mcp::MOUNT_HEADER, "1")
+			.header(agent_mcp::EPOCH_HEADER, epoch)
+			.header(
+				header::IF_MATCH,
+				format!("\"{}\"", blake3::hash(expect.as_bytes()).to_hex()),
+			)
+			.body(body)
+			.send()
+	};
+	let landed = upload("second", "first", "0").await?;
+	assert_eq!(landed.status(), StatusCode::OK);
+	assert_eq!(std::fs::read_to_string(shared.join("notes.md"))?, "second");
+
+	let malformed = upload("third", "second", "soon").await?;
+	assert_eq!(malformed.status(), StatusCode::BAD_REQUEST);
+
+	advance_authority_epoch(&context, &space)
+		.await
+		.map_err(anyhow::Error::msg)?;
+	assert_eq!(listed().await[0]["epoch"], json!(1));
+	let refused = upload("third", "second", "0").await?;
+	assert_eq!(refused.status(), StatusCode::CONFLICT);
+	let body: Value = serde_json::from_slice(&refused.bytes().await?)?;
+	assert_eq!(body["error"]["code"], json!("stale_epoch"));
+	assert_eq!(body["error"]["epoch"], json!(1));
+	assert_eq!(std::fs::read_to_string(shared.join("notes.md"))?, "second");
+
+	let landed = upload("third", "second", "1").await?;
+	assert_eq!(landed.status(), StatusCode::OK);
+	assert_eq!(std::fs::read_to_string(shared.join("notes.md"))?, "third");
+
+	harness.shutdown().await?;
+	Ok(())
+}
