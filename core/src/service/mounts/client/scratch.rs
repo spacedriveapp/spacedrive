@@ -16,7 +16,7 @@
 //! inside a scratch directory too, so it is no way around the rules for
 //! `.env` or `AGENTS.md`.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
@@ -36,6 +36,9 @@ pub(super) struct Scratch {
 	dir: PathBuf,
 	/// Roots the node turned out to have, which are no longer scratch.
 	tracked: Mutex<HashSet<PathBuf>>,
+	/// Local files open for writing, counted per handle. A handle keeps
+	/// writing to the file it opened even after its root stops being scratch.
+	open: Mutex<HashMap<PathBuf, usize>>,
 }
 
 impl Scratch {
@@ -73,6 +76,7 @@ impl Scratch {
 			roots: checked,
 			dir,
 			tracked: Mutex::default(),
+			open: Mutex::default(),
 		})
 	}
 
@@ -103,6 +107,37 @@ impl Scratch {
 			warn!(root = %root.display(), "the node now has this path, so it is no longer a scratch directory; its local files stay in the cache");
 		}
 		newly
+	}
+
+	/// A handle opened `path` for writing in the scratch directory.
+	pub(super) fn opened(&self, path: &Path) {
+		if let Ok(mut open) = self.open.lock() {
+			*open.entry(path.to_path_buf()).or_default() += 1;
+		}
+	}
+
+	/// A handle on `path` closed. Answers whether it was a scratch handle.
+	pub(super) fn closed(&self, path: &Path) -> bool {
+		let Ok(mut open) = self.open.lock() else {
+			return false;
+		};
+		let Some(count) = open.get_mut(path) else {
+			return false;
+		};
+		*count -= 1;
+		if *count == 0 {
+			open.remove(path);
+		}
+		true
+	}
+
+	/// The local file a write to `path` goes to: one under a scratch root,
+	/// or one a handle still holds open from before its root stopped being
+	/// scratch.
+	pub(super) fn bound(&self, path: &Path) -> Option<PathBuf> {
+		let held = self.open.lock().is_ok_and(|open| open.contains_key(path));
+		self.local(path)
+			.or_else(|| held.then(|| self.dir.join(path)))
 	}
 
 	pub(super) fn roots(&self) -> &[PathBuf] {

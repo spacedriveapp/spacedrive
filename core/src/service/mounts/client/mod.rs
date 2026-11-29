@@ -619,14 +619,16 @@ impl MountFs for RemoteFs {
 
 	async fn open_write(&self, path: &Path, truncate: bool) -> Result<(), MountError> {
 		if let Some(local) = self.scratch_of(path) {
-			return scratch::open_write(path, &local, truncate).await;
+			scratch::open_write(path, &local, truncate).await?;
+			self.scratch_opened(path);
+			return Ok(());
 		}
 		self.writes()?;
 		self.write_open(path, truncate).await
 	}
 
 	async fn write(&self, path: &Path, offset: u64, data: &[u8]) -> Result<NodeAttr, MountError> {
-		if let Some(local) = self.scratch_of(path) {
+		if let Some(local) = self.scratch_bound(path) {
 			return scratch::write(path, &local, offset, data, self.valid_for).await;
 		}
 		self.writes()?;
@@ -634,7 +636,7 @@ impl MountFs for RemoteFs {
 	}
 
 	async fn truncate(&self, path: &Path, size: u64) -> Result<NodeAttr, MountError> {
-		if let Some(local) = self.scratch_of(path) {
+		if let Some(local) = self.scratch_bound(path) {
 			return scratch::truncate(path, &local, size, self.valid_for).await;
 		}
 		self.writes()?;
@@ -642,14 +644,18 @@ impl MountFs for RemoteFs {
 	}
 
 	async fn flush(&self, path: &Path) -> Result<(), MountError> {
-		if self.scratch_of(path).is_some() {
+		if self.scratch_bound(path).is_some() {
 			return Ok(());
 		}
 		self.write_flush(path).await
 	}
 
 	async fn release(&self, path: &Path) -> Result<(), MountError> {
-		if self.scratch_of(path).is_some() {
+		let scratch_handle = self
+			.scratch
+			.get()
+			.is_some_and(|scratch| scratch.closed(path));
+		if scratch_handle || self.scratch_of(path).is_some() {
 			return Ok(());
 		}
 		self.write_release(path).await
@@ -727,6 +733,16 @@ impl RemoteFs {
 
 	fn scratch_of(&self, path: &Path) -> Option<PathBuf> {
 		self.scratch.get()?.local(path)
+	}
+
+	fn scratch_bound(&self, path: &Path) -> Option<PathBuf> {
+		self.scratch.get()?.bound(path)
+	}
+
+	fn scratch_opened(&self, path: &Path) {
+		if let Some(scratch) = self.scratch.get() {
+			scratch.opened(path);
+		}
 	}
 
 	/// The node has a path at or under the scratch root above `path`: from

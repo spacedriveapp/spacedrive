@@ -966,6 +966,11 @@ async fn a_mount_sets_modes_and_keeps_scratch_local() -> anyhow::Result<()> {
 	assert!(fs.list(Path::new("target")).await?.is_empty());
 	assert!(!shared.join("target").exists());
 
+	// A handle open on a scratch file keeps writing to it after the cutover.
+	let held = Path::new("target/result.txt");
+	fs.create(held).await?;
+	fs.open_write(held, false).await?;
+
 	// Once the node has the path, it is tracked: the node's files show and
 	// nothing is hidden behind the local directory.
 	std::fs::create_dir_all(shared.join("target"))?;
@@ -974,6 +979,13 @@ async fn a_mount_sets_modes_and_keeps_scratch_local() -> anyhow::Result<()> {
 	assert_eq!(fs.stat(Path::new("target/result.txt")).await?.size, 4);
 	let listed = fs.list(Path::new("target")).await?;
 	assert!(listed.iter().any(|entry| entry.name == "result.txt"));
+	fs.write(held, 0, b"local output").await?;
+	fs.flush(held).await?;
+	fs.release(held).await?;
+	assert_eq!(
+		std::fs::read_to_string(shared.join("target/result.txt"))?,
+		"node"
+	);
 
 	fs.close().await;
 	harness.shutdown().await?;
