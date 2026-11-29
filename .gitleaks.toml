@@ -10,6 +10,10 @@ description = "Dependency lockfiles: crate names such as crypto_secretbox match 
 paths = ['''(^|/)Cargo\.lock$''']
 
 [[allowlists]]
+description = "Backup format test vectors: every key is BLAKE3 of a public label (see vectors/README.md)"
+paths = ['''^crates/backup-format/vectors/''']
+
+[[allowlists]]
 description = "Vendored action bundle that embeds Azurite's public storage emulator key"
 paths = ['''^\.github/actions/publish-artifacts/dist/''']
 
