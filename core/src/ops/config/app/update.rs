@@ -92,6 +92,11 @@ pub struct UpdateAppConfigInput {
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub agent_mcp_mount_writes: Option<bool>,
 
+	/// Whether registered clients and their credentials are on. Applies to
+	/// the next connection.
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub agent_bindings_enabled: Option<bool>,
+
 	/// Whether networking is enabled
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub networking_enabled: Option<bool>,
@@ -352,6 +357,13 @@ impl CoreAction for UpdateAppConfigAction {
 			if config.agent_mcp.mount_writes != mount_writes {
 				config.agent_mcp.mount_writes = mount_writes;
 				changes.push("agent_mcp_mount_writes");
+			}
+		}
+
+		if let Some(enabled) = self.input.agent_bindings_enabled {
+			if config.agent_bindings.enabled != enabled {
+				config.agent_bindings.enabled = enabled;
+				changes.push("agent_bindings_enabled");
 			}
 		}
 

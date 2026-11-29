@@ -248,7 +248,7 @@ pub async fn run(ctx: &Context, cmd: GrantCmd) -> Result<()> {
 							tally.minute.to_rfc3339(),
 							tally.kind.as_str().to_string(),
 							tally.subject.clone(),
-							tally.client.clone().unwrap_or_default(),
+							tally.client_addr.clone().unwrap_or_default(),
 							tally.count.to_string(),
 						]);
 					}
@@ -273,7 +273,7 @@ fn audit_row(entry: &GrantAuditEntry) -> Vec<String> {
 		entry.at.to_rfc3339(),
 		entry.grant_id.to_string(),
 		text(&entry.grant_label),
-		text(&entry.client),
+		text(&entry.client_addr),
 		entry
 			.session
 			.as_deref()

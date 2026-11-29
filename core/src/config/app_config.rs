@@ -57,6 +57,21 @@ pub struct AppConfig {
 	/// The agent MCP endpoint
 	#[serde(default)]
 	pub agent_mcp: AgentMcpConfig,
+
+	/// Registered clients and their consent to roots
+	#[serde(default)]
+	pub agent_bindings: AgentBindingsConfig,
+}
+
+/// Registered clients, such as agent harnesses, that present a credential on
+/// the daemon socket and need the owner's consent for each root they use.
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct AgentBindingsConfig {
+	/// Whether the daemon registers clients and accepts their credentials.
+	/// Off until the user turns it on. With it off a connection that presents
+	/// a client credential is refused.
+	#[serde(default)]
+	pub enabled: bool,
 }
 
 /// Settings for the agent MCP endpoint, which serves grant holders a
@@ -395,6 +410,7 @@ impl AppConfig {
 			replication: ReplicationConfig::default(),
 			backup: BackupConfig::default(),
 			agent_mcp: AgentMcpConfig::default(),
+			agent_bindings: AgentBindingsConfig::default(),
 		}
 	}
 

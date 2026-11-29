@@ -495,7 +495,7 @@ impl Request<'_> {
 			space: target.space,
 			epoch: target.epoch,
 			meta: RequestMeta {
-				client: Some(self.ip),
+				client_addr: Some(self.ip),
 				session: None,
 				device: None,
 				pattern: target.pattern,

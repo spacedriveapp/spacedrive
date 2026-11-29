@@ -19,7 +19,7 @@ pub struct Model {
 	pub subject: String,
 	pub grant_id: Option<Uuid>,
 	/// The client address of the latest request counted.
-	pub client: Option<String>,
+	pub client_addr: Option<String>,
 	/// The start of the minute counted.
 	pub minute: DateTimeUtc,
 	pub count: i64,

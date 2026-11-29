@@ -22,7 +22,7 @@ pub struct Model {
 	/// The grant's label when the request was made.
 	pub grant_label: Option<String>,
 	/// The client's IP address, for surfaces reached over the network.
-	pub client: Option<String>,
+	pub client_addr: Option<String>,
 	/// The paired device that sent the request over remote ops.
 	pub peer_device: Option<Uuid>,
 	/// The MCP session the request was sent in.
