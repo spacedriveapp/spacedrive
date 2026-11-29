@@ -203,6 +203,7 @@ async fn peers_cannot_mint_grants_or_write_without_opt_in() -> anyhow::Result<()
 		json!({ "grant_id": null, "limit": 10 }),
 		&context,
 		Caller::Local,
+		None,
 	)
 	.await
 	.map_err(anyhow::Error::msg)?;
@@ -221,6 +222,7 @@ async fn peers_cannot_mint_grants_or_write_without_opt_in() -> anyhow::Result<()
 		mint,
 		&context,
 		Caller::Local,
+		None,
 	)
 	.await
 	.map_err(anyhow::Error::msg)?;
@@ -231,6 +233,7 @@ async fn peers_cannot_mint_grants_or_write_without_opt_in() -> anyhow::Result<()
 		write("local.md", "local"),
 		&context,
 		Caller::Local,
+		None,
 	)
 	.await
 	.map_err(anyhow::Error::msg)?;
@@ -241,6 +244,7 @@ async fn peers_cannot_mint_grants_or_write_without_opt_in() -> anyhow::Result<()
 		json!({ "grant_id": null, "limit": 1 }),
 		&context,
 		Caller::Local,
+		None,
 	)
 	.await
 	.map_err(anyhow::Error::msg)?;

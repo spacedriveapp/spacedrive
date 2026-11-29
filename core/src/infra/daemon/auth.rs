@@ -80,7 +80,10 @@ pub struct Authenticated {
 impl std::fmt::Debug for Authenticated {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		f.debug_struct("Authenticated")
-			.field("client_credential", &self.client_credential.as_ref().map(|_| ".."))
+			.field(
+				"client_credential",
+				&self.client_credential.as_ref().map(|_| ".."),
+			)
 			.finish()
 	}
 }
@@ -256,13 +259,25 @@ mod tests {
 		let line = client_auth_line(&secret, &credential);
 		assert!((line.len() as u64) < MAX_AUTH_LINE);
 		let presented = issued.authenticate(&line).expect("authenticates");
-		assert_eq!(presented.client_credential.as_deref(), Some(credential.as_str()));
+		assert_eq!(
+			presented.client_credential.as_deref(),
+			Some(credential.as_str())
+		);
 		assert!(!format!("{presented:?}").contains(&credential));
 
-		assert!(issued.authenticate(&auth_line(&secret)).unwrap().client_credential.is_none());
-		assert!(issued.authenticate(&client_auth_line("wrong", &credential)).is_none());
+		assert!(issued
+			.authenticate(&auth_line(&secret))
+			.unwrap()
+			.client_credential
+			.is_none());
+		assert!(issued
+			.authenticate(&client_auth_line("wrong", &credential))
+			.is_none());
 		let sibling = format!(r#"{{"auth":"{secret}","client":"{credential}"}}"#);
-		assert!(issued.authenticate(&sibling).is_none(), "unknown fields refuse");
+		assert!(
+			issued.authenticate(&sibling).is_none(),
+			"unknown fields refuse"
+		);
 	}
 
 	/// A daemon from before client credentials reads `auth` as a string, so

@@ -74,6 +74,7 @@ impl TestConfigBuilder {
 			mounts: sd_core::config::app_config::MountsConfig::default(),
 			backup: sd_core::config::app_config::BackupConfig::default(),
 			agent_mcp: sd_core::config::app_config::AgentMcpConfig::default(),
+			agent_bindings: sd_core::config::app_config::AgentBindingsConfig::default(),
 			replication: sd_core::config::app_config::ReplicationConfig::default(),
 		};
 

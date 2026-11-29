@@ -301,6 +301,29 @@ pub enum Event {
 		transfer: crate::service::mounts::replication::ReplicaTransferProgress,
 	},
 
+	/// A client registered in a library on this device.
+	ClientRegistered {
+		library_id: Uuid,
+		client_id: Uuid,
+		name: String,
+	},
+
+	/// A client asked for roots the owner has not approved. The app shows
+	/// the prompt; `clients.prompts.decide` answers it.
+	ClientConsentRequested {
+		library_id: Uuid,
+		prompt_id: Uuid,
+		client_id: Uuid,
+		client_name: String,
+		roots: Vec<crate::ops::clients::PromptRoot>,
+	},
+
+	/// A client was revoked. The daemon closes its open connections.
+	ClientRevoked {
+		library_id: Uuid,
+		client_id: Uuid,
+	},
+
 	// Custom events for extensibility
 	Custom {
 		event_type: String,

@@ -42,7 +42,7 @@ pub fn hash_refresh(token: &str) -> Option<String> {
 	hash_with(REFRESH_PREFIX, token)
 }
 
-fn mint_with(prefix: &str) -> (String, String) {
+pub(crate) fn mint_with(prefix: &str) -> (String, String) {
 	let mut secret = [0u8; SECRET_BYTES];
 	rand::rngs::OsRng.fill_bytes(&mut secret);
 	let token = format!("{prefix}{}", hex::encode(secret));
@@ -50,7 +50,7 @@ fn mint_with(prefix: &str) -> (String, String) {
 	(token, hash)
 }
 
-fn hash_with(prefix: &str, token: &str) -> Option<String> {
+pub(crate) fn hash_with(prefix: &str, token: &str) -> Option<String> {
 	let secret = token.strip_prefix(prefix)?;
 	if secret.len() != SECRET_BYTES * 2 || !secret.bytes().all(|b| b.is_ascii_hexdigit()) {
 		return None;

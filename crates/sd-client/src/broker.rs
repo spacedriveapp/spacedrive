@@ -47,6 +47,9 @@ pub struct BrokerOptions {
 	/// Capacity of the per-connection event ring. A subscriber more than this
 	/// many events behind loses its oldest unread events.
 	pub channel_capacity: usize,
+	/// A registered client's `sdc_` credential, presented on every
+	/// connection. None connects as the owner.
+	pub client_credential: Option<String>,
 }
 
 impl Default for BrokerOptions {
@@ -56,6 +59,7 @@ impl Default for BrokerOptions {
 			initial_backoff: Duration::from_millis(250),
 			max_backoff: Duration::from_secs(10),
 			channel_capacity: 256,
+			client_credential: None,
 		}
 	}
 }
@@ -166,6 +170,7 @@ impl SubscriptionBroker {
 				tokio::spawn(run_connection(
 					self.inner.socket_addr.clone(),
 					self.inner.data_dir.clone(),
+					self.inner.options.client_credential.clone(),
 					format!("{key}\n"),
 					events_tx.clone(),
 					shutdown_rx,
@@ -314,6 +319,7 @@ fn canonicalize(
 async fn run_connection(
 	socket_addr: String,
 	data_dir: PathBuf,
+	client_credential: Option<String>,
 	request_line: String,
 	events: broadcast::Sender<Event>,
 	mut shutdown: watch::Receiver<bool>,
@@ -322,7 +328,13 @@ async fn run_connection(
 ) {
 	let mut backoff = initial_backoff;
 	loop {
-		match sd_core::infra::daemon::auth::connect(&socket_addr, &data_dir).await {
+		match sd_core::infra::daemon::auth::connect_as(
+			&socket_addr,
+			&data_dir,
+			client_credential.as_deref(),
+		)
+		.await
+		{
 			Ok(mut stream) => {
 				if stream.write_all(request_line.as_bytes()).await.is_ok() {
 					// Keep the whole stream (write half included): a closed

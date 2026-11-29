@@ -19,6 +19,7 @@
 //! minting never is. See [`peer_access`].
 
 use crate::context::CoreContext;
+use crate::infra::wire::registry::op_name;
 use crate::service::network::core::REMOTE_OPS_ALPN;
 use crate::service::network::device::registry::DeviceRegistry;
 use async_trait::async_trait;
@@ -251,6 +252,10 @@ pub const PEER_REFUSED: &[&str] = &[
 pub const PEER_GRANT_READS: &[&str] =
 	&["agent.stat", "grants.list", "grants.audit", "grants.setup"];
 
+/// Ops under these prefixes act for a registered client on this device or
+/// manage those clients, so none of them runs for a peer.
+pub const PEER_CLOSED_PREFIXES: &[&str] = &["clients.", "bindings."];
+
 /// Every op under these prefixes must be listed above. One that is not is
 /// refused, so a new grant or agent op is closed to peers until someone
 /// decides otherwise.
@@ -262,6 +267,12 @@ pub const PEER_GUARDED_PREFIXES: &[&str] = &["agent.", "grants."];
 /// action's input and change nothing.
 pub fn peer_access(method: &str) -> PeerAccess {
 	let name = op_name(method);
+	if PEER_CLOSED_PREFIXES
+		.iter()
+		.any(|prefix| name.starts_with(prefix))
+	{
+		return PeerAccess::Refused;
+	}
 	let is_action = method.starts_with("action:");
 	if PEER_REFUSED.contains(&name) && is_action {
 		return PeerAccess::Refused;
@@ -277,18 +288,6 @@ pub fn peer_access(method: &str) -> PeerAccess {
 		return PeerAccess::Refused;
 	}
 	PeerAccess::Open
-}
-
-/// The op's short name: `action:files.copy.input` and `query:grants.list`
-/// become `files.copy` and `grants.list`.
-fn op_name(method: &str) -> &str {
-	if let Some(rest) = method.strip_prefix("action:") {
-		return rest.strip_suffix(".input").unwrap_or(rest);
-	}
-	["query:", "validate:", "preview:"]
-		.iter()
-		.find_map(|prefix| method.strip_prefix(prefix))
-		.unwrap_or(method)
 }
 
 pub struct RemoteOpsProtocolHandler {
@@ -362,6 +361,7 @@ impl RemoteOpsProtocolHandler {
 			payload,
 			&self.context,
 			crate::infra::api::Caller::Peer(device_id),
+			None,
 		)
 		.await
 		{
@@ -526,6 +526,15 @@ mod tests {
 			PeerAccess::Refused
 		);
 		assert_eq!(peer_access("query:grants.unlisted"), PeerAccess::Refused);
+		assert_eq!(peer_access("query:clients.list"), PeerAccess::Refused);
+		assert_eq!(
+			peer_access("action:clients.prompts.decide.input"),
+			PeerAccess::Refused
+		);
+		assert_eq!(
+			peer_access("action:bindings.declare.input"),
+			PeerAccess::Refused
+		);
 	}
 
 	#[test]

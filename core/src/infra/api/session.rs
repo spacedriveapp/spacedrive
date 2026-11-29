@@ -30,6 +30,11 @@ pub struct SessionContext {
 	/// Who sent the request: a process on this device or a paired device.
 	#[serde(default)]
 	pub caller: Caller,
+
+	/// The registered client the connection presented a credential for.
+	/// None for the app and the CLI acting as the user, and for peers.
+	#[serde(default)]
+	pub client: Option<crate::ops::clients::ClientIdentity>,
 }
 
 /// Where a request came from.
@@ -220,6 +225,7 @@ impl SessionContext {
 				},
 			},
 			caller: Caller::Local,
+			client: None,
 		}
 	}
 
@@ -233,6 +239,12 @@ impl SessionContext {
 				..Self::device_session(device_id, "Paired Device".to_string())
 			},
 		}
+	}
+
+	/// Mark this session as acting for a registered client.
+	pub fn with_client(mut self, client: Option<crate::ops::clients::ClientIdentity>) -> Self {
+		self.client = client;
+		self
 	}
 
 	/// Set the current library for this session

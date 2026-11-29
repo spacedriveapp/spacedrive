@@ -60,11 +60,58 @@ pub fn redact_url_credentials(text: &str) -> Cow<'_, str> {
 	Cow::Owned(redacted)
 }
 
+/// Prefixes of the bearer secrets Spacedrive mints: grant tokens, OAuth
+/// refresh tokens and registered client credentials.
+pub const SECRET_PREFIXES: &[&str] = &["sdg_", "sdr_", "sdc_"];
+
+/// [`redact_url_credentials`], and every minted secret in `text` replaced by
+/// its prefix and [`REDACTED`].
+///
+/// A secret is a prefix from [`SECRET_PREFIXES`] followed by at least 16 hex
+/// digits, or `.` for a signed grant token, so prose that merely names a
+/// prefix stays readable.
+pub fn redact_secrets(text: &str) -> Cow<'_, str> {
+	let urls = redact_url_credentials(text);
+	if !SECRET_PREFIXES.iter().any(|prefix| urls.contains(prefix)) {
+		return urls;
+	}
+	let source: &str = &urls;
+	let mut redacted = String::with_capacity(source.len());
+	let mut rest = source;
+	let mut changed = false;
+	while let Some((at, prefix)) = SECRET_PREFIXES
+		.iter()
+		.filter_map(|prefix| rest.find(prefix).map(|at| (at, *prefix)))
+		.min_by_key(|(at, _)| *at)
+	{
+		let after = &rest[at + prefix.len()..];
+		let secret_len = after
+			.find(|c: char| !(c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_')))
+			.unwrap_or(after.len());
+		let secret = &after[..secret_len];
+		let hex_run = secret.bytes().take_while(u8::is_ascii_hexdigit).count();
+		redacted.push_str(&rest[..at + prefix.len()]);
+		if hex_run >= 16 || secret.starts_with("s.") {
+			redacted.push_str(REDACTED);
+			changed = true;
+		} else {
+			redacted.push_str(secret);
+		}
+		rest = &after[secret_len..];
+	}
+	if !changed {
+		return urls;
+	}
+	redacted.push_str(rest);
+	Cow::Owned(redacted)
+}
+
 fn is_authority_end(c: char) -> bool {
 	c.is_whitespace() || matches!(c, '/' | '?' | '#' | '"' | '\\' | '<' | '>' | '`')
 }
 
-/// An `io::Write` that redacts URL credentials from what passes through it.
+/// An `io::Write` that redacts URL credentials and minted secrets from what
+/// passes through it.
 ///
 /// Log formatters such as `tracing_subscriber::fmt` render a whole event
 /// before writing it in one call, so each write holds complete lines and a
@@ -83,9 +130,7 @@ impl<W> RedactingWriter<W> {
 impl<W: io::Write> io::Write for RedactingWriter<W> {
 	fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
 		match std::str::from_utf8(buf) {
-			Ok(text) => self
-				.inner
-				.write_all(redact_url_credentials(text).as_bytes())?,
+			Ok(text) => self.inner.write_all(redact_secrets(text).as_bytes())?,
 			Err(_) => self.inner.write_all(buf)?,
 		}
 		Ok(buf.len())
@@ -100,6 +145,22 @@ impl<W: io::Write> io::Write for RedactingWriter<W> {
 mod tests {
 	use super::*;
 	use std::io::Write;
+
+	#[test]
+	fn redacts_minted_secrets() {
+		let client = format!("sdc_{}", "ab12".repeat(16));
+		let grant = format!("sdg_{}", "0f".repeat(32));
+		let line = format!("client {client} used {grant}, signed sdg_s.eyJh.c2ln");
+		assert_eq!(
+			redact_secrets(&line),
+			"client sdc_*** used sdg_***, signed sdg_***"
+		);
+		assert_eq!(redact_secrets("the sdc_ prefix"), "the sdc_ prefix");
+		assert_eq!(
+			redact_secrets("smb://alice:pw@nas/x sdr_0123456789abcdef0"),
+			"smb://***@nas/x sdr_***"
+		);
+	}
 
 	#[test]
 	fn redacts_user_and_password() {

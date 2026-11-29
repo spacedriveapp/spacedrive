@@ -27,7 +27,12 @@ impl MigrationTrait for Migration {
 							.primary_key(),
 					)
 					.col(ColumnDef::new(Client::Uuid).uuid().not_null().unique_key())
-					.col(ColumnDef::new(Client::Name).string().not_null().unique_key())
+					.col(
+						ColumnDef::new(Client::Name)
+							.string()
+							.not_null()
+							.unique_key(),
+					)
 					.col(ColumnDef::new(Client::Harness).string())
 					.col(
 						ColumnDef::new(Client::TokenHash)
