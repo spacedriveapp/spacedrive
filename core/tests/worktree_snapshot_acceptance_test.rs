@@ -1270,7 +1270,7 @@ async fn rewrite_that_restores_the_mtime_is_still_seen() {
 	std::fs::write(&path, "aaaa\n").unwrap();
 	let set_old = || {
 		assert!(std::process::Command::new("touch")
-			.args(["-m", "-d", "2020-01-01 00:00:00", path.to_str().unwrap()])
+			.args(["-m", "-t", "202001010000.00", path.to_str().unwrap()])
 			.status()
 			.unwrap()
 			.success())
