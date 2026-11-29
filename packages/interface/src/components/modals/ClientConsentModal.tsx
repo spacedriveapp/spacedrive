@@ -149,7 +149,7 @@ function ClientConsentDialog(props: ClientConsentDialogProps) {
 									type="button"
 									variant="accent"
 									size="sm"
-									disabled={decide.isPending || root.verdict === "approved"}
+									disabled={decide.isPending || root.verdict != null}
 									onClick={() => answer(root.path, "approved")}
 								>
 									Approve
@@ -158,7 +158,7 @@ function ClientConsentDialog(props: ClientConsentDialogProps) {
 									type="button"
 									variant="gray"
 									size="sm"
-									disabled={decide.isPending || root.verdict === "denied"}
+									disabled={decide.isPending || root.verdict != null}
 									onClick={() => answer(root.path, "denied")}
 								>
 									Deny

@@ -189,12 +189,41 @@ async fn roots_need_the_owners_consent_one_by_one() -> anyhow::Result<()> {
 		owner.check(&client, &roots).await,
 		Err(ConsentError::Denied { path }) if path == text(&three)
 	));
-	let decided = owner
-		.decide(three_roots, &[(text(&three), "approved")])
+	// A verdict is final, so a denial cannot turn into an approval later.
+	let reversed = owner
+		.call(
+			"action:clients.prompts.decide.input",
+			json!({
+				"prompt_id": three_roots,
+				"roots": [{ "path": text(&three), "verdict": "approved" }],
+			}),
+			None,
+		)
 		.await;
-	assert_eq!(decided["state"], "approved");
-	owner.check(&client, &roots).await.unwrap();
-	owner.check(&client, &roots).await.unwrap();
+	assert!(reversed.is_err(), "a decided root changed its verdict");
+	owner.check(&client, &roots[..2]).await.unwrap();
+	owner.check(&client, &roots[..2]).await.unwrap();
+
+	// Denying one root starts the backoff while the rest still wait.
+	let partial = owner.register("partial", &[]).await;
+	let (x, y) = (dir(&base, "x"), dir(&base, "y"));
+	let pair = required(
+		owner
+			.check(
+				&partial,
+				&[
+					(x.as_path(), RootMode::Read, false),
+					(y.as_path(), RootMode::Read, false),
+				],
+			)
+			.await,
+	);
+	let decided = owner.decide(pair, &[(text(&x), "denied")]).await;
+	assert_eq!(decided["state"], "pending");
+	assert!(matches!(
+		owner.check(&partial, &[(x.as_path(), RootMode::Read, false)]).await,
+		Err(ConsentError::Denied { path }) if path == text(&x)
+	));
 
 	// Read does not cover read-write; Cloud needs its own approval.
 	let read_only = required(owner.check(&client, &[(&a, RootMode::Read, false)]).await);

@@ -244,8 +244,12 @@ impl RpcServer {
 
 			// Broadcast event to all subscribed connections
 			for connection in connections_read.values() {
-				let should_forward =
-					Self::should_forward_event(&event, &connection.event_types, &connection.filter);
+				let should_forward = client_may_see(&event, connection.client)
+					&& Self::should_forward_event(
+						&event,
+						&connection.event_types,
+						&connection.filter,
+					);
 
 				if should_forward {
 					// Ignore errors if connection is closed
@@ -522,6 +526,14 @@ impl RpcServer {
 		event_buffer: &Arc<EventBuffer>,
 		client: &Option<crate::ops::clients::ClientIdentity>,
 	) -> DaemonResponse {
+		if let Some(client) = client {
+			if let Some(refusal) = client_request_refusal(&request) {
+				tracing::warn!(client = %client.id, "{refusal}");
+				return DaemonResponse::Error(DaemonError::SecurityError(format!(
+					"forbidden: {refusal}"
+				)));
+			}
+		}
 		match request {
 			DaemonRequest::Ping => DaemonResponse::Pong,
 
@@ -563,9 +575,13 @@ impl RpcServer {
 			} => {
 				// Step 1: Get buffered events BEFORE registering connection
 				// This prevents race between replay and live events
-				let matching_events = event_buffer
+				let client_id = client.as_ref().map(|client| client.id);
+				let matching_events: Vec<_> = event_buffer
 					.get_matching_events(&event_types, &filter)
-					.await;
+					.await
+					.into_iter()
+					.filter(|event| client_may_see(event, client_id))
+					.collect();
 
 				// Step 2: Register connection for event streaming (starts receiving live events)
 				let connection = Connection {
@@ -574,7 +590,7 @@ impl RpcServer {
 					event_types: event_types.clone(),
 					filter: filter.clone(),
 					log_filter: None,
-					client: client.as_ref().map(|client| client.id),
+					client: client_id,
 				};
 
 				connections.write().await.insert(connection_id, connection);
@@ -680,6 +696,41 @@ impl RpcServer {
 		let current = self.connection_count.load(Ordering::Relaxed);
 		let max = self.max_connections;
 		(current, max)
+	}
+}
+
+/// Why a registered client may not send `request`, if it may not.
+///
+/// Logs and shutdown belong to the owner: daemon logs can carry paths from
+/// any library or a paired device, and a client must not stop the daemon.
+/// A client also has no long-lived log stream for revocation to close.
+fn client_request_refusal(request: &DaemonRequest) -> Option<&'static str> {
+	match request {
+		DaemonRequest::Shutdown => Some("a registered client cannot shut down the daemon"),
+		DaemonRequest::SubscribeLogs { .. } => Some("a registered client cannot read daemon logs"),
+		DaemonRequest::Ping
+		| DaemonRequest::Action { .. }
+		| DaemonRequest::Query { .. }
+		| DaemonRequest::Subscribe { .. }
+		| DaemonRequest::Unsubscribe
+		| DaemonRequest::UnsubscribeLogs => None,
+	}
+}
+
+/// Whether a connection authenticated as `client` may receive `event`.
+///
+/// The event bus describes every library, so a client's subscription only
+/// carries events about that client and the refetch signal.
+fn client_may_see(event: &Event, client: Option<Uuid>) -> bool {
+	let Some(client) = client else {
+		return true;
+	};
+	match event {
+		Event::Refresh => true,
+		Event::ClientRegistered { client_id, .. }
+		| Event::ClientConsentRequested { client_id, .. }
+		| Event::ClientRevoked { client_id, .. } => *client_id == client,
+		_ => false,
 	}
 }
 
@@ -1016,5 +1067,27 @@ mod tests {
 
 		drop(bus);
 		broadcaster.await.unwrap();
+	}
+
+	#[test]
+	fn a_client_streams_only_its_own_events_and_never_logs() {
+		let (mine, theirs) = (Uuid::from_u128(1), Uuid::from_u128(2));
+		let revoked = |client_id| Event::ClientRevoked {
+			library_id: Uuid::nil(),
+			client_id,
+		};
+		assert!(client_may_see(&revoked(mine), Some(mine)));
+		assert!(!client_may_see(&revoked(theirs), Some(mine)));
+		assert!(client_may_see(&Event::Refresh, Some(mine)));
+		assert!(!client_may_see(&Event::CoreStarted, Some(mine)));
+		assert!(client_may_see(&revoked(theirs), None));
+
+		let logs = DaemonRequest::SubscribeLogs {
+			filter: None,
+			device: None,
+		};
+		assert!(client_request_refusal(&logs).is_some());
+		assert!(client_request_refusal(&DaemonRequest::Shutdown).is_some());
+		assert!(client_request_refusal(&DaemonRequest::Ping).is_none());
 	}
 }

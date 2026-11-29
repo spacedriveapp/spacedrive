@@ -51,8 +51,9 @@ impl LibraryAction for DecidePromptAction {
 	}
 
 	/// An approved root is stored at the mode and Cloud flag the prompt asked
-	/// for, and covers the client's later requests beneath it. The owner may
-	/// change a verdict until the prompt expires.
+	/// for, and covers the client's later requests beneath it. A verdict is
+	/// final: undoing an approval is `clients.roots.revoke`, so a prompt can
+	/// never show a root as denied while its approval still stands.
 	async fn execute(
 		self,
 		library: Arc<Library>,
@@ -93,8 +94,22 @@ impl LibraryAction for DecidePromptAction {
 						decision.path
 					))
 				})?;
+			if root
+				.verdict
+				.is_some_and(|verdict| verdict != decision.verdict)
+			{
+				return Err(ActionError::InvalidInput(format!(
+					"{} is already decided on prompt {id}; revoke the root instead",
+					decision.path
+				)));
+			}
 			root.verdict = Some(decision.verdict);
 		}
+		let denied_now = self
+			.input
+			.roots
+			.iter()
+			.any(|decision| decision.verdict == Verdict::Denied);
 		let state = store::state_from(&roots);
 
 		let txn = db.begin().await.map_err(internal)?;
@@ -116,7 +131,9 @@ impl LibraryAction for DecidePromptAction {
 		active.roots =
 			Set(serde_json::to_string(&roots).map_err(|e| ActionError::Internal(e.to_string()))?);
 		active.state = Set(state.as_str().to_string());
-		if state != PromptState::Pending {
+		// The denial backoff runs from the latest decision, so a denial starts
+		// it even while other roots on the prompt wait for an answer.
+		if state != PromptState::Pending || denied_now {
 			active.decided_at = Set(Some(Utc::now()));
 		}
 		let row = active.update(&txn).await.map_err(internal)?;

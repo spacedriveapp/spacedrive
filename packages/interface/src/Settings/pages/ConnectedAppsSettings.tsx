@@ -199,7 +199,7 @@ function PendingPrompts({
 												variant="accent"
 												size="sm"
 												disabled={
-													decide.isPending || root.verdict === "approved"
+													decide.isPending || root.verdict != null
 												}
 												onClick={() => answer(prompt, root.path, "approved")}
 											>
@@ -208,7 +208,7 @@ function PendingPrompts({
 											<Button
 												variant="gray"
 												size="sm"
-												disabled={decide.isPending || root.verdict === "denied"}
+												disabled={decide.isPending || root.verdict != null}
 												onClick={() => answer(prompt, root.path, "denied")}
 											>
 												Deny

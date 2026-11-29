@@ -226,8 +226,18 @@ async fn decide(ctx: &Context, args: ClientDecideArgs, verdict: Verdict) -> Resu
 			prompt_id: args.prompt_id
 		}
 	);
+	// Without named roots, decide the ones still waiting: a verdict is final.
 	let roots: Vec<String> = if args.root.is_empty() {
-		prompt.roots.iter().map(|root| root.path.clone()).collect()
+		let waiting: Vec<String> = prompt
+			.roots
+			.iter()
+			.filter(|root| root.verdict.is_none())
+			.map(|root| root.path.clone())
+			.collect();
+		if waiting.is_empty() {
+			bail!("every root on prompt {} is already decided", prompt.id);
+		}
+		waiting
 	} else {
 		args.root
 	};

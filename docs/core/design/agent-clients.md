@@ -68,7 +68,10 @@ once to confirm the daemon took its credential.
 | Paired device over remote ops | No `clients.*` or `bindings.*` op at all (threat model F9). |
 
 A client works in the library it registered in unless it names another, and
-cannot target another device with the `device` field.
+cannot target another device with the `device` field. It cannot read daemon
+logs or shut the daemon down. Its event subscription carries only events about
+that client, such as its own consent prompts and its revocation, plus the
+refetch signal.
 
 ## Consent
 
@@ -87,12 +90,15 @@ prompt id. A retry of the same request while the prompt waits gets the same
 id. `clients.prompts.get` lets the client poll it.
 
 You answer with `clients.prompts.decide`, root by root, in the app or with
-`sd client approve <prompt_id>` and `sd client deny <prompt_id>`. You can change
-a verdict until the prompt expires. Limits:
+`sd client approve <prompt_id>` and `sd client deny <prompt_id>`. A verdict is
+final. To take back an approval, revoke the root with `clients.roots.revoke`.
+Limits:
 
 - A prompt waits 10 minutes, then expires.
 - A client may have at most 5 prompts waiting.
-- A root you denied is refused without a new prompt for 60 seconds.
+- A root you denied is refused without a new prompt for 60 seconds, counted
+  from your latest decision on that prompt, even if other roots on it still
+  wait.
 
 Nothing turns prompting off. There is no "always allow" setting, flag or
 variable.
