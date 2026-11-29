@@ -164,8 +164,9 @@ pub struct MountsConfig {
 	#[serde(default)]
 	pub fuse_enabled: bool,
 	/// Allow localhost NFS mounts. Off by default: NFSv3 has no real
-	/// authentication, so any local user who finds the server's port can
-	/// read what the mount shows.
+	/// authentication. A per-mount export path and tagged file handles keep
+	/// other local users out, but one who reads the export path from the
+	/// process list while the mount starts can attach first (threat model F7).
 	#[serde(default)]
 	pub nfs_enabled: bool,
 }

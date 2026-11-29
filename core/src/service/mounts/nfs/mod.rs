@@ -1,4 +1,4 @@
-//! # Read-only NFS mount (macOS and Linux)
+//! # NFS mount (macOS and Linux)
 //!
 //! `service::mounts::nfs` serves the same tree as the FUSE mount over a
 //! localhost NFSv3 server, which the OS's built-in NFS client mounts. macOS
@@ -7,11 +7,15 @@
 //! directory of every source. Linux can mount it too, as root, which is how
 //! the tests exercise it there.
 //!
-//! The server binds 127.0.0.1 on a port the OS picks. NFSv3 has no real
-//! authentication, so any local user who finds the port can read what the
-//! mount shows. Mounts are therefore off until `mounts.nfs_enabled` is set,
-//! and a mount bound to an agent grant checks the grant on every listing and
-//! open just as the FUSE mount does, and is taken down when the grant ends.
+//! The server binds 127.0.0.1 on a port the OS picks. The daemon's own mount
+//! is read-only; a thin client's writable mount uses the same server. NFSv3
+//! has no real authentication, so each mount answers MOUNT once, for a random
+//! export path, and tags every file handle with a per-mount key. A local user
+//! who reads that path from the process list while the mount starts can still
+//! attach first (threat model F7). The daemon's mounts are therefore off
+//! until `mounts.nfs_enabled` is set, and a mount bound to an agent grant
+//! checks the grant on every listing and open just as the FUSE mount does,
+//! and is taken down when the grant ends.
 //! Every mount is unmounted when the daemon shuts down.
 //! [`server`] holds the protocol side, which needs no `CoreContext`.
 //! `docs/core/nfs-mount.mdx` covers use and behavior.

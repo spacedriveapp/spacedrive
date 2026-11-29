@@ -129,7 +129,8 @@ and stops when the mount ends. To keep other local users out, the server:
 One gap remains. While `mount_nfs` runs, its arguments, the export path
 included, show in the process list. A local user who catches them in that
 moment could MOUNT first. The real mount then fails with an error, but that
-user can read what the mount shows until the server stops. The server cannot
+user can read what the mount shows until the server stops, and on a writable
+`sd mount` also write to it with the grant's authority. The server cannot
 check which user connects: the kernel's NFS client opens the connection, not
 your program. NFS mounts are off by default for these reasons. Do not turn
 `mounts.nfs_enabled` on for a machine where you do not trust every local
