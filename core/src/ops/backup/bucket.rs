@@ -39,6 +39,7 @@ impl ObjectBucket for VolumeBucket {
 		condition: PutCondition,
 	) -> Result<String, BucketError> {
 		let path = Path::new(key);
+		let written = bytes.clone();
 		let etag = match condition {
 			PutCondition::Unconditional => {
 				self.backend
@@ -61,15 +62,28 @@ impl ObjectBucket for VolumeBucket {
 		if let Some(etag) = etag {
 			return Ok(etag);
 		}
-		// Some services answer a PUT without its tag; ask for it instead.
-		// Another writer could replace the object in between, in which case
-		// the tag is newer than this write and the next conditional commit
-		// against it is the one that notices.
-		self.backend
+		// Some services answer a PUT without its tag. A tag looked up
+		// afterwards may belong to another writer's newer object, and handing
+		// that back would let this writer's next commit overwrite a head it
+		// never saw, so the tag is returned only while it still names these
+		// bytes.
+		let etag = self
+			.backend
 			.entity_tag(path)
 			.await
 			.map_err(bucket_error)?
-			.ok_or_else(|| BucketError::Other("the service reported no entity tag".into()))
+			.ok_or_else(|| BucketError::Other("the service reported no entity tag".into()))?;
+		let current = self
+			.backend
+			.read_if_match(path, &etag)
+			.await
+			.map_err(bucket_error)?;
+		if current != written {
+			return Err(BucketError::Other(
+				"the object changed before its entity tag could be read".into(),
+			));
+		}
+		Ok(etag)
 	}
 
 	async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes, BucketError> {

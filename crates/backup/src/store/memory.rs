@@ -168,7 +168,7 @@ impl ObjectBucket for MemBucket {
 			return Ok(stored.bytes.clone());
 		};
 		let len = stored.bytes.len() as u64;
-		if range.start > range.end || (range.start >= len && len > 0) {
+		if range.start > range.end || range.start > len || (range.start == len && len > 0) {
 			return Err(BucketError::Other("range not satisfiable".into()));
 		}
 		let end = range.end.min(len);

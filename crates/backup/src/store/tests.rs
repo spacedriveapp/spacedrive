@@ -528,3 +528,20 @@ async fn jitter() {
 	let [micros] = random::<1>(&mut OsEntropy);
 	tokio::time::sleep(Duration::from_micros(u64::from(micros) * 4)).await;
 }
+
+#[tokio::test]
+async fn ranges_past_the_end_are_errors_not_panics() {
+	let bucket = MemBucket::new();
+	bucket
+		.put("empty", Bytes::new(), PutCondition::Absent)
+		.await
+		.unwrap();
+	bucket
+		.put("abc", Bytes::from_static(b"abc"), PutCondition::Absent)
+		.await
+		.unwrap();
+	assert!(bucket.get("empty", Some(1..2)).await.is_err());
+	assert_eq!(bucket.get("empty", Some(0..0)).await.unwrap(), Bytes::new());
+	assert!(bucket.get("abc", Some(3..4)).await.is_err());
+	assert_eq!(bucket.get("abc", Some(1..9)).await.unwrap(), "bc");
+}
