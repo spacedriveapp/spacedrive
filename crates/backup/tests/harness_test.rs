@@ -166,3 +166,14 @@ async fn unique_prefixes_keep_tests_apart() {
 	let listed: Vec<_> = b.list_objects().try_collect().await.unwrap();
 	assert!(listed.is_empty());
 }
+
+#[tokio::test]
+async fn listings_wait_out_injected_latency() {
+	let bucket = FaultBucket::new(MemBucket::new());
+	bucket.latency(Duration::from_millis(40), Duration::from_millis(40));
+	let store = BucketStore::new(bucket, "drive");
+	let started = std::time::Instant::now();
+	let listed: Vec<_> = store.list_objects().try_collect().await.unwrap();
+	assert!(listed.is_empty());
+	assert!(started.elapsed() >= Duration::from_millis(40));
+}

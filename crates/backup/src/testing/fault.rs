@@ -205,7 +205,7 @@ impl<B: ObjectBucket> ObjectBucket for FaultBucket<B> {
 	}
 
 	fn list(&self, prefix: &str) -> BoxStream<'_, Result<BucketEntry, BucketError>> {
-		let (fault, _) = self.enter(Op::List, prefix);
+		let (fault, delay) = self.enter(Op::List, prefix);
 		if let Some(fault) = fault {
 			let error = match fault {
 				Fault::Fail(e) => e,
@@ -217,19 +217,24 @@ impl<B: ObjectBucket> ObjectBucket for FaultBucket<B> {
 			let state = self.state();
 			(state.age_shift, state.hide_ages)
 		};
-		self.inner
-			.list(prefix)
-			.map(move |entry| {
-				entry.map(|mut e| {
-					e.created = if hide {
-						None
-					} else {
-						e.created.and_then(|t| t.checked_sub(shift))
-					};
-					e
-				})
+		let mut listing = Some(self.inner.list(prefix).map(move |entry| {
+			entry.map(|mut e| {
+				e.created = if hide {
+					None
+				} else {
+					e.created.and_then(|t| t.checked_sub(shift))
+				};
+				e
 			})
-			.boxed()
+		}));
+		stream::once(async move {
+			if let Some(delay) = delay {
+				tokio::time::sleep(delay).await;
+			}
+		})
+		.map(move |()| listing.take().expect("one listing per stream"))
+		.flatten()
+		.boxed()
 	}
 
 	fn conditional_writes(&self) -> bool {
