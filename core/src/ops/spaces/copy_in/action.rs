@@ -239,9 +239,18 @@ impl LibraryAction for SpaceCopyInAction {
 			updated_hlc: stamp.hlc,
 			origin_device: stamp.device_uuid,
 		};
-		provenance::record(&context, at.source_id, &row)
-			.await
-			.map_err(ActionError::Internal)?;
+		// The copy has landed and is journaled, so a failure here says where
+		// it is and how to undo it rather than leaving it unexplained.
+		if let Err(error) = provenance::record(&context, at.source_id, &row).await {
+			let undo = outcome
+				.undo
+				.map(|id| format!("; undo it with files.undo {id}"))
+				.unwrap_or_default();
+			return Err(ActionError::Internal(format!(
+				"copied to {} but {error}{undo}",
+				at.path
+			)));
+		}
 		drop(turn);
 
 		Ok(SpaceCopyInOutput {

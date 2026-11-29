@@ -326,6 +326,20 @@ async fn copies_that_would_mislead_are_refused() -> anyhow::Result<()> {
 		tokio::fs::canonicalize(&source).await?
 	);
 
+	// A read-only source copies like any other, whichever way the volume
+	// copies it.
+	let locked = outside.path().join("locked.txt");
+	tokio::fs::write(&locked, "read only").await?;
+	{
+		use std::os::unix::fs::PermissionsExt;
+		tokio::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o444)).await?;
+	}
+	let copied = copy_in(&harness, input(&project, &locked)).await?;
+	assert_eq!(
+		tokio::fs::read_to_string(tracked.root.join("project").join(&copied.path)).await?,
+		"read only"
+	);
+
 	let root = tokio::fs::canonicalize(tracked.root.join("project")).await?;
 	for refused in [".env", "AGENTS.md", ".git", "sub", "escape.txt"] {
 		assert!(!root.join(refused).exists(), "{refused} was not written");

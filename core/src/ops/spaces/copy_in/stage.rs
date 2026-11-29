@@ -201,7 +201,11 @@ fn clone(from: &File, partial: &Path) -> bool {
 	// SAFETY: the descriptor is open and the path is NUL-terminated.
 	let rc = unsafe { libc::fclonefileat(from.as_raw_fd(), libc::AT_FDCWD, target.as_ptr(), 0) };
 	if rc == 0 {
-		return true;
+		// A clone keeps the source's mode, and the write path reopens the
+		// staged file for writing to flush it, so a read-only source would
+		// stop the commit.
+		use std::os::unix::fs::PermissionsExt;
+		return std::fs::set_permissions(partial, std::fs::Permissions::from_mode(0o644)).is_ok();
 	}
 	let _ = std::fs::OpenOptions::new()
 		.write(true)

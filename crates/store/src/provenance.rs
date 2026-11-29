@@ -406,6 +406,29 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn every_provenance_change_advances_the_revision() {
+		let (_dir, db) = store().await;
+		let space = Uuid::from_u128(1);
+		let mut last = db.revision().await.unwrap().value;
+		let mut advanced = |now: i64, what: &str| {
+			assert!(now > last, "{what} advances the revision");
+			last = now;
+		};
+		db.put_provenance(&row(1, "inbox/a.pdf", "2026-11-01T00:00:00Z"))
+			.await
+			.unwrap();
+		advanced(db.revision().await.unwrap().value, "a copy");
+		db.move_provenance(space, "inbox", "papers", &stamp("0002"))
+			.await
+			.unwrap();
+		advanced(db.revision().await.unwrap().value, "a move");
+		db.prune_provenance(space, "2026-12-01T00:00:00Z")
+			.await
+			.unwrap();
+		advanced(db.revision().await.unwrap().value, "a prune");
+	}
+
+	#[tokio::test]
 	async fn a_store_from_before_provenance_reads_as_having_none() {
 		let (_dir, db) = store().await;
 		sqlx::query("DROP TABLE space_provenance")

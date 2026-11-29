@@ -30,7 +30,7 @@ use crate::schema::DataTypeSchema;
 
 /// Tables whose rows a delivered copy carries, beside the data type's facet
 /// tables.
-const TRACKED_TABLES: [&str; 9] = [
+const TRACKED_TABLES: [&str; 10] = [
 	"record",
 	"directory_path",
 	"content",
@@ -40,6 +40,7 @@ const TRACKED_TABLES: [&str; 9] = [
 	"tag_assertion",
 	"space",
 	"deep_scope",
+	"space_provenance",
 ];
 
 /// `(table, column)` pairs a writer restamps on rows it did not otherwise
