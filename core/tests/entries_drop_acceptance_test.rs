@@ -46,14 +46,18 @@ use sea_orm_migration::MigratorTrait;
 use uuid::Uuid;
 
 /// What a library holds after the drop, from the FD4 record in the plan,
-/// plus the agent grant tables later migrations add (`agent-grants.md`).
+/// plus the agent grant tables later migrations add (`agent-grants.md`) and
+/// the registered-client tables (`agent-clients.md`).
 const LIBRARY_TABLES: &[&str] = &[
 	"actor",
 	"agent_grant",
 	"agent_grant_spent_refresh",
 	"assertion_outbox",
 	"audit_log",
+	"client",
+	"client_root",
 	"cloud_credentials",
+	"consent_prompt",
 	"device_state_tombstones",
 	"devices",
 	"grant_audit",
