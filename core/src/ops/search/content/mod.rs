@@ -20,7 +20,9 @@
 //! use sd_core::{domain::addressing::SdPath, ops::search::content::ContentSearchInput};
 //!
 //! let input = ContentSearchInput {
-//! 	scope: SdPath::local("/home/me/notes"),
+//! 	scope: Some(SdPath::local("/home/me/notes")),
+//! 	space: None,
+//! 	exclude_nested: false,
 //! 	query: "\"quarterly report\" budget".into(),
 //! 	kinds: vec![],
 //! 	max_results: None,

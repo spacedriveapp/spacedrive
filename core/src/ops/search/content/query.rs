@@ -1,7 +1,7 @@
 //! The `search.content` query: resolve the scope on this device, then ask
 //! the source's content text index.
 
-use std::{path::Path, sync::Arc};
+use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -15,7 +15,7 @@ use crate::{
 	infra::query::{LibraryQuery, QueryError, QueryResult},
 	ops::{
 		indexing::text_extract::TextKind,
-		search::grep::query::{resolve_local_scope, LocalScope},
+		search::grep::query::{resolve_index_scope, IndexScope},
 	},
 };
 
@@ -46,12 +46,21 @@ impl LibraryQuery for ContentSearchQuery {
 		context: Arc<CoreContext>,
 		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
-		let LocalScope {
+		let IndexScope {
 			source_id,
 			registered_root,
-			relative,
-			..
-		} = resolve_local_scope(&context, &session, &self.input.scope, "content search").await?;
+			under,
+			not_under,
+			space,
+		} = resolve_index_scope(
+			&context,
+			&session,
+			self.input.scope.as_ref(),
+			self.input.space,
+			self.input.exclude_nested,
+			"content search",
+		)
+		.await?;
 
 		let volume_index = context.volume_index();
 		if !volume_index
@@ -72,7 +81,6 @@ impl LibraryQuery for ContentSearchQuery {
 			.await
 			.map_err(|e| QueryError::Internal(e.to_string()))?;
 
-		let under = slash_path(&relative);
 		let limit = self.input.max_results();
 		let offset = self.input.offset().map_err(QueryError::InvalidInput)?;
 		debug!(scope = %under, query = %self.input.query, "search.content");
@@ -80,6 +88,7 @@ impl LibraryQuery for ContentSearchQuery {
 		let search = sd_store::TextSearch {
 			expression: sd_store::match_expression(&self.input.query),
 			under: under.clone(),
+			not_under,
 			scope: None,
 			kinds: self
 				.input
@@ -103,6 +112,7 @@ impl LibraryQuery for ContentSearchQuery {
 			.filter_map(|hit| {
 				Some(ContentSearchHit {
 					path: relative_to_scope(&hit.external_id, &under),
+					space: space.as_ref().map(|space| space.id),
 					kind: TextKind::parse(&hit.kind)?,
 					score: hit.score,
 					snippet: hit
@@ -132,15 +142,6 @@ impl LibraryQuery for ContentSearchQuery {
 			pending_files,
 		})
 	}
-}
-
-/// A relative path in the store's spelling: `/`-separated, whatever the
-/// platform.
-fn slash_path(path: &Path) -> String {
-	path.components()
-		.map(|component| component.as_os_str().to_string_lossy())
-		.collect::<Vec<_>>()
-		.join("/")
 }
 
 fn relative_to_scope(external_id: &str, under: &str) -> String {
