@@ -64,6 +64,13 @@ impl Default for TrustLevel {
 	}
 }
 
+/// Serializes every read-modify-write of the paired-device list in this
+/// process. Each mutation loads the whole list and saves it back, so two
+/// running at once would let the later save undo the earlier one, such as a
+/// connection update restoring a remote write opt-in the owner just turned
+/// off.
+static LIST_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
 /// Device persistence manager
 #[derive(Clone)]
 pub struct DevicePersistence {
@@ -192,6 +199,7 @@ impl DevicePersistence {
 		vouched_by: Option<Uuid>,
 		vouched_at: Option<DateTime<Utc>>,
 	) -> Result<()> {
+		let _writing = LIST_WRITES.lock().await;
 		let mut devices = self.load_paired_devices().await?;
 
 		let paired_device = PersistedPairedDevice {
@@ -221,6 +229,7 @@ impl DevicePersistence {
 		connected: bool,
 		addresses: Option<Vec<String>>,
 	) -> Result<()> {
+		let _writing = LIST_WRITES.lock().await;
 		let mut devices = self.load_paired_devices().await?;
 
 		if let Some(device) = devices.get_mut(&device_id) {
@@ -258,6 +267,7 @@ impl DevicePersistence {
 
 	/// Remove a paired device
 	pub async fn remove_paired_device(&self, device_id: Uuid) -> Result<bool> {
+		let _writing = LIST_WRITES.lock().await;
 		tracing::debug!(
 			"Attempting to remove paired device {} from persistence",
 			device_id
@@ -311,6 +321,7 @@ impl DevicePersistence {
 	/// Turn a paired device's remote agent writes on or off. Returns false
 	/// when the device is not paired.
 	pub async fn set_remote_agent_writes(&self, device_id: Uuid, allow: bool) -> Result<bool> {
+		let _writing = LIST_WRITES.lock().await;
 		let mut devices = self.load_paired_devices().await?;
 		let Some(device) = devices.get_mut(&device_id) else {
 			return Ok(false);
@@ -326,6 +337,7 @@ impl DevicePersistence {
 		device_id: Uuid,
 		trust_level: TrustLevel,
 	) -> Result<()> {
+		let _writing = LIST_WRITES.lock().await;
 		let mut devices = self.load_paired_devices().await?;
 
 		if let Some(device) = devices.get_mut(&device_id) {
@@ -369,6 +381,7 @@ impl DevicePersistence {
 
 	/// Clean up expired devices
 	pub async fn cleanup_expired_devices(&self) -> Result<usize> {
+		let _writing = LIST_WRITES.lock().await;
 		let initial_devices = self.load_paired_devices().await?;
 		let initial_count = initial_devices.len();
 
@@ -381,6 +394,7 @@ impl DevicePersistence {
 
 	/// Clear all paired devices
 	pub async fn clear_all_devices(&self) -> Result<()> {
+		let _writing = LIST_WRITES.lock().await;
 		let device_ids = self.get_device_list().await?;
 
 		for device_id in device_ids {
