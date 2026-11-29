@@ -725,7 +725,12 @@ fn expect_error(result: Result<Vec<u8>, FormatError>, expect: &str) -> Result<()
 /// Checks a vector directory the way an independent reader would. Returns
 /// one line per failed check; an empty list means the set conforms.
 pub fn verify(files: &BTreeMap<String, Value>) -> Vec<String> {
-	let checks: [(&str, Check); 9] = [
+	let checks: [(&str, Check); 14] = [
+		("keys.json", verify_keys),
+		("aad.json", verify_aad),
+		("ids.json", verify_ids),
+		("chunk_list.json", verify_chunk_list),
+		("drive_name.json", verify_drive_name),
 		("chunks.json", verify_chunks),
 		("chunking.json", verify_chunking),
 		("hashes.json", verify_hashes),
@@ -790,6 +795,169 @@ fn verify_chunking(_: &Fixture, v: &Value) -> Result<(), String> {
 		.map_err(|e| e.to_string())?;
 	if Value::Array(cuts) != v["cdc"]["chunk_lengths"] {
 		return Err("cdc cut points differ".into());
+	}
+	let fixed = &v["fixed"];
+	let size = fixed["size"].as_u64().ok_or("fixed size")? as u32;
+	let data = pattern(fixed["input"]["len"].as_u64().ok_or("fixed len")? as usize);
+	let cuts: Vec<Value> = chunk::cut(data.as_slice(), &Chunking::Fixed { size })
+		.map(|c| c.map(|c| json!(c.len())))
+		.collect::<Result<_, _>>()
+		.map_err(|e| e.to_string())?;
+	if Value::Array(cuts) != fixed["chunk_lengths"] {
+		return Err("fixed cut points differ".into());
+	}
+	for plan in v["plans"].as_array().ok_or("plans")? {
+		let size = plan["size"].as_u64().ok_or("plan size")?;
+		if json!(chunk::plan_chunking(size)) != plan["chunking"] {
+			return Err(format!("plan for {size} bytes differs"));
+		}
+	}
+	Ok(())
+}
+
+fn verify_keys(f: &Fixture, v: &Value) -> Result<(), String> {
+	for k in v["drive_keys"].as_array().ok_or("drive_keys")? {
+		let key = test_key(s(k, "label")?);
+		let sub = derive(&key);
+		let expected = [
+			("key_hex", hex(key.expose())),
+			("k_index_hex", hex(sub.index.expose())),
+			("k_filekey_hex", hex(sub.file_key_wrap.expose())),
+			("k_name_hex", hex(sub.name.expose())),
+		];
+		for (field, value) in expected {
+			if s(k, field)? != value {
+				return Err(format!("drive key {field} differs"));
+			}
+		}
+	}
+	let fk = &v["file_key"];
+	let key = test_key(s(fk, "label")?);
+	let sub = derive_file(&key);
+	let expected = [
+		("key_hex", hex(key.expose())),
+		("f_chunk_hex", hex(sub.chunk.expose())),
+		("f_nonce_hex", hex(sub.nonce.expose())),
+		("f_manifest_hex", hex(sub.manifest.expose())),
+	];
+	for (field, value) in expected {
+		if s(fk, field)? != value {
+			return Err(format!("file key {field} differs"));
+		}
+	}
+	let devices = v["devices"].as_array().ok_or("devices")?;
+	if devices.len() != 2 {
+		return Err("expected two devices".into());
+	}
+	for (d, fixture) in devices.iter().zip([&f.laptop, &f.phone]) {
+		let signing = SigningKey::from_bytes(test_key(s(d, "signing_seed_label")?).expose());
+		let wrapping = StaticSecret::from(*test_key(s(d, "wrapping_secret_label")?).expose());
+		let ok = s(d, "device_id")? == fixture.id.as_str()
+			&& s(d, "signing_seed_hex")? == hex(signing.as_bytes())
+			&& s(d, "signing_public_hex")? == hex(&signing.verifying_key().to_bytes())
+			&& s(d, "wrapping_secret_hex")? == hex(&wrapping.to_bytes())
+			&& s(d, "wrapping_public_hex")? == hex(&wrap::wrapping_public_key(&wrapping));
+		if !ok {
+			return Err(format!("device {} keys differ", fixture.id));
+		}
+	}
+	Ok(())
+}
+
+fn verify_aad(f: &Fixture, v: &Value) -> Result<(), String> {
+	let drive = DriveId::parse(s(v, "drive_id")?).map_err(|e| e.to_string())?;
+	let incarnation = Incarnation(v["incarnation"].as_u64().ok_or("incarnation")? as u32);
+	let expected = [
+		(
+			"root_v42",
+			IndexAad::Root {
+				drive,
+				incarnation,
+				version: Version(42),
+			},
+		),
+		(
+			"device_list_v5",
+			IndexAad::DeviceList {
+				drive,
+				incarnation,
+				version: Version(5),
+			},
+		),
+		(
+			"device_list_child_of_v5",
+			IndexAad::DeviceList {
+				drive,
+				incarnation,
+				version: Version(6),
+			},
+		),
+		("directory", IndexAad::Directory { drive }),
+	];
+	for (field, aad) in expected {
+		if s(v, field)? != hex(&aad.encode()) {
+			return Err(format!("{field} differs"));
+		}
+	}
+	if drive != f.drive {
+		return Err("drive id differs".into());
+	}
+	Ok(())
+}
+
+fn verify_ids(_: &Fixture, v: &Value) -> Result<(), String> {
+	let list = |group: &str, kind: &str| -> Result<Vec<String>, String> {
+		v[group][kind]
+			.as_array()
+			.ok_or(format!("{group}.{kind}"))?
+			.iter()
+			.map(|x| {
+				x.as_str()
+					.map(str::to_owned)
+					.ok_or(format!("{group}.{kind} entry"))
+			})
+			.collect()
+	};
+	for id in list("drive_ids", "valid")? {
+		DriveId::parse(&id).map_err(|_| format!("drive id {id} rejected"))?;
+	}
+	for id in list("drive_ids", "invalid")? {
+		if DriveId::parse(&id).is_ok() {
+			return Err(format!("drive id {id} accepted"));
+		}
+	}
+	for id in list("device_ids", "valid")? {
+		DeviceId::new(id.clone()).map_err(|_| format!("device id {id} rejected"))?;
+	}
+	for id in list("device_ids", "invalid")? {
+		if DeviceId::new(id.clone()).is_ok() {
+			return Err(format!("device id {id} accepted"));
+		}
+	}
+	Ok(())
+}
+
+fn verify_chunk_list(f: &Fixture, v: &Value) -> Result<(), String> {
+	let (name, bytes) = object_of(v)?;
+	let body = object::open_chunk_list(
+		&derive_file(&f.file_key),
+		&name,
+		&bytes,
+		DEFAULT_DECOMPRESSION_CAP,
+	)
+	.map_err(|e| e.to_string())?;
+	if body != s(v, "plaintext")?.as_bytes() {
+		return Err("plaintext differs".into());
+	}
+	crate::canonical::parse::<ChunkListSegment>(&body).map_err(|e| e.to_string())?;
+	Ok(())
+}
+
+fn verify_drive_name(f: &Fixture, v: &Value) -> Result<(), String> {
+	let name =
+		object::open_drive_name(&f.ring, &f.drive, s(v, "encoded")?).map_err(|e| e.to_string())?;
+	if name != s(v, "name")? {
+		return Err("name differs".into());
 	}
 	Ok(())
 }
@@ -994,6 +1162,41 @@ mod tests {
 	#[test]
 	fn generated_set_verifies() {
 		assert_eq!(verify(&generate()), Vec::<String>::new());
+	}
+
+	#[test]
+	fn verify_requires_every_file() {
+		for name in generate().keys() {
+			let mut files = generate();
+			files.remove(name);
+			let failures = verify(&files);
+			assert!(
+				failures.iter().any(|f| f.starts_with(name.as_str())),
+				"{name} can be omitted"
+			);
+		}
+	}
+
+	#[test]
+	fn verify_catches_changed_values_in_every_family() {
+		let edits: [(&str, &[&str]); 7] = [
+			("keys.json", &["file_key", "f_nonce_hex"]),
+			("aad.json", &["root_v42"]),
+			("ids.json", &["drive_ids", "valid"]),
+			("chunk_list.json", &["plaintext"]),
+			("drive_name.json", &["name"]),
+			("chunking.json", &["fixed", "chunk_lengths"]),
+			("hashes.json", &["hashes"]),
+		];
+		for (file, path) in edits {
+			let mut files = generate();
+			let mut target = files.get_mut(file).unwrap();
+			for key in path {
+				target = &mut target[*key];
+			}
+			*target = json!(["00"]);
+			assert!(!verify(&files).is_empty(), "a change to {file} passes");
+		}
 	}
 
 	#[test]

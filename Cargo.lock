@@ -12203,6 +12203,8 @@ dependencies = [
  "serde_json_canonicalizer",
  "tempfile",
  "thiserror 2.0.16",
+ "tracing",
+ "tracing-subscriber",
  "unicode-normalization",
  "x25519-dalek",
  "zeroize",

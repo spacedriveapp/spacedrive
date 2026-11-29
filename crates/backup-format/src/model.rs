@@ -138,8 +138,7 @@ impl DirectoryNode {
 }
 
 fn check_component(name: &str) -> Result<(), FormatError> {
-	use unicode_normalization::{is_nfc_quick, IsNormalized};
-	if name.is_empty() || name.contains('/') || is_nfc_quick(name.chars()) == IsNormalized::No {
+	if name.is_empty() || name.contains('/') || !unicode_normalization::is_nfc(name) {
 		return Err(invalid("entry name"));
 	}
 	Ok(())
@@ -568,6 +567,16 @@ mod tests {
 			}
 			previous = Some(page.last().unwrap().name().to_owned());
 		}
+	}
+
+	#[test]
+	fn decomposed_names_are_invalid() {
+		assert!(DirectoryNode::with_entries(vec![file_entry("\u{e9}")])
+			.validate()
+			.is_ok());
+		assert!(DirectoryNode::with_entries(vec![file_entry("e\u{301}")])
+			.validate()
+			.is_err());
 	}
 
 	#[test]
