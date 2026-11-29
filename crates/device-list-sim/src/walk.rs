@@ -149,13 +149,24 @@ impl Reader {
 	}
 
 	/// A head read: a held head is sighted at once, any other becomes pending.
-	/// A head change adds a pending head and drops none.
+	/// A head change adds a pending head and drops none. An ended walk is no
+	/// verdict, so reading that head again starts a fresh walk.
 	pub fn serve(&mut self, head: Name) {
 		if self.held.contains(&head) {
 			self.sighted.insert(head);
 			self.outcomes.insert(head, Outcome::Valid);
-		} else if !self.outcomes.contains_key(&head) {
-			self.pending.insert(head);
+			return;
+		}
+		match self.outcomes.get(&head) {
+			Some(Outcome::Valid) => {}
+			Some(Outcome::Ended) => {
+				self.outcomes.remove(&head);
+				self.cache.walks.remove(&head);
+				self.pending.insert(head);
+			}
+			None => {
+				self.pending.insert(head);
+			}
 		}
 	}
 

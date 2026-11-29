@@ -394,3 +394,21 @@ fn vector_au_mutual_join_ends() {
 		assert_eq!(r.outcome(11), Some(Outcome::Ended));
 	}
 }
+
+/// A walk that ended at a missing name has no verdict. Once the name is
+/// uploaded, reading the head again walks it afresh and opens it.
+#[test]
+fn ended_walk_retries_on_a_new_read() {
+	let mut store = base();
+	store.put(3, Object::Version { parent: Some(2) });
+	let mut r = Reader::holding(&[1], false);
+	r.serve(3);
+	assert!(r.drain(&mut store, 1, 10));
+	assert_eq!(r.outcome(3), Some(Outcome::Ended));
+	store.put(2, Object::Version { parent: Some(1) });
+	r.serve(3);
+	assert!(r.outcome(3).is_none());
+	assert!(r.drain(&mut store, 1, 10));
+	assert_eq!(r.outcome(3), Some(Outcome::Valid));
+	assert!(r.sighted.contains(&3));
+}
