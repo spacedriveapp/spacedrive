@@ -2630,6 +2630,25 @@ endpoint_enabled: boolean;
  */
 mcp_url: string; 
 /**
+ * The URL `sd mount` takes: the endpoint's root, without `/mcp`.
+ */
+mount_url: string; 
+/**
+ * Whether the endpoint listens on this computer only, so another
+ * machine cannot reach it.
+ */
+loopback_only: boolean; 
+/**
+ * Whether `agent_mcp.mount_writes` is on. A mount writes back only
+ * when this is on, the grant can write, and the mount runs on this
+ * computer against a loopback endpoint.
+ */
+mount_writes: boolean; 
+/**
+ * What every writable grant is refused.
+ */
+protected: ProtectedEverywhere; 
+/**
  * The guide the endpoint's `get_skill` tool returns, in Markdown.
  */
 skill: string };
@@ -5030,6 +5049,22 @@ bytes_completed: number | null;
  * Total bytes to process (if applicable)
  */
 total_bytes: number | null };
+
+/**
+ * What every writable grant is refused, in the form a person reads: the
+ * built-in names and the default patterns. Screens and the agent skill
+ * show this rather than their own copy, so they cannot fall behind it.
+ */
+export type ProtectedEverywhere = { 
+/**
+ * Names refused at any depth, such as `.git` and `AGENTS.md`.
+ */
+names: string[]; 
+/**
+ * Patterns refused at any depth, in the syntax a space's own
+ * patterns use.
+ */
+patterns: string[] };
 
 /**
  * A catalog model, with what the user needs to decide on a download.
