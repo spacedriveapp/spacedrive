@@ -25,13 +25,14 @@
 //! bucket.ignore_conditions();
 //! let store = BucketStore::new(bucket, &unique_prefix("doc"));
 //! let refused = store.probe().await;
-//! assert!(matches!(
-//! 	refused,
-//! 	Err(StoreError::ProbeFailed { step: ProbeStep::RefuseSecondCreate, .. })
-//! ));
+//! let step = match refused {
+//!     Err(StoreError::ProbeFailed { step, .. }) => step,
+//!     other => panic!("{other:?}"),
+//! };
+//! assert_eq!(step, ProbeStep::RefuseSecondCreate);
 //! # });
 //! # fn tokio_test_block(f: impl std::future::Future<Output = ()>) {
-//! # 	tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
+//! #     tokio::runtime::Builder::new_current_thread().enable_all().build().unwrap().block_on(f)
 //! # }
 //! ```
 
