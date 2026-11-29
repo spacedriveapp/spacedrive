@@ -211,6 +211,13 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"Bucket space test",
 		&["--test", "bucket_space_test"],
 	),
+	// A file from outside every space copied into one, with the provenance
+	// row that follows it through moves, undo and deletion.
+	acceptance(
+		"sd-core",
+		"Space copy-in test",
+		&["--test", "space_copy_in_test"],
+	),
 	// OAuth on the agent MCP endpoint (docs/cli/mcp-oauth.mdx): discovery,
 	// registration, the PKCE code flow, refresh rotation and revocation.
 	acceptance(

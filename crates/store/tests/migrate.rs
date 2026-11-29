@@ -67,7 +67,7 @@ async fn vacuum_into_keeps_the_owners_version() {
 	let fixture = Fixture::new().await;
 	let pool = raw(&fixture.db_path()).await;
 	// A value no build writes, so the copy cannot have arrived at it on its own.
-	sqlx::query("PRAGMA user_version = 7")
+	sqlx::query("PRAGMA user_version = 1000")
 		.execute(&pool)
 		.await
 		.expect("set version");
@@ -80,7 +80,7 @@ async fn vacuum_into_keeps_the_owners_version() {
 		.expect("vacuum into");
 
 	let replica = raw(&copy).await;
-	assert_eq!(migrate::version(&replica).await.expect("version"), 7);
+	assert_eq!(migrate::version(&replica).await.expect("version"), 1000);
 }
 
 #[tokio::test]
@@ -836,6 +836,66 @@ async fn migration_6_gives_every_space_30_days_and_keeps_the_rest() {
 			.await
 			.expect("space row");
 	assert_eq!(row, (r#"["*.pem"]"#.into(), true, 2, 30));
+}
+
+/// Migration 7 on a version 6 store: the provenance table appears empty and
+/// every space keeps its row.
+#[tokio::test]
+async fn migration_7_adds_an_empty_provenance_table_and_keeps_spaces() {
+	let fixture = Fixture::new().await;
+	let pool = raw(&fixture.db_path()).await;
+	for sql in [
+		"DROP TABLE space_provenance",
+		"INSERT INTO space (uuid, name, kind, root, content_indexing, protected, versioning, authority_epoch, retention_days, created_at, deleted, updated_hlc, origin_device) \
+		 VALUES (X'01', 'Docs', 'folder', 'Documents', 1, '[]', 1, 2, 90, '2026-11-27T00:00:00Z', 0, '0001', X'09')",
+		"PRAGMA user_version = 6",
+	] {
+		sqlx::query(sql).execute(&pool).await.expect(sql);
+	}
+	pool.close().await;
+
+	let replica = fixture.dir.path().join("replica-v6.db");
+	let owner = raw(&fixture.db_path()).await;
+	sqlx::query("VACUUM INTO ?")
+		.bind(replica.to_string_lossy().to_string())
+		.execute(&owner)
+		.await
+		.expect("vacuum into");
+	owner.close().await;
+
+	let db = fixture
+		.manager
+		.open("source-1")
+		.await
+		.expect("open migrates");
+	assert_eq!(
+		migrate::version(db.pool()).await.expect("version"),
+		SCHEMA_VERSION
+	);
+	let rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM space_provenance")
+		.fetch_one(db.pool())
+		.await
+		.expect("the table");
+	assert_eq!(rows, 0);
+	let row: (bool, i64, i64) =
+		sqlx::query_as("SELECT versioning, authority_epoch, retention_days FROM space")
+			.fetch_one(db.pool())
+			.await
+			.expect("space row");
+	assert_eq!(row, (true, 2, 90));
+
+	let reader = SourceManager::open_file_read_only(&replica)
+		.await
+		.expect("replica opens");
+	assert_eq!(reader.schema_version(), 6, "the owner's version travels");
+	assert!(reader
+		.provenance(
+			uuid::Uuid::from_u128(1),
+			&sd_store::ProvenanceQuery::default()
+		)
+		.await
+		.expect("a replica without the table reads")
+		.is_empty());
 }
 
 /// A store already at this version whose `space` table lacks the retention

@@ -53,7 +53,7 @@ pub struct SpaceEvent {
 	pub at: String,
 	pub actor_id: Uuid,
 	pub grant_id: Option<Uuid>,
-	/// `agent_write`, `app_op` or `watcher`.
+	/// `agent_write`, `app_op`, `watcher`, `restore` or `copy_in`.
 	pub origin: String,
 	/// `create`, `mkdir`, `modify`, `move` or `delete`.
 	pub op: String,

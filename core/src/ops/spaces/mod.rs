@@ -7,6 +7,7 @@
 //! [`crate::domain::space`] and `docs/core/design/spaces.md`.
 
 pub mod changes;
+pub mod copy_in;
 pub mod create;
 pub mod delete;
 pub mod events;
@@ -21,6 +22,10 @@ pub mod update;
 pub mod versioning;
 
 pub use changes::*;
+pub use copy_in::{
+	CopyInConflict, SpaceCopyInAction, SpaceCopyInInput, SpaceCopyInOutput, SpaceProvenance,
+	SpaceProvenanceInput, SpaceProvenanceOutput, SpaceProvenanceQuery, COPY_IN_FOLDER,
+};
 pub use create::*;
 pub use delete::*;
 pub use get::*;
