@@ -35,6 +35,7 @@ pub mod roots;
 pub mod rules;
 pub mod scenario;
 pub mod shrink;
+pub mod walk;
 
 pub use build::Builder;
 pub use check::{Kind, Violation};

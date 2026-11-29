@@ -19,7 +19,7 @@
 use std::collections::BTreeSet;
 
 use crate::model::{normalize, DeviceId, Entry, Hash, Root, RootBasis, Version, World};
-use crate::rules::{Judge, Rules, Verdict};
+use crate::rules::{Judge, RepairTarget, Rules, Verdict};
 
 #[derive(Clone, Debug, Default)]
 pub struct Builder {
@@ -201,11 +201,7 @@ impl Builder {
 		let honest = !self.hostile.contains(&signer);
 		let nonce = self.next();
 		let judge = Judge::new(&self.world, rules);
-		let cat = judge
-			.repair_category(v, target)
-			.ok()
-			.flatten()
-			.unwrap_or(false);
+		let cat = judge.repair_category(v, target) == RepairTarget::FaultyChild;
 		let vv = self.world.get(v).unwrap().clone();
 		let attributed = cat
 			.then(|| {

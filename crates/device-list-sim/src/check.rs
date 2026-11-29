@@ -28,6 +28,12 @@ pub enum Kind {
 	/// Invariant 4: the drive stayed frozen although an honest device could
 	/// have signed a recovery for some pair.
 	Wedged,
+	/// Rule 3: the high-water mark sits above the version an unforked reader
+	/// reads under, so the reader refuses that head as a rollback.
+	MarkAboveHead,
+	/// The new-incarnation reference list could be a version that lists a key
+	/// the current version revoked.
+	ReferenceRevoked,
 	/// A recovery built by an honest writer was not valid.
 	HonestRecoveryInvalid,
 	/// Rev 13 claim (Recovery item 5): a device that a signer outside X
@@ -177,6 +183,78 @@ pub fn check_state(judge: &Judge, fs: &ForkState, step: usize, out: &mut Vec<Vio
 		check_claims(judge, y, step, out);
 	}
 	check_roots(judge, fs, step, out);
+	if let Some(cur) = fs.current() {
+		let m = mark(judge, fs);
+		let n = w.get(cur).unwrap().number;
+		if m > n {
+			out.push(Violation {
+				kind: Kind::MarkAboveHead,
+				step,
+				detail: format!("mark {m} above the current version {n} ({cur:016x})"),
+			});
+		}
+		let (ids, keys) = revoked_for(judge, cur);
+		for r in reference(judge, fs) {
+			let hit = lists_any(w, r, &ids, &keys);
+			if !hit.is_empty() {
+				out.push(Violation {
+					kind: Kind::ReferenceRevoked,
+					step,
+					detail: format!("reference candidate {r:016x} lists revoked {hit:?}"),
+				});
+			}
+		}
+	}
+}
+
+/// The valid versions the reader has verified: cited ones under O-10,
+/// otherwise every version reached from a head, a root or a rejected
+/// recovery's or repair's references.
+pub fn verified(judge: &Judge, fs: &ForkState) -> BTreeSet<Hash> {
+	let w = judge.world;
+	if judge.rules.mark_from_citations {
+		return fs.citable.clone();
+	}
+	let mut stack: Vec<Hash> = w.sighted.iter().copied().chain(w.list_head).collect();
+	stack.extend(w.roots().map(|(_, r)| r.cites));
+	let mut seen = BTreeSet::new();
+	let mut out = BTreeSet::new();
+	while let Some(h) = stack.pop() {
+		if !seen.insert(h) {
+			continue;
+		}
+		let Some(v) = w.get(h) else { continue };
+		if judge.is_valid(h) {
+			out.insert(h);
+		}
+		stack.extend(v.parent);
+		stack.extend(v.recovers.into_iter().flatten());
+		stack.extend(v.repairs);
+	}
+	out
+}
+
+/// The new-incarnation reference list candidates: every verified version at
+/// the highest number. Rev 13 does not say which wins a tie.
+pub fn reference(judge: &Judge, fs: &ForkState) -> Vec<Hash> {
+	let w = judge.world;
+	let set = verified(judge, fs);
+	let top = mark(judge, fs);
+	set.into_iter()
+		.filter(|h| w.get(*h).map(|v| v.number) == Some(top))
+		.collect()
+}
+
+/// The rule 3 high-water mark: the highest number the reader has verified.
+/// Read word for word, rev 13 counts the tips of a recovery or the target of
+/// a repair it rejected; under O-10 only cited versions count.
+pub fn mark(judge: &Judge, fs: &ForkState) -> u32 {
+	let w = judge.world;
+	verified(judge, fs)
+		.iter()
+		.filter_map(|h| w.get(*h).map(|v| v.number))
+		.max()
+		.unwrap_or(0)
 }
 
 fn check_claims(judge: &Judge, r: Hash, step: usize, out: &mut Vec<Violation>) {

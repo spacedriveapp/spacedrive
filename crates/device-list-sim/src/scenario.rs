@@ -33,7 +33,7 @@ use crate::check::{check_state, lists_any, revoked_for, Kind, Violation};
 use crate::fork::ForkState;
 use crate::model::{normalize, DeviceId, Entry, Hash, KeyId, Root, RootBasis, Version, World};
 use crate::roots::root_accepted;
-use crate::rules::{Judge, Rules, Verdict};
+use crate::rules::{Judge, RepairTarget, Rules, Verdict};
 
 /// How the drive ended once the attacker lost write access.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -71,7 +71,9 @@ pub struct Sim {
 	honest: BTreeSet<DeviceId>,
 	attacker: BTreeSet<KeyId>,
 	/// Devices whose hosted registration and tokens were revoked.
-	revoked_tokens: BTreeSet<DeviceId>,
+	revoked_tokens: BTreeMap<DeviceId, u64>,
+	/// Steps a revoked hosted token keeps working.
+	pub lag: u64,
 	/// The highest root an honest reader accepted while unforked. Honest
 	/// removers sign it as `root_basis`, never an unverified root head.
 	good_root: RootBasis,
@@ -111,7 +113,8 @@ impl Sim {
 			world,
 			honest: (0..honest).collect(),
 			attacker: devices[honest as usize..].iter().map(|e| e.sign).collect(),
-			revoked_tokens: BTreeSet::new(),
+			revoked_tokens: BTreeMap::new(),
+			lag: 0,
 			good_root: RootBasis::EMPTY,
 			next_id: total,
 			nonce: 1,
@@ -124,6 +127,7 @@ impl Sim {
 
 	pub fn run(rules: Rules, sc: &Scenario) -> Outcome {
 		let mut sim = Sim::new(rules, sc.honest, sc.hostile, sc.hosted);
+		sim.lag = sc.lag as u64;
 		for (i, op) in sc.ops.iter().enumerate() {
 			sim.world.clock += 1;
 			sim.apply(op);
@@ -189,7 +193,21 @@ impl Sim {
 
 	/// Whether the attacker can commit a head while signing as `id`.
 	fn attacker_commits_as(&self, id: DeviceId) -> bool {
-		!self.world.hosted || !self.revoked_tokens.contains(&id)
+		!self.world.hosted || self.token_live(id)
+	}
+
+	/// A revoked hosted token stops working `lag` steps after revocation.
+	fn token_live(&self, id: DeviceId) -> bool {
+		self.revoked_tokens
+			.get(&id)
+			.is_none_or(|at| self.world.clock < at + self.lag)
+	}
+
+	fn revoke_tokens(&mut self, gone: Vec<DeviceId>) {
+		let now = self.world.clock;
+		for id in gone {
+			self.revoked_tokens.entry(id).or_insert(now);
+		}
 	}
 
 	/// Uploads `v` and, when `commit` holds, commits it as the list head.
@@ -296,7 +314,7 @@ impl Sim {
 
 	/// Revoke-first: a hosted registration is revoked before the removal commits.
 	fn revoke(&mut self, gone: &Entry) {
-		self.revoked_tokens.insert(gone.id);
+		self.revoke_tokens(vec![gone.id]);
 		self.honest.remove(&gone.id);
 		self.attacker.insert(gone.sign);
 	}
@@ -425,7 +443,7 @@ impl Sim {
 				.unwrap()
 				.devices
 				.iter()
-				.any(|e| self.attacker.contains(&e.sign) && !self.revoked_tokens.contains(&e.id))
+				.any(|e| self.attacker.contains(&e.sign) && self.token_live(e.id))
 		})
 	}
 
@@ -535,10 +553,13 @@ impl Sim {
 	/// hostile repair would try.
 	fn build_repair(&mut self, v: Hash, target: Hash, signer: Entry) -> Option<Version> {
 		let judge = self.judge();
-		let cat = judge.repair_category(v, target).ok()?;
+		let cat = judge.repair_category(v, target);
 		drop(judge);
+		if cat == RepairTarget::Pending {
+			return None;
+		}
 		let vv = self.world.get(v)?.clone();
-		let first = cat.unwrap_or(true);
+		let first = cat != RepairTarget::NotAChild;
 		let attributed = if first {
 			let key = self.world.get(target)?.signed_with;
 			vv.devices.iter().find(|e| e.sign == key).map(|e| e.id)
@@ -617,7 +638,7 @@ impl Sim {
 			.filter(|e| !r.devices.contains(e))
 			.map(|e| e.id)
 			.collect();
-		self.revoked_tokens.extend(gone);
+		self.revoke_tokens(gone);
 		let h = self.publish(r, true, true);
 		self.honest_root(w, h);
 		let tag = op.map(|o| o.to_string()).unwrap_or_else(|| "settle".into());
@@ -763,7 +784,7 @@ impl Sim {
 			.filter(|e| !r.devices.contains(e))
 			.map(|e| e.id)
 			.collect();
-		self.revoked_tokens.extend(gone);
+		self.revoke_tokens(gone);
 		let h = self.publish(r, true, true);
 		let tag = op.map(|o| o.to_string()).unwrap_or_else(|| "settle".into());
 		self.log

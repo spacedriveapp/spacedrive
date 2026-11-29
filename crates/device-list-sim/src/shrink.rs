@@ -37,12 +37,21 @@ pub fn shrink(rules: Rules, sc: &Scenario, kind: Kind) -> Scenario {
 			}
 		}
 		if best.hosted {
-			let cand = Scenario {
-				hosted: false,
-				..best.clone()
-			};
-			if fails(rules, &cand, kind) {
-				best = cand;
+			for cand in [
+				Scenario {
+					hosted: false,
+					lag: 0,
+					..best.clone()
+				},
+				Scenario {
+					lag: 0,
+					..best.clone()
+				},
+			] {
+				if cand != best && fails(rules, &cand, kind) {
+					best = cand;
+					break;
+				}
 			}
 		}
 		for (h, m) in [
@@ -56,6 +65,7 @@ pub fn shrink(rules: Rules, sc: &Scenario, kind: Kind) -> Scenario {
 				honest: h,
 				hostile: m,
 				hosted: best.hosted,
+				lag: best.lag,
 				ops: best.ops.clone(),
 			};
 			if fails(rules, &cand, kind) {

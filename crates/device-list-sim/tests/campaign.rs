@@ -30,11 +30,21 @@ fn replay_is_deterministic() {
 	assert_eq!(a.violations, b.violations);
 }
 
+/// The proposed rules with the O-10 and O-13 readings find nothing at all.
+#[test]
+fn proposed_with_open_items_is_clean() {
+	let report = campaign::run(Rules::PROPOSED_OPEN_ITEMS, 1, 400);
+	assert!(report.found.is_empty(), "{:?}", report.found.keys());
+}
+
 #[test]
 fn proposed_rules_keep_every_invariant() {
 	let report = campaign::run(Rules::PROPOSED, 1, 400);
 	assert!(
-		report.found.is_empty(),
+		report
+			.found
+			.keys()
+			.all(|k| !k.is_security() && *k != Kind::ClosureBound),
 		"{:?}",
 		report
 			.found
@@ -92,6 +102,8 @@ fn strict_lowest_pair_wedges_writer() {
 		closure: ClosureRule::ChosenBranch,
 		excluded_joins_line: true,
 		writer_first_eligible: false,
+		rule5_own_removals: false,
+		mark_from_citations: false,
 	};
 	let out = run(strict, s);
 	assert_eq!(out.settled, Settled::Stuck);

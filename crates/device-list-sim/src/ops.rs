@@ -66,6 +66,9 @@ pub struct Scenario {
 	pub hostile: u8,
 	/// An honest hosted backend: linear heads, revoke-first, committed numbers.
 	pub hosted: bool,
+	/// Hosted revocation lag in steps: a revoked token keeps committing this
+	/// long after its revocation. Written as digits after `H`.
+	pub lag: u8,
 	pub ops: Vec<Op>,
 }
 
@@ -74,6 +77,7 @@ impl Scenario {
 		let honest = 1 + rng.below(3) as u8;
 		let hostile = 1 + rng.below(2) as u8;
 		let hosted = rng.chance(25);
+		let lag = if hosted { rng.below(4) as u8 } else { 0 };
 		let n = 2 + rng.below(15);
 		let small = |rng: &mut Rng, n: u64| rng.below(n) as u8;
 		let ops = (0..n)
@@ -133,6 +137,7 @@ impl Scenario {
 			honest,
 			hostile,
 			hosted,
+			lag,
 			ops,
 		}
 	}
@@ -175,6 +180,9 @@ impl fmt::Display for Scenario {
 		write!(f, "h{}m{}", self.honest, self.hostile)?;
 		if self.hosted {
 			write!(f, "H")?;
+			if self.lag > 0 {
+				write!(f, "{}", self.lag)?;
+			}
 		}
 		for op in &self.ops {
 			write!(f, ";{op}")?;
@@ -189,9 +197,14 @@ impl FromStr for Scenario {
 	fn from_str(s: &str) -> Result<Self, String> {
 		let mut parts = s.trim().split(';');
 		let head = parts.next().ok_or("empty")?;
-		let (head, hosted) = match head.strip_suffix('H') {
-			Some(rest) => (rest, true),
-			None => (head, false),
+		let (head, hosted, lag) = match head.split_once('H') {
+			Some((rest, "")) => (rest, true, 0),
+			Some((rest, lag)) => (
+				rest,
+				true,
+				lag.parse::<u8>().map_err(|e| format!("{lag}: {e}"))?,
+			),
+			None => (head, false, 0),
 		};
 		let (h, m) = head
 			.strip_prefix('h')
@@ -303,6 +316,7 @@ impl FromStr for Scenario {
 			honest: num(h)?,
 			hostile: num(m)?,
 			hosted,
+			lag,
 			ops,
 		})
 	}
