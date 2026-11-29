@@ -11,6 +11,12 @@
 //! 3. Every honest reader reaches the same verdict on the same objects.
 //! 4. No honest writer wedges for good.
 //!
+//! The model covers chain repair, root records and `root_basis`, garbage
+//! heads, hosted committed numbers and hosted revocation lag. `walk` checks
+//! separately that the head walk gives the same verdict under any work cap
+//! and any restarts, which is why the device list model can treat every
+//! walk as instant.
+//!
 //! It also checks the claims the format makes about recovery membership, so
 //! a false claim shows up as a shrunk counterexample. The crate links nothing
 //! from the engine, so it can model rules the engine has not built yet.
