@@ -51,7 +51,7 @@ pub struct ClientAddArgs {
 	/// A name you will recognize, 1 to 64 characters
 	pub name: String,
 	/// A folder the client may use from the start, read-write. Repeat for
-	/// more. Asks you to confirm
+	/// more. Asks you to confirm at a terminal and is ignored without one
 	#[arg(long)]
 	pub preapprove: Vec<PathBuf>,
 	/// The harness label, such as claude-code
@@ -88,6 +88,14 @@ pub async fn run(ctx: &Context, cmd: ClientCmd) -> Result<()> {
 						.map(sd_core::common::utils::strip_windows_extended_prefix)
 						.map_err(|e| anyhow!("{}: {e}", path.display()))?,
 				);
+			}
+			// A script can register a client, but only a person approves its
+			// folders, so without a terminal the client starts with none.
+			if !preapprove.is_empty() && !std::io::stdin().is_terminal() {
+				eprintln!(
+					"Not a terminal: registering without pre-approved folders. Each folder will need your approval."
+				);
+				preapprove.clear();
 			}
 			if !preapprove.is_empty() {
 				let listed: Vec<String> =

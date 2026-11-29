@@ -170,12 +170,10 @@ impl SubscriptionBroker {
 				tokio::spawn(run_connection(
 					self.inner.socket_addr.clone(),
 					self.inner.data_dir.clone(),
-					self.inner.options.client_credential.clone(),
+					self.inner.options.clone(),
 					format!("{key}\n"),
 					events_tx.clone(),
 					shutdown_rx,
-					self.inner.options.initial_backoff,
-					self.inner.options.max_backoff,
 				));
 				state.entries.insert(
 					key.clone(),
@@ -319,19 +317,17 @@ fn canonicalize(
 async fn run_connection(
 	socket_addr: String,
 	data_dir: PathBuf,
-	client_credential: Option<String>,
+	options: BrokerOptions,
 	request_line: String,
 	events: broadcast::Sender<Event>,
 	mut shutdown: watch::Receiver<bool>,
-	initial_backoff: Duration,
-	max_backoff: Duration,
 ) {
-	let mut backoff = initial_backoff;
+	let mut backoff = options.initial_backoff;
 	loop {
 		match sd_core::infra::daemon::auth::connect_as(
 			&socket_addr,
 			&data_dir,
-			client_credential.as_deref(),
+			options.client_credential.as_deref(),
 		)
 		.await
 		{
@@ -360,7 +356,7 @@ async fn run_connection(
 										Ok(DaemonResponse::Subscribed) => {
 											// A healthy session resets the
 											// reconnect delay.
-											backoff = initial_backoff;
+											backoff = options.initial_backoff;
 										}
 										Ok(DaemonResponse::Error(error)) => {
 											tracing::warn!(
@@ -399,7 +395,7 @@ async fn run_connection(
 			}
 			_ = tokio::time::sleep(backoff) => {}
 		}
-		backoff = (backoff * 2).min(max_backoff);
+		backoff = (backoff * 2).min(options.max_backoff);
 	}
 }
 
