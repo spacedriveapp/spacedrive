@@ -4,7 +4,7 @@
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::stream::BoxStream;
+use futures::stream::{BoxStream, StreamExt};
 use std::fmt::Debug;
 use std::ops::Range;
 use std::path::Path;
@@ -171,11 +171,30 @@ pub trait VolumeBackend: Send + Sync + Debug {
 		)))
 	}
 
+	/// Every object whose key starts with the directory `prefix`, at any
+	/// depth, with keys relative to the backend root. Object stores answer
+	/// this with one paged listing instead of a walk, which is what makes it
+	/// cheap enough to scan a whole backup.
+	fn list_flat(&self, prefix: &Path) -> BoxStream<'_, Result<FlatEntry, VolumeError>> {
+		let error = VolumeError::Unsupported(format!("flat listings of {}", prefix.display()));
+		futures::stream::once(async move { Err(error) }).boxed()
+	}
+
 	/// Backend identification (used to optimize operations)
 	fn is_local(&self) -> bool;
 
 	/// Get backend type identifier
 	fn backend_type(&self) -> BackendType;
+}
+
+/// One object in a [`VolumeBackend::list_flat`] listing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FlatEntry {
+	/// The object's key, relative to the backend root.
+	pub key: String,
+	pub size: u64,
+	/// When the object was written, or `None` when the service does not say.
+	pub created: Option<SystemTime>,
 }
 
 /// What a conditional write requires of the object it replaces.

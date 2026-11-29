@@ -12187,6 +12187,20 @@ dependencies = [
 ]
 
 [[package]]
+name = "sd-backup"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "blake3",
+ "bytes",
+ "futures",
+ "sd-backup-format",
+ "thiserror 2.0.16",
+ "tokio",
+ "tracing",
+]
+
+[[package]]
 name = "sd-backup-format"
 version = "0.1.0"
 dependencies = [
@@ -12388,6 +12402,8 @@ dependencies = [
  "rustls",
  "same-file",
  "sd-archive",
+ "sd-backup",
+ "sd-backup-format",
  "sd-bake",
  "sd-extension-ui",
  "sd-ffmpeg",
