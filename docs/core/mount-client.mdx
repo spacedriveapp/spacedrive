@@ -49,7 +49,7 @@ On the machine that mounts:
 
 ```bash
 mkdir -p ~/site
-(umask 077; printf '%s' 'sdg_...' > ~/.sd-token)
+(umask 077; set -C; rm -f ~/.sd-token; printf '%s' 'sdg_...' > ~/.sd-token)
 sd mount http://127.0.0.1:7765 --token-file ~/.sd-token ~/site
 ```
 
@@ -57,7 +57,8 @@ No argument takes the token itself, because other users can read a
 process's arguments and your shell keeps them in history. The token comes
 from one of these, in order:
 
-- `--token-file <path>`: a file only you can read. On Linux and macOS,
+- `--token-file <path>`: a file only you can read. The example removes any
+  old file first, because `umask` sets the mode of a new file only. On Linux and macOS,
   `sd mount` refuses a file that its group or other users can read or write,
   and tells you to run `chmod 600` on it.
 - `--token-file -`: standard input, for a token piped from a password manager
