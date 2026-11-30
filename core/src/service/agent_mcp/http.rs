@@ -612,6 +612,7 @@ async fn post(
 	let meta = RequestMeta {
 		client: Some(ip),
 		session: session_id(headers).map(str::to_string),
+		device: None,
 		pattern: request.pattern(),
 	};
 	let access = Access {
@@ -817,6 +818,7 @@ async fn delete(
 		meta: RequestMeta {
 			client: Some(ip),
 			session: session_id(headers).map(str::to_string),
+			device: None,
 			pattern: None,
 		},
 		..Access::new(token, "mcp.session.end", Path::new(""), GrantCap::Read)

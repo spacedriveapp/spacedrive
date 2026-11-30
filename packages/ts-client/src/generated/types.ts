@@ -1194,6 +1194,22 @@ is_connected?: boolean;
  */
 connection_method?: ConnectionMethod | null };
 
+export type DeviceAgentWritesInput = { 
+/**
+ * The paired device.
+ */
+device_id: string; 
+/**
+ * Whether it may call the agent write ops over remote ops.
+ */
+allow: boolean };
+
+export type DeviceAgentWritesOutput = { device_id: string; 
+/**
+ * The setting now in force.
+ */
+allow: boolean };
+
 export type DeviceDebugInfo = { uuid: string; name: string; sync_enabled: boolean; has_node_id: boolean; node_id: string | null };
 
 /**
@@ -2571,7 +2587,11 @@ tag_id: string | null };
 
 export type GetTagChildrenOutput = { tags: Tag[] };
 
-export type GrantAuditEntry = { grant_id: string; grant_label: string | null; op: string; path: string; allowed: boolean; reason: string | null; at: string; client: string | null; session: string | null; pattern: string | null; bytes: number | null; 
+export type GrantAuditEntry = { grant_id: string; grant_label: string | null; op: string; path: string; allowed: boolean; reason: string | null; at: string; client: string | null; 
+/**
+ * The paired device that sent the request over remote ops.
+ */
+peer_device: string | null; session: string | null; pattern: string | null; bytes: number | null; 
 /**
  * Absent on rows recorded before results were kept.
  */
@@ -4790,7 +4810,11 @@ isConnected: boolean;
 /**
  * When the device was last seen
  */
-lastSeen: string };
+lastSeen: string; 
+/**
+ * Whether the device may call the agent write ops on this one
+ */
+allowRemoteAgentWrites: boolean };
 
 export type PairingSessionSummary = { id: string; state: SerializablePairingState; remote_device_id: string | null; expires_at: string | null };
 
@@ -8023,6 +8047,7 @@ export type CoreAction =
   |  { type: 'mounts.sync_peers'; input: MountsSyncPeersInput; output: MountsSyncPeersOutput }
   |  { type: 'mounts.trace_set'; input: MountsTraceSetInput; output: MountsTraceSetOutput }
   |  { type: 'navigation.set_focus'; input: SetNavigationFocusInput; output: SetNavigationFocusOutput }
+  |  { type: 'network.device.agent_writes'; input: DeviceAgentWritesInput; output: DeviceAgentWritesOutput }
   |  { type: 'network.device.revoke'; input: DeviceRevokeInput; output: DeviceRevokeOutput }
   |  { type: 'network.pair.cancel'; input: PairCancelInput; output: PairCancelOutput }
   |  { type: 'network.pair.confirmProxy'; input: PairConfirmProxyInput; output: PairConfirmProxyOutput }
@@ -8282,6 +8307,7 @@ export const WIRE_METHODS = {
     'mounts.sync_peers': 'action:mounts.sync_peers.input',
     'mounts.trace_set': 'action:mounts.trace_set.input',
     'navigation.set_focus': 'action:navigation.set_focus.input',
+    'network.device.agent_writes': 'action:network.device.agent_writes.input',
     'network.device.revoke': 'action:network.device.revoke.input',
     'network.pair.cancel': 'action:network.pair.cancel.input',
     'network.pair.confirmProxy': 'action:network.pair.confirmProxy.input',

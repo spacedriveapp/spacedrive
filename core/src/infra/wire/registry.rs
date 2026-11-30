@@ -118,6 +118,7 @@ where
 /// Registry handler for core actions - thin wrapper calling business logic
 pub fn handle_core_action<A>(
 	context: Arc<crate::context::CoreContext>,
+	session: crate::infra::api::SessionContext,
 	payload: serde_json::Value,
 ) -> std::pin::Pin<
 	Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'static>,
@@ -130,11 +131,6 @@ where
 	Box::pin(async move {
 		// Create dispatcher
 		let dispatcher = crate::infra::api::dispatcher::ApiDispatcher::new(context.clone());
-
-		// Create base session
-		let session = dispatcher
-			.create_base_session()
-			.map_err(|e| e.to_string())?;
 
 		// Deserialize input
 		let input: A::Input = serde_json::from_value(payload).map_err(|e| e.to_string())?;
@@ -256,7 +252,8 @@ pub type LibraryActionHandlerFn = fn(
 /// Handler function signature for core actions.
 pub type CoreActionHandlerFn = fn(
 	Arc<crate::context::CoreContext>,
-	serde_json::Value, // payload with A::Input as JSON
+	crate::infra::api::SessionContext, // session of the caller
+	serde_json::Value,                 // payload with A::Input as JSON
 ) -> std::pin::Pin<
 	Box<dyn std::future::Future<Output = Result<serde_json::Value, String>> + Send + 'static>,
 >;

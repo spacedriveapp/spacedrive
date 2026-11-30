@@ -29,5 +29,5 @@ pub use context::RequestMetadata;
 pub use dispatcher::ApiDispatcher;
 pub use error::{ApiError, ApiResult};
 pub use permissions::{AuthLevel, PermissionError, PermissionLayer, PermissionSet};
-pub use session::{AuthenticationInfo, DeviceContext, SessionContext};
+pub use session::{AuthenticationInfo, Caller, DeviceContext, SessionContext};
 pub use types::{ApiOperation, OperationType};

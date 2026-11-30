@@ -29,6 +29,9 @@ pub struct PairedDeviceInfo {
 
 	/// When the device was last seen
 	pub last_seen: DateTime<Utc>,
+
+	/// Whether the device may call the agent write ops on this one
+	pub allow_remote_agent_writes: bool,
 }
 
 /// Output from listing paired devices
