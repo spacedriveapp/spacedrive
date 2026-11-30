@@ -38,6 +38,8 @@ pub struct CoreContext {
 	pub plugin_manager: Arc<RwLock<Option<Arc<RwLock<crate::infra::extension::PluginManager>>>>>,
 	pub fs_watcher: Arc<RwLock<Option<Arc<FsWatcherService>>>>,
 	pub process_manager: Arc<RwLock<Option<Arc<ProcessManager>>>>,
+	// Worktree snapshot scheduling; inert until something registers a worktree
+	pub snapshotter: crate::service::snapshotter::SnapshotScheduler,
 	// Every attached drive mapped in memory, plus the source registry and stores
 	pub volume_index: Arc<VolumeIndex>,
 	// Where each client window is looking; in-memory, never persisted
@@ -104,6 +106,9 @@ impl CoreContext {
 			plugin_manager: Arc::new(RwLock::new(None)),
 			fs_watcher: Arc::new(RwLock::new(None)),
 			process_manager: Arc::new(RwLock::new(None)),
+			snapshotter: crate::service::snapshotter::SnapshotScheduler::new(
+				crate::service::snapshotter::SchedulerConfig::default(),
+			),
 			volume_index,
 			navigation_focus: Arc::new(FocusRegistry::new()),
 			startup_indexing: Arc::new(StartupIndexingGate::default()),

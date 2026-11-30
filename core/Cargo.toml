@@ -312,6 +312,8 @@ libc = "0.2"
 # system openssl headers.
 openssl-sys = { version = "0.9", features = ["vendored"] }
 fuser = { version = "0.19", default-features = false, optional = true }
+# Sleep notices from systemd-logind for the worktree snapshot scheduler.
+zbus = { version = "5", default-features = false, features = ["tokio"] }
 
 [target.'cfg(target_env = "musl")'.dependencies]
 # The daemon's global allocator on static musl builds; see src/bin/daemon.rs.
@@ -381,3 +383,5 @@ sd-backup         = { path = "../crates/backup", features = ["test-support"] }
 # The endpoint TLS suite needs a client that trusts a test root over rustls.
 reqwest-rustls    = { package = "reqwest", version = "0.12", default-features = false, features = ["rustls-tls"] }
 tempfile          = "3.14"
+# Paused-clock tests for the worktree snapshot scheduler.
+tokio             = { version = "1.40", features = ["full", "test-util"] }

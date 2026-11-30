@@ -12,6 +12,7 @@ mod helpers;
 use std::{path::Path, time::Duration};
 
 use helpers::*;
+use sd_core::service::snapshotter::{EpochSource, SpaceEpoch};
 use sd_core::{
 	domain::{Space, SpaceKind},
 	infra::{action::LibraryAction, api::SessionContext, query::LibraryQuery},
@@ -436,6 +437,18 @@ async fn a_change_carries_the_authority_epoch_it_was_made_under() -> anyhow::Res
 	let agent = grant(&harness, &tracked.root.join("project"), "builder").await?;
 
 	write(&harness, &agent.token, "before.md", "one", None).await?;
+	let scheduler_epoch = SpaceEpoch::new(
+		harness.core.context.clone(),
+		harness.library.id(),
+		project.id,
+	);
+	assert_eq!(
+		scheduler_epoch
+			.current()
+			.await
+			.map_err(anyhow::Error::msg)?,
+		0
+	);
 	assert_eq!(
 		advance_authority_epoch(&harness.core.context, &project)
 			.await
@@ -458,6 +471,14 @@ async fn a_change_carries_the_authority_epoch_it_was_made_under() -> anyhow::Res
 			.await
 			.map_err(anyhow::Error::msg)?;
 	assert_eq!(reread.authority_epoch, 1);
+	assert_eq!(
+		scheduler_epoch
+			.current()
+			.await
+			.map_err(anyhow::Error::msg)?,
+		1,
+		"the snapshot scheduler reads the stored epoch, not a cached one"
+	);
 	Ok(())
 }
 

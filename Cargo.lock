@@ -12458,6 +12458,7 @@ dependencies = [
  "whoami",
  "windows-sys 0.52.0",
  "x25519-dalek",
+ "zbus",
  "zip",
  "zstd",
 ]

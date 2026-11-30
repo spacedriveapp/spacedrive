@@ -1,7 +1,8 @@
 # Worktree snapshots
 
-Status: capture and the store interface are built (`core/src/ops/worktree_snapshot/`).
-Scheduling, restore and a production store are not.
+Status: capture and the store interface are built (`core/src/ops/worktree_snapshot/`),
+and so is the scheduler (`snapshot-scheduler.md`). Restore and a production
+store are not.
 
 ## What a snapshot is
 
@@ -162,8 +163,6 @@ space's `retention_days`. How long it is kept is not decided.
 
 ## Not covered yet
 
-- When to capture: a scheduler with debounce, a maximum interval and forced
-  captures on commit, sleep and handoff.
 - Restore.
 - A production store.
 - Submodule contents, commits on branches other than the checked-out one,
