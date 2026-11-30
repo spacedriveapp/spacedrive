@@ -38,7 +38,7 @@ use crate::{
 	infra::job::journal::Effect,
 	ops::{
 		grants::protect,
-		spaces::{store::slash_path, versioning},
+		spaces::{copy_in, store::slash_path, versioning},
 	},
 };
 
@@ -62,6 +62,8 @@ pub enum Origin {
 	Watcher,
 	/// A stored version written back through the write path.
 	Restore,
+	/// A file from outside every space copied in through the write path.
+	CopyIn,
 }
 
 impl Origin {
@@ -71,6 +73,7 @@ impl Origin {
 			Self::AppOp => "app_op",
 			Self::Watcher => "watcher",
 			Self::Restore => "restore",
+			Self::CopyIn => "copy_in",
 		}
 	}
 }
@@ -442,7 +445,9 @@ async fn log_for(
 	if let Some((log, _, pruned)) = logs.open.get_mut(&space_id) {
 		if pruned.elapsed() >= PRUNE_EVERY {
 			*pruned = Instant::now();
-			prune(log, retention_days(context, source_id, space_id).await).await;
+			let days = retention_days(context, source_id, space_id).await;
+			prune(log, days).await;
+			copy_in::prune(context, source_id, space_id, days).await;
 		}
 		return Some(log.clone());
 	}
@@ -458,7 +463,9 @@ async fn log_for(
 			return None;
 		}
 	};
-	prune(&log, retention_days(context, source_id, space_id).await).await;
+	let days = retention_days(context, source_id, space_id).await;
+	prune(&log, days).await;
+	copy_in::prune(context, source_id, space_id, days).await;
 	logs.open
 		.insert(space_id, (log.clone(), source_id, Instant::now()));
 	Some(log)
@@ -540,6 +547,7 @@ pub async fn record(context: &CoreContext, who: Attribution, change: Change) -> 
 				None
 			}
 		};
+		copy_in::follow(context, &at, &event).await;
 		if at.versioning {
 			versioning::follow(context, &at, &event, &change, who, seq).await;
 		}

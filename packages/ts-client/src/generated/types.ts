@@ -611,6 +611,11 @@ export type ContentSearchHit = {
  */
 path: string; 
 /**
+ * The space searched, for a search that named one. `path` is then
+ * relative to its root.
+ */
+space: string | null; 
+/**
  * The extractor that read it.
  */
 kind: TextKind; 
@@ -636,13 +641,25 @@ truncated: boolean;
 time: SpokenTime | null };
 
 /**
- * Search the indexed text of the files under `scope`.
+ * Search the indexed text of the files under `scope`, or in `space`.
  */
 export type ContentSearchInput = { 
 /**
- * A directory or file under a source tracked on this device.
+ * A directory or file under a source tracked on this device. Give
+ * this or `space`.
  */
-scope: SdPath; 
+scope?: SdPath | null; 
+/**
+ * A space of the session's library, searched from its root, with hit
+ * paths relative to that root. Give this or `scope`.
+ */
+space?: string | null; 
+/**
+ * Leave out files inside spaces whose roots sit below the searched
+ * folder. They are left out of the store query, not filtered from its
+ * results.
+ */
+exclude_nested?: boolean; 
 /**
  * Words that must all appear. Text in double quotes is a phrase, and a
  * word ending in `*` matches as a prefix.
@@ -733,6 +750,19 @@ export type CopyFileStatus =
  * File was skipped (already exists or user choice)
  */
 "skipped";
+
+/**
+ * What happens when the destination is taken.
+ */
+export type CopyInConflict = 
+/**
+ * Land beside it under a conflict name and keep both.
+ */
+"rename" | 
+/**
+ * Refuse and write nothing.
+ */
+"fail";
 
 /**
  * Full metadata for a copy job, queryable via jobs.get_copy_metadata.
@@ -1163,6 +1193,22 @@ is_connected?: boolean;
  * Connection method when connected (Direct, Relay, or Mixed)
  */
 connection_method?: ConnectionMethod | null };
+
+export type DeviceAgentWritesInput = { 
+/**
+ * The paired device.
+ */
+device_id: string; 
+/**
+ * Whether it may call the agent write ops over remote ops.
+ */
+allow: boolean };
+
+export type DeviceAgentWritesOutput = { device_id: string; 
+/**
+ * The setting now in force.
+ */
+allow: boolean };
 
 export type DeviceDebugInfo = { uuid: string; name: string; sync_enabled: boolean; has_node_id: boolean; node_id: string | null };
 
@@ -2541,7 +2587,11 @@ tag_id: string | null };
 
 export type GetTagChildrenOutput = { tags: Tag[] };
 
-export type GrantAuditEntry = { grant_id: string; grant_label: string | null; op: string; path: string; allowed: boolean; reason: string | null; at: string; client: string | null; session: string | null; pattern: string | null; bytes: number | null; 
+export type GrantAuditEntry = { grant_id: string; grant_label: string | null; op: string; path: string; allowed: boolean; reason: string | null; at: string; client: string | null; 
+/**
+ * The paired device that sent the request over remote ops.
+ */
+peer_device: string | null; session: string | null; pattern: string | null; bytes: number | null; 
 /**
  * Absent on rows recorded before results were kept.
  */
@@ -2629,6 +2679,25 @@ endpoint_enabled: boolean;
  * The URL MCP clients connect to, such as `http://127.0.0.1:7765/mcp`.
  */
 mcp_url: string; 
+/**
+ * The URL `sd mount` takes: the endpoint's root, without `/mcp`.
+ */
+mount_url: string; 
+/**
+ * Whether the endpoint listens on this computer only, so another
+ * machine cannot reach it.
+ */
+loopback_only: boolean; 
+/**
+ * Whether `agent_mcp.mount_writes` is on. A mount writes back only
+ * when this is on, the grant can write, and the mount runs on this
+ * computer against a loopback endpoint.
+ */
+mount_writes: boolean; 
+/**
+ * What every writable grant is refused.
+ */
+protected: ProtectedEverywhere; 
 /**
  * The guide the endpoint's `get_skill` tool returns, in Markdown.
  */
@@ -4741,7 +4810,11 @@ isConnected: boolean;
 /**
  * When the device was last seen
  */
-lastSeen: string };
+lastSeen: string; 
+/**
+ * Whether the device may call the agent write ops on this one
+ */
+allowRemoteAgentWrites: boolean };
 
 export type PairingSessionSummary = { id: string; state: SerializablePairingState; remote_device_id: string | null; expires_at: string | null };
 
@@ -5030,6 +5103,22 @@ bytes_completed: number | null;
  * Total bytes to process (if applicable)
  */
 total_bytes: number | null };
+
+/**
+ * What every writable grant is refused, in the form a person reads: the
+ * built-in names and the default patterns. Screens and the agent skill
+ * show this rather than their own copy, so they cannot fall behind it.
+ */
+export type ProtectedEverywhere = { 
+/**
+ * Names refused at any depth, such as `.git` and `AGENTS.md`.
+ */
+names: string[]; 
+/**
+ * Patterns refused at any depth, in the syntax a space's own
+ * patterns use.
+ */
+patterns: string[] };
 
 /**
  * A catalog model, with what the user needs to decide on a download.
@@ -5498,6 +5587,11 @@ export type SemanticSearchHit = {
  */
 path: string; 
 /**
+ * The space searched, for a search that named one. `path` is then
+ * relative to its root.
+ */
+space: string | null; 
+/**
  * What the matching text came from.
  */
 kind: TextKind; 
@@ -5526,13 +5620,25 @@ snippet: SnippetFragment[];
 time: SpokenTime | null };
 
 /**
- * Search the files under `scope` by meaning and words.
+ * Search the files under `scope`, or in `space`, by meaning and words.
  */
 export type SemanticSearchInput = { 
 /**
- * A directory or file under a source tracked on this device.
+ * A directory or file under a source tracked on this device. Give
+ * this or `space`.
  */
-scope: SdPath; 
+scope?: SdPath | null; 
+/**
+ * A space of the session's library, searched from its root, with hit
+ * paths relative to that root. Give this or `scope`.
+ */
+space?: string | null; 
+/**
+ * Leave out files inside spaces whose roots sit below the searched
+ * folder. They are left out of the store query, not filtered from its
+ * results.
+ */
+exclude_nested?: boolean; 
 /**
  * What to find, in plain language.
  */
@@ -6080,7 +6186,7 @@ export type SpaceChange = { seq: number;
  */
 at: string; actor: Actor; grant_id: string | null; 
 /**
- * `agent_write`, `app_op` or `watcher`.
+ * `agent_write`, `app_op`, `watcher`, `restore` or `copy_in`.
  */
 origin: string; 
 /**
@@ -6136,6 +6242,56 @@ export type SpaceChangesOutput = { changes: SpaceChange[];
  * history.
  */
 next: number };
+
+export type SpaceCopyInInput = { 
+/**
+ * The space to copy into.
+ */
+id: string; 
+/**
+ * The absolute path of a regular file outside the space.
+ */
+source: string; 
+/**
+ * Where to put the copy, relative to the space root and `/`-separated.
+ * Defaults to `inbox/<file name>`.
+ */
+dest?: string | null; on_conflict?: CopyInConflict | null; 
+/**
+ * Copy what a symbolic link points to. Off, a link is refused.
+ */
+follow_symlink?: boolean; 
+/**
+ * A label for who asked, stored with the provenance as given.
+ */
+actor?: string | null };
+
+export type SpaceCopyInOutput = { 
+/**
+ * Where the copy landed, relative to the space that holds it: the
+ * destination, or a conflict name beside it.
+ */
+path: string; 
+/**
+ * BLAKE3 of the copied bytes, hex.
+ */
+content_hash: string; size: number; 
+/**
+ * Whether the destination was taken and the copy got a conflict name.
+ */
+conflict: boolean; 
+/**
+ * Pass to `files.undo` to remove the copy.
+ */
+undo: string | null; 
+/**
+ * The copy's row in `spaces.provenance`.
+ */
+provenance_id: string; 
+/**
+ * The `spaces.changes` entry that recorded the copy.
+ */
+event_seq: number | null };
 
 export type SpaceCreateInput = { 
 /**
@@ -6260,6 +6416,78 @@ export type SpaceKind =
  * A folder Spacedrive created empty.
  */
 "workspace";
+
+/**
+ * One copy of an outside file into the space.
+ */
+export type SpaceProvenance = { id: string; 
+/**
+ * Where the file is now, relative to the space root. A deleted or
+ * undone copy keeps the path it last had.
+ */
+path: string; 
+/**
+ * BLAKE3 of the copied bytes, hex.
+ */
+content_hash: string; size: number; 
+/**
+ * `copy_in`.
+ */
+kind: string; 
+/**
+ * The absolute path the bytes were read from, on `from_device`.
+ */
+from_path: string; from_device: string; from_size: number; 
+/**
+ * The source's modification time when it was read, nanoseconds since
+ * the Unix epoch.
+ */
+from_modified_ns: number | null; 
+/**
+ * RFC 3339.
+ */
+copied_at: string; actor_id: string; 
+/**
+ * The label the caller gave, if any.
+ */
+actor_label: string | null; 
+/**
+ * `user` when the space's owner asked for the copy.
+ */
+consent: string; 
+/**
+ * The `spaces.changes` entry that recorded the copy, while it is kept.
+ */
+event_seq: number | null; 
+/**
+ * `kept`, `deleted` or `undone`.
+ */
+state: string };
+
+export type SpaceProvenanceInput = { id: string; 
+/**
+ * Only copies now at this path or inside this folder, relative to the
+ * space root and `/`-separated.
+ */
+path?: string | null; 
+/**
+ * Only copies of these bytes, BLAKE3 hex.
+ */
+content_hash?: string | null; 
+/**
+ * Defaults to 100, at most 500.
+ */
+limit?: number | null };
+
+export type SpaceProvenanceOutput = { 
+/**
+ * How long a row is kept, the same as the space's changes.
+ */
+retention_days: number; 
+/**
+ * Newest first.
+ */
+copies: SpaceProvenance[] };
 
 export type SpaceRestoreInput = { id: string; 
 /**
@@ -7819,6 +8047,7 @@ export type CoreAction =
   |  { type: 'mounts.sync_peers'; input: MountsSyncPeersInput; output: MountsSyncPeersOutput }
   |  { type: 'mounts.trace_set'; input: MountsTraceSetInput; output: MountsTraceSetOutput }
   |  { type: 'navigation.set_focus'; input: SetNavigationFocusInput; output: SetNavigationFocusOutput }
+  |  { type: 'network.device.agent_writes'; input: DeviceAgentWritesInput; output: DeviceAgentWritesOutput }
   |  { type: 'network.device.revoke'; input: DeviceRevokeInput; output: DeviceRevokeOutput }
   |  { type: 'network.pair.cancel'; input: PairCancelInput; output: PairCancelOutput }
   |  { type: 'network.pair.confirmProxy'; input: PairConfirmProxyInput; output: PairConfirmProxyOutput }
@@ -7894,6 +8123,7 @@ export type LibraryAction =
   |  { type: 'sources.track'; input: TrackSourceInput; output: TrackSourceOutput }
   |  { type: 'sources.update'; input: UpdateSourceInput; output: UpdateSourceOutput }
   |  { type: 'sources.verify'; input: VerifySourceInput; output: VerifySourceOutput }
+  |  { type: 'spaces.copy_in'; input: SpaceCopyInInput; output: SpaceCopyInOutput }
   |  { type: 'spaces.create'; input: SpaceCreateInput; output: SpaceCreateOutput }
   |  { type: 'spaces.delete'; input: SpaceDeleteInput; output: SpaceDeleteOutput }
   |  { type: 'spaces.export'; input: SpaceExportInput; output: SpaceExportOutput }
@@ -8009,6 +8239,7 @@ export type LibraryQuery =
   |  { type: 'spaces.get'; input: SpaceGetQueryInput; output: SpaceGetQueryOutput }
   |  { type: 'spaces.history'; input: SpaceHistoryInput; output: SpaceHistoryOutput }
   |  { type: 'spaces.list'; input: SpacesListQueryInput; output: SpacesListQueryOutput }
+  |  { type: 'spaces.provenance'; input: SpaceProvenanceInput; output: SpaceProvenanceOutput }
   |  { type: 'spaces.snapshot.list'; input: SpaceSnapshotListInput; output: SpaceSnapshotListOutput }
   |  { type: 'sync.activity'; input: GetSyncActivityInput; output: GetSyncActivityOutput }
   |  { type: 'sync.eventLog'; input: GetSyncEventLogInput; output: GetSyncEventLogOutput }
@@ -8076,6 +8307,7 @@ export const WIRE_METHODS = {
     'mounts.sync_peers': 'action:mounts.sync_peers.input',
     'mounts.trace_set': 'action:mounts.trace_set.input',
     'navigation.set_focus': 'action:navigation.set_focus.input',
+    'network.device.agent_writes': 'action:network.device.agent_writes.input',
     'network.device.revoke': 'action:network.device.revoke.input',
     'network.pair.cancel': 'action:network.pair.cancel.input',
     'network.pair.confirmProxy': 'action:network.pair.confirmProxy.input',
@@ -8151,6 +8383,7 @@ export const WIRE_METHODS = {
     'sources.track': 'action:sources.track.input',
     'sources.update': 'action:sources.update.input',
     'sources.verify': 'action:sources.verify.input',
+    'spaces.copy_in': 'action:spaces.copy_in.input',
     'spaces.create': 'action:spaces.create.input',
     'spaces.delete': 'action:spaces.delete.input',
     'spaces.export': 'action:spaces.export.input',
@@ -8266,6 +8499,7 @@ export const WIRE_METHODS = {
     'spaces.get': 'query:spaces.get',
     'spaces.history': 'query:spaces.history',
     'spaces.list': 'query:spaces.list',
+    'spaces.provenance': 'query:spaces.provenance',
     'spaces.snapshot.list': 'query:spaces.snapshot.list',
     'sync.activity': 'query:sync.activity',
     'sync.eventLog': 'query:sync.eventLog',

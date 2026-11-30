@@ -41,6 +41,10 @@ pub struct PersistedPairedDevice {
 	pub vouched_by: Option<Uuid>,
 	#[serde(default)]
 	pub vouched_at: Option<DateTime<Utc>>,
+	/// Whether this device may call the agent write ops over remote ops.
+	/// Off unless the owner turns it on, and reset when the device pairs again.
+	#[serde(default)]
+	pub allow_remote_agent_writes: bool,
 }
 
 /// Trust level for persistent connections
@@ -59,6 +63,13 @@ impl Default for TrustLevel {
 		Self::Trusted
 	}
 }
+
+/// Serializes every read-modify-write of the paired-device list in this
+/// process. Each mutation loads the whole list and saves it back, so two
+/// running at once would let the later save undo the earlier one, such as a
+/// connection update restoring a remote write opt-in the owner just turned
+/// off.
+static LIST_WRITES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// Device persistence manager
 #[derive(Clone)]
@@ -188,6 +199,7 @@ impl DevicePersistence {
 		vouched_by: Option<Uuid>,
 		vouched_at: Option<DateTime<Utc>>,
 	) -> Result<()> {
+		let _writing = LIST_WRITES.lock().await;
 		let mut devices = self.load_paired_devices().await?;
 
 		let paired_device = PersistedPairedDevice {
@@ -201,6 +213,7 @@ impl DevicePersistence {
 			pairing_type,
 			vouched_by,
 			vouched_at,
+			allow_remote_agent_writes: false,
 		};
 
 		devices.insert(device_id, paired_device);
@@ -216,6 +229,7 @@ impl DevicePersistence {
 		connected: bool,
 		addresses: Option<Vec<String>>,
 	) -> Result<()> {
+		let _writing = LIST_WRITES.lock().await;
 		let mut devices = self.load_paired_devices().await?;
 
 		if let Some(device) = devices.get_mut(&device_id) {
@@ -253,6 +267,7 @@ impl DevicePersistence {
 
 	/// Remove a paired device
 	pub async fn remove_paired_device(&self, device_id: Uuid) -> Result<bool> {
+		let _writing = LIST_WRITES.lock().await;
 		tracing::debug!(
 			"Attempting to remove paired device {} from persistence",
 			device_id
@@ -293,12 +308,36 @@ impl DevicePersistence {
 		Ok(removed)
 	}
 
+	/// Whether a paired device may call the agent write ops over remote ops.
+	/// A device that is not paired may not.
+	pub async fn remote_agent_writes_allowed(&self, device_id: Uuid) -> Result<bool> {
+		Ok(self
+			.load_paired_devices()
+			.await?
+			.get(&device_id)
+			.is_some_and(|device| device.allow_remote_agent_writes))
+	}
+
+	/// Turn a paired device's remote agent writes on or off. Returns false
+	/// when the device is not paired.
+	pub async fn set_remote_agent_writes(&self, device_id: Uuid, allow: bool) -> Result<bool> {
+		let _writing = LIST_WRITES.lock().await;
+		let mut devices = self.load_paired_devices().await?;
+		let Some(device) = devices.get_mut(&device_id) else {
+			return Ok(false);
+		};
+		device.allow_remote_agent_writes = allow;
+		self.save_paired_devices(&devices).await?;
+		Ok(true)
+	}
+
 	/// Set device trust level
 	pub async fn set_device_trust_level(
 		&self,
 		device_id: Uuid,
 		trust_level: TrustLevel,
 	) -> Result<()> {
+		let _writing = LIST_WRITES.lock().await;
 		let mut devices = self.load_paired_devices().await?;
 
 		if let Some(device) = devices.get_mut(&device_id) {
@@ -342,6 +381,7 @@ impl DevicePersistence {
 
 	/// Clean up expired devices
 	pub async fn cleanup_expired_devices(&self) -> Result<usize> {
+		let _writing = LIST_WRITES.lock().await;
 		let initial_devices = self.load_paired_devices().await?;
 		let initial_count = initial_devices.len();
 
@@ -354,6 +394,7 @@ impl DevicePersistence {
 
 	/// Clear all paired devices
 	pub async fn clear_all_devices(&self) -> Result<()> {
+		let _writing = LIST_WRITES.lock().await;
 		let device_ids = self.get_device_list().await?;
 
 		for device_id in device_ids {

@@ -343,8 +343,14 @@ mod tests {
 		method: &str,
 		payload: serde_json::Value,
 	) -> Result<serde_json::Value, String> {
-		execute_json_operation_with_context(method, Some(library.id()), payload, &core.context)
-			.await
+		execute_json_operation_with_context(
+			method,
+			Some(library.id()),
+			payload,
+			&core.context,
+			crate::infra::api::Caller::Local,
+		)
+		.await
 	}
 
 	fn ran(tag: &str) -> bool {

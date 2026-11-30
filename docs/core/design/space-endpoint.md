@@ -323,6 +323,11 @@ still records the attempt. A non-loopback listener is therefore read-only, and
 so is a loopback listener reached through a reverse proxy or a configured host
 name.
 
+A paired device does not reach this endpoint's write path either. Remote ops
+refuse it the write ops and every grant op unless its owner opted that device
+in, and even then it cannot mint a grant. See F9 in
+`agent-access-threat-model.md`.
+
 ## Limits
 
 The limits of `agent-access-threat-model.md` apply to every route here,

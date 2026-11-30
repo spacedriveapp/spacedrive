@@ -33,8 +33,13 @@ pub enum SearchCmd {
 pub async fn run(ctx: &Context, cmd: SearchCmd) -> Result<()> {
 	match cmd {
 		SearchCmd::Content(args) => {
-			let path = args.path.clone().unwrap_or_else(|| ".".into());
-			let path = crate::domains::file::requested_path(ctx, &path)?;
+			let path = match args.space {
+				Some(_) => None,
+				None => {
+					let path = args.path.clone().unwrap_or_else(|| ".".into());
+					Some(crate::domains::file::requested_path(ctx, &path)?)
+				}
+			};
 			let input = args.into_input(path)?;
 			let out: ContentSearchOutput = execute_query!(ctx, input);
 			print_output!(ctx, &out, |o: &ContentSearchOutput| {
@@ -74,8 +79,13 @@ pub async fn run(ctx: &Context, cmd: SearchCmd) -> Result<()> {
 			});
 		}
 		SearchCmd::Semantic(args) => {
-			let path = args.path.clone().unwrap_or_else(|| ".".into());
-			let path = crate::domains::file::requested_path(ctx, &path)?;
+			let path = match args.space {
+				Some(_) => None,
+				None => {
+					let path = args.path.clone().unwrap_or_else(|| ".".into());
+					Some(crate::domains::file::requested_path(ctx, &path)?)
+				}
+			};
 			let input = args.into_input(path)?;
 			let out: SemanticSearchOutput = execute_query!(ctx, input);
 			print_output!(ctx, &out, |o: &SemanticSearchOutput| {

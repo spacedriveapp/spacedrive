@@ -10,6 +10,13 @@
 //! mirroring the byterange protocol. Only paired devices are served: pairing
 //! is the trust boundary, and a paired device already reads source bytes over
 //! byterange, so operating the daemon is the same trust tier made explicit.
+//!
+//! Pairing does not lend a device this one's agent grants. The ops that
+//! mint, extend or revoke a grant, and the ones that write through one, are
+//! refused from a peer: a paired device that could mint a read-write grant
+//! here could write anything the grant gate is meant to bound. The agent
+//! write ops are allowed only for a device the owner opted in, and grant
+//! minting never is. See [`peer_access`].
 
 use crate::context::CoreContext;
 use crate::service::network::core::REMOTE_OPS_ALPN;
@@ -206,6 +213,84 @@ pub async fn subscribe_logs(
 	})
 }
 
+/// How a paired device's call to one method is treated.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PeerAccess {
+	/// Runs, under the trust pairing already gives.
+	Open,
+	/// Runs only for a device whose owner turned on remote agent writes.
+	AgentWrite,
+	/// Never runs from a peer.
+	Refused,
+}
+
+/// Ops that write through an agent grant. They still need a valid
+/// read-write grant token, and run from a peer only when that device is
+/// opted in.
+pub const PEER_AGENT_WRITES: &[&str] = &[
+	"agent.write_file",
+	"agent.make_dir",
+	"agent.move",
+	"agent.delete",
+];
+
+/// Ops a peer may never call. Minting, extending or revoking a grant is the
+/// owner's act on this device. Undo and restore write through the same
+/// change path as the agent ops with no grant at all. The opt-in itself
+/// would let a peer grant itself writes.
+pub const PEER_REFUSED: &[&str] = &[
+	"grants.create",
+	"grants.extend",
+	"grants.revoke",
+	"files.undo",
+	"spaces.restore",
+	"network.device.agent_writes",
+];
+
+/// Reads under the guarded prefixes that a peer may make.
+pub const PEER_GRANT_READS: &[&str] =
+	&["agent.stat", "grants.list", "grants.audit", "grants.setup"];
+
+/// Every op under these prefixes must be listed above. One that is not is
+/// refused, so a new grant or agent op is closed to peers until someone
+/// decides otherwise.
+pub const PEER_GUARDED_PREFIXES: &[&str] = &["agent.", "grants."];
+
+/// Classify a wire method for a call from a paired device.
+///
+/// Only actions are guarded. Validation and preview handlers read over an
+/// action's input and change nothing.
+pub fn peer_access(method: &str) -> PeerAccess {
+	let name = op_name(method);
+	let is_action = method.starts_with("action:");
+	if PEER_REFUSED.contains(&name) && is_action {
+		return PeerAccess::Refused;
+	}
+	if PEER_AGENT_WRITES.contains(&name) && is_action {
+		return PeerAccess::AgentWrite;
+	}
+	let guarded = PEER_GUARDED_PREFIXES
+		.iter()
+		.any(|prefix| name.starts_with(prefix));
+	let preflight = method.starts_with("validate:") || method.starts_with("preview:");
+	if guarded && !preflight && !PEER_GRANT_READS.contains(&name) {
+		return PeerAccess::Refused;
+	}
+	PeerAccess::Open
+}
+
+/// The op's short name: `action:files.copy.input` and `query:grants.list`
+/// become `files.copy` and `grants.list`.
+fn op_name(method: &str) -> &str {
+	if let Some(rest) = method.strip_prefix("action:") {
+		return rest.strip_suffix(".input").unwrap_or(rest);
+	}
+	["query:", "validate:", "preview:"]
+		.iter()
+		.find_map(|prefix| method.strip_prefix(prefix))
+		.unwrap_or(method)
+}
+
 pub struct RemoteOpsProtocolHandler {
 	context: Arc<CoreContext>,
 	device_registry: Arc<RwLock<DeviceRegistry>>,
@@ -219,12 +304,43 @@ impl RemoteOpsProtocolHandler {
 		}
 	}
 
-	async fn respond_call(
+	/// Whether `device_id` may call `method` here, per [`peer_access`] and
+	/// the device's own opt-in.
+	async fn peer_may_call(&self, device_id: Uuid, method: &str) -> bool {
+		match peer_access(method) {
+			PeerAccess::Open => true,
+			PeerAccess::Refused => false,
+			PeerAccess::AgentWrite => {
+				let persistence = self.device_registry.read().await.persistence();
+				// An unreadable pairing store refuses: the opt-in cannot be shown.
+				match persistence.remote_agent_writes_allowed(device_id).await {
+					Ok(allowed) => allowed,
+					Err(err) => {
+						tracing::warn!(
+							%device_id,
+							"remote_ops: could not read the agent write opt-in: {err}"
+						);
+						false
+					}
+				}
+			}
+		}
+	}
+
+	/// Answer one call from the paired device `device_id`: refuse it under
+	/// the peer policy, or run it as that device.
+	pub async fn respond_call(
 		&self,
+		device_id: Uuid,
 		method: String,
 		library_id: Option<Uuid>,
 		payload: serde_json::Value,
 	) -> RemoteOpResponse {
+		if !self.peer_may_call(device_id, &method).await {
+			tracing::info!(%device_id, method, "remote_ops: refused a call from a paired device");
+			return RemoteOpResponse::Err(format!("{method} is not allowed from a peer"));
+		}
+
 		// A caller that names no library means "your library": resolve the
 		// first open one so library ops work without the caller learning the
 		// serving device's library ids first. Core ops ignore the value.
@@ -245,6 +361,7 @@ impl RemoteOpsProtocolHandler {
 			library_id,
 			payload,
 			&self.context,
+			crate::infra::api::Caller::Peer(device_id),
 		)
 		.await
 		{
@@ -329,7 +446,9 @@ impl super::ProtocolHandler for RemoteOpsProtocolHandler {
 				payload,
 			} => {
 				tracing::info!("remote_ops: {method} from device {device_id}");
-				let response = self.respond_call(method, library_id, payload).await;
+				let response = self
+					.respond_call(device_id, method, library_id, payload)
+					.await;
 				if let Err(err) = write_frame(&mut send, &response).await {
 					tracing::debug!("remote_ops: response failed: {err}");
 				}
@@ -372,5 +491,89 @@ impl super::ProtocolHandler for RemoteOpsProtocolHandler {
 		_event: super::ProtocolEvent,
 	) -> crate::service::network::Result<()> {
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::infra::wire::registry::{
+		CORE_ACTIONS, CORE_QUERIES, LIBRARY_ACTIONS, LIBRARY_QUERIES,
+	};
+
+	fn registered() -> Vec<&'static str> {
+		LIBRARY_ACTIONS
+			.keys()
+			.chain(CORE_ACTIONS.keys())
+			.chain(LIBRARY_QUERIES.keys())
+			.chain(CORE_QUERIES.keys())
+			.copied()
+			.collect()
+	}
+
+	#[test]
+	fn grant_and_write_ops_are_closed_to_peers() {
+		for name in PEER_REFUSED {
+			let method = format!("action:{name}.input");
+			assert_eq!(peer_access(&method), PeerAccess::Refused, "{method}");
+		}
+		for name in PEER_AGENT_WRITES {
+			let method = format!("action:{name}.input");
+			assert_eq!(peer_access(&method), PeerAccess::AgentWrite, "{method}");
+		}
+		assert_eq!(
+			peer_access("action:agent.new_write.input"),
+			PeerAccess::Refused
+		);
+		assert_eq!(peer_access("query:grants.unlisted"), PeerAccess::Refused);
+	}
+
+	#[test]
+	fn other_ops_stay_open_to_peers() {
+		for method in [
+			"query:grants.list",
+			"query:agent.stat",
+			"action:files.copy.input",
+			"query:core.status",
+			"validate:files.undo",
+		] {
+			assert_eq!(peer_access(method), PeerAccess::Open, "{method}");
+		}
+	}
+
+	/// Fails when an op under a guarded prefix is registered without a
+	/// decision about peers, so a new grant or agent op cannot slip through.
+	#[test]
+	fn every_registered_grant_or_agent_op_is_classified() {
+		let classified: Vec<&str> = PEER_REFUSED
+			.iter()
+			.chain(PEER_AGENT_WRITES)
+			.chain(PEER_GRANT_READS)
+			.copied()
+			.collect();
+		for method in registered() {
+			let name = op_name(method);
+			let guarded = PEER_GUARDED_PREFIXES
+				.iter()
+				.any(|prefix| name.starts_with(prefix));
+			assert!(
+				!guarded || classified.contains(&name),
+				"{method} is not classified for peers in remote_ops.rs"
+			);
+		}
+	}
+
+	/// Fails when a listed op is renamed or removed, so the lists cannot
+	/// drift into naming nothing.
+	#[test]
+	fn every_listed_op_is_registered() {
+		let names: Vec<&str> = registered().into_iter().map(op_name).collect();
+		for name in PEER_REFUSED
+			.iter()
+			.chain(PEER_AGENT_WRITES)
+			.chain(PEER_GRANT_READS)
+		{
+			assert!(names.contains(name), "{name} is listed but not registered");
+		}
 	}
 }

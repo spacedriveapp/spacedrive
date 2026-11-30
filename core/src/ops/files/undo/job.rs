@@ -131,9 +131,23 @@ impl JobHandler for UndoJob {
 					continue;
 				}
 			};
+			let trashed = match &step {
+				Step::Trash { path, .. } => Some(path.clone()),
+				_ => None,
+			};
 			match apply(&ctx, step).await {
 				Ok(effects) => {
 					ctx.record(effects).await;
+					if let Some(path) = trashed {
+						let library = ctx.library();
+						crate::ops::spaces::copy_in::undone(
+							library.core_context(),
+							&path,
+							self.job,
+							library.id(),
+						)
+						.await;
+					}
 					output.reversed += 1;
 					self.done.push(reversal.sequence);
 					ctx.checkpoint_with_state(&Resume {
