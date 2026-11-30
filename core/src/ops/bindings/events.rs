@@ -192,6 +192,15 @@ pub async fn read(
 	input: &BindingEventsInput,
 ) -> Result<BindingEventsOutput, BindingError> {
 	let db = library.db().conn();
+	// Expiry runs on every read, so a quiet or released binding never
+	// answers events older than it keeps.
+	prune(
+		library,
+		binding_id,
+		retention_of(library.id(), binding_id),
+		None,
+	)
+	.await?;
 	let limit = input
 		.limit
 		.unwrap_or(DEFAULT_EVENT_LIMIT)
@@ -332,6 +341,24 @@ pub async fn reload(context: &CoreContext, library: &Library) {
 		})
 		.collect();
 	WATCHES.write().insert(library.id(), watches);
+
+	// Released bindings gain no events and may never be read again, so
+	// whatever passed the longest retention goes here.
+	let cutoff = Utc::now() - chrono::Duration::days(EVENT_RETENTION_DAYS);
+	if let Err(error) = binding_event::Entity::delete_many()
+		.filter(binding_event::Column::At.lt(cutoff))
+		.exec(library.db().conn())
+		.await
+	{
+		tracing::warn!(library = %library.id(), %error, "could not prune binding events");
+	}
+	for (binding, days) in shortest {
+		if days < EVENT_RETENTION_DAYS {
+			if let Err(error) = prune(library, binding, days, None).await {
+				tracing::warn!(%binding, %error, "could not prune binding events");
+			}
+		}
+	}
 }
 
 /// One change the space event log recorded, in source-relative paths.
@@ -418,17 +445,45 @@ async fn append(
 	event.at = Set(now);
 	event.insert(db).await?;
 	if seq % 100 == 0 {
-		let cutoff = now - chrono::Duration::days(watch.retention_days.max(1));
-		binding_event::Entity::delete_many()
-			.filter(binding_event::Column::BindingId.eq(watch.binding))
-			.filter(
-				binding_event::Column::Seq
-					.lte(seq - MAX_EVENTS)
-					.or(binding_event::Column::At.lt(cutoff)),
-			)
-			.exec(db)
-			.await?;
+		prune(library, watch.binding, watch.retention_days, Some(seq)).await?;
 	}
+	Ok(())
+}
+
+/// How many days `binding` keeps its events: the shortest retention of its
+/// spaces, or the default once it holds none.
+fn retention_of(library: Uuid, binding: Uuid) -> i64 {
+	WATCHES
+		.read()
+		.get(&library)
+		.and_then(|watches| {
+			watches
+				.iter()
+				.filter(|watch| watch.binding == binding)
+				.map(|watch| watch.retention_days)
+				.min()
+		})
+		.unwrap_or(EVENT_RETENTION_DAYS)
+}
+
+/// Drop `binding`'s events older than `days`, and beyond the cap below
+/// `last` when given.
+async fn prune(
+	library: &Library,
+	binding: Uuid,
+	days: i64,
+	last: Option<i64>,
+) -> Result<(), sea_orm::DbErr> {
+	let cutoff = Utc::now() - chrono::Duration::days(days.max(1));
+	let mut expired = binding_event::Column::At.lt(cutoff);
+	if let Some(last) = last {
+		expired = expired.or(binding_event::Column::Seq.lte(last - MAX_EVENTS));
+	}
+	binding_event::Entity::delete_many()
+		.filter(binding_event::Column::BindingId.eq(binding))
+		.filter(expired)
+		.exec(library.db().conn())
+		.await?;
 	Ok(())
 }
 

@@ -270,12 +270,18 @@ pub async fn declare(
 			cloud: false,
 		})
 		.collect();
-	gate::check(context, library, client, &roots).await?;
 
+	// Consent is checked under the same lock a root's revocation releases
+	// bindings under, so a declare either lands before the revocation and
+	// is released by it, or sees the root gone.
 	let db = library.db().conn();
 	let _one_declare = claims::DECLARES.lock().await;
+	gate::check(context, library, client, &roots).await?;
 	let existing = store::by_key(db, client.id, &input.key).await?;
-	if existing.is_none() {
+	let reactivating = existing
+		.as_ref()
+		.is_none_or(|binding| BindingState::parse(&binding.state) != BindingState::Active);
+	if reactivating {
 		let live = store::all(db, Some(client.id))
 			.await?
 			.iter()
@@ -304,7 +310,7 @@ pub async fn declare(
 			None => entry.entry_ref.is_none() && entry.path == path,
 		});
 		let existing = found.map(|index| stored.remove(index));
-		let lineage = paths::lineage(&resolved.path);
+		let lineage = paths::lineage(&resolved.path).await;
 		planned.push(Planned {
 			spec,
 			resolved,
@@ -361,7 +367,7 @@ pub async fn declare(
 		match reuse::back(library, context, &plan.resolved.path, origin).await {
 			Ok(backing) => backings.push(Some(backing)),
 			Err(error) => {
-				undo(library, context, &backings, binding_id).await;
+				undo(library, context, &backings).await;
 				return Err(error);
 			}
 		}
@@ -382,28 +388,24 @@ pub async fn declare(
 	let (binding, rows, diff) = match written {
 		Ok(written) => written,
 		Err(error) => {
-			undo(library, context, &backings, binding_id).await;
+			undo(library, context, &backings).await;
 			return Err(error);
 		}
 	};
-	drop(_one_declare);
-
-	// Entries this declare dropped or moved leave their old spaces.
-	let mut leaving: Vec<(Uuid, Option<Uuid>)> = dropped
+	// Entries this declare dropped or moved leave their old spaces. This
+	// runs under the declare lock, so no other declare can pick up a space
+	// between the check that nothing stands on it and its removal.
+	let mut leaving: Vec<(Uuid, Uuid)> = dropped
 		.iter()
-		.map(|entry| {
-			(
-				entry.space_id,
-				entry.created_source.then_some(entry.source_id),
-			)
-		})
+		.map(|entry| (entry.space_id, entry.source_id))
 		.collect();
 	for (plan, backing) in planned.iter().zip(&backings) {
 		if let (Some(old), Some(_)) = (&plan.existing, backing) {
-			leaving.push((old.space_id, old.created_source.then_some(old.source_id)));
+			leaving.push((old.space_id, old.source_id));
 		}
 	}
-	release_spaces(library, context, &leaving, binding_id).await;
+	release_spaces(library, context, &leaving).await;
+	drop(_one_declare);
 	events::reload(context, library).await;
 
 	let mut entries = Vec::with_capacity(rows.len());
@@ -430,52 +432,41 @@ async fn undo(
 	library: &Arc<Library>,
 	context: &Arc<CoreContext>,
 	backings: &[Option<reuse::Backing>],
-	binding_id: Uuid,
 ) {
 	for backing in backings.iter().flatten() {
-		if backing.created_space || backing.created_source {
-			reuse::discard(
-				library,
-				context,
-				backing.space_id,
-				backing.created_source.then_some(backing.source_id),
-				binding_id,
-			)
-			.await;
+		if backing.created_space {
+			reuse::discard_space(library, context, backing.space_id).await;
+		}
+		if backing.created_source {
+			reuse::discard_source(library, context, backing.source_id).await;
 		}
 	}
 }
 
-/// Retire the spaces entries left, where no other entry stands on them.
+/// Retire what entries left, where no live entry stands on it any more: a
+/// hidden space a client declared, and a hidden source once nothing stands
+/// in it. Whichever binding created them, the last one to leave retires
+/// them. Callers hold [`claims::DECLARES`].
 pub(super) async fn release_spaces(
 	library: &Arc<Library>,
 	context: &Arc<CoreContext>,
-	leaving: &[(Uuid, Option<Uuid>)],
-	binding_id: Uuid,
-) -> usize {
+	leaving: &[(Uuid, Uuid)],
+) {
 	let db = library.db().conn();
-	let mut retired = 0;
 	for (space_id, source_id) in leaving {
-		let shared = store::space_in_use(db, *space_id, &[])
+		if !store::space_in_use(db, *space_id, &[])
 			.await
-			.unwrap_or(true);
-		if shared {
-			continue;
+			.unwrap_or(true)
+		{
+			reuse::discard_space(library, context, *space_id).await;
 		}
-		retired += 1;
-		let source = match source_id {
-			Some(source_id)
-				if !store::source_in_use(db, *source_id, &[])
-					.await
-					.unwrap_or(true) =>
-			{
-				Some(*source_id)
-			}
-			_ => None,
-		};
-		reuse::discard(library, context, *space_id, source, binding_id).await;
+		if !store::source_in_use(db, *source_id, &[])
+			.await
+			.unwrap_or(true)
+		{
+			reuse::discard_source(library, context, *source_id).await;
+		}
 	}
-	retired
 }
 
 /// Write the binding and its entries in one transaction.

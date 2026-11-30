@@ -651,3 +651,94 @@ async fn changes_under_an_entry_reach_its_binding() -> anyhow::Result<()> {
 	assert_eq!(status["dirty"], true);
 	Ok(())
 }
+
+#[tokio::test]
+async fn the_last_binding_to_leave_retires_what_a_client_made() -> anyhow::Result<()> {
+	let harness = harness("bindings_shared").await?;
+	let owner = Owner { harness: &harness };
+	owner.enable().await;
+	let base = std::fs::canonicalize(harness.temp_path())?;
+	let repo = dir(&base, "repo");
+	let maker = owner.register("maker", &[&base]).await;
+	let reader = owner.register("reader", &[&base]).await;
+	let spaces = owner.spaces(true).await.len();
+	let sources = owner.sources(true).await.len();
+
+	let made = owner
+		.declare(&maker, "m", json!([entry(&repo, "read_write")]))
+		.await
+		.map_err(anyhow::Error::msg)?;
+	let read = owner
+		.declare(&reader, "r", json!([entry(&repo, "read")]))
+		.await
+		.map_err(anyhow::Error::msg)?;
+	assert_eq!(read["entries"][0]["reused_space"], true);
+	assert_eq!(
+		read["entries"][0]["space_id"],
+		made["entries"][0]["space_id"]
+	);
+
+	owner
+		.call(
+			"action:bindings.release.input",
+			json!({ "binding": made["binding"] }),
+			Some(&maker),
+		)
+		.await
+		.map_err(anyhow::Error::msg)?;
+	assert_eq!(
+		owner.spaces(true).await.len(),
+		spaces + 1,
+		"the reader still stands on it"
+	);
+
+	owner
+		.call(
+			"action:bindings.release.input",
+			json!({ "binding": read["binding"] }),
+			Some(&reader),
+		)
+		.await
+		.map_err(anyhow::Error::msg)?;
+	assert_eq!(owner.spaces(true).await.len(), spaces);
+	assert_eq!(owner.sources(true).await.len(), sources);
+	Ok(())
+}
+
+#[tokio::test]
+async fn withdrawing_a_root_releases_the_bindings_under_it() -> anyhow::Result<()> {
+	let harness = harness("bindings_revoke_root").await?;
+	let owner = Owner { harness: &harness };
+	owner.enable().await;
+	let base = std::fs::canonicalize(harness.temp_path())?;
+	let repo = dir(&base, "repo");
+	let client = owner.register("revoked", &[&base]).await;
+	let other = owner.register("waiting", &[&base]).await;
+	let declared = owner
+		.declare(&client, "k", json!([entry(&repo, "read_write")]))
+		.await
+		.map_err(anyhow::Error::msg)?;
+
+	owner
+		.call(
+			"action:clients.roots.revoke.input",
+			json!({ "client_id": client.id, "path": base }),
+			None,
+		)
+		.await
+		.map_err(anyhow::Error::msg)?;
+	let status = owner
+		.call(
+			"query:bindings.status",
+			json!({ "binding": declared["binding"] }),
+			Some(&client),
+		)
+		.await
+		.map_err(anyhow::Error::msg)?;
+	assert_eq!(status["state"], "released");
+	owner
+		.declare(&other, "k", json!([entry(&repo, "read_write")]))
+		.await
+		.map_err(anyhow::Error::msg)?;
+	Ok(())
+}

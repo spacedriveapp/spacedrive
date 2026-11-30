@@ -69,12 +69,18 @@ fn identity_of(_metadata: &std::fs::Metadata) -> Option<String> {
 }
 
 /// The identities of `path` and every folder above it, nearest first.
-/// Folders that cannot be read are skipped.
-pub fn lineage(path: &Path) -> Vec<String> {
-	path.ancestors()
-		.filter_map(|folder| std::fs::metadata(folder).ok())
-		.filter_map(|metadata| identity_of(&metadata))
-		.collect()
+/// Folders that cannot be read are skipped. The walk runs on the blocking
+/// pool, since a slow or removable volume can stall each stat.
+pub async fn lineage(path: &Path) -> Vec<String> {
+	let path = path.to_path_buf();
+	tokio::task::spawn_blocking(move || {
+		path.ancestors()
+			.filter_map(|folder| std::fs::metadata(folder).ok())
+			.filter_map(|metadata| identity_of(&metadata))
+			.collect()
+	})
+	.await
+	.unwrap_or_default()
 }
 
 /// Whether two resolved folders are the same folder or one holds the other.

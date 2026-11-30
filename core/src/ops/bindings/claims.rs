@@ -42,7 +42,7 @@ pub async fn check(
 			continue;
 		}
 		let held = store::resolved(&entry);
-		let held_lineage = paths::lineage(&held.path);
+		let held_lineage = paths::lineage(&held.path).await;
 		let conflict = wanted
 			.iter()
 			.any(|want| paths::overlaps(want.resolved, want.lineage, &held, &held_lineage));

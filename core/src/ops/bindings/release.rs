@@ -91,8 +91,22 @@ pub async fn release(
 	context: &Arc<CoreContext>,
 	binding: &binding::Model,
 ) -> Result<BindingReleaseOutput, BindingError> {
-	let db = library.db().conn();
 	let one_declare = claims::DECLARES.lock().await;
+	let released = release_held(library, context, binding).await;
+	drop(one_declare);
+	events::reload(context, library).await;
+	released
+}
+
+/// [`release`] for a caller that holds [`claims::DECLARES`]. Cleanup runs
+/// under the lock too, so no declare can take up a space between the check
+/// that nothing stands on it and its removal.
+async fn release_held(
+	library: &Arc<Library>,
+	context: &Arc<CoreContext>,
+	binding: &binding::Model,
+) -> Result<BindingReleaseOutput, BindingError> {
+	let db = library.db().conn();
 	let entries = store::entries(db, binding.uuid).await?;
 	if BindingState::parse(&binding.state) == BindingState::Released && entries.is_empty() {
 		return Ok(BindingReleaseOutput {
@@ -119,17 +133,7 @@ pub async fn release(
 		.filter(binding_entry::Column::BindingId.eq(binding.uuid))
 		.exec(db)
 		.await?;
-	drop(one_declare);
 
-	let leaving: Vec<(Uuid, Option<Uuid>)> = entries
-		.iter()
-		.map(|entry| {
-			(
-				entry.space_id,
-				entry.created_source.then_some(entry.source_id),
-			)
-		})
-		.collect();
 	let mut unwatched = 0;
 	for entry in &entries {
 		if !store::space_in_use(db, entry.space_id, &[])
@@ -139,8 +143,11 @@ pub async fn release(
 			unwatched += 1;
 		}
 	}
-	release_spaces(library, context, &leaving, binding.uuid).await;
-	events::reload(context, library).await;
+	let leaving: Vec<(Uuid, Uuid)> = entries
+		.iter()
+		.map(|entry| (entry.space_id, entry.source_id))
+		.collect();
+	release_spaces(library, context, &leaving).await;
 	tracing::info!(binding = %super::handle(binding.uuid), "A binding was released");
 	Ok(BindingReleaseOutput {
 		released: true,
@@ -159,6 +166,7 @@ pub async fn release_under_root(
 	root: Option<&str>,
 ) -> Result<usize, BindingError> {
 	let db = library.db().conn();
+	let one_declare = claims::DECLARES.lock().await;
 	let mut released = 0;
 	for binding in store::all(db, Some(client_id)).await? {
 		if BindingState::parse(&binding.state) != BindingState::Active {
@@ -172,9 +180,11 @@ pub async fn release_under_root(
 				.any(|entry| crate::ops::clients::within(&entry.path, root)),
 		};
 		if affected {
-			release(library, context, &binding).await?;
+			release_held(library, context, &binding).await?;
 			released += 1;
 		}
 	}
+	drop(one_declare);
+	events::reload(context, library).await;
 	Ok(released)
 }

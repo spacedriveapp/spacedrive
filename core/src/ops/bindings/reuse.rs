@@ -62,13 +62,36 @@ pub async fn back(
 				identify_content: Some(false),
 				..AddOverrides::default()
 			};
-			track_and_index_as(library, context, path.to_path_buf(), name, &overrides, true)
-				.await
-				.map_err(|e| BindingError::Internal(format!("could not track the folder: {e}")))?;
-			created_source = true;
-			store::locate(library, context, path).await.ok_or_else(|| {
-				BindingError::Internal("the folder was tracked but has no store here".to_string())
-			})?
+			let tracked =
+				track_and_index_as(library, context, path.to_path_buf(), name, &overrides, true)
+					.await
+					.map_err(|e| format!("could not track the folder: {e}"));
+			let located = match tracked {
+				Ok(_) => store::locate(library, context, path)
+					.await
+					.ok_or_else(|| "the folder was tracked but has no store here".to_string()),
+				Err(error) => Err(error),
+			};
+			match located {
+				Ok(located) => {
+					created_source = true;
+					located
+				}
+				Err(error) => {
+					// Tracking can register the source and then fail, so a
+					// hidden source left at the folder goes again.
+					if let Some(source_id) = context.volume_index().source_id_for(path) {
+						let in_use =
+							super::store::source_in_use(library.db().conn(), source_id, &[])
+								.await
+								.unwrap_or(true);
+						if !in_use {
+							discard_source(library, context, source_id).await;
+						}
+					}
+					return Err(BindingError::Internal(error));
+				}
+			}
 		}
 	};
 
@@ -94,10 +117,17 @@ pub async fn back(
 		});
 	}
 
-	let reads_contents = context
+	// The new space marks its folder exactly as the source reads it now, so
+	// the source's content scope neither grows nor shrinks.
+	let source_reads = context
 		.volume_index()
 		.source_config(located.source_id)
 		.is_some_and(|config| config.identify_content && !config.hidden);
+	let reads_contents = source_reads
+		&& crate::ops::indexing::deep_scope::deep_scope(located.store.db(), &located.root)
+			.await
+			.map(|scope| reads(&scope, &located.relative))
+			.map_err(|e| BindingError::Internal(e.to_string()))?;
 	let stamp = store::stamp(context).map_err(BindingError::Internal)?;
 	let id = Uuid::now_v7();
 	let name = path
@@ -138,44 +168,56 @@ pub async fn back(
 	})
 }
 
-/// Undo what [`back`] made for a binding that no longer needs it: the
-/// hidden space it created, while still hidden and still the binding's, and
-/// the hidden source it tracked, once nothing else stands in it. Files are
-/// never touched, and the source's catalog stays on disk, so its assertions
-/// survive and a later declare of the folder reopens it.
-pub async fn discard(
-	library: &Arc<Library>,
-	context: &Arc<CoreContext>,
-	space_id: Uuid,
-	source_id: Option<Uuid>,
-	binding: Uuid,
-) {
-	if let Ok(space) = store::find(library, context, space_id).await {
-		let ours = matches!(space.origin, SpaceOrigin::Client { binding: b, .. } if b == binding);
-		if ours && space.visibility == SpaceVisibility::Hidden {
-			let deleted = match SpaceDeleteAction::from_input(SpaceDeleteInput { id: space_id }) {
-				Ok(action) => action
-					.execute(library.clone(), context.clone())
-					.await
-					.map_err(|e| e.to_string()),
-				Err(error) => Err(error),
-			};
-			if let Err(error) = deleted {
-				tracing::warn!(space = %space_id, %error, "could not remove a binding's hidden space");
-			}
-		}
-	}
-	let Some(source_id) = source_id else {
+/// Whether `scope` reads the folder `relative`: the deepest subtree it
+/// marks around the folder decides.
+fn reads(scope: &sd_store::DeepScope, relative: &str) -> bool {
+	let depth = |subtrees: &[String]| {
+		subtrees
+			.iter()
+			.filter(|subtree| inside(subtree.trim_matches('/'), relative).is_some())
+			.map(|subtree| subtree.trim_matches('/').len() as i64)
+			.max()
+			.unwrap_or(-1)
+	};
+	let read = depth(&scope.read);
+	read >= 0 && read >= depth(&scope.skip)
+}
+
+/// Remove a hidden space a client declared. A space the owner made, or
+/// one the owner has since made visible, stays.
+pub async fn discard_space(library: &Arc<Library>, context: &Arc<CoreContext>, space_id: Uuid) {
+	let Ok(space) = store::find(library, context, space_id).await else {
 		return;
 	};
-	let index = context.volume_index();
-	if !index
+	let declared = matches!(space.origin, SpaceOrigin::Client { .. });
+	if !declared || space.visibility != SpaceVisibility::Hidden {
+		return;
+	}
+	let deleted = match SpaceDeleteAction::from_input(SpaceDeleteInput { id: space_id }) {
+		Ok(action) => action
+			.execute(library.clone(), context.clone())
+			.await
+			.map(|_| ())
+			.map_err(|e| e.to_string()),
+		Err(error) => Err(error),
+	};
+	if let Err(error) = deleted {
+		tracing::warn!(space = %space_id, %error, "could not remove a binding's hidden space");
+	}
+}
+
+/// Remove a hidden source from the library once it holds no live space.
+/// Files are never touched, and the catalog stays on disk, so its
+/// assertions survive and a later declare of the folder reopens it. A
+/// source the owner tracked, or has since made visible, stays.
+pub async fn discard_source(library: &Arc<Library>, context: &Arc<CoreContext>, source_id: Uuid) {
+	if !context
+		.volume_index()
 		.source_config(source_id)
 		.is_some_and(|config| config.hidden)
 	{
 		return;
 	}
-	// The owner may have made a space in it since; then it stays.
 	let holds_spaces = store::all(library, context)
 		.await
 		.map(|spaces| spaces.iter().any(|space| space.source_id == source_id))
@@ -196,5 +238,28 @@ pub async fn discard(
 	};
 	if let Err(error) = removed {
 		tracing::warn!(source = %source_id, %error, "could not remove a binding's hidden source");
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn scope(read: &[&str], skip: &[&str]) -> sd_store::DeepScope {
+		sd_store::DeepScope {
+			read: read.iter().map(|s| s.to_string()).collect(),
+			skip: skip.iter().map(|s| s.to_string()).collect(),
+		}
+	}
+
+	#[test]
+	fn the_deepest_marked_folder_decides() {
+		let home = scope(&["Documents", "Documents/repo/docs"], &["Documents/repo"]);
+		assert!(reads(&home, "Documents/notes"));
+		assert!(!reads(&home, "Documents/repo/src"));
+		assert!(reads(&home, "Documents/repo/docs/a"));
+		assert!(!reads(&home, "code/project"));
+		assert!(reads(&scope(&[""], &[]), "code/project"));
+		assert!(!reads(&scope(&[], &[]), "code"));
 	}
 }
