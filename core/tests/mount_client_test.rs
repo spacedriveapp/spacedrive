@@ -1115,16 +1115,14 @@ async fn finder_litter_stays_local_over_nfs() -> anyhow::Result<()> {
 				"drafts view",
 				"litter follows its directory"
 			);
-			std::fs::write(mnt.join("kept/.DS_Store"), "mount view").unwrap();
+			assert_eq!(
+				std::fs::read_to_string(mnt.join("kept/.DS_Store")).unwrap(),
+				"node view",
+				"a litter name the node has is the node's"
+			);
 		})
 		.await;
 	}
-	eventually(
-		Duration::from_secs(10),
-		"a litter name the node has is written through",
-		origin_holds(shared.join("kept/.DS_Store"), "mount view"),
-	)
-	.await;
 	// Past the quiet period, so anything staged would have been sent.
 	tokio::time::sleep(Duration::from_secs(4)).await;
 	for litter in [".DS_Store", "._notes.md", "._renamed.md", "final/.DS_Store"] {

@@ -198,7 +198,7 @@ keeps both on this machine in a private temporary directory, so browsing a
 mount in Finder sends nothing to the node. They list, read, rename and delete
 like other files, follow their folder when it moves, and are gone when the
 mount stops. A `.DS_Store` or `._` file the node already has is the node's,
-and writes to it land as usual. Renaming one of the local files to an
+and the mount serves it from the node. Renaming one of the local files to an
 ordinary name fails with `EXDEV`, which `mv` answers by copying.
 
 ### git and cargo
