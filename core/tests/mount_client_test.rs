@@ -1265,9 +1265,8 @@ async fn a_fuse_mount_takes_the_calls_tools_make() -> anyhow::Result<()> {
 		std::fs::read(shared.join("big.bin"))?
 	);
 
-	// A no-replace rename never replaces what the node has under the name,
-	// even when the mount last saw it free: the node's file stays, and the
-	// moved file either stays put or lands beside it as a conflict copy.
+	// A no-replace rename refuses a name the node gained after the mount saw
+	// it free: nothing moves and nothing lands beside it.
 	let fs = mount.fs.clone();
 	assert!(matches!(
 		fs.stat(Path::new("racy.md")).await,
@@ -1275,19 +1274,13 @@ async fn a_fuse_mount_takes_the_calls_tools_make() -> anyhow::Result<()> {
 	));
 	std::fs::write(shared.join("racy.md"), "origin")?;
 	std::fs::write(shared.join("mover.md"), "mover")?;
-	match fs
-		.rename_noreplace(Path::new("mover.md"), Path::new("racy.md"))
-		.await
-	{
-		Err(MountError::Exists) => {
-			assert_eq!(std::fs::read_to_string(shared.join("mover.md"))?, "mover")
-		}
-		Ok(()) => assert_eq!(
-			std::fs::read_to_string(shared.join("racy (agent conflict 1).md"))?,
-			"mover"
-		),
-		Err(err) => panic!("unexpected {err}"),
-	}
+	assert!(matches!(
+		fs.rename_noreplace(Path::new("mover.md"), Path::new("racy.md"))
+			.await,
+		Err(MountError::Exists)
+	));
+	assert_eq!(std::fs::read_to_string(shared.join("mover.md"))?, "mover");
+	assert!(!shared.join("racy (agent conflict 1).md").exists());
 	assert_eq!(std::fs::read_to_string(shared.join("racy.md"))?, "origin");
 
 	mount.finish().await

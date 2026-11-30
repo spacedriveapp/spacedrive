@@ -178,10 +178,8 @@ On Linux the FUSE mount also handles these calls:
 - A file or directory gets the permission bits it was created with, after
   your umask, so a linker's output or `mkdir -m 700` keeps its mode.
 - `renameat2` with `RENAME_NOREPLACE` fails with `EEXIST` when the target
-  exists, and never replaces a file on the node. If the node gains a file
-  under that name just before the move lands, the node keeps it and the moved
-  file lands beside it as a conflict copy. `RENAME_EXCHANGE` fails with
-  `EINVAL`.
+  exists, including a file the node gains just before the move lands, and
+  nothing moves. `RENAME_EXCHANGE` fails with `EINVAL`.
 - `mknod` makes regular files only. A FIFO, socket or device fails with
   `EPERM`.
 - `fallocate` grows a file to cover the range, or does nothing with

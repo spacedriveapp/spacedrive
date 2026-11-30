@@ -377,12 +377,10 @@ pub(super) async fn rename_noreplace(
 ) -> Result<(), MountError> {
 	protected(to)?;
 	let (from_local, to_local) = (from_local.to_path_buf(), to_local.to_path_buf());
-	tokio::task::spawn_blocking(move || {
-		crate::service::network::protocol::staged_receive::rename_noreplace(&from_local, &to_local)
+	blocking(move || {
+		crate::service::network::protocol::staged_receive::rename_exclusive(&from_local, &to_local)
 	})
 	.await
-	.unwrap_or_else(|e| Err(std::io::Error::other(e)))
-	.map_err(io)
 }
 
 pub(super) async fn remove(local: &Path) -> Result<(), MountError> {

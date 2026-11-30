@@ -137,6 +137,23 @@ impl StagedReceive {
 /// support that call, and every other platform, check first and then rename,
 /// which leaves a window in which another process could create `to`.
 pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
+	match rename_exclusive(from, to) {
+		Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
+		done => return done,
+	}
+	if std::fs::symlink_metadata(to).is_ok() {
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::AlreadyExists,
+			format!("{} exists", to.display()),
+		));
+	}
+	std::fs::rename(from, to)
+}
+
+/// Rename `from` to `to` in one call that fails with `AlreadyExists`
+/// instead of replacing what is at `to`. Fails with `Unsupported`, having
+/// done nothing, where the platform or filesystem has no such call.
+pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
 	#[cfg(any(target_os = "linux", target_os = "macos"))]
 	{
 		use std::{ffi::CString, os::unix::ffi::OsStrExt};
@@ -166,13 +183,11 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
 			return Err(error);
 		}
 	}
-	if std::fs::symlink_metadata(to).is_ok() {
-		return Err(std::io::Error::new(
-			std::io::ErrorKind::AlreadyExists,
-			format!("{} exists", to.display()),
-		));
-	}
-	std::fs::rename(from, to)
+	let _ = (from, to);
+	Err(std::io::Error::new(
+		std::io::ErrorKind::Unsupported,
+		"this filesystem cannot rename without replacing in one call",
+	))
 }
 
 impl Drop for StagedReceive {
