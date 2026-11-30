@@ -807,7 +807,9 @@ impl NFSFileSystem for NfsAdapter {
 		let path = self.child(dirid, filename)?;
 		if let Some(litter) = self.litter_for(&path) {
 			let local = litter.stat(&path).await.is_some();
-			if local || matches!(self.inner.fs.stat(&path).await, Err(MountError::NotFound)) {
+			let node = self.inner.fs.stat(&path).await;
+			debug!(path = %path.display(), local, node = ?node.as_ref().map(|_| ()), "nfs litter create");
+			if local || matches!(node, Err(MountError::NotFound)) {
 				litter
 					.create(&path, false)
 					.await
