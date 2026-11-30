@@ -177,7 +177,7 @@ pub struct EntrySpec {
 	pub carry: Vec<String>,
 	/// Fields this daemon does not know. Ignored, and named back in
 	/// `ignored_fields`, so a newer client still gets an answer.
-	#[serde(flatten, default, skip_serializing)]
+	#[serde(flatten, default)]
 	#[specta(skip)]
 	pub unknown: serde_json::Map<String, Value>,
 }
@@ -397,6 +397,19 @@ pub(crate) async fn caller(
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn unknown_fields_survive_a_client_reserializing_the_request() {
+		let request = serde_json::json!({
+			"key": "k",
+			"entries": [{ "path": "/work", "mode": "read", "live": true }],
+			"priority": 3,
+		});
+		let input: declare::BindingDeclareInput = serde_json::from_value(request).unwrap();
+		let sent = serde_json::to_value(&input).unwrap();
+		assert_eq!(sent["priority"], 3);
+		assert_eq!(sent["entries"][0]["live"], true);
+	}
 
 	#[test]
 	fn a_handle_reads_back_and_nothing_else_does() {

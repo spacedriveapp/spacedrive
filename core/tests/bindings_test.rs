@@ -492,6 +492,75 @@ async fn a_refused_declare_leaves_nothing_behind() -> anyhow::Result<()> {
 	Ok(())
 }
 
+/// The bytes of every source store file, so a test can tell whether
+/// anything wrote to a store. `-shm` is left out: readers update it.
+fn store_bytes(data_dir: &Path) -> Vec<(PathBuf, String)> {
+	let mut files = Vec::new();
+	let mut pending = vec![data_dir.join("sources")];
+	while let Some(dir) = pending.pop() {
+		let Ok(read) = std::fs::read_dir(&dir) else {
+			continue;
+		};
+		for item in read.flatten() {
+			let path = item.path();
+			if path.is_dir() {
+				pending.push(path);
+			} else if path.extension().is_none_or(|ext| ext != "db-shm") {
+				let bytes = std::fs::read(&path).unwrap_or_default();
+				files.push((path, blake3::hash(&bytes).to_hex().to_string()));
+			}
+		}
+	}
+	files.sort();
+	files
+}
+
+#[tokio::test]
+async fn loading_a_library_with_a_live_binding_leaves_its_stores_alone() -> anyhow::Result<()> {
+	let harness = harness("bindings_load_reads_only").await?;
+	let owner = Owner { harness: &harness };
+	owner.enable().await;
+	let base = std::fs::canonicalize(harness.temp_path())?;
+	let work = dir(&base, "work");
+	std::fs::write(work.join("main.rs"), "fn main() {}")?;
+	let client = owner.register("loader", &[&base]).await;
+	owner
+		.declare(&client, "k", json!([entry(&work, "read_write")]))
+		.await
+		.map_err(anyhow::Error::msg)?;
+
+	let context = &harness.core.context;
+	let index = context.volume_index();
+	let revisions = || async {
+		let mut revisions = Vec::new();
+		for source in index.sources_of(harness.library.id()) {
+			let db = index.read_store(source.id).await.expect("readable store");
+			revisions.push(db.revision().await.expect("revision"));
+		}
+		revisions
+	};
+
+	// Wait for the declare's walk to finish writing.
+	let mut before = store_bytes(&context.data_dir);
+	for _ in 0..60 {
+		tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+		let now = store_bytes(&context.data_dir);
+		if now == before {
+			break;
+		}
+		before = now;
+	}
+	assert!(!before.is_empty(), "the declare made no source store");
+	let revisions_before = revisions().await;
+
+	sd_core::ops::bindings::events::reload(context, &harness.library).await;
+	tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+
+	assert_eq!(revisions().await, revisions_before);
+	assert_eq!(store_bytes(&context.data_dir), before);
+	Ok(())
+}
+
 #[tokio::test]
 async fn unknown_request_fields_are_ignored_and_named_back() -> anyhow::Result<()> {
 	let harness = harness("bindings_ignored").await?;

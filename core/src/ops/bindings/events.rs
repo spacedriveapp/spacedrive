@@ -119,7 +119,7 @@ pub struct BindingEventsInput {
 	#[serde(default)]
 	pub wait_ms: Option<u64>,
 	/// Fields this daemon does not know, named back in `ignored_fields`.
-	#[serde(flatten, default, skip_serializing)]
+	#[serde(flatten, default)]
 	#[specta(skip)]
 	pub unknown: serde_json::Map<String, serde_json::Value>,
 }
@@ -317,8 +317,8 @@ pub async fn reload(context: &CoreContext, library: &Library) {
 			return;
 		}
 	};
-	// Reading spaces opens every source store, so a library with no live
-	// binding skips it and leaves the stores exactly as restored.
+	// A library with no live binding has no watch to size, so it opens no
+	// source store for one.
 	let spaces = if live.is_empty() {
 		Vec::new()
 	} else {

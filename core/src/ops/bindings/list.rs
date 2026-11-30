@@ -24,7 +24,7 @@ pub struct BindingListInput {
 	#[serde(default)]
 	pub include_released: bool,
 	/// Fields this daemon does not know, named back in `ignored_fields`.
-	#[serde(flatten, default, skip_serializing)]
+	#[serde(flatten, default)]
 	#[specta(skip)]
 	pub unknown: serde_json::Map<String, serde_json::Value>,
 }
@@ -89,7 +89,7 @@ pub struct BindingListAllInput {
 	#[serde(default)]
 	pub include_released: bool,
 	/// Fields this daemon does not know, named back in `ignored_fields`.
-	#[serde(flatten, default, skip_serializing)]
+	#[serde(flatten, default)]
 	#[specta(skip)]
 	pub unknown: serde_json::Map<String, serde_json::Value>,
 }
