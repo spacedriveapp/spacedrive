@@ -173,6 +173,27 @@ back. Removing a
 directory that still holds something fails with `ENOTEMPTY`. Deletes move
 files to the node's trash.
 
+On Linux the FUSE mount also handles these calls:
+
+- A file or directory gets the permission bits it was created with, after
+  your umask, so a linker's output or `mkdir -m 700` keeps its mode.
+- `renameat2` with `RENAME_NOREPLACE` fails with `EEXIST` when the target
+  exists. `RENAME_EXCHANGE` fails with `EINVAL`.
+- `mknod` makes regular files only. A FIFO, socket or device fails with
+  `EPERM`.
+- `fallocate` grows a file to cover the range, or does nothing with
+  `FALLOC_FL_KEEP_SIZE`. Punching holes and other modes fail with
+  `EOPNOTSUPP`.
+- `copy_file_range` is not offered, so the kernel and tools copy through
+  reads and writes.
+- One write request carries at most 1 MiB.
+
+`git status`, `git diff`, `git log` and `git ls-files` work inside the mount.
+`.git` is protected, so `git add`, `git commit` and anything else that writes
+there fail with `EACCES`, and plain `git status` cannot refresh the index; use
+`git --no-optional-locks status` to skip that write. `cargo build` works with
+`--scratch target`, and only files such as `Cargo.lock` reach the node.
+
 ### Scratch directories
 
 `sd mount --scratch target` keeps the `target` directory of the mount on this
