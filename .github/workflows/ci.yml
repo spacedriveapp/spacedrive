@@ -204,8 +204,46 @@ jobs:
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
         run: cargo test --locked -p sd-core --lib common::contain
 
-      # The backup format vectors must regenerate byte for byte on every
-      # platform; this is the macOS half (Windows runs it in core_tests.yml).
+  # The backup format vectors must regenerate byte for byte on every
+  # platform; this is the macOS half (Windows runs them in core_tests.yml).
+  # Its own job because the crate builds in a few minutes on its own, while
+  # check-macos already spends most of its budget compiling sd-core cold.
+  backup-format-macos:
+    name: Backup format (macos)
+    runs-on: macos-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if files have changed
+        uses: dorny/paths-filter@v3
+        continue-on-error: true
+        id: filter
+        with:
+          filters: |
+            changes:
+              - 'crates/backup-format/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/setup-rust/**'
+
+      - name: Setup Rust
+        if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: "false"
+
+      - name: Cache Rust dependencies
+        if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: backup-format-macos
+          cache-on-failure: "true"
+
       - name: Test the backup format crate
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
         run: cargo test --locked -p sd-backup-format
