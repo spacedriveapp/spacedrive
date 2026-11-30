@@ -1,0 +1,28 @@
+[package]
+name    = "sd-backup-format"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+base64           = { workspace = true }
+bip39            = "2.0"
+blake3           = { workspace = true }
+chacha20poly1305 = "0.10"
+ed25519-dalek    = { workspace = true, features = ["rand_core"] }
+fastcdc          = { workspace = true }
+hpke             = { version = "0.12", default-features = false, features = ["alloc", "x25519"] }
+rand_core        = { version = "0.6", features = ["getrandom"] }
+serde            = { workspace = true, features = ["derive"] }
+serde_json       = { workspace = true }
+serde_json_canonicalizer = "0.4"
+thiserror        = { workspace = true }
+tracing          = { workspace = true }
+tracing-subscriber = { workspace = true }
+x25519-dalek     = { version = "2.0", features = ["static_secrets"] }
+zeroize          = { workspace = true }
+unicode-normalization = { workspace = true }
+zstd             = "0.13"
+
+[dev-dependencies]
+tempfile = { workspace = true }

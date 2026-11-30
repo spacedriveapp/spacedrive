@@ -295,3 +295,7 @@ jobs:
       - name: Run sd-cli tests
         run: cargo test --locked -p sd-cli
 
+      # The backup format vectors must regenerate byte for byte here too.
+      - name: Run the backup format tests
+        run: cargo test --locked -p sd-backup-format
+
