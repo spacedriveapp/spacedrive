@@ -2,7 +2,7 @@
 //!
 //! A writable grant may not modify some paths even inside the directory it
 //! lends. Three lists decide which. The built-in names in
-//! [`scope::protected_component`] (`.git`, `AGENTS.md`, `CLAUDE.md`,
+//! [`scope::PROTECTED_NAMES`] (`.git`, `AGENTS.md`, `CLAUDE.md`,
 //! `SKILL.md`) hold everywhere. [`DEFAULT_PATTERNS`] adds the files other
 //! agent tools read as instructions or run as code, also everywhere. Each
 //! space adds its own patterns, which hold inside it and inside any space
@@ -22,6 +22,8 @@ use std::{
 };
 
 use globset::{GlobBuilder, GlobSet, GlobSetBuilder};
+use serde::{Deserialize, Serialize};
+use specta::Type;
 use uuid::Uuid;
 
 use super::scope;
@@ -35,6 +37,30 @@ pub const DEFAULT_PATTERNS: &[&str] = &[
 	".github/workflows/**",
 	".env*",
 ];
+
+/// What every writable grant is refused, in the form a person reads: the
+/// built-in names and the default patterns. Screens and the agent skill
+/// show this rather than their own copy, so they cannot fall behind it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct ProtectedEverywhere {
+	/// Names refused at any depth, such as `.git` and `AGENTS.md`.
+	pub names: Vec<String>,
+	/// Patterns refused at any depth, in the syntax a space's own
+	/// patterns use.
+	pub patterns: Vec<String>,
+}
+
+impl ProtectedEverywhere {
+	pub fn get() -> Self {
+		Self {
+			names: scope::PROTECTED_NAMES
+				.iter()
+				.map(|s| s.to_string())
+				.collect(),
+			patterns: DEFAULT_PATTERNS.iter().map(|s| s.to_string()).collect(),
+		}
+	}
+}
 
 /// The most patterns one space may carry.
 pub const MAX_PATTERNS: usize = 100;
