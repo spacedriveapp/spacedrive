@@ -1,0 +1,10 @@
+[package]
+name        = "sd-device-list-sim"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "Test-only simulator for the backup device-list rules"
+
+[dependencies]
+tracing            = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["fmt"] }

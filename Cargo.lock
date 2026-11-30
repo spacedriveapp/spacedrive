@@ -12483,6 +12483,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sd-device-list-sim"
+version = "0.1.0"
+dependencies = [
+ "tracing",
+ "tracing-subscriber",
+]
+
+[[package]]
 name = "sd-extension-ui"
 version = "0.1.0"
 dependencies = [
