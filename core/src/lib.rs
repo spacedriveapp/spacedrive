@@ -610,25 +610,13 @@ impl Core {
 		crate::service::mounts::fuse::unmount_all().await;
 		crate::service::mounts::nfs::unmount_all().await;
 
-		// Jobs pause before the services stop. Stopping networking takes
-		// about a second, and a job left running through it finishes or
-		// fails against services going away instead of resuming next start.
-		// Closing each library below runs the same shutdown again, which
-		// finds nothing left running.
-		for library in self.libraries.get_open_libraries().await {
-			if let Err(e) = library.jobs().shutdown().await {
-				warn!("Failed to pause jobs of library {}: {}", library.id(), e);
-			}
-		}
-
-		// Networking service is stopped by services.stop_all()
-
-		// Stop all services
-		self.services.stop_all().await?;
-
-		// Stop volume monitoring
-		self.volumes.stop_monitoring().await;
-
+		// Libraries close before the services stop, so their running jobs
+		// pause while the services they use are still up. Stopping
+		// networking takes about a second, and a job left running through it
+		// would finish or fail instead of resuming next start. Closing a
+		// library while the services run is the same path a person closing
+		// one at runtime takes.
+		//
 		// The library directory watcher auto-opens a library whose lock
 		// file changes, and closing a library removes its lock file. Stopped
 		// first, or a core restarting in this process finds the library
@@ -636,9 +624,13 @@ impl Core {
 		if let Err(e) = self.libraries.stop_watching().await {
 			warn!("Failed to stop the library watcher: {}", e);
 		}
-
-		// Close all libraries
 		self.libraries.close_all().await?;
+
+		// Networking service is stopped by services.stop_all()
+		self.services.stop_all().await?;
+
+		// Stop volume monitoring
+		self.volumes.stop_monitoring().await;
 
 		// Close KeyManager database to release file locks
 		if let Err(e) = self.context.key_manager.close().await {
