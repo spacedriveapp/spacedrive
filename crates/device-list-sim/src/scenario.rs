@@ -21,7 +21,7 @@
 //! use sd_device_list_sim::{Rules, Scenario, Settled, Sim};
 //!
 //! let sc: Scenario = "h2m1;A0.0;R0.0.2;T0".parse().unwrap();
-//! let out = Sim::run(Rules::PROPOSED, &sc);
+//! let out = Sim::run(Rules::REV14, &sc);
 //! assert_eq!(out.settled, Settled::Unforked);
 //! ```
 

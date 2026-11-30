@@ -58,6 +58,12 @@ pub struct Rules {
 	pub mark_from_citations: bool,
 }
 
+impl Default for Rules {
+	fn default() -> Self {
+		Rules::REV14
+	}
+}
+
 impl Rules {
 	/// Rev 13 read word for word: union compares each tip with `C`.
 	pub const REV13_LITERAL: Rules = Rules {
@@ -78,11 +84,11 @@ impl Rules {
 		mark_from_citations: false,
 	};
 
-	/// The smallest change found that keeps all four invariants in every run:
-	/// union over the whole resolved set, closure on the chosen branch, the
-	/// excluded set joins the recovery's line, and writers sign the lowest-key
-	/// pair they are eligible for.
-	pub const PROPOSED: Rules = Rules {
+	/// Rev 14, the default: union over the whole resolved set, closure on the
+	/// chosen branch, the excluded set joins the recovery's line, and writers
+	/// sign the lowest-key pair they are eligible for. It is the smallest
+	/// change from rev 13 that kept all four invariants in every run.
+	pub const REV14: Rules = Rules {
 		union: UnionRule::ResolvedSet,
 		closure: ClosureRule::ChosenBranch,
 		excluded_joins_line: true,
@@ -91,16 +97,16 @@ impl Rules {
 		mark_from_citations: false,
 	};
 
-	/// The proposed rules plus the O-10 mark and the O-13 rule 5 reading.
-	pub const PROPOSED_OPEN_ITEMS: Rules = Rules {
+	/// Rev 14 plus the O-10 mark and the O-13 rule 5 reading.
+	pub const REV14_OPEN_ITEMS: Rules = Rules {
 		rule5_own_removals: true,
 		mark_from_citations: true,
-		..Rules::PROPOSED
+		..Rules::REV14
 	};
 
 	/// Every combination of the four enumerated switches, indexed
 	/// `union * 8 + closure * 4 + excluded_joins_line * 2 +
-	/// writer_first_eligible`, then `PROPOSED_OPEN_ITEMS` at index 24.
+	/// writer_first_eligible`, then `REV14_OPEN_ITEMS` at index 24.
 	pub fn all() -> Vec<Rules> {
 		let mut out = Vec::new();
 		for union in [
@@ -123,7 +129,7 @@ impl Rules {
 				}
 			}
 		}
-		out.push(Rules::PROPOSED_OPEN_ITEMS);
+		out.push(Rules::REV14_OPEN_ITEMS);
 		out
 	}
 

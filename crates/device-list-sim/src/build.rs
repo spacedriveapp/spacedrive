@@ -13,7 +13,7 @@
 //!
 //! let (mut b, v1) = Builder::new(&[0, 1]);
 //! let v2 = b.edit(v1, 0, &[Entry::fresh(2)], &[1], true);
-//! assert_eq!(b.verdict(Rules::PROPOSED, v2), Verdict::Valid);
+//! assert_eq!(b.verdict(Rules::REV14, v2), Verdict::Valid);
 //! ```
 
 use std::collections::BTreeSet;

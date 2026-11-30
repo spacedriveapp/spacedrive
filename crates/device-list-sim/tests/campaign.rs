@@ -30,16 +30,16 @@ fn replay_is_deterministic() {
 	assert_eq!(a.violations, b.violations);
 }
 
-/// The proposed rules with the O-10 and O-13 readings find nothing at all.
+/// Rev 14 with the O-10 and O-13 readings finds nothing at all.
 #[test]
-fn proposed_with_open_items_is_clean() {
-	let report = campaign::run(Rules::PROPOSED_OPEN_ITEMS, 1, 400);
+fn rev14_with_open_items_is_clean() {
+	let report = campaign::run(Rules::REV14_OPEN_ITEMS, 1, 400);
 	assert!(report.found.is_empty(), "{:?}", report.found.keys());
 }
 
 #[test]
-fn proposed_rules_keep_every_invariant() {
-	let report = campaign::run(Rules::PROPOSED, 1, 400);
+fn rev14_keeps_every_invariant() {
+	let report = campaign::run(Rules::REV14, 1, 400);
 	assert!(
 		report
 			.found
@@ -66,7 +66,7 @@ fn o1_closure_bound_counterexample() {
 	assert!(run(Rules::REV13_SEGMENT, s)
 		.first(Kind::ClosureBound)
 		.is_some());
-	assert!(run(Rules::PROPOSED, s).first(Kind::ClosureBound).is_none());
+	assert!(run(Rules::REV14, s).first(Kind::ClosureBound).is_none());
 }
 
 /// Revocation undone with every signer honest (see recovery_membership.rs).
@@ -86,7 +86,7 @@ fn nested_recovery_relist_counterexample() {
 			rules.label()
 		);
 	}
-	assert!(run(Rules::PROPOSED, s).violations.is_empty());
+	assert!(run(Rules::REV14, s).violations.is_empty());
 }
 
 /// Writer convention: the lowest-key pair has no honest signer, another pair
@@ -108,7 +108,7 @@ fn strict_lowest_pair_wedges_writer() {
 	let out = run(strict, s);
 	assert_eq!(out.settled, Settled::Stuck);
 	assert!(out.first(Kind::Wedged).is_some());
-	let out = run(Rules::PROPOSED, s);
+	let out = run(Rules::REV14, s);
 	assert!(out.first(Kind::Wedged).is_none());
 	assert_eq!(out.settled, Settled::DeadEnd);
 }

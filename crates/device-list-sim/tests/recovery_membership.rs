@@ -225,7 +225,7 @@ fn child_of_recovery_generator() {
 						for _ in 0..e_len {
 							e = b.edit(e, 1, &[], &[], false);
 						}
-						for rules in [Rules::REV13_LITERAL, Rules::PROPOSED] {
+						for rules in [Rules::REV13_LITERAL, Rules::REV14] {
 							let mut b = b.clone();
 							let r = b.recover(rules, d, e, e, 1, None);
 							assert_eq!(b.verdict(rules, r), Verdict::Valid);
@@ -239,7 +239,7 @@ fn child_of_recovery_generator() {
 							let mut out = Vec::new();
 							check_state(&judge, &fs, 0, &mut out);
 							let relisted = out.iter().any(|v| v.kind == Kind::RevokedListed);
-							if rules == Rules::PROPOSED {
+							if rules == Rules::REV14 {
 								assert!(is_fault(b.verdict(rules, c)));
 								assert!(!relisted);
 							} else {

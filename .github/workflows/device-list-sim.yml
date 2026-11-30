@@ -12,6 +12,10 @@ on:
       - 'crates/device-list-sim/**'
       - 'Cargo.lock'
       - '.github/workflows/device-list-sim.yml'
+  schedule:
+    # Nightly: a 50k-seed campaign that fails if rev 14 breaks an invariant.
+    - cron: '17 3 * * *'
+  workflow_dispatch:
 
 env:
   CARGO_INCREMENTAL: 0
@@ -26,6 +30,7 @@ concurrency:
 jobs:
   test:
     name: Test (${{ matrix.os }})
+    if: github.event_name == 'push' || github.event_name == 'pull_request'
     strategy:
       fail-fast: false
       matrix:
@@ -53,4 +58,32 @@ jobs:
         run: cargo test --locked -p sd-device-list-sim
 
       - name: Run a short campaign
-        run: cargo run --locked --release -p sd-device-list-sim --bin dlsim -- campaign 500 1
+        run: cargo run --locked --release -p sd-device-list-sim --bin dlsim -- campaign 1000 1 rev14 --deny-security
+
+  nightly-campaign:
+    name: Nightly campaign
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: "false"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: device-list-sim
+          cache-on-failure: "true"
+
+      - name: Run the 50k campaign under rev 14
+        run: cargo run --locked --release -p sd-device-list-sim --bin dlsim -- campaign 50000 1 rev14,open-items --deny-security
+
+      - name: Report rev 13 for comparison
+        run: cargo run --locked --release -p sd-device-list-sim --bin dlsim -- campaign 50000 1 rev13

@@ -15,7 +15,7 @@
 //!
 //! let (mut b, v1) = Builder::new(&[0, 1]);
 //! let r = b.root(0, v1);
-//! let judge = Judge::new(&b.world, Rules::PROPOSED);
+//! let judge = Judge::new(&b.world, Rules::REV14);
 //! let fs = ForkState::compute(&judge);
 //! assert!(root_accepted(&judge, &fs, r).unwrap());
 //! ```

@@ -2,7 +2,7 @@
 //!
 //! Directed tests for the backup-format vectors (a) to (au) and the 06 chain
 //! repair acceptance tests that the device list model can express, each run
-//! under rev 13 as written and under the proposed rules. Walk vectors live in
+//! under rev 13 as written and under rev 14. Walk vectors live in
 //! `tests/walks.rs`, recovery membership vectors (aq) and (at) in
 //! `tests/recovery_membership.rs`. Device 0 is D, 1 is M or E, 2 is F.
 
@@ -12,7 +12,7 @@ use sd_device_list_sim::roots::root_accepted;
 use sd_device_list_sim::rules::{Judge, Rules, Verdict};
 use sd_device_list_sim::Builder;
 
-const BOTH: [Rules; 2] = [Rules::REV13_LITERAL, Rules::PROPOSED];
+const BOTH: [Rules; 2] = [Rules::REV13_LITERAL, Rules::REV14];
 
 fn fs(b: &Builder, rules: Rules) -> ForkState {
 	ForkState::compute(&Judge::new(&b.world, rules))

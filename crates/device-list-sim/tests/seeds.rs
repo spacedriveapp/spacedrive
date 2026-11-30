@@ -2,7 +2,7 @@
 //!
 //! Directed shapes from the wave 2 reconcile (section 4 seeds) and the
 //! candidate open items O-10 to O-13, each run under rev 13 as written and
-//! under the proposed rules. Device 0 is D (honest), 1 is E (hostile).
+//! under rev 14. Device 0 is D (honest), 1 is E (hostile).
 
 use sd_device_list_sim::check::{check_state, Kind};
 use sd_device_list_sim::fork::ForkState;
@@ -10,7 +10,7 @@ use sd_device_list_sim::model::{Entry, Hash, RootBasis};
 use sd_device_list_sim::rules::{Judge, Rules, Verdict};
 use sd_device_list_sim::{campaign::scenario_for, Builder, Sim};
 
-const BOTH: [Rules; 2] = [Rules::REV13_LITERAL, Rules::PROPOSED];
+const BOTH: [Rules; 2] = [Rules::REV13_LITERAL, Rules::REV14];
 
 fn o10(r: Rules) -> Rules {
 	Rules {
@@ -171,7 +171,7 @@ fn seed2_gc_past_24h_after_crash() {
 
 /// Reconcile seed 3: hosted revocation lag. A revoked token keeps
 /// committing garbage, siblings and case B repairs for a few steps. Every
-/// hosted run with a lag keeps the four invariants under the proposed rules.
+/// hosted run with a lag keeps the four invariants under rev 14.
 #[test]
 fn seed3_hosted_revocation_lag() {
 	let mut rev13 = 0;
@@ -179,7 +179,7 @@ fn seed3_hosted_revocation_lag() {
 		let mut sc = scenario_for(seed);
 		sc.hosted = true;
 		sc.lag = 1 + (seed % 3) as u8;
-		let out = Sim::run(Rules::PROPOSED, &sc);
+		let out = Sim::run(Rules::REV14, &sc);
 		assert!(
 			!out.violations.iter().any(|v| v.kind.is_security()),
 			"{sc}: {:?}",
