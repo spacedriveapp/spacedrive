@@ -200,8 +200,10 @@ agents.
   (`peer_access` in `remote_ops.rs`). A peer can never call `grants.create`,
   `grants.extend`, `grants.revoke`, `files.undo`, `spaces.restore` or the
   opt-in switch itself. The agent write ops run only for a device the owner
-  opted in under Settings, Privacy, and still need a grant minted on this
-  device. Any other `agent.*` or `grants.*` op is refused unless it is listed
+  opted in under Settings, Privacy, and still need a writable grant this
+  node accepts: an opaque grant minted here, or a signed grant whose issuer
+  key the space's store publishes, which may have been minted on another
+  device of the library (P9). Any other `agent.*` or `grants.*` op is refused unless it is listed
   as a read. A peer's call runs with a session that names the peer, and the
   grant audit records its device id. `core/tests/peer_policy_test.rs` checks
   the refusals, the opt-in and the audit row; a unit test in `remote_ops.rs`
@@ -252,7 +254,7 @@ check, so a refused attempt is still audited, and before the tool runs.
 | --- | --- | --- | --- |
 | P1 | MCP tool call on the agent HTTP endpoint (`agent_mcp/http.rs`) | No. A write tool answers 403 unless the request is direct local. | Held. The proxy check reads headers, so a proxy on the same host that strips them passes it. |
 | P2 | REST tool call under `/v1/spaces` (`agent_mcp/rest.rs`) | No. Same check as P1. | Held. |
-| P3 | Remote ops call over Iroh (`network/protocol/remote_ops.rs`) to an agent write op | Only from a paired device the owner opted in, with a grant minted on this device. Every other peer is refused. | Fixed (F9). |
+| P3 | Remote ops call over Iroh (`network/protocol/remote_ops.rs`) to an agent write op | Only from a paired device the owner opted in, with a writable grant this node accepts: an opaque grant minted here or a signed grant its space's store vouches for (P9). Every other peer is refused. | Fixed (F9). |
 | P4 | Remote ops call to `grants.create`, `grants.extend` or `grants.revoke` | No. A peer can never call them, opted in or not. | Fixed (F9). |
 | P5 | Daemon RPC with the `device` field | Only for a local process holding `rpc.secret`. It is the sending side of P3. | Held for the local boundary (F1). |
 | P6 | Remote ops call to any other action (delete, move, copy) | Yes, for a paired device. Not specific to agents. | Pairing trust, as stated in the Actors table. |
