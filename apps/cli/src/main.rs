@@ -260,6 +260,8 @@ enum Commands {
 	/// Register programs that drive this daemon and answer their requests for folders
 	#[command(subcommand)]
 	Client(ClientCmd),
+	/// Declare, watch and release the folders a registered client works in
+	Binding(domains::binding::BindingArgs),
 	/// Mount sources as a read-only directory tree (Linux, FUSE)
 	#[command(subcommand)]
 	Fuse(FuseCmd),
@@ -875,6 +877,7 @@ async fn run_client_command(
 		Commands::File(cmd) => file::run(&ctx, cmd).await?,
 		Commands::Grant(cmd) => grant::run(&ctx, cmd).await?,
 		Commands::Client(cmd) => client::run(&ctx, cmd).await?,
+		Commands::Binding(args) => domains::binding::run(&ctx, args).await?,
 		Commands::Fuse(cmd) => fuse::run(&ctx, cmd).await?,
 		Commands::Nfs(cmd) => nfs::run(&ctx, cmd).await?,
 		Commands::Index(cmd) => index::run(&ctx, cmd).await?,

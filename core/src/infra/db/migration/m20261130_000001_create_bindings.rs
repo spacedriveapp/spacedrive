@@ -1,0 +1,261 @@
+//! Bindings, their entries, and the events delivered to them.
+//!
+//! A binding is the set of folders one registered client declared under one
+//! idempotency key. Each entry names a folder, its policy and the space
+//! behind it. A write claim is not a table of its own: it is an active
+//! `read_write` entry of an active binding, so it cannot outlive the entry.
+//! Events carry a per-binding sequence so one cursor covers every entry.
+
+use sea_orm_migration::prelude::*;
+
+#[derive(DeriveMigrationName)]
+pub struct Migration;
+
+#[async_trait::async_trait]
+impl MigrationTrait for Migration {
+	async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+		manager
+			.create_table(
+				Table::create()
+					.table(Binding::Table)
+					.if_not_exists()
+					.col(
+						ColumnDef::new(Binding::Id)
+							.integer()
+							.not_null()
+							.auto_increment()
+							.primary_key(),
+					)
+					.col(ColumnDef::new(Binding::Uuid).uuid().not_null().unique_key())
+					.col(ColumnDef::new(Binding::ClientId).uuid().not_null())
+					.col(ColumnDef::new(Binding::Key).string().not_null())
+					.col(ColumnDef::new(Binding::ActorLabel).string())
+					.col(
+						ColumnDef::new(Binding::Epoch)
+							.big_integer()
+							.not_null()
+							.default(0),
+					)
+					.col(
+						ColumnDef::new(Binding::EventSeq)
+							.big_integer()
+							.not_null()
+							.default(0),
+					)
+					.col(ColumnDef::new(Binding::State).string().not_null())
+					.col(
+						ColumnDef::new(Binding::CreatedAt)
+							.timestamp_with_time_zone()
+							.not_null(),
+					)
+					.col(
+						ColumnDef::new(Binding::UpdatedAt)
+							.timestamp_with_time_zone()
+							.not_null(),
+					)
+					.col(ColumnDef::new(Binding::ReleasedAt).timestamp_with_time_zone())
+					.to_owned(),
+			)
+			.await?;
+		manager
+			.create_index(
+				Index::create()
+					.name("idx_binding_client_key")
+					.table(Binding::Table)
+					.col(Binding::ClientId)
+					.col(Binding::Key)
+					.unique()
+					.to_owned(),
+			)
+			.await?;
+
+		manager
+			.create_table(
+				Table::create()
+					.table(BindingEntry::Table)
+					.if_not_exists()
+					.col(
+						ColumnDef::new(BindingEntry::Id)
+							.integer()
+							.not_null()
+							.auto_increment()
+							.primary_key(),
+					)
+					.col(
+						ColumnDef::new(BindingEntry::Uuid)
+							.uuid()
+							.not_null()
+							.unique_key(),
+					)
+					.col(ColumnDef::new(BindingEntry::BindingId).uuid().not_null())
+					.col(ColumnDef::new(BindingEntry::EntryRef).string())
+					.col(ColumnDef::new(BindingEntry::Path).string().not_null())
+					.col(ColumnDef::new(BindingEntry::Identity).string())
+					.col(ColumnDef::new(BindingEntry::Mode).string().not_null())
+					.col(ColumnDef::new(BindingEntry::Backup).string().not_null())
+					.col(
+						ColumnDef::new(BindingEntry::Handoff)
+							.boolean()
+							.not_null()
+							.default(false),
+					)
+					.col(ColumnDef::new(BindingEntry::Git).string().not_null())
+					.col(ColumnDef::new(BindingEntry::Scratch).text().not_null())
+					.col(ColumnDef::new(BindingEntry::Carry).text().not_null())
+					.col(ColumnDef::new(BindingEntry::SpaceId).uuid().not_null())
+					.col(ColumnDef::new(BindingEntry::SourceId).uuid().not_null())
+					.col(ColumnDef::new(BindingEntry::Relative).string().not_null())
+					.col(
+						ColumnDef::new(BindingEntry::ReusedSpace)
+							.boolean()
+							.not_null()
+							.default(false),
+					)
+					.col(
+						ColumnDef::new(BindingEntry::CreatedSpace)
+							.boolean()
+							.not_null()
+							.default(false),
+					)
+					.col(
+						ColumnDef::new(BindingEntry::CreatedSource)
+							.boolean()
+							.not_null()
+							.default(false),
+					)
+					.col(ColumnDef::new(BindingEntry::State).string().not_null())
+					.col(
+						ColumnDef::new(BindingEntry::CreatedAt)
+							.timestamp_with_time_zone()
+							.not_null(),
+					)
+					.col(
+						ColumnDef::new(BindingEntry::UpdatedAt)
+							.timestamp_with_time_zone()
+							.not_null(),
+					)
+					.to_owned(),
+			)
+			.await?;
+		manager
+			.create_index(
+				Index::create()
+					.name("idx_binding_entry_binding")
+					.table(BindingEntry::Table)
+					.col(BindingEntry::BindingId)
+					.to_owned(),
+			)
+			.await?;
+
+		manager
+			.create_table(
+				Table::create()
+					.table(BindingEvent::Table)
+					.if_not_exists()
+					.col(
+						ColumnDef::new(BindingEvent::Id)
+							.big_integer()
+							.not_null()
+							.auto_increment()
+							.primary_key(),
+					)
+					.col(ColumnDef::new(BindingEvent::BindingId).uuid().not_null())
+					.col(ColumnDef::new(BindingEvent::Seq).big_integer().not_null())
+					.col(
+						ColumnDef::new(BindingEvent::At)
+							.timestamp_with_time_zone()
+							.not_null(),
+					)
+					.col(ColumnDef::new(BindingEvent::EntryId).uuid())
+					.col(ColumnDef::new(BindingEvent::Kind).string().not_null())
+					.col(ColumnDef::new(BindingEvent::Op).string())
+					.col(ColumnDef::new(BindingEvent::Path).text())
+					.col(ColumnDef::new(BindingEvent::ToPath).text())
+					.col(ColumnDef::new(BindingEvent::ActorLabel).string())
+					.col(ColumnDef::new(BindingEvent::Origin).string())
+					.to_owned(),
+			)
+			.await?;
+		manager
+			.create_index(
+				Index::create()
+					.name("idx_binding_event_seq")
+					.table(BindingEvent::Table)
+					.col(BindingEvent::BindingId)
+					.col(BindingEvent::Seq)
+					.unique()
+					.to_owned(),
+			)
+			.await
+	}
+
+	async fn down(&self, manager: &SchemaManager) -> Result<(), DbErr> {
+		manager
+			.drop_table(Table::drop().table(BindingEvent::Table).to_owned())
+			.await?;
+		manager
+			.drop_table(Table::drop().table(BindingEntry::Table).to_owned())
+			.await?;
+		manager
+			.drop_table(Table::drop().table(Binding::Table).to_owned())
+			.await
+	}
+}
+
+#[derive(DeriveIden)]
+enum Binding {
+	Table,
+	Id,
+	Uuid,
+	ClientId,
+	Key,
+	ActorLabel,
+	Epoch,
+	EventSeq,
+	State,
+	CreatedAt,
+	UpdatedAt,
+	ReleasedAt,
+}
+
+#[derive(DeriveIden)]
+enum BindingEntry {
+	Table,
+	Id,
+	Uuid,
+	BindingId,
+	EntryRef,
+	Path,
+	Identity,
+	Mode,
+	Backup,
+	Handoff,
+	Git,
+	Scratch,
+	Carry,
+	SpaceId,
+	SourceId,
+	Relative,
+	ReusedSpace,
+	CreatedSpace,
+	CreatedSource,
+	State,
+	CreatedAt,
+	UpdatedAt,
+}
+
+#[derive(DeriveIden)]
+enum BindingEvent {
+	Table,
+	Id,
+	BindingId,
+	Seq,
+	At,
+	EntryId,
+	Kind,
+	Op,
+	Path,
+	ToPath,
+	ActorLabel,
+	Origin,
+}

@@ -14,6 +14,7 @@ export function SpaceInspectorSection({file}: {file: File}) {
 	const space = useSpaceAt(path);
 	const openSettings = useSpaceSettingsDialog();
 	if (!space) return null;
+	const usedBy = space.used_by ?? [];
 
 	return (
 		<Section title="Space" icon={Planet}>
@@ -27,6 +28,7 @@ export function SpaceInspectorSection({file}: {file: File}) {
 				value={space.content_indexing ? 'On' : 'Off'}
 			/>
 			<InfoRow label="Versioning" value={space.versioning ? 'On' : 'Off'} />
+			{usedBy.length > 0 && <InfoRow label="Used by" value={usedBy.join(', ')} />}
 			<Button
 				type="button"
 				variant="gray"

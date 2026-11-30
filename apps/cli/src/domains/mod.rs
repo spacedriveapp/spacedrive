@@ -1,3 +1,4 @@
+pub mod binding;
 pub mod client;
 pub mod cloud;
 pub mod config;

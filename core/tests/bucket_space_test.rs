@@ -263,14 +263,17 @@ async fn a_bucket_prefix_is_a_space_an_agent_works_in() -> anyhow::Result<()> {
 		.is_err(),
 		"a workspace never sits on an object's key"
 	);
-	let listed: Vec<Uuid> = SpacesListQuery::from_input(SpacesListQueryInput { source_id: None })
-		.unwrap()
-		.execute(harness.core.context.clone(), session(&harness))
-		.await?
-		.spaces
-		.iter()
-		.map(|space| space.id)
-		.collect();
+	let listed: Vec<Uuid> = SpacesListQuery::from_input(SpacesListQueryInput {
+		source_id: None,
+		include_hidden: false,
+	})
+	.unwrap()
+	.execute(harness.core.context.clone(), session(&harness))
+	.await?
+	.spaces
+	.iter()
+	.map(|space| space.id)
+	.collect();
 	assert!(listed.contains(&space.id) && listed.contains(&workspace.id));
 
 	// Grant the space and work in it through the endpoint.

@@ -1,4 +1,5 @@
-//! `spaces.list`: every space in the library, by name.
+//! `spaces.list`: every space in the library, by name. Spaces a registered
+//! client declared out of sight are left out unless the owner asks for them.
 
 use std::sync::Arc;
 
@@ -8,7 +9,7 @@ use uuid::Uuid;
 
 use crate::{
 	context::CoreContext,
-	domain::Space,
+	domain::{Space, SpaceVisibility},
 	infra::query::{LibraryQuery, QueryError, QueryResult},
 	ops::spaces::store,
 };
@@ -17,6 +18,10 @@ use crate::{
 pub struct SpacesListQueryInput {
 	/// Only the spaces in this source.
 	pub source_id: Option<Uuid>,
+	/// Also the spaces registered clients declared out of the library's
+	/// views, for the Connected apps page and `sd space list --all`.
+	#[serde(default)]
+	pub include_hidden: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -51,11 +56,22 @@ impl LibraryQuery for SpacesListQuery {
 			.get_library(library_id)
 			.await
 			.ok_or(QueryError::LibraryNotFound(library_id))?;
+		// A failure to read bindings only loses the "used by" mark.
+		let users = crate::ops::bindings::list::users_by_space(&library)
+			.await
+			.unwrap_or_default();
 		let spaces = store::all(&library, &context)
 			.await
 			.map_err(QueryError::Internal)?
 			.into_iter()
 			.filter(|space| self.input.source_id.is_none_or(|id| space.source_id == id))
+			.filter(|space| {
+				self.input.include_hidden || space.visibility == SpaceVisibility::Visible
+			})
+			.map(|mut space| {
+				space.used_by = users.get(&space.id).cloned().unwrap_or_default();
+				space
+			})
 			.collect();
 		Ok(SpacesListQueryOutput { spaces })
 	}

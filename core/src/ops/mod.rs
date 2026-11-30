@@ -14,6 +14,7 @@ pub mod addressing;
 pub mod agent_write;
 pub mod ai;
 pub mod backup;
+pub mod bindings;
 pub mod cli;
 pub mod clients;
 pub mod config;

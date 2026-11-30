@@ -110,6 +110,8 @@ pub struct InSpace {
 	pub space_id: Uuid,
 	/// Relative to the space root, `/`-separated. Empty is the root itself.
 	pub path: String,
+	/// The space's folder relative to the source root.
+	pub space_root: String,
 	/// Whether the space keeps versions.
 	pub versioning: bool,
 	/// The space's authority epoch when the path was looked up.
@@ -321,7 +323,17 @@ pub(super) async fn retention_days(context: &CoreContext, source_id: Uuid, space
 }
 
 /// `relative` under `root`, when `root` holds it.
-fn inside<'a>(root: &str, relative: &'a str) -> Option<&'a str> {
+/// `path` under a space whose folder is `root`, both relative, as one path
+/// relative to the source root.
+fn join_root(root: &str, path: &str) -> String {
+	match (root.is_empty(), path.is_empty()) {
+		(true, _) => path.to_string(),
+		(false, true) => root.to_string(),
+		(false, false) => format!("{root}/{path}"),
+	}
+}
+
+pub(crate) fn inside<'a>(root: &str, relative: &'a str) -> Option<&'a str> {
 	if root.is_empty() {
 		Some(relative)
 	} else if relative == root {
@@ -396,14 +408,14 @@ pub async fn space_of(
 ) -> Option<InSpace> {
 	let (source_id, spaces, relative) = locate(context, path, library).await?;
 	let (space_id, path, versioning) = innermost(&spaces, &relative)?;
-	let authority_epoch = spaces
-		.iter()
-		.find(|space| space.id == space_id)
-		.map_or(0, |space| space.authority_epoch);
+	let space = spaces.iter().find(|space| space.id == space_id);
+	let authority_epoch = space.map_or(0, |space| space.authority_epoch);
+	let space_root = space.map(|space| space.root.clone()).unwrap_or_default();
 	Some(InSpace {
 		source_id,
 		space_id,
 		path,
+		space_root,
 		versioning,
 		authority_epoch,
 	})
@@ -548,6 +560,20 @@ pub async fn record(context: &CoreContext, who: Attribution, change: Change) -> 
 			}
 		};
 		copy_in::follow(context, &at, &event).await;
+		let in_source = |path: &str| join_root(&at.space_root, path);
+		let from = in_source(&event.path);
+		let to = event.to_path.as_deref().map(in_source);
+		crate::ops::bindings::events::follow(
+			context,
+			crate::ops::bindings::events::Observed {
+				source_id: at.source_id,
+				op: &event.op,
+				path: &from,
+				to: to.as_deref(),
+				origin: &event.origin,
+			},
+		)
+		.await;
 		if at.versioning {
 			versioning::follow(context, &at, &event, &change, who, seq).await;
 		}

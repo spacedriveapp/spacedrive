@@ -625,6 +625,7 @@ impl LibraryManager {
 			Err(e) => error!("Failed to adopt sources for library {}: {e}", config.id),
 		}
 		crate::ops::spaces::store::adopt_library(&library, &context).await;
+		crate::ops::bindings::events::reload(&context, &library).await;
 		crate::service::sidecars::settle_in_background(&library);
 
 		// Register library
