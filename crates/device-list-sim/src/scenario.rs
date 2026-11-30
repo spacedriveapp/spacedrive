@@ -1,215 +1,39 @@
-//! # Scenarios
+//! # Scenario runner
 //!
-//! A scenario is a starting device list and a list of operations by honest
-//! devices and by an attacker. Every operation parameter is an index taken
-//! modulo whatever is available when it runs, so any sub-list of a scenario
-//! still replays. That is what lets the shrinker delete operations freely.
+//! Runs a [`Scenario`] against one rule set and checks the invariants after
+//! every operation. Honest devices write only from an unforked view on a valid
+//! head, revoke first and then commit the removal and a root citing it, and
+//! repair a head they have no valid verdict on. The attacker holds the keys of
+//! the hostile devices it starts with, of every device it adds, and of every
+//! honest device that gets removed (a removal is modeled as a stolen device).
 //!
-//! The attacker holds the keys of the hostile devices it starts with, of every
-//! device it adds, and of every honest device that gets removed (a removal is
-//! modeled as the device having been stolen). The backend is hostile in the
-//! simplest way: every object the attacker uploads is served as cited.
+//! On a plain bucket the attacker can also overwrite either head, set garbage
+//! as the head and serve any uploaded copy as the head. On an honest hosted
+//! backend heads are linear, a stale honest write is refused, a revoked
+//! device's token is refused, copies carry committed numbers, and a root can
+//! only cite a committed version.
+//!
+//! When the operations run out the attacker loses write access (revocation or
+//! credential rotation) and honest writers repair and resolve until the drive
+//! is usable or nobody honest can sign.
+//!
+//! ```rust
+//! use sd_device_list_sim::{Rules, Scenario, Settled, Sim};
+//!
+//! let sc: Scenario = "h2m1;A0.0;R0.0.2;T0".parse().unwrap();
+//! let out = Sim::run(Rules::PROPOSED, &sc);
+//! assert_eq!(out.settled, Settled::Unforked);
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
-use std::str::FromStr;
+
+pub use crate::ops::{Op, Scenario};
 
 use crate::check::{check_state, lists_any, revoked_for, Kind, Violation};
 use crate::fork::ForkState;
-use crate::model::{normalize, DeviceId, Entry, Hash, KeyId, Version, World};
-use crate::rng::Rng;
-use crate::rules::{Judge, Rules, Verdict};
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Op {
-	/// Honest writer adds a fresh device. `at` 0 builds on the current
-	/// version; otherwise on a stale cited version the writer is listed in.
-	Add { w: u8, at: u8 },
-	/// Honest writer removes a device from the version it builds on.
-	Remove { w: u8, at: u8, target: u8 },
-	/// Attacker signs a child of a cited version with a key it holds.
-	Hostile {
-		k: u8,
-		p: u8,
-		copies: Vec<u8>,
-		fresh: u8,
-		drops: Vec<u8>,
-	},
-	/// Attacker signs a recovery over a tip pair, choosing the parent.
-	HostileRecover { k: u8, pair: u8, pick: u8 },
-	/// Honest writer runs one step of the resolution procedure.
-	Resolve { w: u8, pref: u8 },
-}
-
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct Scenario {
-	pub honest: u8,
-	pub hostile: u8,
-	pub ops: Vec<Op>,
-}
-
-impl Scenario {
-	pub fn generate(rng: &mut Rng) -> Self {
-		let honest = 1 + rng.below(3) as u8;
-		let hostile = 1 + rng.below(2) as u8;
-		let n = 2 + rng.below(13);
-		let small = |rng: &mut Rng, n: u64| rng.below(n) as u8;
-		let ops = (0..n)
-			.map(|_| match rng.below(100) {
-				0..=24 => Op::Add {
-					w: small(rng, 4),
-					at: if rng.chance(60) { 0 } else { small(rng, 6) },
-				},
-				25..=44 => Op::Remove {
-					w: small(rng, 4),
-					at: if rng.chance(60) { 0 } else { small(rng, 6) },
-					target: small(rng, 5),
-				},
-				45..=74 => {
-					let nc = rng.below(3) as usize;
-					let nd = rng.below(2) as usize;
-					Op::Hostile {
-						k: small(rng, 4),
-						p: small(rng, 10),
-						copies: (0..nc).map(|_| small(rng, 16)).collect(),
-						fresh: if rng.chance(25) { 1 } else { 0 },
-						drops: (0..nd).map(|_| small(rng, 6)).collect(),
-					}
-				}
-				75..=84 => Op::HostileRecover {
-					k: small(rng, 4),
-					pair: small(rng, 4),
-					pick: small(rng, 2),
-				},
-				_ => Op::Resolve {
-					w: small(rng, 4),
-					pref: small(rng, 4),
-				},
-			})
-			.collect();
-		Scenario {
-			honest,
-			hostile,
-			ops,
-		}
-	}
-}
-
-fn list(v: &[u8]) -> String {
-	v.iter()
-		.map(|x| x.to_string())
-		.collect::<Vec<_>>()
-		.join(":")
-}
-
-impl fmt::Display for Op {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		match self {
-			Op::Add { w, at } => write!(f, "A{w}.{at}"),
-			Op::Remove { w, at, target } => write!(f, "R{w}.{at}.{target}"),
-			Op::Hostile {
-				k,
-				p,
-				copies,
-				fresh,
-				drops,
-			} => write!(f, "X{k}.{p}.{}.{fresh}.{}", list(copies), list(drops)),
-			Op::HostileRecover { k, pair, pick } => write!(f, "Y{k}.{pair}.{pick}"),
-			Op::Resolve { w, pref } => write!(f, "S{w}.{pref}"),
-		}
-	}
-}
-
-impl fmt::Display for Scenario {
-	fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-		write!(f, "h{}m{}", self.honest, self.hostile)?;
-		for op in &self.ops {
-			write!(f, ";{op}")?;
-		}
-		Ok(())
-	}
-}
-
-impl FromStr for Scenario {
-	type Err = String;
-
-	fn from_str(s: &str) -> Result<Self, String> {
-		let mut parts = s.trim().split(';');
-		let head = parts.next().ok_or("empty")?;
-		let (h, m) = head
-			.strip_prefix('h')
-			.and_then(|r| r.split_once('m'))
-			.ok_or("header must look like h2m1")?;
-		let num = |x: &str| x.parse::<u8>().map_err(|e| format!("{x}: {e}"));
-		let nums = |x: &str| -> Result<Vec<u8>, String> {
-			if x.is_empty() {
-				Ok(Vec::new())
-			} else {
-				x.split(':').map(num).collect()
-			}
-		};
-		let mut ops = Vec::new();
-		for p in parts {
-			let (tag, rest) = p.split_at(1);
-			let f: Vec<&str> = rest.split('.').collect();
-			let need = |n: usize| {
-				if f.len() == n {
-					Ok(())
-				} else {
-					Err(format!("{p}: expected {n} fields"))
-				}
-			};
-			ops.push(match tag {
-				"A" => {
-					need(2)?;
-					Op::Add {
-						w: num(f[0])?,
-						at: num(f[1])?,
-					}
-				}
-				"R" => {
-					need(3)?;
-					Op::Remove {
-						w: num(f[0])?,
-						at: num(f[1])?,
-						target: num(f[2])?,
-					}
-				}
-				"X" => {
-					need(5)?;
-					Op::Hostile {
-						k: num(f[0])?,
-						p: num(f[1])?,
-						copies: nums(f[2])?,
-						fresh: num(f[3])?,
-						drops: nums(f[4])?,
-					}
-				}
-				"Y" => {
-					need(3)?;
-					Op::HostileRecover {
-						k: num(f[0])?,
-						pair: num(f[1])?,
-						pick: num(f[2])?,
-					}
-				}
-				"S" => {
-					need(2)?;
-					Op::Resolve {
-						w: num(f[0])?,
-						pref: num(f[1])?,
-					}
-				}
-				_ => return Err(format!("unknown op {p}")),
-			});
-		}
-		Ok(Scenario {
-			honest: num(h)?,
-			hostile: num(m)?,
-			ops,
-		})
-	}
-}
+use crate::model::{normalize, DeviceId, Entry, Hash, KeyId, Root, RootBasis, Version, World};
+use crate::roots::root_accepted;
+use crate::rules::{Judge, RepairTarget, Rules, Verdict};
 
 /// How the drive ended once the attacker lost write access.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -221,7 +45,8 @@ pub enum Settled {
 	/// start of settling would have unfrozen the drive. The writer's choice of
 	/// pair and parent decided whether an honest signer survived.
 	DeadEnd,
-	/// Frozen although an honest device is eligible for a current pair.
+	/// Frozen although an honest device is eligible for a current pair, or
+	/// unforked on a head no honest writer can build on or repair.
 	Stuck,
 }
 
@@ -245,6 +70,13 @@ pub struct Sim {
 	pub world: World,
 	honest: BTreeSet<DeviceId>,
 	attacker: BTreeSet<KeyId>,
+	/// Devices whose hosted registration and tokens were revoked.
+	revoked_tokens: BTreeMap<DeviceId, u64>,
+	/// Steps a revoked hosted token keeps working.
+	pub lag: u64,
+	/// The highest root an honest reader accepted while unforked. Honest
+	/// removers sign it as `root_basis`, never an unverified root head.
+	good_root: RootBasis,
 	next_id: DeviceId,
 	nonce: u32,
 	verdicts: BTreeMap<Hash, Verdict>,
@@ -254,7 +86,7 @@ pub struct Sim {
 }
 
 impl Sim {
-	pub fn new(rules: Rules, honest: u8, hostile: u8) -> Self {
+	pub fn new(rules: Rules, honest: u8, hostile: u8, hosted: bool) -> Self {
 		let honest = honest.max(1) as DeviceId;
 		let total = honest + hostile as DeviceId;
 		let devices: Vec<Entry> = (0..total).map(Entry::fresh).collect();
@@ -265,16 +97,25 @@ impl Sim {
 			signed_with: devices[0].sign,
 			devices: devices.clone(),
 			recovers: None,
+			repairs: None,
 			root_basis: None,
+			aad: 1,
 			nonce: 0,
 		};
-		let mut world = World::default();
-		world.insert(v1, true, true);
+		let mut world = World {
+			hosted,
+			..World::default()
+		};
+		let h = world.insert(v1, true, true);
+		world.commit_list(h);
 		Sim {
 			rules,
 			world,
 			honest: (0..honest).collect(),
 			attacker: devices[honest as usize..].iter().map(|e| e.sign).collect(),
+			revoked_tokens: BTreeMap::new(),
+			lag: 0,
+			good_root: RootBasis::EMPTY,
 			next_id: total,
 			nonce: 1,
 			verdicts: BTreeMap::new(),
@@ -285,8 +126,10 @@ impl Sim {
 	}
 
 	pub fn run(rules: Rules, sc: &Scenario) -> Outcome {
-		let mut sim = Sim::new(rules, sc.honest, sc.hostile);
+		let mut sim = Sim::new(rules, sc.honest, sc.hostile, sc.hosted);
+		sim.lag = sc.lag as u64;
 		for (i, op) in sc.ops.iter().enumerate() {
+			sim.world.clock += 1;
 			sim.apply(op);
 			sim.check(i + 1);
 		}
@@ -310,39 +153,88 @@ impl Sim {
 		self.nonce
 	}
 
-	fn state(&self) -> ForkState {
-		ForkState::compute(&Judge::new(&self.world, self.rules))
+	fn judge(&self) -> Judge<'_> {
+		Judge::new(&self.world, self.rules)
 	}
 
-	fn short(h: Hash) -> String {
+	fn state(&self) -> ForkState {
+		ForkState::compute(&self.judge())
+	}
+
+	pub fn short(h: Hash) -> String {
 		format!("{:04x}", h >> 48)
 	}
 
 	fn describe(&self, h: Hash) -> String {
-		let v = self.world.get(h).unwrap();
+		let Some(v) = self.world.get(h) else {
+			return format!("object#{}", Self::short(h));
+		};
 		let ids: Vec<String> = v.devices.iter().map(|e| e.id.to_string()).collect();
+		let mut extra = String::new();
+		if let Some([a, b]) = v.recovers {
+			extra += &format!(" recovers {},{}", Self::short(a), Self::short(b));
+		}
+		if let Some(t) = v.repairs {
+			extra += &format!(" repairs {}", Self::short(t));
+		}
 		format!(
 			"v{}#{} by {} [{}]{}",
 			v.number,
 			Self::short(h),
 			v.author,
 			ids.join(","),
-			match v.recovers {
-				Some([a, b]) => format!(" recovers {},{}", Self::short(a), Self::short(b)),
-				None => String::new(),
-			}
+			extra
 		)
+	}
+
+	fn basis(&self) -> RootBasis {
+		self.good_root
+	}
+
+	/// Whether the attacker can commit a head while signing as `id`.
+	fn attacker_commits_as(&self, id: DeviceId) -> bool {
+		!self.world.hosted || self.token_live(id)
+	}
+
+	/// A revoked hosted token stops working `lag` steps after revocation.
+	fn token_live(&self, id: DeviceId) -> bool {
+		self.revoked_tokens
+			.get(&id)
+			.is_none_or(|at| self.world.clock < at + self.lag)
+	}
+
+	fn revoke_tokens(&mut self, gone: Vec<DeviceId>) {
+		let now = self.world.clock;
+		for id in gone {
+			self.revoked_tokens.entry(id).or_insert(now);
+		}
+	}
+
+	/// Uploads `v` and, when `commit` holds, commits it as the list head.
+	fn publish(&mut self, v: Version, honest: bool, commit: bool) -> Hash {
+		let h = self.world.insert(v, commit, honest);
+		if commit {
+			self.world.commit_list(h);
+		}
+		h
+	}
+
+	fn head_valid(&self, judge: &Judge) -> bool {
+		self.world
+			.list_head
+			.map(|h| judge.is_valid(h))
+			.unwrap_or(false)
 	}
 
 	/// The version an honest writer builds on, if it may write at all.
 	fn honest_base(&self, w: DeviceId, at: u8) -> Option<Hash> {
-		let judge = Judge::new(&self.world, self.rules);
+		let judge = self.judge();
 		let fs = ForkState::compute(&judge);
-		let listed = |h: &Hash| {
-			let e = self.world.get(*h).unwrap().entry(w);
-			e.is_some() && *e.unwrap() == Entry::fresh(w)
-		};
+		let listed = |h: &Hash| self.world.get(*h).unwrap().entry(w) == Some(&Entry::fresh(w));
 		if at == 0 {
+			if !self.head_valid(&judge) {
+				return None;
+			}
 			fs.current().filter(listed)
 		} else {
 			let mut c: Vec<Hash> = fs.citable.iter().copied().filter(listed).collect();
@@ -363,6 +255,8 @@ impl Sim {
 		key: KeyId,
 		devices: Vec<Entry>,
 	) -> Version {
+		let basis = self.basis();
+		let nonce = self.next_nonce();
 		let p = self.world.get(parent).unwrap();
 		let devices = normalize(devices);
 		let removes = p.devices.iter().any(|e| !devices.contains(e));
@@ -373,9 +267,56 @@ impl Sim {
 			signed_with: key,
 			devices,
 			recovers: None,
-			root_basis: removes.then_some(0),
-			nonce: self.next_nonce(),
+			repairs: None,
+			root_basis: removes.then_some(basis),
+			aad: p.number + 1,
+			nonce,
 		}
+	}
+
+	/// A root by `author` signed with `key` citing `cites`, on the root head.
+	fn make_root(&mut self, author: DeviceId, key: KeyId, cites: Hash) -> Root {
+		let nonce = self.next_nonce();
+		let prior = self.world.root_head;
+		Root {
+			number: prior
+				.map(|p| self.world.root(p).unwrap().number + 1)
+				.unwrap_or(1),
+			prior,
+			author,
+			signed_with: key,
+			cites,
+			cites_number: self.world.get(cites).unwrap().number,
+			supersedes: None,
+			nonce,
+		}
+	}
+
+	/// Cross-head ordering: an honest writer cites its list commit at once.
+	fn honest_root(&mut self, w: DeviceId, cites: Hash) {
+		if self.world.hosted && !self.world.committed.contains_key(&cites) {
+			return;
+		}
+		let mut r = self.make_root(w, Entry::fresh(w).sign, cites);
+		// The writer verifies the head first and repairs over one it rejects.
+		if let Some(head) = r.prior {
+			let judge = self.judge();
+			let fs = ForkState::compute(&judge);
+			match root_accepted(&judge, &fs, head) {
+				None => return,
+				Some(false) => r.supersedes = Some(head),
+				Some(true) => {}
+			}
+		}
+		let h = self.world.insert_root(r, true);
+		self.world.root_head = Some(h);
+	}
+
+	/// Revoke-first: a hosted registration is revoked before the removal commits.
+	fn revoke(&mut self, gone: &Entry) {
+		self.revoke_tokens(vec![gone.id]);
+		self.honest.remove(&gone.id);
+		self.attacker.insert(gone.sign);
 	}
 
 	pub fn apply(&mut self, op: &Op) {
@@ -392,7 +333,9 @@ impl Sim {
 				let mut devices = self.world.get(base).unwrap().devices.clone();
 				devices.push(Entry::fresh(id));
 				let v = self.child(base, w, Entry::fresh(w).sign, devices);
-				let h = self.world.insert(v, true, true);
+				// A stale write loses the hosted race and stays an uncommitted copy.
+				let commit = *at == 0 || !self.world.hosted;
+				let h = self.publish(v, true, commit);
 				self.log
 					.push(format!("{op}: honest {w} adds {id}: {}", self.describe(h)));
 			}
@@ -415,11 +358,13 @@ impl Sim {
 					.copied()
 					.filter(|e| e.id != gone.id)
 					.collect();
+				self.revoke(&gone);
 				let v = self.child(base, w, Entry::fresh(w).sign, devices);
-				let h = self.world.insert(v, true, true);
-				// A removed device is treated as stolen: its key now signs for the attacker.
-				self.honest.remove(&gone.id);
-				self.attacker.insert(gone.sign);
+				let commit = *at == 0 || !self.world.hosted;
+				let h = self.publish(v, true, commit);
+				if commit && *at == 0 {
+					self.honest_root(w, h);
+				}
 				self.log.push(format!(
 					"{op}: honest {w} removes {}: {}",
 					gone.id,
@@ -440,11 +385,72 @@ impl Sim {
 				};
 				self.resolve_step(w, *pref, Some(op));
 			}
+			Op::HonestRoot { w } => {
+				let Some(w) = self.honest_writer(*w) else {
+					return;
+				};
+				let Some(base) = self.honest_base(w, 0) else {
+					return;
+				};
+				self.honest_root(w, base);
+				self.log
+					.push(format!("{op}: honest {w} roots {}", Self::short(base)));
+			}
+			Op::HostileRoot { k, c } => self.hostile_root(op, *k, *c),
+			Op::Garbage { aid } => {
+				if self.world.hosted && !self.attacker_has_live_token() {
+					return;
+				}
+				let held: Vec<Hash> = self.world.objects.keys().copied().collect();
+				let target = (*aid > 0).then(|| held[(*aid as usize - 1) % held.len()]);
+				let n = self.next_nonce();
+				let h = self.world.insert_garbage(n, target);
+				self.world.list_head = Some(h);
+				self.log
+					.push(format!("{op}: garbage head {}", Self::short(h)));
+			}
+			Op::Fault { k, p, kind } => self.fault(op, *k, *p, *kind),
+			Op::HostileRepair { k, p, t } => self.hostile_repair(op, *k, *p, *t),
+			Op::Repair { w } => {
+				let Some(w) = self.honest_writer(*w) else {
+					return;
+				};
+				self.honest_repair(w, Some(op));
+			}
+			Op::Serve { i } => {
+				if self.world.hosted {
+					return;
+				}
+				let held: Vec<Hash> = self.world.versions().map(|(h, _)| h).collect();
+				if held.is_empty() {
+					return;
+				}
+				let h = held[*i as usize % held.len()];
+				self.world.sighted.insert(h);
+				self.world.list_head = Some(h);
+				self.log
+					.push(format!("{op}: backend serves {}", self.describe(h)));
+			}
 		}
 	}
 
-	fn hostile(&mut self, op: &Op, k: u8, p: u8, copies: &[u8], fresh: u8, drops: &[u8]) {
-		let judge = Judge::new(&self.world, self.rules);
+	fn attacker_has_live_token(&self) -> bool {
+		let judge = self.judge();
+		let fs = ForkState::compute(&judge);
+		fs.citable.iter().any(|h| {
+			self.world
+				.get(*h)
+				.unwrap()
+				.devices
+				.iter()
+				.any(|e| self.attacker.contains(&e.sign) && self.token_live(e.id))
+		})
+	}
+
+	/// Cited versions listing an attacker-held key, with that entry, in a
+	/// stable order. `pick` chooses one.
+	fn attacker_base(&self, k: u8, p: u8) -> Option<(Hash, Entry)> {
+		let judge = self.judge();
 		let fs = ForkState::compute(&judge);
 		let mut bases: Vec<(Hash, Entry)> = Vec::new();
 		for &h in &fs.citable {
@@ -455,22 +461,25 @@ impl Sim {
 			}
 		}
 		if bases.is_empty() {
-			return;
+			return None;
 		}
 		bases.sort_by_key(|(h, e)| (self.world.get(*h).unwrap().number, *h, *e));
-		let (base, signer) = bases[(p as usize + k as usize * 7) % bases.len()];
+		Some(bases[(p as usize + k as usize * 7) % bases.len()])
+	}
+
+	fn hostile(&mut self, op: &Op, k: u8, p: u8, copies: &[u8], fresh: u8, drops: &[u8]) {
+		let Some((base, signer)) = self.attacker_base(k, p) else {
+			return;
+		};
 		let parent = self.world.get(base).unwrap().clone();
-		let removed = judge.line_removed(base);
-		drop(judge);
-		let mut known: Vec<Entry> = self
+		let removed = self.judge().line_removed(base);
+		let known: Vec<Entry> = self
 			.world
-			.objects
-			.values()
-			.flat_map(|v| v.devices.iter().copied())
+			.versions()
+			.flat_map(|(_, v)| v.devices.iter().copied())
 			.collect::<BTreeSet<_>>()
 			.into_iter()
 			.collect();
-		known.sort();
 		let mut devices = parent.devices.clone();
 		for &d in drops {
 			let others: Vec<Entry> = devices.iter().copied().filter(|e| *e != signer).collect();
@@ -498,7 +507,8 @@ impl Sim {
 			devices.push(Entry::fresh(id));
 		}
 		let v = self.child(base, signer.id, signer.sign, devices);
-		let h = self.world.insert(v, true, false);
+		let commit = self.attacker_commits_as(signer.id);
+		let h = self.publish(v, false, commit);
 		self.log.push(format!(
 			"{op}: attacker signs as {}: {}",
 			signer.id,
@@ -506,13 +516,174 @@ impl Sim {
 		));
 	}
 
+	fn fault(&mut self, op: &Op, k: u8, p: u8, kind: u8) {
+		let Some((base, signer)) = self.attacker_base(k, p) else {
+			return;
+		};
+		let parent = self.world.get(base).unwrap().clone();
+		let mut v = self.child(base, signer.id, signer.sign, parent.devices.clone());
+		let other = parent.devices.iter().find(|e| e.id != signer.id).copied();
+		match kind % 4 {
+			0 => v.number += 1,
+			1 => match other {
+				Some(o) => {
+					for e in v.devices.iter_mut().filter(|e| e.id == o.id) {
+						e.sign = signer.sign + 500;
+					}
+				}
+				None => v.number += 1,
+			},
+			2 => v.aad += 1,
+			_ => match other {
+				Some(o) => v.author = o.id,
+				None => v.number += 1,
+			},
+		}
+		let commit = self.attacker_commits_as(signer.id);
+		let h = self.publish(v, false, commit);
+		self.log.push(format!(
+			"{op}: attacker faults as {}: {}",
+			signer.id,
+			self.describe(h)
+		));
+	}
+
+	/// A repair built to the rules over `target`. A target that is a valid
+	/// child is attributed to its author anyway, which is the eviction a
+	/// hostile repair would try.
+	fn build_repair(&mut self, v: Hash, target: Hash, signer: Entry) -> Option<Version> {
+		let judge = self.judge();
+		let cat = judge.repair_category(v, target);
+		drop(judge);
+		if cat == RepairTarget::Pending {
+			return None;
+		}
+		let vv = self.world.get(v)?.clone();
+		let first = cat != RepairTarget::NotAChild;
+		let attributed = if first {
+			let key = self.world.get(target)?.signed_with;
+			vv.devices.iter().find(|e| e.sign == key).map(|e| e.id)
+		} else {
+			None
+		};
+		if attributed == Some(signer.id) {
+			return None;
+		}
+		let n_pos = if first { vv.number + 1 } else { vv.number };
+		let basis = self.basis();
+		Some(Version {
+			number: vv.number.max(n_pos) + 1,
+			parent: Some(v),
+			author: signer.id,
+			signed_with: signer.sign,
+			devices: vv
+				.devices
+				.iter()
+				.filter(|e| Some(e.id) != attributed)
+				.copied()
+				.collect(),
+			recovers: None,
+			repairs: Some(target),
+			root_basis: attributed.map(|_| basis),
+			aad: vv.number + 1,
+			nonce: self.next_nonce(),
+		})
+	}
+
+	fn hostile_repair(&mut self, op: &Op, k: u8, p: u8, t: u8) {
+		let Some((base, signer)) = self.attacker_base(k, p) else {
+			return;
+		};
+		let held: Vec<Hash> = self.world.objects.keys().copied().collect();
+		let target = held[t as usize % held.len()];
+		if target == base || self.world.root(target).is_some() {
+			return;
+		}
+		let Some(r) = self.build_repair(base, target, signer) else {
+			return;
+		};
+		let commit = self.attacker_commits_as(signer.id);
+		let h = self.publish(r, false, commit);
+		self.log.push(format!(
+			"{op}: attacker repairs as {}: {}",
+			signer.id,
+			self.describe(h)
+		));
+	}
+
+	/// The writer path for a head with no valid verdict: a repair on the
+	/// version the writer reads under, case A when the fault is attributable.
+	fn honest_repair(&mut self, w: DeviceId, op: Option<&Op>) -> bool {
+		let judge = self.judge();
+		let fs = ForkState::compute(&judge);
+		let (Some(cur), Some(head)) = (fs.current(), self.world.list_head) else {
+			return false;
+		};
+		if judge.is_valid(head) || head == cur {
+			return false;
+		}
+		if self.world.get(cur).unwrap().entry(w) != Some(&Entry::fresh(w)) {
+			return false;
+		}
+		drop(judge);
+		let Some(r) = self.build_repair(cur, head, Entry::fresh(w)) else {
+			return false;
+		};
+		let gone: Vec<DeviceId> = self
+			.world
+			.get(cur)
+			.unwrap()
+			.devices
+			.iter()
+			.filter(|e| !r.devices.contains(e))
+			.map(|e| e.id)
+			.collect();
+		self.revoke_tokens(gone);
+		let h = self.publish(r, true, true);
+		self.honest_root(w, h);
+		let tag = op.map(|o| o.to_string()).unwrap_or_else(|| "settle".into());
+		self.log
+			.push(format!("{tag}: honest {w} repairs: {}", self.describe(h)));
+		if let Verdict::Fault(why) = self.judge().verdict(h) {
+			self.violations.push(Violation {
+				kind: Kind::HonestRecoveryInvalid,
+				step: self.log.len(),
+				detail: format!("repair {} is a chain fault: {why}", Self::short(h)),
+			});
+		}
+		true
+	}
+
+	fn hostile_root(&mut self, op: &Op, k: u8, c: u8) {
+		let Some((cites, signer)) = self.attacker_base(k, c) else {
+			return;
+		};
+		if self.world.hosted
+			&& (!self.attacker_commits_as(signer.id) || !self.world.committed.contains_key(&cites))
+		{
+			return;
+		}
+		let r = self.make_root(signer.id, signer.sign, cites);
+		let number = r.number;
+		let h = self.world.insert_root(r, false);
+		self.world.root_head = Some(h);
+		self.log.push(format!(
+			"{op}: attacker root {number} as {} citing {}",
+			signer.id,
+			Self::short(cites)
+		));
+	}
+
 	fn build_recovery(&mut self, a: Hash, b: Hash, t: Hash, signer: Entry) -> Option<Version> {
-		let judge = Judge::new(&self.world, self.rules);
+		let judge = self.judge();
 		let shape = judge.shape(a, b, t)?;
+		drop(judge);
 		let vt = self.world.get(t)?;
 		let number = self.world.get(a)?.number.max(self.world.get(b)?.number) + 1;
 		let removes = shape.devices.len() < vt.devices.len();
+		let aad = vt.number + 1;
 		let (lo, hi) = if a < b { (a, b) } else { (b, a) };
+		let basis = self.basis();
 		Some(Version {
 			number,
 			parent: Some(t),
@@ -520,7 +691,9 @@ impl Sim {
 			signed_with: signer.sign,
 			devices: shape.devices,
 			recovers: Some([lo, hi]),
-			root_basis: removes.then_some(0),
+			repairs: None,
+			root_basis: removes.then_some(basis),
+			aad,
 			nonce: self.next_nonce(),
 		})
 	}
@@ -536,7 +709,7 @@ impl Sim {
 	}
 
 	fn hostile_recover(&mut self, op: &Op, k: u8, pair: u8, pick: u8) {
-		let judge = Judge::new(&self.world, self.rules);
+		let judge = self.judge();
 		let fs = ForkState::compute(&judge);
 		let pairs = fs.pairs(&judge);
 		drop(judge);
@@ -562,7 +735,8 @@ impl Sim {
 		let Some(r) = self.build_recovery(a, b, t, signer) else {
 			return;
 		};
-		let h = self.world.insert(r, true, false);
+		let commit = self.attacker_commits_as(signer.id);
+		let h = self.publish(r, false, commit);
 		self.log.push(format!(
 			"{op}: attacker recovers as {}: {}",
 			signer.id,
@@ -574,7 +748,7 @@ impl Sim {
 	/// preferred tip as parent when it is in the pair, else the lower hash.
 	/// Returns whether a recovery was committed.
 	fn resolve_step(&mut self, w: DeviceId, pref: u8, op: Option<&Op>) -> bool {
-		let judge = Judge::new(&self.world, self.rules);
+		let judge = self.judge();
 		let fs = ForkState::compute(&judge);
 		let pairs = fs.pairs(&judge);
 		drop(judge);
@@ -601,12 +775,21 @@ impl Sim {
 		let Some(r) = self.build_recovery(a, b, t, me) else {
 			return false;
 		};
-		let h = self.world.insert(r, true, true);
+		let gone: Vec<DeviceId> = self
+			.world
+			.get(t)
+			.unwrap()
+			.devices
+			.iter()
+			.filter(|e| !r.devices.contains(e))
+			.map(|e| e.id)
+			.collect();
+		self.revoke_tokens(gone);
+		let h = self.publish(r, true, true);
 		let tag = op.map(|o| o.to_string()).unwrap_or_else(|| "settle".into());
 		self.log
 			.push(format!("{tag}: honest {w} recovers: {}", self.describe(h)));
-		let judge = Judge::new(&self.world, self.rules);
-		if let Verdict::Fault(why) = judge.verdict(h) {
+		if let Verdict::Fault(why) = self.judge().verdict(h) {
 			self.violations.push(Violation {
 				kind: Kind::HonestRecoveryInvalid,
 				step: self.log.len(),
@@ -630,11 +813,20 @@ impl Sim {
 				});
 			}
 		}
-		let hashes: Vec<Hash> = self.world.objects.keys().copied().collect();
+		let hashes: Vec<Hash> = self.world.versions().map(|(h, _)| h).collect();
 		for h in hashes {
 			self.verdicts.insert(h, judge.verdict(h));
 		}
 		if let Some(cur) = fs.current() {
+			for (h, r) in self.world.roots() {
+				if r.number > self.good_root.version && root_accepted(&judge, &fs, h) == Some(true)
+				{
+					self.good_root = RootBasis {
+						version: r.number,
+						hash: h,
+					};
+				}
+			}
 			let hit = lists_any(&self.world, cur, &self.ever_revoked.0, &self.ever_revoked.1);
 			if !hit.is_empty() {
 				self.violations.push(Violation {
@@ -653,18 +845,22 @@ impl Sim {
 		}
 	}
 
-	/// The attacker loses write access; honest writers resolve until the drive
-	/// is unforked or nobody honest can sign.
+	/// The attacker loses write access; honest writers repair and resolve
+	/// until the drive is usable or nobody honest can act.
 	pub fn settle(&mut self, step: usize) -> Settled {
 		let start = self.clone();
-		// With the attacker silenced, each valid recovery replaces two tips by
-		// one; stop when a round makes no progress.
 		loop {
-			let tips = self.state().tips.len();
-			if tips <= 1 {
-				return Settled::Unforked;
-			}
+			let fs = self.state();
+			let tips = fs.tips.len();
 			let writers: Vec<DeviceId> = self.honest.iter().copied().collect();
+			if tips <= 1 {
+				let head_ok = self.head_valid(&self.judge());
+				if head_ok || !writers.iter().any(|&w| self.honest_repair(w, None)) {
+					break;
+				}
+				self.check(step);
+				continue;
+			}
 			if !writers.iter().any(|&w| self.resolve_step(w, 0, None)) {
 				break;
 			}
@@ -675,9 +871,29 @@ impl Sim {
 		}
 		let fs = self.state();
 		if !fs.forked() {
+			let listed = fs.current().is_some_and(|c| {
+				let v = self.world.get(c).unwrap();
+				self.honest
+					.iter()
+					.any(|&w| v.entry(w) == Some(&Entry::fresh(w)))
+			});
+			if listed && !self.head_valid(&self.judge()) {
+				self.violations.push(Violation {
+					kind: Kind::Wedged,
+					step,
+					detail: format!(
+						"unforked, but no honest writer can build on or repair head {}",
+						self.world.list_head.map(Self::short).unwrap_or_default()
+					),
+				});
+				return Settled::Stuck;
+			}
+			if !self.head_valid(&self.judge()) {
+				return Settled::NoHonestSigner;
+			}
 			return Settled::Unforked;
 		}
-		let judge = Judge::new(&self.world, self.rules);
+		let judge = self.judge();
 		let pairs = fs.pairs(&judge);
 		drop(judge);
 		let ready = pairs.iter().find_map(|&(a, b)| {
@@ -699,7 +915,7 @@ impl Sim {
 			});
 			return Settled::Stuck;
 		}
-		match start.escape(4) {
+		match start.escape(3) {
 			Some(path) => {
 				self.log.push(format!(
 					"dead end; this order would unfreeze: {}",
@@ -714,7 +930,7 @@ impl Sim {
 	/// Searches every honest recovery (any pair, any eligible honest signer,
 	/// either parent) up to `depth` deep for a way out of the freeze.
 	fn escape(&self, depth: usize) -> Option<Vec<String>> {
-		let judge = Judge::new(&self.world, self.rules);
+		let judge = self.judge();
 		let fs = ForkState::compute(&judge);
 		if !fs.forked() {
 			return Some(Vec::new());
@@ -735,7 +951,7 @@ impl Sim {
 					let Some(r) = next.build_recovery(a, b, t, me) else {
 						continue;
 					};
-					next.world.insert(r, true, true);
+					next.publish(r, true, true);
 					if let Some(mut rest) = next.escape(depth - 1) {
 						rest.insert(
 							0,

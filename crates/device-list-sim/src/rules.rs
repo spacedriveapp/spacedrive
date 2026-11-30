@@ -48,6 +48,14 @@ pub struct Rules {
 	/// Writer side: sign the lowest-key pair this writer is eligible for,
 	/// instead of the lowest-key pair only.
 	pub writer_first_eligible: bool,
+	/// O-13: rule 5 also counts the version's own removals, so one version
+	/// cannot remove an id and list its key under a new id. Not enumerated by
+	/// `all`; directed tests set it.
+	pub rule5_own_removals: bool,
+	/// O-10: the rule 3 high-water mark counts only cited versions, never a
+	/// version reached only while judging a rejected recovery or repair. Not
+	/// enumerated by `all`.
+	pub mark_from_citations: bool,
 }
 
 impl Rules {
@@ -57,6 +65,8 @@ impl Rules {
 		closure: ClosureRule::EitherBranch,
 		excluded_joins_line: false,
 		writer_first_eligible: false,
+		rule5_own_removals: false,
+		mark_from_citations: false,
 	};
 	/// Rev 13 with the union read as every removal on either segment.
 	pub const REV13_SEGMENT: Rules = Rules {
@@ -64,6 +74,8 @@ impl Rules {
 		closure: ClosureRule::EitherBranch,
 		excluded_joins_line: false,
 		writer_first_eligible: false,
+		rule5_own_removals: false,
+		mark_from_citations: false,
 	};
 
 	/// The smallest change found that keeps all four invariants in every run:
@@ -75,8 +87,20 @@ impl Rules {
 		closure: ClosureRule::ChosenBranch,
 		excluded_joins_line: true,
 		writer_first_eligible: true,
+		rule5_own_removals: false,
+		mark_from_citations: false,
 	};
 
+	/// The proposed rules plus the O-10 mark and the O-13 rule 5 reading.
+	pub const PROPOSED_OPEN_ITEMS: Rules = Rules {
+		rule5_own_removals: true,
+		mark_from_citations: true,
+		..Rules::PROPOSED
+	};
+
+	/// Every combination of the four enumerated switches, indexed
+	/// `union * 8 + closure * 4 + excluded_joins_line * 2 +
+	/// writer_first_eligible`, then `PROPOSED_OPEN_ITEMS` at index 24.
 	pub fn all() -> Vec<Rules> {
 		let mut out = Vec::new();
 		for union in [
@@ -92,19 +116,29 @@ impl Rules {
 							closure,
 							excluded_joins_line,
 							writer_first_eligible,
+							rule5_own_removals: false,
+							mark_from_citations: false,
 						});
 					}
 				}
 			}
 		}
+		out.push(Rules::PROPOSED_OPEN_ITEMS);
 		out
 	}
 
 	pub fn label(&self) -> String {
-		format!(
+		let mut s = format!(
 			"union={:?} closure={:?} excluded_joins_line={} writer_first_eligible={}",
 			self.union, self.closure, self.excluded_joins_line, self.writer_first_eligible
-		)
+		);
+		if self.rule5_own_removals {
+			s.push_str(" rule5_own_removals");
+		}
+		if self.mark_from_citations {
+			s.push_str(" mark_from_citations");
+		}
+		s
 	}
 }
 
@@ -114,6 +148,19 @@ pub enum Verdict {
 	Fault(&'static str),
 	/// The parent or a named tip is not held yet.
 	NoVerdict,
+}
+
+/// What a chain repair's target is, judged against the repair's parent.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RepairTarget {
+	/// Category (i): a child of the parent that is a chain fault.
+	FaultyChild,
+	/// Category (ii): anything that is not a child of the parent.
+	NotAChild,
+	/// A valid child: no repair may name it.
+	ValidChild,
+	/// The target or the parent has no verdict yet.
+	Pending,
 }
 
 /// Ids and signing keys removed on one line.
@@ -180,7 +227,9 @@ impl<'w> Judge<'w> {
 		};
 		let Some(ph) = v.parent else {
 			let ok = v.number == 1
+				&& v.aad == 1
 				&& v.recovers.is_none()
+				&& v.repairs.is_none()
 				&& v.entry(v.author).map(|e| e.sign) == Some(v.signed_with)
 				&& unique_keys(&v.devices);
 			return if ok {
@@ -197,16 +246,92 @@ impl<'w> Judge<'w> {
 			Verdict::NoVerdict => return Verdict::NoVerdict,
 			Verdict::Fault(_) => return Verdict::Fault("parent is a chain fault"),
 		}
+		if v.aad != parent.number + 1 {
+			// It opens only under a number some other held valid version gives.
+			let opens_elsewhere = self
+				.world
+				.versions()
+				.any(|(x, xv)| x != h && xv.number + 1 == v.aad && self.is_valid(x));
+			return if opens_elsewhere {
+				Verdict::Fault("rule 6(b): opened under a number its parent does not give")
+			} else {
+				Verdict::NoVerdict
+			};
+		}
+		if v.recovers.is_some() && v.repairs.is_some() {
+			return Verdict::Fault("carries both recovers and repairs");
+		}
 		if v.recovers.is_some() {
 			return self.check_recovery(h, v);
 		}
 		if parent.entry(v.author).map(|e| e.sign) != Some(v.signed_with) {
 			return Verdict::Fault("rule 1: signer not listed in parent");
 		}
+		if let Some(target) = v.repairs {
+			return self.check_repair(v, ph, parent, target);
+		}
 		if v.number != parent.number + 1 {
 			return Verdict::Fault("rule 6: number");
 		}
 		self.rule5(v, parent, &self.line_removed(ph))
+	}
+
+	/// The repair target's category against the repair's own parent `vh`.
+	pub fn repair_category(&self, vh: Hash, target: Hash) -> RepairTarget {
+		if !self.world.held(target) {
+			return RepairTarget::Pending;
+		}
+		let Some(v) = self.world.get(vh) else {
+			return RepairTarget::Pending;
+		};
+		let Some(t) = self.world.get(target) else {
+			return RepairTarget::NotAChild;
+		};
+		if t.aad != v.number + 1 || t.parent != Some(vh) {
+			return RepairTarget::NotAChild;
+		}
+		match self.verdict(target) {
+			Verdict::Valid => RepairTarget::ValidChild,
+			Verdict::Fault(_) => RepairTarget::FaultyChild,
+			Verdict::NoVerdict => RepairTarget::Pending,
+		}
+	}
+
+	fn check_repair(&self, r: &Version, vh: Hash, v: &Version, target: Hash) -> Verdict {
+		let cat = match self.repair_category(vh, target) {
+			RepairTarget::Pending => return Verdict::NoVerdict,
+			RepairTarget::ValidChild => {
+				return Verdict::Fault("repair: target is a valid child of its parent")
+			}
+			RepairTarget::FaultyChild => true,
+			RepairTarget::NotAChild => false,
+		};
+		let n_pos = if cat { v.number + 1 } else { v.number };
+		if r.number != v.number.max(n_pos) + 1 {
+			return Verdict::Fault("repair: number");
+		}
+		let attributed = if cat {
+			let key = self.world.get(target).unwrap().signed_with;
+			v.devices.iter().find(|e| e.sign == key).map(|e| e.id)
+		} else {
+			None
+		};
+		let expected: Vec<Entry> = v
+			.devices
+			.iter()
+			.filter(|e| Some(e.id) != attributed)
+			.copied()
+			.collect();
+		if r.devices != expected {
+			return Verdict::Fault("repair: removes other than the attributed device");
+		}
+		if attributed == Some(r.author) {
+			return Verdict::Fault("repair: signed by the attributed device");
+		}
+		if attributed.is_some() && r.root_basis.is_none() {
+			return Verdict::Fault("repair: case A without root_basis");
+		}
+		self.rule5(r, v, &self.line_removed(vh))
 	}
 
 	fn rule5(&self, v: &Version, parent: &Version, removed: &Removed) -> Verdict {
@@ -221,6 +346,15 @@ impl<'w> Judge<'w> {
 			}
 			if removed.keys.contains(&e.sign) {
 				return Verdict::Fault("rule 5: lists a removed signing key");
+			}
+		}
+		if self.rules.rule5_own_removals {
+			let dropped = v.dropped_from(parent);
+			if v.devices
+				.iter()
+				.any(|e| dropped.iter().any(|d| d.sign == e.sign))
+			{
+				return Verdict::Fault("rule 5: lists a key this version removes");
 			}
 		}
 		if !unique_keys(&v.devices) {

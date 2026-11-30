@@ -8,7 +8,7 @@
 //! so a shrunk scenario can be copied straight from the log.
 //!
 //! ```text
-//! dlsim replay 0 "h2m1;A0.0;R0.0.2;A1.2;A1.1;S0.1;S0.2"
+//! dlsim replay 0 "h2m1;A0.0;R0.0.2;A1.2;A1.1;S0.2;S0.2"
 //! ```
 
 use sd_device_list_sim::campaign;

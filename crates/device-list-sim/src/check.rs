@@ -4,11 +4,12 @@
 //! simulator tests. A broken invariant under the spec's own rules is a
 //! security finding. A broken claim is an open item.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 
 use crate::fork::ForkState;
 use crate::model::{DeviceId, Hash, KeyId, World};
+use crate::roots::root_accepted;
 use crate::rules::{introductions, Judge};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -19,11 +20,20 @@ pub enum Kind {
 	/// Invariant 2: the version an unforked reader reads under lists a key
 	/// that an earlier current version had revoked.
 	RevocationUndone,
+	/// Invariants 1 and 2 for roots: an unforked reader accepts a root signed
+	/// with a revoked key above the revoking version's `root_basis`.
+	RevokedRootAccepted,
 	/// Invariant 3: a verdict changed after more objects arrived.
 	VerdictSplit,
 	/// Invariant 4: the drive stayed frozen although an honest device could
 	/// have signed a recovery for some pair.
 	Wedged,
+	/// Rule 3: the high-water mark sits above the version an unforked reader
+	/// reads under, so the reader refuses that head as a rollback.
+	MarkAboveHead,
+	/// The new-incarnation reference list could be a version that lists a key
+	/// the current version revoked.
+	ReferenceRevoked,
 	/// A recovery built by an honest writer was not valid.
 	HonestRecoveryInvalid,
 	/// Rev 13 claim (Recovery item 5): a device that a signer outside X
@@ -37,7 +47,11 @@ impl Kind {
 	pub fn is_security(self) -> bool {
 		matches!(
 			self,
-			Kind::RevokedListed | Kind::RevocationUndone | Kind::VerdictSplit | Kind::Wedged
+			Kind::RevokedListed
+				| Kind::RevocationUndone
+				| Kind::RevokedRootAccepted
+				| Kind::VerdictSplit
+				| Kind::Wedged
 		)
 	}
 }
@@ -58,6 +72,16 @@ impl fmt::Display for Violation {
 /// Ids and signing keys revoked by honest removals that `y` must honor: those
 /// on `y`'s own line and those inside a segment resolved by a recovery on it.
 pub fn revoked_for(judge: &Judge, y: Hash) -> (BTreeSet<DeviceId>, BTreeSet<KeyId>) {
+	let bases = revoked_bases(judge, y);
+	(
+		bases.keys().map(|(id, _)| *id).collect(),
+		bases.keys().map(|(_, k)| *k).collect(),
+	)
+}
+
+/// As [`revoked_for`], keyed by (id, signing key), with the lowest
+/// `root_basis.version` among the honest removals of that entry.
+pub fn revoked_bases(judge: &Judge, y: Hash) -> BTreeMap<(DeviceId, KeyId), u32> {
 	let w = judge.world;
 	let mut scope: BTreeSet<Hash> = w.line(y).into_iter().collect();
 	let mut queue: Vec<Hash> = scope.iter().copied().collect();
@@ -74,21 +98,50 @@ pub fn revoked_for(judge: &Judge, y: Hash) -> (BTreeSet<DeviceId>, BTreeSet<KeyI
 			}
 		}
 	}
-	let mut ids = BTreeSet::new();
-	let mut keys = BTreeSet::new();
+	let mut out: BTreeMap<(DeviceId, KeyId), u32> = BTreeMap::new();
 	for z in scope {
 		if !w.honest.contains(&z) {
 			continue;
 		}
 		let v = w.get(z).unwrap();
+		let basis = v.root_basis.map(|b| b.version).unwrap_or(0);
 		if let Some(p) = v.parent.and_then(|p| w.get(p)) {
 			for e in v.dropped_from(p) {
-				ids.insert(e.id);
-				keys.insert(e.sign);
+				let b = out.entry((e.id, e.sign)).or_insert(basis);
+				*b = (*b).min(basis);
 			}
 		}
 	}
-	(ids, keys)
+	out
+}
+
+/// Invariant 2 for roots: an unforked reader never accepts a root signed
+/// with a key an honest device revoked, above that removal's root basis.
+pub fn check_roots(judge: &Judge, fs: &ForkState, step: usize, out: &mut Vec<Violation>) {
+	let Some(cur) = fs.current() else {
+		return;
+	};
+	let bases = revoked_bases(judge, cur);
+	for (h, r) in judge.world.roots() {
+		let Some(b) = bases
+			.iter()
+			.filter(|((_, k), _)| *k == r.signed_with)
+			.map(|(_, b)| *b)
+			.min()
+		else {
+			continue;
+		};
+		if r.number > b && root_accepted(judge, fs, h) == Some(true) {
+			out.push(Violation {
+				kind: Kind::RevokedRootAccepted,
+				step,
+				detail: format!(
+					"root {} ({:016x}) by {} accepted above root_basis {b}",
+					r.number, h, r.author
+				),
+			});
+		}
+	}
 }
 
 pub fn lists_any(
@@ -129,6 +182,79 @@ pub fn check_state(judge: &Judge, fs: &ForkState, step: usize, out: &mut Vec<Vio
 		}
 		check_claims(judge, y, step, out);
 	}
+	check_roots(judge, fs, step, out);
+	if let Some(cur) = fs.current() {
+		let m = mark(judge, fs);
+		let n = w.get(cur).unwrap().number;
+		if m > n {
+			out.push(Violation {
+				kind: Kind::MarkAboveHead,
+				step,
+				detail: format!("mark {m} above the current version {n} ({cur:016x})"),
+			});
+		}
+		let (ids, keys) = revoked_for(judge, cur);
+		for r in reference(judge, fs) {
+			let hit = lists_any(w, r, &ids, &keys);
+			if !hit.is_empty() {
+				out.push(Violation {
+					kind: Kind::ReferenceRevoked,
+					step,
+					detail: format!("reference candidate {r:016x} lists revoked {hit:?}"),
+				});
+			}
+		}
+	}
+}
+
+/// The valid versions the reader has verified: cited ones under O-10,
+/// otherwise every version reached from a head, a root or a rejected
+/// recovery's or repair's references.
+pub fn verified(judge: &Judge, fs: &ForkState) -> BTreeSet<Hash> {
+	let w = judge.world;
+	if judge.rules.mark_from_citations {
+		return fs.citable.clone();
+	}
+	let mut stack: Vec<Hash> = w.sighted.iter().copied().chain(w.list_head).collect();
+	stack.extend(w.roots().map(|(_, r)| r.cites));
+	let mut seen = BTreeSet::new();
+	let mut out = BTreeSet::new();
+	while let Some(h) = stack.pop() {
+		if !seen.insert(h) {
+			continue;
+		}
+		let Some(v) = w.get(h) else { continue };
+		if judge.is_valid(h) {
+			out.insert(h);
+		}
+		stack.extend(v.parent);
+		stack.extend(v.recovers.into_iter().flatten());
+		stack.extend(v.repairs);
+	}
+	out
+}
+
+/// The new-incarnation reference list candidates: every verified version at
+/// the highest number. Rev 13 does not say which wins a tie.
+pub fn reference(judge: &Judge, fs: &ForkState) -> Vec<Hash> {
+	let w = judge.world;
+	let set = verified(judge, fs);
+	let top = mark(judge, fs);
+	set.into_iter()
+		.filter(|h| w.get(*h).map(|v| v.number) == Some(top))
+		.collect()
+}
+
+/// The rule 3 high-water mark: the highest number the reader has verified.
+/// Read word for word, rev 13 counts the tips of a recovery or the target of
+/// a repair it rejected; under O-10 only cited versions count.
+pub fn mark(judge: &Judge, fs: &ForkState) -> u32 {
+	let w = judge.world;
+	verified(judge, fs)
+		.iter()
+		.filter_map(|h| w.get(*h).map(|v| v.number))
+		.max()
+		.unwrap_or(0)
 }
 
 fn check_claims(judge: &Judge, r: Hash, step: usize, out: &mut Vec<Violation>) {

@@ -1,10 +1,26 @@
 //! # Device list objects
 //!
-//! A symbolic model of signed device list versions. Keys are small integers and
-//! a signature is the id of the key that made it, so the simulator can let a
-//! hostile party sign with any key it holds without real cryptography. Hashes
-//! are stable FNV-1a digests of a canonical encoding, which keeps every seed
-//! replayable across runs and machines.
+//! A symbolic model of the objects a drive's backend holds: signed device list
+//! versions, signed root records, and garbage that opens as nothing. Keys are
+//! small integers and a signature is the id of the key that made it, so the
+//! simulator can let a hostile party sign with any key it holds without real
+//! cryptography. Hashes are stable digests of a canonical encoding, which
+//! keeps every seed replayable across runs and machines.
+//!
+//! A device list version records the number it was encrypted under (`aad`).
+//! A reader opens an object only under a number its held versions give, so a
+//! version encrypted under the wrong number does not open from that position.
+//! The declared parent name a bucket stores beside an object (or a hosted
+//! backend keeps as a declared reference) is outside the hashed bytes and can
+//! be rewritten, so it lives in `World::aids`, not in the object.
+//!
+//! ```rust
+//! use sd_device_list_sim::model::{Entry, World};
+//! use sd_device_list_sim::Builder;
+//!
+//! let (b, v1) = Builder::new(&[0, 1]);
+//! assert_eq!(b.world.get(v1).unwrap().entry(1), Some(&Entry::fresh(1)));
+//! ```
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -31,6 +47,21 @@ impl Entry {
 	}
 }
 
+/// The root position a removing version was signed against.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct RootBasis {
+	pub version: u32,
+	pub hash: Hash,
+}
+
+impl RootBasis {
+	/// The basis of a drive that has no root yet.
+	pub const EMPTY: RootBasis = RootBasis {
+		version: 0,
+		hash: 0,
+	};
+}
+
 /// One device list version as a reader sees it after it opens.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Version {
@@ -42,7 +73,11 @@ pub struct Version {
 	/// Sorted by id, one entry per id.
 	pub devices: Vec<Entry>,
 	pub recovers: Option<[Hash; 2]>,
-	pub root_basis: Option<u32>,
+	pub repairs: Option<Hash>,
+	pub root_basis: Option<RootBasis>,
+	/// The number the object is encrypted under: its parent's number + 1 for
+	/// every honest writer, whatever the signed number.
+	pub aad: u32,
 	/// Stands in for `created_at`, so two writers never mint the same bytes.
 	pub nonce: u32,
 }
@@ -50,9 +85,9 @@ pub struct Version {
 impl Version {
 	pub fn hash(&self) -> Hash {
 		let mut h = Fnv::new();
+		h.u32(1);
 		h.u32(self.number);
-		h.u64(self.parent.unwrap_or(0));
-		h.u32(self.parent.is_some() as u32);
+		h.opt(self.parent);
 		h.u32(self.author);
 		h.u32(self.signed_with);
 		h.u32(self.devices.len() as u32);
@@ -69,7 +104,16 @@ impl Version {
 			}
 			None => h.u32(0),
 		}
-		h.u32(self.root_basis.map(|b| b + 1).unwrap_or(0));
+		h.opt(self.repairs);
+		match self.root_basis {
+			Some(b) => {
+				h.u32(1);
+				h.u32(b.version);
+				h.u64(b.hash);
+			}
+			None => h.u32(0),
+		}
+		h.u32(self.aad);
 		h.u32(self.nonce);
 		mix(h.finish())
 	}
@@ -95,6 +139,60 @@ impl Version {
 	}
 }
 
+/// A signed root record, reduced to the fields the device list rules read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Root {
+	pub number: u32,
+	pub prior: Option<Hash>,
+	pub author: DeviceId,
+	pub signed_with: KeyId,
+	/// `device_list_hash` and `device_list_version`.
+	pub cites: Hash,
+	pub cites_number: u32,
+	pub supersedes: Option<Hash>,
+	pub nonce: u32,
+}
+
+impl Root {
+	pub fn hash(&self) -> Hash {
+		let mut h = Fnv::new();
+		h.u32(2);
+		h.u32(self.number);
+		h.opt(self.prior);
+		h.u32(self.author);
+		h.u32(self.signed_with);
+		h.u64(self.cites);
+		h.u32(self.cites_number);
+		h.opt(self.supersedes);
+		h.u32(self.nonce);
+		mix(h.finish())
+	}
+}
+
+/// Anything stored under a name.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Obj {
+	List(Version),
+	Root(Root),
+	/// Bytes that open as nothing under any key or number.
+	Garbage(u32),
+}
+
+impl Obj {
+	pub fn hash(&self) -> Hash {
+		match self {
+			Obj::List(v) => v.hash(),
+			Obj::Root(r) => r.hash(),
+			Obj::Garbage(n) => {
+				let mut h = Fnv::new();
+				h.u32(3);
+				h.u32(*n);
+				mix(h.finish())
+			}
+		}
+	}
+}
+
 /// Sorts and dedups entries by id, keeping the first of each id.
 pub fn normalize(mut devices: Vec<Entry>) -> Vec<Entry> {
 	devices.sort();
@@ -102,37 +200,116 @@ pub fn normalize(mut devices: Vec<Entry>) -> Vec<Entry> {
 	devices
 }
 
-/// Everything the backend holds, and which objects have been cited.
+/// Everything the backend holds and every citation input a reader records.
 ///
-/// The simulator treats every stored object as held by every honest reader.
-/// `cited` marks objects that were a head or were named by a root, which is
-/// what makes a valid object a fork participant.
+/// The simulator treats every stored object as held by every honest reader
+/// unless a walk engine says otherwise. `sighted` holds head sightings
+/// (citation input 1). Roots in `objects` supply root citations, and on a
+/// hosted backend `committed` holds the head number of every copy that was
+/// ever committed to a head.
 #[derive(Clone, Debug, Default)]
 pub struct World {
-	pub objects: BTreeMap<Hash, Version>,
-	pub cited: BTreeSet<Hash>,
+	pub objects: BTreeMap<Hash, Obj>,
+	/// The declared parent name kept beside an object (bucket `parent` aid,
+	/// hosted declared reference). Never evidence.
+	pub aids: BTreeMap<Hash, Hash>,
+	pub sighted: BTreeSet<Hash>,
+	pub hosted: bool,
+	pub committed: BTreeMap<Hash, u32>,
 	/// Objects an honest device signed, for the invariant checks only.
 	pub honest: BTreeSet<Hash>,
+	pub list_head: Option<Hash>,
+	pub root_head: Option<Hash>,
+	/// Backend creation time of each object, in hours, for garbage collection.
+	pub created: BTreeMap<Hash, u64>,
+	pub clock: u64,
 }
 
 impl World {
-	pub fn insert(&mut self, v: Version, cited: bool, honest: bool) -> Hash {
+	/// Stores a device list version. `sighted` records it as a head sighting.
+	pub fn insert(&mut self, v: Version, sighted: bool, honest: bool) -> Hash {
 		let h = v.hash();
-		self.objects.insert(h, v);
-		if cited {
-			self.cited.insert(h);
+		if let Some(p) = v.parent {
+			self.aids.entry(h).or_insert(p);
 		}
-		if honest {
-			self.honest.insert(h);
+		self.put(h, Obj::List(v), honest);
+		if sighted {
+			self.sighted.insert(h);
 		}
 		h
 	}
 
-	pub fn get(&self, h: Hash) -> Option<&Version> {
-		self.objects.get(&h)
+	pub fn insert_root(&mut self, r: Root, honest: bool) -> Hash {
+		let h = r.hash();
+		if let Some(p) = r.prior {
+			self.aids.entry(h).or_insert(p);
+		}
+		self.put(h, Obj::Root(r), honest);
+		h
 	}
 
-	/// `h` and its ancestors, nearest first, as far as they are held.
+	pub fn insert_garbage(&mut self, nonce: u32, aid: Option<Hash>) -> Hash {
+		let o = Obj::Garbage(nonce);
+		let h = o.hash();
+		if let Some(a) = aid {
+			self.aids.insert(h, a);
+		}
+		self.put(h, o, false);
+		h
+	}
+
+	fn put(&mut self, h: Hash, o: Obj, honest: bool) {
+		self.objects.insert(h, o);
+		self.created.entry(h).or_insert(self.clock);
+		if honest {
+			self.honest.insert(h);
+		}
+	}
+
+	/// Commits `h` as the device list head. On a hosted backend the copy gets
+	/// the next head number.
+	pub fn commit_list(&mut self, h: Hash) {
+		self.list_head = Some(h);
+		if self.hosted {
+			let n = self.committed.len() as u32 + 1;
+			self.committed.entry(h).or_insert(n);
+		}
+	}
+
+	pub fn held(&self, h: Hash) -> bool {
+		self.objects.contains_key(&h)
+	}
+
+	pub fn get(&self, h: Hash) -> Option<&Version> {
+		match self.objects.get(&h) {
+			Some(Obj::List(v)) => Some(v),
+			_ => None,
+		}
+	}
+
+	pub fn root(&self, h: Hash) -> Option<&Root> {
+		match self.objects.get(&h) {
+			Some(Obj::Root(r)) => Some(r),
+			_ => None,
+		}
+	}
+
+	pub fn versions(&self) -> impl Iterator<Item = (Hash, &Version)> {
+		self.objects.iter().filter_map(|(h, o)| match o {
+			Obj::List(v) => Some((*h, v)),
+			_ => None,
+		})
+	}
+
+	pub fn roots(&self) -> impl Iterator<Item = (Hash, &Root)> {
+		self.objects.iter().filter_map(|(h, o)| match o {
+			Obj::Root(r) => Some((*h, r)),
+			_ => None,
+		})
+	}
+
+	/// `h` and its ancestors by signed `parent_hash`, nearest first, as far as
+	/// they are held.
 	pub fn line(&self, h: Hash) -> Vec<Hash> {
 		let mut out = Vec::new();
 		let mut cur = Some(h);
@@ -193,6 +370,16 @@ impl Fnv {
 	pub fn u64(&mut self, v: u64) {
 		for b in v.to_be_bytes() {
 			self.byte(b);
+		}
+	}
+
+	fn opt(&mut self, v: Option<u64>) {
+		match v {
+			Some(x) => {
+				self.u32(1);
+				self.u64(x);
+			}
+			None => self.u32(0),
 		}
 	}
 
