@@ -1,5 +1,6 @@
-//! `sd space`: create, list, show, update and delete spaces, and read and
-//! restore the versions of a space that keeps them.
+//! `sd space`: create, list, show, update and delete spaces, read and
+//! restore the versions of a space that keeps them, and copy outside files
+//! into a space with a record of where they came from.
 
 use std::path::PathBuf;
 
@@ -11,13 +12,15 @@ use uuid::Uuid;
 use sd_core::{
 	domain::{Space, SpaceKind},
 	ops::spaces::{
-		SpaceCreateInput, SpaceCreateOutput, SpaceDeleteInput, SpaceDeleteOutput, SpaceExportInput,
-		SpaceExportOutput, SpaceGetQueryInput, SpaceGetQueryOutput, SpaceHistoryInput,
-		SpaceHistoryOutput, SpaceHistoryPurgeInput, SpaceHistoryPurgeOutput, SpaceImportInput,
-		SpaceImportOutput, SpaceRestoreInput, SpaceRestoreOutput, SpaceSnapshot,
-		SpaceSnapshotCreateInput, SpaceSnapshotCreateOutput, SpaceSnapshotDeleteInput,
-		SpaceSnapshotDeleteOutput, SpaceSnapshotListInput, SpaceSnapshotListOutput,
-		SpaceUpdateInput, SpaceUpdateOutput, SpacesListQueryInput, SpacesListQueryOutput,
+		CopyInConflict, SpaceCopyInInput, SpaceCopyInOutput, SpaceCreateInput, SpaceCreateOutput,
+		SpaceDeleteInput, SpaceDeleteOutput, SpaceExportInput, SpaceExportOutput,
+		SpaceGetQueryInput, SpaceGetQueryOutput, SpaceHistoryInput, SpaceHistoryOutput,
+		SpaceHistoryPurgeInput, SpaceHistoryPurgeOutput, SpaceImportInput, SpaceImportOutput,
+		SpaceProvenanceInput, SpaceProvenanceOutput, SpaceRestoreInput, SpaceRestoreOutput,
+		SpaceSnapshot, SpaceSnapshotCreateInput, SpaceSnapshotCreateOutput,
+		SpaceSnapshotDeleteInput, SpaceSnapshotDeleteOutput, SpaceSnapshotListInput,
+		SpaceSnapshotListOutput, SpaceUpdateInput, SpaceUpdateOutput, SpacesListQueryInput,
+		SpacesListQueryOutput,
 	},
 };
 
@@ -45,6 +48,10 @@ pub enum SpaceCmd {
 	History(SpaceHistoryArgs),
 	/// Write an earlier version, or a snapshot, back into the space
 	Restore(SpaceRestoreArgs),
+	/// Copy a file from outside the space into it, keeping where it came from
+	CopyIn(SpaceCopyInArgs),
+	/// List where the files copied into a space came from
+	Provenance(SpaceProvenanceArgs),
 	/// Name, list and remove snapshots of a space
 	#[command(subcommand)]
 	Snapshot(SnapshotCmd),
@@ -101,6 +108,35 @@ pub struct SpaceRestoreArgs {
 	/// folder to restore. Relative to the space root
 	#[arg(long)]
 	pub path: Option<String>,
+}
+
+#[derive(Args, Debug)]
+pub struct SpaceCopyInArgs {
+	pub id: Uuid,
+	/// The file to copy; it stays where it is, unchanged
+	pub source: PathBuf,
+	/// Where to put the copy, relative to the space root; inbox/<name> by default
+	#[arg(long)]
+	pub dest: Option<String>,
+	/// Refuse instead of landing beside a file already at the destination
+	#[arg(long)]
+	pub fail_on_conflict: bool,
+	/// Copy the file a symbolic link points to
+	#[arg(long)]
+	pub follow_symlink: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SpaceProvenanceArgs {
+	pub id: Uuid,
+	/// Only copies now at this file or inside this folder, relative to the space root
+	#[arg(long)]
+	pub path: Option<String>,
+	/// Only copies of these bytes, BLAKE3 hex
+	#[arg(long)]
+	pub hash: Option<String>,
+	#[arg(long, default_value_t = 50)]
+	pub limit: u32,
 }
 
 #[derive(Subcommand, Debug)]
@@ -278,6 +314,64 @@ pub async fn run(ctx: &Context, cmd: SpaceCmd) -> Result<()> {
 				}
 				println!("{table}");
 				println!("Versions are kept {} days unless a snapshot pins them. A change overwritten before Spacedrive read it has no version.", o.retention_days);
+			});
+		}
+		SpaceCmd::CopyIn(args) => {
+			let input = SpaceCopyInInput {
+				id: args.id,
+				source: std::path::absolute(&args.source)?,
+				dest: args.dest,
+				on_conflict: Some(if args.fail_on_conflict {
+					CopyInConflict::Fail
+				} else {
+					CopyInConflict::Rename
+				}),
+				follow_symlink: args.follow_symlink,
+				actor: None,
+			};
+			let out: SpaceCopyInOutput = execute_action!(ctx, input);
+			print_output!(ctx, &out, |o: &SpaceCopyInOutput| {
+				let undo = o
+					.undo
+					.map(|id| format!(" (undo with sd file undo {id})"))
+					.unwrap_or_default();
+				if o.conflict {
+					println!("Copied in beside an existing file as {}{undo}", o.path);
+				} else {
+					println!("Copied in as {}{undo}", o.path);
+				}
+			});
+		}
+		SpaceCmd::Provenance(args) => {
+			let input = SpaceProvenanceInput {
+				id: args.id,
+				path: args.path,
+				content_hash: args.hash,
+				limit: Some(args.limit),
+			};
+			let out: SpaceProvenanceOutput = execute_query!(ctx, input);
+			print_output!(ctx, &out, |o: &SpaceProvenanceOutput| {
+				if o.copies.is_empty() {
+					println!("No files were copied into this space");
+					return;
+				}
+				let mut table = Table::new();
+				table.load_preset(UTF8_BORDERS_ONLY);
+				table.set_header(vec!["When", "Path", "Copied from", "Size", "State"]);
+				for copy in &o.copies {
+					table.add_row(vec![
+						copy.copied_at.clone(),
+						copy.path.clone(),
+						copy.from_path.clone(),
+						copy.size.to_string(),
+						copy.state.clone(),
+					]);
+				}
+				println!("{table}");
+				println!(
+					"Copies are listed for {} days, the same as the space's changes.",
+					o.retention_days
+				);
 			});
 		}
 		SpaceCmd::Restore(args) => {

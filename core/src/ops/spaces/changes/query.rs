@@ -62,7 +62,7 @@ pub struct SpaceChange {
 	pub at: String,
 	pub actor: Actor,
 	pub grant_id: Option<Uuid>,
-	/// `agent_write`, `app_op` or `watcher`.
+	/// `agent_write`, `app_op`, `watcher`, `restore` or `copy_in`.
 	pub origin: String,
 	/// `create`, `mkdir`, `modify`, `move` or `delete`.
 	pub op: String,
@@ -166,6 +166,11 @@ pub async fn page(
 			let target = row.to_path.as_deref().unwrap_or(&row.path);
 			let summary = if row.origin == events::Origin::Watcher.as_str() {
 				format!("{target} changed outside Spacedrive on {}", actor.label)
+			} else if row.origin == events::Origin::CopyIn.as_str() && row.op == "create" {
+				format!(
+					"{target} copied in from outside the space by {}",
+					actor.label
+				)
 			} else {
 				format!("{} by {}: {target}", row.op, actor.label)
 			};

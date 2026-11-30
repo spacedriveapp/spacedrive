@@ -110,7 +110,7 @@ space_event
   at
   actor_id
   grant_id?
-  origin       agent_write | app_op | watcher | replica_apply | merge | restore
+  origin       agent_write | app_op | watcher | replica_apply | merge | restore | copy_in
   op           create | modify | move | delete | mkdir | restore | snapshot | fork | merge
   path, to_path?
   before_hash?, after_hash?      # BLAKE3, the same hashes preconditions use

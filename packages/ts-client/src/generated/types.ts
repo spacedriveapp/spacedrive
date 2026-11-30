@@ -752,6 +752,19 @@ export type CopyFileStatus =
 "skipped";
 
 /**
+ * What happens when the destination is taken.
+ */
+export type CopyInConflict = 
+/**
+ * Land beside it under a conflict name and keep both.
+ */
+"rename" | 
+/**
+ * Refuse and write nothing.
+ */
+"fail";
+
+/**
  * Full metadata for a copy job, queryable via jobs.get_copy_metadata.
  */
 export type CopyJobMetadata = { 
@@ -6149,7 +6162,7 @@ export type SpaceChange = { seq: number;
  */
 at: string; actor: Actor; grant_id: string | null; 
 /**
- * `agent_write`, `app_op` or `watcher`.
+ * `agent_write`, `app_op`, `watcher`, `restore` or `copy_in`.
  */
 origin: string; 
 /**
@@ -6205,6 +6218,56 @@ export type SpaceChangesOutput = { changes: SpaceChange[];
  * history.
  */
 next: number };
+
+export type SpaceCopyInInput = { 
+/**
+ * The space to copy into.
+ */
+id: string; 
+/**
+ * The absolute path of a regular file outside the space.
+ */
+source: string; 
+/**
+ * Where to put the copy, relative to the space root and `/`-separated.
+ * Defaults to `inbox/<file name>`.
+ */
+dest?: string | null; on_conflict?: CopyInConflict | null; 
+/**
+ * Copy what a symbolic link points to. Off, a link is refused.
+ */
+follow_symlink?: boolean; 
+/**
+ * A label for who asked, stored with the provenance as given.
+ */
+actor?: string | null };
+
+export type SpaceCopyInOutput = { 
+/**
+ * Where the copy landed, relative to the space that holds it: the
+ * destination, or a conflict name beside it.
+ */
+path: string; 
+/**
+ * BLAKE3 of the copied bytes, hex.
+ */
+content_hash: string; size: number; 
+/**
+ * Whether the destination was taken and the copy got a conflict name.
+ */
+conflict: boolean; 
+/**
+ * Pass to `files.undo` to remove the copy.
+ */
+undo: string | null; 
+/**
+ * The copy's row in `spaces.provenance`.
+ */
+provenance_id: string; 
+/**
+ * The `spaces.changes` entry that recorded the copy.
+ */
+event_seq: number | null };
 
 export type SpaceCreateInput = { 
 /**
@@ -6329,6 +6392,78 @@ export type SpaceKind =
  * A folder Spacedrive created empty.
  */
 "workspace";
+
+/**
+ * One copy of an outside file into the space.
+ */
+export type SpaceProvenance = { id: string; 
+/**
+ * Where the file is now, relative to the space root. A deleted or
+ * undone copy keeps the path it last had.
+ */
+path: string; 
+/**
+ * BLAKE3 of the copied bytes, hex.
+ */
+content_hash: string; size: number; 
+/**
+ * `copy_in`.
+ */
+kind: string; 
+/**
+ * The absolute path the bytes were read from, on `from_device`.
+ */
+from_path: string; from_device: string; from_size: number; 
+/**
+ * The source's modification time when it was read, nanoseconds since
+ * the Unix epoch.
+ */
+from_modified_ns: number | null; 
+/**
+ * RFC 3339.
+ */
+copied_at: string; actor_id: string; 
+/**
+ * The label the caller gave, if any.
+ */
+actor_label: string | null; 
+/**
+ * `user` when the space's owner asked for the copy.
+ */
+consent: string; 
+/**
+ * The `spaces.changes` entry that recorded the copy, while it is kept.
+ */
+event_seq: number | null; 
+/**
+ * `kept`, `deleted` or `undone`.
+ */
+state: string };
+
+export type SpaceProvenanceInput = { id: string; 
+/**
+ * Only copies now at this path or inside this folder, relative to the
+ * space root and `/`-separated.
+ */
+path?: string | null; 
+/**
+ * Only copies of these bytes, BLAKE3 hex.
+ */
+content_hash?: string | null; 
+/**
+ * Defaults to 100, at most 500.
+ */
+limit?: number | null };
+
+export type SpaceProvenanceOutput = { 
+/**
+ * How long a row is kept, the same as the space's changes.
+ */
+retention_days: number; 
+/**
+ * Newest first.
+ */
+copies: SpaceProvenance[] };
 
 export type SpaceRestoreInput = { id: string; 
 /**
@@ -7963,6 +8098,7 @@ export type LibraryAction =
   |  { type: 'sources.track'; input: TrackSourceInput; output: TrackSourceOutput }
   |  { type: 'sources.update'; input: UpdateSourceInput; output: UpdateSourceOutput }
   |  { type: 'sources.verify'; input: VerifySourceInput; output: VerifySourceOutput }
+  |  { type: 'spaces.copy_in'; input: SpaceCopyInInput; output: SpaceCopyInOutput }
   |  { type: 'spaces.create'; input: SpaceCreateInput; output: SpaceCreateOutput }
   |  { type: 'spaces.delete'; input: SpaceDeleteInput; output: SpaceDeleteOutput }
   |  { type: 'spaces.export'; input: SpaceExportInput; output: SpaceExportOutput }
@@ -8078,6 +8214,7 @@ export type LibraryQuery =
   |  { type: 'spaces.get'; input: SpaceGetQueryInput; output: SpaceGetQueryOutput }
   |  { type: 'spaces.history'; input: SpaceHistoryInput; output: SpaceHistoryOutput }
   |  { type: 'spaces.list'; input: SpacesListQueryInput; output: SpacesListQueryOutput }
+  |  { type: 'spaces.provenance'; input: SpaceProvenanceInput; output: SpaceProvenanceOutput }
   |  { type: 'spaces.snapshot.list'; input: SpaceSnapshotListInput; output: SpaceSnapshotListOutput }
   |  { type: 'sync.activity'; input: GetSyncActivityInput; output: GetSyncActivityOutput }
   |  { type: 'sync.eventLog'; input: GetSyncEventLogInput; output: GetSyncEventLogOutput }
@@ -8220,6 +8357,7 @@ export const WIRE_METHODS = {
     'sources.track': 'action:sources.track.input',
     'sources.update': 'action:sources.update.input',
     'sources.verify': 'action:sources.verify.input',
+    'spaces.copy_in': 'action:spaces.copy_in.input',
     'spaces.create': 'action:spaces.create.input',
     'spaces.delete': 'action:spaces.delete.input',
     'spaces.export': 'action:spaces.export.input',
@@ -8335,6 +8473,7 @@ export const WIRE_METHODS = {
     'spaces.get': 'query:spaces.get',
     'spaces.history': 'query:spaces.history',
     'spaces.list': 'query:spaces.list',
+    'spaces.provenance': 'query:spaces.provenance',
     'spaces.snapshot.list': 'query:spaces.snapshot.list',
     'sync.activity': 'query:sync.activity',
     'sync.eventLog': 'query:sync.eventLog',
