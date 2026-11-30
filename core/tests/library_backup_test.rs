@@ -311,7 +311,20 @@ async fn backup_restores_identically_and_detects_tampering() -> Result<(), Error
 	assert_eq!(layout_item_count(&fresh_library).await?, items_before);
 
 	// Hashes of the restored store files equal the manifest's: nothing
-	// rewrote them on open.
+	// rewrote them on open. The open's sidecar settle reads every store and
+	// prunes, so the check waits for it to finish rather than racing it.
+	fresh_library.sidecars_settled().await;
+	let writers: Vec<Uuid> = fresh
+		.context
+		.volume_index()
+		.open_stores()
+		.iter()
+		.map(|store| store.id())
+		.collect();
+	assert!(
+		!writers.contains(&source_a) && !writers.contains(&source_b),
+		"the open opened a writer on a store it did not change: {writers:?}"
+	);
 	for entry in &manifest.files {
 		if let Some(rest) = entry.path.strip_prefix("sources/") {
 			let (id, name) = rest.split_once('/').ok_or("bad manifest path")?;
@@ -319,6 +332,10 @@ async fn backup_restores_identically_and_detects_tampering() -> Result<(), Error
 			let (_, hash) =
 				sd_core::ops::libraries::backup::snapshot::hash_file(&restored_file).await?;
 			assert_eq!(hash, entry.blake3, "{} changed on restore", entry.path);
+			if name.ends_with(".db") {
+				let header = tokio::fs::read(&restored_file).await?;
+				assert_eq!(header[18..20], [2, 2], "{} is not in WAL mode", entry.path);
+			}
 		}
 	}
 	fresh.shutdown().await?;
