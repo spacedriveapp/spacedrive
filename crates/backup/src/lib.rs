@@ -7,3 +7,6 @@
 //! bucket and reused by any host that can supply an object API.
 
 pub mod store;
+
+#[cfg(any(test, feature = "test-support"))]
+pub mod testing;

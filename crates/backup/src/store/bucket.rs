@@ -106,6 +106,39 @@ pub trait ObjectBucket: Send + Sync {
 	fn conditional_writes(&self) -> bool;
 }
 
+/// A shared bucket is still a bucket, so several stores can sit on one.
+#[async_trait]
+impl<B: ObjectBucket + ?Sized> ObjectBucket for std::sync::Arc<B> {
+	async fn put(
+		&self,
+		key: &str,
+		bytes: Bytes,
+		condition: PutCondition,
+	) -> Result<String, BucketError> {
+		(**self).put(key, bytes, condition).await
+	}
+
+	async fn get(&self, key: &str, range: Option<Range<u64>>) -> Result<Bytes, BucketError> {
+		(**self).get(key, range).await
+	}
+
+	async fn etag(&self, key: &str) -> Result<Option<String>, BucketError> {
+		(**self).etag(key).await
+	}
+
+	async fn delete(&self, key: &str) -> Result<(), BucketError> {
+		(**self).delete(key).await
+	}
+
+	fn list(&self, prefix: &str) -> BoxStream<'_, Result<BucketEntry, BucketError>> {
+		(**self).list(prefix)
+	}
+
+	fn conditional_writes(&self) -> bool {
+		(**self).conditional_writes()
+	}
+}
+
 /// A backup store in a plain object bucket.
 pub struct BucketStore<B: ObjectBucket> {
 	bucket: B,
