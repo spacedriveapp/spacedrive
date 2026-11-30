@@ -629,6 +629,7 @@ impl RemoteFs {
 			Err(err) => {
 				// Refused for good, such as a protected file: retrying
 				// cannot help, so the staged bytes go.
+				warn!(path = %wire, %err, "the node refused these bytes for good; dropped them");
 				self.staging.files.lock().await.remove(path);
 				self.staging.lost.fetch_add(1, Ordering::SeqCst);
 				self.staging
