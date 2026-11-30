@@ -170,6 +170,13 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"Agent writes acceptance test",
 		&["--test", "agent_writes_acceptance_test"],
 	),
+	// Worktree snapshots (docs/core/design/worktree-snapshots.md): capture
+	// against real git repositories, and the store conformance rules.
+	acceptance(
+		"sd-core",
+		"Worktree snapshot acceptance test",
+		&["--test", "worktree_snapshot_acceptance_test"],
+	),
 	// The agent MCP endpoint over HTTP: the read tools and refusals, and the
 	// write tools on top of the agent write operations.
 	acceptance(
