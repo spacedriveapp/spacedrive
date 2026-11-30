@@ -62,6 +62,7 @@ pub async fn back(
 				identify_content: Some(false),
 				..AddOverrides::default()
 			};
+			let before = context.volume_index().source_id_for(path);
 			let tracked =
 				track_and_index_as(library, context, path.to_path_buf(), name, &overrides, true)
 					.await
@@ -79,8 +80,9 @@ pub async fn back(
 				}
 				Err(error) => {
 					// Tracking can register the source and then fail, so a
-					// hidden source left at the folder goes again.
-					if let Some(source_id) = context.volume_index().source_id_for(path) {
+					// hidden source this attempt left at the folder goes again.
+					let after = context.volume_index().source_id_for(path);
+					if let Some(source_id) = after.filter(|after| Some(*after) != before) {
 						let in_use =
 							super::store::source_in_use(library.db().conn(), source_id, &[])
 								.await
@@ -211,6 +213,14 @@ pub async fn discard_space(library: &Arc<Library>, context: &Arc<CoreContext>, s
 /// assertions survive and a later declare of the folder reopens it. A
 /// source the owner tracked, or has since made visible, stays.
 pub async fn discard_source(library: &Arc<Library>, context: &Arc<CoreContext>, source_id: Uuid) {
+	// The volume index answers for every library; only this library's own
+	// registration is this library's to remove.
+	if crate::ops::sources::registry::get(library.db().conn(), source_id)
+		.await
+		.is_err()
+	{
+		return;
+	}
 	if !context
 		.volume_index()
 		.source_config(source_id)
