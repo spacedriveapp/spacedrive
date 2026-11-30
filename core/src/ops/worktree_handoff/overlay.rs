@@ -268,7 +268,9 @@ pub fn verify(root: &Path, changes: &[FileChange]) -> Vec<(RepoPath, String)> {
 	let mut out = Vec::new();
 	let present = with_content(changes);
 	for change in changes {
-		if change.entry.is_none() && present.contains(&change.path) {
+		if change.entry.is_none()
+			&& (present.contains(&change.path) || under_non_directory(root, &change.path))
+		{
 			continue;
 		}
 		let path = root.join(change.path.to_path());
@@ -326,6 +328,23 @@ fn check_file(path: &Path, meta: &std::fs::Metadata, file: &FileEntry) -> Option
 			(ObjectId::from(hasher.finalize()) != file.hash).then(|| "content differs".into())
 		}
 	}
+}
+
+/// Whether some parent of `path` is now a file or a symlink, so nothing can
+/// exist at `path` inside the worktree. Checked without following links.
+fn under_non_directory(root: &Path, path: &RepoPath) -> bool {
+	let rel = path.to_path();
+	let mut dir = root.to_path_buf();
+	let components: Vec<_> = rel.components().collect();
+	for component in &components[..components.len().saturating_sub(1)] {
+		dir.push(component);
+		match std::fs::symlink_metadata(&dir) {
+			Ok(meta) if meta.file_type().is_dir() => {}
+			Ok(_) => return true,
+			Err(_) => return false,
+		}
+	}
+	false
 }
 
 #[cfg(unix)]

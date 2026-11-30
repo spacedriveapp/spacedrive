@@ -360,6 +360,23 @@ async fn directory_and_file_swap_places() {
 }
 
 #[tokio::test]
+async fn directory_replaced_by_a_symlink() {
+	let mut fx = Fixture::new();
+	fx.write("dir/a", "in dir\n");
+	fx.write("other/a", "in other\n");
+	fx.commit_all("layout");
+	fx.git(&["push", "-q", "origin", "main"]);
+	std::fs::remove_dir_all(fx.path("dir")).unwrap();
+	std::os::unix::fs::symlink("other", fx.path("dir")).unwrap();
+	let (_, _, target) = round_trip(&mut fx).await;
+	assert!(std::fs::symlink_metadata(target.join("dir"))
+		.unwrap()
+		.file_type()
+		.is_symlink());
+	assert!(target.join("other/a").is_file());
+}
+
+#[tokio::test]
 async fn branch_whose_upstream_was_removed() {
 	let mut fx = Fixture::new();
 	fx.git(&["branch", "--unset-upstream"]);
