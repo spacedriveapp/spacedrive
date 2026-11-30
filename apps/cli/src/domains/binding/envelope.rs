@@ -1,3 +1,5 @@
+//! # Binding envelope errors
+//!
 //! The error half of the `sd binding --json` envelope and its exit codes.
 //!
 //! The daemon reports a protocol error as text that carries a stable code

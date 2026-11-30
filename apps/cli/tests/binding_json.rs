@@ -1,3 +1,5 @@
+//! # sd binding --json
+//!
 //! The `sd binding --json` contract: one JSON envelope on stdout, human text
 //! on stderr, and an exit code a harness can switch on.
 //!

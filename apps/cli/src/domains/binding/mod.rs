@@ -1,4 +1,6 @@
-//! `sd binding`: the CLI side of the published binding protocol.
+//! # sd binding
+//!
+//! `sd binding` is the CLI side of the published binding protocol.
 //!
 //! A harness that can run a shell command needs nothing else: with `--json`
 //! (or `--format json`), stdout carries exactly one JSON document per command
@@ -8,6 +10,7 @@
 
 mod envelope;
 
+use std::io::Write;
 use std::path::PathBuf;
 
 use clap::{Args, Subcommand};
@@ -98,7 +101,7 @@ fn report(
 				);
 			} else {
 				match human(&data) {
-					Some(text) => println!("{text}"),
+					Some(text) => write_line(&mut std::io::stdout(), &text),
 					None => print_json(&data),
 				}
 			}
@@ -112,7 +115,10 @@ fn report(
 					"error": failure.to_json(),
 				}));
 			}
-			eprintln!("{}: {}", failure.code, failure.message);
+			write_line(
+				&mut std::io::stderr(),
+				&format!("{}: {}", failure.code, failure.message),
+			);
 			exit_code(&failure.code)
 		}
 	}
@@ -120,7 +126,16 @@ fn report(
 
 fn print_json(value: &Value) {
 	match serde_json::to_string(value) {
-		Ok(text) => println!("{text}"),
-		Err(error) => eprintln!("cannot print the response: {error}"),
+		Ok(text) => write_line(&mut std::io::stdout(), &text),
+		Err(error) => write_line(
+			&mut std::io::stderr(),
+			&format!("cannot print the response: {error}"),
+		),
 	}
+}
+
+/// Write one line of command output. stdout is the command's product, not a
+/// log, so it goes straight to the stream; a closed pipe ends the line quietly.
+fn write_line(stream: &mut impl Write, text: &str) {
+	let _ = writeln!(stream, "{text}");
 }

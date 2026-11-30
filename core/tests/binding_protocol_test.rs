@@ -1,3 +1,5 @@
+//! # Binding protocol conformance
+//!
 //! The published binding protocol, checked against a running daemon.
 //!
 //! The spec in `docs/protocol/bindings/v1.mdx` is the contract a third-party
