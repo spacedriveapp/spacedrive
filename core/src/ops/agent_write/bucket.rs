@@ -451,6 +451,14 @@ pub(super) async fn move_path(
 		Some(PathKind::Directory) => true,
 		_ => return Err(stale(current.state)),
 	};
+	// A prefix moves object by object, so nothing stops a writer adding
+	// under the destination midway; an exclusive move could then merge.
+	if exclusive && is_dir {
+		return Err(WriteError::Invalid(format!(
+			"a bucket cannot move a directory only if the name is free; {} was not moved",
+			current.state.path
+		)));
+	}
 	let id = Uuid::now_v7();
 	let backend = from.backend.as_ref();
 	let wanted = to.url.path();
