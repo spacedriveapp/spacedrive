@@ -684,7 +684,19 @@ impl MountFs for RemoteFs {
 			_ => return Err(MountError::CrossDevice),
 		}
 		self.writes()?;
-		self.write_rename(from, to).await
+		self.write_rename(from, to, true).await
+	}
+
+	async fn rename_noreplace(&self, from: &Path, to: &Path) -> Result<(), MountError> {
+		match (self.scratch_of(from), self.scratch_of(to)) {
+			(Some(from_local), Some(to_local)) => {
+				return scratch::rename_noreplace(to, &from_local, &to_local).await
+			}
+			(None, None) => {}
+			_ => return Err(MountError::CrossDevice),
+		}
+		self.writes()?;
+		self.write_rename(from, to, false).await
 	}
 
 	async fn remove(&self, path: &Path) -> Result<(), MountError> {

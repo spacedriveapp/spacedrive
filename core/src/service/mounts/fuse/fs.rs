@@ -873,18 +873,12 @@ impl Filesystem for SpacedriveFs {
 		};
 		let inner = self.inner.clone();
 		self.spawn(async move {
-			// The kernel holds both parent directories locked for the whole
-			// rename, so nothing made through this mount can take the name
-			// between this check and the move. A file the node gains in that
-			// window is replaced as a plain rename would, and its trash keeps it.
-			if noreplace {
-				match inner.fs.stat(&to).await {
-					Ok(_) => return reply.error(Errno::EEXIST),
-					Err(MountError::NotFound) => {}
-					Err(err) => return reply.error(errno(&err)),
-				}
-			}
-			match inner.fs.rename(&from, &to).await {
+			let renamed = if noreplace {
+				inner.fs.rename_noreplace(&from, &to).await
+			} else {
+				inner.fs.rename(&from, &to).await
+			};
+			match renamed {
 				Ok(()) => {
 					inner.moved(&from, &to);
 					reply.ok();

@@ -653,7 +653,17 @@ impl RemoteFs {
 		Ok(NodeAttr::directory(self.valid_for))
 	}
 
-	pub(super) async fn write_rename(&self, from: &Path, to: &Path) -> Result<(), MountError> {
+	/// Move `from` onto `to`. With `replace`, a file at `to` is replaced as
+	/// rename(2) does. Without it a taken `to` fails with `Exists`, and the
+	/// node never replaces anything: a file it gains under that name before
+	/// the move lands is kept, and the moved file lands beside it as a
+	/// conflict copy, as any other write that races the node does.
+	pub(super) async fn write_rename(
+		&self,
+		from: &Path,
+		to: &Path,
+		replace: bool,
+	) -> Result<(), MountError> {
 		// Everything written under the source reaches the node before it
 		// moves, so the move carries it.
 		self.flush_where(|path, _| path.starts_with(from)).await?;
@@ -665,6 +675,7 @@ impl RemoteFs {
 			Err(err) => return Err(err),
 		};
 		let replace = match target {
+			Some(_) if !replace => return Err(MountError::Exists),
 			// rename(2) replaces the target, which is how editors save. The
 			// node trashes the target and moves the source onto its name in
 			// one journaled write. Bytes still held for the target land first,

@@ -370,6 +370,21 @@ pub(super) async fn rename(
 	tokio::fs::rename(from_local, to_local).await.map_err(io)
 }
 
+pub(super) async fn rename_noreplace(
+	to: &Path,
+	from_local: &Path,
+	to_local: &Path,
+) -> Result<(), MountError> {
+	protected(to)?;
+	let (from_local, to_local) = (from_local.to_path_buf(), to_local.to_path_buf());
+	tokio::task::spawn_blocking(move || {
+		crate::service::network::protocol::staged_receive::rename_noreplace(&from_local, &to_local)
+	})
+	.await
+	.unwrap_or_else(|e| Err(std::io::Error::other(e)))
+	.map_err(io)
+}
+
 pub(super) async fn remove(local: &Path) -> Result<(), MountError> {
 	let meta = tokio::fs::symlink_metadata(local).await.map_err(io)?;
 	if meta.is_dir() {
