@@ -1,17 +1,20 @@
 # Agent Access Threat Model
 
-> Status: Design position, 2026-11-19. Required before the agent MCP endpoint listens on any address other than loopback.
+> Status: Design position, 2026-11-19, revised 2026-11-30 for writable grants and writable thin mounts. Required before the agent MCP endpoint listens on any address other than loopback.
 > Companions: `docs/core/design/shares-and-remote-libraries.md` (the grant record), `docs/core/design/mounts.md` (the loopback share), `docs/cli/mcp.mdx` (`sd mcp` over stdio)
 
-An agent grant lets a program you do not run reach one folder on one node, read
-only, for a limited time. This document names who can reach each daemon surface
-today, what each surface trusts, and what the new HTTP MCP endpoint has to do
+An agent grant lets a program you do not run reach one folder on one node for
+a limited time, to read it or, with a writable grant, to change it. This
+document names who can reach each daemon surface today, what each surface
+trusts, where a write can come from, and what the HTTP MCP endpoint has to do
 before it may bind beyond loopback. It ends with the checklist that endpoint
 must pass.
 
-Scope is the read-only grant: list, stat, read, glob, grep, search and content
-search inside a grant root. Writes are out of scope until the write path spec exists, and that
-spec must revisit this document.
+Scope is every grant: list, stat, read, glob, grep, search and content search
+inside a grant root, and the write tools (`write_file`, `make_dir`, `move`,
+`delete`, `set_mode`) that a writable grant adds. The write path itself is
+specified in `agent-writes.md`. Writable thin mounts (`sd mount`) are in scope
+because every mount write becomes one of those tool calls (F8).
 
 ## Actors
 
@@ -22,7 +25,7 @@ spec must revisit this document.
 | Other OS account or container on the host | Connect to loopback ports. On a NAS or shared Linux host this is a real actor. | Should be none. Today it gets full access (F1). |
 | Web page in the user's browser | Send HTTP to any loopback port, rebind its own DNS name to 127.0.0.1. Cannot read responses without CORS or a rebind. | None. |
 | Paired device | Run registered ops on this daemon over remote ops, and read every attached source over byterange. Authenticated by its Iroh node key. It cannot mint, extend or revoke a grant, undo or restore a change, or write through a grant unless the owner opted that device in (F9). | High. Pairing is the trust boundary, and it does not lend this device's grants. |
-| Agent holding a grant | Call the curated MCP tools with a bearer token. Assume its prompt can be steered by the files it reads and that its token can leak. | Only the grant: one subtree, read, until expiry or revocation. |
+| Agent holding a grant | Call the curated MCP tools with a bearer token. Assume its prompt can be steered by the files it reads and that its token can leak. | Only the grant: one subtree, read or read and write, until expiry or revocation. |
 | Network attacker | Reach any non-loopback listener, observe plaintext, replay what it observes, flood. | None. |
 
 The line that matters: a grant constrains an agent that holds only the token.
@@ -39,7 +42,9 @@ agents.
 | `sd mcp` (`apps/cli/src/domains/mcp.rs`) | stdio, forwards to RPC | None of its own | The whole registry as tools, destructive actions included |
 | WebDAV share (`core/src/service/mounts/webdav.rs`) | `127.0.0.1:7764` or ephemeral | None; Host must be a loopback authority, CORS only for Tauri and loopback origins | Read access to every attached source, local and replicated |
 | SMB share (`core/src/service/mounts/smb.rs`) | `127.0.0.1`, ephemeral port | One user, random password per start, or `SD_MOUNT_SMB_PASSWORD` | Same as WebDAV |
-| NFS mount (`core/src/service/mounts/nfs/`) | `127.0.0.1`, two ephemeral ports per mount (the front and nfsserve behind it) | A random export path per mount, honored for one MOUNT, and file handles tagged with a per-mount key | Read access to what the mount shows: every source, or the one folder a grant lends |
+| NFS mount (`core/src/service/mounts/nfs/`) | `127.0.0.1`, two ephemeral ports per mount (the front and nfsserve behind it) | A random export path per mount, honored for one MOUNT, and file handles tagged with a per-mount key | Read access to what the mount shows: every source, or the one folder a grant lends. A writable thin mount (F8) also takes writes, which it sends to the node as write tool calls |
+| Agent HTTP endpoint (`core/src/service/agent_mcp/`) | Off by default; `127.0.0.1` when on, or one explicit address with TLS | Grant token from `Authorization: Bearer` | The curated tools under `/mcp` and the REST routes under `/v1/spaces`, limited to the grant. Writes only for a direct local request (see "Where a write can come from") |
+| Thin mount client (`sd mount`, `core/src/service/mounts/client/`) | A local FUSE or NFS mount of a remote space, reached over the agent HTTP endpoint | The grant token it was given | What the grant lends. Writes only when the node is on loopback and offers them (F8) |
 | byterange (`core/src/service/network/protocol/byterange.rs`) | Iroh QUIC | Paired node key | Stat, ranged reads (8 MiB per request), snapshots and database exports of attached sources |
 | remote ops (`core/src/service/network/protocol/remote_ops.rs`) | Iroh QUIC | Paired node key | Every op in the registry except the peer policy's refused set (F9), and the log stream |
 | `sd-server` (`apps/server/src/main.rs`) | `127.0.0.1:8080` by default; `SD_HOST` widens it | HTTP Basic from `SD_AUTH`; release builds refuse to start without it unless set to `disabled` | `/rpc` proxies the whole registry, plus sidecars, thumbnails, extension bundles and the share |
@@ -127,6 +132,15 @@ agents.
   opens the TCP connection, not the user's process, and the user id inside
   each call is whatever the client claims. macOS `LOCAL_PEERCRED` works only
   on Unix domain sockets, and `mount_nfs` speaks TCP or UDP.
+  On a writable thin mount (F8) the same window grants write, not only read.
+  A user who wins the race can change the granted folder through the stolen
+  root handle until the server stops. Those writes still pass through the
+  node's write tools, so the grant, protected files, the journal, undo and
+  the authority fence all apply, but the node records them under the grant
+  with nothing to tell them apart from the mounting user's own writes. This
+  window was accepted for writable loopback mounts on 2026-11-29. A machine
+  with local users you do not trust keeps `agent_mcp.mount_writes` off, or
+  mounts over FUSE where the platform has it.
 - F8. A writable thin mount (`sd mount` with `agent_mcp.mount_writes` on)
   turns ordinary file calls into agent writes. Any program of the mounting
   user can then change the granted folder through the mount, without an
@@ -136,23 +150,47 @@ agents.
   the key is on, the grant can write, and the request is a direct local
   request: a loopback bind, a loopback Host and no proxy header, the test
   writes over the network already use. The client writes only when its URL
-  names loopback and the node offers writes. Every mount write is a
-  `write_file`, `make_dir`, `move` or `delete` call on the node, so it is
-  authorized, refused for protected files, journaled under the grant and
-  undoable. File bytes travel through `PUT /v1/spaces/<id>/files/<path>`,
-  which needs the mount header and the same checks, is capped at 64 MiB, and
-  names the content hash it replaces, so a stale send cannot overwrite a
-  newer version; it lands as a conflict copy instead. Bytes waiting to be
-  sent sit in a temporary file readable only by the mounting user.
+  names loopback and the node offers writes. A mount of a node on another
+  machine stays read-only. Every mount write is a `write_file`, `make_dir`,
+  `move`, `delete` or `set_mode` call on the node, so it is authorized,
+  refused for protected files, journaled under the grant and undoable. File
+  bytes travel through `PUT /v1/spaces/<id>/files/<path>`, which needs the
+  mount header and the same checks, is capped at 64 MiB, and names the
+  content hash it replaces, so a stale send cannot overwrite a newer version;
+  it lands as a conflict copy instead. A create sends `If-None-Match: *`, so
+  a name taken on the node in the meantime is refused, not copied. Bytes
+  waiting to be sent sit in a temporary file readable only by the mounting
+  user.
+  The mount also writes against the space's authority epoch. It records the
+  epoch `GET /v1/spaces` reports when it mounts and sends it with every
+  write: as the `epoch` argument of a tool call and as `X-Spacedrive-Epoch`
+  on an upload. Once authority has moved, the node refuses the write with
+  409 `stale_epoch`, and from then on the mount refuses every write itself
+  without asking the node: `EROFS` on FUSE and `NFS3ERR_ROFS` on NFS, as if
+  remounted read-only. Reads go on. Unsent bytes a fence refused are moved
+  out of the mount into the client's cache directory and kept for 24 hours,
+  listed when `sd mount` exits, and never sent.
   `core/tests/agent_rest_test.rs` checks that the node refuses a mount
   upload and a mount write tool call carrying a proxy header or a foreign
-  Host, and `core/tests/mount_client_test.rs` checks that a mount is
-  read-only while the key is off, that protected files are refused, that a
-  stale write keeps both versions, and that a mount write can be undone.
-  What is left: while the key is on, any process of the mounting user that
-  can reach the mount writes with the grant's authority. That user can
-  already read the grant token from the mount command's environment, so the
-  mount adds no reach a local process of that user lacks.
+  Host, and that an upload naming an old epoch is refused
+  (`a_mount_upload_naming_an_old_epoch_is_refused`).
+  `core/tests/mount_client_test.rs` checks that a mount is read-only while
+  the key is off, that protected files are refused, that a stale write keeps
+  both versions, that a mount write can be undone, and that a mount made
+  under an old epoch refuses writes and keeps the unsent bytes
+  (`a_mount_made_under_an_old_authority_epoch_cannot_write`).
+  What is left:
+  - While the key is on, any process of the mounting user that can reach the
+    mount writes with the grant's authority. That user can already read the
+    grant token wherever the mount got it: a token file only that user can
+    read, or the environment of the mount command (`SD_GRANT_TOKEN`). The mount adds no reach a local process of that user
+    lacks.
+  - The fence is checked when a write is authorized, not again inside the
+    write turn. A write already queued on the node when authority moves can
+    still land under the old epoch.
+  - The epoch is optional on the node. A mount always sends one, but any
+    other caller that names none is not fenced (F10).
+  - On NFS, F7's race window now reaches write.
 - F9. Remote ops served a paired device every op in the registry, so a
   peer could mint a read-write grant here with `grants.create` and then write
   with it through `agent.write_file`. The HTTP endpoint's direct-local test
@@ -162,8 +200,10 @@ agents.
   (`peer_access` in `remote_ops.rs`). A peer can never call `grants.create`,
   `grants.extend`, `grants.revoke`, `files.undo`, `spaces.restore` or the
   opt-in switch itself. The agent write ops run only for a device the owner
-  opted in under Settings, Privacy, and still need a grant minted on this
-  device. Any other `agent.*` or `grants.*` op is refused unless it is listed
+  opted in under Settings, Privacy, and still need a writable grant this
+  node accepts: an opaque grant minted here, or a signed grant whose issuer
+  key the space's store publishes, which may have been minted on another
+  device of the library (P9). Any other `agent.*` or `grants.*` op is refused unless it is listed
   as a read. A peer's call runs with a session that names the peer, and the
   grant audit records its device id. `core/tests/peer_policy_test.rs` checks
   the refusals, the opt-in and the audit row; a unit test in `remote_ops.rs`
@@ -172,10 +212,66 @@ agents.
   is added without being marked read-only.
   What is left: every other registered op, including deletes, moves and
   copies, still runs for a paired device under pairing trust.
+- F10. The authority fence is opt-in for the writer. `authorize` checks the
+  epoch only when the request names one, and only signed grants are retired
+  when the space's epoch moves. A device that lost authority and still holds
+  an opaque grant, or that writes without naming an epoch, is not fenced.
+  Thin mounts always send the epoch (F8), so this gap is in the other
+  callers: agent tool calls, uploads without `X-Spacedrive-Epoch`, and
+  writes from a peer the owner opted in (F9). Handoff between machines depends on closing it.
+  Open. The fix is a fence the node enforces: a write that names no epoch on
+  a space with authority is refused, and every grant format retires when the
+  epoch moves. A mount upload with no epoch is then refused too.
+- F11. `sd mount` took the grant token as a command argument, `--token`,
+  which other local users can read with `ps`. That broke the rule under
+  "Where it must never appear" below.
+  Fixed: `--token` is gone and passing it is a parse error. The token comes
+  from `--token-file <path>` or from standard input with `--token-file -`.
+  On Unix a token file that its group or other users can read or write is
+  refused, and the mode is read from the opened file. The `SD_GRANT_TOKEN`
+  environment variable still works when no file is given; only the same
+  user can read a process's environment. `apps/cli/tests/mount_token_test.rs`
+  checks that `--token` fails to parse, that a token file others can read is
+  refused, that the environment still carries a token, and, on Linux, that a
+  token piped through `--token-file -` never appears in the process
+  arguments (`the_token_never_reaches_the_process_arguments`).
 
 The WebDAV `loopback_only` middleware is the pattern to reuse: it refuses a
 non-loopback Host, which stops DNS rebinding, and answers CORS only for local
 origins.
+
+## Where a write can come from
+
+Every agent write ends in `core/src/ops/agent_write/ops.rs`, which authorizes
+the call against a writable grant and takes the write lock. The question for
+each surface is whether a request that did not start on this machine can get
+there. A direct local request below means a loopback bind, a loopback Host
+with the bound port, and none of `Forwarded`, `X-Forwarded-For`,
+`X-Forwarded-Host` or `X-Real-IP`. The endpoint checks it after the grant
+check, so a refused attempt is still audited, and before the tool runs.
+
+| # | Path | Can a request from another machine write through it? | Status |
+| --- | --- | --- | --- |
+| P1 | MCP tool call on the agent HTTP endpoint (`agent_mcp/http.rs`) | No. A write tool answers 403 unless the request is direct local. | Held. The proxy check reads headers, so a proxy on the same host that strips them passes it. |
+| P2 | REST tool call under `/v1/spaces` (`agent_mcp/rest.rs`) | No. Same check as P1. | Held. |
+| P3 | Remote ops call over Iroh (`network/protocol/remote_ops.rs`) to an agent write op | Only from a paired device the owner opted in, with a writable grant this node accepts: an opaque grant minted here or a signed grant its space's store vouches for (P9). Every other peer is refused. | Fixed (F9). |
+| P4 | Remote ops call to `grants.create`, `grants.extend` or `grants.revoke` | No. A peer can never call them, opted in or not. | Fixed (F9). |
+| P5 | Daemon RPC with the `device` field | Only for a local process holding `rpc.secret`. It is the sending side of P3. | Held for the local boundary (F1). |
+| P6 | Remote ops call to any other action (delete, move, copy) | Yes, for a paired device. Not specific to agents. | Pairing trust, as stated in the Actors table. |
+| P7 | byterange | No. Its requests are stat, ranged reads, listings, summaries, snapshots, tiles, sidecars and database exports. | Held. A request added without being marked read-only does not compile (F9). |
+| P8 | Library sync | Not through the write path. A synced record can still change grants (P9). | Held for the write path. |
+| P9 | A space's store merged from another device, then a signed token used on it | A device that can write the store can publish an issuer key and mint tokens. The token works only on a node that holds the space's source root. | Held while replicas hold no source root. Merges must come only from devices of the library. |
+| P10a | Mounts the daemon serves itself: FUSE and NFS of the library tree, WebDAV, SMB | No. All refuse writes. | Held. |
+| P10b | Thin mount (`sd mount`) of a node on the same machine | Not from another machine. Local programs write through it when `agent_mcp.mount_writes` is on and the grant can write; each write becomes a P2 tool call or a P11 upload. | Held (F8). F7's NFS race reaches write. |
+| P10c | Thin mount of a node on another machine | No. The client writes only when its URL names loopback, and the node offers mount writes only to a direct local request. | Held. Read-only. |
+| P11 | Mount upload, `PUT /v1/spaces/<id>/files/<path>` | No. It needs `X-Spacedrive-Mount`, a direct local request and `agent_mcp.mount_writes` on before the body is read. It then runs as a `write_file` call, which checks the grant. | Held. A direct-local HTTP surface like P1 and P2, fenced by `X-Spacedrive-Epoch` when sent (F10). The grant is checked only after the body is read, so a local caller with a bad or read-only token can make the node buffer up to 64 MiB before the refusal. |
+| P12 | `sd-server` `/rpc` proxy | Yes, for anyone with its Basic credentials. It proxies the whole registry, the agent write actions and grant ops included. | Not a peer path. Exceeds the HTTP endpoint's write rule; keep it on loopback (F5). |
+| P13 | Footage exporter (`agent_mcp/footage.rs`) | Only through P1, the MCP tool that calls it, with the caller's own grant. | Held. |
+| P14 | Bucket source writes (`agent_write/bucket.rs`) | Same callers as above, with conditional requests on the bucket. | No separate entry. |
+
+A peer reaches the agent write path only through P3, and only after the
+owner opts that device in. Every other remote write in this table is either
+refused or runs under pairing trust (P6).
 
 ## Token theft, replay and leakage
 
@@ -297,7 +393,9 @@ byterange and the grant verifier share one containment function,
 
 Every file in the grant is input to the agent, and some files will try to steer
 it. Spacedrive cannot stop that. It bounds the result: a read-only grant can
-disclose the subtree and nothing else, and no tool output carries instructions
+disclose the subtree and nothing else, and a writable grant can also change
+files in the subtree, outside protected names, with each change journaled and
+undoable. No tool output carries instructions
 from Spacedrive except `get_skill`. The skill text is compiled into the
 binary, never read from the grant subtree. Tool descriptions are static.
 
@@ -512,7 +610,10 @@ serving that makes a node reachable from the internet) is blocked until:
 The outside review is not required for opt-in listening on loopback or a
 user-chosen overlay address with a read-only grant, because the reachable set is
 the user's own devices. It is required before the first of default exposure,
-relay serving or writable grants.
+relay serving, writable grants over the network, or writable mounts of a node
+on another machine. Writable mounts of a node on the same machine (F8) do not
+wait for it, because every write is a direct local request. The review covers
+the writable mount and the upload route as well as the endpoint.
 
 ## M1 checklist
 
