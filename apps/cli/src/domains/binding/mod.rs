@@ -165,6 +165,7 @@ pub async fn run(ctx: &Context, args: BindingArgs) -> Result<()> {
 				key: args.key,
 				entries,
 				actor: args.actor,
+				unknown: Default::default(),
 			};
 			let out: BindingDeclareOutput =
 				serde_json::from_value(core.action(&input, None).await.map_err(fail)?)?;
@@ -179,9 +180,15 @@ pub async fn run(ctx: &Context, args: BindingArgs) -> Result<()> {
 		}
 		BindingCmd::Release { binding } => {
 			let out: BindingReleaseOutput = serde_json::from_value(
-				core.action(&BindingReleaseInput { binding }, None)
-					.await
-					.map_err(fail)?,
+				core.action(
+					&BindingReleaseInput {
+						binding,
+						unknown: Default::default(),
+					},
+					None,
+				)
+				.await
+				.map_err(fail)?,
 			)?;
 			print_output!(ctx, &out, |o: &BindingReleaseOutput| {
 				println!(
@@ -192,7 +199,13 @@ pub async fn run(ctx: &Context, args: BindingArgs) -> Result<()> {
 		}
 		BindingCmd::Status { binding } => {
 			let out: BindingStatusOutput = core
-				.query(&BindingStatusInput { binding }, None)
+				.query(
+					&BindingStatusInput {
+						binding,
+						unknown: Default::default(),
+					},
+					None,
+				)
 				.await
 				.map_err(fail)?;
 			print_output!(ctx, &out, |o: &BindingStatusOutput| {
@@ -216,6 +229,7 @@ pub async fn run(ctx: &Context, args: BindingArgs) -> Result<()> {
 							cursor: cursor.clone(),
 							limit: args.limit,
 							wait_ms: args.follow.then_some(25_000),
+							unknown: Default::default(),
 						},
 						None,
 					)
@@ -250,6 +264,7 @@ pub async fn run(ctx: &Context, args: BindingArgs) -> Result<()> {
 				.query(
 					&BindingListInput {
 						include_released: all,
+						unknown: Default::default(),
 					},
 					None,
 				)

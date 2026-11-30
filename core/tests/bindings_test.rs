@@ -493,6 +493,77 @@ async fn a_refused_declare_leaves_nothing_behind() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
+async fn unknown_request_fields_are_ignored_and_named_back() -> anyhow::Result<()> {
+	let harness = harness("bindings_ignored").await?;
+	let owner = Owner { harness: &harness };
+	owner.enable().await;
+	let base = std::fs::canonicalize(harness.temp_path())?;
+	let work = dir(&base, "work");
+	let client = owner.register("newer", &[&base]).await;
+
+	let declared = owner
+		.call(
+			"action:bindings.declare.input",
+			json!({
+				"key": "k",
+				"entries": [{ "path": work, "mode": "read", "live": true }],
+				"priority": 3,
+			}),
+			Some(&client),
+		)
+		.await
+		.map_err(anyhow::Error::msg)?;
+	assert_eq!(
+		declared["ignored_fields"],
+		json!(["priority", "entries[0].live"])
+	);
+	let binding = declared["binding"].clone();
+
+	let clean = owner
+		.declare(&client, "k", json!([entry(&work, "read")]))
+		.await
+		.map_err(anyhow::Error::msg)?;
+	assert_eq!(clean["ignored_fields"], json!([]));
+
+	let status = owner
+		.call(
+			"query:bindings.status",
+			json!({ "binding": binding, "verbose": true }),
+			Some(&client),
+		)
+		.await
+		.map_err(anyhow::Error::msg)?;
+	assert_eq!(status["ignored_fields"], json!(["verbose"]));
+
+	let events = owner
+		.call(
+			"query:bindings.events",
+			json!({ "binding": binding, "filter": "x" }),
+			Some(&client),
+		)
+		.await
+		.map_err(anyhow::Error::msg)?;
+	assert_eq!(events["ignored_fields"], json!(["filter"]));
+
+	let list = owner
+		.call("query:bindings.list", json!({ "page": 2 }), Some(&client))
+		.await
+		.map_err(anyhow::Error::msg)?;
+	assert_eq!(list["ignored_fields"], json!(["page"]));
+
+	let released = owner
+		.call(
+			"action:bindings.release.input",
+			json!({ "binding": binding, "force": true }),
+			Some(&client),
+		)
+		.await
+		.map_err(anyhow::Error::msg)?;
+	assert_eq!(released["ignored_fields"], json!(["force"]));
+	Ok(())
+}
+
+#[tokio::test]
 async fn a_moved_entry_keeps_its_id_by_ref() -> anyhow::Result<()> {
 	let harness = harness("bindings_ref").await?;
 	let owner = Owner { harness: &harness };

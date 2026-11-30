@@ -23,6 +23,10 @@ pub struct BindingListInput {
 	/// Also answer released bindings.
 	#[serde(default)]
 	pub include_released: bool,
+	/// Fields this daemon does not know, named back in `ignored_fields`.
+	#[serde(flatten, default, skip_serializing)]
+	#[specta(skip)]
+	pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 /// One binding in a list.
@@ -44,6 +48,8 @@ pub struct BindingSummary {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct BindingListOutput {
 	pub bindings: Vec<BindingSummary>,
+	/// Request fields this daemon does not know and ignored.
+	pub ignored_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -82,6 +88,10 @@ pub struct BindingListAllInput {
 	/// Also answer released bindings.
 	#[serde(default)]
 	pub include_released: bool,
+	/// Fields this daemon does not know, named back in `ignored_fields`.
+	#[serde(flatten, default, skip_serializing)]
+	#[specta(skip)]
+	pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -115,6 +125,7 @@ impl LibraryQuery for BindingListAllQuery {
 		let library = crate::ops::grants::store::session_library(&context, &session).await?;
 		let input = BindingListInput {
 			include_released: self.input.include_released,
+			unknown: self.input.unknown.clone(),
 		};
 		Ok(list(&context, &library, None, &input).await?)
 	}
@@ -137,7 +148,10 @@ async fn list(
 		}
 		bindings.push(summary(context, library, row, state).await?);
 	}
-	Ok(BindingListOutput { bindings })
+	Ok(BindingListOutput {
+		bindings,
+		ignored_fields: super::ignored_fields(&input.unknown),
+	})
 }
 
 async fn summary(

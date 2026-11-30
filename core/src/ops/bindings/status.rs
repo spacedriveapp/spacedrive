@@ -23,6 +23,10 @@ use crate::{
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct BindingStatusInput {
 	pub binding: String,
+	/// Fields this daemon does not know, named back in `ignored_fields`.
+	#[serde(flatten, default, skip_serializing)]
+	#[specta(skip)]
+	pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 /// Which device holds authority over a binding.
@@ -61,6 +65,8 @@ pub struct BindingStatusOutput {
 	/// exists.
 	pub handoff_blocker: Option<String>,
 	pub entries: Vec<EntryInfo>,
+	/// Request fields this daemon does not know and ignored.
+	pub ignored_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -117,6 +123,7 @@ impl LibraryQuery for BindingStatusQuery {
 			handoff_ready: false,
 			handoff_blocker: Some("cloud_backup_off".to_string()),
 			entries,
+			ignored_fields: super::ignored_fields(&self.input.unknown),
 		})
 	}
 }

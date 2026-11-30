@@ -350,7 +350,13 @@ binding: string; epoch: number;
 /**
  * False when the key already named a binding.
  */
-created: boolean; entries: EntryInfo[]; diff: BindingDiff };
+created: boolean; entries: EntryInfo[]; diff: BindingDiff; 
+/**
+ * Request fields this daemon does not know and ignored, such as
+ * `entries[0].live`, so a client can tell an unsupported option from
+ * an applied one.
+ */
+ignored_fields: string[] };
 
 /**
  * What a declare moved, by entry id.
@@ -437,7 +443,11 @@ export type BindingEventsOutput = { events: BindingEvent[]; next_cursor: string;
  * The cursor could not be resumed from; `next_cursor` is the current
  * position and nothing before it is answered.
  */
-reset: boolean };
+reset: boolean; 
+/**
+ * Request fields this daemon does not know and ignored.
+ */
+ignored_fields: string[] };
 
 export type BindingListAllInput = { 
 /**
@@ -451,7 +461,11 @@ export type BindingListInput = {
  */
 include_released?: boolean };
 
-export type BindingListOutput = { bindings: BindingSummary[] };
+export type BindingListOutput = { bindings: BindingSummary[]; 
+/**
+ * Request fields this daemon does not know and ignored.
+ */
+ignored_fields: string[] };
 
 export type BindingReleaseInput = { 
 /**
@@ -468,7 +482,11 @@ entries_unwatched: number;
 /**
  * Entries whose space another binding, or the owner, still keeps.
  */
-entries_kept: number };
+entries_kept: number; 
+/**
+ * Request fields this daemon does not know and ignored.
+ */
+ignored_fields: string[] };
 
 /**
  * The last snapshot of a binding.
@@ -487,7 +505,11 @@ export type BindingStatusOutput = { binding: string; state: BindingState; epoch:
  * Why handoff is not ready: `cloud_backup_off` until Cloud backup
  * exists.
  */
-handoff_blocker: string | null; entries: EntryInfo[] };
+handoff_blocker: string | null; entries: EntryInfo[]; 
+/**
+ * Request fields this daemon does not know and ignored.
+ */
+ignored_fields: string[] };
 
 /**
  * One binding in a list.

@@ -33,6 +33,7 @@
 //! 	key: "task-42".to_string(),
 //! 	actor: Some("agent:planner".to_string()),
 //! 	entries: vec![EntrySpec::new("/work/repo", RootMode::ReadWrite)],
+//! 	unknown: Default::default(),
 //! };
 //! # let _ = input;
 //! ```
@@ -148,7 +149,7 @@ impl GitPolicy {
 }
 
 /// One folder a declare asks for.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, Type)]
 pub struct EntrySpec {
 	/// A stable name for the entry inside its binding. An entry keeps its
 	/// id across declares by this name, or by its path when it has none, so
@@ -174,6 +175,11 @@ pub struct EntrySpec {
 	/// and echoed; capture and mounts apply them.
 	#[serde(default)]
 	pub carry: Vec<String>,
+	/// Fields this daemon does not know. Ignored, and named back in
+	/// `ignored_fields`, so a newer client still gets an answer.
+	#[serde(flatten, default, skip_serializing)]
+	#[specta(skip)]
+	pub unknown: serde_json::Map<String, Value>,
 }
 
 impl EntrySpec {
@@ -188,6 +194,7 @@ impl EntrySpec {
 			git: GitPolicy::Auto,
 			scratch: Vec::new(),
 			carry: Vec::new(),
+			unknown: serde_json::Map::new(),
 		}
 	}
 }
@@ -415,4 +422,10 @@ mod tests {
 			"client_revoked"
 		);
 	}
+}
+
+/// Names of request fields this daemon did not recognise, so a client can tell
+/// an ignored option from an applied one without a newer client breaking.
+pub(crate) fn ignored_fields(unknown: &serde_json::Map<String, Value>) -> Vec<String> {
+	unknown.keys().cloned().collect()
 }

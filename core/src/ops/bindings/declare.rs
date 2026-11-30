@@ -51,6 +51,10 @@ pub struct BindingDeclareInput {
 	/// bytes. Stored and shown, never parsed.
 	#[serde(default)]
 	pub actor: Option<String>,
+	/// Fields this daemon does not know, named back in `ignored_fields`.
+	#[serde(flatten, default, skip_serializing)]
+	#[specta(skip)]
+	pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 /// What a declare moved, by entry id.
@@ -70,6 +74,10 @@ pub struct BindingDeclareOutput {
 	pub created: bool,
 	pub entries: Vec<EntryInfo>,
 	pub diff: BindingDiff,
+	/// Request fields this daemon does not know and ignored, such as
+	/// `entries[0].live`, so a client can tell an unsupported option from
+	/// an applied one.
+	pub ignored_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -222,6 +230,20 @@ impl Planned {
 	}
 }
 
+/// The request fields this daemon does not know, in request order.
+fn ignored(input: &BindingDeclareInput) -> Vec<String> {
+	let mut fields: Vec<String> = input.unknown.keys().cloned().collect();
+	for (index, entry) in input.entries.iter().enumerate() {
+		fields.extend(
+			entry
+				.unknown
+				.keys()
+				.map(|key| format!("entries[{index}].{key}")),
+		);
+	}
+	fields
+}
+
 fn json_list(globs: &[String]) -> String {
 	serde_json::to_string(globs).unwrap_or_else(|_| "[]".to_string())
 }
@@ -234,6 +256,7 @@ pub async fn declare(
 	input: BindingDeclareInput,
 ) -> Result<BindingDeclareOutput, BindingError> {
 	check_shape(&input)?;
+	let ignored_fields = ignored(&input);
 	if input
 		.client
 		.as_ref()
@@ -349,6 +372,7 @@ pub async fn declare(
 			created: false,
 			entries,
 			diff: BindingDiff::default(),
+			ignored_fields,
 		});
 	}
 
@@ -424,6 +448,7 @@ pub async fn declare(
 		created: existing.is_none(),
 		entries,
 		diff,
+		ignored_fields,
 	})
 }
 

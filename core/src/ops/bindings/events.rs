@@ -118,6 +118,10 @@ pub struct BindingEventsInput {
 	/// 0, the default, answers at once.
 	#[serde(default)]
 	pub wait_ms: Option<u64>,
+	/// Fields this daemon does not know, named back in `ignored_fields`.
+	#[serde(flatten, default, skip_serializing)]
+	#[specta(skip)]
+	pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -127,6 +131,8 @@ pub struct BindingEventsOutput {
 	/// The cursor could not be resumed from; `next_cursor` is the current
 	/// position and nothing before it is answered.
 	pub reset: bool,
+	/// Request fields this daemon does not know and ignored.
+	pub ignored_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -161,7 +167,9 @@ impl LibraryQuery for BindingEventsQuery {
 			.await
 			.map_err(BindingError::from)?
 			.ok_or(BindingError::NotFound)?;
-		Ok(read(&library, id, &self.input).await?)
+		let mut output = read(&library, id, &self.input).await?;
+		output.ignored_fields = super::ignored_fields(&self.input.unknown);
+		Ok(output)
 	}
 }
 
@@ -225,6 +233,7 @@ pub async fn read(
 						events: Vec::new(),
 						next_cursor: cursor(binding_id, current),
 						reset: true,
+						ignored_fields: Vec::new(),
 					})
 				}
 			}
@@ -261,6 +270,7 @@ pub async fn read(
 					.collect(),
 				next_cursor: cursor(binding_id, next),
 				reset: false,
+				ignored_fields: Vec::new(),
 			});
 		}
 		let _ = tokio::time::timeout_at(deadline, notified).await;
@@ -307,9 +317,15 @@ pub async fn reload(context: &CoreContext, library: &Library) {
 			return;
 		}
 	};
-	let spaces = crate::ops::spaces::store::all(library, context)
-		.await
-		.unwrap_or_default();
+	// Reading spaces opens every source store, so a library with no live
+	// binding skips it and leaves the stores exactly as restored.
+	let spaces = if live.is_empty() {
+		Vec::new()
+	} else {
+		crate::ops::spaces::store::all(library, context)
+			.await
+			.unwrap_or_default()
+	};
 	let retention = |space_id: Uuid| {
 		spaces
 			.iter()

@@ -32,6 +32,10 @@ use crate::{
 pub struct BindingReleaseInput {
 	/// The handle `bindings.declare` answered.
 	pub binding: String,
+	/// Fields this daemon does not know, named back in `ignored_fields`.
+	#[serde(flatten, default, skip_serializing)]
+	#[specta(skip)]
+	pub unknown: serde_json::Map<String, serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -42,6 +46,8 @@ pub struct BindingReleaseOutput {
 	pub entries_unwatched: u32,
 	/// Entries whose space another binding, or the owner, still keeps.
 	pub entries_kept: u32,
+	/// Request fields this daemon does not know and ignored.
+	pub ignored_fields: Vec<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -75,7 +81,9 @@ impl LibraryAction for BindingReleaseAction {
 			.await
 			.map_err(BindingError::from)?
 			.ok_or(BindingError::NotFound)?;
-		Ok(release(&library, &context, &binding).await?)
+		let mut output = release(&library, &context, &binding).await?;
+		output.ignored_fields = super::ignored_fields(&self.input.unknown);
+		Ok(output)
 	}
 
 	fn action_kind(&self) -> &'static str {
@@ -113,6 +121,7 @@ async fn release_held(
 			released: true,
 			entries_unwatched: 0,
 			entries_kept: 0,
+			ignored_fields: Vec::new(),
 		});
 	}
 	let now = Utc::now();
@@ -153,6 +162,7 @@ async fn release_held(
 		released: true,
 		entries_unwatched: unwatched,
 		entries_kept: entries.len() as u32 - unwatched,
+		ignored_fields: Vec::new(),
 	})
 }
 
