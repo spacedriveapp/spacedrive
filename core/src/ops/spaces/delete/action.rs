@@ -72,6 +72,11 @@ impl LibraryAction for SpaceDeleteAction {
 		{
 			tracing::warn!(space = %space.id, %error, "could not delete a removed space's versions");
 		}
+		if let Err(error) =
+			super::super::copy_in::provenance::discard(&context, space.source_id, space.id).await
+		{
+			tracing::warn!(space = %space.id, %error, "could not delete a removed space's provenance");
+		}
 		// Its folder falls back to what the source reads around it: a space
 		// that was read may leave it unread, so its text is dropped, and one
 		// that was skipped may leave it read, so its files are read.

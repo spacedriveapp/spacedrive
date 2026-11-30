@@ -1,0 +1,9 @@
+{
+  "entropy_label": "chunk list",
+  "object": {
+    "name": "4a518e90b5756f088f7997cc64a4b47e4e15437b3be8c48e0c42ed9daebd2ccb",
+    "object_hex": "01a1a6c21c39933810b5e046739f49068306d297fee2225c93409173ac52e18cc516e93e067f6a7176aa030c105d5afde9d051c47a7c3441ce839cb491501dd1b81451bca7dd54dcfc21eb8a9754dc0632836d77be7940f3ba6310f36cd8e586354d30dde3b90b589a11f00ba92e93255642e6dc3d33c1d3274c718d832720dd2c8eb73c4a0b66bb5eb82fda59c49adbf1489b9d89097c4b0308e8e2841e2567bab13cf52992c16494e91dbfdbf248716b941d354a4d0d71fb522f",
+    "object_len": 187
+  },
+  "plaintext": "{\"chunks\":[{\"name\":\"83f992835f09b1fabb480f8e897d0481b08f9de472a01dba25e172070d9bc827\",\"size\":1000,\"state\":\"durable\"}],\"first_chunk\":16384,\"format\":1,\"kind\":\"chunk_list\"}"
+}

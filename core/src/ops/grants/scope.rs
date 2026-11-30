@@ -160,8 +160,8 @@ fn same_directory(a: &Path, b: &Path) -> bool {
 
 /// The first component of `path` a writable grant may not modify.
 ///
-/// That is `.git` at any depth, which covers everything beneath it, and
-/// any `AGENTS.md`, `CLAUDE.md` or `SKILL.md`. Names are compared the way
+/// That is any name in [`PROTECTED_NAMES`] at any depth; `.git` covers
+/// everything beneath it. Names are compared the way
 /// the most permissive filesystem would: case-folded, without the Unicode
 /// characters HFS+ ignores, without trailing dots and spaces Windows drops,
 /// without an NTFS stream suffix, and including their 8.3 short names.
@@ -175,11 +175,16 @@ pub fn protected_component(path: &Path) -> Option<String> {
 	})
 }
 
+/// The names a writable grant may never modify, at any depth. Spellings
+/// a permissive filesystem treats as the same name are matched as well.
+pub const PROTECTED_NAMES: &[&str] = &[".git", "AGENTS.md", "CLAUDE.md", "SKILL.md"];
+
 fn is_protected(folded: &str) -> bool {
-	if matches!(
-		folded,
-		".git" | "git~1" | "agents.md" | "claude.md" | "skill.md"
-	) {
+	if folded == "git~1"
+		|| PROTECTED_NAMES
+			.iter()
+			.any(|name| name.to_lowercase() == folded)
+	{
 		return true;
 	}
 	["agents~", "claude~"].iter().any(|stem| {

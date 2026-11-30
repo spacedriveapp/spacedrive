@@ -19,9 +19,12 @@ use super::{
 };
 use crate::{
 	context::CoreContext,
-	domain::addressing::SdPath,
+	domain::{addressing::SdPath, Space},
 	infra::query::{LibraryQuery, QueryError, QueryResult},
-	ops::sources::registry,
+	ops::{
+		sources::registry,
+		spaces::store::{self as spaces, slash_path},
+	},
 };
 
 /// Search file contents under a path, live, on the device that holds them.
@@ -157,6 +160,135 @@ pub(crate) async fn resolve_local_scope(
 	})
 }
 
+/// Where an indexed search runs: one source's store, the folder in it the
+/// hits must sit under, and the folders left out before ranking.
+pub(crate) struct IndexScope {
+	pub source_id: Uuid,
+	/// The source root as registered, which is how its store is found.
+	pub registered_root: PathBuf,
+	/// The searched folder or file, relative to the source root and
+	/// `/`-separated. Empty is the whole source.
+	pub under: String,
+	/// Roots of the spaces nested under `under`, when the request leaves
+	/// them out.
+	pub not_under: Vec<String>,
+	/// The space searched, when the request named a space instead of a path.
+	pub space: Option<Space>,
+}
+
+/// Resolve an indexed search's request to the store and folder it runs in.
+///
+/// A request names either a path on this device or a space of the session's
+/// library. A space is found by id, so a client that holds only the id never
+/// needs a host path, and its folder bounds the store query itself rather
+/// than a filter over its results. With `exclude_nested`, spaces whose roots
+/// sit strictly below the searched folder are left out the same way.
+pub(crate) async fn resolve_index_scope(
+	context: &Arc<CoreContext>,
+	session: &crate::infra::api::SessionContext,
+	scope: Option<&SdPath>,
+	space: Option<Uuid>,
+	exclude_nested: bool,
+	what: &str,
+) -> QueryResult<IndexScope> {
+	let library_id = session
+		.current_library_id
+		.ok_or_else(|| QueryError::Internal("No library in session".to_string()))?;
+	let library = context
+		.libraries()
+		.await
+		.get_library(library_id)
+		.await
+		.ok_or(QueryError::LibraryNotFound(library_id))?;
+	let all_spaces = if space.is_some() || exclude_nested {
+		spaces::all(&library, context)
+			.await
+			.map_err(|e| QueryError::Internal(format!("read spaces: {e}")))?
+	} else {
+		Vec::new()
+	};
+
+	let (source_id, registered_root, under, space) = match (scope, space) {
+		(Some(scope), None) => {
+			let LocalScope {
+				source_id,
+				registered_root,
+				relative,
+				..
+			} = resolve_local_scope(context, session, scope, what).await?;
+			(source_id, registered_root, slash_path(&relative), None)
+		}
+		(None, Some(id)) => {
+			let space = all_spaces
+				.iter()
+				.find(|space| space.id == id)
+				.cloned()
+				.ok_or_else(|| {
+					QueryError::InvalidInput(format!("no space {id} in this library"))
+				})?;
+			let registered_root = context
+				.volume_index()
+				.source_root(space.source_id)
+				.filter(|_| space.path.is_some())
+				.ok_or_else(|| {
+					QueryError::InvalidInput(format!(
+						"space '{}' is not on this device; run {what} on the device that holds it",
+						space.name
+					))
+				})?;
+			let indexed = space.content_indexing
+				&& context
+					.volume_index()
+					.source_config(space.source_id)
+					.is_some_and(|config| config.identify_content);
+			if !indexed {
+				return Err(QueryError::InvalidInput(format!(
+					"space '{}' does not index file contents, so it has no text to search; use search.grep",
+					space.name
+				)));
+			}
+			(
+				space.source_id,
+				registered_root,
+				space.root.clone(),
+				Some(space),
+			)
+		}
+		_ => {
+			return Err(QueryError::Validation {
+				field: "scope".to_string(),
+				message: "give either scope or space, not both".to_string(),
+			})
+		}
+	};
+
+	let not_under = if exclude_nested {
+		all_spaces
+			.iter()
+			.filter(|nested| nested.source_id == source_id && strictly_under(&nested.root, &under))
+			.map(|nested| nested.root.clone())
+			.collect()
+	} else {
+		Vec::new()
+	};
+	Ok(IndexScope {
+		source_id,
+		registered_root,
+		under,
+		not_under,
+		space,
+	})
+}
+
+/// Whether `path` sits below `folder`, both relative to one source root.
+fn strictly_under(path: &str, folder: &str) -> bool {
+	if folder.is_empty() {
+		return !path.is_empty();
+	}
+	path.strip_prefix(folder)
+		.is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
+}
+
 struct CancelOnDrop(Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
@@ -166,3 +298,18 @@ impl Drop for CancelOnDrop {
 }
 
 crate::register_library_query!(GrepQuery, "search.grep");
+
+#[cfg(test)]
+mod tests {
+	use super::strictly_under;
+
+	#[test]
+	fn only_folders_below_are_nested() {
+		assert!(strictly_under("Work/Inner", "Work"));
+		assert!(strictly_under("Work", ""));
+		assert!(!strictly_under("", ""));
+		assert!(!strictly_under("Work", "Work"));
+		assert!(!strictly_under("Workbench", "Work"));
+		assert!(!strictly_under("Home", "Work"));
+	}
+}

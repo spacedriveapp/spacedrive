@@ -204,6 +204,12 @@ jobs:
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
         run: cargo test --locked -p sd-core --lib common::contain
 
+      # The backup format vectors must regenerate byte for byte on every
+      # platform; this is the macOS half (Windows runs it in core_tests.yml).
+      - name: Test the backup format crate
+        if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
+        run: cargo test --locked -p sd-backup-format
+
   typescript:
     name: TypeScript
     runs-on: blacksmith-4vcpu-ubuntu-2204

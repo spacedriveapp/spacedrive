@@ -325,6 +325,8 @@ pub struct VectorSearch {
 	pub vector: Vec<f32>,
 	/// Only files at or under this path, relative to the source root.
 	pub under: String,
+	/// No files at or under these paths, relative to the source root.
+	pub not_under: Vec<String>,
 	/// The source's deep scope. Vectors outside it are never returned, even
 	/// before a pass prunes them.
 	pub scope: DeepScope,
@@ -676,6 +678,29 @@ impl VectorIndex {
 	/// Files ranked by their best chunk's similarity to `search.vector`,
 	/// best first. A chunk counts only while its document's row is the one
 	/// it was made from and its file sits in the scope.
+	/// How many chunks a search would score: those its folder, exclusions,
+	/// scope and kinds leave in. Nothing else reaches the ranking.
+	pub async fn candidate_count(&self, search: &VectorSearch) -> Result<usize> {
+		if search.scope.is_empty() {
+			return Ok(0);
+		}
+		Ok(self.eligible(search).await?.len())
+	}
+
+	/// The chunks a search may score, each with its document.
+	async fn eligible(&self, search: &VectorSearch) -> Result<HashMap<i64, (i64, i64)>> {
+		let mut eligible = HashMap::new();
+		let (sql, binds) = selection(search, None, false);
+		let mut query = sqlx::query(&sql);
+		for bind in binds {
+			query = query.bind(bind);
+		}
+		for row in query.fetch_all(&self.pool).await? {
+			eligible.insert(row.get(0), (row.get(1), row.get(2)));
+		}
+		Ok(eligible)
+	}
+
 	pub async fn search(&self, search: &VectorSearch) -> Result<Vec<VectorHit>> {
 		if search.limit == 0 || search.scope.is_empty() {
 			return Ok(Vec::new());
@@ -693,15 +718,7 @@ impl VectorIndex {
 		}
 		// Eligibility comes before ranking, so chunks outside the folder, the
 		// scope or the kinds never crowd out the ones that can answer.
-		let mut eligible: HashMap<i64, (i64, i64)> = HashMap::new();
-		let (sql, binds) = selection(search, None, false);
-		let mut query = sqlx::query(&sql);
-		for bind in binds {
-			query = query.bind(bind);
-		}
-		for row in query.fetch_all(&self.pool).await? {
-			eligible.insert(row.get(0), (row.get(1), row.get(2)));
-		}
+		let eligible = self.eligible(search).await?;
 		// One entry per document, its best chunk, so a long document counts
 		// once however many of its chunks lead.
 		let mut best: HashMap<(i64, i64), Scored> = HashMap::new();
@@ -856,10 +873,23 @@ fn selection(search: &VectorSearch, ids: Option<&str>, with_text: bool) -> (Stri
 	if let Some(ids) = ids {
 		filter.push_str(&format!(" AND c.id IN ({ids})"));
 	}
+	let mut folders = Vec::new();
 	if !under.is_empty() {
 		filter.push_str(&format!(
 			" AND ({RECORD_PATH} = ? OR substr({RECORD_PATH}, 1, length(?)) = ?)"
 		));
+		folders.push(under);
+	}
+	for excluded in search
+		.not_under
+		.iter()
+		.map(|folder| folder.trim_matches('/'))
+		.filter(|folder| !folder.is_empty())
+	{
+		filter.push_str(&format!(
+			" AND NOT ({RECORD_PATH} = ? OR substr({RECORD_PATH}, 1, length(?)) = ?)"
+		));
+		folders.push(excluded);
 	}
 	let kinds = |kind: &str| {
 		if search.kinds.is_empty() {
@@ -918,9 +948,13 @@ fn selection(search: &VectorSearch, ids: Option<&str>, with_text: bool) -> (Stri
 		),
 		kinds("d.kind"),
 	);
-	if !under.is_empty() {
-		for _ in 0..3 {
-			binds.extend([under.to_string(), format!("{under}/"), format!("{under}/")]);
+	for _ in 0..3 {
+		for folder in &folders {
+			binds.extend([
+				folder.to_string(),
+				format!("{folder}/"),
+				format!("{folder}/"),
+			]);
 		}
 	}
 	(sql, binds)
@@ -954,6 +988,8 @@ pub struct HybridSearch {
 	/// Its embedding, from the embedder the index was written with.
 	pub vector: Vec<f32>,
 	pub under: String,
+	/// Folders left out before either ranking, relative to the source root.
+	pub not_under: Vec<String>,
 	pub scope: DeepScope,
 	pub kinds: Vec<String>,
 	pub limit: usize,
@@ -981,6 +1017,7 @@ pub async fn hybrid_search(
 		text.search(&TextSearch {
 			expression,
 			under: search.under.clone(),
+			not_under: search.not_under.clone(),
 			kinds: search.kinds.clone(),
 			scope: Some(search.scope.clone()),
 			limit: depth * 2,
@@ -993,6 +1030,7 @@ pub async fn hybrid_search(
 		.search(&VectorSearch {
 			vector: search.vector.clone(),
 			under: search.under.clone(),
+			not_under: search.not_under.clone(),
 			scope: search.scope.clone(),
 			kinds: search.kinds.clone(),
 			limit: depth,

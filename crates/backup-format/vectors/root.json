@@ -1,0 +1,43 @@
+{
+  "description": "Root 1 cites device list 1, root 2 cites device list 2 and chains to root 1. Signed by the laptop.",
+  "negative": [
+    {
+      "aad_version": 2,
+      "case": "root 1 replayed as version 2",
+      "expect": "decrypt",
+      "version_index": 0
+    },
+    {
+      "aad_incarnation": 2,
+      "case": "root 1 replayed as incarnation 2",
+      "expect": "decrypt",
+      "version_index": 0
+    }
+  ],
+  "versions": [
+    {
+      "aad_hex": "7370616365647269766520726f6f7420763101938a5e7c3b7d4e8f123456789abcde0000000100000001",
+      "entropy_label": "root 1",
+      "object": {
+        "name": "d9ee2a9ebd02f6a14dc50f26fcc0bdc7cec2b1fb792fd40a84f3c3ddbd833f76",
+        "object_hex": "010000000157356688868964ca0122f92fc87b121bc51d1974992f5a6157c267a4383751b859da042fccec8904b4f1fc8a5d57e1acf5e35af6e1a82b1c04c53ee4d8ee8cdb2af4574a779d642d0a8c428467fe16b1ff743d84a56cdf57bdaece06051e1de87b1b276220fd54e63da74a097839f8055671d16b732fc76ce656629b9ee660b217ac415b000d295ac4f115950f2a8f89206de2909899828ce0a0c8e2f9de8017bce65fa4da009abe3797535d0c893075944d1831913c721dc472b0d9903f68e67f3cac655eb0b99ec59588759c898201df9cdded0e9677f262794c2ccec079013e789ae60f09c2bb36a30fd8b314f149ca1ccdfb67678066ed030adf64aa7c6d210f7b7439ffe5e21a24bc5d6102feb7af595335424d9b5f12b6a6fece66922dc2dc25e85d3ef08e3a875f34e4dba58e8d5e454398e1fad9a65396311fee3e8de6249d34d60f2bc90c1163bcd2c95c5d8ac64bcffd6d88e0fe4d07f69978e4bb9783dc167f34952d7f74922765392fde983597debbd4a978c901718d2a33b07a0f9761177599e74b7fe2ecf5c78dc8302d6f3ec2cb695b2ba0f850d60bcd5a62aaa01c2dd77e83e3a875d038d012b051ee901895b23330e1f3f30cf0a4772c6536",
+        "object_len": 454
+      },
+      "plaintext": "{\"author_device_id\":\"laptop\",\"authority_epoch\":0,\"created_at\":\"2026-11-24T08:00:00.000Z\",\"device_list_hash\":\"dda61cc009530ab018039009018ed093508f7f9f3f2ca44faaefe6b05a82d836\",\"device_list_version\":1,\"drive_id\":\"01938a5e-7c3b-7d4e-8f12-3456789abcde\",\"format\":1,\"incarnation\":1,\"key_epoch\":1,\"kind\":\"root\",\"min_client_version\":\"2.0.0\",\"parent_version\":null,\"prior_root_hash\":null,\"root\":\"c814d34edd8a28b625f449d2d7328137031810cc62bc65f5109932ebb49250d6\",\"signature\":\"RbZER5CADbALyW3hSOgVLZwDEzwv1hYg9L88evhqlZaStMRub-yQbThyMl9rhdFMD1s7Fk4JyDtcD6XjYmOGAQ\",\"version\":1}",
+      "signature": "RbZER5CADbALyW3hSOgVLZwDEzwv1hYg9L88evhqlZaStMRub-yQbThyMl9rhdFMD1s7Fk4JyDtcD6XjYmOGAQ",
+      "signed_message": "{\"author_device_id\":\"laptop\",\"authority_epoch\":0,\"created_at\":\"2026-11-24T08:00:00.000Z\",\"device_list_hash\":\"dda61cc009530ab018039009018ed093508f7f9f3f2ca44faaefe6b05a82d836\",\"device_list_version\":1,\"drive_id\":\"01938a5e-7c3b-7d4e-8f12-3456789abcde\",\"format\":1,\"incarnation\":1,\"key_epoch\":1,\"kind\":\"root\",\"min_client_version\":\"2.0.0\",\"parent_version\":null,\"prior_root_hash\":null,\"root\":\"c814d34edd8a28b625f449d2d7328137031810cc62bc65f5109932ebb49250d6\",\"version\":1}"
+    },
+    {
+      "aad_hex": "7370616365647269766520726f6f7420763101938a5e7c3b7d4e8f123456789abcde0000000100000002",
+      "entropy_label": "root 2",
+      "object": {
+        "name": "1096660f85d2b5691828e667e5c4747502416d7e46438bd00990c32bee947582",
+        "object_hex": "0100000001bfcb7db4834a9aeb0082a7f810a56cb48242280b6adb12a57d367c6f3c9347affc8668be29505d59a0ad5ae9dd893a8836971e31e0c75df07cdd7df8411a8d9723df4590e698bb637450cd5592604672c19f1b5f01fbecc72cd1d5a4382b49d08a0b125ec0019da4b5f5b7df00430426454964cf7b1e356a356b296709c11cb6c138858ab8345822185fda63f267caf631f1dd6eefd0d88952720f4465fdaf7c08e1c139e0bd6e4846f2a5f6a8c2092efe2c3b95da2c551a287f2160efcadbb1a9fffa0efc93ac8c3705387dc9bf4b1a69963c5a2477a4102fbb7d03443c2f8565c2f947ccb8f3d423f69420166f4cf32b4333634eb678f3a33b458e9ba2784a13619e674b6a7e12ac08e0116d72d0527fa96d5b49939d76e8e6ba8654fd98e59dc84197052c36096a523dc93b2e5eae36bd266e75e01b050ef6d3612b7936fdd1fc62d98ff1a117159b3829b1a197e1a808fc779f57af34c9b82650dcba73c89a28cb22f45882bae993e7342a1b0e4ce62c761fe3acbe54530cd3c5cfd9f747cd35d1c448a70bee277fe7d39c9d3cfdff5d0d5b461204d450a1cc5826af66b8f0fbfc9875090e5b19dd04328706af69d4ab3dd8b57a31bae40529467aabcb6acd2544fd494b36c338d28b5fb663c6610b94ae317e27b4d6dfafae3588ebc427a6",
+        "object_len": 486
+      },
+      "plaintext": "{\"author_device_id\":\"laptop\",\"authority_epoch\":0,\"created_at\":\"2026-11-24T08:00:00.000Z\",\"device_list_hash\":\"b6486c2b3184e6a3ffa9e23a297d033001cb3f9a2202e9d0c5d1203d8c5f699f\",\"device_list_version\":2,\"drive_id\":\"01938a5e-7c3b-7d4e-8f12-3456789abcde\",\"format\":1,\"incarnation\":1,\"key_epoch\":1,\"kind\":\"root\",\"min_client_version\":\"2.0.0\",\"parent_version\":1,\"prior_root_hash\":\"d9ee2a9ebd02f6a14dc50f26fcc0bdc7cec2b1fb792fd40a84f3c3ddbd833f76\",\"root\":\"c814d34edd8a28b625f449d2d7328137031810cc62bc65f5109932ebb49250d6\",\"signature\":\"lTYkgR2LjZUcfpr716mpI8IXKOf4nhieJG2yIiWJJZ_Pom5Cd6KYcXLYE_3d8jVkeKgrCGlU0rqVmKoWK6OVAA\",\"version\":2}",
+      "signature": "lTYkgR2LjZUcfpr716mpI8IXKOf4nhieJG2yIiWJJZ_Pom5Cd6KYcXLYE_3d8jVkeKgrCGlU0rqVmKoWK6OVAA",
+      "signed_message": "{\"author_device_id\":\"laptop\",\"authority_epoch\":0,\"created_at\":\"2026-11-24T08:00:00.000Z\",\"device_list_hash\":\"b6486c2b3184e6a3ffa9e23a297d033001cb3f9a2202e9d0c5d1203d8c5f699f\",\"device_list_version\":2,\"drive_id\":\"01938a5e-7c3b-7d4e-8f12-3456789abcde\",\"format\":1,\"incarnation\":1,\"key_epoch\":1,\"kind\":\"root\",\"min_client_version\":\"2.0.0\",\"parent_version\":1,\"prior_root_hash\":\"d9ee2a9ebd02f6a14dc50f26fcc0bdc7cec2b1fb792fd40a84f3c3ddbd833f76\",\"root\":\"c814d34edd8a28b625f449d2d7328137031810cc62bc65f5109932ebb49250d6\",\"version\":2}"
+    }
+  ]
+}

@@ -12,7 +12,7 @@ use std::{path::Path, sync::Arc, time::Duration};
 
 use helpers::*;
 use sd_core::{
-	domain::addressing::SdPath,
+	domain::{addressing::SdPath, SpaceKind},
 	infra::{action::LibraryAction, api::SessionContext, query::LibraryQuery},
 	library::{AddOverrides, Library},
 	ops::{
@@ -22,6 +22,7 @@ use sd_core::{
 			RebuildContentIndexInput,
 		},
 		sources::track::action::{TrackSourceAction, TrackSourceInput},
+		spaces::{SpaceCreateAction, SpaceCreateInput},
 	},
 };
 
@@ -75,7 +76,9 @@ async fn search(
 	kinds: Vec<TextKind>,
 ) -> Result<ContentSearchOutput, String> {
 	ContentSearchQuery::from_input(ContentSearchInput {
-		scope: SdPath::local(scope),
+		scope: Some(SdPath::local(scope)),
+		space: None,
+		exclude_nested: false,
 		query: query.to_string(),
 		kinds,
 		max_results: None,
@@ -268,6 +271,170 @@ async fn the_text_index_builds_answers_and_follows_the_files() {
 	let refused = search(&harness, private.path(), "falcon", vec![]).await;
 	assert!(
 		refused.as_ref().is_err_and(|e| e.contains("search.grep")),
+		"{refused:?}"
+	);
+
+	harness.shutdown().await.unwrap();
+}
+
+async fn search_space(
+	harness: &IndexingHarness,
+	space: uuid::Uuid,
+	exclude_nested: bool,
+	query: &str,
+) -> Result<ContentSearchOutput, String> {
+	ContentSearchQuery::from_input(ContentSearchInput {
+		scope: None,
+		space: Some(space),
+		exclude_nested,
+		query: query.to_string(),
+		kinds: vec![],
+		max_results: None,
+		cursor: None,
+	})
+	.map_err(|e| e.to_string())?
+	.execute(harness.core.context.clone(), session(&harness.library))
+	.await
+	.map_err(|e| e.to_string())
+}
+
+fn sorted(output: &ContentSearchOutput) -> Vec<&str> {
+	let mut found = paths(output);
+	found.sort();
+	found
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_space_is_searched_by_id_from_its_own_root() {
+	let harness = IndexingHarnessBuilder::new("content_search_space")
+		.disable_watcher()
+		.build()
+		.await
+		.unwrap();
+	let dir = harness.create_test_dir("tree").await.unwrap();
+	let root = dir.path().to_path_buf();
+	dir.write_file("work/plan.md", "the heron plan")
+		.await
+		.unwrap();
+	dir.write_file("work/inner/draft.md", "a heron draft")
+		.await
+		.unwrap();
+	dir.write_file("workbench/notes.md", "heron notes")
+		.await
+		.unwrap();
+	dir.write_file("home.md", "heron at home").await.unwrap();
+	track(&harness, &root, AddOverrides::default()).await;
+	wait_for(&harness, &root, "heron", |o| o.hits.len() == 4).await;
+
+	let space = |path: &Path| {
+		let harness = &harness;
+		let path = path.to_path_buf();
+		async move {
+			SpaceCreateAction::from_input(SpaceCreateInput {
+				name: None,
+				kind: SpaceKind::Folder,
+				path: Some(path),
+				content_indexing: None,
+				protected: None,
+			})
+			.unwrap()
+			.execute(harness.library.clone(), harness.core.context.clone())
+			.await
+			.unwrap()
+			.space
+		}
+	};
+	let work = space(&root.join("work")).await;
+	let inner = space(&root.join("work/inner")).await;
+
+	// The space's folder bounds the query, a sibling sharing its name's
+	// prefix stays out, and paths start at the space root.
+	let out = search_space(&harness, work.id, false, "heron")
+		.await
+		.unwrap();
+	assert_eq!(sorted(&out), ["inner/draft.md", "plan.md"], "{out:?}");
+	assert!(out.hits.iter().all(|hit| hit.space == Some(work.id)));
+	assert!(out
+		.hits
+		.iter()
+		.all(|hit| !hit.path.contains(&*root.to_string_lossy())));
+
+	// A nested space is left out of its parent on request and answers for
+	// itself.
+	let out = search_space(&harness, work.id, true, "heron")
+		.await
+		.unwrap();
+	assert_eq!(paths(&out), ["plan.md"]);
+	let out = search_space(&harness, inner.id, true, "heron")
+		.await
+		.unwrap();
+	assert_eq!(paths(&out), ["draft.md"]);
+
+	// A path search leaves out every space below it on request, and is
+	// unchanged without it.
+	let by_path = |exclude_nested| {
+		let harness = &harness;
+		let root = root.clone();
+		async move {
+			ContentSearchQuery::from_input(ContentSearchInput {
+				scope: Some(SdPath::local(&root)),
+				space: None,
+				exclude_nested,
+				query: "heron".into(),
+				kinds: vec![],
+				max_results: None,
+				cursor: None,
+			})
+			.unwrap()
+			.execute(harness.core.context.clone(), session(&harness.library))
+			.await
+			.unwrap()
+		}
+	};
+	assert_eq!(
+		sorted(&by_path(true).await),
+		["home.md", "workbench/notes.md"]
+	);
+	let all = by_path(false).await;
+	assert_eq!(all.hits.len(), 4);
+	assert!(all.hits.iter().all(|hit| hit.space.is_none()));
+
+	// A space that is not in the library, and a request naming both a path
+	// and a space, are refused.
+	let unknown = search_space(&harness, uuid::Uuid::new_v4(), false, "heron").await;
+	assert!(
+		unknown.as_ref().is_err_and(|e| e.contains("no space")),
+		"{unknown:?}"
+	);
+	let both = ContentSearchQuery::from_input(ContentSearchInput {
+		scope: Some(SdPath::local(&root)),
+		space: Some(work.id),
+		exclude_nested: false,
+		query: "heron".into(),
+		kinds: vec![],
+		max_results: None,
+		cursor: None,
+	});
+	assert!(both.is_err());
+
+	// A space that reads no file contents says so by name.
+	let quiet = SpaceCreateAction::from_input(SpaceCreateInput {
+		name: Some("Quiet".into()),
+		kind: SpaceKind::Folder,
+		path: Some(root.join("workbench")),
+		content_indexing: Some(false),
+		protected: None,
+	})
+	.unwrap()
+	.execute(harness.library.clone(), harness.core.context.clone())
+	.await
+	.unwrap()
+	.space;
+	let refused = search_space(&harness, quiet.id, false, "heron").await;
+	assert!(
+		refused
+			.as_ref()
+			.is_err_and(|e| e.contains("'Quiet'") && e.contains("search.grep")),
 		"{refused:?}"
 	);
 

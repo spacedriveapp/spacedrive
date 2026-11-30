@@ -1,0 +1,34 @@
+{
+  "description": "Epoch 1 of the drive key wrapped by the laptop to the phone, under two incarnations.",
+  "suite": "HPKE base mode, DHKEM(X25519, HKDF-SHA256), HKDF-SHA256, ChaCha20Poly1305",
+  "wrapped": [
+    {
+      "entropy_label": "wrap incarnation 1",
+      "hpke_info_hex": "737061636564726976652064726976652d6b657920763101938a5e7c3b7d4e8f123456789abcde000000010000000170686f6e65",
+      "path": "keys/1/phone/1",
+      "record": {
+        "device_id": "phone",
+        "epoch": 1,
+        "incarnation": 1,
+        "signature": "W9t-g8dfmlOJsQFf8mbNpqtCWTEVy6KXGaJLp3uBjah2h1SrTWV6-T-97HQv7NdPc5DkLtLCYt2Qrk4eWWEjDQ",
+        "wrapped_by_device_id": "laptop",
+        "wrapped_key": "C2GHUQb7Vf8TQzzw9oqk_nrfPAnJsp2UGBvnVE2E3WBdA2NTa23VK6808zWWA4Nqotwjd33W5ElyI_ZR0SAvqc0ugR53ZTOb66rOO2wr1Pk"
+      },
+      "signed_message_hex": "73706163656472697665207772617020763101938a5e7c3b7d4e8f123456789abcde000000010000000170686f6e658e0cabb664b5256bca39ec804b5f349506671930173ae4ab26f5866d79d045790b61875106fb55ff13433cf0f68aa4fe7adf3c09c9b29d94181be7544d84dd605d0363536b6dd52baf34f3359603836aa2dc23777dd6e4497223f651d1202fa9cd2e811e7765339bebaace3b6c2bd4f9"
+    },
+    {
+      "entropy_label": "wrap incarnation 2",
+      "hpke_info_hex": "737061636564726976652064726976652d6b657920763101938a5e7c3b7d4e8f123456789abcde000000020000000170686f6e65",
+      "path": "keys/2/phone/1",
+      "record": {
+        "device_id": "phone",
+        "epoch": 1,
+        "incarnation": 2,
+        "signature": "jB7KCyqkcxPBf_HSecvzLHeRHQP-ysQjZ2dsgVgMKVdE-mU6Uva630uznitQUSOtTkZTF6zBaiJFnB4v1R0LCw",
+        "wrapped_by_device_id": "laptop",
+        "wrapped_key": "KwgXcZaSO1cWL7-rrBcx8iKcr0t_Kqwpd6t-kFSaZwAQSJAUn642_Cz1S76T1iEuulwCsBIeS4HcBGrqbWM7AZMi0nImrtnxV2coLwm-FjM"
+      },
+      "signed_message_hex": "73706163656472697665207772617020763101938a5e7c3b7d4e8f123456789abcde000000020000000170686f6e658e0cabb664b5256bca39ec804b5f349506671930173ae4ab26f5866d79d045792b08177196923b57162fbfabac1731f2229caf4b7f2aac2977ab7e90549a6700104890149fae36fc2cf54bbe93d6212eba5c02b0121e4b81dc046aea6d633b019322d27226aed9f15767282f09be1633"
+    }
+  ]
+}

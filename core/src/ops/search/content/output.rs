@@ -2,6 +2,7 @@
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use uuid::Uuid;
 
 use crate::ops::indexing::text_extract::TextKind;
 
@@ -19,6 +20,9 @@ pub struct ContentSearchHit {
 	/// The file, relative to the scope, with `/` separators. The file's
 	/// name when the scope is the file itself.
 	pub path: String,
+	/// The space searched, for a search that named one. `path` is then
+	/// relative to its root.
+	pub space: Option<Uuid>,
 	/// The extractor that read it.
 	pub kind: TextKind,
 	/// BM25 relevance. Larger is better; only the order within one response

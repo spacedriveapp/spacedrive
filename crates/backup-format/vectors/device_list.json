@@ -1,0 +1,55 @@
+{
+  "description": "Version 1 lists the laptop, version 2 adds the phone, version 3 removes it with a root basis. All signed by the laptop, sealed at epoch 1, incarnation 1.",
+  "negative": [
+    {
+      "aad_version": 3,
+      "case": "version 2 opened at the position of version 3",
+      "expect": "decrypt",
+      "version_index": 1
+    },
+    {
+      "aad_incarnation": 2,
+      "case": "version 2 opened as incarnation 2",
+      "expect": "decrypt",
+      "version_index": 1
+    }
+  ],
+  "versions": [
+    {
+      "aad_hex": "73706163656472697665206465766963652d6c69737420763101938a5e7c3b7d4e8f123456789abcde0000000100000001",
+      "entropy_label": "device list 1",
+      "object": {
+        "name": "dda61cc009530ab018039009018ed093508f7f9f3f2ca44faaefe6b05a82d836",
+        "object_hex": "0100000001b224ef5c6b870ee29e0807b4c027eb6a0ef845f90d9a2c416a95c33925a8947e5c0079a341d266f849ba342ed35131f0530888f3a709881fbbe6f375180b79dc022c5db3a084fc6f4c4cc22f54cdceed6a3147ead91e07f5f0a3d531757771023040761a5300e737f73f98e2215d1b4c3afbc959406334d6bc20b318406380277aa2384c14e2dcdd6134a00284ac2fff3e4c23c4a48c4a10c4ee7d9260ffd093f1ae4c453dd712bea057e2676dc485a3ca155c139a95febc222a683fd74e64a475df11834138e2e8fd584efa02db5ae8e8508eed7d3becb9a384ae82be4932aeb96d647a0a1660ce839e5c447ba5058b2246f0977e1995055483f9f1d7476b597fb2e2ac9f3e76ac1de758b232f2e3b3f8ac21ad315d2c3b2962df4a9af2d0a8e1007595b121feeada6f058a202bf0249b3614659158aac37a53462d15b10c9b785577ebfbcc0556625e121ad6c088e9f83b0df47c5b78daecc37e39c577b8dd032984a7b3aea74e56fdcc89278a8d0b6ac60352e7facdf8b19dec04e0801e85898806d41de1b69923c3b258687b81908694bfa2a855697b666f603a7a",
+        "object_len": 418
+      },
+      "plaintext": "{\"author_device_id\":\"laptop\",\"created_at\":\"2026-11-24T08:00:00.000Z\",\"devices\":[{\"device_id\":\"laptop\",\"signing_public_key\":\"5sRgMBeZtvzQB5fsSFCd7xnH-lFri_ucTYeeF_jGG-g\",\"wrapping_public_key\":\"cHCwKjpetUovtB8p66phTBTUJf2wMTRnkPA6cFK0WFM\"}],\"drive_id\":\"01938a5e-7c3b-7d4e-8f12-3456789abcde\",\"format\":1,\"incarnation\":1,\"kind\":\"device_list\",\"parent_hash\":null,\"signature\":\"gklPPg5ILSogn0V_fuAh6UKTdPlSKV704qS-qJxaWEMcssNmwfzGVykKolAjjrWK35M-ohzxNCs4rfopyykQAA\",\"version\":1}",
+      "signature": "gklPPg5ILSogn0V_fuAh6UKTdPlSKV704qS-qJxaWEMcssNmwfzGVykKolAjjrWK35M-ohzxNCs4rfopyykQAA",
+      "signed_message": "{\"author_device_id\":\"laptop\",\"created_at\":\"2026-11-24T08:00:00.000Z\",\"devices\":[{\"device_id\":\"laptop\",\"signing_public_key\":\"5sRgMBeZtvzQB5fsSFCd7xnH-lFri_ucTYeeF_jGG-g\",\"wrapping_public_key\":\"cHCwKjpetUovtB8p66phTBTUJf2wMTRnkPA6cFK0WFM\"}],\"drive_id\":\"01938a5e-7c3b-7d4e-8f12-3456789abcde\",\"format\":1,\"incarnation\":1,\"kind\":\"device_list\",\"parent_hash\":null,\"version\":1}"
+    },
+    {
+      "aad_hex": "73706163656472697665206465766963652d6c69737420763101938a5e7c3b7d4e8f123456789abcde0000000100000002",
+      "entropy_label": "device list 2",
+      "object": {
+        "name": "b6486c2b3184e6a3ffa9e23a297d033001cb3f9a2202e9d0c5d1203d8c5f699f",
+        "object_hex": "0100000001a3f44d7365f83f13fc595422e814efeb1b421a48d8c1311a4d3572b1b612304cf2d1e13fae1a393e2138cdecb0e4373f9fc517229674a6da67406861de7d2a879ab451c455feb58fd212a2408ab1204cfa1ab71564417e8cf5962e603186fffe390e9620f20489f029d882d97d24bab1482c0a97fe2c02bebba7eeed7ebb9d5d9556c5b101ab0e46bb3d5f8ed0ed00a40e86c879a1d6d0c59f17542efe9ec4dfad2385f09254a6d88d32a08dc80d98224558eb43d514eb1c03d8e2ed00ab22eec06c7d47c5d2b1cf2d5110a6990131d4b0c3dbed85032bb578fe1b1d685b7884b946c2129722483ced3fd4194a37fe7035e8e45c30f4176643f5eef8d69093949469809a65a1f33a2b440f619a11fdf897569f93619c6f0744d5dd1a797e32b5114c4d20cd98f849218692e4f27b523c301368b81ccd895bd248d2a73665073035a8c09e71c3f18127a611db77c2c279dbef45a7330a8cb8c004d1406f1c92d01a88ab59d03135d678c4336e9f5faee50940cbc71d2f3793e5659ed2daabccc484c4e04f6f40550e0e83eeeb731bb58b4a2cdf1c18511f9f1add8bff17e423f18e6d0976a20f622058436f76842d4a90f783db98130e97a270cb8921220f64824437f7e68378150850caead66cd0d67f5d64bb6a286349a47e719bfb4c21aea2fa395d9e12c838e49228e245802b78dc75ff6adb409992802c4002010eb0467b1599b4d2efd5e850f006bcccfe91857f0edd03d4dff77288f49ba9",
+        "object_len": 544
+      },
+      "plaintext": "{\"author_device_id\":\"laptop\",\"created_at\":\"2026-11-24T08:00:00.000Z\",\"devices\":[{\"device_id\":\"laptop\",\"signing_public_key\":\"5sRgMBeZtvzQB5fsSFCd7xnH-lFri_ucTYeeF_jGG-g\",\"wrapping_public_key\":\"cHCwKjpetUovtB8p66phTBTUJf2wMTRnkPA6cFK0WFM\"},{\"device_id\":\"phone\",\"signing_public_key\":\"xQxv8-cH7RPA_SKeE1txvZ-akF3KQqfmNAUkmaK0jEk\",\"wrapping_public_key\":\"jgyrtmS1JWvKOeyAS180lQZnGTAXOuSrJvWGbXnQRXk\"}],\"drive_id\":\"01938a5e-7c3b-7d4e-8f12-3456789abcde\",\"format\":1,\"incarnation\":1,\"kind\":\"device_list\",\"parent_hash\":\"dda61cc009530ab018039009018ed093508f7f9f3f2ca44faaefe6b05a82d836\",\"signature\":\"MplNy_Zff770nyDUSTdK91ZtcAbdwQpI5emeuwhWYpwWlxd4lF87CHcgHmpylAIMK6OZnyWnjppoGuIvwxaGAg\",\"version\":2}",
+      "signature": "MplNy_Zff770nyDUSTdK91ZtcAbdwQpI5emeuwhWYpwWlxd4lF87CHcgHmpylAIMK6OZnyWnjppoGuIvwxaGAg",
+      "signed_message": "{\"author_device_id\":\"laptop\",\"created_at\":\"2026-11-24T08:00:00.000Z\",\"devices\":[{\"device_id\":\"laptop\",\"signing_public_key\":\"5sRgMBeZtvzQB5fsSFCd7xnH-lFri_ucTYeeF_jGG-g\",\"wrapping_public_key\":\"cHCwKjpetUovtB8p66phTBTUJf2wMTRnkPA6cFK0WFM\"},{\"device_id\":\"phone\",\"signing_public_key\":\"xQxv8-cH7RPA_SKeE1txvZ-akF3KQqfmNAUkmaK0jEk\",\"wrapping_public_key\":\"jgyrtmS1JWvKOeyAS180lQZnGTAXOuSrJvWGbXnQRXk\"}],\"drive_id\":\"01938a5e-7c3b-7d4e-8f12-3456789abcde\",\"format\":1,\"incarnation\":1,\"kind\":\"device_list\",\"parent_hash\":\"dda61cc009530ab018039009018ed093508f7f9f3f2ca44faaefe6b05a82d836\",\"version\":2}"
+    },
+    {
+      "aad_hex": "73706163656472697665206465766963652d6c69737420763101938a5e7c3b7d4e8f123456789abcde0000000100000003",
+      "entropy_label": "device list 3",
+      "object": {
+        "name": "c66742b19882412bbd2f01f2bc51047d561a93aeb883ae73376aaf88a630f3c0",
+        "object_hex": "0100000001239d8fcd2ada47548896419e2868eb2bdc891f4c743b8abab492103700f37b95af1dca7e1f7e9d16467c50cc5253e1a0ed1c4505cc18a47228ea512fe2aadb9cd7ab22b18829b2f84e11402c5ad20219ab17ee283e6145bef46129a83f38381f200151b2fca77e900f214f93cba7d62f8390e60758534434f18ffd31e8ffb2cadc4f336addbad39c43e2df1b6a98ba2d946dcbd6adce2562ea40295dde67eb2eed4c5c4ca13c3008cffb804f0bbf1928f092acca983c12797616cd2834c73968101e7419b4158d5e334ab8bb95cb5c30af68c7a8235a891c2b0eff572ed2f520bf8351bac6ae6a0c1b35d17de7ece36f3d1f50917bd70188e77bbe49368cf3ababc4b55aac6792cfa5616536fceca18744732ae875011efee4076499305d106d5bb12abf0d16d16c03160b639ee1216c2a08c5a65ea9c48fb7608ad9ac957a3ea4871da00c3fb9edf3146325d93a99e4a3db03cc347ea63aa166d28b1e85bdfc6db3ff571e1c7a83e67196065f047e8368d1654168f00efa5b106388ce0fa2ab0350ac98e4e54de212d9c7f62cebc697c5345beb7989b4b2a6721c1896a2aba5fd99a2f24464ec2b5bb84abe9ba26e7ff5398c936eea3c52903bf07c62c35007c1c582162bab0844493632e62054021575ff707ce60f7642c8e35f92aacf129332311f8fc9d125268774bded5156c000f5f91e76e9b776b6b1eeb27375f5f4d6ee16f271e87b",
+        "object_len": 523
+      },
+      "plaintext": "{\"author_device_id\":\"laptop\",\"created_at\":\"2026-11-24T08:00:00.000Z\",\"devices\":[{\"device_id\":\"laptop\",\"signing_public_key\":\"5sRgMBeZtvzQB5fsSFCd7xnH-lFri_ucTYeeF_jGG-g\",\"wrapping_public_key\":\"cHCwKjpetUovtB8p66phTBTUJf2wMTRnkPA6cFK0WFM\"}],\"drive_id\":\"01938a5e-7c3b-7d4e-8f12-3456789abcde\",\"format\":1,\"incarnation\":1,\"kind\":\"device_list\",\"parent_hash\":\"b6486c2b3184e6a3ffa9e23a297d033001cb3f9a2202e9d0c5d1203d8c5f699f\",\"root_basis\":{\"hash\":\"1096660f85d2b5691828e667e5c4747502416d7e46438bd00990c32bee947582\",\"version\":2},\"signature\":\"x2g5VQsxMvzTTJMV6cr_hLRvQvt6vCvhXuqFntFmXG9qiE1Smv9Z559TVdoF3y_UlbchjGAKprzgA_SOF_1GDg\",\"version\":3}",
+      "signature": "x2g5VQsxMvzTTJMV6cr_hLRvQvt6vCvhXuqFntFmXG9qiE1Smv9Z559TVdoF3y_UlbchjGAKprzgA_SOF_1GDg",
+      "signed_message": "{\"author_device_id\":\"laptop\",\"created_at\":\"2026-11-24T08:00:00.000Z\",\"devices\":[{\"device_id\":\"laptop\",\"signing_public_key\":\"5sRgMBeZtvzQB5fsSFCd7xnH-lFri_ucTYeeF_jGG-g\",\"wrapping_public_key\":\"cHCwKjpetUovtB8p66phTBTUJf2wMTRnkPA6cFK0WFM\"}],\"drive_id\":\"01938a5e-7c3b-7d4e-8f12-3456789abcde\",\"format\":1,\"incarnation\":1,\"kind\":\"device_list\",\"parent_hash\":\"b6486c2b3184e6a3ffa9e23a297d033001cb3f9a2202e9d0c5d1203d8c5f699f\",\"root_basis\":{\"hash\":\"1096660f85d2b5691828e667e5c4747502416d7e46438bd00990c32bee947582\",\"version\":2},\"version\":3}"
+    }
+  ]
+}

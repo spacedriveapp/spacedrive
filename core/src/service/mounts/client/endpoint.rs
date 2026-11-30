@@ -97,7 +97,7 @@ impl EndpointTransport {
 		}
 		if root.query().is_some() {
 			return Err(ConnectError::Refused(MountError::Denied(
-				"the URL cannot carry a query; pass the token with --token".to_string(),
+				"the URL cannot carry a query; pass the token with --token-file".to_string(),
 			)));
 		}
 		let http = reqwest::Client::builder()

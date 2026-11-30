@@ -114,18 +114,27 @@ new text is embedded, the same rule content search follows.
 
 | Field | Meaning |
 |---|---|
-| `scope` | A directory or file under a source tracked on this device. |
+| `scope` | A directory or file under a source tracked on this device. Give this or `space`. |
+| `space` | The id of a space in the library, searched from its root. Give this or `scope`. |
+| `exclude_nested` | Leave out spaces whose roots sit below the searched folder. Off by default. |
 | `query` | What to find, in plain language. At most 1 KiB. |
 | `kinds` | Only these kinds: `text`, `markdown`, `csv`, `json`, `code`, `pdf`, `docx`, `transcript`, `scene`, `caption`. Empty means every kind. |
 | `max_results` | Hits per page, 20 by default and 100 at most. |
 | `cursor` | The `next_cursor` of the previous page. Paging stops after 500 hits. |
 
-Each hit has the file's path relative to the scope, its kind, the fused
+Each hit has the file's path relative to the scope, or to the space's root
+with the space's id in `space`, its kind, the fused
 score, the similarity of its best chunk, `word_match`, a snippet and, for a
 recording, the moment it is about. The snippet marks matched words when any
 matched. Otherwise it is the start of the closest chunk.
 `pending_documents` counts documents in the deep scope still waiting for
 embeddings.
+
+A space search runs in the store of the source that holds the space, and the
+space's folder bounds the query itself. Files outside it, and the folders
+`exclude_nested` leaves out, are never scored. A space must have content
+indexing on and its source must be on this device, otherwise the query
+refuses and names the space.
 
 `search.semantic.status` takes a `scope` and returns whether semantic search
 is available, the reason when it is not, the model, the number of documents

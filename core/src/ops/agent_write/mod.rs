@@ -64,7 +64,7 @@ pub use action::{
 };
 pub use conflict::conflict_name;
 pub use ops::{
-	delete, delete_in, make_dir, make_dir_in, move_path, move_path_in, restore_in, stat,
+	create_in, delete, delete_in, make_dir, make_dir_in, move_path, move_path_in, restore_in, stat,
 	write_file, write_file_in, Fill, WriteTurn,
 };
 
