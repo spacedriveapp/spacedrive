@@ -610,6 +610,17 @@ impl Core {
 		crate::service::mounts::fuse::unmount_all().await;
 		crate::service::mounts::nfs::unmount_all().await;
 
+		// Jobs pause before the services stop. Stopping networking takes
+		// about a second, and a job left running through it finishes or
+		// fails against services going away instead of resuming next start.
+		// Closing each library below runs the same shutdown again, which
+		// finds nothing left running.
+		for library in self.libraries.get_open_libraries().await {
+			if let Err(e) = library.jobs().shutdown().await {
+				warn!("Failed to pause jobs of library {}: {}", library.id(), e);
+			}
+		}
+
 		// Networking service is stopped by services.stop_all()
 
 		// Stop all services
