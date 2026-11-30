@@ -9,7 +9,7 @@ product-behavior rows, and a build check. The
 in a live acceptance case over Jamie's Expansion drive and `jamie-nas`,
 which nobody can run in CI. This file maps every FDA row and every clause
 of the two live cases to the automated test that proves it on the CI runner
-(Blacksmith Ubuntu 24.04, `core_tests.yml`), states whether it passes at
+(GitHub-hosted Ubuntu 24.04, `core_tests.yml`), states whether it passes at
 the commit that landed this file, and records the observed behavior where
 it does not. Nothing here depends on a personal machine or a NAS.
 
