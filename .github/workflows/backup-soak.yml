@@ -1,0 +1,58 @@
+# Nightly soak for the backup store: the commit races at 1,000 rounds with
+# random delays, against both S3-compatible servers. Too slow for every pull
+# request, and a lost update or a second winner in any round fails the run.
+# Garbage collection races join this job when collection lands.
+name: Backup soak
+
+on:
+  schedule:
+    - cron: "17 3 * * *"
+  workflow_dispatch:
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+  SD_BACKUP_RACE_ITERATIONS: "1000"
+
+jobs:
+  soak:
+    strategy:
+      fail-fast: false
+      matrix:
+        server: [seaweedfs, minio]
+    name: Backup soak (${{ matrix.server }})
+    runs-on: blacksmith-4vcpu-ubuntu-2404
+    timeout-minutes: 120
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: "false"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: core-tests-backup-s3
+
+      - name: Install system dependencies
+        run: ./scripts/setup.sh
+
+      - name: Start ${{ matrix.server }}
+        run: ./scripts/dev-s3.sh ${{ matrix.server }} --github-env
+
+      - name: Race the in-memory store
+        run: cargo test --locked -p sd-backup -- --nocapture race
+
+      - name: Race the live store
+        run: cargo test --locked -p sd-core --test backup_bucket_test -- --nocapture
+
+      - name: Report iterations
+        if: always()
+        run: echo "Each race ran $SD_BACKUP_RACE_ITERATIONS rounds against ${{ matrix.server }}." >> "$GITHUB_STEP_SUMMARY"

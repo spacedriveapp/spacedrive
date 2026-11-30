@@ -308,6 +308,7 @@ pub async fn export_timeline(
 				encoding: None,
 				offset: None,
 				expect: None,
+				exclusive: false,
 			},
 		)
 		.await

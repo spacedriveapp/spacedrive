@@ -107,7 +107,7 @@ two cannot drift.
 
 | Method and path | What it does |
 | --- | --- |
-| `GET /v1/spaces` | The spaces this token reaches: `[{ id, name, caps, expires_at, mount_writes }]`. |
+| `GET /v1/spaces` | The spaces this token reaches: `[{ id, name, caps, expires_at, mount_writes, epoch }]`. `epoch` is the space's authority epoch now. |
 | `GET /v1/spaces/<space>/tools` | The tool table, the same JSON as MCP `tools/list`. |
 | `POST /v1/spaces/<space>/tools/<tool>` | Run one tool. The body is the tool's arguments, the same object MCP `tools/call` takes. |
 | `PUT /v1/spaces/<space>/files/<path>` | Write a whole file for a mount client. See Writes. |
@@ -146,7 +146,8 @@ A mount reads file bytes in fixed blocks and caches them by block.
 `kind` is `file`, `directory`, `symlink` or `other` (a FIFO, socket or
 device). A symlink inside the root is reported, never followed. Stat on a
 symlink whose target leaves the root answers 403; `list` still reports it as
-`symlink`. `etag` is present for files. `GET /v1/spaces/<space>/stat/` stats
+`symlink`. `etag` is present for files. `mode` carries the nine Unix
+permission bits where the node has them. `GET /v1/spaces/<space>/stat/` stats
 the root.
 
 ### List
@@ -279,7 +280,7 @@ next read, never wrong bytes.
 ## Writes
 
 A mount writes through the same write tools an agent calls (`write_file`,
-`make_dir`, `move`, `delete`), so every mount write is authorized against the
+`make_dir`, `move`, `delete`, `set_mode`), so every mount write is authorized against the
 grant, checked against protected files, journaled and undoable like any agent
 write. Mount writes are off unless the node sets `agent_mcp.mount_writes`, and
 then only for a request made directly on loopback. Writes over a non-loopback
@@ -296,8 +297,17 @@ A tool call body is capped at 64 KiB, so a mount sends file bytes with
 to 64 MiB, and the request must carry `X-Spacedrive-Mount`. `If-Match` names
 the content hash the client read: the node replaces the file only if it still
 has that hash and answers 412 otherwise. Without `If-Match` the node creates
-the file and never replaces one; a taken name gets a conflict name. The answer
+the file and never replaces one; a taken name gets a conflict name. With
+`If-None-Match: *` the node creates the file only while the name is free and
+answers 409 with code `exists` otherwise, writing nothing. The answer
 is the `write_file` result, with the undo id.
+
+A mount client takes the space's `epoch` from `GET /v1/spaces` when it mounts
+and sends it with every write: as the `epoch` argument of a write tool call,
+and as the `X-Spacedrive-Epoch` header of an upload. It never refreshes it.
+Once the space's authority moves on, every write the mount sends answers 409
+`stale_epoch`, so a mount made under one authority cannot keep writing under
+the next. A malformed `X-Spacedrive-Epoch` answers 400.
 
 ## Exposure
 

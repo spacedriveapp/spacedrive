@@ -16,7 +16,9 @@
 //! them durable, so an error the node returns reaches the program that
 //! wrote.
 
-use crate::service::mounts::vfs::{plain, MountError, MountFs, NodeAttr, NodeKind, OpenedFile};
+use crate::service::mounts::vfs::{
+	permissions, plain, MountError, MountFs, NodeAttr, NodeKind, OpenedFile,
+};
 use fuser::{
 	BackgroundSession, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
 	Generation, INodeNo, LockOwner, MountOption, OpenAccMode, OpenFlags, Owner, RenameFlags,
@@ -294,6 +296,11 @@ fn errno(err: &MountError) -> Errno {
 		MountError::Stale(_) => Errno::EBUSY,
 		MountError::TooLarge => Errno::EFBIG,
 		MountError::NotEmpty => Errno::ENOTEMPTY,
+		// Unlike a stale write, retrying cannot help: the mount lost the right
+		// to write, as a filesystem remounted read-only does.
+		MountError::Fenced { .. } => Errno::EROFS,
+		MountError::Exists => Errno::EEXIST,
+		MountError::CrossDevice => Errno::EXDEV,
 	}
 }
 
@@ -386,6 +393,8 @@ impl Inner {
 			(NodeKind::File, true) => (0o644, 1),
 			(NodeKind::Directory, true) => (0o755, 2),
 		};
+		// At most 0o777, so it fits.
+		let perm = permissions(perm, node.mode, self.writable) as u16;
 		let mtime = node.modified.unwrap_or(self.mounted_at);
 		FileAttr {
 			ino: INodeNo(ino),
@@ -722,7 +731,7 @@ impl Filesystem for SpacedriveFs {
 		&self,
 		_req: &Request,
 		ino: INodeNo,
-		_mode: Option<u32>,
+		mode: Option<u32>,
 		_uid: Option<u32>,
 		_gid: Option<u32>,
 		size: Option<u64>,
@@ -744,10 +753,16 @@ impl Filesystem for SpacedriveFs {
 			return reply.error(Errno::EROFS);
 		}
 		let inner = self.inner.clone();
-		// Only the size is the node's to change. Modes, owners and times
-		// are answered with what the node has, which keeps tools that set
-		// them after a copy working.
+		// The size and the permission bits are the node's to change. Owners
+		// and times are answered with what the node has, which keeps tools
+		// that set them after a copy working.
+		let mode = mode.filter(|_| inner.writable);
 		self.spawn(async move {
+			if let Some(mode) = mode {
+				if let Err(err) = inner.fs.set_mode(&path, mode).await {
+					return reply.error(errno(&err));
+				}
+			}
 			let node = match size {
 				Some(size) => inner.fs.truncate(&path, size).await,
 				None => inner.fs.stat(&path).await,

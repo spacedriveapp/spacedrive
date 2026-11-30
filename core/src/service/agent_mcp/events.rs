@@ -174,6 +174,7 @@ impl Feed {
 			Tool::WriteFile | Tool::MakeDir => self.push(Op::Create, result, None),
 			Tool::Move => self.push(Op::Move, requested, Some(result)),
 			Tool::Delete => self.push(Op::Delete, requested, None),
+			Tool::SetMode => self.push(Op::Modify, requested, None),
 			_ => {}
 		}
 	}

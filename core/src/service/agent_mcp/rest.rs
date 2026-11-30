@@ -80,6 +80,9 @@ pub const MAX_READ_BYTES: u64 = 8 * BLOCK_SIZE;
 /// Marks a write a thin mount client sends, which needs
 /// `agent_mcp.mount_writes` on as well as everything an agent's write needs.
 pub const MOUNT_HEADER: &str = "x-spacedrive-mount";
+/// The authority epoch an upload was made against, which the fence checks
+/// the way it checks a write tool's `epoch` argument.
+pub const EPOCH_HEADER: &str = "x-spacedrive-epoch";
 /// The most one upload carries, the cap every agent write has.
 pub const MAX_UPLOAD_BYTES: usize = 64 * 1024 * 1024;
 const MOUNT_WRITES_OFF: &str =
@@ -711,6 +714,7 @@ impl Request<'_> {
 			"caps": grant.caps.as_str(),
 			"expires_at": timestamp(grant.expires_at),
 			"mount_writes": mount_writes,
+			"epoch": scope.authority_epoch,
 		}])))
 	}
 
@@ -772,6 +776,31 @@ impl Request<'_> {
 					.to_string(),
 			),
 		};
+		let exclusive = match self.headers.get(header::IF_NONE_MATCH) {
+			None => false,
+			Some(value) if value.as_bytes().trim_ascii() == b"*" && expect.is_none() => true,
+			Some(_) => {
+				return Err(error(
+					StatusCode::BAD_REQUEST,
+					"If-None-Match takes only *, for a create that refuses a taken name, and not with If-Match",
+				))
+			}
+		};
+		let epoch = match self.headers.get(EPOCH_HEADER) {
+			None => None,
+			Some(value) => Some(
+				value
+					.to_str()
+					.ok()
+					.and_then(|value| value.trim().parse::<u64>().ok())
+					.ok_or_else(|| {
+						error(
+							StatusCode::BAD_REQUEST,
+							"X-Spacedrive-Epoch must be the authority epoch you write against",
+						)
+					})?,
+			),
+		};
 		let bytes = axum::body::to_bytes(body, MAX_UPLOAD_BYTES)
 			.await
 			.map_err(|_| {
@@ -788,6 +817,12 @@ impl Request<'_> {
 		});
 		if let Some(hash) = expect {
 			arguments["expect"] = json!({ "content_hash": hash });
+		}
+		if let Some(epoch) = epoch {
+			arguments["epoch"] = json!(epoch);
+		}
+		if exclusive {
+			arguments["exclusive"] = json!(true);
 		}
 		self.run_tool(space, "write_file", Some(Tool::WriteFile), arguments)
 			.await
@@ -862,6 +897,7 @@ impl Request<'_> {
 		drop(slot);
 		let output = match outcome {
 			Ok(Ok(output)) => output,
+			Ok(Err(message)) if message.starts_with("exists:") => return Err(taken(&message)),
 			Ok(Err(message)) => return Err(error(status_for(&message), &message)),
 			Err(_) => {
 				cancel.store(true, Ordering::Relaxed);
@@ -959,6 +995,9 @@ fn entry(path: String, meta: &Stat) -> Value {
 	});
 	if meta.kind == Kind::File {
 		value["etag"] = json!(etag_of(meta));
+	}
+	if let Some(mode) = meta.mode {
+		value["mode"] = json!(mode & 0o777);
 	}
 	value
 }
@@ -1267,6 +1306,15 @@ fn stale_epoch(current: u64) -> Response {
 	response
 }
 
+/// An exclusive create whose name is taken. Nothing was written.
+fn taken(message: &str) -> Response {
+	let mut body = error_body(StatusCode::CONFLICT, message);
+	body["error"]["code"] = json!("exists");
+	let mut response = json_ok(body);
+	*response.status_mut() = StatusCode::CONFLICT;
+	response
+}
+
 fn unsatisfiable(size: u64) -> Response {
 	let mut response = error(
 		StatusCode::RANGE_NOT_SATISFIABLE,
@@ -1497,6 +1545,7 @@ mod tests {
 			created: None,
 			readonly: false,
 			identity: 7,
+			mode: None,
 		};
 		let before = |secs| Some(UNIX_EPOCH - Duration::from_millis(secs));
 		assert_ne!(etag_of(&at(before(1500))), etag_of(&at(before(2500))));

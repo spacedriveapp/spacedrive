@@ -13,6 +13,13 @@ bytes       = { workspace = true }
 futures     = { workspace = true }
 thiserror   = { workspace = true }
 tracing     = { workspace = true }
+# Only the test harness sleeps, to inject latency.
+tokio       = { workspace = true, features = ["time"], optional = true }
+
+[features]
+# The fault and recording wrappers in `testing`, for other crates' tests.
+test-support = ["dep:tokio"]
 
 [dev-dependencies]
+sd-backup = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

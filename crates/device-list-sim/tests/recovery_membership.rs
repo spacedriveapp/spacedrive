@@ -3,6 +3,7 @@
 //! The O-1 closure shape and the re-list shapes the
 //! simulator found. Device 0 is D, 1 is E or F, and higher ids are added.
 
+use sd_device_list_sim::check::{check_state, Kind};
 use sd_device_list_sim::fork::ForkState;
 use sd_device_list_sim::model::Entry;
 use sd_device_list_sim::rules::{ClosureRule, Judge, Rules, UnionRule, Verdict};
@@ -14,6 +15,8 @@ fn with(union: UnionRule, closure: ClosureRule, joins: bool) -> Rules {
 		closure,
 		excluded_joins_line: joins,
 		writer_first_eligible: true,
+		rule5_own_removals: false,
+		mark_from_citations: false,
 	}
 }
 
@@ -194,4 +197,61 @@ fn vector_at_removed_key_addition_never_survives() {
 			}
 		}
 	}
+}
+
+/// Directed generator for the child-of-recovery shape, which random runs
+/// rarely reach: K is added and later removed on D's branch, E's branch never
+/// lists K, the recovery takes E's tip as parent, and a listed device re-adds
+/// K some versions below the recovery. Varies the extra members, how long K
+/// stays listed, both branch lengths, and the re-add depth and signer.
+#[test]
+fn child_of_recovery_generator() {
+	let mut cases = 0;
+	for extra in 0..3u32 {
+		for listed_for in 1..4 {
+			for e_len in 1..4 {
+				for below in 0..3 {
+					for readder in [0, 1] {
+						let ids: Vec<u32> = (0..2).chain(10..10 + extra).collect();
+						let (mut b, v1) = Builder::new(&ids);
+						b.hostile.insert(1);
+						let k = Entry::fresh(2);
+						let mut d = b.edit(v1, 0, &[k], &[], true);
+						for _ in 1..listed_for {
+							d = b.edit(d, 0, &[], &[], true);
+						}
+						d = b.edit(d, 0, &[], &[2], true);
+						let mut e = v1;
+						for _ in 0..e_len {
+							e = b.edit(e, 1, &[], &[], false);
+						}
+						for rules in [Rules::REV13_LITERAL, Rules::PROPOSED] {
+							let mut b = b.clone();
+							let r = b.recover(rules, d, e, e, 1, None);
+							assert_eq!(b.verdict(rules, r), Verdict::Valid);
+							let mut tip = r;
+							for _ in 0..below {
+								tip = b.edit(tip, 0, &[], &[], true);
+							}
+							let c = b.edit(tip, readder, &[k], &[], readder == 0);
+							let judge = Judge::new(&b.world, rules);
+							let fs = ForkState::compute(&judge);
+							let mut out = Vec::new();
+							check_state(&judge, &fs, 0, &mut out);
+							let relisted = out.iter().any(|v| v.kind == Kind::RevokedListed);
+							if rules == Rules::PROPOSED {
+								assert!(is_fault(b.verdict(rules, c)));
+								assert!(!relisted);
+							} else {
+								assert_eq!(b.verdict(rules, c), Verdict::Valid);
+								assert!(relisted);
+							}
+							cases += 1;
+						}
+					}
+				}
+			}
+		}
+	}
+	assert_eq!(cases, 324);
 }

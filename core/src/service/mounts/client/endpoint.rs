@@ -37,8 +37,8 @@ use tokio::sync::broadcast;
 use tokio::task::JoinHandle;
 use tracing::{debug, info, warn};
 
-use super::{Change, Landed, RemoteNode, Transport, TOKEN_REFUSED};
-use crate::service::agent_mcp::MOUNT_HEADER;
+use super::{Change, Landed, RemoteNode, Transport, WriteMode, TOKEN_REFUSED};
+use crate::service::agent_mcp::{EPOCH_HEADER, MOUNT_HEADER};
 use crate::service::mounts::vfs::{MountError, NodeKind};
 
 /// Entries per listing page, the most the endpoint answers.
@@ -71,6 +71,10 @@ pub struct EndpointTransport {
 	stream: JoinHandle<()>,
 	/// The node said this client may write back, and it is on this machine.
 	writable: bool,
+	/// The space's authority epoch when the mount was made, sent with every
+	/// write so the node refuses them all once authority moves on. `None`
+	/// only from a node that predates the field.
+	epoch: Option<u64>,
 }
 
 impl Drop for EndpointTransport {
@@ -149,17 +153,20 @@ impl EndpointTransport {
 			Some(url::Host::Domain(name)) => name.eq_ignore_ascii_case("localhost"),
 			None => false,
 		};
-		let writable = loopback
-			&& listed
-				.iter()
-				.find(|space| space["id"].as_str() == Some(id.as_str()))
-				.is_some_and(|space| space["mount_writes"].as_bool() == Some(true));
+		let listing = listed
+			.iter()
+			.find(|space| space["id"].as_str() == Some(id.as_str()));
+		let writable =
+			loopback && listing.is_some_and(|space| space["mount_writes"].as_bool() == Some(true));
+		// Kept, never refreshed: a mount made under one authority must not
+		// carry on writing under the next.
+		let epoch = listing.and_then(|space| space["epoch"].as_u64());
 		let mut base = root;
 		base.path_segments_mut()
 			.map_err(|_| bad_url(url, "not a base URL"))?
 			.push(&id);
 
-		info!(space = %id, writable, "mounting over the space endpoint");
+		info!(space = %id, writable, ?epoch, "mounting over the space endpoint");
 		let (changes, _) = broadcast::channel(1024);
 		let stream = tokio::spawn(follow(
 			http.clone(),
@@ -174,11 +181,15 @@ impl EndpointTransport {
 			changes,
 			stream,
 			writable,
+			epoch,
 		})
 	}
 
 	/// Call a write tool, marked as coming from a mount.
-	async fn write_tool(&self, name: &str, arguments: Value) -> Result<Landed, MountError> {
+	async fn write_tool(&self, name: &str, mut arguments: Value) -> Result<Landed, MountError> {
+		if let Some(epoch) = self.epoch {
+			arguments["epoch"] = json!(epoch);
+		}
 		let request = self
 			.http
 			.post(route(&self.base, "tools", name))
@@ -289,6 +300,10 @@ async fn landed(response: Response) -> Result<Landed, MountError> {
 	if !status.is_success() {
 		let message = body["error"]["message"].as_str().unwrap_or("refused");
 		return Err(match status {
+			StatusCode::CONFLICT if body["error"]["code"] == "exists" => MountError::Exists,
+			StatusCode::CONFLICT if body["error"]["code"] == "stale_epoch" => MountError::Fenced {
+				current: body["error"]["epoch"].as_u64().unwrap_or_default(),
+			},
 			StatusCode::PRECONDITION_FAILED | StatusCode::CONFLICT => {
 				MountError::Stale(message.to_string())
 			}
@@ -323,6 +338,10 @@ fn node(value: &Value) -> RemoteNode {
 		created: None,
 		accessed: None,
 		etag: value["etag"].as_str().map(str::to_string),
+		mode: value["mode"]
+			.as_u64()
+			.and_then(|mode| u32::try_from(mode).ok())
+			.map(|mode| mode & 0o777),
 	}
 }
 
@@ -414,7 +433,7 @@ impl Transport for EndpointTransport {
 		&self,
 		path: &str,
 		bytes: Bytes,
-		expect: Option<&str>,
+		mode: WriteMode<'_>,
 	) -> Result<Landed, MountError> {
 		let mut request = self
 			.http
@@ -422,8 +441,15 @@ impl Transport for EndpointTransport {
 			.bearer_auth(&self.token)
 			.header(MOUNT_HEADER, "1")
 			.body(bytes);
-		if let Some(hash) = expect {
-			request = request.header(header::IF_MATCH, format!("\"{hash}\""));
+		if let Some(epoch) = self.epoch {
+			request = request.header(EPOCH_HEADER, epoch.to_string());
+		}
+		match mode {
+			WriteMode::Replace(hash) => {
+				request = request.header(header::IF_MATCH, format!("\"{hash}\""));
+			}
+			WriteMode::CreateNew => request = request.header(header::IF_NONE_MATCH, "*"),
+			WriteMode::Create => {}
 		}
 		landed(send(request).await?).await
 	}
@@ -432,18 +458,32 @@ impl Transport for EndpointTransport {
 		self.write_tool("make_dir", json!({ "path": path })).await
 	}
 
-	async fn move_path(&self, from: &str, to: &str, expect: &str) -> Result<Landed, MountError> {
-		self.write_tool(
-			"move",
-			json!({ "path": from, "to": to, "expect": { "content_hash": expect } }),
-		)
-		.await
+	async fn move_path(
+		&self,
+		from: &str,
+		to: &str,
+		expect: &str,
+		replace: Option<&str>,
+	) -> Result<Landed, MountError> {
+		let mut arguments = json!({ "path": from, "to": to, "expect": { "content_hash": expect } });
+		if let Some(replace) = replace {
+			arguments["replace"] = json!({ "content_hash": replace });
+		}
+		self.write_tool("move", arguments).await
 	}
 
 	async fn delete(&self, path: &str, expect: &str) -> Result<Landed, MountError> {
 		self.write_tool(
 			"delete",
 			json!({ "path": path, "expect": { "content_hash": expect } }),
+		)
+		.await
+	}
+
+	async fn set_mode(&self, path: &str, mode: u32, expect: &str) -> Result<Landed, MountError> {
+		self.write_tool(
+			"set_mode",
+			json!({ "path": path, "mode": mode, "expect": { "content_hash": expect } }),
 		)
 		.await
 	}

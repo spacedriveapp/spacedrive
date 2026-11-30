@@ -12194,6 +12194,7 @@ dependencies = [
  "blake3",
  "bytes",
  "futures",
+ "sd-backup",
  "sd-backup-format",
  "thiserror 2.0.16",
  "tokio",

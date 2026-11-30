@@ -283,6 +283,7 @@ fn attr(meta: &EntryMetadata, valid_for: Duration) -> NodeAttr {
 		modified: meta.modified,
 		accessed: meta.accessed,
 		created: meta.created,
+		mode: None,
 		valid_for,
 	}
 }

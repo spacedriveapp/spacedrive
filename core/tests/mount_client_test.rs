@@ -655,6 +655,25 @@ async fn write_scenario(name: &str, front: Front) -> anyhow::Result<()> {
 		"undo restores the bytes the write replaced"
 	);
 
+	// chmod reaches the node, as git and build scripts need.
+	{
+		let mnt = mnt.clone();
+		blocking(move || {
+			use std::os::unix::fs::PermissionsExt;
+			std::fs::set_permissions(mnt.join("notes.md"), std::fs::Permissions::from_mode(0o755))
+				.unwrap();
+		})
+		.await;
+	}
+	eventually(within, "a chmod lands on the node", {
+		let notes = shared.join("notes.md");
+		move || {
+			use std::os::unix::fs::PermissionsExt;
+			std::fs::metadata(&notes).is_ok_and(|meta| meta.permissions().mode() & 0o777 == 0o755)
+		}
+	})
+	.await;
+
 	// Directories, moves and deletes.
 	{
 		let mnt = mnt.clone();
@@ -712,6 +731,16 @@ async fn write_scenario(name: &str, front: Front) -> anyhow::Result<()> {
 	assert_eq!(std::fs::read_to_string(shared.join(".env"))?, "SECRET=1");
 	assert!(!shared.join(".env.local").exists());
 
+	// A create that finds the name taken on the node answers EEXIST and
+	// writes nothing beside it.
+	std::fs::write(shared.join("taken.md"), "origin")?;
+	assert!(matches!(
+		fs.create(Path::new("taken.md")).await,
+		Err(MountError::Exists)
+	));
+	assert_eq!(std::fs::read_to_string(shared.join("taken.md"))?, "origin");
+	assert!(!shared.join("taken (agent conflict 1).md").exists());
+
 	// A write against bytes that changed on the node since it began keeps
 	// both: the node's edit under the name, this one beside it.
 	let notes = Path::new("notes.md");
@@ -735,5 +764,236 @@ async fn write_scenario(name: &str, front: Front) -> anyhow::Result<()> {
 	mounted.unmount(&mnt).await?;
 	fs.flush_all().await?;
 	fs.close().await;
+	Ok(())
+}
+
+/// A writable mount names the authority epoch it was made under on every
+/// write. Once the space's authority moves on, the node refuses its next
+/// write as fenced and nothing lands; from then on the mount refuses every
+/// write itself and still reads. The frontends answer `EROFS`.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mount_made_under_an_old_authority_epoch_cannot_write() -> anyhow::Result<()> {
+	use sd_core::{
+		domain::SpaceKind,
+		ops::spaces::{store::advance_authority_epoch, SpaceCreateAction, SpaceCreateInput},
+	};
+
+	let _ = tracing_subscriber::fmt::try_init();
+	let harness = IndexingHarnessBuilder::new("mount_client_epoch_fence")
+		.build()
+		.await?;
+	let tracked = harness.create_test_dir("tracked").await?;
+	tracked.write_file("shared/notes.md", "first").await?;
+	tracked.track().await?;
+	let context = harness.core.context.clone();
+	let base = std::fs::canonicalize(harness.temp_path())?;
+	let shared = base.join("tracked/shared");
+	let space = SpaceCreateAction::from_input(SpaceCreateInput {
+		name: Some("Shared".to_string()),
+		kind: SpaceKind::Folder,
+		path: Some(shared.clone()),
+		content_indexing: None,
+		protected: None,
+	})
+	.map_err(anyhow::Error::msg)?
+	.execute(harness.library.clone(), context.clone())
+	.await?
+	.space;
+	let mut config = AppConfig::load_from(&context.data_dir)?;
+	config.agent_mcp.mount_writes = true;
+	config.save()?;
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+	let bound = agent_mcp::serve(context.clone(), listener, Limits::default())?;
+	let url = format!("http://{bound}");
+	let grant = CreateGrantAction::from_input(CreateGrantInput {
+		path: shared.clone(),
+		caps: Some(GrantCap::ReadWrite),
+		ttl_seconds: None,
+		label: Some("fenced mount".to_string()),
+		kind: None,
+		token_format: None,
+	})
+	.map_err(anyhow::Error::msg)?
+	.execute(harness.library.clone(), context.clone())
+	.await?;
+
+	let fs = client::connect(&url, &grant.token, None, Some(base.join("cache"))).await?;
+	assert!(fs.writable());
+	let notes = Path::new("notes.md");
+	fs.open_write(notes, false).await?;
+	fs.write(notes, 0, b"second").await?;
+	fs.flush(notes).await?;
+	assert_eq!(std::fs::read_to_string(shared.join("notes.md"))?, "second");
+
+	// Authority moves on while the file is open with unsent bytes.
+	fs.write(notes, 0, b"stale!").await?;
+	advance_authority_epoch(&context, &space)
+		.await
+		.map_err(anyhow::Error::msg)?;
+	assert!(
+		matches!(
+			fs.flush(notes).await,
+			Err(MountError::Fenced { current: 1 })
+		),
+		"a write under the old epoch is refused"
+	);
+	assert_eq!(std::fs::read_to_string(shared.join("notes.md"))?, "second");
+	assert!(matches!(
+		fs.create(Path::new("later.md")).await,
+		Err(MountError::Fenced { current: 1 })
+	));
+	assert!(matches!(
+		fs.make_dir(Path::new("later")).await,
+		Err(MountError::Fenced { .. })
+	));
+	assert!(!shared.join("later.md").exists() && !shared.join("later").exists());
+	assert!(matches!(
+		fs.release(notes).await,
+		Err(MountError::Fenced { .. })
+	));
+
+	// The unsent bytes are kept outside the mount, and the file reads as
+	// the node has it.
+	let kept = fs.fenced_writes();
+	assert_eq!(kept.len(), 1, "{kept:?}");
+	assert_eq!(kept[0].path, "notes.md");
+	assert_eq!(kept[0].epoch, 1);
+	assert!(!kept[0].kept_at.starts_with(&shared));
+	assert_eq!(std::fs::read(&kept[0].kept_at)?, b"stale!");
+	assert_eq!(fs.fenced(), Some(1));
+	let opened = fs.open(notes).await?;
+	assert_eq!(opened.read(0, 64).await?, b"second");
+
+	fs.close().await;
+	harness.shutdown().await?;
+	Ok(())
+}
+
+/// A writable mount sets permission bits on the node, and keeps scratch
+/// directories on this machine alone: nothing written there reaches the
+/// node, a rename out of one is a cross-device rename, protected names stay
+/// refused, and a directory the node already has cannot be scratch.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mount_sets_modes_and_keeps_scratch_local() -> anyhow::Result<()> {
+	use std::os::unix::fs::PermissionsExt;
+
+	let _ = tracing_subscriber::fmt::try_init();
+	let harness = IndexingHarnessBuilder::new("mount_client_modes_scratch")
+		.build()
+		.await?;
+	let tracked = harness.create_test_dir("tracked").await?;
+	tracked.write_file("shared/run.sh", "#!/bin/sh\n").await?;
+	tracked.write_file("shared/docs/a.md", "a").await?;
+	tracked.track().await?;
+	let context = harness.core.context.clone();
+	let base = std::fs::canonicalize(harness.temp_path())?;
+	let shared = base.join("tracked/shared");
+	std::fs::set_permissions(
+		shared.join("run.sh"),
+		std::fs::Permissions::from_mode(0o644),
+	)?;
+	let mut config = AppConfig::load_from(&context.data_dir)?;
+	config.agent_mcp.mount_writes = true;
+	config.save()?;
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+	let bound = agent_mcp::serve(context.clone(), listener, Limits::default())?;
+	let url = format!("http://{bound}");
+	let grant = CreateGrantAction::from_input(CreateGrantInput {
+		path: shared.clone(),
+		caps: Some(GrantCap::ReadWrite),
+		ttl_seconds: None,
+		label: Some("modes and scratch".to_string()),
+		kind: None,
+		token_format: None,
+	})
+	.map_err(anyhow::Error::msg)?
+	.execute(harness.library.clone(), context.clone())
+	.await?;
+	let fs = client::connect(&url, &grant.token, None, Some(base.join("cache"))).await?;
+	assert!(fs.writable());
+
+	// Modes.
+	let script = Path::new("run.sh");
+	assert_eq!(fs.stat(script).await?.mode, Some(0o644));
+	let attr = fs.set_mode(script, 0o755).await?;
+	assert_eq!(attr.mode, Some(0o755));
+	assert_eq!(
+		std::fs::metadata(shared.join("run.sh"))?
+			.permissions()
+			.mode() & 0o777,
+		0o755
+	);
+	assert_eq!(
+		std::fs::read_to_string(shared.join("run.sh"))?,
+		"#!/bin/sh\n"
+	);
+
+	// Scratch.
+	assert!(matches!(
+		fs.set_scratch(&["docs".into()]).await,
+		Err(MountError::Denied(_))
+	));
+	fs.set_scratch(&["target".into()]).await?;
+	let listed = fs.list(Path::new("")).await?;
+	assert!(listed.iter().any(|entry| entry.name == "target"));
+	fs.make_dir(Path::new("target/debug")).await?;
+	let object = Path::new("target/debug/main.o");
+	fs.create(object).await?;
+	fs.open_write(object, false).await?;
+	fs.write(object, 0, b"object code").await?;
+	fs.flush(object).await?;
+	fs.release(object).await?;
+	assert_eq!(fs.stat(object).await?.size, 11);
+	assert_eq!(fs.open(object).await?.read(0, 64).await?, b"object code");
+	assert!(
+		!shared.join("target").exists(),
+		"scratch never reaches the node"
+	);
+	fs.rename(object, Path::new("target/main.o")).await?;
+	assert!(matches!(
+		fs.rename(Path::new("target/main.o"), Path::new("main.o"))
+			.await,
+		Err(MountError::CrossDevice)
+	));
+	assert!(matches!(
+		fs.create(Path::new("target/.env")).await,
+		Err(MountError::Denied(_))
+	));
+	fs.remove(Path::new("target/main.o")).await?;
+	fs.remove(Path::new("target/debug")).await?;
+	assert!(fs.list(Path::new("target")).await?.is_empty());
+	assert!(!shared.join("target").exists());
+
+	// A handle open on a scratch file keeps writing to it after the cutover.
+	let held = Path::new("target/result.txt");
+	fs.create(held).await?;
+	fs.open_write(held, false).await?;
+
+	// Once the node has the path, it is tracked: the node's files show and
+	// nothing is hidden behind the local directory.
+	std::fs::create_dir_all(shared.join("target"))?;
+	std::fs::write(shared.join("target/result.txt"), "node")?;
+	assert!(fs.stat(Path::new("target")).await?.is_dir());
+	assert_eq!(fs.stat(Path::new("target/result.txt")).await?.size, 4);
+	let listed = fs.list(Path::new("target")).await?;
+	assert!(listed.iter().any(|entry| entry.name == "result.txt"));
+	assert!(
+		matches!(fs.open_write(held, false).await, Err(MountError::Stale(_))),
+		"the node's file cannot be opened while the scratch handle is open"
+	);
+	fs.write(held, 0, b"local output").await?;
+	fs.flush(held).await?;
+	fs.release(held).await?;
+	assert_eq!(
+		std::fs::read_to_string(shared.join("target/result.txt"))?,
+		"node"
+	);
+	fs.open_write(held, false).await?;
+	fs.release(held).await?;
+
+	fs.close().await;
+	harness.shutdown().await?;
 	Ok(())
 }

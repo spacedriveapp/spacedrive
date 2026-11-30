@@ -7,8 +7,20 @@
 
 use std::collections::BTreeSet;
 
-use crate::model::Hash;
+use crate::model::{Hash, Root};
 use crate::rules::Judge;
+
+/// Citation input 2: a root cites a version when its signature checks
+/// against the author's key as listed in that version itself.
+pub fn root_signature_checks(judge: &Judge, r: &Root) -> bool {
+	judge.is_valid(r.cites)
+		&& judge
+			.world
+			.get(r.cites)
+			.and_then(|v| v.entry(r.author))
+			.map(|e| e.sign)
+			== Some(r.signed_with)
+}
 
 #[derive(Clone, Debug)]
 pub struct ForkState {
@@ -23,24 +35,39 @@ pub struct ForkState {
 impl ForkState {
 	pub fn compute(judge: &Judge) -> Self {
 		let w = judge.world;
-		let mut citable = BTreeSet::new();
-		let mut stack: Vec<Hash> = w
-			.cited
+		let sighted: Vec<Hash> = w
+			.sighted
 			.iter()
 			.copied()
 			.filter(|h| judge.is_valid(*h))
 			.collect();
+		// On a hosted backend a copy counts as cited by a root, a recovery or
+		// a child only if it was committed or is on a sighted head's walk.
+		let walk: BTreeSet<Hash> = sighted.iter().flat_map(|h| w.line(*h)).collect();
+		let gate = |h: Hash| !w.hosted || w.committed.contains_key(&h) || walk.contains(&h);
+		let mut stack = sighted.clone();
+		for (_, r) in w.roots() {
+			if root_signature_checks(judge, r) && gate(r.cites) {
+				stack.push(r.cites);
+			}
+		}
+		let mut citable = BTreeSet::new();
 		while let Some(h) = stack.pop() {
-			if !citable.insert(h) {
+			if !judge.is_valid(h) || !citable.insert(h) {
 				continue;
 			}
 			let v = w.get(h).expect("valid implies held");
 			if let Some(p) = v.parent {
-				stack.push(p);
+				if gate(h) {
+					stack.push(p);
+				}
 			}
 			if let Some([a, b]) = v.recovers {
-				stack.push(a);
-				stack.push(b);
+				for t in [a, b] {
+					if gate(t) {
+						stack.push(t);
+					}
+				}
 			}
 		}
 		let mut resolved = BTreeSet::new();

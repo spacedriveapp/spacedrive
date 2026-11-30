@@ -17,9 +17,12 @@
 //! file only its owner can read, from standard input, or from
 //! `SD_GRANT_TOKEN`.
 //!
+//! `--scratch target` keeps a directory on this machine only, so a build
+//! writing thousands of files there never sends them to the node.
+//!
 //! ## Example
 //! ```bash
-//! sd mount http://127.0.0.1:7765 --token-file ~/.sd-token ~/site
+//! sd mount http://127.0.0.1:7765 --token-file ~/.sd-token ~/site --scratch target
 //! ```
 
 use std::{
@@ -55,6 +58,10 @@ pub struct MountArgs {
 	/// Where to keep fetched blocks; defaults to the user's cache directory
 	#[arg(long)]
 	pub cache_dir: Option<PathBuf>,
+	/// A directory inside the mount to keep on this machine only, such as a
+	/// build's target. Nothing in it reaches the node. Repeat for more.
+	#[arg(long = "scratch", value_name = "DIR")]
+	pub scratch: Vec<PathBuf>,
 }
 
 #[cfg(any(
@@ -66,6 +73,7 @@ async fn mount(args: MountArgs, token: String) -> Result<()> {
 
 	let dir = frontend::prepare(std::path::absolute(&args.dir)?).await?;
 	let fs = client::connect(&args.url, &token, args.space.as_deref(), args.cache_dir).await?;
+	fs.set_scratch(&args.scratch).await?;
 	let mounted = frontend::mount(fs.clone(), &dir).await?;
 	let access = if sd_core::service::mounts::vfs::MountFs::writable(&*fs) {
 		"read-write"
@@ -95,6 +103,13 @@ async fn mount(args: MountArgs, token: String) -> Result<()> {
 	};
 	fs.close().await;
 	println!("Unmounted {}", dir.display());
+	for kept in fs.fenced_writes() {
+		eprintln!(
+			"The space's authority moved on before {} was sent; its bytes are kept at {} for a day",
+			kept.path,
+			kept.kept_at.display()
+		);
+	}
 	if grant_ended {
 		anyhow::bail!("the grant was revoked or expired");
 	}

@@ -246,11 +246,12 @@ pub(super) async fn write_file(
 	bytes: Vec<u8>,
 	offset: Option<u64>,
 	expect: Option<Precondition>,
+	exclusive: bool,
 	turn: &WriteTurn,
 ) -> Result<WriteOutcome, WriteError> {
 	let requested = bucket.shown(&bucket.url);
 	let Some(expect) = expect else {
-		let landed = create(&bucket, Bytes::from(bytes), turn).await?;
+		let landed = create(&bucket, Bytes::from(bytes), exclusive, turn).await?;
 		return outcome(&bucket, requested, landed, turn).await;
 	};
 
@@ -330,12 +331,19 @@ pub(super) async fn write_file(
 }
 
 /// Create the scope's key, or the first free conflict name beside it. The
-/// service decides what is free by refusing each taken name.
-async fn create(bucket: &Bucket, bytes: Bytes, turn: &WriteTurn) -> Result<BucketUrl, WriteError> {
+/// service decides what is free by refusing each taken name. An exclusive
+/// create tries the key alone and refuses it taken.
+async fn create(
+	bucket: &Bucket,
+	bytes: Bytes,
+	exclusive: bool,
+	turn: &WriteTurn,
+) -> Result<BucketUrl, WriteError> {
 	let wanted = bucket.url.path();
+	let attempts = if exclusive { 1 } else { CONFLICT_ATTEMPTS };
 	let candidates = std::iter::once(wanted.clone())
 		.chain(conflict_names(&wanted, false))
-		.take(CONFLICT_ATTEMPTS);
+		.take(attempts);
 	for candidate in candidates {
 		turn.proceed()?;
 		let Some(url) = BucketUrl::parse(&candidate) else {
@@ -356,6 +364,9 @@ async fn create(bucket: &Bucket, bytes: Bytes, turn: &WriteTurn) -> Result<Bucke
 			Err(VolumeError::PreconditionFailed(_)) => continue,
 			Err(error) => return Err(io(error)),
 		}
+	}
+	if exclusive {
+		return Err(WriteError::Exists(bucket.shown(&bucket.url)));
 	}
 	Err(WriteError::Io(format!(
 		"no free name beside {} after {CONFLICT_ATTEMPTS} tries",
@@ -406,7 +417,10 @@ const MAX_PREFIX_OBJECTS: usize = 10_000;
 ///
 /// Each object is copied with `If-None-Match` and its source deleted while
 /// it still carries the tag it was copied at. A taken destination is kept and
-/// the item lands under a conflict name beside it.
+/// the item lands under a conflict name beside it, unless `replace` names
+/// what was read there: then the object at the destination goes to the
+/// trash at the tag it was checked at, and the item takes its key.
+#[allow(clippy::too_many_arguments)]
 pub(super) async fn move_path(
 	context: &CoreContext,
 	library: Uuid,
@@ -414,6 +428,7 @@ pub(super) async fn move_path(
 	from: Bucket,
 	to: Bucket,
 	expect: Precondition,
+	replace: Option<Precondition>,
 	turn: &WriteTurn,
 ) -> Result<WriteOutcome, WriteError> {
 	if from.url.volume() != to.url.volume() {
@@ -442,6 +457,28 @@ pub(super) async fn move_path(
 		.chain(conflict_names(&wanted, is_dir))
 		.take(CONFLICT_ATTEMPTS);
 
+	let replacing = match &replace {
+		Some(replace) => {
+			let target = object(&to, &to.url, turn.cancel()).await?;
+			check(replace, &target.state)?;
+			if is_dir || target.state.kind != Some(PathKind::File) {
+				return Err(WriteError::Invalid(format!(
+					"only a file replaces a file; {} cannot replace {}",
+					current.state.path, target.state.path
+				)));
+			}
+			let Some(replaced) = files_bucket::object(backend, &to.url.key)
+				.await
+				.map_err(io)?
+				.filter(|replaced| Some(&replaced.etag) == target.etag.as_ref())
+			else {
+				return Err(stale(state(&to, turn.cancel()).await?));
+			};
+			Some((target.state, replaced))
+		}
+		None => None,
+	};
+
 	if !is_dir {
 		let Some(source) = files_bucket::object(backend, &from.url.key)
 			.await
@@ -450,41 +487,77 @@ pub(super) async fn move_path(
 		else {
 			return Err(stale(state(&from, turn.cancel()).await?));
 		};
-		for candidate in candidates {
+		let mut effects = Vec::new();
+		if let Some((target, replaced)) = replacing {
 			turn.proceed()?;
-			let Some(url) = BucketUrl::parse(&candidate) else {
-				continue;
-			};
-			if files_bucket::occupied(backend, &url).await.map_err(io)? {
-				continue;
-			}
-			match files_bucket::relocate(backend, &source, &url.key).await {
-				Ok(copy) => {
-					let effects = vec![Effect::Moved {
-						from: from.url.path(),
-						to: url.path(),
-						subject: Some(copy.subject()),
-					}];
-					let undo = journal(context, library, Some(grant), id, &effects).await;
-					return moved(&to, url, undo, turn).await;
+			match files_bucket::trash(backend, &replaced, id).await {
+				Ok(copy) => effects.push(trashed(&to.url, &replaced, &copy)),
+				Err(Refusal::Changed) => return Err(stale(state(&to, turn.cancel()).await?)),
+				Err(Refusal::Kept(_)) => {
+					return Err(WriteError::Partial {
+						message: format!(
+							"stale: {} changed while it was being replaced, so it is left as it is, and a copy is kept in the bucket at {}",
+							target.path,
+							files_bucket::trash_key(id, &replaced.key)
+						),
+						undo: None,
+					})
 				}
-				Err(Refusal::Taken) => continue,
-				Err(Refusal::Changed) => return Err(stale(state(&from, turn.cancel()).await?)),
-				Err(Refusal::Kept(copy)) => {
-					let effects = vec![Effect::Created {
-						path: url.path(),
-						subject: copy.map(|copy| copy.subject()),
-					}];
-					let undo = journal(context, library, Some(grant), id, &effects).await;
-					return Err(kept(&from, &url, undo));
-				}
-				Err(refusal) => return Err(failed(&from, refusal)),
+				Err(refusal) => return Err(failed(&to, refusal)),
 			}
 		}
-		return Err(WriteError::Io(format!(
-			"no free name beside {} after {CONFLICT_ATTEMPTS} tries",
-			to.shown(&to.url)
-		)));
+		// Every exit from here on journals what landed, the replaced
+		// object's trashing included, so undo can bring it back.
+		let landed = async {
+			for candidate in candidates {
+				turn.proceed().map_err(MoveFailed::Refused)?;
+				let Some(url) = BucketUrl::parse(&candidate) else {
+					continue;
+				};
+				if files_bucket::occupied(backend, &url)
+					.await
+					.map_err(|error| MoveFailed::Refused(io(error)))?
+				{
+					continue;
+				}
+				match files_bucket::relocate(backend, &source, &url.key).await {
+					Ok(copy) => {
+						effects.push(Effect::Moved {
+							from: from.url.path(),
+							to: url.path(),
+							subject: Some(copy.subject()),
+						});
+						return Ok(url);
+					}
+					Err(Refusal::Taken) => continue,
+					Err(Refusal::Changed) => {
+						let now = state(&from, turn.cancel())
+							.await
+							.map_err(MoveFailed::Refused)?;
+						return Err(MoveFailed::Refused(stale(now)));
+					}
+					Err(Refusal::Kept(copy)) => {
+						effects.push(Effect::Created {
+							path: url.path(),
+							subject: copy.map(|copy| copy.subject()),
+						});
+						return Err(MoveFailed::Kept(url));
+					}
+					Err(refusal) => return Err(MoveFailed::Refused(failed(&from, refusal))),
+				}
+			}
+			Err(MoveFailed::Refused(WriteError::Io(format!(
+				"no free name beside {} after {CONFLICT_ATTEMPTS} tries",
+				to.shown(&to.url)
+			))))
+		}
+		.await;
+		let undo = journal(context, library, Some(grant), id, &effects).await;
+		return match landed {
+			Ok(url) => moved(&to, url, undo, turn).await,
+			Err(MoveFailed::Kept(url)) => Err(kept(&from, &url, undo)),
+			Err(MoveFailed::Refused(refusal)) => Err(after_replace(refusal, undo)),
+		};
 	}
 
 	let (sources, markers) = prefix_objects(&from, turn).await?;
@@ -728,6 +801,26 @@ fn trashed(url: &BucketUrl, source: &files_bucket::Object, copy: &files_bucket::
 		from: files_bucket::path(url, &source.key),
 		to: Some(files_bucket::path(url, &copy.key)),
 		subject: Some(copy.subject()),
+	}
+}
+
+/// Why a file move did not land.
+enum MoveFailed {
+	Refused(WriteError),
+	/// The source changed after its copy landed at this key, so both stay.
+	Kept(BucketUrl),
+}
+
+/// A refused move that had already put the file it was to replace in the
+/// trash: the refusal stands, and `undo` brings that file back. Without a
+/// replace nothing landed, so the refusal is passed on as it is.
+fn after_replace(refusal: WriteError, undo: Option<Uuid>) -> WriteError {
+	match undo {
+		None => refusal,
+		Some(_) => WriteError::Partial {
+			message: refusal.to_string(),
+			undo,
+		},
 	}
 }
 

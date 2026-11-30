@@ -36,6 +36,7 @@
 //! 		revision: None,
 //! 		content_hash: Some("9f86d0...".to_string()),
 //! 	}),
+//! 	exclusive: false,
 //! };
 //! match write_file(context, input).await {
 //! 	Ok(outcome) => tracing::info!(undo = ?outcome.undo, "written"),
@@ -64,8 +65,8 @@ pub use action::{
 };
 pub use conflict::conflict_name;
 pub use ops::{
-	create_in, delete, delete_in, make_dir, make_dir_in, move_path, move_path_in, restore_in, stat,
-	write_file, write_file_in, Fill, WriteTurn,
+	create_in, delete, delete_in, make_dir, make_dir_in, move_path, move_path_in, restore_in,
+	set_mode, set_mode_in, stat, write_file, write_file_in, Fill, WriteTurn,
 };
 
 /// The state of a path a grant check already resolved: what a precondition
@@ -179,6 +180,9 @@ pub enum WriteError {
 	},
 	#[error("{0} exists; name the revision or content hash you read to change it")]
 	PreconditionRequired(String),
+	/// An exclusive create found the name taken. Nothing was written.
+	#[error("exists: {0} is taken, and an exclusive create never writes beside it")]
+	Exists(String),
 	#[error("not found: {0}")]
 	NotFound(String),
 	#[error("invalid request: {0}")]
@@ -242,6 +246,12 @@ pub struct WriteFileInput {
 	/// What was read. Absent for a create, which never replaces anything.
 	#[serde(default)]
 	pub expect: Option<Precondition>,
+	/// Create only if the name is free, as open(2) with `O_EXCL` does. A
+	/// taken name refuses the write as [`WriteError::Exists`] and nothing
+	/// is written, instead of the file landing under a conflict name. Needs
+	/// `expect` absent.
+	#[serde(default)]
+	pub exclusive: bool,
 }
 
 /// Create a directory and any missing parents.
@@ -259,6 +269,12 @@ pub struct MoveInput {
 	pub to: PathBuf,
 	/// What was read at `from`.
 	pub expect: Precondition,
+	/// What was read at `to`, to replace the file there the way rename(2)
+	/// does. The file at `to` must still match it, and goes to the trash in
+	/// the same journal row as the move. Without it a taken `to` is kept and
+	/// the item lands beside it under a conflict name.
+	#[serde(default)]
+	pub replace: Option<Precondition>,
 }
 
 /// Move a path to the trash.
@@ -266,6 +282,19 @@ pub struct MoveInput {
 pub struct DeleteInput {
 	pub token: String,
 	pub path: PathBuf,
+	/// What was read at `path`.
+	pub expect: Precondition,
+}
+
+/// Set the permission bits of a file or directory inside the grant.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct SetModeInput {
+	pub token: String,
+	pub path: PathBuf,
+	/// Unix permission bits. Only the low nine, read, write and execute for
+	/// owner, group and others, are taken; set-user-id and set-group-id
+	/// are never set.
+	pub mode: u32,
 	/// What was read at `path`.
 	pub expect: Precondition,
 }

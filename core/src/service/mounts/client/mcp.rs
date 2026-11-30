@@ -256,6 +256,7 @@ fn node(value: &Value) -> RemoteNode {
 		created: time(&value["created"]),
 		accessed: time(&value["accessed"]),
 		etag: None,
+		mode: None,
 	}
 }
 

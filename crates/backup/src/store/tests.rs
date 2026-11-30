@@ -181,9 +181,18 @@ async fn probe_cleans_up_after_an_error_at_step_three() {
 	assert!(store.bucket().inner.keys().is_empty());
 }
 
+/// Race rounds: `default`, or `SD_BACKUP_RACE_ITERATIONS` when the nightly
+/// soak job sets it.
+fn race_rounds(default: usize) -> usize {
+	std::env::var("SD_BACKUP_RACE_ITERATIONS")
+		.ok()
+		.and_then(|n| n.parse().ok())
+		.unwrap_or(default)
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn first_commit_race_has_one_winner() {
-	for _ in 0..50 {
+	for _ in 0..race_rounds(50) {
 		let store = Arc::new(store());
 		let tasks: Vec<_> = (0..2)
 			.map(|i| {
@@ -229,7 +238,7 @@ async fn same_holder_race_has_one_winner_and_the_loser_commits_next() {
 		panic!("first commit on an empty store");
 	};
 
-	for round in 0..200 {
+	for round in 0..race_rounds(200) {
 		let tasks: Vec<_> = (0..2)
 			.map(|i| {
 				let store = store.clone();
