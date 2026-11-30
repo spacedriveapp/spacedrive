@@ -1090,17 +1090,24 @@ async fn finder_litter_stays_local_over_nfs() -> anyhow::Result<()> {
 			let listed = names(&mnt);
 			assert!(listed.contains(&".DS_Store".to_string()), "{listed:?}");
 			assert!(listed.contains(&"._notes.md".to_string()), "{listed:?}");
-			std::fs::rename(mnt.join("._notes.md"), mnt.join("._renamed.md")).unwrap();
+			// macOS refuses to rename a `._` file on its own and moves it with
+			// its file instead; elsewhere a program renames it directly.
+			#[cfg(target_os = "macos")]
+			std::fs::rename(mnt.join("notes.md"), mnt.join("renamed.md")).unwrap();
+			#[cfg(not(target_os = "macos"))]
+			{
+				std::fs::rename(mnt.join("._notes.md"), mnt.join("._renamed.md")).unwrap();
+				assert_eq!(
+					std::fs::rename(mnt.join("._renamed.md"), mnt.join("other.md"))
+						.unwrap_err()
+						.raw_os_error(),
+					Some(libc::EXDEV),
+					"litter cannot become a tracked file by rename"
+				);
+			}
 			assert_eq!(
 				std::fs::read_to_string(mnt.join("._renamed.md")).unwrap(),
 				"attributes"
-			);
-			assert_eq!(
-				std::fs::rename(mnt.join("._renamed.md"), mnt.join("renamed.md"))
-					.unwrap_err()
-					.raw_os_error(),
-				Some(libc::EXDEV),
-				"litter cannot become a tracked file by rename"
 			);
 			std::fs::rename(mnt.join("drafts"), mnt.join("final")).unwrap();
 			assert_eq!(
@@ -1124,7 +1131,16 @@ async fn finder_litter_stays_local_over_nfs() -> anyhow::Result<()> {
 		assert!(!shared.join(litter).exists(), "{litter} reached the node");
 	}
 	assert!(shared.join("final").is_dir());
-	assert_eq!(std::fs::read_to_string(shared.join("notes.md"))?, "notes");
+	#[cfg(target_os = "macos")]
+	let notes = "renamed.md";
+	#[cfg(not(target_os = "macos"))]
+	let notes = "notes.md";
+	eventually(
+		Duration::from_secs(10),
+		"the tracked file is where the mount put it",
+		origin_holds(shared.join(notes), "notes"),
+	)
+	.await;
 
 	{
 		let mnt = mnt.clone();
