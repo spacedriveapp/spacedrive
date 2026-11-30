@@ -45,7 +45,9 @@ fn session(library: &Library) -> SessionContext {
 
 async fn search(harness: &IndexingHarness, scope: &Path, query: &str) -> ContentSearchOutput {
 	ContentSearchQuery::from_input(ContentSearchInput {
-		scope: SdPath::local(scope),
+		scope: Some(SdPath::local(scope)),
+		space: None,
+		exclude_nested: false,
 		query: query.to_string(),
 		kinds: vec![],
 		max_results: None,

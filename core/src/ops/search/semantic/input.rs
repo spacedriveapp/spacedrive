@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use uuid::Uuid;
 
 use crate::{domain::addressing::SdPath, ops::indexing::text_extract::TextKind};
 
@@ -17,11 +18,22 @@ pub const MAX_OFFSET: usize = 500;
 /// document.
 pub const MAX_QUERY_BYTES: usize = 1024;
 
-/// Search the files under `scope` by meaning and words.
+/// Search the files under `scope`, or in `space`, by meaning and words.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct SemanticSearchInput {
-	/// A directory or file under a source tracked on this device.
-	pub scope: SdPath,
+	/// A directory or file under a source tracked on this device. Give
+	/// this or `space`.
+	#[serde(default)]
+	pub scope: Option<SdPath>,
+	/// A space of the session's library, searched from its root, with hit
+	/// paths relative to that root. Give this or `scope`.
+	#[serde(default)]
+	pub space: Option<Uuid>,
+	/// Leave out files inside spaces whose roots sit below the searched
+	/// folder. They are left out of the store query, not filtered from its
+	/// results.
+	#[serde(default)]
+	pub exclude_nested: bool,
 	/// What to find, in plain language.
 	pub query: String,
 	/// Only files of these kinds. Empty means every kind.
@@ -54,6 +66,9 @@ impl SemanticSearchInput {
 
 	/// Reject input that could not run or could not be bounded.
 	pub fn validate(&self) -> Result<(), String> {
+		if self.scope.is_some() == self.space.is_some() {
+			return Err("give either scope or space, not both".into());
+		}
 		if self.query.trim().is_empty() {
 			return Err("query must not be empty".into());
 		}
@@ -84,7 +99,9 @@ mod tests {
 
 	fn input(query: &str) -> SemanticSearchInput {
 		SemanticSearchInput {
-			scope: SdPath::local("/tmp"),
+			scope: Some(SdPath::local("/tmp")),
+			space: None,
+			exclude_nested: false,
 			query: query.into(),
 			kinds: vec![],
 			max_results: None,
@@ -107,5 +124,12 @@ mod tests {
 		let mut big = input("x");
 		big.max_results = Some(MAX_RESULTS_LIMIT + 1);
 		assert!(big.validate().is_err());
+		let mut both = input("x");
+		both.space = Some(Uuid::nil());
+		assert!(both.validate().is_err());
+		both.scope = None;
+		assert!(both.validate().is_ok());
+		both.space = None;
+		assert!(both.validate().is_err(), "neither a path nor a space");
 	}
 }

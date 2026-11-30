@@ -298,6 +298,9 @@ pub struct TextSearch {
 	/// Only files at or under this path, relative to the source root. Empty
 	/// means the whole source.
 	pub under: String,
+	/// No files at or under these paths, relative to the source root. A
+	/// folder listed here is left out before ranking, so it costs nothing.
+	pub not_under: Vec<String>,
 	/// Only files read by these extractors. Empty means every kind.
 	pub kinds: Vec<String>,
 	/// Only files in this deep scope, when set. Transcripts and descriptions
@@ -762,15 +765,29 @@ impl ContentTextIndex {
 		let scope_clause = search.scope.as_ref().map_or(String::new(), |scope| {
 			format!(" AND {}", scope.condition("r.parent_uuid"))
 		});
+		let not_under: Vec<&str> = search
+			.not_under
+			.iter()
+			.map(|folder| folder.trim_matches('/'))
+			.filter(|folder| !folder.is_empty())
+			.collect();
 		let under_clause = |binds: &mut Vec<Bind>| {
-			if under.is_empty() {
-				return scope_clause.clone();
+			let mut clause = String::new();
+			let folder = |folder: &str, binds: &mut Vec<Bind>| {
+				let prefix = format!("{folder}/");
+				binds.push(Bind::Text(folder.to_string()));
+				binds.push(Bind::Int(prefix.chars().count() as i64));
+				binds.push(Bind::Text(prefix));
+				format!("({path} = ? OR substr({path}, 1, ?) = ?)")
+			};
+			if !under.is_empty() {
+				clause.push_str(&format!(" AND {}", folder(under, binds)));
 			}
-			let prefix = format!("{under}/");
-			binds.push(Bind::Text(under.to_string()));
-			binds.push(Bind::Int(prefix.chars().count() as i64));
-			binds.push(Bind::Text(prefix));
-			format!(" AND ({path} = ? OR substr({path}, 1, ?) = ?){scope_clause}")
+			for excluded in &not_under {
+				clause.push_str(&format!(" AND NOT {}", folder(excluded, binds)));
+			}
+			clause.push_str(&scope_clause);
+			clause
 		};
 
 		if want_text {
