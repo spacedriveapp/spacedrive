@@ -49,7 +49,7 @@ use crate::{
 	ops::{
 		agent_write::{
 			self, ContentEncoding, DeleteInput, MakeDirInput, MoveInput, Precondition,
-			WriteFileInput,
+			SetModeInput, WriteFileInput,
 		},
 		grants::{
 			audit, authorize, create::owning_source, Access, AuditResult, GrantCap, GrantScope,
@@ -87,6 +87,7 @@ pub enum Tool {
 	MakeDir,
 	Move,
 	Delete,
+	SetMode,
 	ListChanges,
 	History,
 	Restore,
@@ -117,6 +118,7 @@ impl Tool {
 		Self::MakeDir,
 		Self::Move,
 		Self::Delete,
+		Self::SetMode,
 		Self::ListChanges,
 		Self::History,
 		Self::Restore,
@@ -147,6 +149,7 @@ impl Tool {
 			Self::MakeDir => "make_dir",
 			Self::Move => "move",
 			Self::Delete => "delete",
+			Self::SetMode => "set_mode",
 			Self::ListChanges => "list_changes",
 			Self::History => "history",
 			Self::Restore => "restore",
@@ -174,6 +177,7 @@ impl Tool {
 			| Self::MakeDir
 			| Self::Move
 			| Self::Delete
+			| Self::SetMode
 			| Self::Restore
 			| Self::Snapshot
 			| Self::PurgeHistory => GrantCap::ReadWrite,
@@ -441,6 +445,7 @@ pub fn definitions() -> Value {
 					"content": { "type": "string", "description": "The bytes to write, as UTF-8 text or base64." },
 					"encoding": { "type": "string", "enum": ["utf8", "base64"], "default": "utf8" },
 					"offset": { "type": "integer", "minimum": 0, "description": "Write content starting at this byte and keep the rest of the file. Needs expect." },
+					"exclusive": { "type": "boolean", "default": false, "description": "Create the file only if the name is free. If it is taken, the call fails as exists and writes nothing, instead of writing beside it." },
 					"expect": expect.clone(),
 					"epoch": epoch.clone(),
 				},
@@ -464,13 +469,14 @@ pub fn definitions() -> Value {
 		{
 			"name": "move",
 			"title": "Move or rename",
-			"description": "Moves or renames a file or directory within the granted folder and on one volume. expect names what stat returned for 'path'. If 'to' is taken, the item lands beside it under a conflict name. A directory that holds a protected file cannot be moved.",
+			"description": "Moves or renames a file or directory within the granted folder and on one volume. expect names what stat returned for 'path'. If 'to' is taken, the item lands beside it under a conflict name, unless replace names what stat returned for 'to': then the file there goes to the trash and the moved file takes its name. Only a file replaces a file. A directory that holds a protected file cannot be moved.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
 					"path": path("The file or directory to move"),
 					"to": path("Where it goes"),
 					"expect": expect.clone(),
+					"replace": expect.clone(),
 					"epoch": epoch.clone(),
 				},
 				"required": ["path", "to", "expect"],
@@ -486,13 +492,30 @@ pub fn definitions() -> Value {
 				"type": "object",
 				"properties": {
 					"path": path("The file or directory"),
-					"expect": expect,
-					"epoch": epoch,
+					"expect": expect.clone(),
+					"epoch": epoch.clone(),
 				},
 				"required": ["path", "expect"],
 				"additionalProperties": false,
 			},
 			"annotations": writes("Move to the trash", true),
+		},
+		{
+			"name": "set_mode",
+			"title": "Set permission bits",
+			"description": "Sets the Unix permission bits of a file or directory, as chmod does, for example 493 (0o755) to make a script executable. Only read, write and execute for owner, group and others are set. expect names what stat returned for 'path'. Setting the bits a path already has changes nothing.",
+			"inputSchema": {
+				"type": "object",
+				"properties": {
+					"path": path("The file or directory"),
+					"mode": { "type": "integer", "minimum": 0, "maximum": 511, "description": "The permission bits, as a number." },
+					"expect": expect,
+					"epoch": epoch,
+				},
+				"required": ["path", "mode", "expect"],
+				"additionalProperties": false,
+			},
+			"annotations": writes("Set permission bits", false),
 		},
 		{
 			"name": "list_changes",
@@ -616,7 +639,7 @@ pub async fn call(
 		Tool::Read => blocking(move || read(&scope, args(arguments)?, &cancel)).await,
 		Tool::Glob => blocking(move || glob(&scope, args(arguments)?, &cancel)).await,
 		Tool::Grep => blocking(move || grep(&scope, args(arguments)?, &cancel)).await,
-		Tool::WriteFile | Tool::MakeDir | Tool::Move | Tool::Delete => {
+		Tool::WriteFile | Tool::MakeDir | Tool::Move | Tool::Delete | Tool::SetMode => {
 			write(context.clone(), token, tool, &scope, arguments, cancel).await
 		}
 		Tool::ListChanges => list_changes(&context, &scope, args(arguments)?).await,
@@ -1838,6 +1861,8 @@ struct WriteArgs {
 	offset: Option<u64>,
 	#[serde(default)]
 	expect: Option<Precondition>,
+	#[serde(default)]
+	exclusive: bool,
 }
 
 #[derive(Deserialize)]
@@ -1845,11 +1870,20 @@ struct WriteArgs {
 struct MoveArgs {
 	to: String,
 	expect: Precondition,
+	#[serde(default)]
+	replace: Option<Precondition>,
 }
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DeleteArgs {
+	expect: Precondition,
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct SetModeArgs {
+	mode: u32,
 	expect: Precondition,
 }
 
@@ -1879,6 +1913,7 @@ async fn write(
 		MakeDir(MakeDirInput),
 		Move(MoveInput),
 		Delete(DeleteInput),
+		SetMode(SetModeInput),
 	}
 	let request = match tool {
 		Tool::WriteFile => {
@@ -1890,6 +1925,7 @@ async fn write(
 				encoding: args.encoding,
 				offset: args.offset,
 				expect: args.expect,
+				exclusive: args.exclusive,
 			})
 		}
 		Tool::MakeDir => Request::MakeDir(MakeDirInput { token, path }),
@@ -1901,6 +1937,7 @@ async fn write(
 				from: path,
 				to: PathBuf::from(args.to),
 				expect: args.expect,
+				replace: args.replace,
 			})
 		}
 		Tool::Delete => {
@@ -1908,6 +1945,15 @@ async fn write(
 			Request::Delete(DeleteInput {
 				token,
 				path,
+				expect: args.expect,
+			})
+		}
+		Tool::SetMode => {
+			let args: SetModeArgs = args(arguments)?;
+			Request::SetMode(SetModeInput {
+				token,
+				path,
+				mode: args.mode,
 				expect: args.expect,
 			})
 		}
@@ -1920,6 +1966,7 @@ async fn write(
 			Request::MakeDir(input) => agent_write::make_dir_in(&context, input, turn).await,
 			Request::Move(input) => agent_write::move_path_in(&context, input, turn).await,
 			Request::Delete(input) => agent_write::delete_in(&context, input, turn).await,
+			Request::SetMode(input) => agent_write::set_mode_in(&context, input, turn).await,
 		}
 	});
 	let outcome = task

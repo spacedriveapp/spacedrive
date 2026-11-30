@@ -27,7 +27,7 @@ use bytes::Bytes;
 use tempfile::NamedTempFile;
 use tracing::{info, warn};
 
-use super::{wire_path, Landed, RemoteFs};
+use super::{wire_path, Landed, RemoteFs, WriteMode};
 use crate::service::mounts::provider::{
 	ByteError, ByteProvider, ByteStat, ByteTarget, ProviderClass,
 };
@@ -40,6 +40,21 @@ pub(super) const QUIET: Duration = Duration::from_secs(2);
 const MAX_FILE: u64 = 64 * 1024 * 1024;
 /// Writes kept for [`RemoteFs::landed`].
 const LANDED_KEPT: usize = 256;
+/// How long bytes kept after a fence stay on this machine.
+const FENCED_KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+
+/// Bytes a program wrote that the node refused because the space's
+/// authority moved on. They are kept on this machine, outside the mount, so
+/// the work is not lost, and removed after a day.
+#[derive(Debug, Clone)]
+pub struct FencedWrite {
+	/// The path in the mount the bytes were written to.
+	pub path: String,
+	/// Where they are kept.
+	pub kept_at: PathBuf,
+	/// The space's authority epoch that refused them.
+	pub epoch: u64,
+}
 
 /// One file being written.
 struct Staged {
@@ -54,6 +69,8 @@ struct Staged {
 	touched: Instant,
 	modified: SystemTime,
 	opens: u32,
+	/// Permission bits to report while staged, as the node had them.
+	mode: Option<u32>,
 }
 
 impl Staged {
@@ -80,6 +97,33 @@ pub(super) struct Staging {
 	/// covers were dropped.
 	refused: Mutex<HashMap<PathBuf, MountError>>,
 	landed: Mutex<VecDeque<Landed>>,
+	fenced: Mutex<Vec<FencedWrite>>,
+}
+
+/// Remove what an earlier fence kept longer ago than [`FENCED_KEPT_FOR`].
+/// Runs off the async workers and never fails the caller.
+pub(super) fn prune_fenced(dir: PathBuf) {
+	let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+		return;
+	};
+	runtime.spawn_blocking(move || {
+		let Ok(entries) = std::fs::read_dir(&dir) else {
+			return;
+		};
+		for entry in entries.flatten() {
+			let old = entry
+				.metadata()
+				.and_then(|meta| meta.modified())
+				.ok()
+				.and_then(|at| at.elapsed().ok())
+				.is_some_and(|age| age > FENCED_KEPT_FOR);
+			if old {
+				if let Err(err) = std::fs::remove_dir_all(entry.path()) {
+					warn!(%err, "could not remove bytes kept after a fence");
+				}
+			}
+		}
+	});
 }
 
 fn io(err: std::io::Error) -> MountError {
@@ -129,6 +173,7 @@ fn staged_attr(staged: &Staged, valid_for: Duration) -> NodeAttr {
 		modified: Some(staged.modified),
 		accessed: None,
 		created: None,
+		mode: staged.mode,
 		valid_for,
 	}
 }
@@ -144,6 +189,97 @@ fn moved(path: &Path, from: &Path, to: &Path) -> Option<PathBuf> {
 }
 
 impl RemoteFs {
+	/// The bytes kept on this machine because the node refused them after
+	/// the space's authority moved on, oldest first.
+	pub fn fenced_writes(&self) -> Vec<FencedWrite> {
+		self.staging
+			.fenced
+			.lock()
+			.map(|kept| kept.clone())
+			.unwrap_or_default()
+	}
+
+	/// The space's epoch once the node refused this mount's writes as
+	/// fenced.
+	pub fn fenced(&self) -> Option<u64> {
+		self.fenced.get().copied()
+	}
+
+	pub(super) fn fenced_dir(&self) -> PathBuf {
+		self.dir.join("fenced").join(self.source.to_string())
+	}
+
+	/// Move the staged bytes of `path` out of the mount into
+	/// [`RemoteFs::fenced_dir`], and refuse every later flush of it as
+	/// fenced. Nothing of them reaches the space.
+	async fn retain(&self, path: &Path, current: u64) -> MountError {
+		let refusal = MountError::Fenced { current };
+		let refuse_later = || {
+			self.staging
+				.refused
+				.lock()
+				.expect("refusals lock")
+				.insert(path.to_path_buf(), refusal.clone());
+		};
+		let staged = self
+			.staging
+			.files
+			.lock()
+			.await
+			.get(path)
+			.filter(|staged| staged.dirty)
+			.map(|staged| (staged.file.clone(), staged.generation));
+		let (Some((file, generation)), Ok(wire)) = (staged, wire_path(path)) else {
+			self.staging.files.lock().await.remove(path);
+			refuse_later();
+			return refusal;
+		};
+		let stamp = SystemTime::now()
+			.duration_since(SystemTime::UNIX_EPOCH)
+			.unwrap_or_default()
+			.as_millis();
+		let kept_at = self.fenced_dir().join(stamp.to_string()).join(&wire);
+		let (from, to) = (file, kept_at.clone());
+		let kept = blocking(move || {
+			if let Some(parent) = to.parent() {
+				std::fs::create_dir_all(parent)?;
+			}
+			std::fs::copy(from.path(), &to).map(drop)
+		})
+		.await;
+		match kept {
+			Ok(()) => {
+				// The staging file goes only once its bytes are safe, and only
+				// if nothing newer was written while they were copied.
+				{
+					let mut files = self.staging.files.lock().await;
+					if files
+						.get(path)
+						.is_some_and(|staged| staged.generation == generation)
+					{
+						files.remove(path);
+					}
+				}
+				refuse_later();
+				warn!(path = %wire, kept_at = %kept_at.display(), epoch = current, "the space's authority moved on before these bytes were sent; kept them on this machine for a day");
+				if let Ok(mut fenced) = self.staging.fenced.lock() {
+					fenced.push(FencedWrite {
+						path: wire,
+						kept_at,
+						epoch: current,
+					});
+				}
+			}
+			Err(err) => {
+				// Left staged, so the next flush tries again and nothing is lost
+				// while this mount runs.
+				warn!(path = %wire, %err, "the space's authority moved on and the unsent bytes could not be kept yet; they stay staged");
+			}
+		}
+		self.touched(path);
+		refusal
+	}
+
 	/// The writes this mount sent that landed, oldest first, each with the
 	/// undo id the node journaled it under.
 	pub fn landed(&self) -> Vec<Landed> {
@@ -205,6 +341,14 @@ impl RemoteFs {
 		let base = self.checked(self.transport.content_hash(&wire).await)?;
 		let file = new_file().await?;
 		let mut size = 0;
+		let mode = match base {
+			Some(_) => self
+				.fresh_stat(path)
+				.await
+				.ok()
+				.and_then(|(attr, _)| attr.mode),
+			None => None,
+		};
 		if base.is_some() && !truncate {
 			let opened = self.open_remote(path).await?;
 			let total = opened
@@ -237,6 +381,7 @@ impl RemoteFs {
 			touched: Instant::now(),
 			modified: SystemTime::now(),
 			opens: 0,
+			mode,
 		})
 	}
 
@@ -273,28 +418,6 @@ impl RemoteFs {
 			.await;
 	}
 
-	/// The whole file at `path` as it reads through this mount now.
-	async fn whole(&self, path: &Path) -> Result<Bytes, MountError> {
-		let staged = {
-			let files = self.staging.files.lock().await;
-			files.get(path).map(|staged| staged.file.clone())
-		};
-		if let Some(file) = staged {
-			return read_all(file).await;
-		}
-		let opened = self.open_remote(path).await?;
-		let total = opened
-			.provider
-			.stat(&opened.target)
-			.await
-			.map_err(MountError::from)?
-			.size;
-		if total > MAX_FILE {
-			return Err(MountError::TooLarge);
-		}
-		Ok(Bytes::from(opened.read(0, total as u32).await?))
-	}
-
 	async fn hash_of(&self, path: &Path) -> Result<String, MountError> {
 		self.checked(self.transport.content_hash(&wire_path(path)?).await)?
 			.ok_or(MountError::NotFound)
@@ -302,15 +425,14 @@ impl RemoteFs {
 
 	pub(super) async fn write_create(&self, path: &Path) -> Result<NodeAttr, MountError> {
 		let wire = wire_path(path)?;
-		let landed = self.checked(self.transport.write_file(&wire, Bytes::new(), None).await)?;
-		let taken = landed.path != wire;
+		let landed = self.checked(
+			self.transport
+				.write_file(&wire, Bytes::new(), WriteMode::CreateNew)
+				.await,
+		)?;
 		let base = landed.content_hash.clone();
 		self.record(landed);
 		self.touched(path);
-		if taken {
-			// Made beside a file that appeared under the name in between.
-			return Err(MountError::Stale(format!("{wire} already exists")));
-		}
 		let staged = Staged {
 			file: new_file().await?,
 			size: 0,
@@ -320,6 +442,7 @@ impl RemoteFs {
 			touched: Instant::now(),
 			modified: SystemTime::now(),
 			opens: 0,
+			mode: None,
 		};
 		let attr = staged_attr(&staged, self.valid_for);
 		self.staging
@@ -421,6 +544,18 @@ impl RemoteFs {
 
 	pub(super) async fn write_flush(&self, path: &Path) -> Result<(), MountError> {
 		let _send = self.staging.sends.lock().await;
+		if let Some(current) = self.fenced.get() {
+			let dirty = self
+				.staging
+				.files
+				.lock()
+				.await
+				.get(path)
+				.is_some_and(|staged| staged.dirty);
+			if dirty {
+				return Err(self.retain(path, *current).await);
+			}
+		}
 		let (file, base, generation) = {
 			let mut files = self.staging.files.lock().await;
 			let Some(staged) = files.get(path) else {
@@ -445,11 +580,11 @@ impl RemoteFs {
 		};
 		let bytes = read_all(file).await?;
 		let wire = wire_path(path)?;
-		let sent = self.checked(
-			self.transport
-				.write_file(&wire, bytes.clone(), base.as_deref())
-				.await,
-		);
+		let mode = match base.as_deref() {
+			Some(hash) => WriteMode::Replace(hash),
+			None => WriteMode::Create,
+		};
+		let sent = self.checked(self.transport.write_file(&wire, bytes.clone(), mode).await);
 		let outcome = match sent {
 			Ok(landed) => {
 				self.sent(path, generation, landed.content_hash.clone())
@@ -461,7 +596,11 @@ impl RemoteFs {
 				// Keep what was written here beside what the node has now.
 				// The staged bytes stay until the copy lands, and a later
 				// send of this file never replaces the node's version.
-				let copy = self.checked(self.transport.write_file(&wire, bytes, None).await)?;
+				let copy = self.checked(
+					self.transport
+						.write_file(&wire, bytes, WriteMode::Create)
+						.await,
+				)?;
 				warn!(
 					path = %wire,
 					kept_as = %copy.path,
@@ -472,6 +611,9 @@ impl RemoteFs {
 				self.record(copy);
 				Ok(())
 			}
+			// The bytes are the program's work, and only the right to send
+			// them is gone, so they are kept outside the mount.
+			Err(MountError::Fenced { current }) => Err(self.retain(path, current).await),
 			Err(err @ MountError::Unavailable(_)) => Err(err),
 			Err(err) => {
 				// Refused for good, such as a protected file: retrying
@@ -522,45 +664,28 @@ impl RemoteFs {
 			Err(MountError::NotFound) => None,
 			Err(err) => return Err(err),
 		};
-		match target {
+		let replace = match target {
 			// rename(2) replaces the target, which is how editors save. The
-			// node never replaces on a move, so the bytes replace the target
-			// and the source goes to the trash: two journaled writes.
+			// node trashes the target and moves the source onto its name in
+			// one journaled write. Bytes still held for the target land first,
+			// so the trash keeps what this mount last wrote there.
 			Some(target) if !target.is_dir() && !from_attr.is_dir() => {
 				self.write_flush(to).await?;
-				// The source's version is fixed before its bytes are read, so
-				// the delete below trashes exactly what was copied.
-				let expect_from = self.hash_of(from).await?;
-				let bytes = self.whole(from).await?;
-				if blake3::hash(&bytes).to_hex().as_str() != expect_from {
-					return Err(MountError::Stale(format!(
-						"{from_wire} changed while it was renamed"
-					)));
-				}
-				let expect_to = self.hash_of(to).await?;
-				let landed = self.checked(
-					self.transport
-						.write_file(&to_wire, bytes, Some(&expect_to))
-						.await,
-				)?;
-				self.record(landed);
-				let landed = self.checked(self.transport.delete(&from_wire, &expect_from).await)?;
-				self.record(landed);
+				Some(self.hash_of(to).await?)
 			}
 			Some(_) => return Err(MountError::Stale(format!("{to_wire} exists"))),
-			None => {
-				let expect = self.hash_of(from).await?;
-				let landed = self.checked(
-					self.transport
-						.move_path(&from_wire, &to_wire, &expect)
-						.await,
-				)?;
-				let kept_beside = landed.path != to_wire;
-				self.record(landed);
-				if kept_beside {
-					warn!(from = %from_wire, to = %to_wire, "the target appeared on the node; the move kept both");
-				}
-			}
+			None => None,
+		};
+		let expect = self.hash_of(from).await?;
+		let landed = self.checked(
+			self.transport
+				.move_path(&from_wire, &to_wire, &expect, replace.as_deref())
+				.await,
+		)?;
+		let kept_beside = landed.path != to_wire;
+		self.record(landed);
+		if kept_beside {
+			warn!(from = %from_wire, to = %to_wire, "the target appeared on the node; the move kept both");
 		}
 		{
 			// Open files follow the rename, as they would on a local disk.
@@ -600,6 +725,31 @@ impl RemoteFs {
 		self.record(landed);
 		self.touched(path);
 		Ok(())
+	}
+}
+
+impl RemoteFs {
+	pub(super) async fn write_set_mode(
+		&self,
+		path: &Path,
+		mode: u32,
+	) -> Result<NodeAttr, MountError> {
+		let mode = mode & 0o777;
+		let current = MountFs::stat(self, path).await?;
+		// Copies and archives set the mode a file already has; that is no
+		// change and journals nothing.
+		if current.mode == Some(mode) {
+			return Ok(current);
+		}
+		let wire = wire_path(path)?;
+		let expect = self.hash_of(path).await?;
+		let landed = self.checked(self.transport.set_mode(&wire, mode, &expect).await)?;
+		self.record(landed);
+		if let Some(staged) = self.staging.files.lock().await.get_mut(path) {
+			staged.mode = Some(mode);
+		}
+		self.touched(path);
+		MountFs::stat(self, path).await
 	}
 }
 

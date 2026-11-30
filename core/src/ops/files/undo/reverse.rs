@@ -7,12 +7,15 @@
 //! were. A removal cannot be reversed, and neither can a trashing or a
 //! replacement whose previous bytes were not kept. Before an effect is
 //! reversed its subject is checked against what the journal recorded, so
-//! undo never touches a file that changed since.
+//! undo never touches a file that changed since. A path a newer effect's
+//! reversal moves out of counts as free for an older one, so a job that
+//! trashed a file and then moved another onto its name undoes in one go.
 //!
 //! An effect on a bucket object names it by its bucket URL and is checked
 //! and reversed through the bucket's backend; a bucket whose volume is not
 //! connected here leaves the effect as changed.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use crate::{
@@ -81,22 +84,34 @@ pub async fn reversals(
 	volumes: Option<&VolumeManager>,
 ) -> Vec<Reversal> {
 	let mut out = Vec::new();
+	let mut vacated = HashSet::new();
 	for recorded in journal.iter().rev() {
 		if only.is_some_and(|only| !only.contains(&recorded.sequence)) {
 			continue;
 		}
+		let outcome = match bucket_reverse(&recorded.effect, volumes, &vacated).await {
+			Some(outcome) => outcome,
+			None => reverse(&recorded.effect, &vacated).await,
+		};
+		match &outcome {
+			Ok(Step::MoveBack { from, to, .. }) => {
+				vacated.remove(to);
+				vacated.insert(from.clone());
+			}
+			Ok(Step::Trash { path, .. }) => {
+				vacated.insert(path.clone());
+			}
+			_ => {}
+		}
 		out.push(Reversal {
 			sequence: recorded.sequence,
-			outcome: match bucket_reverse(&recorded.effect, volumes).await {
-				Some(outcome) => outcome,
-				None => reverse(&recorded.effect).await,
-			},
+			outcome,
 		});
 	}
 	out
 }
 
-async fn reverse(effect: &Effect) -> Result<Step, Left> {
+async fn reverse(effect: &Effect, vacated: &HashSet<PathBuf>) -> Result<Step, Left> {
 	match effect {
 		Effect::Created { path, subject } => {
 			let subject = subject.as_ref().ok_or(Left::Irreversible)?;
@@ -118,7 +133,7 @@ async fn reverse(effect: &Effect) -> Result<Step, Left> {
 			} else if tokio::fs::symlink_metadata(to).await.is_err() {
 				return Err(Left::Changed);
 			}
-			if occupied(from).await {
+			if occupied(from).await && !vacated.contains(from) {
 				return Err(Left::Occupied);
 			}
 			Ok(Step::MoveBack {
@@ -135,7 +150,7 @@ async fn reverse(effect: &Effect) -> Result<Step, Left> {
 					return Err(Left::Changed);
 				}
 			}
-			if occupied(from).await {
+			if occupied(from).await && !vacated.contains(from) {
 				return Err(Left::Occupied);
 			}
 			Ok(Step::MoveBack {
@@ -183,6 +198,7 @@ async fn reverse(effect: &Effect) -> Result<Step, Left> {
 async fn bucket_reverse(
 	effect: &Effect,
 	volumes: Option<&VolumeManager>,
+	vacated: &HashSet<PathBuf>,
 ) -> Option<Result<Step, Left>> {
 	let url = BucketUrl::parse(effect.result()?)?;
 	let Some(volumes) = volumes else {
@@ -223,7 +239,9 @@ async fn bucket_reverse(
 			let Some(back) = BucketUrl::parse(from) else {
 				return Some(Err(Left::Irreversible));
 			};
-			if files_bucket::occupied(backend, &back).await.unwrap_or(true) {
+			if !vacated.contains(from)
+				&& files_bucket::occupied(backend, &back).await.unwrap_or(true)
+			{
 				return Some(Err(Left::Occupied));
 			}
 			Ok(Step::MoveBack {

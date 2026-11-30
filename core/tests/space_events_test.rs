@@ -101,6 +101,7 @@ async fn write(
 			encoding: None,
 			offset: None,
 			expect,
+			exclusive: false,
 		},
 	)
 	.await
@@ -374,6 +375,7 @@ async fn undoing_an_agent_move_is_one_event_by_the_person() -> anyhow::Result<()
 				revision: None,
 				content_hash: current.content_hash.clone(),
 			},
+			replace: None,
 		},
 	)
 	.await
@@ -519,6 +521,7 @@ async fn an_after_hash_is_a_per_file_precondition() -> anyhow::Result<()> {
 			encoding: None,
 			offset: None,
 			expect: Some(by_hash(&read_a)),
+			exclusive: false,
 		},
 	)
 	.await;
