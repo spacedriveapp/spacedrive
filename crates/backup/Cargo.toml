@@ -1,0 +1,18 @@
+[package]
+name    = "sd-backup"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sd-backup-format = { path = "../backup-format" }
+
+async-trait = { workspace = true }
+blake3      = { workspace = true }
+bytes       = { workspace = true }
+futures     = { workspace = true }
+thiserror   = { workspace = true }
+tracing     = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

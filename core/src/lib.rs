@@ -610,14 +610,21 @@ impl Core {
 		crate::service::mounts::fuse::unmount_all().await;
 		crate::service::mounts::nfs::unmount_all().await;
 
-		// Networking service is stopped by services.stop_all()
+		// The watcher stops first: its stop saves each source's arena
+		// snapshot, and closing the last library detaches the arenas it
+		// would save. Stopping it twice is a no-op, so stop_all below skips it.
+		{
+			use crate::service::Service;
+			self.services.fs_watcher.stop().await?;
+		}
 
-		// Stop all services
-		self.services.stop_all().await?;
-
-		// Stop volume monitoring
-		self.volumes.stop_monitoring().await;
-
+		// Libraries close before the other services stop, so their running jobs
+		// pause while the services they use are still up. Stopping
+		// networking takes about a second, and a job left running through it
+		// would finish or fail instead of resuming next start. Closing a
+		// library while the services run is the same path a person closing
+		// one at runtime takes.
+		//
 		// The library directory watcher auto-opens a library whose lock
 		// file changes, and closing a library removes its lock file. Stopped
 		// first, or a core restarting in this process finds the library
@@ -625,9 +632,13 @@ impl Core {
 		if let Err(e) = self.libraries.stop_watching().await {
 			warn!("Failed to stop the library watcher: {}", e);
 		}
-
-		// Close all libraries
 		self.libraries.close_all().await?;
+
+		// Networking service is stopped by services.stop_all()
+		self.services.stop_all().await?;
+
+		// Stop volume monitoring
+		self.volumes.stop_monitoring().await;
 
 		// Close KeyManager database to release file locks
 		if let Err(e) = self.context.key_manager.close().await {

@@ -14,7 +14,8 @@ use std::time::{Duration, Instant, SystemTime};
 use tracing::debug;
 
 use super::{
-	BackendType, CloudServiceType, RawDirEntry, RawMetadata, VolumeBackend, WriteCondition,
+	BackendType, CloudServiceType, FlatEntry, RawDirEntry, RawMetadata, VolumeBackend,
+	WriteCondition,
 };
 use crate::ops::indexing::state::EntryKind;
 use crate::volume::error::VolumeError;
@@ -492,6 +493,37 @@ impl VolumeBackend for CloudBackend {
 			.map_err(volume_error)?;
 
 		Ok(())
+	}
+
+	fn list_flat(&self, prefix: &Path) -> BoxStream<'_, Result<FlatEntry, VolumeError>> {
+		let mut cloud_path = self.to_cloud_path(prefix);
+		if !cloud_path.is_empty() && !cloud_path.ends_with('/') {
+			cloud_path.push('/');
+		}
+		debug!("CloudBackend::list_flat: {}", cloud_path);
+		let lister = async move { self.operator.lister_with(&cloud_path).recursive(true).await };
+		futures::stream::once(lister)
+			.try_flatten()
+			.map_err(volume_error)
+			.try_filter_map(|entry| async move {
+				let metadata = entry.metadata();
+				if metadata.is_dir() {
+					return Ok(None);
+				}
+				// S3 reports the last write, not a birth time. Backup objects
+				// are written once and never replaced, so for them the two are
+				// the same instant.
+				let created = metadata.last_modified().and_then(|t| {
+					let secs = u64::try_from(t.timestamp()).ok()?;
+					Some(SystemTime::UNIX_EPOCH + Duration::new(secs, t.timestamp_subsec_nanos()))
+				});
+				Ok(Some(FlatEntry {
+					key: entry.path().to_string(),
+					size: metadata.content_length(),
+					created,
+				}))
+			})
+			.boxed()
 	}
 
 	fn conditional_writes(&self) -> bool {

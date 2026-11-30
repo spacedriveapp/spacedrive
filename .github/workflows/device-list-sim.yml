@@ -1,0 +1,56 @@
+name: Device list simulator
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'crates/device-list-sim/**'
+      - '.github/workflows/device-list-sim.yml'
+  pull_request:
+    paths:
+      - 'crates/device-list-sim/**'
+      - 'Cargo.lock'
+      - '.github/workflows/device-list-sim.yml'
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+  RUSTUP_MAX_RETRIES: 10
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    name: Test (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [blacksmith-4vcpu-ubuntu-2404, macos-latest]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 20
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: "false"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: device-list-sim
+          cache-on-failure: "true"
+
+      - name: Test the simulator
+        run: cargo test --locked -p sd-device-list-sim
+
+      - name: Run a short campaign
+        run: cargo run --locked --release -p sd-device-list-sim --bin dlsim -- campaign 500 1

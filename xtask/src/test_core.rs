@@ -111,6 +111,15 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		&["--test", "volume_detection_test"],
 	),
 	core("Volume tracking test", &["--test", "volume_tracking_test"]),
+	// The backup store against its in-memory bucket. Seconds to run and no
+	// sd-core build.
+	TestSuite {
+		name: "Backup crate tests",
+		package: "sd-backup",
+		test_args: &[],
+		features: None,
+		group: Group::Integration,
+	},
 	core(
 		"Typescript bridge test",
 		&["--test", "typescript_bridge_test"],
@@ -150,6 +159,36 @@ pub const CORE_TESTS: &[TestSuite] = &[
 	core("Sync catch-up test", &["--test", "sync_catchup_test"]),
 	core("Library join test", &["--test", "library_join_test"]),
 	core("Dedupe own hash test", &["--test", "dedupe_own_hash_test"]),
+	core("Event system test", &["--test", "event_system_test"]),
+	core("Event filtering test", &["--test", "event_filtering_test"]),
+	core(
+		"Job registration test",
+		&["--test", "job_registration_test"],
+	),
+	// A walk running when the core shuts down is paused, not run out.
+	core("Job shutdown test", &["--test", "job_shutdown_test"]),
+	core("Copy progress test", &["--test", "copy_progress_test"]),
+	core(
+		"Browse streaming bridge test",
+		&["--test", "browse_streaming_bridge_test"],
+	),
+	core(
+		"Proxy pairing protocol test",
+		&["--test", "proxy_pairing_protocol_test"],
+	),
+	core("Relay pairing test", &["--test", "relay_pairing_test"]),
+	core(
+		"Volume fingerprint stability test",
+		&["--test", "volume_fingerprint_stability_test"],
+	),
+	core(
+		"Volume tracking with test volumes",
+		&["--test", "volume_tracking_with_test_volumes"],
+	),
+	// One arena insert must not rebuild the file type registry.
+	core("Arena insert cost test", &["--test", "arena_insert_cost"]),
+	// The event log analyzer the sync suites use, checked on its own.
+	core("Event log analyzer", &["--test", "analyze_events"]),
 	// The backup format crate: unit tests, the vectors_are_current check and
 	// the conformance pass over the checked-in vectors.
 	TestSuite {
@@ -213,6 +252,14 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"Bucket conditional writes test",
 		&["--test", "bucket_conditional_writes_test"],
 	),
+	// The backup bucket store on the same server: the probe, both commit
+	// races, listing ages, and idempotent object writes. Skips like the
+	// suite above.
+	acceptance(
+		"sd-core",
+		"Backup bucket test",
+		&["--test", "backup_bucket_test"],
+	),
 	// Agents on a bucket source: track, grant a prefix, read, grep, and
 	// write with preconditions against the same server.
 	acceptance(
@@ -240,6 +287,49 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"sd-core",
 		"Space copy-in test",
 		&["--test", "space_copy_in_test"],
+	),
+	// Any folder as a space, a workspace space created empty, and the deep
+	// scope a space decides (docs/core/design/spaces.md).
+	acceptance("sd-core", "Spaces test", &["--test", "spaces_test"]),
+	// The space event log: who made each change, under which authority
+	// epoch, and the per-file preconditions writes carry.
+	acceptance(
+		"sd-core",
+		"Space events test",
+		&["--test", "space_events_test"],
+	),
+	// Space versioning: kept versions, retention, snapshots, restore through
+	// the write path and the .sdspace round trip.
+	acceptance(
+		"sd-core",
+		"Space versioning test",
+		&["--test", "space_versioning_test"],
+	),
+	// The agent endpoint's security suites, against the M1 checklist in
+	// docs/core/design/agent-access-threat-model.md: the space endpoint's
+	// REST surface and its write gates, path containment, signed and
+	// standing grants, and the grant audit.
+	acceptance("sd-core", "Agent REST test", &["--test", "agent_rest_test"]),
+	acceptance(
+		"sd-core",
+		"Agent containment test",
+		&["--test", "agent_containment_test"],
+	),
+	acceptance(
+		"sd-core",
+		"Signed grants test",
+		&["--test", "signed_grants_test"],
+	),
+	acceptance(
+		"sd-core",
+		"Agent audit test",
+		&["--test", "agent_audit_test"],
+	),
+	// The agent endpoint over TLS and beyond loopback.
+	acceptance(
+		"sd-core",
+		"Agent MCP TLS test",
+		&["--test", "agent_mcp_tls_test"],
 	),
 	// OAuth on the agent MCP endpoint (docs/cli/mcp-oauth.mdx): discovery,
 	// registration, the PKCE code flow, refresh rotation and revocation.
@@ -279,6 +369,31 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		&["--test", "delete_strategy_test"],
 	),
 	acceptance("sd-core", "Search test", &["--test", "search_test"]),
+	acceptance(
+		"sd-core",
+		"Grep acceptance test",
+		&["--test", "grep_acceptance_test"],
+	),
+	acceptance(
+		"sd-core",
+		"Video header acceptance test",
+		&["--test", "video_header_acceptance_test"],
+	),
+	acceptance(
+		"sd-core",
+		"Source hashing test",
+		&["--test", "source_hashing_test"],
+	),
+	acceptance(
+		"sd-core",
+		"Library backup test",
+		&["--test", "library_backup_test"],
+	),
+	acceptance(
+		"sd-core",
+		"Library tag count test",
+		&["--test", "library_tag_count_test"],
+	),
 	acceptance(
 		"sd-core",
 		"Content search acceptance test",
