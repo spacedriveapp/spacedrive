@@ -91,6 +91,19 @@ jobs:
       - name: Checkout repository
         uses: actions/checkout@v4
 
+      # Fat LTO links sd-core into several binaries at once, which needs more
+      # memory than the hosted Linux runners have; without swap the arm64
+      # runner is killed mid-link.
+      - name: Add swap
+        if: runner.os == 'Linux'
+        run: |
+          sudo fallocate -l 16G /ci-swapfile
+          sudo chmod 600 /ci-swapfile
+          sudo mkswap /ci-swapfile
+          sudo swapon /ci-swapfile
+          free -h
+          df -h /
+
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
         with:
@@ -181,6 +194,19 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # Fat LTO links sd-core into several binaries at once, which needs more
+      # memory than the hosted Linux runners have; without swap the arm64
+      # runner is killed mid-link.
+      - name: Add swap
+        if: runner.os == 'Linux'
+        run: |
+          sudo fallocate -l 16G /ci-swapfile
+          sudo chmod 600 /ci-swapfile
+          sudo mkswap /ci-swapfile
+          sudo swapon /ci-swapfile
+          free -h
+          df -h /
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
@@ -369,6 +395,19 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      # Fat LTO links sd-core into several binaries at once, which needs more
+      # memory than the hosted Linux runners have; without swap the arm64
+      # runner is killed mid-link.
+      - name: Add swap
+        if: runner.os == 'Linux'
+        run: |
+          sudo fallocate -l 16G /ci-swapfile
+          sudo chmod 600 /ci-swapfile
+          sudo mkswap /ci-swapfile
+          sudo swapon /ci-swapfile
+          free -h
+          df -h /
 
       - name: Install VA-API libraries
         if: matrix.settings.target == 'aarch64-unknown-linux-gnu'
