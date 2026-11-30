@@ -731,6 +731,18 @@ async fn write_scenario(name: &str, front: Front) -> anyhow::Result<()> {
 	assert_eq!(std::fs::read_to_string(shared.join(".env"))?, "SECRET=1");
 	assert!(!shared.join(".env.local").exists());
 
+	// Bytes refused for good are dropped, and the drop is counted, so the NFS
+	// server can change its write verifier and the client learns its
+	// UNSTABLE writes did not survive.
+	let lost = fs.staging_lost();
+	let env = Path::new(".env");
+	fs.open_write(env, false).await?;
+	fs.write(env, 0, b"SECRET=3").await?;
+	assert!(matches!(fs.flush(env).await, Err(MountError::Denied(_))));
+	let _ = fs.release(env).await;
+	assert_eq!(fs.staging_lost(), lost + 1, "the dropped bytes are counted");
+	assert_eq!(std::fs::read_to_string(shared.join(".env"))?, "SECRET=1");
+
 	// A create that finds the name taken on the node answers EEXIST and
 	// writes nothing beside it.
 	std::fs::write(shared.join("taken.md"), "origin")?;
@@ -993,6 +1005,324 @@ async fn a_mount_sets_modes_and_keeps_scratch_local() -> anyhow::Result<()> {
 	fs.open_write(held, false).await?;
 	fs.release(held).await?;
 
+	fs.close().await;
+	harness.shutdown().await?;
+	Ok(())
+}
+
+/// A connected writable client over a granted folder, with
+/// `agent_mcp.mount_writes` on.
+#[cfg(feature = "nfs")]
+async fn writable_client(
+	harness: &IndexingHarness,
+	shared: &Path,
+	label: &str,
+) -> anyhow::Result<Arc<RemoteFs>> {
+	let context = harness.core.context.clone();
+	let mut config = AppConfig::load_from(&context.data_dir)?;
+	config.agent_mcp.mount_writes = true;
+	config.save()?;
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+	let bound = agent_mcp::serve(context.clone(), listener, Limits::default())?;
+	let grant = CreateGrantAction::from_input(CreateGrantInput {
+		path: shared.to_path_buf(),
+		caps: Some(GrantCap::ReadWrite),
+		ttl_seconds: None,
+		label: Some(label.to_string()),
+		kind: None,
+		token_format: None,
+	})
+	.map_err(anyhow::Error::msg)?
+	.execute(harness.library.clone(), context.clone())
+	.await?;
+	let base = std::fs::canonicalize(harness.temp_path())?;
+	let fs = client::connect(
+		&format!("http://{bound}"),
+		&grant.token,
+		None,
+		Some(base.join("cache")),
+	)
+	.await?;
+	assert!(fs.writable());
+	Ok(fs)
+}
+
+/// Finder's `.DS_Store` and the `._` files the macOS NFS client keeps
+/// extended attributes in stay on this machine: they read, write, list,
+/// rename and delete like files, and none of them reaches the node. A
+/// litter name the node already has is the node's.
+#[cfg(feature = "nfs")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn finder_litter_stays_local_over_nfs() -> anyhow::Result<()> {
+	let _ = tracing_subscriber::fmt::try_init();
+	if let Some(reason) = Front::Nfs.skip_reason() {
+		warn!("Skipping: {reason}");
+		return Ok(());
+	}
+	let harness = IndexingHarnessBuilder::new("mount_client_finder_litter")
+		.build()
+		.await?;
+	let tracked = harness.create_test_dir("tracked").await?;
+	tracked.write_file("shared/notes.md", "notes").await?;
+	tracked
+		.write_file("shared/kept/.DS_Store", "node view")
+		.await?;
+	tracked.track().await?;
+	let base = std::fs::canonicalize(harness.temp_path())?;
+	let shared = base.join("tracked/shared");
+	let fs = writable_client(&harness, &shared, "finder litter").await?;
+	let mnt = base.join("mnt");
+	std::fs::create_dir(&mnt)?;
+	let mnt = std::fs::canonicalize(&mnt)?;
+	let mounted = Front::Nfs.mount(fs.clone(), &mnt).await?;
+
+	{
+		let mnt = mnt.clone();
+		blocking(move || {
+			std::fs::write(mnt.join(".DS_Store"), "view state").unwrap();
+			std::fs::write(mnt.join("._notes.md"), "attributes").unwrap();
+			std::fs::create_dir(mnt.join("drafts")).unwrap();
+			std::fs::write(mnt.join("drafts/.DS_Store"), "drafts view").unwrap();
+			assert_eq!(
+				std::fs::read_to_string(mnt.join(".DS_Store")).unwrap(),
+				"view state"
+			);
+			let listed = names(&mnt);
+			assert!(listed.contains(&".DS_Store".to_string()), "{listed:?}");
+			assert!(listed.contains(&"._notes.md".to_string()), "{listed:?}");
+			std::fs::rename(mnt.join("._notes.md"), mnt.join("._renamed.md")).unwrap();
+			assert_eq!(
+				std::fs::read_to_string(mnt.join("._renamed.md")).unwrap(),
+				"attributes"
+			);
+			assert_eq!(
+				std::fs::rename(mnt.join("._renamed.md"), mnt.join("renamed.md"))
+					.unwrap_err()
+					.raw_os_error(),
+				Some(libc::EXDEV),
+				"litter cannot become a tracked file by rename"
+			);
+			std::fs::rename(mnt.join("drafts"), mnt.join("final")).unwrap();
+			assert_eq!(
+				std::fs::read_to_string(mnt.join("final/.DS_Store")).unwrap(),
+				"drafts view",
+				"litter follows its directory"
+			);
+			std::fs::write(mnt.join("kept/.DS_Store"), "mount view").unwrap();
+		})
+		.await;
+	}
+	eventually(
+		Duration::from_secs(10),
+		"a litter name the node has is written through",
+		origin_holds(shared.join("kept/.DS_Store"), "mount view"),
+	)
+	.await;
+	// Past the quiet period, so anything staged would have been sent.
+	tokio::time::sleep(Duration::from_secs(4)).await;
+	for litter in [".DS_Store", "._notes.md", "._renamed.md", "final/.DS_Store"] {
+		assert!(!shared.join(litter).exists(), "{litter} reached the node");
+	}
+	assert!(shared.join("final").is_dir());
+	assert_eq!(std::fs::read_to_string(shared.join("notes.md"))?, "notes");
+
+	{
+		let mnt = mnt.clone();
+		blocking(move || {
+			std::fs::remove_file(mnt.join("._renamed.md")).unwrap();
+			std::fs::remove_file(mnt.join("final/.DS_Store")).unwrap();
+			std::fs::remove_dir(mnt.join("final")).unwrap();
+			assert!(!names(&mnt).contains(&"._renamed.md".to_string()));
+		})
+		.await;
+	}
+	assert!(!shared.join("final").exists());
+
+	mounted.unmount(&mnt).await?;
+	fs.flush_all().await?;
+	fs.close().await;
+	harness.shutdown().await?;
+	Ok(())
+}
+
+/// Run `program` in `dir` and return its status and output, failing the
+/// test if it runs past a minute: a tool that hangs on the mount is a bug.
+#[cfg(feature = "nfs")]
+async fn run_in(
+	dir: &Path,
+	program: &str,
+	args: &[&str],
+	env: &[(&str, &str)],
+) -> std::process::Output {
+	let mut command = tokio::process::Command::new(program);
+	command.args(args).current_dir(dir).kill_on_drop(true);
+	for (key, value) in env {
+		command.env(key, value);
+	}
+	tokio::time::timeout(Duration::from_secs(60), command.output())
+		.await
+		.unwrap_or_else(|_| panic!("{program} {args:?} hung on the mount"))
+		.unwrap_or_else(|err| panic!("{program} could not start: {err}"))
+}
+
+#[cfg(feature = "nfs")]
+fn has_tool(program: &str) -> bool {
+	std::process::Command::new(program)
+		.arg("--version")
+		.output()
+		.is_ok_and(|out| out.status.success())
+}
+
+/// git and cargo inside a writable NFS mount, as agents run them. git reads
+/// work, and `.git` is protected, so a git write is refused at its first
+/// write and changes nothing on the node. cargo builds with its target
+/// directory in scratch, which never reaches the node, and the Cargo.lock it
+/// writes lands as a tracked write.
+#[cfg(feature = "nfs")]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn git_and_cargo_work_in_a_writable_nfs_mount() -> anyhow::Result<()> {
+	let _ = tracing_subscriber::fmt::try_init();
+	if let Some(reason) = Front::Nfs.skip_reason() {
+		warn!("Skipping: {reason}");
+		return Ok(());
+	}
+	let required = std::env::var_os("SD_REQUIRE_NFS").is_some();
+	for tool in ["git", "cargo"] {
+		if !has_tool(tool) {
+			assert!(!required, "{tool} is not installed");
+			warn!("Skipping: {tool} is not installed");
+			return Ok(());
+		}
+	}
+	let harness = IndexingHarnessBuilder::new("mount_client_git_cargo")
+		.build()
+		.await?;
+	let tracked = harness.create_test_dir("tracked").await?;
+	tracked
+		.write_file(
+			"repo/Cargo.toml",
+			"[package]\nname = \"mounted\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+		)
+		.await?;
+	tracked
+		.write_file(
+			"repo/src/main.rs",
+			"fn main() {\n\tprintln!(\"built in a mount\");\n}\n",
+		)
+		.await?;
+	tracked.write_file("repo/.gitignore", "/target\n").await?;
+	let base = std::fs::canonicalize(harness.temp_path())?;
+	let repo = base.join("tracked/repo");
+	let git_env = [
+		("GIT_AUTHOR_NAME", "Mount Test"),
+		("GIT_AUTHOR_EMAIL", "mount@test.invalid"),
+		("GIT_COMMITTER_NAME", "Mount Test"),
+		("GIT_COMMITTER_EMAIL", "mount@test.invalid"),
+		("GIT_CONFIG_NOSYSTEM", "1"),
+		("GIT_CONFIG_GLOBAL", "/dev/null"),
+	];
+	for args in [
+		&["init", "-q", "-b", "main"][..],
+		&["add", "."],
+		&["commit", "-q", "-m", "first"],
+	] {
+		let out = run_in(&repo, "git", args, &git_env).await;
+		assert!(out.status.success(), "git {args:?}: {out:?}");
+	}
+	tracked.track().await?;
+	let fs = writable_client(&harness, &repo, "git and cargo").await?;
+	fs.set_scratch(&["target".into()]).await?;
+	let mnt = base.join("mnt");
+	std::fs::create_dir(&mnt)?;
+	let mnt = std::fs::canonicalize(&mnt)?;
+	let mounted = Front::Nfs.mount(fs.clone(), &mnt).await?;
+	let head = std::fs::read(repo.join(".git/HEAD"))?;
+	let index = std::fs::read(repo.join(".git/index"))?;
+
+	// Reads work without taking git's optional index lock.
+	let mut read_env = git_env.to_vec();
+	read_env.push(("GIT_OPTIONAL_LOCKS", "0"));
+	let out = run_in(&mnt, "git", &["status", "--porcelain"], &read_env).await;
+	assert!(out.status.success(), "git status: {out:?}");
+	assert!(out.stdout.is_empty(), "a clean tree: {out:?}");
+	for args in [
+		&["log", "--oneline"][..],
+		&["ls-files"],
+		&["diff", "--exit-code"],
+		&["blame", "src/main.rs"],
+	] {
+		let out = run_in(&mnt, "git", args, &read_env).await;
+		assert!(out.status.success(), "git {args:?}: {out:?}");
+	}
+	// Plain status tries to refresh the index; it finishes either way.
+	run_in(&mnt, "git", &["status"], &git_env).await;
+
+	// An edit through the mount shows in git's view.
+	{
+		let mnt = mnt.clone();
+		blocking(move || {
+			std::fs::write(
+				mnt.join("src/main.rs"),
+				"fn main() {\n\tprintln!(\"edited in a mount\");\n}\n",
+			)
+			.unwrap();
+		})
+		.await;
+	}
+	let out = run_in(&mnt, "git", &["status", "--porcelain"], &read_env).await;
+	assert_eq!(
+		String::from_utf8_lossy(&out.stdout).trim(),
+		"M src/main.rs",
+		"{out:?}"
+	);
+
+	// git writes are refused at `.git` and change nothing there.
+	for args in [
+		&["add", "src/main.rs"][..],
+		&["commit", "-q", "-am", "second"],
+	] {
+		let out = run_in(&mnt, "git", args, &git_env).await;
+		assert!(!out.status.success(), "git {args:?} wrote to .git: {out:?}");
+	}
+	assert_eq!(std::fs::read(repo.join(".git/HEAD"))?, head);
+	assert_eq!(std::fs::read(repo.join(".git/index"))?, index);
+	assert!(!repo.join(".git/index.lock").exists());
+
+	// cargo builds into scratch; its Cargo.lock is a tracked write.
+	let target = mnt.join("target");
+	let target = target.to_str().unwrap();
+	let out = run_in(
+		&mnt,
+		"cargo",
+		&["build", "--offline", "--quiet"],
+		&[("CARGO_TARGET_DIR", target)],
+	)
+	.await;
+	assert!(out.status.success(), "cargo build: {out:?}");
+	let built = mnt.join("target/debug/mounted");
+	let out = run_in(&mnt, built.to_str().unwrap(), &[], &[]).await;
+	assert_eq!(String::from_utf8_lossy(&out.stdout), "edited in a mount\n");
+	eventually(Duration::from_secs(10), "Cargo.lock lands on the node", {
+		let lock = repo.join("Cargo.lock");
+		move || std::fs::read_to_string(&lock).is_ok_and(|lock| lock.contains("mounted"))
+	})
+	.await;
+	eventually(
+		Duration::from_secs(10),
+		"the edit lands on the node",
+		origin_holds(
+			repo.join("src/main.rs"),
+			"fn main() {\n\tprintln!(\"edited in a mount\");\n}\n",
+		),
+	)
+	.await;
+	assert!(
+		!repo.join("target").exists(),
+		"scratch never reaches the node"
+	);
+
+	mounted.unmount(&mnt).await?;
+	fs.flush_all().await?;
 	fs.close().await;
 	harness.shutdown().await?;
 	Ok(())

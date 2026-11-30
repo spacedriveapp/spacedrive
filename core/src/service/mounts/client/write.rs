@@ -19,6 +19,7 @@ use std::collections::{HashMap, VecDeque};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::ops::Range;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime};
 
@@ -97,6 +98,8 @@ pub(super) struct Staging {
 	/// covers were dropped.
 	refused: Mutex<HashMap<PathBuf, MountError>>,
 	landed: Mutex<VecDeque<Landed>>,
+	/// Times staged bytes were dropped before the node had them.
+	lost: AtomicU64,
 	fenced: Mutex<Vec<FencedWrite>>,
 }
 
@@ -199,6 +202,11 @@ impl RemoteFs {
 			.unwrap_or_default()
 	}
 
+	/// How many times staged bytes were dropped before the node had them.
+	pub(super) fn bytes_lost(&self) -> u64 {
+		self.staging.lost.load(Ordering::SeqCst)
+	}
+
 	/// The space's epoch once the node refused this mount's writes as
 	/// fenced.
 	pub fn fenced(&self) -> Option<u64> {
@@ -230,7 +238,9 @@ impl RemoteFs {
 			.filter(|staged| staged.dirty)
 			.map(|staged| (staged.file.clone(), staged.generation));
 		let (Some((file, generation)), Ok(wire)) = (staged, wire_path(path)) else {
-			self.staging.files.lock().await.remove(path);
+			if self.staging.files.lock().await.remove(path).is_some() {
+				self.staging.lost.fetch_add(1, Ordering::SeqCst);
+			}
 			refuse_later();
 			return refusal;
 		};
@@ -260,6 +270,7 @@ impl RemoteFs {
 						files.remove(path);
 					}
 				}
+				self.staging.lost.fetch_add(1, Ordering::SeqCst);
 				refuse_later();
 				warn!(path = %wire, kept_at = %kept_at.display(), epoch = current, "the space's authority moved on before these bytes were sent; kept them on this machine for a day");
 				if let Ok(mut fenced) = self.staging.fenced.lock() {
@@ -619,6 +630,7 @@ impl RemoteFs {
 				// Refused for good, such as a protected file: retrying
 				// cannot help, so the staged bytes go.
 				self.staging.files.lock().await.remove(path);
+				self.staging.lost.fetch_add(1, Ordering::SeqCst);
 				self.staging
 					.refused
 					.lock()

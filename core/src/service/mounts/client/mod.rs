@@ -609,6 +609,10 @@ impl MountFs for RemoteFs {
 		self.transport.writable()
 	}
 
+	fn staging_lost(&self) -> u64 {
+		self.bytes_lost()
+	}
+
 	async fn create(&self, path: &Path) -> Result<NodeAttr, MountError> {
 		if let Some(local) = self.scratch_of(path) {
 			return scratch::create(path, &local, self.valid_for).await;
