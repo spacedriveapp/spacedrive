@@ -3,8 +3,8 @@
 The R8 table in
 [the source runtime reliability plan](../../plans/2026-09-15-source-runtime-reliability.md)
 lists 28 scenarios. This file maps each one to the automated test that proves
-it, states whether that test passes on the CI runner (Blacksmith Ubuntu
-24.04, `core_tests.yml`), and records the observed behavior where it does not.
+it, states whether that test passes on the CI runner (GitHub-hosted
+Ubuntu 24.04, `core_tests.yml`), and records the observed behavior where it does not.
 Nothing here depends on a personal machine or a NAS.
 
 Status values:

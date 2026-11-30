@@ -3,7 +3,7 @@
 The [Add to Library plan](../../plans/2026-09-16-add-to-library.md) ends in
 acceptance cases. This file maps the ones the core half can prove on Linux
 to the test that proves them and states whether that test passes on the CI
-runner (Blacksmith Ubuntu 24.04, `core_tests.yml`). The modal is a separate
+runner (GitHub-hosted Ubuntu 24.04, `core_tests.yml`). The modal is a separate
 piece of work; rows that need it, a second daemon or a real removable drive
 are listed as not provable here.
 

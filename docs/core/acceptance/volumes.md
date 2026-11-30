@@ -3,7 +3,7 @@
 The phases of [the locked volumes plan](../../plans/2026-09-28-locked-volumes.md)
 each name an exit proof. This file maps the ones that run on Linux to the
 test that proves them and states whether that test passes on the CI runner
-(Blacksmith Ubuntu 24.04, `core_tests.yml`).
+(GitHub-hosted Ubuntu 24.04, `core_tests.yml`).
 
 How the suite runs:
 
@@ -13,11 +13,11 @@ How the suite runs:
   tracks it as a whole-volume source, and unmounts it with the mount point
   left in place, which is the shape of a locked ZFS dataset or an unplugged
   drive. The helper skips with a reason where there is no passwordless sudo or
-  no loop device; the Blacksmith runner has both.
+  no loop device; the CI runner has both.
 - `core/tests/zfs_locked_volumes_acceptance_test.rs` runs for real in the
   `zfs` job of `core_tests.yml` on GitHub's `ubuntu-24.04` image, whose kernel
-  carries the zfs module; the Blacksmith kernel has none, so in the
-  `acceptance` job the suite skips with that reason. It builds a file-backed
+  carries the zfs module. The `acceptance` job also runs it when `modprobe zfs`
+  succeeds there and skips it with a reason otherwise. It builds a file-backed
   pool under `/tmp` mounted under `/mnt` with one encrypted dataset keyed from
   a passphrase file, tracks the dataset, locks it (`zfs unmount` and
   `zfs unload-key`) and unlocks it (`zfs load-key` and `zfs mount`) under the
