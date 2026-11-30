@@ -80,7 +80,7 @@ pub struct Authorized {
 /// Every decision against a known grant lands in its library's audit table;
 /// an allowed request whose audit row cannot be written is refused, so
 /// nothing is served unrecorded. A token that matches no grant is counted in
-/// every open library's unknown-token tally for `meta.client`, one row per
+/// every open library's unknown-token tally for `meta.client_addr`, one row per
 /// address per minute, since nothing tells which library it was aimed at. A
 /// surface with no client address only logs it. A count that cannot be
 /// written is logged and the token still answers
@@ -156,8 +156,8 @@ pub async fn authorize_in(
 /// keeps counting probes while the audit table cannot be written.
 async fn refuse_unknown(context: &CoreContext, access: &Access<'_>) {
 	let meta = &access.meta;
-	warn!(op = access.op, client = ?meta.client, "refused a request carrying an unknown grant token");
-	let Some(client) = meta.client else {
+	warn!(op = access.op, client = ?meta.client_addr, "refused a request carrying an unknown grant token");
+	let Some(client) = meta.client_addr else {
 		return;
 	};
 	for library in context.libraries().await.list().await {

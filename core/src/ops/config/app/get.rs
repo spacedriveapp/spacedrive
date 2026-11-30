@@ -50,6 +50,8 @@ pub struct AppConfigOutput {
 
 	/// The agent MCP endpoint
 	pub agent_mcp: AgentMcpConfigOutput,
+	/// Whether registered clients and their credentials are on.
+	pub agent_bindings_enabled: bool,
 
 	/// Daemon logging configuration
 	pub logging: LoggingConfigOutput,
@@ -185,6 +187,7 @@ impl From<&AppConfig> for AppConfigOutput {
 				block_bytes_per_hour: config.agent_mcp.block_bytes_per_hour,
 				mount_writes: config.agent_mcp.mount_writes,
 			},
+			agent_bindings_enabled: config.agent_bindings.enabled,
 			services: ServiceConfigOutput {
 				networking_enabled: config.services.networking_enabled,
 				volume_monitoring_enabled: config.services.volume_monitoring_enabled,

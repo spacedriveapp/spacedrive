@@ -434,6 +434,19 @@ macro_rules! query_method {
 	};
 }
 
+/// The op's short name in a wire method: `action:files.copy.input`,
+/// `query:grants.list` and `validate:files.merge` become `files.copy`,
+/// `grants.list` and `files.merge`.
+pub fn op_name(method: &str) -> &str {
+	if let Some(rest) = method.strip_prefix("action:") {
+		return rest.strip_suffix(".input").unwrap_or(rest);
+	}
+	["query:", "validate:", "preview:"]
+		.iter()
+		.find_map(|prefix| method.strip_prefix(prefix))
+		.unwrap_or(method)
+}
+
 /// Helper: construct the validate method string from a short name like "files.merge"
 #[macro_export]
 macro_rules! validate_method {

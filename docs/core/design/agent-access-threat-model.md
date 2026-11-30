@@ -471,6 +471,18 @@ Follow-up work, in order:
    daemon's own OS account. This should land before Spacedrive documents
    running a daemon on a multi-user host. Done (F1).
 
+## Registered clients on RPC
+
+A program that drives the daemon, such as an agent harness, can register as a
+client and present an `sdc_` credential next to the RPC secret
+(`agent-clients.md`). It is off by default. A credential narrows the
+connection that presents it to the client ops, and those ops need one, so
+every request for a folder names a client the owner approved and can revoke.
+It does not narrow a connection without a credential: a process that can read
+`rpc.secret` still has the whole registry, so the trust stated in the
+"Actors" table is unchanged. Approval checks that need a person at a terminal
+live in the CLI and are not enforced by the daemon.
+
 ## What blocks network exposure
 
 Off by default stays the rule. Two levels of exposure need different bars.

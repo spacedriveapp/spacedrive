@@ -380,6 +380,17 @@ fn summarize_event(event: &Event) -> String {
 
 		// Config events
 		Event::ConfigChanged { .. } => "Configuration changed".to_string(),
+		Event::ClientRegistered { name, .. } => format!("Client '{name}' registered"),
+		Event::ClientConsentRequested {
+			client_name,
+			prompt_id,
+			roots,
+			..
+		} => format!(
+			"Client '{client_name}' asks for {} folder(s): sd client approve {prompt_id}",
+			roots.len()
+		),
+		Event::ClientRevoked { client_id, .. } => format!("Client {client_id} revoked"),
 
 		Event::ReplicationProgress { transfer } => format!(
 			"Replica {} from {}: {}{}",

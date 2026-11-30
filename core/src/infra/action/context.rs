@@ -102,6 +102,12 @@ fn mask_credentials(value: &mut serde_json::Value) {
 			}
 		}
 		serde_json::Value::Array(items) => items.iter_mut().for_each(mask_credentials),
+		// A minted secret is masked wherever it sits, whatever its key says.
+		serde_json::Value::String(text) => {
+			if let std::borrow::Cow::Owned(redacted) = crate::common::redact::redact_secrets(text) {
+				*text = redacted;
+			}
+		}
 		_ => {}
 	}
 }
@@ -166,6 +172,7 @@ mod tests {
 				"client_secret": null,
 			},
 			"peers": [{ "grant_token": "sdg_canary", "host": "nas" }],
+			"note": format!("sdc_{}", "a".repeat(64)),
 			"api_key": "key-canary",
 			"password": "smb-canary",
 		});
@@ -180,6 +187,7 @@ mod tests {
 					"client_secret": null,
 				},
 				"peers": [{ "grant_token": "***", "host": "nas" }],
+				"note": "sdc_***",
 				"api_key": "***",
 				"password": "***",
 			})

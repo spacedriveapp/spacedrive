@@ -64,7 +64,8 @@ pub type AuditId = i32;
 /// it empty.
 #[derive(Debug, Clone, Default)]
 pub struct RequestMeta {
-	pub client: Option<IpAddr>,
+	/// The network address the request came from.
+	pub client_addr: Option<IpAddr>,
 	/// The paired device that sent the request over remote ops. When a
 	/// surface leaves it unset, [`record`] takes it from the request's
 	/// [`Caller`].
@@ -184,7 +185,7 @@ pub(crate) async fn record(
 		reason: Set(outcome.err().map(ToString::to_string)),
 		at: Set(Utc::now()),
 		grant_label: Set(label.map(str::to_string)),
-		client: Set(meta.client.map(|ip| ip.to_string())),
+		client_addr: Set(meta.client_addr.map(|ip| ip.to_string())),
 		peer_device: Set(meta.device.or_else(|| Caller::current().peer())),
 		session: Set(meta.session.clone()),
 		pattern: Set(meta.pattern.as_deref().map(|p| clip(p).to_string())),
@@ -244,7 +245,7 @@ pub async fn tally(
 		kind: Set(kind.as_str().to_string()),
 		subject: Set(subject.to_string()),
 		grant_id: Set(grant_id),
-		client: Set(client.map(|ip| ip.to_string())),
+		client_addr: Set(client.map(|ip| ip.to_string())),
 		minute: Set(minute),
 		count: Set(1),
 		last_at: Set(now),
@@ -262,7 +263,7 @@ pub async fn tally(
 		)
 		.update_columns([
 			grant_audit_tally::Column::LastAt,
-			grant_audit_tally::Column::Client,
+			grant_audit_tally::Column::ClientAddr,
 		])
 		.to_owned(),
 	)
@@ -444,7 +445,8 @@ pub struct GrantAuditEntry {
 	pub allowed: bool,
 	pub reason: Option<String>,
 	pub at: DateTime<Utc>,
-	pub client: Option<String>,
+	/// The network address the request came from.
+	pub client_addr: Option<String>,
 	/// The paired device that sent the request over remote ops.
 	pub peer_device: Option<Uuid>,
 	pub session: Option<String>,
@@ -463,7 +465,7 @@ pub struct GrantAuditTally {
 	pub subject: String,
 	pub grant_id: Option<Uuid>,
 	/// The client address of the latest request counted.
-	pub client: Option<String>,
+	pub client_addr: Option<String>,
 	pub minute: DateTime<Utc>,
 	pub count: u64,
 	pub last_at: DateTime<Utc>,
@@ -518,7 +520,7 @@ impl LibraryQuery for GrantAuditQuery {
 				allowed: row.allowed,
 				reason: row.reason,
 				at: row.at,
-				client: row.client,
+				client_addr: row.client_addr,
 				peer_device: row.peer_device,
 				session: row.session,
 				pattern: row.pattern,
@@ -544,7 +546,7 @@ impl LibraryQuery for GrantAuditQuery {
 					kind: TallyKind::parse(&row.kind)?,
 					subject: row.subject,
 					grant_id: row.grant_id,
-					client: row.client,
+					client_addr: row.client_addr,
 					minute: row.minute,
 					count: u64::try_from(row.count).unwrap_or(0),
 					last_at: row.last_at,

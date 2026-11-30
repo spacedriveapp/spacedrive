@@ -19,6 +19,7 @@ fn test_options() -> BrokerOptions {
 		initial_backoff: Duration::from_millis(50),
 		max_backoff: Duration::from_millis(400),
 		channel_capacity: 8,
+		client_credential: None,
 	}
 }
 

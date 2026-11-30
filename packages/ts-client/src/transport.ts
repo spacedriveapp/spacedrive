@@ -114,15 +114,26 @@ export type RpcSecret = string | (() => string | Promise<string>);
  * function that reads the file; it is called for every connection.
  */
 export class TcpSocketTransport implements Transport {
+	/**
+	 * @param clientCredential A registered client's `sdc_` credential. With
+	 * one, the secret is nested beside it, so a daemon that predates
+	 * registered clients refuses the connection instead of ignoring the
+	 * credential.
+	 */
 	constructor(
 		private socketAddr: string,
 		private secret: RpcSecret,
+		private clientCredential?: string,
 	) {}
 
 	private async authLine(): Promise<string> {
-		const secret =
-			typeof this.secret === "string" ? this.secret : await this.secret();
-		return JSON.stringify({ auth: secret.trim() }) + "\n";
+		const secret = (
+			typeof this.secret === "string" ? this.secret : await this.secret()
+		).trim();
+		const auth = this.clientCredential
+			? { secret, client: this.clientCredential }
+			: secret;
+		return JSON.stringify({ auth }) + "\n";
 	}
 
 	async sendRequest(request: any): Promise<any> {

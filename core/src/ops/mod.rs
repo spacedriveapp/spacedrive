@@ -15,6 +15,7 @@ pub mod agent_write;
 pub mod ai;
 pub mod backup;
 pub mod cli;
+pub mod clients;
 pub mod config;
 // pub mod content;
 pub mod core;

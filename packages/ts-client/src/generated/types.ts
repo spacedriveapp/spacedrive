@@ -222,6 +222,10 @@ backup: BackupConfigOutput;
  */
 agent_mcp: AgentMcpConfigOutput; 
 /**
+ * Whether registered clients and their credentials are on.
+ */
+agent_bindings_enabled: boolean; 
+/**
  * Daemon logging configuration
  */
 logging: LoggingConfigOutput; 
@@ -375,6 +379,28 @@ export type CliLink =
 export type CliStatusInput = Record<string, never>;
 
 export type CliUninstallInput = Record<string, never>;
+
+/**
+ * A registered client as the app lists it.
+ */
+export type ClientInfo = { id: string; name: string; harness: string | null; 
+/**
+ * `cli` or `app`.
+ */
+registered_via: string; created_at: string; last_seen_at: string | null; revoked_at: string | null; 
+/**
+ * Live approved roots.
+ */
+roots: ClientRootInfo[] };
+
+/**
+ * An approved root.
+ */
+export type ClientRootInfo = { path: string; max_mode: RootMode; allow_cloud: boolean; 
+/**
+ * `install` or `prompt`.
+ */
+source: string; granted_at: string };
 
 /**
  * Bring-your-own-key image captioning through a cloud service.
@@ -1006,6 +1032,13 @@ export type DateField = "CreatedAt" | "ModifiedAt" | "AccessedAt" | "IndexedAt" 
  */
 export type DateRangeFilter = { field: DateField; start: string | null; end: string | null };
 
+export type DecidePromptInput = { prompt_id: string; 
+/**
+ * Roots the prompt does not name are refused. Roots left out keep their
+ * current verdict.
+ */
+roots: RootDecision[] };
+
 export type DeleteGroupInput = { group_id: string };
 
 export type DeleteGroupOutput = { success: boolean };
@@ -1610,7 +1643,20 @@ resource_id: string } } | { ConfigChanged: { field: string } } |
  * transfer, with a last emission marked `finished` when it leaves the
  * active set, complete or stopped.
  */
-{ ReplicationProgress: { transfer: ReplicaTransferProgress } } | { Custom: { event_type: string } };
+{ ReplicationProgress: { transfer: ReplicaTransferProgress } } | 
+/**
+ * A client registered in a library on this device.
+ */
+{ ClientRegistered: { library_id: string; client_id: string; name: string } } | 
+/**
+ * A client asked for roots the owner has not approved. The app shows
+ * the prompt; `clients.prompts.decide` answers it.
+ */
+{ ClientConsentRequested: { library_id: string; prompt_id: string; client_id: string; client_name: string; roots: PromptRoot[] } } | 
+/**
+ * A client was revoked. The daemon closes its open connections.
+ */
+{ ClientRevoked: { library_id: string; client_id: string } } | { Custom: { event_type: string } };
 
 /**
  * Event category for grouping related events
@@ -2470,6 +2516,8 @@ export type GetFilesByTagOutput = { files: File[] };
  */
 export type GetLibraryConfigQueryInput = null;
 
+export type GetPromptInput = { prompt_id: string };
+
 export type GetSourceInput = { source_id: string };
 
 /**
@@ -2587,7 +2635,11 @@ tag_id: string | null };
 
 export type GetTagChildrenOutput = { tags: Tag[] };
 
-export type GrantAuditEntry = { grant_id: string; grant_label: string | null; op: string; path: string; allowed: boolean; reason: string | null; at: string; client: string | null; 
+export type GrantAuditEntry = { grant_id: string; grant_label: string | null; op: string; path: string; allowed: boolean; reason: string | null; at: string; 
+/**
+ * The network address the request came from.
+ */
+client_addr: string | null; 
 /**
  * The paired device that sent the request over remote ops.
  */
@@ -2622,7 +2674,7 @@ subject: string; grant_id: string | null;
 /**
  * The client address of the latest request counted.
  */
-client: string | null; minute: string; count: number; last_at: string };
+client_addr: string | null; minute: string; count: number; last_at: string };
 
 /**
  * What a grant lets its holder do.
@@ -4041,6 +4093,14 @@ export type LinkKind = "symlink" | "hardlink";
 
 export type ListAdaptersInput = Record<string, never>;
 
+export type ListClientsInput = Record<string, never>;
+
+export type ListClientsOutput = { 
+/**
+ * Revoked clients included, newest first.
+ */
+clients: ClientInfo[] };
+
 export type ListEventsInput = Record<string, never>;
 
 export type ListEventsOutput = { 
@@ -4127,6 +4187,14 @@ total: number;
  * Number of currently connected devices
  */
 connected: number };
+
+export type ListPromptsInput = Record<string, never>;
+
+export type ListPromptsOutput = { 
+/**
+ * Prompts still waiting on the owner, oldest first.
+ */
+prompts: Prompt[] };
 
 export type ListProvidersInput = Record<string, never>;
 
@@ -5112,6 +5180,49 @@ bytes_completed: number | null;
 total_bytes: number | null };
 
 /**
+ * A consent prompt as the app and the client see it.
+ */
+export type Prompt = { id: string; client_id: string; client_name: string; state: PromptState; roots: PromptRoot[]; created_at: string; expires_at: string };
+
+/**
+ * One root a prompt asks for.
+ */
+export type PromptRoot = { 
+/**
+ * Canonical absolute path.
+ */
+path: string; mode: RootMode; 
+/**
+ * Whether the request asked for Cloud backup of the root.
+ */
+cloud: boolean; 
+/**
+ * None until the owner decides.
+ */
+verdict: Verdict | null };
+
+/**
+ * Where a prompt stands.
+ */
+export type PromptState = 
+/**
+ * At least one root is undecided.
+ */
+"pending" | 
+/**
+ * Every root was approved.
+ */
+"approved" | 
+/**
+ * Every root is decided and at least one was denied.
+ */
+"denied" | 
+/**
+ * The owner did not decide in time.
+ */
+"expired";
+
+/**
  * What every writable grant is refused, in the form a person reads: the
  * built-in names and the default patterns. Screens and the agent skill
  * show this rather than their own copy, so they cannot fall behind it.
@@ -5198,6 +5309,31 @@ volumes: VolumeRedundancySummary[];
  * Library-wide totals
  */
 library_totals: LibraryRedundancyTotals };
+
+export type RegisterClientInput = { 
+/**
+ * Shown to the owner. 1 to 64 characters, unique in the library.
+ */
+name: string; 
+/**
+ * The harness label, such as `claude-code`.
+ */
+harness?: string | null; 
+/**
+ * Exact roots the owner approves at registration, read-write and with no
+ * Cloud backup. Each covers what is beneath it.
+ */
+preapprove?: string[]; 
+/**
+ * `cli` or `app`, for the owner's records. Defaults to `cli`.
+ */
+registered_via?: string | null };
+
+export type RegisterClientOutput = { client: ClientInfo; 
+/**
+ * The `sdc_` credential. It is not stored and cannot be shown again.
+ */
+credential: string };
 
 /**
  * State of a job running on a remote device
@@ -5392,6 +5528,18 @@ landed: string; conflict: boolean;
  */
 undo: string | null };
 
+export type RevokeClientInput = { id: string };
+
+export type RevokeClientOutput = { client: ClientInfo };
+
+export type RevokeClientRootInput = { client_id: string; 
+/**
+ * The approved root, exactly as listed.
+ */
+path: string };
+
+export type RevokeClientRootOutput = { client: ClientInfo };
+
 export type RevokeGrantInput = { id: string };
 
 export type RevokeGrantOutput = { grant: GrantInfo };
@@ -5412,6 +5560,20 @@ export type RiskLevel =
  * Warning - system directory or root-level path (e.g., /, /System)
  */
 "high";
+
+/**
+ * The verdict for one root of a prompt.
+ */
+export type RootDecision = { 
+/**
+ * The root as the prompt lists it.
+ */
+path: string; verdict: Verdict };
+
+/**
+ * The most a root lets a client do.
+ */
+export type RootMode = "read" | "read_write";
 
 export type RunExtensionJobInput = { 
 /**
@@ -7318,6 +7480,11 @@ agent_mcp_block_bytes_per_hour?: number | null;
  */
 agent_mcp_mount_writes?: boolean | null; 
 /**
+ * Whether registered clients and their credentials are on. Applies to
+ * the next connection.
+ */
+agent_bindings_enabled?: boolean | null; 
+/**
  * Whether networking is enabled
  */
 networking_enabled?: boolean | null; 
@@ -7543,6 +7710,11 @@ export type Validation = { findings: Finding[]; facts: ExecutionFacts };
  * A validation warning message
  */
 export type ValidationWarning = { message: string; suggestion: string | null };
+
+/**
+ * The owner's answer for one root of a prompt.
+ */
+export type Verdict = "approved" | "denied";
 
 export type VerifyFailure = { path: string; reason: string };
 
@@ -7978,6 +8150,10 @@ export type WatchRefusal = { path: string;
  */
 reason: string };
 
+export type WhoamiInput = Record<string, never>;
+
+export type WhoamiOutput = { id: string; name: string; library_id: string; revoked: boolean; roots: ClientRootInfo[] };
+
 /**
  * Suggestion to track the whole drive instead
  */
@@ -8089,6 +8265,10 @@ export type LibraryAction =
   |  { type: 'ai.cloud_caption.configure'; input: ConfigureCloudCaptionInput; output: CloudCaptionStatus }
   |  { type: 'ai.models.delete'; input: DeleteModelInput; output: DeleteModelOutput }
   |  { type: 'ai.models.download'; input: DownloadModelInput; output: DownloadModelOutput }
+  |  { type: 'clients.prompts.decide'; input: DecidePromptInput; output: Prompt }
+  |  { type: 'clients.register'; input: RegisterClientInput; output: RegisterClientOutput }
+  |  { type: 'clients.revoke'; input: RevokeClientInput; output: RevokeClientOutput }
+  |  { type: 'clients.roots.revoke'; input: RevokeClientRootInput; output: RevokeClientRootOutput }
   |  { type: 'config.library.update'; input: UpdateLibraryConfigInput; output: UpdateLibraryConfigOutput }
   |  { type: 'extensions.run_job'; input: RunExtensionJobInput; output: RunExtensionJobOutput }
   |  { type: 'files.archive'; input: FileArchiveInput; output: JobReceipt }
@@ -8205,6 +8385,10 @@ export type LibraryQuery =
   |  { type: 'adapters.list'; input: ListAdaptersInput; output: [AdapterInfo] }
   |  { type: 'agent.stat'; input: StatInput; output: PathState }
   |  { type: 'ai.providers.list'; input: ListProvidersInput; output: ListProvidersOutput }
+  |  { type: 'clients.list'; input: ListClientsInput; output: ListClientsOutput }
+  |  { type: 'clients.prompts.get'; input: GetPromptInput; output: Prompt }
+  |  { type: 'clients.prompts.list'; input: ListPromptsInput; output: ListPromptsOutput }
+  |  { type: 'clients.whoami'; input: WhoamiInput; output: WhoamiOutput }
   |  { type: 'config.library.get'; input: GetLibraryConfigQueryInput; output: LibrarySettingsOutput }
   |  { type: 'devices.list'; input: ListLibraryDevicesInput; output: [Device] }
   |  { type: 'extensions.models'; input: ExtensionModelsInput; output: ExtensionModelsOutput }
@@ -8349,6 +8533,10 @@ export const WIRE_METHODS = {
     'ai.cloud_caption.configure': 'action:ai.cloud_caption.configure.input',
     'ai.models.delete': 'action:ai.models.delete.input',
     'ai.models.download': 'action:ai.models.download.input',
+    'clients.prompts.decide': 'action:clients.prompts.decide.input',
+    'clients.register': 'action:clients.register.input',
+    'clients.revoke': 'action:clients.revoke.input',
+    'clients.roots.revoke': 'action:clients.roots.revoke.input',
     'config.library.update': 'action:config.library.update.input',
     'extensions.run_job': 'action:extensions.run_job.input',
     'files.archive': 'action:files.archive.input',
@@ -8465,6 +8653,10 @@ export const WIRE_METHODS = {
     'adapters.list': 'query:adapters.list',
     'agent.stat': 'query:agent.stat',
     'ai.providers.list': 'query:ai.providers.list',
+    'clients.list': 'query:clients.list',
+    'clients.prompts.get': 'query:clients.prompts.get',
+    'clients.prompts.list': 'query:clients.prompts.list',
+    'clients.whoami': 'query:clients.whoami',
     'config.library.get': 'query:config.library.get',
     'devices.list': 'query:devices.list',
     'extensions.models': 'query:extensions.models',

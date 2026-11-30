@@ -169,7 +169,7 @@ async fn agent_audit_records_requests_tallies_floods_and_fails_closed() -> anyho
 	let row = newest(conn, "mcp.read").await;
 	assert_eq!(row.grant_id, grant_id);
 	assert_eq!(row.grant_label.as_deref(), Some("audit agent"));
-	assert_eq!(row.client.as_deref(), Some("127.0.0.1"));
+	assert_eq!(row.client_addr.as_deref(), Some("127.0.0.1"));
 	assert_eq!(row.session.as_deref(), Some(session.as_str()));
 	assert_eq!(row.path, "notes.md");
 	assert_eq!(row.result.as_deref(), Some("ok"));
@@ -207,7 +207,7 @@ async fn agent_audit_records_requests_tallies_floods_and_fails_closed() -> anyho
 	assert_eq!(response.status(), StatusCode::OK);
 	let returned = response.bytes().await?.len() as i64;
 	let row = newest(conn, "rest.stat").await;
-	assert_eq!(row.client.as_deref(), Some("127.0.0.1"));
+	assert_eq!(row.client_addr.as_deref(), Some("127.0.0.1"));
 	assert_eq!(row.session, None);
 	assert_eq!(row.path, "notes.md");
 	assert_eq!(row.result.as_deref(), Some("ok"));

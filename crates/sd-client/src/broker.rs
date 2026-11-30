@@ -47,6 +47,9 @@ pub struct BrokerOptions {
 	/// Capacity of the per-connection event ring. A subscriber more than this
 	/// many events behind loses its oldest unread events.
 	pub channel_capacity: usize,
+	/// A registered client's `sdc_` credential, presented on every
+	/// connection. None connects as the owner.
+	pub client_credential: Option<String>,
 }
 
 impl Default for BrokerOptions {
@@ -56,6 +59,7 @@ impl Default for BrokerOptions {
 			initial_backoff: Duration::from_millis(250),
 			max_backoff: Duration::from_secs(10),
 			channel_capacity: 256,
+			client_credential: None,
 		}
 	}
 }
@@ -166,11 +170,10 @@ impl SubscriptionBroker {
 				tokio::spawn(run_connection(
 					self.inner.socket_addr.clone(),
 					self.inner.data_dir.clone(),
+					self.inner.options.clone(),
 					format!("{key}\n"),
 					events_tx.clone(),
 					shutdown_rx,
-					self.inner.options.initial_backoff,
-					self.inner.options.max_backoff,
 				));
 				state.entries.insert(
 					key.clone(),
@@ -314,15 +317,20 @@ fn canonicalize(
 async fn run_connection(
 	socket_addr: String,
 	data_dir: PathBuf,
+	options: BrokerOptions,
 	request_line: String,
 	events: broadcast::Sender<Event>,
 	mut shutdown: watch::Receiver<bool>,
-	initial_backoff: Duration,
-	max_backoff: Duration,
 ) {
-	let mut backoff = initial_backoff;
+	let mut backoff = options.initial_backoff;
 	loop {
-		match sd_core::infra::daemon::auth::connect(&socket_addr, &data_dir).await {
+		match sd_core::infra::daemon::auth::connect_as(
+			&socket_addr,
+			&data_dir,
+			options.client_credential.as_deref(),
+		)
+		.await
+		{
 			Ok(mut stream) => {
 				if stream.write_all(request_line.as_bytes()).await.is_ok() {
 					// Keep the whole stream (write half included): a closed
@@ -348,7 +356,7 @@ async fn run_connection(
 										Ok(DaemonResponse::Subscribed) => {
 											// A healthy session resets the
 											// reconnect delay.
-											backoff = initial_backoff;
+											backoff = options.initial_backoff;
 										}
 										Ok(DaemonResponse::Error(error)) => {
 											tracing::warn!(
@@ -387,7 +395,7 @@ async fn run_connection(
 			}
 			_ = tokio::time::sleep(backoff) => {}
 		}
-		backoff = (backoff * 2).min(max_backoff);
+		backoff = (backoff * 2).min(options.max_backoff);
 	}
 }
 

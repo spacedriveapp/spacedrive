@@ -26,6 +26,9 @@ struct Connection {
 	event_types: Vec<String>,
 	filter: Option<EventFilter>,
 	log_filter: Option<crate::infra::daemon::types::LogFilter>,
+	/// The registered client the connection authenticated as, so revoking
+	/// it closes the stream.
+	client: Option<Uuid>,
 }
 
 /// Minimal JSON-over-TCP RPC server with event streaming support
@@ -218,6 +221,22 @@ impl RpcServer {
 				Err(broadcast::error::RecvError::Closed) => break,
 			};
 
+			if let Event::ClientRevoked { client_id, .. } = &event {
+				let mut connections = connections.write().await;
+				connections.retain(|_, connection| {
+					if connection.client != Some(*client_id) {
+						return true;
+					}
+					// The connection's loop closes after writing an error.
+					let _ = connection.response_tx.send(DaemonResponse::Error(
+						DaemonError::SecurityError(
+							"client_revoked: this client was revoked".into(),
+						),
+					));
+					false
+				});
+			}
+
 			// Add to buffer before broadcasting (for subscription race condition handling)
 			event_buffer.add_event(event.clone()).await;
 
@@ -225,8 +244,12 @@ impl RpcServer {
 
 			// Broadcast event to all subscribed connections
 			for connection in connections_read.values() {
-				let should_forward =
-					Self::should_forward_event(&event, &connection.event_types, &connection.filter);
+				let should_forward = client_may_see(&event, connection.client)
+					&& Self::should_forward_event(
+						&event,
+						&connection.event_types,
+						&connection.filter,
+					);
 
 				if should_forward {
 					// Ignore errors if connection is closed
@@ -253,6 +276,7 @@ impl RpcServer {
 			json_payload,
 			&core.context,
 			crate::infra::api::Caller::Local,
+			None,
 		)
 		.await
 	}
@@ -345,18 +369,37 @@ impl RpcServer {
 				.await
 		})
 		.await;
-		if !matches!(authenticated, Ok(Ok(_))) || !secret.verify(&line) {
+		let presented = matches!(authenticated, Ok(Ok(_)))
+			.then(|| secret.authenticate(&line))
+			.flatten();
+		let client: Result<Option<crate::ops::clients::ClientIdentity>, ()> = match presented {
+			Some(auth::Authenticated {
+				client_credential: Some(credential),
+			}) => {
+				let known = if crate::ops::clients::enabled(&core.context).await {
+					crate::ops::clients::store::authenticate(&core.context, &credential).await
+				} else {
+					None
+				};
+				// An unknown, revoked or disabled credential gets the same
+				// refusal as a wrong secret, so a caller learns nothing more.
+				known.map(Some).ok_or(())
+			}
+			Some(_) => Ok(None),
+			None => Err(()),
+		};
+		let Ok(client) = client else {
 			connection_count.fetch_sub(1, Ordering::Relaxed);
-			tracing::warn!("Refused an RPC connection that did not present the daemon's secret");
+			tracing::warn!("Refused an RPC connection that did not present the daemon's secret or a live client credential");
 			let refusal = DaemonResponse::Error(DaemonError::SecurityError(
-				"missing or wrong RPC secret: send the contents of rpc.secret from the daemon's data directory as the first line".into(),
+				"missing or wrong RPC secret or client credential: send the contents of rpc.secret from the daemon's data directory as the first line".into(),
 			));
 			if let Ok(json) = serde_json::to_string(&refusal) {
 				let _ = writer.write_all((json + "\n").as_bytes()).await;
 				let _ = writer.flush().await;
 			}
 			return Ok(());
-		}
+		};
 		line.clear();
 
 		// Channel for sending events/logs to this connection
@@ -382,7 +425,8 @@ impl RpcServer {
 										&connections,
 										connection_id,
 										&response_tx,
-										&event_buffer
+										&event_buffer,
+										&client,
 									).await;
 
 									// Send response
@@ -453,6 +497,11 @@ impl RpcServer {
 					if let Err(_) = writer.flush().await {
 						break; // Connection closed
 					}
+					// Streams carry events and logs; an error on one, such as a
+					// revoked client, ends it.
+					if matches!(response, DaemonResponse::Error(_)) {
+						break;
+					}
 				}
 			}
 		}
@@ -475,7 +524,16 @@ impl RpcServer {
 		connection_id: Uuid,
 		response_tx: &mpsc::UnboundedSender<DaemonResponse>,
 		event_buffer: &Arc<EventBuffer>,
+		client: &Option<crate::ops::clients::ClientIdentity>,
 	) -> DaemonResponse {
+		if let Some(client) = client {
+			if let Some(refusal) = client_request_refusal(&request) {
+				tracing::warn!(client = %client.id, "{refusal}");
+				return DaemonResponse::Error(DaemonError::SecurityError(format!(
+					"forbidden: {refusal}"
+				)));
+			}
+		}
 		match request {
 			DaemonRequest::Ping => DaemonResponse::Pong,
 
@@ -485,10 +543,12 @@ impl RpcServer {
 				payload,
 				device,
 			} => {
-				match execute_targeted_operation(device, &method, library_id, payload, core).await {
+				match execute_targeted_operation(device, &method, library_id, payload, core, client)
+					.await
+				{
 					Ok(json_result) => DaemonResponse::JsonOk(json_result),
 					Err(e) => DaemonResponse::Error(DaemonError::OperationFailed(
-						crate::common::redact::redact_url_credentials(&e).into_owned(),
+						crate::common::redact::redact_secrets(&e).into_owned(),
 					)),
 				}
 			}
@@ -499,10 +559,12 @@ impl RpcServer {
 				payload,
 				device,
 			} => {
-				match execute_targeted_operation(device, &method, library_id, payload, core).await {
+				match execute_targeted_operation(device, &method, library_id, payload, core, client)
+					.await
+				{
 					Ok(json_result) => DaemonResponse::JsonOk(json_result),
 					Err(e) => DaemonResponse::Error(DaemonError::OperationFailed(
-						crate::common::redact::redact_url_credentials(&e).into_owned(),
+						crate::common::redact::redact_secrets(&e).into_owned(),
 					)),
 				}
 			}
@@ -513,9 +575,13 @@ impl RpcServer {
 			} => {
 				// Step 1: Get buffered events BEFORE registering connection
 				// This prevents race between replay and live events
-				let matching_events = event_buffer
+				let client_id = client.as_ref().map(|client| client.id);
+				let matching_events: Vec<_> = event_buffer
 					.get_matching_events(&event_types, &filter)
-					.await;
+					.await
+					.into_iter()
+					.filter(|event| client_may_see(event, client_id))
+					.collect();
 
 				// Step 2: Register connection for event streaming (starts receiving live events)
 				let connection = Connection {
@@ -524,6 +590,7 @@ impl RpcServer {
 					event_types: event_types.clone(),
 					filter: filter.clone(),
 					log_filter: None,
+					client: client_id,
 				};
 
 				connections.write().await.insert(connection_id, connection);
@@ -552,7 +619,7 @@ impl RpcServer {
 						Ok(None) => None, // The target is this device.
 						Err(e) => {
 							return DaemonResponse::Error(DaemonError::OperationFailed(
-								crate::common::redact::redact_url_credentials(&e).into_owned(),
+								crate::common::redact::redact_secrets(&e).into_owned(),
 							));
 						}
 					};
@@ -632,9 +699,48 @@ impl RpcServer {
 	}
 }
 
+/// Why a registered client may not send `request`, if it may not.
+///
+/// Logs and shutdown belong to the owner: daemon logs can carry paths from
+/// any library or a paired device, and a client must not stop the daemon.
+/// A client also has no long-lived log stream for revocation to close.
+fn client_request_refusal(request: &DaemonRequest) -> Option<&'static str> {
+	match request {
+		DaemonRequest::Shutdown => Some("a registered client cannot shut down the daemon"),
+		DaemonRequest::SubscribeLogs { .. } => Some("a registered client cannot read daemon logs"),
+		DaemonRequest::Ping
+		| DaemonRequest::Action { .. }
+		| DaemonRequest::Query { .. }
+		| DaemonRequest::Subscribe { .. }
+		| DaemonRequest::Unsubscribe
+		| DaemonRequest::UnsubscribeLogs => None,
+	}
+}
+
+/// Whether a connection authenticated as `client` may receive `event`.
+///
+/// The event bus describes every library, so a client's subscription only
+/// carries events about that client and the refetch signal.
+fn client_may_see(event: &Event, client: Option<Uuid>) -> bool {
+	let Some(client) = client else {
+		return true;
+	};
+	match event {
+		Event::Refresh => true,
+		Event::ClientRegistered { client_id, .. }
+		| Event::ClientConsentRequested { client_id, .. }
+		| Event::ClientRevoked { client_id, .. } => *client_id == client,
+		_ => false,
+	}
+}
+
 /// Execute a JSON operation against the registries with only a core context.
 /// The daemon socket, embedded hosts, and the remote-ops protocol all funnel
 /// through here, so an operation behaves identically however it arrived.
+///
+/// `client` is the registered client the connection authenticated as.
+/// [`crate::ops::clients::gate::admit`] decides first whether it, or a
+/// connection with none, may call `method`.
 ///
 /// `caller` says who sent it. Every handler gets a session carrying it, and
 /// the handler runs inside [`Caller::scope`] so code with no session, such as
@@ -645,7 +751,11 @@ pub async fn execute_json_operation_with_context(
 	json_payload: serde_json::Value,
 	context: &Arc<crate::context::CoreContext>,
 	caller: crate::infra::api::Caller,
+	client: Option<crate::ops::clients::ClientIdentity>,
 ) -> Result<serde_json::Value, String> {
+	crate::ops::clients::gate::admit(method, client.as_ref())?;
+	// A client works in the library it registered in unless it names one.
+	let library_id = library_id.or(client.as_ref().map(|client| client.library_id));
 	tracing::debug!(
 		"[RPC Operation]: method={}, library_id={:?}, caller={:?}",
 		method,
@@ -656,7 +766,8 @@ pub async fn execute_json_operation_with_context(
 		.device_manager
 		.device_id()
 		.map_err(|e| e.to_string())?;
-	let base_session = crate::infra::api::SessionContext::for_caller(device_id, caller);
+	let base_session =
+		crate::infra::api::SessionContext::for_caller(device_id, caller).with_client(client);
 	caller
 		.scope(dispatch_json_operation(
 			method,
@@ -726,6 +837,7 @@ async fn execute_targeted_operation(
 	library_id: Option<uuid::Uuid>,
 	payload: serde_json::Value,
 	core: &Arc<crate::Core>,
+	client: &Option<crate::ops::clients::ClientIdentity>,
 ) -> Result<serde_json::Value, String> {
 	let Some(target) = device else {
 		return execute_json_operation_with_context(
@@ -734,6 +846,7 @@ async fn execute_targeted_operation(
 			payload,
 			&core.context,
 			crate::infra::api::Caller::Local,
+			client.clone(),
 		)
 		.await;
 	};
@@ -745,10 +858,19 @@ async fn execute_targeted_operation(
 			payload,
 			&core.context,
 			crate::infra::api::Caller::Local,
+			client.clone(),
 		)
 		.await;
 	};
 
+	// A client's identity means nothing on another device, so it cannot
+	// forward there.
+	if let Some(client) = client {
+		return Err(format!(
+			"forbidden: client {} cannot run operations on another device",
+			client.name
+		));
+	}
 	crate::service::network::protocol::remote_ops::call(
 		&core.context,
 		device_id,
@@ -864,6 +986,7 @@ mod tests {
 				event_types: vec!["ResourceDeleted".to_string(), "Refresh".to_string()],
 				filter: None,
 				log_filter: None,
+				client: None,
 			},
 		)])));
 
@@ -895,5 +1018,76 @@ mod tests {
 
 		drop(bus);
 		broadcaster.await.unwrap();
+	}
+
+	#[tokio::test]
+	async fn revoking_a_client_ends_its_streams_only() {
+		let bus = EventBus::new(16);
+		let subscriber = bus.subscribe();
+		let revoked = Uuid::from_u128(1);
+		let (revoked_tx, mut revoked_rx) = mpsc::unbounded_channel();
+		let (other_tx, mut other_rx) = mpsc::unbounded_channel();
+		let connection = |id: u128, response_tx, client| Connection {
+			id: Uuid::from_u128(id),
+			response_tx,
+			event_types: Vec::new(),
+			filter: None,
+			log_filter: None,
+			client,
+		};
+		let connections = Arc::new(RwLock::new(HashMap::from([
+			(
+				Uuid::from_u128(10),
+				connection(10, revoked_tx, Some(revoked)),
+			),
+			(Uuid::from_u128(11), connection(11, other_tx, None)),
+		])));
+		let broadcaster = tokio::spawn(RpcServer::forward_events(
+			subscriber,
+			connections.clone(),
+			Arc::new(EventBuffer::new()),
+		));
+
+		bus.emit(Event::ClientRevoked {
+			library_id: Uuid::nil(),
+			client_id: revoked,
+		});
+		tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+
+		assert!(matches!(
+			revoked_rx.try_recv(),
+			Ok(DaemonResponse::Error(DaemonError::SecurityError(_)))
+		));
+		assert!(!connections.read().await.contains_key(&Uuid::from_u128(10)));
+		assert!(connections.read().await.contains_key(&Uuid::from_u128(11)));
+		assert!(matches!(
+			other_rx.try_recv(),
+			Ok(DaemonResponse::Event(Event::ClientRevoked { .. }))
+		));
+
+		drop(bus);
+		broadcaster.await.unwrap();
+	}
+
+	#[test]
+	fn a_client_streams_only_its_own_events_and_never_logs() {
+		let (mine, theirs) = (Uuid::from_u128(1), Uuid::from_u128(2));
+		let revoked = |client_id| Event::ClientRevoked {
+			library_id: Uuid::nil(),
+			client_id,
+		};
+		assert!(client_may_see(&revoked(mine), Some(mine)));
+		assert!(!client_may_see(&revoked(theirs), Some(mine)));
+		assert!(client_may_see(&Event::Refresh, Some(mine)));
+		assert!(!client_may_see(&Event::CoreStarted, Some(mine)));
+		assert!(client_may_see(&revoked(theirs), None));
+
+		let logs = DaemonRequest::SubscribeLogs {
+			filter: None,
+			device: None,
+		};
+		assert!(client_request_refusal(&logs).is_some());
+		assert!(client_request_refusal(&DaemonRequest::Shutdown).is_some());
+		assert!(client_request_refusal(&DaemonRequest::Ping).is_none());
 	}
 }

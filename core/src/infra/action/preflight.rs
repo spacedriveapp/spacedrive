@@ -349,6 +349,7 @@ mod tests {
 			payload,
 			&core.context,
 			crate::infra::api::Caller::Local,
+			None,
 		)
 		.await
 	}

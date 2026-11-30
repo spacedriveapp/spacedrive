@@ -8,6 +8,7 @@ import {
 	Info,
 	MagnifyingGlass,
 	Palette,
+	PlugsConnected,
 	ShieldCheck,
 	Wrench,
 	type Icon,
@@ -20,9 +21,11 @@ import {
 	ServicesSettings,
 	ModelsSettings,
 	PrivacySettings,
+	ConnectedAppsSettings,
 	AdvancedSettings,
 	AboutSettings,
 } from "../../Settings/pages";
+import { Dialogs } from "@spacedrive/primitives";
 import { ReactQueryDevtools } from "@tanstack/react-query-devtools";
 import { usePlatform } from "../../contexts/PlatformContext";
 import { useCoreQuery } from "../../contexts/SpacedriveContext";
@@ -41,6 +44,7 @@ const sections: Section[] = [
 	{ id: "services", label: "Services", icon: Broadcast },
 	{ id: "models", label: "Models", icon: Cube },
 	{ id: "privacy", label: "Privacy", icon: ShieldCheck },
+	{ id: "connected-apps", label: "Connected Apps", icon: PlugsConnected },
 	{ id: "advanced", label: "Advanced", icon: Wrench },
 	{ id: "about", label: "About", icon: Info },
 ];
@@ -158,6 +162,8 @@ function SettingsContent({ page }: { page: string }) {
 			return <ModelsSettings />;
 		case "privacy":
 			return <PrivacySettings />;
+		case "connected-apps":
+			return <ConnectedAppsSettings />;
 		case "advanced":
 			return <AdvancedSettings />;
 		case "about":
@@ -234,6 +240,7 @@ export function Settings() {
 	return (
 		<>
 			<SettingsContentWrapper />
+			<Dialogs />
 			<ReactQueryDevtools initialIsOpen={false} buttonPosition="bottom-right" />
 		</>
 	);
