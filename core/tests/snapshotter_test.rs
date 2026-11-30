@@ -161,6 +161,8 @@ struct FakeCapturer {
 	ignored: Mutex<Vec<RepoPath>>,
 	warnings: Mutex<VecDeque<Vec<Warning>>>,
 	object_bytes: usize,
+	head_delay: Mutex<Duration>,
+	head_reads: AtomicUsize,
 }
 
 impl FakeCapturer {
@@ -186,6 +188,8 @@ impl FakeCapturer {
 			ignored: Mutex::new(Vec::new()),
 			warnings: Mutex::new(VecDeque::new()),
 			object_bytes: 100,
+			head_delay: Mutex::new(Duration::ZERO),
+			head_reads: AtomicUsize::new(0),
 		})
 	}
 
@@ -225,6 +229,11 @@ impl Capturer for FakeCapturer {
 	}
 
 	async fn head(&self, _: &Located, _: &CaptureOptions) -> Result<HeadSeen, CaptureError> {
+		self.head_reads.fetch_add(1, Ordering::SeqCst);
+		let delay = *self.head_delay.lock().unwrap();
+		if !delay.is_zero() {
+			sleep(delay).await;
+		}
 		Ok(self.head.lock().unwrap().clone())
 	}
 
@@ -240,9 +249,17 @@ impl Capturer for FakeCapturer {
 			.push((Instant::now(), job.trigger));
 		let running = self.running.fetch_add(1, Ordering::SeqCst) + 1;
 		self.max_running.fetch_max(running, Ordering::SeqCst);
-		let result = self.run(job, store).await;
-		self.running.fetch_sub(1, Ordering::SeqCst);
-		result
+		let _running = Running(&self.running);
+		self.run(job, store).await
+	}
+}
+
+/// Counts a capture as running until its future ends or is dropped.
+struct Running<'a>(&'a AtomicUsize);
+
+impl Drop for Running<'_> {
+	fn drop(&mut self) {
+		self.0.fetch_sub(1, Ordering::SeqCst);
 	}
 }
 
@@ -992,6 +1009,97 @@ async fn sleep_is_acknowledged_at_the_budget_when_the_store_hangs() {
 	tx.send(PowerEvent::WillSleep(notice)).await.unwrap();
 	acked.await.unwrap();
 	assert_eq!(Instant::now() - t0, secs(5));
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_flood_of_ref_events_cannot_hold_off_captures() {
+	let h = Harness::new().await;
+	*h.capturer.head_delay.lock().unwrap() = secs(1);
+	let t0 = Instant::now();
+	let path = h.capturer.git("refs/heads/main");
+	while Instant::now() - t0 < secs(120) {
+		h.capturer.edit();
+		h.scheduler.notify_path(&path);
+		sleep(Duration::from_millis(50)).await;
+	}
+	let starts: Vec<Instant> = h.capturer.starts.lock().unwrap()[1..]
+		.iter()
+		.map(|(at, _)| *at)
+		.collect();
+	assert!(starts.len() >= 3, "{} captures in 120 s", starts.len());
+	assert!(starts[0] - t0 <= secs(32));
+	for pair in starts.windows(2) {
+		assert!(pair[1] - pair[0] <= secs(32), "gap {:?}", pair[1] - pair[0]);
+	}
+	assert!(
+		h.capturer.head_reads.load(Ordering::SeqCst) < 200,
+		"ref events are read in batches, not one HEAD read each"
+	);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unregistering_stops_a_running_capture_before_returning() {
+	let h = Harness::new().await;
+	let gate = h.capturer.hold();
+	h.capturer.edit();
+	h.scheduler.force(h.id, Trigger::Manual).await.unwrap();
+	sleep(Duration::from_millis(10)).await;
+	assert_eq!(h.capturer.running.load(Ordering::SeqCst), 1);
+	h.scheduler.unregister(h.id, false).await.unwrap();
+	assert_eq!(
+		h.capturer.running.load(Ordering::SeqCst),
+		0,
+		"the capture was stopped"
+	);
+	gate.add_permits(100);
+	sleep(secs(60)).await;
+	let head = h
+		.store
+		.inner
+		.read_head(EntryKey(h.id))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(head.seq, 1, "nothing committed after unregister returned");
+	assert!(h.scheduler.status(h.id).is_none());
+	h.scheduler
+		.register(spec(h.id, h.store.clone()))
+		.await
+		.unwrap();
+	let receipt = h
+		.scheduler
+		.flush(h.id, FlushOptions::default())
+		.await
+		.unwrap();
+	assert_eq!(receipt.seq, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn an_entry_whose_watch_fails_is_captured_every_maximum_interval() {
+	let capturer = FakeCapturer::new();
+	let scheduler = SnapshotScheduler::with_parts(
+		SchedulerConfig {
+			jitter: Duration::ZERO,
+			watch: true,
+			..SchedulerConfig::default()
+		},
+		capturer.clone(),
+		None,
+	);
+	// The fake root does not exist, so the watch cannot be installed.
+	let id = Uuid::new_v4();
+	scheduler
+		.register(spec(id, TestStore::new()))
+		.await
+		.unwrap();
+	sleep(secs(95)).await;
+	let starts = capturer.starts.lock().unwrap().clone();
+	assert_eq!(starts.len(), 4, "startup, then every 30 s");
+	assert!(starts[1..].iter().all(|(_, t)| *t == Trigger::MaxInterval));
+	for pair in starts.windows(2) {
+		assert_eq!(pair[1].0 - pair[0].0, secs(30));
+	}
+	scheduler.shutdown().await;
 }
 
 mod real {

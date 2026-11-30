@@ -45,7 +45,7 @@
 //! 	})
 //! 	.await?;
 //! let receipt = scheduler.flush(id, FlushOptions::default()).await?;
-//! println!("durable at seq {}", receipt.seq);
+//! tracing::info!(seq = receipt.seq, "worktree durable");
 //! # Ok(())
 //! # }
 //! ```
@@ -101,7 +101,8 @@ pub struct SchedulerConfig {
 	pub backoff_base: Duration,
 	pub backoff_cap: Duration,
 	/// Watch worktrees for changes. Without it entries are captured only
-	/// when told to.
+	/// when told to. An entry whose watch fails is captured every maximum
+	/// interval instead.
 	pub watch: bool,
 	/// A bounded flush of every entry when the scheduler shuts down. Off
 	/// unless set.

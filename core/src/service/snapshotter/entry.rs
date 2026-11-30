@@ -37,6 +37,9 @@ use crate::ops::worktree_snapshot::{
 	store::{SnapshotStore, StoreError},
 };
 
+/// Most commands handled before the next overdue capture gets its turn.
+const COMMAND_BATCH: usize = 1024;
+
 pub(crate) enum Command {
 	Dirty(Instant),
 	Refs(Instant),
@@ -99,6 +102,12 @@ pub(crate) struct Entry {
 	pub halted: bool,
 	/// An error event went out and no capture has succeeded since.
 	pub failing: bool,
+	/// A ref event arrived in the current batch of commands.
+	refs_changed: bool,
+	/// The watch for this entry failed, so it is captured every maximum
+	/// interval instead of on change.
+	poll: bool,
+	poll_at: Option<Instant>,
 }
 
 impl Entry {
@@ -118,6 +127,7 @@ impl Entry {
 		events: broadcast::Sender<SnapshotEvent>,
 		filter: Arc<RwLock<EventFilter>>,
 		head_seen: Option<HeadSeen>,
+		poll: bool,
 	) -> Self {
 		let progress = Arc::new(Progress::default());
 		let mut status = EntryStatus::new();
@@ -157,27 +167,43 @@ impl Entry {
 			fenced: None,
 			halted: false,
 			failing: false,
+			refs_changed: false,
+			poll,
+			poll_at: None,
 		}
 	}
 
 	pub async fn run(mut self, mut rx: mpsc::UnboundedReceiver<Command>) {
 		loop {
-			let command = match self.due() {
+			let due = self.due();
+			// An overdue capture runs before more commands are read, so a
+			// steady stream of events cannot hold it off.
+			if due.is_some_and(|at| at <= Instant::now()) {
+				self.attempt().await;
+				continue;
+			}
+			let command = match due {
 				Some(at) => {
 					tokio::select! {
 						biased;
 						command = rx.recv() => command,
-						_ = sleep_until(at) => {
-							self.attempt().await;
-							continue;
-						}
+						_ = sleep_until(at) => continue,
 					}
 				}
 				None => rx.recv().await,
 			};
-			match command {
-				Some(command) => self.handle(command).await,
-				None => break,
+			let Some(command) = command else {
+				break;
+			};
+			self.handle(command);
+			for _ in 0..COMMAND_BATCH {
+				match rx.try_recv() {
+					Ok(command) => self.handle(command),
+					Err(_) => break,
+				}
+			}
+			if mem::take(&mut self.refs_changed) {
+				self.check_head().await;
 			}
 		}
 		for waiter in self.waiters.drain(..) {
@@ -205,30 +231,15 @@ impl Entry {
 		}
 		self.window
 			.map(|window| window.deadline(&self.cadence) + self.jitter)
+			.or(self.poll_at)
 	}
 
-	async fn handle(&mut self, command: Command) {
+	fn handle(&mut self, command: Command) {
 		match command {
 			Command::Dirty(at) => self.mark_dirty(at),
 			Command::Refs(at) => {
 				self.mark_dirty(at);
-				match self.capturer.head(&self.located, &self.options).await {
-					Ok(seen) => {
-						let moved = self
-							.head_seen
-							.as_ref()
-							.map_or(HeadMove::None, |before| before.moved_to(&seen));
-						self.head_seen = Some(seen);
-						match moved {
-							HeadMove::Commit => self.force(Trigger::Commit),
-							HeadMove::BranchChange => self.force(Trigger::BranchChange),
-							HeadMove::None => {}
-						}
-					}
-					Err(e) => {
-						debug!(entry = %self.id, error = %e, "could not read HEAD after a ref change")
-					}
-				}
+				self.refs_changed = true;
 			}
 			Command::Force(trigger) => self.force(trigger),
 			Command::Flush { opts, reply } => {
@@ -245,6 +256,28 @@ impl Entry {
 					self.forced = Some(Trigger::Manual);
 					self.set_state(EntryState::Dirty { since: now_wall() });
 				}
+			}
+		}
+	}
+
+	/// Reads `HEAD` once for a batch of ref changes and forces a capture when
+	/// the commit or branch moved.
+	async fn check_head(&mut self) {
+		match self.capturer.head(&self.located, &self.options).await {
+			Ok(seen) => {
+				let moved = self
+					.head_seen
+					.as_ref()
+					.map_or(HeadMove::None, |before| before.moved_to(&seen));
+				self.head_seen = Some(seen);
+				match moved {
+					HeadMove::Commit => self.force(Trigger::Commit),
+					HeadMove::BranchChange => self.force(Trigger::BranchChange),
+					HeadMove::None => {}
+				}
+			}
+			Err(e) => {
+				debug!(entry = %self.id, error = %e, "could not read HEAD after a ref change")
 			}
 		}
 	}
@@ -290,6 +323,9 @@ impl Entry {
 		if self.startup.is_some() {
 			return Trigger::Startup;
 		}
+		if self.window.is_none() && self.poll_at.is_some() {
+			return Trigger::MaxInterval;
+		}
 		match &self.window {
 			Some(window) => window.trigger(&self.cadence),
 			None => Trigger::Startup,
@@ -303,6 +339,7 @@ impl Entry {
 		self.forced = None;
 		self.startup = None;
 		self.retry_at = None;
+		self.poll_at = None;
 
 		let _permit = self
 			.permits
@@ -318,6 +355,9 @@ impl Entry {
 		match result {
 			Ok(outcome) => self.succeeded(outcome, riders, window),
 			Err(failure) => self.failed(failure, riders, window),
+		}
+		if self.poll {
+			self.poll_at = Some(Instant::now() + self.cadence.max_interval);
 		}
 	}
 

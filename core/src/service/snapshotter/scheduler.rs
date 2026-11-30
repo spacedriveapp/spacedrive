@@ -36,6 +36,18 @@ struct Handle {
 	progress: Arc<Progress>,
 	filter: Arc<RwLock<EventFilter>>,
 	watched: Vec<PathBuf>,
+	task: tokio::task::JoinHandle<()>,
+}
+
+impl Handle {
+	/// Stops the entry's task and waits until it is gone, so no capture of
+	/// it can commit after this returns. A capture in progress is dropped;
+	/// its uploaded objects stay unreferenced and the head does not move.
+	async fn stop(self) {
+		drop(self.tx);
+		self.task.abort();
+		let _ = self.task.await;
+	}
 }
 
 struct Inner {
@@ -119,10 +131,11 @@ impl SnapshotScheduler {
 		.map_err(|e| RegisterError::Invalid(e.to_string()))?;
 		let filter = Arc::new(RwLock::new(filter));
 		let head_seen = self.inner.capturer.head(&located, &spec.options).await.ok();
-		let watched = if self.inner.config.watch {
-			self.watch(&located).await
+		let (watched, poll) = if self.inner.config.watch {
+			let (watched, complete) = self.watch(&located).await;
+			(watched, !complete)
 		} else {
-			Vec::new()
+			(Vec::new(), false)
 		};
 		let entry = Entry::new(
 			spec.id,
@@ -139,16 +152,19 @@ impl SnapshotScheduler {
 			self.inner.events.clone(),
 			filter.clone(),
 			head_seen,
+			poll,
 		);
 		let (tx, rx) = mpsc::unbounded_channel();
+		let status = entry.status.clone();
+		let progress = entry.progress.clone();
 		let handle = Handle {
 			tx,
-			status: entry.status.clone(),
-			progress: entry.progress.clone(),
+			status,
+			progress,
 			filter,
 			watched,
+			task: tokio::spawn(entry.run(rx)),
 		};
-		tokio::spawn(entry.run(rx));
 		self.write().insert(spec.id, handle);
 		self.start_power();
 		Ok(())
@@ -161,8 +177,11 @@ impl SnapshotScheduler {
 		} else {
 			Ok(())
 		};
+		// Held so the same id cannot register again until the old task is gone.
+		let _registering = self.inner.registering.lock().await;
 		let handle = self.write().remove(&id).ok_or(FlushError::NotRegistered)?;
 		self.unwatch(&handle.watched).await;
+		handle.stop().await;
 		flushed
 	}
 
@@ -253,9 +272,11 @@ impl SnapshotScheduler {
 			let bound = opts.deadline;
 			let _ = timeout(bound, self.flush_all(opts)).await;
 		}
+		let _registering = self.inner.registering.lock().await;
 		let handles: Vec<Handle> = self.write().drain().map(|(_, handle)| handle).collect();
-		for handle in &handles {
+		for handle in handles {
 			self.unwatch(&handle.watched).await;
+			handle.stop().await;
 		}
 		if let Some(watcher) = self.inner.watcher.lock().await.take() {
 			let _ = watcher.stop().await;
@@ -284,7 +305,8 @@ impl SnapshotScheduler {
 	}
 
 	/// Watches the worktree and whichever git directories sit outside it.
-	async fn watch(&self, located: &Located) -> Vec<PathBuf> {
+	/// Answers the paths watched and whether every one of them was.
+	async fn watch(&self, located: &Located) -> (Vec<PathBuf>, bool) {
 		let mut paths = vec![located.root.clone()];
 		if !located.common_dir.starts_with(&located.root) {
 			paths.push(located.common_dir.clone());
@@ -299,7 +321,7 @@ impl SnapshotScheduler {
 			let watcher = FsWatcher::new(WatcherConfig::default());
 			if let Err(e) = watcher.start().await {
 				warn!(error = %e, "worktree watcher did not start; snapshots fall back to the maximum interval");
-				return Vec::new();
+				return (Vec::new(), false);
 			}
 			tokio::spawn(listen(Arc::downgrade(&self.inner), watcher.subscribe()));
 			*slot = Some(watcher);
@@ -307,15 +329,17 @@ impl SnapshotScheduler {
 		let watcher = slot.as_ref().expect("watcher just set");
 		let config = WatchConfig::recursive().with_filters(EventFilters::allow_all());
 		let mut watched = Vec::new();
+		let mut complete = true;
 		for path in paths {
 			match watcher.watch_path(&path, config.clone()).await {
 				Ok(()) => watched.push(path),
 				Err(e) => {
-					warn!(path = %path.display(), error = %e, "could not watch a worktree path")
+					complete = false;
+					warn!(path = %path.display(), error = %e, "could not watch a worktree path; it is captured every maximum interval instead");
 				}
 			}
 		}
-		watched
+		(watched, complete)
 	}
 
 	async fn unwatch(&self, paths: &[PathBuf]) {
