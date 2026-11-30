@@ -150,7 +150,7 @@ jobs:
   check-macos:
     name: Check (macos)
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
@@ -198,8 +198,46 @@ jobs:
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
         run: cargo check --locked -p sd-core --features wasm
 
-      # The macOS containment walk, F_GETPATH check and firmlink and case
-      # alias tests run only here.
+  # The macOS containment walk, F_GETPATH check and firmlink and case alias
+  # tests run only here. Building sd-core's lib tests is a separate compile
+  # from check-macos's cargo check, so it gets its own job and budget.
+  contain-macos:
+    name: Path containment (macos)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if files have changed
+        uses: dorny/paths-filter@v3
+        continue-on-error: true
+        id: filter
+        with:
+          filters: |
+            changes:
+              - 'core/**'
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/setup-rust/**'
+
+      - name: Setup Rust
+        if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: "false"
+
+      - name: Cache Rust dependencies
+        if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: contain-macos
+          cache-on-failure: "true"
+
       - name: Test path containment
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
         run: cargo test --locked -p sd-core --lib common::contain
@@ -207,7 +245,7 @@ jobs:
   # The backup format vectors must regenerate byte for byte on every
   # platform; this is the macOS half (Windows runs them in core_tests.yml).
   # Its own job because the crate builds in a few minutes on its own, while
-  # check-macos already spends most of its budget compiling sd-core cold.
+  # check-macos spends most of its budget compiling sd-core cold.
   backup-format-macos:
     name: Backup format (macos)
     runs-on: macos-latest
