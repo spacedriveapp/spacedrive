@@ -16,7 +16,6 @@ use std::{
 };
 
 #[path = "worktree_snapshot_support/mod.rs"]
-#[allow(dead_code)]
 mod support;
 
 use async_trait::async_trait;
