@@ -610,7 +610,15 @@ impl Core {
 		crate::service::mounts::fuse::unmount_all().await;
 		crate::service::mounts::nfs::unmount_all().await;
 
-		// Libraries close before the services stop, so their running jobs
+		// The watcher stops first: its stop saves each source's arena
+		// snapshot, and closing the last library detaches the arenas it
+		// would save. Stopping it twice is a no-op, so stop_all below skips it.
+		{
+			use crate::service::Service;
+			self.services.fs_watcher.stop().await?;
+		}
+
+		// Libraries close before the other services stop, so their running jobs
 		// pause while the services they use are still up. Stopping
 		// networking takes about a second, and a job left running through it
 		// would finish or fail instead of resuming next start. Closing a
