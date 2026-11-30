@@ -372,6 +372,8 @@ path = "src/bin/daemon.rs"
 # The relay pairing suite runs its own relay in-process so CI never depends
 # on the public n0 relays.
 iroh-relay        = { version = "0.95.1", features = ["server"] }
+# The binding protocol suite validates the published examples against their schemas.
+jsonschema        = { version = "0.17", default-features = false }
 pretty_assertions = "1.4"
 rcgen             = "0.14"
 # The backup suites cross-check hashes and name the objects they write.

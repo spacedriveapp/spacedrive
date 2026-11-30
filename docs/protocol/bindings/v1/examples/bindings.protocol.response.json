@@ -1,0 +1,6 @@
+{
+  "protocol_version": 1,
+  "min_supported": 1,
+  "daemon_version": "2.0.0-beta.1",
+  "features": []
+}

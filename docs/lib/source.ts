@@ -13,7 +13,7 @@ const docs = defineDocs({
 		schema: pageSchema.extend({
 			sidebarTitle: z.string().optional()
 		}),
-		files: ['{overview,core,extensions,cli,react,gpui}/**/*.mdx'],
+		files: ['{overview,core,extensions,cli,protocol,react,gpui}/**/*.mdx'],
 		postprocess: {
 			includeProcessedMarkdown: true
 		}
@@ -22,7 +22,7 @@ const docs = defineDocs({
 		schema: metaSchema,
 		files: [
 			'meta.json',
-			'{overview,core,extensions,cli,react,gpui}/**/meta.json'
+			'{overview,core,extensions,cli,protocol,react,gpui}/**/meta.json'
 		]
 	}
 });
