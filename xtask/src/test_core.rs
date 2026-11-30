@@ -241,6 +241,23 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"Space copy-in test",
 		&["--test", "space_copy_in_test"],
 	),
+	// Any folder as a space, a workspace space created empty, and the deep
+	// scope a space decides (docs/core/design/spaces.md).
+	acceptance("sd-core", "Spaces test", &["--test", "spaces_test"]),
+	// The space event log: who made each change, under which authority
+	// epoch, and the per-file preconditions writes carry.
+	acceptance(
+		"sd-core",
+		"Space events test",
+		&["--test", "space_events_test"],
+	),
+	// Space versioning: kept versions, retention, snapshots, restore through
+	// the write path and the .sdspace round trip.
+	acceptance(
+		"sd-core",
+		"Space versioning test",
+		&["--test", "space_versioning_test"],
+	),
 	// OAuth on the agent MCP endpoint (docs/cli/mcp-oauth.mdx): discovery,
 	// registration, the PKCE code flow, refresh rotation and revocation.
 	acceptance(
