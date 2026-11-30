@@ -29,6 +29,9 @@ Writes are single-owner and write-through.
 Writes from several devices to one source are out of scope. So are merges
 of any kind, row-level merges of CSV or similar files, writes to adapter
 sources other than buckets, and writes to a source that a peer device owns.
+A paired device cannot call these ops over remote ops unless the owner of
+this device opted it in, and it can never mint the grant they need; see F9 in
+`agent-access-threat-model.md`.
 Bucket sources take writes under their own rules, in "Bucket sources" below.
 
 ## Operations

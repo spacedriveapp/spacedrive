@@ -23,6 +23,8 @@ pub struct Model {
 	pub grant_label: Option<String>,
 	/// The client's IP address, for surfaces reached over the network.
 	pub client: Option<String>,
+	/// The paired device that sent the request over remote ops.
+	pub peer_device: Option<Uuid>,
 	/// The MCP session the request was sent in.
 	pub session: Option<String>,
 	/// The grep or glob pattern, cut to its first 256 bytes.

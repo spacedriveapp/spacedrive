@@ -65,6 +65,7 @@ pub mod fts;
 pub mod grants;
 pub mod image;
 pub mod migrate;
+pub mod provenance;
 pub mod read;
 pub mod record;
 pub mod revision;
@@ -104,6 +105,7 @@ pub use image::{
 	PendingFacet,
 };
 pub use migrate::SCHEMA_VERSION;
+pub use provenance::{ProvenanceQuery, ProvenanceRow};
 pub use read::{image_facets_for_records, video_facets_for_records, FsEntry, TitleMatches};
 pub use record::{ContentIdentity, Record, RECORD_SCHEMA};
 pub use revision::Revision;

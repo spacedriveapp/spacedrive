@@ -26,6 +26,54 @@ pub struct SessionContext {
 
 	/// Device context for this session
 	pub device_context: DeviceContext,
+
+	/// Who sent the request: a process on this device or a paired device.
+	#[serde(default)]
+	pub caller: Caller,
+}
+
+/// Where a request came from.
+///
+/// Every connection to the daemon socket has proved it runs as this
+/// device's user, so it is `Local`. A request served over remote ops comes
+/// from a paired device and carries that device's id, which the peer policy
+/// and the grant audit read.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum Caller {
+	#[default]
+	Local,
+	Peer(Uuid),
+}
+
+impl Caller {
+	/// The paired device behind a request, if it came over remote ops.
+	pub fn peer(self) -> Option<Uuid> {
+		match self {
+			Self::Local => None,
+			Self::Peer(device_id) => Some(device_id),
+		}
+	}
+
+	/// Run `future` with `self` as the caller [`Caller::current`] reports.
+	///
+	/// Library actions are handed no session, so code they reach, such as
+	/// the grant audit, reads the caller from the task instead.
+	pub async fn scope<F: std::future::Future>(self, future: F) -> F::Output {
+		CURRENT_CALLER.scope(self, future).await
+	}
+
+	/// The caller of the request this task is serving. Outside any request,
+	/// such as a job or a service, it is `Local`.
+	pub fn current() -> Self {
+		CURRENT_CALLER
+			.try_with(|caller| *caller)
+			.unwrap_or_default()
+	}
+}
+
+tokio::task_local! {
+	static CURRENT_CALLER: Caller;
 }
 
 /// Authentication information for the current session
@@ -170,6 +218,19 @@ impl SessionContext {
 					supports_file_operations: true,
 					available_storage: None,
 				},
+			},
+			caller: Caller::Local,
+		}
+	}
+
+	/// A session for a request from `caller`. A paired device's request is
+	/// attributed to that device, not to this one.
+	pub fn for_caller(local_device_id: Uuid, caller: Caller) -> Self {
+		match caller {
+			Caller::Local => Self::device_session(local_device_id, "Core Device".to_string()),
+			Caller::Peer(device_id) => Self {
+				caller,
+				..Self::device_session(device_id, "Paired Device".to_string())
 			},
 		}
 	}

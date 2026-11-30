@@ -364,10 +364,19 @@ pub struct ContentSearchArgs {
 	/// Continue from the cursor a previous page printed
 	#[arg(long)]
 	pub cursor: Option<String>,
+
+	/// Search this space, by id, instead of a path
+	#[arg(long, conflicts_with = "path")]
+	pub space: Option<Uuid>,
+
+	/// Leave out files inside spaces nested below the searched folder
+	#[arg(long)]
+	pub exclude_nested: bool,
 }
 
 impl ContentSearchArgs {
-	pub fn into_input(self, path: PathBuf) -> anyhow::Result<ContentSearchInput> {
+	/// `path` is None when the search names a space.
+	pub fn into_input(self, path: Option<PathBuf>) -> anyhow::Result<ContentSearchInput> {
 		let kinds = self
 			.kinds
 			.iter()
@@ -376,10 +385,12 @@ impl ContentSearchArgs {
 			})
 			.collect::<anyhow::Result<_>>()?;
 		Ok(ContentSearchInput {
-			scope: SdPath::Physical {
+			scope: path.map(|path| SdPath::Physical {
 				device_slug: "local".to_string(),
 				path,
-			},
+			}),
+			space: self.space,
+			exclude_nested: self.exclude_nested,
 			query: self.query,
 			kinds,
 			max_results: self.max_results,
@@ -409,10 +420,19 @@ pub struct SemanticSearchArgs {
 	/// Continue from the cursor a previous page printed
 	#[arg(long)]
 	pub cursor: Option<String>,
+
+	/// Search this space, by id, instead of a path
+	#[arg(long, conflicts_with = "path")]
+	pub space: Option<Uuid>,
+
+	/// Leave out files inside spaces nested below the searched folder
+	#[arg(long)]
+	pub exclude_nested: bool,
 }
 
 impl SemanticSearchArgs {
-	pub fn into_input(self, path: PathBuf) -> anyhow::Result<SemanticSearchInput> {
+	/// `path` is None when the search names a space.
+	pub fn into_input(self, path: Option<PathBuf>) -> anyhow::Result<SemanticSearchInput> {
 		let kinds = self
 			.kinds
 			.iter()
@@ -421,10 +441,12 @@ impl SemanticSearchArgs {
 			})
 			.collect::<anyhow::Result<_>>()?;
 		Ok(SemanticSearchInput {
-			scope: SdPath::Physical {
+			scope: path.map(|path| SdPath::Physical {
 				device_slug: "local".to_string(),
 				path,
-			},
+			}),
+			space: self.space,
+			exclude_nested: self.exclude_nested,
 			query: self.query,
 			kinds,
 			max_results: self.max_results,

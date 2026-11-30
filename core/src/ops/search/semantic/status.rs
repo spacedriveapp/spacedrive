@@ -35,7 +35,7 @@ impl LibraryQuery for SemanticStatusQuery {
 	) -> QueryResult<Self::Output> {
 		let scope =
 			resolve_local_scope(&context, &session, &self.input.scope, "semantic search").await?;
-		let store = source_indexes(&context, &scope).await?;
+		let store = source_indexes(&context, scope.source_id, &scope.registered_root).await?;
 		let internal = |e: anyhow::Error| QueryError::Internal(e.to_string());
 		let vectors = store.vector_index().await.map_err(internal)?;
 		let scope = store.deep_scope().await.map_err(internal)?;

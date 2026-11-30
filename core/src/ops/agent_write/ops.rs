@@ -161,7 +161,7 @@ pub async fn write_file_in(
 		(None, true) => Expect::Absent,
 		(None, false) => Expect::Create,
 	};
-	write_scoped(context, &scope, agent(&scope), fill, expect, turn).await
+	write_scoped(context, &scope, agent(&scope), fill, expect, &turn).await
 }
 
 /// What a write expects at its path.
@@ -235,7 +235,25 @@ pub async fn restore_in(
 		Some(expect) => Expect::Matches(expect),
 		None => Expect::Create,
 	};
-	write_scoped(context, scope, who, fill, expect, turn).await
+	write_scoped(context, scope, who, fill, expect, &turn).await
+}
+
+/// Create a file at a path the caller resolved, as `who`. It never replaces
+/// anything: a taken name sends the bytes to a conflict name beside it.
+///
+/// The turn is borrowed so the caller can record what depends on the write,
+/// such as where copied bytes came from, before another write lands.
+pub async fn create_in(
+	context: &CoreContext,
+	scope: &GrantScope,
+	who: Attribution,
+	fill: Fill,
+	turn: &WriteTurn,
+) -> Result<WriteOutcome, WriteError> {
+	if scope.relative.as_os_str().is_empty() {
+		return Err(WriteError::Invalid("name a file to create".to_string()));
+	}
+	write_scoped(context, scope, who, fill, Expect::Create, turn).await
 }
 
 /// The attribution of a write made through a grant.
@@ -257,7 +275,7 @@ async fn write_scoped(
 	who: Attribution,
 	fill: Fill,
 	expect: Expect<'_>,
-	turn: WriteTurn,
+	turn: &WriteTurn,
 ) -> Result<WriteOutcome, WriteError> {
 	let (current, metadata) =
 		state::read_until(context, &scope.root, &scope.path, turn.cancel.clone()).await?;

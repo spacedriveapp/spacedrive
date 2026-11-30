@@ -3,21 +3,22 @@
 //! The `search.semantic` query: resolve the scope on this device, embed the
 //! query, and rank the source's files by words and meaning.
 
-use std::sync::Arc;
+use std::{path::Path, sync::Arc};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use tracing::debug;
+use uuid::Uuid;
 
 use super::{embedder, SemanticSearchHit, SemanticSearchInput, SemanticSearchOutput};
 use crate::{
 	context::CoreContext,
 	infra::query::{LibraryQuery, QueryError, QueryResult},
 	ops::{
-		indexing::{deep_scope::slash_path, text_extract::TextKind},
+		indexing::text_extract::TextKind,
 		search::{
 			content::{SnippetFragment, SpokenTime},
-			grep::query::{resolve_local_scope, LocalScope},
+			grep::query::{resolve_index_scope, IndexScope},
 		},
 	},
 };
@@ -36,11 +37,12 @@ pub struct SemanticSearchQuery {
 /// refusing a source that does not read file contents.
 pub(super) async fn source_indexes(
 	context: &Arc<CoreContext>,
-	scope: &LocalScope,
+	source_id: Uuid,
+	registered_root: &Path,
 ) -> QueryResult<Arc<crate::ops::indexing::store::SourceStore>> {
 	let volume_index = context.volume_index();
 	if !volume_index
-		.source_config(scope.source_id)
+		.source_config(source_id)
 		.is_some_and(|config| config.identify_content)
 	{
 		return Err(QueryError::InvalidInput(
@@ -49,7 +51,7 @@ pub(super) async fn source_indexes(
 		));
 	}
 	volume_index
-		.store_for(&scope.registered_root)
+		.store_for(registered_root)
 		.await
 		.ok_or_else(|| QueryError::Internal("the source has no store on this device".into()))
 }
@@ -71,9 +73,22 @@ impl LibraryQuery for SemanticSearchQuery {
 		context: Arc<CoreContext>,
 		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
-		let scope =
-			resolve_local_scope(&context, &session, &self.input.scope, "semantic search").await?;
-		let store = source_indexes(&context, &scope).await?;
+		let IndexScope {
+			source_id,
+			registered_root,
+			under,
+			not_under,
+			space,
+		} = resolve_index_scope(
+			&context,
+			&session,
+			self.input.scope.as_ref(),
+			self.input.space,
+			self.input.exclude_nested,
+			"semantic search",
+		)
+		.await?;
+		let store = source_indexes(&context, source_id, &registered_root).await?;
 		let embedder = embedder::resolve(&context).await.map_err(|reason| {
 			QueryError::InvalidInput(format!("semantic search is unavailable: {reason}"))
 		})?;
@@ -90,7 +105,6 @@ impl LibraryQuery for SemanticSearchQuery {
 				.map_err(|e| QueryError::Internal(e.to_string()))?
 				.map_err(QueryError::Internal)?
 		};
-		let under = slash_path(&scope.relative);
 		let limit = self.input.max_results();
 		let offset = self.input.offset().map_err(QueryError::InvalidInput)?;
 		debug!(scope = %under, query = %self.input.query, "search.semantic");
@@ -102,6 +116,7 @@ impl LibraryQuery for SemanticSearchQuery {
 				query: self.input.query.clone(),
 				vector,
 				under: under.clone(),
+				not_under,
 				scope: deep.clone(),
 				kinds: self
 					.input
@@ -124,6 +139,7 @@ impl LibraryQuery for SemanticSearchQuery {
 			.filter_map(|hit| {
 				Some(SemanticSearchHit {
 					path: relative_to_scope(&hit.external_id, &under),
+					space: space.as_ref().map(|space| space.id),
 					kind: TextKind::parse(&hit.kind)?,
 					score: hit.score,
 					similarity: hit.similarity,

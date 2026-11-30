@@ -90,8 +90,11 @@ Rules:
   name is taken, your file is written beside it as "name (agent conflict
   1).ext". Check state.path and conflict in the result to see where it went.
 - Spacedrive never merges two versions of a file. Combining them is your job.
-- AGENTS.md, CLAUDE.md, SKILL.md and anything under .git cannot be written,
-  moved or deleted, and neither can a directory that holds one.
+- Some paths cannot be written, moved or deleted, and neither can a
+  directory that holds one. At any depth: .git and anything under it,
+  AGENTS.md, CLAUDE.md, SKILL.md, GEMINI.md, AGENT.md, .env* files,
+  .cursor/rules/** and .github/workflows/**. The folder's owner can protect
+  more patterns on a space.
 - Every write result has an undo id. The folder's owner can reverse the
   write with it.
 
