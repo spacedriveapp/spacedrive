@@ -2003,7 +2003,9 @@ async fn search_content(
 	let in_source = text_index_path(context, scope).await?;
 	let session = session(context, scope)?;
 	let found = ContentSearchQuery::from_input(ContentSearchInput {
-		scope: SdPath::local(in_source),
+		scope: Some(SdPath::local(in_source)),
+		space: None,
+		exclude_nested: false,
 		query: args.query,
 		kinds: args.kinds,
 		max_results: args.max_results,
@@ -2074,7 +2076,9 @@ async fn search_semantic(
 	let in_source = text_index_path(context, scope).await?;
 	let session = session(context, scope)?;
 	let found = SemanticSearchQuery::from_input(SemanticSearchInput {
-		scope: SdPath::local(in_source),
+		scope: Some(SdPath::local(in_source)),
+		space: None,
+		exclude_nested: false,
 		query: args.query,
 		kinds: args.kinds,
 		max_results: args.max_results,

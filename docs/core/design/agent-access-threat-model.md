@@ -24,7 +24,7 @@ because every mount write becomes one of those tool calls (F8).
 | Local process as that user | Anything the user can do, including connect to every loopback port and read the data directory. A coding agent with a shell is one of these. | Full. A grant does not constrain it. |
 | Other OS account or container on the host | Connect to loopback ports. On a NAS or shared Linux host this is a real actor. | Should be none. Today it gets full access (F1). |
 | Web page in the user's browser | Send HTTP to any loopback port, rebind its own DNS name to 127.0.0.1. Cannot read responses without CORS or a rebind. | None. |
-| Paired device | Run any registered op on this daemon over remote ops, and read every attached source over byterange. Authenticated by its Iroh node key. | High. Pairing is the trust boundary. |
+| Paired device | Run registered ops on this daemon over remote ops, and read every attached source over byterange. Authenticated by its Iroh node key. It cannot mint, extend or revoke a grant, undo or restore a change, or write through a grant unless the owner opted that device in (F9). | High. Pairing is the trust boundary, and it does not lend this device's grants. |
 | Agent holding a grant | Call the curated MCP tools with a bearer token. Assume its prompt can be steered by the files it reads and that its token can leak. | Only the grant: one subtree, read or read and write, until expiry or revocation. |
 | Network attacker | Reach any non-loopback listener, observe plaintext, replay what it observes, flood. | None. |
 
@@ -46,7 +46,7 @@ agents.
 | Agent HTTP endpoint (`core/src/service/agent_mcp/`) | Off by default; `127.0.0.1` when on, or one explicit address with TLS | Grant token from `Authorization: Bearer` | The curated tools under `/mcp` and the REST routes under `/v1/spaces`, limited to the grant. Writes only for a direct local request (see "Where a write can come from") |
 | Thin mount client (`sd mount`, `core/src/service/mounts/client/`) | A local FUSE or NFS mount of a remote space, reached over the agent HTTP endpoint | The grant token it was given | What the grant lends. Writes only when the node is on loopback and offers them (F8) |
 | byterange (`core/src/service/network/protocol/byterange.rs`) | Iroh QUIC | Paired node key | Stat, ranged reads (8 MiB per request), snapshots and database exports of attached sources |
-| remote ops (`core/src/service/network/protocol/remote_ops.rs`) | Iroh QUIC | Paired node key | Every op in the registry and the log stream |
+| remote ops (`core/src/service/network/protocol/remote_ops.rs`) | Iroh QUIC | Paired node key | Every op in the registry except the peer policy's refused set (F9), and the log stream |
 | `sd-server` (`apps/server/src/main.rs`) | `127.0.0.1:8080` by default; `SD_HOST` widens it | HTTP Basic from `SD_AUTH`; release builds refuse to start without it unless set to `disabled` | `/rpc` proxies the whole registry, plus sidecars, thumbnails, extension bundles and the share |
 
 ### Findings
@@ -182,9 +182,8 @@ agents.
   What is left:
   - While the key is on, any process of the mounting user that can reach the
     mount writes with the grant's authority. That user can already read the
-    grant token wherever the mount got it: the environment of the mount
-    command (`SD_GRANT_TOKEN`) or, once F11 is fixed, a token file only that
-    user can read. The mount adds no reach a local process of that user
+    grant token wherever the mount got it: a token file only that user can
+    read, or the environment of the mount command (`SD_GRANT_TOKEN`). The mount adds no reach a local process of that user
     lacks.
   - The fence is checked when a write is authorized, not again inside the
     write turn. A write already queued on the node when authority moves can
@@ -192,40 +191,48 @@ agents.
   - The epoch is optional on the node. A mount always sends one, but any
     other caller that names none is not fenced (F10).
   - On NFS, F7's race window now reaches write.
-- F9. A paired device can reach the agent write path and mint the token it
-  needs. Remote ops run any registered op, and the write tools
-  (`agent.write_file`, `agent.make_dir`, `agent.move`, `agent.delete`) and
-  `grants.create`, `grants.extend` and `grants.revoke` are library actions in
-  that registry. A peer can create a writable grant on this node and then
-  write with it. Peer calls run in a session that names no device, so the
-  grant audit cannot tell a peer's write from a local one. This is the
-  pairing trust stated in the Actors table, but it contradicts any claim that
-  remote agent access is read-only: that holds for the HTTP endpoint and the
-  mounts, not for the node.
-  Open. The fix is a remote-ops policy that refuses the agent write ops,
-  the grant ops and the restore ops from a peer by default, a per-device
-  setting that allows peer agent writes and never peer grant changes, the
-  peer's device id carried into the session and the audit row, and a test
-  that fails when a new `agent.*` or `grants.*` op is registered without a
-  classification.
+- F9. Remote ops served a paired device every op in the registry, so a
+  peer could mint a read-write grant here with `grants.create` and then write
+  with it through `agent.write_file`. The HTTP endpoint's direct-local test
+  never applied to this path, so "remote agent access is read-only" held for
+  the endpoint and not for the node.
+  Fixed: remote ops classify each method before it runs
+  (`peer_access` in `remote_ops.rs`). A peer can never call `grants.create`,
+  `grants.extend`, `grants.revoke`, `files.undo`, `spaces.restore` or the
+  opt-in switch itself. The agent write ops run only for a device the owner
+  opted in under Settings, Privacy, and still need a grant minted on this
+  device. Any other `agent.*` or `grants.*` op is refused unless it is listed
+  as a read. A peer's call runs with a session that names the peer, and the
+  grant audit records its device id. `core/tests/peer_policy_test.rs` checks
+  the refusals, the opt-in and the audit row; a unit test in `remote_ops.rs`
+  fails when an `agent.*` or `grants.*` op is registered without a
+  classification, and one in `byterange.rs` fails to compile when a request
+  is added without being marked read-only.
+  What is left: every other registered op, including deletes, moves and
+  copies, still runs for a paired device under pairing trust.
 - F10. The authority fence is opt-in for the writer. `authorize` checks the
   epoch only when the request names one, and only signed grants are retired
   when the space's epoch moves. A device that lost authority and still holds
   an opaque grant, or that writes without naming an epoch, is not fenced.
   Thin mounts always send the epoch (F8), so this gap is in the other
   callers: agent tool calls, uploads without `X-Spacedrive-Epoch`, and
-  remote ops. Handoff between machines depends on closing it.
+  writes from a peer the owner opted in (F9). Handoff between machines depends on closing it.
   Open. The fix is a fence the node enforces: a write that names no epoch on
   a space with authority is refused, and every grant format retires when the
   epoch moves. A mount upload with no epoch is then refused too.
 - F11. `sd mount` took the grant token as a command argument, `--token`,
   which other local users can read with `ps`. That broke the rule under
   "Where it must never appear" below.
-  Open, fix in review: `--token` is removed. The token comes from
-  `--token-file <path>` or from standard input with `--token-file -`, and a
-  token file its group or other users can read or write is refused. The
-  `SD_GRANT_TOKEN` environment variable still works when no file is given;
-  only the same user can read a process's environment.
+  Fixed: `--token` is gone and passing it is a parse error. The token comes
+  from `--token-file <path>` or from standard input with `--token-file -`.
+  On Unix a token file that its group or other users can read or write is
+  refused, and the mode is read from the opened file. The `SD_GRANT_TOKEN`
+  environment variable still works when no file is given; only the same
+  user can read a process's environment. `apps/cli/tests/mount_token_test.rs`
+  checks that `--token` fails to parse, that a token file others can read is
+  refused, that the environment still carries a token, and, on Linux, that a
+  token piped through `--token-file -` never appears in the process
+  arguments (`the_token_never_reaches_the_process_arguments`).
 
 The WebDAV `loopback_only` middleware is the pattern to reuse: it refuses a
 non-loopback Host, which stops DNS rebinding, and answers CORS only for local
@@ -245,11 +252,11 @@ check, so a refused attempt is still audited, and before the tool runs.
 | --- | --- | --- | --- |
 | P1 | MCP tool call on the agent HTTP endpoint (`agent_mcp/http.rs`) | No. A write tool answers 403 unless the request is direct local. | Held. The proxy check reads headers, so a proxy on the same host that strips them passes it. |
 | P2 | REST tool call under `/v1/spaces` (`agent_mcp/rest.rs`) | No. Same check as P1. | Held. |
-| P3 | Remote ops call over Iroh (`network/protocol/remote_ops.rs`) | Yes, for a paired device. It runs any registered op, the agent write actions included, given a writable token. | Open (F9). |
-| P4 | Remote ops call to `grants.create`, `grants.extend` or `grants.revoke` | Yes, for a paired device, which can mint the token P3 needs. | Open (F9). |
+| P3 | Remote ops call over Iroh (`network/protocol/remote_ops.rs`) to an agent write op | Only from a paired device the owner opted in, with a grant minted on this device. Every other peer is refused. | Fixed (F9). |
+| P4 | Remote ops call to `grants.create`, `grants.extend` or `grants.revoke` | No. A peer can never call them, opted in or not. | Fixed (F9). |
 | P5 | Daemon RPC with the `device` field | Only for a local process holding `rpc.secret`. It is the sending side of P3. | Held for the local boundary (F1). |
 | P6 | Remote ops call to any other action (delete, move, copy) | Yes, for a paired device. Not specific to agents. | Pairing trust, as stated in the Actors table. |
-| P7 | byterange | No. Its requests are stat, ranged reads, listings, summaries, snapshots, tiles, sidecars and database exports. | Held by inspection. A test that fails when a mutating request is added is still owed. |
+| P7 | byterange | No. Its requests are stat, ranged reads, listings, summaries, snapshots, tiles, sidecars and database exports. | Held. A request added without being marked read-only does not compile (F9). |
 | P8 | Library sync | Not through the write path. A synced record can still change grants (P9). | Held for the write path. |
 | P9 | A space's store merged from another device, then a signed token used on it | A device that can write the store can publish an issuer key and mint tokens. The token works only on a node that holds the space's source root. | Held while replicas hold no source root. Merges must come only from devices of the library. |
 | P10a | Mounts the daemon serves itself: FUSE and NFS of the library tree, WebDAV, SMB | No. All refuse writes. | Held. |
@@ -260,8 +267,9 @@ check, so a refused attempt is still audited, and before the tool runs.
 | P13 | Footage exporter (`agent_mcp/footage.rs`) | Only through P1, the MCP tool that calls it, with the caller's own grant. | Held. |
 | P14 | Bucket source writes (`agent_write/bucket.rs`) | Same callers as above, with conditional requests on the bucket. | No separate entry. |
 
-The statement "remote agent access is read-only" is true of the HTTP endpoint
-and the mounts. It is not true of the node while F9 is open.
+A peer reaches the agent write path only through P3, and only after the
+owner opts that device in. Every other remote write in this table is either
+refused or runs under pairing trust (P6).
 
 ## Token theft, replay and leakage
 
@@ -311,8 +319,7 @@ Where it must never appear:
   and browser history.
 - Process arguments. `sd grant create` prints to stdout. No Spacedrive command
   takes a token as an argument, since arguments are visible to other users in
-  `ps` on most systems. `sd mount --token` is the exception until F11 is
-  fixed.
+  `ps` on most systems.
 - Logs. The HTTP layer must not log request headers or query strings. F2 must be
   fixed before grants ship, by logging the parse error and the line length, not
   the line. A test asserts that `daemon.log` contains no `sdg_` string after a

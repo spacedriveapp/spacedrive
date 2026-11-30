@@ -1,0 +1,172 @@
+{
+  "format": 1,
+  "entry_id": "01930000-0000-7000-8000-000000000001",
+  "seq": 7,
+  "epoch": 2,
+  "parent": "0909090909090909090909090909090909090909090909090909090909090909",
+  "taken_at": "2026-11-30T00:00:00Z",
+  "trigger": "debounce",
+  "actor": "agent-1",
+  "digest": "654a7137f83054c6c3f77605cb9250ff4c49ef39daf03c103bdfa520acabfdad",
+  "complete": false,
+  "repo": {
+    "object_format": "sha1",
+    "remotes": [
+      {
+        "name": "origin",
+        "url": "https://example.com/x.git"
+      }
+    ],
+    "is_linked": true,
+    "git_dir": "/repo/.git/worktrees/wt",
+    "common_dir": "/repo/.git",
+    "shallow": false,
+    "sparse": false,
+    "lfs": false
+  },
+  "head": {
+    "kind": "branch",
+    "name": "refs/heads/topic",
+    "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
+    "upstream": "origin/topic",
+    "ahead": 1,
+    "behind": 0
+  },
+  "base": {
+    "oid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",
+    "source": "upstream",
+    "remote_ref": "refs/remotes/origin/topic",
+    "commits_ahead": 1
+  },
+  "operation": {
+    "kind": "rebase_merge",
+    "files": [
+      {
+        "path": "rebase-merge/onto",
+        "mode": 33188,
+        "data_b64": "YmJiYgo="
+      }
+    ]
+  },
+  "index": [
+    {
+      "path": "src/lib.rs",
+      "kind": "set",
+      "mode": 33188,
+      "oid": "cccccccccccccccccccccccccccccccccccccccc",
+      "stage": 0,
+      "blob": {
+        "id": "0303030303030303030303030303030303030303030303030303030303030303",
+        "size": 12
+      }
+    }
+  ],
+  "changes": [
+    {
+      "path": "src/lib.rs",
+      "origin": "modified",
+      "entry": {
+        "kind": {
+          "type": "regular",
+          "exec": false
+        },
+        "size": 20,
+        "hash": "0404040404040404040404040404040404040404040404040404040404040404",
+        "content": {
+          "id": "0404040404040404040404040404040404040404040404040404040404040404",
+          "size": 20
+        }
+      }
+    },
+    {
+      "path": "link",
+      "origin": "untracked",
+      "entry": {
+        "kind": {
+          "type": "symlink",
+          "target": "src/lib.rs"
+        },
+        "size": 10,
+        "hash": "0505050505050505050505050505050505050505050505050505050505050505",
+        "content": null
+      }
+    },
+    {
+      "path": {
+        "b64": "Yv8="
+      },
+      "origin": "deleted",
+      "entry": null
+    }
+  ],
+  "unpushed": {
+    "object": {
+      "id": "0606060606060606060606060606060606060606060606060606060606060606",
+      "size": 900
+    },
+    "refs": [
+      {
+        "name": "refs/heads/topic",
+        "oid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
+      }
+    ],
+    "prerequisites": [
+      "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+    ],
+    "commits": 1,
+    "full_history": false,
+    "key": "0707070707070707070707070707070707070707070707070707070707070707"
+  },
+  "stashes": [
+    {
+      "index": 0,
+      "oid": "dddddddddddddddddddddddddddddddddddddddd",
+      "message": "WIP on topic: aaaaaaa x"
+    }
+  ],
+  "stash_pack": {
+    "id": "0808080808080808080808080808080808080808080808080808080808080808",
+    "size": 400
+  },
+  "submodules": [
+    {
+      "path": "vendor/lib",
+      "oid": "eeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeeee",
+      "initialized": true,
+      "dirty": {
+        "new_commits": false,
+        "modified": true,
+        "untracked": false
+      }
+    }
+  ],
+  "worktrees": [
+    {
+      "path": "/repo",
+      "head": "ffffffffffffffffffffffffffffffffffffffff",
+      "branch": "refs/heads/main",
+      "detached": false,
+      "locked": false,
+      "prunable": false,
+      "is_self": false
+    }
+  ],
+  "status": {
+    "branch": [
+      "# branch.head topic"
+    ],
+    "entries": [
+      "? link"
+    ]
+  },
+  "skipped": [
+    {
+      "path": ".env",
+      "reason": "secret_name",
+      "detail": null
+    }
+  ],
+  "warnings": [
+    "submodule_dirty"
+  ]
+}

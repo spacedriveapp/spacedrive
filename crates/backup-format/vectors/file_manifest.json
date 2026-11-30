@@ -1,0 +1,11 @@
+{
+  "entropy_label": "file manifest",
+  "epoch": 1,
+  "key_slot_aad_hex": "737061636564726976652066696c652d6b657920763101938a5e7c3b7d4e8f123456789abcde00000001",
+  "object": {
+    "name": "bb7025babc01717e24e209d0cea0a49328e55cca034f61e8fb7468d90c3bd697",
+    "object_hex": "0100000001a1f3fde2f2c64649fa7d77c862f365873d95668b17ab5837e94f9a57dc5b591a8500d5b36cebd1a9a1e087505055fd0cdb7c6b9ed511d67eec30cf67c43e9d20f97e3549812bf291acf5dff32c22985fd17334d87a1ab373c72e6e196158871bb6cd02bfa77b06e241c28d6cb7bf0f775da7a66d0f4c42f51dbb0f0ec37b111d3f61b7c930182dac77a8cea2f701c905325352f7b24e18c81e96be3c4ad484b4acd380d7580cac35b9841d90df84b585a911a07514b10665ef034a86563ef4156e85ab1743a904140e8c1151bb299d0a590b231fc60d65615c97d8bf504a484784dd345f5773ce2c9579a5cefd01e08a86d5b98b3a62ee9af41b21b6a4be70249171717427fe987971179c03793d2b060ee5235bb09ef0f8300cb6402b20b237ed76833e44c110dccd5d5b5e709ad40221d0f323aad5c78bb0b9e1a5303f9a26e877c3b89cef30d74b3c6d57e9e6db9f5c5df9b5f06451fe68c8063d0171aeda94436cffe63e43e1e3e17b565efecc8e02aaf7d40f08627ee89f8d948cba20a88184cd876e31349481725dc14170c981ad58a1c66eb4846c888c5622756e5050ac25fe57ab6781deda7f7094b289fa9a03c32aa4fd4a8f9e9d5c0a6e1023b522a780969e08c8850d1f1681a1ab8348f2eea8751bd127bc8472c45af65d7d2bb2ffa3dd47f493a115404f1519e4cd6bc72921a85eb524fffc8787dfaf1aa93e06b9e2cb2976aecfd3ccae36b1f39f6ee23ad3d7f5742ef4c1e6e6d9c78651131abfd726860ff9d36d52afdf2b8605b9d6046af5784d93e71e47a2165009ab0df6de1274c03c445573f2f7b3f474611877",
+    "object_len": 597
+  },
+  "plaintext": "{\"author_device_id\":\"laptop\",\"candidate_hash\":\"b1XuuhjGn0o\",\"chunking\":{\"avg\":1048576,\"kind\":\"cdc\",\"max\":4194304,\"min\":262144},\"chunks\":[{\"name\":\"e56f069ea9bcdb88bfa99c57e6a550784f1fd6e166a2a289e314ab9a0f90d7c9\",\"size\":31,\"state\":\"durable\"},{\"name\":\"9cab365c9947e7150d58af28b119dbe22fc1839a9e67f8c66c1fc8b7fd94af5f\",\"size\":31,\"state\":\"durable\"},{\"name\":\"83f992835f09b1fabb480f8e897d0481b08f9de472a01dba25e172070d9bc827\",\"size\":1000,\"state\":\"durable\"}],\"content_hash\":\"1vhL5E7r9FjpCGhLiGLg4Fz6uXnO1sq0apM-jqIyUCA\",\"created_at\":\"2026-11-24T08:00:00.000Z\",\"file_version_id\":\"HJoBJVkUj2kR6ycI0BJcXg\",\"format\":1,\"kind\":\"file\",\"metadata\":{},\"pending_expires_at\":null,\"previous_file_version_id\":null,\"related\":[],\"size\":1062}"
+}

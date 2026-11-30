@@ -68,7 +68,7 @@ fn endpoint_url(url: &str) -> Result<String, MountError> {
 	}
 	if parsed.query().is_some() {
 		return Err(MountError::Denied(
-			"the URL cannot carry a query; pass the token with --token".to_string(),
+			"the URL cannot carry a query; pass the token with --token-file".to_string(),
 		));
 	}
 	if parsed.path() == "/" {

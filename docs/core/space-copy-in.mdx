@@ -1,0 +1,59 @@
+---
+title: Copy Into a Space
+description: Copy a file from outside every space into a space, with a record of where it came from
+sidebarTitle: Space Copy-In
+---
+
+You can copy a file that lives outside every space, such as a download, into a space. The copy is an ordinary file in the space. The space keeps a provenance row that says where the copy came from. Spacedrive only reads the original file and never changes it.
+
+## Copy a file in
+
+```bash
+sd space copy-in <space-id> ~/Downloads/report.pdf
+sd space copy-in <space-id> ~/Downloads/report.pdf --dest papers/report.pdf
+sd space copy-in <space-id> ~/Downloads/report.pdf --fail-on-conflict
+```
+
+The op is `spaces.copy_in` with `{ id, source, dest?, on_conflict?, follow_symlink?, actor? }`. It answers where the copy landed, the BLAKE3 hash of its bytes, its size, whether it got a conflict name, the `files.undo` id, the provenance row's id and the `spaces.changes` entry.
+
+- `source` is an absolute path to a regular file. A folder is refused.
+- `dest` is relative to the space root. The default is `inbox/<file name>`.
+- A copy never replaces a file. If `dest` is taken, the copy lands beside it as `name (agent conflict 1).ext` and both are kept. With `on_conflict: "fail"`, the copy is refused and nothing is written.
+- A symbolic link is refused. With `follow_symlink`, Spacedrive copies the file the link points to and records the target's path.
+- A file that is already inside the space is refused. Move it instead.
+- A destination that matches a protected name or pattern, such as `.env`, `AGENTS.md` or `.git`, is refused.
+- `actor` is a label for who asked. Spacedrive stores it as given.
+
+Spacedrive copies and hashes the bytes into a hidden file beside the space root before it takes the write lock, so a large file holds other writes back only for a rename. Where the volume supports it, the copy is a clone (APFS `clonefile`, Linux `FICLONE`) and costs no space. After the copy, Spacedrive checks the source again on its open file. If the size, modification time or file changed while it was read, Spacedrive copies it once more. If it changes again, the copy is refused with `source_changed` and nothing is written.
+
+The copy appears in the space's changes as a `create` with origin `copy_in`. Versioning and backup treat it like any other file. `files.undo` with the answered id removes it.
+
+## Provenance
+
+```bash
+sd space provenance <space-id>
+sd space provenance <space-id> --path papers
+sd space provenance <space-id> --hash <blake3>
+```
+
+The op is `spaces.provenance` with `{ id, path?, content_hash?, limit? }`. It answers the space's retention and the copies, newest first. Each row holds:
+
+- `path`: where the file is now, relative to the space root
+- `content_hash` and `size`: the bytes that landed
+- `from_path`, `from_device`, `from_size`, `from_modified_ns`: the original file when it was read
+- `copied_at`, `actor_id`, `actor_label`, `consent`, `event_seq`
+- `state`: `kept`, `deleted` or `undone`
+
+A row follows its file when the file moves inside the space. When the file is deleted or moved out of the space, the row stays with state `deleted`. When the copy is undone, the row stays with state `undone`.
+
+Rows are kept for the space's `retention_days`, the same period as its changes, and are pruned with them. Change the period with `sd space update <id> --retention-days <n>`. Deleting a space deletes its provenance.
+
+## Privacy
+
+`from_path` is an absolute path on the device that made the copy, and it can contain your user name. Spacedrive shows it to you in the app and the CLI. It does not write it to logs, and error messages about the source do not name it.
+
+Provenance is stored in the space's source store, `data.db`, in the `space_provenance` table. It is not part of an `.sdspace` export, because an export is a plain SQLite file that you can hand to someone else. A paired device that receives a copy of the source store receives the table with it.
+
+## Who can copy in
+
+The owner of the library can copy in, through the app, the CLI or another client of the daemon. Agents cannot call `spaces.copy_in` through MCP or the REST API.

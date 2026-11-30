@@ -2,8 +2,8 @@
 //!
 //! `service::mounts::client` mounts one granted folder from a Spacedrive node
 //! without a library, pairing or a running daemon on this machine: it needs a
-//! URL and a grant token, and nothing else. `sd mount <url> --token <token>
-//! <dir>` is its command line face.
+//! URL and a grant token, and nothing else. `sd mount <url> --token-file
+//! <path> <dir>` is its command line face.
 //!
 //! [`RemoteFs`] serves the frontends' [`MountFs`] interface from a
 //! [`Transport`], the only part that knows how to reach the node. Bytes go

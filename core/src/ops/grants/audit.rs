@@ -2,10 +2,10 @@
 //!
 //! Every request [`super::authorize`] decides against a known grant is
 //! recorded, allowed or refused, before the surface answers it. A row holds
-//! the grant and its label, the client address, the MCP session, the
-//! operation, the path as the agent sent it, the grep or glob pattern, the
-//! bytes returned, the result and the duration. It never holds the token, file
-//! contents or match text.
+//! the grant and its label, the client address, the paired device that sent
+//! it over remote ops, the MCP session, the operation, the path as the agent
+//! sent it, the grep or glob pattern, the bytes returned, the result and the
+//! duration. It never holds the token, file contents or match text.
 //!
 //! The decision is written when it is made, and a surface that serves an
 //! allowed request completes the row with [`finish`] once it has the response
@@ -40,6 +40,7 @@ use super::GrantError;
 use crate::{
 	context::CoreContext,
 	infra::{
+		api::Caller,
 		db::entities::{grant_audit, grant_audit_tally},
 		query::{LibraryQuery, QueryError, QueryResult},
 	},
@@ -64,6 +65,10 @@ pub type AuditId = i32;
 #[derive(Debug, Clone, Default)]
 pub struct RequestMeta {
 	pub client: Option<IpAddr>,
+	/// The paired device that sent the request over remote ops. When a
+	/// surface leaves it unset, [`record`] takes it from the request's
+	/// [`Caller`].
+	pub device: Option<Uuid>,
 	pub session: Option<String>,
 	/// A grep or glob pattern. Only its first [`PATTERN_KEPT_BYTES`] bytes
 	/// are recorded.
@@ -180,6 +185,7 @@ pub(crate) async fn record(
 		at: Set(Utc::now()),
 		grant_label: Set(label.map(str::to_string)),
 		client: Set(meta.client.map(|ip| ip.to_string())),
+		peer_device: Set(meta.device.or_else(|| Caller::current().peer())),
 		session: Set(meta.session.clone()),
 		pattern: Set(meta.pattern.as_deref().map(|p| clip(p).to_string())),
 		bytes: Set(None),
@@ -439,6 +445,8 @@ pub struct GrantAuditEntry {
 	pub reason: Option<String>,
 	pub at: DateTime<Utc>,
 	pub client: Option<String>,
+	/// The paired device that sent the request over remote ops.
+	pub peer_device: Option<Uuid>,
 	pub session: Option<String>,
 	pub pattern: Option<String>,
 	pub bytes: Option<u64>,
@@ -511,6 +519,7 @@ impl LibraryQuery for GrantAuditQuery {
 				reason: row.reason,
 				at: row.at,
 				client: row.client,
+				peer_device: row.peer_device,
 				session: row.session,
 				pattern: row.pattern,
 				bytes: to_u64(row.bytes),

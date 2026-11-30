@@ -500,6 +500,7 @@ impl Request<'_> {
 			meta: RequestMeta {
 				client: Some(self.ip),
 				session: None,
+				device: None,
 				pattern: target.pattern,
 			},
 			..Access::new(self.token, target.op, Path::new(target.path), target.cap)

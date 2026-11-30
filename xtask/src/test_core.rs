@@ -101,6 +101,8 @@ pub const CORE_TESTS: &[TestSuite] = &[
 	core("Library test", &["--test", "library_test"]),
 	// The RPC server's trust boundary: what it logs and whom it answers.
 	core("RPC security test", &["--test", "rpc_security_test"]),
+	// What a paired device may call over remote ops.
+	core("Peer policy test", &["--test", "peer_policy_test"]),
 	core("Indexing rules test", &["--test", "indexing_rules_test"]),
 	core("Watcher test", &["--test", "watcher_test"]),
 	core("File move test", &["--test", "file_move_test"]),
@@ -148,6 +150,20 @@ pub const CORE_TESTS: &[TestSuite] = &[
 	core("Sync catch-up test", &["--test", "sync_catchup_test"]),
 	core("Library join test", &["--test", "library_join_test"]),
 	core("Dedupe own hash test", &["--test", "dedupe_own_hash_test"]),
+	// The backup format crate: unit tests, the vectors_are_current check and
+	// the conformance pass over the checked-in vectors.
+	TestSuite {
+		name: "Backup format crate",
+		package: "sd-backup-format",
+		test_args: &[],
+		features: None,
+		group: Group::Integration,
+	},
+	// The format's content hashes against sd-core's.
+	core(
+		"Backup format hashes test",
+		&["--test", "backup_format_hashes_test"],
+	),
 	// R8 source runtime acceptance (docs/core/acceptance/source-runtime.md):
 	// the single-daemon rows, the two-process replication rows, and the
 	// store crate's own suites, which carry the store-level rows.
@@ -169,6 +185,13 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"sd-core",
 		"Agent writes acceptance test",
 		&["--test", "agent_writes_acceptance_test"],
+	),
+	// Worktree snapshots (docs/core/design/worktree-snapshots.md): capture
+	// against real git repositories, and the store conformance rules.
+	acceptance(
+		"sd-core",
+		"Worktree snapshot acceptance test",
+		&["--test", "worktree_snapshot_acceptance_test"],
 	),
 	// The agent MCP endpoint over HTTP: the read tools and refusals, and the
 	// write tools on top of the agent write operations.
@@ -211,6 +234,13 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"Bucket space test",
 		&["--test", "bucket_space_test"],
 	),
+	// A file from outside every space copied into one, with the provenance
+	// row that follows it through moves, undo and deletion.
+	acceptance(
+		"sd-core",
+		"Space copy-in test",
+		&["--test", "space_copy_in_test"],
+	),
 	// OAuth on the agent MCP endpoint (docs/cli/mcp-oauth.mdx): discovery,
 	// registration, the PKCE code flow, refresh rotation and revocation.
 	acceptance(
@@ -249,6 +279,18 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		&["--test", "delete_strategy_test"],
 	),
 	acceptance("sd-core", "Search test", &["--test", "search_test"]),
+	acceptance(
+		"sd-core",
+		"Content search acceptance test",
+		&["--test", "content_search_acceptance_test"],
+	),
+	// The store's text and vector indexes: folder bounds and exclusions
+	// applied before ranking.
+	acceptance(
+		"sd-store",
+		"Store search index tests",
+		&["--test", "content_text", "--test", "vectors"],
+	),
 	// Candidate validation step 4 (docs/core/acceptance/candidate-validation.md):
 	// a killed first walk heals on a volume the volume list hides.
 	acceptance(

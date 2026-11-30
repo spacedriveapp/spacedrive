@@ -370,6 +370,7 @@ path = "src/bin/daemon.rs"
 # on the public n0 relays.
 iroh-relay        = { version = "0.95.1", features = ["server"] }
 pretty_assertions = "1.4"
+sd-backup-format  = { path = "../crates/backup-format" }
 rcgen             = "0.14"
 # The endpoint TLS suite needs a client that trusts a test root over rustls.
 reqwest-rustls    = { package = "reqwest", version = "0.12", default-features = false, features = ["rustls-tls"] }

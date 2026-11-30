@@ -1,0 +1,29 @@
+{
+  "device_ids": {
+    "grammar": "provisional: 1 to 64 of [a-z0-9_-]",
+    "invalid": [
+      "",
+      "Laptop",
+      "dev/1",
+      "dev 1",
+      "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+    ],
+    "valid": [
+      "laptop",
+      "a",
+      "xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx",
+      "dev_01-a"
+    ]
+  },
+  "drive_ids": {
+    "invalid": [
+      "01938A5E-7c3b-7d4e-8f12-3456789abcde",
+      "01938a5e-7c3b-4d4e-8f12-3456789abcde",
+      "01938a5e-7c3b-7d4e-cf12-3456789abcde",
+      "01938a5e7c3b7d4e8f123456789abcde"
+    ],
+    "valid": [
+      "01938a5e-7c3b-7d4e-8f12-3456789abcde"
+    ]
+  }
+}

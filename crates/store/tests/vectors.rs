@@ -597,6 +597,81 @@ async fn hybrid_search_keeps_to_the_scope_for_words_too() {
 }
 
 #[tokio::test]
+async fn a_folder_search_scores_only_its_own_files_and_can_leave_out_nested_ones() {
+	let mut f = Fixture::new().await;
+	f.observe(&[
+		("Work/plan.md", 10),
+		("Work/Inner/draft.md", 11),
+		("Workbench/notes.md", 12),
+		("Home/list.md", 13),
+	])
+	.await;
+	let (text, vectors) = f.indexes().await;
+	read_texts(
+		&text,
+		&[
+			("Work/plan.md", "budget for the plan"),
+			("Work/Inner/draft.md", "budget draft"),
+			("Workbench/notes.md", "budget notes"),
+			("Home/list.md", "budget list"),
+		],
+	)
+	.await;
+	embed_pass(&vectors, &whole()).await;
+
+	let search = |not_under: Vec<String>| HybridSearch {
+		query: "budget".into(),
+		vector: embed("budget"),
+		under: "Work".into(),
+		not_under,
+		scope: whole(),
+		limit: 10,
+		snippet_tokens: 8,
+		..Default::default()
+	};
+	let paths = |hits: Vec<sd_store::HybridHit>| {
+		let mut paths: Vec<String> = hits.into_iter().map(|h| h.external_id).collect();
+		paths.sort();
+		paths
+	};
+	assert_eq!(
+		paths(
+			hybrid_search(&text, &vectors, &search(vec![]))
+				.await
+				.unwrap()
+		),
+		["Work/Inner/draft.md", "Work/plan.md"],
+		"a sibling folder sharing the name's prefix is not under it"
+	);
+	assert_eq!(
+		paths(
+			hybrid_search(&text, &vectors, &search(vec!["Work/Inner".into()]))
+				.await
+				.unwrap()
+		),
+		["Work/plan.md"]
+	);
+
+	let candidates = |under: &str, not_under: Vec<String>| {
+		let search = VectorSearch {
+			vector: embed("budget"),
+			under: under.into(),
+			not_under,
+			scope: whole(),
+			limit: 10,
+			..Default::default()
+		};
+		let vectors = &vectors;
+		async move { vectors.candidate_count(&search).await.unwrap() }
+	};
+	let everything = candidates("", vec![]).await;
+	assert_eq!(everything, 4, "one chunk per file");
+	assert_eq!(candidates("Work", vec![]).await, 2);
+	assert_eq!(candidates("Work", vec!["Work/Inner".into()]).await, 1);
+	assert_eq!(candidates("Work/Inner", vec![]).await, 1);
+}
+
+#[tokio::test]
 async fn a_rewritten_description_is_embedded_again_though_its_row_ids_are_reused() {
 	let mut f = Fixture::new().await;
 	let uuids = f.observe(&[("photos/pier.jpg", 30)]).await;

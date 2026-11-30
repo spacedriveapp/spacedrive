@@ -37,7 +37,11 @@ use crate::error::{Error, Result};
 /// 4. `space.versioning`, off for every space that predates it.
 /// 5. `space.authority_epoch`, the count of hand-overs a space has been
 ///    through, 0 for every space that predates it.
-pub const SCHEMA_VERSION: i64 = 6;
+/// 6. `space.retention_days`, how long a space keeps its changes and
+///    versions, 30 for every space that predates it.
+/// 7. `space_provenance`, where each file copied into a space from outside
+///    came from, empty for every store that predates it.
+pub const SCHEMA_VERSION: i64 = 7;
 
 /// The version a store carries. `0` for a store written before versions
 /// existed.
@@ -90,6 +94,7 @@ async fn apply(pool: &SqlitePool, next: i64) -> Result<()> {
 		4 => spaces_say_whether_they_keep_versions(pool).await,
 		5 => spaces_carry_an_authority_epoch(pool).await,
 		6 => spaces_keep_history_for_a_set_time(pool).await,
+		7 => spaces_record_where_copies_came_from(pool).await,
 		_ => Err(Error::Other(format!(
 			"no migration defined for schema version {next}"
 		))),
@@ -178,6 +183,21 @@ async fn spaces_keep_history_for_a_set_time(pool: &SqlitePool) -> Result<()> {
 	let mut tx = conn.begin().await?;
 	add_space_columns(&mut tx).await?;
 	sqlx::query("PRAGMA user_version = 6")
+		.execute(&mut *tx)
+		.await?;
+	tx.commit().await?;
+	Ok(())
+}
+
+/// Migration 7: `space_provenance`. A replica of an owner below 7 has no
+/// table, and its readers treat that as no copies recorded.
+async fn spaces_record_where_copies_came_from(pool: &SqlitePool) -> Result<()> {
+	let mut conn = pool.acquire().await?;
+	let mut tx = conn.begin().await?;
+	for sql in crate::provenance::PROVENANCE_SCHEMA {
+		sqlx::query(sql).execute(&mut *tx).await?;
+	}
+	sqlx::query("PRAGMA user_version = 7")
 		.execute(&mut *tx)
 		.await?;
 	tx.commit().await?;

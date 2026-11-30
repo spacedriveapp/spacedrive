@@ -49,11 +49,23 @@ On the machine that mounts:
 
 ```bash
 mkdir -p ~/site
-SD_GRANT_TOKEN=sdg_... sd mount http://127.0.0.1:7765 ~/site
+(umask 077; set -C; rm -f ~/.sd-token; printf '%s' 'sdg_...' > ~/.sd-token)
+sd mount http://127.0.0.1:7765 --token-file ~/.sd-token ~/site
 ```
 
-`--token sdg_...` works too, but a token in the command line is visible to
-other users in the process list, so prefer the environment variable.
+No argument takes the token itself, because other users can read a
+process's arguments and your shell keeps them in history. The token comes
+from one of these, in order:
+
+- `--token-file <path>`: a file only you can read. The example removes any
+  old file first, because `umask` sets the mode of a new file only. On Linux and macOS,
+  `sd mount` refuses a file that its group or other users can read or write,
+  and tells you to run `chmod 600` on it.
+- `--token-file -`: standard input, for a token piped from a password manager
+  or a secret store.
+- `SD_GRANT_TOKEN`: the environment, when no file is given. Only your own
+  user can read a process's environment, but a token set with `export` stays
+  in that shell and every program it starts.
 
 The command runs in the foreground. Press Ctrl-C, or send SIGTERM, to unmount.
 On Linux, if something still has a file open, the mount is detached and ends

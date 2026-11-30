@@ -1,5 +1,10 @@
 import {Check, Copy, Robot, Warning} from '@phosphor-icons/react';
-import type {CreateGrantOutput, GrantCap, GrantInfo} from '@sd/ts-client';
+import type {
+	CreateGrantOutput,
+	GrantCap,
+	GrantInfo,
+	GrantSetupOutput
+} from '@sd/ts-client';
 import {
 	Button,
 	Dialog,
@@ -19,7 +24,12 @@ import {
 	useLibraryMutation,
 	useLibraryQuery
 } from '../../contexts/SpacedriveContext';
-import {agentSetupSnippets, type AgentSetupSnippet} from './agentSetup';
+import {
+	agentSetupSnippets,
+	mountSnippet,
+	protectedSummary,
+	type AgentSetupSnippet
+} from './agentSetup';
 
 const MINUTE = 60;
 const HOUR = 60 * MINUTE;
@@ -42,7 +52,7 @@ const ACCESS: {cap: GrantCap; label: string; hint: string}[] = [
 	{
 		cap: 'read_write',
 		label: 'Read and write',
-		hint: 'Also write, move and delete. Every change can be undone. AGENTS.md, CLAUDE.md, SKILL.md and .git stay protected.'
+		hint: 'Also write, move and delete. Every change can be undone.'
 	}
 ];
 
@@ -79,6 +89,12 @@ function GiveToAgentDialog(props: GiveToAgentDialogProps) {
 	const [minted, setMinted] = useState<CreateGrantOutput | null>(null);
 
 	const setup = useCoreQuery({type: 'grants.setup', input: {}});
+	const protectedText = setup.data
+		? protectedSummary(
+				setup.data.protected.names,
+				setup.data.protected.patterns
+			)
+		: null;
 	const grants = useLibraryQuery({
 		type: 'grants.list',
 		input: {include_inactive: false}
@@ -123,8 +139,8 @@ function GiveToAgentDialog(props: GiveToAgentDialogProps) {
 					<SetupPanel
 						grant={minted.grant}
 						token={minted.token}
-						url={setup.data?.mcp_url}
-						skill={setup.data?.skill}
+						name={props.name}
+						setup={setup.data}
 					/>
 				) : (
 					<>
@@ -145,6 +161,9 @@ function GiveToAgentDialog(props: GiveToAgentDialogProps) {
 									</div>
 									<div className="text-ink-dull mt-0.5 text-[11px] leading-snug">
 										{option.hint}
+										{option.cap === 'read_write' &&
+											protectedText &&
+											` ${protectedText}`}
 									</div>
 								</button>
 							))}
@@ -201,22 +220,37 @@ function GiveToAgentDialog(props: GiveToAgentDialogProps) {
 function SetupPanel(props: {
 	grant: GrantInfo;
 	token: string;
-	url?: string;
-	skill?: string;
+	name: string;
+	setup?: GrantSetupOutput;
 }) {
+	const {setup, token, name} = props;
+	const writableGrant = props.grant.caps === 'read_write';
 	const snippets = useMemo(
-		() => (props.url ? agentSetupSnippets(props.url, props.token) : []),
-		[props.url, props.token]
+		() =>
+			setup
+				? [
+						...agentSetupSnippets(setup.mcp_url, token),
+						mountSnippet({
+							url: setup.mount_url,
+							token,
+							name,
+							writableGrant,
+							loopbackOnly: setup.loopback_only,
+							mountWrites: setup.mount_writes
+						})
+					]
+				: [],
+		[setup, token, name, writableGrant]
 	);
 	const tabs: AgentSetupSnippet[] = [
 		...snippets,
-		...(props.skill
+		...(setup?.skill
 			? [
 					{
 						id: 'skill',
 						label: 'Skill',
 						hint: "What the agent's get_skill tool returns. Paste it into a skill file or a prompt.",
-						text: props.skill
+						text: setup.skill
 					}
 				]
 			: [])
@@ -260,15 +294,35 @@ function SetupPanel(props: {
 					<div className="text-ink-dull text-[11px]">
 						{current.hint}
 					</div>
+					{current.shell && current.shellFirst && (
+						<>
+							<div className="text-ink-dull text-[11px]">
+								{current.shellHint}
+							</div>
+							<CodeBlock text={current.shell} />
+							<div className="text-ink-dull pt-1 text-[11px]">
+								Then mount:
+							</div>
+						</>
+					)}
 					<CodeBlock text={current.text} />
-					{current.shell && (
+					{current.shell && !current.shellFirst && (
 						<>
 							<div className="text-ink-dull pt-1 text-[11px]">
-								Then, in the shell that starts the agent. Keep
-								this line out of files you commit.
+								{current.shellHint ??
+									'Then, in the shell that starts the agent. Keep this line out of files you commit.'}
 							</div>
 							<CodeBlock text={current.shell} />
 						</>
+					)}
+					{current.warning && (
+						<div className="text-ink-dull flex items-start gap-1.5 pt-1 text-[11px]">
+							<Warning
+								size={12}
+								className="text-status-warning mt-0.5 shrink-0"
+							/>
+							<span>{current.warning}</span>
+						</div>
 					)}
 				</div>
 			)}

@@ -117,6 +117,12 @@ store there.
 ```
 
 - `scope` is a directory or file under a source tracked on this device.
+- `space` is the id of a space in the library, in place of `scope`. The
+  search runs from the space's root, and only files inside it are matched.
+  A space with content indexing off, or whose source is not on this device,
+  is refused by name.
+- `exclude_nested` leaves out spaces whose roots sit below the searched
+  folder. It is off by default.
 - `query` matches whole words, and every word must appear. Text in double
   quotes is a phrase, and a word ending in `*` matches as a prefix. No other
   syntax is interpreted.
@@ -124,7 +130,8 @@ store there.
 - `max_results` defaults to 20 and is at most 200. Pass a response's
   `next_cursor` back as `cursor` for the next page.
 
-Each hit has a `path` relative to the scope, its `kind`, a BM25 `score`
+Each hit has a `path` relative to the scope, or to the space's root with the
+space's id in `space`, its `kind`, a BM25 `score`
 (larger is better), and a `snippet` as a list of fragments, each marked
 `matched` or not. A `transcript` hit also has a `time` with `start_seconds`
 and `end_seconds`: the stretch of the recording where the words were said.
@@ -135,6 +142,7 @@ From the CLI:
 ```bash
 sd-cli search content 'quarterly report' ~/Documents --kind pdf --kind docx
 sd-cli search content 'tokio::spawn' ~/Code/project --kind code
+sd-cli search content budget --space 0193f0c2-5b1e-7c4a-9d3e-2f6a8b1c4d5e --exclude-nested
 ```
 
 ## From an agent
