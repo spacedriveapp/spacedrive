@@ -222,15 +222,45 @@ impl Progress {
 	}
 }
 
-/// Wraps an entry's store to count bytes that are not durable yet.
+/// Lets an entry be stopped without leaving a head commit running behind it.
+///
+/// Dropping a future does not cancel work a store already handed to the OS
+/// or the network, so each commit runs in its own task holding `lock`.
+/// Stopping sets `stopped` so no new commit begins, then waits on `lock`
+/// for the one in flight.
+#[derive(Default)]
+pub struct CommitGate {
+	stopped: AtomicBool,
+	lock: Arc<tokio::sync::Mutex<()>>,
+}
+
+impl CommitGate {
+	/// Refuses later commits and returns once none is in flight.
+	pub async fn close(&self) {
+		self.stopped.store(true, Ordering::SeqCst);
+		let _drained = self.lock.lock().await;
+	}
+}
+
+/// Wraps an entry's store to count bytes that are not durable yet and to
+/// keep head commits to one stoppable section.
 pub struct TrackingStore {
 	inner: Arc<dyn SnapshotStore>,
 	progress: Arc<Progress>,
+	gate: Arc<CommitGate>,
 }
 
 impl TrackingStore {
-	pub fn new(inner: Arc<dyn SnapshotStore>, progress: Arc<Progress>) -> Self {
-		Self { inner, progress }
+	pub fn new(
+		inner: Arc<dyn SnapshotStore>,
+		progress: Arc<Progress>,
+		gate: Arc<CommitGate>,
+	) -> Self {
+		Self {
+			inner,
+			progress,
+			gate,
+		}
 	}
 }
 
@@ -287,7 +317,19 @@ impl SnapshotStore for TrackingStore {
 		expect: HeadExpect,
 		new: NewHead,
 	) -> Result<HeadRef, StoreError> {
-		self.inner.commit_head(entry, expect, new).await
+		let guard = self.gate.lock.clone().lock_owned().await;
+		if self.gate.stopped.load(Ordering::SeqCst) {
+			return Err(StoreError::Unsupported("the entry was unregistered".into()));
+		}
+		let inner = self.inner.clone();
+		let commit = tokio::spawn(async move {
+			let result = inner.commit_head(entry, expect, new).await;
+			drop(guard);
+			result
+		});
+		commit
+			.await
+			.unwrap_or_else(|e| Err(StoreError::Io(format!("head commit task: {e}"))))
 	}
 
 	async fn barrier(&self) -> Result<(), StoreError> {

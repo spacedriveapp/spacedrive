@@ -21,7 +21,7 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use super::{
-	capturer::{CaptureJob, Capturer, Located, Outcome, Progress, TrackingStore},
+	capturer::{CaptureJob, Capturer, CommitGate, Located, Outcome, Progress, TrackingStore},
 	dirty::{EventFilter, HeadMove, HeadSeen},
 	epoch::EpochSource,
 	status::{
@@ -86,6 +86,7 @@ pub(crate) struct Entry {
 	pub events: broadcast::Sender<SnapshotEvent>,
 	pub status: Arc<Mutex<EntryStatus>>,
 	pub progress: Arc<Progress>,
+	pub gate: Arc<CommitGate>,
 	pub filter: Arc<RwLock<EventFilter>>,
 	pub head_seen: Option<HeadSeen>,
 	pub prior: PriorState,
@@ -130,6 +131,7 @@ impl Entry {
 		poll: bool,
 	) -> Self {
 		let progress = Arc::new(Progress::default());
+		let gate = Arc::new(CommitGate::default());
 		let mut status = EntryStatus::new();
 		status.dirty = true;
 		status.state = EntryState::Dirty { since: now_wall() };
@@ -146,7 +148,7 @@ impl Entry {
 			holder,
 			actor,
 			epoch,
-			store: TrackingStore::new(store, progress.clone()),
+			store: TrackingStore::new(store, progress.clone(), gate.clone()),
 			located,
 			capturer,
 			config,
@@ -154,6 +156,7 @@ impl Entry {
 			events,
 			status: Arc::new(Mutex::new(status)),
 			progress,
+			gate,
 			filter,
 			head_seen,
 			prior: PriorState::default(),

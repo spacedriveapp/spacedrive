@@ -18,7 +18,7 @@ use tracing::{debug, info, warn};
 use uuid::Uuid;
 
 use super::{
-	capturer::{Capturer, GitCapturer, Located, Progress},
+	capturer::{Capturer, CommitGate, GitCapturer, Located, Progress},
 	dirty::{EventFilter, Signal},
 	entry::{Command, Entry},
 	power::{PowerEvent, PowerEvents, SystemPower},
@@ -36,17 +36,20 @@ struct Handle {
 	progress: Arc<Progress>,
 	filter: Arc<RwLock<EventFilter>>,
 	watched: Vec<PathBuf>,
+	gate: Arc<CommitGate>,
 	task: tokio::task::JoinHandle<()>,
 }
 
 impl Handle {
 	/// Stops the entry's task and waits until it is gone, so no capture of
 	/// it can commit after this returns. A capture in progress is dropped;
-	/// its uploaded objects stay unreferenced and the head does not move.
+	/// its uploaded objects stay unreferenced. A head commit already sent to
+	/// the store is let finish first.
 	async fn stop(self) {
 		drop(self.tx);
 		self.task.abort();
 		let _ = self.task.await;
+		self.gate.close().await;
 	}
 }
 
@@ -157,7 +160,9 @@ impl SnapshotScheduler {
 		let (tx, rx) = mpsc::unbounded_channel();
 		let status = entry.status.clone();
 		let progress = entry.progress.clone();
+		let gate = entry.gate.clone();
 		let handle = Handle {
+			gate,
 			tx,
 			status,
 			progress,

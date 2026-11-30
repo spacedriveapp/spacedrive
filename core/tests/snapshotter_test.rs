@@ -55,6 +55,8 @@ struct TestStore {
 	barrier_gate: Option<Arc<Semaphore>>,
 	refuse_commit: Mutex<Option<StoreError>>,
 	barriers: AtomicUsize,
+	commit_gate: Option<Arc<Semaphore>>,
+	commits_entered: AtomicUsize,
 }
 
 impl TestStore {
@@ -69,6 +71,8 @@ impl TestStore {
 			barrier_gate,
 			refuse_commit: Mutex::new(None),
 			barriers: AtomicUsize::new(0),
+			commit_gate: None,
+			commits_entered: AtomicUsize::new(0),
 		}
 	}
 
@@ -130,6 +134,10 @@ impl SnapshotStore for TestStore {
 		self.check()?;
 		if let Some(error) = self.refuse_commit.lock().unwrap().clone() {
 			return Err(error);
+		}
+		self.commits_entered.fetch_add(1, Ordering::SeqCst);
+		if let Some(gate) = &self.commit_gate {
+			gate.acquire().await.unwrap().forget();
 		}
 		self.inner.commit_head(entry, expect, new).await
 	}
@@ -1071,6 +1079,50 @@ async fn unregistering_stops_a_running_capture_before_returning() {
 		.await
 		.unwrap();
 	assert_eq!(receipt.seq, 2);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unregistering_waits_for_a_head_commit_already_sent() {
+	let gate = Arc::new(Semaphore::new(1));
+	let mut store = TestStore::with(MemStore::new(), None);
+	store.commit_gate = Some(gate.clone());
+	let h = Harness::with_store(Arc::new(store)).await;
+	h.capturer.edit();
+	h.scheduler.force(h.id, Trigger::Manual).await.unwrap();
+	while h.store.commits_entered.load(Ordering::SeqCst) < 2 {
+		sleep(Duration::from_millis(10)).await;
+	}
+	let scheduler = h.scheduler.clone();
+	let id = h.id;
+	let unregister = tokio::spawn(async move { scheduler.unregister(id, false).await });
+	sleep(secs(10)).await;
+	assert!(
+		!unregister.is_finished(),
+		"the commit in flight is drained first"
+	);
+	gate.add_permits(1);
+	unregister.await.unwrap().unwrap();
+	let head = h
+		.store
+		.inner
+		.read_head(EntryKey(h.id))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(head.seq, 2, "the commit landed before unregister returned");
+
+	gate.add_permits(100);
+	h.capturer.edit();
+	h.scheduler
+		.register(spec(h.id, h.store.clone()))
+		.await
+		.unwrap();
+	let receipt = h
+		.scheduler
+		.flush(h.id, FlushOptions::default())
+		.await
+		.unwrap();
+	assert_eq!(receipt.seq, 3);
 }
 
 #[tokio::test(start_paused = true)]
