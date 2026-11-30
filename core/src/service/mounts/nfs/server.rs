@@ -394,6 +394,15 @@ impl NfsAdapter {
 		Some((litter, litter.stat(path).await?))
 	}
 
+	/// Succeeds only when the backend answers that `path` does not exist.
+	async fn node_lacks(&self, path: &Path) -> Result<(), nfsstat3> {
+		match self.inner.fs.stat(path).await {
+			Err(MountError::NotFound) => Ok(()),
+			Ok(_) => Err(nfsstat3::NFS3ERR_EXIST),
+			Err(err) => Err(nfs_error(&err)),
+		}
+	}
+
 	/// Attributes of `path`, from local litter first, then the backend.
 	async fn stat_path(&self, path: &Path) -> Result<NodeAttr, MountError> {
 		if let Some((_, node)) = self.local_litter(path).await {
@@ -437,6 +446,9 @@ impl NfsAdapter {
 			return Err(nfsstat3::NFS3ERR_EXIST);
 		}
 		if let Some(litter) = self.litter_for(&path) {
+			// Only a name the node answers as missing may become local; a
+			// stat that failed for another reason could hide the node's file.
+			self.node_lacks(&path).await?;
 			let node = litter
 				.create(&path, true)
 				.await
@@ -880,6 +892,13 @@ impl NFSFileSystem for NfsAdapter {
 			// copies anything else across.
 			if self.litter_for(&to).is_none() {
 				return Err(nfsstat3::NFS3ERR_XDEV);
+			}
+			// A name the node has stays the node's: moving local litter onto
+			// it would hide it, so the caller copies through instead.
+			match self.node_lacks(&to).await {
+				Ok(()) => {}
+				Err(nfsstat3::NFS3ERR_EXIST) => return Err(nfsstat3::NFS3ERR_XDEV),
+				Err(status) => return Err(status),
 			}
 			litter
 				.rename(&from, &to)

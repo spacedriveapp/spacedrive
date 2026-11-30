@@ -1302,7 +1302,10 @@ impl MountFs for WritableMemFs {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_write_verifier_changes_when_written_bytes_are_lost() {
 	let fs = Arc::new(WritableMemFs {
-		inner: MemFs::new(&[("docs/notes.md", Bytes::from_static(b"notes"))]),
+		inner: MemFs::new(&[
+			("docs/notes.md", Bytes::from_static(b"notes")),
+			("docs/._kept", Bytes::from_static(b"node attributes")),
+		]),
 		lost: AtomicU64::new(0),
 	});
 	let nfs = server::serve(fs.clone()).await.unwrap();
@@ -1402,7 +1405,31 @@ async fn the_write_verifier_changes_when_written_bytes_are_lost() {
 	);
 	let listed = adapter.readdir(docs, 0, 16).await.unwrap();
 	let names: Vec<&[u8]> = listed.entries.iter().map(|entry| &entry.name[..]).collect();
-	assert_eq!(names, [&b".DS_Store"[..], b"notes.md"]);
+	assert_eq!(names, [&b".DS_Store"[..], b"._kept", b"notes.md"]);
+	// A litter name the node has stays the node's: no local file is made
+	// for it and none is moved over it.
+	assert!(matches!(
+		adapter
+			.create_exclusive(docs, &b"._kept".as_slice().into())
+			.await,
+		Err(nfsstat3::NFS3ERR_EXIST)
+	));
+	assert!(matches!(
+		adapter
+			.rename(
+				docs,
+				&b".DS_Store".as_slice().into(),
+				docs,
+				&b"._kept".as_slice().into()
+			)
+			.await,
+		Err(nfsstat3::NFS3ERR_XDEV)
+	));
+	let kept = walk(&adapter, "docs/._kept").await.unwrap();
+	assert_eq!(
+		adapter.read(kept, 0, 64).await.unwrap().0,
+		b"node attributes"
+	);
 	assert!(matches!(
 		adapter
 			.rename(
