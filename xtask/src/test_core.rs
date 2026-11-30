@@ -111,6 +111,15 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		&["--test", "volume_detection_test"],
 	),
 	core("Volume tracking test", &["--test", "volume_tracking_test"]),
+	// The backup store against its in-memory bucket. Seconds to run and no
+	// sd-core build.
+	TestSuite {
+		name: "Backup crate tests",
+		package: "sd-backup",
+		test_args: &[],
+		features: None,
+		group: Group::Integration,
+	},
 	core(
 		"Typescript bridge test",
 		&["--test", "typescript_bridge_test"],
@@ -212,6 +221,14 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"sd-core",
 		"Bucket conditional writes test",
 		&["--test", "bucket_conditional_writes_test"],
+	),
+	// The backup bucket store on the same server: the probe, both commit
+	// races, listing ages, and idempotent object writes. Skips like the
+	// suite above.
+	acceptance(
+		"sd-core",
+		"Backup bucket test",
+		&["--test", "backup_bucket_test"],
 	),
 	// Agents on a bucket source: track, grant a prefix, read, grep, and
 	// write with preconditions against the same server.

@@ -188,6 +188,9 @@ sd-utils       = { path = "../crates/utils" }
 sd-store = { path = "../crates/store" }
 indexmap = { workspace = true, features = ["serde"] }
 
+# Encrypted drive backups
+sd-backup = { path = "../crates/backup" }
+
 # Archive system - indexes external data sources (emails, notes, etc.)
 sd-archive = { path = "../crates/archive" }
 
@@ -370,8 +373,9 @@ path = "src/bin/daemon.rs"
 # on the public n0 relays.
 iroh-relay        = { version = "0.95.1", features = ["server"] }
 pretty_assertions = "1.4"
-sd-backup-format  = { path = "../crates/backup-format" }
 rcgen             = "0.14"
+# The backup suites cross-check hashes and name the objects they write.
+sd-backup-format  = { path = "../crates/backup-format" }
 # The endpoint TLS suite needs a client that trusts a test root over rustls.
 reqwest-rustls    = { package = "reqwest", version = "0.12", default-features = false, features = ["rustls-tls"] }
 tempfile          = "3.14"

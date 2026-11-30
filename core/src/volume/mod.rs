@@ -16,7 +16,7 @@ pub mod types;
 pub mod utils;
 
 pub use backend::{
-	BackendType, CloudBackend, CloudServiceType, LocalBackend, RawDirEntry, RawMetadata,
+	BackendType, CloudBackend, CloudServiceType, FlatEntry, LocalBackend, RawDirEntry, RawMetadata,
 	VolumeBackend, WriteCondition,
 };
 pub use error::VolumeError;

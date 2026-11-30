@@ -1,0 +1,9 @@
+//! # Spacedrive backup engine
+//!
+//! `sd-backup` drives encrypted backups of a drive into a store. The byte
+//! format lives in `sd-backup-format`; this crate decides where those bytes
+//! go and how concurrent writers stay out of each other's way. It does not
+//! depend on `sd-core`, so the engine can be tested against an in-memory
+//! bucket and reused by any host that can supply an object API.
+
+pub mod store;
