@@ -234,6 +234,17 @@ async fn pending_files_are_read_once_and_searchable_by_path_and_kind() {
 		..search("fox")
 	};
 	assert!(hit_paths(&index, &sibling_prefix).await.is_empty());
+	let without_deep = TextSearch {
+		under: "notes".into(),
+		not_under: vec!["notes/deep".into()],
+		..search("fox")
+	};
+	assert_eq!(hit_paths(&index, &without_deep).await, ["notes/a.md"]);
+	let without_prefix_twin = TextSearch {
+		not_under: vec!["notes/dee".into()],
+		..search("fox")
+	};
+	assert_eq!(hit_paths(&index, &without_prefix_twin).await.len(), 2);
 	let markdown_only = TextSearch {
 		kinds: vec!["markdown".into()],
 		..search("fox")

@@ -151,7 +151,9 @@ impl LibraryQuery for ClipSearchQuery {
 			.ok_or(QueryError::LibraryNotFound(library_id))?;
 		let scope = local_path(&self.input.scope).map_err(QueryError::InvalidInput)?;
 		let found = ContentSearchQuery::from_input(ContentSearchInput {
-			scope: self.input.scope.clone(),
+			scope: Some(self.input.scope.clone()),
+			space: None,
+			exclude_nested: false,
 			query: self.input.query.clone(),
 			kinds: vec![TextKind::Transcript],
 			max_results: self.input.max_results,

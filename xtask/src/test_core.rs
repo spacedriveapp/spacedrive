@@ -249,6 +249,18 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		&["--test", "delete_strategy_test"],
 	),
 	acceptance("sd-core", "Search test", &["--test", "search_test"]),
+	acceptance(
+		"sd-core",
+		"Content search acceptance test",
+		&["--test", "content_search_acceptance_test"],
+	),
+	// The store's text and vector indexes: folder bounds and exclusions
+	// applied before ranking.
+	acceptance(
+		"sd-store",
+		"Store search index tests",
+		&["--test", "content_text", "--test", "vectors"],
+	),
 	// Candidate validation step 4 (docs/core/acceptance/candidate-validation.md):
 	// a killed first walk heals on a volume the volume list hides.
 	acceptance(

@@ -21,7 +21,9 @@
 //! use sd_core::{domain::addressing::SdPath, ops::search::semantic::SemanticSearchInput};
 //!
 //! let input = SemanticSearchInput {
-//! 	scope: SdPath::local("/home/me/Documents"),
+//! 	scope: Some(SdPath::local("/home/me/Documents")),
+//! 	space: None,
+//! 	exclude_nested: false,
 //! 	query: "notes about the kitchen renovation budget".into(),
 //! 	kinds: vec![],
 //! 	max_results: None,

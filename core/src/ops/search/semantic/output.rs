@@ -4,6 +4,7 @@
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use uuid::Uuid;
 
 use crate::ops::{
 	indexing::text_extract::TextKind,
@@ -15,6 +16,9 @@ use crate::ops::{
 pub struct SemanticSearchHit {
 	/// The file, relative to the scope, with `/` separators.
 	pub path: String,
+	/// The space searched, for a search that named one. `path` is then
+	/// relative to its root.
+	pub space: Option<Uuid>,
 	/// What the matching text came from.
 	pub kind: TextKind,
 	/// The fused score. Larger is better; only the order within one

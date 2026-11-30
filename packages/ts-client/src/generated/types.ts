@@ -611,6 +611,11 @@ export type ContentSearchHit = {
  */
 path: string; 
 /**
+ * The space searched, for a search that named one. `path` is then
+ * relative to its root.
+ */
+space: string | null; 
+/**
  * The extractor that read it.
  */
 kind: TextKind; 
@@ -636,13 +641,25 @@ truncated: boolean;
 time: SpokenTime | null };
 
 /**
- * Search the indexed text of the files under `scope`.
+ * Search the indexed text of the files under `scope`, or in `space`.
  */
 export type ContentSearchInput = { 
 /**
- * A directory or file under a source tracked on this device.
+ * A directory or file under a source tracked on this device. Give
+ * this or `space`.
  */
-scope: SdPath; 
+scope?: SdPath | null; 
+/**
+ * A space of the session's library, searched from its root, with hit
+ * paths relative to that root. Give this or `scope`.
+ */
+space?: string | null; 
+/**
+ * Leave out files inside spaces whose roots sit below the searched
+ * folder. They are left out of the store query, not filtered from its
+ * results.
+ */
+exclude_nested?: boolean; 
 /**
  * Words that must all appear. Text in double quotes is a phrase, and a
  * word ending in `*` matches as a prefix.
@@ -5533,6 +5550,11 @@ export type SemanticSearchHit = {
  */
 path: string; 
 /**
+ * The space searched, for a search that named one. `path` is then
+ * relative to its root.
+ */
+space: string | null; 
+/**
  * What the matching text came from.
  */
 kind: TextKind; 
@@ -5561,13 +5583,25 @@ snippet: SnippetFragment[];
 time: SpokenTime | null };
 
 /**
- * Search the files under `scope` by meaning and words.
+ * Search the files under `scope`, or in `space`, by meaning and words.
  */
 export type SemanticSearchInput = { 
 /**
- * A directory or file under a source tracked on this device.
+ * A directory or file under a source tracked on this device. Give
+ * this or `space`.
  */
-scope: SdPath; 
+scope?: SdPath | null; 
+/**
+ * A space of the session's library, searched from its root, with hit
+ * paths relative to that root. Give this or `scope`.
+ */
+space?: string | null; 
+/**
+ * Leave out files inside spaces whose roots sit below the searched
+ * folder. They are left out of the store query, not filtered from its
+ * results.
+ */
+exclude_nested?: boolean; 
 /**
  * What to find, in plain language.
  */
