@@ -173,7 +173,9 @@ authority.
    uses LFS, sparse checkout or submodules (`unsupported_git_feature`). A
    capture that sees any of these already marks itself incomplete; the named
    refusal tells the caller why.
-2. Clone the base's remote into `<target>.sd-partial` with
+2. Claim the target by creating it as an empty directory, so a second run
+   for the same target fails at once. Clone the base's remote into a
+   directory beside it named `<target>.<random>.sd-partial`, with
    `--filter=blob:none --no-checkout`. A record with no base starts from
    `git init` and its full-history bundle.
 3. Fetch the base, the bundle's prerequisites and `HEAD` by id when the clone
@@ -182,7 +184,9 @@ authority.
 4. Import the bundle, set its refs, and check out `HEAD` with one
    `read-tree`, which fetches the needed blobs in a batch. Restore the branch,
    its upstream config, or a detached `HEAD`.
-5. Write every changed file to a staged file beside its path, check its
+5. Remove deleted files, pruning directories that become empty, so a path
+   can turn from a directory into a file or back. Then write every changed
+   file to a staged file beside its path, check its
    BLAKE3 hash against the record, then rename it into place. Paths that
    leave the worktree, pass through a symlink or touch `.git` are refused.
 6. Rebuild the index on top of `HEAD`: staged edits, staged removals and every
@@ -194,10 +198,11 @@ authority.
    recorded `git status` with the result. Any difference fails the setup. A
    moved upstream changes only the `branch.ab` header and is reported as a
    note.
-9. Rename the partial directory to the target.
+9. Rename the partial directory over the empty target.
 
-Any failure, including a cancelled future, removes the partial directory and
-the spool, so a retry starts clean.
+Any failure, including a cancelled future, removes this run's partial
+directory, its spool and the empty target, so a retry starts clean. A
+directory this run did not create is never removed.
 
 Credentials come from the caller as a credential helper command or a token
 file readable only by its owner. They are passed as a `-c credential.helper`

@@ -232,17 +232,23 @@ async fn read_record(
 	Ok(record)
 }
 
-/// Removes a directory when dropped unless disarmed, so an error, a panic or
-/// a cancelled future all leave nothing behind.
+/// Removes a directory this run created when dropped unless disarmed, so an
+/// error, a panic or a cancelled future all leave nothing behind. With
+/// `whole` unset it removes the directory only while it is still empty.
 struct RemoveOnDrop {
 	path: PathBuf,
 	armed: bool,
+	whole: bool,
 }
 
 impl Drop for RemoveOnDrop {
 	fn drop(&mut self) {
 		if self.armed {
-			let _ = std::fs::remove_dir_all(&self.path);
+			let _ = if self.whole {
+				std::fs::remove_dir_all(&self.path)
+			} else {
+				std::fs::remove_dir(&self.path)
+			};
 		}
 	}
 }
@@ -296,7 +302,8 @@ async fn run(
 	preflight(record)?;
 	let started = Instant::now();
 
-	let target = &opts.target;
+	let target = &std::path::absolute(&opts.target)?;
+	let spool_dir = std::path::absolute(&opts.spool_dir)?;
 	let name = target
 		.file_name()
 		.ok_or_else(|| MaterializeError::BadTarget("target has no name".into()))?;
@@ -314,7 +321,7 @@ async fn run(
 		return Err(MaterializeError::TargetExists(target.clone()));
 	}
 	let mut partial_name = name.to_os_string();
-	partial_name.push(PARTIAL_SUFFIX);
+	partial_name.push(format!(".{}{PARTIAL_SUFFIX}", Uuid::new_v4().simple()));
 	let partial = parent.join(partial_name);
 
 	let remote = match &record.base {
@@ -339,22 +346,32 @@ async fn run(
 		check_url(url)?;
 	}
 
-	// A partial tree is only ever left by a run that crashed, so it is ours.
-	if std::fs::symlink_metadata(&partial).is_ok() {
-		std::fs::remove_dir_all(&partial)?;
+	// Claiming the target as an empty directory first makes a second run for
+	// the same target fail here instead of racing this one to the rename.
+	match std::fs::create_dir(target) {
+		Ok(()) => {}
+		Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+			return Err(MaterializeError::TargetExists(target.clone()))
+		}
+		Err(e) => return Err(e.into()),
 	}
-	std::fs::create_dir_all(&opts.spool_dir)?;
-	let spool = opts
-		.spool_dir
-		.join(format!("materialize-{}", Uuid::new_v4().simple()));
+	let mut claim_guard = RemoveOnDrop {
+		path: target.clone(),
+		armed: true,
+		whole: false,
+	};
+	std::fs::create_dir_all(&spool_dir)?;
+	let spool = spool_dir.join(format!("materialize-{}", Uuid::new_v4().simple()));
 	std::fs::create_dir(&spool)?;
 	let _spool_guard = RemoveOnDrop {
 		path: spool.clone(),
 		armed: true,
+		whole: true,
 	};
 	let mut partial_guard = RemoveOnDrop {
 		path: partial.clone(),
 		armed: true,
+		whole: true,
 	};
 
 	let mut build = Build {
@@ -384,11 +401,13 @@ async fn run(
 		);
 		return Err(MaterializeError::Verification(Box::new(report)));
 	}
-	if std::fs::symlink_metadata(target).is_ok() {
-		return Err(MaterializeError::TargetExists(target.clone()));
-	}
+	// Renaming over the empty claimed directory replaces it on unix; Windows
+	// refuses, so the claim is released just before.
+	#[cfg(windows)]
+	std::fs::remove_dir(target)?;
 	std::fs::rename(&partial, target)?;
 	partial_guard.armed = false;
+	claim_guard.armed = false;
 	report.timings.total_ms = ms(started);
 	info!(
 		target = %target.display(),
@@ -510,6 +529,9 @@ impl Build<'_> {
 						.await?;
 				}
 				self.git.run_str(&["symbolic-ref", "HEAD", name]).await?;
+				// The clone may have set tracking for a branch of the same
+				// name; only what the snapshot recorded is kept.
+				self.clear_upstream(name).await?;
 				if let Some(upstream) = upstream {
 					self.set_upstream(name, upstream).await?;
 				}
@@ -531,6 +553,7 @@ impl Build<'_> {
 				.is_some_and(|b| b.refs.iter().any(|r| r.name == default));
 			if !ours && !bundled {
 				self.git.run_str(&["update-ref", "-d", &default]).await?;
+				self.clear_upstream(&default).await?;
 			}
 		}
 		self.timings.checkout_ms = ms(phase);
@@ -552,7 +575,12 @@ impl Build<'_> {
 		let phase = Instant::now();
 		let mut notes = Vec::new();
 		let mut mismatches = self.verify(&mut notes).await?;
-		for (path, reason) in overlay::verify(&self.partial, &record.changes) {
+		let root = self.partial.clone();
+		let changes = record.changes.clone();
+		let files = tokio::task::spawn_blocking(move || overlay::verify(&root, &changes))
+			.await
+			.map_err(|e| MaterializeError::Io(e.to_string()))?;
+		for (path, reason) in files {
 			mismatches.push(Mismatch::File { path, reason });
 		}
 		self.timings.verify_ms = ms(phase);
@@ -622,6 +650,19 @@ impl Build<'_> {
 		Err(MaterializeError::BaseMissing(format!(
 			"{what} commit {oid} is not on the remote"
 		)))
+	}
+
+	async fn clear_upstream(&self, branch: &str) -> Result<(), MaterializeError> {
+		let short = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+		for key in ["remote", "merge"] {
+			self.git
+				.run_allow(
+					&os(&["config", "--unset-all", &format!("branch.{short}.{key}")]),
+					&[5],
+				)
+				.await?;
+		}
+		Ok(())
 	}
 
 	async fn set_upstream(&self, branch: &str, upstream: &str) -> Result<(), MaterializeError> {

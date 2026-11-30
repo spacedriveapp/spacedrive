@@ -170,7 +170,9 @@ pub struct Applied {
 	pub deletions: u32,
 }
 
-/// Applies every change in order. A failure stops at that change; the caller
+/// Applies every deletion, then every write. Deleting first and pruning the
+/// directories that empties lets a path change between a directory and a
+/// file in either direction. A failure stops at that change; the caller
 /// discards the whole partial tree.
 pub async fn apply(
 	store: &dyn SnapshotStore,
@@ -182,24 +184,40 @@ pub async fn apply(
 	let present = with_content(changes);
 	for change in changes {
 		check_path(&change.path)?;
-		match &change.entry {
-			None if present.contains(&change.path) => {}
-			None => {
-				let Some(dest) = prepare_parent(root, &change.path, false)? else {
-					continue;
-				};
-				if remove_existing(&dest, &change.path)? {
-					applied.deletions += 1;
-				}
-			}
-			Some(file) => {
-				let dest = prepare_parent(root, &change.path, true)?.expect("parents are created");
-				write_entry(store, entry, &change.path, file, &dest).await?;
-				applied.files += 1;
-			}
+	}
+	for change in changes.iter().filter(|c| c.entry.is_none()) {
+		if present.contains(&change.path) {
+			continue;
+		}
+		let Some(dest) = prepare_parent(root, &change.path, false)? else {
+			continue;
+		};
+		if remove_existing(&dest, &change.path)? {
+			applied.deletions += 1;
+			prune_empty_parents(root, &dest);
 		}
 	}
+	for change in changes {
+		let Some(file) = &change.entry else {
+			continue;
+		};
+		let dest = prepare_parent(root, &change.path, true)?.expect("parents are created");
+		write_entry(store, entry, &change.path, file, &dest).await?;
+		applied.files += 1;
+	}
 	Ok(applied)
+}
+
+/// Removes the directories above a deleted file that are now empty, as git
+/// does, stopping at the worktree root.
+fn prune_empty_parents(root: &Path, deleted: &Path) {
+	let mut dir = deleted.parent();
+	while let Some(d) = dir {
+		if d == root || !d.starts_with(root) || std::fs::remove_dir(d).is_err() {
+			break;
+		}
+		dir = d.parent();
+	}
 }
 
 async fn write_entry(
@@ -256,7 +274,13 @@ pub fn verify(root: &Path, changes: &[FileChange]) -> Vec<(RepoPath, String)> {
 		let path = root.join(change.path.to_path());
 		let meta = std::fs::symlink_metadata(&path);
 		match (&change.entry, meta) {
-			(None, Err(e)) if e.kind() == std::io::ErrorKind::NotFound => {}
+			(None, Err(e))
+				if matches!(
+					e.kind(),
+					std::io::ErrorKind::NotFound | std::io::ErrorKind::NotADirectory
+				) => {}
+			// A deleted file whose path is now a directory holds later changes.
+			(None, Ok(meta)) if meta.file_type().is_dir() => {}
 			(None, _) => out.push((change.path.clone(), "should be deleted".into())),
 			(Some(_), Err(e)) => out.push((change.path.clone(), format!("missing: {e}"))),
 			(Some(file), Ok(meta)) => {

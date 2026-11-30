@@ -99,16 +99,18 @@ fn assert_equivalent(source: &Path, result: &Path) {
 		);
 	}
 	assert_eq!(tree_of(result), tree_of(source), "working trees differ");
-	assert!(
-		!result
-			.with_file_name(format!(
-				"{}.sd-partial",
-				result.file_name().unwrap().to_string_lossy()
-			))
-			.exists(),
-		"the partial directory was left behind"
-	);
+	assert_no_partials(result.parent().unwrap());
 	assert_no_staged_files(result);
+}
+
+fn assert_no_partials(dir: &Path) {
+	for e in std::fs::read_dir(dir).unwrap().flatten() {
+		let name = e.file_name().to_string_lossy().into_owned();
+		assert!(
+			!name.ends_with(".sd-partial"),
+			"partial directory left: {name}"
+		);
+	}
 }
 
 fn assert_no_staged_files(dir: &Path) {
@@ -341,6 +343,60 @@ async fn linked_worktree_becomes_a_standalone_clone() {
 	assert!(target.join(".git").is_dir(), "a standalone repository");
 }
 
+#[tokio::test]
+async fn directory_and_file_swap_places() {
+	let mut fx = Fixture::new();
+	fx.write("dir/a.txt", "a\n");
+	fx.write("file", "f\n");
+	fx.commit_all("layout");
+	fx.git(&["push", "-q", "origin", "main"]);
+	std::fs::remove_dir_all(fx.path("dir")).unwrap();
+	fx.write("dir", "now a file\n");
+	std::fs::remove_file(fx.path("file")).unwrap();
+	fx.write("file/inner.txt", "now a directory\n");
+	let (_, _, target) = round_trip(&mut fx).await;
+	assert!(target.join("dir").is_file());
+	assert!(target.join("file").is_dir());
+}
+
+#[tokio::test]
+async fn branch_whose_upstream_was_removed() {
+	let mut fx = Fixture::new();
+	fx.git(&["branch", "--unset-upstream"]);
+	fx.write("README.md", "no upstream now\n");
+	let (record, _, target) = round_trip(&mut fx).await;
+	assert!(record.base.is_some());
+	assert!(git_raw(&target, &["config", "branch.main.remote"], &[])
+		.stdout
+		.is_empty());
+}
+
+#[tokio::test]
+async fn a_second_run_for_the_same_target_is_refused() {
+	let mut fx = Fixture::new();
+	fx.snapshot().await;
+	let opts = options(&fx, "contended");
+	let (a, b) = tokio::join!(materialize_fx(&fx, &opts), materialize_fx(&fx, &opts));
+	let ok = [a.is_ok(), b.is_ok()];
+	assert_eq!(ok.iter().filter(|o| **o).count(), 1, "{ok:?}");
+	assert_equivalent(&fx.work, &opts.target);
+}
+
+#[tokio::test]
+async fn unrelated_partial_looking_directories_are_left_alone() {
+	let mut fx = Fixture::new();
+	fx.snapshot().await;
+	let stray = fx.root().join("kept.sd-partial");
+	std::fs::create_dir(&stray).unwrap();
+	std::fs::write(stray.join("data"), "not ours").unwrap();
+	let opts = options(&fx, "kept");
+	materialize_fx(&fx, &opts).await.unwrap();
+	assert_eq!(
+		std::fs::read_to_string(stray.join("data")).unwrap(),
+		"not ours"
+	);
+}
+
 /// A git program that does not exist, so any command a refusal runs fails
 /// differently from the refusal itself.
 fn no_git(opts: &mut MaterializeOptions) {
@@ -356,7 +412,7 @@ async fn assert_refused_before_git(fx: &mut Fixture, want: GitFeature) {
 		other => panic!("expected {want:?} refusal, got {other:?}"),
 	}
 	assert!(!opts.target.exists());
-	assert!(!fx.root().join("refused.sd-partial").exists());
+	assert_no_partials(&fx.root());
 }
 
 #[tokio::test]
@@ -444,7 +500,7 @@ async fn unreachable_remote_leaves_nothing_and_a_retry_succeeds() {
 	let err = materialize_fx(&fx, &opts).await.unwrap_err();
 	assert!(matches!(err, MaterializeError::GitFailed { .. }), "{err:?}");
 	assert!(!opts.target.exists());
-	assert!(!fx.root().join("retry.sd-partial").exists());
+	assert_no_partials(&fx.root());
 	assert_eq!(
 		std::fs::read_dir(&opts.spool_dir).unwrap().count(),
 		0,
@@ -503,7 +559,7 @@ async fn failure_during_checkout_leaves_nothing() {
 		"{err:?}"
 	);
 	assert!(!opts.target.exists());
-	assert!(!fx.root().join("midway.sd-partial").exists());
+	assert_no_partials(&fx.root());
 }
 
 #[tokio::test]
@@ -578,7 +634,7 @@ async fn deleted_base_is_base_missing() {
 	let err = materialize_fx(&fx, &opts).await.unwrap_err();
 	assert!(matches!(err, MaterializeError::BaseMissing(_)), "{err:?}");
 	assert!(!opts.target.exists());
-	assert!(!fx.root().join("no-base.sd-partial").exists());
+	assert_no_partials(&fx.root());
 }
 
 /// A store that hands back altered bytes for one object.
