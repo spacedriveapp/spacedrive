@@ -203,7 +203,7 @@ Reachability options:
 
 ### Thin mount client
 
-`sd mount <url> --token-file <path> <dir>` is a small client in `sd-cli` with no library and no pairing. It mounts one granted space. The token comes from a file readable only by its owner, or from standard input with `--token-file -`. No command takes a token as an argument, since arguments are visible to other users through `ps` and persist in shell history.
+`sd mount <url> --token-file <path> <dir>` is a small client in `sd-cli` with no library and no pairing. It mounts one granted space. The token comes from a file readable only by its owner, or from standard input with `--token-file -`. Without a file it reads `SD_GRANT_TOKEN` from the environment. No command takes a token as an argument, since arguments are visible to other users through `ps` and persist in shell history. This part is built: `sd mount` refuses a token file its group or other users can reach.
 
 - On Linux it uses FUSE, reusing `core/src/service/mounts/fuse/` and the block cache.
 - On macOS it runs a localhost NFSv3 server and mounts it with `mount_nfs`. This needs no kernel extension. FSKit stays the long-term destination.
