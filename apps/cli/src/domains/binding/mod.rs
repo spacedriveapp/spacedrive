@@ -93,49 +93,53 @@ fn report(
 	outcome: Result<Value, Failure>,
 	human: impl Fn(&Value) -> Option<String>,
 ) -> i32 {
-	match outcome {
+	let (printed, code) = match outcome {
 		Ok(data) => {
-			if json {
+			let printed = if json {
 				print_json(
 					&json!({ "ok": true, "protocol_version": PROTOCOL_VERSION, "data": data }),
-				);
+				)
 			} else {
 				match human(&data) {
-					Some(text) => write_line(&mut std::io::stdout(), &text),
+					Some(text) => writeln!(std::io::stdout(), "{text}"),
 					None => print_json(&data),
 				}
-			}
-			0
+			};
+			(printed, 0)
 		}
 		Err(failure) => {
-			if json {
+			let printed = if json {
 				print_json(&json!({
 					"ok": false,
 					"protocol_version": PROTOCOL_VERSION,
 					"error": failure.to_json(),
-				}));
-			}
-			write_line(
-				&mut std::io::stderr(),
-				&format!("{}: {}", failure.code, failure.message),
+				}))
+			} else {
+				Ok(())
+			};
+			let _ = writeln!(std::io::stderr(), "{}: {}", failure.code, failure.message);
+			(printed, exit_code(&failure.code))
+		}
+	};
+	// The envelope is the command's result, so one that never reached stdout
+	// is a failure even when the daemon answered.
+	match printed.and_then(|()| std::io::stdout().flush()) {
+		Ok(()) => code,
+		Err(error) => {
+			let _ = writeln!(
+				std::io::stderr(),
+				"internal: cannot write the output: {error}"
 			);
-			exit_code(&failure.code)
+			if code == 0 {
+				1
+			} else {
+				code
+			}
 		}
 	}
 }
 
-fn print_json(value: &Value) {
-	match serde_json::to_string(value) {
-		Ok(text) => write_line(&mut std::io::stdout(), &text),
-		Err(error) => write_line(
-			&mut std::io::stderr(),
-			&format!("cannot print the response: {error}"),
-		),
-	}
-}
-
-/// Write one line of command output. stdout is the command's product, not a
-/// log, so it goes straight to the stream; a closed pipe ends the line quietly.
-fn write_line(stream: &mut impl Write, text: &str) {
-	let _ = writeln!(stream, "{text}");
+fn print_json(value: &Value) -> std::io::Result<()> {
+	let text = serde_json::to_string(value).map_err(std::io::Error::other)?;
+	writeln!(std::io::stdout(), "{text}")
 }
