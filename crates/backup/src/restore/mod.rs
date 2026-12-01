@@ -149,6 +149,9 @@ pub enum ReadError {
 		served: (u32, u32),
 	},
 
+	#[error("the root history from the head down to verified version {checkpoint} is unavailable at version {reached}")]
+	UnverifiedHistory { checkpoint: u32, reached: u32 },
+
 	#[error("the root history is broken at version {0}")]
 	BrokenChain(u32),
 

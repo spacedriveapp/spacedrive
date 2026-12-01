@@ -17,15 +17,15 @@ use tokio::io::AsyncWriteExt;
 
 use sd_backup_format::{
 	entropy::{random, OsEntropy},
-	ids::FileVersionId,
+	ids::{ContentHash, FileVersionId},
 	model::DirEntry,
 };
 
 use super::reader::{PinnedReader, ReaderDeps, READ_RUN};
 use super::verify::retained_history;
 use super::{
-	components, join, system_time, DriveContext, DriveReader, FileView, ReadError, VerifiedRoot,
-	WORKTREE_DIR,
+	components, join, system_time, DriveContext, DriveReader, FileView, HydratedFile, ReadError,
+	VerifiedRoot, WORKTREE_DIR,
 };
 
 /// What to do with a backed-up symlink.
@@ -154,9 +154,55 @@ pub async fn locate_file_version(
 	})
 }
 
+/// The restore target: created, or an existing empty directory. A
+/// non-empty one is refused, since a link already in it could turn a
+/// restored relative symlink into one that leaves the target.
+/// The file whose Confirmed hash is `hash`, in the pinned root first and
+/// then in each older retained root, newest first. Only the local hash
+/// index is consulted; the hash never reaches the store.
+pub async fn find_by_hash(
+	deps: &ReaderDeps,
+	reader: &Arc<PinnedReader>,
+	hash: &ContentHash,
+) -> Result<Option<HydratedFile>, ReadError> {
+	if let Some(found) = reader.open_by_hash(hash).await? {
+		return Ok(Some(found));
+	}
+	let cx: DriveContext = reader.context().clone();
+	let keyring = Arc::new(deps.keyring(&cx).await?);
+	let history = retained_history(&deps.verify(), &keyring, &cx, reader.root()).await?;
+	for (name, record) in history.into_iter().skip(1) {
+		let root = VerifiedRoot {
+			drive: cx.drive,
+			incarnation: cx.incarnation,
+			version: record.version,
+			name,
+			record,
+		};
+		let older = PinnedReader::new(deps, cx.clone(), keyring.clone(), root);
+		if let Some(found) = older.open_by_hash(hash).await? {
+			super::verify::check_author(&deps.verify(), &cx, &older.root().record).await?;
+			return Ok(Some(found));
+		}
+	}
+	Ok(None)
+}
+
 async fn prepare_target(target: &Path) -> Result<PathBuf, ReadError> {
 	match tokio::fs::symlink_metadata(target).await {
-		Ok(meta) if meta.is_dir() => {}
+		Ok(meta) if meta.is_dir() => {
+			if tokio::fs::read_dir(target)
+				.await?
+				.next_entry()
+				.await?
+				.is_some()
+			{
+				return Err(ReadError::Exists(format!(
+					"{} is not empty",
+					target.display()
+				)));
+			}
+		}
 		Ok(_) => return Err(ReadError::Exists(target.display().to_string())),
 		Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
 			tokio::fs::create_dir_all(target).await?

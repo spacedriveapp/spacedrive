@@ -9,7 +9,7 @@
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
-use sd_backup::restore::{DriveReader, PinnedReader, ReaderDeps, RootSelector};
+use sd_backup::restore::{PinnedReader, ReaderDeps, RootSelector};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
 
@@ -60,7 +60,7 @@ pub fn readers() -> Option<Arc<dyn BackupReaders>> {
 pub struct LazyBackup {
 	library: Uuid,
 	space: Uuid,
-	cell: OnceCell<Option<Arc<dyn DriveReader>>>,
+	cell: OnceCell<Option<OpenedBackup>>,
 }
 
 impl LazyBackup {
@@ -74,7 +74,7 @@ impl LazyBackup {
 
 	/// The head reader, or `None` when no backup can be opened. A failure
 	/// to open is not retried for the life of this value.
-	pub async fn get(&self) -> Option<Arc<dyn DriveReader>> {
+	pub async fn get(&self) -> Option<OpenedBackup> {
 		self.cell
 			.get_or_init(|| async {
 				let readers = readers()?;
@@ -82,7 +82,7 @@ impl LazyBackup {
 					.open(self.library, self.space, None, RootSelector::Head)
 					.await
 				{
-					Ok(opened) => opened.map(|o| o.reader as Arc<dyn DriveReader>),
+					Ok(opened) => opened,
 					Err(error) => {
 						tracing::warn!(space = %self.space, %error, "could not open the space's backup");
 						None

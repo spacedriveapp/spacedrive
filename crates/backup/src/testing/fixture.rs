@@ -182,6 +182,9 @@ pub struct DriveFixture {
 	root_tag: Option<HeadTag>,
 	list_tag: Option<HeadTag>,
 	tick: u64,
+	/// Chunks per chunk-list segment. Lower it to write a manifest whose
+	/// non-final segments are short, which readers must refuse.
+	pub segment_len: usize,
 }
 
 const EPOCH_ZERO: &str = "2026-11-24T08:00:00.000Z";
@@ -206,6 +209,7 @@ impl DriveFixture {
 			root_tag: None,
 			list_tag: None,
 			tick: 0,
+			segment_len: PAGE_ENTRIES,
 		};
 		fixture
 			.keys
@@ -377,6 +381,13 @@ impl DriveFixture {
 		file
 	}
 
+	/// Puts the file at `from` at `path` too, both entries naming one
+	/// manifest.
+	pub fn alias(&mut self, path: &str, from: &str) {
+		let node = self.tree.get(from).cloned().expect("a file to alias");
+		self.tree.insert(path.to_string(), node);
+	}
+
 	pub fn symlink(&mut self, path: &str, target: &str) {
 		self.tree
 			.insert(path.to_string(), Node::Symlink(target.to_string()));
@@ -450,11 +461,12 @@ impl DriveFixture {
 				.expect("put chunk");
 		}
 		let chunk_names: Vec<ObjectName> = refs.iter().map(|c| c.name).collect();
-		let (chunks, segments, segment_names) = if refs.len() > PAGE_ENTRIES {
+		let per_segment = self.segment_len;
+		let (chunks, segments, segment_names) = if refs.len() > per_segment {
 			let mut segments = Vec::new();
 			let mut names = Vec::new();
-			for (i, run) in refs.chunks(PAGE_ENTRIES).enumerate() {
-				let first = (i * PAGE_ENTRIES) as u64;
+			for (i, run) in refs.chunks(per_segment).enumerate() {
+				let first = (i * per_segment) as u64;
 				let list = ChunkListSegment {
 					format: SPEC_VERSION,
 					kind: sd_backup_format::model::ChunkListKind,
@@ -682,49 +694,77 @@ impl DriveFixture {
 	/// Mirrors a real directory into the working tree: files, folders and
 	/// symlinks, with their modes and modification times.
 	pub async fn import_dir(&mut self, root: &std::path::Path) {
-		let mut stack = vec![(root.to_path_buf(), String::new())];
-		while let Some((dir, rel)) = stack.pop() {
-			let mut names: Vec<_> = std::fs::read_dir(&dir)
-				.expect("read dir")
-				.map(|e| e.expect("entry").file_name().into_string().expect("utf-8"))
-				.collect();
-			names.sort();
-			if !rel.is_empty() {
-				self.mkdir(&rel);
-			}
-			for name in names {
-				let path = dir.join(&name);
-				let relative = if rel.is_empty() {
-					name.clone()
-				} else {
-					format!("{rel}/{name}")
-				};
-				let meta = std::fs::symlink_metadata(&path).expect("stat");
-				if meta.file_type().is_symlink() {
-					let target = std::fs::read_link(&path).expect("read link");
-					self.symlink(&relative, &target.to_string_lossy());
-				} else if meta.is_dir() {
-					stack.push((path, relative));
-				} else {
-					#[cfg(unix)]
-					let mode = {
-						use std::os::unix::fs::PermissionsExt;
-						meta.permissions().mode() & 0o7777
-					};
-					#[cfg(not(unix))]
-					let mode = 0o644;
-					let spec = FileSpec {
-						content: Content::Bytes(Bytes::from(std::fs::read(&path).expect("read"))),
-						mode,
-						modified_at: Some(timestamp_of(meta.modified().expect("mtime"))),
-						chunking: None,
-						lie_hash: None,
-					};
+		let root = root.to_path_buf();
+		let found = tokio::task::spawn_blocking(move || scan(&root))
+			.await
+			.expect("scan the directory");
+		for (relative, item) in found {
+			match item {
+				Scanned::Dir => self.mkdir(&relative),
+				Scanned::Link(target) => self.symlink(&relative, &target),
+				Scanned::File(spec) => {
 					self.write_spec(&relative, spec).await;
 				}
 			}
 		}
 	}
+}
+
+enum Scanned {
+	Dir,
+	Link(String),
+	File(FileSpec),
+}
+
+/// Every folder, link and file under `root`, read on a blocking thread.
+fn scan(root: &std::path::Path) -> Vec<(String, Scanned)> {
+	let mut out = Vec::new();
+	let mut stack = vec![(root.to_path_buf(), String::new())];
+	while let Some((dir, rel)) = stack.pop() {
+		let mut names: Vec<_> = std::fs::read_dir(&dir)
+			.expect("read dir")
+			.map(|e| e.expect("entry").file_name().into_string().expect("utf-8"))
+			.collect();
+		names.sort();
+		if !rel.is_empty() {
+			out.push((rel.clone(), Scanned::Dir));
+		}
+		for name in names {
+			let path = dir.join(&name);
+			let relative = if rel.is_empty() {
+				name.clone()
+			} else {
+				format!("{rel}/{name}")
+			};
+			let meta = std::fs::symlink_metadata(&path).expect("stat");
+			if meta.file_type().is_symlink() {
+				let target = std::fs::read_link(&path).expect("read link");
+				out.push((
+					relative,
+					Scanned::Link(target.to_string_lossy().into_owned()),
+				));
+			} else if meta.is_dir() {
+				stack.push((path, relative));
+			} else {
+				#[cfg(unix)]
+				let mode = {
+					use std::os::unix::fs::PermissionsExt;
+					meta.permissions().mode() & 0o7777
+				};
+				#[cfg(not(unix))]
+				let mode = 0o644;
+				let spec = FileSpec {
+					content: Content::Bytes(Bytes::from(std::fs::read(&path).expect("read"))),
+					mode,
+					modified_at: Some(timestamp_of(meta.modified().expect("mtime"))),
+					chunking: None,
+					lie_hash: None,
+				};
+				out.push((relative, Scanned::File(spec)));
+			}
+		}
+	}
+	out
 }
 
 /// Shares a fixture's store with readers.

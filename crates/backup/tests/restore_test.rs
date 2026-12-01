@@ -939,3 +939,131 @@ async fn a_large_directory_is_read_across_pages() {
 	);
 	assert_eq!(reader.list("d/16499").await.unwrap().len(), 0);
 }
+
+#[tokio::test]
+async fn a_manifest_with_short_inner_segments_is_refused() {
+	let mut env = Env::new("short-segments").await;
+	env.fixture.segment_len = 100;
+	let spec = FileSpec {
+		content: Content::Repeat {
+			block: noise(12, 64 * 1024),
+			count: 250,
+		},
+		mode: 0o644,
+		modified_at: None,
+		chunking: Some(Chunking::Fixed { size: 64 * 1024 }),
+		lie_hash: None,
+	};
+	let file = env.fixture.write_spec("odd.bin", spec).await;
+	assert_eq!(file.segments.len(), 3);
+	env.fixture.commit_root(&env.alice).await;
+	let reader = open_reader(&env.deps(), &env.cx(), RootSelector::Head)
+		.await
+		.unwrap();
+	assert!(matches!(
+		reader.stat("odd.bin").await,
+		Err(ReadError::Invalid {
+			kind: ObjectKind::FileManifest,
+			..
+		})
+	));
+}
+
+#[tokio::test]
+async fn two_entries_sharing_a_manifest_keep_their_own_paths() {
+	let mut env = Env::new("alias").await;
+	env.fixture.write("a/one.txt", "shared").await;
+	env.fixture.alias("b/two.txt", "a/one.txt");
+	env.fixture.commit_root(&env.alice).await;
+	let reader = open_reader(&env.deps(), &env.cx(), RootSelector::Head)
+		.await
+		.unwrap();
+	assert_eq!(reader.stat("a/one.txt").await.unwrap().path, "a/one.txt");
+	assert_eq!(reader.stat("b/two.txt").await.unwrap().path, "b/two.txt");
+	assert_eq!(
+		reader.read_range("b/two.txt", 0..6).await.unwrap(),
+		"shared".as_bytes()
+	);
+}
+
+#[tokio::test]
+async fn a_hidden_parent_cannot_carry_a_head_past_the_checkpoint() {
+	let mut env = Env::new("hidden-parent").await;
+	env.fixture.write("f", "1").await;
+	env.fixture.commit_root(&env.alice).await;
+	let deps = env.deps();
+	open_reader(&deps, &env.cx(), RootSelector::Head)
+		.await
+		.unwrap();
+	env.fixture.write("f", "2").await;
+	let second = env.fixture.commit_root(&env.alice).await;
+	env.fixture.write("f", "3").await;
+	env.fixture.commit_root(&env.alice).await;
+	env.tamper.hide(second.name);
+	match open_reader(&deps, &env.cx(), RootSelector::Head).await {
+		Err(ReadError::UnverifiedHistory {
+			checkpoint: 1,
+			reached: 3,
+		}) => {}
+		other => panic!("{:?}", other.map(|r| r.root().version)),
+	}
+	// A reader with no checkpoint has nothing to roll back from.
+	assert!(open_reader(&env.deps(), &env.cx(), RootSelector::Head)
+		.await
+		.is_ok());
+	env.tamper.heal();
+	assert_eq!(
+		open_reader(&deps, &env.cx(), RootSelector::Head)
+			.await
+			.unwrap()
+			.root()
+			.version,
+		Version(3)
+	);
+}
+
+#[tokio::test]
+async fn a_restore_refuses_a_target_that_is_not_empty() {
+	let mut env = Env::new("non-empty").await;
+	env.fixture.write("f", "1").await;
+	env.fixture.commit_root(&env.alice).await;
+	let deps = env.deps();
+	let reader = open_reader(&deps, &env.cx(), RootSelector::Head)
+		.await
+		.unwrap();
+	let target = tempfile::tempdir().unwrap();
+	std::fs::write(target.path().join("already"), "here").unwrap();
+	let request = DirectoryRestore {
+		path: None,
+		file_version: None,
+		target: target.path().to_path_buf(),
+	};
+	assert!(matches!(
+		restore_to_directory(&deps, &reader, &request, &RestoreOptions::default()).await,
+		Err(ReadError::Exists(_))
+	));
+}
+
+#[tokio::test]
+async fn content_only_an_older_root_holds_is_found_by_hash() {
+	let mut env = Env::new("hash-history").await;
+	let old = env.fixture.write("f", "older content").await;
+	env.fixture.commit_root(&env.alice).await;
+	env.fixture.write("f", "newer content").await;
+	env.fixture.commit_root(&env.alice).await;
+	let deps = env.deps();
+	let head = open_reader(&deps, &env.cx(), RootSelector::Head)
+		.await
+		.unwrap();
+	assert!(head
+		.open_by_hash(&old.content_hash)
+		.await
+		.unwrap()
+		.is_none());
+	let found = sd_backup::restore::materialize::find_by_hash(&deps, &head, &old.content_hash)
+		.await
+		.unwrap()
+		.unwrap();
+	found.finish().await.unwrap();
+	assert_eq!(found.view.size, "older content".len() as u64);
+}

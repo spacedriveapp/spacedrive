@@ -105,7 +105,6 @@ struct EntrySummary {
 struct OpenFile {
 	manifest: FileManifest,
 	sub: FileSubkeys,
-	view: FileView,
 	segments: Mutex<HashMap<usize, Arc<Vec<ChunkRef>>>>,
 }
 
@@ -260,11 +259,9 @@ impl PinnedReader {
 			.ok_or_else(|| ReadError::NotFound(path.to_string()))
 	}
 
-	async fn open_manifest(
-		&self,
-		name: &ObjectName,
-		reached: &Reached,
-	) -> Result<Arc<OpenFile>, ReadError> {
+	/// A decrypted, validated manifest. Cached by name, since nothing in it
+	/// depends on which entry pointed at it.
+	async fn open_manifest(&self, name: &ObjectName) -> Result<Arc<OpenFile>, ReadError> {
 		if let Some(hit) = self.files.lock().await.get(name) {
 			return Ok(hit.clone());
 		}
@@ -282,8 +279,30 @@ impl PinnedReader {
 		manifest
 			.validate()
 			.map_err(|e| ReadError::corrupt(ObjectKind::FileManifest, e))?;
-		check_entry(&manifest, &reached.entry)?;
-		let view = FileView {
+		check_segments(&manifest)?;
+		let open = Arc::new(OpenFile {
+			sub: derive_file(&file_key),
+			manifest,
+			segments: Mutex::new(HashMap::new()),
+		});
+		let mut files = self.files.lock().await;
+		if files.len() >= CACHE_ENTRIES {
+			files.clear();
+		}
+		files.insert(*name, open.clone());
+		Ok(open)
+	}
+
+	/// The view of `name` through the entry that reached it, after checking
+	/// that entry against the manifest.
+	fn view_of(
+		name: &ObjectName,
+		open: &OpenFile,
+		reached: &Reached,
+	) -> Result<FileView, ReadError> {
+		let manifest = &open.manifest;
+		check_entry(manifest, &reached.entry)?;
+		Ok(FileView {
 			file: FileRef {
 				manifest: *name,
 				version: manifest.file_version_id,
@@ -295,32 +314,21 @@ impl PinnedReader {
 			mode: reached.entry.mode,
 			content_hash: manifest.content_hash,
 			file_version_id: manifest.file_version_id,
-		};
-		let open = Arc::new(OpenFile {
-			sub: derive_file(&file_key),
-			manifest,
-			view,
-			segments: Mutex::new(HashMap::new()),
-		});
-		let mut files = self.files.lock().await;
-		if files.len() >= CACHE_ENTRIES {
-			files.clear();
-		}
-		files.insert(*name, open.clone());
-		Ok(open)
+		})
 	}
 
 	async fn reach(
 		&self,
 		manifest: ObjectName,
 		reached: Reached,
-	) -> Result<Arc<OpenFile>, ReadError> {
-		let open = self.open_manifest(&manifest, &reached).await?;
+	) -> Result<(Arc<OpenFile>, FileView), ReadError> {
+		let open = self.open_manifest(&manifest).await?;
+		let view = Self::view_of(&manifest, &open, &reached)?;
 		self.reached.lock().await.insert(manifest, reached);
-		Ok(open)
+		Ok((open, view))
 	}
 
-	async fn open_ref(&self, file: &FileRef) -> Result<Arc<OpenFile>, ReadError> {
+	async fn open_ref(&self, file: &FileRef) -> Result<(Arc<OpenFile>, String), ReadError> {
 		let reached = self
 			.reached
 			.lock()
@@ -328,13 +336,13 @@ impl PinnedReader {
 			.get(&file.manifest)
 			.cloned()
 			.ok_or(ReadError::NotInRoot)?;
-		let open = self.open_manifest(&file.manifest, &reached).await?;
+		let open = self.open_manifest(&file.manifest).await?;
 		if open.manifest.file_version_id != file.version
 			|| open.manifest.content_hash != file.content_hash
 		{
 			return Err(ReadError::NotInRoot);
 		}
-		Ok(open)
+		Ok((open, reached.path))
 	}
 
 	/// The file version `id` at `path` in the pinned root: the live file
@@ -370,8 +378,7 @@ impl PinnedReader {
 						pending: None,
 					},
 				};
-				let open = self.reach(last_file_manifest, reached).await?;
-				let mut view = open.view.clone();
+				let (open, mut view) = self.reach(last_file_manifest, reached).await?;
 				view.modified_at = open.manifest.created_at.clone();
 				Ok(Some(view))
 			}
@@ -491,7 +498,12 @@ impl PinnedReader {
 		Ok(out)
 	}
 
-	async fn read_open(&self, open: &OpenFile, range: Range<u64>) -> Result<Bytes, ReadError> {
+	async fn read_open(
+		&self,
+		open: &OpenFile,
+		path: &str,
+		range: Range<u64>,
+	) -> Result<Bytes, ReadError> {
 		let size = open.manifest.size;
 		let (start, end) = (range.start.min(size), range.end.min(size));
 		if start >= end {
@@ -499,7 +511,7 @@ impl PinnedReader {
 		}
 		let chunks = self.chunks_for(open, &(start..end)).await?;
 		if chunks.iter().any(|(_, c)| c.state == ChunkState::Pending) {
-			return Err(ReadError::Pending(open.view.path.clone()));
+			return Err(ReadError::Pending(path.to_string()));
 		}
 		let pieces: Vec<Bytes> = futures::stream::iter(chunks)
 			.map(|(offset, c)| async move {
@@ -575,6 +587,28 @@ fn find<'a>(entries: &'a [DirEntry], name: &str) -> Option<&'a DirEntry> {
 		.binary_search_by(|e| e.name().as_bytes().cmp(name.as_bytes()))
 		.ok()
 		.map(|i| &entries[i])
+}
+
+/// Every segment but the last holds exactly [`PAGE_ENTRIES`] chunks, so
+/// chunk `n` lives in segment `n / PAGE_ENTRIES`. A manifest laid out any
+/// other way is refused rather than searched.
+fn check_segments(manifest: &FileManifest) -> Result<(), ReadError> {
+	let Some(segments) = &manifest.segments else {
+		return Ok(());
+	};
+	let last = segments.len().saturating_sub(1);
+	let aligned = segments.iter().enumerate().all(|(i, s)| {
+		s.first_chunk == (i * PAGE_ENTRIES) as u64
+			&& (i == last || s.count as usize == PAGE_ENTRIES)
+	});
+	if aligned {
+		Ok(())
+	} else {
+		Err(ReadError::invalid(
+			ObjectKind::FileManifest,
+			"chunk-list segments are not full pages",
+		))
+	}
 }
 
 /// A file entry repeats fields from its manifest; a mismatch is corruption.
@@ -673,7 +707,7 @@ impl DriveReader for PinnedReader {
 						pending: Some(pending),
 					},
 				};
-				Ok(self.reach(file_manifest, reached).await?.view.clone())
+				Ok(self.reach(file_manifest, reached).await?.1)
 			}
 			_ => Err(ReadError::NotAFile(path.to_string())),
 		}
@@ -685,8 +719,8 @@ impl DriveReader for PinnedReader {
 	}
 
 	async fn read_file_range(&self, file: &FileRef, range: Range<u64>) -> Result<Bytes, ReadError> {
-		let open = self.open_ref(file).await?;
-		self.read_open(&open, range).await
+		let (open, path) = self.open_ref(file).await?;
+		self.read_open(&open, &path, range).await
 	}
 
 	async fn open_by_hash(&self, hash: &ContentHash) -> Result<Option<HydratedFile>, ReadError> {

@@ -347,8 +347,11 @@ async fn a_pruned_local_version_falls_back_to_the_backup() -> anyhow::Result<()>
 	}
 	let id = id.expect("a baseline version");
 
+	// Only an older backup root still holds the baseline content.
 	let mut backup = Backup::new("restore-fallback").await;
 	backup.fixture.write("notes.md", "kept in the backup").await;
+	backup.fixture.commit_root(&backup.alice).await;
+	backup.fixture.write("notes.md", "a later edit").await;
 	backup.fixture.commit_root(&backup.alice).await;
 	backup.attach(&project);
 

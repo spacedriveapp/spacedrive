@@ -36,8 +36,10 @@ use super::{DriveContext, ObjectKind, ReadError, RootSelector, StoreHandle, Veri
 use crate::store::{Head, StoreError};
 
 /// How many versions the head search tries above and below its starting
-/// point before it gives up.
-pub const HEAD_SEARCH_CAP: u32 = 4096;
+/// point before it gives up. A plain bucket carries no plaintext version
+/// beside the head, so a reader with no checkpoint searches up from 1; each
+/// attempt is one failed decryption of a small object.
+pub const HEAD_SEARCH_CAP: u32 = 1 << 20;
 
 /// What a root signed under one device list version may rely on.
 ///
@@ -411,9 +413,14 @@ pub async fn verify_head(
 }
 
 /// Walks a newer head down to the checkpointed version and checks the hash
-/// there, so a head on a different history is refused. A walk that meets
-/// an object retention already deleted cannot finish; it is accepted with a
-/// warning, since every root on it was still signed by a listed device.
+/// there, so a head on a different history is refused.
+///
+/// The walk fails closed: when this device holds a checkpoint for the
+/// incarnation and the walk cannot reach it, because an object on the way
+/// is gone or sealed under an epoch this device lacks, the head is refused.
+/// A store could otherwise hide one parent to slip in a head from another
+/// branch. Without a checkpoint only the head's own parent is checked, and a
+/// missing parent is accepted, since there is nothing to roll back from.
 async fn link_to_checkpoint(
 	deps: &VerifyDeps,
 	keyring: &Keyring,
@@ -421,31 +428,29 @@ async fn link_to_checkpoint(
 	head: &RootRecord,
 	held: Option<&Checkpoint>,
 ) -> Result<(), ReadError> {
+	let held = held.filter(|cp| cp.incarnation == cx.incarnation);
 	let mut child = head.clone();
 	loop {
 		let step = match parent_of(deps, keyring, cx, &child).await {
-			// A device given only newer drive key epochs cannot open the
-			// older roots, so it relies on the signed head alone.
 			Err(ReadError::MissingEpoch(epoch)) => {
-				warn!(drive = %cx.drive, epoch, "older roots use a drive key epoch this device lacks; linkage not checked");
+				if held.is_some() {
+					return Err(ReadError::MissingEpoch(epoch));
+				}
+				warn!(drive = %cx.drive, epoch, "older roots use a drive key epoch this device lacks; only the head is checked");
 				return Ok(());
 			}
 			other => other?,
 		};
 		let Some((name, parent)) = step else {
-			if child.version.0 > 1 {
-				if let Some(cp) = held {
-					warn!(
-						drive = %cx.drive,
-						reached = child.version.0,
-						checkpoint = cp.version.0,
-						"root history is past retention before the checkpoint; linkage not checked"
-					);
-				}
-			}
-			return Ok(());
+			return match held {
+				Some(cp) => Err(ReadError::UnverifiedHistory {
+					checkpoint: cp.version.0,
+					reached: child.version.0,
+				}),
+				None => Ok(()),
+			};
 		};
-		match held.filter(|cp| cp.incarnation == cx.incarnation) {
+		match held {
 			Some(cp) if parent.version == cp.version => {
 				return if name == cp.hash {
 					Ok(())
@@ -457,7 +462,6 @@ async fn link_to_checkpoint(
 				};
 			}
 			Some(_) => {}
-			// Without a checkpoint only the head's own parent is checked.
 			None => return Ok(()),
 		}
 		child = parent;

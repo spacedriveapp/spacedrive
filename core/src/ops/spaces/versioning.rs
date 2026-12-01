@@ -31,8 +31,8 @@ use chrono::Utc;
 use parking_lot::Mutex;
 use sd_backup::format::ids::{ContentHash, FileVersionId};
 use sd_backup::restore::{
-	materialize::locate_file_version, DriveReader, FileView, HydratedFile, PinnedReader, ReadError,
-	WORKTREE_DIR,
+	materialize::{find_by_hash, locate_file_version},
+	DriveReader, FileView, HydratedFile, PinnedReader, ReadError, WORKTREE_DIR,
 };
 use sd_store::{SpaceEvent, SpaceVersions, VersionRow};
 use tracing::{debug, info, warn};
@@ -691,15 +691,15 @@ pub async fn restore_content(
 }
 
 /// Reads content `hash` from the space's backup into `partial`, checked in
-/// full against the hash.
+/// full against the hash. Older retained roots are searched when the head
+/// no longer holds it.
 async fn from_backup(fallback: &LazyBackup, hash: &str, partial: &Path) -> Result<(), String> {
-	let reader = fallback
+	let opened = fallback
 		.get()
 		.await
 		.ok_or_else(|| "no backup holds it".to_string())?;
 	let hash = blake3::Hash::from_hex(hash).map_err(|_| "not a content hash".to_string())?;
-	let file = reader
-		.open_by_hash(&ContentHash(*hash.as_bytes()))
+	let file = find_by_hash(&opened.deps, &opened.reader, &ContentHash(*hash.as_bytes()))
 		.await
 		.map_err(|e| format!("the backup: {e}"))?
 		.ok_or_else(|| "the backup does not hold it either".to_string())?;
