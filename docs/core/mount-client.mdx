@@ -146,7 +146,11 @@ by you, and read back at once. The whole file is sent to the node when the
 program closes or syncs it, or after two seconds without a write. `close`
 and `fsync` wait for the node to answer, so an error reaches the program. On
 macOS the NFS server acknowledges writes as unstable, and the system's NFS
-client sends a COMMIT on `close` and `fsync`, which waits for the node.
+client sends a COMMIT on `close` and `fsync`, which waits for the node. If the
+mount drops bytes it acknowledged before they reached the node, for example
+because the node refused them for good, the server changes its write
+verifier. The NFS client then sends its uncommitted writes again, and the
+error reaches the program instead of a silent loss.
 `sd mount` sends anything still held before it exits.
 One file can be at most 64 MiB.
 
@@ -207,6 +211,27 @@ and shows the node's files; the local ones stay in the cache directory.
 Protected names such as `.env` are refused inside it too. Moving a file
 between a scratch directory and the rest of the mount fails with `EXDEV`,
 which `mv` answers by copying.
+
+### Finder files on macOS
+
+Over NFS, macOS keeps a file's extended attributes in a `._name` file beside
+it, and Finder writes a `.DS_Store` into each folder it opens. The NFS server
+keeps both on this machine in a private temporary directory, so browsing a
+mount in Finder sends nothing to the node. They list, read, rename and delete
+like other files, follow their folder when it moves, and are gone when the
+mount stops. A `.DS_Store` or `._` file the node already has is the node's,
+and the mount serves it from the node. Renaming one of the local files to an
+ordinary name fails with `EXDEV`, which `mv` answers by copying.
+
+### git and cargo
+
+`git status`, `git diff`, `git log`, `git ls-files` and `git blame` work in a
+mount. `.git` is protected, so `git add`, `git commit` and anything else that
+writes to `.git` fails at its first write and changes nothing on the node. Use
+`git status --no-optional-locks` or `GIT_OPTIONAL_LOCKS=0` so status does not
+try to refresh the index. `cargo build` works with its target directory in a
+scratch directory (`--scratch target`), and the `Cargo.lock` it writes lands
+on the node as one tracked write.
 
 ### When authority moves on
 

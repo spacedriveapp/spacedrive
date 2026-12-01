@@ -59,8 +59,9 @@ use rand::RngCore;
 use tokio::net::TcpListener;
 use tokio::sync::watch;
 use tokio::task::JoinHandle;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
 
+use super::litter::{is_litter_path, Litter};
 use crate::service::mounts::vfs::{
 	permissions, plain, MountError, MountFs, NodeAttr, NodeKind, OpenedFile,
 };
@@ -178,7 +179,17 @@ impl Ids {
 		let moved: Vec<(fileid3, PathBuf)> = self
 			.paths
 			.iter()
-			.filter_map(|(id, path)| Some((*id, to.join(path.strip_prefix(from).ok()?))))
+			.filter_map(|(id, path)| {
+				// Joining an empty rest would leave a trailing slash, which
+				// no longer names a file on a local disk.
+				let rest = path.strip_prefix(from).ok()?;
+				let moved = if rest.as_os_str().is_empty() {
+					to.to_path_buf()
+				} else {
+					to.join(rest)
+				};
+				Some((*id, moved))
+			})
 			.collect();
 		for (id, path) in moved {
 			if let Some(old) = self.paths.insert(id, path.clone()) {
@@ -223,6 +234,11 @@ struct Inner {
 	/// server handed it out.
 	handle_key: [u8; 32],
 	writable: bool,
+	/// Where Finder's litter is kept on a writable mount (see `litter`).
+	litter: Option<Litter>,
+	/// Random per server, so a restarted server never repeats a write
+	/// verifier a client holds.
+	verifier: u64,
 }
 
 /// A [`MountFs`] answering NFSv3 calls.
@@ -306,6 +322,13 @@ impl NfsAdapter {
 				started: SystemTime::now(),
 				handle_key: secret(),
 				writable: fs.writable(),
+				litter: fs.writable().then(Litter::new).and_then(|made| {
+					made.map_err(|err| {
+						warn!(%err, "no local store for Finder litter; it goes to the node");
+					})
+					.ok()
+				}),
+				verifier: u64::from_le_bytes(secret()),
 				fs,
 			}),
 		}
@@ -349,9 +372,60 @@ impl NfsAdapter {
 		self.inner.writable
 	}
 
+	/// The verifier WRITE and COMMIT replies carry. A client resends every
+	/// UNSTABLE write it has not seen committed under the same verifier, so
+	/// it changes whenever the backend drops written bytes before they were
+	/// durable, and with every new server.
+	pub(super) fn write_verifier(&self) -> [u8; 8] {
+		self.inner
+			.verifier
+			.wrapping_add(self.inner.fs.staging_lost())
+			.to_le_bytes()
+	}
+
+	/// The litter store, when `path` names litter on a writable mount.
+	fn litter_for(&self, path: &Path) -> Option<&Litter> {
+		self.inner.litter.as_ref().filter(|_| is_litter_path(path))
+	}
+
+	/// The litter file this server keeps at `path`, if any.
+	async fn local_litter(&self, path: &Path) -> Option<(&Litter, NodeAttr)> {
+		let litter = self.litter_for(path)?;
+		Some((litter, litter.stat(path).await?))
+	}
+
+	/// Succeeds only when the backend answers that `path` does not exist.
+	async fn node_lacks(&self, path: &Path) -> Result<(), nfsstat3> {
+		match self.inner.fs.stat(path).await {
+			Err(MountError::NotFound) => Ok(()),
+			Ok(_) => Err(nfsstat3::NFS3ERR_EXIST),
+			Err(err) => Err(nfs_error(&err)),
+		}
+	}
+
+	/// Attributes of `path`, from local litter first, then the backend.
+	async fn stat_path(&self, path: &Path) -> Result<NodeAttr, MountError> {
+		if let Some((_, node)) = self.local_litter(path).await {
+			return Ok(node);
+		}
+		let mut node = self.inner.fs.stat(path).await?;
+		// A directory without a time already reports now (see `attr`).
+		if let (Some(litter), Some(modified)) = (&self.inner.litter, node.modified) {
+			if node.is_dir() {
+				if let Some(changed) = litter.changed_in(path).await {
+					node.modified = Some(modified.max(changed));
+				}
+			}
+		}
+		Ok(node)
+	}
+
 	/// Make what was written to `id` durable on the backend, for COMMIT.
 	pub(super) async fn commit(&self, id: fileid3) -> Result<(), nfsstat3> {
 		let path = self.path(id)?;
+		if self.local_litter(&path).await.is_some() {
+			return Ok(());
+		}
 		self.inner
 			.fs
 			.flush(&path)
@@ -368,8 +442,19 @@ impl NfsAdapter {
 		name: &filename3,
 	) -> Result<(fileid3, fattr3), nfsstat3> {
 		let path = self.child(dir, name)?;
-		if self.inner.fs.stat(&path).await.is_ok() {
+		if self.stat_path(&path).await.is_ok() {
 			return Err(nfsstat3::NFS3ERR_EXIST);
+		}
+		if let Some(litter) = self.litter_for(&path) {
+			// Only a name the node answers as missing may become local; a
+			// stat that failed for another reason could hide the node's file.
+			self.node_lacks(&path).await?;
+			let node = litter
+				.create(&path, true)
+				.await
+				.map_err(|err| nfs_error(&err))?;
+			let id = self.id(&path);
+			return Ok((id, self.attr(id, &node)));
 		}
 		let node = self
 			.inner
@@ -481,6 +566,16 @@ impl NfsAdapter {
 			.await
 			.map_err(|err| nfs_error(&err))?;
 		children.retain(|child| plain(&child.name));
+		if let Some(litter) = &self.inner.litter {
+			for name in litter.names(&path).await {
+				if !children.iter().any(|child| child.name == name) {
+					children.push(crate::service::mounts::vfs::DirEntry {
+						name,
+						kind: NodeKind::File,
+					});
+				}
+			}
+		}
 		children.sort_by(|a, b| a.name.cmp(&b.name));
 		let entries: Arc<Vec<Listed>> = Arc::new(
 			children
@@ -608,9 +703,7 @@ impl NFSFileSystem for NfsAdapter {
 			return Err(nfsstat3::NFS3ERR_NOENT);
 		}
 		let child = dir.join(&name);
-		self.inner
-			.fs
-			.stat(&child)
+		self.stat_path(&child)
 			.await
 			.map_err(|err| nfs_error(&err))?;
 		Ok(self.id(&child))
@@ -618,7 +711,7 @@ impl NFSFileSystem for NfsAdapter {
 
 	async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
 		let path = self.path(id)?;
-		let node = match self.inner.fs.stat(&path).await {
+		let node = match self.stat_path(&path).await {
 			Ok(node) => node,
 			// A client that cannot stat the mount root reports a stale handle
 			// rather than the refusal, so the root keeps its attributes and
@@ -636,6 +729,16 @@ impl NFSFileSystem for NfsAdapter {
 			return Err(nfsstat3::NFS3ERR_ROFS);
 		}
 		let path = self.path(id)?;
+		if let Some((litter, node)) = self.local_litter(&path).await {
+			let node = match setattr.size {
+				nfsserve::nfs::set_size3::size(size) => litter
+					.truncate(&path, size)
+					.await
+					.map_err(|err| nfs_error(&err))?,
+				nfsserve::nfs::set_size3::Void => node,
+			};
+			return Ok(self.attr(id, &node));
+		}
 		if let nfsserve::nfs::set_mode3::mode(mode) = setattr.mode {
 			self.inner
 				.fs
@@ -656,6 +759,15 @@ impl NFSFileSystem for NfsAdapter {
 		offset: u64,
 		count: u32,
 	) -> Result<(Vec<u8>, bool), nfsstat3> {
+		let path = self.path(id)?;
+		if let Some((litter, _)) = self.local_litter(&path).await {
+			let (bytes, size) = litter
+				.read(&path, offset, count)
+				.await
+				.map_err(|err| nfs_error(&err))?;
+			let eof = offset + bytes.len() as u64 >= size;
+			return Ok((bytes, eof));
+		}
 		let (file, size) = self.opened(id).await?;
 		let bytes = file.read(offset, count).await.map_err(|err| {
 			debug!(%err, "nfs read failed");
@@ -670,6 +782,13 @@ impl NFSFileSystem for NfsAdapter {
 			return Err(nfsstat3::NFS3ERR_ROFS);
 		}
 		let path = self.path(id)?;
+		if let Some((litter, _)) = self.local_litter(&path).await {
+			let node = litter
+				.write(&path, offset, data)
+				.await
+				.map_err(|err| nfs_error(&err))?;
+			return Ok(self.attr(id, &node));
+		}
 		let node = self
 			.inner
 			.fs
@@ -686,6 +805,17 @@ impl NFSFileSystem for NfsAdapter {
 		attr: sattr3,
 	) -> Result<(fileid3, fattr3), nfsstat3> {
 		let path = self.child(dirid, filename)?;
+		if let Some(litter) = self.litter_for(&path) {
+			let local = litter.stat(&path).await.is_some();
+			if local || matches!(self.inner.fs.stat(&path).await, Err(MountError::NotFound)) {
+				litter
+					.create(&path, false)
+					.await
+					.map_err(|err| nfs_error(&err))?;
+				let id = self.id(&path);
+				return Ok((id, self.setattr(id, attr).await?));
+			}
+		}
 		// Only UNCHECKED creates reach here; the front answers GUARDED ones.
 		// An existing file is opened, as open(2) with O_CREAT does, instead
 		// of making a new file beside it.
@@ -734,11 +864,18 @@ impl NFSFileSystem for NfsAdapter {
 
 	async fn remove(&self, dirid: fileid3, filename: &filename3) -> Result<(), nfsstat3> {
 		let path = self.child(dirid, filename)?;
+		if let Some((litter, _)) = self.local_litter(&path).await {
+			return litter.remove(&path).await.map_err(|err| nfs_error(&err));
+		}
 		self.inner
 			.fs
 			.remove(&path)
 			.await
-			.map_err(|err| nfs_error(&err))
+			.map_err(|err| nfs_error(&err))?;
+		if let Some(litter) = &self.inner.litter {
+			litter.removed(&path).await;
+		}
+		Ok(())
 	}
 
 	async fn rename(
@@ -750,11 +887,38 @@ impl NFSFileSystem for NfsAdapter {
 	) -> Result<(), nfsstat3> {
 		let from = self.child(from_dirid, from_filename)?;
 		let to = self.child(to_dirid, to_filename)?;
-		self.inner
-			.fs
-			.rename(&from, &to)
-			.await
-			.map_err(|err| nfs_error(&err))?;
+		if let Some((litter, _)) = self.local_litter(&from).await {
+			// Litter stays local, so it can only become more litter; mv
+			// copies anything else across.
+			if self.litter_for(&to).is_none() {
+				return Err(nfsstat3::NFS3ERR_XDEV);
+			}
+			// A name the node has stays the node's: moving local litter onto
+			// it would hide it, so the caller copies through instead.
+			match self.node_lacks(&to).await {
+				Ok(()) => {}
+				Err(nfsstat3::NFS3ERR_EXIST) => return Err(nfsstat3::NFS3ERR_XDEV),
+				Err(status) => return Err(status),
+			}
+			litter
+				.rename(&from, &to)
+				.await
+				.map_err(|err| nfs_error(&err))?;
+		} else {
+			self.inner
+				.fs
+				.rename(&from, &to)
+				.await
+				.map_err(|err| nfs_error(&err))?;
+			if let Some(litter) = &self.inner.litter {
+				litter.moved(&from, &to).await;
+				// The node's file now has the name, and must not sit behind
+				// a local one.
+				if self.litter_for(&to).is_some() {
+					let _ = litter.remove(&to).await;
+				}
+			}
+		}
 		if let Ok(mut ids) = self.inner.ids.lock() {
 			ids.moved(&from, &to);
 		}
@@ -772,8 +936,7 @@ impl NFSFileSystem for NfsAdapter {
 		let dir = self.path(dirid)?;
 		let page = &entries[start..end];
 		let paths: Vec<PathBuf> = page.iter().map(|entry| dir.join(&entry.name)).collect();
-		let stats =
-			futures::future::join_all(paths.iter().map(|path| self.inner.fs.stat(path))).await;
+		let stats = futures::future::join_all(paths.iter().map(|path| self.stat_path(path))).await;
 		let mut result = ReadDirResult {
 			entries: Vec::with_capacity(page.len()),
 			end: end == entries.len(),
@@ -1099,5 +1262,18 @@ mod tests {
 		assert_eq!(ids.path(a), Some(PathBuf::from("docs/a.txt")));
 		assert_eq!(ids.id(Path::new("")), ROOT);
 		assert!(a > ROOT);
+	}
+
+	#[test]
+	fn a_renamed_file_keeps_its_id_under_the_new_name() {
+		let mut ids = Ids::new();
+		let file = ids.id(Path::new("target/main.o.tmp"));
+		let inner = ids.id(Path::new("drafts/a.md"));
+		ids.moved(Path::new("target/main.o.tmp"), Path::new("target/main.o"));
+		ids.moved(Path::new("drafts"), Path::new("final"));
+		let renamed = ids.path(file).unwrap();
+		assert_eq!(renamed.as_os_str(), "target/main.o", "no trailing slash");
+		assert_eq!(ids.path(inner).unwrap().as_os_str(), "final/a.md");
+		assert_eq!(ids.id(Path::new("target/main.o")), file);
 	}
 }

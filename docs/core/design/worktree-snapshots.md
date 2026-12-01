@@ -1,9 +1,9 @@
 # Worktree snapshots
 
 Status: capture and the store interface are built (`core/src/ops/worktree_snapshot/`),
-and so is materializing a snapshot into a new directory
-(`core/src/ops/worktree_handoff/`). Scheduling, the wire op and CLI for
-materializing, and a production store are not.
+and so are the scheduler (`snapshot-scheduler.md`) and materializing a
+snapshot into a new directory (`core/src/ops/worktree_handoff/`). The wire op
+and CLI for materializing, and a production store, are not.
 
 ## What a snapshot is
 
@@ -212,8 +212,6 @@ environment. Remote URLs that carry a password are refused.
 
 ## Not covered yet
 
-- When to capture: a scheduler with debounce, a maximum interval and forced
-  captures on commit, sleep and handoff.
 - Restoring into an existing worktree, and the wire op and CLI for
   materializing.
 - A production store.

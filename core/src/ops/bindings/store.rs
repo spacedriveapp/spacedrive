@@ -3,7 +3,9 @@
 use sea_orm::{ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter, QueryOrder};
 use uuid::Uuid;
 
-use super::{entry_id, paths, Backup, BindingState, EntryInfo, EntryState, GitPolicy, ACTIVE};
+use super::{
+	entry_id, paths, Backup, BindingEntryState, BindingState, EntryInfo, GitPolicy, ACTIVE,
+};
 use crate::{
 	context::CoreContext,
 	infra::db::entities::{binding, binding_entry},
@@ -125,14 +127,14 @@ pub async fn info(context: &CoreContext, entry: &binding_entry::Model) -> EntryI
 		.find(|source| source.id == entry.source_id)
 		.is_none_or(|source| source.attached);
 	let state = if !attached {
-		EntryState::Pending
+		BindingEntryState::Pending
 	} else if tokio::fs::metadata(&entry.path)
 		.await
 		.is_ok_and(|metadata| metadata.is_dir())
 	{
-		EntryState::Active
+		BindingEntryState::Active
 	} else {
-		EntryState::Unavailable
+		BindingEntryState::Unavailable
 	};
 	EntryInfo {
 		id: entry_id(entry.uuid),

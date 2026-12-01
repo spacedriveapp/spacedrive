@@ -17,6 +17,7 @@ pub mod mounts;
 pub mod network;
 pub mod session;
 pub mod sidecars;
+pub mod snapshotter;
 pub mod statistics_listener;
 pub mod sync;
 pub mod thumbs;
@@ -146,6 +147,7 @@ impl Services {
 	pub async fn stop_all(&self) -> Result<()> {
 		info!("Stopping all background services");
 
+		self.context.snapshotter.shutdown().await;
 		self.fs_watcher.stop().await?;
 
 		// Stop volume monitor if initialized

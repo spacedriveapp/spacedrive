@@ -203,7 +203,7 @@ impl EntrySpec {
 /// Whether an entry's folder can be used right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]
-pub enum EntryState {
+pub enum BindingEntryState {
 	Active,
 	/// Its source is known but not attached on this device.
 	Pending,
@@ -220,7 +220,7 @@ pub struct EntryInfo {
 	pub entry_ref: Option<String>,
 	/// The canonical path the entry was declared at.
 	pub path: String,
-	pub state: EntryState,
+	pub state: BindingEntryState,
 	pub mode: RootMode,
 	pub backup: Backup,
 	pub handoff: bool,
