@@ -397,7 +397,7 @@ export type BindingAuthority = { device: string };
  */
 export type BindingBackend = { 
 /**
- * `local` today.
+ * `local`, and `drive` when entries are snapshotted into a backup drive.
  */
 kind: string; reachable: boolean };
 
@@ -585,6 +585,40 @@ ignored_fields: string[] };
  * The last snapshot of a binding.
  */
 export type BindingSnapshot = { at: string; seq: number };
+
+/**
+ * One entry's durable snapshot.
+ */
+export type BindingSnapshotEntry = { 
+/**
+ * `ent_` and a uuid.
+ */
+entry: string; seq: number; 
+/**
+ * The store's head token for the snapshot, which changes whenever a
+ * new snapshot is committed.
+ */
+manifest_etag: string; 
+/**
+ * The worktree matched the previous snapshot, so nothing new was taken.
+ */
+unchanged: boolean; 
+/**
+ * Whether the snapshot holds everything a restore needs.
+ */
+complete: boolean };
+
+export type BindingSnapshotInput = { binding: string };
+
+export type BindingSnapshotOutput = { binding: string; epoch: number; entries: BindingSnapshotEntry[]; 
+/**
+ * Active entries that are not snapshotted on this device.
+ */
+entries_skipped: string[]; 
+/**
+ * Request fields this daemon does not know and ignored.
+ */
+ignored_fields: string[] };
 
 /**
  * Whether a binding still holds its entries.
@@ -8789,6 +8823,7 @@ export type LibraryAction =
   |  { type: 'backup.run'; input: BackupRunInput; output: BackupRunOutput }
   |  { type: 'bindings.declare'; input: BindingDeclareInput; output: BindingDeclareOutput }
   |  { type: 'bindings.release'; input: BindingReleaseInput; output: BindingReleaseOutput }
+  |  { type: 'bindings.snapshot'; input: BindingSnapshotInput; output: BindingSnapshotOutput }
   |  { type: 'clients.prompts.decide'; input: DecidePromptInput; output: Prompt }
   |  { type: 'clients.register'; input: RegisterClientInput; output: RegisterClientOutput }
   |  { type: 'clients.revoke'; input: RevokeClientInput; output: RevokeClientOutput }
@@ -9069,6 +9104,7 @@ export const WIRE_METHODS = {
     'backup.run': 'action:backup.run.input',
     'bindings.declare': 'action:bindings.declare.input',
     'bindings.release': 'action:bindings.release.input',
+    'bindings.snapshot': 'action:bindings.snapshot.input',
     'clients.prompts.decide': 'action:clients.prompts.decide.input',
     'clients.register': 'action:clients.register.input',
     'clients.revoke': 'action:clients.revoke.input',

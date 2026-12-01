@@ -431,6 +431,7 @@ pub async fn declare(
 	release_spaces(library, context, &leaving).await;
 	drop(_one_declare);
 	events::reload(context, library).await;
+	crate::ops::backup::bindings::sync_in_background(context, library);
 
 	let mut entries = Vec::with_capacity(rows.len());
 	for row in &rows {
