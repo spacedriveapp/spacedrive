@@ -75,7 +75,7 @@ pub struct BackupRestoreRef {
 }
 
 impl BackupRestoreRef {
-	fn selector(&self) -> Result<RootSelector, String> {
+	pub(crate) fn selector(&self) -> Result<RootSelector, String> {
 		match (self.root_version, self.at) {
 			(Some(_), Some(_)) => Err("name a root version or a time, not both".to_string()),
 			(Some(version), None) => Ok(RootSelector::Version(Version(version))),
@@ -84,7 +84,7 @@ impl BackupRestoreRef {
 		}
 	}
 
-	fn file_version(&self) -> Result<Option<FileVersionId>, String> {
+	pub(crate) fn file_version(&self) -> Result<Option<FileVersionId>, String> {
 		self.file_version
 			.as_deref()
 			.map(|text| {
@@ -163,12 +163,9 @@ impl LibraryAction for SpaceRestoreAction {
 			(Some(version), _, _) => RestoreFrom::Version(version),
 			(None, Some(snapshot), _) => RestoreFrom::Snapshot(snapshot),
 			(None, None, Some(reference)) => {
-				let readers = backup::readers().ok_or_else(|| {
-					ActionError::InvalidInput("backups are not set up on this device".to_string())
-				})?;
 				let selector = reference.selector().map_err(ActionError::InvalidInput)?;
-				let opened = readers
-					.open(library.id(), space.id, reference.drive, selector)
+				let opened = backup::readers()
+					.open(&context, &library, space.id, reference.drive, selector)
 					.await
 					.map_err(ActionError::InvalidInput)?
 					.ok_or_else(|| {
@@ -195,7 +192,11 @@ impl LibraryAction for SpaceRestoreAction {
 		let plan = versioning::plan_in(versions.as_deref(), &from, self.input.path.as_deref())
 			.await
 			.map_err(ActionError::InvalidInput)?;
-		let fallback = backup::readers().map(|_| Arc::new(LazyBackup::new(library.id(), space.id)));
+		let fallback = Some(Arc::new(LazyBackup::new(
+			context.clone(),
+			library.clone(),
+			space.id,
+		)));
 		let person = actors::this_person(&library, &context)
 			.await
 			.map_err(ActionError::Internal)?;

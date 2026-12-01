@@ -59,12 +59,12 @@ pub use materialize::{
 pub use reader::{open_reader, PinnedReader, ReaderDeps};
 pub use verify::{
 	ChainCheckpoint, Checkpoint, FileCheckpoint, KeyringSource, MemCheckpoint, Membership,
-	MembershipSource,
+	MembershipSource, ProviderKeys,
 };
 
 /// The top-level drive directory that holds worktree snapshots. Restores of
 /// a whole space leave it out unless asked for by path.
-pub const WORKTREE_DIR: &str = ".sd-worktrees";
+pub use crate::upload::source::WORKTREE_DIR;
 
 /// Which root a reader pins.
 #[derive(Debug, Clone, PartialEq, Eq)]
