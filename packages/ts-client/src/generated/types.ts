@@ -249,6 +249,12 @@ targets_pending: number; warnings: string[] };
 
 export type ArchiveFormat = "zip" | "tar_zstd";
 
+export type AttachRequestInfo = { device_id: string; name: string; platform: string; 
+/**
+ * Compare with the fingerprint the new device shows before approving.
+ */
+fingerprint: string };
+
 /**
  * What an attribute change sets.
  */
@@ -284,6 +290,12 @@ export type AuditResult = "ok" |
  */
 "error";
 
+export type BackupApproveInput = { space_id: string; device_id: string; 
+/**
+ * The fingerprint the new device shows, as the person confirmed it.
+ */
+fingerprint: string };
+
 /**
  * Backup configuration output
  */
@@ -312,6 +324,83 @@ export type BackupCreateOutput = {
  * The drive id, which is the space id.
  */
 drive_id: string; device_id: string; root_version: number };
+
+export type BackupDevicesOutput = { 
+/**
+ * The version this device reads under, `None` while forked or before
+ * anything verified.
+ */
+version: number | null; forked: boolean; 
+/**
+ * Whether the head is a valid version. A head that is not needs a
+ * repair, which the next change makes on its own.
+ */
+head_valid: boolean; devices: ListedDevice[]; pending: AttachRequestInfo[]; 
+/**
+ * This device's fingerprint, for a new device to confirm.
+ */
+own_fingerprint: string };
+
+export type BackupFinishAttachInput = { space_id: string; 
+/**
+ * The fingerprint the approving device shows for itself.
+ */
+approver_fingerprint: string };
+
+export type BackupFinishAttachOutput = { epochs: number };
+
+export type BackupJoinInput = { space_id: string; 
+/**
+ * The bucket URL of the drive to join, as `backup.create` took it.
+ */
+target: string; 
+/**
+ * A name the approving device shows.
+ */
+name: string; platform: string };
+
+export type BackupJoinOutput = { device_id: string; 
+/**
+ * Show this so the person approving can compare it.
+ */
+fingerprint: string };
+
+export type BackupRepairInput = { space_id: string };
+
+export type BackupRepairOutput = { 
+/**
+ * The version committed, or `None` when the head was already valid.
+ */
+version: number | null; 
+/**
+ * Whether the commit was a fork recovery.
+ */
+recovered_fork: boolean; 
+/**
+ * The device a faulty head was attributed to and removed.
+ */
+removed: string | null };
+
+export type BackupRevokeInput = { space_id: string; device_id: string };
+
+export type BackupRevokeOutput = { version: number; 
+/**
+ * Revocation on a bucket is complete only once its write credentials
+ * are rotated.
+ */
+rotate_bucket_credentials: boolean; 
+/**
+ * Rotate the drive key so new objects are out of the device's reach.
+ */
+rotate_drive_key: boolean };
+
+export type BackupRotateInput = { space_id: string; 
+/**
+ * Devices that keep access, besides this one.
+ */
+keep: string[] };
+
+export type BackupRotateOutput = { epoch: number };
 
 export type BackupRunInput = { space_id: string; mode?: BackupRunMode | null };
 
@@ -1331,6 +1420,8 @@ export type DeviceDebugInfo = { uuid: string; name: string; sync_enabled: boolea
 export type DeviceFormFactor = "Desktop" | "Laptop" | "Mobile" | "Tablet" | "Server" | "Other";
 
 export type DeviceInfo = { id: string; name: string; slug: string; os: string; hardware_model: string | null; created_at: string };
+
+export type DeviceListVersionOutput = { version: number };
 
 /**
  * Device metrics snapshot
@@ -4353,6 +4444,8 @@ export type ListWhisperModelsOutput = { models: ModelInfo[]; total_downloaded_si
  */
 active: string | null };
 
+export type ListedDevice = { device_id: string; fingerprint: string; lessee: boolean };
+
 export type LocalPathInput = { path: SdPath };
 
 export type LocalPathOutput = { path: string };
@@ -6646,6 +6739,8 @@ export type SpaceDeleteInput = { id: string };
 
 export type SpaceDeleteOutput = { id: string };
 
+export type SpaceDevicesInput = { space_id: string };
+
 export type SpaceExportInput = { id: string; 
 /**
  * The file to write. It must not exist.
@@ -8447,6 +8542,12 @@ export type LibraryAction =
   |  { type: 'ai.models.delete'; input: DeleteModelInput; output: DeleteModelOutput }
   |  { type: 'ai.models.download'; input: DownloadModelInput; output: DownloadModelOutput }
   |  { type: 'backup.create'; input: BackupCreateInput; output: BackupCreateOutput }
+  |  { type: 'backup.devices.approve'; input: BackupApproveInput; output: DeviceListVersionOutput }
+  |  { type: 'backup.devices.finish_attach'; input: BackupFinishAttachInput; output: BackupFinishAttachOutput }
+  |  { type: 'backup.devices.join'; input: BackupJoinInput; output: BackupJoinOutput }
+  |  { type: 'backup.devices.repair'; input: BackupRepairInput; output: BackupRepairOutput }
+  |  { type: 'backup.devices.revoke'; input: BackupRevokeInput; output: BackupRevokeOutput }
+  |  { type: 'backup.devices.rotate'; input: BackupRotateInput; output: BackupRotateOutput }
   |  { type: 'backup.run'; input: BackupRunInput; output: BackupRunOutput }
   |  { type: 'clients.prompts.decide'; input: DecidePromptInput; output: Prompt }
   |  { type: 'clients.register'; input: RegisterClientInput; output: RegisterClientOutput }
@@ -8570,6 +8671,7 @@ export type LibraryQuery =
   |  { type: 'adapters.list'; input: ListAdaptersInput; output: [AdapterInfo] }
   |  { type: 'agent.stat'; input: StatInput; output: PathState }
   |  { type: 'ai.providers.list'; input: ListProvidersInput; output: ListProvidersOutput }
+  |  { type: 'backup.devices.list'; input: SpaceDevicesInput; output: BackupDevicesOutput }
   |  { type: 'backup.status'; input: BackupStatusInput; output: BackupStatusOutput }
   |  { type: 'clients.list'; input: ListClientsInput; output: ListClientsOutput }
   |  { type: 'clients.prompts.get'; input: GetPromptInput; output: Prompt }
@@ -8721,6 +8823,12 @@ export const WIRE_METHODS = {
     'ai.models.delete': 'action:ai.models.delete.input',
     'ai.models.download': 'action:ai.models.download.input',
     'backup.create': 'action:backup.create.input',
+    'backup.devices.approve': 'action:backup.devices.approve.input',
+    'backup.devices.finish_attach': 'action:backup.devices.finish_attach.input',
+    'backup.devices.join': 'action:backup.devices.join.input',
+    'backup.devices.repair': 'action:backup.devices.repair.input',
+    'backup.devices.revoke': 'action:backup.devices.revoke.input',
+    'backup.devices.rotate': 'action:backup.devices.rotate.input',
     'backup.run': 'action:backup.run.input',
     'clients.prompts.decide': 'action:clients.prompts.decide.input',
     'clients.register': 'action:clients.register.input',
@@ -8844,6 +8952,7 @@ export const WIRE_METHODS = {
     'adapters.list': 'query:adapters.list',
     'agent.stat': 'query:agent.stat',
     'ai.providers.list': 'query:ai.providers.list',
+    'backup.devices.list': 'query:backup.devices.list',
     'backup.status': 'query:backup.status',
     'clients.list': 'query:clients.list',
     'clients.prompts.get': 'query:clients.prompts.get',

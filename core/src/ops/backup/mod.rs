@@ -9,6 +9,7 @@
 //! - `backup.create` sets up a space's drive in a bucket.
 //! - `backup.run` backs a space up now.
 //! - `backup.status` reports a space's drive and progress.
+//! - `backup.devices.*` attaches, revokes and repairs the drive's devices.
 //!
 //! The whole surface is off unless `backup.drives_enabled` is set in the
 //! daemon config, and it needs a key provider installed with
@@ -16,6 +17,7 @@
 
 pub mod bucket;
 pub mod create;
+pub mod devices;
 pub mod drives;
 pub mod run;
 pub mod snapshot;

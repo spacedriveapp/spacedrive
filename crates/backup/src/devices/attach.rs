@@ -129,6 +129,33 @@ impl std::fmt::Display for Fingerprint {
 	}
 }
 
+impl std::str::FromStr for Fingerprint {
+	type Err = DeviceError;
+
+	/// Reads the form [`Display`](std::fmt::Display) writes, ignoring
+	/// dashes, spaces and case, so a person can type it from another screen.
+	fn from_str(text: &str) -> Result<Self> {
+		let hex: Vec<u8> = text
+			.bytes()
+			.filter(|b| !matches!(b, b'-' | b' '))
+			.map(|b| b.to_ascii_lowercase())
+			.collect();
+		if hex.len() != 32 {
+			return Err(DeviceError::FingerprintMismatch);
+		}
+		let mut out = [0u8; 16];
+		for (i, pair) in hex.chunks(2).enumerate() {
+			let digit = |c: u8| {
+				(c as char)
+					.to_digit(16)
+					.ok_or(DeviceError::FingerprintMismatch)
+			};
+			out[i] = (digit(pair[0])? * 16 + digit(pair[1])?) as u8;
+		}
+		Ok(Fingerprint(out))
+	}
+}
+
 impl std::fmt::Debug for Fingerprint {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		write!(f, "Fingerprint({self})")

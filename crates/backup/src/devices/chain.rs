@@ -40,7 +40,7 @@
 
 use std::cell::RefCell;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use sd_backup_format::canonical::parse;
 use sd_backup_format::ids::{DeviceId, DriveId, Incarnation, ObjectName, Version};
@@ -351,7 +351,7 @@ pub struct Chain<'h> {
 	held: &'h Held,
 	policy: &'h dyn SigningPolicy,
 	memo: RefCell<HashMap<ObjectName, Verdict>>,
-	shapes: RefCell<HashMap<ShapeKey, Option<Rc<RecoveryShape>>>>,
+	shapes: RefCell<HashMap<ShapeKey, Option<Arc<RecoveryShape>>>>,
 	signatures: RefCell<HashMap<(ObjectName, [u8; 32]), bool>>,
 }
 
@@ -651,7 +651,7 @@ impl<'h> Chain<'h> {
 	}
 
 	/// The shape of the recovery `name`, if it names two tips.
-	pub fn shape_of(&self, name: &ObjectName) -> Option<Rc<RecoveryShape>> {
+	pub fn shape_of(&self, name: &ObjectName) -> Option<Arc<RecoveryShape>> {
 		let v = self.held.list(name)?;
 		let &[a, b] = v.recovers.as_deref()? else {
 			return None;
@@ -666,7 +666,7 @@ impl<'h> Chain<'h> {
 		a: &ObjectName,
 		b: &ObjectName,
 		t: &ObjectName,
-	) -> Option<Rc<RecoveryShape>> {
+	) -> Option<Arc<RecoveryShape>> {
 		let key = (*a, *b, *t);
 		if let Some(s) = self.shapes.borrow().get(&key) {
 			return s.clone();
@@ -674,7 +674,7 @@ impl<'h> Chain<'h> {
 		// Recovery names are hashes of earlier objects, so a shape never
 		// needs itself; the placeholder only guards fabricated input.
 		self.shapes.borrow_mut().insert(key, None);
-		let s = self.compute_shape(a, b, t).map(Rc::new);
+		let s = self.compute_shape(a, b, t).map(Arc::new);
 		self.shapes.borrow_mut().insert(key, s.clone());
 		s
 	}
