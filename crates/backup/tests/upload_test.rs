@@ -37,7 +37,7 @@ use sd_backup_format::{
 	keys::{derive, derive_file, test_key, Keyring},
 	model::{
 		ChunkListSegment, DeviceEntry, DeviceList, DeviceListKind, DirEntry, DirectoryNode,
-		FileManifest,
+		FileManifest, RootBasis,
 	},
 	object::{
 		name_of, object_epoch, open_chunk_list, open_file_manifest, open_index, seal_index,
@@ -902,8 +902,26 @@ async fn rotation_rekeys_only_changed_files() {
 	assert_ne!(old_key, new_key);
 }
 
+async fn head_name(env: &Env, head: Head) -> ObjectName {
+	name_of(&env.store.read_head(head).await.unwrap().unwrap().bytes)
+}
+
+fn basis(version: u32, hash: ObjectName) -> Option<RootBasis> {
+	Some(RootBasis {
+		version: Version(version),
+		hash,
+	})
+}
+
 /// Commits a device list version signed by `author`.
-async fn commit_list(env: &Env, version: u32, author: &str, devices: &[&str], parent: ObjectName) {
+async fn commit_list(
+	env: &Env,
+	version: u32,
+	author: &str,
+	devices: &[&str],
+	parent: ObjectName,
+	root_basis: Option<RootBasis>,
+) {
 	let ring = env.ring().await;
 	let drive = DriveId::from_bytes(SPACE).unwrap();
 	let mut entries: Vec<DeviceEntry> = devices
@@ -932,7 +950,7 @@ async fn commit_list(env: &Env, version: u32, author: &str, devices: &[&str], pa
 		devices: entries,
 		recovers: None,
 		repairs: None,
-		root_basis: None,
+		root_basis,
 		signature: None,
 	};
 	sign_device_list(&MemKeyProvider::test_device_keys(author).signing, &mut list).unwrap();
@@ -977,7 +995,7 @@ async fn revoked_device_refuses_before_uploading() {
 			.unwrap()
 			.bytes,
 	);
-	commit_list(&env, 2, "studio", &["studio", "laptop"], v1).await;
+	commit_list(&env, 2, "studio", &["studio", "laptop"], v1, None).await;
 	let v2 = name_of(
 		&env.store
 			.read_head(Head::DeviceList)
@@ -986,7 +1004,8 @@ async fn revoked_device_refuses_before_uploading() {
 			.unwrap()
 			.bytes,
 	);
-	commit_list(&env, 3, "laptop", &["laptop"], v2).await;
+	let r1 = head_name(&env, Head::Root).await;
+	commit_list(&env, 3, "laptop", &["laptop"], v2, basis(1, r1)).await;
 	let root = env.dir();
 	write(&root, "x.txt", b"should never upload");
 	let mut up = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
@@ -994,6 +1013,86 @@ async fn revoked_device_refuses_before_uploading() {
 	let err = up.run(RunMode::Incremental).await.unwrap_err();
 	assert!(matches!(err, BackupError::DeviceRevoked), "{err}");
 	assert_eq!(env.object_puts(), before);
+}
+
+/// Studio and laptop listed at version 2, studio removed by laptop at 3.
+async fn studio_revoked(env: &Env) -> (ObjectName, ObjectName) {
+	env.create().await;
+	let v1 = head_name(env, Head::DeviceList).await;
+	commit_list(env, 2, "studio", &["studio", "laptop"], v1, None).await;
+	let v2 = head_name(env, Head::DeviceList).await;
+	let r1 = head_name(env, Head::Root).await;
+	commit_list(env, 3, "laptop", &["laptop"], v2, basis(1, r1)).await;
+	(v2, head_name(env, Head::DeviceList).await)
+}
+
+fn bad_head(err: &BackupError) -> bool {
+	matches!(err, BackupError::BadHead(_))
+}
+
+#[tokio::test]
+async fn revoked_device_cannot_sign_itself_back_in() {
+	let mut env = Env::new();
+	let (_, v3) = studio_revoked(&env).await;
+	let r1 = head_name(&env, Head::Root).await;
+	commit_list(&env, 4, "studio", &["studio", "laptop"], v3, basis(1, r1)).await;
+	let root = env.dir();
+	write(&root, "x.txt", b"should never upload");
+	let before = env.object_puts();
+	for who in ["studio", "laptop"] {
+		let mut up = env.uploader(who, Arc::new(FsSource::new(&root))).await;
+		let err = up.run(RunMode::Incremental).await.unwrap_err();
+		assert!(bad_head(&err), "{who}: {err}");
+	}
+	assert_eq!(env.object_puts(), before);
+}
+
+#[tokio::test]
+async fn revoked_device_cannot_fork_around_its_removal() {
+	let mut env = Env::new();
+	let (v2, _) = studio_revoked(&env).await;
+	let root = env.dir();
+	write(&root, "a.txt", b"laptop sees version 3");
+	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut laptop, RunMode::Incremental).await.committed);
+	commit_list(&env, 3, "studio", &["studio", "laptop"], v2, None).await;
+	write(&root, "b.txt", b"must not land");
+	let before = env.object_puts();
+	let err = laptop.run(RunMode::Incremental).await.unwrap_err();
+	assert!(bad_head(&err), "{err}");
+	assert_eq!(env.object_puts(), before);
+}
+
+#[tokio::test]
+async fn removal_without_root_basis_is_refused() {
+	let mut env = Env::new();
+	env.create().await;
+	let v1 = head_name(&env, Head::DeviceList).await;
+	commit_list(&env, 2, "studio", &["studio", "laptop"], v1, None).await;
+	let v2 = head_name(&env, Head::DeviceList).await;
+	commit_list(&env, 3, "laptop", &["laptop"], v2, None).await;
+	let root = env.dir();
+	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
+	let err = laptop.run(RunMode::Incremental).await.unwrap_err();
+	assert!(bad_head(&err), "{err}");
+}
+
+#[tokio::test]
+async fn removed_author_root_above_the_basis_is_refused() {
+	let mut env = Env::new();
+	env.create().await;
+	let v1 = head_name(&env, Head::DeviceList).await;
+	commit_list(&env, 2, "studio", &["studio", "laptop"], v1, None).await;
+	let v2 = head_name(&env, Head::DeviceList).await;
+	let r1 = head_name(&env, Head::Root).await;
+	let root = env.dir();
+	write(&root, "a.txt", b"studio root 2");
+	let mut studio = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut studio, RunMode::Incremental).await.committed);
+	commit_list(&env, 3, "laptop", &["laptop"], v2, basis(1, r1)).await;
+	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
+	let err = laptop.run(RunMode::Incremental).await.unwrap_err();
+	assert!(bad_head(&err), "{err}");
 }
 
 #[tokio::test]

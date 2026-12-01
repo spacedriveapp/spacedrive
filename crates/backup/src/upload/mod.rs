@@ -187,9 +187,19 @@ impl Uploader {
 	pub async fn head(&self) -> Result<Option<VerifiedHead>> {
 		let keyring = self.drive.keyring().await?;
 		let cursor = self.state.cursor().await?;
-		self.drive
-			.read_head(&keyring, Version(cursor.last_root_version))
-			.await
+		let checkpoint = self.state.list_checkpoint().await?;
+		let head = self
+			.drive
+			.read_head(
+				&keyring,
+				Version(cursor.last_root_version),
+				checkpoint.as_ref(),
+			)
+			.await?;
+		if let Some(head) = &head {
+			self.state.set_list_checkpoint(&head.checkpoint()).await?;
+		}
+		Ok(head)
 	}
 
 	pub async fn run(&mut self, mode: RunMode) -> Result<RunReport> {
@@ -199,11 +209,7 @@ impl Uploader {
 		let (epoch, _) = keyring.current().ok_or(BackupError::NoKeyring)?;
 		let cursor = self.state.cursor().await?;
 
-		let mut head = self
-			.drive
-			.read_head(&keyring, Version(cursor.last_root_version))
-			.await?
-			.ok_or(BackupError::NoDrive)?;
+		let mut head = self.head().await?.ok_or(BackupError::NoDrive)?;
 		if head.record.version.0 < cursor.last_root_version {
 			return Err(BackupError::BadHead(format!(
 				"head is at version {} but this device saw {}",
@@ -401,9 +407,10 @@ impl Uploader {
 					.await;
 					let next = self
 						.drive
-						.read_head(&keyring, head.record.version)
+						.read_head(&keyring, head.record.version, Some(&head.checkpoint()))
 						.await?
 						.ok_or(BackupError::NoDrive)?;
+					self.state.set_list_checkpoint(&next.checkpoint()).await?;
 					if next.record.version < head.record.version
 						|| (next.record.version == head.record.version && next.name != head.name)
 					{
