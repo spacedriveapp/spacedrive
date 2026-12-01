@@ -22,7 +22,7 @@ use ignore::{overrides::OverrideBuilder, WalkBuilder};
 use tracing::debug;
 
 use super::{GrepMatch, GrepOptions, GrepOutput, GrepSkipReason, GrepSkipped};
-use crate::ops::indexing::metadata::refuse_dataless_blocking;
+use crate::ops::{indexing::metadata::refuse_dataless_blocking, spaces::hidden::LeftOut};
 
 /// Longest line text returned, so one minified file cannot fill a response.
 const MAX_LINE_BYTES: usize = 4096;
@@ -186,12 +186,14 @@ impl<'a> Page<'a> {
 /// every file is opened beneath it, so renaming a directory and putting a
 /// symlink in its place at any point during the scan cannot redirect a read
 /// out of the scope. Files holding a NUL byte count as binary and are skipped,
-/// as are files larger than `max_file_bytes`. Setting `cancel` stops the
-/// search between files and between matches.
+/// as are files larger than `max_file_bytes`. Files `left_out` names,
+/// relative to the scope, are never read. Setting `cancel` stops the search
+/// between files and between matches.
 pub fn grep(
 	root: &Path,
 	scope: &Path,
 	options: &GrepOptions,
+	left_out: &LeftOut,
 	cancel: &AtomicBool,
 ) -> Result<GrepOutput, GrepError> {
 	let mut page = Page::new(options, cancel)?;
@@ -231,15 +233,21 @@ pub fn grep(
 			message: e.to_string(),
 		})?);
 	}
-	if let Some(cursor) = &page.cursor {
-		// Prune everything before the cursor, keeping the directories on the
-		// way down to it.
+	let resume = page.cursor.as_ref().map(|cursor| cursor.path.clone());
+	if resume.is_some() || !left_out.is_empty() {
 		let root = scope.to_path_buf();
-		let resume = cursor.path.clone();
+		let left_out = left_out.clone();
 		walk.filter_entry(move |entry| {
 			let rel = entry.path().strip_prefix(&root).unwrap_or(entry.path());
-			rel >= resume.as_path()
-				|| (entry.file_type().is_some_and(|t| t.is_dir()) && resume.starts_with(rel))
+			if left_out.prunes(rel) {
+				return false;
+			}
+			// Prune everything before the cursor, keeping the directories on
+			// the way down to it.
+			resume.as_ref().map_or(true, |resume| {
+				rel >= resume.as_path()
+					|| (entry.file_type().is_some_and(|t| t.is_dir()) && resume.starts_with(rel))
+			})
 		});
 	}
 
@@ -636,7 +644,7 @@ mod tests {
 
 	use std::sync::atomic::AtomicBool;
 
-	use super::{grep, read_capped, Anchor};
+	use super::{grep, read_capped, Anchor, LeftOut};
 	use crate::ops::{
 		indexing::metadata::dataless_for_tests,
 		search::grep::{GrepOptions, GrepSkipReason, GrepSkipped},
@@ -725,6 +733,7 @@ mod tests {
 			&root,
 			Path::new("scope"),
 			&GrepOptions::new("inside"),
+			&LeftOut::default(),
 			&AtomicBool::new(false),
 		)
 		.unwrap();
@@ -755,6 +764,7 @@ mod tests {
 			&root,
 			Path::new("scope/sub/only.txt"),
 			&GrepOptions::new("inside"),
+			&LeftOut::default(),
 			&AtomicBool::new(false),
 		)
 		.unwrap();

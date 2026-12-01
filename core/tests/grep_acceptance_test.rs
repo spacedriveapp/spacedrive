@@ -25,6 +25,7 @@ use sd_core::{
 			GrepInput, GrepMatch, GrepOptions, GrepOutput, GrepQuery, GrepSkipReason, GrepSkipped,
 		},
 		sources::track::action::{TrackSourceAction, TrackSourceInput},
+		spaces::hidden::LeftOut,
 	},
 	Core,
 };
@@ -79,7 +80,14 @@ fn fixture() -> Fixture {
 }
 
 fn grep(root: &Path, options: &GrepOptions) -> GrepOutput {
-	scan::grep(root, Path::new(""), options, &AtomicBool::new(false)).expect("grep")
+	scan::grep(
+		root,
+		Path::new(""),
+		options,
+		&LeftOut::default(),
+		&AtomicBool::new(false),
+	)
+	.expect("grep")
 }
 
 fn hits(out: &GrepOutput) -> Vec<(String, u64)> {
@@ -193,7 +201,13 @@ fn literal_and_case_options() {
 	let f = fixture();
 	let mut options = GrepOptions::new("needle(");
 	assert!(matches!(
-		scan::grep(&f.root, Path::new(""), &options, &AtomicBool::new(false)),
+		scan::grep(
+			&f.root,
+			Path::new(""),
+			&options,
+			&LeftOut::default(),
+			&AtomicBool::new(false)
+		),
 		Err(GrepError::Pattern(_))
 	));
 	options.literal = true;
@@ -218,6 +232,7 @@ fn each_match_carries_its_own_context() {
 		&f.root,
 		Path::new("src/nested/deep/lib.rs"),
 		&options,
+		&LeftOut::default(),
 		&AtomicBool::new(false),
 	)
 	.expect("grep");
@@ -248,6 +263,7 @@ fn each_match_carries_its_own_context() {
 		&f.root,
 		Path::new("src/nested/deep/lib.rs"),
 		&options,
+		&LeftOut::default(),
 		&AtomicBool::new(false),
 	)
 	.expect("grep");
@@ -290,7 +306,13 @@ fn bad_input_is_refused() {
 	let mut options = GrepOptions::new("needle");
 	options.cursor = Some("not a cursor".into());
 	assert!(matches!(
-		scan::grep(&f.root, Path::new(""), &options, &AtomicBool::new(false)),
+		scan::grep(
+			&f.root,
+			Path::new(""),
+			&options,
+			&LeftOut::default(),
+			&AtomicBool::new(false)
+		),
 		Err(GrepError::Cursor)
 	));
 	assert!(GrepOptions::new("").validate().is_err());
@@ -306,6 +328,7 @@ fn a_cancelled_search_stops() {
 		&f.root,
 		Path::new(""),
 		&GrepOptions::new("needle"),
+		&LeftOut::default(),
 		&AtomicBool::new(true),
 	);
 	assert!(matches!(result, Err(GrepError::Cancelled)));

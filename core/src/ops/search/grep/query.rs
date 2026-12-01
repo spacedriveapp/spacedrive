@@ -23,7 +23,10 @@ use crate::{
 	infra::query::{LibraryQuery, QueryError, QueryResult},
 	ops::{
 		sources::registry,
-		spaces::store::{self as spaces, slash_path},
+		spaces::{
+			hidden::{self, strictly_under, LeftOut, Searcher},
+			store::{self as spaces, slash_path},
+		},
 	},
 };
 
@@ -62,14 +65,16 @@ impl LibraryQuery for GrepQuery {
 		let cancel = Arc::new(AtomicBool::new(false));
 		let _stop = CancelOnDrop(cancel.clone());
 		let options = self.input.options;
-		tokio::task::spawn_blocking(move || scan::grep(&root, &relative, &options, &cancel))
-			.await
-			.map_err(|e| QueryError::Internal(format!("grep task failed: {e}")))?
-			.map_err(|error| match error {
-				GrepError::Cancelled => QueryError::Cancelled,
-				GrepError::Scope { path, source } => QueryError::Io { path, source },
-				other => QueryError::InvalidInput(other.to_string()),
-			})
+		tokio::task::spawn_blocking(move || {
+			scan::grep(&root, &relative, &options, &LeftOut::default(), &cancel)
+		})
+		.await
+		.map_err(|e| QueryError::Internal(format!("grep task failed: {e}")))?
+		.map_err(|error| match error {
+			GrepError::Cancelled => QueryError::Cancelled,
+			GrepError::Scope { path, source } => QueryError::Io { path, source },
+			other => QueryError::InvalidInput(other.to_string()),
+		})
 	}
 }
 
@@ -169,9 +174,11 @@ pub(crate) struct IndexScope {
 	/// The searched folder or file, relative to the source root and
 	/// `/`-separated. Empty is the whole source.
 	pub under: String,
-	/// Roots of the spaces nested under `under`, when the request leaves
-	/// them out.
+	/// Roots of the spaces nested under `under` that the request leaves out,
+	/// either by asking to or because they are hidden from the searcher.
 	pub not_under: Vec<String>,
+	/// Roots of spaces inside a hidden one that are searched anyway.
+	pub except_under: Vec<String>,
 	/// The space searched, when the request named a space instead of a path.
 	pub space: Option<Space>,
 }
@@ -200,7 +207,8 @@ pub(crate) async fn resolve_index_scope(
 		.get_library(library_id)
 		.await
 		.ok_or(QueryError::LibraryNotFound(library_id))?;
-	let all_spaces = if space.is_some() || exclude_nested {
+	let searcher = Searcher::current();
+	let all_spaces = if space.is_some() || exclude_nested || searcher != Searcher::User {
 		spaces::all(&library, context)
 			.await
 			.map_err(|e| QueryError::Internal(format!("read spaces: {e}")))?
@@ -262,31 +270,24 @@ pub(crate) async fn resolve_index_scope(
 		}
 	};
 
-	let not_under = if exclude_nested {
-		all_spaces
+	let (mut not_under, mut except_under) =
+		hidden::in_source(&all_spaces, source_id, &under, searcher);
+	if exclude_nested {
+		not_under = all_spaces
 			.iter()
 			.filter(|nested| nested.source_id == source_id && strictly_under(&nested.root, &under))
 			.map(|nested| nested.root.clone())
-			.collect()
-	} else {
-		Vec::new()
-	};
+			.collect();
+		except_under.clear();
+	}
 	Ok(IndexScope {
 		source_id,
 		registered_root,
 		under,
 		not_under,
+		except_under,
 		space,
 	})
-}
-
-/// Whether `path` sits below `folder`, both relative to one source root.
-fn strictly_under(path: &str, folder: &str) -> bool {
-	if folder.is_empty() {
-		return !path.is_empty();
-	}
-	path.strip_prefix(folder)
-		.is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
 }
 
 struct CancelOnDrop(Arc<AtomicBool>);
@@ -298,18 +299,3 @@ impl Drop for CancelOnDrop {
 }
 
 crate::register_library_query!(GrepQuery, "search.grep");
-
-#[cfg(test)]
-mod tests {
-	use super::strictly_under;
-
-	#[test]
-	fn only_folders_below_are_nested() {
-		assert!(strictly_under("Work/Inner", "Work"));
-		assert!(strictly_under("Work", ""));
-		assert!(!strictly_under("", ""));
-		assert!(!strictly_under("Work", "Work"));
-		assert!(!strictly_under("Workbench", "Work"));
-		assert!(!strictly_under("Home", "Work"));
-	}
-}

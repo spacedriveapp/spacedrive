@@ -12,6 +12,7 @@ pub mod create;
 pub mod delete;
 pub mod events;
 pub mod get;
+pub mod hidden;
 pub mod history;
 pub mod list;
 pub mod portable;

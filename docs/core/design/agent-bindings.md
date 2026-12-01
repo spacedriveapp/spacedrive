@@ -89,9 +89,18 @@ An exported `.sdspace` carries neither origin nor visibility. An import makes
 a space you own in another library, where the client and its binding do not
 exist.
 
-Agent search tools leave out hits inside a hidden space below the searched
-folder unless the grant names that space. An agent lent your home folder does
-not search the worktrees another client declared there.
+Agent tools leave hidden spaces below the folder they were asked about out
+of `search`, `search_content`, `search_semantic`, `search_clips`, `glob`,
+`grep` and `list_dir`, unless the grant is for that space. An agent lent your
+home folder does not search the worktrees another client declared there. The
+innermost space holding a file decides: a space of yours inside a hidden one
+stays searchable, and a hidden space inside that is left out again. A path the
+agent names inside a hidden space is searched, less the hidden spaces below
+it. The indexed searches leave these folders out of the store query, so they
+are never scored and a page is never short. `list_dir` does not list a hidden
+space's folder unless a space of yours sits inside it. The REST listing that
+mounts read is unchanged, so a mount still shows every folder. Your own
+searches are unchanged too.
 
 ## Following changes
 

@@ -67,6 +67,7 @@ use crate::{
 		},
 		spaces::{
 			events::{self as space_events, Attribution, InSpace, Origin},
+			hidden::{LeftOut, Searcher},
 			versioning::{self, RestoreFrom},
 		},
 	},
@@ -635,11 +636,20 @@ pub async fn call(
 		Tool::Search => search(&context, &scope, args(arguments)?).await,
 		Tool::SearchContent => search_content(&context, &scope, args(arguments)?).await,
 		Tool::SearchSemantic => search_semantic(&context, &scope, args(arguments)?).await,
-		Tool::ListDir => blocking(move || list_dir(&scope, args(arguments)?)).await,
+		Tool::ListDir => {
+			let left_out = left_out(&context, &scope).await.relative_to(&scope.path);
+			blocking(move || list_dir(&scope, &left_out, args(arguments)?)).await
+		}
 		Tool::Stat => stat_with_precondition(&context, scope, cancel).await,
 		Tool::Read => blocking(move || read(&scope, args(arguments)?, &cancel)).await,
-		Tool::Glob => blocking(move || glob(&scope, args(arguments)?, &cancel)).await,
-		Tool::Grep => blocking(move || grep(&scope, args(arguments)?, &cancel)).await,
+		Tool::Glob => {
+			let left_out = left_out(&context, &scope).await.relative_to(&scope.path);
+			blocking(move || glob(&scope, &left_out, args(arguments)?, &cancel)).await
+		}
+		Tool::Grep => {
+			let left_out = left_out(&context, &scope).await.relative_to(&scope.path);
+			blocking(move || grep(&scope, &left_out, args(arguments)?, &cancel)).await
+		}
 		Tool::WriteFile | Tool::MakeDir | Tool::Move | Tool::Delete | Tool::SetMode => {
 			write(context.clone(), token, tool, &scope, arguments, cancel).await
 		}
@@ -1184,9 +1194,13 @@ struct ListArgs {
 	cursor: Option<String>,
 }
 
-fn list_dir(scope: &GrantScope, args: ListArgs) -> Result<Output, String> {
+/// Lists one directory. An entry the grant's hidden-space rule leaves out,
+/// with no kept space inside it, is not listed, though it can still be named
+/// directly.
+fn list_dir(scope: &GrantScope, left_out: &LeftOut, args: ListArgs) -> Result<Output, String> {
 	let dir = Directory::open(&scope.root, &scope.relative).map_err(|e| io_message(&e))?;
 	let mut names = dir.names().map_err(|e| io_message(&e))?;
+	names.retain(|name| !left_out.prunes(Path::new(name)));
 	names.sort_by(|a, b| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
 
 	let offset = page_offset(args.cursor.as_deref())?;
@@ -1483,7 +1497,12 @@ fn yes() -> bool {
 	true
 }
 
-fn glob(scope: &GrantScope, args: GlobArgs, cancel: &AtomicBool) -> Result<Output, String> {
+fn glob(
+	scope: &GrantScope,
+	left_out: &LeftOut,
+	args: GlobArgs,
+	cancel: &AtomicBool,
+) -> Result<Output, String> {
 	if args.pattern.is_empty() || args.pattern.len() > PATTERN_MAX_BYTES {
 		return Err(format!(
 			"the pattern must be between 1 and {PATTERN_MAX_BYTES} bytes"
@@ -1504,6 +1523,14 @@ fn glob(scope: &GrantScope, args: GlobArgs, cancel: &AtomicBool) -> Result<Outpu
 		.require_git(false)
 		.follow_links(false)
 		.sort_by_file_name(|a, b| a.as_encoded_bytes().cmp(b.as_encoded_bytes()));
+	if !left_out.is_empty() {
+		let base = scope.path.clone();
+		let left_out = left_out.clone();
+		walk.filter_entry(move |entry| {
+			let relative = entry.path().strip_prefix(&base).unwrap_or(entry.path());
+			!left_out.prunes(relative)
+		});
+	}
 
 	let mut visited = 0u64;
 	let mut seen = 0usize;
@@ -1582,7 +1609,12 @@ struct GrepArgs {
 	cursor: Option<String>,
 }
 
-fn grep(scope: &GrantScope, args: GrepArgs, cancel: &AtomicBool) -> Result<Output, String> {
+fn grep(
+	scope: &GrantScope,
+	left_out: &LeftOut,
+	args: GrepArgs,
+	cancel: &AtomicBool,
+) -> Result<Output, String> {
 	if args.pattern.len() > PATTERN_MAX_BYTES {
 		return Err(format!(
 			"the pattern is longer than {PATTERN_MAX_BYTES} bytes"
@@ -1613,10 +1645,12 @@ fn grep(scope: &GrantScope, args: GrepArgs, cancel: &AtomicBool) -> Result<Outpu
 		cursor: args.cursor,
 		max_file_bytes: None,
 	};
-	let out = scan::grep(&scope.root, &scope.relative, &options, cancel).map_err(|e| match e {
-		scan::GrepError::Scope { source, .. } => io_message(&source),
-		other => other.to_string(),
-	})?;
+	let out = scan::grep(&scope.root, &scope.relative, &options, left_out, cancel).map_err(
+		|e| match e {
+			scan::GrepError::Scope { source, .. } => io_message(&source),
+			other => other.to_string(),
+		},
+	)?;
 	// A file scope names its matches by file name, so they join to its parent.
 	let file_scope = contain::stat_beneath(&scope.root, &scope.relative)
 		.is_ok_and(|meta| meta.kind == Kind::File);
@@ -1704,8 +1738,9 @@ async fn search(
 
 	// The index can lag the disk, so each hit is placed by where it is now:
 	// one that moved out of the grant, or whose link resolves out of it, is
-	// dropped.
+	// dropped, as is one the grant's hidden-space rule leaves out.
 	let root = scope.root.clone();
+	let left_out = left_out(context, scope).await;
 	let placed: Vec<Option<PathBuf>> = {
 		let paths: Vec<PathBuf> = hits.iter().map(|(path, _)| path.clone()).collect();
 		tokio::task::spawn_blocking(move || {
@@ -1713,9 +1748,9 @@ async fn search(
 				.iter()
 				.map(|path| {
 					std::fs::symlink_metadata(path).ok()?;
-					crate::ops::grants::scope::resolve(&root, path)
-						.ok()
-						.map(|resolved| resolved.relative)
+					let resolved = crate::ops::grants::scope::resolve(&root, path).ok()?;
+					(!left_out.excludes(&root.join(&resolved.relative)))
+						.then_some(resolved.relative)
 				})
 				.collect()
 		})
@@ -2006,19 +2041,22 @@ async fn search_content(
 	}
 	let in_source = text_index_path(context, scope).await?;
 	let session = session(context, scope)?;
-	let found = ContentSearchQuery::from_input(ContentSearchInput {
-		scope: Some(SdPath::local(in_source)),
-		space: None,
-		exclude_nested: false,
-		query: args.query,
-		kinds: args.kinds,
-		max_results: args.max_results,
-		cursor: args.cursor,
-	})
-	.map_err(content_error)?
-	.execute(context.clone(), session)
-	.await
-	.map_err(content_error)?;
+	let found = Searcher::Grant(scope.space_id)
+		.scope(
+			ContentSearchQuery::from_input(ContentSearchInput {
+				scope: Some(SdPath::local(in_source)),
+				space: None,
+				exclude_nested: false,
+				query: args.query,
+				kinds: args.kinds,
+				max_results: args.max_results,
+				cursor: args.cursor,
+			})
+			.map_err(content_error)?
+			.execute(context.clone(), session),
+		)
+		.await
+		.map_err(content_error)?;
 
 	let names: Vec<String> = found.hits.iter().map(|hit| hit.path.clone()).collect();
 	let placed = place(context, scope, names).await?;
@@ -2079,19 +2117,22 @@ async fn search_semantic(
 ) -> Result<Output, String> {
 	let in_source = text_index_path(context, scope).await?;
 	let session = session(context, scope)?;
-	let found = SemanticSearchQuery::from_input(SemanticSearchInput {
-		scope: Some(SdPath::local(in_source)),
-		space: None,
-		exclude_nested: false,
-		query: args.query,
-		kinds: args.kinds,
-		max_results: args.max_results,
-		cursor: args.cursor,
-	})
-	.map_err(content_error)?
-	.execute(context.clone(), session)
-	.await
-	.map_err(content_error)?;
+	let found = Searcher::Grant(scope.space_id)
+		.scope(
+			SemanticSearchQuery::from_input(SemanticSearchInput {
+				scope: Some(SdPath::local(in_source)),
+				space: None,
+				exclude_nested: false,
+				query: args.query,
+				kinds: args.kinds,
+				max_results: args.max_results,
+				cursor: args.cursor,
+			})
+			.map_err(content_error)?
+			.execute(context.clone(), session),
+		)
+		.await
+		.map_err(content_error)?;
 
 	let names: Vec<String> = found.hits.iter().map(|hit| hit.path.clone()).collect();
 	let placed = place(context, scope, names).await?;
@@ -2229,9 +2270,9 @@ pub(super) fn session(context: &CoreContext, scope: &GrantScope) -> Result<Sessi
 /// Places index hits named relative to the request's path where they are
 /// now, relative to the grant root. A file scope answers with its own name.
 /// The index can lag the disk, so a hit that moved out of the grant, or whose
-/// link resolves out of it, is None. So is a hit inside a hidden space below
-/// the searched folder that the grant does not name: another client
-/// declared that folder, and this agent was lent a wider one.
+/// link resolves out of it, is None. So is a hit that the grant's hidden-space
+/// rule leaves out, which the store query already skipped; this is the check
+/// that holds when the index lags.
 pub(super) async fn place(
 	context: &CoreContext,
 	scope: &GrantScope,
@@ -2239,7 +2280,7 @@ pub(super) async fn place(
 ) -> Result<Vec<Option<PathBuf>>, String> {
 	let root = scope.root.clone();
 	let base = scope.path.clone();
-	let left_out = hidden_below(context, scope).await;
+	let left_out = left_out(context, scope).await;
 	tokio::task::spawn_blocking(move || {
 		let file_scope = std::fs::metadata(&base).is_ok_and(|meta| meta.is_file());
 		names
@@ -2252,8 +2293,7 @@ pub(super) async fn place(
 				};
 				std::fs::symlink_metadata(&path).ok()?;
 				let resolved = crate::ops::grants::scope::resolve(&root, &path).ok()?;
-				let absolute = root.join(&resolved.relative);
-				if left_out.iter().any(|hidden| absolute.starts_with(hidden)) {
+				if left_out.excludes(&root.join(&resolved.relative)) {
 					return None;
 				}
 				Some(resolved.relative)
@@ -2264,35 +2304,17 @@ pub(super) async fn place(
 	.map_err(|_| "the search failed".to_string())
 }
 
-/// The folders of hidden spaces strictly below the grant's requested path,
-/// other than the grant's own space, canonical.
-async fn hidden_below(context: &CoreContext, scope: &GrantScope) -> Vec<PathBuf> {
-	let Some(library) = context
-		.libraries()
-		.await
-		.get_library(scope.library_id)
-		.await
-	else {
-		return Vec::new();
-	};
-	let spaces = crate::ops::spaces::store::all(&library, context)
-		.await
-		.unwrap_or_default();
-	let mut hidden = Vec::new();
-	for space in spaces {
-		if space.visibility != crate::domain::SpaceVisibility::Hidden || space.id == scope.space_id
-		{
-			continue;
-		}
-		let Some(path) = space.path else {
-			continue;
-		};
-		let path = tokio::fs::canonicalize(&path).await.unwrap_or(path);
-		if path != scope.path && path.starts_with(&scope.path) {
-			hidden.push(path);
-		}
-	}
-	hidden
+/// What the grant's searches and listings leave out below its requested
+/// path: hidden spaces other than its own, less the spaces inside them that
+/// stay visible. Folders are absolute and canonical, like the grant's path.
+pub(super) async fn left_out(context: &CoreContext, scope: &GrantScope) -> LeftOut {
+	LeftOut::below(
+		context,
+		scope.library_id,
+		&scope.path,
+		Searcher::Grant(scope.space_id),
+	)
+	.await
 }
 
 /// The op's refusals of the request reach the agent; anything else is
