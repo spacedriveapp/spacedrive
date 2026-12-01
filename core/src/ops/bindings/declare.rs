@@ -484,8 +484,9 @@ pub(super) async fn release_spaces(
 			.await
 			.unwrap_or(true)
 		{
-			crate::ops::backup::bindings::retiring(*space_id);
-			reuse::discard_space(library, context, *space_id).await;
+			if reuse::discard_space(library, context, *space_id).await {
+				crate::ops::backup::bindings::retired(*space_id);
+			}
 		}
 		if !store::source_in_use(db, *source_id, &[])
 			.await

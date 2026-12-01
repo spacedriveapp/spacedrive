@@ -48,6 +48,10 @@ use crate::{
 static REGISTERED: LazyLock<Mutex<HashMap<Uuid, HashMap<Uuid, String>>>> =
 	LazyLock::new(Default::default);
 
+/// The space of each registered entry, so a retired space's marker is
+/// dropped once its last entry is drained.
+static ENTRY_SPACE: LazyLock<Mutex<HashMap<Uuid, Uuid>>> = LazyLock::new(Default::default);
+
 /// One snapshot store per space, shared by every entry in it, so commits to
 /// the drive's head from one daemon go through one lock.
 static STORES: LazyLock<Mutex<HashMap<Uuid, Arc<DriveSnapshotStore>>>> =
@@ -85,15 +89,22 @@ pub async fn sync(context: &Arc<CoreContext>, library: &Arc<Library>) {
 		if let Some(set) = REGISTERED.lock().get_mut(&library.id()) {
 			set.remove(id);
 		}
+		let mut spaces = ENTRY_SPACE.lock();
+		if let Some(space) = spaces.remove(id) {
+			if !spaces.values().any(|other| *other == space) {
+				RETIRED.lock().remove(&space);
+			}
+		}
 	}
 
 	for (id, (fingerprint, spec)) in wanted {
 		if held.get(&id) == Some(&fingerprint) {
 			continue;
 		}
-		let Some(spec) = spec else { continue };
+		let Some((spec, space)) = spec else { continue };
 		match context.snapshotter.register(spec).await {
 			Ok(()) => {
+				ENTRY_SPACE.lock().insert(id, space);
 				REGISTERED
 					.lock()
 					.entry(library.id())
@@ -120,7 +131,7 @@ fn held(library: Uuid) -> HashMap<Uuid, String> {
 async fn wanted(
 	context: &Arc<CoreContext>,
 	library: &Arc<Library>,
-) -> HashMap<Uuid, (String, Option<EntrySpec>)> {
+) -> HashMap<Uuid, (String, Option<(EntrySpec, Uuid)>)> {
 	let mut out = HashMap::new();
 	if !drives::enabled(context).await {
 		return out;
@@ -180,24 +191,26 @@ async fn wanted(
 			)),
 			store,
 		};
-		out.insert(entry.uuid, (fingerprint, Some(spec)));
+		out.insert(entry.uuid, (fingerprint, Some((spec, entry.space_id))));
 	}
 	out
 }
 
-/// Spaces a release is about to retire, so their entries' last flush may
-/// use the epoch read before the space went away.
+/// Hidden spaces a release deleted while entries in them were still
+/// registered, so those entries' last flush may use the epoch read before
+/// the space went away. A space leaves the set once none of its entries is
+/// registered.
 static RETIRED: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(Default::default);
 
-/// Marks a binding-made space as retired by a release, just before its
-/// record is removed. Only then may [`LastKnownEpoch`] answer without the
-/// space; any other lookup failure still refuses the capture.
-pub fn retiring(space_id: Uuid) {
+/// Records that a binding-made hidden space was deleted. Only then may
+/// [`LastKnownEpoch`] answer without the space; any other lookup failure
+/// still refuses the capture.
+pub fn retired(space_id: Uuid) {
 	RETIRED.lock().insert(space_id);
 }
 
 /// A space's epoch that falls back to the last value it read, but only once
-/// a release has retired the space. The value is first read when the entry
+/// a release has deleted the space. The value is first read when the entry
 /// registers, while the space is live, so a last flush that runs before any
 /// capture still has one. The drive's head still refuses the capture if
 /// authority moved on.

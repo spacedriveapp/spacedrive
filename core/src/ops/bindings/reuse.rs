@@ -185,15 +185,19 @@ fn reads(scope: &sd_store::DeepScope, relative: &str) -> bool {
 	read >= 0 && read >= depth(&scope.skip)
 }
 
-/// Remove a hidden space a client declared. A space the owner made, or
-/// one the owner has since made visible, stays.
-pub async fn discard_space(library: &Arc<Library>, context: &Arc<CoreContext>, space_id: Uuid) {
+/// Remove a hidden space a client declared, and say whether it was removed.
+/// A space the owner made, or one the owner has since made visible, stays.
+pub async fn discard_space(
+	library: &Arc<Library>,
+	context: &Arc<CoreContext>,
+	space_id: Uuid,
+) -> bool {
 	let Ok(space) = store::find(library, context, space_id).await else {
-		return;
+		return false;
 	};
 	let declared = matches!(space.origin, SpaceOrigin::Client { .. });
 	if !declared || space.visibility != SpaceVisibility::Hidden {
-		return;
+		return false;
 	}
 	let deleted = match SpaceDeleteAction::from_input(SpaceDeleteInput { id: space_id }) {
 		Ok(action) => action
@@ -203,8 +207,12 @@ pub async fn discard_space(library: &Arc<Library>, context: &Arc<CoreContext>, s
 			.map_err(|e| e.to_string()),
 		Err(error) => Err(error),
 	};
-	if let Err(error) = deleted {
-		tracing::warn!(space = %space_id, %error, "could not remove a binding's hidden space");
+	match deleted {
+		Ok(()) => true,
+		Err(error) => {
+			tracing::warn!(space = %space_id, %error, "could not remove a binding's hidden space");
+			false
+		}
 	}
 }
 
