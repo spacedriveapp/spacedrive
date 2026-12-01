@@ -12197,6 +12197,7 @@ dependencies = [
  "chrono",
  "ed25519-dalek 2.2.0",
  "futures",
+ "hpke",
  "sd-backup",
  "sd-backup-format",
  "sd-device-list-sim",

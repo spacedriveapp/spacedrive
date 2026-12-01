@@ -148,12 +148,13 @@ impl Held {
 	/// Opens fetched objects as device list versions of one drive
 	/// incarnation and adds them.
 	///
-	/// AEAD binds each object to one number, so the opener tries 1 and every
-	/// opened version's number + 1 until nothing more opens. An object that
-	/// was encrypted under a number no held version gives stays opaque and has
-	/// no verdict, which is what the reader rules ask for. `hints` are extra
-	/// numbers to try first, such as a hosted backend's reported number; they
-	/// only save work and decide nothing.
+	/// AEAD binds each object to one number, so the opener tries 1 and, for
+	/// every opened version, its number + 1 (a child) and - 1 (an ordinary
+	/// parent) until nothing more opens. `hints` are extra numbers to try,
+	/// such as a hosted backend's reported number. Which number an object
+	/// opens under is fixed by its bytes, so trying more numbers only saves
+	/// work: the verdict rules read the number it opened under, never how it
+	/// was found. Anything left over is held as opaque.
 	pub fn open<'a>(
 		&mut self,
 		keyring: &Keyring,
@@ -171,9 +172,9 @@ impl Held {
 			let mut numbers: BTreeSet<u32> = hints.iter().map(|v| v.0).collect();
 			numbers.insert(1);
 			for (_, l) in self.lists() {
-				if let Some(n) = l.list.version.0.checked_add(1) {
-					numbers.insert(n);
-				}
+				let n = l.list.version.0;
+				numbers.extend(n.checked_add(1));
+				numbers.extend(n.checked_sub(1).filter(|p| *p > 0));
 			}
 			let mut opened_any = false;
 			pending.retain(|(name, bytes)| {
@@ -182,20 +183,9 @@ impl Held {
 					if !seen.insert(n) {
 						continue;
 					}
-					let aad = IndexAad::DeviceList {
-						drive: *drive,
-						incarnation,
-						version: Version(n),
-					};
-					let Ok(json) = open_index(keyring, name, bytes, aad, DEVICE_LIST_CAP) else {
+					let Some(list) = try_open(keyring, drive, incarnation, name, bytes, n) else {
 						continue;
 					};
-					let Ok(list) = parse::<DeviceList>(&json) else {
-						continue;
-					};
-					if list.drive_id != *drive || list.incarnation != incarnation {
-						continue;
-					}
 					self.objects.insert(
 						*name,
 						HeldObject::List(Box::new(HeldList {
@@ -215,6 +205,32 @@ impl Held {
 		for (name, _) in pending {
 			self.insert_opaque(name);
 		}
+	}
+
+	/// Tries to open one object under the numbers from `start` down to 1,
+	/// then upward for `up` more numbers. This is the bootstrap search for a
+	/// head or a parent whose number no held version gives.
+	#[allow(clippy::too_many_arguments)]
+	pub fn search(
+		&mut self,
+		keyring: &Keyring,
+		drive: &DriveId,
+		incarnation: Incarnation,
+		name: ObjectName,
+		bytes: &[u8],
+		start: u32,
+		up: u32,
+	) -> bool {
+		let start = start.max(1);
+		let down = (1..=start).rev();
+		let above = (start.saturating_add(1)..=start.saturating_add(up)).take(up as usize);
+		for n in down.chain(above) {
+			if let Some(list) = try_open(keyring, drive, incarnation, &name, bytes, n) {
+				self.insert_list(name, list, Version(n));
+				return true;
+			}
+		}
+		false
 	}
 
 	/// `name` and its held ancestors by signed `parent_hash`, nearest first.
@@ -247,6 +263,26 @@ impl Held {
 		seg.reverse();
 		seg
 	}
+}
+
+/// Opens `bytes` as a device list version of this drive and incarnation
+/// encrypted under number `n`.
+fn try_open(
+	keyring: &Keyring,
+	drive: &DriveId,
+	incarnation: Incarnation,
+	name: &ObjectName,
+	bytes: &[u8],
+	n: u32,
+) -> Option<DeviceList> {
+	let aad = IndexAad::DeviceList {
+		drive: *drive,
+		incarnation,
+		version: Version(n),
+	};
+	let json = open_index(keyring, name, bytes, aad, DEVICE_LIST_CAP).ok()?;
+	let list = parse::<DeviceList>(&json).ok()?;
+	(list.drive_id == *drive && list.incarnation == incarnation).then_some(list)
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

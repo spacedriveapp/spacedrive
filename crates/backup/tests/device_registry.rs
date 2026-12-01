@@ -1,0 +1,457 @@
+//! # Device list writer
+//!
+//! Attach, revoke, rotate, repair and fork recovery through `Devices`, on an
+//! in-memory bucket with test keys. Each device has its own key provider, as
+//! it would on its own machine.
+
+use std::sync::Arc;
+
+use bytes::Bytes;
+use ed25519_dalek::SigningKey;
+
+use sd_backup::devices::chain::Verdict;
+use sd_backup::devices::fork::RepairOutcome;
+use sd_backup::devices::{AttachInbox, DeviceError, Devices, MemAttachInbox};
+use sd_backup::drive::{CreateOptions, Drive};
+use sd_backup::keys::{KeyProvider, MemKeyProvider};
+use sd_backup::store::bucket::{BucketError, BucketStore, ObjectBucket, PutCondition};
+use sd_backup::store::memory::MemBucket;
+use sd_backup::store::{BackupStore, Head};
+use sd_backup::testing::{Fault, FaultBucket, Op};
+use sd_backup_format::canonical::canonicalize;
+use sd_backup_format::entropy::OsEntropy;
+use sd_backup_format::ids::{DeviceId, DriveId, Epoch, Incarnation, ObjectName, Version};
+use sd_backup_format::keys::{derive, Keyring};
+use sd_backup_format::model::{DeviceEntry, DeviceList};
+use sd_backup_format::object::{seal_index, IndexAad};
+use sd_backup_format::sign::sign_device_list;
+use sd_backup_format::wrap::wrapping_public_key;
+
+const PREFIX: &str = "drive";
+
+fn drive_id() -> DriveId {
+	DriveId::parse("01890a5d-ac96-7b4e-8000-0000000000aa").unwrap()
+}
+
+struct World {
+	bucket: Arc<FaultBucket<MemBucket>>,
+	store: Arc<dyn BackupStore>,
+	inbox: MemAttachInbox,
+}
+
+struct Node {
+	id: DeviceId,
+	keys: Arc<MemKeyProvider>,
+	devices: Devices,
+}
+
+impl World {
+	fn new() -> Self {
+		let bucket = Arc::new(FaultBucket::new(MemBucket::new()));
+		let store: Arc<dyn BackupStore> = Arc::new(BucketStore::new(bucket.clone(), PREFIX));
+		World {
+			bucket,
+			store,
+			inbox: MemAttachInbox::default(),
+		}
+	}
+
+	fn node(&self, label: &str) -> Node {
+		let id = DeviceId::new(label).unwrap();
+		let keys = Arc::new(MemKeyProvider::new());
+		keys.insert_device(id.clone(), MemKeyProvider::test_device_keys(label));
+		let devices = Devices::new(
+			self.store.clone(),
+			keys.clone(),
+			drive_id(),
+			Incarnation(1),
+			id.clone(),
+		);
+		Node { id, keys, devices }
+	}
+
+	async fn create(&self, label: &str) -> Node {
+		let n = self.node(label);
+		Drive::new(
+			self.store.clone(),
+			n.keys.clone(),
+			*drive_id().as_bytes(),
+			Incarnation(1),
+			n.id.clone(),
+		)
+		.unwrap()
+		.create(CreateOptions { authority_epoch: 0 })
+		.await
+		.unwrap();
+		n
+	}
+
+	/// `approver` attaches `joiner` the way a person would: the joiner posts,
+	/// the approver confirms the fingerprint the joiner shows.
+	async fn attach(&self, approver: &Node, joiner: &Node) -> Version {
+		let req = joiner
+			.devices
+			.publish_attach_request(&self.inbox, joiner.id.as_str(), "linux")
+			.await
+			.unwrap();
+		let shown = joiner.devices.fingerprint(&req);
+		let pending = approver
+			.devices
+			.pending_attach_requests(&self.inbox)
+			.await
+			.unwrap();
+		let req = pending.iter().find(|r| r.device_id == joiner.id).unwrap();
+		let v = approver.devices.approve(req, &shown).await.unwrap();
+		joiner.devices.finish_attach().await.unwrap();
+		self.inbox.remove(&joiner.id).await.unwrap();
+		v
+	}
+
+	/// Signs `list` with `key`, stores it under its name and, like a writer
+	/// with bucket credentials and no regard for conditions, sets it as the
+	/// head.
+	async fn plant(
+		&self,
+		keyring: &Keyring,
+		mut list: DeviceList,
+		key: &SigningKey,
+		aad: u32,
+	) -> ObjectName {
+		sign_device_list(key, &mut list).unwrap();
+		self.plant_signed(keyring, &list, aad).await
+	}
+
+	async fn plant_signed(&self, keyring: &Keyring, list: &DeviceList, aad: u32) -> ObjectName {
+		let (epoch, k) = keyring.current().unwrap();
+		let sealed = seal_index(
+			&derive(k),
+			epoch,
+			IndexAad::DeviceList {
+				drive: drive_id(),
+				incarnation: Incarnation(1),
+				version: Version(aad),
+			},
+			&canonicalize(list).unwrap(),
+			&mut OsEntropy,
+		);
+		self.store
+			.put_object(&sealed.name, Bytes::from(sealed.bytes.clone()))
+			.await
+			.unwrap();
+		self.set_head(Bytes::from(sealed.bytes)).await;
+		sealed.name
+	}
+
+	async fn set_head(&self, bytes: Bytes) {
+		self.bucket
+			.put(
+				&format!("{PREFIX}/head/device-list"),
+				bytes,
+				PutCondition::Unconditional,
+			)
+			.await
+			.unwrap();
+	}
+}
+
+async fn keyring(n: &Node) -> Keyring {
+	n.keys
+		.keyring(&drive_id(), Incarnation(1))
+		.await
+		.unwrap()
+		.unwrap()
+}
+
+fn signing(label: &str) -> SigningKey {
+	MemKeyProvider::test_device_keys(label).signing
+}
+
+fn ids(list: &DeviceList) -> Vec<&str> {
+	list.devices.iter().map(|e| e.device_id.as_str()).collect()
+}
+
+#[tokio::test]
+async fn attach_happy_path() {
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	let v1 = a.devices.refresh().await.unwrap().current().unwrap();
+	assert_eq!(w.attach(&a, &b).await, Version(2));
+
+	let ra = keyring(&a).await;
+	let rb = keyring(&b).await;
+	assert_eq!(
+		ra.get(Epoch(1)).unwrap().expose(),
+		rb.get(Epoch(1)).unwrap().expose()
+	);
+	let view = b.devices.refresh().await.unwrap();
+	let cur = view.current_list().unwrap();
+	assert_eq!(cur.version, Version(2));
+	assert_eq!(cur.author_device_id, a.id);
+	assert_eq!(cur.parent_hash, Some(v1));
+	assert_eq!(ids(cur), vec!["a", "b"]);
+	assert_eq!(view.head_verdict, Verdict::Valid);
+}
+
+#[tokio::test]
+async fn approval_needs_the_fingerprint_the_new_device_shows() {
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	let req = b.devices.attach_request("b", "linux").await.unwrap();
+	let shown = b.devices.fingerprint(&req);
+
+	// The store replaced B's keys with its own: the user confirms what B's
+	// screen shows, which no longer matches the request.
+	let mut swapped = req.clone();
+	swapped.signing_public_key = signing("store").verifying_key().to_bytes();
+	assert!(matches!(
+		a.devices.approve(&swapped, &shown).await,
+		Err(DeviceError::FingerprintMismatch)
+	));
+	let other = w.node("c");
+	let wrong = other
+		.devices
+		.fingerprint(&other.devices.attach_request("c", "x").await.unwrap());
+	assert!(matches!(
+		a.devices.approve(&req, &wrong).await,
+		Err(DeviceError::FingerprintMismatch)
+	));
+	let view = a.devices.refresh().await.unwrap();
+	assert_eq!(view.current_list().unwrap().version, Version(1));
+}
+
+#[tokio::test]
+async fn approval_rerun_finishes_after_a_crash_before_the_wraps() {
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	let req = b
+		.devices
+		.publish_attach_request(&w.inbox, "b", "linux")
+		.await
+		.unwrap();
+	let shown = b.devices.fingerprint(&req);
+	w.bucket.fault_matching(
+		Op::Put,
+		"keys/1/b/",
+		Fault::Fail(BucketError::Other("power cut".into())),
+	);
+	assert!(a.devices.approve(&req, &shown).await.is_err());
+	let view = a.devices.refresh().await.unwrap();
+	assert_eq!(ids(view.current_list().unwrap()), vec!["a", "b"]);
+	assert!(matches!(
+		b.devices.finish_attach().await,
+		Err(DeviceError::NoKeysYet)
+	));
+	w.bucket.clear_faults();
+	assert_eq!(a.devices.approve(&req, &shown).await.unwrap(), Version(2));
+	assert_eq!(b.devices.finish_attach().await.unwrap(), 1);
+	let view = a.devices.refresh().await.unwrap();
+	assert_eq!(view.current_list().unwrap().version, Version(2));
+}
+
+#[tokio::test]
+async fn revoke_then_rotate_leaves_the_removed_device_out() {
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	let c = w.node("c");
+	w.attach(&a, &b).await;
+	w.attach(&a, &c).await;
+
+	let root = w.store.read_head(Head::Root).await.unwrap().unwrap();
+	let out = a.devices.revoke_device(&c.id, None).await.unwrap();
+	assert_eq!(out.version, Version(4));
+	assert!(out.rotate_bucket_credentials && out.rotate_drive_key);
+	let view = b.devices.refresh().await.unwrap();
+	let cur = view.current_list().unwrap();
+	assert_eq!(ids(cur), vec!["a", "b"]);
+	let basis = cur.root_basis.as_ref().unwrap();
+	assert_eq!(basis.version, Version(1));
+	assert_eq!(basis.hash, sd_backup_format::object::name_of(&root.bytes));
+
+	// C still reads the list with its old keyring, and sees it is out.
+	assert!(matches!(
+		c.devices.revoke_device(&b.id, None).await,
+		Err(DeviceError::NotListed)
+	));
+
+	let epoch = a.devices.rotate(std::slice::from_ref(&b.id)).await.unwrap();
+	assert_eq!(epoch, Epoch(2));
+	for (id, has) in [(&a.id, true), (&b.id, true), (&c.id, false)] {
+		let wrap = w
+			.store
+			.get_wrapped_key(Incarnation(1), id, Epoch(2))
+			.await
+			.unwrap();
+		assert_eq!(wrap.is_some(), has, "{id}");
+	}
+	assert_eq!(b.devices.finish_attach().await.unwrap(), 2);
+	assert!(keyring(&b).await.get(Epoch(2)).is_ok());
+	assert!(a.devices.rotate(std::slice::from_ref(&c.id)).await.is_err());
+
+	// A removed id never comes back, even with a fresh approval.
+	let req = c.devices.attach_request("c", "linux").await.unwrap();
+	let shown = c.devices.fingerprint(&req);
+	assert!(matches!(
+		a.devices.approve(&req, &shown).await,
+		Err(DeviceError::Removed(_))
+	));
+}
+
+/// A listed device commits a key swap as the head. The next writer repairs
+/// past it, removing the device whose key signed it, numbered V + 2.
+#[tokio::test]
+async fn repair_removes_the_device_that_signed_a_fault() {
+	let w = World::new();
+	let a = w.create("a").await;
+	let m = w.node("m");
+	w.attach(&a, &m).await;
+	let view = a.devices.refresh().await.unwrap();
+	let v2 = view.current().unwrap();
+	let parent = view.current_list().unwrap().clone();
+	let mut fault = parent.clone();
+	fault.version = Version(3);
+	fault.parent_hash = Some(v2);
+	fault.author_device_id = m.id.clone();
+	fault.signature = None;
+	fault.devices[0].wrapping_public_key =
+		wrapping_public_key(&MemKeyProvider::test_device_keys("m2").wrapping);
+	let ring = keyring(&a).await;
+	let bad = w.plant(&ring, fault, &signing("m"), 3).await;
+
+	let view = a.devices.refresh().await.unwrap();
+	assert!(matches!(view.head_verdict, Verdict::Fault(_)));
+	match a.devices.repair(None).await.unwrap() {
+		RepairOutcome::Committed {
+			version, removed, ..
+		} => {
+			assert_eq!(version, Version(4));
+			assert_eq!(removed, Some(m.id.clone()));
+		}
+		other => panic!("{other:?}"),
+	}
+	let view = a.devices.refresh().await.unwrap();
+	let cur = view.current_list().unwrap();
+	assert_eq!(cur.repairs, Some(bad));
+	assert_eq!(ids(cur), vec!["a"]);
+	assert!(matches!(
+		a.devices.repair(None).await.unwrap(),
+		RepairOutcome::HeadValid
+	));
+}
+
+/// Garbage as the head: nobody is attributed, the repair is V + 1 and
+/// removes no one, and ordinary changes repair on their own first.
+#[tokio::test]
+async fn garbage_head_gets_a_no_removal_repair() {
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	w.attach(&a, &b).await;
+	w.set_head(Bytes::from_static(b"not a device list")).await;
+	let c = w.node("c");
+	let req = c.devices.attach_request("c", "linux").await.unwrap();
+	let shown = c.devices.fingerprint(&req);
+	assert_eq!(a.devices.approve(&req, &shown).await.unwrap(), Version(4));
+	let view = b.devices.refresh().await.unwrap();
+	let line: Vec<&DeviceList> = view
+		.held
+		.line(&view.current().unwrap())
+		.iter()
+		.map(|n| view.held.list(n).unwrap())
+		.collect();
+	let repair = line[1];
+	assert_eq!(repair.version, Version(3));
+	assert!(repair.repairs.is_some() && repair.root_basis.is_none());
+	assert_eq!(ids(repair), vec!["a", "b"]);
+	assert_eq!(ids(line[0]), vec!["a", "b", "c"]);
+}
+
+/// A split brain on a store that ignored a condition: two valid version 3s
+/// with the same parent, both seen as the head. Commits stop until a
+/// recovery resolves them; the recovery lists the chosen tip's devices.
+#[tokio::test]
+async fn forced_fork_freezes_until_resolved() {
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	w.attach(&a, &b).await;
+	let d = w.node("d");
+	let ours = w.attach(&a, &d).await;
+	assert_eq!(ours, Version(3));
+
+	let view = b.devices.refresh().await.unwrap();
+	let line = view.held.line(&view.current().unwrap());
+	let v2 = line[1];
+	let parent = view.held.list(&v2).unwrap().clone();
+	let mut theirs = parent.clone();
+	theirs.version = Version(3);
+	theirs.parent_hash = Some(v2);
+	theirs.author_device_id = b.id.clone();
+	theirs.signature = None;
+	let e = DeviceEntry {
+		device_id: DeviceId::new("e").unwrap(),
+		signing_public_key: signing("e").verifying_key().to_bytes(),
+		wrapping_public_key: wrapping_public_key(&MemKeyProvider::test_device_keys("e").wrapping),
+		role: None,
+		expires_at: None,
+	};
+	theirs.devices.push(e);
+	theirs.devices.sort_by(|x, y| x.device_id.cmp(&y.device_id));
+	let ring = keyring(&a).await;
+	w.plant(&ring, theirs, &signing("b"), 3).await;
+
+	let view = a.devices.refresh().await.unwrap();
+	assert!(view.forked());
+	let f = w.node("f");
+	let req = f.devices.attach_request("f", "linux").await.unwrap();
+	let shown = f.devices.fingerprint(&req);
+	assert!(matches!(
+		a.devices.approve(&req, &shown).await,
+		Err(DeviceError::Forked)
+	));
+	assert!(matches!(
+		a.devices.repair(None).await,
+		Err(DeviceError::Forked)
+	));
+
+	let ours_name = view
+		.fork
+		.tips
+		.iter()
+		.copied()
+		.find(|t| view.held.list(t).unwrap().author_device_id == a.id)
+		.unwrap();
+	let (_, number) = a.devices.resolve_fork(Some(ours_name), None).await.unwrap();
+	assert_eq!(number, Version(4));
+	let view = b.devices.refresh().await.unwrap();
+	assert!(!view.forked());
+	let cur = view.current_list().unwrap();
+	assert_eq!(cur.parent_hash, Some(ours_name));
+	assert_eq!(ids(cur), vec!["a", "b", "d"]);
+	assert_eq!(a.devices.approve(&req, &shown).await.unwrap(), Version(5));
+	assert!(matches!(
+		a.devices.resolve_fork(None, None).await,
+		Err(DeviceError::NotForked)
+	));
+}
+
+/// The bucket inbox writes create-only and reads back what was posted.
+#[tokio::test]
+async fn bucket_inbox_round_trip() {
+	use sd_backup::devices::BucketAttachInbox;
+	let w = World::new();
+	let inbox = BucketAttachInbox::new(w.bucket.clone(), PREFIX, Incarnation(1));
+	let b = w.node("b");
+	let req = b.devices.attach_request("b", "linux").await.unwrap();
+	inbox.post(&req).await.unwrap();
+	inbox.post(&req).await.unwrap();
+	let mut other = req.clone();
+	other.signing_public_key = signing("x").verifying_key().to_bytes();
+	assert!(inbox.post(&other).await.is_err());
+	assert_eq!(inbox.pending().await.unwrap(), vec![req.clone()]);
+	inbox.remove(&req.device_id).await.unwrap();
+	assert!(inbox.pending().await.unwrap().is_empty());
+}

@@ -13,6 +13,7 @@ chrono      = { workspace = true }
 ed25519-dalek = { workspace = true }
 serde       = { workspace = true, features = ["derive"] }
 serde_json  = { workspace = true }
+hpke        = { version = "0.12", default-features = false, features = ["alloc", "x25519"] }
 sqlx        = { workspace = true, features = ["sqlite", "runtime-tokio"] }
 x25519-dalek = { version = "2.0", features = ["static_secrets"] }
 zeroize     = { workspace = true }

@@ -1,11 +1,117 @@
 //! # Device list
 //!
-//! The signed chain that says which devices may sign roots for a drive.
-//! [`chain`] holds the reader rules over objects a caller already fetched.
-//! [`policy`] decides who may sign a version.
+//! The signed chain that says which devices may sign roots for a drive, and
+//! the writer that keeps it: attaching a device after a fingerprint check,
+//! revoking one, rotating the drive key, repairing past a faulty head and
+//! resolving a fork.
+//!
+//! [`chain`] holds the reader rules over objects a caller already fetched and
+//! does no I/O. [`Devices`] fetches, judges and commits through the same
+//! conditional head commit as roots. [`policy`] decides who may sign.
+//!
+//! Key custody, who may commit a device list change on a hosted backend, and
+//! whether a drive that cannot be recovered is acceptable are open owner
+//! decisions. Nothing here settles them: keys come from a
+//! [`KeyProvider`](crate::keys::KeyProvider), the signing policy is a trait,
+//! and a hosted removal is refused until the hosted provider can revoke the
+//! device's registration first.
 
+pub mod attach;
 pub mod chain;
+pub mod fork;
 pub mod policy;
+pub mod registry;
+pub mod revoke;
+pub mod rotate;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
+
+use thiserror::Error;
+
+use sd_backup_format::ids::{DeviceId, Version};
+use sd_backup_format::FormatError;
+
+use crate::keys::KeyError;
+use crate::store::StoreError;
+use crate::BackupError;
+
+pub use attach::{AttachInbox, AttachRequest, BucketAttachInbox, Fingerprint, MemAttachInbox};
+pub use registry::{Devices, ListView};
+pub use revoke::RevokeOutcome;
+
+#[derive(Debug, Error)]
+pub enum DeviceError {
+	#[error(transparent)]
+	Backup(#[from] BackupError),
+
+	#[error(transparent)]
+	Store(#[from] StoreError),
+
+	#[error("backup format: {0}")]
+	Format(#[from] FormatError),
+
+	#[error(transparent)]
+	Key(#[from] KeyError),
+
+	#[error("the drive has no device list yet")]
+	NoDeviceList,
+
+	#[error("the device list is forked; only a recovery may be committed")]
+	Forked,
+
+	#[error("the device list is not forked")]
+	NotForked,
+
+	#[error("no verified device list version to build on yet")]
+	NoVerifiedVersion,
+
+	#[error("the device list head has no verdict yet; fetch and try again")]
+	HeadPending,
+
+	#[error("this device is not listed in the version it would build on")]
+	NotListed,
+
+	#[error("device {0} is not listed")]
+	UnknownDevice(DeviceId),
+
+	#[error("device {0} is listed with other keys")]
+	KeysDiffer(DeviceId),
+
+	#[error(
+		"device {0} or its signing key was removed from this drive and cannot be listed again"
+	)]
+	Removed(DeviceId),
+
+	#[error("the confirmed fingerprint does not match the request")]
+	FingerprintMismatch,
+
+	#[error("no wrapped keys for this device yet; the approver has not finished")]
+	NoKeysYet,
+
+	#[error("a wrapped key does not verify: {0}")]
+	BadWrap(&'static str),
+
+	#[error("no tip pair this device may sign a recovery for")]
+	NotEligible,
+
+	#[error("the drive has no verified root to sign a removal against")]
+	NoRootBasis,
+
+	#[error("removing a device on a hosted backend needs its registration revoked first, which the hosted provider does")]
+	HostedRevocation,
+
+	#[error("this device would be removed by the change it signs")]
+	SelfRemoval,
+
+	#[error("the version this device built is not valid: {0}")]
+	SelfCheck(&'static str),
+
+	#[error("version number {0:?} has no successor; the drive needs a new incarnation")]
+	Overflow(Version),
+
+	#[error("gave up after {0} commit attempts lost to other writers")]
+	RetriesExhausted(u32),
+}
+
+pub type Result<T, E = DeviceError> = std::result::Result<T, E>;
