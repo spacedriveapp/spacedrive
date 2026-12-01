@@ -22,7 +22,7 @@
 //! ```
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	sync::{Arc, LazyLock},
 };
 
@@ -133,7 +133,7 @@ async fn wanted(
 		}
 	};
 	let held = held(library.id());
-	let mut opened: HashMap<Uuid, Option<(Arc<DriveSnapshotStore>, String)>> = HashMap::new();
+	let mut opened: HashMap<Uuid, Option<(Arc<DriveSnapshotStore>, String, u64)>> = HashMap::new();
 	for (binding, entry) in live {
 		if GitPolicy::parse(&entry.git) == GitPolicy::Off {
 			continue;
@@ -154,7 +154,7 @@ async fn wanted(
 			let store = store_for(context, library, entry.space_id).await;
 			opened.insert(entry.space_id, store);
 		}
-		let Some((store, holder)) = opened[&entry.space_id].clone() else {
+		let Some((store, holder, epoch)) = opened[&entry.space_id].clone() else {
 			continue;
 		};
 		let mut options = CaptureOptions::new(
@@ -173,11 +173,11 @@ async fn wanted(
 			cadence: Cadence::default(),
 			holder,
 			actor: binding.actor_label.clone(),
-			epoch: Arc::new(LastKnownEpoch::new(SpaceEpoch::new(
-				context.clone(),
-				library.id(),
+			epoch: Arc::new(LastKnownEpoch::new(
+				SpaceEpoch::new(context.clone(), library.id(), entry.space_id),
 				entry.space_id,
-			))),
+				epoch,
+			)),
 			store,
 		};
 		out.insert(entry.uuid, (fingerprint, Some(spec)));
@@ -185,20 +185,34 @@ async fn wanted(
 	out
 }
 
-/// A space's epoch that falls back to the last value it read once the space
-/// is gone. A release retires a binding's hidden space before its entries'
-/// last flush runs, and that flush must still find an epoch. The drive's
-/// head still refuses the capture if authority moved on.
+/// Spaces a release is about to retire, so their entries' last flush may
+/// use the epoch read before the space went away.
+static RETIRED: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(Default::default);
+
+/// Marks a binding-made space as retired by a release, just before its
+/// record is removed. Only then may [`LastKnownEpoch`] answer without the
+/// space; any other lookup failure still refuses the capture.
+pub fn retiring(space_id: Uuid) {
+	RETIRED.lock().insert(space_id);
+}
+
+/// A space's epoch that falls back to the last value it read, but only once
+/// a release has retired the space. The value is first read when the entry
+/// registers, while the space is live, so a last flush that runs before any
+/// capture still has one. The drive's head still refuses the capture if
+/// authority moved on.
 struct LastKnownEpoch {
 	inner: SpaceEpoch,
-	last: Mutex<Option<u64>>,
+	space_id: Uuid,
+	last: Mutex<u64>,
 }
 
 impl LastKnownEpoch {
-	fn new(inner: SpaceEpoch) -> Self {
+	fn new(inner: SpaceEpoch, space_id: Uuid, read_at_registration: u64) -> Self {
 		Self {
 			inner,
-			last: Mutex::new(None),
+			space_id,
+			last: Mutex::new(read_at_registration),
 		}
 	}
 }
@@ -208,10 +222,11 @@ impl EpochSource for LastKnownEpoch {
 	async fn current(&self) -> Result<u64, String> {
 		match self.inner.current().await {
 			Ok(epoch) => {
-				*self.last.lock() = Some(epoch);
+				*self.last.lock() = epoch;
 				Ok(epoch)
 			}
-			Err(error) => self.last.lock().ok_or(error),
+			Err(_) if RETIRED.lock().contains(&self.space_id) => Ok(*self.last.lock()),
+			Err(error) => Err(error),
 		}
 	}
 }
@@ -222,7 +237,7 @@ async fn store_for(
 	context: &Arc<CoreContext>,
 	library: &Arc<Library>,
 	space_id: Uuid,
-) -> Option<(Arc<DriveSnapshotStore>, String)> {
+) -> Option<(Arc<DriveSnapshotStore>, String, u64)> {
 	let open = match drives::open(library, context, space_id).await {
 		Ok(open) => open,
 		Err(error) => {
@@ -231,12 +246,13 @@ async fn store_for(
 		}
 	};
 	let holder = open.config.device_id.clone();
+	let epoch = open.space.authority_epoch;
 	let store = STORES
 		.lock()
 		.entry(space_id)
 		.or_insert_with(|| Arc::new(DriveSnapshotStore::new(open.drive)))
 		.clone();
-	Some((store, holder))
+	Some((store, holder, epoch))
 }
 
 /// Whether the scheduler holds `id` for a binding.
