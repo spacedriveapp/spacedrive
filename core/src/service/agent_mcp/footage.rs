@@ -33,6 +33,7 @@ use crate::{
 			FootageReadInput, FootageReadQuery, TimeInput, TimelineExportInput, TimelineFormat,
 			DEFAULT_PAD_SECONDS, MAX_EXPORT_CLIPS, MAX_PAD_SECONDS,
 		},
+		spaces::hidden::Searcher,
 	},
 };
 
@@ -165,10 +166,11 @@ pub async fn search_clips(
 		max_results: args.max_results,
 		cursor: args.cursor,
 	})
-	.map_err(content_error)?
-	.execute(context.clone(), session(context, scope)?)
-	.await
 	.map_err(content_error)?;
+	let found = Searcher::Grant(scope.space_id)
+		.scope(found.execute(context.clone(), session(context, scope)?))
+		.await
+		.map_err(content_error)?;
 	let names = found.clips.iter().map(|clip| clip.path.clone()).collect();
 	let placed = place(context, scope, names).await?;
 	let clips: Vec<Value> = found

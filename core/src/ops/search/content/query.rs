@@ -51,6 +51,7 @@ impl LibraryQuery for ContentSearchQuery {
 			registered_root,
 			under,
 			not_under,
+			except_under,
 			space,
 		} = resolve_index_scope(
 			&context,
@@ -89,6 +90,7 @@ impl LibraryQuery for ContentSearchQuery {
 			expression: sd_store::match_expression(&self.input.query),
 			under: under.clone(),
 			not_under,
+			except_under,
 			scope: None,
 			kinds: self
 				.input
