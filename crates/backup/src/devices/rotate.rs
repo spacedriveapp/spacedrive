@@ -30,6 +30,7 @@ impl Devices {
 	/// this device and every device in `keep`, each of which must be listed
 	/// in the current version.
 	pub async fn rotate(&self, keep: &[DeviceId]) -> Result<Epoch> {
+		self.refuse_hosted_wraps()?;
 		let mut keyring = self.keyring().await?;
 		let keys = self.device_keys().await?;
 		let view = self.refresh_with(&keyring).await?;

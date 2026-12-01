@@ -16,7 +16,10 @@ use sd_backup::drive::{CreateOptions, Drive};
 use sd_backup::keys::{KeyProvider, MemKeyProvider};
 use sd_backup::store::bucket::{BucketError, BucketStore, ObjectBucket, PutCondition};
 use sd_backup::store::memory::MemBucket;
-use sd_backup::store::{BackupStore, Head};
+use sd_backup::store::{
+	BackupStore, CommitContext, CommitOutcome, Head, HeadRead, HeadTag, ObjectMeta,
+	Result as StoreResult, StoreInfo, StoreKind,
+};
 use sd_backup::testing::{Fault, FaultBucket, Op};
 use sd_backup_format::canonical::canonicalize;
 use sd_backup_format::entropy::OsEntropy;
@@ -653,4 +656,165 @@ async fn import_after_a_rotation_and_a_commit_under_the_new_epoch() {
 	assert_eq!(b.devices.import_keys().await.unwrap(), 1);
 	let view = b.devices.refresh().await.unwrap();
 	assert_eq!(view.current_list().unwrap().version, Version(3));
+}
+
+/// The bucket store under a hosted kind, for the refusals that depend only
+/// on the kind.
+struct Hosted(Arc<dyn BackupStore>);
+
+#[async_trait::async_trait]
+impl BackupStore for Hosted {
+	fn info(&self) -> StoreInfo {
+		StoreInfo {
+			kind: StoreKind::Cloud,
+			..self.0.info()
+		}
+	}
+	async fn probe(&self) -> StoreResult<StoreInfo> {
+		Ok(self.info())
+	}
+	async fn put_object(&self, name: &ObjectName, bytes: Bytes) -> StoreResult<()> {
+		self.0.put_object(name, bytes).await
+	}
+	async fn has_object(&self, name: &ObjectName) -> StoreResult<bool> {
+		self.0.has_object(name).await
+	}
+	async fn have_objects(&self, names: &[ObjectName]) -> StoreResult<Vec<bool>> {
+		self.0.have_objects(names).await
+	}
+	async fn get_object(
+		&self,
+		name: &ObjectName,
+		range: Option<std::ops::Range<u64>>,
+	) -> StoreResult<Bytes> {
+		self.0.get_object(name, range).await
+	}
+	async fn read_head(&self, head: Head) -> StoreResult<Option<HeadRead>> {
+		self.0.read_head(head).await
+	}
+	async fn commit_head(
+		&self,
+		head: Head,
+		bytes: Bytes,
+		expected: Option<HeadTag>,
+		ctx: CommitContext,
+	) -> StoreResult<CommitOutcome> {
+		self.0.commit_head(head, bytes, expected, ctx).await
+	}
+	async fn put_wrapped_key(
+		&self,
+		incarnation: Incarnation,
+		device: &DeviceId,
+		epoch: Epoch,
+		bytes: Bytes,
+	) -> StoreResult<()> {
+		self.0
+			.put_wrapped_key(incarnation, device, epoch, bytes)
+			.await
+	}
+	async fn get_wrapped_key(
+		&self,
+		incarnation: Incarnation,
+		device: &DeviceId,
+		epoch: Epoch,
+	) -> StoreResult<Option<Bytes>> {
+		self.0.get_wrapped_key(incarnation, device, epoch).await
+	}
+	async fn put_recovery(
+		&self,
+		incarnation: Incarnation,
+		id: &str,
+		bytes: Bytes,
+	) -> StoreResult<()> {
+		self.0.put_recovery(incarnation, id, bytes).await
+	}
+	fn list_objects(&self) -> futures::stream::BoxStream<'_, StoreResult<ObjectMeta>> {
+		self.0.list_objects()
+	}
+	async fn delete_object(&self, name: &ObjectName) -> StoreResult<()> {
+		self.0.delete_object(name).await
+	}
+}
+
+fn hosted(w: &World, n: &Node) -> Devices {
+	Devices::new(
+		Arc::new(Hosted(w.store.clone())),
+		n.keys.clone(),
+		drive_id(),
+		Incarnation(1),
+		n.id.clone(),
+	)
+}
+
+#[tokio::test]
+async fn hosted_store_refuses_approve_before_listing() {
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	let req = b.devices.attach_request("b", "linux").await.unwrap();
+	let shown = b.devices.fingerprint(&req);
+	assert!(matches!(
+		hosted(&w, &a).approve(&req, &shown).await,
+		Err(DeviceError::HostedWraps)
+	));
+	let view = a.devices.refresh().await.unwrap();
+	assert_eq!(view.current_list().unwrap().version, Version(1));
+	assert!(w
+		.store
+		.get_wrapped_key(Incarnation(1), &b.id, Epoch(1))
+		.await
+		.unwrap()
+		.is_none());
+}
+
+#[tokio::test]
+async fn hosted_store_refuses_rotate_before_any_wrap() {
+	let w = World::new();
+	let a = w.create("a").await;
+	assert!(matches!(
+		hosted(&w, &a).rotate(&[]).await,
+		Err(DeviceError::HostedWraps)
+	));
+	assert!(w
+		.store
+		.get_wrapped_key(Incarnation(1), &a.id, Epoch(2))
+		.await
+		.unwrap()
+		.is_none());
+	assert!(keyring(&a).await.get(Epoch(2)).is_err());
+}
+
+#[tokio::test]
+async fn list_device_lists_without_wraps_and_keeps_the_self_check() {
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	let c = w.node("c");
+	let entry = b
+		.devices
+		.attach_request("b", "linux")
+		.await
+		.unwrap()
+		.entry();
+	assert_eq!(a.devices.list_device(&entry).await.unwrap(), Version(2));
+	assert_eq!(a.devices.list_device(&entry).await.unwrap(), Version(2));
+	assert!(w
+		.store
+		.get_wrapped_key(Incarnation(1), &b.id, Epoch(1))
+		.await
+		.unwrap()
+		.is_none());
+
+	w.attach(&a, &c).await;
+	a.devices.revoke_device(&c.id, None).await.unwrap();
+	let again = c
+		.devices
+		.attach_request("c", "linux")
+		.await
+		.unwrap()
+		.entry();
+	assert!(matches!(
+		a.devices.list_device(&again).await,
+		Err(DeviceError::Removed(_))
+	));
 }

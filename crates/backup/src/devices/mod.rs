@@ -110,6 +110,11 @@ pub enum DeviceError {
 	#[error("removing a device on a hosted backend needs its registration revoked first, which the hosted provider does")]
 	HostedRevocation,
 
+	#[error(
+		"a hosted backend takes wrapped keys only as one batch, which the hosted provider writes"
+	)]
+	HostedWraps,
+
 	#[error("this device would be removed by the change it signs")]
 	SelfRemoval,
 

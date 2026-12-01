@@ -159,6 +159,8 @@ fn internal(e: DeviceError) -> ActionError {
 		| DeviceError::Removed(_)
 		| DeviceError::KeysDiffer(_)
 		| DeviceError::SelfRemoval
+		| DeviceError::HostedWraps
+		| DeviceError::HostedRevocation
 		| DeviceError::NotForked => ActionError::InvalidInput(e.to_string()),
 		other => ActionError::Internal(other.to_string()),
 	}

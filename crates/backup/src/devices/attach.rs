@@ -354,6 +354,10 @@ impl Devices {
 	/// Adds the requesting device after the user confirmed its fingerprint,
 	/// then wraps every epoch of the keyring to it. Running it again after a
 	/// crash finishes the wraps without another version.
+	///
+	/// A hosted store takes a new device's wraps only as one create-only
+	/// batch, so the hosted provider approves through its own call and then
+	/// lists the device with [`Devices::list_device`].
 	pub async fn approve(
 		&self,
 		request: &AttachRequest,
@@ -362,18 +366,29 @@ impl Devices {
 		if !self.fingerprint(request).matches(confirmed) {
 			return Err(DeviceError::FingerprintMismatch);
 		}
+		self.refuse_hosted_wraps()?;
+		let entry = request.entry();
+		let version = self.list_device(&entry).await?;
 		let keyring = self.keyring().await?;
 		let keys = self.device_keys().await?;
-		let entry = request.entry();
+		self.wrap_all(&keyring, &keys, &entry).await?;
+		Ok(version)
+	}
+
+	/// Commits a device-list version that adds `entry`, or returns the
+	/// current version when it already lists exactly that entry. It writes
+	/// no wraps and checks no fingerprint, so the caller must have confirmed
+	/// the entry's keys with the user first. A removed id or key is refused,
+	/// and every version passes the writer self-check before it commits.
+	pub async fn list_device(&self, entry: &DeviceEntry) -> Result<Version> {
+		let keyring = self.keyring().await?;
+		let keys = self.device_keys().await?;
 		for _ in 0..super::registry::COMMIT_ATTEMPTS {
 			let view = self.ordinary_base(&keyring, &keys).await?;
 			let cur = view.current().expect("ordinary base has a current version");
 			let parent = view.held.list(&cur).expect("held").clone();
 			match parent.device(&entry.device_id) {
-				Some(listed) if listed == &entry => {
-					self.wrap_all(&keyring, &keys, &entry).await?;
-					return Ok(parent.version);
-				}
+				Some(listed) if listed == entry => return Ok(parent.version),
 				Some(_) => return Err(DeviceError::KeysDiffer(entry.device_id.clone())),
 				None => {}
 			}
@@ -392,8 +407,7 @@ impl Devices {
 				.await?
 				.is_some()
 			{
-				self.wrap_all(&keyring, &keys, &entry).await?;
-				tracing::info!(device = %entry.device_id.as_str(), version = number.0, "attached device");
+				tracing::info!(device = %entry.device_id.as_str(), version = number.0, "listed device");
 				return Ok(number);
 			}
 		}
