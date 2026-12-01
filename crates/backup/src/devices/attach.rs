@@ -465,11 +465,31 @@ impl Devices {
 		if ring.is_empty() {
 			return Err(DeviceError::NoKeysYet);
 		}
-		let view = self.refresh_with(&ring).await?;
+		// A device that already holds keys reads the list only under them,
+		// so the chain it checks new wraps against is one the store cannot
+		// have made up with a key it chose. A new device has nothing held,
+		// and the approver's fingerprint is its anchor instead.
+		let read_ring = if approver.is_some() { &ring } else { held };
+		let view = self.refresh_with(read_ring).await?;
 		if view.forked() {
 			return Err(DeviceError::Forked);
 		}
-		let cur = view.current().ok_or(DeviceError::NoKeysYet)?;
+		// Under held keys only, the head may be sealed under the very epoch
+		// being imported and so not open. The highest valid version that did
+		// open is then the trusted base: only key holders could have made it.
+		let cur = match (view.current(), approver) {
+			(Some(cur), _) => cur,
+			(None, Some(_)) => return Err(DeviceError::NoKeysYet),
+			(None, None) => {
+				let chain = self.chain(&view.held);
+				view.held
+					.lists()
+					.filter(|(n, _)| chain.is_valid(n))
+					.max_by_key(|(n, l)| (l.list.version, **n))
+					.map(|(n, _)| *n)
+					.ok_or(DeviceError::NoVerifiedVersion)?
+			}
+		};
 		let current = view.held.list(&cur).expect("held");
 		if current.device(&self.device) != Some(&Self::own_entry(keys, &self.device)) {
 			return Err(DeviceError::NotListed);
@@ -484,7 +504,14 @@ impl Devices {
 		// for an epoch this device already has is caught.
 		for w in &wraps {
 			let is_fresh = fresh.iter().any(|f| f.epoch == w.epoch);
-			let Some(wrapper) = line.iter().find_map(|l| l.device(&w.wrapped_by_device_id)) else {
+			// A new epoch on an attached device must come from a device
+			// listed now, not one removed earlier on the line.
+			let wrapper = if is_fresh && approver.is_none() {
+				current.device(&w.wrapped_by_device_id)
+			} else {
+				line.iter().find_map(|l| l.device(&w.wrapped_by_device_id))
+			};
+			let Some(wrapper) = wrapper else {
 				if is_fresh {
 					return Err(DeviceError::BadWrap("wrapper is not on the device list"));
 				}

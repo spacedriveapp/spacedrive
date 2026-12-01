@@ -550,3 +550,107 @@ async fn joiner_refuses_keys_from_anyone_but_the_confirmed_approver() {
 		.is_none());
 	let _ = a;
 }
+
+/// An attached device with a fresh `Devices` (no verified chain in memory)
+/// is offered a new epoch by a hostile store: an attacker key wrapped to it
+/// and signed by a device listed only in a chain sealed under that same key.
+/// The import reads the list under keys it already held, finds no such
+/// signer there, and keeps its keyring as it was.
+#[tokio::test]
+async fn import_refuses_an_epoch_vouched_for_only_by_itself() {
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	w.attach(&a, &b).await;
+	let fresh_b = Devices::new(
+		w.store.clone(),
+		b.keys.clone(),
+		drive_id(),
+		Incarnation(1),
+		b.id.clone(),
+	);
+
+	let x = w.node("x");
+	let xk = MemKeyProvider::test_device_keys("x");
+	let bk = MemKeyProvider::test_device_keys("b");
+	let mut fake = keyring(&b).await;
+	fake.insert(
+		Epoch(2),
+		sd_backup_format::keys::test_key("store's epoch 2"),
+	);
+	let entry = |id: &str, k: &sd_backup::keys::DeviceKeys| DeviceEntry {
+		device_id: DeviceId::new(id).unwrap(),
+		signing_public_key: k.signing.verifying_key().to_bytes(),
+		wrapping_public_key: wrapping_public_key(&k.wrapping),
+		role: None,
+		expires_at: None,
+	};
+	let list = DeviceList {
+		format: 1,
+		kind: sd_backup_format::model::DeviceListKind,
+		drive_id: drive_id(),
+		incarnation: Incarnation(1),
+		version: Version(1),
+		parent_hash: None,
+		created_at: sd_backup::drive::now(),
+		author_device_id: x.id.clone(),
+		devices: vec![entry("b", &bk), entry("x", &xk)],
+		recovers: None,
+		repairs: None,
+		root_basis: None,
+		signature: None,
+	};
+	w.plant(&fake, list, &xk.signing, 1).await;
+	let wrapped = sd_backup_format::wrap::wrap_drive_key(
+		sd_backup_format::wrap::WrapBinding {
+			drive: &drive_id(),
+			incarnation: Incarnation(1),
+			epoch: Epoch(2),
+			recipient: &b.id,
+		},
+		fake.get(Epoch(2)).unwrap(),
+		&wrapping_public_key(&bk.wrapping),
+		&x.id,
+		&xk.signing,
+		&mut OsEntropy,
+	)
+	.unwrap();
+	w.store
+		.put_wrapped_key(
+			Incarnation(1),
+			&b.id,
+			Epoch(2),
+			Bytes::from(canonicalize(&wrapped).unwrap().into_bytes()),
+		)
+		.await
+		.unwrap();
+	assert!(fresh_b.import_keys().await.is_err());
+	assert!(keyring(&b).await.get(Epoch(2)).is_err());
+}
+
+/// The honest case next to it: A rotates and then commits a version sealed
+/// under the new epoch, so B cannot open the head with what it holds. B
+/// trusts the highest version it verified under held keys and imports. A
+/// `Devices` with nothing verified in memory fails closed instead, until a
+/// durable verified-chain record exists.
+#[tokio::test]
+async fn import_after_a_rotation_and_a_commit_under_the_new_epoch() {
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	w.attach(&a, &b).await;
+	a.devices.rotate(std::slice::from_ref(&b.id)).await.unwrap();
+	let c = w.node("c");
+	assert_eq!(w.attach(&a, &c).await, Version(3));
+	let fresh_b = Devices::new(
+		w.store.clone(),
+		b.keys.clone(),
+		drive_id(),
+		Incarnation(1),
+		b.id.clone(),
+	);
+	assert!(fresh_b.import_keys().await.is_err());
+	assert_eq!(b.devices.import_keys().await.unwrap(), 1);
+	let view = b.devices.refresh().await.unwrap();
+	assert_eq!(view.current_list().unwrap().version, Version(3));
+}
