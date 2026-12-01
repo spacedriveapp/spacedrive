@@ -11,6 +11,7 @@ pub mod drive;
 pub mod error;
 pub mod keys;
 pub mod store;
+pub mod upload;
 
 pub use error::BackupError;
 
