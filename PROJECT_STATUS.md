@@ -36,6 +36,14 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+Restored store headers (Capy FAN-15488, November 30). A library open no
+longer writes to a source store it does not change: the open's sidecar settle
+decides rebuild and prune on the read-only pool and opens a writer only when
+there are rows to add or delete. Library backup copies are switched to WAL
+before they are hashed, so restore puts back the bytes the daemon would write
+and the manifest hashes still match after the first open. Backups made before
+this change still restore in rollback mode and are converted on first open.
+
 Spaces (Capy FAN-14842, November 27 to 28, landed in #3299, #3306, #3315 and
 #3333; design in #3300). The sidebar's Space is now a Layout: `layouts.*` ops,
 `sd layouts` and the layout tables renamed in place, with no `spaces.*`

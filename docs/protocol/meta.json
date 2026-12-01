@@ -1,0 +1,6 @@
+{
+	"title": "Protocol",
+	"icon": "Plug",
+	"root": true,
+	"pages": ["bindings"]
+}

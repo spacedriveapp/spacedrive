@@ -176,6 +176,9 @@ async fn wait_for_hashing(core: &Core, root: &Path) {
 		.await
 		.expect("store");
 	for _ in 0..300 {
+		// The map shows a reconcile's arrivals before the store commits them,
+		// so the count is read only after what is queued has landed.
+		store.flush().await.expect("flush");
 		if store
 			.files_needing_content_count()
 			.await

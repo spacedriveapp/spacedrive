@@ -1,0 +1,19 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "protocol_version": {
+      "anyOf": [
+        {
+          "minimum": 0,
+          "type": "integer"
+        },
+        {
+          "type": "null"
+        }
+      ],
+      "description": "The protocol major version the caller speaks. Absent means 1."
+    }
+  },
+  "title": "bindings.protocol request",
+  "type": "object"
+}

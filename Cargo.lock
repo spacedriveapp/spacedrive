@@ -12369,6 +12369,7 @@ dependencies = [
  "iroh-relay",
  "ixr-smb-server",
  "job-derive",
+ "jsonschema",
  "keyring",
  "libc",
  "local-ip-address",
