@@ -18,7 +18,11 @@
 //! walk as instant.
 //!
 //! It also checks the claims the format makes about recovery membership, so
-//! a false claim shows up as a shrunk counterexample. The crate links nothing
+//! a false claim shows up as a shrunk counterexample.
+//!
+//! `Rules::REV14` is the default rule set. Rev 13 as written stays available
+//! as `Rules::REV13_LITERAL` and `Rules::REV13_SEGMENT`, and
+//! `tests/rev13_regression.rs` pins the shapes that break it. The crate links nothing
 //! from the engine, so it can model rules the engine has not built yet.
 //!
 //! ## Example

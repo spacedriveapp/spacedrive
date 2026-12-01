@@ -39,6 +39,11 @@ pub enum Kind {
 	/// Rev 13 claim (Recovery item 5): a device that a signer outside X
 	/// introduced on the chosen branch is never excluded.
 	ClosureBound,
+	/// Known rev 14 cost, not a violation: a removed key copied an honest
+	/// device's entry onto its own branch and removed it there, so the union
+	/// drops that device from the recovery and a signer outside X must add it
+	/// again.
+	CopyRemoveEviction,
 	/// Rev 13 claim: the closure never reaches a device listed in C.
 	ReachBack,
 }
@@ -267,7 +272,24 @@ fn check_claims(judge: &Judge, r: Hash, step: usize, out: &mut Vec<Violation>) {
 	let vr = w.get(r).unwrap();
 	let t_intro = introductions(w, vc, &w.segment(shape.c, shape.t));
 	for e in &vt.devices {
-		if vr.lists(e.id) || shape.union.contains(&e.id) {
+		if vr.lists(e.id) {
+			continue;
+		}
+		// A device in the union whose every removal was of an entry a member
+		// of X added is the copy-and-remove eviction: rev 14 accepts it as a
+		// denial-only cost and records it. A listed device outside X can remove
+		// anyone, so any other union device is not checked.
+		if shape.union.contains(&e.id) {
+			if shape.union_via_x.contains(&e.id) {
+				out.push(Violation {
+					kind: Kind::CopyRemoveEviction,
+					step,
+					detail: format!(
+						"recovery {:016x} (v{}) drops device {}, whose only removals were of entries a member of X added",
+						r, vr.number, e.id
+					),
+				});
+			}
 			continue;
 		}
 		if vc.entry(e.id) == Some(e) {
