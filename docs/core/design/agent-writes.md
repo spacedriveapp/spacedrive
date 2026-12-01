@@ -41,7 +41,7 @@ Bucket sources take writes under their own rules, in "Bucket sources" below.
 | Write a whole file | `agent.write_file` without `offset` | Optional. Absent means create. | Create: conflict name, or refused as `exists` with `exclusive`. Change: refused as stale if it does not match. |
 | Write a byte range | `agent.write_file` with `offset` | Required | Not applicable. The file must exist. |
 | Make a directory | `agent.make_dir` | None | An existing directory is the answer, unchanged. Anything else: conflict name. |
-| Move or rename | `agent.move` | Required, checked at `from`. Optional `replace`, checked at `to` | Conflict name at `to`, unless `replace` names the file there |
+| Move or rename | `agent.move` | Required, checked at `from`. Optional `replace`, checked at `to` | Conflict name at `to`, unless `replace` names the file there or `exclusive` refuses |
 | Delete | `agent.delete` | Required | Not applicable |
 | Set permission bits | `set_mode` tool | Required | Not applicable. Only the nine permission bits are set. |
 | Read state | `agent.stat` | None | Not applicable |
@@ -148,6 +148,12 @@ read at `to`, and only a file replaces a file. The file at `to` goes to the
 trash, then the source is renamed into the freed name, both under the same
 journal id. If something takes the name in between, the source lands under a
 conflict name and the replaced file stays in the trash, which undo restores.
+
+A move with `exclusive` is the opposite, as renameat2(2) with
+`RENAME_NOREPLACE` is. A taken `to` refuses the move with `exists`, even when
+the name is taken after the check, because the final rename itself refuses to
+replace. Nothing moves, and no conflict name is used. `exclusive` cannot be
+combined with `replace`.
 
 When a write changes an existing file, the previous bytes go to the trash
 first and the staged file is renamed into the freed name. The two renames

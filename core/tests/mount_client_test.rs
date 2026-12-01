@@ -1341,3 +1341,443 @@ async fn git_and_cargo_work_in_a_writable_nfs_mount() -> anyhow::Result<()> {
 	harness.shutdown().await?;
 	Ok(())
 }
+
+/// A writable FUSE mount and the folder on the node behind it.
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+struct FuseWrites {
+	harness: IndexingHarness,
+	fs: Arc<RemoteFs>,
+	mounted: Mounted,
+	shared: std::path::PathBuf,
+	mnt: std::path::PathBuf,
+}
+
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+impl FuseWrites {
+	/// Track `shared` after `prepare` fills it, lend it read-write and mount
+	/// it over FUSE with `scratch` kept local. None when FUSE is missing.
+	async fn mount(
+		name: &str,
+		scratch: &[&str],
+		prepare: impl FnOnce(&Path),
+	) -> anyhow::Result<Option<Self>> {
+		let _ = tracing_subscriber::fmt::try_init();
+		if let Some(reason) = Front::Fuse.skip_reason() {
+			warn!("Skipping: {reason}");
+			return Ok(None);
+		}
+		let harness = IndexingHarnessBuilder::new(name).build().await?;
+		let tracked = harness.create_test_dir("tracked").await?;
+		tracked.write_file("shared/notes.md", "first").await?;
+		let base = std::fs::canonicalize(harness.temp_path())?;
+		let shared = base.join("tracked/shared");
+		prepare(&shared);
+		tracked.track().await?;
+		let context = harness.core.context.clone();
+		let mut config = AppConfig::load_from(&context.data_dir)?;
+		config.agent_mcp.mount_writes = true;
+		config.save()?;
+
+		let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+		let bound = agent_mcp::serve(context.clone(), listener, Limits::default())?;
+		let grant = CreateGrantAction::from_input(CreateGrantInput {
+			path: shared.clone(),
+			caps: Some(GrantCap::ReadWrite),
+			ttl_seconds: None,
+			label: Some(name.to_string()),
+			kind: None,
+			token_format: None,
+		})
+		.map_err(anyhow::Error::msg)?
+		.execute(harness.library.clone(), context.clone())
+		.await?;
+		let fs = client::connect(
+			&format!("http://{bound}"),
+			&grant.token,
+			None,
+			Some(base.join("cache")),
+		)
+		.await?;
+		assert!(fs.writable());
+		let scratch: Vec<std::path::PathBuf> = scratch.iter().map(Into::into).collect();
+		fs.set_scratch(&scratch).await?;
+		let mnt = base.join("mnt");
+		std::fs::create_dir(&mnt)?;
+		let mnt = std::fs::canonicalize(&mnt)?;
+		let mounted = Front::Fuse.mount(fs.clone(), &mnt).await?;
+		Ok(Some(Self {
+			harness,
+			fs,
+			mounted,
+			shared,
+			mnt,
+		}))
+	}
+
+	async fn finish(self) -> anyhow::Result<()> {
+		self.mounted.unmount(&self.mnt).await?;
+		self.fs.flush_all().await?;
+		self.fs.close().await;
+		self.harness.shutdown().await?;
+		Ok(())
+	}
+}
+
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+fn c_path(path: &Path) -> std::ffi::CString {
+	use std::os::unix::ffi::OsStrExt;
+	std::ffi::CString::new(path.as_os_str().as_bytes()).unwrap()
+}
+
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+fn rename2(from: &Path, to: &Path, flags: libc::c_uint) -> std::io::Result<()> {
+	let (from, to) = (c_path(from), c_path(to));
+	let done = unsafe {
+		libc::renameat2(
+			libc::AT_FDCWD,
+			from.as_ptr(),
+			libc::AT_FDCWD,
+			to.as_ptr(),
+			flags,
+		)
+	};
+	if done == 0 {
+		Ok(())
+	} else {
+		Err(std::io::Error::last_os_error())
+	}
+}
+
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+fn mode_of(path: &Path) -> u32 {
+	use std::os::unix::fs::PermissionsExt;
+	std::fs::metadata(path)
+		.unwrap_or_else(|err| panic!("stat {}: {err}", path.display()))
+		.permissions()
+		.mode()
+		& 0o777
+}
+
+/// The calls programs make beyond open, write and close: renameat2 with
+/// RENAME_NOREPLACE, mknod, modes given at creation, fallocate, a copy the
+/// kernel would hand to copy_file_range, and writes larger than one request.
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_fuse_mount_takes_the_calls_tools_make() -> anyhow::Result<()> {
+	const EEXIST: i32 = 17;
+	const EINVAL: i32 = 22;
+	const EPERM: i32 = 1;
+	const EOPNOTSUPP: i32 = 95;
+	let Some(mount) = FuseWrites::mount("fuse_calls", &[], |_| {}).await? else {
+		return Ok(());
+	};
+	let (mnt, shared) = (mount.mnt.clone(), mount.shared.clone());
+	let within = Duration::from_secs(10);
+
+	blocking(move || {
+		use std::io::Write;
+		use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
+
+		std::fs::write(mnt.join("a.md"), "a").unwrap();
+		std::fs::write(mnt.join("b.md"), "b").unwrap();
+		assert_eq!(
+			os_error(rename2(
+				&mnt.join("a.md"),
+				&mnt.join("b.md"),
+				libc::RENAME_NOREPLACE
+			)),
+			Some(EEXIST),
+			"RENAME_NOREPLACE keeps a name that is taken"
+		);
+		assert_eq!(std::fs::read_to_string(mnt.join("a.md")).unwrap(), "a");
+		assert_eq!(std::fs::read_to_string(mnt.join("b.md")).unwrap(), "b");
+		rename2(&mnt.join("a.md"), &mnt.join("c.md"), libc::RENAME_NOREPLACE)
+			.expect("RENAME_NOREPLACE moves onto a free name");
+		assert_eq!(std::fs::read_to_string(mnt.join("c.md")).unwrap(), "a");
+		assert_eq!(
+			os_error(rename2(
+				&mnt.join("b.md"),
+				&mnt.join("c.md"),
+				libc::RENAME_EXCHANGE
+			)),
+			Some(EINVAL),
+			"exchanging two names is refused"
+		);
+
+		let mut script = std::fs::OpenOptions::new()
+			.write(true)
+			.create_new(true)
+			.mode(0o755)
+			.open(mnt.join("run.sh"))
+			.unwrap();
+		script.write_all(b"#!/bin/sh\necho ok\n").unwrap();
+		drop(script);
+		assert_eq!(mode_of(&mnt.join("run.sh")), 0o755);
+		std::fs::DirBuilder::new()
+			.mode(0o700)
+			.create(mnt.join("private"))
+			.unwrap();
+		assert_eq!(mode_of(&mnt.join("private")), 0o700);
+
+		let node = c_path(&mnt.join("made-by-mknod"));
+		assert_eq!(
+			unsafe { libc::mknod(node.as_ptr(), libc::S_IFREG | 0o600, 0) },
+			0,
+			"mknod makes a regular file: {}",
+			std::io::Error::last_os_error()
+		);
+		assert_eq!(mode_of(&mnt.join("made-by-mknod")), 0o600);
+		let fifo = c_path(&mnt.join("pipe"));
+		assert_eq!(
+			unsafe { libc::mknod(fifo.as_ptr(), libc::S_IFIFO | 0o600, 0) },
+			-1
+		);
+		assert_eq!(
+			std::io::Error::last_os_error().raw_os_error(),
+			Some(EPERM),
+			"a FIFO has nothing on the node to land on"
+		);
+		assert!(!mnt.join("pipe").exists());
+
+		let file = std::fs::File::create(mnt.join("sized.bin")).unwrap();
+		{
+			use std::os::fd::AsRawFd;
+			let fd = file.as_raw_fd();
+			assert_eq!(unsafe { libc::fallocate(fd, 0, 0, 4096) }, 0);
+			assert_eq!(file.metadata().unwrap().len(), 4096);
+			assert_eq!(
+				unsafe { libc::fallocate(fd, libc::FALLOC_FL_KEEP_SIZE, 0, 8192) },
+				0
+			);
+			assert_eq!(file.metadata().unwrap().len(), 4096);
+			assert_eq!(
+				unsafe {
+					libc::fallocate(
+						fd,
+						libc::FALLOC_FL_PUNCH_HOLE | libc::FALLOC_FL_KEEP_SIZE,
+						0,
+						4096,
+					)
+				},
+				-1
+			);
+			assert_eq!(
+				std::io::Error::last_os_error().raw_os_error(),
+				Some(EOPNOTSUPP)
+			);
+		}
+		drop(file);
+
+		let big: Vec<u8> = (0..3 * 1024 * 1024u32).map(|i| (i % 251) as u8).collect();
+		std::fs::write(mnt.join("big.bin"), &big).unwrap();
+		std::fs::copy(mnt.join("big.bin"), mnt.join("copy.bin")).unwrap();
+		assert_eq!(std::fs::read(mnt.join("copy.bin")).unwrap(), big);
+	})
+	.await;
+
+	eventually(within, "every file lands on the node", {
+		let shared = shared.clone();
+		move || {
+			[
+				"c.md",
+				"b.md",
+				"run.sh",
+				"made-by-mknod",
+				"sized.bin",
+				"copy.bin",
+			]
+			.iter()
+			.all(|name| shared.join(name).exists())
+				&& std::fs::metadata(shared.join("copy.bin"))
+					.is_ok_and(|meta| meta.len() == 3 * 1024 * 1024)
+		}
+	})
+	.await;
+	assert!(!shared.join("a.md").exists());
+	assert_eq!(std::fs::read_to_string(shared.join("b.md"))?, "b");
+	assert_eq!(std::fs::read_to_string(shared.join("c.md"))?, "a");
+	assert_eq!(mode_of(&shared.join("run.sh")), 0o755);
+	assert_eq!(
+		std::fs::read_to_string(shared.join("run.sh"))?,
+		"#!/bin/sh\necho ok\n"
+	);
+	assert_eq!(mode_of(&shared.join("private")), 0o700);
+	assert_eq!(mode_of(&shared.join("made-by-mknod")), 0o600);
+	assert_eq!(std::fs::read(shared.join("sized.bin"))?, vec![0u8; 4096]);
+	assert_eq!(
+		std::fs::read(shared.join("copy.bin"))?,
+		std::fs::read(shared.join("big.bin"))?
+	);
+
+	// A no-replace rename refuses a name the node gained after the mount saw
+	// it free: nothing moves and nothing lands beside it.
+	let fs = mount.fs.clone();
+	assert!(matches!(
+		fs.stat(Path::new("racy.md")).await,
+		Err(MountError::NotFound)
+	));
+	std::fs::write(shared.join("racy.md"), "origin")?;
+	std::fs::write(shared.join("mover.md"), "mover")?;
+	assert!(matches!(
+		fs.rename_noreplace(Path::new("mover.md"), Path::new("racy.md"))
+			.await,
+		Err(MountError::Exists)
+	));
+	assert_eq!(std::fs::read_to_string(shared.join("mover.md"))?, "mover");
+	assert!(!shared.join("racy (agent conflict 1).md").exists());
+	assert_eq!(std::fs::read_to_string(shared.join("racy.md"))?, "origin");
+
+	mount.finish().await
+}
+
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+fn run(dir: &Path, program: &str, args: &[&str]) -> std::process::Output {
+	let mut command = std::process::Command::new(program);
+	command
+		.args(args)
+		.current_dir(dir)
+		.env("GIT_CONFIG_NOSYSTEM", "1")
+		.env("GIT_AUTHOR_NAME", "test")
+		.env("GIT_AUTHOR_EMAIL", "test@example.com")
+		.env("GIT_COMMITTER_NAME", "test")
+		.env("GIT_COMMITTER_EMAIL", "test@example.com")
+		.env_remove("CARGO_TARGET_DIR")
+		.env_remove("CARGO_BUILD_TARGET_DIR")
+		.env_remove("RUSTC_WRAPPER")
+		.env_remove("CARGO_BUILD_RUSTC_WRAPPER");
+	command
+		.output()
+		.unwrap_or_else(|err| panic!("run {program}: {err}"))
+}
+
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+fn succeeds(dir: &Path, program: &str, args: &[&str]) -> String {
+	let out = run(dir, program, args);
+	assert!(
+		out.status.success(),
+		"{program} {args:?} failed: {}",
+		String::from_utf8_lossy(&out.stderr)
+	);
+	String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
+/// git reads a checked-out repository inside the mount and sees edits made
+/// through it, while its own writes under the protected .git are refused.
+/// cargo builds a crate in the mount with its target directory kept as
+/// scratch, so object files never reach the node and only Cargo.lock does.
+#[cfg(all(target_os = "linux", feature = "fuse"))]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn git_and_cargo_work_inside_a_fuse_mount() -> anyhow::Result<()> {
+	let has = |program: &str| {
+		std::process::Command::new(program)
+			.arg("--version")
+			.output()
+			.is_ok_and(|out| out.status.success())
+	};
+	if !has("git") || !has("cargo") {
+		warn!("Skipping: git and cargo are both needed");
+		return Ok(());
+	}
+	let Some(mount) = FuseWrites::mount("fuse_git_cargo", &["target"], |shared| {
+		std::fs::write(
+			shared.join("Cargo.toml"),
+			"[package]\nname = \"hello\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n[workspace]\n",
+		)
+		.unwrap();
+		std::fs::create_dir_all(shared.join("src")).unwrap();
+		std::fs::write(
+			shared.join("src/main.rs"),
+			"fn main() {\n\tprintln!(\"hello from the mount\");\n}\n",
+		)
+		.unwrap();
+		std::fs::write(shared.join(".gitignore"), "/target\n").unwrap();
+		succeeds(shared, "git", &["init", "-q", "-b", "main"]);
+		succeeds(shared, "git", &["add", "."]);
+		succeeds(shared, "git", &["commit", "-q", "-m", "first"]);
+	})
+	.await?
+	else {
+		return Ok(());
+	};
+	let (mnt, shared) = (mount.mnt.clone(), mount.shared.clone());
+	let head = succeeds(&shared, "git", &["rev-parse", "HEAD"]);
+
+	let git_ok = {
+		let mnt = mnt.clone();
+		let head = head.clone();
+		blocking(move || {
+			let status = succeeds(
+				&mnt,
+				"git",
+				&["--no-optional-locks", "status", "--porcelain"],
+			);
+			assert_eq!(status, "", "the checkout is clean through the mount");
+			let files = succeeds(&mnt, "git", &["ls-files"]);
+			assert_eq!(
+				files.lines().collect::<Vec<_>>(),
+				vec![".gitignore", "Cargo.toml", "notes.md", "src/main.rs"]
+			);
+			assert_eq!(succeeds(&mnt, "git", &["rev-parse", "HEAD"]), head);
+			assert!(succeeds(&mnt, "git", &["log", "--oneline"]).contains("first"));
+
+			std::fs::write(mnt.join("notes.md"), "edited through the mount").unwrap();
+			let diff = succeeds(&mnt, "git", &["--no-optional-locks", "diff"]);
+			assert!(diff.contains("+edited through the mount"), "{diff}");
+			// Plain status may try to refresh the index; that write is refused
+			// and git still answers.
+			let status = run(&mnt, "git", &["status", "--porcelain"]);
+			assert!(
+				String::from_utf8_lossy(&status.stdout).contains(" M notes.md"),
+				"{}",
+				String::from_utf8_lossy(&status.stderr)
+			);
+
+			let add = run(&mnt, "git", &["add", "notes.md"]);
+			assert!(!add.status.success(), "git add writes under .git");
+		})
+	};
+	git_ok.await;
+	assert_eq!(
+		succeeds(&shared, "git", &["status", "--porcelain"]),
+		" M notes.md\n",
+		"the node's index is untouched"
+	);
+	assert_eq!(succeeds(&shared, "git", &["rev-parse", "HEAD"]), head);
+
+	{
+		let mnt = mnt.clone();
+		blocking(move || {
+			succeeds(&mnt, "cargo", &["build", "--offline", "--quiet"]);
+			let out = succeeds(&mnt.join("target/debug"), "./hello", &[]);
+			assert_eq!(out, "hello from the mount\n");
+			std::fs::write(
+				mnt.join("src/main.rs"),
+				"fn main() {\n\tprintln!(\"rebuilt\");\n}\n",
+			)
+			.unwrap();
+			succeeds(&mnt, "cargo", &["build", "--offline", "--quiet"]);
+			let out = succeeds(&mnt.join("target/debug"), "./hello", &[]);
+			assert_eq!(out, "rebuilt\n");
+		})
+		.await;
+	}
+	eventually(
+		Duration::from_secs(10),
+		"Cargo.lock and the edited source land on the node",
+		{
+			let shared = shared.clone();
+			move || {
+				shared.join("Cargo.lock").exists()
+					&& std::fs::read_to_string(shared.join("src/main.rs"))
+						.is_ok_and(|src| src.contains("rebuilt"))
+			}
+		},
+	)
+	.await;
+	assert!(
+		!shared.join("target").exists(),
+		"build output stays in scratch"
+	);
+
+	mount.finish().await
+}

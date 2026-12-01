@@ -666,7 +666,16 @@ impl RemoteFs {
 		Ok(NodeAttr::directory(self.valid_for))
 	}
 
-	pub(super) async fn write_rename(&self, from: &Path, to: &Path) -> Result<(), MountError> {
+	/// Move `from` onto `to`. With `replace`, a file at `to` is replaced as
+	/// rename(2) does. Without it a taken `to` fails with `Exists` and
+	/// nothing moves, even when the node gains the name after the check
+	/// here.
+	pub(super) async fn write_rename(
+		&self,
+		from: &Path,
+		to: &Path,
+		replace: bool,
+	) -> Result<(), MountError> {
 		// Everything written under the source reaches the node before it
 		// moves, so the move carries it.
 		self.flush_where(|path, _| path.starts_with(from)).await?;
@@ -677,7 +686,9 @@ impl RemoteFs {
 			Err(MountError::NotFound) => None,
 			Err(err) => return Err(err),
 		};
+		let replacing = replace;
 		let replace = match target {
+			Some(_) if !replacing => return Err(MountError::Exists),
 			// rename(2) replaces the target, which is how editors save. The
 			// node trashes the target and moves the source onto its name in
 			// one journaled write. Bytes still held for the target land first,
@@ -692,7 +703,13 @@ impl RemoteFs {
 		let expect = self.hash_of(from).await?;
 		let landed = self.checked(
 			self.transport
-				.move_path(&from_wire, &to_wire, &expect, replace.as_deref())
+				.move_path(
+					&from_wire,
+					&to_wire,
+					&expect,
+					replace.as_deref(),
+					!replacing,
+				)
 				.await,
 		)?;
 		let kept_beside = landed.path != to_wire;

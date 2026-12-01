@@ -1,0 +1,34 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "daemon_version": {
+      "description": "The daemon's release version, for diagnostics only.",
+      "type": "string"
+    },
+    "features": {
+      "description": "The binding ops this daemon serves, by feature name.",
+      "items": {
+        "type": "string"
+      },
+      "type": "array"
+    },
+    "min_supported": {
+      "description": "The oldest protocol major version the daemon still serves.",
+      "minimum": 0,
+      "type": "integer"
+    },
+    "protocol_version": {
+      "description": "The newest protocol major version the daemon speaks.",
+      "minimum": 0,
+      "type": "integer"
+    }
+  },
+  "required": [
+    "protocol_version",
+    "min_supported",
+    "daemon_version",
+    "features"
+  ],
+  "title": "bindings.protocol response",
+  "type": "object"
+}

@@ -194,13 +194,15 @@ pub trait Transport: Send + Sync + 'static {
 	/// Move `from` to `to` if `from` still has content hash `expect`.
 	/// With `replace` the file at `to` is replaced if it still has that
 	/// content hash; without it a taken `to` is kept and the item lands
-	/// beside it.
+	/// beside it, unless `exclusive` asks for the move to fail as `Exists`
+	/// instead.
 	async fn move_path(
 		&self,
 		_from: &str,
 		_to: &str,
 		_expect: &str,
 		_replace: Option<&str>,
+		_exclusive: bool,
 	) -> Result<Landed, MountError> {
 		Err(MountError::ReadOnly)
 	}
@@ -688,7 +690,19 @@ impl MountFs for RemoteFs {
 			_ => return Err(MountError::CrossDevice),
 		}
 		self.writes()?;
-		self.write_rename(from, to).await
+		self.write_rename(from, to, true).await
+	}
+
+	async fn rename_noreplace(&self, from: &Path, to: &Path) -> Result<(), MountError> {
+		match (self.scratch_of(from), self.scratch_of(to)) {
+			(Some(from_local), Some(to_local)) => {
+				return scratch::rename_noreplace(to, &from_local, &to_local).await
+			}
+			(None, None) => {}
+			_ => return Err(MountError::CrossDevice),
+		}
+		self.writes()?;
+		self.write_rename(from, to, false).await
 	}
 
 	async fn remove(&self, path: &Path) -> Result<(), MountError> {

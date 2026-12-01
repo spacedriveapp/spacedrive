@@ -275,6 +275,12 @@ pub struct MoveInput {
 	/// the item lands beside it under a conflict name.
 	#[serde(default)]
 	pub replace: Option<Precondition>,
+	/// Move only if `to` is free, as renameat2(2) with `RENAME_NOREPLACE`
+	/// does. A taken `to` refuses the move as [`WriteError::Exists`] and
+	/// nothing moves, instead of the item landing under a conflict name.
+	/// Needs `replace` absent.
+	#[serde(default)]
+	pub exclusive: bool,
 }
 
 /// Move a path to the trash.

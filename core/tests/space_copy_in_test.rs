@@ -390,6 +390,7 @@ async fn provenance_follows_moves_and_outlives_undo_and_delete() -> anyhow::Resu
 				content_hash: Some(first.content_hash.clone()),
 			},
 			replace: None,
+			exclusive: false,
 		},
 	)
 	.await

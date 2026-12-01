@@ -1,0 +1,88 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "description": "A consent prompt as the app and the client see it.",
+  "properties": {
+    "client_id": {
+      "type": "string"
+    },
+    "client_name": {
+      "type": "string"
+    },
+    "created_at": {
+      "type": "string"
+    },
+    "expires_at": {
+      "type": "string"
+    },
+    "id": {
+      "type": "string"
+    },
+    "roots": {
+      "items": {
+        "description": "One root a prompt asks for.",
+        "properties": {
+          "cloud": {
+            "description": "Whether the request asked for Cloud backup of the root.",
+            "type": "boolean"
+          },
+          "mode": {
+            "description": "The most a root lets a client do.",
+            "enum": [
+              "read",
+              "read_write"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "description": "Canonical absolute path.",
+            "type": "string"
+          },
+          "verdict": {
+            "anyOf": [
+              {
+                "description": "The owner's answer for one root of a prompt.",
+                "enum": [
+                  "approved",
+                  "denied"
+                ],
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "None until the owner decides."
+          }
+        },
+        "required": [
+          "path",
+          "mode",
+          "cloud"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    },
+    "state": {
+      "description": "Where a prompt stands.",
+      "enum": [
+        "pending",
+        "approved",
+        "denied",
+        "expired"
+      ],
+      "type": "string"
+    }
+  },
+  "required": [
+    "id",
+    "client_id",
+    "client_name",
+    "state",
+    "roots",
+    "created_at",
+    "expires_at"
+  ],
+  "title": "clients.prompts.get response",
+  "type": "object"
+}

@@ -276,6 +276,13 @@ pub trait MountFs: Send + Sync + 'static {
 		Err(MountError::ReadOnly)
 	}
 
+	/// Move `from` to `to` only if nothing is at `to`, as renameat2(2) with
+	/// `RENAME_NOREPLACE` does. Fails with [`MountError::Exists`] when the
+	/// name is taken, and never replaces what is there.
+	async fn rename_noreplace(&self, _from: &Path, _to: &Path) -> Result<(), MountError> {
+		Err(MountError::ReadOnly)
+	}
+
 	/// Remove a file, or an empty directory.
 	async fn remove(&self, _path: &Path) -> Result<(), MountError> {
 		Err(MountError::ReadOnly)

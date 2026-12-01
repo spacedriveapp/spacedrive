@@ -260,6 +260,9 @@ enum Commands {
 	/// Register programs that drive this daemon and answer their requests for folders
 	#[command(subcommand)]
 	Client(ClientCmd),
+	/// The binding protocol a harness speaks, with a stable --json envelope
+	#[command(subcommand)]
+	Binding(domains::binding::BindingCmd),
 	/// Mount sources as a read-only directory tree (Linux, FUSE)
 	#[command(subcommand)]
 	Fuse(FuseCmd),
@@ -552,6 +555,14 @@ async fn main() -> Result<()> {
 			// The thin client talks to the node in the URL, never to a local
 			// daemon.
 			domains::mount::run(args).await?;
+		}
+		Commands::Binding(cmd) => {
+			// Talks to the daemon directly so --json output is never preceded
+			// by the library check's own messages.
+			let code = domains::binding::run(data_dir, socket_addr, cli.format, cmd).await;
+			if code != 0 {
+				std::process::exit(code);
+			}
 		}
 		Commands::Mcp => {
 			// Serves without a daemon so an MCP client can list tools; each

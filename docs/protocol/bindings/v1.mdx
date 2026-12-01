@@ -1,0 +1,439 @@
+---
+title: Binding protocol v1 (draft)
+sidebarTitle: Bindings v1
+description: How a harness talks to the Spacedrive daemon, from the first line on the socket to the error codes
+---
+
+<Callout type="warn">
+This is a draft. Version 1 is not frozen yet. The binding ops themselves
+(`declare`, `release`, `status`, `events` and `list`) are not served by any
+release so far, and this page documents only what a daemon answers today:
+the transport, client credentials, consent prompts, version discovery and the
+`sd binding` envelope. Check `features` before you call a binding op.
+</Callout>
+
+A harness is any program that runs agents on your machine and needs folders
+for them: a coding tool, a script, a CI runner. This page is everything such a
+program needs to talk to a local Spacedrive daemon without reading its source.
+
+## Trust model
+
+A harness holds two secrets and, once binding ops ship, one name:
+
+- The daemon's RPC secret, read fresh from a file before every connection. It
+  proves the harness runs as the same OS user as the daemon.
+- Its own client credential, `sdc_` followed by 64 hex characters, issued
+  once when you register the harness. It says which program is asking.
+- A binding handle per unit of work. Handles are names, not secrets.
+
+A harness never sees libraries, sources, spaces or any other part of
+Spacedrive's data model. It names folders and gets answers about them.
+
+What the credential protects, and what it does not:
+
+- An op meant for a client, such as `clients.whoami`, refuses a connection
+  that presents no credential.
+- A connection that presents a credential may call only the client ops and a
+  few reads (`core.status`, `libraries.list`, `bindings.protocol`). Anything
+  else answers `forbidden`, so a harness cannot register other clients,
+  approve its own prompts or reach the rest of the daemon through its
+  credential.
+- Every folder a client asks for needs your consent, root by root, and you
+  can revoke a root or the whole client in Settings > Connected apps or with
+  `sd client revoke`.
+- A process running as you can still read the RPC secret and connect without
+  any credential, as the Spacedrive app and `sd` do. The credential does not
+  defend against a hostile program of your own user. It makes a well-behaved
+  harness visible, scoped and revocable.
+
+The feature is off by default. Until you turn on `agent_bindings.enabled`
+(`sd config set agent_bindings.enabled true`), the daemon refuses every client
+credential and every client op answers `unavailable`.
+
+## Transport
+
+The daemon listens on loopback TCP. The default instance uses
+`127.0.0.1:6969`. A named instance uses `127.0.0.1:<6970 + n>`, where `n` is
+the sum of the bytes of the instance name modulo 1000.
+
+The RPC secret lives in the daemon's data directory, in a file named
+`rpc.secret` that only your user can read:
+
+| Platform | Default instance | Named instance |
+| --- | --- | --- |
+| macOS, Linux | `~/.spacedrive/rpc.secret` | `~/.spacedrive/instances/<name>/rpc.secret` |
+| Windows | `%USERPROFILE%\.spacedrive\rpc.secret` | `%USERPROFILE%\.spacedrive\instances\<name>\rpc.secret` |
+
+A daemon started with a custom data directory keeps the file there instead.
+The daemon writes a new secret every time it starts, so read the file for
+every connection rather than caching it.
+
+### One call, one connection
+
+Each call opens a new connection and sends two lines of JSON, each ending in
+`\n`:
+
+1. The auth line. It comes first, before anything else, and the daemon reads
+   at most 256 bytes of it. A longer line, a line that does not arrive within
+   10 seconds, or a wrong secret gets one refusal line and the connection
+   closes.
+2. One request line.
+
+The daemon answers with one response line and closes the connection.
+
+The auth line puts the secret first. A harness with a credential sends the
+secret and the credential together in an object:
+
+```text
+{"auth":{"secret":"<contents of rpc.secret>","client":"sdc_<64 hex characters>"}}
+```
+
+With no credential, as the Spacedrive app and `sd` connect, the secret is a
+plain string:
+
+```text
+{"auth":"<contents of rpc.secret>"}
+```
+
+Both shapes fit the 256-byte limit with room to spare: about 170 bytes with a
+credential. The daemon parses the line strictly. An unknown field, a field
+beside `auth`, an unknown or revoked credential and a wrong secret all get the
+same refusal, so a probe learns nothing about which part was wrong. A daemon
+that predates client credentials refuses the object form too, rather than
+silently serving you without your credential.
+
+A refusal looks like this, and the connection closes after it:
+
+```text
+{"Error":{"SecurityError":"missing or wrong RPC secret or client credential: ..."}}
+```
+
+### Requests and responses
+
+A query and an action differ only in the outer key and the method prefix:
+
+```text
+{"Query":{"method":"query:bindings.protocol","library_id":null,"payload":{}}}
+{"Action":{"method":"action:<name>.input","library_id":null,"payload":{...}}}
+```
+
+- `payload` is always a JSON object, `{}` when the op takes no input.
+- `library_id` may be `null`. A client works in the library it registered in.
+- Every op on this page is a query.
+
+A success is the op's output under `JsonOk`. A failure is a string under
+`Error`:
+
+```text
+{"JsonOk":{...}}
+{"Error":{"OperationFailed":"Invalid input: unsupported_version: protocol 2 is not served; ..."}}
+```
+
+### The CLI as a transport
+
+Any harness that can run a shell command can use `sd` instead of the socket.
+See [sd binding](#sd-binding) below.
+
+## Versioning
+
+The protocol has an integer major version, starting at 1.
+
+- Call `bindings.protocol` first. It returns the newest major version the
+  daemon speaks, the oldest it still serves, and the binding ops it serves as
+  `features`.
+- Within a major version, changes are only additive: new optional request
+  fields, new response fields, new error codes, new ops and new feature names.
+  Your client must ignore response fields and error codes it does not know.
+  Treat an unknown error code like `internal`.
+- The daemon ignores request fields it does not know, so a newer client keeps
+  working against an older daemon within the same major version.
+- Removing a field, or changing what one means, takes a new major version.
+- A request to `bindings.protocol` may name the version you speak in
+  `protocol_version`. Absent means 1. A version outside the daemon's range
+  answers `unsupported_version`, and the message ends with `(max <n>)`.
+- A feature name appears in `features` only once the daemon registers its op.
+  Never call a binding op whose feature is missing.
+
+## Ops
+
+### `bindings.protocol`
+
+Needs no binding. Answers the owner and any registered client.
+
+Request:
+
+```json
+{
+  "protocol_version": 1
+}
+```
+
+Response:
+
+```json
+{
+  "protocol_version": 1,
+  "min_supported": 1,
+  "daemon_version": "2.0.0-beta.1",
+  "features": []
+}
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `protocol_version` | integer | The newest major version the daemon speaks. |
+| `min_supported` | integer | The oldest major version the daemon still serves. |
+| `daemon_version` | string | The daemon's release, for diagnostics. Do not branch on it. |
+| `features` | string[] | Binding ops this daemon serves. Names defined so far: `declare`, `release`, `status`, `events`, `list`, `snapshot`, `take_authority`, `grant`. Empty today. |
+
+Errors: `unavailable`, `unsupported_version`.
+
+### `clients.whoami`
+
+Confirms the daemon took your credential, and lists the roots you hold. Needs
+a credential.
+
+Request:
+
+```json
+{}
+```
+
+Response:
+
+```json
+{
+  "id": "01938f0e-7c1a-7b2e-9d41-5a6c2e8f0b13",
+  "name": "my-harness",
+  "library_id": "01938f0c-2b4d-7e61-8a90-3f5d1c7e9a24",
+  "revoked": false,
+  "roots": [
+    {
+      "path": "/srv/agents/worktrees",
+      "max_mode": "read_write",
+      "allow_cloud": false,
+      "source": "install",
+      "granted_at": "2026-11-30T09:12:44Z"
+    }
+  ]
+}
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | UUID | The client. |
+| `name` | string | The name it was registered under. |
+| `library_id` | UUID | The library the client works in. |
+| `revoked` | boolean | Always false on a connection the daemon accepted. |
+| `roots` | object[] | Approved roots: `path`, `max_mode` (`read` or `read_write`), `allow_cloud`, `source` (`install` or `prompt`), `granted_at`. |
+
+Errors: `unavailable`, `client_required`.
+
+### `clients.prompts.get`
+
+Reads one of your consent prompts. Needs a credential. A prompt of another
+client reads as unknown.
+
+Request:
+
+```json
+{
+  "prompt_id": "01938f11-5e0a-7c3d-b2f4-6a8e1d9c0f57"
+}
+```
+
+Response:
+
+```json
+{
+  "id": "01938f11-5e0a-7c3d-b2f4-6a8e1d9c0f57",
+  "client_id": "01938f0e-7c1a-7b2e-9d41-5a6c2e8f0b13",
+  "client_name": "my-harness",
+  "state": "pending",
+  "roots": [
+    {
+      "path": "/srv/shared/datasets",
+      "mode": "read",
+      "cloud": false,
+      "verdict": null
+    },
+    {
+      "path": "/srv/shared/reports",
+      "mode": "read_write",
+      "cloud": false,
+      "verdict": "approved"
+    }
+  ],
+  "created_at": "2026-11-30T09:20:00Z",
+  "expires_at": "2026-11-30T09:30:00Z"
+}
+```
+
+| Field | Type | Meaning |
+| --- | --- | --- |
+| `id` | UUID | The prompt. |
+| `client_id`, `client_name` | UUID, string | Who asked. |
+| `state` | string | `pending` while any root is undecided, `approved` when every root was approved, `denied` when every root is decided and one was denied, `expired` when nobody decided in time. |
+| `roots` | object[] | Each root asked for: `path` (canonical), `mode`, `cloud`, and `verdict` (`approved`, `denied` or `null` while undecided). |
+| `created_at`, `expires_at` | RFC 3339 | When the prompt opened and when it lapses. |
+
+Errors: `unavailable`, `client_required`, and an error naming the unknown
+prompt id.
+
+### Binding ops
+
+`bindings.declare`, `bindings.release`, `bindings.status`, `bindings.events`
+and `bindings.list` are reserved. No daemon serves them yet, and
+`bindings.protocol` lists none of them in `features`. They will be documented
+here, with every field, before version 1 is frozen.
+
+## Consent
+
+Every folder a client uses needs your approval, per client and per root, with
+a mode (`read` or `read_write`) and whether Cloud backup is allowed. An
+approved root covers itself and every path beneath it, by whole path
+components: approving `/srv/a` covers `/srv/a/b` but not `/srv/ab`. Paths are
+resolved first, so a symlink is judged by where it points.
+
+You can pre-approve roots when you register a harness:
+
+```text
+sd client add my-harness --preapprove /srv/agents/worktrees
+```
+
+The command asks you to type `yes` at a terminal and approves nothing without
+one. There is no setting, flag or variable that turns prompting off.
+
+### The retry loop
+
+When an op asks for a root you have not approved, it creates nothing and
+fails with `consent_required`. The message names a prompt id, and the
+Spacedrive app shows you the prompt. A harness then:
+
+1. Tells its user that Spacedrive is waiting for approval, and shows the
+   prompt id.
+2. Polls `clients.prompts.get` with that id, every few seconds.
+3. When `state` is `approved`, sends the original request again, unchanged.
+4. When `state` is `denied` or `expired`, gives up or asks again later.
+
+Sending the same request while its prompt is still pending returns the same
+prompt id. It never opens a second prompt.
+
+You answer a prompt in the app, or with `sd client approve <prompt_id>` and
+`sd client deny <prompt_id>`. A verdict is final. To take back an approval,
+revoke the root.
+
+## Errors
+
+The daemon reports an error as text that contains a stable code followed by a
+colon, such as `client_required: ...`. Find the first known code in the text.
+Treat text with no known code as `internal`.
+
+| Code | When | What to do |
+| --- | --- | --- |
+| `unavailable` | Registered clients are turned off. | Ask the user to turn on `agent_bindings.enabled`. Not retryable until they do. |
+| `client_required` | A client op arrived with no credential. | Send your credential on the auth line. |
+| `client_revoked` | The client was revoked. | Stop. The user must register the harness again. |
+| `forbidden` | A client called an op outside its own. | Do not retry. |
+| `consent_required` | A root needs approval. | Follow the retry loop. |
+| `consent_denied` | The user denied this root within the last minute. | Do not ask again for at least 60 seconds. |
+| `consent_busy` | Five of your prompts are already waiting. | Wait for one to be answered or to expire. |
+| `unsupported_version` | You asked for a major version the daemon does not serve. | Fall back to the version in `(max <n>)`, or stop. |
+| `internal` | Anything else. | Retry once, then report it. |
+
+Reserved for the binding ops: `invalid`, `path_claimed`, `path_not_found`,
+`cloud_required` and `binding_not_found`.
+
+Error text never contains a credential. The daemon replaces any `sdc_` value
+with its prefix and `***`.
+
+## Limits
+
+| Limit | Value |
+| --- | --- |
+| Auth line | 256 bytes, sent within 10 seconds |
+| Client name | 1 to 64 characters |
+| A prompt waits | 10 minutes, then expires |
+| Prompts waiting per client | 5 |
+| Quiet period after a denial | 60 seconds from the user's latest decision on that prompt |
+
+## sd binding
+
+`sd binding` is the command-line form of the protocol. Pass `--json` to any
+subcommand, or the global `--format json`, and stdout carries exactly one
+JSON document. Human text and warnings go to stderr.
+
+```text
+sd binding protocol --json
+```
+
+A success:
+
+```text
+{"ok":true,"protocol_version":1,"data":{"protocol_version":1,"min_supported":1,"daemon_version":"2.0.0-beta.1","features":[]}}
+```
+
+A failure:
+
+```text
+{"ok":false,"protocol_version":1,"error":{"code":"daemon_unreachable","message":"...","data":{}}}
+```
+
+`data` in an error is an object. For `unsupported_version` it holds `max`.
+
+The exit code is stable too, so a shell script can switch on it:
+
+| Exit | Meaning |
+| --- | --- |
+| 0 | Success |
+| 1 | `internal`, or a code this CLI does not know |
+| 2 | Usage error |
+| 3 | `client_required` or `client_revoked` |
+| 4 | `consent_required` |
+| 5 | `path_claimed` |
+| 6 | `path_not_found` |
+| 7 | `cloud_required` |
+| 8 | `binding_not_found` |
+| 9 | `invalid` |
+| 10 | `unsupported_version` |
+| 11 | `daemon_unreachable`: no daemon answered, or its secret could not be read |
+| 12 | `unavailable` |
+| 13 | `forbidden` |
+| 14 | `consent_denied` |
+| 15 | `consent_busy` |
+
+The `--json` flag of `sd binding` is unrelated to the `--json` argument of
+`sd op`, which takes a raw payload.
+
+Only `sd binding` and `sd client` are part of this protocol. Other `sd`
+commands may change between releases.
+
+## Security notes for harness authors
+
+- Keep your credential in a file only your user can read, such as a file with
+  mode 600 in your harness's config directory. Never put it in a command-line
+  argument, a URL, an environment variable that child processes inherit, or a
+  repository.
+- `sd client add` prints the credential once. Spacedrive keeps only its hash
+  and cannot show it again.
+- To rotate, register a new client and revoke the old one.
+- Read `rpc.secret` per connection and never write it anywhere.
+
+## Example client
+
+[`examples/conformance.py`](https://github.com/spacedriveapp/spacedrive/blob/main/docs/protocol/bindings/v1/examples/conformance.py)
+is a complete client in Python with only the standard library. It reads the
+credential from the file named by `SD_CLIENT_TOKEN_FILE`, checks the
+protocol version, confirms its identity, and exercises the error codes above.
+Spacedrive's test suite runs it against a live daemon, so it stays correct.
+
+Machine-readable JSON Schemas for every request and response on this page are
+in [`v1/`](https://github.com/spacedriveapp/spacedrive/tree/main/docs/protocol/bindings/v1),
+named `<op>.request.schema.json` and `<op>.response.schema.json`. They are
+generated from the daemon's own types, and a test fails if they drift.
+
+## Changelog
+
+| Date | Change |
+| --- | --- |
+| 2026-11-30 | Draft: transport, client credentials, consent prompts, `bindings.protocol`, the `sd binding` envelope and exit codes. |
