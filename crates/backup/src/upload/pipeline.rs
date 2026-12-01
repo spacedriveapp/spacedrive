@@ -528,6 +528,147 @@ fn file_entry(stat: &FileStat, manifest: ObjectName, file_version_id: FileVersio
 	}
 }
 
+/// Stores bytes held in memory as a new file under a fresh file key, for
+/// callers that are not reading a space: the worktree snapshot adapter.
+/// Returns the file entry named `name` and the manifest's name.
+#[allow(clippy::too_many_arguments)]
+pub async fn upload_bytes(
+	store: &dyn BackupStore,
+	keyring: &Keyring,
+	epoch: Epoch,
+	drive: DriveId,
+	device: &DeviceId,
+	name: &str,
+	bytes: &[u8],
+	counters: &mut Counters,
+) -> Result<(DirEntry, ObjectName)> {
+	let file_key = FileKey::from_bytes(random(&mut OsEntropy));
+	let fsub = derive_file(&file_key);
+	let size = bytes.len() as u64;
+	let chunking = plan_chunking(size);
+	let mut chunks = Vec::new();
+	let mut sealed = Vec::new();
+	for chunk in cut(io::Cursor::new(bytes), &chunking) {
+		let chunk = chunk?;
+		let object = seal_chunk(&fsub, &chunk);
+		sealed.push((object.name, object.bytes, chunk.len() as u64));
+	}
+	for batch in sealed.chunks(64) {
+		let names: Vec<ObjectName> = batch.iter().map(|(n, _, _)| *n).collect();
+		let present = store.have_objects(&names).await?;
+		for ((object, body, len), present) in batch.iter().zip(present) {
+			if present {
+				counters.chunks_reused += 1;
+			} else {
+				counters.objects_put += 1;
+				counters.bytes_put += body.len() as u64;
+				store.put_object(object, Bytes::from(body.clone())).await?;
+			}
+			chunks.push(ChunkRef {
+				name: *object,
+				size: *len,
+				state: ChunkState::Durable,
+			});
+		}
+	}
+	if chunks.len() > PAGE_ENTRIES {
+		return Err(BackupError::Source(
+			"object too large for one manifest".into(),
+		));
+	}
+	let candidate_hash = {
+		let mut stream = CandidateStream::new(size);
+		stream.update(bytes);
+		stream.finish(size)
+	};
+	let file_version_id = FileVersionId(random(&mut OsEntropy));
+	let body = FileManifest {
+		format: SPEC_VERSION,
+		kind: FileKind,
+		file_version_id,
+		previous_file_version_id: None,
+		created_at: now(),
+		author_device_id: device.clone(),
+		size,
+		content_hash: ContentHash(*blake3::hash(bytes).as_bytes()),
+		candidate_hash,
+		chunking,
+		chunks: Some(chunks),
+		segments: None,
+		pending_expires_at: None,
+		related: Vec::new(),
+		metadata: Map::new(),
+	};
+	body.validate()?;
+	let sub = derive(keyring.get(epoch)?);
+	let manifest = seal_file_manifest(
+		&sub,
+		epoch,
+		&drive,
+		&file_key,
+		&canonicalize(&body)?,
+		&mut OsEntropy,
+	);
+	counters.objects_put += 1;
+	counters.bytes_put += manifest.bytes.len() as u64;
+	store
+		.put_object(&manifest.name, Bytes::from(manifest.bytes))
+		.await?;
+	let entry = DirEntry::File {
+		name: name.to_owned(),
+		file_manifest: manifest.name,
+		file_version_id,
+		size,
+		modified_at: now(),
+		mode: 0o600,
+		pending: false,
+	};
+	Ok((entry, manifest.name))
+}
+
+/// Reads a whole file back by its manifest and checks it against the
+/// manifest's Confirmed hash.
+pub async fn read_file(
+	store: &dyn BackupStore,
+	keyring: &Keyring,
+	drive: DriveId,
+	manifest: &ObjectName,
+) -> Result<Vec<u8>> {
+	let bytes = store.get_object(manifest, None).await?;
+	let (file_key, body) =
+		open_file_manifest(keyring, &drive, manifest, &bytes, DEFAULT_DECOMPRESSION_CAP)?;
+	let body: FileManifest = parse(&body)?;
+	body.validate()?;
+	let fsub = derive_file(&file_key);
+	let mut refs = body.chunks.clone().unwrap_or_default();
+	for segment in body.segments.iter().flatten() {
+		let raw = store.get_object(&segment.name, None).await?;
+		let json = sd_backup_format::object::open_chunk_list(
+			&fsub,
+			&segment.name,
+			&raw,
+			DEFAULT_DECOMPRESSION_CAP,
+		)?;
+		let list: ChunkListSegment = parse(&json)?;
+		refs.extend(list.chunks);
+	}
+	let mut out = Vec::with_capacity(body.size as usize);
+	for chunk in refs {
+		let raw = store.get_object(&chunk.name, None).await?;
+		out.extend(sd_backup_format::chunk::open_chunk(
+			&fsub,
+			&chunk.name,
+			&raw,
+		)?);
+	}
+	if out.len() as u64 != body.size || blake3::hash(&out).as_bytes() != &body.content_hash.0 {
+		return Err(BackupError::BadHead(
+			"a file does not match its manifest".into(),
+		));
+	}
+	Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;

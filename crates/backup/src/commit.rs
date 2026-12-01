@@ -85,7 +85,7 @@ pub async fn commit_root(
 	record: RootRecord,
 	expected: Option<HeadTag>,
 	ctx: CommitContext,
-	entropy: &mut dyn Entropy,
+	entropy: &mut (dyn Entropy + Send),
 ) -> Result<(CommitOutcome, RootRecord, SealedObject)> {
 	let (record, sealed) = seal_root(keyring, signer, record, entropy)?;
 	let outcome = commit_record(store, Head::Root, &sealed, expected, ctx).await?;

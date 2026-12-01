@@ -98,6 +98,37 @@ pub struct RunReport {
 	pub reuploaded: u64,
 }
 
+/// The ordinary child of `head`: the next version, the same authority epoch
+/// and holder, citing the latest device list this device verified.
+pub fn next_root(
+	head: &VerifiedHead,
+	drive: &Drive,
+	epoch: sd_backup_format::ids::Epoch,
+	root_dir: ObjectName,
+	created_at: sd_backup_format::ids::Timestamp,
+) -> RootRecord {
+	RootRecord {
+		format: SPEC_VERSION,
+		kind: RootKind,
+		drive_id: drive.drive,
+		incarnation: drive.incarnation,
+		version: Version(head.record.version.0 + 1),
+		parent_version: Some(head.record.version),
+		prior_root_hash: Some(head.name),
+		created_at,
+		author_device_id: drive.device.clone(),
+		key_epoch: epoch,
+		authority_epoch: head.record.authority_epoch,
+		authority_holder: head.record.authority_holder.clone(),
+		device_list_version: head.list_version,
+		device_list_hash: head.list_name,
+		min_client_version: head.record.min_client_version.clone(),
+		root: root_dir,
+		supersedes: None,
+		signature: None,
+	}
+}
+
 /// Backs one space up into one drive.
 pub struct Uploader {
 	pub drive: Drive,
@@ -313,26 +344,7 @@ impl Uploader {
 				}
 			}
 
-			let record = RootRecord {
-				format: SPEC_VERSION,
-				kind: RootKind,
-				drive_id: self.drive.drive,
-				incarnation: self.drive.incarnation,
-				version: Version(head.record.version.0 + 1),
-				parent_version: Some(head.record.version),
-				prior_root_hash: Some(head.name),
-				created_at: stamp,
-				author_device_id: self.drive.device.clone(),
-				key_epoch: epoch,
-				authority_epoch: head.record.authority_epoch,
-				authority_holder: head.record.authority_holder.clone(),
-				device_list_version: head.list_version,
-				device_list_hash: head.list_name,
-				min_client_version: head.record.min_client_version.clone(),
-				root: root_dir,
-				supersedes: None,
-				signature: None,
-			};
+			let record = next_root(&head, &self.drive, epoch, root_dir, stamp);
 			let (outcome, record, sealed) = commit_root(
 				store.as_ref(),
 				&keyring,
@@ -488,6 +500,7 @@ impl Uploader {
 							path,
 							base: version_of(current.as_ref()),
 							entry,
+							content: None,
 						});
 					}
 				}
@@ -514,6 +527,7 @@ impl Uploader {
 									path: path.clone(),
 									entry,
 									base: base_version,
+									content: Some(row.confirmed_hash),
 								});
 								plan.rows.push(row);
 								plan.files.push((stat.clone(), prior.clone()));
