@@ -7,9 +7,10 @@
 //! Nothing is registered while `backup.drives_enabled` is off, so a daemon
 //! without drives keeps the local-only behavior bindings had before.
 //!
-//! [`sync`] runs in the background wherever the binding watch list is read again: after a
-//! declare, after a release and when a library opens. It registers what is
-//! missing and unregisters, after one last flush, what no longer stands.
+//! [`sync`] runs in the background after a declare, after a release, when a
+//! library opens and after a drive is created, and in line before
+//! `bindings.snapshot` flushes. It registers what is missing and
+//! unregisters, after one last flush, what no longer stands.
 //!
 //! ## Example
 //! ```rust,no_run
@@ -21,7 +22,7 @@
 //! ```
 
 use std::{
-	collections::{HashMap, HashSet},
+	collections::HashMap,
 	sync::{Arc, LazyLock},
 };
 
@@ -37,19 +38,23 @@ use crate::{
 		worktree_snapshot::capture::CaptureOptions,
 	},
 	service::snapshotter::{
-		Cadence, EntrySpec, FlushError, FlushOptions, FlushReceipt, RegisterError, SpaceEpoch,
+		Cadence, EntrySpec, EpochSource, FlushError, FlushOptions, FlushReceipt, RegisterError,
+		SpaceEpoch,
 	},
 };
 
-/// Entries this module registered, by library.
-static REGISTERED: LazyLock<Mutex<HashMap<Uuid, HashSet<Uuid>>>> = LazyLock::new(Default::default);
+/// Entries this module registered, by library, each with the fingerprint
+/// of the specification it was registered with.
+static REGISTERED: LazyLock<Mutex<HashMap<Uuid, HashMap<Uuid, String>>>> =
+	LazyLock::new(Default::default);
 
 /// One snapshot store per space, shared by every entry in it, so commits to
 /// the drive's head from one daemon go through one lock.
 static STORES: LazyLock<Mutex<HashMap<Uuid, Arc<DriveSnapshotStore>>>> =
 	LazyLock::new(Default::default);
 
-/// Serializes [`sync`] so two declares cannot register one entry twice.
+/// Serializes [`sync`], teardown included, so an entry is never registered
+/// while its previous registration is still being removed.
 static SYNC: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// [`sync`] off the caller's path, since opening a drive can reach the
@@ -61,41 +66,39 @@ pub fn sync_in_background(context: &Arc<CoreContext>, library: &Arc<Library>) {
 
 /// Brings the scheduler in line with a library's active binding entries.
 ///
+/// An entry that left, or whose folder, space or capture options changed,
+/// is unregistered after one last flush before anything registers again.
 /// Failures are logged and leave the entry local-only; a binding never
 /// fails because its snapshots cannot start.
 pub async fn sync(context: &Arc<CoreContext>, library: &Arc<Library>) {
 	let _one = SYNC.lock().await;
 	let wanted = wanted(context, library).await;
-	let held = REGISTERED
-		.lock()
-		.get(&library.id())
-		.cloned()
-		.unwrap_or_default();
+	let held = held(library.id());
 
-	for id in held.iter().filter(|id| !wanted.contains_key(id)) {
-		forget(library.id(), *id);
-		let context = context.clone();
-		let id = *id;
-		// The last flush can take up to its deadline, which a release must not wait on.
-		tokio::spawn(async move {
-			if let Err(error) = context.snapshotter.unregister(id, true).await {
-				tracing::warn!(entry = %id, %error, "last snapshot before unregistering failed");
-			}
-		});
+	for (id, fingerprint) in &held {
+		if wanted.get(id).is_some_and(|(want, _)| want == fingerprint) {
+			continue;
+		}
+		if let Err(error) = context.snapshotter.unregister(*id, true).await {
+			tracing::warn!(entry = %id, %error, "last snapshot before unregistering failed");
+		}
+		if let Some(set) = REGISTERED.lock().get_mut(&library.id()) {
+			set.remove(id);
+		}
 	}
 
-	for (id, spec) in wanted {
-		if held.contains(&id) {
+	for (id, (fingerprint, spec)) in wanted {
+		if held.get(&id) == Some(&fingerprint) {
 			continue;
 		}
 		let Some(spec) = spec else { continue };
 		match context.snapshotter.register(spec).await {
-			Ok(()) | Err(RegisterError::AlreadyRegistered) => {
+			Ok(()) => {
 				REGISTERED
 					.lock()
 					.entry(library.id())
 					.or_default()
-					.insert(id);
+					.insert(id, fingerprint);
 			}
 			Err(RegisterError::NotAGitWorktree | RegisterError::RootNotToplevel) => {
 				tracing::debug!(entry = %id, "binding entry is not a worktree top level; not snapshotted");
@@ -107,18 +110,17 @@ pub async fn sync(context: &Arc<CoreContext>, library: &Arc<Library>) {
 	}
 }
 
-fn forget(library: Uuid, id: Uuid) {
-	if let Some(set) = REGISTERED.lock().get_mut(&library) {
-		set.remove(&id);
-	}
+fn held(library: Uuid) -> HashMap<Uuid, String> {
+	REGISTERED.lock().get(&library).cloned().unwrap_or_default()
 }
 
-/// The entries that should be registered. An entry already registered maps
-/// to `None`, so its drive is not opened again.
+/// The entries that should be registered, each with the fingerprint of its
+/// specification. An entry already registered under the same fingerprint
+/// maps to no specification, so its drive is not opened again.
 async fn wanted(
 	context: &Arc<CoreContext>,
 	library: &Arc<Library>,
-) -> HashMap<Uuid, Option<EntrySpec>> {
+) -> HashMap<Uuid, (String, Option<EntrySpec>)> {
 	let mut out = HashMap::new();
 	if !drives::enabled(context).await {
 		return out;
@@ -130,18 +132,22 @@ async fn wanted(
 			return out;
 		}
 	};
-	let held = REGISTERED
-		.lock()
-		.get(&library.id())
-		.cloned()
-		.unwrap_or_default();
+	let held = held(library.id());
 	let mut opened: HashMap<Uuid, Option<(Arc<DriveSnapshotStore>, String)>> = HashMap::new();
 	for (binding, entry) in live {
 		if GitPolicy::parse(&entry.git) == GitPolicy::Off {
 			continue;
 		}
-		if held.contains(&entry.uuid) {
-			out.insert(entry.uuid, None);
+		let fingerprint = serde_json::json!([
+			entry.path,
+			entry.space_id,
+			entry.scratch,
+			entry.carry,
+			binding.actor_label,
+		])
+		.to_string();
+		if held.get(&entry.uuid) == Some(&fingerprint) {
+			out.insert(entry.uuid, (fingerprint, None));
 			continue;
 		}
 		if !opened.contains_key(&entry.space_id) {
@@ -160,25 +166,54 @@ async fn wanted(
 		);
 		options.scratch = serde_json::from_str(&entry.scratch).unwrap_or_default();
 		options.carry = serde_json::from_str(&entry.carry).unwrap_or_default();
-		out.insert(
-			entry.uuid,
-			Some(EntrySpec {
-				id: entry.uuid,
-				root: entry.path.clone().into(),
-				options,
-				cadence: Cadence::default(),
-				holder,
-				actor: binding.actor_label.clone(),
-				epoch: Arc::new(SpaceEpoch::new(
-					context.clone(),
-					library.id(),
-					entry.space_id,
-				)),
-				store,
-			}),
-		);
+		let spec = EntrySpec {
+			id: entry.uuid,
+			root: entry.path.clone().into(),
+			options,
+			cadence: Cadence::default(),
+			holder,
+			actor: binding.actor_label.clone(),
+			epoch: Arc::new(LastKnownEpoch::new(SpaceEpoch::new(
+				context.clone(),
+				library.id(),
+				entry.space_id,
+			))),
+			store,
+		};
+		out.insert(entry.uuid, (fingerprint, Some(spec)));
 	}
 	out
+}
+
+/// A space's epoch that falls back to the last value it read once the space
+/// is gone. A release retires a binding's hidden space before its entries'
+/// last flush runs, and that flush must still find an epoch. The drive's
+/// head still refuses the capture if authority moved on.
+struct LastKnownEpoch {
+	inner: SpaceEpoch,
+	last: Mutex<Option<u64>>,
+}
+
+impl LastKnownEpoch {
+	fn new(inner: SpaceEpoch) -> Self {
+		Self {
+			inner,
+			last: Mutex::new(None),
+		}
+	}
+}
+
+#[async_trait::async_trait]
+impl EpochSource for LastKnownEpoch {
+	async fn current(&self) -> Result<u64, String> {
+		match self.inner.current().await {
+			Ok(epoch) => {
+				*self.last.lock() = Some(epoch);
+				Ok(epoch)
+			}
+			Err(error) => self.last.lock().ok_or(error),
+		}
+	}
 }
 
 /// The space's snapshot store and this device's id in its drive, or
@@ -209,7 +244,7 @@ pub fn registered(library: Uuid, id: Uuid) -> bool {
 	REGISTERED
 		.lock()
 		.get(&library)
-		.is_some_and(|set| set.contains(&id))
+		.is_some_and(|set| set.contains_key(&id))
 }
 
 /// Flushes every snapshotted entry among `ids` and returns one receipt per

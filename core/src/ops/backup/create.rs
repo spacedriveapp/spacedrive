@@ -114,6 +114,7 @@ impl LibraryAction for BackupCreateAction {
 		drives::save_config(&context, &space, &config)
 			.await
 			.map_err(ActionError::Internal)?;
+		super::bindings::sync_in_background(&context, &library);
 		Ok(BackupCreateOutput {
 			drive_id: space.id,
 			device_id: config.device_id,

@@ -92,6 +92,9 @@ impl LibraryAction for BindingSnapshotAction {
 			.iter()
 			.map(|entry| entry.uuid)
 			.collect();
+		// Entries that became eligible since the last declare, such as after
+		// a drive was created, are registered before the barrier.
+		crate::ops::backup::bindings::sync(&context, &library).await;
 		let flushed = crate::ops::backup::bindings::flush(&context, library.id(), &ids).await;
 		if flushed.is_empty() {
 			return Err(BindingError::invalid(
