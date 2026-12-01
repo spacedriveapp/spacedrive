@@ -11,15 +11,21 @@ async-trait = { workspace = true }
 blake3      = { workspace = true }
 bytes       = { workspace = true }
 futures     = { workspace = true }
+serde       = { workspace = true, features = ["derive"] }
+serde_json  = { workspace = true }
 thiserror   = { workspace = true }
+tokio       = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
 tracing     = { workspace = true }
-# Only the test harness sleeps, to inject latency.
-tokio       = { workspace = true, features = ["time"], optional = true }
+# Test fixtures sign roots and device lists and wrap drive keys.
+ed25519-dalek = { workspace = true, optional = true }
+x25519-dalek  = { version = "2.0", features = ["static_secrets"], optional = true }
 
 [features]
-# The fault and recording wrappers in `testing`, for other crates' tests.
-test-support = ["dep:tokio"]
+# The fault and recording wrappers and the drive fixtures in `testing`, for
+# other crates' tests.
+test-support = ["dep:ed25519-dalek", "dep:x25519-dalek"]
 
 [dev-dependencies]
 sd-backup = { path = ".", features = ["test-support"] }
+tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

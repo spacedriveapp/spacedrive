@@ -163,6 +163,7 @@ async fn restore(
 		id: space.id,
 		version,
 		snapshot: snapshot.map(str::to_string),
+		backup: None,
 		path: path.map(str::to_string),
 	})
 	.map_err(anyhow::Error::msg)?

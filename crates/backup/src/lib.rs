@@ -6,6 +6,10 @@
 //! depend on `sd-core`, so the engine can be tested against an in-memory
 //! bucket and reused by any host that can supply an object API.
 
+pub use sd_backup_format as format;
+
+pub mod hash_index;
+pub mod restore;
 pub mod store;
 
 #[cfg(any(test, feature = "test-support"))]
