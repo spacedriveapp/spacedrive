@@ -283,6 +283,14 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"Backup bucket test",
 		&["--test", "backup_bucket_test"],
 	),
+	// A space backed up into a drive on the same server: create, upload,
+	// edit, same-holder races and conflict copies, and no plaintext or
+	// content hash in any request. Skips like the suite above.
+	acceptance(
+		"sd-core",
+		"Backup upload test",
+		&["--test", "backup_upload_test"],
+	),
 	// Agents on a bucket source: track, grant a prefix, read, grep, and
 	// write with preconditions against the same server.
 	acceptance(

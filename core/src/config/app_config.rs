@@ -137,6 +137,11 @@ pub struct BackupConfig {
 	/// even at zero, so a bad restore can still be undone by hand.
 	#[serde(default = "default_restore_trash_keep")]
 	pub restore_trash_keep: u32,
+	/// Whether spaces may be backed up into encrypted drives
+	/// (`backup.create`, `backup.run`). Off by default while the drive
+	/// format and key custody are under review.
+	#[serde(default)]
+	pub drives_enabled: bool,
 }
 
 fn default_restore_trash_keep() -> u32 {
@@ -147,6 +152,7 @@ impl Default for BackupConfig {
 	fn default() -> Self {
 		Self {
 			restore_trash_keep: default_restore_trash_keep(),
+			drives_enabled: false,
 		}
 	}
 }

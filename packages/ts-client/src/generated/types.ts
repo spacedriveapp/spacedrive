@@ -294,6 +294,86 @@ export type BackupConfigOutput = {
  */
 restore_trash_keep: number };
 
+export type BackupCreateInput = { space_id: string; 
+/**
+ * Where the drive goes, as a bucket URL such as
+ * `s3://bucket/backups/notes`. The bucket must already be a cloud
+ * volume on this device.
+ */
+target: string; 
+/**
+ * Paths the backup skips on this device. Defaults to OS and editor
+ * litter.
+ */
+excludes?: string[] | null };
+
+export type BackupCreateOutput = { 
+/**
+ * The drive id, which is the space id.
+ */
+drive_id: string; device_id: string; root_version: number };
+
+export type BackupRunInput = { space_id: string; mode?: BackupRunMode | null };
+
+export type BackupRunMode = 
+/**
+ * Follow the change log, walking the space only when the log cannot
+ * be trusted.
+ */
+"incremental" | 
+/**
+ * Walk the whole space.
+ */
+"reconcile" | 
+/**
+ * Fail rather than return while any change seen at the call is not in
+ * a committed root.
+ */
+"flush";
+
+export type BackupRunOutput = { committed: boolean; 
+/**
+ * The drive's root version after the run.
+ */
+root_version: number; 
+/**
+ * Why the run walked the whole space: `asked`, `first_run`, `no_log`,
+ * `gap` or `weekly`.
+ */
+reconcile: string | null; objects_uploaded: number; bytes_uploaded: number; chunks_reused: number; files_uploaded: number; files_deleted: number; 
+/**
+ * Paths written as conflict copies.
+ */
+conflicts: string[]; 
+/**
+ * Paths left for the next run because they kept changing.
+ */
+skipped: string[] };
+
+export type BackupStatusInput = { space_id: string; 
+/**
+ * Also read and verify the drive's head in the store.
+ */
+check_head?: boolean };
+
+export type BackupStatusOutput = { enabled: boolean; configured: boolean; target: string | null; device_id: string | null; 
+/**
+ * The last root this device committed or verified.
+ */
+last_root_version: number | null; 
+/**
+ * The change-log position the next run starts after.
+ */
+last_event_seq: number | null; 
+/**
+ * The verified head in the store, with `check_head`.
+ */
+head_version: number | null; 
+/**
+ * Why the head could not be read, with `check_head`.
+ */
+head_error: string | null };
+
 export type CaseRule = "lower" | "upper" | "title" | "keep";
 
 export type CatalogAvailability = "library" | "drive" | "offline_copy" | "away";
@@ -8366,6 +8446,8 @@ export type LibraryAction =
   |  { type: 'ai.cloud_caption.configure'; input: ConfigureCloudCaptionInput; output: CloudCaptionStatus }
   |  { type: 'ai.models.delete'; input: DeleteModelInput; output: DeleteModelOutput }
   |  { type: 'ai.models.download'; input: DownloadModelInput; output: DownloadModelOutput }
+  |  { type: 'backup.create'; input: BackupCreateInput; output: BackupCreateOutput }
+  |  { type: 'backup.run'; input: BackupRunInput; output: BackupRunOutput }
   |  { type: 'clients.prompts.decide'; input: DecidePromptInput; output: Prompt }
   |  { type: 'clients.register'; input: RegisterClientInput; output: RegisterClientOutput }
   |  { type: 'clients.revoke'; input: RevokeClientInput; output: RevokeClientOutput }
@@ -8488,6 +8570,7 @@ export type LibraryQuery =
   |  { type: 'adapters.list'; input: ListAdaptersInput; output: [AdapterInfo] }
   |  { type: 'agent.stat'; input: StatInput; output: PathState }
   |  { type: 'ai.providers.list'; input: ListProvidersInput; output: ListProvidersOutput }
+  |  { type: 'backup.status'; input: BackupStatusInput; output: BackupStatusOutput }
   |  { type: 'clients.list'; input: ListClientsInput; output: ListClientsOutput }
   |  { type: 'clients.prompts.get'; input: GetPromptInput; output: Prompt }
   |  { type: 'clients.prompts.list'; input: ListPromptsInput; output: ListPromptsOutput }
@@ -8637,6 +8720,8 @@ export const WIRE_METHODS = {
     'ai.cloud_caption.configure': 'action:ai.cloud_caption.configure.input',
     'ai.models.delete': 'action:ai.models.delete.input',
     'ai.models.download': 'action:ai.models.download.input',
+    'backup.create': 'action:backup.create.input',
+    'backup.run': 'action:backup.run.input',
     'clients.prompts.decide': 'action:clients.prompts.decide.input',
     'clients.register': 'action:clients.register.input',
     'clients.revoke': 'action:clients.revoke.input',
@@ -8759,6 +8844,7 @@ export const WIRE_METHODS = {
     'adapters.list': 'query:adapters.list',
     'agent.stat': 'query:agent.stat',
     'ai.providers.list': 'query:ai.providers.list',
+    'backup.status': 'query:backup.status',
     'clients.list': 'query:clients.list',
     'clients.prompts.get': 'query:clients.prompts.get',
     'clients.prompts.list': 'query:clients.prompts.list',

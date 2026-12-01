@@ -11,8 +11,10 @@
 use chrono::{DateTime, Utc};
 
 use sd_backup_format::{
-	ids::{DeviceId, FileVersionId, Timestamp},
-	model::DirEntry,
+	canonical::parse,
+	ids::{ContentHash, DeviceId, FileVersionId, Timestamp},
+	model::{DirEntry, FileManifest},
+	object::{open_file_manifest, DEFAULT_DECOMPRESSION_CAP},
 };
 
 use super::tree::{Nodes, Tree};
@@ -25,6 +27,9 @@ pub enum Op {
 		path: String,
 		entry: DirEntry,
 		base: Option<FileVersionId>,
+		/// The Confirmed hash of a file, so a version the other side wrote
+		/// with the same bytes is not mistaken for a conflict.
+		content: Option<ContentHash>,
 	},
 	Mkdir {
 		path: String,
@@ -80,11 +85,20 @@ pub async fn apply(
 	for op in ops {
 		match op {
 			Op::Mkdir { path } => tree.mkdir(nodes, path).await?,
-			Op::Put { path, entry, base } => {
+			Op::Put {
+				path,
+				entry,
+				base,
+				content,
+			} => {
 				let current = tree.get(nodes, path).await?;
 				let theirs = version_of(current.as_ref());
 				let ours = version_of(Some(entry));
 				if theirs.is_some() && theirs != *base && theirs != ours {
+					if content.is_some() && same_content(nodes, current.as_ref()).await == *content
+					{
+						continue;
+					}
 					let (dir, name) = match path.rfind('/') {
 						Some(i) => (&path[..=i], &path[i + 1..]),
 						None => ("", path.as_str()),
@@ -108,6 +122,23 @@ pub async fn apply(
 		}
 	}
 	Ok((conflicts, deleted))
+}
+
+/// The Confirmed hash of the file entry `entry`, read from its manifest.
+async fn same_content(nodes: &Nodes<'_>, entry: Option<&DirEntry>) -> Option<ContentHash> {
+	let Some(DirEntry::File { file_manifest, .. }) = entry else {
+		return None;
+	};
+	let bytes = nodes.store.get_object(file_manifest, None).await.ok()?;
+	let (_, body) = open_file_manifest(
+		nodes.keyring,
+		&nodes.drive,
+		file_manifest,
+		&bytes,
+		DEFAULT_DECOMPRESSION_CAP,
+	)
+	.ok()?;
+	parse::<FileManifest>(&body).ok().map(|m| m.content_hash)
 }
 
 #[cfg(test)]
