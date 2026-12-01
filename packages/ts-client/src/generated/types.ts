@@ -308,6 +308,29 @@ export type BackupConfigOutput = {
 restore_trash_keep: number };
 
 /**
+ * Which backup root, and optionally which file version, to restore from.
+ */
+export type BackupRestoreRef = { 
+/**
+ * The backup drive, when the space has more than one.
+ */
+drive?: string | null; 
+/**
+ * A root version. The head when neither this nor `at` is set.
+ */
+root_version?: number | null; 
+/**
+ * The newest root at or before this moment.
+ */
+at?: string | null; 
+/**
+ * One version from the history of the file `path` names, as the
+ * backup lists it (base64url). Older retained roots are searched when
+ * the chosen root no longer holds it.
+ */
+file_version?: string | null };
+
+/**
  * Which device holds authority over a binding.
  */
 export type BindingAuthority = { device: string };
@@ -7068,9 +7091,13 @@ version?: number | null;
  */
 snapshot?: string | null; 
 /**
+ * A root of the space's backup drive.
+ */
+backup?: BackupRestoreRef | null; 
+/**
  * With `version`, where to write it, its own path by default. With
- * `snapshot`, the file or folder to restore, the whole space by
- * default. Relative to the space root, `/`-separated.
+ * `snapshot` or `backup`, the file or folder to restore, the whole
+ * space by default. Relative to the space root, `/`-separated.
  */
 path?: string | null };
 
