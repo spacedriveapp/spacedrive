@@ -59,17 +59,7 @@ impl AttachRequest {
 	/// The fingerprint both screens show. It binds the drive, the id and
 	/// both public keys, so a backend that swaps in its own keys changes it.
 	pub fn fingerprint(&self, drive: &DriveId, incarnation: Incarnation) -> Fingerprint {
-		let mut h =
-			blake3::Hasher::new_derive_key("spacedrive device fingerprint 2026-12 provisional");
-		h.update(drive.as_bytes());
-		h.update(&incarnation.0.to_be_bytes());
-		h.update(&(self.device_id.as_str().len() as u32).to_be_bytes());
-		h.update(self.device_id.as_str().as_bytes());
-		h.update(&self.signing_public_key);
-		h.update(&self.wrapping_public_key);
-		let mut out = [0u8; 16];
-		out.copy_from_slice(&h.finalize().as_bytes()[..16]);
-		Fingerprint(out)
+		Fingerprint::of(&self.entry(), drive, incarnation)
 	}
 
 	/// The device list entry this request asks for.
@@ -101,6 +91,21 @@ mod key32 {
 pub struct Fingerprint(pub [u8; 16]);
 
 impl Fingerprint {
+	/// The fingerprint of one device entry on one drive incarnation.
+	pub fn of(entry: &DeviceEntry, drive: &DriveId, incarnation: Incarnation) -> Fingerprint {
+		let mut h =
+			blake3::Hasher::new_derive_key("spacedrive device fingerprint 2026-12 provisional");
+		h.update(drive.as_bytes());
+		h.update(&incarnation.0.to_be_bytes());
+		h.update(&(entry.device_id.as_str().len() as u32).to_be_bytes());
+		h.update(entry.device_id.as_str().as_bytes());
+		h.update(&entry.signing_public_key);
+		h.update(&entry.wrapping_public_key);
+		let mut out = [0u8; 16];
+		out.copy_from_slice(&h.finalize().as_bytes()[..16]);
+		Fingerprint(out)
+	}
+
 	/// Compares in constant time, so a timing side channel does not leak
 	/// how much of a guessed fingerprint matched.
 	pub fn matches(&self, other: &Fingerprint) -> bool {
@@ -370,37 +375,95 @@ impl Devices {
 		))
 	}
 
-	/// On the new device: fetches its wrapped keys, opens the device list
-	/// with them, checks that the list names this device with its own keys
-	/// and that each wrap is signed by a device listed on the current line,
-	/// then stores the keyring.
-	pub async fn finish_attach(&self) -> Result<usize> {
+	/// This device's own fingerprint. An approver shows it so the new
+	/// device can confirm who is handing it keys.
+	pub async fn own_fingerprint(&self) -> Result<Fingerprint> {
 		let keys = self.device_keys().await?;
-		let mut wraps = Vec::new();
-		for e in 1..=MAX_EPOCHS {
-			let Some(bytes) = self
-				.store
-				.get_wrapped_key(self.incarnation, &self.device, Epoch(e))
-				.await?
-			else {
-				break;
-			};
-			wraps.push(parse::<WrappedKey>(&bytes)?);
+		Ok(Fingerprint::of(
+			&Self::own_entry(&keys, &self.device),
+			&self.drive,
+			self.incarnation,
+		))
+	}
+
+	/// On the new device: fetches its wrapped keys, opens the device list
+	/// with them, and stores the keyring once every check passes.
+	///
+	/// `approver` is the fingerprint the approving device showed, confirmed
+	/// on this device. The backend controls everything this device reads, so
+	/// without that anchor a hostile store could wrap a key of its own,
+	/// signed by a key it lists in a chain it made up. Requiring the wrapper's
+	/// entry to match the confirmed fingerprint means only the real approver's
+	/// signing key can hand over the keyring.
+	pub async fn finish_attach(&self, approver: &Fingerprint) -> Result<usize> {
+		let keys = self.device_keys().await?;
+		let held = Keyring::new();
+		let ring = self.import(&keys, &held, Some(approver)).await?;
+		let n = ring.epochs().count();
+		self.keys
+			.store_keyring(&self.drive, self.incarnation, &ring)
+			.await?;
+		Ok(n)
+	}
+
+	/// On a device that already holds the keyring: adds epochs a rotation
+	/// wrapped to it. Held epochs are never dropped, and a wrap that gives a
+	/// different key for a held epoch is refused.
+	pub async fn import_keys(&self) -> Result<usize> {
+		let keys = self.device_keys().await?;
+		let held = self.keyring().await?;
+		let ring = self.import(&keys, &held, None).await?;
+		let added = ring.epochs().count() - held.epochs().count();
+		if added > 0 {
+			self.keys
+				.store_keyring(&self.drive, self.incarnation, &ring)
+				.await?;
 		}
-		if wraps.is_empty() {
-			return Err(DeviceError::NoKeysYet);
-		}
+		Ok(added)
+	}
+
+	/// Merges this device's wraps into `held`. Each new wrap is opened first,
+	/// because the device list may be sealed under the epoch it carries, and
+	/// its signature is checked against the list right after.
+	async fn import(
+		&self,
+		keys: &crate::keys::DeviceKeys,
+		held: &Keyring,
+		approver: Option<&Fingerprint>,
+	) -> Result<Keyring> {
 		let binding = |epoch| WrapBinding {
 			drive: &self.drive,
 			incarnation: self.incarnation,
 			epoch,
 			recipient: &self.device,
 		};
-		let mut ring = Keyring::new();
+		let top = held.current().map(|(e, _)| e.0).unwrap_or(0);
+		let mut wraps = Vec::new();
+		for e in 1..=MAX_EPOCHS {
+			match self
+				.store
+				.get_wrapped_key(self.incarnation, &self.device, Epoch(e))
+				.await?
+			{
+				Some(bytes) => wraps.push(parse::<WrappedKey>(&bytes)?),
+				// A missing slot ends the search only above what is held, so
+				// a store that lost a wrap never shrinks the keyring.
+				None if e > top => break,
+				None => {}
+			}
+		}
+		let mut ring = held.clone();
+		let mut fresh = Vec::new();
 		for w in &wraps {
-			let key = open_unverified(w, binding(w.epoch), &keys.wrapping)
-				.ok_or(DeviceError::BadWrap("does not open"))?;
-			ring.insert(w.epoch, key);
+			if w.epoch.0 > top || held.get(w.epoch).is_err() {
+				let key = open_unverified(w, binding(w.epoch), &keys.wrapping)
+					.ok_or(DeviceError::BadWrap("does not open"))?;
+				ring.insert(w.epoch, key);
+				fresh.push(w);
+			}
+		}
+		if ring.is_empty() {
+			return Err(DeviceError::NoKeysYet);
 		}
 		let view = self.refresh_with(&ring).await?;
 		if view.forked() {
@@ -408,7 +471,7 @@ impl Devices {
 		}
 		let cur = view.current().ok_or(DeviceError::NoKeysYet)?;
 		let current = view.held.list(&cur).expect("held");
-		if current.device(&self.device) != Some(&Self::own_entry(&keys, &self.device)) {
+		if current.device(&self.device) != Some(&Self::own_entry(keys, &self.device)) {
 			return Err(DeviceError::NotListed);
 		}
 		let line: Vec<&sd_backup_format::model::DeviceList> = view
@@ -417,25 +480,37 @@ impl Devices {
 			.iter()
 			.filter_map(|n| view.held.list(n))
 			.collect();
+		// Every wrap is checked, held epochs included, so a conflicting key
+		// for an epoch this device already has is caught.
 		for w in &wraps {
-			let wrapper = line
-				.iter()
-				.find_map(|l| l.device(&w.wrapped_by_device_id))
-				.ok_or(DeviceError::BadWrap("wrapper is not on the device list"))?;
-			let key = unwrap_drive_key(
+			let is_fresh = fresh.iter().any(|f| f.epoch == w.epoch);
+			let Some(wrapper) = line.iter().find_map(|l| l.device(&w.wrapped_by_device_id)) else {
+				if is_fresh {
+					return Err(DeviceError::BadWrap("wrapper is not on the device list"));
+				}
+				continue;
+			};
+			if let Some(fp) = approver {
+				if !Fingerprint::of(wrapper, &self.drive, self.incarnation).matches(fp) {
+					return Err(DeviceError::BadWrap(
+						"not wrapped by the confirmed approver",
+					));
+				}
+			}
+			let key = match unwrap_drive_key(
 				w,
 				binding(w.epoch),
 				&keys.wrapping,
 				&verifying_key(&wrapper.signing_public_key)?,
-			)
-			.map_err(|_| DeviceError::BadWrap("wrapper signature"))?;
+			) {
+				Ok(key) => key,
+				Err(_) if !is_fresh => continue,
+				Err(_) => return Err(DeviceError::BadWrap("wrapper signature")),
+			};
 			if key.expose() != ring.get(w.epoch)?.expose() {
-				return Err(DeviceError::BadWrap("key differs"));
+				return Err(DeviceError::ConflictingEpoch(w.epoch));
 			}
 		}
-		self.keys
-			.store_keyring(&self.drive, self.incarnation, &ring)
-			.await?;
-		Ok(wraps.len())
+		Ok(ring)
 	}
 }

@@ -102,7 +102,8 @@ impl World {
 			.unwrap();
 		let req = pending.iter().find(|r| r.device_id == joiner.id).unwrap();
 		let v = approver.devices.approve(req, &shown).await.unwrap();
-		joiner.devices.finish_attach().await.unwrap();
+		let approver_fp = approver.devices.own_fingerprint().await.unwrap();
+		joiner.devices.finish_attach(&approver_fp).await.unwrap();
 		self.inbox.remove(&joiner.id).await.unwrap();
 		v
 	}
@@ -240,13 +241,14 @@ async fn approval_rerun_finishes_after_a_crash_before_the_wraps() {
 	assert!(a.devices.approve(&req, &shown).await.is_err());
 	let view = a.devices.refresh().await.unwrap();
 	assert_eq!(ids(view.current_list().unwrap()), vec!["a", "b"]);
+	let afp = a.devices.own_fingerprint().await.unwrap();
 	assert!(matches!(
-		b.devices.finish_attach().await,
+		b.devices.finish_attach(&afp).await,
 		Err(DeviceError::NoKeysYet)
 	));
 	w.bucket.clear_faults();
 	assert_eq!(a.devices.approve(&req, &shown).await.unwrap(), Version(2));
-	assert_eq!(b.devices.finish_attach().await.unwrap(), 1);
+	assert_eq!(b.devices.finish_attach(&afp).await.unwrap(), 1);
 	let view = a.devices.refresh().await.unwrap();
 	assert_eq!(view.current_list().unwrap().version, Version(2));
 }
@@ -287,7 +289,22 @@ async fn revoke_then_rotate_leaves_the_removed_device_out() {
 			.unwrap();
 		assert_eq!(wrap.is_some(), has, "{id}");
 	}
-	assert_eq!(b.devices.finish_attach().await.unwrap(), 2);
+	// B has not imported epoch 2 yet, so a rotation of its own would mint a
+	// second epoch 2 key; it is told to import instead.
+	assert!(matches!(
+		b.devices.rotate(&[]).await,
+		Err(DeviceError::RotationPending(Epoch(2)))
+	));
+	assert_eq!(b.devices.import_keys().await.unwrap(), 1);
+	assert!(keyring(&b).await.get(Epoch(2)).is_ok());
+	assert_eq!(b.devices.import_keys().await.unwrap(), 0);
+
+	// A store that loses B's epoch 2 wrap cannot shrink B's keyring.
+	w.bucket
+		.delete(&format!("{PREFIX}/keys/1/b/2"))
+		.await
+		.unwrap();
+	assert_eq!(b.devices.import_keys().await.unwrap(), 0);
 	assert!(keyring(&b).await.get(Epoch(2)).is_ok());
 	assert!(a.devices.rotate(std::slice::from_ref(&c.id)).await.is_err());
 
@@ -454,4 +471,82 @@ async fn bucket_inbox_round_trip() {
 	assert_eq!(inbox.pending().await.unwrap(), vec![req.clone()]);
 	inbox.remove(&req.device_id).await.unwrap();
 	assert!(inbox.pending().await.unwrap().is_empty());
+}
+
+/// A hostile store that makes up its own drive key and chain: a version 1
+/// it signs itself, listing the joiner's real entry, and a wrap of its key
+/// to the joiner. Without the approver's fingerprint every other check
+/// would pass; with it the joiner refuses.
+#[tokio::test]
+async fn joiner_refuses_keys_from_anyone_but_the_confirmed_approver() {
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	let x = w.node("x");
+	let afp = a.devices.own_fingerprint().await.unwrap();
+
+	let mut fake = Keyring::new();
+	fake.insert(
+		Epoch(1),
+		sd_backup_format::keys::test_key("store's own key"),
+	);
+	let xk = MemKeyProvider::test_device_keys("x");
+	let bk = MemKeyProvider::test_device_keys("b");
+	let entry = |id: &str, k: &sd_backup::keys::DeviceKeys| DeviceEntry {
+		device_id: DeviceId::new(id).unwrap(),
+		signing_public_key: k.signing.verifying_key().to_bytes(),
+		wrapping_public_key: wrapping_public_key(&k.wrapping),
+		role: None,
+		expires_at: None,
+	};
+	let list = DeviceList {
+		format: 1,
+		kind: sd_backup_format::model::DeviceListKind,
+		drive_id: drive_id(),
+		incarnation: Incarnation(1),
+		version: Version(1),
+		parent_hash: None,
+		created_at: sd_backup::drive::now(),
+		author_device_id: x.id.clone(),
+		devices: vec![entry("b", &bk), entry("x", &xk)],
+		recovers: None,
+		repairs: None,
+		root_basis: None,
+		signature: None,
+	};
+	w.plant(&fake, list, &xk.signing, 1).await;
+	let wrapped = sd_backup_format::wrap::wrap_drive_key(
+		sd_backup_format::wrap::WrapBinding {
+			drive: &drive_id(),
+			incarnation: Incarnation(1),
+			epoch: Epoch(1),
+			recipient: &b.id,
+		},
+		fake.get(Epoch(1)).unwrap(),
+		&wrapping_public_key(&bk.wrapping),
+		&x.id,
+		&xk.signing,
+		&mut OsEntropy,
+	)
+	.unwrap();
+	w.store
+		.put_wrapped_key(
+			Incarnation(1),
+			&b.id,
+			Epoch(1),
+			Bytes::from(canonicalize(&wrapped).unwrap().into_bytes()),
+		)
+		.await
+		.unwrap();
+	assert!(matches!(
+		b.devices.finish_attach(&afp).await,
+		Err(DeviceError::BadWrap(_))
+	));
+	assert!(b
+		.keys
+		.keyring(&drive_id(), Incarnation(1))
+		.await
+		.unwrap()
+		.is_none());
+	let _ = a;
 }

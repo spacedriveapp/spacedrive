@@ -642,6 +642,8 @@ fn random_campaign_matches_the_simulator() {
 			&format!("seed {seed} half: {half}"),
 		);
 	}
-	eprintln!("random campaign: {seeds} seeds, {total:?}");
-	assert!(total.shapes > 0 && total.repairs > 0 && total.roots > 0);
+	assert!(
+		total.shapes > 0 && total.repairs > 0 && total.roots > 0,
+		"{seeds} seeds: {total:?}"
+	);
 }

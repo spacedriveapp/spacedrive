@@ -92,6 +92,15 @@ pub enum DeviceError {
 	#[error("a wrapped key does not verify: {0}")]
 	BadWrap(&'static str),
 
+	#[error("the store holds a different key for epoch {0:?} than this device")]
+	ConflictingEpoch(sd_backup_format::ids::Epoch),
+
+	#[error("a rotation to epoch {0:?} is already published; import it with import_keys")]
+	RotationPending(sd_backup_format::ids::Epoch),
+
+	#[error("another device rotated to epoch {0:?} at the same time; nothing was stored locally")]
+	RotationConflict(sd_backup_format::ids::Epoch),
+
 	#[error("no tip pair this device may sign a recovery for")]
 	NotEligible,
 

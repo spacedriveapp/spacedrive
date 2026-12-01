@@ -57,9 +57,29 @@ impl Devices {
 				.checked_add(1)
 				.ok_or(DeviceError::Overflow(sd_backup_format::ids::Version(top.0)))?,
 		);
+		// A rotation another device already published, or one this device
+		// started and lost, is imported rather than replaced.
+		if self
+			.store
+			.get_wrapped_key(self.incarnation, &self.device, epoch)
+			.await?
+			.is_some()
+		{
+			return Err(DeviceError::RotationPending(epoch));
+		}
 		keyring.insert(epoch, DriveKey::from_bytes(random(&mut OsEntropy)));
+		let mut written = Vec::new();
 		for r in &recipients {
-			self.wrap_all(&keyring, &keys, r).await?;
+			written.extend(self.wrap_all(&keyring, &keys, r).await?);
+		}
+		// Wrap slots are overwritten in place, so two rotations that raced
+		// show up as slots holding the other writer's bytes. The loser keeps
+		// nothing locally and never writes under the new epoch.
+		for (id, e, bytes) in &written {
+			let now = self.store.get_wrapped_key(self.incarnation, id, *e).await?;
+			if now.as_ref() != Some(bytes) {
+				return Err(DeviceError::RotationConflict(epoch));
+			}
 		}
 		self.keys
 			.store_keyring(&self.drive, self.incarnation, &keyring)
@@ -78,7 +98,8 @@ impl Devices {
 		keyring: &Keyring,
 		keys: &DeviceKeys,
 		recipient: &DeviceEntry,
-	) -> Result<()> {
+	) -> Result<Vec<(DeviceId, Epoch, Bytes)>> {
+		let mut written = Vec::new();
 		for (epoch, key) in keyring.epochs() {
 			let wrapped = wrap_drive_key(
 				WrapBinding {
@@ -93,15 +114,12 @@ impl Devices {
 				&keys.signing,
 				&mut OsEntropy,
 			)?;
+			let bytes = Bytes::from(canonicalize(&wrapped)?.into_bytes());
 			self.store
-				.put_wrapped_key(
-					self.incarnation,
-					&recipient.device_id,
-					epoch,
-					Bytes::from(canonicalize(&wrapped)?.into_bytes()),
-				)
+				.put_wrapped_key(self.incarnation, &recipient.device_id, epoch, bytes.clone())
 				.await?;
+			written.push((recipient.device_id.clone(), epoch, bytes));
 		}
-		Ok(())
+		Ok(written)
 	}
 }
