@@ -41,6 +41,16 @@ impl Devices {
 		}
 	}
 
+	/// Approve and rotate write wraps one at a time. A hosted store takes
+	/// them only as one create-only batch, so a partial write there would
+	/// list a device it cannot open, or leave a rotation half done.
+	pub(super) fn refuse_hosted_wraps(&self) -> Result<()> {
+		match self.store.info().kind {
+			StoreKind::Bucket => Ok(()),
+			StoreKind::Cloud => Err(DeviceError::HostedWraps),
+		}
+	}
+
 	/// Removes `target` from the device list.
 	///
 	/// `basis` is the root position this device verified as highest. When
