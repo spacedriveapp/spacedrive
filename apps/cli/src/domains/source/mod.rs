@@ -23,7 +23,11 @@ pub enum SourceCmd {
 	/// Track a root as a source and start indexing it
 	Track(SourceTrackArgs),
 	/// List registered sources
-	List,
+	List {
+		/// Also the sources registered clients tracked out of sight
+		#[arg(long)]
+		all: bool,
+	},
 	/// Write a dated, self-contained copy of a source's store
 	Freeze(SourceFreezeArgs),
 	/// Read every byte of the source's duplicate files, upgrading their
@@ -160,8 +164,14 @@ pub async fn run(ctx: &Context, cmd: SourceCmd) -> Result<()> {
 				}
 			});
 		}
-		SourceCmd::List => {
-			let out: Vec<SourceInfo> = execute_query!(ctx, ListSourcesInput { data_type: None });
+		SourceCmd::List { all } => {
+			let out: Vec<SourceInfo> = execute_query!(
+				ctx,
+				ListSourcesInput {
+					data_type: None,
+					include_hidden: all,
+				}
+			);
 			print_output!(ctx, &out, |sources: &Vec<SourceInfo>| {
 				if sources.is_empty() {
 					println!("No sources registered");

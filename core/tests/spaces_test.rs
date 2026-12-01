@@ -53,12 +53,15 @@ async fn create(
 }
 
 async fn list(harness: &IndexingHarness) -> Vec<Space> {
-	SpacesListQuery::from_input(SpacesListQueryInput { source_id: None })
-		.expect("input")
-		.execute(harness.core.context.clone(), session(harness))
-		.await
-		.expect("list")
-		.spaces
+	SpacesListQuery::from_input(SpacesListQueryInput {
+		source_id: None,
+		include_hidden: false,
+	})
+	.expect("input")
+	.execute(harness.core.context.clone(), session(harness))
+	.await
+	.expect("list")
+	.spaces
 }
 
 #[tokio::test]

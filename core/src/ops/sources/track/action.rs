@@ -135,6 +135,23 @@ pub async fn track_and_index(
 	name: Option<String>,
 	overrides: &AddOverrides,
 ) -> Result<TrackSourceOutput, ActionError> {
+	track_and_index_as(library, context, root, name, overrides, false).await
+}
+
+/// [`track_and_index`] for a folder a registered client declared, with
+/// `hidden` keeping the new source out of the library's source list.
+///
+/// Hidden applies only to a source this call registers or one already
+/// hidden. A source the owner tracked stays visible, and the owner tracking
+/// a hidden one by hand makes it visible for good.
+pub(crate) async fn track_and_index_as(
+	library: &Arc<Library>,
+	context: &Arc<CoreContext>,
+	root: PathBuf,
+	name: Option<String>,
+	overrides: &AddOverrides,
+	hidden: bool,
+) -> Result<TrackSourceOutput, ActionError> {
 	if let Some(url) = BucketUrl::parse(&root) {
 		return track_bucket(library, context, url, name, overrides).await;
 	}
@@ -268,11 +285,13 @@ pub async fn track_and_index(
 			identify_content: overrides
 				.identify_content
 				.unwrap_or(previous.identify_content),
+			hidden: previous.hidden && hidden,
 		},
 		_ => SourceConfig {
 			placement: adopted
 				.map(|(_, placement)| placement)
 				.unwrap_or(settings.placement),
+			hidden,
 			..settings
 		},
 	};
@@ -314,12 +333,15 @@ pub async fn track_and_index(
 		.await
 		.map_err(|e| ActionError::Internal(e.to_string()))?;
 
-	// A home folder tracked now shows its user folders as spaces at once.
-	if let Some(store) = context.volume_index().store_for(&root).await {
-		if let Err(error) =
-			crate::ops::spaces::store::adopt_deep_scope(context, id, &root, &store).await
-		{
-			tracing::warn!(source = %id, %error, "could not turn a source's deep scope into spaces");
+	// A home folder tracked now shows its user folders as spaces at once. A
+	// hidden source holds only what its client declared.
+	if !settings.hidden {
+		if let Some(store) = context.volume_index().store_for(&root).await {
+			if let Err(error) =
+				crate::ops::spaces::store::adopt_deep_scope(context, id, &root, &store).await
+			{
+				tracing::warn!(source = %id, %error, "could not turn a source's deep scope into spaces");
+			}
 		}
 	}
 

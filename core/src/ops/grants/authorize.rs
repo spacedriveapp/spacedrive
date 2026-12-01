@@ -501,6 +501,9 @@ mod tests {
 			protected: Vec::new(),
 			authority_epoch: 0,
 			retention_days: 30,
+			origin: crate::domain::SpaceOrigin::User,
+			visibility: crate::domain::SpaceVisibility::Visible,
+			used_by: Vec::new(),
 			created_at: Utc::now(),
 		}
 	}

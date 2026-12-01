@@ -147,6 +147,7 @@ impl AddDefaults {
 				.keep_offline_copy
 				.unwrap_or(self.keep_offline_copy),
 			identify_content: overrides.identify_content.unwrap_or(self.identify_content),
+			hidden: false,
 		}
 	}
 }

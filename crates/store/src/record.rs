@@ -179,6 +179,8 @@ CREATE TABLE IF NOT EXISTS space (
     protected TEXT NOT NULL DEFAULT '[]',
     authority_epoch INTEGER NOT NULL DEFAULT 0,
     retention_days INTEGER NOT NULL DEFAULT 30,
+    origin TEXT NOT NULL DEFAULT 'user',
+    visibility TEXT NOT NULL DEFAULT 'visible',
     created_at TEXT NOT NULL,
     deleted INTEGER NOT NULL DEFAULT 0,
     updated_hlc TEXT NOT NULL,

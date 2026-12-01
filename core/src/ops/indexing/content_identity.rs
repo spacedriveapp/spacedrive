@@ -447,7 +447,12 @@ pub async fn identify_every_source(
 	context: &Arc<crate::context::CoreContext>,
 ) {
 	for source in context.volume_index().sources_of(library.id()) {
-		if !source.attached {
+		// A source tracked only for a client's binding is watched, not read.
+		let hidden = context
+			.volume_index()
+			.source_config(source.id)
+			.is_some_and(|config| config.hidden);
+		if !source.attached || hidden {
 			continue;
 		}
 		if let Some(reason) = context.volume_index().dispatch_refusal(&source.root) {
