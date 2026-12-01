@@ -267,7 +267,14 @@ fn check_claims(judge: &Judge, r: Hash, step: usize, out: &mut Vec<Violation>) {
 	let vr = w.get(r).unwrap();
 	let t_intro = introductions(w, vc, &w.segment(shape.c, shape.t));
 	for e in &vt.devices {
-		if vr.lists(e.id) || shape.union.contains(&e.id) {
+		if vr.lists(e.id) {
+			continue;
+		}
+		// A device in the union is checked only when every removal of it was
+		// of an entry a member of X added: a removed key copying an honest
+		// addition onto its own branch and removing it there. A listed device
+		// outside X can remove anyone, so its removals are not checked.
+		if shape.union.contains(&e.id) && !shape.union_via_x.contains(&e.id) {
 			continue;
 		}
 		if vc.entry(e.id) == Some(e) {

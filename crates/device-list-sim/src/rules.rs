@@ -52,6 +52,16 @@ pub struct Rules {
 	/// cannot remove an id and list its key under a new id. Not enumerated by
 	/// `all`; directed tests set it.
 	pub rule5_own_removals: bool,
+	/// Rev 14 amendment: the union counts a removal only when the removed
+	/// entry was listed in C or was added by a signer outside X, so a removed
+	/// key cannot copy an honest device onto its own branch and remove it
+	/// there to evict it.
+	pub union_skips_x_additions: bool,
+	/// Rule 5 on a recovery's line also counts every removal anywhere in its
+	/// resolved set of a device the recovery does not list, whoever added it.
+	/// Keeps the amended union from opening a re-list of a key an honest
+	/// device revoked after a member of X added it.
+	pub rule5_counts_resolved_removals: bool,
 	/// O-10: the rule 3 high-water mark counts only cited versions, never a
 	/// version reached only while judging a rejected recovery or repair. Not
 	/// enumerated by `all`.
@@ -72,6 +82,8 @@ impl Rules {
 		excluded_joins_line: false,
 		writer_first_eligible: false,
 		rule5_own_removals: false,
+		union_skips_x_additions: false,
+		rule5_counts_resolved_removals: false,
 		mark_from_citations: false,
 	};
 	/// Rev 13 with the union read as every removal on either segment.
@@ -81,20 +93,40 @@ impl Rules {
 		excluded_joins_line: false,
 		writer_first_eligible: false,
 		rule5_own_removals: false,
+		union_skips_x_additions: false,
+		rule5_counts_resolved_removals: false,
 		mark_from_citations: false,
 	};
 
-	/// Rev 14, the default: union over the whole resolved set, closure on the
-	/// chosen branch, the excluded set joins the recovery's line, and writers
-	/// sign the lowest-key pair they are eligible for. It is the smallest
-	/// change from rev 13 that kept all four invariants in every run.
+	/// Rev 14, the default: union over the whole resolved set that counts a
+	/// removal only when the entry was in C or a signer outside X added it,
+	/// closure on the chosen branch, the excluded set and every resolved
+	/// removal of a device the recovery does not list join the recovery's
+	/// line for rule 5, and writers sign the lowest-key pair they are
+	/// eligible for.
 	pub const REV14: Rules = Rules {
 		union: UnionRule::ResolvedSet,
 		closure: ClosureRule::ChosenBranch,
 		excluded_joins_line: true,
 		writer_first_eligible: true,
 		rule5_own_removals: false,
+		union_skips_x_additions: true,
+		rule5_counts_resolved_removals: true,
 		mark_from_citations: false,
+	};
+
+	/// Rev 14 as first adopted, before Jamie's union amendment.
+	pub const REV14_UNAMENDED: Rules = Rules {
+		union_skips_x_additions: false,
+		rule5_counts_resolved_removals: false,
+		..Rules::REV14
+	};
+
+	/// Jamie's union filter without the rule 5 clause, which re-lists a key
+	/// an honest device revoked after a member of X added it.
+	pub const REV14_FILTER_ONLY: Rules = Rules {
+		rule5_counts_resolved_removals: false,
+		..Rules::REV14
 	};
 
 	/// Rev 14 plus the O-10 mark and the O-13 rule 5 reading.
@@ -123,6 +155,8 @@ impl Rules {
 							excluded_joins_line,
 							writer_first_eligible,
 							rule5_own_removals: false,
+							union_skips_x_additions: false,
+							rule5_counts_resolved_removals: false,
 							mark_from_citations: false,
 						});
 					}
@@ -140,6 +174,12 @@ impl Rules {
 		);
 		if self.rule5_own_removals {
 			s.push_str(" rule5_own_removals");
+		}
+		if self.union_skips_x_additions {
+			s.push_str(" union_skips_x_additions");
+		}
+		if self.rule5_counts_resolved_removals {
+			s.push_str(" rule5_counts_resolved_removals");
 		}
 		if self.mark_from_citations {
 			s.push_str(" mark_from_citations");
@@ -193,6 +233,11 @@ pub struct RecoveryShape {
 	pub union: BTreeSet<DeviceId>,
 	/// The excluded set X, with every entry seen for each id.
 	pub excluded: BTreeMap<DeviceId, BTreeSet<Entry>>,
+	/// What rule 5 counts as removed on the recovery's line.
+	pub line_bars: BTreeMap<DeviceId, BTreeSet<Entry>>,
+	/// Devices whose only removals in the resolved set were of an entry a
+	/// member of the base excluded set added: the copy-and-remove eviction.
+	pub union_via_x: BTreeSet<DeviceId>,
 	pub devices: Vec<Entry>,
 }
 
@@ -384,7 +429,7 @@ impl<'w> Judge<'w> {
 			}
 			if self.rules.excluded_joins_line && v.recovers.is_some() {
 				if let Some(shape) = self.shape_of(x) {
-					for entries in shape.excluded.values() {
+					for entries in shape.line_bars.values() {
 						for e in entries {
 							out.add(e);
 						}
@@ -455,18 +500,18 @@ impl<'w> Judge<'w> {
 		let w = self.world;
 		let c = w.nearest_common_ancestor(a, b)?;
 		let vc = w.get(c)?;
-		let mut union = BTreeSet::new();
-		let mut excluded: BTreeMap<DeviceId, BTreeSet<Entry>> = BTreeMap::new();
+		let mut base: BTreeMap<DeviceId, BTreeSet<Entry>> = BTreeMap::new();
 		let segments = [w.segment(c, a), w.segment(c, b)];
 		for tip in [a, b] {
 			let vt = w.get(tip)?;
 			for e in &vc.devices {
 				if vt.entry(e.id) != Some(e) {
-					union.insert(e.id);
-					excluded.entry(e.id).or_default().insert(*e);
+					base.entry(e.id).or_default().insert(*e);
 				}
 			}
 		}
+		// Removals inside the resolved set, each with the version that made it.
+		let mut removals: Vec<(Entry, Hash)> = Vec::new();
 		if self.rules.union != UnionRule::TipAgainstC {
 			let mut scope: BTreeSet<Hash> = segments.iter().flatten().copied().collect();
 			if self.rules.union == UnionRule::ResolvedSet {
@@ -487,8 +532,7 @@ impl<'w> Judge<'w> {
 				for &y in &scope {
 					if let Some(inner) = self.shape_of(y) {
 						for (id, entries) in inner.excluded {
-							union.insert(id);
-							excluded.entry(id).or_default().extend(entries);
+							base.entry(id).or_default().extend(entries);
 						}
 					}
 				}
@@ -499,8 +543,7 @@ impl<'w> Judge<'w> {
 					continue;
 				};
 				for e in vy.dropped_from(vp) {
-					union.insert(e.id);
-					excluded.entry(e.id).or_default().insert(*e);
+					removals.push((*e, y));
 				}
 			}
 		}
@@ -511,20 +554,46 @@ impl<'w> Judge<'w> {
 				vec![&segments[i]]
 			}
 		};
-		loop {
+		let close = |mut set: BTreeMap<DeviceId, BTreeSet<Entry>>| loop {
 			let mut grew = false;
 			for seg in &deciding {
 				for (id, entry, author) in introductions(w, vc, seg) {
-					if excluded.contains_key(&author) && !excluded.contains_key(&id) {
-						excluded.entry(id).or_default().insert(entry);
+					if set.contains_key(&author) && !set.contains_key(&id) {
+						set.entry(id).or_default().insert(entry);
 						grew = true;
 					}
 				}
 			}
 			if !grew {
-				break;
+				return set;
+			}
+		};
+		// Rev 14: a removal of a device not listed in C counts only when a
+		// signer outside the base excluded set added it. The base set (C's
+		// devices a tip dropped or changed, inner excluded sets, and their
+		// closure) never depends on the filter, so the result is one pass.
+		let x0 = close(base.clone());
+		let mut counted = base.clone();
+		let mut via_x: BTreeSet<DeviceId> = BTreeSet::new();
+		for (e, y) in &removals {
+			let in_c = vc.entry(e.id) == Some(e);
+			let by_x = !in_c && adder_on_line(w, c, *y, e.id).is_some_and(|a| x0.contains_key(&a));
+			if by_x {
+				via_x.insert(e.id);
+			}
+			if !by_x || !self.rules.union_skips_x_additions {
+				counted.entry(e.id).or_default().insert(*e);
 			}
 		}
+		for (e, y) in &removals {
+			let in_c = vc.entry(e.id) == Some(e);
+			let by_x = !in_c && adder_on_line(w, c, *y, e.id).is_some_and(|a| x0.contains_key(&a));
+			if !by_x || base.contains_key(&e.id) {
+				via_x.remove(&e.id);
+			}
+		}
+		let union: BTreeSet<DeviceId> = counted.keys().copied().collect();
+		let mut excluded = close(counted);
 		// Record every entry seen under an excluded id, for the line-join switch.
 		for seg in &segments {
 			for &y in seg {
@@ -541,7 +610,15 @@ impl<'w> Judge<'w> {
 			.iter()
 			.filter(|e| !excluded.contains_key(&e.id))
 			.copied()
-			.collect();
+			.collect::<Vec<Entry>>();
+		let mut line_bars = excluded.clone();
+		if self.rules.rule5_counts_resolved_removals {
+			for (e, _) in &removals {
+				if !devices.iter().any(|d| d.id == e.id) {
+					line_bars.entry(e.id).or_default().insert(*e);
+				}
+			}
+		}
 		Some(RecoveryShape {
 			c,
 			a,
@@ -549,6 +626,8 @@ impl<'w> Judge<'w> {
 			t,
 			union,
 			excluded,
+			line_bars,
+			union_via_x: via_x,
 			devices,
 		})
 	}
@@ -556,6 +635,19 @@ impl<'w> Judge<'w> {
 
 /// For each id not listed in `c`, the lowest version on `seg` that lists it
 /// while its parent does not, and that version's author.
+/// The author of the lowest version above `c` on `y`'s line that lists `id`
+/// while its parent does not.
+fn adder_on_line(w: &World, c: Hash, y: Hash, id: DeviceId) -> Option<DeviceId> {
+	let mut line = w.line(y);
+	let at = line.iter().position(|h| *h == c)?;
+	line.truncate(at);
+	line.into_iter().rev().find_map(|h| {
+		let v = w.get(h)?;
+		let p = w.get(v.parent?)?;
+		(v.lists(id) && !p.lists(id)).then_some(v.author)
+	})
+}
+
 pub fn introductions(w: &World, c: &Version, seg: &[Hash]) -> Vec<(DeviceId, Entry, DeviceId)> {
 	let mut seen = BTreeSet::new();
 	let mut out = Vec::new();

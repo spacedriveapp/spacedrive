@@ -34,6 +34,8 @@ fn rule_sets(arg: &str) -> Option<Vec<(String, Rules)>> {
 			"rev13" => out.push((token.to_string(), Rules::REV13_LITERAL)),
 			"rev13-segment" => out.push((token.to_string(), Rules::REV13_SEGMENT)),
 			"open-items" => out.push((token.to_string(), Rules::REV14_OPEN_ITEMS)),
+			"rev14-unamended" => out.push((token.to_string(), Rules::REV14_UNAMENDED)),
+			"rev14-filter-only" => out.push((token.to_string(), Rules::REV14_FILTER_ONLY)),
 			"all" => out.extend(
 				Rules::all()
 					.into_iter()

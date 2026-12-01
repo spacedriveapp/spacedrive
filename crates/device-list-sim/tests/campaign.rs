@@ -103,6 +103,8 @@ fn strict_lowest_pair_wedges_writer() {
 		excluded_joins_line: true,
 		writer_first_eligible: false,
 		rule5_own_removals: false,
+		union_skips_x_additions: false,
+		rule5_counts_resolved_removals: false,
 		mark_from_citations: false,
 	};
 	let out = run(strict, s);

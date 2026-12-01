@@ -16,6 +16,8 @@ fn with(union: UnionRule, closure: ClosureRule, joins: bool) -> Rules {
 		excluded_joins_line: joins,
 		writer_first_eligible: true,
 		rule5_own_removals: false,
+		union_skips_x_additions: false,
+		rule5_counts_resolved_removals: false,
 		mark_from_citations: false,
 	}
 }
