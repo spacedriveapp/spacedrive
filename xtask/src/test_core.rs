@@ -240,6 +240,13 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"Worktree snapshot acceptance test",
 		&["--test", "worktree_snapshot_acceptance_test"],
 	),
+	// Worktree materialization: rebuilding a worktree from a snapshot in a
+	// new directory, checked against the source with real git.
+	acceptance(
+		"sd-core",
+		"Worktree handoff materialize test",
+		&["--test", "worktree_handoff_test"],
+	),
 	// The agent MCP endpoint over HTTP: the read tools and refusals, and the
 	// write tools on top of the agent write operations.
 	acceptance(

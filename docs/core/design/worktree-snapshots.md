@@ -1,7 +1,9 @@
 # Worktree snapshots
 
-Status: capture and the store interface are built (`core/src/ops/worktree_snapshot/`).
-Scheduling, restore and a production store are not.
+Status: capture and the store interface are built (`core/src/ops/worktree_snapshot/`),
+and so is materializing a snapshot into a new directory
+(`core/src/ops/worktree_handoff/`). Scheduling, the wire op and CLI for
+materializing, and a production store are not.
 
 ## What a snapshot is
 
@@ -160,11 +162,60 @@ the untracked files the snapshot holds, not the ones it skipped.
 Each record names its parent. Worktree snapshot history does not follow a
 space's `retention_days`. How long it is kept is not decided.
 
+## Materializing a snapshot
+
+`worktree_handoff::materialize_head` rebuilds the worktree a store's head
+describes in a directory that does not exist yet, on any machine with `git`
+and read access to the store. It never commits a head, so it never moves
+authority.
+
+1. Refuse, before any git command runs, a record that is incomplete or that
+   uses LFS, sparse checkout or submodules (`unsupported_git_feature`). A
+   capture that sees any of these already marks itself incomplete; the named
+   refusal tells the caller why.
+2. Claim the target by creating it as an empty directory, so a second run
+   for the same target fails at once. Clone the base's remote into a
+   directory beside it named `<target>.<random>.sd-partial`, with
+   `--filter=blob:none --no-checkout`. A record with no base starts from
+   `git init` and its full-history bundle.
+3. Fetch the base, the bundle's prerequisites and `HEAD` by id when the clone
+   did not bring them. If the remote no longer has one, fail with
+   `base_missing`.
+4. Import the bundle, set its refs, and check out `HEAD` with one
+   `read-tree`, which fetches the needed blobs in a batch. Restore the branch,
+   its upstream config, or a detached `HEAD`.
+5. Remove deleted files, pruning directories that become empty, so a path
+   can turn from a directory into a file or back. Then write every changed
+   file to a staged file beside its path, check its
+   BLAKE3 hash against the record, then rename it into place. Paths that
+   leave the worktree, pass through a symlink or touch `.git` are refused.
+6. Rebuild the index on top of `HEAD`: staged edits, staged removals and every
+   unmerged stage, writing staged-only blobs from the snapshot and checking
+   each git object name.
+7. Import the stash pack and store the stashes oldest first. Write the state
+   files of an operation in progress into the git directory.
+8. Compare `HEAD`, the branch, the stash list, every overlaid file and the
+   recorded `git status` with the result. Any difference fails the setup. A
+   moved upstream changes only the `branch.ab` header and is reported as a
+   note.
+9. Rename the partial directory over the empty target.
+
+Any failure, including a cancelled future, removes this run's partial
+directory, its spool and the empty target, so a retry starts clean. A
+directory this run did not create is never removed.
+
+Credentials come from the caller as a credential helper command or a token
+file readable only by its owner. They are passed as a `-c credential.helper`
+override for each command, so they never reach the new repository's config.
+A token file's contents never appear in an argument list or the
+environment. Remote URLs that carry a password are refused.
+
 ## Not covered yet
 
 - When to capture: a scheduler with debounce, a maximum interval and forced
   captures on commit, sleep and handoff.
-- Restore.
+- Restoring into an existing worktree, and the wire op and CLI for
+  materializing.
 - A production store.
 - Submodule contents, commits on branches other than the checked-out one,
   and local tags no remote has.
