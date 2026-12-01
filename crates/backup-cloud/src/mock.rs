@@ -3,8 +3,8 @@
 //! An in-process HTTP server that answers the Cloud API's request and
 //! response shapes, for tests. It holds no storage vendor, database or
 //! deployment detail. Routes the backend has not built yet are marked
-//! provisional in [`PROVISIONAL`]; their behavior follows the published
-//! client contract and may change when the server ships.
+//! provisional in [`PROVISIONAL`]; their behavior follows the API shapes
+//! the client expects and may change when the server ships.
 //!
 //! Beyond the routes, a test drives the parts a person or another party
 //! would: approving or denying a grant in the "browser", revoking a device
