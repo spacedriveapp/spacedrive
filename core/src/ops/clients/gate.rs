@@ -195,15 +195,17 @@ pub async fn revoke_grants_for_client(
 }
 
 /// Called when a client loses a root or is revoked, so what it declared
-/// under that root is released. Bindings do not exist yet; this is the seam
-/// they attach to.
+/// under that root, or everything when `root` is None, is released.
 pub async fn release_under_root(
-	_context: &CoreContext,
-	_library: &Library,
-	_client_id: Uuid,
-	_root: Option<&str>,
+	context: &std::sync::Arc<CoreContext>,
+	library: &std::sync::Arc<Library>,
+	client_id: Uuid,
+	root: Option<&str>,
 ) -> Result<(), ConsentError> {
-	Ok(())
+	crate::ops::bindings::release::release_under_root(context, library, client_id, root)
+		.await
+		.map(|_| ())
+		.map_err(|e| ConsentError::Internal(e.to_string()))
 }
 
 #[cfg(test)]

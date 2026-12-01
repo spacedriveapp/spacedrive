@@ -353,6 +353,8 @@ async fn spaces_and_the_deep_scope_move_the_revision() {
 		protected: "[]".into(),
 		authority_epoch: 0,
 		retention_days: 30,
+		origin: "user".into(),
+		visibility: "visible".into(),
 		created_at: "2026-11-27T00:00:00Z".into(),
 		deleted: false,
 		updated_hlc: hlc(1),

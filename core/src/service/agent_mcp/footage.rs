@@ -170,7 +170,7 @@ pub async fn search_clips(
 	.await
 	.map_err(content_error)?;
 	let names = found.clips.iter().map(|clip| clip.path.clone()).collect();
-	let placed = place(scope, names).await?;
+	let placed = place(context, scope, names).await?;
 	let clips: Vec<Value> = found
 		.clips
 		.into_iter()

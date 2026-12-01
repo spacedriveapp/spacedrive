@@ -79,6 +79,7 @@ async fn listed_ids(harness: &IndexingHarness) -> Vec<Uuid> {
 	session.current_library_id = Some(harness.library.id());
 	ListSourcesQuery::from_input(sd_core::ops::sources::list::query::ListSourcesInput {
 		data_type: None,
+		include_hidden: false,
 	})
 	.unwrap()
 	.execute(harness.core.context.clone(), session)

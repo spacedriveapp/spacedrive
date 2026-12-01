@@ -72,6 +72,27 @@ pub struct ClientIdentity {
 	pub library_id: Uuid,
 }
 
+impl ClientIdentity {
+	/// Run `future` with `client` as the one [`ClientIdentity::current`]
+	/// reports.
+	///
+	/// Library actions are handed no session, so an action that acts for a
+	/// client, such as `bindings.declare`, reads it from the task instead.
+	pub async fn scope<F: std::future::Future>(client: Option<Self>, future: F) -> F::Output {
+		CURRENT_CLIENT.scope(client, future).await
+	}
+
+	/// The client the request this task serves authenticated as. None
+	/// outside a request and for a connection without a credential.
+	pub fn current() -> Option<Self> {
+		CURRENT_CLIENT.try_with(Clone::clone).ok().flatten()
+	}
+}
+
+tokio::task_local! {
+	static CURRENT_CLIENT: Option<ClientIdentity>;
+}
+
 /// The most a root lets a client do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
 #[serde(rename_all = "snake_case")]

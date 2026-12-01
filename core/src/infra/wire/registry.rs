@@ -104,11 +104,15 @@ where
 		// Deserialize input
 		let input: A::Input = serde_json::from_value(payload).map_err(|e| e.to_string())?;
 
-		// Call business logic method
-		let output = dispatcher
-			.execute_library_action::<A>(input, session)
-			.await
-			.map_err(|e| e.to_string())?;
+		// The action body gets no session, so the client it acts for rides
+		// on the task.
+		let client = session.client.clone();
+		let output = crate::ops::clients::ClientIdentity::scope(
+			client,
+			dispatcher.execute_library_action::<A>(input, session),
+		)
+		.await
+		.map_err(|e| e.to_string())?;
 
 		// Serialize output
 		serde_json::to_value(output).map_err(|e| e.to_string())

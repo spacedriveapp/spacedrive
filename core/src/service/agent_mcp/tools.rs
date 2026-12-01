@@ -2021,7 +2021,7 @@ async fn search_content(
 	.map_err(content_error)?;
 
 	let names: Vec<String> = found.hits.iter().map(|hit| hit.path.clone()).collect();
-	let placed = place(scope, names).await?;
+	let placed = place(context, scope, names).await?;
 
 	let results: Vec<Value> = found
 		.hits
@@ -2094,7 +2094,7 @@ async fn search_semantic(
 	.map_err(content_error)?;
 
 	let names: Vec<String> = found.hits.iter().map(|hit| hit.path.clone()).collect();
-	let placed = place(scope, names).await?;
+	let placed = place(context, scope, names).await?;
 	let results: Vec<Value> = found
 		.hits
 		.into_iter()
@@ -2229,13 +2229,17 @@ pub(super) fn session(context: &CoreContext, scope: &GrantScope) -> Result<Sessi
 /// Places index hits named relative to the request's path where they are
 /// now, relative to the grant root. A file scope answers with its own name.
 /// The index can lag the disk, so a hit that moved out of the grant, or whose
-/// link resolves out of it, is None.
+/// link resolves out of it, is None. So is a hit inside a hidden space below
+/// the searched folder that the grant does not name: another client
+/// declared that folder, and this agent was lent a wider one.
 pub(super) async fn place(
+	context: &CoreContext,
 	scope: &GrantScope,
 	names: Vec<String>,
 ) -> Result<Vec<Option<PathBuf>>, String> {
 	let root = scope.root.clone();
 	let base = scope.path.clone();
+	let left_out = hidden_below(context, scope).await;
 	tokio::task::spawn_blocking(move || {
 		let file_scope = std::fs::metadata(&base).is_ok_and(|meta| meta.is_file());
 		names
@@ -2247,14 +2251,48 @@ pub(super) async fn place(
 					base.join(name)
 				};
 				std::fs::symlink_metadata(&path).ok()?;
-				crate::ops::grants::scope::resolve(&root, &path)
-					.ok()
-					.map(|resolved| resolved.relative)
+				let resolved = crate::ops::grants::scope::resolve(&root, &path).ok()?;
+				let absolute = root.join(&resolved.relative);
+				if left_out.iter().any(|hidden| absolute.starts_with(hidden)) {
+					return None;
+				}
+				Some(resolved.relative)
 			})
 			.collect()
 	})
 	.await
 	.map_err(|_| "the search failed".to_string())
+}
+
+/// The folders of hidden spaces strictly below the grant's requested path,
+/// other than the grant's own space, canonical.
+async fn hidden_below(context: &CoreContext, scope: &GrantScope) -> Vec<PathBuf> {
+	let Some(library) = context
+		.libraries()
+		.await
+		.get_library(scope.library_id)
+		.await
+	else {
+		return Vec::new();
+	};
+	let spaces = crate::ops::spaces::store::all(&library, context)
+		.await
+		.unwrap_or_default();
+	let mut hidden = Vec::new();
+	for space in spaces {
+		if space.visibility != crate::domain::SpaceVisibility::Hidden || space.id == scope.space_id
+		{
+			continue;
+		}
+		let Some(path) = space.path else {
+			continue;
+		};
+		let path = tokio::fs::canonicalize(&path).await.unwrap_or(path);
+		if path != scope.path && path.starts_with(&scope.path) {
+			hidden.push(path);
+		}
+	}
+	hidden
 }
 
 /// The op's refusals of the request reach the agent; anything else is

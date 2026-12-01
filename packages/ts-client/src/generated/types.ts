@@ -249,12 +249,6 @@ targets_pending: number; warnings: string[] };
 
 export type ArchiveFormat = "zip" | "tar_zstd";
 
-export type AttachRequestInfo = { device_id: string; name: string; platform: string; 
-/**
- * Compare with the fingerprint the new device shows before approving.
- */
-fingerprint: string };
-
 /**
  * What an attribute change sets.
  */
@@ -290,11 +284,18 @@ export type AuditResult = "ok" |
  */
 "error";
 
-export type BackupApproveInput = { space_id: string; device_id: string; 
 /**
- * The fingerprint the new device shows, as the person confirmed it.
+ * Where a binding's files are backed up.
  */
-fingerprint: string };
+export type Backup = 
+/**
+ * Watched and versioned on this device only.
+ */
+"local" | 
+/**
+ * Spacedrive Cloud. Refused until Cloud backup exists.
+ */
+"cloud";
 
 /**
  * Backup configuration output
@@ -306,166 +307,231 @@ export type BackupConfigOutput = {
  */
 restore_trash_keep: number };
 
-export type BackupCreateInput = { space_id: string; 
 /**
- * Where the drive goes, as a bucket URL such as
- * `s3://bucket/backups/notes`. The bucket must already be a cloud
- * volume on this device.
+ * Which device holds authority over a binding.
  */
-target: string; 
-/**
- * Paths the backup skips on this device. Defaults to OS and editor
- * litter.
- */
-excludes?: string[] | null };
+export type BindingAuthority = { device: string };
 
-export type BackupCreateOutput = { 
 /**
- * The drive id, which is the space id.
+ * A place a binding is backed up to.
  */
-drive_id: string; device_id: string; root_version: number };
+export type BindingBackend = { 
+/**
+ * `local` today.
+ */
+kind: string; reachable: boolean };
 
-export type BackupDevicesOutput = { 
+export type BindingDeclareInput = { 
 /**
- * Drive key epochs this call added to the local keyring.
+ * The calling client's name. Optional; when given it must match the
+ * credential the connection presented.
  */
-imported_epochs: number; 
+client?: string | null; 
 /**
- * The version this device reads under, `None` while forked or before
- * anything verified.
+ * The caller's idempotency key: 1 to 128 bytes of `[A-Za-z0-9._:-]`,
+ * unique per client.
  */
-version: number | null; forked: boolean; 
+key: string; 
 /**
- * Whether the head is a valid version. A head that is not needs a
- * repair, which the next change makes on its own.
+ * The folders, 1 to 64.
  */
-head_valid: boolean; devices: ListedDevice[]; pending: AttachRequestInfo[]; 
+entries: EntrySpec[]; 
 /**
- * This device's fingerprint, for a new device to confirm.
+ * An opaque label for whoever acts through the binding, up to 256
+ * bytes. Stored and shown, never parsed.
  */
-own_fingerprint: string };
+actor?: string | null };
 
-export type BackupFinishAttachInput = { space_id: string; 
+export type BindingDeclareOutput = { 
 /**
- * The fingerprint the approving device shows for itself.
+ * `bnd_` and the binding's uuid.
  */
-approver_fingerprint: string };
+binding: string; epoch: number; 
+/**
+ * False when the key already named a binding.
+ */
+created: boolean; entries: EntryInfo[]; diff: BindingDiff; 
+/**
+ * Request fields this daemon does not know and ignored, such as
+ * `entries[0].live`, so a client can tell an unsupported option from
+ * an applied one.
+ */
+ignored_fields: string[] };
 
-export type BackupFinishAttachOutput = { epochs: number };
+/**
+ * What a declare moved, by entry id.
+ */
+export type BindingDiff = { added: string[]; removed: string[]; changed: string[] };
 
-export type BackupJoinInput = { space_id: string; 
 /**
- * The bucket URL of the drive to join, as `backup.create` took it.
+ * Whether an entry's folder can be used right now.
  */
-target: string; 
+export type BindingEntryState = "active" | 
 /**
- * A name the approving device shows.
+ * Its source is known but not attached on this device.
  */
-name: string; platform: string };
+"pending" | 
+/**
+ * The folder is gone.
+ */
+"unavailable";
 
-export type BackupJoinOutput = { device_id: string; 
 /**
- * Show this so the person approving can compare it.
+ * One event as a client sees it.
  */
-fingerprint: string };
+export type BindingEvent = { 
+/**
+ * Resume after this event by passing it as `cursor`.
+ */
+cursor: string; at: string; kind: BindingEventKind; 
+/**
+ * The entry, `ent_` and its uuid.
+ */
+entry: string | null; 
+/**
+ * `create`, `mkdir`, `modify`, `delete` or `move`.
+ */
+op: string | null; 
+/**
+ * Relative to the entry root, `/`-separated.
+ */
+path: string | null; 
+/**
+ * Where a move landed, relative to the entry root.
+ */
+to_path: string | null; 
+/**
+ * The binding's actor label when the change came through it.
+ */
+actor: string | null; 
+/**
+ * What made the change: `agent_write`, `app_op`, `watcher`, `restore`
+ * or `copy_in`.
+ */
+origin: string | null };
 
-export type BackupRepairInput = { space_id: string };
+/**
+ * What a binding event is about.
+ */
+export type BindingEventKind = 
+/**
+ * A file or folder under an entry changed.
+ */
+"changed" | 
+/**
+ * Reserved for snapshots of the binding.
+ */
+"snapshotted" | 
+/**
+ * Reserved for authority passing to another device.
+ */
+"authority_moved" | 
+/**
+ * Reserved for a conflict on return.
+ */
+"conflict" | 
+/**
+ * Something went wrong for the binding.
+ */
+"error";
 
-export type BackupRepairOutput = { 
+export type BindingEventsInput = { binding: string; 
 /**
- * The version committed, or `None` when the head was already valid.
+ * The `next_cursor` or an event's `cursor` from an earlier call. None
+ * starts at the current position with no replay.
  */
-version: number | null; 
+cursor?: string | null; 
 /**
- * Whether the commit was a fork recovery.
+ * Most events to answer, 100 by default and at most 1,000.
  */
-recovered_fork: boolean; 
+limit?: number | null; 
 /**
- * The device a faulty head was attributed to and removed.
+ * How long to wait for a first event, in milliseconds, at most 60,000.
+ * 0, the default, answers at once.
  */
-removed: string | null };
+wait_ms?: number | null };
 
-export type BackupRevokeInput = { space_id: string; device_id: string };
+export type BindingEventsOutput = { events: BindingEvent[]; next_cursor: string; 
+/**
+ * The cursor could not be resumed from; `next_cursor` is the current
+ * position and nothing before it is answered.
+ */
+reset: boolean; 
+/**
+ * Request fields this daemon does not know and ignored.
+ */
+ignored_fields: string[] };
 
-export type BackupRevokeOutput = { version: number; 
+export type BindingListAllInput = { 
 /**
- * Revocation on a bucket is complete only once its write credentials
- * are rotated.
+ * Also answer released bindings.
  */
-rotate_bucket_credentials: boolean; 
-/**
- * Rotate the drive key so new objects are out of the device's reach.
- */
-rotate_drive_key: boolean };
+include_released?: boolean };
 
-export type BackupRotateInput = { space_id: string; 
+export type BindingListInput = { 
 /**
- * Devices that keep access, besides this one.
+ * Also answer released bindings.
  */
-keep: string[] };
+include_released?: boolean };
 
-export type BackupRotateOutput = { epoch: number };
+export type BindingListOutput = { bindings: BindingSummary[]; 
+/**
+ * Request fields this daemon does not know and ignored.
+ */
+ignored_fields: string[] };
 
-export type BackupRunInput = { space_id: string; mode?: BackupRunMode | null };
+export type BindingReleaseInput = { 
+/**
+ * The handle `bindings.declare` answered.
+ */
+binding: string };
 
-export type BackupRunMode = 
+export type BindingReleaseOutput = { released: boolean; 
 /**
- * Follow the change log, walking the space only when the log cannot
- * be trusted.
+ * Entries whose space no other binding stands on, so nothing watches
+ * them for a binding any more.
  */
-"incremental" | 
+entries_unwatched: number; 
 /**
- * Walk the whole space.
+ * Entries whose space another binding, or the owner, still keeps.
  */
-"reconcile" | 
+entries_kept: number; 
 /**
- * Fail rather than return while any change seen at the call is not in
- * a committed root.
+ * Request fields this daemon does not know and ignored.
  */
-"flush";
+ignored_fields: string[] };
 
-export type BackupRunOutput = { committed: boolean; 
 /**
- * The drive's root version after the run.
+ * The last snapshot of a binding.
  */
-root_version: number; 
-/**
- * Why the run walked the whole space: `asked`, `first_run`, `no_log`,
- * `gap` or `weekly`.
- */
-reconcile: string | null; objects_uploaded: number; bytes_uploaded: number; chunks_reused: number; files_uploaded: number; files_deleted: number; 
-/**
- * Paths written as conflict copies.
- */
-conflicts: string[]; 
-/**
- * Paths left for the next run because they kept changing.
- */
-skipped: string[] };
+export type BindingSnapshot = { at: string; seq: number };
 
-export type BackupStatusInput = { space_id: string; 
 /**
- * Also read and verify the drive's head in the store.
+ * Whether a binding still holds its entries.
  */
-check_head?: boolean };
+export type BindingState = "active" | "released";
 
-export type BackupStatusOutput = { enabled: boolean; configured: boolean; target: string | null; device_id: string | null; 
+export type BindingStatusInput = { binding: string };
+
+export type BindingStatusOutput = { binding: string; state: BindingState; epoch: number; authority: BindingAuthority; dirty: boolean; last_snapshot: BindingSnapshot | null; pending_bytes: number; backends: BindingBackend[]; handoff_ready: boolean; 
 /**
- * The last root this device committed or verified.
+ * Why handoff is not ready: `cloud_backup_off` until Cloud backup
+ * exists.
  */
-last_root_version: number | null; 
+handoff_blocker: string | null; entries: EntryInfo[]; 
 /**
- * The change-log position the next run starts after.
+ * Request fields this daemon does not know and ignored.
  */
-last_event_seq: number | null; 
+ignored_fields: string[] };
+
 /**
- * The verified head in the store, with `check_head`.
+ * One binding in a list.
  */
-head_version: number | null; 
+export type BindingSummary = { binding: string; key: string; client_id: string; 
 /**
- * Why the head could not be read, with `check_head`.
+ * The client's name, as the owner sees it.
  */
-head_error: string | null };
+client: string; actor: string | null; state: BindingState; epoch: number; created_at: string; updated_at: string; entries: EntryInfo[] };
 
 export type CaseRule = "lower" | "upper" | "title" | "keep";
 
@@ -1425,8 +1491,6 @@ export type DeviceFormFactor = "Desktop" | "Laptop" | "Mobile" | "Tablet" | "Ser
 
 export type DeviceInfo = { id: string; name: string; slug: string; os: string; hardware_model: string | null; created_at: string };
 
-export type DeviceListVersionOutput = { version: number };
-
 /**
  * Device metrics snapshot
  */
@@ -1718,6 +1782,27 @@ export type Effect = { kind: "created"; path: string; subject: Subject | null } 
 { kind: "attributes"; path: string; from: Attributes; to: Attributes };
 
 /**
+ * One entry of a binding as a client sees it.
+ */
+export type EntryInfo = { 
+/**
+ * `ent_` and a uuid.
+ */
+id: string; ref: string | null; 
+/**
+ * The canonical path the entry was declared at.
+ */
+path: string; state: BindingEntryState; mode: RootMode; backup: Backup; handoff: boolean; git: GitPolicy; scratch: string[]; carry: string[]; 
+/**
+ * The space behind the entry, for diagnostics.
+ */
+space_id: string; 
+/**
+ * Whether the entry sits in a space that existed before it.
+ */
+reused_space: boolean };
+
+/**
  * Type of filesystem entry
  */
 export type EntryKind = 
@@ -1733,6 +1818,36 @@ export type EntryKind =
  * Symbolic link
  */
 "Symlink";
+
+/**
+ * One folder a declare asks for.
+ */
+export type EntrySpec = { 
+/**
+ * A stable name for the entry inside its binding. An entry keeps its
+ * id across declares by this name, or by its path when it has none, so
+ * a worktree that moves keeps its entry by sending the same name.
+ */
+ref?: string | null; 
+/**
+ * An absolute path to an existing folder.
+ */
+path: string; mode: RootMode; backup?: Backup; 
+/**
+ * Hand the binding to another device. Needs Cloud backup, so it is
+ * refused until that exists.
+ */
+handoff?: boolean; git?: GitPolicy; 
+/**
+ * Globs for files the entry does not keep. Stored and echoed; capture
+ * and mounts apply them.
+ */
+scratch?: string[]; 
+/**
+ * Globs for files that travel with the entry even when ignored. Stored
+ * and echoed; capture and mounts apply them.
+ */
+carry?: string[] };
 
 /**
  * Where an entry is in its cycle.
@@ -2841,6 +2956,11 @@ export type GetTagChildrenInput = {
 tag_id: string | null };
 
 export type GetTagChildrenOutput = { tags: Tag[] };
+
+/**
+ * Whether Spacedrive reads git state inside an entry.
+ */
+export type GitPolicy = "auto" | "off";
 
 export type GrantAuditEntry = { grant_id: string; grant_label: string | null; op: string; path: string; allowed: boolean; reason: string | null; at: string; 
 /**
@@ -4438,7 +4558,12 @@ export type ListSourcesInput = {
 /**
  * Filter by data type
  */
-data_type: string | null };
+data_type: string | null; 
+/**
+ * Also the sources registered clients tracked out of the library's
+ * views.
+ */
+include_hidden?: boolean };
 
 export type ListWhisperModelsInput = Record<string, never>;
 
@@ -4447,8 +4572,6 @@ export type ListWhisperModelsOutput = { models: ModelInfo[]; total_downloaded_si
  * The model transcription uses when none is named.
  */
 active: string | null };
-
-export type ListedDevice = { device_id: string; fingerprint: string; lessee: boolean };
 
 export type LocalPathInput = { path: SdPath };
 
@@ -6446,7 +6569,13 @@ keep_offline_copy?: boolean;
  * processing job a source can opt out of today; the path-policy system
  * owns finer-grained processing when it lands.
  */
-identify_content?: boolean };
+identify_content?: boolean; 
+/**
+ * Kept out of the library's source list because a registered client
+ * tracked it for a binding. The owner still lists it with
+ * `include_hidden`, and adding the folder by hand makes it visible.
+ */
+hidden?: boolean };
 
 /**
  * A registered source of either kind.
@@ -6597,7 +6726,12 @@ authority_epoch: number;
 /**
  * How many days the space keeps its changes and versions.
  */
-retention_days: number; created_at: string };
+retention_days: number; origin: SpaceOrigin; visibility: SpaceVisibility; 
+/**
+ * Names of the registered clients whose live bindings stand on the
+ * space. Filled by `spaces.list`; empty elsewhere.
+ */
+used_by?: string[]; created_at: string };
 
 /**
  * One change inside a space.
@@ -6743,8 +6877,6 @@ export type SpaceDeleteInput = { id: string };
 
 export type SpaceDeleteOutput = { id: string };
 
-export type SpaceDevicesInput = { space_id: string };
-
 export type SpaceExportInput = { id: string; 
 /**
  * The file to write. It must not exist.
@@ -6840,6 +6972,19 @@ export type SpaceKind =
  * A folder Spacedrive created empty.
  */
 "workspace";
+
+/**
+ * Who asked for a space.
+ */
+export type SpaceOrigin = 
+/**
+ * A person, through the app or the CLI.
+ */
+{ kind: "user" } | 
+/**
+ * A registered client, for one of its bindings.
+ */
+{ kind: "client"; client: string; binding: string };
 
 /**
  * One copy of an outside file into the space.
@@ -7028,6 +7173,16 @@ deleted: boolean;
  */
 change_seq: number | null };
 
+/**
+ * Whether the library's own views show a space.
+ */
+export type SpaceVisibility = "visible" | 
+/**
+ * Left out of the space list and the sidebar. The owner still sees it
+ * with `include_hidden` and on the Connected apps page.
+ */
+"hidden";
+
 export type SpacedropSendInput = { device_id: string; paths: SdPath[]; sender: string | null };
 
 export type SpacedropSendOutput = { job_id: string | null; session_id: string | null };
@@ -7036,7 +7191,12 @@ export type SpacesListQueryInput = {
 /**
  * Only the spaces in this source.
  */
-source_id: string | null };
+source_id: string | null; 
+/**
+ * Also the spaces registered clients declared out of the library's
+ * views, for the Connected apps page and `sd space list --all`.
+ */
+include_hidden?: boolean };
 
 export type SpacesListQueryOutput = { spaces: Space[] };
 
@@ -8545,14 +8705,8 @@ export type LibraryAction =
   |  { type: 'ai.cloud_caption.configure'; input: ConfigureCloudCaptionInput; output: CloudCaptionStatus }
   |  { type: 'ai.models.delete'; input: DeleteModelInput; output: DeleteModelOutput }
   |  { type: 'ai.models.download'; input: DownloadModelInput; output: DownloadModelOutput }
-  |  { type: 'backup.create'; input: BackupCreateInput; output: BackupCreateOutput }
-  |  { type: 'backup.devices.approve'; input: BackupApproveInput; output: DeviceListVersionOutput }
-  |  { type: 'backup.devices.finish_attach'; input: BackupFinishAttachInput; output: BackupFinishAttachOutput }
-  |  { type: 'backup.devices.join'; input: BackupJoinInput; output: BackupJoinOutput }
-  |  { type: 'backup.devices.repair'; input: BackupRepairInput; output: BackupRepairOutput }
-  |  { type: 'backup.devices.revoke'; input: BackupRevokeInput; output: BackupRevokeOutput }
-  |  { type: 'backup.devices.rotate'; input: BackupRotateInput; output: BackupRotateOutput }
-  |  { type: 'backup.run'; input: BackupRunInput; output: BackupRunOutput }
+  |  { type: 'bindings.declare'; input: BindingDeclareInput; output: BindingDeclareOutput }
+  |  { type: 'bindings.release'; input: BindingReleaseInput; output: BindingReleaseOutput }
   |  { type: 'clients.prompts.decide'; input: DecidePromptInput; output: Prompt }
   |  { type: 'clients.register'; input: RegisterClientInput; output: RegisterClientOutput }
   |  { type: 'clients.revoke'; input: RevokeClientInput; output: RevokeClientOutput }
@@ -8675,8 +8829,10 @@ export type LibraryQuery =
   |  { type: 'adapters.list'; input: ListAdaptersInput; output: [AdapterInfo] }
   |  { type: 'agent.stat'; input: StatInput; output: PathState }
   |  { type: 'ai.providers.list'; input: ListProvidersInput; output: ListProvidersOutput }
-  |  { type: 'backup.devices.list'; input: SpaceDevicesInput; output: BackupDevicesOutput }
-  |  { type: 'backup.status'; input: BackupStatusInput; output: BackupStatusOutput }
+  |  { type: 'bindings.events'; input: BindingEventsInput; output: BindingEventsOutput }
+  |  { type: 'bindings.list'; input: BindingListInput; output: BindingListOutput }
+  |  { type: 'bindings.list_all'; input: BindingListAllInput; output: BindingListOutput }
+  |  { type: 'bindings.status'; input: BindingStatusInput; output: BindingStatusOutput }
   |  { type: 'clients.list'; input: ListClientsInput; output: ListClientsOutput }
   |  { type: 'clients.prompts.get'; input: GetPromptInput; output: Prompt }
   |  { type: 'clients.prompts.list'; input: ListPromptsInput; output: ListPromptsOutput }
@@ -8826,14 +8982,8 @@ export const WIRE_METHODS = {
     'ai.cloud_caption.configure': 'action:ai.cloud_caption.configure.input',
     'ai.models.delete': 'action:ai.models.delete.input',
     'ai.models.download': 'action:ai.models.download.input',
-    'backup.create': 'action:backup.create.input',
-    'backup.devices.approve': 'action:backup.devices.approve.input',
-    'backup.devices.finish_attach': 'action:backup.devices.finish_attach.input',
-    'backup.devices.join': 'action:backup.devices.join.input',
-    'backup.devices.repair': 'action:backup.devices.repair.input',
-    'backup.devices.revoke': 'action:backup.devices.revoke.input',
-    'backup.devices.rotate': 'action:backup.devices.rotate.input',
-    'backup.run': 'action:backup.run.input',
+    'bindings.declare': 'action:bindings.declare.input',
+    'bindings.release': 'action:bindings.release.input',
     'clients.prompts.decide': 'action:clients.prompts.decide.input',
     'clients.register': 'action:clients.register.input',
     'clients.revoke': 'action:clients.revoke.input',
@@ -8956,8 +9106,10 @@ export const WIRE_METHODS = {
     'adapters.list': 'query:adapters.list',
     'agent.stat': 'query:agent.stat',
     'ai.providers.list': 'query:ai.providers.list',
-    'backup.devices.list': 'query:backup.devices.list',
-    'backup.status': 'query:backup.status',
+    'bindings.events': 'query:bindings.events',
+    'bindings.list': 'query:bindings.list',
+    'bindings.list_all': 'query:bindings.list_all',
+    'bindings.status': 'query:bindings.status',
     'clients.list': 'query:clients.list',
     'clients.prompts.get': 'query:clients.prompts.get',
     'clients.prompts.list': 'query:clients.prompts.list',
