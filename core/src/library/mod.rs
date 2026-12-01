@@ -80,6 +80,9 @@ pub struct Library {
 
 	/// Lock preventing concurrent access (wrapped in Mutex to allow explicit release during shutdown)
 	_lock: std::sync::Mutex<Option<LibraryLock>>,
+
+	/// Flips to true once the open's background sidecar settle has finished.
+	sidecars_settled: tokio::sync::watch::Sender<bool>,
 }
 
 impl Library {
@@ -96,6 +99,21 @@ impl Library {
 	/// Get the library path
 	pub fn path(&self) -> &Path {
 		&self.path
+	}
+
+	/// Wait for the sidecar settle this library's open started.
+	///
+	/// The settle runs in the background so an open never waits on a walk
+	/// of every derived directory; anything that must observe the library
+	/// after it, such as a check that the open left store files alone, waits
+	/// here instead of guessing at a delay.
+	pub async fn sidecars_settled(&self) {
+		let mut settled = self.sidecars_settled.subscribe();
+		let _ = settled.wait_for(|done| *done).await;
+	}
+
+	pub(crate) fn mark_sidecars_settled(&self) {
+		self.sidecars_settled.send_replace(true);
 	}
 
 	/// Get the database

@@ -41,7 +41,9 @@ use crate::{
 		},
 		spaces::events::{self as space_events, Attribution, Origin},
 	},
-	service::network::protocol::staged_receive::{rename_noreplace, StagedReceive, JOURNAL_DIR},
+	service::network::protocol::staged_receive::{
+		rename_exclusive, rename_noreplace, StagedReceive, JOURNAL_DIR,
+	},
 };
 
 static WRITES: Mutex<()> = Mutex::const_new(());
@@ -496,6 +498,11 @@ pub async fn move_path_in(
 ) -> Result<WriteOutcome, WriteError> {
 	let from = writable(context, &input.token, "agent.move", &input.from).await?;
 	let to = writable(context, &input.token, "agent.move", &input.to).await?;
+	if input.exclusive && input.replace.is_some() {
+		return Err(WriteError::Invalid(
+			"an exclusive move never replaces; drop replace or exclusive".to_string(),
+		));
+	}
 	if let Some(source) = Bucket::of(context, &from).await? {
 		let Some(target) = Bucket::of(context, &to).await? else {
 			return Err(WriteError::Invalid(
@@ -510,6 +517,7 @@ pub async fn move_path_in(
 			target,
 			input.expect,
 			input.replace,
+			input.exclusive,
 			&turn,
 		)
 		.await;
@@ -546,7 +554,11 @@ pub async fn move_path_in(
 		}
 		None => None,
 	};
-	let mut wanted = if replacing.is_none() && std::fs::symlink_metadata(&to.path).is_ok() {
+	let taken = std::fs::symlink_metadata(&to.path).is_ok();
+	if input.exclusive && taken {
+		return Err(WriteError::Exists(state::shown(&to.root, &to.path)));
+	}
+	let mut wanted = if replacing.is_none() && taken {
 		conflict_name(&to.path, is_dir)
 	} else {
 		to.path.clone()
@@ -575,11 +587,26 @@ pub async fn move_path_in(
 	loop {
 		let (source, target) = (from.path.clone(), wanted.clone());
 		space_events::claim(&[&source, &target]);
-		let renamed = tokio::task::spawn_blocking(move || rename_noreplace(&source, &target))
-			.await
-			.unwrap_or_else(|e| Err(std::io::Error::other(e)));
+		// An exclusive move must not fall back to checking and then renaming,
+		// which could replace a name taken in between.
+		let exclusive = input.exclusive;
+		let renamed = tokio::task::spawn_blocking(move || {
+			if exclusive {
+				rename_exclusive(&source, &target)
+			} else {
+				rename_noreplace(&source, &target)
+			}
+		})
+		.await
+		.unwrap_or_else(|e| Err(std::io::Error::other(e)));
 		match renamed {
 			Ok(()) => break,
+			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && input.exclusive => {
+				// Something took the name after the check. Nothing moved, and
+				// the parents this move made are empty, so they go too.
+				remove_made(&effects).await;
+				return Err(WriteError::Exists(state::shown(&to.root, &to.path)));
+			}
 			Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
 				wanted = conflict_name(&to.path, is_dir);
 			}

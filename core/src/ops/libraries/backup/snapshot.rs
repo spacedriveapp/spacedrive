@@ -11,8 +11,20 @@
 //!
 //! The copy is also compact and has no WAL of its own, which is what makes
 //! its hash a stable identity for the manifest.
+//!
+//! `VACUUM INTO` writes a rollback-journal file, and the daemon opens every
+//! database in WAL mode. Switching a file's journal mode rewrites its header,
+//! so a restored copy left in rollback mode would change on its first open
+//! and stop matching its manifest hash. Each copy is switched to WAL before
+//! it is hashed instead: the hash then names the bytes a restore puts back,
+//! and opening them changes nothing. Reads of a finished copy use SQLite's
+//! immutable mode, which needs no `-wal` or `-shm` beside it and so leaves
+//! nothing in the backup that the manifest does not list.
 
-use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, Connection, SqliteConnection};
+use sqlx::{
+	sqlite::{SqliteConnectOptions, SqliteJournalMode},
+	ConnectOptions, Connection, SqliteConnection,
+};
 use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -50,6 +62,20 @@ pub async fn sqlite_copy(source: &Path, dest: &Path) -> Result<(), String> {
 	conn.close()
 		.await
 		.map_err(|e| format!("close {}: {e}", source.display()))?;
+
+	// Closing the only connection checkpoints and deletes the copy's `-wal`,
+	// so the header switch is all that lands in the file.
+	let mut copy = SqliteConnectOptions::new()
+		.filename(dest)
+		.create_if_missing(false)
+		.journal_mode(SqliteJournalMode::Wal)
+		.disable_statement_logging()
+		.connect()
+		.await
+		.map_err(|e| format!("open {}: {e}", dest.display()))?;
+	copy.close()
+		.await
+		.map_err(|e| format!("close {}: {e}", dest.display()))?;
 	Ok(())
 }
 
@@ -63,9 +89,21 @@ async fn open_read_only(path: &Path) -> Result<SqliteConnection, String> {
 		.map_err(|e| format!("open {}: {e}", path.display()))
 }
 
+/// Open a finished snapshot copy, which nothing writes again.
+async fn open_copy(path: &Path) -> Result<SqliteConnection, String> {
+	SqliteConnectOptions::new()
+		.filename(path)
+		.read_only(true)
+		.immutable(true)
+		.disable_statement_logging()
+		.connect()
+		.await
+		.map_err(|e| format!("open {}: {e}", path.display()))
+}
+
 /// A store copy's identity, read from the copy itself.
 pub async fn store_identity(copy: &Path) -> Result<super::manifest::StoreEntry, String> {
-	let mut conn = open_read_only(copy).await?;
+	let mut conn = open_copy(copy).await?;
 	let revision: Option<(Uuid, i64)> =
 		sqlx::query_as("SELECT store_id, value FROM _revision WHERE id = 1")
 			.fetch_optional(&mut conn)
@@ -87,7 +125,7 @@ pub async fn store_identity(copy: &Path) -> Result<super::manifest::StoreEntry, 
 
 /// Migration names applied to a library database copy, in application order.
 pub async fn applied_migrations(copy: &Path) -> Result<Vec<String>, String> {
-	let mut conn = open_read_only(copy).await?;
+	let mut conn = open_copy(copy).await?;
 	let names: Vec<String> =
 		sqlx::query_scalar("SELECT version FROM seaql_migrations ORDER BY applied_at, version")
 			.fetch_all(&mut conn)

@@ -333,7 +333,8 @@ impl SidecarRegistry {
 	/// Bring every source's rows in line with its directory.
 	pub async fn rebuild(&self) {
 		for source in self.sources() {
-			let has_rows = match self.volume_index.read_store(source.id).await {
+			let read = self.volume_index.read_store(source.id).await;
+			let has_rows = match &read {
 				Some(db) => db
 					.content_sidecar_totals()
 					.await
@@ -345,6 +346,15 @@ impl SidecarRegistry {
 			}
 			if let Err(error) = mark(&source.derived, self.library_id).await {
 				warn!(source = %source.id, %error, "could not mark the derived directory");
+			}
+			// A store whose rows already match its directory is never opened
+			// for writing; the writer would convert and stamp the file.
+			if let Some(db) = &read {
+				if let Ok((missing, stale)) = rebuild_plan(&source.derived, db).await {
+					if missing.is_empty() && stale.is_empty() {
+						continue;
+					}
+				}
 			}
 			let Some(store) = self.volume_index.store_for(&source.root).await else {
 				continue;
@@ -391,7 +401,17 @@ impl SidecarRegistry {
 			}
 		}
 		let mut pruned = 0;
-		for source in &sources {
+		for (source, read) in sources.iter().zip(&stores) {
+			// Opening a writer converts and stamps the store file, so a store
+			// with nothing to delete is never opened for writing.
+			match prune_candidates(read, &stores).await {
+				Ok(candidates) if candidates.is_empty() => continue,
+				Ok(_) => {}
+				Err(error) => {
+					warn!(source = %source.id, %error, "could not list orphaned content sidecars");
+					continue;
+				}
+			}
 			let Some(store) = self.volume_index.store_for(&source.root).await else {
 				continue;
 			};
@@ -705,6 +725,25 @@ pub(crate) async fn publish_into(
 /// List every file under `root` that has no row, and drop every row whose
 /// file is gone. Answers how many rows were added and removed.
 pub(crate) async fn rebuild_root(root: &Path, db: &SourceDb) -> io::Result<(u64, u64)> {
+	let (missing, stale) = rebuild_plan(root, db).await?;
+	for sidecar in &missing {
+		record_file(db, root, sidecar, None).await?;
+	}
+	for key in &stale {
+		db.delete_content_sidecar(key)
+			.await
+			.map_err(|error| io::Error::other(error.to_string()))?;
+	}
+	Ok((missing.len() as u64, stale.len() as u64))
+}
+
+/// The files under `root` that have no row and the rows whose file is gone.
+/// It only reads, so a read-only handle can tell whether a rebuild would
+/// change anything before a writer is opened.
+async fn rebuild_plan(
+	root: &Path,
+	db: &SourceDb,
+) -> io::Result<(Vec<ContentSidecar>, Vec<sd_store::ContentSidecarKey>)> {
 	let rows = db
 		.all_content_sidecars()
 		.await
@@ -719,23 +758,16 @@ pub(crate) async fn rebuild_root(root: &Path, db: &SourceDb) -> io::Result<(u64,
 	let present: std::collections::HashSet<_> =
 		on_disk.iter().map(|sidecar| sidecar.key()).collect();
 
-	let mut added = 0;
-	for sidecar in &on_disk {
-		if !listed.contains(&sidecar.key()) {
-			record_file(db, root, sidecar, None).await?;
-			added += 1;
-		}
-	}
-	let mut removed = 0;
-	for row in &rows {
-		if !present.contains(&row.key()) {
-			db.delete_content_sidecar(&row.key())
-				.await
-				.map_err(|error| io::Error::other(error.to_string()))?;
-			removed += 1;
-		}
-	}
-	Ok((added, removed))
+	let missing = on_disk
+		.into_iter()
+		.filter(|sidecar| !listed.contains(&sidecar.key()))
+		.collect();
+	let stale = rows
+		.iter()
+		.map(|row| row.key())
+		.filter(|key| !present.contains(key))
+		.collect();
+	Ok((missing, stale))
 }
 
 /// Delete the files and rows under `root` of content `db` lists sidecars
@@ -745,17 +777,8 @@ pub(crate) async fn prune_root(
 	db: &SourceDb,
 	stores: &[Arc<SourceDb>],
 ) -> io::Result<u64> {
-	let orphans = db
-		.content_sidecar_orphans()
-		.await
-		.map_err(|error| io::Error::other(error.to_string()))?;
 	let mut pruned = 0;
-	'orphan: for content_uuid in orphans {
-		for store in stores {
-			if store.holds_content(content_uuid).await.unwrap_or(true) {
-				continue 'orphan;
-			}
-		}
+	for content_uuid in prune_candidates(db, stores).await? {
 		let directory = root.join(sd_sidecar_path::content_directory(&content_uuid));
 		match tokio::fs::remove_dir_all(&directory).await {
 			Ok(()) => {}
@@ -774,6 +797,26 @@ pub(crate) async fn prune_root(
 			.map_err(io::Error::other)?;
 	}
 	Ok(pruned)
+}
+
+/// The contents `db` lists sidecars for but holds no content row for, and
+/// none of `stores` holds either. It only reads, so a read-only handle can
+/// tell whether a prune has anything to delete before a writer is opened.
+async fn prune_candidates(db: &SourceDb, stores: &[Arc<SourceDb>]) -> io::Result<Vec<Uuid>> {
+	let orphans = db
+		.content_sidecar_orphans()
+		.await
+		.map_err(|error| io::Error::other(error.to_string()))?;
+	let mut candidates = Vec::new();
+	'orphan: for content_uuid in orphans {
+		for store in stores {
+			if store.holds_content(content_uuid).await.unwrap_or(true) {
+				continue 'orphan;
+			}
+		}
+		candidates.push(content_uuid);
+	}
+	Ok(candidates)
 }
 
 /// Every content directory in a tree laid out as `{h0}/{h1}/{content_uuid}`.
@@ -907,9 +950,16 @@ fn tree_totals(root: &Path) -> (u64, u64) {
 
 /// Starts [`SidecarRegistry::settle`] in the background for a library that
 /// just opened.
-pub fn settle_in_background(library: &Library) {
+pub fn settle_in_background(library: &Arc<Library>) {
 	let registry = SidecarRegistry::of(library);
-	tokio::spawn(registry.settle());
+	// Weak so a settle still running never keeps a closed library alive.
+	let library = Arc::downgrade(library);
+	tokio::spawn(async move {
+		registry.settle().await;
+		if let Some(library) = library.upgrade() {
+			library.mark_sidecars_settled();
+		}
+	});
 }
 
 #[cfg(test)]

@@ -107,6 +107,11 @@ pub const CORE_TESTS: &[TestSuite] = &[
 	core("Client auth test", &["--test", "client_auth_test"]),
 	core("Client consent test", &["--test", "client_consent_test"]),
 	core("Bindings test", &["--test", "bindings_test"]),
+	// The published binding protocol: schemas, examples and the example client.
+	core(
+		"Binding protocol test",
+		&["--test", "binding_protocol_test"],
+	),
 	core("Indexing rules test", &["--test", "indexing_rules_test"]),
 	core("Watcher test", &["--test", "watcher_test"]),
 	core("File move test", &["--test", "file_move_test"]),
@@ -235,6 +240,13 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"sd-core",
 		"Worktree snapshot acceptance test",
 		&["--test", "worktree_snapshot_acceptance_test"],
+	),
+	// Worktree materialization: rebuilding a worktree from a snapshot in a
+	// new directory, checked against the source with real git.
+	acceptance(
+		"sd-core",
+		"Worktree handoff materialize test",
+		&["--test", "worktree_handoff_test"],
 	),
 	// The agent MCP endpoint over HTTP: the read tools and refusals, and the
 	// write tools on top of the agent write operations.

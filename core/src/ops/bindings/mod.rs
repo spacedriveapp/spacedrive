@@ -43,6 +43,7 @@ pub mod declare;
 pub mod events;
 pub mod list;
 pub mod paths;
+pub mod protocol;
 pub mod release;
 pub mod reuse;
 pub mod status;

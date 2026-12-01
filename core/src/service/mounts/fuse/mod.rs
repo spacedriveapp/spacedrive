@@ -1,4 +1,4 @@
-//! # Read-only FUSE mount (Linux)
+//! # FUSE mount (Linux)
 //!
 //! `service::mounts::fuse` presents every source as a plain directory tree at
 //! a path the user picks, so agents and command-line tools can use ordinary

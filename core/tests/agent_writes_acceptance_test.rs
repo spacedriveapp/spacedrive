@@ -97,6 +97,7 @@ impl Agent<'_> {
 				to: to.into(),
 				expect,
 				replace: None,
+				exclusive: false,
 			},
 		)
 		.await
@@ -539,6 +540,7 @@ async fn agent_writes_are_fresh_keep_both_and_undoable() -> anyhow::Result<()> {
 			to: "renamed-b".into(),
 			expect: hash(&moved_b),
 			replace: None,
+			exclusive: false,
 		},
 		WriteTurn::take(given_up()).await,
 	)
@@ -771,6 +773,64 @@ async fn protection_reaches_nested_spaces_nested_sources_and_move_destinations(
 	Ok(())
 }
 
+/// An exclusive move refuses a taken destination as `Exists` and moves
+/// nothing, where a plain move would land beside it under a conflict name.
+/// It cannot be combined with replace.
+#[tokio::test]
+async fn an_exclusive_move_refuses_a_taken_name() -> anyhow::Result<()> {
+	let harness = IndexingHarnessBuilder::new("agent_writes_move_exclusive")
+		.disable_watcher()
+		.build()
+		.await?;
+	let tracked = harness.create_test_dir("tracked").await?;
+	tracked.write_file("project/a.md", "a").await?;
+	tracked.write_file("project/b.md", "b").await?;
+	tracked.track().await?;
+	let project = std::fs::canonicalize(harness.temp_path())?.join("tracked/project");
+	let agent = Agent {
+		harness: &harness,
+		token: grant(&harness, &project, GrantCap::ReadWrite).await?,
+	};
+	let exclusive = |to: &str, expect: Precondition, replace: Option<Precondition>| {
+		move_path(
+			&harness.core.context,
+			MoveInput {
+				token: agent.token.clone(),
+				from: "a.md".into(),
+				to: to.into(),
+				expect,
+				replace,
+				exclusive: true,
+			},
+		)
+	};
+
+	let source = hash(&agent.stat("a.md").await);
+	let refused = exclusive("b.md", source.clone(), None).await;
+	assert!(matches!(refused, Err(WriteError::Exists(_))), "{refused:?}");
+	assert_eq!(read(&project.join("a.md")), "a");
+	assert_eq!(read(&project.join("b.md")), "b");
+	assert!(!project.join("b (agent conflict 1).md").exists());
+
+	let refused = exclusive(
+		"b.md",
+		source.clone(),
+		Some(hash(&agent.stat("b.md").await)),
+	)
+	.await;
+	assert!(
+		matches!(refused, Err(WriteError::Invalid(_))),
+		"{refused:?}"
+	);
+	assert_eq!(read(&project.join("b.md")), "b");
+
+	let moved = exclusive("new/c.md", source, None).await?;
+	assert!(!moved.conflict);
+	assert_eq!(read(&project.join("new/c.md")), "a");
+	assert!(!project.join("a.md").exists());
+	Ok(())
+}
+
 /// A move that names what it read at its destination replaces the file
 /// there, as rename(2) does: the old file goes to the trash in the same
 /// journal row, and one undo puts both back. A destination that changed
@@ -800,6 +860,7 @@ async fn a_move_with_replace_takes_the_name_and_undoes_in_one_step() -> anyhow::
 				to: to.into(),
 				expect,
 				replace: Some(replace),
+				exclusive: false,
 			},
 		)
 	};

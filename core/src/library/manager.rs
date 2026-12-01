@@ -588,6 +588,7 @@ impl LibraryManager {
 			source_manager: OnceCell::new(), // Initialized lazily
 			device_cache: Arc::new(std::sync::RwLock::new(device_cache)),
 			_lock: std::sync::Mutex::new(Some(lock)),
+			sidecars_settled: tokio::sync::watch::channel(false).0,
 		});
 
 		// Ensure device is registered in this library

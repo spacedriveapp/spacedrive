@@ -469,7 +469,7 @@ pub fn definitions() -> Value {
 		{
 			"name": "move",
 			"title": "Move or rename",
-			"description": "Moves or renames a file or directory within the granted folder and on one volume. expect names what stat returned for 'path'. If 'to' is taken, the item lands beside it under a conflict name, unless replace names what stat returned for 'to': then the file there goes to the trash and the moved file takes its name. Only a file replaces a file. A directory that holds a protected file cannot be moved.",
+			"description": "Moves or renames a file or directory within the granted folder and on one volume. expect names what stat returned for 'path'. If 'to' is taken, the item lands beside it under a conflict name, unless replace names what stat returned for 'to': then the file there goes to the trash and the moved file takes its name. Only a file replaces a file. With exclusive, a taken 'to' fails the call as exists and nothing moves. A directory that holds a protected file cannot be moved.",
 			"inputSchema": {
 				"type": "object",
 				"properties": {
@@ -477,6 +477,7 @@ pub fn definitions() -> Value {
 					"to": path("Where it goes"),
 					"expect": expect.clone(),
 					"replace": expect.clone(),
+					"exclusive": { "type": "boolean", "default": false, "description": "Move only if 'to' is free. If it is taken, the call fails as exists and nothing moves, instead of landing beside it. Cannot be combined with replace." },
 					"epoch": epoch.clone(),
 				},
 				"required": ["path", "to", "expect"],
@@ -1872,6 +1873,8 @@ struct MoveArgs {
 	expect: Precondition,
 	#[serde(default)]
 	replace: Option<Precondition>,
+	#[serde(default)]
+	exclusive: bool,
 }
 
 #[derive(Deserialize)]
@@ -1938,6 +1941,7 @@ async fn write(
 				to: PathBuf::from(args.to),
 				expect: args.expect,
 				replace: args.replace,
+				exclusive: args.exclusive,
 			})
 		}
 		Tool::Delete => {

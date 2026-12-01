@@ -20,10 +20,10 @@ use crate::service::mounts::vfs::{
 	permissions, plain, MountError, MountFs, NodeAttr, NodeKind, OpenedFile,
 };
 use fuser::{
-	BackgroundSession, Config, Errno, FileAttr, FileHandle, FileType, Filesystem, FopenFlags,
-	Generation, INodeNo, LockOwner, MountOption, OpenAccMode, OpenFlags, Owner, RenameFlags,
-	ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty, ReplyEntry, ReplyOpen,
-	ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
+	BackgroundSession, Config, CopyFileRangeFlags, Errno, FileAttr, FileHandle, FileType,
+	Filesystem, FopenFlags, Generation, INodeNo, KernelConfig, LockOwner, MountOption, OpenAccMode,
+	OpenFlags, Owner, RenameFlags, ReplyAttr, ReplyCreate, ReplyData, ReplyDirectory, ReplyEmpty,
+	ReplyEntry, ReplyOpen, ReplyStatfs, ReplyWrite, Request, TimeOrNow, WriteFlags,
 };
 use std::collections::hash_map::DefaultHasher;
 use std::collections::HashMap;
@@ -35,11 +35,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::SystemTime;
 use tokio::runtime::Handle;
-use tracing::debug;
+use tracing::{debug, warn};
 
 const ROOT: u64 = 1;
 /// Reported as the preferred I/O size, so tools read in large ranges.
 const BLOCK_SIZE: u32 = 128 * 1024;
+
+/// The most one write request carries. Each request is copied into its own
+/// task, so a smaller cap than fuser's 16 MiB bounds what concurrent writers
+/// hold in memory, while staying large enough that a big file is not sent to
+/// staging in thousands of pieces.
+const MAX_WRITE: u32 = 1024 * 1024;
 
 /// A running mount. Dropping it unmounts.
 pub struct Mounted {
@@ -415,6 +421,29 @@ impl Inner {
 		}
 	}
 
+	/// Give a file or directory just made the permission bits its caller
+	/// asked for, so `install -m`, `mkdir -m` and executables written by
+	/// tools keep their modes. A node already at those bits costs no write.
+	async fn made_with_mode(&self, path: &Path, node: NodeAttr, mode: u32, umask: u32) -> NodeAttr {
+		let wanted = mode & !umask & 0o777;
+		let default = match node.kind {
+			NodeKind::File => 0o644,
+			NodeKind::Directory => 0o755,
+		};
+		if node.mode.unwrap_or(default) == wanted {
+			return node;
+		}
+		// The node exists either way. Failing the call now would leave a file
+		// the caller was told was never made, so it keeps the node's bits.
+		match self.fs.set_mode(path, wanted).await {
+			Ok(node) => node,
+			Err(err) => {
+				warn!(%err, path = %path.display(), mode = format_args!("{wanted:o}"), "fuse could not set the mode of a new node");
+				node
+			}
+		}
+	}
+
 	async fn lookup(&self, parent: PathBuf, name: &OsStr) -> Result<(NodeAttr, u64), MountError> {
 		if !plain(name) {
 			return Err(MountError::NotFound);
@@ -502,6 +531,16 @@ impl SpacedriveFs {
 }
 
 impl Filesystem for SpacedriveFs {
+	fn init(&mut self, _req: &Request, config: &mut KernelConfig) -> std::io::Result<()> {
+		if let Err(nearest) = config.set_max_write(MAX_WRITE) {
+			debug!(
+				nearest,
+				"fuse kernel refused the write size; keeping its own"
+			);
+		}
+		Ok(())
+	}
+
 	fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
 		let Some(parent) = self.inner.path(parent.0) else {
 			return reply.error(Errno::ENOENT);
@@ -667,8 +706,8 @@ impl Filesystem for SpacedriveFs {
 		_req: &Request,
 		parent: INodeNo,
 		name: &OsStr,
-		_mode: u32,
-		_umask: u32,
+		mode: u32,
+		umask: u32,
 		_flags: i32,
 		_kill_suid_gid: bool,
 		_owner: Owner,
@@ -683,7 +722,7 @@ impl Filesystem for SpacedriveFs {
 			let made = async {
 				let node = inner.fs.create(&path).await?;
 				inner.fs.open_write(&path, false).await?;
-				Ok::<_, MountError>(node)
+				Ok::<_, MountError>(inner.made_with_mode(&path, node, mode, umask).await)
 			};
 			match made.await {
 				Ok(node) => {
@@ -779,8 +818,8 @@ impl Filesystem for SpacedriveFs {
 		_req: &Request,
 		parent: INodeNo,
 		name: &OsStr,
-		_mode: u32,
-		_umask: u32,
+		mode: u32,
+		umask: u32,
 		_owner: Owner,
 		reply: ReplyEntry,
 	) {
@@ -792,6 +831,7 @@ impl Filesystem for SpacedriveFs {
 		self.spawn(async move {
 			match inner.fs.make_dir(&path).await {
 				Ok(node) => {
+					let node = inner.made_with_mode(&path, node, mode, umask).await;
 					let ino = inner.remember(path);
 					reply.entry(&node.valid_for, &inner.attr(ino, &node), Generation(0))
 				}
@@ -819,8 +859,9 @@ impl Filesystem for SpacedriveFs {
 		_owner: Option<Owner>,
 		reply: ReplyEmpty,
 	) {
-		// Exchanging two names, or refusing to replace, has no node call.
-		if !flags.is_empty() {
+		// Exchanging two names has no node call to land on.
+		let noreplace = flags == RenameFlags::RENAME_NOREPLACE;
+		if !flags.is_empty() && !noreplace {
 			return reply.error(Errno::EINVAL);
 		}
 		let (from, to) = match (
@@ -832,7 +873,12 @@ impl Filesystem for SpacedriveFs {
 		};
 		let inner = self.inner.clone();
 		self.spawn(async move {
-			match inner.fs.rename(&from, &to).await {
+			let renamed = if noreplace {
+				inner.fs.rename_noreplace(&from, &to).await
+			} else {
+				inner.fs.rename(&from, &to).await
+			};
+			match renamed {
 				Ok(()) => {
 					inner.moved(&from, &to);
 					reply.ok();
@@ -840,6 +886,112 @@ impl Filesystem for SpacedriveFs {
 				Err(err) => reply.error(errno(&err)),
 			}
 		});
+	}
+
+	fn mknod(
+		&self,
+		_req: &Request,
+		parent: INodeNo,
+		name: &OsStr,
+		mode: u32,
+		umask: u32,
+		_rdev: u32,
+		_owner: Owner,
+		reply: ReplyEntry,
+	) {
+		// A FIFO, socket or device would exist on this machine alone, with
+		// nothing on the node to land on; mknod(2) answers EPERM for a type
+		// the filesystem cannot hold.
+		if mode & libc::S_IFMT != libc::S_IFREG {
+			return reply.error(Errno::EPERM);
+		}
+		let path = match self.inner.child(parent.0, name) {
+			Ok(path) => path,
+			Err(err) => return reply.error(err),
+		};
+		let inner = self.inner.clone();
+		self.spawn(async move {
+			match inner.fs.create(&path).await {
+				Ok(node) => {
+					let node = inner.made_with_mode(&path, node, mode, umask).await;
+					let ino = inner.remember(path);
+					reply.entry(&node.valid_for, &inner.attr(ino, &node), Generation(0))
+				}
+				Err(err) => reply.error(errno(&err)),
+			}
+		});
+	}
+
+	fn fallocate(
+		&self,
+		_req: &Request,
+		_ino: INodeNo,
+		fh: FileHandle,
+		offset: u64,
+		length: u64,
+		mode: i32,
+		reply: ReplyEmpty,
+	) {
+		let Some(OpenHandle::Write(path)) = self.inner.handle(fh.0) else {
+			return reply.error(Errno::EBADF);
+		};
+		// Staged bytes have no blocks to reserve, so plain allocation only
+		// has to make the size cover the range. Punching holes, zeroing and
+		// shifting ranges are refused, and callers fall back to writes.
+		let keep_size = mode == libc::FALLOC_FL_KEEP_SIZE;
+		if mode != 0 && !keep_size {
+			return reply.error(Errno::EOPNOTSUPP);
+		}
+		let Some(end) = offset.checked_add(length) else {
+			return reply.error(Errno::EFBIG);
+		};
+		if keep_size {
+			return reply.ok();
+		}
+		let inner = self.inner.clone();
+		self.spawn(async move {
+			let grown = async {
+				if inner.fs.stat(&path).await?.size < end {
+					inner.fs.truncate(&path, end).await?;
+				}
+				Ok::<_, MountError>(())
+			};
+			match grown.await {
+				Ok(()) => reply.ok(),
+				Err(err) => reply.error(errno(&err)),
+			}
+		});
+	}
+
+	fn copy_file_range(
+		&self,
+		_req: &Request,
+		_ino_in: INodeNo,
+		_fh_in: FileHandle,
+		_offset_in: u64,
+		_ino_out: INodeNo,
+		_fh_out: FileHandle,
+		_offset_out: u64,
+		_len: u64,
+		_flags: CopyFileRangeFlags,
+		reply: ReplyWrite,
+	) {
+		// Copies go through read and write, so every byte reaches the node
+		// through the same staging as any other write. ENOSYS tells the
+		// kernel to stop asking and copy that way itself.
+		reply.error(Errno::ENOSYS);
+	}
+
+	fn fsyncdir(
+		&self,
+		_req: &Request,
+		_ino: INodeNo,
+		_fh: FileHandle,
+		_datasync: bool,
+		reply: ReplyEmpty,
+	) {
+		// Directory changes land on the node before their call returns.
+		reply.ok();
 	}
 
 	fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {

@@ -48,4 +48,5 @@ pub mod thumbs;
 pub mod tools;
 pub mod transcription;
 pub mod volumes;
+pub mod worktree_handoff;
 pub mod worktree_snapshot;
