@@ -8,18 +8,26 @@ publish = false
 sd-backup-format = { path = "../backup-format" }
 
 async-trait = { workspace = true }
+chacha20poly1305 = "0.10"
+chrono      = { workspace = true }
+ed25519-dalek = { workspace = true }
+serde       = { workspace = true, features = ["derive"] }
+serde_json  = { workspace = true }
+sqlx        = { workspace = true, features = ["sqlite", "runtime-tokio"] }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+zeroize     = { workspace = true }
 blake3      = { workspace = true }
 bytes       = { workspace = true }
 futures     = { workspace = true }
 thiserror   = { workspace = true }
 tracing     = { workspace = true }
-# Only the test harness sleeps, to inject latency.
-tokio       = { workspace = true, features = ["time"], optional = true }
+tokio       = { workspace = true, features = ["fs", "rt", "sync", "time"] }
 
 [features]
 # The fault and recording wrappers in `testing`, for other crates' tests.
-test-support = ["dep:tokio"]
+test-support = []
 
 [dev-dependencies]
 sd-backup = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tempfile = { workspace = true }

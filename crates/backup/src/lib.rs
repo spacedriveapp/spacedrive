@@ -6,7 +6,13 @@
 //! depend on `sd-core`, so the engine can be tested against an in-memory
 //! bucket and reused by any host that can supply an object API.
 
+pub mod commit;
+pub mod drive;
+pub mod error;
+pub mod keys;
 pub mod store;
+
+pub use error::BackupError;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
