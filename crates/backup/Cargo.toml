@@ -9,10 +9,14 @@ sd-backup-format = { path = "../backup-format" }
 
 async-trait = { workspace = true }
 blake3      = { workspace = true }
+ed25519-dalek = { workspace = true }
 bytes       = { workspace = true }
 futures     = { workspace = true }
+serde_json  = { workspace = true }
 thiserror   = { workspace = true }
 tracing     = { workspace = true }
+x25519-dalek = { version = "2.0", features = ["static_secrets"] }
+zeroize     = { workspace = true }
 # Only the test harness sleeps, to inject latency.
 tokio       = { workspace = true, features = ["time"], optional = true }
 
@@ -21,5 +25,6 @@ tokio       = { workspace = true, features = ["time"], optional = true }
 test-support = ["dep:tokio"]
 
 [dev-dependencies]
+sd-device-list-sim = { path = "../device-list-sim" }
 sd-backup = { path = ".", features = ["test-support"] }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

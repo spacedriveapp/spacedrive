@@ -6,6 +6,7 @@
 //! depend on `sd-core`, so the engine can be tested against an in-memory
 //! bucket and reused by any host that can supply an object API.
 
+pub mod devices;
 pub mod store;
 
 #[cfg(any(test, feature = "test-support"))]
