@@ -291,6 +291,14 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"Backup upload test",
 		&["--test", "backup_upload_test"],
 	),
+	// A drive's device list on the same server: attach through the bucket
+	// inbox, revoke, rotate and repair past a garbage head. Skips like the
+	// suite above.
+	acceptance(
+		"sd-core",
+		"Backup devices test",
+		&["--test", "backup_devices_test"],
+	),
 	// Agents on a bucket source: track, grant a prefix, read, grep, and
 	// write with preconditions against the same server.
 	acceptance(
