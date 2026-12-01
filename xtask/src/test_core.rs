@@ -240,6 +240,14 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"Worktree snapshot acceptance test",
 		&["--test", "worktree_snapshot_acceptance_test"],
 	),
+	// The worktree snapshot scheduler (docs/core/design/snapshot-scheduler.md):
+	// cadence on a paused clock, flush barriers, fencing, sleep notices, and
+	// real capture driven by the watcher.
+	acceptance(
+		"sd-core",
+		"Snapshot scheduler test",
+		&["--test", "snapshotter_test"],
+	),
 	// Worktree materialization: rebuilding a worktree from a snapshot in a
 	// new directory, checked against the source with real git.
 	acceptance(

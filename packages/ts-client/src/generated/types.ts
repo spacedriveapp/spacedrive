@@ -1560,6 +1560,38 @@ export type EntryKind =
 "Symlink";
 
 /**
+ * Where an entry is in its cycle.
+ */
+export type EntryState = { state: "idle" } | 
+/**
+ * Changes are waiting for a capture. `since` is RFC 3339.
+ */
+{ state: "dirty"; since: string } | { state: "capturing" } | { state: "uploading" } | 
+/**
+ * The store was unreachable; the next attempt is at `retry_at` (RFC 3339).
+ */
+{ state: "backoff"; retry_at: string } | 
+/**
+ * The store refused a head because authority moved on. Nothing is
+ * captured until the entry is resumed.
+ */
+{ state: "fenced"; current_epoch: number } | { state: "error"; message: string };
+
+export type EntryStatus = { state: EntryState; 
+/**
+ * Changes exist that no durable snapshot holds yet.
+ */
+dirty: boolean; last_snapshot: LastSnapshot | null; 
+/**
+ * Bytes handed to the store that are not durable yet.
+ */
+pending_bytes: number; backend_reachable: boolean; 
+/**
+ * Whether the last snapshot holds everything a restore needs.
+ */
+complete: boolean };
+
+/**
  * Error event for tracking recent errors
  */
 export type ErrorEvent = { timestamp: string; error_type: string; message: string; model_type: string | null; device_id: string | null };
@@ -3456,6 +3488,19 @@ kind: string;
  * The kind id that holds the extension.
  */
 claimed_by: string };
+
+/**
+ * The last durable snapshot of an entry.
+ */
+export type LastSnapshot = { 
+/**
+ * When the capture started, RFC 3339.
+ */
+at: string; seq: number; 
+/**
+ * The store's head token.
+ */
+head_version: string };
 
 /**
  * Latency metrics snapshot
@@ -8194,6 +8239,30 @@ export type WireAssertion = { tag_uuid: string; record_uuid: string; external_id
 
 export type WireDefinition = { uuid: string; slug_id: string; path: string; color: string | null; icon: string | null; updated_hlc: string; origin_device: string };
 
+export type WorktreeSnapshotFlushInput = { id: string; 
+/**
+ * Seconds to wait for durability. 60 when unset, at most 3600.
+ */
+deadline_secs: number | null; 
+/**
+ * Refuse a snapshot that leaves something out, as before a handoff.
+ */
+require_complete?: boolean };
+
+export type WorktreeSnapshotFlushOutput = { seq: number; epoch: number; 
+/**
+ * The store's head token.
+ */
+head_version: string; record_id: string; taken_at: string; durable_at: string; complete: boolean; unchanged: boolean; uploaded_bytes: number; warnings: string[] };
+
+export type WorktreeSnapshotStatusInput = { id: string };
+
+export type WorktreeSnapshotStatusOutput = { 
+/**
+ * None when no entry with this id is registered.
+ */
+status: EntryStatus | null };
+
 /**
  * Write a whole file, or a byte range of one.
  */
@@ -8285,6 +8354,7 @@ export type CoreAction =
   |  { type: 'thumbs.request'; input: ThumbRequestInput; output: ThumbRequestOutput }
   |  { type: 'thumbstrips.request'; input: ThumbstripRequestInput; output: ThumbstripRequestOutput }
   |  { type: 'tools.install'; input: ToolInstallInput; output: ToolInstallOutput }
+  |  { type: 'worktree.snapshot.flush'; input: WorktreeSnapshotFlushInput; output: WorktreeSnapshotFlushOutput }
 ;
 
 export type LibraryAction =
@@ -8408,6 +8478,7 @@ export type CoreQuery =
   |  { type: 'processes.list'; input: ProcessListInput; output: ProcessListOutput }
   |  { type: 'processes.logs'; input: ProcessLogsInput; output: ProcessLogsOutput }
   |  { type: 'tools.list'; input: ToolListInput; output: ToolListOutput }
+  |  { type: 'worktree.snapshot.status'; input: WorktreeSnapshotStatusInput; output: WorktreeSnapshotStatusOutput }
 ;
 
 export type LibraryQuery =
@@ -8554,6 +8625,7 @@ export const WIRE_METHODS = {
     'thumbs.request': 'action:thumbs.request.input',
     'thumbstrips.request': 'action:thumbstrips.request.input',
     'tools.install': 'action:tools.install.input',
+    'worktree.snapshot.flush': 'action:worktree.snapshot.flush.input',
   },
 
   libraryActions: {
@@ -8677,6 +8749,7 @@ export const WIRE_METHODS = {
     'processes.list': 'query:processes.list',
     'processes.logs': 'query:processes.logs',
     'tools.list': 'query:tools.list',
+    'worktree.snapshot.status': 'query:worktree.snapshot.status',
   },
 
   libraryQueries: {
