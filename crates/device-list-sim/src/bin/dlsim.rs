@@ -7,8 +7,9 @@
 //!
 //! A rule set is `rev14` (the default), `rev13` (rev 13 as written, kept
 //! as the regression set), `rev13-segment`, `open-items` (rev 14 plus the
-//! O-10 and O-13 readings), `all`, or an index into `Rules::all()`; a
-//! comma separates several. With `--deny-security` the campaign exits with
+//! O-10 and O-13 readings), `rev14-filter-only` and `rev14-filtered` (the
+//! rejected union filter, without and with the rule 5 clause), `all`, or an
+//! index into `Rules::all()`; a comma separates several. With `--deny-security` the campaign exits with
 //! status 1 when any listed set breaks one of the four invariants, which is
 //! how the nightly job gates rev 14. Output goes through `tracing` at info
 //! level, without timestamps, so a shrunk scenario can be copied straight from
@@ -34,7 +35,7 @@ fn rule_sets(arg: &str) -> Option<Vec<(String, Rules)>> {
 			"rev13" => out.push((token.to_string(), Rules::REV13_LITERAL)),
 			"rev13-segment" => out.push((token.to_string(), Rules::REV13_SEGMENT)),
 			"open-items" => out.push((token.to_string(), Rules::REV14_OPEN_ITEMS)),
-			"rev14-unamended" => out.push((token.to_string(), Rules::REV14_UNAMENDED)),
+			"rev14-filtered" => out.push((token.to_string(), Rules::REV14_FILTERED)),
 			"rev14-filter-only" => out.push((token.to_string(), Rules::REV14_FILTER_ONLY)),
 			"all" => out.extend(
 				Rules::all()

@@ -30,11 +30,16 @@ fn replay_is_deterministic() {
 	assert_eq!(a.violations, b.violations);
 }
 
-/// Rev 14 with the O-10 and O-13 readings finds nothing at all.
+/// Rev 14 with the O-10 and O-13 readings finds nothing but the documented
+/// copy-and-remove eviction cost.
 #[test]
 fn rev14_with_open_items_is_clean() {
 	let report = campaign::run(Rules::REV14_OPEN_ITEMS, 1, 400);
-	assert!(report.found.is_empty(), "{:?}", report.found.keys());
+	assert!(
+		report.found.keys().all(|k| *k == Kind::CopyRemoveEviction),
+		"{:?}",
+		report.found.keys()
+	);
 }
 
 #[test]

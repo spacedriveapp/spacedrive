@@ -52,15 +52,12 @@ pub struct Rules {
 	/// cannot remove an id and list its key under a new id. Not enumerated by
 	/// `all`; directed tests set it.
 	pub rule5_own_removals: bool,
-	/// Rev 14 amendment: the union counts a removal only when the removed
-	/// entry was listed in C or was added by a signer outside X, so a removed
-	/// key cannot copy an honest device onto its own branch and remove it
-	/// there to evict it.
+	/// Rejected variant: the union counts a removal of a device not in C only
+	/// when a signer outside the base excluded set added it. Not part of any
+	/// adopted revision.
 	pub union_skips_x_additions: bool,
-	/// Rule 5 on a recovery's line also counts every removal anywhere in its
-	/// resolved set of a device the recovery does not list, whoever added it.
-	/// Keeps the amended union from opening a re-list of a key an honest
-	/// device revoked after a member of X added it.
+	/// Rejected variant: rule 5 on a recovery's line also counts every
+	/// removal in its resolved set of a device the recovery does not list.
 	pub rule5_counts_resolved_removals: bool,
 	/// O-10: the rule 3 high-water mark counts only cited versions, never a
 	/// version reached only while judging a rejected recovery or repair. Not
@@ -98,34 +95,36 @@ impl Rules {
 		mark_from_citations: false,
 	};
 
-	/// Rev 14, the default: union over the whole resolved set that counts a
-	/// removal only when the entry was in C or a signer outside X added it,
-	/// closure on the chosen branch, the excluded set and every resolved
-	/// removal of a device the recovery does not list join the recovery's
-	/// line for rule 5, and writers sign the lowest-key pair they are
-	/// eligible for.
+	/// Rev 14, the default: union over the whole resolved set, closure on the
+	/// chosen branch, the excluded set joins the recovery's line, and writers
+	/// sign the lowest-key pair they are eligible for. A removed key can still
+	/// evict an honest device by copying its entry onto its own branch and
+	/// removing it there; that denial is the documented cost of counting every
+	/// revocation.
 	pub const REV14: Rules = Rules {
 		union: UnionRule::ResolvedSet,
 		closure: ClosureRule::ChosenBranch,
 		excluded_joins_line: true,
 		writer_first_eligible: true,
 		rule5_own_removals: false,
-		union_skips_x_additions: true,
-		rule5_counts_resolved_removals: true,
+		union_skips_x_additions: false,
+		rule5_counts_resolved_removals: false,
 		mark_from_citations: false,
 	};
 
-	/// Rev 14 as first adopted, before Jamie's union amendment.
-	pub const REV14_UNAMENDED: Rules = Rules {
-		union_skips_x_additions: false,
-		rule5_counts_resolved_removals: false,
+	/// The union filter Jamie tried on 2026-11-30 and dropped on 2026-12-01:
+	/// it re-lists a key an honest device revoked after a member of X added
+	/// it. Kept so the regression tests can show it stays rejected.
+	pub const REV14_FILTER_ONLY: Rules = Rules {
+		union_skips_x_additions: true,
 		..Rules::REV14
 	};
 
-	/// Jamie's union filter without the rule 5 clause, which re-lists a key
-	/// an honest device revoked after a member of X added it.
-	pub const REV14_FILTER_ONLY: Rules = Rules {
-		rule5_counts_resolved_removals: false,
+	/// The filter plus the rule 5 clause, also dropped: the clause cannot help
+	/// when the recovery itself lists the re-listed key.
+	pub const REV14_FILTERED: Rules = Rules {
+		union_skips_x_additions: true,
+		rule5_counts_resolved_removals: true,
 		..Rules::REV14
 	};
 
@@ -568,8 +567,8 @@ impl<'w> Judge<'w> {
 				return set;
 			}
 		};
-		// Rev 14: a removal of a device not listed in C counts only when a
-		// signer outside the base excluded set added it. The base set (C's
+		// Under the rejected filter a removal of a device not listed in C
+		// counts only when a signer outside the base excluded set added it. The base set (C's
 		// devices a tip dropped or changed, inner excluded sets, and their
 		// closure) never depends on the filter, so the result is one pass.
 		let x0 = close(base.clone());
