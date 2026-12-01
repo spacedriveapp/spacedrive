@@ -307,6 +307,25 @@ export type BackupConfigOutput = {
  */
 restore_trash_keep: number };
 
+export type BackupCreateInput = { space_id: string; 
+/**
+ * Where the drive goes, as a bucket URL such as
+ * `s3://bucket/backups/notes`. The bucket must already be a cloud
+ * volume on this device.
+ */
+target: string; 
+/**
+ * Paths the backup skips on this device. Defaults to OS and editor
+ * litter.
+ */
+excludes?: string[] | null };
+
+export type BackupCreateOutput = { 
+/**
+ * The drive id, which is the space id.
+ */
+drive_id: string; device_id: string; root_version: number };
+
 /**
  * Which backup root, and optionally which file version, to restore from.
  */
@@ -330,6 +349,67 @@ at?: string | null;
  */
 file_version?: string | null };
 
+export type BackupRunInput = { space_id: string; mode?: BackupRunMode | null };
+
+export type BackupRunMode = 
+/**
+ * Follow the change log, walking the space only when the log cannot
+ * be trusted.
+ */
+"incremental" | 
+/**
+ * Walk the whole space.
+ */
+"reconcile" | 
+/**
+ * Fail rather than return while any change seen at the call is not in
+ * a committed root.
+ */
+"flush";
+
+export type BackupRunOutput = { committed: boolean; 
+/**
+ * The drive's root version after the run.
+ */
+root_version: number; 
+/**
+ * Why the run walked the whole space: `asked`, `first_run`, `no_log`,
+ * `gap` or `weekly`.
+ */
+reconcile: string | null; objects_uploaded: number; bytes_uploaded: number; chunks_reused: number; files_uploaded: number; files_deleted: number; 
+/**
+ * Paths written as conflict copies.
+ */
+conflicts: string[]; 
+/**
+ * Paths left for the next run because they kept changing.
+ */
+skipped: string[] };
+
+export type BackupStatusInput = { space_id: string; 
+/**
+ * Also read and verify the drive's head in the store.
+ */
+check_head?: boolean };
+
+export type BackupStatusOutput = { enabled: boolean; configured: boolean; target: string | null; device_id: string | null; 
+/**
+ * The last root this device committed or verified.
+ */
+last_root_version: number | null; 
+/**
+ * The change-log position the next run starts after.
+ */
+last_event_seq: number | null; 
+/**
+ * The verified head in the store, with `check_head`.
+ */
+head_version: number | null; 
+/**
+ * Why the head could not be read, with `check_head`.
+ */
+head_error: string | null };
+
 /**
  * Which device holds authority over a binding.
  */
@@ -340,7 +420,7 @@ export type BindingAuthority = { device: string };
  */
 export type BindingBackend = { 
 /**
- * `local` today.
+ * `local`, and `drive` when entries are snapshotted into a backup drive.
  */
 kind: string; reachable: boolean };
 
@@ -528,6 +608,40 @@ ignored_fields: string[] };
  * The last snapshot of a binding.
  */
 export type BindingSnapshot = { at: string; seq: number };
+
+/**
+ * One entry's durable snapshot.
+ */
+export type BindingSnapshotEntry = { 
+/**
+ * `ent_` and a uuid.
+ */
+entry: string; seq: number; 
+/**
+ * The store's head token for the snapshot, which changes whenever a
+ * new snapshot is committed.
+ */
+manifest_etag: string; 
+/**
+ * The worktree matched the previous snapshot, so nothing new was taken.
+ */
+unchanged: boolean; 
+/**
+ * Whether the snapshot holds everything a restore needs.
+ */
+complete: boolean };
+
+export type BindingSnapshotInput = { binding: string };
+
+export type BindingSnapshotOutput = { binding: string; epoch: number; entries: BindingSnapshotEntry[]; 
+/**
+ * Active entries that are not snapshotted on this device.
+ */
+entries_skipped: string[]; 
+/**
+ * Request fields this daemon does not know and ignored.
+ */
+ignored_fields: string[] };
 
 /**
  * Whether a binding still holds its entries.
@@ -8732,8 +8846,11 @@ export type LibraryAction =
   |  { type: 'ai.cloud_caption.configure'; input: ConfigureCloudCaptionInput; output: CloudCaptionStatus }
   |  { type: 'ai.models.delete'; input: DeleteModelInput; output: DeleteModelOutput }
   |  { type: 'ai.models.download'; input: DownloadModelInput; output: DownloadModelOutput }
+  |  { type: 'backup.create'; input: BackupCreateInput; output: BackupCreateOutput }
+  |  { type: 'backup.run'; input: BackupRunInput; output: BackupRunOutput }
   |  { type: 'bindings.declare'; input: BindingDeclareInput; output: BindingDeclareOutput }
   |  { type: 'bindings.release'; input: BindingReleaseInput; output: BindingReleaseOutput }
+  |  { type: 'bindings.snapshot'; input: BindingSnapshotInput; output: BindingSnapshotOutput }
   |  { type: 'clients.prompts.decide'; input: DecidePromptInput; output: Prompt }
   |  { type: 'clients.register'; input: RegisterClientInput; output: RegisterClientOutput }
   |  { type: 'clients.revoke'; input: RevokeClientInput; output: RevokeClientOutput }
@@ -8856,6 +8973,7 @@ export type LibraryQuery =
   |  { type: 'adapters.list'; input: ListAdaptersInput; output: [AdapterInfo] }
   |  { type: 'agent.stat'; input: StatInput; output: PathState }
   |  { type: 'ai.providers.list'; input: ListProvidersInput; output: ListProvidersOutput }
+  |  { type: 'backup.status'; input: BackupStatusInput; output: BackupStatusOutput }
   |  { type: 'bindings.events'; input: BindingEventsInput; output: BindingEventsOutput }
   |  { type: 'bindings.list'; input: BindingListInput; output: BindingListOutput }
   |  { type: 'bindings.list_all'; input: BindingListAllInput; output: BindingListOutput }
@@ -9009,8 +9127,11 @@ export const WIRE_METHODS = {
     'ai.cloud_caption.configure': 'action:ai.cloud_caption.configure.input',
     'ai.models.delete': 'action:ai.models.delete.input',
     'ai.models.download': 'action:ai.models.download.input',
+    'backup.create': 'action:backup.create.input',
+    'backup.run': 'action:backup.run.input',
     'bindings.declare': 'action:bindings.declare.input',
     'bindings.release': 'action:bindings.release.input',
+    'bindings.snapshot': 'action:bindings.snapshot.input',
     'clients.prompts.decide': 'action:clients.prompts.decide.input',
     'clients.register': 'action:clients.register.input',
     'clients.revoke': 'action:clients.revoke.input',
@@ -9133,6 +9254,7 @@ export const WIRE_METHODS = {
     'adapters.list': 'query:adapters.list',
     'agent.stat': 'query:agent.stat',
     'ai.providers.list': 'query:ai.providers.list',
+    'backup.status': 'query:backup.status',
     'bindings.events': 'query:bindings.events',
     'bindings.list': 'query:bindings.list',
     'bindings.list_all': 'query:bindings.list_all',

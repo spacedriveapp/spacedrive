@@ -431,6 +431,7 @@ pub async fn declare(
 	release_spaces(library, context, &leaving).await;
 	drop(_one_declare);
 	events::reload(context, library).await;
+	crate::ops::backup::bindings::sync_in_background(context, library);
 
 	let mut entries = Vec::with_capacity(rows.len());
 	for row in &rows {
@@ -483,6 +484,9 @@ pub(super) async fn release_spaces(
 			.await
 			.unwrap_or(true)
 		{
+			// The last snapshot of its entries needs the space, so it is
+			// taken before the space can go.
+			crate::ops::backup::bindings::drain_space(context, library.id(), *space_id).await;
 			reuse::discard_space(library, context, *space_id).await;
 		}
 		if !store::source_in_use(db, *source_id, &[])

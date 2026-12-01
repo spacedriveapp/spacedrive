@@ -190,6 +190,7 @@ indexmap = { workspace = true, features = ["serde"] }
 
 # Encrypted drive backups
 sd-backup = { path = "../crates/backup" }
+sd-backup-format = { path = "../crates/backup-format" }
 
 # Archive system - indexes external data sources (emails, notes, etc.)
 sd-archive = { path = "../crates/archive" }

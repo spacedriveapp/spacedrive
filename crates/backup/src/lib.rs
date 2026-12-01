@@ -8,9 +8,16 @@
 
 pub use sd_backup_format as format;
 
+pub mod commit;
+pub mod drive;
+pub mod error;
 pub mod hash_index;
+pub mod keys;
 pub mod restore;
 pub mod store;
+pub mod upload;
+
+pub use error::BackupError;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;

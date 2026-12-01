@@ -46,6 +46,7 @@ pub mod paths;
 pub mod protocol;
 pub mod release;
 pub mod reuse;
+pub mod snapshot;
 pub mod status;
 pub mod store;
 

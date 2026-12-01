@@ -1,7 +1,24 @@
 //! # Backup
 //!
 //! The daemon side of `sd-backup`. The engine itself lives in that crate and
-//! knows nothing about volumes; this module adapts the daemon's storage to the
-//! interfaces the engine asks for.
+//! knows nothing about volumes or spaces; this module adapts the daemon's
+//! storage and spaces to the interfaces the engine asks for, and registers
+//! the backup ops. Each op is its own module, and later ops add sibling
+//! modules here.
+//!
+//! - `backup.create` sets up a space's drive in a bucket.
+//! - `backup.run` backs a space up now.
+//! - `backup.status` reports a space's drive and progress.
+//!
+//! The whole surface is off unless `backup.drives_enabled` is set in the
+//! daemon config, and it needs a key provider installed with
+//! [`drives::set_key_provider`].
 
+pub mod bindings;
 pub mod bucket;
+pub mod create;
+pub mod drives;
+pub mod run;
+pub mod snapshot;
+pub mod source;
+pub mod status;

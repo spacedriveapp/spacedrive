@@ -627,6 +627,7 @@ impl LibraryManager {
 		}
 		crate::ops::spaces::store::adopt_library(&library, &context).await;
 		crate::ops::bindings::events::reload(&context, &library).await;
+		crate::ops::backup::bindings::sync_in_background(&context, &library);
 		crate::service::sidecars::settle_in_background(&library);
 
 		// Register library

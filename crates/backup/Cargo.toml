@@ -7,23 +7,26 @@ publish = false
 [dependencies]
 sd-backup-format = { path = "../backup-format" }
 
-async-trait = { workspace = true }
-blake3      = { workspace = true }
-bytes       = { workspace = true }
-futures     = { workspace = true }
-serde       = { workspace = true, features = ["derive"] }
-serde_json  = { workspace = true }
-thiserror   = { workspace = true }
-tokio       = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
-tracing     = { workspace = true }
-# Test fixtures sign roots and device lists and wrap drive keys.
-ed25519-dalek = { workspace = true, optional = true }
-x25519-dalek  = { version = "2.0", features = ["static_secrets"], optional = true }
+async-trait      = { workspace = true }
+blake3           = { workspace = true }
+bytes            = { workspace = true }
+chacha20poly1305 = "0.10"
+chrono           = { workspace = true }
+ed25519-dalek    = { workspace = true }
+futures          = { workspace = true }
+serde            = { workspace = true, features = ["derive"] }
+serde_json       = { workspace = true }
+sqlx             = { workspace = true, features = ["sqlite", "runtime-tokio"] }
+thiserror        = { workspace = true }
+tokio            = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
+tracing          = { workspace = true }
+x25519-dalek     = { version = "2.0", features = ["static_secrets"] }
+zeroize          = { workspace = true }
 
 [features]
 # The fault and recording wrappers and the drive fixtures in `testing`, for
 # other crates' tests.
-test-support = ["dep:ed25519-dalek", "dep:x25519-dalek"]
+test-support = []
 
 [dev-dependencies]
 sd-backup = { path = ".", features = ["test-support"] }
