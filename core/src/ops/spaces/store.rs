@@ -11,7 +11,7 @@ use uuid::Uuid;
 
 use crate::{
 	context::CoreContext,
-	domain::{Space, SpaceKind},
+	domain::{Space, SpaceKind, SpaceOrigin, SpaceVisibility},
 	infra::{action::error::ActionError, job::types::JobPriority},
 	library::Library,
 	ops::{
@@ -25,7 +25,7 @@ use crate::{
 
 /// Held while a space is created, so two requests for one folder cannot both
 /// pass the check for an existing space before either writes.
-pub(super) static CREATES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+pub(crate) static CREATES: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
 /// A folder resolved to the source of this library that holds it.
 pub struct Located {
@@ -97,7 +97,10 @@ pub async fn all(library: &Library, context: &CoreContext) -> Result<Vec<Space>,
 pub async fn adopt_library(library: &Library, context: &CoreContext) {
 	let index = context.volume_index();
 	for source in index.sources_of(library.id()) {
-		if !source.attached {
+		let hidden = index
+			.source_config(source.id)
+			.is_some_and(|config| config.hidden);
+		if !source.attached || hidden {
 			continue;
 		}
 		let Some(db) = index.read_store(source.id).await else {
@@ -186,6 +189,8 @@ pub async fn adopt_deep_scope(
 			protected: "[]".to_string(),
 			authority_epoch: 0,
 			retention_days: 30,
+			origin: SpaceOrigin::User.to_store(),
+			visibility: SpaceVisibility::Visible.as_str().to_string(),
 			created_at: Utc::now().to_rfc3339(),
 			deleted: false,
 			updated_hlc: stamp.hlc.clone(),

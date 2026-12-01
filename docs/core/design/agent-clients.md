@@ -119,8 +119,9 @@ reach it already has over every op. Every registration raises
 raises `ClientRevoked`. The daemon closes every open connection of that
 client when it sees the event, and refuses the credential from then on.
 `clients.roots.revoke` withdraws one root; the next request under it prompts
-again. Both call a release hook and a grant hook that do nothing until
-bindings and binding grants exist.
+again. Both release the client's bindings under what was withdrawn
+(`agent-bindings.md`). They also call a grant hook that does nothing until
+binding grants exist.
 
 ## Ops
 

@@ -58,6 +58,11 @@ pub struct SourceConfig {
 	/// owns finer-grained processing when it lands.
 	#[serde(default = "SourceConfig::default_true")]
 	pub identify_content: bool,
+	/// Kept out of the library's source list because a registered client
+	/// tracked it for a binding. The owner still lists it with
+	/// `include_hidden`, and adding the folder by hand makes it visible.
+	#[serde(default)]
+	pub hidden: bool,
 }
 
 /// Written by hand so `Default` and the serde defaults agree: a row with no
@@ -69,6 +74,7 @@ impl Default for SourceConfig {
 			placement: StorePlacement::InLibrary,
 			keep_offline_copy: true,
 			identify_content: true,
+			hidden: false,
 		}
 	}
 }

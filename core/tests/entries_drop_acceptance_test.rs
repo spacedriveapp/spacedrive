@@ -47,13 +47,17 @@ use uuid::Uuid;
 
 /// What a library holds after the drop, from the FD4 record in the plan,
 /// plus the agent grant tables later migrations add (`agent-grants.md`) and
-/// the registered-client tables (`agent-clients.md`).
+/// the registered-client tables (`agent-clients.md`) and the binding tables
+/// (`agent-bindings.md`).
 const LIBRARY_TABLES: &[&str] = &[
 	"actor",
 	"agent_grant",
 	"agent_grant_spent_refresh",
 	"assertion_outbox",
 	"audit_log",
+	"binding",
+	"binding_entry",
+	"binding_event",
 	"client",
 	"client_root",
 	"cloud_credentials",

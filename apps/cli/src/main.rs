@@ -260,9 +260,9 @@ enum Commands {
 	/// Register programs that drive this daemon and answer their requests for folders
 	#[command(subcommand)]
 	Client(ClientCmd),
-	/// The binding protocol a harness speaks, with a stable --json envelope
-	#[command(subcommand)]
-	Binding(domains::binding::BindingCmd),
+	/// Declare, watch and release the folders a registered client works in, and
+	/// show the binding protocol the daemon serves
+	Binding(domains::binding::BindingArgs),
 	/// Mount sources as a read-only directory tree (Linux, FUSE)
 	#[command(subcommand)]
 	Fuse(FuseCmd),
@@ -556,10 +556,14 @@ async fn main() -> Result<()> {
 			// daemon.
 			domains::mount::run(args).await?;
 		}
-		Commands::Binding(cmd) => {
+		Commands::Binding(domains::binding::BindingArgs {
+			cmd: domains::binding::BindingCmd::Protocol(args),
+			..
+		}) => {
 			// Talks to the daemon directly so --json output is never preceded
 			// by the library check's own messages.
-			let code = domains::binding::run(data_dir, socket_addr, cli.format, cmd).await;
+			let code =
+				domains::binding::run_protocol(data_dir, socket_addr, cli.format, args).await;
 			if code != 0 {
 				std::process::exit(code);
 			}
@@ -886,6 +890,7 @@ async fn run_client_command(
 		Commands::File(cmd) => file::run(&ctx, cmd).await?,
 		Commands::Grant(cmd) => grant::run(&ctx, cmd).await?,
 		Commands::Client(cmd) => client::run(&ctx, cmd).await?,
+		Commands::Binding(args) => domains::binding::run(&ctx, args).await?,
 		Commands::Fuse(cmd) => fuse::run(&ctx, cmd).await?,
 		Commands::Nfs(cmd) => nfs::run(&ctx, cmd).await?,
 		Commands::Index(cmd) => index::run(&ctx, cmd).await?,
