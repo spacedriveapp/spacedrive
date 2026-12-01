@@ -13,6 +13,7 @@
 //! loopback only.
 
 pub mod attach;
+pub mod backup;
 pub mod cache;
 pub mod client;
 pub mod fuse;

@@ -29,6 +29,11 @@ use std::{
 
 use chrono::Utc;
 use parking_lot::Mutex;
+use sd_backup::format::ids::{ContentHash, FileVersionId};
+use sd_backup::restore::{
+	materialize::locate_file_version, DriveReader, FileView, HydratedFile, PinnedReader, ReadError,
+	WORKTREE_DIR,
+};
 use sd_store::{SpaceEvent, SpaceVersions, VersionRow};
 use tracing::{debug, info, warn};
 use uuid::Uuid;
@@ -40,6 +45,7 @@ use crate::{
 		agent_write::{restore_in, state_of, Fill, PathKind, WriteError, WriteOutcome, WriteTurn},
 		grants::{GrantCap, GrantScope},
 		spaces::events::{self, Attribution, Change, InSpace, Origin},
+		spaces::restore::backup::{LazyBackup, OpenedBackup},
 	},
 };
 
@@ -455,18 +461,69 @@ pub enum RestoreFrom {
 	Version(i64),
 	/// The files a snapshot pinned, by snapshot id or name.
 	Snapshot(String),
+	/// A backup drive's pinned root, or with `file_version` one entry of a
+	/// file's history, looked up in older retained roots when the pinned
+	/// root no longer holds it.
+	Backup {
+		backup: OpenedBackup,
+		file_version: Option<FileVersionId>,
+	},
+}
+
+/// One file a restore writes, and where its bytes come from.
+#[derive(Debug, Clone)]
+pub struct Planned {
+	/// Relative to the space root.
+	pub path: String,
+	/// The Confirmed content hash, as lowercase hex.
+	pub hash: String,
+	/// For a backup restore, the reader and file that hold the bytes.
+	pub backup: Option<(Arc<PinnedReader>, FileView)>,
 }
 
 /// Work out what a restore writes, as (path in the space, content hash).
 /// For a version, `path` is where it goes, its own path by default. For a
-/// snapshot, `path` narrows it to a file or folder, the whole space by
-/// default.
+/// snapshot or a backup, `path` narrows it to a file or folder, the whole
+/// space by default.
 pub async fn plan(
 	versions: &SpaceVersions,
 	from: &RestoreFrom,
 	path: Option<&str>,
 ) -> Result<Vec<(String, String)>, String> {
+	Ok(plan_in(Some(versions), from, path)
+		.await?
+		.into_iter()
+		.map(|p| (p.path, p.hash))
+		.collect())
+}
+
+/// [`plan`] for any source. A backup restore needs no local versions, so a
+/// space with versioning off can still be restored from its backup.
+pub async fn plan_in(
+	versions: Option<&SpaceVersions>,
+	from: &RestoreFrom,
+	path: Option<&str>,
+) -> Result<Vec<Planned>, String> {
+	let local = |pairs: Vec<(String, String)>| {
+		pairs
+			.into_iter()
+			.map(|(path, hash)| Planned {
+				path,
+				hash,
+				backup: None,
+			})
+			.collect()
+	};
+	if let RestoreFrom::Backup {
+		backup,
+		file_version,
+	} = from
+	{
+		return plan_backup(backup, file_version.as_ref(), path).await;
+	}
+	let versions = versions.ok_or_else(|| "the space keeps no versions to restore".to_string())?;
 	match from {
+		RestoreFrom::Backup { .. } => unreachable!("handled above"),
 		RestoreFrom::Version(id) => {
 			let row = versions
 				.version(*id)
@@ -480,7 +537,7 @@ pub async fn plan(
 				.map(|path| path.trim_matches('/').to_string())
 				.filter(|path| !path.is_empty())
 				.unwrap_or(row.path);
-			Ok(vec![(target, hash)])
+			Ok(local(vec![(target, hash)]))
 		}
 		RestoreFrom::Snapshot(name) => {
 			let snapshot = versions
@@ -499,12 +556,77 @@ pub async fn plan(
 					path.unwrap_or("the space root")
 				));
 			}
-			Ok(entries
-				.into_iter()
-				.filter_map(|entry| Some((entry.path, entry.blob_hash?)))
-				.collect())
+			Ok(local(
+				entries
+					.into_iter()
+					.filter_map(|entry| Some((entry.path, entry.blob_hash?)))
+					.collect(),
+			))
 		}
 	}
+}
+
+async fn plan_backup(
+	backup: &OpenedBackup,
+	file_version: Option<&FileVersionId>,
+	path: Option<&str>,
+) -> Result<Vec<Planned>, String> {
+	let reader = &backup.reader;
+	let path = path.unwrap_or("").trim_matches('/').to_string();
+	let planned = |reader: &Arc<PinnedReader>, view: FileView| Planned {
+		path: view.path.clone(),
+		hash: blake3::Hash::from_bytes(view.content_hash.0)
+			.to_hex()
+			.to_string(),
+		backup: Some((reader.clone(), view)),
+	};
+	if let Some(id) = file_version {
+		if path.is_empty() {
+			return Err("name the file whose version to restore".to_string());
+		}
+		let (source, view) = locate_file_version(&backup.deps, reader, &path, id)
+			.await
+			.map_err(|e| e.to_string())?;
+		return Ok(vec![planned(&source, view)]);
+	}
+	let files = match reader.stat(&path).await {
+		Ok(view) => return Ok(vec![planned(reader, view)]),
+		Err(ReadError::NotAFile(_)) => reader.walk_files(&path).await.map_err(|e| e.to_string())?,
+		Err(e) => return Err(e.to_string()),
+	};
+	let mut out = Vec::with_capacity(files.len());
+	for (file, _) in files {
+		if path.is_empty() && file.split('/').next() == Some(WORKTREE_DIR) {
+			continue;
+		}
+		out.push(planned(
+			reader,
+			reader.stat(&file).await.map_err(|e| e.to_string())?,
+		));
+	}
+	if out.is_empty() {
+		return Err(format!(
+			"the backup holds nothing at {}",
+			if path.is_empty() {
+				"the space root"
+			} else {
+				&path
+			}
+		));
+	}
+	Ok(out)
+}
+
+/// Where a restored file's bytes come from.
+pub enum ContentSource {
+	/// The space's local versions, with the space's backup to fall back on
+	/// when retention already pruned the content locally.
+	Versions {
+		versions: Arc<SpaceVersions>,
+		fallback: Option<Arc<LazyBackup>>,
+	},
+	/// One file of a pinned backup root.
+	Backup(Arc<PinnedReader>, FileView),
 }
 
 /// Write the stored content `hash` to the path `scope` names, through the
@@ -520,6 +642,22 @@ pub async fn restore_file(
 	who: Attribution,
 	hash: String,
 ) -> Result<Option<WriteOutcome>, WriteError> {
+	let source = ContentSource::Versions {
+		versions,
+		fallback: None,
+	};
+	restore_content(context, source, scope, who, hash).await
+}
+
+/// [`restore_file`] from any [`ContentSource`]. Bytes from a backup are
+/// checked against `hash` in full before the write path takes them.
+pub async fn restore_content(
+	context: &CoreContext,
+	source: ContentSource,
+	scope: &GrantScope,
+	who: Attribution,
+	hash: String,
+) -> Result<Option<WriteOutcome>, WriteError> {
 	let turn = WriteTurn::take(Default::default()).await;
 	// The write path's own reader, which leaves a cloud placeholder unread.
 	let live = state_of(context, &scope.root, &scope.path, Default::default()).await?;
@@ -528,14 +666,47 @@ pub async fn restore_file(
 	}
 	let fill = Fill::With(Box::new(move |partial: PathBuf| {
 		Box::pin(async move {
-			versions
-				.read_blob_to(&hash, &partial)
-				.await
-				.map(drop)
-				.map_err(|e| format!("read the stored version: {e}"))
+			match source {
+				ContentSource::Versions { versions, fallback } => {
+					let local = versions.read_blob_to(&hash, &partial).await;
+					match (local, fallback) {
+						(Ok(_), _) => Ok(()),
+						(Err(error), Some(fallback)) => from_backup(&fallback, &hash, &partial)
+							.await
+							.map_err(|backup| {
+								format!("read the stored version: {error}; {backup}")
+							}),
+						(Err(error), None) => Err(format!("read the stored version: {error}")),
+					}
+				}
+				ContentSource::Backup(reader, view) => HydratedFile::new(reader, view)
+					.write_to(&partial)
+					.await
+					.map(drop)
+					.map_err(|e| format!("read the backup: {e}")),
+			}
 		}) as std::pin::Pin<Box<dyn Future<Output = Result<(), String>> + Send>>
 	}));
 	restore_in(context, scope, who, fill, turn).await.map(Some)
+}
+
+/// Reads content `hash` from the space's backup into `partial`, checked in
+/// full against the hash.
+async fn from_backup(fallback: &LazyBackup, hash: &str, partial: &Path) -> Result<(), String> {
+	let reader = fallback
+		.get()
+		.await
+		.ok_or_else(|| "no backup holds it".to_string())?;
+	let hash = blake3::Hash::from_hex(hash).map_err(|_| "not a content hash".to_string())?;
+	let file = reader
+		.open_by_hash(&ContentHash(*hash.as_bytes()))
+		.await
+		.map_err(|e| format!("the backup: {e}"))?
+		.ok_or_else(|| "the backup does not hold it either".to_string())?;
+	file.write_to(partial)
+		.await
+		.map(drop)
+		.map_err(|e| format!("the backup: {e}"))
 }
 
 /// The scope a person's restore writes in: the space's own folder, with

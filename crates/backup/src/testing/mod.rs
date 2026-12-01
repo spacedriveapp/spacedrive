@@ -12,6 +12,9 @@
 //!   store sent and how many writes it made.
 //! - [`FakeClock`] moves time for [`MemBucket`](crate::store::memory::MemBucket)
 //!   object ages.
+//! - [`fixture::DriveFixture`] commits signed, encrypted test drives, and
+//!   [`chain`] holds test providers for the reader's key and device list
+//!   seams. Both use public test keys only.
 //! - [`unique_prefix`] gives each test its own key space, so tests sharing
 //!   one bucket never see each other's objects.
 //!
@@ -36,11 +39,15 @@
 //! # }
 //! ```
 
+pub mod chain;
 mod fault;
+pub mod fixture;
 mod recording;
+mod tamper;
 
 pub use fault::{Fault, FaultBucket, Op};
 pub use recording::{RecordingBucket, Request};
+pub use tamper::TamperStore;
 
 pub use crate::store::memory::ManualClock as FakeClock;
 
