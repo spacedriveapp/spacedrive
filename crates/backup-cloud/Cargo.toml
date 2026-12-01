@@ -1,0 +1,36 @@
+[package]
+name    = "sd-backup-cloud"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+sd-backup        = { path = "../backup" }
+sd-backup-format = { path = "../backup-format" }
+
+async-trait   = { workspace = true }
+blake3        = { workspace = true }
+bytes         = { workspace = true }
+ed25519-dalek = { workspace = true }
+futures       = { workspace = true }
+reqwest       = { workspace = true, features = ["json", "rustls-tls"] }
+serde         = { workspace = true, features = ["derive"] }
+serde_json    = { workspace = true }
+sha2          = "0.10"
+thiserror     = { workspace = true }
+tokio         = { workspace = true, features = ["sync", "time"] }
+tracing       = { workspace = true }
+x25519-dalek  = { version = "2.0", features = ["static_secrets"] }
+zeroize       = { workspace = true }
+
+# The in-process mock server, for tests in this crate and in core.
+axum = { workspace = true, optional = true }
+tokio-mock = { package = "tokio", workspace = true, optional = true, features = ["net", "rt"] }
+
+[features]
+mock = ["dep:axum", "dep:tokio-mock", "sd-backup/test-support"]
+
+[dev-dependencies]
+sd-backup-cloud = { path = ".", features = ["mock"] }
+sd-backup       = { path = "../backup", features = ["test-support"] }
+tokio           = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
