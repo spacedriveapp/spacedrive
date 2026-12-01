@@ -5238,6 +5238,30 @@ names: string[];
  */
 patterns: string[] };
 
+export type ProtocolInput = { 
+/**
+ * The protocol major version the caller speaks. Absent means 1.
+ */
+protocol_version?: number | null };
+
+export type ProtocolOutput = { 
+/**
+ * The newest protocol major version the daemon speaks.
+ */
+protocol_version: number; 
+/**
+ * The oldest protocol major version the daemon still serves.
+ */
+min_supported: number; 
+/**
+ * The daemon's release version, for diagnostics only.
+ */
+daemon_version: string; 
+/**
+ * The binding ops this daemon serves, by feature name.
+ */
+features: string[] };
+
 /**
  * A catalog model, with what the user needs to decide on a download.
  */
@@ -8343,7 +8367,8 @@ export type LibraryAction =
 ;
 
 export type CoreQuery =
-     { type: 'cli.status'; input: CliStatusInput; output: CliInstallStatus }
+     { type: 'bindings.protocol'; input: ProtocolInput; output: ProtocolOutput }
+  |  { type: 'cli.status'; input: CliStatusInput; output: CliInstallStatus }
   |  { type: 'config.app.get'; input: GetAppConfigQueryInput; output: AppConfigOutput }
   |  { type: 'core.events.list'; input: ListEventsInput; output: ListEventsOutput }
   |  { type: 'core.index_status'; input: IndexStatusInput; output: IndexStatus }
@@ -8611,6 +8636,7 @@ export const WIRE_METHODS = {
   },
 
   coreQueries: {
+    'bindings.protocol': 'query:bindings.protocol',
     'cli.status': 'query:cli.status',
     'config.app.get': 'query:config.app.get',
     'core.events.list': 'query:core.events.list',

@@ -1,0 +1,63 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "properties": {
+    "id": {
+      "type": "string"
+    },
+    "library_id": {
+      "type": "string"
+    },
+    "name": {
+      "type": "string"
+    },
+    "revoked": {
+      "type": "boolean"
+    },
+    "roots": {
+      "items": {
+        "description": "An approved root.",
+        "properties": {
+          "allow_cloud": {
+            "type": "boolean"
+          },
+          "granted_at": {
+            "type": "string"
+          },
+          "max_mode": {
+            "description": "The most a root lets a client do.",
+            "enum": [
+              "read",
+              "read_write"
+            ],
+            "type": "string"
+          },
+          "path": {
+            "type": "string"
+          },
+          "source": {
+            "description": "`install` or `prompt`.",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "max_mode",
+          "allow_cloud",
+          "source",
+          "granted_at"
+        ],
+        "type": "object"
+      },
+      "type": "array"
+    }
+  },
+  "required": [
+    "id",
+    "name",
+    "library_id",
+    "revoked",
+    "roots"
+  ],
+  "title": "clients.whoami response",
+  "type": "object"
+}

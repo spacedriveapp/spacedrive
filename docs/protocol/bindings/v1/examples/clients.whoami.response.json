@@ -1,0 +1,15 @@
+{
+  "id": "01938f0e-7c1a-7b2e-9d41-5a6c2e8f0b13",
+  "name": "my-harness",
+  "library_id": "01938f0c-2b4d-7e61-8a90-3f5d1c7e9a24",
+  "revoked": false,
+  "roots": [
+    {
+      "path": "/srv/agents/worktrees",
+      "max_mode": "read_write",
+      "allow_cloud": false,
+      "source": "install",
+      "granted_at": "2026-11-30T09:12:44Z"
+    }
+  ]
+}
