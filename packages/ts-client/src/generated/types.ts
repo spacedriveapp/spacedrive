@@ -327,6 +327,10 @@ drive_id: string; device_id: string; root_version: number };
 
 export type BackupDevicesOutput = { 
 /**
+ * Drive key epochs this call added to the local keyring.
+ */
+imported_epochs: number; 
+/**
  * The version this device reads under, `None` while forked or before
  * anything verified.
  */

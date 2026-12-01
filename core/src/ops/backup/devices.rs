@@ -13,10 +13,14 @@
 //! Keys come from the process-wide provider in [`drives`], which holds test
 //! keys only until key custody is decided.
 
-use std::sync::Arc;
+use std::{
+	collections::HashMap,
+	sync::{Arc, LazyLock, Mutex},
+};
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use tracing::warn;
 use uuid::Uuid;
 
 use sd_backup::devices::{
@@ -43,7 +47,7 @@ use crate::{
 };
 
 struct Open {
-	devices: Devices,
+	devices: Arc<Devices>,
 	incarnation: Incarnation,
 	inbox: BucketAttachInbox<VolumeBucket>,
 }
@@ -64,15 +68,63 @@ async fn inbox_for(
 	))
 }
 
+/// Which drive a retained [`Devices`] reads, as this device is configured
+/// for it. A changed target, device id or incarnation is a different drive.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct DriveKey {
+	library: Uuid,
+	space: Uuid,
+	target: String,
+	device: String,
+	incarnation: u32,
+}
+
+/// One `Devices` per drive for the life of the daemon. The verified chain
+/// and head sightings live in it, so a fresh one per request would forget
+/// the version it last verified (and could not repair past a garbage head)
+/// and would never notice a fork whose other branch it had already seen.
+static RETAINED: LazyLock<Mutex<HashMap<DriveKey, Arc<Devices>>>> =
+	LazyLock::new(|| Mutex::new(HashMap::new()));
+
+fn retained(key: DriveKey, make: impl FnOnce() -> Devices) -> Arc<Devices> {
+	RETAINED
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.entry(key)
+		.or_insert_with(|| Arc::new(make()))
+		.clone()
+}
+
 async fn open(library: &Library, context: &CoreContext, space_id: Uuid) -> Result<Open, String> {
 	drives::refuse_unless_enabled(context)?;
 	let open = drives::open(library, context, space_id).await?;
 	let inbox = inbox_for(context, &open.config).await?;
+	let key = DriveKey {
+		library: library.id(),
+		space: space_id,
+		target: open.config.target.clone(),
+		device: open.config.device_id.clone(),
+		incarnation: open.config.incarnation,
+	};
 	Ok(Open {
-		devices: Devices::for_drive(&open.drive),
+		devices: retained(key, || Devices::for_drive(&open.drive)),
 		incarnation: Incarnation(open.config.incarnation),
 		inbox,
 	})
+}
+
+/// Brings this device's keyring up to every epoch the drive published for
+/// it, checked against the device list this daemon verified. Run it before
+/// a backup reads or writes, so a rotation reaches this device before it
+/// writes again under the old key. Returns how many epochs it added.
+pub async fn sync_keys(
+	library: &Library,
+	context: &CoreContext,
+	space_id: Uuid,
+) -> Result<usize, String> {
+	let open = open(library, context, space_id).await?;
+	open.devices.refresh().await.map_err(|e| e.to_string())?;
+	open.devices.import_keys().await.map_err(|e| e.to_string())
 }
 
 async fn library(
@@ -129,6 +181,8 @@ pub struct AttachRequestInfo {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct BackupDevicesOutput {
+	/// Drive key epochs this call added to the local keyring.
+	pub imported_epochs: u32,
 	/// The version this device reads under, `None` while forked or before
 	/// anything verified.
 	pub version: Option<u32>,
@@ -166,6 +220,15 @@ impl LibraryQuery for BackupDevicesQuery {
 			.map_err(QueryError::Internal)?;
 		let err = |e: DeviceError| QueryError::Internal(e.to_string());
 		let view = open.devices.refresh().await.map_err(err)?;
+		// A device that never runs a change still needs rotated epochs, and
+		// listing is where an idle device looks at the drive.
+		let imported_epochs = match open.devices.import_keys().await {
+			Ok(n) => n as u32,
+			Err(e) => {
+				warn!(space = %self.input.space_id, error = %e, "could not import published key epochs");
+				0
+			}
+		};
 		let drive = *open.devices.drive();
 		let incarnation = open.incarnation;
 		let current = view.current_list();
@@ -196,6 +259,7 @@ impl LibraryQuery for BackupDevicesQuery {
 			})
 			.collect();
 		Ok(BackupDevicesOutput {
+			imported_epochs,
 			version: current.map(|l| l.version.0),
 			forked: view.forked(),
 			head_valid: view.head_verdict == sd_backup::devices::chain::Verdict::Valid,
@@ -602,3 +666,58 @@ impl LibraryAction for BackupRepairAction {
 }
 
 crate::register_library_action!(BackupRepairAction, "backup.devices.repair");
+
+#[cfg(test)]
+mod tests {
+	use sd_backup::{
+		keys::MemKeyProvider,
+		store::{bucket::BucketStore, memory::MemBucket, BackupStore},
+	};
+	use sd_backup_format::ids::DriveId;
+
+	use super::*;
+
+	fn key(target: &str) -> DriveKey {
+		DriveKey {
+			library: Uuid::nil(),
+			space: Uuid::from_u128(7),
+			target: target.into(),
+			device: "a".into(),
+			incarnation: 1,
+		}
+	}
+
+	fn fresh() -> Devices {
+		let store: Arc<dyn BackupStore> =
+			Arc::new(BucketStore::new(Arc::new(MemBucket::new()), "t"));
+		Devices::new(
+			store,
+			Arc::new(MemKeyProvider::new()),
+			DriveId::from_bytes(*Uuid::now_v7().as_bytes()).unwrap(),
+			Incarnation(1),
+			DeviceId::new("a").unwrap(),
+		)
+	}
+
+	#[test]
+	fn a_drive_keeps_one_devices_across_requests() {
+		let first = retained(key("s3://b/one"), fresh);
+		let again = retained(key("s3://b/one"), || panic!("rebuilt a retained drive"));
+		assert!(Arc::ptr_eq(&first, &again));
+		let moved = retained(key("s3://b/two"), fresh);
+		assert!(!Arc::ptr_eq(&first, &moved));
+	}
+
+	#[test]
+	fn device_errors_map_to_input_or_internal() {
+		assert!(matches!(
+			internal(DeviceError::FingerprintMismatch),
+			ActionError::InvalidInput(_)
+		));
+		assert!(matches!(
+			internal(DeviceError::NotForked),
+			ActionError::InvalidInput(_)
+		));
+		assert!(matches!(device_id(""), Err(ActionError::InvalidInput(_))));
+	}
+}

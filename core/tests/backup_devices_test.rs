@@ -36,7 +36,7 @@ async fn live() -> Option<Live> {
 		if std::env::var_os("SD_REQUIRE_S3").is_some() {
 			panic!("SD_REQUIRE_S3 is set but {reason}");
 		}
-		eprintln!("skipping: {reason}");
+		tracing::warn!("skipping: {reason}");
 		return None;
 	};
 	let bucket = std::env::var("SD_TEST_S3_PLAIN_BUCKET")
