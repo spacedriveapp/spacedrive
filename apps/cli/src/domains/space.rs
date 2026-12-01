@@ -36,6 +36,9 @@ pub enum SpaceCmd {
 		/// Only the spaces in this source
 		#[arg(long)]
 		source: Option<Uuid>,
+		/// Also the spaces registered clients declared out of sight
+		#[arg(long)]
+		all: bool,
 	},
 	/// Show one space
 	Show { id: Uuid },
@@ -223,9 +226,14 @@ pub async fn run(ctx: &Context, cmd: SpaceCmd) -> Result<()> {
 			let out: SpaceCreateOutput = execute_action!(ctx, input);
 			print_output!(ctx, &out, |o: &SpaceCreateOutput| print_space(&o.space));
 		}
-		SpaceCmd::List { source } => {
-			let out: SpacesListQueryOutput =
-				execute_query!(ctx, SpacesListQueryInput { source_id: source });
+		SpaceCmd::List { source, all } => {
+			let out: SpacesListQueryOutput = execute_query!(
+				ctx,
+				SpacesListQueryInput {
+					source_id: source,
+					include_hidden: all,
+				}
+			);
 			print_output!(ctx, &out, |o: &SpacesListQueryOutput| {
 				if o.spaces.is_empty() {
 					println!("No spaces");
@@ -233,14 +241,21 @@ pub async fn run(ctx: &Context, cmd: SpaceCmd) -> Result<()> {
 				}
 				let mut table = Table::new();
 				table.load_preset(UTF8_BORDERS_ONLY);
-				table.set_header(vec!["ID", "Name", "Kind", "Content", "Path"]);
+				table.set_header(vec!["ID", "Name", "Kind", "Content", "Path", "Used by"]);
 				for space in &o.spaces {
+					let name = match space.visibility {
+						sd_core::domain::SpaceVisibility::Hidden => {
+							format!("{} (hidden)", space.name)
+						}
+						sd_core::domain::SpaceVisibility::Visible => space.name.clone(),
+					};
 					table.add_row(vec![
 						space.id.to_string(),
-						space.name.clone(),
+						name,
 						kind(space).to_string(),
 						if space.content_indexing { "on" } else { "off" }.to_string(),
 						location(space),
+						space.used_by.join(", "),
 					]);
 				}
 				println!("{table}");

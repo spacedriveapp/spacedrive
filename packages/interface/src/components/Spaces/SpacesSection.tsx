@@ -59,7 +59,10 @@ function SpaceItem({space, deviceSlug}: {space: Space; deviceSlug?: string}) {
 			href={href}
 			disabled={!href}
 			tone={href ? 'default' : 'muted'}
-			title={space.path ?? `${space.name} is not on this device`}
+			title={
+				(space.path ?? `${space.name} is not on this device`) +
+				(space.used_by?.length ? ` (used by ${space.used_by.join(', ')})` : '')
+			}
 			onSelect={select}
 			onContextMenu={(event) => menu.show(event)}
 		/>

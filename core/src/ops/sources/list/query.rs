@@ -17,6 +17,10 @@ use uuid::Uuid;
 pub struct ListSourcesInput {
 	/// Filter by data type
 	pub data_type: Option<String>,
+	/// Also the sources registered clients tracked out of the library's
+	/// views.
+	#[serde(default)]
+	pub include_hidden: bool,
 }
 
 /// Query to list all sources in the active library
@@ -28,7 +32,10 @@ pub struct ListSourcesQuery {
 impl ListSourcesQuery {
 	pub fn all() -> Self {
 		Self {
-			input: ListSourcesInput { data_type: None },
+			input: ListSourcesInput {
+				data_type: None,
+				include_hidden: false,
+			},
 		}
 	}
 }
@@ -109,11 +116,15 @@ impl LibraryQuery for ListSourcesQuery {
 			.map_err(|e| QueryError::Internal(format!("Failed to list sources: {e}")))?;
 
 		let mut sources: Vec<SourceInfo> = Vec::new();
+		let hidden = |row: &crate::infra::db::entities::source::Model| {
+			crate::ops::indexing::SourceConfig::from_json(&row.config).hidden
+		};
 		for row in rows.into_iter().filter(|row| {
 			self.input
 				.data_type
 				.as_ref()
 				.is_none_or(|filter| &row.data_type == filter)
+				&& (self.input.include_hidden || !hidden(row))
 		}) {
 			let mount = row
 				.volume_uuid
