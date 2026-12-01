@@ -17,9 +17,14 @@ use chrono::Utc;
 use helpers::*;
 use reqwest::{header, Method, StatusCode};
 use sd_core::{
-	infra::{action::LibraryAction, db::entities::agent_grant},
+	domain::addressing::SdPath,
+	infra::{
+		action::LibraryAction, api::Caller, daemon::rpc::execute_json_operation_with_context,
+		db::entities::agent_grant,
+	},
 	library::AddOverrides,
 	ops::{
+		clients::ClientIdentity,
 		grants::{
 			create::{CreateGrantAction, CreateGrantInput, CreateGrantOutput},
 			revoke::{RevokeGrantAction, RevokeGrantInput},
@@ -648,5 +653,242 @@ async fn agent_mcp_enforces_rate_session_and_lockout_limits() -> anyhow::Result<
 
 	tokio::time::sleep(Duration::from_millis(10)).await;
 	harness.shutdown().await?;
+	Ok(())
+}
+
+/// Names of a listing's entries or a search's hits, sorted.
+fn sorted(items: &Value, field: &str) -> Vec<String> {
+	let mut found = paths(items, field);
+	found.sort();
+	found
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn agent_tools_leave_out_hidden_spaces_below_the_grant() -> anyhow::Result<()> {
+	let harness = IndexingHarnessBuilder::new("agent_mcp_hidden")
+		.disable_watcher()
+		.build()
+		.await?;
+	let home = harness.create_test_dir("home").await?;
+	for (path, text) in [
+		("kestrel-home.md", "kestrel at home\n"),
+		("work/kestrel-plan.md", "kestrel plan\n"),
+		("work/mine/kestrel-draft.md", "kestrel draft\n"),
+		("work/mine/notes/kestrel-scratch.md", "kestrel scratch\n"),
+		("trees/a/kestrel-tree.md", "kestrel tree\n"),
+	] {
+		home.write_file(path, text).await?;
+	}
+	let root = std::fs::canonicalize(home.track().await?.root)?;
+
+	let call = |method: &'static str, payload: Value, client: Option<ClientIdentity>| {
+		let harness = &harness;
+		async move {
+			execute_json_operation_with_context(
+				method,
+				Some(harness.library.id()),
+				payload,
+				&harness.core.context,
+				Caller::Local,
+				client,
+			)
+			.await
+			.unwrap_or_else(|e| panic!("{method}: {e}"))
+		}
+	};
+	let register = |name: &'static str| {
+		let root = root.clone();
+		let harness = &harness;
+		async move {
+			let answer = call(
+				"action:clients.register.input",
+				json!({ "name": name, "preapprove": [root] }),
+				None,
+			)
+			.await;
+			ClientIdentity {
+				id: serde_json::from_value(answer["client"]["id"].clone()).unwrap(),
+				name: name.to_string(),
+				library_id: harness.library.id(),
+			}
+		}
+	};
+	let declare = |client: ClientIdentity, key: &'static str, folders: Vec<std::path::PathBuf>| {
+		let entries: Vec<Value> = folders
+			.iter()
+			.map(|path| json!({ "path": path, "mode": "read" }))
+			.collect();
+		call(
+			"action:bindings.declare.input",
+			json!({ "key": key, "entries": entries, "actor": "agent:test" }),
+			Some(client),
+		)
+	};
+	call(
+		"action:config.app.update.input",
+		json!({ "agent_bindings_enabled": true }),
+		None,
+	)
+	.await;
+
+	// One client declares a folder that will end up inside a space of
+	// yours, and a folder of its own. Then you make that space, and a
+	// second client declares the folder holding it, which gets one hidden
+	// space of its own around yours.
+	let other = register("other").await;
+	declare(
+		other,
+		"scratch",
+		vec![root.join("work/mine/notes"), root.join("trees/a")],
+	)
+	.await;
+	call(
+		"action:spaces.create.input",
+		json!({ "kind": "folder", "path": root.join("work/mine") }),
+		None,
+	)
+	.await;
+	let outer = register("outer").await;
+	let declared = declare(outer, "work", vec![root.join("work")]).await;
+	assert_eq!(declared["entries"][0]["reused_space"], false, "{declared}");
+	let spaces = call(
+		"query:spaces.list",
+		json!({ "source_id": null, "include_hidden": true }),
+		None,
+	)
+	.await;
+	let visibility = |path: &str| {
+		spaces["spaces"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.find(|space| space["path"] == json!(root.join(path)))
+			.map(|space| space["visibility"].as_str().unwrap().to_string())
+			.unwrap_or_else(|| panic!("no space at {path}: {spaces}"))
+	};
+	assert_eq!(visibility("work"), "hidden");
+	assert_eq!(visibility("work/mine"), "visible");
+	assert_eq!(visibility("work/mine/notes"), "hidden");
+	assert_eq!(visibility("trees/a"), "hidden");
+
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+	let bound = agent_mcp::serve(harness.core.context.clone(), listener, Limits::default())?;
+	let url = format!("http://{bound}/mcp");
+	let wide = grant(&harness, &root).await?;
+	let mut client = Client::new(&url, &wide.token);
+	assert_eq!(client.initialize().await.status, StatusCode::OK);
+	client
+		.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+		.await;
+
+	// The text index holds every file; the grant's searches find only those
+	// outside hidden spaces, or inside a space of yours within one.
+	let visible = vec!["kestrel-home.md", "work/mine/kestrel-draft.md"];
+	let deadline = tokio::time::Instant::now() + Duration::from_secs(60);
+	loop {
+		let found = client
+			.ok("search_content", json!({ "query": "kestrel" }))
+			.await;
+		if found["pending_files"] == json!(0) && sorted(&found, "results") == visible {
+			break;
+		}
+		assert!(
+			tokio::time::Instant::now() < deadline,
+			"the grant's search never settled on {visible:?}: {found}"
+		);
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
+	// Hidden files are left out of the store query, not dropped from a page,
+	// so a page as large as the visible set is full and has no next page.
+	let page = client
+		.ok(
+			"search_content",
+			json!({ "query": "kestrel", "max_results": 2 }),
+		)
+		.await;
+	assert_eq!(sorted(&page, "results"), visible, "{page}");
+	assert_eq!(page["next_cursor"], Value::Null, "{page}");
+
+	let searched = client.ok("search", json!({ "query": "kestrel" })).await;
+	assert_eq!(sorted(&searched, "results"), visible, "{searched}");
+	let globbed = client.ok("glob", json!({ "pattern": "**/*.md" })).await;
+	assert_eq!(sorted(&globbed, "matches"), visible, "{globbed}");
+	let grepped = client.ok("grep", json!({ "pattern": "kestrel" })).await;
+	assert_eq!(sorted(&grepped, "matches"), visible, "{grepped}");
+
+	// A listing skips a folder that holds only hidden spaces, and keeps one
+	// that leads to a space of yours.
+	let listing = client.ok("list_dir", json!({ "path": "" })).await;
+	assert_eq!(
+		sorted(&listing, "entries"),
+		["kestrel-home.md", "trees", "work"]
+	);
+	let listing = client.ok("list_dir", json!({ "path": "trees" })).await;
+	assert!(paths(&listing, "entries").is_empty(), "{listing}");
+	assert_eq!(listing["total"], 0, "{listing}");
+
+	// Naming a folder inside a hidden space asks for it, and only spaces
+	// below that folder are left out.
+	let listing = client.ok("list_dir", json!({ "path": "work" })).await;
+	assert_eq!(
+		sorted(&listing, "entries"),
+		["work/kestrel-plan.md", "work/mine"]
+	);
+	let inside = vec!["work/kestrel-plan.md", "work/mine/kestrel-draft.md"];
+	let found = client
+		.ok(
+			"search_content",
+			json!({ "query": "kestrel", "path": "work" }),
+		)
+		.await;
+	assert_eq!(sorted(&found, "results"), inside, "{found}");
+	let grepped = client
+		.ok("grep", json!({ "pattern": "kestrel", "path": "work" }))
+		.await;
+	assert_eq!(sorted(&grepped, "matches"), inside, "{grepped}");
+	let globbed = client
+		.ok("glob", json!({ "pattern": "**/*.md", "path": "work" }))
+		.await;
+	assert_eq!(sorted(&globbed, "matches"), inside, "{globbed}");
+	let found = client
+		.ok(
+			"search_content",
+			json!({ "query": "kestrel", "path": "work/mine/notes" }),
+		)
+		.await;
+	assert_eq!(
+		paths(&found, "results"),
+		["work/mine/notes/kestrel-scratch.md"]
+	);
+	let read = client
+		.ok("read", json!({ "path": "trees/a/kestrel-tree.md" }))
+		.await;
+	assert!(read.to_string().contains("kestrel tree"), "{read}");
+
+	// The owner's own search is unchanged.
+	let mine = call(
+		"query:search.content",
+		json!({ "scope": SdPath::local(&root), "query": "kestrel" }),
+		None,
+	)
+	.await;
+	assert_eq!(mine["hits"].as_array().unwrap().len(), 5, "{mine}");
+
+	// A grant lent the declared folder itself searches it, less the other
+	// client's hidden space inside your space there.
+	let lent = grant(&harness, &root.join("work")).await?;
+	let mut client = Client::new(&url, &lent.token);
+	assert_eq!(client.initialize().await.status, StatusCode::OK);
+	client
+		.send(json!({ "jsonrpc": "2.0", "method": "notifications/initialized" }))
+		.await;
+	let found = client
+		.ok("search_content", json!({ "query": "kestrel" }))
+		.await;
+	assert_eq!(
+		sorted(&found, "results"),
+		["kestrel-plan.md", "mine/kestrel-draft.md"],
+		"{found}"
+	);
 	Ok(())
 }

@@ -18,13 +18,17 @@
 //! ## Example
 //! ```rust,no_run
 //! use std::{path::Path, sync::atomic::AtomicBool};
-//! use sd_core::ops::search::grep::{scan, GrepOptions};
+//! use sd_core::ops::{
+//! 	search::grep::{scan, GrepOptions},
+//! 	spaces::hidden::LeftOut,
+//! };
 //!
 //! let options = GrepOptions::new("fn main");
 //! let page = scan::grep(
 //! 	Path::new("/home/me/code"),
 //! 	Path::new("src"),
 //! 	&options,
+//! 	&LeftOut::default(),
 //! 	&AtomicBool::new(false),
 //! )?;
 //! for m in &page.matches {
