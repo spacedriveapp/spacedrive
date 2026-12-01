@@ -84,6 +84,12 @@ impl ListView {
 	}
 }
 
+/// One device's view of a drive's device list.
+///
+/// A refresh fetches without holding the state lock and replaces the state
+/// when it finishes, so callers sharing one `Devices` run their operations
+/// one at a time. Two overlapping refreshes would keep only the later one's
+/// sightings.
 pub struct Devices {
 	pub(super) store: Arc<dyn BackupStore>,
 	pub(super) keys: Arc<dyn KeyProvider>,

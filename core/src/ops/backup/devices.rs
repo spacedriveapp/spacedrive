@@ -20,6 +20,7 @@ use std::{
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
+use tokio::sync::{Mutex as OpMutex, OwnedMutexGuard};
 use tracing::warn;
 use uuid::Uuid;
 
@@ -47,7 +48,7 @@ use crate::{
 };
 
 struct Open {
-	devices: Arc<Devices>,
+	devices: OwnedMutexGuard<Devices>,
 	incarnation: Incarnation,
 	inbox: BucketAttachInbox<VolumeBucket>,
 }
@@ -83,15 +84,18 @@ struct DriveKey {
 /// and head sightings live in it, so a fresh one per request would forget
 /// the version it last verified (and could not repair past a garbage head)
 /// and would never notice a fork whose other branch it had already seen.
-static RETAINED: LazyLock<Mutex<HashMap<DriveKey, Arc<Devices>>>> =
+/// Each operation holds the drive's lock until it finishes, because a
+/// refresh replaces the retained state when it completes and two at once
+/// would drop whichever sightings the other made.
+static RETAINED: LazyLock<Mutex<HashMap<DriveKey, Arc<OpMutex<Devices>>>>> =
 	LazyLock::new(|| Mutex::new(HashMap::new()));
 
-fn retained(key: DriveKey, make: impl FnOnce() -> Devices) -> Arc<Devices> {
+fn retained(key: DriveKey, make: impl FnOnce() -> Devices) -> Arc<OpMutex<Devices>> {
 	RETAINED
 		.lock()
 		.unwrap_or_else(|e| e.into_inner())
 		.entry(key)
-		.or_insert_with(|| Arc::new(make()))
+		.or_insert_with(|| Arc::new(OpMutex::new(make())))
 		.clone()
 }
 
@@ -107,7 +111,9 @@ async fn open(library: &Library, context: &CoreContext, space_id: Uuid) -> Resul
 		incarnation: open.config.incarnation,
 	};
 	Ok(Open {
-		devices: retained(key, || Devices::for_drive(&open.drive)),
+		devices: retained(key, || Devices::for_drive(&open.drive))
+			.lock_owned()
+			.await,
 		incarnation: Incarnation(open.config.incarnation),
 		inbox,
 	})
@@ -706,6 +712,17 @@ mod tests {
 		assert!(Arc::ptr_eq(&first, &again));
 		let moved = retained(key("s3://b/two"), fresh);
 		assert!(!Arc::ptr_eq(&first, &moved));
+	}
+
+	#[tokio::test]
+	async fn operations_on_one_drive_run_one_at_a_time() {
+		let held = retained(key("s3://b/serial"), fresh).lock_owned().await;
+		let other = retained(key("s3://b/serial"), fresh);
+		assert!(other.try_lock().is_err());
+		let elsewhere = retained(key("s3://b/other"), fresh);
+		assert!(elsewhere.try_lock().is_ok());
+		drop(held);
+		assert!(other.try_lock().is_ok());
 	}
 
 	#[test]
