@@ -129,7 +129,6 @@ pub struct Account {
 	id: String,
 	keys: DeviceKeys,
 	state: Mutex<State>,
-	index_lock: AsyncMutex<()>,
 	refresh_lock: AsyncMutex<()>,
 }
 
@@ -191,7 +190,6 @@ impl Account {
 				removed,
 				..State::default()
 			}),
-			index_lock: AsyncMutex::new(()),
 			refresh_lock: AsyncMutex::new(()),
 		}))
 	}
@@ -246,7 +244,7 @@ impl Account {
 		&self,
 		f: impl FnOnce(&mut AccountIndex) -> R,
 	) -> Result<R> {
-		let _guard = self.index_lock.lock().await;
+		let _guard = crate::secrets::INDEX_LOCK.lock().await;
 		let mut index = Index::load(self.secrets.as_ref()).await?;
 		let r = f(index.accounts.entry(self.id.clone()).or_default());
 		index.save(self.secrets.as_ref()).await?;
@@ -611,7 +609,9 @@ impl Account {
 		let Ok(drive) = DriveId::parse(drive_id) else {
 			return Some(RiskReason::ListUnverified);
 		};
-		let idx = self.index().await.ok()?;
+		let Ok(idx) = self.index().await else {
+			return Some(RiskReason::Unreachable);
+		};
 		let mut retired = BTreeSet::new();
 		for (old, r) in &idx.retired {
 			if r.drives.contains_key(drive_id) {
@@ -664,7 +664,9 @@ impl Account {
 			.await
 			.and_then(|r| r.parse())
 			.ok();
-		let newest = held.ring.current().map(|(e, _)| e)?;
+		let Some(newest) = held.ring.current().map(|(e, _)| e) else {
+			return Some(RiskReason::ListUnverified);
+		};
 		assess(&RiskInputs {
 			incarnation: held.incarnation,
 			state,
@@ -868,7 +870,7 @@ impl Account {
 			self.secrets.delete(&name).await?;
 		}
 		{
-			let _guard = self.index_lock.lock().await;
+			let _guard = crate::secrets::INDEX_LOCK.lock().await;
 			let mut index = Index::load(self.secrets.as_ref()).await?;
 			index.accounts.remove(&self.id);
 			index.save(self.secrets.as_ref()).await?;
@@ -1357,7 +1359,6 @@ impl SignIn {
 				pending_refresh: BTreeMap::from([(org.clone(), token.refresh_token.clone())]),
 				removed: BTreeSet::new(),
 			}),
-			index_lock: AsyncMutex::new(()),
 			refresh_lock: AsyncMutex::new(()),
 		});
 		account.adopt(&org, &token.device_id).await?;

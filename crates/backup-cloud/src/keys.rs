@@ -111,10 +111,24 @@ impl Account {
 			}
 			_ => new_format_id(),
 		};
+		let entry = DriveEntry {
+			org: org.to_string(),
+			resource_id: resource.to_string(),
+			incarnation,
+			name: name.to_string(),
+		};
+		let me = self.device_in(org).await?;
 		for _ in 0..3 {
+			// Recorded before the request goes out, so a lost answer leaves a
+			// pending request this device can still find and finish.
 			self.secrets()
 				.set(&fid_name, own.as_str().as_bytes())
 				.await?;
+			let e = entry.clone();
+			self.update_index(|a| {
+				a.pending.insert(drive.to_string(), e);
+			})
+			.await?;
 			let body = wire::KeyRequestCreate {
 				format_device_id: own.as_str().to_string(),
 			};
@@ -124,20 +138,16 @@ impl Account {
 				.await
 				.and_then(|r| r.parse::<wire::KeyRequest>())
 			{
-				Ok(request) => {
-					let entry = DriveEntry {
-						org: org.to_string(),
-						resource_id: resource.to_string(),
-						incarnation,
-						name: name.to_string(),
-					};
-					self.update_index(|a| {
-						a.pending.insert(drive.to_string(), entry);
-					})
-					.await?;
-					return Ok(request);
-				}
+				Ok(request) => return Ok(request),
 				Err(e) if e.code() == Some("device_id_taken") => own = new_format_id(),
+				Err(e) if e.code() == Some("conflict") => {
+					return self
+						.key_requests(&entry, Some("pending"))
+						.await?
+						.into_iter()
+						.find(|r| r.device_id == me && r.format_device_id == own.as_str())
+						.ok_or(e);
+				}
 				Err(e) => return Err(e),
 			}
 		}

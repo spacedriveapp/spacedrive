@@ -11,12 +11,18 @@
 //! find what they delete without listing the store.
 
 use std::collections::{BTreeMap, BTreeSet};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use zeroize::Zeroizing;
+
+/// Serializes every read-modify-write of the index in this process. The
+/// index holds every account, so a per-account lock would let two accounts
+/// overwrite each other's updates.
+pub static INDEX_LOCK: LazyLock<tokio::sync::Mutex<()>> =
+	LazyLock::new(|| tokio::sync::Mutex::new(()));
 
 #[derive(Debug, Error)]
 pub enum SecretError {

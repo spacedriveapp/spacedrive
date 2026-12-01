@@ -421,8 +421,8 @@ async fn an_old_record_revoked_by_an_admin_keeps_its_keyring() {
 	assert!(a2.index().await.unwrap().retired[&old].revoked);
 }
 
-/// Blocker B1 (contract rev 10.1): a revoke in one org must not cost the
-/// keys this machine holds for drives in another org.
+/// A revoke in one org must not cost the keys this machine holds for drives
+/// in another org.
 #[tokio::test]
 async fn a_revoke_in_one_org_keeps_drives_in_another() {
 	let w = world().await;
@@ -696,4 +696,68 @@ async fn the_broker_caps_lifetime_and_renews_after_half_life() {
 		NoBroker.mint(req(60)).await,
 		Err(CredentialError::Unavailable)
 	));
+}
+
+#[tokio::test]
+async fn interrupted_creates_and_key_requests_resume() {
+	let w = world().await;
+	let drive = drive_id(30);
+	let sa = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &sa, &w.org).await;
+	w.mock.inject(
+		"heads/device-list",
+		Fault {
+			status: 503,
+			code: "unavailable".into(),
+			retry_after: None,
+		},
+		6,
+	);
+	assert!(a.create_drive(&w.org, drive, "Photos").await.is_err());
+	let res = a.create_drive(&w.org, drive, "Photos").await.unwrap();
+	assert_eq!(res.incarnation, Some(1));
+
+	let sb = Arc::new(MemSecretStore::default());
+	let b = sign_in(&w, &sb, &w.org).await;
+	let first = b
+		.request_keys(&w.org, &res.id, &drive.to_string(), "Photos")
+		.await
+		.unwrap();
+	let again = b
+		.request_keys(&w.org, &res.id, &drive.to_string(), "Photos")
+		.await
+		.unwrap();
+	assert_eq!(first.id, again.id);
+	assert_eq!(first.format_device_id, again.format_device_id);
+	a.approve_key_request(&drive.to_string(), &first.id, &b.fingerprint().to_string())
+		.await
+		.unwrap();
+	b.finish_attach(&drive.to_string(), &a.fingerprint().to_string())
+		.await
+		.unwrap();
+}
+
+#[tokio::test]
+async fn revoking_one_audience_keeps_another_renewable() {
+	let w = world().await;
+	let drive = drive_id(31);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	a.create_drive(&w.org, drive, "Work").await.unwrap();
+	let broker = CloudBroker::new(a.clone());
+	let x = sd_backup_cloud::drives::new_format_id();
+	let y = sd_backup_cloud::drives::new_format_id();
+	let mint = |aud: sd_backup_format::ids::DeviceId| CredentialRequest {
+		drive,
+		audience: aud,
+		audience_key: a.signing_public_key(),
+		access: Access::Read,
+		epoch: 0,
+		ttl: Duration::from_secs(600),
+	};
+	broker.mint(mint(x.clone())).await.unwrap();
+	let cy = broker.mint(mint(y)).await.unwrap();
+	broker.revoke(drive, &x).await.unwrap();
+	w.clock.advance(301);
+	broker.renew(&cy.id).await.unwrap();
 }

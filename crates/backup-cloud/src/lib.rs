@@ -25,7 +25,7 @@
 //! # async fn run() -> Result<(), sd_backup_cloud::CloudError> {
 //! let config = CloudConfig::new("http://127.0.0.1:9000".parse().unwrap(), "2.0.0");
 //! let mut grant = Account::start_sign_in(config, Arc::new(MemSecretStore::default()), "Laptop", "linux").await?;
-//! println!("enter {} at {}", grant.user_code(), grant.verification_uri());
+//! tracing::info!(code = grant.user_code(), url = grant.verification_uri(), "approve this device");
 //! let account = grant.finish().await?;
 //! # Ok(())
 //! # }

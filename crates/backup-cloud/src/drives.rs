@@ -123,10 +123,14 @@ impl Account {
 	) -> Result<wire::DriveResource> {
 		let drive_text = drive.to_string();
 		let idx = self.index().await?;
-		if idx.drives.contains_key(&drive_text) {
-			return Err(CloudError::Refused(
-				"this device already holds this drive".into(),
-			));
+		if let Some(entry) = idx.drives.get(&drive_text) {
+			// A create whose first device list did not commit finishes here.
+			let held = self.held(&drive_text).await?.ok_or_else(|| {
+				CloudError::Refused("this device already holds this drive".into())
+			})?;
+			self.first_device_list(entry, drive, &held.own, &held.ring)
+				.await?;
+			return self.get_drive(&entry.org, &entry.resource_id).await;
 		}
 		if idx.detached.contains(&drive_text)
 			|| idx

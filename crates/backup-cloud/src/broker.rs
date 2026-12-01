@@ -116,6 +116,7 @@ impl StorageCredentialBroker for NoBroker {
 }
 
 struct Issued {
+	audience: String,
 	org: String,
 	resource: String,
 	drive: DriveId,
@@ -154,6 +155,7 @@ impl CloudBroker {
 
 	fn record(
 		&self,
+		audience: String,
 		org: String,
 		resource: String,
 		drive: DriveId,
@@ -164,6 +166,7 @@ impl CloudBroker {
 		self.issued.lock().expect("issued").insert(
 			id.clone(),
 			Issued {
+				audience,
 				org,
 				resource,
 				drive,
@@ -211,18 +214,29 @@ impl StorageCredentialBroker for CloudBroker {
 			.await
 			.and_then(|r| r.parse())
 			.map_err(Self::map)?;
-		Ok(self.record(org, resource, req.drive, resp))
+		Ok(self.record(
+			req.audience.as_str().to_string(),
+			org,
+			resource,
+			req.drive,
+			resp,
+		))
 	}
 
 	async fn renew(&self, credential: &CredentialId) -> Result<StorageCredential, CredentialError> {
-		let (org, resource, drive) = {
+		let (audience, org, resource, drive) = {
 			let issued = self.issued.lock().expect("issued");
 			let i = issued.get(credential).ok_or(CredentialError::Unknown)?;
 			let now = self.account.http().clock().now();
 			if now < i.issued_at + (i.expires_at.saturating_sub(i.issued_at)) / 2 {
 				return Err(CredentialError::TooEarly);
 			}
-			(i.org.clone(), i.resource.clone(), i.drive)
+			(
+				i.audience.clone(),
+				i.org.clone(),
+				i.resource.clone(),
+				i.drive,
+			)
 		};
 		let key = self.account.signing_key();
 		let resp: wire::CredentialResponse = self
@@ -242,7 +256,7 @@ impl StorageCredentialBroker for CloudBroker {
 			.and_then(|r| r.parse())
 			.map_err(Self::map)?;
 		self.issued.lock().expect("issued").remove(credential);
-		Ok(self.record(org, resource, drive, resp))
+		Ok(self.record(audience, org, resource, drive, resp))
 	}
 
 	async fn revoke(&self, drive: DriveId, audience: &DeviceId) -> Result<(), CredentialError> {
@@ -263,7 +277,7 @@ impl StorageCredentialBroker for CloudBroker {
 		self.issued
 			.lock()
 			.expect("issued")
-			.retain(|_, i| i.drive != drive);
+			.retain(|_, i| i.drive != drive || i.audience != audience.as_str());
 		Ok(())
 	}
 }
