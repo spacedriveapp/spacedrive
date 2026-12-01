@@ -32,6 +32,8 @@
 #[cfg(feature = "nfs")]
 mod front;
 #[cfg(feature = "nfs")]
+mod litter;
+#[cfg(feature = "nfs")]
 pub mod server;
 
 use std::collections::HashMap;

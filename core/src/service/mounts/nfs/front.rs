@@ -549,9 +549,10 @@ impl DataCall {
 					}
 					None => out.extend_from_slice(&0u32.to_be_bytes()),
 				}
-				out.extend_from_slice(&adapter.serverid());
+				out.extend_from_slice(&adapter.write_verifier());
 			}
 			Err(status) => {
+				debug!(?status, "NFS WRITE or COMMIT refused");
 				out.extend_from_slice(&(status as u32).to_be_bytes());
 				out.extend_from_slice(&0u32.to_be_bytes());
 				out.extend_from_slice(&0u32.to_be_bytes());

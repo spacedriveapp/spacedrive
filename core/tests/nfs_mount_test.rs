@@ -25,7 +25,7 @@ use std::io::{Read, Write};
 use std::net::TcpStream;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -1237,4 +1237,216 @@ mod kernel {
 		);
 		Ok(())
 	}
+}
+
+/// [`MemFs`] taking writes, with a count of written bytes it dropped that a
+/// test sets, the way a mount client counts sends the node refused.
+struct WritableMemFs {
+	inner: MemFs,
+	lost: AtomicU64,
+}
+
+#[async_trait]
+impl MountFs for WritableMemFs {
+	async fn stat(&self, path: &Path) -> Result<NodeAttr, MountError> {
+		self.inner.stat(path).await
+	}
+
+	async fn list(&self, path: &Path) -> Result<Vec<DirEntry>, MountError> {
+		self.inner.list(path).await
+	}
+
+	async fn open(&self, path: &Path) -> Result<OpenedFile, MountError> {
+		self.inner.open(path).await
+	}
+
+	fn writable(&self) -> bool {
+		true
+	}
+
+	fn staging_lost(&self) -> u64 {
+		self.lost.load(Ordering::SeqCst)
+	}
+
+	async fn create(&self, path: &Path) -> Result<NodeAttr, MountError> {
+		self.inner
+			.files
+			.lock()
+			.unwrap()
+			.insert(path.to_path_buf(), (Bytes::new(), SystemTime::now()));
+		self.inner.stat(path).await
+	}
+
+	async fn write(&self, path: &Path, offset: u64, data: &[u8]) -> Result<NodeAttr, MountError> {
+		{
+			let mut files = self.inner.files.lock().unwrap();
+			let (bytes, modified) = files.get_mut(path).ok_or(MountError::NotFound)?;
+			let mut grown = bytes.to_vec();
+			let end = offset as usize + data.len();
+			if grown.len() < end {
+				grown.resize(end, 0);
+			}
+			grown[offset as usize..end].copy_from_slice(data);
+			*bytes = Bytes::from(grown);
+			*modified = SystemTime::now();
+		}
+		self.inner.stat(path).await
+	}
+}
+
+/// WRITE and COMMIT replies carry a verifier that holds while nothing
+/// written is lost, changes once the backend drops written bytes, and
+/// differs between servers, so a client resends what it has not seen
+/// committed. Finder's litter answers through the same calls without ever
+/// reaching the backend.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn the_write_verifier_changes_when_written_bytes_are_lost() {
+	let fs = Arc::new(WritableMemFs {
+		inner: MemFs::new(&[
+			("docs/notes.md", Bytes::from_static(b"notes")),
+			("docs/._kept", Bytes::from_static(b"node attributes")),
+		]),
+		lost: AtomicU64::new(0),
+	});
+	let nfs = server::serve(fs.clone()).await.unwrap();
+	let other = server::serve(fs.clone()).await.unwrap();
+	let mount_and_write = |addr, export: String| {
+		let stream = TcpStream::connect(addr).unwrap();
+		stream
+			.set_read_timeout(Some(Duration::from_secs(10)))
+			.unwrap();
+		let mut client = RpcClient { stream, xid: 0 };
+		let mut args = Vec::new();
+		put_opaque(&mut args, export.as_bytes());
+		let mut reply = client.call(MOUNT_PROGRAM, 1, &args);
+		assert_eq!(reply.u32(), 0, "MNT3_OK");
+		let root = reply.opaque();
+		let mut handle = root;
+		for name in [&b"docs"[..], b"notes.md"] {
+			let mut args = Vec::new();
+			put_opaque(&mut args, &handle);
+			put_opaque(&mut args, name);
+			let mut reply = client.call(NFS_PROGRAM, 3, &args);
+			assert_eq!(reply.u32(), 0, "LOOKUP");
+			handle = reply.opaque();
+		}
+		(client, handle)
+	};
+	// WRITE3args: handle, offset, count, stable_how UNSTABLE, data.
+	let write = |client: &mut RpcClient, handle: &[u8], data: &[u8]| {
+		let mut args = Vec::new();
+		put_opaque(&mut args, handle);
+		put_u64(&mut args, 0);
+		put_u32(&mut args, data.len() as u32);
+		put_u32(&mut args, 0);
+		put_opaque(&mut args, data);
+		let mut reply = client.call(NFS_PROGRAM, 7, &args);
+		assert_eq!(reply.u32(), 0, "WRITE");
+		assert_eq!(reply.u32(), 0, "no pre-op attributes");
+		reply.post_op_attr();
+		assert_eq!(reply.u32() as usize, data.len());
+		assert_eq!(reply.u32(), 0, "acknowledged as UNSTABLE");
+		reply.u64()
+	};
+	let commit = |client: &mut RpcClient, handle: &[u8]| {
+		let mut args = Vec::new();
+		put_opaque(&mut args, handle);
+		put_u64(&mut args, 0);
+		put_u32(&mut args, 0);
+		let mut reply = client.call(NFS_PROGRAM, 21, &args);
+		assert_eq!(reply.u32(), 0, "COMMIT");
+		assert_eq!(reply.u32(), 0, "no pre-op attributes");
+		reply.post_op_attr();
+		reply.u64()
+	};
+
+	let (addr, export) = (nfs.addr(), nfs.export_path().to_string());
+	let (other_addr, other_export) = (other.addr(), other.export_path().to_string());
+	let lost = fs.clone();
+	tokio::task::spawn_blocking(move || {
+		let (mut client, notes) = mount_and_write(addr, export);
+		let written = write(&mut client, &notes, b"first");
+		assert_eq!(commit(&mut client, &notes), written, "nothing was lost");
+		assert_eq!(write(&mut client, &notes, b"again"), written);
+
+		lost.lost.fetch_add(1, Ordering::SeqCst);
+		let rotated = commit(&mut client, &notes);
+		assert_ne!(
+			rotated, written,
+			"a COMMIT after a loss answers a new verifier"
+		);
+		assert_eq!(write(&mut client, &notes, b"resent"), rotated);
+		assert_eq!(commit(&mut client, &notes), rotated);
+
+		let (mut client, notes) = mount_and_write(other_addr, other_export);
+		assert_ne!(
+			write(&mut client, &notes, b"elsewhere"),
+			rotated,
+			"each server starts from its own verifier"
+		);
+	})
+	.await
+	.unwrap();
+
+	// Litter goes to the adapter's own store, not the backend.
+	let adapter = NfsAdapter::new(fs.clone());
+	let docs = walk(&adapter, "docs").await.unwrap();
+	let (litter, _) = adapter
+		.create(docs, &b".DS_Store".as_slice().into(), sattr3::default())
+		.await
+		.unwrap();
+	adapter.write(litter, 0, b"view state").await.unwrap();
+	assert!(fs.inner.file(Path::new("docs/.DS_Store")).is_none());
+	assert_eq!(adapter.read(litter, 0, 64).await.unwrap().0, b"view state");
+	assert_eq!(
+		walk(&adapter, "docs/.DS_Store").await.unwrap(),
+		litter,
+		"a lookup finds it"
+	);
+	let listed = adapter.readdir(docs, 0, 16).await.unwrap();
+	let names: Vec<&[u8]> = listed.entries.iter().map(|entry| &entry.name[..]).collect();
+	assert_eq!(names, [&b".DS_Store"[..], b"._kept", b"notes.md"]);
+	// A litter name the node has stays the node's: no local file is made
+	// for it and none is moved over it.
+	assert!(matches!(
+		adapter
+			.create_exclusive(docs, &b"._kept".as_slice().into())
+			.await,
+		Err(nfsstat3::NFS3ERR_EXIST)
+	));
+	assert!(matches!(
+		adapter
+			.rename(
+				docs,
+				&b".DS_Store".as_slice().into(),
+				docs,
+				&b"._kept".as_slice().into()
+			)
+			.await,
+		Err(nfsstat3::NFS3ERR_XDEV)
+	));
+	let kept = walk(&adapter, "docs/._kept").await.unwrap();
+	assert_eq!(
+		adapter.read(kept, 0, 64).await.unwrap().0,
+		b"node attributes"
+	);
+	assert!(matches!(
+		adapter
+			.rename(
+				docs,
+				&b".DS_Store".as_slice().into(),
+				docs,
+				&b"view.md".as_slice().into()
+			)
+			.await,
+		Err(nfsstat3::NFS3ERR_XDEV)
+	));
+	adapter
+		.remove(docs, &b".DS_Store".as_slice().into())
+		.await
+		.unwrap();
+	assert!(matches!(
+		walk(&adapter, "docs/.DS_Store").await,
+		Err(nfsstat3::NFS3ERR_NOENT)
+	));
 }

@@ -224,6 +224,14 @@ pub trait MountFs: Send + Sync + 'static {
 		false
 	}
 
+	/// How many times this backend has dropped written bytes before they
+	/// were durable, such as a send the store refused for good. A frontend
+	/// that acknowledged those bytes as pending, as an NFS UNSTABLE write
+	/// does, compares counts to learn its promise no longer holds.
+	fn staging_lost(&self) -> u64 {
+		0
+	}
+
 	/// Create an empty file at `path` and open it for writing.
 	async fn create(&self, _path: &Path) -> Result<NodeAttr, MountError> {
 		Err(MountError::ReadOnly)
