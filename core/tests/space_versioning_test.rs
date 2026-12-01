@@ -819,20 +819,26 @@ async fn a_space_round_trips_through_an_sdspace_file() -> anyhow::Result<()> {
 			.await?;
 		pool.close().await;
 	}
-	let spaces_before = SpacesListQuery::from_input(SpacesListQueryInput { source_id: None })
-		.expect("input")
-		.execute(harness.core.context.clone(), session(&harness))
-		.await?
-		.spaces
-		.len();
+	let spaces_before = SpacesListQuery::from_input(SpacesListQueryInput {
+		source_id: None,
+		include_hidden: false,
+	})
+	.expect("input")
+	.execute(harness.core.context.clone(), session(&harness))
+	.await?
+	.spaces
+	.len();
 	assert!(import(damaged, out.path().join("damaged")).await.is_err());
 	assert!(!out.path().join("damaged").exists());
-	let spaces_after = SpacesListQuery::from_input(SpacesListQueryInput { source_id: None })
-		.expect("input")
-		.execute(harness.core.context.clone(), session(&harness))
-		.await?
-		.spaces
-		.len();
+	let spaces_after = SpacesListQuery::from_input(SpacesListQueryInput {
+		source_id: None,
+		include_hidden: false,
+	})
+	.expect("input")
+	.execute(harness.core.context.clone(), session(&harness))
+	.await?
+	.spaces
+	.len();
 	assert_eq!(spaces_after, spaces_before, "no space is left behind");
 
 	// A file that passes the check but fails once the space exists, here an
@@ -848,7 +854,10 @@ async fn a_space_round_trips_through_an_sdspace_file() -> anyhow::Result<()> {
 	}
 	let sources = || async {
 		sd_core::ops::sources::list::query::ListSourcesQuery::from_input(
-			sd_core::ops::sources::list::query::ListSourcesInput { data_type: None },
+			sd_core::ops::sources::list::query::ListSourcesInput {
+				data_type: None,
+				include_hidden: false,
+			},
 		)
 		.expect("input")
 		.execute(harness.core.context.clone(), session(&harness))
@@ -990,12 +999,15 @@ async fn a_space_round_trips_through_an_sdspace_file() -> anyhow::Result<()> {
 	.map_err(anyhow::Error::msg)?
 	.execute(harness.library.clone(), harness.core.context.clone())
 	.await?;
-	let spaces_after = SpacesListQuery::from_input(SpacesListQueryInput { source_id: None })
-		.expect("input")
-		.execute(harness.core.context.clone(), session(&harness))
-		.await?
-		.spaces
-		.len();
+	let spaces_after = SpacesListQuery::from_input(SpacesListQueryInput {
+		source_id: None,
+		include_hidden: false,
+	})
+	.expect("input")
+	.execute(harness.core.context.clone(), session(&harness))
+	.await?
+	.spaces
+	.len();
 	assert_eq!(spaces_after, spaces_before, "no space is left behind");
 
 	// A space with versioning off exports its files as they are, and an

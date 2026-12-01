@@ -41,6 +41,12 @@ pub struct SpaceRow {
 	pub authority_epoch: i64,
 	/// How many days the space keeps its changes and versions.
 	pub retention_days: i64,
+	/// Who asked for the space: `user`, or `client:<client>:<binding>` for
+	/// one a registered client declared.
+	pub origin: String,
+	/// `visible`, or `hidden` for a space kept out of the library's own
+	/// views. Hidden is never secret: the owner can always list it.
+	pub visibility: String,
 	/// RFC 3339 time the space was created.
 	pub created_at: String,
 	pub deleted: bool,
@@ -58,16 +64,19 @@ impl SpaceRow {
 }
 
 const COLUMNS: &str = "uuid, name, kind, root, content_indexing, protected, versioning, \
-	authority_epoch, retention_days, created_at, deleted, updated_hlc, origin_device";
+	authority_epoch, retention_days, origin, visibility, created_at, deleted, updated_hlc, \
+	origin_device";
 
 /// What a replica copied from an owner that has not migrated selects for a
 /// column it lacks: no protected patterns, versioning off, epoch 0, the
-/// default retention.
-const DEFAULTS: [(&str, &str); 4] = [
+/// default retention, and a visible space the user made.
+const DEFAULTS: [(&str, &str); 6] = [
 	("protected", "'[]' AS protected"),
 	("versioning", "0 AS versioning"),
 	("authority_epoch", "0 AS authority_epoch"),
 	("retention_days", "30 AS retention_days"),
+	("origin", "'user' AS origin"),
+	("visibility", "'visible' AS visibility"),
 ];
 
 impl SourceDb {
@@ -97,7 +106,7 @@ impl SourceDb {
 	pub async fn put_space(&self, row: &SpaceRow) -> Result<bool> {
 		let mut tx = self.pool().begin().await?;
 		let replaced = sqlx::query(&format!(
-			"INSERT INTO space ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+			"INSERT INTO space ({COLUMNS}) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 			 ON CONFLICT (uuid) DO UPDATE SET
 				name = excluded.name,
 				kind = excluded.kind,
@@ -107,6 +116,8 @@ impl SourceDb {
 				protected = excluded.protected,
 				authority_epoch = MAX(space.authority_epoch, excluded.authority_epoch),
 				retention_days = excluded.retention_days,
+				origin = excluded.origin,
+				visibility = excluded.visibility,
 				created_at = excluded.created_at,
 				deleted = excluded.deleted,
 				updated_hlc = excluded.updated_hlc,
@@ -124,6 +135,8 @@ impl SourceDb {
 		.bind(row.versioning)
 		.bind(row.authority_epoch)
 		.bind(row.retention_days)
+		.bind(&row.origin)
+		.bind(&row.visibility)
 		.bind(&row.created_at)
 		.bind(row.deleted)
 		.bind(&row.updated_hlc)
@@ -213,6 +226,8 @@ mod tests {
 			protected: r#"["secrets/**"]"#.into(),
 			authority_epoch: 0,
 			retention_days: 30,
+			origin: "user".into(),
+			visibility: "visible".into(),
 			created_at: "2026-11-27T00:00:00Z".into(),
 			deleted: false,
 			updated_hlc: hlc.into(),

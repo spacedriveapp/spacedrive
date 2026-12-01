@@ -41,7 +41,10 @@ use crate::error::{Error, Result};
 ///    versions, 30 for every space that predates it.
 /// 7. `space_provenance`, where each file copied into a space from outside
 ///    came from, empty for every store that predates it.
-pub const SCHEMA_VERSION: i64 = 7;
+/// 8. `space.origin` and `space.visibility`, who asked for a space and
+///    whether the library's views show it, `user` and `visible` for every
+///    space that predates them.
+pub const SCHEMA_VERSION: i64 = 8;
 
 /// The version a store carries. `0` for a store written before versions
 /// existed.
@@ -95,6 +98,7 @@ async fn apply(pool: &SqlitePool, next: i64) -> Result<()> {
 		5 => spaces_carry_an_authority_epoch(pool).await,
 		6 => spaces_keep_history_for_a_set_time(pool).await,
 		7 => spaces_record_where_copies_came_from(pool).await,
+		8 => spaces_say_who_asked_for_them(pool).await,
 		_ => Err(Error::Other(format!(
 			"no migration defined for schema version {next}"
 		))),
@@ -204,14 +208,31 @@ async fn spaces_record_where_copies_came_from(pool: &SqlitePool) -> Result<()> {
 	Ok(())
 }
 
-/// Add every column migrations 4 to 6 give `space` that the table lacks.
+/// Migration 8: `space.origin` and `space.visibility`, so a space a client
+/// declared can stay out of the library's views. Every older space was made
+/// by a person and stays visible.
+async fn spaces_say_who_asked_for_them(pool: &SqlitePool) -> Result<()> {
+	let mut conn = pool.acquire().await?;
+	let mut tx = conn.begin().await?;
+	add_space_columns(&mut tx).await?;
+	sqlx::query("PRAGMA user_version = 8")
+		.execute(&mut *tx)
+		.await?;
+	tx.commit().await?;
+	Ok(())
+}
+
+/// Add every column migrations 4, 5, 6 and 8 give `space` that the table
+/// lacks.
 /// This also runs on a store already at [`SCHEMA_VERSION`], because a
 /// development store can carry another branch's migration under the same
 /// number without these columns.
 async fn add_space_columns(conn: &mut sqlx::SqliteConnection) -> Result<()> {
 	add_space_versioning(&mut *conn).await?;
 	add_space_column(&mut *conn, "authority_epoch INTEGER NOT NULL DEFAULT 0").await?;
-	add_space_column(conn, "retention_days INTEGER NOT NULL DEFAULT 30").await
+	add_space_column(&mut *conn, "retention_days INTEGER NOT NULL DEFAULT 30").await?;
+	add_space_column(&mut *conn, "origin TEXT NOT NULL DEFAULT 'user'").await?;
+	add_space_column(conn, "visibility TEXT NOT NULL DEFAULT 'visible'").await
 }
 
 async fn add_space_versioning(conn: &mut sqlx::SqliteConnection) -> Result<()> {

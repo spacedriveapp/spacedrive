@@ -13,6 +13,9 @@ pub struct DaemonClient {
 	socket_addr: String,
 	/// The daemon's data directory, where its RPC secret lives.
 	data_dir: PathBuf,
+	/// A registered client's `sdc_` credential, presented with the secret on
+	/// every request.
+	client_credential: Option<String>,
 }
 
 impl DaemonClient {
@@ -20,16 +23,27 @@ impl DaemonClient {
 		Self {
 			socket_addr,
 			data_dir,
+			client_credential: None,
 		}
+	}
+
+	/// Present `credential` on every request, as a registered client.
+	pub fn with_client_credential(mut self, credential: Option<String>) -> Self {
+		self.client_credential = credential;
+		self
 	}
 
 	pub async fn send(
 		&self,
 		req: &DaemonRequest,
 	) -> Result<DaemonResponse, Box<dyn std::error::Error + Send + Sync>> {
-		let mut stream = auth::connect(&self.socket_addr, &self.data_dir)
-			.await
-			.map_err(|e| format!("Failed to connect to daemon at {}: {}", self.socket_addr, e))?;
+		let mut stream = auth::connect_as(
+			&self.socket_addr,
+			&self.data_dir,
+			self.client_credential.as_deref(),
+		)
+		.await
+		.map_err(|e| format!("Failed to connect to daemon at {}: {}", self.socket_addr, e))?;
 
 		let payload =
 			serde_json::to_vec(req).map_err(|e| format!("Failed to serialize request: {}", e))?;

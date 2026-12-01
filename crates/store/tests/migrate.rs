@@ -928,3 +928,65 @@ async fn a_current_store_without_retention_gains_it() {
 		.expect("the column");
 	assert_eq!(days, [30]);
 }
+
+/// Migration 8 on a version 7 store: every space reads as one a person
+/// made and the library shows, and keeps the rest of its row. A replica of
+/// the owner before it reads the same way.
+#[tokio::test]
+async fn migration_8_reads_every_older_space_as_the_users_and_visible() {
+	let fixture = Fixture::new().await;
+	let pool = raw(&fixture.db_path()).await;
+	for sql in [
+		"ALTER TABLE space DROP COLUMN origin",
+		"ALTER TABLE space DROP COLUMN visibility",
+		"INSERT INTO space (uuid, name, kind, root, content_indexing, protected, versioning, authority_epoch, retention_days, created_at, deleted, updated_hlc, origin_device) \
+		 VALUES (X'00000000000000000000000000000001', 'Docs', 'folder', 'Documents', 1, '[]', 1, 2, 90, '2026-11-27T00:00:00Z', 0, '0001', X'00000000000000000000000000000009')",
+		"PRAGMA user_version = 7",
+	] {
+		sqlx::query(sql).execute(&pool).await.expect(sql);
+	}
+	pool.close().await;
+
+	let replica = fixture.dir.path().join("replica-v7.db");
+	let owner = raw(&fixture.db_path()).await;
+	sqlx::query("VACUUM INTO ?")
+		.bind(replica.to_string_lossy().to_string())
+		.execute(&owner)
+		.await
+		.expect("vacuum into");
+	owner.close().await;
+
+	let reader = SourceManager::open_file_read_only(&replica)
+		.await
+		.expect("replica opens");
+	assert_eq!(reader.schema_version(), 7, "the owner's version travels");
+	let spaces = reader
+		.spaces()
+		.await
+		.expect("a replica without the columns reads");
+	assert_eq!(spaces.len(), 1);
+	assert_eq!(
+		(spaces[0].origin.as_str(), spaces[0].visibility.as_str()),
+		("user", "visible")
+	);
+
+	let db = fixture
+		.manager
+		.open("source-1")
+		.await
+		.expect("open migrates");
+	assert_eq!(
+		migrate::version(db.pool()).await.expect("version"),
+		SCHEMA_VERSION
+	);
+	let row: (String, String, bool, i64, i64) = sqlx::query_as(
+		"SELECT origin, visibility, versioning, authority_epoch, retention_days FROM space",
+	)
+	.fetch_one(db.pool())
+	.await
+	.expect("space row");
+	assert_eq!(row, ("user".into(), "visible".into(), true, 2, 90));
+	let spaces = db.spaces().await.expect("spaces");
+	assert_eq!(spaces[0].origin, "user");
+	assert_eq!(spaces[0].visibility, "visible");
+}

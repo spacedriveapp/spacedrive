@@ -35,7 +35,7 @@ pub use resource_manager::ResourceManager;
 pub use sidecar::{
 	ContentSidecar, ProxyResolution, SidecarFormat, SidecarKind, SidecarStatus, SidecarVariant,
 };
-pub use space::{Space, SpaceKind};
+pub use space::{Space, SpaceKind, SpaceOrigin, SpaceVisibility};
 pub use tag::{Tag, TagError};
 pub use volume::{
 	DiskType as DomainDiskType, FileSystem as DomainFileSystem, MountType as DomainMountType,

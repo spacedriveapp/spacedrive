@@ -24,7 +24,7 @@ use uuid::Uuid;
 use crate::{
 	config::{MANAGED_DIR, WORKSPACES_DIR},
 	context::CoreContext,
-	domain::{Space, SpaceKind},
+	domain::{Space, SpaceKind, SpaceOrigin, SpaceVisibility},
 	infra::action::{error::ActionError, LibraryAction},
 	library::{config::AddOverrides, Library},
 	ops::{
@@ -236,6 +236,12 @@ pub(crate) async fn create(
 		}
 	};
 
+	// A person making a space in a source a client had tracked out of
+	// sight has chosen to keep that folder, so the source shows from now on.
+	if !tracked {
+		show_source(&context, source_id).await?;
+	}
+
 	let one_create = store::CREATES.lock().await;
 	let existing = store
 		.db()
@@ -263,6 +269,8 @@ pub(crate) async fn create(
 		protected,
 		authority_epoch: 0,
 		retention_days: RETENTION_DAYS,
+		origin: SpaceOrigin::User.to_store(),
+		visibility: SpaceVisibility::Visible.as_str().to_string(),
 		created_at: Utc::now().to_rfc3339(),
 		deleted: false,
 		updated_hlc: stamp.hlc,
@@ -286,6 +294,27 @@ pub(crate) async fn create(
 		space: Space::from_row(row, source_id, Some(&root)),
 		catalog_reused: !tracked || reused,
 	})
+}
+
+/// Make a hidden source visible.
+pub(crate) async fn show_source(context: &CoreContext, source_id: Uuid) -> Result<(), ActionError> {
+	let index = context.volume_index();
+	let Some(config) = index
+		.source_config(source_id)
+		.filter(|config| config.hidden)
+	else {
+		return Ok(());
+	};
+	index
+		.set_source_config(
+			source_id,
+			crate::ops::indexing::sources::SourceConfig {
+				hidden: false,
+				..config
+			},
+		)
+		.await
+		.map_err(|e| ActionError::Internal(format!("could not show the source: {e}")))
 }
 
 async fn backend(

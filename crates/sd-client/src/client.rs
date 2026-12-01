@@ -39,6 +39,13 @@ impl CoreClient {
 		self
 	}
 
+	/// Act as the registered client `credential` names. Only the client
+	/// ops and a few reads are open to it.
+	pub fn with_client_credential(mut self, credential: Option<String>) -> Self {
+		self.daemon = self.daemon.with_client_credential(credential);
+		self
+	}
+
 	pub fn device(&self) -> Option<&str> {
 		self.device.as_deref()
 	}
