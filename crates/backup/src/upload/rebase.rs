@@ -79,17 +79,27 @@ fn with_name(entry: &DirEntry, name: String) -> DirEntry {
 	entry
 }
 
-/// Applies `ops` to `tree` and returns the paths that became conflict
-/// copies and the file paths tombstoned.
+/// What [`apply`] did besides the plain changes.
+#[derive(Default)]
+pub struct Applied {
+	/// Paths written as conflict copies.
+	pub conflicts: Vec<String>,
+	/// File paths tombstoned.
+	pub deleted: Vec<String>,
+	/// Files whose put was dropped because the tree already held the same
+	/// bytes, with the tree's entry, which the run records as its base.
+	pub adopted: Vec<(String, DirEntry)>,
+}
+
+/// Applies `ops` to `tree`.
 pub async fn apply(
 	tree: &mut Tree,
 	nodes: &Nodes<'_>,
 	ops: &[Op],
 	device: &DeviceId,
 	now: &Timestamp,
-) -> Result<(Vec<String>, Vec<String>)> {
-	let mut conflicts = Vec::new();
-	let mut deleted = Vec::new();
+) -> Result<Applied> {
+	let mut out = Applied::default();
 	for op in ops {
 		match op {
 			Op::Mkdir { path } => tree.mkdir(nodes, path).await?,
@@ -105,6 +115,9 @@ pub async fn apply(
 				if theirs.is_some() && theirs != *base && theirs != ours {
 					if content.is_some() && same_content(nodes, current.as_ref()).await == *content
 					{
+						if let Some(current) = current {
+							out.adopted.push((path.clone(), current));
+						}
 						continue;
 					}
 					let (dir, name) = match path.rfind('/') {
@@ -124,7 +137,7 @@ pub async fn apply(
 						n += 1;
 					};
 					tree.set(nodes, &copy_path, with_name(entry, copy)).await?;
-					conflicts.push(copy_path);
+					out.conflicts.push(copy_path);
 				} else {
 					tree.set(nodes, path, entry.clone()).await?;
 				}
@@ -135,11 +148,11 @@ pub async fn apply(
 				if theirs.is_some() && theirs != *base {
 					continue;
 				}
-				deleted.extend(tree.delete(nodes, path, now).await?);
+				out.deleted.extend(tree.delete(nodes, path, now).await?);
 			}
 		}
 	}
-	Ok((conflicts, deleted))
+	Ok(out)
 }
 
 /// The Confirmed hash of the file entry `entry`, read from its manifest.

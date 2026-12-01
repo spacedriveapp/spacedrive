@@ -708,6 +708,39 @@ async fn a_later_edit_on_an_older_base_becomes_a_conflict_copy() {
 }
 
 #[tokio::test]
+async fn an_edit_after_an_identical_content_merge_is_not_a_conflict() {
+	let mut env = Env::new();
+	env.create().await;
+	let r1 = env.dir();
+	let r2 = env.dir();
+	for r in [&r1, &r2] {
+		write(r, "shared.txt", b"base");
+	}
+	let s1 = LogSource::new(&r1);
+	let s2 = LogSource::new(&r2);
+	let mut u1 = env.uploader("studio", s1.clone()).await;
+	let mut u2 = env.uploader("studio", s2.clone()).await;
+	run(&mut u1, RunMode::Incremental).await;
+	run(&mut u2, RunMode::Incremental).await;
+
+	for (r, s) in [(&r1, &s1), (&r2, &s2)] {
+		write(r, "shared.txt", b"same on both");
+		s.record(ChangeOp::Modify, "shared.txt", None);
+	}
+	run(&mut u1, RunMode::Incremental).await;
+	assert!(run(&mut u2, RunMode::Incremental)
+		.await
+		.conflicts
+		.is_empty());
+	write(&r2, "shared.txt", b"a later edit");
+	s2.record(ChangeOp::Modify, "shared.txt", None);
+	let report = run(&mut u2, RunMode::Incremental).await;
+	assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+	let back = read_back(env.store.as_ref(), &env.ring().await, 3).await;
+	assert_eq!(back.files["shared.txt"], b"a later edit");
+}
+
+#[tokio::test]
 async fn a_directory_delete_keeps_a_file_added_there_concurrently() {
 	let mut env = Env::new();
 	env.create().await;

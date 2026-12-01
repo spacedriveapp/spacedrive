@@ -51,7 +51,7 @@ use detect::{detect, Why};
 use pipeline::{
 	file_entry, prior_from_manifest, upload_file, Counters, FileCtx, FileOutcome, Prior,
 };
-use rebase::{apply, version_of, Op};
+use rebase::{apply, version_of, Applied, Op};
 use source::{SpaceSource, StatKind};
 use state::{Cursor, FileRow, State};
 use tree::{Nodes, Tree};
@@ -320,8 +320,11 @@ impl Uploader {
 			}
 			let stamp = now();
 			let mut tree = Tree::new(head.record.root);
-			let (conflicts, deleted) =
-				apply(&mut tree, &nodes, &plan.ops, &self.drive.device, &stamp).await?;
+			let Applied {
+				conflicts,
+				deleted,
+				adopted,
+			} = apply(&mut tree, &nodes, &plan.ops, &self.drive.device, &stamp).await?;
 			let (root_dir, _) = tree.write(&nodes, epoch).await?;
 
 			if started.is_some_and(|at| self.now_ms() - at >= VERIFY_AFTER.as_millis() as i64) {
@@ -372,6 +375,20 @@ impl Uploader {
 						attempts = report.commit_attempts,
 						"backup root committed"
 					);
+					// The other writer's version of identical bytes is what the
+					// drive holds, so it becomes this device's base.
+					for (path, entry) in &adopted {
+						let DirEntry::File { file_manifest, .. } = entry else {
+							continue;
+						};
+						let theirs = prior_from_manifest(&ctx, file_manifest).await?;
+						if let Some(row) = plan.rows.iter_mut().find(|r| &r.path == path) {
+							row.file_version_id = theirs.file_version_id;
+							row.file_key = theirs.file_key;
+							row.manifest = theirs.manifest;
+							row.epoch = theirs.epoch;
+						}
+					}
 					for row in &plan.rows {
 						self.state.put_file(row).await?;
 					}
