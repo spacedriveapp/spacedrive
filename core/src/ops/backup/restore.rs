@@ -12,8 +12,9 @@
 //! reads and restores refuse with a clear message.
 
 use std::{
+	collections::HashMap,
 	path::PathBuf,
-	sync::{Arc, RwLock},
+	sync::{Arc, LazyLock, Mutex, RwLock},
 };
 
 use async_trait::async_trait;
@@ -60,6 +61,20 @@ fn device_list_verifier() -> Option<Arc<DeviceListVerifier>> {
 	VERIFIER.read().unwrap_or_else(|e| e.into_inner()).clone()
 }
 
+static CHECKPOINTS: LazyLock<Mutex<HashMap<PathBuf, Arc<FileCheckpoint>>>> =
+	LazyLock::new(Default::default);
+
+/// One checkpoint per directory for the whole process, so readers opened at
+/// the same time take turns raising it and none lowers another's write.
+fn checkpoint_at(dir: PathBuf) -> Arc<FileCheckpoint> {
+	CHECKPOINTS
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.entry(dir.clone())
+		.or_insert_with(|| Arc::new(FileCheckpoint::new(dir)))
+		.clone()
+}
+
 /// The daemon's backup readers: the one drive a space has configured on
 /// this device.
 pub struct DaemonReaders;
@@ -94,9 +109,7 @@ impl BackupReaders for DaemonReaders {
 			store: store.clone(),
 			keys: keys.clone(),
 			membership: verifier(store, keys),
-			checkpoint: Arc::new(FileCheckpoint::new(
-				drives::backup_dir(context, &space)?.join("verified"),
-			)),
+			checkpoint: checkpoint_at(drives::backup_dir(context, &space)?.join("verified")),
 			hash_index: None,
 		};
 		let cx = DriveContext {

@@ -110,8 +110,10 @@ fn pattern(len: usize, seed: u32) -> Vec<u8> {
 		.collect()
 }
 
-fn read(path: &Path) -> Vec<u8> {
-	std::fs::read(path).unwrap_or_else(|e| panic!("{}: {e}", path.display()))
+async fn read(path: &Path) -> Vec<u8> {
+	tokio::fs::read(path)
+		.await
+		.unwrap_or_else(|e| panic!("{}: {e}", path.display()))
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -126,9 +128,13 @@ async fn a_space_backs_up_and_restores_through_the_daemon() -> anyhow::Result<()
 		.await?;
 	let context = harness.core.context.clone();
 
-	let mut config = AppConfig::load_from(&context.data_dir)?;
-	config.backup.drives_enabled = true;
-	config.save()?;
+	let data_dir = context.data_dir.clone();
+	tokio::task::spawn_blocking(move || -> anyhow::Result<()> {
+		let mut config = AppConfig::load_from(&data_dir)?;
+		config.backup.drives_enabled = true;
+		config.save()
+	})
+	.await??;
 
 	let keys = Arc::new(MemKeyProvider::new());
 	keys.insert_device(
@@ -262,9 +268,9 @@ async fn a_space_backs_up_and_restores_through_the_daemon() -> anyhow::Result<()
 		.map_err(anyhow::Error::msg)?;
 	assert_eq!(report["root_version"].as_u64(), Some(second_root));
 	assert_eq!(report["failed"], json!([]), "{report}");
-	assert_eq!(read(&out.join("notes.md")), b"second");
-	assert_eq!(read(&out.join("empty.txt")), b"");
-	assert_eq!(read(&out.join("media/clip.bin")), big);
+	assert_eq!(read(&out.join("notes.md")).await, b"second");
+	assert_eq!(read(&out.join("empty.txt")).await, b"");
+	assert_eq!(read(&out.join("media/clip.bin")).await, big);
 
 	let older = harness.temp_path().join("older");
 	let report = rpc
@@ -279,7 +285,7 @@ async fn a_space_backs_up_and_restores_through_the_daemon() -> anyhow::Result<()
 		.await
 		.map_err(anyhow::Error::msg)?;
 	assert_eq!(report["root_version"].as_u64(), Some(first_root));
-	assert_eq!(read(&older.join("notes.md")), b"first");
+	assert_eq!(read(&older.join("notes.md")).await, b"first");
 
 	let one = harness.temp_path().join("one");
 	rpc.action(
@@ -293,7 +299,7 @@ async fn a_space_backs_up_and_restores_through_the_daemon() -> anyhow::Result<()
 	)
 	.await
 	.map_err(anyhow::Error::msg)?;
-	assert_eq!(read(&one.join("notes.md")), b"first");
+	assert_eq!(read(&one.join("notes.md")).await, b"first");
 
 	let taken = rpc
 		.action(
