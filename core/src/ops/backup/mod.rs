@@ -15,6 +15,7 @@
 //! daemon config, and it needs a key provider installed with
 //! [`drives::set_key_provider`].
 
+pub mod bindings;
 pub mod bucket;
 pub mod create;
 pub mod devices;

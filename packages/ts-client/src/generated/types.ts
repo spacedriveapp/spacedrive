@@ -398,6 +398,29 @@ recovered_fork: boolean;
  */
 removed: string | null };
 
+/**
+ * Which backup root, and optionally which file version, to restore from.
+ */
+export type BackupRestoreRef = { 
+/**
+ * The backup drive, when the space has more than one.
+ */
+drive?: string | null; 
+/**
+ * A root version. The head when neither this nor `at` is set.
+ */
+root_version?: number | null; 
+/**
+ * The newest root at or before this moment.
+ */
+at?: string | null; 
+/**
+ * One version from the history of the file `path` names, as the
+ * backup lists it (base64url). Older retained roots are searched when
+ * the chosen root no longer holds it.
+ */
+file_version?: string | null };
+
 export type BackupRevokeInput = { space_id: string; device_id: string };
 
 export type BackupRevokeOutput = { version: number; 
@@ -490,7 +513,7 @@ export type BindingAuthority = { device: string };
  */
 export type BindingBackend = { 
 /**
- * `local` today.
+ * `local`, and `drive` when entries are snapshotted into a backup drive.
  */
 kind: string; reachable: boolean };
 
@@ -678,6 +701,40 @@ ignored_fields: string[] };
  * The last snapshot of a binding.
  */
 export type BindingSnapshot = { at: string; seq: number };
+
+/**
+ * One entry's durable snapshot.
+ */
+export type BindingSnapshotEntry = { 
+/**
+ * `ent_` and a uuid.
+ */
+entry: string; seq: number; 
+/**
+ * The store's head token for the snapshot, which changes whenever a
+ * new snapshot is committed.
+ */
+manifest_etag: string; 
+/**
+ * The worktree matched the previous snapshot, so nothing new was taken.
+ */
+unchanged: boolean; 
+/**
+ * Whether the snapshot holds everything a restore needs.
+ */
+complete: boolean };
+
+export type BindingSnapshotInput = { binding: string };
+
+export type BindingSnapshotOutput = { binding: string; epoch: number; entries: BindingSnapshotEntry[]; 
+/**
+ * Active entries that are not snapshotted on this device.
+ */
+entries_skipped: string[]; 
+/**
+ * Request fields this daemon does not know and ignored.
+ */
+ignored_fields: string[] };
 
 /**
  * Whether a binding still holds its entries.
@@ -7247,9 +7304,13 @@ version?: number | null;
  */
 snapshot?: string | null; 
 /**
+ * A root of the space's backup drive.
+ */
+backup?: BackupRestoreRef | null; 
+/**
  * With `version`, where to write it, its own path by default. With
- * `snapshot`, the file or folder to restore, the whole space by
- * default. Relative to the space root, `/`-separated.
+ * `snapshot` or `backup`, the file or folder to restore, the whole
+ * space by default. Relative to the space root, `/`-separated.
  */
 path?: string | null };
 
@@ -8894,6 +8955,7 @@ export type LibraryAction =
   |  { type: 'backup.run'; input: BackupRunInput; output: BackupRunOutput }
   |  { type: 'bindings.declare'; input: BindingDeclareInput; output: BindingDeclareOutput }
   |  { type: 'bindings.release'; input: BindingReleaseInput; output: BindingReleaseOutput }
+  |  { type: 'bindings.snapshot'; input: BindingSnapshotInput; output: BindingSnapshotOutput }
   |  { type: 'clients.prompts.decide'; input: DecidePromptInput; output: Prompt }
   |  { type: 'clients.register'; input: RegisterClientInput; output: RegisterClientOutput }
   |  { type: 'clients.revoke'; input: RevokeClientInput; output: RevokeClientOutput }
@@ -9181,6 +9243,7 @@ export const WIRE_METHODS = {
     'backup.run': 'action:backup.run.input',
     'bindings.declare': 'action:bindings.declare.input',
     'bindings.release': 'action:bindings.release.input',
+    'bindings.snapshot': 'action:bindings.snapshot.input',
     'clients.prompts.decide': 'action:clients.prompts.decide.input',
     'clients.register': 'action:clients.register.input',
     'clients.revoke': 'action:clients.revoke.input',

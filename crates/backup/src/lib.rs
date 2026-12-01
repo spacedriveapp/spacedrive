@@ -6,11 +6,15 @@
 //! depend on `sd-core`, so the engine can be tested against an in-memory
 //! bucket and reused by any host that can supply an object API.
 
+pub use sd_backup_format as format;
+
 pub mod commit;
 pub mod devices;
 pub mod drive;
 pub mod error;
+pub mod hash_index;
 pub mod keys;
+pub mod restore;
 pub mod store;
 pub mod upload;
 

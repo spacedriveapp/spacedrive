@@ -103,6 +103,7 @@ pub async fn release(
 	let released = release_held(library, context, binding).await;
 	drop(one_declare);
 	events::reload(context, library).await;
+	crate::ops::backup::bindings::sync_in_background(context, library);
 	released
 }
 
@@ -196,5 +197,6 @@ pub async fn release_under_root(
 	}
 	drop(one_declare);
 	events::reload(context, library).await;
+	crate::ops::backup::bindings::sync_in_background(context, library);
 	Ok(released)
 }
