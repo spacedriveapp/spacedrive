@@ -100,7 +100,7 @@ fn retained(key: DriveKey, make: impl FnOnce() -> Devices) -> Arc<OpMutex<Device
 }
 
 async fn open(library: &Library, context: &CoreContext, space_id: Uuid) -> Result<Open, String> {
-	drives::refuse_unless_enabled(context)?;
+	drives::refuse_unless_enabled(context).await?;
 	let open = drives::open(library, context, space_id).await?;
 	let inbox = inbox_for(context, &open.config).await?;
 	let key = DriveKey {
@@ -321,7 +321,9 @@ impl LibraryAction for BackupJoinAction {
 		library: Arc<Library>,
 		context: Arc<CoreContext>,
 	) -> Result<Self::Output, ActionError> {
-		drives::refuse_unless_enabled(&context).map_err(ActionError::InvalidInput)?;
+		drives::refuse_unless_enabled(&context)
+			.await
+			.map_err(ActionError::InvalidInput)?;
 		let space = store::find(&library, &context, self.input.space_id)
 			.await
 			.map_err(ActionError::InvalidInput)?;
