@@ -25,10 +25,9 @@ zeroize       = { workspace = true }
 
 # The in-process mock server, for tests in this crate and in core.
 axum = { workspace = true, optional = true }
-tokio-mock = { package = "tokio", workspace = true, optional = true, features = ["net", "rt"] }
 
 [features]
-mock = ["dep:axum", "dep:tokio-mock", "sd-backup/test-support"]
+mock = ["dep:axum", "tokio/net", "tokio/rt", "sd-backup/test-support"]
 
 [dev-dependencies]
 sd-backup-cloud = { path = ".", features = ["mock"] }

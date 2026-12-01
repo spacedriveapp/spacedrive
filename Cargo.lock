@@ -12213,6 +12213,30 @@ dependencies = [
 ]
 
 [[package]]
+name = "sd-backup-cloud"
+version = "0.1.0"
+dependencies = [
+ "async-trait",
+ "axum",
+ "blake3",
+ "bytes",
+ "ed25519-dalek 2.2.0",
+ "futures",
+ "reqwest 0.12.23",
+ "sd-backup",
+ "sd-backup-cloud",
+ "sd-backup-format",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "thiserror 2.0.16",
+ "tokio",
+ "tracing",
+ "x25519-dalek",
+ "zeroize",
+]
+
+[[package]]
 name = "sd-backup-format"
 version = "0.1.0"
 dependencies = [
@@ -12418,6 +12442,7 @@ dependencies = [
  "same-file",
  "sd-archive",
  "sd-backup",
+ "sd-backup-cloud",
  "sd-backup-format",
  "sd-bake",
  "sd-extension-ui",

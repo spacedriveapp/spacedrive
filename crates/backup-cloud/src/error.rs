@@ -76,7 +76,9 @@ pub enum CloudError {
 	#[error("the fingerprint does not match the device")]
 	FingerprintMismatch,
 
-	#[error("the server could not be reached to revoke this device; confirm again to finish locally")]
+	#[error(
+		"the server could not be reached to revoke this device; confirm again to finish locally"
+	)]
 	RevokeUnreachable,
 }
 

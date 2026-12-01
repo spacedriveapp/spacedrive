@@ -190,6 +190,7 @@ indexmap = { workspace = true, features = ["serde"] }
 
 # Encrypted drive backups
 sd-backup = { path = "../crates/backup" }
+sd-backup-cloud = { path = "../crates/backup-cloud" }
 sd-backup-format = { path = "../crates/backup-format" }
 
 # Archive system - indexes external data sources (emails, notes, etc.)
@@ -383,6 +384,7 @@ rcgen             = "0.14"
 sd-backup-format  = { path = "../crates/backup-format" }
 # The live backup suite wraps the real bucket in the fault and recording wrappers.
 sd-backup         = { path = "../crates/backup", features = ["test-support"] }
+sd-backup-cloud   = { path = "../crates/backup-cloud", features = ["mock"] }
 # The endpoint TLS suite needs a client that trusts a test root over rustls.
 reqwest-rustls    = { package = "reqwest", version = "0.12", default-features = false, features = ["rustls-tls"] }
 tempfile          = "3.14"

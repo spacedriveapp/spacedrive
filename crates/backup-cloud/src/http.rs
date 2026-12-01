@@ -46,11 +46,12 @@ impl CloudConfig {
 	}
 }
 
+#[derive(Clone)]
 pub struct Request<'a> {
 	pub method: Method,
 	pub path: String,
 	pub body: Option<Vec<u8>>,
-	pub bearer: Option<&'a str>,
+	pub bearer: Option<String>,
 	pub proof: Option<(&'a SigningKey, Purpose)>,
 }
 
@@ -70,8 +71,8 @@ impl<'a> Request<'a> {
 		self
 	}
 
-	pub fn bearer(mut self, token: &'a str) -> Self {
-		self.bearer = Some(token);
+	pub fn bearer(mut self, token: &str) -> Self {
+		self.bearer = Some(token.to_string());
 		self
 	}
 
@@ -127,7 +128,11 @@ impl Http {
 
 	/// The proof audience: the origin plus the exact path.
 	pub fn aud(&self, path: &str) -> String {
-		format!("{}{}", self.config.origin.as_str().trim_end_matches('/'), path)
+		format!(
+			"{}{}",
+			self.config.origin.as_str().trim_end_matches('/'),
+			path
+		)
 	}
 
 	async fn once(&self, req: &Request<'_>) -> Result<(Response, Option<u64>), CloudError> {
@@ -141,7 +146,7 @@ impl Http {
 			.client
 			.request(req.method.clone(), url)
 			.header(CLIENT_VERSION_HEADER, &self.config.client_version);
-		if let Some(token) = req.bearer {
+		if let Some(token) = &req.bearer {
 			builder = builder.bearer_auth(token);
 		}
 		if let Some((key, purpose)) = req.proof {
@@ -205,7 +210,11 @@ impl Http {
 				Err(e) if last => return Err(e),
 				Err(_) => backoff(attempt),
 			};
-			tracing::debug!(attempt, wait_secs = wait.as_secs(), "retrying cloud request");
+			tracing::debug!(
+				attempt,
+				wait_secs = wait.as_secs(),
+				"retrying cloud request"
+			);
 			self.clock.sleep(wait).await;
 		}
 	}
@@ -287,11 +296,17 @@ mod tests {
 
 	#[test]
 	fn classifies_envelopes() {
-		let e = classify(409, br#"{"error":{"code":"drive_exists","message":"x","max_incarnation":3}}"#);
+		let e = classify(
+			409,
+			br#"{"error":{"code":"drive_exists","message":"x","max_incarnation":3}}"#,
+		);
 		match e {
 			CloudError::Api { code, extra, .. } => {
 				assert_eq!(code, "drive_exists");
-				assert_eq!(extra.get("max_incarnation").and_then(Value::as_u64), Some(3));
+				assert_eq!(
+					extra.get("max_incarnation").and_then(Value::as_u64),
+					Some(3)
+				);
 			}
 			other => panic!("{other:?}"),
 		}
@@ -299,7 +314,10 @@ mod tests {
 			classify(403, br#"{"error":{"code":"device_revoked","message":""}}"#),
 			CloudError::DeviceRevoked
 		));
-		assert_eq!(classify(400, br#"{"error":"slow_down"}"#).code(), Some("slow_down"));
+		assert_eq!(
+			classify(400, br#"{"error":"slow_down"}"#).code(),
+			Some("slow_down")
+		);
 		assert_eq!(classify(418, b"teapot").code(), Some("http_418"));
 	}
 }

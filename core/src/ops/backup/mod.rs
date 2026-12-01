@@ -10,12 +10,15 @@
 //! - `backup.run` backs a space up now.
 //! - `backup.status` reports a space's drive and progress.
 //! - `backup.devices.*` attaches, revokes and repairs the drive's devices.
+//! - `backup.cloud.*` signs in to Spacedrive Cloud and manages its drives
+//!   and drive keys, behind its own `backup.cloud_enabled` switch.
 //!
 //! The whole surface is off unless `backup.drives_enabled` is set in the
 //! daemon config, and it needs a key provider installed with
 //! [`drives::set_key_provider`].
 
 pub mod bucket;
+pub mod cloud;
 pub mod create;
 pub mod devices;
 pub mod drives;

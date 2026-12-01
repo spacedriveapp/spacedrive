@@ -142,6 +142,14 @@ pub struct BackupConfig {
 	/// format and key custody are under review.
 	#[serde(default)]
 	pub drives_enabled: bool,
+	/// Whether the Spacedrive Cloud ops (`backup.cloud.*`) are available.
+	/// Off by default while most of the server's routes are unbuilt.
+	#[serde(default)]
+	pub cloud_enabled: bool,
+	/// The Spacedrive Cloud server origin. There is no default, so no build
+	/// reaches a server nobody configured.
+	#[serde(default)]
+	pub cloud_origin: Option<String>,
 }
 
 fn default_restore_trash_keep() -> u32 {
@@ -153,6 +161,8 @@ impl Default for BackupConfig {
 		Self {
 			restore_trash_keep: default_restore_trash_keep(),
 			drives_enabled: false,
+			cloud_enabled: false,
+			cloud_origin: None,
 		}
 	}
 }

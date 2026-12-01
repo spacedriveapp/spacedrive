@@ -44,7 +44,12 @@ pub struct MemSecretStore {
 
 impl MemSecretStore {
 	pub fn names(&self) -> Vec<String> {
-		self.entries.lock().expect("secrets").keys().cloned().collect()
+		self.entries
+			.lock()
+			.expect("secrets")
+			.keys()
+			.cloned()
+			.collect()
 	}
 
 	pub fn fail_on_set(&self, prefix: Option<&str>) {
@@ -145,6 +150,11 @@ pub struct Retired {
 	/// The server reported this record revoked. Its keyrings stay, marked,
 	/// and are never used to attach.
 	pub revoked: bool,
+	/// The record used the account key pair this machine still holds. A
+	/// drive under such a record is never asked for again under that key,
+	/// since one signing key never holds two format ids in a drive.
+	#[serde(default)]
+	pub current_keys: bool,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -155,6 +165,20 @@ pub struct AccountIndex {
 	pub sessions: BTreeSet<String>,
 	pub drives: BTreeMap<String, DriveEntry>,
 	pub retired: BTreeMap<String, Retired>,
+	/// Orgs whose record already carries the wrapping key.
+	#[serde(default)]
+	pub registered: BTreeSet<String>,
+	/// Orgs where the server reported this device's record revoked.
+	#[serde(default)]
+	pub device_removed: BTreeSet<String>,
+	/// Drives this account was detached from. Under one signing key per
+	/// account it can never hold a second format id there, so it never
+	/// asks for keys to them again.
+	#[serde(default)]
+	pub detached: BTreeSet<String>,
+	/// Drives this account asked for keys to and does not hold yet.
+	#[serde(default)]
+	pub pending: BTreeMap<String, DriveEntry>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
