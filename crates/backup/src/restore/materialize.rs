@@ -22,7 +22,7 @@ use sd_backup_format::{
 };
 
 use super::reader::{PinnedReader, ReaderDeps, READ_RUN};
-use super::verify::retained_history;
+use super::verify::{check_author, parent_of};
 use super::{
 	components, join, system_time, DriveContext, DriveReader, FileView, HydratedFile, ReadError,
 	VerifiedRoot, WORKTREE_DIR,
@@ -134,20 +134,24 @@ pub async fn locate_file_version(
 	}
 	let cx: DriveContext = reader.context().clone();
 	let keyring = Arc::new(deps.keyring(&cx).await?);
-	let history = retained_history(&deps.verify(), &keyring, &cx, reader.root()).await?;
-	for (name, record) in history.into_iter().skip(1) {
+	let verify = deps.verify();
+	let mut child = reader.root().record.clone();
+	// One ancestor at a time, so a root this device cannot open further
+	// down never hides a usable one above it.
+	while let Some((name, record)) = parent_of(&verify, &keyring, &cx, &child).await? {
 		let root = VerifiedRoot {
 			drive: cx.drive,
 			incarnation: cx.incarnation,
 			version: record.version,
 			name,
-			record,
+			record: record.clone(),
 		};
 		let older = PinnedReader::new(deps, cx.clone(), keyring.clone(), root);
 		if let Some(view) = older.file_version(path, id).await? {
-			super::verify::check_author(&deps.verify(), &cx, &older.root().record).await?;
+			check_author(&verify, &cx, &older.root().record).await?;
 			return Ok((older, view));
 		}
+		child = record;
 	}
 	Err(ReadError::FileVersionNotFound {
 		path: path.to_string(),
@@ -170,20 +174,24 @@ pub async fn find_by_hash(
 	}
 	let cx: DriveContext = reader.context().clone();
 	let keyring = Arc::new(deps.keyring(&cx).await?);
-	let history = retained_history(&deps.verify(), &keyring, &cx, reader.root()).await?;
-	for (name, record) in history.into_iter().skip(1) {
+	let verify = deps.verify();
+	let mut child = reader.root().record.clone();
+	// One ancestor at a time, so a root this device cannot open further
+	// down never hides a usable one above it.
+	while let Some((name, record)) = parent_of(&verify, &keyring, &cx, &child).await? {
 		let root = VerifiedRoot {
 			drive: cx.drive,
 			incarnation: cx.incarnation,
 			version: record.version,
 			name,
-			record,
+			record: record.clone(),
 		};
 		let older = PinnedReader::new(deps, cx.clone(), keyring.clone(), root);
 		if let Some(found) = older.open_by_hash(hash).await? {
-			super::verify::check_author(&deps.verify(), &cx, &older.root().record).await?;
+			check_author(&verify, &cx, &older.root().record).await?;
 			return Ok(Some(found));
 		}
+		child = record;
 	}
 	Ok(None)
 }

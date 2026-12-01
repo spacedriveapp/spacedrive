@@ -941,7 +941,7 @@ async fn a_large_directory_is_read_across_pages() {
 }
 
 #[tokio::test]
-async fn a_manifest_with_short_inner_segments_is_refused() {
+async fn a_manifest_with_short_inner_segments_reads_every_chunk() {
 	let mut env = Env::new("short-segments").await;
 	env.fixture.segment_len = 100;
 	let spec = FileSpec {
@@ -960,13 +960,26 @@ async fn a_manifest_with_short_inner_segments_is_refused() {
 	let reader = open_reader(&env.deps(), &env.cx(), RootSelector::Head)
 		.await
 		.unwrap();
-	assert!(matches!(
-		reader.stat("odd.bin").await,
-		Err(ReadError::Invalid {
-			kind: ObjectKind::FileManifest,
-			..
-		})
-	));
+	let block = noise(12, 64 * 1024);
+	for chunk in [0u64, 99, 100, 199, 200, 249] {
+		let offset = chunk * 64 * 1024 + 7;
+		assert_eq!(
+			reader
+				.read_range("odd.bin", offset..offset + 5)
+				.await
+				.unwrap(),
+			block.slice(7..12),
+			"chunk {chunk}"
+		);
+	}
+	reader
+		.open_by_hash(&file.content_hash)
+		.await
+		.unwrap()
+		.unwrap()
+		.finish()
+		.await
+		.unwrap();
 }
 
 #[tokio::test]
@@ -1032,7 +1045,9 @@ async fn a_restore_refuses_a_target_that_is_not_empty() {
 		.await
 		.unwrap();
 	let target = tempfile::tempdir().unwrap();
-	std::fs::write(target.path().join("already"), "here").unwrap();
+	tokio::fs::write(target.path().join("already"), "here")
+		.await
+		.unwrap();
 	let request = DirectoryRestore {
 		path: None,
 		file_version: None,
@@ -1066,4 +1081,34 @@ async fn content_only_an_older_root_holds_is_found_by_hash() {
 		.unwrap();
 	found.finish().await.unwrap();
 	assert_eq!(found.view.size, "older content".len() as u64);
+}
+
+#[tokio::test]
+async fn an_unopenable_old_root_does_not_hide_a_newer_ancestor() {
+	let mut env = Env::new("partial-history").await;
+	env.fixture.write("f", "epoch one").await;
+	env.fixture.commit_root(&env.alice).await;
+	let alice = env.alice.clone();
+	env.fixture.rotate(&[&alice], &alice).await;
+	let wanted = env.fixture.write("f", "content A").await;
+	env.fixture.commit_root(&env.alice).await;
+	env.fixture.write("f", "content B").await;
+	env.fixture.commit_root(&env.alice).await;
+
+	let deps = env.deps_with(
+		env.fixture.keyring_of(&[2]),
+		Arc::new(MemCheckpoint::default()),
+	);
+	let head = open_reader(&deps, &env.cx(), RootSelector::Head)
+		.await
+		.unwrap();
+	let found = sd_backup::restore::materialize::find_by_hash(&deps, &head, &wanted.content_hash)
+		.await
+		.unwrap()
+		.unwrap();
+	found.finish().await.unwrap();
+	assert_eq!(
+		found.read_range(0..9).await.unwrap(),
+		"content A".as_bytes()
+	);
 }

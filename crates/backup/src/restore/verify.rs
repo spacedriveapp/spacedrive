@@ -324,7 +324,7 @@ fn check_link(child: &RootRecord, parent: &RootRecord) -> Result<(), ReadError> 
 }
 
 /// One step down the history. `Ok(None)` means retention deleted the parent.
-async fn parent_of(
+pub async fn parent_of(
 	deps: &VerifyDeps,
 	keyring: &Keyring,
 	cx: &DriveContext,
@@ -520,23 +520,6 @@ pub async fn select_root(
 			}
 		}
 	}
-}
-
-/// The retained roots from `from` down, newest first, each linked to the
-/// one above it. Stops at the first root retention deleted.
-pub async fn retained_history(
-	deps: &VerifyDeps,
-	keyring: &Keyring,
-	cx: &DriveContext,
-	from: &VerifiedRoot,
-) -> Result<Vec<(ObjectName, RootRecord)>, ReadError> {
-	let mut out = vec![(from.name, from.record.clone())];
-	let mut child = from.record.clone();
-	while let Some((name, parent)) = parent_of(deps, keyring, cx, &child).await? {
-		out.push((name, parent.clone()));
-		child = parent;
-	}
-	Ok(out)
 }
 
 /// Whether `t` names a moment the format can carry.

@@ -279,7 +279,6 @@ impl PinnedReader {
 		manifest
 			.validate()
 			.map_err(|e| ReadError::corrupt(ObjectKind::FileManifest, e))?;
-		check_segments(&manifest)?;
 		let open = Arc::new(OpenFile {
 			sub: derive_file(&file_key),
 			manifest,
@@ -468,13 +467,17 @@ impl PinnedReader {
 				let size = u64::from(size);
 				let (first, last) = (range.start / size, (range.end - 1) / size);
 				for n in first..=last {
-					let seg = (n / PAGE_ENTRIES as u64) as usize;
+					let refs = open.manifest.segments.as_deref().unwrap_or_default();
+					// Segments are contiguous, so the one holding chunk n is
+					// the last that starts at or before it.
+					let seg = refs
+						.partition_point(|s| s.first_chunk <= n)
+						.saturating_sub(1);
+					let first = refs.get(seg).map_or(0, |s| s.first_chunk);
 					let list = self.segment(open, seg).await?;
-					let c = list
-						.get((n % PAGE_ENTRIES as u64) as usize)
-						.ok_or_else(|| {
-							ReadError::invalid(ObjectKind::ChunkList, "short segment")
-						})?;
+					let c = list.get((n - first) as usize).ok_or_else(|| {
+						ReadError::invalid(ObjectKind::ChunkList, "short segment")
+					})?;
 					out.push((n * size, c.clone()));
 				}
 			}
@@ -587,28 +590,6 @@ fn find<'a>(entries: &'a [DirEntry], name: &str) -> Option<&'a DirEntry> {
 		.binary_search_by(|e| e.name().as_bytes().cmp(name.as_bytes()))
 		.ok()
 		.map(|i| &entries[i])
-}
-
-/// Every segment but the last holds exactly [`PAGE_ENTRIES`] chunks, so
-/// chunk `n` lives in segment `n / PAGE_ENTRIES`. A manifest laid out any
-/// other way is refused rather than searched.
-fn check_segments(manifest: &FileManifest) -> Result<(), ReadError> {
-	let Some(segments) = &manifest.segments else {
-		return Ok(());
-	};
-	let last = segments.len().saturating_sub(1);
-	let aligned = segments.iter().enumerate().all(|(i, s)| {
-		s.first_chunk == (i * PAGE_ENTRIES) as u64
-			&& (i == last || s.count as usize == PAGE_ENTRIES)
-	});
-	if aligned {
-		Ok(())
-	} else {
-		Err(ReadError::invalid(
-			ObjectKind::FileManifest,
-			"chunk-list segments are not full pages",
-		))
-	}
 }
 
 /// A file entry repeats fields from its manifest; a mismatch is corruption.
