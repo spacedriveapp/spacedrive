@@ -37,7 +37,7 @@ use sd_backup_format::{
 	keys::{derive, derive_file, test_key, Keyring},
 	model::{
 		ChunkListSegment, DeviceEntry, DeviceList, DeviceListKind, DirEntry, DirectoryNode,
-		FileManifest,
+		FileManifest, RootBasis,
 	},
 	object::{
 		name_of, object_epoch, open_chunk_list, open_file_manifest, open_index, seal_index,
@@ -242,6 +242,8 @@ struct Restored {
 	files: BTreeMap<String, Vec<u8>>,
 	manifests: BTreeMap<String, (ObjectName, FileManifest, Vec<u8>)>,
 	tombstones: Vec<String>,
+	modes: BTreeMap<String, u32>,
+	symlinks: Vec<String>,
 	version: u32,
 }
 
@@ -262,6 +264,8 @@ async fn read_back(store: &dyn BackupStore, ring: &Keyring, hint: u32) -> Restor
 		files: BTreeMap::new(),
 		manifests: BTreeMap::new(),
 		tombstones: Vec::new(),
+		modes: BTreeMap::new(),
+		symlinks: Vec::new(),
 		version: root.version.0,
 	};
 	let mut stack = vec![(root.root, String::new())];
@@ -307,8 +311,10 @@ async fn read_back(store: &dyn BackupStore, ring: &Keyring, hint: u32) -> Restor
 				DirEntry::File {
 					file_manifest,
 					size,
+					mode,
 					..
 				} => {
+					out.modes.insert(path.clone(), mode);
 					let mb = store.get_object(&file_manifest, None).await.unwrap();
 					let (key, body) = open_file_manifest(
 						ring,
@@ -343,7 +349,7 @@ async fn read_back(store: &dyn BackupStore, ring: &Keyring, hint: u32) -> Restor
 						.insert(path, (file_manifest, manifest, mb.to_vec()));
 				}
 				DirEntry::Tombstone { .. } => out.tombstones.push(path),
-				DirEntry::Symlink { .. } => {}
+				DirEntry::Symlink { .. } => out.symlinks.push(path),
 			}
 		}
 	}
@@ -674,6 +680,186 @@ async fn same_holder_concurrent_runs_keep_both_changes_and_conflict_copies() {
 }
 
 #[tokio::test]
+async fn a_later_edit_on_an_older_base_becomes_a_conflict_copy() {
+	let mut env = Env::new();
+	env.create().await;
+	let r1 = env.dir();
+	let r2 = env.dir();
+	for r in [&r1, &r2] {
+		write(r, "shared.txt", b"base");
+	}
+	let s1 = LogSource::new(&r1);
+	let s2 = LogSource::new(&r2);
+	let mut u1 = env.uploader("studio", s1.clone()).await;
+	let mut u2 = env.uploader("studio", s2.clone()).await;
+	run(&mut u1, RunMode::Incremental).await;
+	run(&mut u2, RunMode::Incremental).await;
+
+	write(&r1, "shared.txt", b"from one");
+	s1.record(ChangeOp::Modify, "shared.txt", None);
+	assert!(run(&mut u1, RunMode::Incremental).await.committed);
+	write(&r2, "shared.txt", b"from two!");
+	s2.record(ChangeOp::Modify, "shared.txt", None);
+	let b = run(&mut u2, RunMode::Incremental).await;
+	assert_eq!(b.conflicts.len(), 1, "{:?}", b.conflicts);
+	let back = read_back(env.store.as_ref(), &env.ring().await, 3).await;
+	assert_eq!(back.files["shared.txt"], b"from one");
+	assert_eq!(back.files[&b.conflicts[0]], b"from two!");
+}
+
+#[tokio::test]
+async fn an_edit_after_an_identical_content_merge_is_not_a_conflict() {
+	let mut env = Env::new();
+	env.create().await;
+	let r1 = env.dir();
+	let r2 = env.dir();
+	for r in [&r1, &r2] {
+		write(r, "shared.txt", b"base");
+	}
+	let s1 = LogSource::new(&r1);
+	let s2 = LogSource::new(&r2);
+	let mut u1 = env.uploader("studio", s1.clone()).await;
+	let mut u2 = env.uploader("studio", s2.clone()).await;
+	run(&mut u1, RunMode::Incremental).await;
+	run(&mut u2, RunMode::Incremental).await;
+
+	for (r, s) in [(&r1, &s1), (&r2, &s2)] {
+		write(r, "shared.txt", b"same on both");
+		s.record(ChangeOp::Modify, "shared.txt", None);
+	}
+	run(&mut u1, RunMode::Incremental).await;
+	assert!(run(&mut u2, RunMode::Incremental)
+		.await
+		.conflicts
+		.is_empty());
+	write(&r2, "shared.txt", b"a later edit");
+	s2.record(ChangeOp::Modify, "shared.txt", None);
+	let report = run(&mut u2, RunMode::Incremental).await;
+	assert!(report.conflicts.is_empty(), "{:?}", report.conflicts);
+	let back = read_back(env.store.as_ref(), &env.ring().await, 3).await;
+	assert_eq!(back.files["shared.txt"], b"a later edit");
+}
+
+#[tokio::test]
+async fn a_directory_delete_keeps_a_file_added_there_concurrently() {
+	let mut env = Env::new();
+	env.create().await;
+	let r1 = env.dir();
+	let r2 = env.dir();
+	for r in [&r1, &r2] {
+		write(r, "d/a.txt", b"a");
+	}
+	let s1 = LogSource::new(&r1);
+	let s2 = LogSource::new(&r2);
+	let mut u1 = env.uploader("studio", s1.clone()).await;
+	let mut u2 = env.uploader("studio", s2.clone()).await;
+	run(&mut u1, RunMode::Incremental).await;
+	run(&mut u2, RunMode::Incremental).await;
+
+	write(&r1, "d/new.txt", b"new");
+	s1.record(ChangeOp::Create, "d/new.txt", None);
+	std::fs::remove_dir_all(r2.join("d")).unwrap();
+	s2.record(ChangeOp::Delete, "d", None);
+	let (a, b) = tokio::join!(u1.run(RunMode::Incremental), u2.run(RunMode::Incremental));
+	assert!(a.unwrap().committed && b.unwrap().committed);
+	let back = read_back(env.store.as_ref(), &env.ring().await, 3).await;
+	assert_eq!(back.files["d/new.txt"], b"new");
+	assert!(!back.files.contains_key("d/a.txt"));
+}
+
+#[tokio::test]
+async fn two_conflicts_in_one_minute_keep_both_copies() {
+	let mut env = Env::new();
+	env.create().await;
+	let roots: Vec<_> = (0..3).map(|_| env.dir()).collect();
+	let mut ups = Vec::new();
+	let mut sources = Vec::new();
+	for r in &roots {
+		write(r, "shared.txt", b"base");
+		let s = LogSource::new(r);
+		let mut u = env.uploader("studio", s.clone()).await;
+		run(&mut u, RunMode::Incremental).await;
+		sources.push(s);
+		ups.push(u);
+	}
+	let mut conflicts = Vec::new();
+	for (i, (r, s)) in roots.iter().zip(&sources).enumerate() {
+		write(r, "shared.txt", format!("edit {i}").as_bytes());
+		s.record(ChangeOp::Modify, "shared.txt", None);
+		conflicts.extend(run(&mut ups[i], RunMode::Incremental).await.conflicts);
+	}
+	assert_eq!(conflicts.len(), 2, "{conflicts:?}");
+	assert_ne!(conflicts[0], conflicts[1]);
+	let back = read_back(env.store.as_ref(), &env.ring().await, 4).await;
+	assert_eq!(back.files["shared.txt"], b"edit 0");
+	assert_eq!(back.files[&conflicts[0]], b"edit 1");
+	assert_eq!(back.files[&conflicts[1]], b"edit 2");
+}
+
+#[tokio::test]
+async fn an_emptied_change_log_is_a_gap() {
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	let source = LogSource::new(&root);
+	let mut up = env.uploader("studio", source.clone()).await;
+	write(&root, "a.txt", b"a");
+	source.record(ChangeOp::Create, "a.txt", None);
+	run(&mut up, RunMode::Incremental).await;
+	source.log.lock().unwrap().clear();
+	write(&root, "lost.txt", b"no event for this");
+	let report = run(&mut up, RunMode::Incremental).await;
+	assert_eq!(report.reconcile, Some(Why::Gap));
+	let back = read_back(env.store.as_ref(), &env.ring().await, 2).await;
+	assert_eq!(back.files["lost.txt"], b"no event for this");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn reconcile_removes_a_deleted_symlink_and_records_a_mode_change() {
+	use std::os::unix::fs::PermissionsExt;
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	write(&root, "tool.sh", b"#!/bin/sh");
+	std::os::unix::fs::symlink("tool.sh", root.join("link")).unwrap();
+	let mut up = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	run(&mut up, RunMode::Reconcile).await;
+	let back = read_back(env.store.as_ref(), &env.ring().await, 2).await;
+	assert_eq!(back.symlinks, vec!["link".to_owned()]);
+
+	std::fs::remove_file(root.join("link")).unwrap();
+	std::fs::set_permissions(root.join("tool.sh"), std::fs::Permissions::from_mode(0o755)).unwrap();
+	let report = run(&mut up, RunMode::Reconcile).await;
+	assert!(report.committed);
+	let back = read_back(env.store.as_ref(), &env.ring().await, 3).await;
+	assert!(back.symlinks.is_empty(), "{:?}", back.symlinks);
+	assert_eq!(back.modes["tool.sh"], 0o755);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn special_files_are_skipped() {
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	write(&root, "a.txt", b"a");
+	let made = std::process::Command::new("mkfifo")
+		.arg(root.join("pipe"))
+		.status()
+		.unwrap();
+	assert!(made.success());
+	let mut up = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	let report = tokio::time::timeout(Duration::from_secs(30), up.run(RunMode::Reconcile))
+		.await
+		.expect("a FIFO must not block the run")
+		.unwrap();
+	assert!(report.committed);
+	let back = read_back(env.store.as_ref(), &env.ring().await, 2).await;
+	assert!(back.files.contains_key("a.txt") && !back.files.contains_key("pipe"));
+}
+
+#[tokio::test]
 async fn many_same_holder_races_lose_no_update() {
 	let mut env = Env::new();
 	env.create().await;
@@ -902,8 +1088,26 @@ async fn rotation_rekeys_only_changed_files() {
 	assert_ne!(old_key, new_key);
 }
 
+async fn head_name(env: &Env, head: Head) -> ObjectName {
+	name_of(&env.store.read_head(head).await.unwrap().unwrap().bytes)
+}
+
+fn basis(version: u32, hash: ObjectName) -> Option<RootBasis> {
+	Some(RootBasis {
+		version: Version(version),
+		hash,
+	})
+}
+
 /// Commits a device list version signed by `author`.
-async fn commit_list(env: &Env, version: u32, author: &str, devices: &[&str], parent: ObjectName) {
+async fn commit_list(
+	env: &Env,
+	version: u32,
+	author: &str,
+	devices: &[&str],
+	parent: ObjectName,
+	root_basis: Option<RootBasis>,
+) {
 	let ring = env.ring().await;
 	let drive = DriveId::from_bytes(SPACE).unwrap();
 	let mut entries: Vec<DeviceEntry> = devices
@@ -932,7 +1136,7 @@ async fn commit_list(env: &Env, version: u32, author: &str, devices: &[&str], pa
 		devices: entries,
 		recovers: None,
 		repairs: None,
-		root_basis: None,
+		root_basis,
 		signature: None,
 	};
 	sign_device_list(&MemKeyProvider::test_device_keys(author).signing, &mut list).unwrap();
@@ -977,7 +1181,7 @@ async fn revoked_device_refuses_before_uploading() {
 			.unwrap()
 			.bytes,
 	);
-	commit_list(&env, 2, "studio", &["studio", "laptop"], v1).await;
+	commit_list(&env, 2, "studio", &["studio", "laptop"], v1, None).await;
 	let v2 = name_of(
 		&env.store
 			.read_head(Head::DeviceList)
@@ -986,7 +1190,8 @@ async fn revoked_device_refuses_before_uploading() {
 			.unwrap()
 			.bytes,
 	);
-	commit_list(&env, 3, "laptop", &["laptop"], v2).await;
+	let r1 = head_name(&env, Head::Root).await;
+	commit_list(&env, 3, "laptop", &["laptop"], v2, basis(1, r1)).await;
 	let root = env.dir();
 	write(&root, "x.txt", b"should never upload");
 	let mut up = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
@@ -994,6 +1199,86 @@ async fn revoked_device_refuses_before_uploading() {
 	let err = up.run(RunMode::Incremental).await.unwrap_err();
 	assert!(matches!(err, BackupError::DeviceRevoked), "{err}");
 	assert_eq!(env.object_puts(), before);
+}
+
+/// Studio and laptop listed at version 2, studio removed by laptop at 3.
+async fn studio_revoked(env: &Env) -> (ObjectName, ObjectName) {
+	env.create().await;
+	let v1 = head_name(env, Head::DeviceList).await;
+	commit_list(env, 2, "studio", &["studio", "laptop"], v1, None).await;
+	let v2 = head_name(env, Head::DeviceList).await;
+	let r1 = head_name(env, Head::Root).await;
+	commit_list(env, 3, "laptop", &["laptop"], v2, basis(1, r1)).await;
+	(v2, head_name(env, Head::DeviceList).await)
+}
+
+fn bad_head(err: &BackupError) -> bool {
+	matches!(err, BackupError::BadHead(_))
+}
+
+#[tokio::test]
+async fn revoked_device_cannot_sign_itself_back_in() {
+	let mut env = Env::new();
+	let (_, v3) = studio_revoked(&env).await;
+	let r1 = head_name(&env, Head::Root).await;
+	commit_list(&env, 4, "studio", &["studio", "laptop"], v3, basis(1, r1)).await;
+	let root = env.dir();
+	write(&root, "x.txt", b"should never upload");
+	let before = env.object_puts();
+	for who in ["studio", "laptop"] {
+		let mut up = env.uploader(who, Arc::new(FsSource::new(&root))).await;
+		let err = up.run(RunMode::Incremental).await.unwrap_err();
+		assert!(bad_head(&err), "{who}: {err}");
+	}
+	assert_eq!(env.object_puts(), before);
+}
+
+#[tokio::test]
+async fn revoked_device_cannot_fork_around_its_removal() {
+	let mut env = Env::new();
+	let (v2, _) = studio_revoked(&env).await;
+	let root = env.dir();
+	write(&root, "a.txt", b"laptop sees version 3");
+	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut laptop, RunMode::Incremental).await.committed);
+	commit_list(&env, 3, "studio", &["studio", "laptop"], v2, None).await;
+	write(&root, "b.txt", b"must not land");
+	let before = env.object_puts();
+	let err = laptop.run(RunMode::Incremental).await.unwrap_err();
+	assert!(bad_head(&err), "{err}");
+	assert_eq!(env.object_puts(), before);
+}
+
+#[tokio::test]
+async fn removal_without_root_basis_is_refused() {
+	let mut env = Env::new();
+	env.create().await;
+	let v1 = head_name(&env, Head::DeviceList).await;
+	commit_list(&env, 2, "studio", &["studio", "laptop"], v1, None).await;
+	let v2 = head_name(&env, Head::DeviceList).await;
+	commit_list(&env, 3, "laptop", &["laptop"], v2, None).await;
+	let root = env.dir();
+	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
+	let err = laptop.run(RunMode::Incremental).await.unwrap_err();
+	assert!(bad_head(&err), "{err}");
+}
+
+#[tokio::test]
+async fn removed_author_root_above_the_basis_is_refused() {
+	let mut env = Env::new();
+	env.create().await;
+	let v1 = head_name(&env, Head::DeviceList).await;
+	commit_list(&env, 2, "studio", &["studio", "laptop"], v1, None).await;
+	let v2 = head_name(&env, Head::DeviceList).await;
+	let r1 = head_name(&env, Head::Root).await;
+	let root = env.dir();
+	write(&root, "a.txt", b"studio root 2");
+	let mut studio = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut studio, RunMode::Incremental).await.committed);
+	commit_list(&env, 3, "laptop", &["laptop"], v2, basis(1, r1)).await;
+	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
+	let err = laptop.run(RunMode::Incremental).await.unwrap_err();
+	assert!(bad_head(&err), "{err}");
 }
 
 #[tokio::test]

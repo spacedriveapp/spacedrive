@@ -341,16 +341,17 @@ impl Tree {
 		Ok(())
 	}
 
-	/// Every file entry below the root, with its path. Loads the whole tree.
-	pub async fn files(&mut self, nodes: &Nodes<'_>) -> Result<Vec<(String, DirEntry)>> {
+	/// Every file and symlink entry below `path`, with its path. An empty
+	/// `path` is the root, and a path that is not a directory has none.
+	pub async fn leaves(
+		&mut self,
+		nodes: &Nodes<'_>,
+		path: &str,
+	) -> Result<Vec<(String, DirEntry)>> {
 		let mut out = Vec::new();
-		Box::pin(Self::collect(
-			nodes,
-			&mut self.root,
-			String::new(),
-			&mut out,
-		))
-		.await?;
+		if let Some(dir) = self.dir_mut(nodes, &split(path), false).await? {
+			Box::pin(Self::collect(nodes, dir, path.to_owned(), &mut out)).await?;
+		}
 		Ok(out)
 	}
 
@@ -368,7 +369,9 @@ impl Tree {
 				format!("{prefix}/{name}")
 			};
 			match slot {
-				Slot::Leaf(e @ DirEntry::File { .. }) => out.push((path, e.clone())),
+				Slot::Leaf(e @ (DirEntry::File { .. } | DirEntry::Symlink { .. })) => {
+					out.push((path, e.clone()))
+				}
 				Slot::Dir(sub) => Box::pin(Self::collect(nodes, sub, path, out)).await?,
 				_ => {}
 			}

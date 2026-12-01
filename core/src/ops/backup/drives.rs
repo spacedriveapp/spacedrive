@@ -65,14 +65,19 @@ pub struct DriveConfig {
 }
 
 /// Whether the daemon allows backup drives at all.
-pub fn enabled(context: &CoreContext) -> bool {
-	crate::config::AppConfig::load_from(&context.data_dir)
-		.map(|config| config.backup.drives_enabled)
-		.unwrap_or(false)
+pub async fn enabled(context: &CoreContext) -> bool {
+	let data_dir = context.data_dir.clone();
+	tokio::task::spawn_blocking(move || {
+		crate::config::AppConfig::load_from(&data_dir)
+			.map(|config| config.backup.drives_enabled)
+			.unwrap_or(false)
+	})
+	.await
+	.unwrap_or(false)
 }
 
-pub fn refuse_unless_enabled(context: &CoreContext) -> Result<(), String> {
-	if enabled(context) {
+pub async fn refuse_unless_enabled(context: &CoreContext) -> Result<(), String> {
+	if enabled(context).await {
 		Ok(())
 	} else {
 		Err("backup drives are off; set backup.drives_enabled in the daemon config".into())

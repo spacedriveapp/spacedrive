@@ -48,8 +48,10 @@ use crate::{
 };
 
 use detect::{detect, Why};
-use pipeline::{prior_from_manifest, upload_file, Counters, FileCtx, FileOutcome, Prior};
-use rebase::{apply, version_of, Op};
+use pipeline::{
+	file_entry, prior_from_manifest, upload_file, Counters, FileCtx, FileOutcome, Prior,
+};
+use rebase::{apply, version_of, Applied, Op};
 use source::{SpaceSource, StatKind};
 use state::{Cursor, FileRow, State};
 use tree::{Nodes, Tree};
@@ -187,9 +189,19 @@ impl Uploader {
 	pub async fn head(&self) -> Result<Option<VerifiedHead>> {
 		let keyring = self.drive.keyring().await?;
 		let cursor = self.state.cursor().await?;
-		self.drive
-			.read_head(&keyring, Version(cursor.last_root_version))
-			.await
+		let checkpoint = self.state.list_checkpoint().await?;
+		let head = self
+			.drive
+			.read_head(
+				&keyring,
+				Version(cursor.last_root_version),
+				checkpoint.as_ref(),
+			)
+			.await?;
+		if let Some(head) = &head {
+			self.state.set_list_checkpoint(&head.checkpoint()).await?;
+		}
+		Ok(head)
 	}
 
 	pub async fn run(&mut self, mode: RunMode) -> Result<RunReport> {
@@ -199,11 +211,7 @@ impl Uploader {
 		let (epoch, _) = keyring.current().ok_or(BackupError::NoKeyring)?;
 		let cursor = self.state.cursor().await?;
 
-		let mut head = self
-			.drive
-			.read_head(&keyring, Version(cursor.last_root_version))
-			.await?
-			.ok_or(BackupError::NoDrive)?;
+		let mut head = self.head().await?.ok_or(BackupError::NoDrive)?;
 		if head.record.version.0 < cursor.last_root_version {
 			return Err(BackupError::BadHead(format!(
 				"head is at version {} but this device saw {}",
@@ -261,7 +269,7 @@ impl Uploader {
 		if detected.reconcile.is_some() {
 			// Files the drive has that the space no longer does, including
 			// ones this device's state never knew about.
-			for (path, _) in base.files(&nodes).await? {
+			for (path, _) in base.leaves(&nodes, "").await? {
 				if !detected.walked.contains_key(&path) {
 					touched.insert(path);
 				}
@@ -312,8 +320,11 @@ impl Uploader {
 			}
 			let stamp = now();
 			let mut tree = Tree::new(head.record.root);
-			let (conflicts, deleted) =
-				apply(&mut tree, &nodes, &plan.ops, &self.drive.device, &stamp).await?;
+			let Applied {
+				conflicts,
+				deleted,
+				adopted,
+			} = apply(&mut tree, &nodes, &plan.ops, &self.drive.device, &stamp).await?;
 			let (root_dir, _) = tree.write(&nodes, epoch).await?;
 
 			if started.is_some_and(|at| self.now_ms() - at >= VERIFY_AFTER.as_millis() as i64) {
@@ -364,6 +375,20 @@ impl Uploader {
 						attempts = report.commit_attempts,
 						"backup root committed"
 					);
+					// The other writer's version of identical bytes is what the
+					// drive holds, so it becomes this device's base.
+					for (path, entry) in &adopted {
+						let DirEntry::File { file_manifest, .. } = entry else {
+							continue;
+						};
+						let theirs = prior_from_manifest(&ctx, file_manifest).await?;
+						if let Some(row) = plan.rows.iter_mut().find(|r| &r.path == path) {
+							row.file_version_id = theirs.file_version_id;
+							row.file_key = theirs.file_key;
+							row.manifest = theirs.manifest;
+							row.epoch = theirs.epoch;
+						}
+					}
 					for row in &plan.rows {
 						self.state.put_file(row).await?;
 					}
@@ -401,9 +426,10 @@ impl Uploader {
 					.await;
 					let next = self
 						.drive
-						.read_head(&keyring, head.record.version)
+						.read_head(&keyring, head.record.version, Some(&head.checkpoint()))
 						.await?
 						.ok_or(BackupError::NoDrive)?;
+					self.state.set_list_checkpoint(&next.checkpoint()).await?;
 					if next.record.version < head.record.version
 						|| (next.record.version == head.record.version && next.name != head.name)
 					{
@@ -462,15 +488,26 @@ impl Uploader {
 					expanded.insert(path.clone(), stat);
 				}
 				None => {
-					let entry = base.get(nodes, &path).await?;
-					if entry.is_some() {
-						plan.ops.push(Op::Delete {
+					// A directory delete becomes one guarded delete per entry
+					// below it, so a file another writer added or changed
+					// there meanwhile survives a rebase.
+					match base.get(nodes, &path).await? {
+						Some(DirEntry::Directory { .. }) => {
+							for (leaf, entry) in base.leaves(nodes, &path).await? {
+								plan.ops.push(Op::Delete {
+									path: leaf,
+									base: version_of(Some(&entry)),
+								});
+							}
+						}
+						Some(entry) => plan.ops.push(Op::Delete {
 							path: path.clone(),
-							base: version_of(entry.as_ref()),
-						});
+							base: version_of(Some(&entry)),
+						}),
+						None => {}
 					}
 					plan.gone.push(path.clone());
-					for (known, _, _) in self.state.files().await? {
+					for (known, ..) in self.state.files().await? {
 						if known.starts_with(&format!("{path}/")) {
 							plan.gone.push(known);
 						}
@@ -506,17 +543,21 @@ impl Uploader {
 				}
 				StatKind::File => {
 					let current = base.get(nodes, &path).await?;
-					let base_version = version_of(current.as_ref());
-					let prior = match self.state.file(&path).await? {
-						Some(row) if Some(row.file_version_id) == base_version => {
-							Some(Prior::from(&row))
-						}
-						_ => match &current {
-							Some(DirEntry::File { file_manifest, .. }) => {
-								Some(prior_from_manifest(ctx, file_manifest).await?)
-							}
-							_ => None,
-						},
+					// The version this device last backed up is the base, even
+					// when another writer has moved the head since, so an edit
+					// made on top of the older version becomes a conflict copy
+					// instead of replacing theirs.
+					let (base_version, prior) = match self.state.file(&path).await? {
+						Some(row) => (Some(row.file_version_id), Some(Prior::from(&row))),
+						None => (
+							version_of(current.as_ref()),
+							match &current {
+								Some(DirEntry::File { file_manifest, .. }) => {
+									Some(prior_from_manifest(ctx, file_manifest).await?)
+								}
+								_ => None,
+							},
+						),
 					};
 					let mut stat = stat.clone();
 					let mut tries = 0;
@@ -534,6 +575,19 @@ impl Uploader {
 								break;
 							}
 							FileOutcome::Unchanged { row } => {
+								// Same bytes, but a mode or time change still
+								// reaches the tree under the same file version.
+								let entry = file_entry(&stat, row.manifest, row.file_version_id);
+								let same_version =
+									version_of(current.as_ref()) == Some(row.file_version_id);
+								if same_version && current.as_ref() != Some(&entry) {
+									plan.ops.push(Op::Put {
+										path: path.clone(),
+										entry,
+										base: Some(row.file_version_id),
+										content: Some(row.confirmed_hash),
+									});
+								}
 								plan.rows.push(row);
 								break;
 							}

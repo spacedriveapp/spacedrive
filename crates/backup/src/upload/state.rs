@@ -27,11 +27,14 @@ use zeroize::Zeroizing;
 
 use sd_backup_format::{
 	entropy::{random, OsEntropy},
-	ids::{ContentHash, Epoch, FileVersionId, ObjectName},
+	ids::{ContentHash, Epoch, FileVersionId, ObjectName, Version},
 	keys::{FileKey, Keyring},
 };
 
-use crate::error::{BackupError, Result};
+use crate::{
+	drive::ListCheckpoint,
+	error::{BackupError, Result},
+};
 
 /// The version of this file's schema.
 pub const STATE_SCHEMA: i64 = 1;
@@ -245,6 +248,61 @@ impl State {
 		Ok(())
 	}
 
+	/// The latest device list version this device verified, if any.
+	pub async fn list_checkpoint(&self) -> Result<Option<ListCheckpoint>> {
+		let rows = sqlx::query(
+			"SELECT key, value FROM backup_state WHERE key IN ('list_version', 'list_name')",
+		)
+		.fetch_all(&self.pool)
+		.await?;
+		let (mut version, mut name) = (None, None);
+		for row in rows {
+			let key: String = row.get(0);
+			let value: String = row.get(1);
+			match key.as_str() {
+				"list_version" => {
+					version = Some(
+						value
+							.parse::<u32>()
+							.map_err(|_| state_err("list_version"))?,
+					)
+				}
+				_ => name = Some(ObjectName::parse(&value).map_err(|_| state_err("list_name"))?),
+			}
+		}
+		match (version, name) {
+			(Some(version), Some(name)) => Ok(Some(ListCheckpoint {
+				version: Version(version),
+				name,
+			})),
+			(None, None) => Ok(None),
+			_ => Err(state_err("device list checkpoint")),
+		}
+	}
+
+	/// Records a verified device list version. Callers pass only a version
+	/// that descends from the stored one, so this never moves it back.
+	pub async fn set_list_checkpoint(&self, checkpoint: &ListCheckpoint) -> Result<()> {
+		if let Some(current) = self.list_checkpoint().await? {
+			if current.version > checkpoint.version {
+				return Ok(());
+			}
+		}
+		let mut tx = self.pool.begin().await?;
+		for (key, value) in [
+			("list_version", checkpoint.version.0.to_string()),
+			("list_name", checkpoint.name.to_string()),
+		] {
+			sqlx::query("INSERT OR REPLACE INTO backup_state (key, value) VALUES (?, ?)")
+				.bind(key)
+				.bind(value)
+				.execute(&mut *tx)
+				.await?;
+		}
+		tx.commit().await?;
+		Ok(())
+	}
+
 	fn file_row(&self, row: &sqlx::sqlite::SqliteRow) -> Result<FileRow> {
 		let epoch = Epoch(row.get::<i64, _>("epoch") as u32);
 		Ok(FileRow {
@@ -269,8 +327,8 @@ impl State {
 	}
 
 	/// Every committed file, for a reconcile.
-	pub async fn files(&self) -> Result<Vec<(String, u64, i64)>> {
-		let rows = sqlx::query("SELECT path, size, mtime_ns FROM backup_file")
+	pub async fn files(&self) -> Result<Vec<(String, u64, i64, u32)>> {
+		let rows = sqlx::query("SELECT path, size, mtime_ns, mode FROM backup_file")
 			.fetch_all(&self.pool)
 			.await?;
 		Ok(rows
@@ -280,6 +338,7 @@ impl State {
 					r.get::<String, _>(0),
 					r.get::<i64, _>(1) as u64,
 					r.get::<i64, _>(2),
+					r.get::<i64, _>(3) as u32,
 				)
 			})
 			.collect())

@@ -14,7 +14,7 @@ use uuid::Uuid;
 use sd_backup::{
 	error::{BackupError, Result},
 	upload::source::{
-		excluded, stat_path, walk_dir, Change, ChangeOp, FileStat, LogBounds, SpaceSource,
+		excluded, stat_async, walk_dir, Change, ChangeOp, FileStat, LogBounds, SpaceSource,
 	},
 };
 
@@ -92,11 +92,7 @@ impl SpaceSource for CoreSpaceSource {
 		if excluded(path, &self.excludes) {
 			return Ok(None);
 		}
-		match stat_path(&self.root.join(path), path.to_owned()) {
-			Ok(stat) => Ok(Some(stat)),
-			Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-			Err(e) => Err(e.into()),
-		}
+		stat_async(self.root.join(path), path.to_owned()).await
 	}
 
 	fn open(&self, path: &str) -> io::Result<Box<dyn Read + Send>> {

@@ -52,8 +52,16 @@ pub fn version_of(entry: Option<&DirEntry>) -> Option<FileVersionId> {
 
 /// `<stem> (conflict <device> <yyyymmdd-hhmm>).<ext>`.
 pub fn conflict_name(name: &str, device: &DeviceId, at: DateTime<Utc>) -> String {
+	numbered_conflict_name(name, device, at, 1)
+}
+
+/// [`conflict_name`] with ` <n>` after the stamp when `n` is above 1.
+fn numbered_conflict_name(name: &str, device: &DeviceId, at: DateTime<Utc>, n: u32) -> String {
 	let stamp = at.format("%Y%m%d-%H%M");
-	let tag = format!("conflict {} {stamp}", device.as_str());
+	let mut tag = format!("conflict {} {stamp}", device.as_str());
+	if n > 1 {
+		tag.push_str(&format!(" {n}"));
+	}
 	match name.rfind('.') {
 		Some(dot) if dot > 0 => format!("{} ({tag}){}", &name[..dot], &name[dot..]),
 		_ => format!("{name} ({tag})"),
@@ -71,17 +79,27 @@ fn with_name(entry: &DirEntry, name: String) -> DirEntry {
 	entry
 }
 
-/// Applies `ops` to `tree` and returns the paths that became conflict
-/// copies and the file paths tombstoned.
+/// What [`apply`] did besides the plain changes.
+#[derive(Default)]
+pub struct Applied {
+	/// Paths written as conflict copies.
+	pub conflicts: Vec<String>,
+	/// File paths tombstoned.
+	pub deleted: Vec<String>,
+	/// Files whose put was dropped because the tree already held the same
+	/// bytes, with the tree's entry, which the run records as its base.
+	pub adopted: Vec<(String, DirEntry)>,
+}
+
+/// Applies `ops` to `tree`.
 pub async fn apply(
 	tree: &mut Tree,
 	nodes: &Nodes<'_>,
 	ops: &[Op],
 	device: &DeviceId,
 	now: &Timestamp,
-) -> Result<(Vec<String>, Vec<String>)> {
-	let mut conflicts = Vec::new();
-	let mut deleted = Vec::new();
+) -> Result<Applied> {
+	let mut out = Applied::default();
 	for op in ops {
 		match op {
 			Op::Mkdir { path } => tree.mkdir(nodes, path).await?,
@@ -97,16 +115,29 @@ pub async fn apply(
 				if theirs.is_some() && theirs != *base && theirs != ours {
 					if content.is_some() && same_content(nodes, current.as_ref()).await == *content
 					{
+						if let Some(current) = current {
+							out.adopted.push((path.clone(), current));
+						}
 						continue;
 					}
 					let (dir, name) = match path.rfind('/') {
 						Some(i) => (&path[..=i], &path[i + 1..]),
 						None => ("", path.as_str()),
 					};
-					let copy = conflict_name(name, device, Utc::now());
-					let copy_path = format!("{dir}{copy}");
+					// A second conflict on the same path in the same minute
+					// takes the next free number instead of replacing a copy.
+					let at = Utc::now();
+					let mut n = 1;
+					let (copy, copy_path) = loop {
+						let copy = numbered_conflict_name(name, device, at, n);
+						let copy_path = format!("{dir}{copy}");
+						if tree.get(nodes, &copy_path).await?.is_none() {
+							break (copy, copy_path);
+						}
+						n += 1;
+					};
 					tree.set(nodes, &copy_path, with_name(entry, copy)).await?;
-					conflicts.push(copy_path);
+					out.conflicts.push(copy_path);
 				} else {
 					tree.set(nodes, path, entry.clone()).await?;
 				}
@@ -117,11 +148,11 @@ pub async fn apply(
 				if theirs.is_some() && theirs != *base {
 					continue;
 				}
-				deleted.extend(tree.delete(nodes, path, now).await?);
+				out.deleted.extend(tree.delete(nodes, path, now).await?);
 			}
 		}
 	}
-	Ok((conflicts, deleted))
+	Ok(out)
 }
 
 /// The Confirmed hash of the file entry `entry`, read from its manifest.

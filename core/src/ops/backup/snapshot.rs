@@ -37,7 +37,7 @@ use tokio::io::AsyncRead;
 
 use sd_backup::{
 	commit::commit_root,
-	drive::{now, Drive, VerifiedHead},
+	drive::{now, Drive, ListCheckpoint, VerifiedHead},
 	error::BackupError,
 	store::{CommitContext, CommitOutcome},
 	upload::{
@@ -102,6 +102,9 @@ pub struct DriveSnapshotStore {
 	pending: Mutex<HashMap<(EntryKey, ObjectId), DirEntry>>,
 	/// The last root version seen, where the next head search starts.
 	seen: AtomicU32,
+	/// The latest device list version verified in this process; a later
+	/// head must descend from it.
+	checkpoint: Mutex<Option<ListCheckpoint>>,
 	commits: tokio::sync::Mutex<()>,
 }
 
@@ -111,6 +114,7 @@ impl DriveSnapshotStore {
 			drive,
 			pending: Mutex::new(HashMap::new()),
 			seen: AtomicU32::new(1),
+			checkpoint: Mutex::new(None),
 			commits: tokio::sync::Mutex::new(()),
 		}
 	}
@@ -120,14 +124,23 @@ impl DriveSnapshotStore {
 	}
 
 	async fn verified_head(&self, keyring: &Keyring) -> Result<VerifiedHead, StoreError> {
+		let checkpoint = *self.checkpoint.lock().expect("list checkpoint");
 		let head = self
 			.drive
-			.read_head(keyring, Version(self.seen.load(Ordering::Relaxed)))
+			.read_head(
+				keyring,
+				Version(self.seen.load(Ordering::Relaxed)),
+				checkpoint.as_ref(),
+			)
 			.await
 			.map_err(store_error)?
 			.ok_or_else(|| StoreError::Unreachable("the drive has no root yet".into()))?;
 		self.seen
 			.fetch_max(head.record.version.0, Ordering::Relaxed);
+		let mut checkpoint = self.checkpoint.lock().expect("list checkpoint");
+		if checkpoint.is_none_or(|c| c.version <= head.list_version) {
+			*checkpoint = Some(head.checkpoint());
+		}
 		Ok(head)
 	}
 

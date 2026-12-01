@@ -7,7 +7,8 @@ use serde::{Deserialize, Serialize};
 use specta::Type;
 use uuid::Uuid;
 
-use sd_backup::{drive::CreateOptions, upload::source::default_excludes};
+use sd_backup::{drive::CreateOptions, upload::source::default_excludes, BackupError};
+use sd_backup_format::ids::Version;
 
 use super::drives::{self, DriveConfig};
 use crate::{
@@ -59,7 +60,9 @@ impl LibraryAction for BackupCreateAction {
 		library: Arc<Library>,
 		context: Arc<CoreContext>,
 	) -> Result<Self::Output, ActionError> {
-		drives::refuse_unless_enabled(&context).map_err(ActionError::InvalidInput)?;
+		drives::refuse_unless_enabled(&context)
+			.await
+			.map_err(ActionError::InvalidInput)?;
 		let space = store::find(&library, &context, self.input.space_id)
 			.await
 			.map_err(ActionError::InvalidInput)?;
@@ -85,19 +88,36 @@ impl LibraryAction for BackupCreateAction {
 			.await
 			.map_err(ActionError::InvalidInput)?;
 		let drive = drives::drive_for(store, &config).map_err(ActionError::InvalidInput)?;
-		let summary = drive
+		let internal = |e: BackupError| ActionError::Internal(e.to_string());
+		let root_version = match drive
 			.create(CreateOptions {
 				authority_epoch: space.authority_epoch,
 			})
 			.await
-			.map_err(|e| ActionError::Internal(e.to_string()))?;
+		{
+			Ok(summary) => summary.root_version.0,
+			// A retry after the first root committed but the config was not
+			// saved adopts the drive, as long as this device verifies its head.
+			Err(BackupError::DriveExists) => {
+				let keyring = drive.keyring().await.map_err(internal)?;
+				drive
+					.read_head(&keyring, Version(1), None)
+					.await
+					.map_err(internal)?
+					.ok_or_else(|| internal(BackupError::NoDrive))?
+					.record
+					.version
+					.0
+			}
+			Err(e) => return Err(internal(e)),
+		};
 		drives::save_config(&context, &space, &config)
 			.await
 			.map_err(ActionError::Internal)?;
 		Ok(BackupCreateOutput {
 			drive_id: space.id,
 			device_id: config.device_id,
-			root_version: summary.root_version.0,
+			root_version,
 		})
 	}
 
