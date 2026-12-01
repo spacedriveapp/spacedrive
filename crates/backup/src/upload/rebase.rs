@@ -52,8 +52,16 @@ pub fn version_of(entry: Option<&DirEntry>) -> Option<FileVersionId> {
 
 /// `<stem> (conflict <device> <yyyymmdd-hhmm>).<ext>`.
 pub fn conflict_name(name: &str, device: &DeviceId, at: DateTime<Utc>) -> String {
+	numbered_conflict_name(name, device, at, 1)
+}
+
+/// [`conflict_name`] with ` <n>` after the stamp when `n` is above 1.
+fn numbered_conflict_name(name: &str, device: &DeviceId, at: DateTime<Utc>, n: u32) -> String {
 	let stamp = at.format("%Y%m%d-%H%M");
-	let tag = format!("conflict {} {stamp}", device.as_str());
+	let mut tag = format!("conflict {} {stamp}", device.as_str());
+	if n > 1 {
+		tag.push_str(&format!(" {n}"));
+	}
 	match name.rfind('.') {
 		Some(dot) if dot > 0 => format!("{} ({tag}){}", &name[..dot], &name[dot..]),
 		_ => format!("{name} ({tag})"),
@@ -103,8 +111,18 @@ pub async fn apply(
 						Some(i) => (&path[..=i], &path[i + 1..]),
 						None => ("", path.as_str()),
 					};
-					let copy = conflict_name(name, device, Utc::now());
-					let copy_path = format!("{dir}{copy}");
+					// A second conflict on the same path in the same minute
+					// takes the next free number instead of replacing a copy.
+					let at = Utc::now();
+					let mut n = 1;
+					let (copy, copy_path) = loop {
+						let copy = numbered_conflict_name(name, device, at, n);
+						let copy_path = format!("{dir}{copy}");
+						if tree.get(nodes, &copy_path).await?.is_none() {
+							break (copy, copy_path);
+						}
+						n += 1;
+					};
 					tree.set(nodes, &copy_path, with_name(entry, copy)).await?;
 					conflicts.push(copy_path);
 				} else {

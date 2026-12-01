@@ -72,7 +72,7 @@ impl LibraryQuery for BackupStatusQuery {
 			.await
 			.map_err(QueryError::InvalidInput)?;
 		let mut out = BackupStatusOutput {
-			enabled: drives::enabled(&context),
+			enabled: drives::enabled(&context).await,
 			configured: false,
 			target: None,
 			device_id: None,
@@ -96,6 +96,7 @@ impl LibraryQuery for BackupStatusQuery {
 			Err(e) => Err(e.clone()),
 		};
 		let mut hint = Version(1);
+		let mut checkpoint = None;
 		if let (Ok(open), Ok(keyring)) = (&open, &keyring) {
 			if open.state_path.exists() {
 				if let Ok(state) = State::open(&open.state_path, keyring.clone()).await {
@@ -104,12 +105,17 @@ impl LibraryQuery for BackupStatusQuery {
 						out.last_event_seq = Some(cursor.last_event_seq);
 						hint = Version(cursor.last_root_version.max(1));
 					}
+					checkpoint = state.list_checkpoint().await.ok().flatten();
 				}
 			}
 		}
 		if self.input.check_head {
 			match (open, keyring) {
-				(Ok(open), Ok(keyring)) => match open.drive.read_head(&keyring, hint).await {
+				(Ok(open), Ok(keyring)) => match open
+					.drive
+					.read_head(&keyring, hint, checkpoint.as_ref())
+					.await
+				{
 					Ok(head) => out.head_version = head.map(|h| h.record.version.0),
 					Err(e) => out.head_error = Some(e.to_string()),
 				},

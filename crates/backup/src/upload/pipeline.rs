@@ -516,7 +516,11 @@ async fn put_manifest(
 	Ok(sealed.name)
 }
 
-fn file_entry(stat: &FileStat, manifest: ObjectName, file_version_id: FileVersionId) -> DirEntry {
+pub(crate) fn file_entry(
+	stat: &FileStat,
+	manifest: ObjectName,
+	file_version_id: FileVersionId,
+) -> DirEntry {
 	DirEntry::File {
 		name: file_name(&stat.path),
 		file_manifest: manifest,

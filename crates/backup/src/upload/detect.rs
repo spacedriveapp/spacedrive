@@ -59,7 +59,7 @@ pub fn log_gap(bounds: LogBounds, cursor: i64) -> bool {
 	match (bounds.oldest, bounds.newest) {
 		(_, Some(newest)) if newest < cursor => true,
 		(Some(oldest), _) => cursor > 0 && oldest > cursor + 1,
-		(None, None) => false,
+		(None, None) => cursor > 0,
 		(None, Some(_)) => false,
 	}
 }
@@ -130,12 +130,13 @@ pub async fn detect(
 		for stat in walked {
 			seen.insert(stat.path.clone(), stat);
 		}
-		for (path, size, mtime_ns) in state.files().await? {
+		for (path, size, mtime_ns, mode) in state.files().await? {
 			match seen.get(&path) {
 				Some(stat)
 					if stat.kind == StatKind::File
 						&& stat.size == size
-						&& stat.mtime_ns == mtime_ns => {}
+						&& stat.mtime_ns == mtime_ns
+						&& stat.mode == mode => {}
 				Some(_) => {
 					out.touched.insert(path);
 				}
@@ -145,12 +146,7 @@ pub async fn detect(
 				}
 			}
 		}
-		let known: BTreeSet<String> = state
-			.files()
-			.await?
-			.into_iter()
-			.map(|(p, _, _)| p)
-			.collect();
+		let known: BTreeSet<String> = state.files().await?.into_iter().map(|(p, ..)| p).collect();
 		for (path, stat) in &seen {
 			if stat.kind != StatKind::File || !known.contains(path) {
 				out.touched.insert(path.clone());

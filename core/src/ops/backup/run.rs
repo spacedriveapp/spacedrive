@@ -96,7 +96,7 @@ pub async fn run_space(
 	space_id: Uuid,
 	mode: RunMode,
 ) -> Result<RunReport, String> {
-	drives::refuse_unless_enabled(&context)?;
+	drives::refuse_unless_enabled(&context).await?;
 	let turn = RUNNING
 		.lock()
 		.expect("backup run lock")

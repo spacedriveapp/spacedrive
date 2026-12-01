@@ -144,9 +144,28 @@ impl FsSource {
 	}
 }
 
-/// Stats `full` without following a final symlink.
-pub fn stat_path(full: &Path, rel: String) -> io::Result<FileStat> {
+/// Stats `full` without following a final symlink, off the async runtime.
+/// A missing path or a special file comes back as `None`.
+pub async fn stat_async(full: PathBuf, rel: String) -> Result<Option<FileStat>> {
+	match tokio::task::spawn_blocking(move || stat_path(&full, rel))
+		.await
+		.map_err(|e| BackupError::Source(e.to_string()))?
+	{
+		Ok(stat) => Ok(stat),
+		Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+		Err(e) => Err(e.into()),
+	}
+}
+
+/// Stats `full` without following a final symlink. FIFOs, sockets and
+/// devices are not backed up, so they come back as `None` before anything
+/// tries to open them.
+pub fn stat_path(full: &Path, rel: String) -> io::Result<Option<FileStat>> {
 	let meta = fs::symlink_metadata(full)?;
+	let file_type = meta.file_type();
+	if !(file_type.is_file() || file_type.is_dir() || file_type.is_symlink()) {
+		return Ok(None);
+	}
 	let mtime_ns = meta
 		.modified()
 		.ok()
@@ -167,7 +186,7 @@ pub fn stat_path(full: &Path, rel: String) -> io::Result<FileStat> {
 	} else {
 		0o644
 	};
-	Ok(FileStat {
+	Ok(Some(FileStat {
 		path: rel,
 		size: if kind == StatKind::File {
 			meta.len()
@@ -177,7 +196,7 @@ pub fn stat_path(full: &Path, rel: String) -> io::Result<FileStat> {
 		kind,
 		mtime_ns,
 		mode,
-	})
+	}))
 }
 
 /// Walks `root` without following symlinks, skipping excluded paths.
@@ -199,7 +218,8 @@ pub fn walk_dir(root: &Path, excludes: &[String]) -> io::Result<Vec<FileStat>> {
 				continue;
 			}
 			let stat = match stat_path(&entry.path(), child.clone()) {
-				Ok(stat) => stat,
+				Ok(Some(stat)) => stat,
+				Ok(None) => continue,
 				Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
 				Err(e) => return Err(e),
 			};
@@ -231,11 +251,7 @@ impl SpaceSource for FsSource {
 		if excluded(path, &self.excludes) {
 			return Ok(None);
 		}
-		match stat_path(&self.root.join(path), path.to_owned()) {
-			Ok(stat) => Ok(Some(stat)),
-			Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
-			Err(e) => Err(e.into()),
-		}
+		stat_async(self.root.join(path), path.to_owned()).await
 	}
 
 	fn open(&self, path: &str) -> io::Result<Box<dyn Read + Send>> {

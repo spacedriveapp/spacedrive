@@ -327,8 +327,8 @@ impl State {
 	}
 
 	/// Every committed file, for a reconcile.
-	pub async fn files(&self) -> Result<Vec<(String, u64, i64)>> {
-		let rows = sqlx::query("SELECT path, size, mtime_ns FROM backup_file")
+	pub async fn files(&self) -> Result<Vec<(String, u64, i64, u32)>> {
+		let rows = sqlx::query("SELECT path, size, mtime_ns, mode FROM backup_file")
 			.fetch_all(&self.pool)
 			.await?;
 		Ok(rows
@@ -338,6 +338,7 @@ impl State {
 					r.get::<String, _>(0),
 					r.get::<i64, _>(1) as u64,
 					r.get::<i64, _>(2),
+					r.get::<i64, _>(3) as u32,
 				)
 			})
 			.collect())
