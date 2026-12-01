@@ -1,0 +1,1088 @@
+//! Upload pipeline acceptance tests against an in-memory bucket.
+
+use std::{
+	collections::BTreeMap,
+	io::Read,
+	path::{Path, PathBuf},
+	sync::{Arc, Mutex},
+	time::Duration,
+};
+
+use async_trait::async_trait;
+use bytes::Bytes;
+
+use sd_backup::{
+	drive::{CreateOptions, Drive},
+	keys::{KeyProvider, MemKeyProvider},
+	store::{
+		bucket::{BucketStore, ObjectBucket},
+		memory::MemBucket,
+		BackupStore, CommitContext, CommitOutcome, Head, HeadRead, HeadTag, ObjectMeta, StoreError,
+		StoreInfo,
+	},
+	testing::{FakeClock, Fault, FaultBucket, Op as BucketOp, RecordingBucket},
+	upload::{
+		detect::Why,
+		source::{Change, ChangeOp, FileStat, FsSource, LogBounds, SpaceSource},
+		state::State,
+		RunMode, RunReport, Uploader,
+	},
+	BackupError,
+};
+use sd_backup_format::{
+	canonical::{canonicalize, parse},
+	chunk::open_chunk,
+	entropy::OsEntropy,
+	ids::{DeviceId, DriveId, Epoch, Incarnation, ObjectName, Version},
+	keys::{derive, derive_file, test_key, Keyring},
+	model::{
+		ChunkListSegment, DeviceEntry, DeviceList, DeviceListKind, DirEntry, DirectoryNode,
+		FileManifest,
+	},
+	object::{
+		name_of, object_epoch, open_chunk_list, open_file_manifest, open_index, seal_index,
+		IndexAad, DEFAULT_DECOMPRESSION_CAP,
+	},
+	sign::sign_device_list,
+	wrap::wrapping_public_key,
+	SPEC_VERSION,
+};
+
+const SPACE: [u8; 16] = [
+	0x01, 0x93, 0x8a, 0x5e, 0x7c, 0x3b, 0x7d, 0x4e, 0x8f, 0x12, 0x34, 0x56, 0x78, 0x9a, 0xbc, 0xde,
+];
+
+fn device(label: &str) -> DeviceId {
+	DeviceId::new(label).unwrap()
+}
+
+/// A directory with a change log the test writes by hand.
+struct LogSource {
+	fs: FsSource,
+	log: Mutex<Vec<Change>>,
+	pruned_below: Mutex<i64>,
+	epoch: Mutex<u64>,
+}
+
+impl LogSource {
+	fn new(root: &Path) -> Arc<Self> {
+		Arc::new(Self {
+			fs: FsSource::new(root),
+			log: Mutex::new(Vec::new()),
+			pruned_below: Mutex::new(0),
+			epoch: Mutex::new(0),
+		})
+	}
+
+	fn record(&self, op: ChangeOp, path: &str, to: Option<&str>) {
+		let mut log = self.log.lock().unwrap();
+		let seq = log.last().map_or(1, |c| c.seq + 1);
+		log.push(Change {
+			seq,
+			op,
+			path: path.into(),
+			to_path: to.map(Into::into),
+			authority_epoch: *self.epoch.lock().unwrap(),
+		});
+	}
+
+	fn prune_all(&self) {
+		let mut log = self.log.lock().unwrap();
+		if let Some(last) = log.last() {
+			*self.pruned_below.lock().unwrap() = last.seq + 1;
+		}
+		log.clear();
+	}
+}
+
+#[async_trait]
+impl SpaceSource for LogSource {
+	async fn authority_epoch(&self) -> sd_backup::error::Result<u64> {
+		Ok(*self.epoch.lock().unwrap())
+	}
+	async fn walk(&self) -> sd_backup::error::Result<Vec<FileStat>> {
+		self.fs.walk().await
+	}
+	async fn stat(&self, path: &str) -> sd_backup::error::Result<Option<FileStat>> {
+		self.fs.stat(path).await
+	}
+	fn open(&self, path: &str) -> std::io::Result<Box<dyn Read + Send>> {
+		self.fs.open(path)
+	}
+	async fn changes(&self, since: i64, limit: u32) -> sd_backup::error::Result<Vec<Change>> {
+		Ok(self
+			.log
+			.lock()
+			.unwrap()
+			.iter()
+			.filter(|c| c.seq > since)
+			.take(limit as usize)
+			.cloned()
+			.collect())
+	}
+	async fn log_bounds(&self) -> sd_backup::error::Result<LogBounds> {
+		let log = self.log.lock().unwrap();
+		let pruned = *self.pruned_below.lock().unwrap();
+		Ok(LogBounds {
+			oldest: log
+				.first()
+				.map(|c| c.seq)
+				.or((pruned > 0).then_some(pruned)),
+			newest: log
+				.last()
+				.map(|c| c.seq)
+				.or((pruned > 0).then_some(pruned - 1)),
+		})
+	}
+}
+
+struct Env {
+	bucket: Arc<RecordingBucket<FaultBucket<MemBucket>>>,
+	store: Arc<dyn BackupStore>,
+	keys: Arc<MemKeyProvider>,
+	clock: Arc<FakeClock>,
+	_dirs: Vec<tempfile::TempDir>,
+}
+
+impl Env {
+	fn new() -> Self {
+		let clock = Arc::new(FakeClock::new(std::time::SystemTime::now()));
+		let bucket = Arc::new(RecordingBucket::new(FaultBucket::new(
+			MemBucket::with_clock(clock.clone()),
+		)));
+		let store: Arc<dyn BackupStore> = Arc::new(BucketStore::new(bucket.clone(), "drive"));
+		let keys = Arc::new(MemKeyProvider::new());
+		keys.insert_device(device("studio"), MemKeyProvider::test_device_keys("studio"));
+		keys.insert_device(device("laptop"), MemKeyProvider::test_device_keys("laptop"));
+		Self {
+			bucket,
+			store,
+			keys,
+			clock,
+			_dirs: Vec::new(),
+		}
+	}
+
+	fn drive(&self, who: &str) -> Drive {
+		Drive::new(
+			self.store.clone(),
+			self.keys.clone(),
+			SPACE,
+			Incarnation(1),
+			device(who),
+		)
+		.unwrap()
+	}
+
+	fn dir(&mut self) -> PathBuf {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().to_path_buf();
+		self._dirs.push(dir);
+		path
+	}
+
+	async fn create(&self) {
+		self.drive("studio")
+			.create(CreateOptions::default())
+			.await
+			.unwrap();
+	}
+
+	async fn uploader(&self, who: &str, source: Arc<dyn SpaceSource>) -> Uploader {
+		let ring = self
+			.keys
+			.keyring(&DriveId::from_bytes(SPACE).unwrap(), Incarnation(1))
+			.await
+			.unwrap()
+			.unwrap_or_default();
+		let mut up = Uploader::new(
+			self.drive(who),
+			source,
+			State::in_memory(ring).await.unwrap(),
+		);
+		up.clock = self.clock.clone();
+		up
+	}
+
+	async fn ring(&self) -> Keyring {
+		self.keys
+			.keyring(&DriveId::from_bytes(SPACE).unwrap(), Incarnation(1))
+			.await
+			.unwrap()
+			.unwrap()
+	}
+
+	fn object_puts(&self) -> usize {
+		self.bucket.puts_to("/objects/").len()
+	}
+}
+
+fn write(root: &Path, rel: &str, bytes: &[u8]) {
+	let path = root.join(rel);
+	std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+	std::fs::write(path, bytes).unwrap();
+}
+
+fn pattern(len: usize, seed: u64) -> Vec<u8> {
+	let mut x = seed
+		.wrapping_mul(6364136223846793005)
+		.wrapping_add(1442695040888963407);
+	(0..len)
+		.map(|_| {
+			x ^= x << 13;
+			x ^= x >> 7;
+			x ^= x << 17;
+			x as u8
+		})
+		.collect()
+}
+
+/// Reads the whole head tree back, decrypting every file.
+struct Restored {
+	files: BTreeMap<String, Vec<u8>>,
+	manifests: BTreeMap<String, (ObjectName, FileManifest, Vec<u8>)>,
+	tombstones: Vec<String>,
+	version: u32,
+}
+
+async fn read_back(store: &dyn BackupStore, ring: &Keyring, hint: u32) -> Restored {
+	let drive = DriveId::from_bytes(SPACE).unwrap();
+	let head = store.read_head(Head::Root).await.unwrap().unwrap();
+	let root = sd_backup::commit::find_root_version(
+		ring,
+		drive,
+		Incarnation(1),
+		&name_of(&head.bytes),
+		&head.bytes,
+		Version(hint.max(1)),
+		1000,
+	)
+	.unwrap();
+	let mut out = Restored {
+		files: BTreeMap::new(),
+		manifests: BTreeMap::new(),
+		tombstones: Vec::new(),
+		version: root.version.0,
+	};
+	let mut stack = vec![(root.root, String::new())];
+	while let Some((name, prefix)) = stack.pop() {
+		let bytes = store.get_object(&name, None).await.unwrap();
+		let json = open_index(
+			ring,
+			&name,
+			&bytes,
+			IndexAad::Directory { drive },
+			DEFAULT_DECOMPRESSION_CAP,
+		)
+		.unwrap();
+		let node: DirectoryNode = parse(&json).unwrap();
+		let entries = match (node.entries, node.pages) {
+			(Some(e), _) => e,
+			(None, Some(pages)) => {
+				let mut all = Vec::new();
+				for p in pages {
+					let b = store.get_object(&p, None).await.unwrap();
+					let j = open_index(
+						ring,
+						&p,
+						&b,
+						IndexAad::Directory { drive },
+						DEFAULT_DECOMPRESSION_CAP,
+					)
+					.unwrap();
+					all.extend(parse::<DirectoryNode>(&j).unwrap().entries.unwrap());
+				}
+				all
+			}
+			_ => panic!("bad node"),
+		};
+		for entry in entries {
+			let path = if prefix.is_empty() {
+				entry.name().to_owned()
+			} else {
+				format!("{prefix}/{}", entry.name())
+			};
+			match entry {
+				DirEntry::Directory { directory, .. } => stack.push((directory, path)),
+				DirEntry::File {
+					file_manifest,
+					size,
+					..
+				} => {
+					let mb = store.get_object(&file_manifest, None).await.unwrap();
+					let (key, body) = open_file_manifest(
+						ring,
+						&drive,
+						&file_manifest,
+						&mb,
+						DEFAULT_DECOMPRESSION_CAP,
+					)
+					.unwrap();
+					let manifest: FileManifest = parse(&body).unwrap();
+					let fsub = derive_file(&key);
+					let mut refs = manifest.chunks.clone().unwrap_or_default();
+					for seg in manifest.segments.iter().flatten() {
+						let sb = store.get_object(&seg.name, None).await.unwrap();
+						let sj = open_chunk_list(&fsub, &seg.name, &sb, DEFAULT_DECOMPRESSION_CAP)
+							.unwrap();
+						refs.extend(parse::<ChunkListSegment>(&sj).unwrap().chunks);
+					}
+					let mut data = Vec::new();
+					for c in &refs {
+						let cb = store.get_object(&c.name, None).await.unwrap();
+						data.extend(open_chunk(&fsub, &c.name, &cb).unwrap());
+					}
+					assert_eq!(data.len() as u64, size);
+					assert_eq!(
+						blake3::hash(&data).as_bytes(),
+						&manifest.content_hash.0,
+						"content hash of {path}"
+					);
+					out.files.insert(path.clone(), data);
+					out.manifests
+						.insert(path, (file_manifest, manifest, mb.to_vec()));
+				}
+				DirEntry::Tombstone { .. } => out.tombstones.push(path),
+				DirEntry::Symlink { .. } => {}
+			}
+		}
+	}
+	out
+}
+
+async fn run(up: &mut Uploader, mode: RunMode) -> RunReport {
+	up.run(mode).await.unwrap()
+}
+
+#[tokio::test]
+async fn first_backup_round_trips() {
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	write(&root, "notes.md", b"hello");
+	write(&root, "docs/a/deep.txt", &pattern(300_000, 1));
+	write(&root, "empty", b"");
+	let mut up = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	let report = run(&mut up, RunMode::Incremental).await;
+	assert!(report.committed);
+	assert_eq!(report.reconcile, Some(Why::FirstRun));
+	let back = read_back(env.store.as_ref(), &env.ring().await, 1).await;
+	assert_eq!(back.version, 2);
+	assert_eq!(back.files["notes.md"], b"hello");
+	assert_eq!(back.files["docs/a/deep.txt"], pattern(300_000, 1));
+	// An empty file is a manifest with no chunks.
+	let (_, empty, _) = &back.manifests["empty"];
+	assert_eq!(empty.chunks.as_deref(), Some(&[][..]));
+	assert_eq!(empty.candidate_hash, None);
+
+	// Nothing changed: no commit.
+	let again = run(&mut up, RunMode::Reconcile).await;
+	assert!(!again.committed);
+	assert_eq!(again.root_version, 2);
+}
+
+#[tokio::test]
+async fn change_detection_from_the_log_and_after_a_gap() {
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	write(&root, "keep.txt", b"keep");
+	write(&root, "edit.txt", b"v1");
+	write(&root, "move.txt", b"moving");
+	write(&root, "gone.txt", b"bye");
+	let source = LogSource::new(&root);
+	let mut up = env.uploader("studio", source.clone()).await;
+	run(&mut up, RunMode::Incremental).await;
+
+	write(&root, "new.txt", b"new");
+	source.record(ChangeOp::Create, "new.txt", None);
+	std::thread::sleep(Duration::from_millis(5));
+	write(&root, "edit.txt", b"v2 longer");
+	source.record(ChangeOp::Modify, "edit.txt", None);
+	std::fs::rename(root.join("move.txt"), root.join("moved.txt")).unwrap();
+	source.record(ChangeOp::Move, "move.txt", Some("moved.txt"));
+	std::fs::remove_file(root.join("gone.txt")).unwrap();
+	source.record(ChangeOp::Delete, "gone.txt", None);
+
+	let report = run(&mut up, RunMode::Incremental).await;
+	assert_eq!(report.reconcile, None);
+	assert!(report.committed);
+	let back = read_back(env.store.as_ref(), &env.ring().await, 2).await;
+	assert_eq!(back.files["new.txt"], b"new");
+	assert_eq!(back.files["edit.txt"], b"v2 longer");
+	assert_eq!(back.files["moved.txt"], b"moving");
+	assert!(!back.files.contains_key("move.txt"));
+	assert!(!back.files.contains_key("gone.txt"));
+	let mut tombstones = back.tombstones.clone();
+	tombstones.sort();
+	assert_eq!(tombstones, vec!["gone.txt", "move.txt"]);
+	// A rename reuses the manifest's content and uploads no chunk.
+	assert_eq!(report.counters.files_by_reference, 1);
+
+	// The same kinds of change again, but the log loses them: the gap is
+	// detected and a reconcile finds them.
+	write(&root, "new2.txt", b"new2");
+	source.record(ChangeOp::Create, "new2.txt", None);
+	std::fs::remove_file(root.join("keep.txt")).unwrap();
+	source.record(ChangeOp::Delete, "keep.txt", None);
+	source.prune_all();
+	write(&root, "later.txt", b"after the prune");
+	source.record(ChangeOp::Create, "later.txt", None);
+	let report = run(&mut up, RunMode::Incremental).await;
+	assert_eq!(report.reconcile, Some(Why::Gap));
+	let back = read_back(env.store.as_ref(), &env.ring().await, 3).await;
+	assert_eq!(back.files["new2.txt"], b"new2");
+	assert_eq!(back.files["later.txt"], b"after the prune");
+	assert!(!back.files.contains_key("keep.txt"));
+}
+
+#[tokio::test]
+async fn reconcile_after_local_state_is_lost_uploads_nothing_new() {
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	write(&root, "a.bin", &pattern(2_000_000, 3));
+	let mut up = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	run(&mut up, RunMode::Incremental).await;
+	let before = env.object_puts();
+	let mut fresh = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	let report = run(&mut fresh, RunMode::Incremental).await;
+	assert_eq!(report.reconcile, Some(Why::FirstRun));
+	assert!(!report.committed);
+	assert_eq!(env.object_puts(), before);
+}
+
+#[tokio::test]
+async fn cdc_edit_uploads_few_chunks_and_fixed_edit_uploads_one() {
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	let mut cdc = pattern(50 << 20, 7);
+	let mut fixed = pattern(200 << 20, 8);
+	write(&root, "cdc.bin", &cdc);
+	write(&root, "fixed.bin", &fixed);
+	let source = LogSource::new(&root);
+	let mut up = env.uploader("studio", source.clone()).await;
+	run(&mut up, RunMode::Incremental).await;
+
+	cdc[25 << 20] ^= 0xff;
+	write(&root, "cdc.bin", &cdc);
+	source.record(ChangeOp::Modify, "cdc.bin", None);
+	let report = run(&mut up, RunMode::Incremental).await;
+	let chunks = report.counters.objects_put - 1;
+	assert!(chunks <= 3, "{chunks} new chunks for a one-byte CDC edit");
+
+	fixed[100 << 20] ^= 0xff;
+	write(&root, "fixed.bin", &fixed);
+	source.record(ChangeOp::Modify, "fixed.bin", None);
+	let report = run(&mut up, RunMode::Incremental).await;
+	assert_eq!(report.counters.objects_put, 2, "one chunk and one manifest");
+	let back = read_back(env.store.as_ref(), &env.ring().await, 4).await;
+	assert_eq!(back.files["fixed.bin"], fixed);
+	assert_eq!(back.files["cdc.bin"], cdc);
+}
+
+#[tokio::test]
+async fn identical_files_upload_once_and_share_chunks() {
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	let data = pattern(20 << 20, 9);
+	write(&root, "one.bin", &data);
+	let source = LogSource::new(&root);
+	let mut up = env.uploader("studio", source.clone()).await;
+	run(&mut up, RunMode::Incremental).await;
+	write(&root, "two.bin", &data);
+	source.record(ChangeOp::Create, "two.bin", None);
+	let report = run(&mut up, RunMode::Incremental).await;
+	assert_eq!(report.counters.objects_put, 1, "only the new manifest");
+	let back = read_back(env.store.as_ref(), &env.ring().await, 3).await;
+	let (n1, m1, b1) = &back.manifests["one.bin"];
+	let (n2, m2, b2) = &back.manifests["two.bin"];
+	assert_ne!(n1, n2);
+	assert_eq!(m1.chunks, m2.chunks);
+	assert_ne!(m1.file_version_id, m2.file_version_id);
+	// Same file key, different key slot bytes.
+	assert_ne!(b1[..77], b2[..77]);
+}
+
+#[tokio::test]
+async fn growth_past_the_cdc_threshold_rechunks() {
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	let mut data = pattern(60 << 20, 10);
+	write(&root, "grow.bin", &data);
+	let source = LogSource::new(&root);
+	let mut up = env.uploader("studio", source.clone()).await;
+	run(&mut up, RunMode::Incremental).await;
+	let back = read_back(env.store.as_ref(), &env.ring().await, 2).await;
+	let old: Vec<_> = back.manifests["grow.bin"].1.chunks.clone().unwrap();
+	data.extend(pattern(8 << 20, 11));
+	write(&root, "grow.bin", &data);
+	source.record(ChangeOp::Modify, "grow.bin", None);
+	let report = run(&mut up, RunMode::Incremental).await;
+	let back = read_back(env.store.as_ref(), &env.ring().await, 3).await;
+	let (_, m, _) = &back.manifests["grow.bin"];
+	assert!(matches!(
+		m.chunking,
+		sd_backup_format::chunk::Chunking::Fixed { .. }
+	));
+	let new = m.chunks.clone().unwrap();
+	assert_eq!(report.counters.objects_put as usize, new.len() + 1);
+	assert!(new.iter().all(|c| !old.iter().any(|o| o.name == c.name)));
+	assert_eq!(back.files["grow.bin"], data);
+}
+
+#[tokio::test]
+async fn no_hash_or_plaintext_reaches_the_store() {
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	let secret = b"a very recognizable plaintext line".repeat(5000);
+	write(&root, "secret.txt", &secret);
+	write(&root, "small.txt", b"tiny secret");
+	let mut up = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	run(&mut up, RunMode::Incremental).await;
+	for data in [&secret[..], &b"tiny secret"[..]] {
+		let confirmed = blake3::hash(data);
+		let candidate =
+			sd_backup_format::hash::candidate_hash(std::io::Cursor::new(data), data.len() as u64)
+				.unwrap()
+				.unwrap();
+		assert!(!env.bucket.any_put_contains(confirmed.as_bytes()));
+		assert!(!env.bucket.any_put_contains(&candidate.0));
+		assert!(!env.bucket.any_put_contains(confirmed.to_hex().as_bytes()));
+		for request in env.bucket.requests() {
+			assert!(!request.key.contains(confirmed.to_hex().as_str()));
+			assert!(!request.key.contains(&hex(&candidate.0)));
+		}
+	}
+	assert!(!env
+		.bucket
+		.any_put_contains(b"a very recognizable plaintext line"));
+	assert!(!env.bucket.any_put_contains(b"secret.txt"));
+}
+
+fn hex(bytes: &[u8]) -> String {
+	bytes.iter().map(|b| format!("{b:02x}")).collect()
+}
+
+#[tokio::test]
+async fn crash_points_converge_without_duplicate_uploads() {
+	// Fail the nth object put, rerun, and check the final tree and that no
+	// object that landed was uploaded twice.
+	for fail_at in [2u64, 101, 102, 104] {
+		let mut env = Env::new();
+		env.create().await;
+		let root = env.dir();
+		// 100 chunks of a fixed-chunk file would be 800 MiB; CDC cuts a
+		// 100 MiB... keep this fast: many small files give many objects.
+		for i in 0..100 {
+			write(
+				&root,
+				&format!("dir/f{i:03}.txt"),
+				format!("file {i}").as_bytes(),
+			);
+		}
+		let puts_before = env.bucket.inner().calls(BucketOp::Put);
+		env.bucket.inner().fault_nth(
+			BucketOp::Put,
+			puts_before + fail_at,
+			Fault::Fail(sd_backup::store::bucket::BucketError::Other("crash".into())),
+		);
+		let source = Arc::new(FsSource::new(&root));
+		let mut up = env.uploader("studio", source.clone()).await;
+		assert!(
+			up.run(RunMode::Incremental).await.is_err(),
+			"fail at {fail_at}"
+		);
+		let report = up.run(RunMode::Incremental).await.unwrap();
+		assert!(report.committed);
+		let back = read_back(env.store.as_ref(), &env.ring().await, 1).await;
+		assert_eq!(back.files.len(), 100);
+		// Only the put that the fault refused may be sent a second time.
+		let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+		for request in env.bucket.puts_to("/objects/") {
+			*counts.entry(request.key).or_default() += 1;
+		}
+		let repeated: Vec<_> = counts.values().filter(|n| **n > 1).collect();
+		assert!(
+			repeated.len() <= 1 && repeated.iter().all(|n| **n == 2),
+			"objects uploaded twice at fail point {fail_at}: {repeated:?}"
+		);
+	}
+}
+
+#[tokio::test]
+async fn crash_after_head_commit_before_state_write_reruns_cleanly() {
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	write(&root, "a.txt", b"a");
+	let source = Arc::new(FsSource::new(&root));
+	let mut up = env.uploader("studio", source.clone()).await;
+	run(&mut up, RunMode::Incremental).await;
+	// A fresh state is what a crash before the state write looks like.
+	let mut again = env.uploader("studio", source).await;
+	let before = env.object_puts();
+	let report = run(&mut again, RunMode::Incremental).await;
+	assert!(!report.committed);
+	assert_eq!(env.object_puts(), before);
+}
+
+#[tokio::test]
+async fn same_holder_concurrent_runs_keep_both_changes_and_conflict_copies() {
+	let mut env = Env::new();
+	env.create().await;
+	let r1 = env.dir();
+	let r2 = env.dir();
+	for r in [&r1, &r2] {
+		write(r, "shared.txt", b"base");
+	}
+	let s1 = LogSource::new(&r1);
+	let s2 = LogSource::new(&r2);
+	let mut u1 = env.uploader("studio", s1.clone()).await;
+	let mut u2 = env.uploader("studio", s2.clone()).await;
+	run(&mut u1, RunMode::Incremental).await;
+	run(&mut u2, RunMode::Incremental).await;
+
+	write(&r1, "left/one.txt", b"one");
+	s1.record(ChangeOp::Create, "left/one.txt", None);
+	write(&r2, "right/two.txt", b"two");
+	s2.record(ChangeOp::Create, "right/two.txt", None);
+	write(&r1, "shared.txt", b"from one");
+	s1.record(ChangeOp::Modify, "shared.txt", None);
+	write(&r2, "shared.txt", b"from two!");
+	s2.record(ChangeOp::Modify, "shared.txt", None);
+
+	let (a, b) = tokio::join!(u1.run(RunMode::Incremental), u2.run(RunMode::Incremental));
+	let (a, b) = (a.unwrap(), b.unwrap());
+	assert!(a.committed && b.committed);
+	let conflicts: Vec<_> = a.conflicts.iter().chain(&b.conflicts).cloned().collect();
+	assert_eq!(conflicts.len(), 1, "{conflicts:?}");
+	let back = read_back(env.store.as_ref(), &env.ring().await, 2).await;
+	assert_eq!(back.files["left/one.txt"], b"one");
+	assert_eq!(back.files["right/two.txt"], b"two");
+	let mut both = vec![
+		back.files["shared.txt"].clone(),
+		back.files[&conflicts[0]].clone(),
+	];
+	both.sort();
+	assert_eq!(both, vec![b"from one".to_vec(), b"from two!".to_vec()]);
+	assert!(conflicts[0].starts_with("shared (conflict studio "));
+}
+
+#[tokio::test]
+async fn many_same_holder_races_lose_no_update() {
+	let mut env = Env::new();
+	env.create().await;
+	let mut uploaders = Vec::new();
+	let mut sources = Vec::new();
+	let mut roots = Vec::new();
+	for _ in 0..4 {
+		let r = env.dir();
+		let s = LogSource::new(&r);
+		let mut u = env.uploader("studio", s.clone()).await;
+		run(&mut u, RunMode::Incremental).await;
+		uploaders.push(u);
+		sources.push(s);
+		roots.push(r);
+	}
+	for round in 0..10 {
+		for (i, (r, s)) in roots.iter().zip(&sources).enumerate() {
+			let path = format!("w{i}/r{round}.txt");
+			write(r, &path, path.as_bytes());
+			s.record(ChangeOp::Create, &path, None);
+		}
+		let results =
+			futures::future::join_all(uploaders.iter_mut().map(|u| u.run(RunMode::Incremental)))
+				.await;
+		for r in results {
+			assert!(r.unwrap().committed);
+		}
+	}
+	let back = read_back(env.store.as_ref(), &env.ring().await, 30).await;
+	assert_eq!(back.files.len(), 40);
+}
+
+#[tokio::test]
+async fn resumed_large_upload_sends_only_the_rest() {
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	// 13 fixed chunks; the run dies after 8 land.
+	let data = pattern(100 << 20, 12);
+	write(&root, "big.bin", &data);
+	let source = Arc::new(FsSource::new(&root));
+	let mut up = env.uploader("studio", source).await;
+	let puts_before = env.bucket.inner().calls(BucketOp::Put);
+	env.bucket.inner().fault_nth(
+		BucketOp::Put,
+		puts_before + 9,
+		Fault::Fail(sd_backup::store::bucket::BucketError::Other("cut".into())),
+	);
+	assert!(up.run(RunMode::Incremental).await.is_err());
+	let landed = env.object_puts();
+	let report = run(&mut up, RunMode::Incremental).await;
+	let reused = report.counters.chunks_reused;
+	assert!((8..13).contains(&reused), "{reused} chunks reused");
+	assert_eq!(report.counters.objects_put, 13 - reused + 1);
+	assert!(env.object_puts() > landed);
+	let back = read_back(env.store.as_ref(), &env.ring().await, 1).await;
+	assert_eq!(back.files["big.bin"], data);
+}
+
+/// A store that, on its first root commit, simulates a day passing and a
+/// collector deleting the run's uploads, then reports the race as lost.
+struct CollectOnce {
+	inner: Arc<dyn BackupStore>,
+	bucket: Arc<RecordingBucket<FaultBucket<MemBucket>>>,
+	clock: Arc<FakeClock>,
+	fired: Mutex<bool>,
+}
+
+#[async_trait]
+impl BackupStore for CollectOnce {
+	fn info(&self) -> StoreInfo {
+		self.inner.info()
+	}
+	async fn probe(&self) -> Result<StoreInfo, StoreError> {
+		self.inner.probe().await
+	}
+	async fn put_object(&self, n: &ObjectName, b: Bytes) -> Result<(), StoreError> {
+		self.inner.put_object(n, b).await
+	}
+	async fn has_object(&self, n: &ObjectName) -> Result<bool, StoreError> {
+		self.inner.has_object(n).await
+	}
+	async fn have_objects(&self, n: &[ObjectName]) -> Result<Vec<bool>, StoreError> {
+		self.inner.have_objects(n).await
+	}
+	async fn get_object(
+		&self,
+		n: &ObjectName,
+		r: Option<std::ops::Range<u64>>,
+	) -> Result<Bytes, StoreError> {
+		self.inner.get_object(n, r).await
+	}
+	async fn read_head(&self, h: Head) -> Result<Option<HeadRead>, StoreError> {
+		self.inner.read_head(h).await
+	}
+	async fn commit_head(
+		&self,
+		head: Head,
+		bytes: Bytes,
+		expected: Option<HeadTag>,
+		ctx: CommitContext,
+	) -> Result<CommitOutcome, StoreError> {
+		let fire = head == Head::Root
+			&& expected.is_some()
+			&& !std::mem::replace(&mut *self.fired.lock().unwrap(), true);
+		if fire {
+			self.clock.advance(Duration::from_secs(25 * 3600));
+			let chunks: Vec<String> = self
+				.bucket
+				.puts_to("/objects/")
+				.into_iter()
+				.map(|r| r.key)
+				.collect();
+			// The collector removes everything the run wrote except the
+			// committed tree's objects, which a real one would keep.
+			for key in &chunks[..chunks.len().saturating_sub(3)] {
+				self.bucket.inner().inner().delete(key).await.unwrap();
+			}
+			return Ok(CommitOutcome::Stale { current: expected });
+		}
+		self.inner.commit_head(head, bytes, expected, ctx).await
+	}
+	async fn put_wrapped_key(
+		&self,
+		i: Incarnation,
+		d: &DeviceId,
+		e: Epoch,
+		b: Bytes,
+	) -> Result<(), StoreError> {
+		self.inner.put_wrapped_key(i, d, e, b).await
+	}
+	async fn get_wrapped_key(
+		&self,
+		i: Incarnation,
+		d: &DeviceId,
+		e: Epoch,
+	) -> Result<Option<Bytes>, StoreError> {
+		self.inner.get_wrapped_key(i, d, e).await
+	}
+	async fn put_recovery(&self, i: Incarnation, id: &str, b: Bytes) -> Result<(), StoreError> {
+		self.inner.put_recovery(i, id, b).await
+	}
+	fn list_objects(&self) -> futures::stream::BoxStream<'_, Result<ObjectMeta, StoreError>> {
+		self.inner.list_objects()
+	}
+	async fn delete_object(&self, n: &ObjectName) -> Result<(), StoreError> {
+		self.inner.delete_object(n).await
+	}
+}
+
+#[tokio::test]
+async fn long_commit_reverifies_and_reuploads_collected_objects() {
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	let data = pattern(3 << 20, 13);
+	write(&root, "late.bin", &data);
+	env.bucket.clear();
+	let store: Arc<dyn BackupStore> = Arc::new(CollectOnce {
+		inner: env.store.clone(),
+		bucket: env.bucket.clone(),
+		clock: env.clock.clone(),
+		fired: Mutex::new(false),
+	});
+	let mut up = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	up.drive.store = store.clone();
+	let report = run(&mut up, RunMode::Incremental).await;
+	assert!(report.committed);
+	assert!(report.reuploaded > 0);
+	let back = read_back(env.store.as_ref(), &env.ring().await, 2).await;
+	assert_eq!(back.files["late.bin"], data);
+}
+
+#[tokio::test]
+async fn rotation_rekeys_only_changed_files() {
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	write(&root, "same.txt", b"unchanged");
+	write(&root, "changes.txt", b"before");
+	let source = LogSource::new(&root);
+	let mut up = env.uploader("studio", source.clone()).await;
+	run(&mut up, RunMode::Incremental).await;
+	let drive = DriveId::from_bytes(SPACE).unwrap();
+	let mut ring = env.ring().await;
+	ring.insert(Epoch(2), test_key("rotation epoch 2"));
+	env.keys
+		.store_keyring(&drive, Incarnation(1), &ring)
+		.await
+		.unwrap();
+	let before = read_back(env.store.as_ref(), &ring, 2).await;
+
+	write(&root, "changes.txt", b"after!");
+	source.record(ChangeOp::Modify, "changes.txt", None);
+	run(&mut up, RunMode::Incremental).await;
+	let after = read_back(env.store.as_ref(), &ring, 3).await;
+	assert_eq!(
+		after.manifests["same.txt"].0,
+		before.manifests["same.txt"].0
+	);
+	assert_eq!(
+		object_epoch(&after.manifests["same.txt"].2).unwrap(),
+		Epoch(1)
+	);
+	assert_eq!(
+		object_epoch(&after.manifests["changes.txt"].2).unwrap(),
+		Epoch(2)
+	);
+	let drive = DriveId::from_bytes(SPACE).unwrap();
+	let (old_key, _) = open_file_manifest(
+		&ring,
+		&drive,
+		&before.manifests["changes.txt"].0,
+		&before.manifests["changes.txt"].2,
+		DEFAULT_DECOMPRESSION_CAP,
+	)
+	.unwrap();
+	let (new_key, _) = open_file_manifest(
+		&ring,
+		&drive,
+		&after.manifests["changes.txt"].0,
+		&after.manifests["changes.txt"].2,
+		DEFAULT_DECOMPRESSION_CAP,
+	)
+	.unwrap();
+	assert_ne!(old_key, new_key);
+}
+
+/// Commits a device list version signed by `author`.
+async fn commit_list(env: &Env, version: u32, author: &str, devices: &[&str], parent: ObjectName) {
+	let ring = env.ring().await;
+	let drive = DriveId::from_bytes(SPACE).unwrap();
+	let mut entries: Vec<DeviceEntry> = devices
+		.iter()
+		.map(|d| {
+			let k = MemKeyProvider::test_device_keys(d);
+			DeviceEntry {
+				device_id: device(d),
+				signing_public_key: k.signing.verifying_key().to_bytes(),
+				wrapping_public_key: wrapping_public_key(&k.wrapping),
+				role: None,
+				expires_at: None,
+			}
+		})
+		.collect();
+	entries.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+	let mut list = DeviceList {
+		format: SPEC_VERSION,
+		kind: DeviceListKind,
+		drive_id: drive,
+		incarnation: Incarnation(1),
+		version: Version(version),
+		parent_hash: Some(parent),
+		created_at: sd_backup::drive::now(),
+		author_device_id: device(author),
+		devices: entries,
+		recovers: None,
+		repairs: None,
+		root_basis: None,
+		signature: None,
+	};
+	sign_device_list(&MemKeyProvider::test_device_keys(author).signing, &mut list).unwrap();
+	let sealed = seal_index(
+		&derive(ring.get(Epoch(1)).unwrap()),
+		Epoch(1),
+		IndexAad::DeviceList {
+			drive,
+			incarnation: Incarnation(1),
+			version: Version(version),
+		},
+		&canonicalize(&list).unwrap(),
+		&mut OsEntropy,
+	);
+	let head = env
+		.store
+		.read_head(Head::DeviceList)
+		.await
+		.unwrap()
+		.unwrap();
+	let out = sd_backup::commit::commit_record(
+		env.store.as_ref(),
+		Head::DeviceList,
+		&sealed,
+		Some(head.tag),
+		CommitContext::default(),
+	)
+	.await
+	.unwrap();
+	assert!(matches!(out, CommitOutcome::Committed { .. }));
+}
+
+#[tokio::test]
+async fn revoked_device_refuses_before_uploading() {
+	let mut env = Env::new();
+	env.create().await;
+	let v1 = name_of(
+		&env.store
+			.read_head(Head::DeviceList)
+			.await
+			.unwrap()
+			.unwrap()
+			.bytes,
+	);
+	commit_list(&env, 2, "studio", &["studio", "laptop"], v1).await;
+	let v2 = name_of(
+		&env.store
+			.read_head(Head::DeviceList)
+			.await
+			.unwrap()
+			.unwrap()
+			.bytes,
+	);
+	commit_list(&env, 3, "laptop", &["laptop"], v2).await;
+	let root = env.dir();
+	write(&root, "x.txt", b"should never upload");
+	let mut up = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	let before = env.object_puts();
+	let err = up.run(RunMode::Incremental).await.unwrap_err();
+	assert!(matches!(err, BackupError::DeviceRevoked), "{err}");
+	assert_eq!(env.object_puts(), before);
+}
+
+#[tokio::test]
+async fn store_without_conditional_put_is_refused_at_create() {
+	let env = Env::new();
+	env.bucket.inner().ignore_conditions();
+	let err = env
+		.drive("studio")
+		.create(CreateOptions::default())
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(err, BackupError::Store(StoreError::ProbeFailed { .. })),
+		"{err}"
+	);
+	let keys = env.bucket.inner().inner().keys();
+	assert!(
+		keys.iter().all(|k| k.contains("/probe/")) || keys.is_empty(),
+		"{keys:?}"
+	);
+	assert!(keys.is_empty(), "the probe object is deleted: {keys:?}");
+}
+
+#[tokio::test]
+async fn create_refuses_a_non_v7_space() {
+	let env = Env::new();
+	let mut v5 = SPACE;
+	v5[6] = 0x5e;
+	assert!(matches!(
+		Drive::new(
+			env.store.clone(),
+			env.keys.clone(),
+			v5,
+			Incarnation(1),
+			device("studio")
+		),
+		Err(BackupError::DriveIdNotV7)
+	));
+}
+
+#[tokio::test]
+async fn create_resumes_after_a_crash_before_the_root() {
+	let env = Env::new();
+	let puts = env.bucket.inner().calls(BucketOp::Put);
+	// probe uses 3 puts; then device list copy, head, wrapped key, dir, root copy, head.
+	env.bucket.inner().fault_nth(
+		BucketOp::Put,
+		puts + 7,
+		Fault::Fail(sd_backup::store::bucket::BucketError::Other("crash".into())),
+	);
+	assert!(env
+		.drive("studio")
+		.create(CreateOptions::default())
+		.await
+		.is_err());
+	env.drive("studio")
+		.create(CreateOptions::default())
+		.await
+		.unwrap();
+	assert!(matches!(
+		env.drive("studio").create(CreateOptions::default()).await,
+		Err(BackupError::DriveExists)
+	));
+}
+
+#[tokio::test]
+async fn authority_epoch_mismatch_refuses() {
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	let source = LogSource::new(&root);
+	*source.epoch.lock().unwrap() = 1;
+	let mut up = env.uploader("studio", source).await;
+	assert!(matches!(
+		up.run(RunMode::Incremental).await,
+		Err(BackupError::AuthorityEpoch { local: 1, drive: 0 })
+	));
+}
+
+#[tokio::test]
+async fn directory_pages_past_the_entry_cap() {
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	for i in 0..16_500 {
+		write(&root, &format!("many/{i:05}"), b"x");
+	}
+	let mut up = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	run(&mut up, RunMode::Incremental).await;
+	let back = read_back(env.store.as_ref(), &env.ring().await, 2).await;
+	assert_eq!(back.files.len(), 16_500);
+}

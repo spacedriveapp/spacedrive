@@ -64,6 +64,10 @@ pub struct VerifiedHead {
 	pub record: RootRecord,
 	pub name: ObjectName,
 	pub tag: HeadTag,
+	/// The latest device list version, which lists this device. A new root
+	/// cites it.
+	pub list_version: Version,
+	pub list_name: ObjectName,
 }
 
 /// What [`Drive::create`] produced.
@@ -352,16 +356,28 @@ impl Drive {
 		verify_root(&record, &verifying_key(&author.signing_public_key)?)
 			.map_err(|_| BackupError::BadHead("root signature".into()))?;
 		self.check_listed(&cited)?;
-		self.check_latest_list(keyring, record.device_list_version)
+		let (list_version, list_name) = self
+			.check_latest_list(keyring, record.device_list_version)
 			.await?;
+		if list_version < record.device_list_version {
+			return Err(BackupError::BadHead(
+				"device list head is older than the version the root cites".into(),
+			));
+		}
 		Ok(Some(VerifiedHead {
 			record,
 			name,
 			tag: head.tag,
+			list_version,
+			list_name,
 		}))
 	}
 
-	async fn check_latest_list(&self, keyring: &Keyring, cited: Version) -> Result<()> {
+	async fn check_latest_list(
+		&self,
+		keyring: &Keyring,
+		cited: Version,
+	) -> Result<(Version, ObjectName)> {
 		let Some(head) = self.store.read_head(Head::DeviceList).await? else {
 			return Err(BackupError::BadHead("no device list".into()));
 		};
@@ -370,7 +386,8 @@ impl Drive {
 			.open_list_search(keyring, &name, &head.bytes, cited)
 			.ok_or_else(|| BackupError::BadHead("device list head does not open".into()))?;
 		verify_list_self(&list)?;
-		self.check_listed(&list)
+		self.check_listed(&list)?;
+		Ok((list.version, name))
 	}
 
 	fn check_listed(&self, list: &DeviceList) -> Result<()> {
