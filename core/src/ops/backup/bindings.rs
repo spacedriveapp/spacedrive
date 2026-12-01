@@ -22,7 +22,7 @@
 //! ```
 
 use std::{
-	collections::{HashMap, HashSet},
+	collections::HashMap,
 	sync::{Arc, LazyLock},
 };
 
@@ -38,8 +38,7 @@ use crate::{
 		worktree_snapshot::capture::CaptureOptions,
 	},
 	service::snapshotter::{
-		Cadence, EntrySpec, EpochSource, FlushError, FlushOptions, FlushReceipt, RegisterError,
-		SpaceEpoch,
+		Cadence, EntrySpec, FlushError, FlushOptions, FlushReceipt, RegisterError, SpaceEpoch,
 	},
 };
 
@@ -48,8 +47,8 @@ use crate::{
 static REGISTERED: LazyLock<Mutex<HashMap<Uuid, HashMap<Uuid, String>>>> =
 	LazyLock::new(Default::default);
 
-/// The space of each registered entry, so a retired space's marker is
-/// dropped once its last entry is drained.
+/// The space of each registered entry, so a release can drain a space
+/// before deleting it.
 static ENTRY_SPACE: LazyLock<Mutex<HashMap<Uuid, Uuid>>> = LazyLock::new(Default::default);
 
 /// One snapshot store per space, shared by every entry in it, so commits to
@@ -89,12 +88,7 @@ pub async fn sync(context: &Arc<CoreContext>, library: &Arc<Library>) {
 		if let Some(set) = REGISTERED.lock().get_mut(&library.id()) {
 			set.remove(id);
 		}
-		let mut spaces = ENTRY_SPACE.lock();
-		if let Some(space) = spaces.remove(id) {
-			if !spaces.values().any(|other| *other == space) {
-				RETIRED.lock().remove(&space);
-			}
-		}
+		ENTRY_SPACE.lock().remove(id);
 	}
 
 	for (id, (fingerprint, spec)) in wanted {
@@ -121,6 +115,29 @@ pub async fn sync(context: &Arc<CoreContext>, library: &Arc<Library>) {
 	}
 }
 
+/// Unregisters every entry in `space_id` after one last flush, while the
+/// space still exists. A release calls this before it deletes a hidden
+/// space, because a capture reads the space's epoch and must fail closed
+/// once the space is gone.
+pub async fn drain_space(context: &CoreContext, library: Uuid, space_id: Uuid) {
+	let _one = SYNC.lock().await;
+	let ids: Vec<Uuid> = ENTRY_SPACE
+		.lock()
+		.iter()
+		.filter(|(_, space)| **space == space_id)
+		.map(|(id, _)| *id)
+		.collect();
+	for id in ids {
+		if let Err(error) = context.snapshotter.unregister(id, true).await {
+			tracing::warn!(entry = %id, %error, "last snapshot before a space is retired failed");
+		}
+		if let Some(set) = REGISTERED.lock().get_mut(&library) {
+			set.remove(&id);
+		}
+		ENTRY_SPACE.lock().remove(&id);
+	}
+}
+
 fn held(library: Uuid) -> HashMap<Uuid, String> {
 	REGISTERED.lock().get(&library).cloned().unwrap_or_default()
 }
@@ -144,7 +161,7 @@ async fn wanted(
 		}
 	};
 	let held = held(library.id());
-	let mut opened: HashMap<Uuid, Option<(Arc<DriveSnapshotStore>, String, u64)>> = HashMap::new();
+	let mut opened: HashMap<Uuid, Option<(Arc<DriveSnapshotStore>, String)>> = HashMap::new();
 	for (binding, entry) in live {
 		if GitPolicy::parse(&entry.git) == GitPolicy::Off {
 			continue;
@@ -165,7 +182,7 @@ async fn wanted(
 			let store = store_for(context, library, entry.space_id).await;
 			opened.insert(entry.space_id, store);
 		}
-		let Some((store, holder, epoch)) = opened[&entry.space_id].clone() else {
+		let Some((store, holder)) = opened[&entry.space_id].clone() else {
 			continue;
 		};
 		let mut options = CaptureOptions::new(
@@ -184,10 +201,10 @@ async fn wanted(
 			cadence: Cadence::default(),
 			holder,
 			actor: binding.actor_label.clone(),
-			epoch: Arc::new(LastKnownEpoch::new(
-				SpaceEpoch::new(context.clone(), library.id(), entry.space_id),
+			epoch: Arc::new(SpaceEpoch::new(
+				context.clone(),
+				library.id(),
 				entry.space_id,
-				epoch,
 			)),
 			store,
 		};
@@ -196,66 +213,13 @@ async fn wanted(
 	out
 }
 
-/// Hidden spaces a release deleted, or is deleting, while entries in them
-/// were still registered, so those entries' last flush may use the epoch read before
-/// the space went away. A space leaves the set once none of its entries is
-/// registered.
-static RETIRED: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(Default::default);
-
-/// Records that a release is deleting a binding-made hidden space. Only
-/// then may [`LastKnownEpoch`] answer without the space; any other lookup
-/// failure still refuses the capture.
-pub fn retired(space_id: Uuid) {
-	RETIRED.lock().insert(space_id);
-}
-
-/// Withdraws [`retired`] for a space the release left in place.
-pub fn unretired(space_id: Uuid) {
-	RETIRED.lock().remove(&space_id);
-}
-
-/// A space's epoch that falls back to the last value it read, but only once
-/// a release has deleted the space. The value is first read when the entry
-/// registers, while the space is live, so a last flush that runs before any
-/// capture still has one. The drive's head still refuses the capture if
-/// authority moved on.
-struct LastKnownEpoch {
-	inner: SpaceEpoch,
-	space_id: Uuid,
-	last: Mutex<u64>,
-}
-
-impl LastKnownEpoch {
-	fn new(inner: SpaceEpoch, space_id: Uuid, read_at_registration: u64) -> Self {
-		Self {
-			inner,
-			space_id,
-			last: Mutex::new(read_at_registration),
-		}
-	}
-}
-
-#[async_trait::async_trait]
-impl EpochSource for LastKnownEpoch {
-	async fn current(&self) -> Result<u64, String> {
-		match self.inner.current().await {
-			Ok(epoch) => {
-				*self.last.lock() = epoch;
-				Ok(epoch)
-			}
-			Err(_) if RETIRED.lock().contains(&self.space_id) => Ok(*self.last.lock()),
-			Err(error) => Err(error),
-		}
-	}
-}
-
 /// The space's snapshot store and this device's id in its drive, or
 /// `None` when the space has no drive here or it cannot be opened.
 async fn store_for(
 	context: &Arc<CoreContext>,
 	library: &Arc<Library>,
 	space_id: Uuid,
-) -> Option<(Arc<DriveSnapshotStore>, String, u64)> {
+) -> Option<(Arc<DriveSnapshotStore>, String)> {
 	let open = match drives::open(library, context, space_id).await {
 		Ok(open) => open,
 		Err(error) => {
@@ -264,13 +228,12 @@ async fn store_for(
 		}
 	};
 	let holder = open.config.device_id.clone();
-	let epoch = open.space.authority_epoch;
 	let store = STORES
 		.lock()
 		.entry(space_id)
 		.or_insert_with(|| Arc::new(DriveSnapshotStore::new(open.drive)))
 		.clone();
-	Some((store, holder, epoch))
+	Some((store, holder))
 }
 
 /// Whether the scheduler holds `id` for a binding.

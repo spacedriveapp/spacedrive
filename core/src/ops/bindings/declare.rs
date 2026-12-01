@@ -484,16 +484,10 @@ pub(super) async fn release_spaces(
 			.await
 			.unwrap_or(true)
 		{
-			// Marked before the delete, which commits before its cleanup
-			// can fail, and cleared only if the space is still there.
-			crate::ops::backup::bindings::retired(*space_id);
-			if !reuse::discard_space(library, context, *space_id).await
-				&& crate::ops::spaces::store::find(library, context, *space_id)
-					.await
-					.is_ok()
-			{
-				crate::ops::backup::bindings::unretired(*space_id);
-			}
+			// The last snapshot of its entries needs the space, so it is
+			// taken before the space can go.
+			crate::ops::backup::bindings::drain_space(context, library.id(), *space_id).await;
+			reuse::discard_space(library, context, *space_id).await;
 		}
 		if !store::source_in_use(db, *source_id, &[])
 			.await
