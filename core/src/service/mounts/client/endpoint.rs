@@ -464,10 +464,14 @@ impl Transport for EndpointTransport {
 		to: &str,
 		expect: &str,
 		replace: Option<&str>,
+		exclusive: bool,
 	) -> Result<Landed, MountError> {
 		let mut arguments = json!({ "path": from, "to": to, "expect": { "content_hash": expect } });
 		if let Some(replace) = replace {
 			arguments["replace"] = json!({ "content_hash": replace });
+		}
+		if exclusive {
+			arguments["exclusive"] = json!(true);
 		}
 		self.write_tool("move", arguments).await
 	}

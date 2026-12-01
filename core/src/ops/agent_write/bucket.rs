@@ -429,6 +429,7 @@ pub(super) async fn move_path(
 	to: Bucket,
 	expect: Precondition,
 	replace: Option<Precondition>,
+	exclusive: bool,
 	turn: &WriteTurn,
 ) -> Result<WriteOutcome, WriteError> {
 	if from.url.volume() != to.url.volume() {
@@ -450,12 +451,32 @@ pub(super) async fn move_path(
 		Some(PathKind::Directory) => true,
 		_ => return Err(stale(current.state)),
 	};
+	// A prefix moves object by object, so nothing stops a writer adding
+	// under the destination midway; an exclusive move could then merge.
+	if exclusive && is_dir {
+		return Err(WriteError::Invalid(format!(
+			"a bucket cannot move a directory only if the name is free; {} was not moved",
+			current.state.path
+		)));
+	}
 	let id = Uuid::now_v7();
 	let backend = from.backend.as_ref();
 	let wanted = to.url.path();
+	// An exclusive move tries the asked-for key alone, and a taken one
+	// refuses the move.
 	let candidates = std::iter::once(wanted.clone())
 		.chain(conflict_names(&wanted, is_dir))
-		.take(CONFLICT_ATTEMPTS);
+		.take(if exclusive { 1 } else { CONFLICT_ATTEMPTS });
+	let exhausted = || {
+		if exclusive {
+			WriteError::Exists(to.shown(&to.url))
+		} else {
+			WriteError::Io(format!(
+				"no free name beside {} after {CONFLICT_ATTEMPTS} tries",
+				to.shown(&to.url)
+			))
+		}
+	};
 
 	let replacing = match &replace {
 		Some(replace) => {
@@ -546,10 +567,7 @@ pub(super) async fn move_path(
 					Err(refusal) => return Err(MoveFailed::Refused(failed(&from, refusal))),
 				}
 			}
-			Err(MoveFailed::Refused(WriteError::Io(format!(
-				"no free name beside {} after {CONFLICT_ATTEMPTS} tries",
-				to.shown(&to.url)
-			))))
+			Err(MoveFailed::Refused(exhausted()))
 		}
 		.await;
 		let undo = journal(context, library, Some(grant), id, &effects).await;
@@ -573,10 +591,7 @@ pub(super) async fn move_path(
 		}
 	}
 	let Some(target) = target else {
-		return Err(WriteError::Io(format!(
-			"no free name beside {} after {CONFLICT_ATTEMPTS} tries",
-			to.shown(&to.url)
-		)));
+		return Err(exhausted());
 	};
 	if state(&from, turn.cancel()).await?.content_hash != current.state.content_hash {
 		return Err(stale(state(&from, turn.cancel()).await?));

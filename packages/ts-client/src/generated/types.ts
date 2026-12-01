@@ -4644,7 +4644,14 @@ expect: Precondition;
  * the same journal row as the move. Without it a taken `to` is kept and
  * the item lands beside it under a conflict name.
  */
-replace?: Precondition | null };
+replace?: Precondition | null; 
+/**
+ * Move only if `to` is free, as renameat2(2) with `RENAME_NOREPLACE`
+ * does. A taken `to` refuses the move as [`WriteError::Exists`] and
+ * nothing moves, instead of the item landing under a conflict name.
+ * Needs `replace` absent.
+ */
+exclusive?: boolean };
 
 /**
  * Where one focus group is currently looking.
