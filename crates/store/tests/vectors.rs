@@ -6,8 +6,8 @@ use sd_store::file::{FileKind, FileWrite, Ledger, Observation};
 use sd_store::DeepScope;
 use sd_store::{
 	hybrid_search, ContentTextIndex, DescriptionDoc, DescriptionSpan, HybridSearch, Origin,
-	PendingText, SourceDb, SourceManager, TextDoc, TextFilter, TranscriptDoc, TranscriptSpan,
-	VectorIndex, VectorSearch, SCENE_KIND,
+	PendingText, SourceDb, SourceManager, TextDoc, TextFilter, TextSearch, TranscriptDoc,
+	TranscriptSpan, VectorIndex, VectorSearch, SCENE_KIND,
 };
 use uuid::Uuid;
 
@@ -669,6 +669,100 @@ async fn a_folder_search_scores_only_its_own_files_and_can_leave_out_nested_ones
 	assert_eq!(candidates("Work", vec![]).await, 2);
 	assert_eq!(candidates("Work", vec!["Work/Inner".into()]).await, 1);
 	assert_eq!(candidates("Work/Inner", vec![]).await, 1);
+}
+
+#[tokio::test]
+async fn a_folder_kept_inside_a_left_out_one_is_still_scored() {
+	let mut f = Fixture::new().await;
+	f.observe(&[
+		("home.md", 20),
+		("work/plan.md", 21),
+		("work/mine/draft.md", 22),
+		("work/mine/tmp/scratch.md", 23),
+		("work/minefield/mine.md", 24),
+	])
+	.await;
+	let (text, vectors) = f.indexes().await;
+	read_texts(
+		&text,
+		&[
+			("home.md", "kestrel at home"),
+			("work/plan.md", "kestrel plan"),
+			("work/mine/draft.md", "kestrel draft"),
+			("work/mine/tmp/scratch.md", "kestrel scratch"),
+			("work/minefield/mine.md", "kestrel field"),
+		],
+	)
+	.await;
+	embed_pass(&vectors, &whole()).await;
+
+	// The hidden outer folder and the hidden folder inside the kept one are
+	// left out; the kept folder between them is searched, and a sibling
+	// sharing its name's prefix is not kept.
+	let not_under = vec!["work".to_string(), "work/mine/tmp".to_string()];
+	let except_under = vec!["work/mine".to_string()];
+	let expected = ["home.md", "work/mine/draft.md"];
+	let sorted = |mut paths: Vec<String>| {
+		paths.sort();
+		paths
+	};
+
+	let words = text
+		.search(&TextSearch {
+			expression: sd_store::match_expression("kestrel"),
+			not_under: not_under.clone(),
+			except_under: except_under.clone(),
+			limit: 10,
+			snippet_tokens: 8,
+			..TextSearch::default()
+		})
+		.await
+		.unwrap();
+	assert_eq!(
+		sorted(words.into_iter().map(|hit| hit.external_id).collect()),
+		expected
+	);
+
+	let hybrid = hybrid_search(
+		&text,
+		&vectors,
+		&HybridSearch {
+			query: "kestrel".into(),
+			vector: embed("kestrel"),
+			not_under: not_under.clone(),
+			except_under: except_under.clone(),
+			scope: whole(),
+			limit: 10,
+			snippet_tokens: 8,
+			..Default::default()
+		},
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		sorted(hybrid.into_iter().map(|hit| hit.external_id).collect()),
+		expected
+	);
+
+	let candidates = |not_under: Vec<String>, except_under: Vec<String>| {
+		let search = VectorSearch {
+			vector: embed("kestrel"),
+			not_under,
+			except_under,
+			scope: whole(),
+			limit: 10,
+			..Default::default()
+		};
+		let vectors = &vectors;
+		async move { vectors.candidate_count(&search).await.unwrap() }
+	};
+	assert_eq!(candidates(not_under.clone(), except_under.clone()).await, 2);
+	assert_eq!(candidates(not_under.clone(), vec![]).await, 1);
+	// A kept folder outside every left-out one changes nothing.
+	assert_eq!(
+		candidates(vec!["work/mine".into()], vec!["work".into()]).await,
+		3
+	);
 }
 
 #[tokio::test]

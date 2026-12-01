@@ -89,7 +89,7 @@ jobs:
     runs-on: ${{ matrix.settings.host }}
     permissions:
       contents: read
-    timeout-minutes: 45
+    timeout-minutes: 75
     steps:
       - name: Symlink target to C:\
         if: ${{ runner.os == 'Windows' }}
@@ -132,6 +132,10 @@ jobs:
         uses: ./.github/actions/setup-system
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
+          # Only main saves the cache; pull requests restore it. Nothing else
+          # saves this key (cache-factory is disabled), so without this every
+          # run starts cold.
+          save-cache: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
 
       - name: Run Clippy
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
