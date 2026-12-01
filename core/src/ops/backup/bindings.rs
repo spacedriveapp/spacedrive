@@ -196,17 +196,22 @@ async fn wanted(
 	out
 }
 
-/// Hidden spaces a release deleted while entries in them were still
-/// registered, so those entries' last flush may use the epoch read before
+/// Hidden spaces a release deleted, or is deleting, while entries in them
+/// were still registered, so those entries' last flush may use the epoch read before
 /// the space went away. A space leaves the set once none of its entries is
 /// registered.
 static RETIRED: LazyLock<Mutex<HashSet<Uuid>>> = LazyLock::new(Default::default);
 
-/// Records that a binding-made hidden space was deleted. Only then may
-/// [`LastKnownEpoch`] answer without the space; any other lookup failure
-/// still refuses the capture.
+/// Records that a release is deleting a binding-made hidden space. Only
+/// then may [`LastKnownEpoch`] answer without the space; any other lookup
+/// failure still refuses the capture.
 pub fn retired(space_id: Uuid) {
 	RETIRED.lock().insert(space_id);
+}
+
+/// Withdraws [`retired`] for a space the release left in place.
+pub fn unretired(space_id: Uuid) {
+	RETIRED.lock().remove(&space_id);
 }
 
 /// A space's epoch that falls back to the last value it read, but only once
