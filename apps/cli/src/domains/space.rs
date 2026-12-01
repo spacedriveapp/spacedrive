@@ -394,6 +394,7 @@ pub async fn run(ctx: &Context, cmd: SpaceCmd) -> Result<()> {
 				id: args.id,
 				version: args.version,
 				snapshot: args.snapshot,
+				backup: None,
 				path: args.path,
 			};
 			let out: SpaceRestoreOutput = execute_action!(ctx, input);

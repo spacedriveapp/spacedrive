@@ -6,6 +6,10 @@
 //! as L3. The cache is a rebuildable artifact class, deletable at any moment,
 //! never authoritative, and rebuilt by being read again.
 //!
+//! A provider whose plaintext must never reach the disk, such as a backup
+//! drive's, is wrapped with [`CachePolicy::MemoryOnly`]: its blocks live in
+//! L1 only and L2 is neither read nor written for it.
+//!
 //! Blocks key on `(source_id, path, source_version, index)`, where the
 //! version is derived from the file's size and mtime. A file that changes
 //! gets a new version and its old blocks become unreachable, so invalidation
@@ -37,6 +41,17 @@ const L1_FRACTION: u64 = 64;
 
 /// Speculative fetches allowed in flight across the whole process.
 const PREFETCH_SLOTS: usize = 8;
+
+/// Which tiers a provider's blocks may use.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CachePolicy {
+	/// Memory and disk.
+	#[default]
+	Persistent,
+	/// Memory only. Nothing is written under the blocks directory, and
+	/// blocks already there are never served.
+	MemoryOnly,
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Debug)]
 pub struct BlockKey {
@@ -231,7 +246,10 @@ impl BlockCache {
 		hit
 	}
 
-	async fn get_l2(&self, key: &BlockKey) -> Option<Bytes> {
+	async fn get_l2(&self, key: &BlockKey, policy: CachePolicy) -> Option<Bytes> {
+		if policy == CachePolicy::MemoryOnly {
+			return None;
+		}
 		let present = self.l2.lock().unwrap().entries.contains_key(key);
 		if !present {
 			return None;
@@ -254,7 +272,11 @@ impl BlockCache {
 		}
 	}
 
-	async fn store(&self, key: BlockKey, bytes: &Bytes) {
+	async fn store(&self, key: BlockKey, bytes: &Bytes, policy: CachePolicy) {
+		if policy == CachePolicy::MemoryOnly {
+			self.store_l1_only(key, bytes);
+			return;
+		}
 		{
 			let mut l1 = self.l1.lock().unwrap();
 			l1.insert(key, bytes.clone(), bytes.len() as u64);
@@ -494,6 +516,7 @@ async fn fill_run(
 	run_first: u64,
 	run_count: u64,
 	size: u64,
+	policy: CachePolicy,
 ) -> Result<Vec<(BlockKey, Bytes)>, ByteError> {
 	let gate_key = BlockKey {
 		source,
@@ -516,7 +539,7 @@ async fn fill_run(
 		if let Some(bytes) = cache.get_l1(&key) {
 			cache.stats.l1_hits.fetch_add(1, Ordering::Relaxed);
 			out.push((key, bytes));
-		} else if let Some(bytes) = cache.get_l2(&key).await {
+		} else if let Some(bytes) = cache.get_l2(&key, policy).await {
 			cache.stats.l2_hits.fetch_add(1, Ordering::Relaxed);
 			cache.store_l1_only(key, &bytes);
 			out.push((key, bytes));
@@ -557,7 +580,7 @@ async fn fill_run(
 			index: fetch_first + offset / BLOCK_BYTES,
 		};
 		let block = bytes.slice(offset as usize..(offset + take) as usize);
-		cache.store(key, &block).await;
+		cache.store(key, &block, policy).await;
 		out.push((key, block));
 		offset += take;
 	}
@@ -573,6 +596,7 @@ pub struct CachedProvider {
 	/// One stat per open, not one per block.
 	stat: tokio::sync::OnceCell<ByteStat>,
 	policy: ReadAheadPolicy,
+	cache_policy: CachePolicy,
 	ahead: Mutex<AheadState>,
 	/// Speculative work belonging to this response, aborted when the reader
 	/// goes away.
@@ -593,12 +617,23 @@ impl Drop for CachedProvider {
 
 impl CachedProvider {
 	pub fn new(inner: Arc<dyn ByteProvider>, cache: Arc<BlockCache>) -> Self {
+		Self::with_policy(inner, cache, CachePolicy::Persistent)
+	}
+
+	/// A cached provider whose blocks use only the tiers `cache_policy`
+	/// allows.
+	pub fn with_policy(
+		inner: Arc<dyn ByteProvider>,
+		cache: Arc<BlockCache>,
+		cache_policy: CachePolicy,
+	) -> Self {
 		let policy = ReadAheadPolicy::for_class(inner.class());
 		Self {
 			inner,
 			cache,
 			stat: tokio::sync::OnceCell::new(),
 			policy,
+			cache_policy,
 			ahead: Mutex::new(AheadState::default()),
 			tasks: Mutex::new(Vec::new()),
 		}
@@ -680,11 +715,23 @@ impl CachedProvider {
 			let cache = self.cache.clone();
 			let target = target.clone();
 			let slots = self.cache.prefetch_slots.clone();
+			let cache_policy = self.cache_policy;
 			handles.push(tokio::spawn(async move {
 				let Ok(_permit) = slots.acquire_owned().await else {
 					return;
 				};
-				let _ = fill_run(inner, cache, target, source, file, next, count, size).await;
+				let _ = fill_run(
+					inner,
+					cache,
+					target,
+					source,
+					file,
+					next,
+					count,
+					size,
+					cache_policy,
+				)
+				.await;
 			}));
 			next += count;
 			queued += count;
@@ -746,7 +793,7 @@ impl ByteProvider for CachedProvider {
 			if let Some(bytes) = self.cache.get_l1(&key) {
 				self.cache.stats.l1_hits.fetch_add(1, Ordering::Relaxed);
 				blocks.insert(index, bytes);
-			} else if let Some(bytes) = self.cache.get_l2(&key).await {
+			} else if let Some(bytes) = self.cache.get_l2(&key, self.cache_policy).await {
 				self.cache.stats.l2_hits.fetch_add(1, Ordering::Relaxed);
 				self.cache.store_l1_only(key, &bytes);
 				blocks.insert(index, bytes);
@@ -779,6 +826,7 @@ impl ByteProvider for CachedProvider {
 					start,
 					count,
 					stat.size,
+					self.cache_policy,
 				)
 			});
 			for filled in futures::future::join_all(fetches).await {

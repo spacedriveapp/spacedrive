@@ -1282,6 +1282,47 @@ async fn removed_author_root_above_the_basis_is_refused() {
 }
 
 #[tokio::test]
+async fn the_upload_state_answers_hash_lookups_for_the_reader() {
+	use sd_backup::hash_index::HashIndex;
+	let mut env = Env::new();
+	env.create().await;
+	let root = env.dir();
+	write(&root, "a.txt", b"indexed bytes");
+	let mut up = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	run(&mut up, RunMode::Reconcile).await;
+	let ring = env.ring().await;
+	let back = read_back(env.store.as_ref(), &ring, 2).await;
+	let (manifest_name, manifest, _) = &back.manifests["a.txt"];
+	let head = env.store.read_head(Head::Root).await.unwrap().unwrap();
+	let record = sd_backup::commit::find_root_version(
+		&ring,
+		DriveId::from_bytes(SPACE).unwrap(),
+		Incarnation(1),
+		&name_of(&head.bytes),
+		&head.bytes,
+		Version(2),
+		10,
+	)
+	.unwrap();
+	let pinned = sd_backup::restore::VerifiedRoot {
+		drive: record.drive_id,
+		incarnation: record.incarnation,
+		version: record.version,
+		name: name_of(&head.bytes),
+		record,
+	};
+	let found = up
+		.state
+		.lookup(&pinned, &manifest.content_hash)
+		.await
+		.unwrap();
+	assert_eq!(found.len(), 1);
+	assert_eq!(found[0].path, "a.txt");
+	assert_eq!(found[0].manifest, *manifest_name);
+	assert_eq!(found[0].file_version_id, manifest.file_version_id);
+}
+
+#[tokio::test]
 async fn store_without_conditional_put_is_refused_at_create() {
 	let env = Env::new();
 	env.bucket.inner().ignore_conditions();
