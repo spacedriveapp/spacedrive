@@ -21,6 +21,7 @@ use sd_backup_format::model::RootBasis;
 
 use super::chain::RepairTarget;
 use super::registry::Devices;
+use super::supersede::RootRepair;
 use super::{DeviceError, Result};
 use crate::keys::DeviceKeys;
 use sd_backup_format::keys::Keyring;
@@ -37,17 +38,29 @@ pub enum RepairOutcome {
 		/// removed, if any.
 		removed: Option<sd_backup_format::ids::DeviceId>,
 	},
+	/// The device list head is valid, and the root head was not: a repair
+	/// root now supersedes it.
+	RootSuperseded(RootRepair),
 }
 
 impl Devices {
-	/// Repairs past a head this device has no valid verdict on.
+	/// Repairs past a head this device has no valid verdict on: the device
+	/// list head first, and once that is valid, the root head.
 	///
 	/// A repair that removes the attributed device needs a root basis; it is
-	/// read from the root head when `basis` is `None`.
+	/// read from the root head when `basis` is `None`. Call it until it
+	/// answers [`RepairOutcome::HeadValid`]: a device list repair can leave
+	/// the root head for the next call.
 	pub async fn repair(&self, basis: Option<RootBasis>) -> Result<RepairOutcome> {
 		let keyring = self.keyring().await?;
 		let keys = self.device_keys().await?;
-		self.repair_with(&keyring, &keys, basis).await
+		match self.repair_with(&keyring, &keys, basis).await? {
+			RepairOutcome::HeadValid => Ok(self
+				.repair_root_with(&keyring, &keys)
+				.await?
+				.map_or(RepairOutcome::HeadValid, RepairOutcome::RootSuperseded)),
+			other => Ok(other),
+		}
 	}
 
 	pub(super) async fn repair_with(

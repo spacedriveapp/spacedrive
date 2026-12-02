@@ -7,8 +7,9 @@
 //!   a listed device approved it.
 //! - `backup.devices.approve`, `backup.devices.revoke` and
 //!   `backup.devices.rotate` change who can read and write the drive.
-//! - `backup.devices.repair` commits past a faulty head, or resolves a fork
-//!   when the list is forked.
+//! - `backup.devices.repair` commits past a faulty device list head, or
+//!   resolves a fork when the list is forked, and then supersedes a root
+//!   head the device list refuses.
 //!
 //! Keys come from the process-wide provider in [`drives`], which holds test
 //! keys only until key custody is decided.
@@ -26,7 +27,7 @@ use uuid::Uuid;
 
 use sd_backup::devices::{
 	fork::RepairOutcome, AttachInbox, BucketAttachInbox, ChainMembership, DeviceError, Devices,
-	Fingerprint, Sightings,
+	Fingerprint, RootRepair, Sightings,
 };
 use sd_backup::upload::source::default_excludes;
 use sd_backup_format::ids::{DeviceId, Incarnation};
@@ -530,6 +531,33 @@ pub struct BackupRevokeOutput {
 	pub rotate_bucket_credentials: bool,
 	/// Rotate the drive key so new objects are out of the device's reach.
 	pub rotate_drive_key: bool,
+	/// The repair root the revoke committed over a root the removal refuses.
+	pub root_repair: Option<BackupRootRepair>,
+}
+
+/// A repair root that supersedes a refused root head.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct BackupRootRepair {
+	pub version: u32,
+	/// The last valid root, whose files the repair keeps.
+	pub parent_version: u32,
+	/// Devices whose changes above that root were left out. Their content
+	/// stays in the superseded root until retention removes it.
+	pub left_out: Vec<String>,
+}
+
+impl From<RootRepair> for BackupRootRepair {
+	fn from(r: RootRepair) -> Self {
+		let mut left_out: Vec<String> =
+			r.excluded.into_iter().map(|(_, d)| d.to_string()).collect();
+		left_out.sort();
+		left_out.dedup();
+		Self {
+			version: r.version.0,
+			parent_version: r.parent_version.0,
+			left_out,
+		}
+	}
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -563,6 +591,7 @@ impl LibraryAction for BackupRevokeAction {
 			version: out.version.0,
 			rotate_bucket_credentials: out.rotate_bucket_credentials,
 			rotate_drive_key: out.rotate_drive_key,
+			root_repair: out.repaired_root.map(Into::into),
 		})
 	}
 
@@ -632,6 +661,8 @@ pub struct BackupRepairOutput {
 	pub recovered_fork: bool,
 	/// The device a faulty head was attributed to and removed.
 	pub removed: Option<String>,
+	/// The repair root committed over a root head the device list refuses.
+	pub root_repair: Option<BackupRootRepair>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -660,33 +691,40 @@ impl LibraryAction for BackupRepairAction {
 		let open = open(&library, &context, self.input.space_id)
 			.await
 			.map_err(ActionError::InvalidInput)?;
-		match open.devices.repair(None).await {
-			Ok(RepairOutcome::HeadValid) => Ok(BackupRepairOutput {
-				version: None,
-				recovered_fork: false,
-				removed: None,
-			}),
-			Ok(RepairOutcome::Committed {
-				version, removed, ..
-			}) => Ok(BackupRepairOutput {
-				version: Some(version.0),
-				recovered_fork: false,
-				removed: removed.map(|d| d.to_string()),
-			}),
-			Err(DeviceError::Forked) => {
-				let (_, version) = open
-					.devices
-					.resolve_fork(None, None)
-					.await
-					.map_err(internal)?;
-				Ok(BackupRepairOutput {
-					version: Some(version.0),
-					recovered_fork: true,
-					removed: None,
-				})
+		let mut out = BackupRepairOutput {
+			version: None,
+			recovered_fork: false,
+			removed: None,
+			root_repair: None,
+		};
+		// A device list repair leaves the root head for the next call.
+		for _ in 0..2 {
+			match open.devices.repair(None).await {
+				Ok(RepairOutcome::HeadValid) => break,
+				Ok(RepairOutcome::Committed {
+					version, removed, ..
+				}) => {
+					out.version = Some(version.0);
+					out.removed = removed.map(|d| d.to_string());
+				}
+				Ok(RepairOutcome::RootSuperseded(repair)) => {
+					out.root_repair = Some(repair.into());
+					break;
+				}
+				Err(DeviceError::Forked) => {
+					let (_, version) = open
+						.devices
+						.resolve_fork(None, None)
+						.await
+						.map_err(internal)?;
+					out.version = Some(version.0);
+					out.recovered_fork = true;
+					break;
+				}
+				Err(e) => return Err(internal(e)),
 			}
-			Err(e) => Err(internal(e)),
 		}
+		Ok(out)
 	}
 
 	fn action_kind(&self) -> &'static str {

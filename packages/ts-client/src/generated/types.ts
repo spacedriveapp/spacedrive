@@ -454,7 +454,11 @@ recovered_fork: boolean;
 /**
  * The device a faulty head was attributed to and removed.
  */
-removed: string | null };
+removed: string | null; 
+/**
+ * The repair root committed over a root head the device list refuses.
+ */
+root_repair: BackupRootRepair | null };
 
 export type BackupRestoreInput = { space_id: string; 
 /**
@@ -516,7 +520,25 @@ rotate_bucket_credentials: boolean;
 /**
  * Rotate the drive key so new objects are out of the device's reach.
  */
-rotate_drive_key: boolean };
+rotate_drive_key: boolean; 
+/**
+ * The repair root the revoke committed over a root the removal refuses.
+ */
+root_repair: BackupRootRepair | null };
+
+/**
+ * A repair root that supersedes a refused root head.
+ */
+export type BackupRootRepair = { version: number; 
+/**
+ * The last valid root, whose files the repair keeps.
+ */
+parent_version: number; 
+/**
+ * Devices whose changes above that root were left out. Their content
+ * stays in the superseded root until retention removes it.
+ */
+left_out: string[] };
 
 export type BackupRotateInput = { space_id: string; 
 /**

@@ -1028,8 +1028,17 @@ pub fn root_accepted(chain: &Chain, fs: &ForkState, root: &ObjectName) -> Option
 			return Some(false);
 		}
 	}
-	if r.supersedes.is_some() && r.supersedes != r.prior_root_hash {
-		return Some(false);
+	if r.supersedes.is_some() {
+		if r.supersedes != r.prior_root_hash {
+			return Some(false);
+		}
+		// Where the parent sits is the history reader's to judge; this half
+		// only refuses a repair that builds on a root it refuses itself.
+		if let Some(p) = superseded_parent(h, r) {
+			if root_accepted(chain, fs, &p) == Some(false) {
+				return Some(false);
+			}
+		}
 	}
 	let Some(cited) = h
 		.list(&r.device_list_hash)
@@ -1073,6 +1082,28 @@ pub fn root_accepted(chain: &Chain, fs: &ForkState, root: &ObjectName) -> Option
 	match removal_basis(chain, &line, &all, &r.author_device_id, v) {
 		Some(b) => Some(r.version.0 <= b),
 		None => Some(true),
+	}
+}
+
+/// The last valid root a repair root `r` builds on, found among the held
+/// roots by walking down from the head it supersedes. `None` when the walk
+/// leaves what is held, or when the stored positions cannot lead to
+/// `parent_version`; the history reader refuses the latter.
+fn superseded_parent(h: &Held, r: &RootRecord) -> Option<ObjectName> {
+	let target = r.parent_version?;
+	let mut at = r;
+	let mut first = true;
+	loop {
+		let (name, version) = crate::commit::prior_position(at)?;
+		if version >= at.version || version < target || (first && version == target) {
+			return None;
+		}
+		let next = h.roots.get(&name).filter(|n| n.version == version)?;
+		if version == target {
+			return Some(name);
+		}
+		first = false;
+		at = next;
 	}
 }
 

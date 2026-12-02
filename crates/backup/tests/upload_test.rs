@@ -1439,8 +1439,9 @@ async fn studio_root(env: &Env, mut record: sd_backup_format::model::RootRecord)
 /// Between a revoke's two commits the studio, which still has bucket
 /// credentials, writes the root head: a swap of the root the removal was
 /// based on, or a root above the basis that cites the removal. Neither is a
-/// citation the rerun may accept or build on, so it refuses and signs
-/// nothing.
+/// citation the rerun may accept or build on. The root above the basis is
+/// superseded by a repair root. The swap leaves nothing valid on its own
+/// prior links, so no repair can keep root 1 and the rerun signs nothing.
 #[tokio::test]
 async fn a_revoke_rerun_refuses_a_root_the_removed_device_wrote() {
 	for swap_basis in [true, false] {
@@ -1473,16 +1474,26 @@ async fn a_revoke_rerun_refuses_a_root_the_removed_device_wrote() {
 		let planted = head_name(&env, Head::Root).await;
 
 		let roots = env.bucket.puts_to("head/root").len();
-		let err = devices_on(&env, env.store.clone(), "laptop")
+		let rerun = devices_on(&env, env.store.clone(), "laptop")
 			.revoke_device(&device("studio"), None)
-			.await
-			.unwrap_err();
-		assert!(
-			matches!(err, sd_backup::devices::DeviceError::RootNeedsRepair),
-			"{swap_basis}: {err}"
-		);
-		assert_eq!(env.bucket.puts_to("head/root").len(), roots);
-		assert_eq!(head_name(&env, Head::Root).await, planted);
+			.await;
+		if swap_basis {
+			let err = rerun.unwrap_err();
+			assert!(
+				matches!(err, sd_backup::devices::DeviceError::RootNeedsRepair),
+				"{err}"
+			);
+			assert_eq!(env.bucket.puts_to("head/root").len(), roots);
+			assert_eq!(head_name(&env, Head::Root).await, planted);
+			continue;
+		}
+		let repair = rerun.unwrap().repaired_root.expect("superseded");
+		assert_eq!(env.bucket.puts_to("head/root").len(), roots + 1);
+		assert_eq!(repair.superseded, planted);
+		assert_eq!((repair.parent, repair.parent_version), (r1, Version(1)));
+		let head = head_root(&env).await;
+		assert_eq!(head.supersedes, Some(planted));
+		assert_eq!(head.device_list_hash, removal);
 	}
 }
 
@@ -1980,4 +1991,492 @@ async fn directory_pages_past_the_entry_cap() {
 	run(&mut up, RunMode::Incremental).await;
 	let back = read_back(env.store.as_ref(), &env.ring().await, 2).await;
 	assert_eq!(back.files.len(), 16_500);
+}
+
+/// Signs `record` as `who` over the root head and returns its name.
+async fn root_by(
+	env: &Env,
+	who: &str,
+	mut record: sd_backup_format::model::RootRecord,
+) -> ObjectName {
+	record.created_at = sd_backup::drive::now();
+	record.author_device_id = device(who);
+	record.signature = None;
+	let tag = env.store.read_head(Head::Root).await.unwrap().unwrap().tag;
+	let (outcome, _, sealed) = sd_backup::commit::commit_root(
+		env.store.as_ref(),
+		&env.ring().await,
+		&MemKeyProvider::test_device_keys(who).signing,
+		record,
+		Some(tag),
+		CommitContext::default(),
+		&mut OsEntropy,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(outcome, CommitOutcome::Committed { .. }));
+	sealed.name
+}
+
+/// The tree `base` with a copy of the file at `from` added under each name
+/// in `names`.
+async fn tree_plus(env: &Env, base: ObjectName, from: &str, names: &[&str]) -> ObjectName {
+	use sd_backup::upload::tree::{Nodes, Tree};
+	let ring = env.ring().await;
+	let nodes = Nodes {
+		store: env.store.as_ref(),
+		keyring: &ring,
+		drive: DriveId::from_bytes(SPACE).unwrap(),
+	};
+	let mut tree = Tree::new(base);
+	let entry = tree.get(&nodes, from).await.unwrap().unwrap();
+	for name in names {
+		let mut copy = entry.clone();
+		if let DirEntry::File { name: n, .. } = &mut copy {
+			*n = name.to_string();
+		}
+		tree.set(&nodes, name, copy).await.unwrap();
+	}
+	tree.write(&nodes, ring.current().unwrap().0)
+		.await
+		.unwrap()
+		.0
+}
+
+/// A restore reader with no history of its own.
+async fn fresh_reader(
+	env: &Env,
+	selector: sd_backup::restore::RootSelector,
+) -> Result<Arc<sd_backup::restore::PinnedReader>, sd_backup::restore::ReadError> {
+	reader_with(env, selector, Arc::default()).await
+}
+
+/// A restore reader that keeps its checkpoint in `checkpoint`.
+async fn reader_with(
+	env: &Env,
+	selector: sd_backup::restore::RootSelector,
+	checkpoint: Arc<sd_backup::restore::MemCheckpoint>,
+) -> Result<Arc<sd_backup::restore::PinnedReader>, sd_backup::restore::ReadError> {
+	use sd_backup::devices::ChainMembership;
+	use sd_backup::restore::{open_reader, DriveContext, KeyringSource, ProviderKeys, ReaderDeps};
+	let keys: Arc<dyn KeyringSource> = Arc::new(ProviderKeys(env.keys.clone()));
+	let deps = ReaderDeps {
+		store: env.store.clone(),
+		keys: keys.clone(),
+		membership: Arc::new(ChainMembership::new(env.store.clone(), keys)),
+		checkpoint,
+		hash_index: None,
+	};
+	let cx = DriveContext {
+		drive: DriveId::from_bytes(SPACE).unwrap(),
+		incarnation: Incarnation(1),
+	};
+	open_reader(&deps, &cx, selector).await
+}
+
+async fn names_at_head(env: &Env) -> Vec<String> {
+	use sd_backup::restore::{DriveReader, RootSelector};
+	let reader = fresh_reader(env, RootSelector::Head).await.unwrap();
+	let mut names: Vec<String> = reader
+		.list("")
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|e| e.name)
+		.collect();
+	names.sort();
+	names
+}
+
+/// The interleaving revoke leaves open on a bucket: the removal lands, the
+/// citing root fails, and the studio lands root 3 above the removal's basis
+/// with a file of its own. The nas, which had not fetched the removal yet,
+/// builds root 4 on it. The rerun walks down from root 4, finds root 3
+/// refused under the removal, and supersedes root 4 instead of citing on
+/// it. The repair keeps the nas's change, leaves the studio's out, and a
+/// fresh reader and a fresh upload both accept it.
+#[tokio::test]
+async fn a_repair_supersedes_the_root_the_removed_device_landed_between_the_revoke_commits() {
+	use sd_backup::restore::{DriveReader, RootSelector};
+
+	let mut env = Env::new();
+	let (v2, _) = three_listed(&env).await;
+	let root = env.dir();
+	write(&root, "kept.txt", b"honest root 2");
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	let r2 = head_name(&env, Head::Root).await;
+	let base = head_root(&env).await;
+
+	env.bucket.inner().fault_matching(
+		BucketOp::Put,
+		"head/root",
+		Fault::Fail(sd_backup::store::bucket::BucketError::Other(
+			"connection reset".into(),
+		)),
+	);
+	let laptop = devices_on(&env, env.store.clone(), "laptop");
+	assert!(laptop.revoke_device(&device("studio"), None).await.is_err());
+	env.bucket.inner().clear_faults();
+	let removal = head_name(&env, Head::DeviceList).await;
+	assert_ne!(removal, v2);
+
+	let mut studio = base.clone();
+	studio.version = Version(3);
+	studio.parent_version = Some(Version(2));
+	studio.prior_root_hash = Some(r2);
+	studio.root = tree_plus(&env, base.root, "kept.txt", &["studio.txt"]).await;
+	let r3 = root_by(&env, "studio", studio.clone()).await;
+	let mut honest = studio.clone();
+	honest.version = Version(4);
+	honest.parent_version = Some(Version(3));
+	honest.prior_root_hash = Some(r3);
+	honest.root = tree_plus(&env, studio.root, "kept.txt", &["nas.txt"]).await;
+	let r4 = root_by(&env, "nas", honest).await;
+
+	write(&root, "blocked.txt", b"written after the repair");
+
+	let out = devices_on(&env, env.store.clone(), "laptop")
+		.revoke_device(&device("studio"), None)
+		.await
+		.unwrap();
+	assert_eq!((out.name, out.version), (removal, Version(3)));
+	let repair = out.repaired_root.expect("the rerun supersedes the head");
+	assert_eq!(repair.superseded, r4);
+	assert_eq!((repair.parent, repair.parent_version), (r2, Version(2)));
+	assert_eq!(repair.rebased, vec![(Version(4), device("nas"))]);
+	assert_eq!(repair.excluded, vec![(Version(3), device("studio"))]);
+
+	let head = head_root(&env).await;
+	assert_eq!(head.version, Version(5));
+	assert_eq!(head.parent_version, Some(Version(2)));
+	assert_eq!(
+		(head.prior_root_hash, head.supersedes),
+		(Some(r4), Some(r4))
+	);
+	assert_eq!(head.device_list_hash, removal);
+	assert_eq!(head.author_device_id, device("laptop"));
+
+	assert_eq!(names_at_head(&env).await, vec!["kept.txt", "nas.txt"]);
+	let older = fresh_reader(&env, RootSelector::Version(Version(2)))
+		.await
+		.unwrap();
+	assert_eq!(older.root().name, r2);
+	assert!(fresh_reader(&env, RootSelector::Version(Version(3)))
+		.await
+		.is_err());
+
+	// Idempotent: nothing left to repair, and a second revoke writes nothing.
+	let heads = env.bucket.puts_to("head/").len();
+	assert_eq!(laptop.repair_root().await.unwrap(), None);
+	let again = devices_on(&env, env.store.clone(), "laptop")
+		.revoke_device(&device("studio"), None)
+		.await
+		.unwrap();
+	assert_eq!(again.repaired_root, None);
+	assert_eq!(env.bucket.puts_to("head/").len(), heads);
+
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	let after = head_root(&env).await;
+	assert_eq!(
+		(after.version, after.parent_version),
+		(Version(6), Some(Version(5)))
+	);
+	assert_eq!(after.supersedes, None);
+	let names = names_at_head(&env).await;
+	assert!(names.contains(&"blocked.txt".to_string()), "{names:?}");
+	assert!(!names.contains(&"studio.txt".to_string()), "{names:?}");
+}
+
+/// A repair interrupted at its root commit, with the put failing or its
+/// response lost, finishes on the next `repair` and never writes twice.
+#[tokio::test]
+async fn an_interrupted_root_repair_finishes_on_rerun() {
+	use sd_backup::devices::fork::RepairOutcome;
+
+	for fault in [
+		Fault::Fail(sd_backup::store::bucket::BucketError::Other(
+			"connection reset".into(),
+		)),
+		Fault::DropResponse,
+	] {
+		let env = Env::new();
+		let (_, r1) = three_listed(&env).await;
+		commit_list(
+			&env,
+			3,
+			"laptop",
+			&["laptop", "nas"],
+			head_name(&env, Head::DeviceList).await,
+			basis(1, r1),
+		)
+		.await;
+		let mut planted = head_root(&env).await;
+		planted.version = Version(2);
+		planted.parent_version = Some(Version(1));
+		planted.prior_root_hash = Some(r1);
+		let r2 = root_by(&env, "studio", planted).await;
+
+		env.bucket
+			.inner()
+			.fault_matching(BucketOp::Put, "head/root", fault.clone());
+		assert!(devices_on(&env, env.store.clone(), "nas")
+			.repair(None)
+			.await
+			.is_err());
+		env.bucket.inner().clear_faults();
+		let landed = head_name(&env, Head::Root).await != r2;
+		assert_eq!(landed, fault == Fault::DropResponse, "{fault:?}");
+
+		let roots = env.bucket.puts_to("head/root").len();
+		let rerun = devices_on(&env, env.store.clone(), "nas")
+			.repair(None)
+			.await
+			.unwrap();
+		match (&rerun, landed) {
+			(RepairOutcome::HeadValid, true) => {}
+			(RepairOutcome::RootSuperseded(r), false) => {
+				assert_eq!((r.superseded, r.parent), (r2, r1), "{fault:?}");
+			}
+			other => panic!("{fault:?}: {other:?}"),
+		}
+		assert_eq!(
+			env.bucket.puts_to("head/root").len(),
+			roots + usize::from(!landed),
+			"{fault:?}"
+		);
+		let head = head_root(&env).await;
+		assert_eq!((head.version, head.supersedes), (Version(3), Some(r2)));
+		assert!(matches!(
+			devices_on(&env, env.store.clone(), "nas")
+				.repair(None)
+				.await
+				.unwrap(),
+			RepairOutcome::HeadValid
+		));
+		assert_eq!(names_at_head(&env).await, Vec::<String>::new());
+	}
+}
+
+/// The removed studio forges a repair of its own over the honest repair:
+/// it supersedes the head and builds on its own root above the basis. The
+/// device list refuses its author above the basis, so a fresh reader and
+/// an upload refuse it, and the next repair supersedes it in turn.
+#[tokio::test]
+async fn a_forged_repair_by_the_removed_device_is_refused() {
+	use sd_backup::devices::fork::RepairOutcome;
+	use sd_backup::restore::RootSelector;
+
+	let mut env = Env::new();
+	let (v2, r1) = three_listed(&env).await;
+	commit_list(&env, 3, "laptop", &["laptop", "nas"], v2, basis(1, r1)).await;
+	let removal = head_name(&env, Head::DeviceList).await;
+	let mut planted = head_root(&env).await;
+	planted.version = Version(2);
+	planted.parent_version = Some(Version(1));
+	planted.prior_root_hash = Some(r1);
+	let r2 = root_by(&env, "studio", planted.clone()).await;
+	let laptop = devices_on(&env, env.store.clone(), "laptop");
+	let honest = match laptop.repair(None).await.unwrap() {
+		RepairOutcome::RootSuperseded(r) => r,
+		other => panic!("{other:?}"),
+	};
+	assert_eq!(honest.superseded, r2);
+
+	let mut forged = head_root(&env).await;
+	forged.version = Version(4);
+	forged.parent_version = Some(Version(2));
+	forged.prior_root_hash = Some(honest.name);
+	forged.supersedes = Some(honest.name);
+	forged.device_list_version = Version(3);
+	forged.device_list_hash = removal;
+	let forged_name = root_by(&env, "studio", forged).await;
+
+	assert!(fresh_reader(&env, RootSelector::Head).await.is_err());
+	let root = env.dir();
+	write(&root, "x.txt", b"must not land on the forged head");
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(bad_head(&nas.run(RunMode::Incremental).await.unwrap_err()));
+
+	let second = match laptop.repair(None).await.unwrap() {
+		RepairOutcome::RootSuperseded(r) => r,
+		other => panic!("{other:?}"),
+	};
+	assert_eq!(second.superseded, forged_name);
+	assert_eq!(second.excluded, vec![(Version(4), device("studio"))]);
+	assert_eq!((second.parent, second.version), (honest.name, Version(5)));
+	assert!(fresh_reader(&env, RootSelector::Head).await.is_ok());
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+}
+
+/// The plain interleaving: the studio's root above the basis is the head.
+/// Uploads and a fresh reader refuse it until the rerun repairs it.
+#[tokio::test]
+async fn the_removed_devices_root_between_the_revoke_commits_blocks_until_repaired() {
+	use sd_backup::restore::RootSelector;
+
+	let mut env = Env::new();
+	let (_, r1) = three_listed(&env).await;
+	env.bucket.inner().fault_matching(
+		BucketOp::Put,
+		"head/root",
+		Fault::Fail(sd_backup::store::bucket::BucketError::Other(
+			"connection reset".into(),
+		)),
+	);
+	let laptop = devices_on(&env, env.store.clone(), "laptop");
+	assert!(laptop.revoke_device(&device("studio"), None).await.is_err());
+	env.bucket.inner().clear_faults();
+	let mut planted = head_root(&env).await;
+	planted.version = Version(2);
+	planted.parent_version = Some(Version(1));
+	planted.prior_root_hash = Some(r1);
+	let r2 = root_by(&env, "studio", planted).await;
+
+	let root = env.dir();
+	write(&root, "a.txt", b"waits for the repair");
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(bad_head(&nas.run(RunMode::Incremental).await.unwrap_err()));
+	assert!(fresh_reader(&env, RootSelector::Head).await.is_err());
+
+	let out = laptop.revoke_device(&device("studio"), None).await.unwrap();
+	let repair = out.repaired_root.unwrap();
+	assert_eq!((repair.superseded, repair.parent), (r2, r1));
+	assert!(fresh_reader(&env, RootSelector::Head).await.is_ok());
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	assert_eq!(names_at_head(&env).await, vec!["a.txt"]);
+}
+
+/// A reader verified the studio's root 2 before any removal existed. A
+/// removal signed on a stale view pins root 1, so root 2 is above its basis
+/// and the laptop supersedes it. The reader accepts the repair, since the
+/// root it verified last is the one the repair names, while a reader that
+/// verified a different root 2 refuses the repair as another history.
+#[tokio::test]
+async fn a_reader_that_verified_the_superseded_root_accepts_the_repair() {
+	use sd_backup::devices::fork::RepairOutcome;
+	use sd_backup::restore::{DriveReader, MemCheckpoint, RootSelector};
+
+	let env = Env::new();
+	let (v2, r1) = three_listed(&env).await;
+	let mut planted = head_root(&env).await;
+	planted.version = Version(2);
+	planted.parent_version = Some(Version(1));
+	planted.prior_root_hash = Some(r1);
+	let r2 = root_by(&env, "studio", planted.clone()).await;
+	let saw = Arc::new(MemCheckpoint::default());
+	let reader = reader_with(&env, RootSelector::Head, saw.clone())
+		.await
+		.unwrap();
+	assert_eq!(reader.root().name, r2);
+
+	let other = Arc::new(MemCheckpoint::default());
+	{
+		use sd_backup::restore::{ChainCheckpoint, Checkpoint};
+		other
+			.advance(
+				&DriveId::from_bytes(SPACE).unwrap(),
+				Checkpoint {
+					incarnation: Incarnation(1),
+					version: Version(2),
+					hash: ObjectName::from_bytes([7; 32]),
+					device_list_version: Version(2),
+				},
+			)
+			.await
+			.unwrap();
+	}
+
+	commit_list(&env, 3, "laptop", &["laptop", "nas"], v2, basis(1, r1)).await;
+	assert!(reader_with(&env, RootSelector::Head, saw.clone())
+		.await
+		.is_err());
+	match devices_on(&env, env.store.clone(), "laptop")
+		.repair(None)
+		.await
+		.unwrap()
+	{
+		RepairOutcome::RootSuperseded(r) => assert_eq!((r.superseded, r.parent), (r2, r1)),
+		other => panic!("{other:?}"),
+	}
+	let reader = reader_with(&env, RootSelector::Head, saw).await.unwrap();
+	assert_eq!(reader.root().version, Version(3));
+	assert!(matches!(
+		reader_with(&env, RootSelector::Head, other).await,
+		Err(sd_backup::restore::ReadError::Rollback { .. })
+	));
+}
+
+/// A surviving device's root above the refused one turns the file `swap`
+/// into a directory and adds an empty directory. The repair replays both:
+/// the file under the new directory survives the removal of the old leaf,
+/// and the empty directory is kept.
+#[tokio::test]
+async fn a_repair_replays_directory_changes_of_a_surviving_device() {
+	use sd_backup::restore::{DriveReader, RootSelector};
+	use sd_backup::upload::tree::{Nodes, Tree};
+
+	let mut env = Env::new();
+	let (v2, _) = three_listed(&env).await;
+	let root = env.dir();
+	write(&root, "kept.txt", b"honest root 2");
+	write(&root, "swap", b"a file for now");
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	let r2 = head_name(&env, Head::Root).await;
+	let base = head_root(&env).await;
+	commit_list(&env, 3, "laptop", &["laptop", "nas"], v2, basis(2, r2)).await;
+
+	let mut studio = base.clone();
+	studio.version = Version(3);
+	studio.parent_version = Some(Version(2));
+	studio.prior_root_hash = Some(r2);
+	studio.root = tree_plus(&env, base.root, "kept.txt", &["studio.txt"]).await;
+	let r3 = root_by(&env, "studio", studio.clone()).await;
+
+	let ring = env.ring().await;
+	let nodes = Nodes {
+		store: env.store.as_ref(),
+		keyring: &ring,
+		drive: DriveId::from_bytes(SPACE).unwrap(),
+	};
+	let mut tree = Tree::new(studio.root);
+	let mut inner = tree.get(&nodes, "kept.txt").await.unwrap().unwrap();
+	if let DirEntry::File { name, .. } = &mut inner {
+		*name = "inner.txt".into();
+	}
+	tree.set(&nodes, "swap/inner.txt", inner).await.unwrap();
+	tree.mkdir(&nodes, "empty").await.unwrap();
+	let mut honest = studio.clone();
+	honest.version = Version(4);
+	honest.parent_version = Some(Version(3));
+	honest.prior_root_hash = Some(r3);
+	honest.root = tree
+		.write(&nodes, ring.current().unwrap().0)
+		.await
+		.unwrap()
+		.0;
+	root_by(&env, "nas", honest).await;
+
+	let repair = devices_on(&env, env.store.clone(), "laptop")
+		.repair_root()
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(repair.rebased, vec![(Version(4), device("nas"))]);
+	assert_eq!(names_at_head(&env).await, vec!["empty", "kept.txt", "swap"]);
+	let reader = fresh_reader(&env, RootSelector::Head).await.unwrap();
+	let inside: Vec<String> = reader
+		.list("swap")
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|e| e.name)
+		.collect();
+	assert_eq!(inside, vec!["inner.txt"]);
+	assert!(reader.list("empty").await.unwrap().is_empty());
+	assert!(reader.stat("swap/inner.txt").await.is_ok());
 }

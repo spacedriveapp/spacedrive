@@ -32,6 +32,7 @@ use sd_backup_format::{
 	sign, FormatError,
 };
 
+use crate::commit::prior_position;
 use crate::keys::KeyProvider;
 
 use super::{DriveContext, ObjectKind, ReadError, RootSelector, StoreHandle, VerifiedRoot};
@@ -317,7 +318,14 @@ pub async fn check_author(
 /// Checks one link of the history: `parent` is what `child` names as its
 /// prior root.
 fn check_link(child: &RootRecord, parent: &RootRecord) -> Result<(), ReadError> {
-	if Some(parent.version) != child.parent_version || parent.version.0 + 1 != child.version.0 {
+	// A repair root skips the invalid head it supersedes, so its parent sits
+	// at least two versions below it.
+	let adjacent = if child.supersedes.is_some() {
+		parent.version.0 + 1 < child.version.0
+	} else {
+		parent.version.0 + 1 == child.version.0
+	};
+	if Some(parent.version) != child.parent_version || !adjacent {
 		return Err(ReadError::BrokenChain(child.version.0));
 	}
 	if child.device_list_version < parent.device_list_version {
@@ -342,17 +350,64 @@ pub async fn parent_of(
 	cx: &DriveContext,
 	child: &RootRecord,
 ) -> Result<Option<(ObjectName, RootRecord)>, ReadError> {
-	let (Some(name), Some(version)) = (child.prior_root_hash, child.parent_version) else {
+	Ok(history_step(deps, keyring, cx, child)
+		.await?
+		.map(|step| (step.name, step.record)))
+}
+
+/// A parent in the verified history, with the stored roots a repair root
+/// skipped on the way to it.
+struct Step {
+	name: ObjectName,
+	record: RootRecord,
+	superseded: Vec<(ObjectName, Version)>,
+}
+
+/// Finds `child`'s parent. For a repair root that is the last valid root
+/// below the invalid head it supersedes, reached through that head's own
+/// prior links. The skipped roots are opened only to find the way down:
+/// they are never part of the history a reader returns.
+async fn history_step(
+	deps: &VerifyDeps,
+	keyring: &Keyring,
+	cx: &DriveContext,
+	child: &RootRecord,
+) -> Result<Option<Step>, ReadError> {
+	let Some(target) = child.parent_version else {
 		return Ok(None);
 	};
-	let bytes = match deps.store.get_object(&name, None).await {
-		Ok(bytes) => bytes,
-		Err(StoreError::NotFound) => return Ok(None),
-		Err(e) => return Err(e.into()),
-	};
-	let parent = open_root(keyring, cx, &name, &bytes, version)?;
-	check_link(child, &parent)?;
-	Ok(Some((name, parent)))
+	let broken = || ReadError::BrokenChain(child.version.0);
+	if child.supersedes.is_some() && child.supersedes != child.prior_root_hash {
+		return Err(broken());
+	}
+	let mut superseded = Vec::new();
+	let mut at = child.clone();
+	loop {
+		let (name, version) = prior_position(&at).ok_or_else(broken)?;
+		// Positions only go down, so a planted chain cannot loop or climb.
+		if version >= at.version || version < target {
+			return Err(broken());
+		}
+		let bytes = match deps.store.get_object(&name, None).await {
+			Ok(bytes) => bytes,
+			Err(StoreError::NotFound) => return Ok(None),
+			Err(e) => return Err(e.into()),
+		};
+		let record = open_root(keyring, cx, &name, &bytes, version)?;
+		if child.supersedes.is_none() || (version == target && !superseded.is_empty()) {
+			check_link(child, &record)?;
+			return Ok(Some(Step {
+				name,
+				record,
+				superseded,
+			}));
+		}
+		if version == target {
+			return Err(broken());
+		}
+		superseded.push((name, version));
+		at = record;
+	}
 }
 
 /// Reads and verifies the head root, checks it against the checkpoint and
@@ -443,7 +498,7 @@ async fn link_to_checkpoint(
 	let held = held.filter(|cp| cp.incarnation == cx.incarnation);
 	let mut child = head.clone();
 	loop {
-		let step = match parent_of(deps, keyring, cx, &child).await {
+		let step = match history_step(deps, keyring, cx, &child).await {
 			Err(ReadError::MissingEpoch(epoch)) => {
 				if held.is_some() {
 					return Err(ReadError::MissingEpoch(epoch));
@@ -453,7 +508,12 @@ async fn link_to_checkpoint(
 			}
 			other => other?,
 		};
-		let Some((name, parent)) = step else {
+		let Some(Step {
+			name,
+			record: parent,
+			superseded,
+		}) = step
+		else {
 			return match held {
 				Some(cp) => Err(ReadError::UnverifiedHistory {
 					checkpoint: cp.version.0,
@@ -462,6 +522,21 @@ async fn link_to_checkpoint(
 				None => Ok(()),
 			};
 		};
+		// A repair the head carries may skip the root this device verified
+		// last. That root must be the one the repair superseded, or the
+		// head is on another history.
+		if let Some(cp) = held.filter(|cp| cp.version > parent.version) {
+			return match superseded.iter().find(|(_, v)| *v == cp.version) {
+				Some((n, _)) if *n == cp.hash => {
+					warn!(drive = %cx.drive, version = cp.version.0, "a repair root superseded the root this device verified last");
+					Ok(())
+				}
+				_ => Err(ReadError::Rollback {
+					seen: cp.position(),
+					served: (parent.incarnation.0, parent.version.0),
+				}),
+			};
+		}
 		match held {
 			Some(cp) if parent.version == cp.version => {
 				return if name == cp.hash {
