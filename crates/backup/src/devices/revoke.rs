@@ -5,6 +5,15 @@
 //! `root_basis`. Readers then reject the removed device's roots above that
 //! position.
 //!
+//! The revoker then commits a root citing the removal straight away. Until
+//! one does, a reader that never fetched the removal finds it only through
+//! the device list head, which the removed device can still overwrite on a
+//! plain bucket with a sibling version that lists it. Once a root cites the
+//! removal, that sibling and the removal are both cited, so such a reader
+//! sees a fork and refuses instead of following the sibling. The two commits
+//! are separate on a bucket, so a revoke that stopped between them is run
+//! again: it finds the committed removal and only commits the citing root.
+//!
 //! On a plain bucket the removed device's key can still sign a sibling of
 //! any version that listed it until it loses write access, so revocation is
 //! complete only after the bucket write credentials are rotated, and new
@@ -13,12 +22,19 @@
 //! be revoked before the removal commits; that is the hosted provider's job,
 //! so a hosted removal is refused here.
 
+use sd_backup_format::entropy::OsEntropy;
 use sd_backup_format::ids::{DeviceId, ObjectName, Version};
-use sd_backup_format::model::RootBasis;
+use sd_backup_format::keys::Keyring;
+use sd_backup_format::model::{RootBasis, RootKind, RootRecord};
+use sd_backup_format::object::name_of;
 
-use super::registry::Devices;
+use super::chain::{replaces_removal_basis, root_accepted};
+use super::registry::{Devices, ListView, COMMIT_ATTEMPTS};
 use super::{DeviceError, Result};
-use crate::store::StoreKind;
+use crate::commit::{commit_root, find_root_version};
+use crate::drive::{now, HEAD_SEARCH_CAP};
+use crate::keys::DeviceKeys;
+use crate::store::{CommitContext, CommitOutcome, Head, StoreKind};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RevokeOutcome {
@@ -51,10 +67,16 @@ impl Devices {
 		}
 	}
 
-	/// Removes `target` from the device list.
+	/// Removes `target` from the device list and commits a root citing the
+	/// removal.
 	///
 	/// `basis` is the root position this device verified as highest. When
 	/// it is `None` the root head is read and accepted first.
+	///
+	/// Running it again for a device that is already removed on the current
+	/// line commits nothing new to the list. It only makes sure a root cites
+	/// that removal, which finishes a revoke that stopped between its two
+	/// commits.
 	pub async fn revoke_device(
 		&self,
 		target: &DeviceId,
@@ -66,17 +88,26 @@ impl Devices {
 		self.refuse_hosted_removal()?;
 		let keyring = self.keyring().await?;
 		let keys = self.device_keys().await?;
-		let basis = match basis {
-			Some(b) => b,
-			None => self.root_basis(&keyring).await?,
-		};
-		for _ in 0..super::registry::COMMIT_ATTEMPTS {
+		let mut basis = basis;
+		for _ in 0..COMMIT_ATTEMPTS {
 			let view = self.ordinary_base(&keyring, &keys).await?;
 			let cur = view.current().expect("ordinary base has a current version");
 			let parent = view.held.list(&cur).expect("held").clone();
 			if parent.device(target).is_none() {
-				return Err(DeviceError::UnknownDevice(target.clone()));
+				let (name, version) = removal_on_line(&view, &cur, target)
+					.ok_or_else(|| DeviceError::UnknownDevice(target.clone()))?;
+				return self
+					.cite_removal(&keyring, &keys, target, name, version)
+					.await;
 			}
+			let basis = match &basis {
+				Some(b) => b.clone(),
+				None => {
+					let b = self.root_basis(&keyring).await?;
+					basis = Some(b.clone());
+					b
+				}
+			};
 			let number = Self::next(parent.version)?;
 			let devices = parent
 				.devices
@@ -85,22 +116,143 @@ impl Devices {
 				.cloned()
 				.collect();
 			let mut list = self.draft((&cur, &parent), number, devices);
-			list.root_basis = Some(basis.clone());
+			list.root_basis = Some(basis);
 			if let Some(name) = self
 				.commit(&keyring, &keys.signing, list, number, &view)
 				.await?
 			{
 				tracing::info!(device = %target.as_str(), version = number.0, "revoked device");
-				return Ok(RevokeOutcome {
-					name,
-					version: number,
-					rotate_bucket_credentials: self.store.info().kind == StoreKind::Bucket,
-					rotate_drive_key: true,
-				});
+				return self
+					.cite_removal(&keyring, &keys, target, name, number)
+					.await;
 			}
 		}
-		Err(DeviceError::RetriesExhausted(
-			super::registry::COMMIT_ATTEMPTS,
-		))
+		Err(DeviceError::RetriesExhausted(COMMIT_ATTEMPTS))
 	}
+
+	/// Commits a root citing `removal`, or the current version above it, on
+	/// top of the root head, unless the head already cites one of them.
+	///
+	/// The new root changes nothing but the citation: it keeps the head's
+	/// tree, authority and minimum client version. A head that moved in the
+	/// meantime is read again and built on, the same way an upload rebases.
+	async fn cite_removal(
+		&self,
+		keyring: &Keyring,
+		keys: &DeviceKeys,
+		target: &DeviceId,
+		removal: ObjectName,
+		version: Version,
+	) -> Result<RevokeOutcome> {
+		let outcome = RevokeOutcome {
+			name: removal,
+			version,
+			rotate_bucket_credentials: self.store.info().kind == StoreKind::Bucket,
+			rotate_drive_key: true,
+		};
+		for _ in 0..COMMIT_ATTEMPTS {
+			let head = self
+				.store
+				.read_head(Head::Root)
+				.await?
+				.ok_or(DeviceError::NoRootBasis)?;
+			let head_name = name_of(&head.bytes);
+			let record = find_root_version(
+				keyring,
+				self.drive,
+				self.incarnation,
+				&head_name,
+				&head.bytes,
+				self.root_hint(),
+				HEAD_SEARCH_CAP,
+			)
+			.map_err(|_| DeviceError::NoRootBasis)?;
+			self.note_root(head_name, record.clone());
+			let view = self.refresh_with(keyring).await?;
+			if view.forked() {
+				return Err(DeviceError::Forked);
+			}
+			let cur = view.current().ok_or(DeviceError::NoVerifiedVersion)?;
+			let list = view.held.list(&cur).expect("held");
+			if !view.held.line(&cur).contains(&removal) {
+				return Err(DeviceError::RemovalNotCurrent);
+			}
+			if list.device(&self.device) != Some(&Self::own_entry(keys, &self.device)) {
+				return Err(DeviceError::NotListed);
+			}
+			// The removed device can still write the root head on a bucket, so
+			// only an accepted head counts as a citation or a base.
+			let chain = self.chain(&view.held);
+			if root_accepted(&chain, &view.fork, &head_name) != Some(true)
+				|| replaces_removal_basis(&chain, &head_name, &record)
+			{
+				return Err(DeviceError::RootNeedsRepair);
+			}
+			let cited = record.device_list_hash;
+			if cited == removal || view.held.is_ancestor(&removal, &cited) {
+				return Ok(outcome);
+			}
+			let (epoch, _) = keyring
+				.current()
+				.ok_or(DeviceError::Backup(crate::BackupError::NoKeyring))?;
+			let citing = RootRecord {
+				format: sd_backup_format::SPEC_VERSION,
+				kind: RootKind,
+				drive_id: self.drive,
+				incarnation: self.incarnation,
+				version: Self::next(record.version)?,
+				parent_version: Some(record.version),
+				prior_root_hash: Some(head_name),
+				created_at: now(),
+				author_device_id: self.device.clone(),
+				key_epoch: epoch,
+				authority_epoch: record.authority_epoch,
+				authority_holder: record.authority_holder.clone(),
+				device_list_version: list.version,
+				device_list_hash: cur,
+				min_client_version: record.min_client_version.clone(),
+				root: record.root,
+				supersedes: None,
+				signature: None,
+			};
+			let (committed, citing, sealed) = commit_root(
+				self.store.as_ref(),
+				keyring,
+				&keys.signing,
+				citing,
+				Some(head.tag),
+				CommitContext {
+					expected_epoch: record.authority_epoch,
+				},
+				&mut OsEntropy,
+			)
+			.await?;
+			if let CommitOutcome::Committed { .. } = committed {
+				tracing::info!(
+					device = %target.as_str(),
+					root = citing.version.0,
+					list = citing.device_list_version.0,
+					"committed a root citing the removal"
+				);
+				self.note_root(sealed.name, citing);
+				return Ok(outcome);
+			}
+		}
+		Err(DeviceError::RetriesExhausted(COMMIT_ATTEMPTS))
+	}
+}
+
+/// The nearest version on `cur`'s line that dropped `target` from its
+/// parent, with its number.
+fn removal_on_line(
+	view: &ListView,
+	cur: &ObjectName,
+	target: &DeviceId,
+) -> Option<(ObjectName, Version)> {
+	view.held.line(cur).into_iter().find_map(|y| {
+		let list = view.held.list(&y)?;
+		let parent = view.held.list(&list.parent_hash?)?;
+		(parent.device(target).is_some() && list.device(target).is_none())
+			.then_some((y, list.version))
+	})
 }

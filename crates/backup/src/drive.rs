@@ -34,7 +34,11 @@ use sd_backup_format::{
 
 use crate::{
 	commit::{commit_record, commit_root, find_root_version},
-	devices::{chain::root_accepted, rotate::signed_wrap, ChainStore, DeviceError, Devices},
+	devices::{
+		chain::{replaces_removal_basis, root_accepted},
+		rotate::signed_wrap,
+		ChainStore, DeviceError, Devices,
+	},
 	error::{BackupError, Result},
 	keys::{DeviceKeys, KeyProvider},
 	store::{BackupStore, CommitContext, CommitOutcome, Head, HeadTag, SlotWrite},
@@ -445,26 +449,7 @@ impl Drive {
 				"the head root is not accepted under the device list".into(),
 			));
 		}
-		// A removal pins the root it was based on by hash, so the removed
-		// device cannot swap in another root at that same version. Every
-		// valid version held counts, not only the current line, so a removal
-		// on a branch a recovery discarded still binds.
-		let replaced = view.held.lists().any(|(y, held)| {
-			let removal = &held.list;
-			let removed_author = chain.is_valid(y)
-				&& removal
-					.parent_hash
-					.and_then(|p| view.held.list(&p))
-					.is_some_and(|parent| {
-						parent.device(&record.author_device_id).is_some()
-							&& removal.device(&record.author_device_id).is_none()
-					});
-			removed_author
-				&& removal
-					.root_basis
-					.as_ref()
-					.is_some_and(|b| b.version == record.version && b.hash != name)
-		});
+		let replaced = replaces_removal_basis(&chain, &name, &record);
 		if replaced {
 			return Err(BackupError::BadHead(
 				"the head root differs from the root a device removal was based on".into(),

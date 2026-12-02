@@ -12,6 +12,7 @@ use async_trait::async_trait;
 use bytes::Bytes;
 
 use sd_backup::{
+	devices::Devices,
 	drive::{CreateOptions, Drive},
 	keys::{KeyProvider, MemKeyProvider},
 	store::{
@@ -154,6 +155,7 @@ impl Env {
 		let keys = Arc::new(MemKeyProvider::new());
 		keys.insert_device(device("studio"), MemKeyProvider::test_device_keys("studio"));
 		keys.insert_device(device("laptop"), MemKeyProvider::test_device_keys("laptop"));
+		keys.insert_device(device("nas"), MemKeyProvider::test_device_keys("nas"));
 		Self {
 			bucket,
 			store,
@@ -1260,6 +1262,381 @@ async fn studio_revoked(env: &mut Env) -> (ObjectName, ObjectName) {
 	assert!(run(&mut laptop, RunMode::Incremental).await.committed);
 	assert_eq!(head_root(env).await.device_list_hash, v3);
 	(v2, v3)
+}
+
+/// `who`'s device list writer on `store`, with no checkpoint.
+fn devices_on(env: &Env, store: Arc<dyn BackupStore>, who: &str) -> Devices {
+	Devices::new(
+		store,
+		env.keys.clone(),
+		DriveId::from_bytes(SPACE).unwrap(),
+		Incarnation(1),
+		device(who),
+	)
+}
+
+/// Studio, laptop and nas listed at version 2, by the studio. Returns
+/// version 2 and root 1.
+async fn three_listed(env: &Env) -> (ObjectName, ObjectName) {
+	env.create().await;
+	let v1 = head_name(env, Head::DeviceList).await;
+	commit_list(env, 2, "studio", &["studio", "laptop", "nas"], v1, None).await;
+	(
+		head_name(env, Head::DeviceList).await,
+		head_name(env, Head::Root).await,
+	)
+}
+
+/// The laptop revokes the studio through `Devices`, which commits the
+/// removal and a root citing it.
+#[tokio::test]
+async fn revoke_commits_a_root_citing_the_removal() {
+	let mut env = Env::new();
+	let (_, r1) = three_listed(&env).await;
+	let root = env.dir();
+	write(&root, "kept.txt", b"in root 1");
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	let before = head_root(&env).await;
+	assert_ne!(head_name(&env, Head::Root).await, r1);
+
+	let laptop = devices_on(&env, env.store.clone(), "laptop");
+	let out = laptop.revoke_device(&device("studio"), None).await.unwrap();
+	assert_eq!(out.version, Version(3));
+	assert!(out.rotate_bucket_credentials && out.rotate_drive_key);
+	assert_eq!(head_name(&env, Head::DeviceList).await, out.name);
+	let cites = head_root(&env).await;
+	assert_eq!(cites.device_list_hash, out.name);
+	assert_eq!(cites.device_list_version, Version(3));
+	assert_eq!(cites.author_device_id, device("laptop"));
+	assert_eq!(cites.version.0, before.version.0 + 1);
+	assert_eq!(cites.root, before.root);
+	assert_eq!(cites.authority_epoch, before.authority_epoch);
+	assert_eq!(
+		read_back(env.store.as_ref(), &env.ring().await, 1)
+			.await
+			.files["kept.txt"],
+		b"in root 1"
+	);
+
+	// A second revoke of the same device changes nothing.
+	let heads = env.bucket.puts_to("head/").len();
+	assert_eq!(
+		laptop.revoke_device(&device("studio"), None).await.unwrap(),
+		out
+	);
+	assert_eq!(env.bucket.puts_to("head/").len(), heads);
+	assert_eq!(head_root(&env).await, cites);
+	assert_eq!(head_name(&env, Head::DeviceList).await, out.name);
+
+	write(&root, "after.txt", b"nas keeps writing");
+	let mut fresh = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut fresh, RunMode::Incremental).await.committed);
+	assert_eq!(head_root(&env).await.device_list_hash, out.name);
+}
+
+/// After a revoke, the studio still holds bucket credentials and overwrites
+/// the device list head with a sibling of its removal that keeps it listed.
+/// Devices that never fetched the removal find it through the root that
+/// cites it, see two cited versions at number 3, and refuse to write. The
+/// studio cannot write either.
+#[tokio::test]
+async fn a_fresh_reader_refuses_the_removed_devices_forged_head() {
+	let mut env = Env::new();
+	let (v2, _) = three_listed(&env).await;
+	let out = devices_on(&env, env.store.clone(), "laptop")
+		.revoke_device(&device("studio"), None)
+		.await
+		.unwrap();
+	commit_list(&env, 3, "studio", &["studio", "laptop", "nas"], v2, None).await;
+	assert_ne!(head_name(&env, Head::DeviceList).await, out.name);
+
+	let root = env.dir();
+	write(&root, "x.txt", b"must not land");
+	let before = env.object_puts();
+	for who in ["nas", "studio", "laptop"] {
+		let mut fresh = env.uploader(who, Arc::new(FsSource::new(&root))).await;
+		let err = fresh.run(RunMode::Incremental).await.unwrap_err();
+		assert!(bad_head(&err), "{who}: {err}");
+	}
+	assert_eq!(env.object_puts(), before);
+	let fresh = devices_on(&env, env.store.clone(), "nas");
+	fresh.cite_root(head_name(&env, Head::Root).await, head_root(&env).await);
+	assert!(fresh.refresh().await.unwrap().forked());
+}
+
+/// A revoke cut off after the removal commits, before or after its root
+/// lands, is run again and only finishes the citation.
+#[tokio::test]
+async fn a_revoke_interrupted_between_its_commits_finishes_on_rerun() {
+	for fault in [
+		Fault::Fail(sd_backup::store::bucket::BucketError::Other(
+			"connection reset".into(),
+		)),
+		Fault::DropResponse,
+	] {
+		let env = Env::new();
+		let (v2, r1) = three_listed(&env).await;
+		env.bucket
+			.inner()
+			.fault_matching(BucketOp::Put, "head/root", fault.clone());
+		let laptop = devices_on(&env, env.store.clone(), "laptop");
+		assert!(laptop.revoke_device(&device("studio"), None).await.is_err());
+		env.bucket.inner().clear_faults();
+		let removal = head_name(&env, Head::DeviceList).await;
+		assert_ne!(removal, v2);
+		let landed = fault == Fault::DropResponse;
+		assert_eq!(head_name(&env, Head::Root).await != r1, landed, "{fault:?}");
+
+		// A new process: nothing carried over but the store.
+		let rerun = devices_on(&env, env.store.clone(), "laptop");
+		let lists = env.bucket.puts_to("head/device-list").len();
+		let roots = env.bucket.puts_to("head/root").len();
+		let out = rerun.revoke_device(&device("studio"), None).await.unwrap();
+		assert_eq!((out.name, out.version), (removal, Version(3)), "{fault:?}");
+		assert!(out.rotate_bucket_credentials);
+		assert_eq!(env.bucket.puts_to("head/device-list").len(), lists);
+		assert_eq!(
+			env.bucket.puts_to("head/root").len(),
+			roots + usize::from(!landed),
+			"{fault:?}"
+		);
+		let head = head_root(&env).await;
+		assert_eq!(head.device_list_hash, removal);
+		assert_eq!(head.version, Version(2));
+		assert_eq!(head_name(&env, Head::DeviceList).await, removal);
+
+		commit_list(&env, 3, "studio", &["studio", "laptop", "nas"], v2, None).await;
+		let mut env = env;
+		let root = env.dir();
+		write(&root, "x.txt", b"must not land");
+		let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+		let err = nas.run(RunMode::Incremental).await.unwrap_err();
+		assert!(bad_head(&err), "{fault:?}: {err}");
+	}
+}
+
+/// Commits `record`, re-signed by the studio, over the root head.
+async fn studio_root(env: &Env, mut record: sd_backup_format::model::RootRecord) {
+	record.created_at = sd_backup::drive::now();
+	record.author_device_id = device("studio");
+	record.signature = None;
+	let tag = env.store.read_head(Head::Root).await.unwrap().unwrap().tag;
+	let (outcome, _, _) = sd_backup::commit::commit_root(
+		env.store.as_ref(),
+		&env.ring().await,
+		&MemKeyProvider::test_device_keys("studio").signing,
+		record,
+		Some(tag),
+		CommitContext::default(),
+		&mut OsEntropy,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(outcome, CommitOutcome::Committed { .. }));
+}
+
+/// Between a revoke's two commits the studio, which still has bucket
+/// credentials, writes the root head: a swap of the root the removal was
+/// based on, or a root above the basis that cites the removal. Neither is a
+/// citation the rerun may accept or build on, so it refuses and signs
+/// nothing.
+#[tokio::test]
+async fn a_revoke_rerun_refuses_a_root_the_removed_device_wrote() {
+	for swap_basis in [true, false] {
+		let env = Env::new();
+		let (_, r1) = three_listed(&env).await;
+		env.bucket.inner().fault_matching(
+			BucketOp::Put,
+			"head/root",
+			Fault::Fail(sd_backup::store::bucket::BucketError::Other(
+				"connection reset".into(),
+			)),
+		);
+		assert!(devices_on(&env, env.store.clone(), "laptop")
+			.revoke_device(&device("studio"), None)
+			.await
+			.is_err());
+		env.bucket.inner().clear_faults();
+		let removal = head_name(&env, Head::DeviceList).await;
+		assert_eq!(head_name(&env, Head::Root).await, r1);
+
+		let mut record = head_root(&env).await;
+		if !swap_basis {
+			record.version = Version(2);
+			record.parent_version = Some(Version(1));
+			record.prior_root_hash = Some(r1);
+			record.device_list_version = Version(3);
+			record.device_list_hash = removal;
+		}
+		studio_root(&env, record).await;
+		let planted = head_name(&env, Head::Root).await;
+
+		let roots = env.bucket.puts_to("head/root").len();
+		let err = devices_on(&env, env.store.clone(), "laptop")
+			.revoke_device(&device("studio"), None)
+			.await
+			.unwrap_err();
+		assert!(
+			matches!(err, sd_backup::devices::DeviceError::RootNeedsRepair),
+			"{swap_basis}: {err}"
+		);
+		assert_eq!(env.bucket.puts_to("head/root").len(), roots);
+		assert_eq!(head_name(&env, Head::Root).await, planted);
+	}
+}
+
+/// A bucket that holds the first put to a key containing `key` until the
+/// test lets it through.
+struct HoldFirst<B> {
+	inner: B,
+	key: &'static str,
+	armed: std::sync::atomic::AtomicBool,
+	reached: tokio::sync::Notify,
+	release: tokio::sync::Notify,
+}
+
+impl<B> HoldFirst<B> {
+	fn new(inner: B, key: &'static str) -> Arc<Self> {
+		Arc::new(HoldFirst {
+			inner,
+			key,
+			armed: std::sync::atomic::AtomicBool::new(true),
+			reached: tokio::sync::Notify::new(),
+			release: tokio::sync::Notify::new(),
+		})
+	}
+}
+
+#[async_trait]
+impl<B: ObjectBucket> ObjectBucket for HoldFirst<B> {
+	async fn put(
+		&self,
+		key: &str,
+		bytes: Bytes,
+		condition: sd_backup::store::bucket::PutCondition,
+	) -> Result<String, sd_backup::store::bucket::BucketError> {
+		if key.contains(self.key) && self.armed.swap(false, std::sync::atomic::Ordering::SeqCst) {
+			self.reached.notify_one();
+			self.release.notified().await;
+		}
+		self.inner.put(key, bytes, condition).await
+	}
+	async fn get(
+		&self,
+		key: &str,
+		range: Option<std::ops::Range<u64>>,
+	) -> Result<Bytes, sd_backup::store::bucket::BucketError> {
+		self.inner.get(key, range).await
+	}
+	async fn etag(
+		&self,
+		key: &str,
+	) -> Result<Option<String>, sd_backup::store::bucket::BucketError> {
+		self.inner.etag(key).await
+	}
+	async fn delete(&self, key: &str) -> Result<(), sd_backup::store::bucket::BucketError> {
+		self.inner.delete(key).await
+	}
+	fn list(
+		&self,
+		prefix: &str,
+	) -> futures::stream::BoxStream<
+		'_,
+		Result<sd_backup::store::bucket::BucketEntry, sd_backup::store::bucket::BucketError>,
+	> {
+		self.inner.list(prefix)
+	}
+	fn conditional_writes(&self) -> bool {
+		self.inner.conditional_writes()
+	}
+}
+
+/// An upload that read both heads before the removal is held at its root
+/// commit while the laptop revokes the studio. It loses the head race,
+/// rebases onto the citing root, and cites the removal too.
+#[tokio::test]
+async fn an_upload_racing_a_revoke_rebases_onto_the_citing_root() {
+	let mut env = Env::new();
+	three_listed(&env).await;
+	let root = env.dir();
+	write(&root, "racing.txt", b"from the nas");
+	let gate = HoldFirst::new(env.bucket.clone(), "head/root");
+	let mut nas = Uploader::new(
+		Drive::new(
+			Arc::new(BucketStore::new(gate.clone(), "drive")),
+			env.keys.clone(),
+			SPACE,
+			Incarnation(1),
+			device("nas"),
+		)
+		.unwrap(),
+		Arc::new(FsSource::new(&root)),
+		State::in_memory(env.ring().await).await.unwrap(),
+	);
+	nas.clock = env.clock.clone();
+	let race = tokio::spawn(async move { nas.run(RunMode::Incremental).await });
+	gate.reached.notified().await;
+
+	let out = devices_on(&env, env.store.clone(), "laptop")
+		.revoke_device(&device("studio"), None)
+		.await
+		.unwrap();
+	let cites = head_name(&env, Head::Root).await;
+	assert_eq!(head_root(&env).await.device_list_hash, out.name);
+	gate.release.notify_one();
+	let report = race.await.unwrap().unwrap();
+	assert!(report.committed);
+	assert!(report.commit_attempts >= 2, "{}", report.commit_attempts);
+
+	let head = head_root(&env).await;
+	assert_eq!(head.author_device_id, device("nas"));
+	assert_eq!(head.prior_root_hash, Some(cites));
+	assert_eq!(head.device_list_hash, out.name);
+	assert_eq!(
+		read_back(env.store.as_ref(), &env.ring().await, 1)
+			.await
+			.files["racing.txt"],
+		b"from the nas"
+	);
+}
+
+/// The revoke is held at its root commit while an upload that already sees
+/// the removal commits. The upload's root cites the removal, so the revoke
+/// finds its job done and commits no root of its own.
+#[tokio::test]
+async fn a_revoke_racing_an_upload_keeps_the_uploads_citing_root() {
+	let mut env = Env::new();
+	three_listed(&env).await;
+	let gate = HoldFirst::new(env.bucket.clone(), "head/root");
+	let laptop = devices_on(
+		&env,
+		Arc::new(BucketStore::new(gate.clone(), "drive")),
+		"laptop",
+	);
+	let race = tokio::spawn(async move { laptop.revoke_device(&device("studio"), None).await });
+	gate.reached.notified().await;
+
+	let removal = head_name(&env, Head::DeviceList).await;
+	let root = env.dir();
+	write(&root, "between.txt", b"landed between the commits");
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	let uploaded = head_name(&env, Head::Root).await;
+	assert_eq!(head_root(&env).await.device_list_hash, removal);
+
+	let roots = env.bucket.puts_to("head/root").len();
+	gate.release.notify_one();
+	let out = race.await.unwrap().unwrap();
+	assert_eq!(out.name, removal);
+	assert_eq!(env.bucket.puts_to("head/root").len(), roots + 1);
+	assert_eq!(head_name(&env, Head::Root).await, uploaded);
+	assert_eq!(
+		read_back(env.store.as_ref(), &env.ring().await, 1)
+			.await
+			.files["between.txt"],
+		b"landed between the commits"
+	);
 }
 
 /// The head root record, opened.
