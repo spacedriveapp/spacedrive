@@ -1243,15 +1243,38 @@ async fn revoked_device_refuses_before_uploading() {
 	assert_eq!(env.object_puts(), before);
 }
 
-/// Studio and laptop listed at version 2, studio removed by laptop at 3.
-async fn studio_revoked(env: &Env) -> (ObjectName, ObjectName) {
+/// Studio and laptop listed at version 2, studio removed by laptop at 3,
+/// and a root by the laptop citing version 3 right after, as a revoker
+/// commits one.
+async fn studio_revoked(env: &mut Env) -> (ObjectName, ObjectName) {
 	env.create().await;
 	let v1 = head_name(env, Head::DeviceList).await;
 	commit_list(env, 2, "studio", &["studio", "laptop"], v1, None).await;
 	let v2 = head_name(env, Head::DeviceList).await;
 	let r1 = head_name(env, Head::Root).await;
 	commit_list(env, 3, "laptop", &["laptop"], v2, basis(1, r1)).await;
-	(v2, head_name(env, Head::DeviceList).await)
+	let v3 = head_name(env, Head::DeviceList).await;
+	let root = env.dir();
+	write(&root, "revoked.txt", b"cites version 3");
+	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut laptop, RunMode::Incremental).await.committed);
+	assert_eq!(head_root(env).await.device_list_hash, v3);
+	(v2, v3)
+}
+
+/// The head root record, opened.
+async fn head_root(env: &Env) -> sd_backup_format::model::RootRecord {
+	let head = env.store.read_head(Head::Root).await.unwrap().unwrap();
+	sd_backup::commit::find_root_version(
+		&env.ring().await,
+		DriveId::from_bytes(SPACE).unwrap(),
+		Incarnation(1),
+		&name_of(&head.bytes),
+		&head.bytes,
+		Version(1),
+		1000,
+	)
+	.unwrap()
 }
 
 fn bad_head(err: &BackupError) -> bool {
@@ -1261,24 +1284,137 @@ fn bad_head(err: &BackupError) -> bool {
 #[tokio::test]
 async fn revoked_device_cannot_sign_itself_back_in() {
 	let mut env = Env::new();
-	let (_, v3) = studio_revoked(&env).await;
+	let (_, v3) = studio_revoked(&mut env).await;
 	let r1 = head_name(&env, Head::Root).await;
 	commit_list(&env, 4, "studio", &["studio", "laptop"], v3, basis(1, r1)).await;
 	let root = env.dir();
-	write(&root, "x.txt", b"should never upload");
+	write(&root, "x.txt", b"only the laptop uploads this");
+
+	// The forged version 4 is a chain fault: the revoked device stays out.
 	let before = env.object_puts();
-	for who in ["studio", "laptop"] {
-		let mut up = env.uploader(who, Arc::new(FsSource::new(&root))).await;
-		let err = up.run(RunMode::Incremental).await.unwrap_err();
-		assert!(bad_head(&err), "{who}: {err}");
-	}
+	let mut studio = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	let err = studio.run(RunMode::Incremental).await.unwrap_err();
+	assert!(
+		matches!(err, BackupError::DeviceRevoked | BackupError::BadHead(_)),
+		"{err}"
+	);
+	assert_eq!(env.object_puts(), before);
+
+	// The honest device keeps writing under version 3, the last valid one.
+	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut laptop, RunMode::Incremental).await.committed);
+	let head = head_root(&env).await;
+	assert_eq!(head.device_list_version, Version(3));
+	assert_eq!(head.device_list_hash, v3);
+}
+
+#[tokio::test]
+async fn revoked_device_cannot_replace_the_root_its_removal_was_based_on() {
+	let mut env = Env::new();
+	env.create().await;
+	let v1 = head_name(&env, Head::DeviceList).await;
+	commit_list(&env, 2, "studio", &["studio", "laptop"], v1, None).await;
+	let v2 = head_name(&env, Head::DeviceList).await;
+	let r1 = head_name(&env, Head::Root).await;
+	commit_list(&env, 3, "laptop", &["laptop"], v2, basis(1, r1)).await;
+
+	// The removed studio re-signs root 1 with other contents.
+	let mut forged = head_root(&env).await;
+	forged.created_at = sd_backup::drive::now();
+	forged.signature = None;
+	let tag = env.store.read_head(Head::Root).await.unwrap().unwrap().tag;
+	let (outcome, _, _) = sd_backup::commit::commit_root(
+		env.store.as_ref(),
+		&env.ring().await,
+		&MemKeyProvider::test_device_keys("studio").signing,
+		forged,
+		Some(tag),
+		CommitContext::default(),
+		&mut OsEntropy,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(outcome, CommitOutcome::Committed { .. }));
+	assert_ne!(head_name(&env, Head::Root).await, r1);
+
+	let root = env.dir();
+	write(&root, "x.txt", b"must not build on the replaced root");
+	let before = env.object_puts();
+	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
+	let err = laptop.run(RunMode::Incremental).await.unwrap_err();
+	assert!(
+		matches!(&err, BackupError::BadHead(why) if why.contains("removal was based on")),
+		"{err}"
+	);
+	assert_eq!(env.object_puts(), before);
+}
+
+#[tokio::test]
+async fn a_recovery_keeps_the_root_basis_of_a_discarded_removal() {
+	let mut env = Env::new();
+	env.create().await;
+	let r1 = head_name(&env, Head::Root).await;
+	let v1 = head_name(&env, Head::DeviceList).await;
+	commit_list(&env, 2, "studio", &["studio", "laptop"], v1, None).await;
+	let v2 = head_name(&env, Head::DeviceList).await;
+	let root = env.dir();
+	write(&root, "a.txt", b"root 2");
+	let mut studio = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut studio, RunMode::Incremental).await.committed);
+	let r2 = head_name(&env, Head::Root).await;
+
+	// Branch A removes the studio based on root 1, branch B keeps it, and
+	// the laptop sees both before it recovers onto B with basis root 2.
+	let laptop = sd_backup::devices::Devices::for_drive(&env.drive("laptop"));
+	commit_list(&env, 3, "laptop", &["laptop"], v2, basis(1, r1)).await;
+	laptop.refresh().await.unwrap();
+	commit_list(&env, 3, "studio", &["studio", "laptop"], v2, None).await;
+	let b = head_name(&env, Head::DeviceList).await;
+	assert!(laptop.refresh().await.unwrap().forked());
+	laptop.resolve_fork(Some(b), basis(2, r2)).await.unwrap();
+	assert!(!laptop.refresh().await.unwrap().forked());
+
+	// The removed studio replaces the head with another root 1.
+	let bytes = env.store.get_object(&r1, None).await.unwrap();
+	let mut forged = sd_backup::commit::find_root_version(
+		&env.ring().await,
+		DriveId::from_bytes(SPACE).unwrap(),
+		Incarnation(1),
+		&r1,
+		&bytes,
+		Version(1),
+		10,
+	)
+	.unwrap();
+	forged.created_at = sd_backup::drive::now();
+	forged.signature = None;
+	let tag = env.store.read_head(Head::Root).await.unwrap().unwrap().tag;
+	let (outcome, _, _) = sd_backup::commit::commit_root(
+		env.store.as_ref(),
+		&env.ring().await,
+		&MemKeyProvider::test_device_keys("studio").signing,
+		forged,
+		Some(tag),
+		CommitContext::default(),
+		&mut OsEntropy,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(outcome, CommitOutcome::Committed { .. }));
+
+	let root = env.dir();
+	write(&root, "x.txt", b"must not build on the replaced root");
+	let before = env.object_puts();
+	let mut fresh = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
+	let err = fresh.run(RunMode::Incremental).await.unwrap_err();
+	assert!(bad_head(&err), "{err}");
 	assert_eq!(env.object_puts(), before);
 }
 
 #[tokio::test]
 async fn revoked_device_cannot_fork_around_its_removal() {
 	let mut env = Env::new();
-	let (v2, _) = studio_revoked(&env).await;
+	let (v2, _) = studio_revoked(&mut env).await;
 	let root = env.dir();
 	write(&root, "a.txt", b"laptop sees version 3");
 	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
@@ -1300,9 +1436,23 @@ async fn removal_without_root_basis_is_refused() {
 	let v2 = head_name(&env, Head::DeviceList).await;
 	commit_list(&env, 3, "laptop", &["laptop"], v2, None).await;
 	let root = env.dir();
+	write(&root, "x.txt", b"never uploaded by the laptop");
+	// Version 3 is a chain fault, so the removal never happened and nothing
+	// the laptop committed makes its own version current.
+	let before = env.object_puts();
 	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
 	let err = laptop.run(RunMode::Incremental).await.unwrap_err();
-	assert!(bad_head(&err), "{err}");
+	assert!(
+		matches!(err, BackupError::DeviceRevoked | BackupError::BadHead(_)),
+		"{err}"
+	);
+	assert_eq!(env.object_puts(), before);
+	let mut studio = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut studio, RunMode::Incremental).await.committed);
+	assert_ne!(
+		head_root(&env).await.device_list_hash,
+		head_name(&env, Head::DeviceList).await
+	);
 }
 
 #[tokio::test]

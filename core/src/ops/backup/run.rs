@@ -104,6 +104,14 @@ pub async fn run_space(
 		.or_default()
 		.clone();
 	let _turn = turn.lock().await;
+	// A rotation must reach this device before it writes again, or it would
+	// keep sealing new bytes under a key a revoked device still holds.
+	let imported = super::devices::sync_keys(&library, &context, space_id)
+		.await
+		.map_err(|e| format!("could not bring the drive keys up to date: {e}"))?;
+	if imported > 0 {
+		tracing::info!(space = %space_id, epochs = imported, "imported drive key epochs before backing up");
+	}
 	let open = drives::open(&library, &context, space_id).await?;
 	let root = open
 		.space
