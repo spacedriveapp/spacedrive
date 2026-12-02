@@ -2,8 +2,8 @@
 //!
 //! The signed chain that says which devices may sign roots for a drive, and
 //! the writer that keeps it: attaching a device after a fingerprint check,
-//! revoking one, rotating the drive key, repairing past a faulty head and
-//! resolving a fork.
+//! revoking one, rotating the drive key, repairing past a faulty head,
+//! resolving a fork, and superseding a root head the list refuses.
 //!
 //! [`chain`] holds the reader rules over objects a caller already fetched and
 //! does no I/O. [`Devices`] fetches, judges and commits through the same
@@ -25,6 +25,7 @@ pub mod policy;
 pub mod registry;
 pub mod revoke;
 pub mod rotate;
+pub mod supersede;
 
 #[cfg(any(test, feature = "test-support"))]
 pub mod testing;
@@ -43,6 +44,7 @@ pub use checkpoint::{ChainRecord, ChainStore, FileChainStore, MemChainStore};
 pub use membership::{ChainMembership, Sightings};
 pub use registry::{Devices, ListView};
 pub use revoke::RevokeOutcome;
+pub use supersede::RootRepair;
 
 #[derive(Debug, Error)]
 pub enum DeviceError {
@@ -125,7 +127,7 @@ pub enum DeviceError {
 	#[error("the removal is not on the device list line this device reads")]
 	RemovalNotCurrent,
 
-	#[error("the root head is not accepted under the device list; the removal is committed, but a root citing it needs the head repaired first")]
+	#[error("the root head is not accepted under the device list, and no repair root can keep every honest root below it")]
 	RootNeedsRepair,
 
 	#[error("removing a device on a hosted backend needs its registration revoked first, which the hosted provider does")]

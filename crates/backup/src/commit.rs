@@ -124,6 +124,22 @@ pub fn open_root_at(
 	Ok(record)
 }
 
+/// The object a root names as `prior_root_hash` and the version it opens
+/// under.
+///
+/// An ordinary root's prior is its parent. A repair root's prior is the
+/// invalid head it supersedes, which sits one version below it, while
+/// `parent_version` names the last valid root further down. A walk over
+/// stored roots follows these positions; a walk over verified history skips
+/// the superseded ones.
+pub fn prior_position(record: &RootRecord) -> Option<(ObjectName, Version)> {
+	let prior = record.prior_root_hash?;
+	if record.supersedes.is_some() {
+		return Some((prior, Version(record.version.0.checked_sub(1)?)));
+	}
+	Some((prior, record.parent_version?))
+}
+
 /// Finds the version a head root opens under: `from` upward for `cap`
 /// numbers, then downward from `from - 1` to 1. A number that does not open
 /// is simply the wrong one, so only the final failure is reported.

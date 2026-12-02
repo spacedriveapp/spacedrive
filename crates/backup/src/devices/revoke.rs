@@ -13,6 +13,9 @@
 //! sees a fork and refuses instead of following the sibling. The two commits
 //! are separate on a bucket, so a revoke that stopped between them is run
 //! again: it finds the committed removal and only commits the citing root.
+//! When the removed device landed a root in that gap, the root head is one
+//! the removal refuses. The rerun then commits a repair root over it
+//! ([`super::supersede`]), which cites the removal in the same commit.
 //!
 //! On a plain bucket the removed device's key can still sign a sibling of
 //! any version that listed it until it loses write access, so revocation is
@@ -30,6 +33,7 @@ use sd_backup_format::object::name_of;
 
 use super::chain::{replaces_removal_basis, root_accepted};
 use super::registry::{Devices, ListView, COMMIT_ATTEMPTS};
+use super::supersede::RootRepair;
 use super::{DeviceError, Result};
 use crate::commit::{commit_root, find_root_version};
 use crate::drive::{now, HEAD_SEARCH_CAP};
@@ -47,6 +51,10 @@ pub struct RevokeOutcome {
 	/// device. Its old wrapped keys stay in the store, since a copy may
 	/// already exist.
 	pub rotate_drive_key: bool,
+	/// The repair root this revoke committed over a root head the removal
+	/// refuses, such as one the removed device landed between the removal
+	/// and its citing root.
+	pub repaired_root: Option<RootRepair>,
 }
 
 impl Devices {
@@ -149,6 +157,7 @@ impl Devices {
 			version,
 			rotate_bucket_credentials: self.store.info().kind == StoreKind::Bucket,
 			rotate_drive_key: true,
+			repaired_root: None,
 		};
 		for _ in 0..COMMIT_ATTEMPTS {
 			let head = self
@@ -168,6 +177,7 @@ impl Devices {
 			)
 			.map_err(|_| DeviceError::NoRootBasis)?;
 			self.note_root(head_name, record.clone());
+			self.walk_down(keyring, head_name, &record).await?;
 			let view = self.refresh_with(keyring).await?;
 			if view.forked() {
 				return Err(DeviceError::Forked);
@@ -186,7 +196,22 @@ impl Devices {
 			if root_accepted(&chain, &view.fork, &head_name) != Some(true)
 				|| replaces_removal_basis(&chain, &head_name, &record)
 			{
-				return Err(DeviceError::RootNeedsRepair);
+				drop(chain);
+				// The repair cites the current version, which is the removal or
+				// a later one on its line, so it is the citation as well.
+				let repair = self
+					.repair_root_with(keyring, keys)
+					.await?
+					.ok_or(DeviceError::RootNeedsRepair)?;
+				tracing::info!(
+					device = %target.as_str(),
+					root = repair.version.0,
+					"superseded a root the removal does not accept"
+				);
+				return Ok(RevokeOutcome {
+					repaired_root: Some(repair),
+					..outcome
+				});
 			}
 			let cited = record.device_list_hash;
 			if cited == removal || view.held.is_ancestor(&removal, &cited) {

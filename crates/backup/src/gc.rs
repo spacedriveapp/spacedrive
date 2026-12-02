@@ -62,7 +62,7 @@ use sd_backup_format::{
 };
 
 use crate::{
-	commit::open_root_at,
+	commit::{open_root_at, prior_position},
 	drive::{Drive, ListCheckpoint},
 	error::{BackupError, Result},
 	lease::{Lease, LeaseKind, LeaseTiming},
@@ -552,7 +552,9 @@ async fn mark(
 			// older one went before it.
 			break;
 		}
-		let (Some(prior), Some(version)) = (record.prior_root_hash, record.parent_version) else {
+		// A repair root's prior is the invalid head it superseded, which stays
+		// reachable, with its tree, until retention passes it.
+		let Some((prior, version)) = prior_position(&record) else {
 			break;
 		};
 		let bytes = match drive.store.get_object(&prior, None).await {
