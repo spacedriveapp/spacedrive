@@ -74,11 +74,7 @@ jobs:
       # below requires the module and runs the suite for real.
       - name: Install ZFS
         if: matrix.suite.name == 'acceptance'
-        run: |
-          sudo apt-get install -y zfsutils-linux
-          uname -r; ls /lib/modules/"$(uname -r)" || true
-          apt-cache policy "linux-headers-$(uname -r)" "linux-modules-extra-$(uname -r)" || true
-          sudo modprobe zfs || echo "zfs kernel module unavailable; the ZFS suite will skip"
+        uses: ./.github/actions/install-zfs
 
       # The FUSE mount suite skips with a reason where the runner exposes no
       # /dev/fuse; the zfs job below runs it with SD_REQUIRE_FUSE set.
@@ -213,10 +209,9 @@ jobs:
           ./scripts/setup.sh
 
       - name: Install ZFS
-        run: |
-          sudo apt-get install -y zfsutils-linux
-          sudo modprobe zfs
-          zfs version
+        uses: ./.github/actions/install-zfs
+        with:
+          require: "true"
 
       - name: Setup Bun
         uses: oven-sh/setup-bun@v1
