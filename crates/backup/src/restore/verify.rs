@@ -71,6 +71,18 @@ pub trait MembershipSource: Send + Sync {
 		version: Version,
 		hash: &ObjectName,
 	) -> Result<Membership, ReadError>;
+
+	/// Refuses the head root `head` when it, or a root below it, is refused
+	/// under the device list. A root on a refused root is refused too, so a
+	/// head whose own author is fine can still sit on a removed device's
+	/// root that a still-listed device built on before it saw the removal.
+	async fn check_head_chain(
+		&self,
+		drive: &DriveId,
+		incarnation: Incarnation,
+		head: &ObjectName,
+		record: &RootRecord,
+	) -> Result<(), ReadError>;
 }
 
 /// Supplies the drive keys this device holds for one incarnation.
@@ -445,6 +457,9 @@ pub async fn verify_head(
 	if membership.forked && newer {
 		return Err(ReadError::Forked);
 	}
+	deps.membership
+		.check_head_chain(&cx.drive, cx.incarnation, &name, &record)
+		.await?;
 
 	if newer {
 		if let Some(cp) = held.as_ref().filter(|cp| cp.incarnation == cx.incarnation) {

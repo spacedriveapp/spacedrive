@@ -2564,3 +2564,57 @@ async fn reading_the_head_walks_nothing_without_a_removal() {
 		);
 	}
 }
+
+/// The same head as the upload case, read through the restore reader: root
+/// 4's own author is listed, but it sits on the removed studio's root 3, so
+/// a fresh reader refuses it until a repair supersedes it.
+#[tokio::test]
+async fn a_restore_refuses_a_listed_devices_head_on_a_refused_root() {
+	use sd_backup::restore::{DriveReader, RootSelector};
+
+	let mut env = Env::new();
+	let (v2, _) = three_listed(&env).await;
+	let root = env.dir();
+	write(&root, "kept.txt", b"honest root 2");
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	let r2 = head_name(&env, Head::Root).await;
+	let base = head_root(&env).await;
+	commit_list(&env, 3, "laptop", &["laptop", "nas"], v2, basis(2, r2)).await;
+	let removal = head_name(&env, Head::DeviceList).await;
+
+	let mut studio = base.clone();
+	studio.version = Version(3);
+	studio.parent_version = Some(Version(2));
+	studio.prior_root_hash = Some(r2);
+	studio.root = tree_plus(&env, base.root, "kept.txt", &["studio.txt"]).await;
+	let r3 = root_by(&env, "studio", studio.clone()).await;
+	let mut honest = studio;
+	honest.version = Version(4);
+	honest.parent_version = Some(Version(3));
+	honest.prior_root_hash = Some(r3);
+	honest.device_list_version = Version(3);
+	honest.device_list_hash = removal;
+	root_by(&env, "nas", honest).await;
+
+	let err = fresh_reader(&env, RootSelector::Head).await.unwrap_err();
+	assert!(
+		matches!(
+			err,
+			sd_backup::restore::ReadError::Invalid {
+				kind: sd_backup::restore::ObjectKind::Root,
+				..
+			}
+		),
+		"{err}"
+	);
+
+	devices_on(&env, env.store.clone(), "laptop")
+		.repair_root()
+		.await
+		.unwrap()
+		.unwrap();
+	let reader = fresh_reader(&env, RootSelector::Head).await.unwrap();
+	assert_eq!(reader.root().version, Version(5));
+	assert_eq!(names_at_head(&env).await, vec!["kept.txt"]);
+}

@@ -15,7 +15,7 @@ use sd_backup_format::{
 	canonical,
 	ids::{DeviceId, DriveId, Epoch, Incarnation, ObjectName, Version},
 	keys::Keyring,
-	model::{DeviceList, WrappedKey},
+	model::{DeviceList, RootRecord, WrappedKey},
 	object::{self, IndexAad, DEFAULT_DECOMPRESSION_CAP},
 	sign,
 	wrap::{self, WrapBinding},
@@ -154,6 +154,18 @@ fn signer(list: &DeviceList, of: &DeviceList) -> Result<(), ReadError> {
 
 #[async_trait]
 impl MembershipSource for LinearChain {
+	/// This verifier only answers per-version questions. Tests that need a
+	/// verdict on a root's chain read through `ChainMembership`.
+	async fn check_head_chain(
+		&self,
+		_: &DriveId,
+		_: Incarnation,
+		_: &ObjectName,
+		_: &RootRecord,
+	) -> Result<(), ReadError> {
+		Ok(())
+	}
+
 	async fn membership(
 		&self,
 		drive: &DriveId,
