@@ -32,6 +32,8 @@ use sd_backup_format::{
 	sign, FormatError,
 };
 
+use crate::keys::KeyProvider;
+
 use super::{DriveContext, ObjectKind, ReadError, RootSelector, StoreHandle, VerifiedRoot};
 use crate::store::{Head, StoreError};
 
@@ -72,8 +74,8 @@ pub trait MembershipSource: Send + Sync {
 
 /// Supplies the drive keys this device holds for one incarnation.
 ///
-/// Where keys live and who may hold them is an open owner decision, so the
-/// only implementations in this crate are test providers.
+/// Where keys live and who may hold them is an open owner decision. A host
+/// passes its [`KeyProvider`] through [`ProviderKeys`].
 #[async_trait]
 pub trait KeyringSource: Send + Sync {
 	async fn keyring(
@@ -81,6 +83,24 @@ pub trait KeyringSource: Send + Sync {
 		drive: &DriveId,
 		incarnation: Incarnation,
 	) -> Result<Option<Keyring>, ReadError>;
+}
+
+/// Reads keyrings from the key provider the upload side uses, so a device
+/// has one place that holds its drive keys.
+pub struct ProviderKeys(pub Arc<dyn KeyProvider>);
+
+#[async_trait]
+impl KeyringSource for ProviderKeys {
+	async fn keyring(
+		&self,
+		drive: &DriveId,
+		incarnation: Incarnation,
+	) -> Result<Option<Keyring>, ReadError> {
+		self.0
+			.keyring(drive, incarnation)
+			.await
+			.map_err(|e| ReadError::Keys(e.to_string()))
+	}
 }
 
 /// The highest root this device has verified for one drive.
@@ -238,8 +258,8 @@ pub fn open_root(
 	Ok(record)
 }
 
-/// Finds the version a head root opens under, trying `from` upward and then
-/// downward. A root binds its version in its AAD, so the version that opens
+/// Finds the version a head root opens under through the search the upload
+/// side uses. A root binds its version in its AAD, so the version that opens
 /// it is its version; the guesses are never trusted beyond that.
 pub fn find_root_version(
 	keyring: &Keyring,
@@ -249,19 +269,11 @@ pub fn find_root_version(
 	from: Version,
 	cap: u32,
 ) -> Result<RootRecord, ReadError> {
-	let start = from.0.max(1);
-	let up = (start..=start.saturating_add(cap)).take(cap as usize);
-	let down = (1..start).rev().take(cap as usize);
-	for version in up.chain(down) {
-		match open_root(keyring, cx, name, bytes, Version(version)) {
-			Err(ReadError::Corrupt {
-				error: FormatError::Decrypt,
-				..
-			}) => continue,
-			other => return other,
-		}
-	}
-	Err(ReadError::HeadUnopenable)
+	crate::commit::find_root_version(keyring, cx.drive, cx.incarnation, name, bytes, from, cap)
+		.map_err(|error| match error {
+			FormatError::Decrypt => ReadError::HeadUnopenable,
+			error => ReadError::corrupt(ObjectKind::Root, error),
+		})
 }
 
 /// Checks the signature and the author's standing under the device list

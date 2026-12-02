@@ -358,6 +358,14 @@ head_valid: boolean; devices: ListedDevice[]; pending: AttachRequestInfo[];
  */
 own_fingerprint: string };
 
+export type BackupEntry = (BackupEntryKind) & { name: string };
+
+export type BackupEntryKind = { kind: "file"; size: number; modified_at: string; mode: number; file_version: string; pending: boolean } | { kind: "directory" } | { kind: "symlink"; target: string } | 
+/**
+ * Deleted, with the last version still in the history.
+ */
+{ kind: "deleted"; deleted_at: string; last_file_version: string };
+
 export type BackupFinishAttachInput = { space_id: string; 
 /**
  * The fingerprint the approving device shows for itself.
@@ -382,6 +390,34 @@ export type BackupJoinOutput = { device_id: string;
  */
 fingerprint: string };
 
+export type BackupReadListInput = { space_id: string; 
+/**
+ * A folder in the drive, `/`-separated. The top by default.
+ */
+path?: string | null; 
+/**
+ * Which root to list. The head by default; `file_version` is ignored.
+ */
+from?: BackupRestoreRef };
+
+export type BackupReadListOutput = { root_version: number; entries: BackupEntry[] };
+
+export type BackupReadStatInput = { space_id: string; 
+/**
+ * A file in the drive, `/`-separated.
+ */
+path: string; 
+/**
+ * Which root to read. The head by default; `file_version` is ignored.
+ */
+from?: BackupRestoreRef };
+
+export type BackupReadStatOutput = { root_version: number; path: string; size: number; modified_at: string; mode: number; file_version: string; 
+/**
+ * The BLAKE3 hash the file's author signed, in hex.
+ */
+content_hash: string };
+
 export type BackupRepairInput = { space_id: string };
 
 export type BackupRepairOutput = { 
@@ -397,6 +433,32 @@ recovered_fork: boolean;
  * The device a faulty head was attributed to and removed.
  */
 removed: string | null };
+
+export type BackupRestoreInput = { space_id: string; 
+/**
+ * Which root, and optionally which version of the file `path` names.
+ * The head by default.
+ */
+from?: BackupRestoreRef; 
+/**
+ * A file or folder in the drive, `/`-separated. The whole space by
+ * default.
+ */
+path?: string | null; 
+/**
+ * An absolute directory to restore into. It must be empty or missing.
+ */
+target: string; 
+/**
+ * Also restore the worktree snapshots when restoring the whole space.
+ */
+include_worktrees?: boolean };
+
+export type BackupRestoreOutput = { 
+/**
+ * The root version the files came from.
+ */
+root_version: number; files: number; bytes: number; directories: number; symlinks: number; failed: RestoreFailure[] };
 
 /**
  * Which backup root, and optionally which file version, to restore from.
@@ -8952,6 +9014,7 @@ export type LibraryAction =
   |  { type: 'backup.devices.repair'; input: BackupRepairInput; output: BackupRepairOutput }
   |  { type: 'backup.devices.revoke'; input: BackupRevokeInput; output: BackupRevokeOutput }
   |  { type: 'backup.devices.rotate'; input: BackupRotateInput; output: BackupRotateOutput }
+  |  { type: 'backup.restore'; input: BackupRestoreInput; output: BackupRestoreOutput }
   |  { type: 'backup.run'; input: BackupRunInput; output: BackupRunOutput }
   |  { type: 'bindings.declare'; input: BindingDeclareInput; output: BindingDeclareOutput }
   |  { type: 'bindings.release'; input: BindingReleaseInput; output: BindingReleaseOutput }
@@ -9079,6 +9142,8 @@ export type LibraryQuery =
   |  { type: 'agent.stat'; input: StatInput; output: PathState }
   |  { type: 'ai.providers.list'; input: ListProvidersInput; output: ListProvidersOutput }
   |  { type: 'backup.devices.list'; input: SpaceDevicesInput; output: BackupDevicesOutput }
+  |  { type: 'backup.read.list'; input: BackupReadListInput; output: BackupReadListOutput }
+  |  { type: 'backup.read.stat'; input: BackupReadStatInput; output: BackupReadStatOutput }
   |  { type: 'backup.status'; input: BackupStatusInput; output: BackupStatusOutput }
   |  { type: 'bindings.events'; input: BindingEventsInput; output: BindingEventsOutput }
   |  { type: 'bindings.list'; input: BindingListInput; output: BindingListOutput }
@@ -9240,6 +9305,7 @@ export const WIRE_METHODS = {
     'backup.devices.repair': 'action:backup.devices.repair.input',
     'backup.devices.revoke': 'action:backup.devices.revoke.input',
     'backup.devices.rotate': 'action:backup.devices.rotate.input',
+    'backup.restore': 'action:backup.restore.input',
     'backup.run': 'action:backup.run.input',
     'bindings.declare': 'action:bindings.declare.input',
     'bindings.release': 'action:bindings.release.input',
@@ -9367,6 +9433,8 @@ export const WIRE_METHODS = {
     'agent.stat': 'query:agent.stat',
     'ai.providers.list': 'query:ai.providers.list',
     'backup.devices.list': 'query:backup.devices.list',
+    'backup.read.list': 'query:backup.read.list',
+    'backup.read.stat': 'query:backup.read.stat',
     'backup.status': 'query:backup.status',
     'bindings.events': 'query:bindings.events',
     'bindings.list': 'query:bindings.list',
