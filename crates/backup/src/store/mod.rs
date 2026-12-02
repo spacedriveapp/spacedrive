@@ -39,7 +39,7 @@ use std::time::SystemTime;
 
 use async_trait::async_trait;
 use bytes::Bytes;
-use futures::stream::BoxStream;
+use futures::stream::{self, BoxStream, StreamExt};
 use thiserror::Error;
 
 use sd_backup_format::ids::{DeviceId, Epoch, Incarnation, ObjectName};
@@ -82,6 +82,15 @@ pub struct ObjectMeta {
 	/// When the object was written. Garbage collection uses it to spare
 	/// objects young enough to belong to a commit still in flight.
 	pub created: SystemTime,
+}
+
+/// One lease as a listing reports it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeaseMeta {
+	pub id: String,
+	/// When the lease was last written, by the service's clock. Every
+	/// renewal moves it.
+	pub written: SystemTime,
 }
 
 /// The version tag of a head object, as the service reports it.
@@ -249,4 +258,20 @@ pub trait BackupStore: Send + Sync {
 	fn list_objects(&self) -> BoxStream<'_, Result<ObjectMeta>>;
 
 	async fn delete_object(&self, name: &ObjectName) -> Result<()>;
+
+	/// Writes lease `id`, or renews it by writing it again. A store that
+	/// collects no garbage on the client has no leases and answers
+	/// [`StoreError::Unsupported`].
+	async fn put_lease(&self, _id: &str) -> Result<()> {
+		Err(StoreError::Unsupported("leases".into()))
+	}
+
+	/// Lists every lease with the service's time of its last write.
+	fn list_leases(&self) -> BoxStream<'_, Result<LeaseMeta>> {
+		stream::once(async { Err(StoreError::Unsupported("leases".into())) }).boxed()
+	}
+
+	async fn delete_lease(&self, _id: &str) -> Result<()> {
+		Err(StoreError::Unsupported("leases".into()))
+	}
 }

@@ -10,6 +10,8 @@
 //! - `backup.run` backs a space up now.
 //! - `backup.status` reports a space's drive and progress.
 //! - `backup.devices.*` attaches, revokes and repairs the drive's devices.
+//! - `backup.gc` deletes what no retained root reaches on a plain bucket,
+//!   once `backup.gc.configure` turns it on for the drive.
 //! - `backup.restore` restores from a space's drive into a new directory.
 //! - `backup.read.list` and `backup.read.stat` read a drive at a root.
 //! - `backup.cloud.*` signs in to Spacedrive Cloud and manages its drives
@@ -25,6 +27,7 @@ pub mod cloud;
 pub mod create;
 pub mod devices;
 pub mod drives;
+pub mod gc;
 pub mod restore;
 pub mod run;
 pub mod snapshot;

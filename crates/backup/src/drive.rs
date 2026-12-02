@@ -447,6 +447,38 @@ impl Drive {
 		}))
 	}
 
+	/// Every device list object this handle holds once `roots` are cited,
+	/// and the device list head's tag. Refuses while the list is forked or
+	/// its head has no verdict yet, since a collector must not delete while
+	/// a reader could still need an object it cannot place.
+	pub async fn device_list_objects(
+		&self,
+		roots: impl IntoIterator<Item = (ObjectName, RootRecord)>,
+	) -> Result<(std::collections::BTreeSet<ObjectName>, Option<HeadTag>)> {
+		let devices = self
+			.devices
+			.get_or_init(|| async { tokio::sync::Mutex::new(Devices::for_drive(self)) })
+			.await
+			.lock()
+			.await;
+		for (name, record) in roots {
+			devices.cite_root(name, record);
+		}
+		let view = devices.refresh().await.map_err(device_error)?;
+		if view.forked() {
+			return Err(BackupError::BadHead("the device list is forked".into()));
+		}
+		if view.head.is_some() && view.head_verdict != crate::devices::chain::Verdict::Valid {
+			return Err(BackupError::BadHead(
+				"the device list head has no valid verdict yet".into(),
+			));
+		}
+		let mut names: std::collections::BTreeSet<ObjectName> =
+			view.held.objects.keys().copied().collect();
+		names.extend(view.head.as_ref().map(|(name, _)| *name));
+		Ok((names, view.head_tag()))
+	}
+
 	fn check_listed(&self, list: &DeviceList) -> Result<()> {
 		if list.device(&self.device).is_some() {
 			Ok(())

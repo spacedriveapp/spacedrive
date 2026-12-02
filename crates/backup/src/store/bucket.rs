@@ -15,6 +15,8 @@
 //! - `keys/<incarnation>/<device_id>/<epoch>`: wrapped drive keys
 //! - `recovery/<incarnation>/<id>`: recovery blobs
 //! - `probe/<random>`: probe objects, deleted after every probe
+//! - `leases/<kind>-<random>`: leases that writers, readers and the garbage
+//!   collector hold while they work (see [`crate::lease`])
 
 use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -31,8 +33,8 @@ use sd_backup_format::ids::{DeviceId, Epoch, Incarnation, ObjectName};
 use sd_backup_format::object::check_name;
 
 use super::{
-	BackupStore, CommitContext, CommitOutcome, Head, HeadRead, HeadTag, ObjectMeta, ProbeStep,
-	Result, StoreError, StoreInfo, StoreKind, SPEC_VERSION,
+	BackupStore, CommitContext, CommitOutcome, Head, HeadRead, HeadTag, LeaseMeta, ObjectMeta,
+	ProbeStep, Result, StoreError, StoreInfo, StoreKind, SPEC_VERSION,
 };
 
 /// The largest single PUT S3 accepts. Objects are written in one request, so
@@ -199,6 +201,15 @@ impl<B: ObjectBucket> BucketStore<B> {
 			));
 		}
 		Ok(self.key(&format!("recovery/{}/{id}", incarnation.0)))
+	}
+
+	fn lease_key(&self, id: &str) -> Result<String> {
+		if id.is_empty() || id.contains('/') || id == "." || id == ".." {
+			return Err(StoreError::Backend(
+				"a lease id must be a single path segment".into(),
+			));
+		}
+		Ok(self.key(&format!("leases/{id}")))
 	}
 
 	/// Runs the four conditional steps on `key` and the ranged read. Answers
@@ -507,6 +518,47 @@ impl<B: ObjectBucket> BackupStore for BucketStore<B> {
 			.delete(&self.object_key(name))
 			.await
 			.map_err(backend)
+	}
+
+	/// Unconditional, so a renewal replaces the object and the service
+	/// records a new write time.
+	async fn put_lease(&self, id: &str) -> Result<()> {
+		let key = self.lease_key(id)?;
+		self.bucket
+			.put(
+				&key,
+				Bytes::from_static(b"lease"),
+				PutCondition::Unconditional,
+			)
+			.await
+			.map(drop)
+			.map_err(backend)
+	}
+
+	fn list_leases(&self) -> BoxStream<'_, Result<LeaseMeta>> {
+		let prefix = self.key("leases/");
+		self.bucket
+			.list(&prefix)
+			.map_err(backend)
+			.try_filter_map(move |entry| {
+				let id = entry
+					.key
+					.strip_prefix(prefix.as_str())
+					.filter(|id| !id.is_empty() && !id.contains('/'))
+					.map(str::to_owned);
+				let result = match (id, entry.created) {
+					(None, _) => Ok(None),
+					(Some(id), Some(written)) => Ok(Some(LeaseMeta { id, written })),
+					(Some(_), None) => Err(StoreError::NoObjectAge),
+				};
+				futures::future::ready(result)
+			})
+			.boxed()
+	}
+
+	async fn delete_lease(&self, id: &str) -> Result<()> {
+		let key = self.lease_key(id)?;
+		self.bucket.delete(&key).await.map_err(backend)
 	}
 }
 

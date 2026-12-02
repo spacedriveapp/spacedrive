@@ -24,11 +24,13 @@ use uuid::Uuid;
 
 use sd_backup::{
 	format::b64,
+	lease::{Lease, LeaseKind, LeaseTiming},
 	restore::{
 		open_reader, restore_to_directory, DirectoryRestore, DriveContext, DriveReader, EntryKind,
 		FileCheckpoint, KeyringSource, MembershipSource, ProviderKeys, ReaderDeps, RestoreOptions,
 		RootSelector, StoreHandle,
 	},
+	store::{memory::SystemClock, BackupStore},
 };
 
 use super::drives;
@@ -103,6 +105,7 @@ impl BackupReaders for DaemonReaders {
 			"no device list verifier is installed, so this device cannot verify backup roots",
 		)?;
 		let store = drives::store_for(context, &config.target).await?;
+		let lease = read_lease(store.clone()).await;
 		let opened = drives::drive_for(store.clone(), &config)?;
 		let keys: Arc<dyn KeyringSource> = Arc::new(ProviderKeys(drives::key_provider()));
 		let deps = ReaderDeps {
@@ -119,7 +122,35 @@ impl BackupReaders for DaemonReaders {
 		let reader = open_reader(&deps, &cx, at)
 			.await
 			.map_err(|e| e.to_string())?;
-		Ok(Some(OpenedBackup { deps, reader }))
+		Ok(Some(OpenedBackup {
+			deps,
+			reader,
+			lease,
+		}))
+	}
+}
+
+/// A read lease, taken before the reader pins its root. Best effort: a
+/// reader that cannot write one still reads, and at worst finds a root past
+/// retention collected under it, which it reports as missing.
+async fn read_lease(store: Arc<dyn BackupStore>) -> Option<Arc<Lease>> {
+	match Lease::take(
+		store,
+		LeaseKind::Read,
+		LeaseTiming::default(),
+		Arc::new(SystemClock),
+	)
+	.await
+	{
+		Ok(Some(mut lease)) => {
+			lease.keep_renewed();
+			Some(Arc::new(lease))
+		}
+		Ok(None) => None,
+		Err(e) => {
+			tracing::warn!(error = %e, "could not take a read lease on the backup drive");
+			None
+		}
 	}
 }
 

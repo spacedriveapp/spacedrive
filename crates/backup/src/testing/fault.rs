@@ -46,6 +46,7 @@ struct State {
 	rules: Vec<Rule>,
 	latency: Option<(Duration, Duration)>,
 	age_shift: Duration,
+	keyed_age_shifts: Vec<(String, Duration)>,
 	hide_ages: bool,
 	calls: HashMap<Op, u64>,
 }
@@ -117,6 +118,15 @@ impl<B: ObjectBucket> FaultBucket<B> {
 	/// clock, so a test can age a real server's objects.
 	pub fn age_by(&self, by: Duration) {
 		self.state().age_shift += by;
+	}
+
+	/// Makes listed keys that contain `key_part` look older by `by`, on
+	/// top of [`FaultBucket::age_by`]. Aging only `/objects/` lets a test
+	/// cross the grace window while leases keep their real ages.
+	pub fn age_matching(&self, key_part: &str, by: Duration) {
+		self.state()
+			.keyed_age_shifts
+			.push((key_part.to_owned(), by));
 	}
 
 	/// Lists objects with no creation time, like a service that does not
@@ -213,12 +223,20 @@ impl<B: ObjectBucket> ObjectBucket for FaultBucket<B> {
 			};
 			return stream::once(async move { Err(error) }).boxed();
 		}
-		let (shift, hide) = {
+		let (shift, keyed, hide) = {
 			let state = self.state();
-			(state.age_shift, state.hide_ages)
+			(
+				state.age_shift,
+				state.keyed_age_shifts.clone(),
+				state.hide_ages,
+			)
 		};
 		let mut listing = Some(self.inner.list(prefix).map(move |entry| {
 			entry.map(|mut e| {
+				let shift = keyed
+					.iter()
+					.filter(|(part, _)| e.key.contains(part.as_str()))
+					.fold(shift, |total, (_, by)| total + *by);
 				e.created = if hide {
 					None
 				} else {

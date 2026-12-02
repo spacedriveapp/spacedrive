@@ -13,8 +13,8 @@ use sd_backup_format::ids::{DeviceId, Epoch, Incarnation, ObjectName};
 
 use crate::restore::StoreHandle;
 use crate::store::{
-	BackupStore, CommitContext, CommitOutcome, Head, HeadRead, HeadTag, ObjectMeta, Result,
-	StoreError, StoreInfo,
+	BackupStore, CommitContext, CommitOutcome, Head, HeadRead, HeadTag, LeaseMeta, ObjectMeta,
+	Result, StoreError, StoreInfo,
 };
 
 pub struct TamperStore {
@@ -137,5 +137,17 @@ impl BackupStore for TamperStore {
 
 	async fn delete_object(&self, name: &ObjectName) -> Result<()> {
 		self.inner.delete_object(name).await
+	}
+
+	async fn put_lease(&self, id: &str) -> Result<()> {
+		self.inner.put_lease(id).await
+	}
+
+	fn list_leases(&self) -> BoxStream<'_, Result<LeaseMeta>> {
+		self.inner.list_leases()
+	}
+
+	async fn delete_lease(&self, id: &str) -> Result<()> {
+		self.inner.delete_lease(id).await
 	}
 }

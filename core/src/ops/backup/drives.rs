@@ -62,6 +62,32 @@ pub struct DriveConfig {
 	/// Device-local exclude patterns, on top of the reserved worktree
 	/// directory.
 	pub excludes: Vec<String>,
+	/// Whether this device collects the drive's garbage, and what it keeps.
+	#[serde(default)]
+	pub gc: GcSettings,
+}
+
+/// Garbage collection for one drive on this device. Off until turned on
+/// with `backup.gc.configure`, since collection is the only thing that
+/// deletes backup data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, specta::Type)]
+pub struct GcSettings {
+	pub enabled: bool,
+	/// Root versions kept, counting the head. At least 1.
+	pub keep_last: u32,
+	/// Root versions created within this many days are kept as well.
+	pub keep_days: u32,
+}
+
+impl Default for GcSettings {
+	fn default() -> Self {
+		let policy = sd_backup::gc::RetentionPolicy::default();
+		Self {
+			enabled: false,
+			keep_last: policy.keep_last,
+			keep_days: policy.keep_days,
+		}
+	}
 }
 
 /// Whether the daemon allows backup drives at all.
