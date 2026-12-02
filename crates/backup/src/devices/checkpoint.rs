@@ -240,3 +240,69 @@ mod object_bytes {
 			.collect()
 	}
 }
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn drive() -> DriveId {
+		DriveId::parse("01890a5d-ac96-7b4e-8000-0000000000aa").unwrap()
+	}
+
+	fn record(objects: &[&'static [u8]], sighted: &[&'static [u8]], hint: u32) -> ChainRecord {
+		let name = |b: &[u8]| sd_backup_format::object::name_of(b);
+		ChainRecord {
+			objects: objects
+				.iter()
+				.map(|b| (name(b), Bytes::from_static(b)))
+				.collect(),
+			sighted: sighted.iter().map(|b| name(b)).collect(),
+			root_hint: hint,
+			..ChainRecord::default()
+		}
+	}
+
+	#[test]
+	fn merging_only_adds() {
+		let mut one = record(&[b"v1", b"v2"], &[b"v2"], 4);
+		let two = record(&[b"v2", b"v3"], &[b"v3"], 2);
+		assert!(one.adds(&two));
+		one.merge(two.clone());
+		assert_eq!(one.objects.len(), 3);
+		assert_eq!(one.sighted.len(), 2);
+		assert_eq!(one.root_hint, 4);
+		assert!(!one.adds(&two));
+		assert!(!one.adds(&ChainRecord::default()));
+	}
+
+	#[tokio::test]
+	async fn a_file_store_keeps_every_save_across_values() {
+		let dir = tempfile::tempdir().unwrap();
+		FileChainStore::new(dir.path())
+			.save(&drive(), Incarnation(1), &record(&[b"v1"], &[b"v1"], 1))
+			.await
+			.unwrap();
+		// A second value over the same directory, as after a restart, merges
+		// rather than replaces.
+		let reopened = FileChainStore::new(dir.path());
+		reopened
+			.save(&drive(), Incarnation(1), &record(&[b"v2"], &[], 3))
+			.await
+			.unwrap();
+		let held = reopened
+			.load(&drive(), Incarnation(1))
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(held, {
+			let mut both = record(&[b"v1"], &[b"v1"], 1);
+			both.merge(record(&[b"v2"], &[], 3));
+			both
+		});
+		assert!(reopened
+			.load(&drive(), Incarnation(2))
+			.await
+			.unwrap()
+			.is_none());
+	}
+}
