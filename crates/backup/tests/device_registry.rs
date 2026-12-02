@@ -805,6 +805,72 @@ async fn an_interrupted_rotation_resumes_with_the_same_key() {
 	);
 }
 
+/// A slot a writer with bucket credentials filled in advance is not taken
+/// for this device's own wrap on the strength of the ids it names. A replay
+/// of a real wrap from an older epoch, and a wrap that names the rotating
+/// device without its signature, both make the rotation lose.
+#[tokio::test]
+async fn a_rotation_only_resumes_over_wraps_it_signed() {
+	use sd_backup_format::model::WrappedKey;
+
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	w.attach(&a, &b).await;
+	let to_b = w
+		.store
+		.get_wrapped_key(Incarnation(1), &b.id, Epoch(1))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(wrapped_by(&to_b), a.id);
+
+	// A's own epoch 1 wrap to B, replayed into B's epoch 2 slot.
+	w.bucket
+		.put(
+			&format!("{PREFIX}/keys/1/b/2"),
+			to_b.clone(),
+			PutCondition::Absent,
+		)
+		.await
+		.unwrap();
+	assert!(matches!(
+		a.devices.rotate(std::slice::from_ref(&b.id)).await,
+		Err(DeviceError::RotationConflict(Epoch(2)))
+	));
+	assert!(keyring(&a).await.get(Epoch(2)).is_err());
+
+	// On another drive, a wrap in A's epoch 2 slot that names B as its
+	// wrapper, which B never signed. B rotates and meets it first.
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	w.attach(&a, &b).await;
+	let to_b = w
+		.store
+		.get_wrapped_key(Incarnation(1), &b.id, Epoch(1))
+		.await
+		.unwrap()
+		.unwrap();
+	let mut forged: WrappedKey = sd_backup_format::canonical::parse(&to_b).unwrap();
+	forged.device_id = a.id.clone();
+	forged.epoch = Epoch(2);
+	forged.wrapped_by_device_id = b.id.clone();
+	w.bucket
+		.put(
+			&format!("{PREFIX}/keys/1/a/2"),
+			Bytes::from(canonicalize(&forged).unwrap().into_bytes()),
+			PutCondition::Absent,
+		)
+		.await
+		.unwrap();
+	assert!(matches!(
+		b.devices.rotate(std::slice::from_ref(&a.id)).await,
+		Err(DeviceError::RotationConflict(Epoch(2)))
+	));
+	assert!(keyring(&b).await.get(Epoch(2)).is_err());
+}
+
 /// A rotation wraps the new epoch to every listed device, so two rotations
 /// from one version always contend for the same first slot. Leaving a listed
 /// device out is refused; revoking it is how it loses access.

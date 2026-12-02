@@ -91,7 +91,8 @@ impl Devices {
 			.get_wrapped_key(self.incarnation, &self.device, epoch)
 			.await?
 		{
-			if !self.own_wrap(&held)? {
+			let own = Self::own_entry(&keys, &self.device);
+			if !self.own_wrap(&held, &keys, &own, epoch) {
 				return Err(DeviceError::RotationPending(epoch));
 			}
 			tracing::info!(epoch = epoch.0, "resuming an interrupted rotation");
@@ -114,7 +115,7 @@ impl Devices {
 				.await?;
 			let ours = match &wrote {
 				SlotWrite::Created => true,
-				SlotWrite::Taken(held) => self.own_wrap(held)?,
+				SlotWrite::Taken(held) => self.own_wrap(held, &keys, r, epoch),
 			};
 			if !ours {
 				if i > 0 {
@@ -168,7 +169,7 @@ impl Devices {
 			{
 				SlotWrite::Created => {}
 				SlotWrite::Taken(held) => {
-					if !self.own_wrap(&held)? {
+					if !self.own_wrap(&held, keys, recipient, epoch) {
 						return Err(DeviceError::WrapTaken(recipient.device_id.clone(), epoch));
 					}
 				}
@@ -177,9 +178,28 @@ impl Devices {
 		Ok(())
 	}
 
-	/// Whether a stored wrap is one this device made.
-	fn own_wrap(&self, bytes: &[u8]) -> Result<bool> {
-		Ok(parse::<WrappedKey>(bytes)?.wrapped_by_device_id == self.device)
+	/// Whether a stored wrap is one this device made for `recipient` at
+	/// `epoch`, checked by its signature. The stored bytes come from the
+	/// store, so the wrapper id they name proves nothing on its own.
+	fn own_wrap(
+		&self,
+		bytes: &[u8],
+		keys: &DeviceKeys,
+		recipient: &DeviceEntry,
+		epoch: Epoch,
+	) -> bool {
+		signed_wrap(
+			bytes,
+			WrapBinding {
+				drive: &self.drive,
+				incarnation: self.incarnation,
+				epoch,
+				recipient: &recipient.device_id,
+			},
+			&recipient.wrapping_public_key,
+			&self.device,
+			&keys.signing.verifying_key(),
+		)
 	}
 
 	/// The drive key this device mints for `epoch`.
@@ -214,4 +234,32 @@ impl Devices {
 		)?;
 		Ok(Bytes::from(canonicalize(&wrapped)?.into_bytes()))
 	}
+}
+
+/// Whether `bytes` is a wrap for exactly `binding`, sealed to
+/// `recipient_wrapping_key` and signed by `wrapper` with `wrapper_key`. Only
+/// the signature makes this true, never the ids the record names.
+pub(crate) fn signed_wrap(
+	bytes: &[u8],
+	binding: WrapBinding<'_>,
+	recipient_wrapping_key: &[u8; 32],
+	wrapper: &DeviceId,
+	wrapper_key: &ed25519_dalek::VerifyingKey,
+) -> bool {
+	let Ok(wrap) = parse::<WrappedKey>(bytes) else {
+		return false;
+	};
+	let Ok(signature) = <[u8; 64]>::try_from(wrap.signature.as_slice()) else {
+		return false;
+	};
+	&wrap.device_id == binding.recipient
+		&& wrap.incarnation == binding.incarnation
+		&& wrap.epoch == binding.epoch
+		&& &wrap.wrapped_by_device_id == wrapper
+		&& wrapper_key
+			.verify_strict(
+				&binding.signed_message(recipient_wrapping_key, &wrap.wrapped_key),
+				&ed25519_dalek::Signature::from_bytes(&signature),
+			)
+			.is_ok()
 }
