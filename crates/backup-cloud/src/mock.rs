@@ -33,7 +33,9 @@ use sd_backup_format::{
 };
 
 use crate::clock::{Clock, FakeClock};
-use crate::proof::{self, Purpose, PROOF_HEADER, PROOF_SKEW};
+use crate::proof::{
+	self, Purpose, PROOF_CLAIMS_HEADER, PROOF_HEADER, PROOF_SIGNATURE_HEADER, PROOF_SKEW,
+};
 use crate::wire::{self, WrappedKey};
 
 /// Route families the backend has not built yet.
@@ -80,6 +82,7 @@ struct Grant {
 	name: String,
 	platform: String,
 	public_key: [u8; 32],
+	rebind: Option<String>,
 	expires_at: u64,
 	interval: u64,
 	last_poll: Option<u64>,
@@ -95,6 +98,8 @@ pub struct DeviceRow {
 	pub platform: String,
 	pub signing_public_key: [u8; 32],
 	pub wrapping_public_key: Option<[u8; 32]>,
+	/// The peer node id and its proof, both as sent.
+	pub peer_node: Option<(String, String)>,
 	pub revoked: bool,
 	refresh: String,
 	previous_refresh: Option<(String, u64)>,
@@ -496,13 +501,26 @@ impl Ctx {
 
 /// Checks a device proof against `key` for this request.
 fn check_proof(m: &mut Inner, ctx: &Ctx, key: &[u8; 32], purpose: Purpose) -> bool {
-	let Some(header) = ctx.headers.get(PROOF_HEADER).and_then(|v| v.to_str().ok()) else {
-		return false;
-	};
+	let header = |name: &str| ctx.headers.get(name).and_then(|v| v.to_str().ok());
 	let Ok(vk) = VerifyingKey::from_bytes(key) else {
 		return false;
 	};
-	let Some(claims) = proof::verify(header, &vk) else {
+	// Each purpose has exactly one accepted header form.
+	let claims = if purpose.binds_body() {
+		if header(PROOF_HEADER).is_some() {
+			return false;
+		}
+		match (header(PROOF_CLAIMS_HEADER), header(PROOF_SIGNATURE_HEADER)) {
+			(Some(c), Some(s)) => proof::verify_parts(c, s, &vk),
+			_ => None,
+		}
+	} else {
+		if header(PROOF_CLAIMS_HEADER).is_some() || header(PROOF_SIGNATURE_HEADER).is_some() {
+			return false;
+		}
+		header(PROOF_HEADER).and_then(|h| proof::verify(h, &vk))
+	};
+	let Some(claims) = claims else {
 		return false;
 	};
 	let aud = format!("{}{}", m.origin, ctx.path);
@@ -548,6 +566,21 @@ fn device_authorization(m: &mut Inner, ctx: &Ctx) -> Response {
 	else {
 		return err(422, "validation_failed");
 	};
+	let rebind = match body["device_id"].as_str() {
+		None => None,
+		Some(id) => {
+			let Some(dev) = m.devices.get(id).cloned() else {
+				return err(403, "forbidden");
+			};
+			if dev.revoked
+				|| dev.signing_public_key != key
+				|| !check_proof(m, ctx, &dev.signing_public_key, Purpose::Rebind)
+			{
+				return err(403, "forbidden");
+			}
+			Some(dev.id)
+		}
+	};
 	let user_code: String = random::<10>(&mut OsEntropy)
 		.iter()
 		.map(|b| CROCKFORD[(b % 32) as usize] as char)
@@ -558,6 +591,7 @@ fn device_authorization(m: &mut Inner, ctx: &Ctx) -> Response {
 		name: body["name"].as_str().unwrap_or("").into(),
 		platform: body["platform"].as_str().unwrap_or("").into(),
 		public_key: key,
+		rebind,
 		expires_at: ctx.now + 600,
 		interval: 5,
 		last_poll: None,
@@ -612,8 +646,33 @@ fn token_exchange(m: &mut Inner, ctx: &Ctx) -> Response {
 		return err(400, "invalid_grant");
 	}
 	m.grants[i].status = GrantStatus::Used;
-	let id = new_id("dev");
 	let refresh = token();
+	if let Some(id) = &g.rebind {
+		// A rebind starts a new token family on the existing record.
+		let Some(d) = m
+			.devices
+			.get_mut(id)
+			.filter(|d| !d.revoked && d.org == org && d.user == user)
+		else {
+			return err(400, "invalid_grant");
+		};
+		d.refresh = refresh.clone();
+		d.previous_refresh = None;
+		d.family_started = now;
+		let access = token();
+		m.access.insert(access.clone(), (id.clone(), now + 300));
+		return ok(
+			200,
+			json!({
+				"access_token": access,
+				"refresh_token": refresh,
+				"expires_in": 300,
+				"device_id": id,
+				"organization_id": org,
+			}),
+		);
+	}
+	let id = new_id("dev");
 	m.devices.insert(
 		id.clone(),
 		DeviceRow {
@@ -624,6 +683,7 @@ fn token_exchange(m: &mut Inner, ctx: &Ctx) -> Response {
 			platform: g.platform,
 			signing_public_key: g.public_key,
 			wrapping_public_key: None,
+			peer_node: None,
 			revoked: false,
 			refresh: refresh.clone(),
 			previous_refresh: None,
@@ -729,6 +789,8 @@ fn device_json(d: &DeviceRow) -> Value {
 		"signing_public_key": b64::encode(&d.signing_public_key),
 		"wrapping_public_key": d.wrapping_public_key.map(|w| b64::encode(&w)),
 		"fingerprint": fp,
+		"peer_node_id": d.peer_node.as_ref().map(|p| &p.0),
+		"peer_node_proof": d.peer_node.as_ref().map(|p| &p.1),
 		"created_at": timestamp(d.family_started),
 		"revoked_at": d.revoked.then(|| timestamp(0)),
 	})
@@ -841,19 +903,39 @@ fn authed(m: &mut Inner, ctx: &Ctx, me: &DeviceRow, seg: &[&str]) -> Response {
 			else {
 				return err(422, "validation_failed");
 			};
-			let mut msg = b"spacedrive-cloud register v1".to_vec();
-			msg.extend_from_slice(org.as_bytes());
-			msg.extend_from_slice(me.user.as_bytes());
-			msg.extend_from_slice(&wrap);
+			let Some(msg) = proof::register_message(org, &me.user, &wrap) else {
+				return err(422, "validation_failed");
+			};
 			let vk = VerifyingKey::from_bytes(&me.signing_public_key).expect("key");
 			if vk.verify(&msg, &Signature::from_bytes(&sig)).is_err() {
 				return err(422, "validation_failed");
 			}
+			let peer = match (
+				body["peer_node_id"].as_str(),
+				body["peer_node_proof"].as_str(),
+			) {
+				(None, None) => None,
+				(Some(node), Some(sig)) => {
+					let Ok(sig) = b64::decode_array::<64>(sig) else {
+						return err(422, "validation_failed");
+					};
+					let Some(msg) = proof::peer_node_message(org, &me.signing_public_key, node)
+					else {
+						return err(422, "validation_failed");
+					};
+					if vk.verify(&msg, &Signature::from_bytes(&sig)).is_err() {
+						return err(422, "validation_failed");
+					}
+					Some((node.to_string(), b64::encode(&sig)))
+				}
+				_ => return err(422, "validation_failed"),
+			};
 			let d = m.devices.get_mut(*dev).expect("device");
 			if d.wrapping_public_key.is_some() {
 				return err(409, "conflict");
 			}
 			d.wrapping_public_key = Some(wrap);
+			d.peer_node = peer;
 			no_content()
 		}
 		("POST", ["drives"]) => create_drive(m, ctx, me, org),

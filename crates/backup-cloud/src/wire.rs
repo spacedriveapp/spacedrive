@@ -19,6 +19,10 @@ pub struct DeviceAuthorizationRequest {
 	pub client_version: String,
 	/// Raw 32-byte Ed25519 public key, base64url.
 	pub public_key: String,
+	/// The existing registry device this grant binds to, sent with a
+	/// rebind proof by that device's key.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub device_id: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

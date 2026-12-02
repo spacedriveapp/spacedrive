@@ -18,7 +18,7 @@ use serde_json::{Map, Value};
 use sd_backup_format::entropy::{random, OsEntropy};
 
 use crate::clock::{Clock, SystemClock};
-use crate::proof::{self, Purpose, PROOF_HEADER};
+use crate::proof::{self, Purpose};
 use crate::CloudError;
 
 pub const CLIENT_VERSION_HEADER: &str = "spacedrive-client-version";
@@ -150,15 +150,16 @@ impl Http {
 			builder = builder.bearer_auth(token);
 		}
 		if let Some((key, purpose)) = req.proof {
-			let value = proof::sign(
+			for (name, value) in proof::sign(
 				key,
 				&self.aud(&req.path),
 				purpose,
 				req.method.as_str(),
 				&body,
 				self.clock.now(),
-			);
-			builder = builder.header(PROOF_HEADER, value);
+			) {
+				builder = builder.header(name, value);
+			}
 		}
 		if req.body.is_some() {
 			builder = builder

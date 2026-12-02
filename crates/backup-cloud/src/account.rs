@@ -58,7 +58,7 @@ use crate::keyring::{
 	decode_ring, decode_signing, decode_wrapping, generate_device_keys, signing_public,
 	wrapping_public,
 };
-use crate::proof::Purpose;
+use crate::proof::{self, Purpose};
 use crate::risk::{assess, AtRiskDrive, DriveState, RiskInputs, RiskReason};
 use crate::secrets::{names, AccountIndex, DriveEntry, Index, Retired, SecretStore};
 use crate::store::{store_for, ReadOnlyKeys};
@@ -541,10 +541,8 @@ impl Account {
 			.cloned()
 			.ok_or_else(|| CloudError::NoSession(org.to_string()))?;
 		let wrap = self.wrapping_public_key();
-		let mut msg = b"spacedrive-cloud register v1".to_vec();
-		msg.extend_from_slice(org.as_bytes());
-		msg.extend_from_slice(self.id.as_bytes());
-		msg.extend_from_slice(&wrap);
+		let msg = proof::register_message(org, &self.id, &wrap)
+			.ok_or_else(|| CloudError::Refused("an id is too long to sign".into()))?;
 		let body = wire::RegisterKeys {
 			wrapping_public_key: b64::encode(&wrap),
 			proof: b64::encode(&self.keys.signing.sign(&msg).to_bytes()),
@@ -1174,7 +1172,42 @@ impl Account {
 		name: &str,
 		platform: &str,
 	) -> Result<SignIn> {
-		SignIn::start(http, secrets, generate_device_keys(), None, name, platform).await
+		SignIn::start(
+			http,
+			secrets,
+			generate_device_keys(),
+			None,
+			None,
+			name,
+			platform,
+		)
+		.await
+	}
+
+	/// Starts a device grant that binds a new session in `org` to this
+	/// device's existing record there, so its keys, format ids and drive
+	/// attachments carry over with no approval. The server accepts it only
+	/// for a non-revoked record, with a proof by that record's key.
+	pub async fn start_rebind(
+		self: &Arc<Self>,
+		org: &str,
+		name: &str,
+		platform: &str,
+	) -> Result<SignIn> {
+		if self.is_removed(org) {
+			return Err(CloudError::DeviceRevoked);
+		}
+		let device = self.device_in(org).await?;
+		SignIn::start(
+			self.http.clone(),
+			self.secrets.clone(),
+			self.keys.clone(),
+			Some(self.clone()),
+			Some(device),
+			name,
+			platform,
+		)
+		.await
 	}
 
 	/// Starts a device grant that registers this account's existing keys in
@@ -1185,6 +1218,7 @@ impl Account {
 			self.secrets.clone(),
 			self.keys.clone(),
 			Some(self.clone()),
+			None,
 			name,
 			platform,
 		)
@@ -1199,6 +1233,7 @@ pub struct SignIn {
 	secrets: Arc<dyn SecretStore>,
 	keys: DeviceKeys,
 	existing: Option<Arc<Account>>,
+	rebind: Option<String>,
 	auth: wire::DeviceAuthorization,
 	deadline: u64,
 	interval: u64,
@@ -1210,6 +1245,7 @@ impl SignIn {
 		secrets: Arc<dyn SecretStore>,
 		keys: DeviceKeys,
 		existing: Option<Arc<Account>>,
+		rebind: Option<String>,
 		name: &str,
 		platform: &str,
 	) -> Result<SignIn> {
@@ -1218,10 +1254,13 @@ impl SignIn {
 			platform: platform.to_string(),
 			client_version: http.config().client_version.clone(),
 			public_key: b64::encode(&signing_public(&keys)),
+			device_id: rebind.clone(),
 		};
-		let auth: wire::DeviceAuthorization = http
-			.json(Request::new(Method::POST, "/v1/oauth/device_authorization").json(&body))
-			.await?;
+		let mut req = Request::new(Method::POST, "/v1/oauth/device_authorization").json(&body);
+		if rebind.is_some() {
+			req = req.proof(&keys.signing, Purpose::Rebind);
+		}
+		let auth: wire::DeviceAuthorization = http.json(req).await?;
 		let now = http.clock().now();
 		Ok(SignIn {
 			deadline: now + auth.expires_in,
@@ -1230,6 +1269,7 @@ impl SignIn {
 			secrets,
 			keys,
 			existing,
+			rebind,
 			auth,
 		})
 	}
@@ -1314,6 +1354,11 @@ impl SignIn {
 			if me.user.id != account.id {
 				return Err(CloudError::Refused(
 					"the grant was approved by a different account".into(),
+				));
+			}
+			if self.rebind.as_ref().is_some_and(|d| *d != token.device_id) {
+				return Err(CloudError::Refused(
+					"the server did not bind the sign-in to this device".into(),
 				));
 			}
 			account.store_refresh(&org, &token.refresh_token).await?;

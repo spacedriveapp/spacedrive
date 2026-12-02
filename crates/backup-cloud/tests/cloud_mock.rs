@@ -8,9 +8,10 @@ use std::time::Duration;
 use sd_backup_cloud::{
 	account::{Account, Confirmation},
 	broker::{CloudBroker, CredentialError, CredentialRequest, NoBroker, StorageCredentialBroker},
-	clock::FakeClock,
+	clock::{Clock, FakeClock},
 	http::{CloudConfig, Http},
 	mock::{Fault, MappingKind, MockCloud},
+	proof,
 	risk::RiskReason,
 	secrets::MemSecretStore,
 	wire::{Access, RecoveryBlob},
@@ -760,4 +761,150 @@ async fn revoking_one_audience_keeps_another_renewable() {
 	broker.revoke(drive, &x).await.unwrap();
 	w.clock.advance(301);
 	broker.renew(&cy.id).await.unwrap();
+}
+
+fn proof_form(r: &sd_backup_cloud::mock::Recorded) -> (bool, bool) {
+	let has = |n: &str| r.headers.iter().any(|(k, _)| k.eq_ignore_ascii_case(n));
+	(
+		has(proof::PROOF_HEADER),
+		has(proof::PROOF_CLAIMS_HEADER) && has(proof::PROOF_SIGNATURE_HEADER),
+	)
+}
+
+#[tokio::test]
+async fn body_bound_routes_send_the_two_proof_headers() {
+	let w = world().await;
+	let drive = drive_id(20);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	a.create_drive(&w.org, drive, "Work").await.unwrap();
+	CloudBroker::new(a.clone())
+		.mint(CredentialRequest {
+			drive,
+			audience: sd_backup_cloud::drives::new_format_id(),
+			audience_key: a.signing_public_key(),
+			access: Access::Read,
+			epoch: 0,
+			ttl: Duration::from_secs(600),
+		})
+		.await
+		.unwrap();
+	w.clock.advance(400);
+	a.list_drives(&w.org).await.unwrap();
+
+	let reqs = w.mock.requests();
+	let form = |pred: &dyn Fn(&str, &str) -> bool| {
+		let hits: Vec<_> = reqs
+			.iter()
+			.filter(|r| pred(&r.method, &r.path))
+			.map(proof_form)
+			.collect();
+		assert!(!hits.is_empty());
+		hits
+	};
+	for f in form(&|m, p| m == "POST" && p == "/v1/oauth/token")
+		.into_iter()
+		.chain(form(&|_, p| p.ends_with("/devices/refresh")))
+	{
+		assert_eq!(f, (true, false), "sign-in and refresh keep one header");
+	}
+	for f in form(&|m, p| m == "PUT" && p.ends_with("/keys"))
+		.into_iter()
+		.chain(form(&|m, p| {
+			m == "POST" && p.ends_with("/storage-credentials")
+		}))
+		.chain(form(&|m, p| m == "POST" && p.contains("/heads/")))
+	{
+		assert_eq!(f, (false, true), "body-bound proofs use two headers");
+	}
+}
+
+#[tokio::test]
+async fn signing_back_in_rebinds_to_the_same_device() {
+	let w = world().await;
+	let drive = drive_id(21);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	a.create_drive(&w.org, drive, "Taxes").await.unwrap();
+	let device = a.device_in(&w.org).await.unwrap();
+	a.sign_out(&typed(&drive, "Taxes")).await.unwrap();
+
+	let a = Account::open(w.http.clone(), secrets.clone(), &w.user)
+		.await
+		.unwrap();
+	w.mock.clear_requests();
+	let mut s = a.start_rebind(&w.org, "Laptop", "linux").await.unwrap();
+	let start = w
+		.mock
+		.requests()
+		.into_iter()
+		.find(|r| r.path == "/v1/oauth/device_authorization")
+		.unwrap();
+	assert_eq!(proof_form(&start), (false, true));
+	assert!(start.body.contains(&device));
+	assert!(s.poll().await.unwrap().is_none());
+	w.mock.approve_grant(s.user_code(), &w.user, &w.org);
+	w.clock.advance(5);
+	let a = s.finish().await.unwrap();
+	assert_eq!(a.device_in(&w.org).await.unwrap(), device);
+	assert_eq!(w.mock.devices().len(), 1, "no new record");
+	assert!(a.list_drives(&w.org).await.is_ok());
+
+	w.mock.revoke_device(&device);
+	assert!(a.start_rebind(&w.org, "Laptop", "linux").await.is_err());
+}
+
+#[tokio::test]
+async fn the_mock_accepts_only_unpadded_two_header_rebind_proofs() {
+	let w = world().await;
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	let device = a.device_in(&w.org).await.unwrap();
+	let path = "/v1/oauth/device_authorization";
+	let body = serde_json::to_vec(&sd_backup_cloud::wire::DeviceAuthorizationRequest {
+		name: "Laptop".into(),
+		platform: "linux".into(),
+		client_version: "2.0.0".into(),
+		public_key: sd_backup_format::b64::encode(&a.signing_public_key()),
+		device_id: Some(device),
+	})
+	.unwrap();
+	let client = reqwest::Client::new();
+	let send = |headers: Vec<(&'static str, String)>| {
+		let mut req = client
+			.post(w.mock.origin.join(path).unwrap())
+			.header("content-type", "application/json")
+			.body(body.clone());
+		for (k, v) in headers {
+			req = req.header(k, v);
+		}
+		async move { req.send().await.unwrap().status().as_u16() }
+	};
+	let fresh = || {
+		proof::sign(
+			&a.signing_key(),
+			&w.http.aud(path),
+			proof::Purpose::Rebind,
+			"POST",
+			&body,
+			w.clock.now(),
+		)
+	};
+	let h = fresh();
+	assert_eq!(
+		send(vec![(
+			proof::PROOF_HEADER,
+			format!("{}.{}", h[0].1, h[1].1)
+		)])
+		.await,
+		403,
+		"the single-header form is refused for a rebind"
+	);
+	let h = fresh();
+	assert_eq!(
+		send(vec![h[0].clone(), (h[1].0, format!("{}==", h[1].1))]).await,
+		403,
+		"a padded signature is refused"
+	);
+	assert_eq!(send(fresh()).await, 200);
 }
