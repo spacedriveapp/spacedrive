@@ -32,6 +32,11 @@ pub enum CloudError {
 	#[error("the session expired; sign in again")]
 	Unauthorized,
 
+	/// The user's approval behind a scoped credential ran out. Only the user
+	/// can extend it, by approving again.
+	#[error("the approval for this credential expired; ask the user again")]
+	ApprovalExpired,
+
 	#[error("the sign-in code expired before it was approved")]
 	GrantExpired,
 
@@ -62,6 +67,11 @@ pub enum CloudError {
 	#[error("not signed in to Spacedrive Cloud")]
 	NotSignedIn,
 
+	/// The drive has no recovery blob, or the server keeps no recovery
+	/// verifier for it, so the recovery key cannot be used on it.
+	#[error("this drive has no recovery key set")]
+	RecoveryMissing,
+
 	#[error("not signed in to organization {0}")]
 	NoSession(String),
 
@@ -89,6 +99,8 @@ impl CloudError {
 			CloudError::Api { code, .. } => Some(code),
 			CloudError::DeviceRevoked => Some("device_revoked"),
 			CloudError::Unauthorized => Some("unauthorized"),
+			CloudError::RecoveryMissing => Some("recovery_missing"),
+			CloudError::ApprovalExpired => Some("approval_expired"),
 			_ => None,
 		}
 	}

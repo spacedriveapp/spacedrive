@@ -272,6 +272,9 @@ pub fn classify(status: u16, body: &[u8]) -> CloudError {
 		.unwrap_or_default();
 	match (status, code.as_str()) {
 		(403, "device_revoked") => CloudError::DeviceRevoked,
+		// Not a session problem, so it must not trigger a token refresh and
+		// a silent retry.
+		(401, "approval_expired") => CloudError::ApprovalExpired,
 		(401, _) => CloudError::Unauthorized,
 		_ => CloudError::Api {
 			status,
@@ -320,5 +323,20 @@ mod tests {
 			Some("slow_down")
 		);
 		assert_eq!(classify(418, b"teapot").code(), Some("http_418"));
+	}
+
+	#[test]
+	fn an_expired_approval_is_not_a_session_error() {
+		assert!(matches!(
+			classify(
+				401,
+				br#"{"error":{"code":"approval_expired","message":""}}"#
+			),
+			CloudError::ApprovalExpired
+		));
+		assert!(matches!(
+			classify(401, br#"{"error":{"code":"unauthorized","message":""}}"#),
+			CloudError::Unauthorized
+		));
 	}
 }

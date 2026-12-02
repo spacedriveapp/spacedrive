@@ -26,6 +26,7 @@ use sd_backup_format::{
 	keys::{derive, DriveKey, Keyring},
 	model::{DeviceEntry, DeviceList, DeviceListKind},
 	object::{seal_drive_name, seal_index, IndexAad},
+	recovery::RecoveryKey,
 	sign::sign_device_list,
 	wrap::{wrap_drive_key, WrapBinding},
 	SPEC_VERSION,
@@ -34,6 +35,7 @@ use sd_backup_format::{
 use crate::account::{Account, Confirmation, HeldDrive};
 use crate::http::Request;
 use crate::keyring::encode_ring;
+use crate::recovery::RecoveryUpload;
 use crate::risk::AtRiskDrive;
 use crate::secrets::{names, DriveEntry};
 use crate::store::{store_for, CloudKeys};
@@ -121,6 +123,19 @@ impl Account {
 		drive: DriveId,
 		name: &str,
 	) -> Result<wire::DriveResource> {
+		self.create_drive_with_recovery(org, drive, name, None)
+			.await
+	}
+
+	/// [`Account::create_drive`] with a recovery blob for the first keyring,
+	/// sealed under `recovery` and sent with its proof key.
+	pub async fn create_drive_with_recovery(
+		self: &Arc<Self>,
+		org: &str,
+		drive: DriveId,
+		name: &str,
+		recovery: Option<&RecoveryKey>,
+	) -> Result<wire::DriveResource> {
 		let drive_text = drive.to_string();
 		let idx = self.index().await?;
 		if let Some(entry) = idx.drives.get(&drive_text) {
@@ -184,6 +199,13 @@ impl Account {
 				&self.signing_key(),
 				&mut OsEntropy,
 			)?;
+			let upload = recovery
+				.map(|rk| RecoveryUpload::seal(rk, &drive, Incarnation(incarnation), &ring))
+				.transpose()?;
+			let (recovery_blob, recovery_proof_key) = match upload {
+				Some(u) => (Some(u.recovery), Some(u.recovery_proof_key)),
+				None => (None, None),
+			};
 			let body = wire::FormatDriveCreate {
 				drive_id: drive_text.clone(),
 				name: seal_drive_name(&derive(key), Epoch(1), &drive, name, &mut OsEntropy),
@@ -191,7 +213,8 @@ impl Account {
 				incarnation,
 				key_epoch: 1,
 				wrapped_keys: vec![wrapped],
-				recovery: None,
+				recovery: recovery_blob,
+				recovery_proof_key,
 			};
 			let resp = self
 				.call(

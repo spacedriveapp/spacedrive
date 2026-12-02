@@ -990,6 +990,72 @@ export type CloudCaptionStatus = { enabled: boolean; base_url: string | null; mo
  */
 has_key: boolean };
 
+export type CloudCredential = { credential_id: string; 
+/**
+ * Shown once, for handing to the client.
+ */
+token: string; access: CloudCredentialAccess; 
+/**
+ * Unix seconds. Can be sooner than the requested lifetime; this one
+ * counts.
+ */
+expires_at: number; 
+/**
+ * Unix seconds. After this the user has to approve again.
+ */
+approved_until: number };
+
+/**
+ * Rights a scoped credential grants, as shown in the approval prompt.
+ */
+export type CloudCredentialAccess = "read" | "read_write" | 
+/**
+ * Reserved by the server and never minted here.
+ */
+"claim";
+
+/**
+ * A live credential without its token.
+ */
+export type CloudCredentialInfo = { credential_id: string; audience_device_id: string; access: CloudCredentialAccess; expires_at: number; approved_until: number };
+
+/**
+ * What the user saw and approved in the approval prompt. The daemon mints
+ * only from this action, so every credential traces back to one approval.
+ */
+export type CloudCredentialMintInput = { account_id: string; 
+/**
+ * The drive, by its format drive id.
+ */
+drive_id: string; 
+/**
+ * The client's name as the prompt showed it.
+ */
+audience_name: string; 
+/**
+ * The client's format device id in the drive.
+ */
+audience_device_id: string; 
+/**
+ * The client's Ed25519 public key, base64url.
+ */
+audience_key: string; access: CloudCredentialAccess; 
+/**
+ * The drive's authority epoch the client holds.
+ */
+epoch: number; 
+/**
+ * The lifetime of one token, at most 900 seconds.
+ */
+ttl_seconds: number; 
+/**
+ * How long the user approved access for, 900 to 43200 seconds. Tokens
+ * renew within it and never past it.
+ */
+approval_seconds: number };
+
+export type CloudCredentialsListInput = { account_id: string; drive_id: string };
+
 export type CloudDrive = { resource_id: string; drive_id: string | null; incarnation: number | null; 
 /**
  * Sealed on the server; this device shows the name it keeps locally.
@@ -9119,7 +9185,8 @@ undo: string | null };
 // ===== API Type Unions =====
 
 export type CoreAction =
-     { type: 'backup.cloud.drives.create'; input: CloudDriveCreateInput; output: CloudDrive }
+     { type: 'backup.cloud.credentials.mint'; input: CloudCredentialMintInput; output: CloudCredential }
+  |  { type: 'backup.cloud.drives.create'; input: CloudDriveCreateInput; output: CloudDrive }
   |  { type: 'backup.cloud.drives.delete'; input: CloudDriveDeleteInput; output: CloudGatedOutput }
   |  { type: 'backup.cloud.drives.detach'; input: CloudDriveDetachInput; output: CloudGatedOutput }
   |  { type: 'backup.cloud.keys.answer'; input: CloudKeyAnswerInput; output: CloudKeyAnswerOutput }
@@ -9270,7 +9337,8 @@ export type LibraryAction =
 ;
 
 export type CoreQuery =
-     { type: 'backup.cloud.drives.list'; input: CloudDrivesListInput; output: [CloudDrive] }
+     { type: 'backup.cloud.credentials.list'; input: CloudCredentialsListInput; output: [CloudCredentialInfo] }
+  |  { type: 'backup.cloud.drives.list'; input: CloudDrivesListInput; output: [CloudDrive] }
   |  { type: 'backup.cloud.keys.pending'; input: CloudKeyRequestsInput; output: [CloudKeyRequest] }
   |  { type: 'backup.cloud.status'; input: CloudStatusInput; output: CloudStatusOutput }
   |  { type: 'bindings.protocol'; input: ProtocolInput; output: ProtocolOutput }
@@ -9425,6 +9493,7 @@ export type LibraryPreview =
 
 export const WIRE_METHODS = {
   coreActions: {
+    'backup.cloud.credentials.mint': 'action:backup.cloud.credentials.mint.input',
     'backup.cloud.drives.create': 'action:backup.cloud.drives.create.input',
     'backup.cloud.drives.delete': 'action:backup.cloud.drives.delete.input',
     'backup.cloud.drives.detach': 'action:backup.cloud.drives.detach.input',
@@ -9576,6 +9645,7 @@ export const WIRE_METHODS = {
   },
 
   coreQueries: {
+    'backup.cloud.credentials.list': 'query:backup.cloud.credentials.list',
     'backup.cloud.drives.list': 'query:backup.cloud.drives.list',
     'backup.cloud.keys.pending': 'query:backup.cloud.keys.pending',
     'backup.cloud.status': 'query:backup.cloud.status',

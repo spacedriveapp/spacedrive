@@ -28,7 +28,7 @@ use serde_json::{json, Map, Value};
 use sd_backup_format::{
 	b64,
 	entropy::{random, OsEntropy},
-	ids::{DriveId, ObjectName},
+	ids::{DeviceId, DriveId, Incarnation, ObjectName},
 	object::name_of,
 };
 
@@ -36,6 +36,7 @@ use crate::clock::{Clock, FakeClock};
 use crate::proof::{
 	self, Purpose, PROOF_CLAIMS_HEADER, PROOF_HEADER, PROOF_SIGNATURE_HEADER, PROOF_SKEW,
 };
+use crate::recovery::RecoveryProofKey;
 use crate::wire::{self, WrappedKey};
 
 /// Route families the backend has not built yet.
@@ -44,7 +45,7 @@ pub const PROVISIONAL: &[&str] = &[
 	"GET /v1/orgs/:org/devices (other members' keys, include_revoked)",
 	"POST /v1/orgs/:org/drives (format body)",
 	"GET /v1/orgs/:org/drives/:drive",
-	"keys/mine, key-requests, approve, deny, keys/devices/:dev",
+	"keys/mine, key-requests, approve, deny, keys/devices/:dev, keys/rotate, keys/self-attach",
 	"recovery",
 	"heads/root, heads/device-list, objects/:name",
 	"storage-credentials",
@@ -121,6 +122,33 @@ pub struct Mapping {
 }
 
 #[derive(Clone, Debug)]
+struct Cred {
+	audience: String,
+	expires_at: u64,
+	access: wire::Access,
+	ttl: u64,
+	epoch: u64,
+	approved_until: u64,
+}
+
+impl Cred {
+	fn json(&self, id: &str, token: Option<String>) -> Value {
+		let mut v = json!({
+			"id": id,
+			"audience": self.audience,
+			"expires_at": self.expires_at,
+			"approved_until": self.approved_until,
+			"epoch": self.epoch,
+			"access": self.access,
+		});
+		if let Some(t) = token {
+			v["token"] = json!(t);
+		}
+		v
+	}
+}
+
+#[derive(Clone, Debug)]
 struct Head {
 	version: u32,
 	record: Vec<u8>,
@@ -140,11 +168,14 @@ pub struct DriveRow {
 	pub mappings: BTreeMap<String, Mapping>,
 	pub wraps: BTreeMap<(String, u32), WrappedKey>,
 	pub recovery: Option<wire::RecoveryBlob>,
+	/// The verifier stored with the blob; the two are set and cleared
+	/// together.
+	recovery_proof_key: Option<RecoveryProofKey>,
 	requests: Vec<wire::KeyRequest>,
 	heads: BTreeMap<&'static str, Head>,
 	copies: BTreeMap<String, (Vec<u8>, u32)>,
 	authority_epoch: u64,
-	credentials: BTreeMap<String, (String, u64, wire::Access, u64)>,
+	credentials: BTreeMap<String, Cred>,
 	created_at: String,
 }
 
@@ -220,6 +251,12 @@ fn ok(status: u16, body: Value) -> Response {
 		axum::Json(body),
 	)
 		.into_response()
+}
+
+fn recovery_missing() -> Response {
+	let mut extra = Map::new();
+	extra.insert("cause".into(), json!("recovery_missing"));
+	err_with(409, "conflict", extra)
 }
 
 fn no_content() -> Response {
@@ -1018,6 +1055,9 @@ fn create_drive(m: &mut Inner, ctx: &Ctx, me: &DeviceRow, org: &str) -> Response
 	let Ok(req) = serde_json::from_value::<wire::FormatDriveCreate>(body) else {
 		return err(422, "validation_failed");
 	};
+	if req.recovery.is_some() != req.recovery_proof_key.is_some() {
+		return err(422, "validation_failed");
+	}
 	if DriveId::parse(&req.drive_id).is_err()
 		|| !fid_ok(&req.format_device_id)
 		|| req.name.is_empty()
@@ -1075,6 +1115,7 @@ fn create_drive(m: &mut Inner, ctx: &Ctx, me: &DeviceRow, org: &str) -> Response
 		mappings,
 		wraps,
 		recovery: req.recovery,
+		recovery_proof_key: req.recovery_proof_key,
 		requests: Vec::new(),
 		heads: BTreeMap::new(),
 		copies: BTreeMap::new(),
@@ -1103,6 +1144,139 @@ fn drive_route(
 				return err(403, "forbidden");
 			}
 			drive.deleted = true;
+			no_content()
+		}
+		("PUT", ["recovery"]) => {
+			let Some(body) = ctx.json() else {
+				return err(400, "bad_request");
+			};
+			let (Some(blob), Some(key)) = (
+				serde_json::from_value::<wire::RecoveryBlob>(body["recovery"].clone()).ok(),
+				serde_json::from_value::<RecoveryProofKey>(body["recovery_proof_key"].clone()).ok(),
+			) else {
+				return err(422, "validation_failed");
+			};
+			if drive.recovery.is_some() && !admin && drive.creator != me.user {
+				return err(403, "forbidden");
+			}
+			drive.recovery = Some(blob);
+			drive.recovery_proof_key = Some(key);
+			no_content()
+		}
+		("DELETE", ["recovery"]) => {
+			if !admin {
+				return err(403, "forbidden");
+			}
+			drive.recovery = None;
+			drive.recovery_proof_key = None;
+			no_content()
+		}
+		("POST", ["keys", "rotate"]) => {
+			if !commit_eligible(m, &drive, me) {
+				return err(403, "forbidden");
+			}
+			let Some(req) = ctx
+				.json()
+				.and_then(|b| serde_json::from_value::<wire::KeysRotate>(b).ok())
+			else {
+				return err(422, "validation_failed");
+			};
+			if req.recovery.is_some() != req.recovery_proof_key.is_some()
+				|| req.key_epoch != drive.key_epoch + 1
+			{
+				return err(422, "validation_failed");
+			}
+			if drive.recovery.is_some() && req.recovery.is_none() {
+				return recovery_missing();
+			}
+			if req.recovery.is_some() && !admin && drive.creator != me.user {
+				return err(403, "forbidden");
+			}
+			let attached = |f: &str| {
+				drive
+					.mappings
+					.get(f)
+					.is_some_and(|mp| mp.kind != MappingKind::Reserved && !mp.detached)
+			};
+			if req.wrapped_keys.iter().any(|w| {
+				!attached(w.device_id.as_str())
+					|| w.incarnation.0 != drive.incarnation
+					|| w.epoch.0 == 0
+					|| w.epoch.0 > req.key_epoch
+					|| (w.epoch.0 == req.key_epoch
+						&& drive
+							.wraps
+							.contains_key(&(w.device_id.as_str().to_string(), w.epoch.0)))
+			}) {
+				return err(409, "conflict");
+			}
+			let keep: BTreeSet<String> = req
+				.wrapped_keys
+				.iter()
+				.map(|w| w.device_id.as_str().to_string())
+				.collect();
+			drive.wraps.retain(|(f, _), _| keep.contains(f));
+			let mut kept = Vec::new();
+			for w in req.wrapped_keys {
+				let k = (w.device_id.as_str().to_string(), w.epoch.0);
+				let kept_path = json!({"format_device_id": k.0, "epoch": k.1});
+				if let std::collections::btree_map::Entry::Vacant(slot) = drive.wraps.entry(k) {
+					slot.insert(w);
+				} else {
+					kept.push(kept_path);
+				}
+			}
+			drive.key_epoch = req.key_epoch;
+			if req.recovery.is_some() {
+				drive.recovery = req.recovery;
+				drive.recovery_proof_key = req.recovery_proof_key;
+			}
+			ok(200, json!({"key_epoch": drive.key_epoch, "kept": kept}))
+		}
+		("POST", ["keys", "self-attach"]) => {
+			let Some(req) = ctx
+				.json()
+				.and_then(|b| serde_json::from_value::<wire::SelfAttach>(b).ok())
+			else {
+				return err(422, "validation_failed");
+			};
+			let Ok(proof) = b64::decode_array::<32>(&req.recovery_proof) else {
+				return err(422, "validation_failed");
+			};
+			let Some(verifier) = drive.recovery_proof_key.clone() else {
+				return recovery_missing();
+			};
+			let (Ok(fid), Ok(drive_id)) = (
+				DeviceId::new(req.format_device_id.clone()),
+				DriveId::parse(&drive.drive_id),
+			) else {
+				return err(422, "validation_failed");
+			};
+			if verifier.attach_proof(&drive_id, Incarnation(drive.incarnation), &fid) != proof {
+				return err(403, "forbidden");
+			}
+			let mut epochs: Vec<u32> = req.wrapped_keys.iter().map(|w| w.epoch.0).collect();
+			epochs.sort_unstable();
+			if drive.mappings.contains_key(fid.as_str())
+				|| epochs != (1..=drive.key_epoch).collect::<Vec<_>>()
+				|| req
+					.wrapped_keys
+					.iter()
+					.any(|w| w.device_id != fid || w.incarnation.0 != drive.incarnation)
+			{
+				return err(409, "conflict");
+			}
+			drive.mappings.insert(
+				fid.as_str().to_string(),
+				Mapping {
+					device: me.id.clone(),
+					kind: MappingKind::Recovery,
+					detached: false,
+				},
+			);
+			for w in req.wrapped_keys {
+				drive.wraps.insert((fid.as_str().to_string(), w.epoch.0), w);
+			}
 			no_content()
 		}
 		("GET", ["recovery"]) => match &drive.recovery {
@@ -1325,43 +1499,68 @@ fn drive_route(
 			else {
 				return err(422, "validation_failed");
 			};
-			if req.ttl_seconds == 0 || req.ttl_seconds > 900 {
+			let approval = req.approval_seconds.unwrap_or(3600);
+			if req.ttl_seconds == 0 || req.ttl_seconds > 900 || !(900..=43_200).contains(&approval)
+			{
 				return err(422, "validation_failed");
 			}
 			if req.epoch != drive.authority_epoch {
 				return err(409, "not_authority_holder");
 			}
 			let id = new_id("cred");
-			let expires = ctx.now + req.ttl_seconds;
-			drive.credentials.insert(
-				id.clone(),
-				(req.audience.clone(), expires, req.access, req.ttl_seconds),
-			);
-			ok(
-				201,
-				json!({"id": id, "token": token(), "expires_at": expires, "epoch": req.epoch, "access": req.access}),
-			)
+			let approved_until = ctx.now + approval;
+			let cred = Cred {
+				audience: req.audience.clone(),
+				expires_at: (ctx.now + req.ttl_seconds).min(approved_until),
+				access: req.access,
+				ttl: req.ttl_seconds,
+				epoch: req.epoch,
+				approved_until,
+			};
+			let body = cred.json(&id, Some(token()));
+			drive.credentials.insert(id, cred);
+			ok(201, body)
+		}
+		("GET", ["storage-credentials"]) => {
+			let list: Vec<Value> = drive
+				.credentials
+				.iter()
+				.filter(|(_, c)| c.expires_at > ctx.now)
+				.map(|(id, c)| c.json(id, None))
+				.collect();
+			ok(200, json!({ "credentials": list }))
 		}
 		("POST", ["storage-credentials", id, "renew"]) => {
 			if !check_proof(m, ctx, &me.signing_public_key, Purpose::CredentialMint) {
 				return err(403, "forbidden");
 			}
-			let Some((aud, _, access, ttl)) = drive.credentials.remove(*id) else {
+			let Some(old) = drive.credentials.get(*id).cloned() else {
 				return err(404, "not_found");
 			};
+			if old.access == wire::Access::Read {
+				return err(409, "not_renewable");
+			}
+			if ctx.now >= old.approved_until {
+				return err(401, "approval_expired");
+			}
+			drive.credentials.remove(*id);
 			let nid = new_id("cred");
-			let expires = ctx.now + ttl;
-			drive
-				.credentials
-				.insert(nid.clone(), (aud, expires, access, ttl));
-			ok(
-				200,
-				json!({"id": nid, "token": token(), "expires_at": expires, "epoch": drive.authority_epoch, "access": access}),
-			)
+			let cred = Cred {
+				expires_at: (ctx.now + old.ttl).min(old.approved_until),
+				epoch: drive.authority_epoch,
+				..old
+			};
+			let body = cred.json(&nid, Some(token()));
+			drive.credentials.insert(nid, cred);
+			ok(200, body)
 		}
 		("DELETE", ["storage-credentials"]) => {
 			let aud = ctx.query("audience").unwrap_or("").to_string();
-			drive.credentials.retain(|_, (a, ..)| *a != aud);
+			drive.credentials.retain(|_, c| c.audience != aud);
+			no_content()
+		}
+		("DELETE", ["storage-credentials", id]) => {
+			drive.credentials.remove(*id);
 			no_content()
 		}
 		_ => err(404, "not_found"),

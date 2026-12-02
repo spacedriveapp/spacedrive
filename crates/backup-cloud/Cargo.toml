@@ -33,3 +33,4 @@ mock = ["dep:axum", "tokio/net", "tokio/rt", "sd-backup/test-support"]
 sd-backup-cloud = { path = ".", features = ["mock"] }
 sd-backup       = { path = "../backup", features = ["test-support"] }
 tokio           = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
+tracing-subscriber = { workspace = true, features = ["fmt"] }

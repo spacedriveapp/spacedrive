@@ -41,6 +41,7 @@ pub mod http;
 pub mod keyring;
 pub mod keys;
 pub mod proof;
+pub mod recovery;
 pub mod risk;
 pub mod secrets;
 pub mod store;
