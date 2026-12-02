@@ -13,7 +13,10 @@
 //! device that creates it goes on; the other finds the slot taken before it
 //! has written anything and stores nothing. Rotating a listed device out is
 //! refused because it would break that shared order; revoking it first does
-//! the same job.
+//! the same job. Two rotations built on different versions, with a device
+//! list change landing between them, can still contend on different first
+//! slots. Then both may lose after writing some slots, and each keeps its
+//! keyring as it was.
 //!
 //! Rotation is never gated, because revocation depends on it. It writes the
 //! wraps before it stores the new keyring locally, so no root can name the
