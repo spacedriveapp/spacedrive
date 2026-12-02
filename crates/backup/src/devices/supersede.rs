@@ -228,6 +228,25 @@ impl Devices {
 		Err(DeviceError::RetriesExhausted(COMMIT_ATTEMPTS))
 	}
 
+	/// Holds the stored roots below the root head `head` that a removal
+	/// could have made invalid, so a verdict on the head covers its chain
+	/// as well as its own author.
+	///
+	/// A root on a refused root is refused too, but a reader that holds
+	/// only the head cannot see that: a still-listed device may have built
+	/// on the removed device's root before it fetched the removal. Only a
+	/// removal refuses a root that was once accepted, so without one there
+	/// is nothing to walk, and the walk stops at the newest removal's basis
+	/// or at a root an earlier walk already reached.
+	pub async fn hold_head_chain(
+		&self,
+		keyring: &Keyring,
+		head: ObjectName,
+		record: &RootRecord,
+	) -> Result<()> {
+		self.walk(keyring, head, record, true).await.map(|_| ())
+	}
+
 	/// The stored roots from the head down its prior links, head first,
 	/// each held as a citation so the chain rules can judge it. A root on an
 	/// invalid one is invalid too, so the head's verdict is only as good as
@@ -240,6 +259,19 @@ impl Devices {
 		head: ObjectName,
 		record: &RootRecord,
 	) -> Result<Vec<(ObjectName, RootRecord)>> {
+		self.walk(keyring, head, record, false).await
+	}
+
+	/// [`Self::walk_down`]. A walk `for_verdict` only needs the chain held,
+	/// so it also stops at a root an earlier complete walk reached, and
+	/// does not walk at all while no removal exists.
+	async fn walk(
+		&self,
+		keyring: &Keyring,
+		head: ObjectName,
+		record: &RootRecord,
+		for_verdict: bool,
+	) -> Result<Vec<(ObjectName, RootRecord)>> {
 		let view = self.refresh_with(keyring).await?;
 		let chain = self.chain(&view.held);
 		let pins: BTreeMap<ObjectName, Version> = view
@@ -249,16 +281,25 @@ impl Devices {
 			.filter_map(|(_, l)| l.list.root_basis.as_ref().map(|b| (b.hash, b.version)))
 			.collect();
 		drop(chain);
+		let mut out = vec![(head, record.clone())];
+		if for_verdict && pins.is_empty() {
+			return Ok(out);
+		}
 		// Roots at or below the newest removal's basis were verified by the
 		// device that signed it, so the walk need not go deeper.
 		let floor = pins.values().max().copied().unwrap_or(Version(0));
-		let mut out = vec![(head, record.clone())];
+		let mut complete = false;
 		while out.len() < REPAIR_WALK_CAP {
 			let (name, at) = out.last().expect("not empty");
-			if pins.contains_key(name) || at.version <= floor {
+			if pins.contains_key(name)
+				|| at.version <= floor
+				|| (for_verdict && self.is_linked(name))
+			{
+				complete = true;
 				break;
 			}
 			let Some((prior, version)) = prior_position(at) else {
+				complete = true;
 				break;
 			};
 			if version >= at.version {
@@ -281,6 +322,9 @@ impl Devices {
 			};
 			self.note_root(prior, next.clone());
 			out.push((prior, next));
+		}
+		if complete {
+			self.mark_linked(out.iter().map(|(n, _)| *n));
 		}
 		Ok(out)
 	}

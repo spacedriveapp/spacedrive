@@ -374,9 +374,12 @@ impl Drive {
 	/// every write until a recovery resolves it. The head root must be one
 	/// those rules accept, which covers its author's key in the version it
 	/// cites and the window a later removal leaves it. This device must be
-	/// listed in the current version, and when `checkpoint` names the latest
-	/// version it verified before, the current version must descend from it,
-	/// so an older head or a sibling line is refused even across restarts.
+	/// listed in the current version. A root built on a refused root is
+	/// refused too, so the roots below the head that a removal could have
+	/// made invalid are walked and judged with it. When `checkpoint` names
+	/// the latest version it verified before, the current version must
+	/// descend from it, so an older head or a sibling line is refused even
+	/// across restarts.
 	///
 	/// `hint` is the root version this device last saw, where the search for
 	/// the head's number starts.
@@ -424,6 +427,10 @@ impl Drive {
 				.await
 				.map_err(device_error)?;
 		}
+		devices
+			.hold_head_chain(keyring, name, &record)
+			.await
+			.map_err(device_error)?;
 		let view = devices.refresh().await.map_err(device_error)?;
 		if view.forked() {
 			return Err(BackupError::BadHead(
