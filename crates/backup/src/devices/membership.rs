@@ -14,6 +14,7 @@ use tokio::sync::Mutex;
 
 use sd_backup_format::ids::{DeviceId, DriveId, Incarnation, ObjectName, Version};
 use sd_backup_format::keys::Keyring;
+use sd_backup_format::model::RootRecord;
 
 use super::chain::{self, ForkState};
 use super::checkpoint::ChainStore;
@@ -103,23 +104,15 @@ impl ChainMembership {
 	}
 }
 
-fn invalid(reason: impl Into<String>) -> ReadError {
-	ReadError::Invalid {
-		kind: ObjectKind::DeviceList,
-		reason: reason.into(),
-	}
-}
-
-#[async_trait]
-impl MembershipSource for ChainMembership {
-	async fn membership(
+impl ChainMembership {
+	/// The held state for one drive incarnation, pointed at this verifier's
+	/// store and keys.
+	fn devices<'a>(
 		&self,
+		drives: &'a mut HashMap<(DriveId, Incarnation), Devices>,
 		drive: &DriveId,
 		incarnation: Incarnation,
-		version: Version,
-		hash: &ObjectName,
-	) -> Result<Membership, ReadError> {
-		let mut drives = self.sightings.0.lock().await;
+	) -> &'a mut Devices {
 		let devices = drives.entry((*drive, incarnation)).or_insert_with(|| {
 			let devices = Devices::new(
 				self.store.clone(),
@@ -137,6 +130,28 @@ impl MembershipSource for ChainMembership {
 		// replaced fetches through its own store, never the first reader's.
 		devices.store = self.store.clone();
 		devices.keys = self.keys.clone();
+		devices
+	}
+}
+
+fn invalid(reason: impl Into<String>) -> ReadError {
+	ReadError::Invalid {
+		kind: ObjectKind::DeviceList,
+		reason: reason.into(),
+	}
+}
+
+#[async_trait]
+impl MembershipSource for ChainMembership {
+	async fn membership(
+		&self,
+		drive: &DriveId,
+		incarnation: Incarnation,
+		version: Version,
+		hash: &ObjectName,
+	) -> Result<Membership, ReadError> {
+		let mut drives = self.sightings.0.lock().await;
+		let devices = self.devices(&mut drives, drive, incarnation);
 		devices
 			.fetch_named(*hash)
 			.await
@@ -163,5 +178,43 @@ impl MembershipSource for ChainMembership {
 				.collect(),
 			forked: cited.forked,
 		})
+	}
+
+	async fn check_head_chain(
+		&self,
+		drive: &DriveId,
+		incarnation: Incarnation,
+		head: &ObjectName,
+		record: &RootRecord,
+	) -> Result<(), ReadError> {
+		let keyring = self
+			.keys
+			.0
+			.keyring(drive, incarnation)
+			.await?
+			.ok_or_else(|| ReadError::Keys("this device holds no key for the drive".into()))?;
+		let mut drives = self.sightings.0.lock().await;
+		let devices = self.devices(&mut drives, drive, incarnation);
+		devices.cite_root(*head, record.clone());
+		devices
+			.hold_head_chain(&keyring, *head, record)
+			.await
+			.map_err(|e| invalid(e.to_string()))?;
+		let view = devices
+			.refresh()
+			.await
+			.map_err(|e| invalid(e.to_string()))?;
+		let chain = devices.chain(&view.held);
+		// A forked list has no verdict on roots; the author check refuses a
+		// newer head while it lasts.
+		if chain::root_accepted(&chain, &view.fork, head) == Some(false)
+			|| chain::replaces_removal_basis(&chain, head, record)
+		{
+			return Err(ReadError::invalid(
+				ObjectKind::Root,
+				"the head root, or a root below it, is refused under the device list",
+			));
+		}
+		Ok(())
 	}
 }
