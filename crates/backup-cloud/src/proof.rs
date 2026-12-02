@@ -100,15 +100,24 @@ pub fn sign(
 		method: purpose.binds_body().then(|| method.to_ascii_uppercase()),
 		body_sha256: purpose.binds_body().then(|| body_hash(body)),
 	};
-	let bytes = canonicalize(&claims)
+	sign_claims(key, &claims)
+}
+
+/// Signs a finished claim set and returns its headers. The purpose picks
+/// the header form.
+pub fn sign_claims(key: &SigningKey, claims: &Claims) -> Vec<(&'static str, String)> {
+	let bytes = canonicalize(claims)
 		.expect("proof claims hold only strings and small integers")
 		.into_bytes();
-	let claims = b64::encode(&bytes);
+	let encoded = b64::encode(&bytes);
 	let sig = b64::encode(&key.sign(&bytes).to_bytes());
-	if purpose.binds_body() {
-		vec![(PROOF_CLAIMS_HEADER, claims), (PROOF_SIGNATURE_HEADER, sig)]
+	if claims.purpose.binds_body() {
+		vec![
+			(PROOF_CLAIMS_HEADER, encoded),
+			(PROOF_SIGNATURE_HEADER, sig),
+		]
 	} else {
-		vec![(PROOF_HEADER, format!("{claims}.{sig}"))]
+		vec![(PROOF_HEADER, format!("{encoded}.{sig}"))]
 	}
 }
 

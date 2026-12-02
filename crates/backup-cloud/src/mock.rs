@@ -501,42 +501,98 @@ impl Ctx {
 
 /// Checks a device proof against `key` for this request.
 fn check_proof(m: &mut Inner, ctx: &Ctx, key: &[u8; 32], purpose: Purpose) -> bool {
-	let header = |name: &str| ctx.headers.get(name).and_then(|v| v.to_str().ok());
-	let Ok(vk) = VerifyingKey::from_bytes(key) else {
-		return false;
+	let header = |name: &str| {
+		ctx.headers
+			.get(name)
+			.and_then(|v| v.to_str().ok())
+			.map(str::to_string)
 	};
+	let req = ProofRequest {
+		origin: &m.origin,
+		method: ctx.method.as_str(),
+		path: &ctx.path,
+		body: &ctx.body,
+		now: ctx.now,
+	};
+	match verify_request_proof(&req, &header, key, purpose) {
+		Some(claims) => m.jtis.insert(claims.jti),
+		None => false,
+	}
+}
+
+/// One request as the mock's proof check sees it.
+pub struct ProofRequest<'a> {
+	pub origin: &'a str,
+	pub method: &'a str,
+	pub path: &'a str,
+	pub body: &'a [u8],
+	pub now: u64,
+}
+
+/// The mock's proof check without the single-use rule, so tests can run it
+/// on fixed values.
+pub fn verify_request_proof(
+	req: &ProofRequest<'_>,
+	header: &dyn Fn(&str) -> Option<String>,
+	key: &[u8; 32],
+	purpose: Purpose,
+) -> Option<proof::Claims> {
+	let vk = VerifyingKey::from_bytes(key).ok()?;
 	// Each purpose has exactly one accepted header form.
 	let claims = if purpose.binds_body() {
 		if header(PROOF_HEADER).is_some() {
-			return false;
+			return None;
 		}
-		match (header(PROOF_CLAIMS_HEADER), header(PROOF_SIGNATURE_HEADER)) {
-			(Some(c), Some(s)) => proof::verify_parts(c, s, &vk),
-			_ => None,
-		}
+		proof::verify_parts(
+			&header(PROOF_CLAIMS_HEADER)?,
+			&header(PROOF_SIGNATURE_HEADER)?,
+			&vk,
+		)?
 	} else {
 		if header(PROOF_CLAIMS_HEADER).is_some() || header(PROOF_SIGNATURE_HEADER).is_some() {
-			return false;
+			return None;
 		}
-		header(PROOF_HEADER).and_then(|h| proof::verify(h, &vk))
+		proof::verify(&header(PROOF_HEADER)?, &vk)?
 	};
-	let Some(claims) = claims else {
-		return false;
-	};
-	let aud = format!("{}{}", m.origin, ctx.path);
-	let fresh = claims.iat + PROOF_SKEW >= ctx.now && claims.iat <= ctx.now + PROOF_SKEW;
+	let aud = format!("{}{}", req.origin, req.path);
+	let fresh = claims.iat + PROOF_SKEW >= req.now && claims.iat <= req.now + PROOF_SKEW;
 	let bound = !purpose.binds_body()
-		|| (claims.method.as_deref() == Some(ctx.method.as_str())
-			&& claims.body_sha256.as_deref() == Some(proof::body_hash(&ctx.body).as_str()));
-	if claims.domain != proof::PROOF_DOMAIN
-		|| claims.aud != aud
-		|| claims.purpose != purpose
-		|| !fresh
-		|| !bound
-	{
+		|| (claims.method.as_deref() == Some(req.method)
+			&& claims.body_sha256.as_deref() == Some(proof::body_hash(req.body).as_str()));
+	(claims.domain == proof::PROOF_DOMAIN
+		&& claims.aud == aud
+		&& claims.purpose == purpose
+		&& fresh
+		&& bound)
+		.then_some(claims)
+}
+
+/// The mock's check of a signature over the registration bytes.
+pub fn verify_register(
+	org: &str,
+	user: &str,
+	wrap: &[u8; 32],
+	signing: &[u8; 32],
+	sig: &[u8; 64],
+) -> bool {
+	let (Some(msg), Ok(vk)) = (
+		proof::register_message(org, user, wrap),
+		VerifyingKey::from_bytes(signing),
+	) else {
 		return false;
-	}
-	m.jtis.insert(claims.jti)
+	};
+	vk.verify(&msg, &Signature::from_bytes(sig)).is_ok()
+}
+
+/// The mock's check of a signature over the peer-node bytes.
+pub fn verify_peer_node(org: &str, signing: &[u8; 32], node: &str, sig: &[u8; 64]) -> bool {
+	let (Some(msg), Ok(vk)) = (
+		proof::peer_node_message(org, signing, node),
+		VerifyingKey::from_bytes(signing),
+	) else {
+		return false;
+	};
+	vk.verify(&msg, &Signature::from_bytes(sig)).is_ok()
 }
 
 fn route(m: &mut Inner, ctx: &Ctx) -> Response {
@@ -903,11 +959,7 @@ fn authed(m: &mut Inner, ctx: &Ctx, me: &DeviceRow, seg: &[&str]) -> Response {
 			else {
 				return err(422, "validation_failed");
 			};
-			let Some(msg) = proof::register_message(org, &me.user, &wrap) else {
-				return err(422, "validation_failed");
-			};
-			let vk = VerifyingKey::from_bytes(&me.signing_public_key).expect("key");
-			if vk.verify(&msg, &Signature::from_bytes(&sig)).is_err() {
+			if !verify_register(org, &me.user, &wrap, &me.signing_public_key, &sig) {
 				return err(422, "validation_failed");
 			}
 			let peer = match (
@@ -919,11 +971,7 @@ fn authed(m: &mut Inner, ctx: &Ctx, me: &DeviceRow, seg: &[&str]) -> Response {
 					let Ok(sig) = b64::decode_array::<64>(sig) else {
 						return err(422, "validation_failed");
 					};
-					let Some(msg) = proof::peer_node_message(org, &me.signing_public_key, node)
-					else {
-						return err(422, "validation_failed");
-					};
-					if vk.verify(&msg, &Signature::from_bytes(&sig)).is_err() {
+					if !verify_peer_node(org, &me.signing_public_key, node, &sig) {
 						return err(422, "validation_failed");
 					}
 					Some((node.to_string(), b64::encode(&sig)))
