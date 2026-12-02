@@ -27,9 +27,11 @@
 //!    reads both heads again and starts over if either moved.
 //! 4. It deletes candidates whose service-recorded age, measured against
 //!    the lease's own service time, is at least the grace window, which is
-//!    never below 24 hours. Parents go before children: root directory
-//!    nodes, then directories, manifests, segments and chunks. A present
-//!    object therefore never names a deleted one, even after a crash, so a
+//!    never below 24 hours. A candidate spared for its age keeps every
+//!    candidate it reaches. Parents go before children: root directory
+//!    nodes, then directories by depth, manifests, segments and chunks, and
+//!    each kind finishes before the next starts. A present object therefore
+//!    never names a deleted one, even after a failure or a crash, so a
 //!    writer that reuses an old manifest it can still read gets all of it.
 //!    Before each batch the run checks its lease and both heads again.
 //!
@@ -158,7 +160,8 @@ pub struct GcReport {
 	pub kept: u64,
 	/// Listed objects only roots past retention reach.
 	pub candidates: u64,
-	/// Candidates younger than the grace window.
+	/// Candidates younger than the grace window, and the candidates they
+	/// reach.
 	pub skipped_young: u64,
 	/// Listed objects no walked root reaches. They are never deleted.
 	pub unclassified: u64,
@@ -221,6 +224,9 @@ struct Marks {
 	retained_roots: u32,
 	kept: HashSet<ObjectName>,
 	candidates: HashMap<ObjectName, Kind>,
+	/// What each candidate directory and manifest reaches, so a candidate
+	/// spared for its age keeps everything below it.
+	edges: HashMap<ObjectName, Vec<ObjectName>>,
 }
 
 /// Runs one collection over `drive`. Refuses a store that collects its own
@@ -332,6 +338,7 @@ pub async fn collect(
 		}
 
 		let mut doomed = Vec::new();
+		let mut young = Vec::new();
 		for (meta, kind) in candidates {
 			let old_enough = meta
 				.created
@@ -340,9 +347,20 @@ pub async fn collect(
 			if old_enough {
 				doomed.push((meta, kind));
 			} else {
-				report.skipped_young += 1;
+				young.push(meta.name);
 			}
 		}
+		// A young candidate may reach old ones, such as chunks a new file
+		// version reused under its file key. They stay with it, or the young
+		// manifest would outlive its chunks.
+		let mut spared = HashSet::new();
+		while let Some(name) = young.pop() {
+			if spared.insert(name) {
+				young.extend(marks.edges.get(&name).into_iter().flatten().copied());
+			}
+		}
+		doomed.retain(|(meta, _)| !spared.contains(&meta.name));
+		report.skipped_young = report.candidates - doomed.len() as u64;
 		if options.dry_run {
 			lease.release().await;
 			report.outcome = GcOutcome::DryRun;
@@ -356,8 +374,11 @@ pub async fn collect(
 			}
 		}
 
+		// Each kind finishes before the next starts, so a failed delete
+		// never leaves a parent standing over a deleted child.
 		let mut moved = false;
-		for batch in doomed.chunks(DELETE_BATCH) {
+		let levels = doomed.chunk_by(|(_, a), (_, b)| a.order() == b.order());
+		for batch in levels.flat_map(|level| level.chunks(DELETE_BATCH)) {
 			if !lease.intact() {
 				lease.release().await;
 				return Err(BackupError::LeaseLapsed);
@@ -383,21 +404,21 @@ pub async fn collect(
 					}
 				}
 			});
-			let results: Vec<_> = futures::stream::iter(deletes.collect::<Vec<_>>())
-				.buffer_unordered(DELETE_CONCURRENCY)
-				.collect()
-				.await;
-			for result in results {
+			let mut results = futures::stream::iter(deletes.collect::<Vec<_>>())
+				.buffer_unordered(DELETE_CONCURRENCY);
+			let mut failed = None;
+			while let Some(result) = results.next().await {
 				match result {
 					Ok(size) => {
 						report.deleted += 1;
 						report.bytes_freed += size;
 					}
-					Err(e) => {
-						lease.release().await;
-						return Err(e.into());
-					}
+					Err(e) => failed = failed.or(Some(e)),
 				}
+			}
+			if let Some(e) = failed {
+				lease.release().await;
+				return Err(e.into());
 			}
 		}
 		lease.release().await;
@@ -510,6 +531,7 @@ async fn mark(
 
 	let mut kept: HashMap<ObjectName, Kind> = HashMap::new();
 	let mut history: HashMap<ObjectName, Kind> = HashMap::new();
+	let mut edges: HashMap<ObjectName, Vec<ObjectName>> = HashMap::new();
 	let mut roots: HashSet<ObjectName> = HashSet::new();
 	let mut retained: Vec<(ObjectName, RootRecord)> = Vec::new();
 	let mut name = head.name;
@@ -520,10 +542,10 @@ async fn mark(
 		retaining = retaining && (index < keep_last || created_after(&record, cutoff));
 		roots.insert(name);
 		if retaining {
-			walker.walk(&record, true, &mut kept, None).await?;
+			walker.walk(&record, true, &mut kept, None, None).await?;
 			retained.push((name, record.clone()));
 		} else if !walker
-			.walk(&record, false, &mut history, Some(&kept))
+			.walk(&record, false, &mut history, Some(&kept), Some(&mut edges))
 			.await?
 		{
 			// An earlier run already collected this root's tree, and every
@@ -578,6 +600,7 @@ async fn mark(
 		retained_roots,
 		kept: keep,
 		candidates: history,
+		edges,
 	})
 }
 
@@ -623,6 +646,7 @@ impl Walker<'_> {
 		strict: bool,
 		into: &mut HashMap<ObjectName, Kind>,
 		skip: Option<&HashMap<ObjectName, Kind>>,
+		mut edges: Option<&mut HashMap<ObjectName, Vec<ObjectName>>>,
 	) -> Result<bool> {
 		let known = |name: &ObjectName, into: &HashMap<ObjectName, Kind>| {
 			into.contains_key(name) || skip.is_some_and(|s| s.contains_key(name))
@@ -641,22 +665,32 @@ impl Walker<'_> {
 					match self.directory(&name).await {
 						Ok(node) => {
 							into.insert(name, kind);
+							let mut children = Vec::new();
 							for page in node.pages.iter().flatten() {
+								children.push(*page);
 								stack.push(Step::Directory(*page, below(kind)));
 							}
 							for entry in node.entries.iter().flatten() {
 								match entry {
 									DirEntry::File { file_manifest, .. } => {
+										children.push(*file_manifest);
 										stack.push(Step::Manifest(*file_manifest))
 									}
 									DirEntry::Tombstone {
 										last_file_manifest, ..
-									} => stack.push(Step::Manifest(*last_file_manifest)),
+									} => {
+										children.push(*last_file_manifest);
+										stack.push(Step::Manifest(*last_file_manifest))
+									}
 									DirEntry::Directory { directory, .. } => {
+										children.push(*directory);
 										stack.push(Step::Directory(*directory, below(kind)))
 									}
 									DirEntry::Symlink { .. } => {}
 								}
+							}
+							if let Some(edges) = edges.as_deref_mut() {
+								edges.insert(name, children);
 							}
 							Ok(())
 						}
@@ -677,6 +711,17 @@ impl Walker<'_> {
 					match self.manifest(&name).await {
 						Ok((chunks, segments, related)) => {
 							into.insert(name, Kind::Manifest);
+							if let Some(edges) = edges.as_deref_mut() {
+								edges.insert(
+									name,
+									chunks
+										.iter()
+										.chain(&segments)
+										.chain(&related)
+										.copied()
+										.collect(),
+								);
+							}
 							for segment in segments {
 								if !known(&segment, into) {
 									into.insert(segment, Kind::Segment);

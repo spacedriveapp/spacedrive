@@ -105,7 +105,7 @@ impl BackupReaders for DaemonReaders {
 			"no device list verifier is installed, so this device cannot verify backup roots",
 		)?;
 		let store = drives::store_for(context, &config.target).await?;
-		let lease = read_lease(store.clone()).await;
+		let lease = read_lease(store.clone()).await?;
 		let opened = drives::drive_for(store.clone(), &config)?;
 		let keys: Arc<dyn KeyringSource> = Arc::new(ProviderKeys(drives::key_provider()));
 		let deps = ReaderDeps {
@@ -130,26 +130,27 @@ impl BackupReaders for DaemonReaders {
 	}
 }
 
-/// A read lease, taken before the reader pins its root. Best effort: a
-/// reader that cannot write one still reads, and at worst finds a root past
-/// retention collected under it, which it reports as missing.
-async fn read_lease(store: Arc<dyn BackupStore>) -> Option<Arc<Lease>> {
-	match Lease::take(
-		store,
-		LeaseKind::Read,
-		LeaseTiming::default(),
-		Arc::new(SystemClock),
-	)
-	.await
-	{
+/// A read lease, taken and fenced before the reader pins its root, so a
+/// collector already deleting finishes first and later ones defer to it.
+/// Writing the lease is best effort: a reader that cannot write one still
+/// reads, and at worst finds a root past retention collected under it,
+/// which it reports as missing. A collector that keeps running past the
+/// wait fails the open.
+async fn read_lease(store: Arc<dyn BackupStore>) -> Result<Option<Arc<Lease>>, String> {
+	let timing = LeaseTiming {
+		wait_for_collector: std::time::Duration::from_secs(60),
+		..LeaseTiming::default()
+	};
+	match Lease::take(store, LeaseKind::Read, timing, Arc::new(SystemClock)).await {
 		Ok(Some(mut lease)) => {
+			lease.fence().await.map_err(|e| e.to_string())?;
 			lease.keep_renewed();
-			Some(Arc::new(lease))
+			Ok(Some(Arc::new(lease)))
 		}
-		Ok(None) => None,
+		Ok(None) => Ok(None),
 		Err(e) => {
 			tracing::warn!(error = %e, "could not take a read lease on the backup drive");
-			None
+			Ok(None)
 		}
 	}
 }

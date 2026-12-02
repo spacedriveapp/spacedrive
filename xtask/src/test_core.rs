@@ -328,6 +328,14 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"Backup daemon restore test",
 		&["--test", "backup_daemon_restore_test"],
 	),
+	// Garbage collection on the same server: retention, a live upload lease
+	// deferring collection, and a collector racing a stalled commit. Skips
+	// like the suite above.
+	acceptance(
+		"sd-core",
+		"Backup GC live test",
+		&["--test", "backup_gc_live_test"],
+	),
 	// Agents on a bucket source: track, grant a prefix, read, grep, and
 	// write with preconditions against the same server.
 	acceptance(

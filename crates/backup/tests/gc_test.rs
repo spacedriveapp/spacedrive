@@ -834,3 +834,59 @@ async fn a_lease_unrenewed_for_half_its_ttl_counts_as_lapsed() {
 		.unwrap();
 	assert!(left.is_empty());
 }
+
+/// A file version past retention but inside the grace window reuses old
+/// chunks under its file key. Those chunks stay with it.
+#[tokio::test]
+async fn a_young_manifest_keeps_the_old_chunks_it_reuses() {
+	let env = Env::new().await;
+	let mut up = env.uploader_on(env.store.clone()).await;
+	let a = pattern(3 << 20, 41);
+	env.write("f.bin", &a);
+	run(&mut up).await;
+	env.age(2 * DAY);
+	let mut grown = a.clone();
+	grown.extend_from_slice(b"appended a day later");
+	env.write("f.bin", &grown);
+	let reused = run(&mut up).await;
+	assert!(reused.counters.chunks_reused > 0, "{reused:?}");
+	let v3 = env.root_at(3).await;
+	let young = env.manifest(&v3, "f.bin").await.unwrap();
+	env.write("f.bin", b"replaced");
+	run(&mut up).await;
+
+	let report = env.gc(1).await;
+	assert!(
+		report.deleted > 0,
+		"the old manifest still goes: {report:?}"
+	);
+	assert!(env.exists(&young).await);
+	let back = read_file(env.store.as_ref(), &env.ring().await, drive_id(), &young)
+		.await
+		.unwrap();
+	assert_eq!(back, grown);
+}
+
+/// A failed manifest delete stops the run before any chunk goes, so the
+/// manifest that is left still reads whole.
+#[tokio::test]
+async fn a_failed_parent_delete_leaves_its_children() {
+	let env = Env::new().await;
+	history(&env).await;
+	let v2 = env.root_at(2).await;
+	let old = env.manifest(&v2, "a.bin").await.unwrap();
+	env.age(2 * DAY);
+	env.bucket.fault_matching(
+		Op::Delete,
+		&old.to_string(),
+		Fault::Fail(sd_backup::store::bucket::BucketError::Other(
+			"refused".into(),
+		)),
+	);
+	let failed = env.gc_on(env.store.clone(), &env.options(2)).await;
+	assert!(failed.is_err(), "{failed:?}");
+	let back = read_file(env.store.as_ref(), &env.ring().await, drive_id(), &old)
+		.await
+		.unwrap();
+	assert_eq!(back, pattern(300_000, 1));
+}
