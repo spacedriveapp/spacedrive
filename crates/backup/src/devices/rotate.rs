@@ -1,9 +1,19 @@
 //! # Drive key rotation
 //!
-//! Rotation adds epoch n + 1 to the keyring and wraps every epoch to each
-//! device that stays. A revoked device gets no wrap of the new epoch, so
-//! objects written after rotation are unreadable to it. Files are re-keyed
-//! when they are next written; nothing is re-encrypted in place.
+//! Rotation adds epoch n + 1 to the keyring and wraps it to every device the
+//! current version lists. A revoked device is no longer listed, so it gets
+//! no wrap of the new epoch and objects written after rotation are
+//! unreadable to it. Files are re-keyed when they are next written; nothing
+//! is re-encrypted in place.
+//!
+//! Two devices can start a rotation to the same epoch at once. Wrapped key
+//! slots are create-only, and every rotation writes the new epoch's slots in
+//! device id order over the same set, the whole listed set, so two
+//! rotations built on one version contend for the same first slot. The
+//! device that creates it goes on; the other finds the slot taken before it
+//! has written anything and stores nothing. Rotating a listed device out is
+//! refused because it would break that shared order; revoking it first does
+//! the same job.
 //!
 //! Rotation is never gated, because revocation depends on it. It writes the
 //! wraps before it stores the new keyring locally, so no root can name the
@@ -14,21 +24,27 @@
 
 use bytes::Bytes;
 
-use sd_backup_format::canonical::canonicalize;
+use sd_backup_format::canonical::{canonicalize, parse};
 use sd_backup_format::entropy::{random, OsEntropy};
 use sd_backup_format::ids::{DeviceId, Epoch};
 use sd_backup_format::keys::{DriveKey, Keyring};
-use sd_backup_format::model::DeviceEntry;
+use sd_backup_format::model::{DeviceEntry, WrappedKey};
 use sd_backup_format::wrap::{wrap_drive_key, WrapBinding};
 
 use super::registry::Devices;
 use super::{DeviceError, Result};
 use crate::keys::DeviceKeys;
+use crate::store::SlotWrite;
 
 impl Devices {
-	/// Rotates the drive key to a new epoch and wraps the whole keyring to
-	/// this device and every device in `keep`, each of which must be listed
-	/// in the current version.
+	/// Rotates the drive key to a new epoch and wraps it to every device the
+	/// current version lists. `keep` names the devices besides this one that
+	/// keep access, and must name every one of them: a listed device left
+	/// out is refused with [`DeviceError::NotKept`].
+	///
+	/// Losing a race to another rotation is [`DeviceError::RotationConflict`]
+	/// and leaves this device's keyring as it was; import the winner's epoch
+	/// with `import_keys`.
 	pub async fn rotate(&self, keep: &[DeviceId]) -> Result<Epoch> {
 		self.refuse_hosted_wraps()?;
 		let mut keyring = self.keyring().await?;
@@ -41,13 +57,9 @@ impl Devices {
 		if current.device(&self.device) != Some(&Self::own_entry(&keys, &self.device)) {
 			return Err(DeviceError::NotListed);
 		}
-		let mut recipients: Vec<DeviceEntry> = vec![Self::own_entry(&keys, &self.device)];
 		for id in keep {
-			let e = current
-				.device(id)
-				.ok_or_else(|| DeviceError::UnknownDevice(id.clone()))?;
-			if !recipients.iter().any(|r| r.device_id == e.device_id) {
-				recipients.push(e.clone());
+			if current.device(id).is_none() {
+				return Err(DeviceError::UnknownDevice(id.clone()));
 			}
 		}
 		let (top, _) = keyring
@@ -68,18 +80,42 @@ impl Devices {
 		{
 			return Err(DeviceError::RotationPending(epoch));
 		}
-		keyring.insert(epoch, DriveKey::from_bytes(random(&mut OsEntropy)));
-		let mut written = Vec::new();
-		for r in &recipients {
-			written.extend(self.wrap_all(&keyring, &keys, r).await?);
+		let mut recipients: Vec<DeviceEntry> = current.devices.clone();
+		recipients.sort_by(|a, b| a.device_id.cmp(&b.device_id));
+		if let Some(left) = recipients
+			.iter()
+			.find(|r| r.device_id != self.device && !keep.contains(&r.device_id))
+		{
+			return Err(DeviceError::NotKept(left.device_id.clone()));
 		}
-		// Wrap slots are overwritten in place, so two rotations that raced
-		// show up as slots holding the other writer's bytes. The loser keeps
-		// nothing locally and never writes under the new epoch.
-		for (id, e, bytes) in &written {
-			let now = self.store.get_wrapped_key(self.incarnation, id, *e).await?;
-			if now.as_ref() != Some(bytes) {
+
+		let key = DriveKey::from_bytes(random(&mut OsEntropy));
+		for (i, r) in recipients.iter().enumerate() {
+			let bytes = self.seal_wrap(&keys, r, epoch, &key)?;
+			let wrote = self
+				.store
+				.create_wrapped_key(self.incarnation, &r.device_id, epoch, bytes.clone())
+				.await?;
+			if !wrote.holds(&bytes) {
+				if i > 0 {
+					tracing::warn!(
+						epoch = epoch.0,
+						written = i,
+						"a rotation lost a wrapped key slot after it had written others"
+					);
+				}
 				return Err(DeviceError::RotationConflict(epoch));
+			}
+		}
+		keyring.insert(epoch, key);
+		// Older epochs normally have slots already; this fills any a store
+		// lost. A taken slot holds a wrap someone made earlier and is left.
+		for r in &recipients {
+			for (e, k) in keyring.epochs().filter(|(e, _)| *e != epoch) {
+				let bytes = self.seal_wrap(&keys, r, e, k)?;
+				self.store
+					.create_wrapped_key(self.incarnation, &r.device_id, e, bytes)
+					.await?;
 			}
 		}
 		self.keys
@@ -94,33 +130,54 @@ impl Devices {
 	}
 
 	/// Wraps every epoch of `keyring` to `recipient` and stores the wraps.
+	/// A slot already holding this device's own wrap, from an earlier
+	/// attempt of the same change, counts as written. One holding another
+	/// device's wrap is [`DeviceError::WrapTaken`].
 	pub(super) async fn wrap_all(
 		&self,
 		keyring: &Keyring,
 		keys: &DeviceKeys,
 		recipient: &DeviceEntry,
-	) -> Result<Vec<(DeviceId, Epoch, Bytes)>> {
-		let mut written = Vec::new();
+	) -> Result<()> {
 		for (epoch, key) in keyring.epochs() {
-			let wrapped = wrap_drive_key(
-				WrapBinding {
-					drive: &self.drive,
-					incarnation: self.incarnation,
-					epoch,
-					recipient: &recipient.device_id,
-				},
-				key,
-				&recipient.wrapping_public_key,
-				&self.device,
-				&keys.signing,
-				&mut OsEntropy,
-			)?;
-			let bytes = Bytes::from(canonicalize(&wrapped)?.into_bytes());
-			self.store
-				.put_wrapped_key(self.incarnation, &recipient.device_id, epoch, bytes.clone())
-				.await?;
-			written.push((recipient.device_id.clone(), epoch, bytes));
+			let bytes = self.seal_wrap(keys, recipient, epoch, key)?;
+			match self
+				.store
+				.create_wrapped_key(self.incarnation, &recipient.device_id, epoch, bytes)
+				.await?
+			{
+				SlotWrite::Created => {}
+				SlotWrite::Taken(held) => {
+					let held: WrappedKey = parse(&held)?;
+					if held.wrapped_by_device_id != self.device {
+						return Err(DeviceError::WrapTaken(recipient.device_id.clone(), epoch));
+					}
+				}
+			}
 		}
-		Ok(written)
+		Ok(())
+	}
+
+	fn seal_wrap(
+		&self,
+		keys: &DeviceKeys,
+		recipient: &DeviceEntry,
+		epoch: Epoch,
+		key: &DriveKey,
+	) -> Result<Bytes> {
+		let wrapped = wrap_drive_key(
+			WrapBinding {
+				drive: &self.drive,
+				incarnation: self.incarnation,
+				epoch,
+				recipient: &recipient.device_id,
+			},
+			key,
+			&recipient.wrapping_public_key,
+			&self.device,
+			&keys.signing,
+			&mut OsEntropy,
+		)?;
+		Ok(Bytes::from(canonicalize(&wrapped)?.into_bytes()))
 	}
 }

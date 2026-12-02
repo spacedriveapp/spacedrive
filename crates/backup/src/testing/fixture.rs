@@ -35,7 +35,7 @@ use sd_backup_format::{
 };
 
 use crate::restore::{system_time, timestamp_of, StoreHandle};
-use crate::store::{CommitContext, CommitOutcome, Head, HeadTag};
+use crate::store::{CommitContext, CommitOutcome, Head, HeadTag, SlotWrite};
 
 /// A device with public test keys derived from its label.
 #[derive(Clone)]
@@ -270,10 +270,12 @@ impl DriveFixture {
 		)
 		.expect("wrap");
 		let json = canonicalize(&wrapped).expect("canonical").into_bytes();
-		self.store
-			.put_wrapped_key(self.incarnation, &to.id, epoch, Bytes::from(json))
+		let wrote = self
+			.store
+			.create_wrapped_key(self.incarnation, &to.id, epoch, Bytes::from(json))
 			.await
-			.expect("put wrapped key");
+			.expect("create wrapped key");
+		assert_eq!(wrote, SlotWrite::Created, "wrapped key slot already taken");
 	}
 
 	/// Adds drive key epoch n+1 and wraps it to `keep` only.

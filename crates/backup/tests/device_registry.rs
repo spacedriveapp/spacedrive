@@ -18,7 +18,7 @@ use sd_backup::store::bucket::{BucketError, BucketStore, ObjectBucket, PutCondit
 use sd_backup::store::memory::MemBucket;
 use sd_backup::store::{
 	BackupStore, CommitContext, CommitOutcome, Head, HeadRead, HeadTag, ObjectMeta,
-	Result as StoreResult, StoreInfo, StoreKind,
+	Result as StoreResult, SlotWrite, StoreInfo, StoreKind,
 };
 use sd_backup::testing::{Fault, FaultBucket, Op};
 use sd_backup_format::canonical::canonicalize;
@@ -533,7 +533,7 @@ async fn joiner_refuses_keys_from_anyone_but_the_confirmed_approver() {
 	)
 	.unwrap();
 	w.store
-		.put_wrapped_key(
+		.create_wrapped_key(
 			Incarnation(1),
 			&b.id,
 			Epoch(1),
@@ -619,7 +619,7 @@ async fn import_refuses_an_epoch_vouched_for_only_by_itself() {
 	)
 	.unwrap();
 	w.store
-		.put_wrapped_key(
+		.create_wrapped_key(
 			Incarnation(1),
 			&b.id,
 			Epoch(2),
@@ -629,6 +629,159 @@ async fn import_refuses_an_epoch_vouched_for_only_by_itself() {
 		.unwrap();
 	assert!(fresh_b.import_keys().await.is_err());
 	assert!(keyring(&b).await.get(Epoch(2)).is_err());
+}
+
+/// A bucket that holds the first wrapped key write of epoch 2 until the test
+/// lets it through, so two rotations interleave the same way every run.
+struct Gated<B> {
+	inner: B,
+	armed: std::sync::atomic::AtomicBool,
+	reached: tokio::sync::Notify,
+	release: tokio::sync::Notify,
+}
+
+impl<B> Gated<B> {
+	fn new(inner: B) -> Self {
+		Gated {
+			inner,
+			armed: std::sync::atomic::AtomicBool::new(true),
+			reached: tokio::sync::Notify::new(),
+			release: tokio::sync::Notify::new(),
+		}
+	}
+}
+
+#[async_trait::async_trait]
+impl<B: ObjectBucket> ObjectBucket for Gated<B> {
+	async fn put(
+		&self,
+		key: &str,
+		bytes: Bytes,
+		condition: PutCondition,
+	) -> Result<String, BucketError> {
+		if key.contains("/keys/1/")
+			&& key.ends_with("/2")
+			&& self.armed.swap(false, std::sync::atomic::Ordering::SeqCst)
+		{
+			self.reached.notify_one();
+			self.release.notified().await;
+		}
+		self.inner.put(key, bytes, condition).await
+	}
+	async fn get(
+		&self,
+		key: &str,
+		range: Option<std::ops::Range<u64>>,
+	) -> Result<Bytes, BucketError> {
+		self.inner.get(key, range).await
+	}
+	async fn etag(&self, key: &str) -> Result<Option<String>, BucketError> {
+		self.inner.etag(key).await
+	}
+	async fn delete(&self, key: &str) -> Result<(), BucketError> {
+		self.inner.delete(key).await
+	}
+	fn list(
+		&self,
+		prefix: &str,
+	) -> futures::stream::BoxStream<'_, Result<sd_backup::store::bucket::BucketEntry, BucketError>>
+	{
+		self.inner.list(prefix)
+	}
+	fn conditional_writes(&self) -> bool {
+		self.inner.conditional_writes()
+	}
+}
+
+fn wrapped_by(bytes: &[u8]) -> DeviceId {
+	sd_backup_format::canonical::parse::<sd_backup_format::model::WrappedKey>(bytes)
+		.unwrap()
+		.wrapped_by_device_id
+}
+
+/// Two devices rotate from the same version at once. B has checked that no
+/// epoch 2 exists yet and is held before its first wrap while A finishes.
+/// The slots are create-only and both rotations write them in the same
+/// order, so B finds the first one taken, writes nothing and keeps its
+/// keyring. A replaced-in-place slot with a read-back would have let both
+/// rotations succeed with different epoch 2 keys.
+#[tokio::test]
+async fn two_rotations_at_once_leave_one_epoch_key() {
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	let c = w.node("c");
+	w.attach(&a, &b).await;
+	w.attach(&a, &c).await;
+
+	let gated = Arc::new(Gated::new(w.bucket.clone()));
+	let racing = Devices::new(
+		Arc::new(BucketStore::new(gated.clone(), PREFIX)),
+		b.keys.clone(),
+		drive_id(),
+		Incarnation(1),
+		b.id.clone(),
+	);
+	let keep = vec![a.id.clone(), c.id.clone()];
+	let race = tokio::spawn(async move { racing.rotate(&keep).await });
+	gated.reached.notified().await;
+
+	let epoch = a
+		.devices
+		.rotate(&[b.id.clone(), c.id.clone()])
+		.await
+		.unwrap();
+	assert_eq!(epoch, Epoch(2));
+	gated.release.notify_one();
+	assert!(matches!(
+		race.await.unwrap(),
+		Err(DeviceError::RotationConflict(Epoch(2)))
+	));
+	assert!(keyring(&b).await.get(Epoch(2)).is_err());
+
+	for id in [&a.id, &b.id, &c.id] {
+		let slot = w
+			.store
+			.get_wrapped_key(Incarnation(1), id, Epoch(2))
+			.await
+			.unwrap()
+			.unwrap();
+		assert_eq!(wrapped_by(&slot), a.id, "{id}");
+	}
+	let winner = keyring(&a).await.get(Epoch(2)).unwrap().expose().to_owned();
+	for n in [&b, &c] {
+		assert_eq!(n.devices.import_keys().await.unwrap(), 1);
+		assert_eq!(
+			keyring(n).await.get(Epoch(2)).unwrap().expose(),
+			&winner,
+			"{}",
+			n.id
+		);
+	}
+}
+
+/// A rotation wraps the new epoch to every listed device, so two rotations
+/// from one version always contend for the same first slot. Leaving a listed
+/// device out is refused; revoking it is how it loses access.
+#[tokio::test]
+async fn rotation_must_keep_every_listed_device() {
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	let c = w.node("c");
+	w.attach(&a, &b).await;
+	w.attach(&a, &c).await;
+	assert!(matches!(
+		a.devices.rotate(std::slice::from_ref(&b.id)).await,
+		Err(DeviceError::NotKept(id)) if id == c.id
+	));
+	assert!(w
+		.store
+		.get_wrapped_key(Incarnation(1), &a.id, Epoch(2))
+		.await
+		.unwrap()
+		.is_none());
+	assert!(keyring(&a).await.get(Epoch(2)).is_err());
 }
 
 /// The honest case next to it: A rotates and then commits a version sealed
@@ -719,15 +872,15 @@ impl BackupStore for Hosted {
 	) -> StoreResult<CommitOutcome> {
 		self.0.commit_head(head, bytes, expected, ctx).await
 	}
-	async fn put_wrapped_key(
+	async fn create_wrapped_key(
 		&self,
 		incarnation: Incarnation,
 		device: &DeviceId,
 		epoch: Epoch,
 		bytes: Bytes,
-	) -> StoreResult<()> {
+	) -> StoreResult<SlotWrite> {
 		self.0
-			.put_wrapped_key(incarnation, device, epoch, bytes)
+			.create_wrapped_key(incarnation, device, epoch, bytes)
 			.await
 	}
 	async fn get_wrapped_key(

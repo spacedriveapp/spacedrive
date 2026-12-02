@@ -27,8 +27,8 @@ use reqwest::Method;
 
 use sd_backup::keys::{DeviceKeys, KeyError, KeyProvider};
 use sd_backup::store::{
-	BackupStore, CommitContext, CommitOutcome, Head, HeadRead, HeadTag, ObjectMeta, StoreError,
-	StoreInfo, StoreKind, SPEC_VERSION,
+	BackupStore, CommitContext, CommitOutcome, Head, HeadRead, HeadTag, ObjectMeta, SlotWrite,
+	StoreError, StoreInfo, StoreKind, SPEC_VERSION,
 };
 use sd_backup_format::{
 	b64,
@@ -251,13 +251,13 @@ impl BackupStore for CloudStore {
 		}
 	}
 
-	async fn put_wrapped_key(
+	async fn create_wrapped_key(
 		&self,
 		_incarnation: Incarnation,
 		_device: &DeviceId,
 		_epoch: Epoch,
 		_bytes: Bytes,
-	) -> Result<(), StoreError> {
+	) -> Result<SlotWrite, StoreError> {
 		unsupported("single wrapped-key writes")
 	}
 

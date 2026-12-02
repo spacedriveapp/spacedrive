@@ -25,7 +25,9 @@ use sd_backup_format::{
 	entropy::{random, OsEntropy},
 	ids::{DeviceId, DriveId, Epoch, Incarnation, ObjectName, Timestamp, Version},
 	keys::{derive, DriveKey, Keyring},
-	model::{DeviceEntry, DeviceList, DeviceListKind, DirectoryNode, RootKind, RootRecord},
+	model::{
+		DeviceEntry, DeviceList, DeviceListKind, DirectoryNode, RootKind, RootRecord, WrappedKey,
+	},
 	object::{name_of, open_index, seal_index, IndexAad, DEFAULT_DECOMPRESSION_CAP},
 	sign::sign_device_list,
 	wrap::{wrap_drive_key, wrapping_public_key, WrapBinding},
@@ -37,7 +39,7 @@ use crate::{
 	devices::{chain::root_accepted, DeviceError, Devices},
 	error::{BackupError, Result},
 	keys::{DeviceKeys, KeyProvider},
-	store::{BackupStore, CommitContext, CommitOutcome, Head, HeadTag},
+	store::{BackupStore, CommitContext, CommitOutcome, Head, HeadTag, SlotWrite},
 };
 
 /// The client version this engine writes into roots, and the highest
@@ -318,14 +320,20 @@ impl Drive {
 				&device_keys.signing,
 				&mut OsEntropy,
 			)?;
-			self.store
-				.put_wrapped_key(
-					self.incarnation,
-					&self.device,
-					epoch,
-					Bytes::from(canonicalize(&wrapped)?.into_bytes()),
-				)
-				.await?;
+			let bytes = Bytes::from(canonicalize(&wrapped)?.into_bytes());
+			// A slot an earlier attempt of this create filled holds this
+			// device's wrap of the same keyring and is kept. Anyone else's
+			// wrap means the incarnation is not this device's to create.
+			if let SlotWrite::Taken(held) = self
+				.store
+				.create_wrapped_key(self.incarnation, &self.device, epoch, bytes)
+				.await?
+			{
+				let held: WrappedKey = parse(&held)?;
+				if held.wrapped_by_device_id != self.device {
+					return Err(BackupError::DriveExists);
+				}
+			}
 		}
 		Ok(())
 	}

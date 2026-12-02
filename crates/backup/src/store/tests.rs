@@ -13,7 +13,9 @@ use sd_backup_format::object::name_of;
 
 use super::bucket::{BucketEntry, BucketError, BucketStore, ObjectBucket, PutCondition};
 use super::memory::{Clock, ManualClock, MemBucket};
-use super::{BackupStore, CommitContext, CommitOutcome, Head, HeadTag, ProbeStep, StoreError};
+use super::{
+	BackupStore, CommitContext, CommitOutcome, Head, HeadTag, ProbeStep, SlotWrite, StoreError,
+};
 
 const PREFIX: &str = "drives/test";
 
@@ -437,11 +439,49 @@ async fn list_objects_without_ages_is_refused() {
 }
 
 #[tokio::test]
+async fn a_wrapped_key_slot_is_written_once() {
+	let store = store();
+	let device = DeviceId::new("device-a").unwrap();
+	let first = Bytes::from_static(b"first");
+	assert_eq!(
+		store
+			.create_wrapped_key(Incarnation(1), &device, Epoch(2), first.clone())
+			.await
+			.unwrap(),
+		SlotWrite::Created
+	);
+	let second = store
+		.create_wrapped_key(
+			Incarnation(1),
+			&device,
+			Epoch(2),
+			Bytes::from_static(b"second"),
+		)
+		.await
+		.unwrap();
+	assert_eq!(second, SlotWrite::Taken(first.clone()));
+	assert!(!second.holds(b"second"));
+	// A retry of the write that landed is recognised as that write.
+	assert!(store
+		.create_wrapped_key(Incarnation(1), &device, Epoch(2), first.clone())
+		.await
+		.unwrap()
+		.holds(&first));
+	assert_eq!(
+		store
+			.get_wrapped_key(Incarnation(1), &device, Epoch(2))
+			.await
+			.unwrap(),
+		Some(first)
+	);
+}
+
+#[tokio::test]
 async fn keys_and_recovery_are_scoped_by_incarnation() {
 	let store = store();
 	let device = DeviceId::new("device-a").unwrap();
 	store
-		.put_wrapped_key(
+		.create_wrapped_key(
 			Incarnation(1),
 			&device,
 			Epoch(1),
@@ -450,7 +490,7 @@ async fn keys_and_recovery_are_scoped_by_incarnation() {
 		.await
 		.unwrap();
 	store
-		.put_wrapped_key(
+		.create_wrapped_key(
 			Incarnation(2),
 			&device,
 			Epoch(1),
