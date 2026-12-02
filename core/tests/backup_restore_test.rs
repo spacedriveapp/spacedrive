@@ -61,7 +61,11 @@ impl BackupReaders for Drives {
 		let reader = open_reader(&deps, &cx, at)
 			.await
 			.map_err(|e| e.to_string())?;
-		Ok(Some(OpenedBackup { deps, reader }))
+		Ok(Some(OpenedBackup {
+			deps,
+			reader,
+			lease: None,
+		}))
 	}
 }
 

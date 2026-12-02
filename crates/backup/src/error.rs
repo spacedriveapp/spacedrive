@@ -59,6 +59,15 @@ pub enum BackupError {
 	#[error("reading the space: {0}")]
 	Source(String),
 
+	#[error("garbage collection is running on this drive; try again once it finishes")]
+	CollectorRunning,
+
+	#[error("this device's lease on the drive lapsed before the commit")]
+	LeaseLapsed,
+
+	#[error("garbage collection refused: {0}")]
+	GcRefused(String),
+
 	#[error("io: {0}")]
 	Io(#[from] std::io::Error),
 }

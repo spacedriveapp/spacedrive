@@ -53,6 +53,9 @@ jobs:
       - name: Race the live store
         run: cargo test --locked -p sd-core --test backup_bucket_test -- --nocapture
 
+      - name: Garbage collection races on the live server
+        run: cargo test --locked -p sd-core --test backup_gc_live_test -- --nocapture
+
       - name: Report iterations
         if: always()
         run: echo "Each race ran $SD_BACKUP_RACE_ITERATIONS rounds against ${{ matrix.server }}." >> "$GITHUB_STEP_SUMMARY"

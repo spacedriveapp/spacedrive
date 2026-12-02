@@ -161,10 +161,10 @@ jobs:
         run: cargo test --locked -p sd-backup
 
       - name: Build the live suites
-        run: cargo test --locked -p sd-core --test backup_bucket_test --test backup_upload_test --test backup_devices_test --test bucket_conditional_writes_test --test backup_restore_live_test --test backup_daemon_restore_test --no-run
+        run: cargo test --locked -p sd-core --test backup_bucket_test --test backup_upload_test --test backup_devices_test --test bucket_conditional_writes_test --test backup_restore_live_test --test backup_daemon_restore_test --test backup_gc_live_test --no-run
 
       - name: Run the live suites
-        run: cargo test --locked -p sd-core --test backup_bucket_test --test backup_upload_test --test backup_devices_test --test bucket_conditional_writes_test --test backup_restore_live_test --test backup_daemon_restore_test -- --test-threads=1 --nocapture
+        run: cargo test --locked -p sd-core --test backup_bucket_test --test backup_upload_test --test backup_devices_test --test bucket_conditional_writes_test --test backup_restore_live_test --test backup_daemon_restore_test --test backup_gc_live_test -- --test-threads=1 --nocapture
 
       - name: Run the live backup suite twice at once
         run: |
