@@ -25,7 +25,8 @@ use tracing::warn;
 use uuid::Uuid;
 
 use sd_backup::devices::{
-	fork::RepairOutcome, AttachInbox, BucketAttachInbox, DeviceError, Devices, Fingerprint,
+	fork::RepairOutcome, AttachInbox, BucketAttachInbox, ChainMembership, DeviceError, Devices,
+	Fingerprint,
 };
 use sd_backup::upload::source::default_excludes;
 use sd_backup_format::ids::{DeviceId, Incarnation};
@@ -117,6 +118,14 @@ async fn open(library: &Library, context: &CoreContext, space_id: Uuid) -> Resul
 		incarnation: Incarnation(open.config.incarnation),
 		inbox,
 	})
+}
+
+/// Installs the device list chain as the verifier every backup read and
+/// restore checks root authors against.
+pub fn install_device_list_verifier() {
+	super::restore::set_device_list_verifier(Arc::new(|store, keys| {
+		Arc::new(ChainMembership::new(store, keys))
+	}));
 }
 
 /// Brings this device's keyring up to every epoch the drive published for

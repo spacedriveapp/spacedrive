@@ -818,3 +818,40 @@ async fn list_device_lists_without_wraps_and_keeps_the_self_check() {
 		Err(DeviceError::Removed(_))
 	));
 }
+
+/// The reader's verifier answers from the same chain the writer keeps: the
+/// signers a cited version lists, and the removal window a later revoke set.
+#[tokio::test]
+async fn chain_membership_reports_signers_and_removal_windows() {
+	use sd_backup::devices::ChainMembership;
+	use sd_backup::restore::{MembershipSource, ProviderKeys};
+
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	let c = w.node("c");
+	w.attach(&a, &b).await;
+	w.attach(&a, &c).await;
+	let v3 = a.devices.refresh().await.unwrap().current().unwrap();
+
+	let reader = ChainMembership::new(w.store.clone(), Arc::new(ProviderKeys(b.keys.clone())));
+	let m = reader
+		.membership(&drive_id(), Incarnation(1), Version(3), &v3)
+		.await
+		.unwrap();
+	let signers: Vec<&str> = m.signers.keys().map(|d| d.as_str()).collect();
+	assert_eq!(signers, vec!["a", "b", "c"]);
+	assert!(m.removals.is_empty() && !m.forked);
+	assert!(reader
+		.membership(&drive_id(), Incarnation(1), Version(2), &v3)
+		.await
+		.is_err());
+
+	a.devices.revoke_device(&c.id, None).await.unwrap();
+	let m = reader
+		.membership(&drive_id(), Incarnation(1), Version(3), &v3)
+		.await
+		.unwrap();
+	assert_eq!(m.removals.get(&c.id), Some(&Version(1)));
+	assert_eq!(m.removals.len(), 1);
+}

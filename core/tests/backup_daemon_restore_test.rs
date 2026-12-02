@@ -15,7 +15,6 @@ use std::sync::Arc;
 
 use helpers::*;
 use sd_backup::keys::MemKeyProvider;
-use sd_backup::testing::chain::LinearChain;
 use sd_backup_format::ids::DeviceId;
 use sd_core::{
 	config::AppConfig,
@@ -31,7 +30,7 @@ use sd_core::{
 		},
 	},
 	ops::{
-		backup::{drives, restore::set_device_list_verifier},
+		backup::{devices, drives},
 		spaces::{SpaceCreateAction, SpaceCreateInput},
 	},
 	volume::CloudBackend,
@@ -212,9 +211,7 @@ async fn a_space_backs_up_and_restores_through_the_daemon() -> anyhow::Result<()
 		.await
 		.expect_err("reads need a device list verifier");
 	assert!(refused.contains("device list verifier"), "{refused}");
-	set_device_list_verifier(Arc::new(|store, keys| {
-		Arc::new(LinearChain { store, keys })
-	}));
+	devices::install_device_list_verifier();
 
 	let listed = rpc
 		.query("backup.read.list", json!({ "space_id": space.id }))

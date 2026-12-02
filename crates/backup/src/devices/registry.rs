@@ -208,6 +208,33 @@ impl Devices {
 			.insert_root(name, root);
 	}
 
+	/// Fetches one object a caller names, such as a device list version a
+	/// root cites, so the next refresh judges it. A missing object or one
+	/// whose body does not hash to its name is skipped.
+	pub async fn fetch_named(&self, name: ObjectName) -> Result<()> {
+		if self
+			.state
+			.lock()
+			.expect("device state")
+			.raw
+			.contains_key(&name)
+		{
+			return Ok(());
+		}
+		match self.store.get_object(&name, None).await {
+			Ok(bytes) if name_of(&bytes) == name => {
+				self.state
+					.lock()
+					.expect("device state")
+					.raw
+					.insert(name, bytes);
+				Ok(())
+			}
+			Ok(_) | Err(StoreError::NotFound) => Ok(()),
+			Err(e) => Err(e.into()),
+		}
+	}
+
 	/// Reads the head and fetches everything the held versions and roots
 	/// name, then judges it all with this device's keyring.
 	pub async fn refresh(&self) -> Result<ListView> {
