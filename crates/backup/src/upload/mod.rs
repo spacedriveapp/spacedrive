@@ -488,22 +488,37 @@ impl Uploader {
 					expanded.insert(path.clone(), stat);
 				}
 				None => {
-					// A directory delete becomes one guarded delete per entry
-					// below it, so a file another writer added or changed
-					// there meanwhile survives a rebase.
+					// A delete is based on the version this device last backed
+					// up, like an edit, so a version another writer committed
+					// since survives the rebase. A directory delete covers only
+					// the files this device knew under it, whatever the head
+					// it planned against already holds.
 					match base.get(nodes, &path).await? {
 						Some(DirEntry::Directory { .. }) => {
 							for (leaf, entry) in base.leaves(nodes, &path).await? {
+								let base_version = match &entry {
+									DirEntry::File { .. } => match self.state.file(&leaf).await? {
+										Some(row) => Some(row.file_version_id),
+										None => continue,
+									},
+									_ => None,
+								};
 								plan.ops.push(Op::Delete {
 									path: leaf,
-									base: version_of(Some(&entry)),
+									base: base_version,
 								});
 							}
 						}
-						Some(entry) => plan.ops.push(Op::Delete {
-							path: path.clone(),
-							base: version_of(Some(&entry)),
-						}),
+						Some(entry) => {
+							let base_version = match self.state.file(&path).await? {
+								Some(row) => Some(row.file_version_id),
+								None => version_of(Some(&entry)),
+							};
+							plan.ops.push(Op::Delete {
+								path: path.clone(),
+								base: base_version,
+							});
+						}
 						None => {}
 					}
 					plan.gone.push(path.clone());

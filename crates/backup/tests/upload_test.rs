@@ -740,8 +740,9 @@ async fn an_edit_after_an_identical_content_merge_is_not_a_conflict() {
 	assert_eq!(back.files["shared.txt"], b"a later edit");
 }
 
-#[tokio::test]
-async fn a_directory_delete_keeps_a_file_added_there_concurrently() {
+/// One writer adds `d/new.txt` while another, which never saw it, deletes
+/// `d`. Whichever commits first, the new file survives.
+async fn directory_delete_against_a_concurrent_add(delete_first: bool) {
 	let mut env = Env::new();
 	env.create().await;
 	let r1 = env.dir();
@@ -760,11 +761,52 @@ async fn a_directory_delete_keeps_a_file_added_there_concurrently() {
 	s1.record(ChangeOp::Create, "d/new.txt", None);
 	std::fs::remove_dir_all(r2.join("d")).unwrap();
 	s2.record(ChangeOp::Delete, "d", None);
-	let (a, b) = tokio::join!(u1.run(RunMode::Incremental), u2.run(RunMode::Incremental));
-	assert!(a.unwrap().committed && b.unwrap().committed);
+	if delete_first {
+		assert!(run(&mut u2, RunMode::Incremental).await.committed);
+		assert!(run(&mut u1, RunMode::Incremental).await.committed);
+	} else {
+		assert!(run(&mut u1, RunMode::Incremental).await.committed);
+		assert!(run(&mut u2, RunMode::Incremental).await.committed);
+	}
 	let back = read_back(env.store.as_ref(), &env.ring().await, 3).await;
 	assert_eq!(back.files["d/new.txt"], b"new");
 	assert!(!back.files.contains_key("d/a.txt"));
+}
+
+#[tokio::test]
+async fn a_stale_delete_keeps_an_edit_committed_before_it() {
+	let mut env = Env::new();
+	env.create().await;
+	let r1 = env.dir();
+	let r2 = env.dir();
+	for r in [&r1, &r2] {
+		write(r, "shared.txt", b"base");
+	}
+	let s1 = LogSource::new(&r1);
+	let s2 = LogSource::new(&r2);
+	let mut u1 = env.uploader("studio", s1.clone()).await;
+	let mut u2 = env.uploader("studio", s2.clone()).await;
+	run(&mut u1, RunMode::Incremental).await;
+	run(&mut u2, RunMode::Incremental).await;
+
+	write(&r1, "shared.txt", b"edited");
+	s1.record(ChangeOp::Modify, "shared.txt", None);
+	assert!(run(&mut u1, RunMode::Incremental).await.committed);
+	std::fs::remove_file(r2.join("shared.txt")).unwrap();
+	s2.record(ChangeOp::Delete, "shared.txt", None);
+	run(&mut u2, RunMode::Incremental).await;
+	let back = read_back(env.store.as_ref(), &env.ring().await, 3).await;
+	assert_eq!(back.files["shared.txt"], b"edited");
+}
+
+#[tokio::test]
+async fn a_directory_delete_keeps_a_file_added_there_before_it() {
+	directory_delete_against_a_concurrent_add(false).await;
+}
+
+#[tokio::test]
+async fn a_directory_delete_keeps_a_file_added_there_after_it() {
+	directory_delete_against_a_concurrent_add(true).await;
 }
 
 #[tokio::test]
