@@ -1416,6 +1416,76 @@ async fn a_revoke_interrupted_between_its_commits_finishes_on_rerun() {
 	}
 }
 
+/// Commits `record`, re-signed by the studio, over the root head.
+async fn studio_root(env: &Env, mut record: sd_backup_format::model::RootRecord) {
+	record.created_at = sd_backup::drive::now();
+	record.author_device_id = device("studio");
+	record.signature = None;
+	let tag = env.store.read_head(Head::Root).await.unwrap().unwrap().tag;
+	let (outcome, _, _) = sd_backup::commit::commit_root(
+		env.store.as_ref(),
+		&env.ring().await,
+		&MemKeyProvider::test_device_keys("studio").signing,
+		record,
+		Some(tag),
+		CommitContext::default(),
+		&mut OsEntropy,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(outcome, CommitOutcome::Committed { .. }));
+}
+
+/// Between a revoke's two commits the studio, which still has bucket
+/// credentials, writes the root head: a swap of the root the removal was
+/// based on, or a root above the basis that cites the removal. Neither is a
+/// citation the rerun may accept or build on, so it refuses and signs
+/// nothing.
+#[tokio::test]
+async fn a_revoke_rerun_refuses_a_root_the_removed_device_wrote() {
+	for swap_basis in [true, false] {
+		let env = Env::new();
+		let (_, r1) = three_listed(&env).await;
+		env.bucket.inner().fault_matching(
+			BucketOp::Put,
+			"head/root",
+			Fault::Fail(sd_backup::store::bucket::BucketError::Other(
+				"connection reset".into(),
+			)),
+		);
+		assert!(devices_on(&env, env.store.clone(), "laptop")
+			.revoke_device(&device("studio"), None)
+			.await
+			.is_err());
+		env.bucket.inner().clear_faults();
+		let removal = head_name(&env, Head::DeviceList).await;
+		assert_eq!(head_name(&env, Head::Root).await, r1);
+
+		let mut record = head_root(&env).await;
+		if !swap_basis {
+			record.version = Version(2);
+			record.parent_version = Some(Version(1));
+			record.prior_root_hash = Some(r1);
+			record.device_list_version = Version(3);
+			record.device_list_hash = removal;
+		}
+		studio_root(&env, record).await;
+		let planted = head_name(&env, Head::Root).await;
+
+		let roots = env.bucket.puts_to("head/root").len();
+		let err = devices_on(&env, env.store.clone(), "laptop")
+			.revoke_device(&device("studio"), None)
+			.await
+			.unwrap_err();
+		assert!(
+			matches!(err, sd_backup::devices::DeviceError::RootNeedsRepair),
+			"{swap_basis}: {err}"
+		);
+		assert_eq!(env.bucket.puts_to("head/root").len(), roots);
+		assert_eq!(head_name(&env, Head::Root).await, planted);
+	}
+}
+
 /// A bucket that holds the first put to a key containing `key` until the
 /// test lets it through.
 struct HoldFirst<B> {

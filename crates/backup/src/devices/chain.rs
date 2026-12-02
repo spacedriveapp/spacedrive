@@ -1076,6 +1076,31 @@ pub fn root_accepted(chain: &Chain, fs: &ForkState, root: &ObjectName) -> Option
 	}
 }
 
+/// Whether `root` sits at the root position a verified removal of its author
+/// was based on, under another hash.
+///
+/// A removal pins that root by hash, so the removed device cannot swap in
+/// another root at the same version. Every valid version held counts, not
+/// only the current line, so a removal on a branch a recovery discarded
+/// still binds.
+pub fn replaces_removal_basis(chain: &Chain, name: &ObjectName, root: &RootRecord) -> bool {
+	let h = chain.held;
+	h.lists().any(|(y, held)| {
+		let removal = &held.list;
+		chain.is_valid(y)
+			&& removal
+				.parent_hash
+				.and_then(|p| h.list(&p))
+				.is_some_and(|parent| {
+					parent.device(&root.author_device_id).is_some()
+						&& removal.device(&root.author_device_id).is_none()
+				}) && removal
+			.root_basis
+			.as_ref()
+			.is_some_and(|b| b.version == root.version && b.hash != *name)
+	})
+}
+
 /// The lowest `root_basis.version` among the verified versions that removed
 /// `author` above number `v`: the reader's line and the resolved set of every
 /// recovery on it. Any verified removal counts, so a

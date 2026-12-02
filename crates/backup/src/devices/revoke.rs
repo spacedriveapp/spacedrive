@@ -28,7 +28,7 @@ use sd_backup_format::keys::Keyring;
 use sd_backup_format::model::{RootBasis, RootKind, RootRecord};
 use sd_backup_format::object::name_of;
 
-use super::chain::root_accepted;
+use super::chain::{replaces_removal_basis, root_accepted};
 use super::registry::{Devices, ListView, COMMIT_ATTEMPTS};
 use super::{DeviceError, Result};
 use crate::commit::{commit_root, find_root_version};
@@ -180,12 +180,17 @@ impl Devices {
 			if list.device(&self.device) != Some(&Self::own_entry(keys, &self.device)) {
 				return Err(DeviceError::NotListed);
 			}
+			// The removed device can still write the root head on a bucket, so
+			// only an accepted head counts as a citation or a base.
+			let chain = self.chain(&view.held);
+			if root_accepted(&chain, &view.fork, &head_name) != Some(true)
+				|| replaces_removal_basis(&chain, &head_name, &record)
+			{
+				return Err(DeviceError::RootNeedsRepair);
+			}
 			let cited = record.device_list_hash;
 			if cited == removal || view.held.is_ancestor(&removal, &cited) {
 				return Ok(outcome);
-			}
-			if root_accepted(&self.chain(&view.held), &view.fork, &head_name) != Some(true) {
-				return Err(DeviceError::RootNeedsRepair);
 			}
 			let (epoch, _) = keyring
 				.current()
