@@ -855,3 +855,45 @@ async fn chain_membership_reports_signers_and_removal_windows() {
 	assert_eq!(m.removals.get(&c.id), Some(&Version(1)));
 	assert_eq!(m.removals.len(), 1);
 }
+
+/// A store that serves an older device list head after a removal cannot
+/// hide the removal from a reader that shares sightings with one that saw
+/// it.
+#[tokio::test]
+async fn shared_sightings_keep_a_removal_after_the_head_rolls_back() {
+	use sd_backup::devices::{ChainMembership, Sightings};
+	use sd_backup::restore::{MembershipSource, ProviderKeys};
+
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	let c = w.node("c");
+	w.attach(&a, &b).await;
+	w.attach(&a, &c).await;
+	let v3 = a.devices.refresh().await.unwrap().current().unwrap();
+	let v3_bytes = w.store.get_object(&v3, None).await.unwrap();
+	a.devices.revoke_device(&c.id, None).await.unwrap();
+
+	let sightings = Arc::new(Sightings::default());
+	let reader = |s: Arc<Sightings>| {
+		ChainMembership::with_sightings(w.store.clone(), Arc::new(ProviderKeys(b.keys.clone())), s)
+	};
+	let first = reader(sightings.clone())
+		.membership(&drive_id(), Incarnation(1), Version(3), &v3)
+		.await
+		.unwrap();
+	assert_eq!(first.removals.get(&c.id), Some(&Version(1)));
+
+	w.set_head(v3_bytes).await;
+	let again = reader(sightings)
+		.membership(&drive_id(), Incarnation(1), Version(3), &v3)
+		.await
+		.unwrap();
+	assert_eq!(again.removals.get(&c.id), Some(&Version(1)));
+
+	let fresh = reader(Arc::default())
+		.membership(&drive_id(), Incarnation(1), Version(3), &v3)
+		.await
+		.unwrap();
+	assert!(fresh.removals.is_empty());
+}

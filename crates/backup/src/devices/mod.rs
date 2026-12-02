@@ -38,7 +38,7 @@ use crate::store::StoreError;
 use crate::BackupError;
 
 pub use attach::{AttachInbox, AttachRequest, BucketAttachInbox, Fingerprint, MemAttachInbox};
-pub use membership::ChainMembership;
+pub use membership::{ChainMembership, Sightings};
 pub use registry::{Devices, ListView};
 pub use revoke::RevokeOutcome;
 

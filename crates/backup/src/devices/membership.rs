@@ -56,21 +56,38 @@ impl KeyProvider for ReadKeys {
 	}
 }
 
+/// Everything a reader has fetched and judged per drive incarnation. Share
+/// one across readers so a version seen once, such as a removal, stays
+/// known when the store later serves an older head. Calls run one at a
+/// time, since each refresh replaces the held state it read.
+#[derive(Default)]
+pub struct Sightings(Mutex<HashMap<(DriveId, Incarnation), Devices>>);
+
 /// A [`MembershipSource`] over one store, judged by the device list chain
-/// rules. Calls run one at a time, since each refresh replaces the held
-/// state it read.
+/// rules.
 pub struct ChainMembership {
 	store: Arc<dyn BackupStore>,
 	keys: Arc<ReadKeys>,
-	drives: Mutex<HashMap<(DriveId, Incarnation), Devices>>,
+	sightings: Arc<Sightings>,
 }
 
 impl ChainMembership {
+	/// A verifier that keeps what it sees only for its own lifetime.
 	pub fn new(store: Arc<dyn BackupStore>, keys: Arc<dyn KeyringSource>) -> Self {
+		Self::with_sightings(store, keys, Arc::default())
+	}
+
+	/// A verifier that reads and adds to `sightings`. A drive's first reader
+	/// fixes the store later readers of that drive fetch through.
+	pub fn with_sightings(
+		store: Arc<dyn BackupStore>,
+		keys: Arc<dyn KeyringSource>,
+		sightings: Arc<Sightings>,
+	) -> Self {
 		Self {
 			store,
 			keys: Arc::new(ReadKeys(keys)),
-			drives: Mutex::new(HashMap::new()),
+			sightings,
 		}
 	}
 }
@@ -91,7 +108,7 @@ impl MembershipSource for ChainMembership {
 		version: Version,
 		hash: &ObjectName,
 	) -> Result<Membership, ReadError> {
-		let mut drives = self.drives.lock().await;
+		let mut drives = self.sightings.0.lock().await;
 		let devices = drives.entry((*drive, incarnation)).or_insert_with(|| {
 			Devices::new(
 				self.store.clone(),

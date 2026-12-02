@@ -26,7 +26,7 @@ use uuid::Uuid;
 
 use sd_backup::devices::{
 	fork::RepairOutcome, AttachInbox, BucketAttachInbox, ChainMembership, DeviceError, Devices,
-	Fingerprint,
+	Fingerprint, Sightings,
 };
 use sd_backup::upload::source::default_excludes;
 use sd_backup_format::ids::{DeviceId, Incarnation};
@@ -121,10 +121,17 @@ async fn open(library: &Library, context: &CoreContext, space_id: Uuid) -> Resul
 }
 
 /// Installs the device list chain as the verifier every backup read and
-/// restore checks root authors against.
+/// restore checks root authors against. All readers share one set of
+/// sightings for the daemon's lifetime, so a removal one read saw still
+/// bounds roots after the store serves an older device list head.
 pub fn install_device_list_verifier() {
+	static SIGHTINGS: LazyLock<Arc<Sightings>> = LazyLock::new(Arc::default);
 	super::restore::set_device_list_verifier(Arc::new(|store, keys| {
-		Arc::new(ChainMembership::new(store, keys))
+		Arc::new(ChainMembership::with_sightings(
+			store,
+			keys,
+			SIGHTINGS.clone(),
+		))
 	}));
 }
 
