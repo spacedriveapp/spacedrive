@@ -7,6 +7,10 @@
 //! ever replaced by a conditional commit, wrapped drive keys, and recovery
 //! blobs.
 //!
+//! A wrapped key slot is written once and never replaced, so the first of two
+//! devices that wrap the same epoch to the same device wins and the other
+//! sees its bytes.
+//!
 //! Wrapped keys and recovery blobs are keyed by drive incarnation as well as
 //! by device and epoch. Epochs restart at 1 when a drive is deleted and
 //! created again, so without the incarnation a new drive's keys would land on
@@ -124,6 +128,26 @@ pub enum CommitOutcome {
 	Stale { current: Option<HeadTag> },
 }
 
+/// What a create-only wrapped-key write found.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SlotWrite {
+	/// The slot was empty and now holds the bytes written.
+	Created,
+	/// The slot already held these bytes, which were kept.
+	Taken(Bytes),
+}
+
+impl SlotWrite {
+	/// Whether the slot now holds `bytes`, either because this write
+	/// created it or because an earlier attempt of the same write landed.
+	pub fn holds(&self, bytes: &[u8]) -> bool {
+		match self {
+			SlotWrite::Created => true,
+			SlotWrite::Taken(held) => held.as_ref() == bytes,
+		}
+	}
+}
+
 /// The two mutable heads of a drive.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum Head {
@@ -234,13 +258,17 @@ pub trait BackupStore: Send + Sync {
 		ctx: CommitContext,
 	) -> Result<CommitOutcome>;
 
-	async fn put_wrapped_key(
+	/// Writes a wrapped key into an empty slot and never replaces one. A
+	/// slot that already holds bytes is left as it is and its bytes are
+	/// returned, so a retried write of the same bytes is recognised and two
+	/// devices that wrap the same epoch at once cannot both succeed.
+	async fn create_wrapped_key(
 		&self,
 		incarnation: Incarnation,
 		device: &DeviceId,
 		epoch: Epoch,
 		bytes: Bytes,
-	) -> Result<()>;
+	) -> Result<SlotWrite>;
 
 	async fn get_wrapped_key(
 		&self,

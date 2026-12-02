@@ -177,6 +177,7 @@ fn internal(e: DeviceError) -> ActionError {
 		| DeviceError::SelfRemoval
 		| DeviceError::HostedWraps
 		| DeviceError::HostedRevocation
+		| DeviceError::NotKept(_)
 		| DeviceError::NotForked => ActionError::InvalidInput(e.to_string()),
 		other => ActionError::Internal(other.to_string()),
 	}
@@ -575,7 +576,8 @@ crate::register_library_action!(BackupRevokeAction, "backup.devices.revoke");
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct BackupRotateInput {
 	pub space_id: Uuid,
-	/// Devices that keep access, besides this one.
+	/// Devices that keep access, besides this one. Every listed device must
+	/// be named; revoke a device to cut it off.
 	pub keep: Vec<String>,
 }
 

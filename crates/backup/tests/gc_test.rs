@@ -20,7 +20,7 @@ use sd_backup::{
 	lease::{Lease, LeaseKind, LeaseTiming},
 	store::{
 		bucket::BucketStore, memory::MemBucket, BackupStore, CommitContext, CommitOutcome, Head,
-		HeadRead, HeadTag, LeaseMeta, ObjectMeta, StoreError, StoreInfo,
+		HeadRead, HeadTag, LeaseMeta, ObjectMeta, SlotWrite, StoreError, StoreInfo,
 	},
 	testing::{FakeClock, Fault, FaultBucket, Op},
 	upload::{
@@ -125,14 +125,14 @@ impl BackupStore for Hooked {
 		}
 		self.inner.commit_head(head, bytes, expected, ctx).await
 	}
-	async fn put_wrapped_key(
+	async fn create_wrapped_key(
 		&self,
 		i: Incarnation,
 		d: &DeviceId,
 		e: Epoch,
 		b: Bytes,
-	) -> Result<(), StoreError> {
-		self.inner.put_wrapped_key(i, d, e, b).await
+	) -> Result<SlotWrite, StoreError> {
+		self.inner.create_wrapped_key(i, d, e, b).await
 	}
 	async fn get_wrapped_key(
 		&self,
