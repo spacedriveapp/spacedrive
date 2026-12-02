@@ -14,6 +14,7 @@ chacha20poly1305 = "0.10"
 chrono           = { workspace = true }
 ed25519-dalek    = { workspace = true }
 futures          = { workspace = true }
+hpke             = { version = "0.12", default-features = false, features = ["alloc", "x25519"] }
 serde            = { workspace = true, features = ["derive"] }
 serde_json       = { workspace = true }
 sqlx             = { workspace = true, features = ["sqlite", "runtime-tokio"] }
@@ -29,6 +30,7 @@ zeroize          = { workspace = true }
 test-support = []
 
 [dev-dependencies]
+sd-device-list-sim = { path = "../device-list-sim" }
 sd-backup = { path = ".", features = ["test-support"] }
 tempfile = { workspace = true }
 tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

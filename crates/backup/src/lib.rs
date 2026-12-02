@@ -9,6 +9,7 @@
 pub use sd_backup_format as format;
 
 pub mod commit;
+pub mod devices;
 pub mod drive;
 pub mod error;
 pub mod hash_index;

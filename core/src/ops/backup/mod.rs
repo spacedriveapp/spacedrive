@@ -9,6 +9,7 @@
 //! - `backup.create` sets up a space's drive in a bucket.
 //! - `backup.run` backs a space up now.
 //! - `backup.status` reports a space's drive and progress.
+//! - `backup.devices.*` attaches, revokes and repairs the drive's devices.
 //! - `backup.restore` restores from a space's drive into a new directory.
 //! - `backup.read.list` and `backup.read.stat` read a drive at a root.
 //!
@@ -19,6 +20,7 @@
 pub mod bindings;
 pub mod bucket;
 pub mod create;
+pub mod devices;
 pub mod drives;
 pub mod restore;
 pub mod run;
