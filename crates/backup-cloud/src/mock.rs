@@ -192,6 +192,7 @@ struct Inner {
 	max_incarnation: BTreeMap<(String, String), u32>,
 	jtis: BTreeSet<String>,
 	faults: Vec<(String, Fault, u32)>,
+	lost: Vec<(String, u32)>,
 	log: Vec<Recorded>,
 }
 
@@ -408,6 +409,16 @@ impl MockCloud {
 			.push((pattern.into(), fault, times));
 	}
 
+	/// Applies the next `times` matching requests, then answers 503 as if
+	/// the response was lost on the way back.
+	pub fn lose_response(&self, pattern: &str, times: u32) {
+		self.inner
+			.lock()
+			.unwrap()
+			.lost
+			.push((pattern.into(), times));
+	}
+
 	pub fn requests(&self) -> Vec<Recorded> {
 		self.inner.lock().unwrap().log.clone()
 	}
@@ -492,7 +503,16 @@ async fn handle(
 		headers,
 		body,
 	};
-	route(&mut m, &ctx)
+	let resp = route(&mut m, &ctx);
+	if let Some(i) = m
+		.lost
+		.iter()
+		.position(|(p, n)| *n > 0 && key.contains(p.as_str()))
+	{
+		m.lost[i].1 -= 1;
+		return err(503, "unavailable");
+	}
+	resp
 }
 
 struct Ctx {
@@ -1525,7 +1545,10 @@ fn drive_route(
 			let list: Vec<Value> = drive
 				.credentials
 				.iter()
-				.filter(|(_, c)| c.expires_at > ctx.now)
+				.filter(|(_, c)| {
+					c.expires_at > ctx.now
+						|| (c.access == wire::Access::ReadWrite && ctx.now < c.approved_until)
+				})
 				.map(|(id, c)| c.json(id, None))
 				.collect();
 			ok(200, json!({ "credentials": list }))

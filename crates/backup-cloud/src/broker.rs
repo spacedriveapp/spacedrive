@@ -221,8 +221,9 @@ impl CloudBroker {
 		}
 	}
 
-	/// Live credentials on one drive with their approval windows. Records
-	/// of credentials the server no longer lists are dropped.
+	/// Live credentials on one drive with their approval windows. A record
+	/// the list leaves out is kept: an expired token can still renew within
+	/// its approval, and a revoked one is dropped when its renewal fails.
 	pub async fn list(&self, drive: DriveId) -> Result<Vec<wire::CredentialInfo>, CredentialError> {
 		let (org, resource) = self.locate(&drive).await?;
 		let list: wire::CredentialList = self
@@ -238,7 +239,6 @@ impl CloudBroker {
 			.and_then(|r| r.parse())
 			.map_err(Self::map)?;
 		let mut issued = self.issued.lock().expect("issued");
-		issued.retain(|id, i| i.drive != drive || list.credentials.iter().any(|c| c.id == id.0));
 		for c in &list.credentials {
 			if let Some(i) = issued.get_mut(&CredentialId(c.id.clone())) {
 				i.expires_at = c.expires_at;

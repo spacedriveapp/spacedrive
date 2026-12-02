@@ -194,11 +194,14 @@ impl Account {
 	) -> Result<wire::DriveResource> {
 		let drive_text = drive.to_string();
 		let idx = self.index().await?;
-		if idx.drives.contains_key(&drive_text) || self.held(&drive_text).await?.is_some() {
+		if idx.drives.contains_key(&drive_text) {
 			return Err(CloudError::Refused(
 				"this device already holds this drive".into(),
 			));
 		}
+		// Keys without an index entry are an attach whose answer never came
+		// back; it resumes under the same format id.
+		let resumed = self.held(&drive_text).await?.map(|h| h.own);
 		if idx.detached.contains(&drive_text)
 			|| idx
 				.retired
@@ -230,7 +233,7 @@ impl Account {
 		}
 		let ring = open_recovery(rk, &drive, &blob)?;
 		let incarnation = blob.incarnation;
-		let own = new_format_id();
+		let own = resumed.clone().unwrap_or_else(new_format_id);
 		let mut wrapped_keys = Vec::new();
 		for (epoch, key) in ring.epochs() {
 			wrapped_keys.push(wrap_drive_key(
@@ -261,13 +264,21 @@ impl Account {
 		self.secrets()
 			.set(&ring_name, &encode_ring(incarnation, &ring))
 			.await?;
-		if let Err(e) = self
-			.call(
+		let accepted = match resumed {
+			Some(_) => self.holds_wraps(org, &base, &own).await?,
+			None => false,
+		};
+		let sent = if accepted {
+			Ok(())
+		} else {
+			self.call(
 				org,
 				Request::new(Method::POST, format!("{base}/keys/self-attach")).json(&body),
 			)
 			.await
-		{
+			.map(|_| ())
+		};
+		if let Err(e) = sent {
 			if !e.is_unreachable() {
 				self.secrets().delete(&fid_name).await?;
 				self.secrets().delete(&ring_name).await?;
@@ -288,6 +299,20 @@ impl Account {
 		.await?;
 		info!(drive = %drive_text, "attached to cloud drive with its recovery key");
 		self.get_drive(org, &resource.id).await
+	}
+
+	/// Whether the server already holds wraps for `own`, the sign that an
+	/// earlier attach went through.
+	async fn holds_wraps(&self, org: &str, base: &str, own: &DeviceId) -> Result<bool> {
+		match self
+			.call(org, Request::new(Method::GET, format!("{base}/keys/mine")))
+			.await
+			.and_then(|r| r.parse::<wire::KeysMine>())
+		{
+			Ok(mine) => Ok(mine.keys.iter().any(|w| &w.device_id == own)),
+			Err(e) if e.code() == Some("not_found") => Ok(false),
+			Err(e) => Err(e),
+		}
 	}
 
 	async fn held_entry(self: &Arc<Self>, drive: &str) -> Result<(DriveEntry, Keyring)> {

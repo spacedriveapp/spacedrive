@@ -1421,3 +1421,68 @@ async fn approvals_outside_the_window_are_refused() {
 		a.call(&w.org, mint(None)).await.unwrap().parse().unwrap();
 	assert_eq!(r.approved_until, w.clock.now() + 3600, "the server default");
 }
+
+#[tokio::test]
+async fn an_interrupted_recovery_attach_resumes() {
+	let w = world().await;
+	let sa = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &sa, &w.org).await;
+	let rk = recovery_key(8);
+	let sb = Arc::new(MemSecretStore::default());
+	let b = sign_in(&w, &sb, &w.org).await;
+	let unavailable = Fault {
+		status: 503,
+		code: "unavailable".into(),
+		retry_after: None,
+	};
+
+	// The request never reached the server.
+	let first = drive_id(50);
+	a.create_drive_with_recovery(&w.org, first, "Taxes", Some(&rk))
+		.await
+		.unwrap();
+	w.mock.inject("keys/self-attach", unavailable, 6);
+	assert!(b.attach_with_recovery(&w.org, first, &rk).await.is_err());
+	b.attach_with_recovery(&w.org, first, &rk).await.unwrap();
+
+	// The server attached, and only the answer was lost.
+	let second = drive_id(51);
+	a.create_drive_with_recovery(&w.org, second, "Photos", Some(&rk))
+		.await
+		.unwrap();
+	w.mock.lose_response("keys/self-attach", 6);
+	assert!(b.attach_with_recovery(&w.org, second, &rk).await.is_err());
+	let posts = || {
+		w.mock
+			.requests()
+			.iter()
+			.filter(|r| r.method == "POST" && r.path.ends_with("/keys/self-attach"))
+			.count()
+	};
+	let before = posts();
+	b.attach_with_recovery(&w.org, second, &rk).await.unwrap();
+	assert_eq!(
+		posts(),
+		before,
+		"the resumed attach found its wraps and sent nothing"
+	);
+	let idx = b.index().await.unwrap();
+	assert!(idx.drives.contains_key(&first.to_string()));
+	assert!(idx.drives.contains_key(&second.to_string()));
+}
+
+#[tokio::test]
+async fn listing_keeps_an_expired_token_renewable() {
+	let w = world().await;
+	let drive = drive_id(52);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	a.create_drive(&w.org, drive, "Work").await.unwrap();
+	let broker = CloudBroker::new(a.clone());
+	let cred = broker.mint(rw(drive, &a, 600, 3600)).await.unwrap();
+	w.clock.advance(601);
+	let listed = broker.list(drive).await.unwrap();
+	assert_eq!(listed.len(), 1, "still within its approval");
+	let renewed = broker.renew(&cred.id).await.unwrap();
+	assert_eq!(renewed.approved_until, cred.approved_until);
+}
