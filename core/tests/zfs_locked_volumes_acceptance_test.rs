@@ -74,6 +74,27 @@ async fn skip_reason() -> Option<String> {
 	None
 }
 
+/// The daemon lists datasets as the current user, so `zfs list` has to work
+/// without sudo. When `/dev/zfs` is root-only it fails and a locked dataset
+/// never appears, which would otherwise show up as a timeout much later.
+fn assert_zfs_usable_without_root() {
+	let output = std::process::Command::new("zfs")
+		.args(["list", "-H", "-o", "name"])
+		.output()
+		.expect("run zfs");
+	assert!(
+		output.status.success(),
+		"zfs list fails without sudo, so the daemon cannot see datasets (/dev/zfs: {}): {}",
+		std::fs::metadata("/dev/zfs")
+			.map(|m| {
+				use std::os::unix::fs::PermissionsExt;
+				format!("mode {:o}", m.permissions().mode() & 0o7777)
+			})
+			.unwrap_or_else(|e| e.to_string()),
+		String::from_utf8_lossy(&output.stderr).trim()
+	);
+}
+
 /// A file-backed pool with one encrypted dataset, destroyed on drop.
 struct Pool {
 	name: String,
@@ -269,6 +290,7 @@ async fn a_locked_dataset_reads_as_locked_and_follows_its_key() {
 		warn!("Skipping: {reason}");
 		return;
 	}
+	assert_zfs_usable_without_root();
 
 	let pool = Pool::create("L34").await;
 	let root = pool.mount_point.clone();

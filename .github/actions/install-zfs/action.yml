@@ -1,0 +1,42 @@
+name: Install ZFS
+description: Install the ZFS userland, load the kernel module and make /dev/zfs usable without root
+inputs:
+  require:
+    description: Fail when the zfs kernel module cannot load, instead of leaving the ZFS suite to skip
+    required: false
+    default: "false"
+runs:
+  using: "composite"
+  steps:
+    - name: Install ZFS
+      shell: bash
+      env:
+        REQUIRE_ZFS: ${{ inputs.require }}
+      run: |
+        sudo apt-get install -y zfsutils-linux
+        uname -r
+        if ! sudo modprobe zfs; then
+          if [ "$REQUIRE_ZFS" = "true" ]; then
+            echo "::error::the zfs kernel module cannot load on this runner"
+            exit 1
+          fi
+          echo "zfs kernel module unavailable; the ZFS suite will skip"
+          exit 0
+        fi
+
+        # The package's postinst loads the module while udev is still running
+        # without the rules the package just unpacked, so /dev/zfs can stay
+        # root-only (0600) for the whole job. The daemon lists datasets as the
+        # runner user, and `zfs list` there fails with "the ZFS utilities must
+        # be run as root", so a locked dataset never shows up.
+        echo "/dev/zfs before udev: $(stat -c '%a %U:%G' /dev/zfs)"
+        sudo udevadm control --reload || true
+        sudo udevadm trigger --action=add --name-match=/dev/zfs || true
+        sudo udevadm settle || true
+        echo "/dev/zfs after udev: $(stat -c '%a %U:%G' /dev/zfs)"
+        if [ "$(stat -c %a /dev/zfs)" != "666" ]; then
+          echo "::warning::udev left /dev/zfs at mode $(stat -c %a /dev/zfs); setting 0666 as 90-zfs.rules would"
+          sudo chmod 0666 /dev/zfs
+        fi
+        zfs version
+        zfs list -H -o name
