@@ -218,6 +218,17 @@ impl Uploader {
 				head.record.version.0, cursor.last_root_version
 			)));
 		}
+		if head.record.version.0 == cursor.last_root_version
+			&& cursor
+				.last_root_name
+				.as_ref()
+				.is_some_and(|seen| *seen != head.name.to_string())
+		{
+			return Err(BackupError::BadHead(format!(
+				"head root {} differs from the one this device saw at that version",
+				head.record.version.0
+			)));
+		}
 		let local_epoch = self.source.authority_epoch().await?;
 		if local_epoch != head.record.authority_epoch {
 			return Err(BackupError::AuthorityEpoch {

@@ -413,6 +413,30 @@ impl Drive {
 				"the head root is not accepted under the device list".into(),
 			));
 		}
+		// A removal pins the root it was based on by hash, so the removed
+		// device cannot swap in another root at that same version.
+		let replaced = view.held.line(&current).iter().any(|y| {
+			let Some(removal) = view.held.list(y) else {
+				return false;
+			};
+			let removed_author = removal
+				.parent_hash
+				.and_then(|p| view.held.list(&p))
+				.is_some_and(|parent| {
+					parent.device(&record.author_device_id).is_some()
+						&& removal.device(&record.author_device_id).is_none()
+				});
+			removed_author
+				&& removal
+					.root_basis
+					.as_ref()
+					.is_some_and(|b| b.version == record.version && b.hash != name)
+		});
+		if replaced {
+			return Err(BackupError::BadHead(
+				"the head root differs from the root a device removal was based on".into(),
+			));
+		}
 		Ok(Some(VerifiedHead {
 			record,
 			name,

@@ -1309,6 +1309,47 @@ async fn revoked_device_cannot_sign_itself_back_in() {
 }
 
 #[tokio::test]
+async fn revoked_device_cannot_replace_the_root_its_removal_was_based_on() {
+	let mut env = Env::new();
+	env.create().await;
+	let v1 = head_name(&env, Head::DeviceList).await;
+	commit_list(&env, 2, "studio", &["studio", "laptop"], v1, None).await;
+	let v2 = head_name(&env, Head::DeviceList).await;
+	let r1 = head_name(&env, Head::Root).await;
+	commit_list(&env, 3, "laptop", &["laptop"], v2, basis(1, r1)).await;
+
+	// The removed studio re-signs root 1 with other contents.
+	let mut forged = head_root(&env).await;
+	forged.created_at = sd_backup::drive::now();
+	forged.signature = None;
+	let tag = env.store.read_head(Head::Root).await.unwrap().unwrap().tag;
+	let (outcome, _, _) = sd_backup::commit::commit_root(
+		env.store.as_ref(),
+		&env.ring().await,
+		&MemKeyProvider::test_device_keys("studio").signing,
+		forged,
+		Some(tag),
+		CommitContext::default(),
+		&mut OsEntropy,
+	)
+	.await
+	.unwrap();
+	assert!(matches!(outcome, CommitOutcome::Committed { .. }));
+	assert_ne!(head_name(&env, Head::Root).await, r1);
+
+	let root = env.dir();
+	write(&root, "x.txt", b"must not build on the replaced root");
+	let before = env.object_puts();
+	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
+	let err = laptop.run(RunMode::Incremental).await.unwrap_err();
+	assert!(
+		matches!(&err, BackupError::BadHead(why) if why.contains("removal was based on")),
+		"{err}"
+	);
+	assert_eq!(env.object_puts(), before);
+}
+
+#[tokio::test]
 async fn revoked_device_cannot_fork_around_its_removal() {
 	let mut env = Env::new();
 	let (v2, _) = studio_revoked(&mut env).await;
