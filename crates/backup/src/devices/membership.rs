@@ -77,8 +77,8 @@ impl ChainMembership {
 		Self::with_sightings(store, keys, Arc::default())
 	}
 
-	/// A verifier that reads and adds to `sightings`. A drive's first reader
-	/// fixes the store later readers of that drive fetch through.
+	/// A verifier that reads and adds to `sightings`, fetching through its
+	/// own store.
 	pub fn with_sightings(
 		store: Arc<dyn BackupStore>,
 		keys: Arc<dyn KeyringSource>,
@@ -118,6 +118,10 @@ impl MembershipSource for ChainMembership {
 				DeviceId::new(READER).expect("reader id is valid"),
 			)
 		});
+		// Sightings outlive any one backend: a reader whose credentials were
+		// replaced fetches through its own store, never the first reader's.
+		devices.store = self.store.clone();
+		devices.keys = self.keys.clone();
 		devices
 			.fetch_named(*hash)
 			.await

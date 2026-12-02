@@ -658,15 +658,31 @@ async fn import_after_a_rotation_and_a_commit_under_the_new_epoch() {
 	assert_eq!(view.current_list().unwrap().version, Version(3));
 }
 
-/// The bucket store under a hosted kind, for the refusals that depend only
-/// on the kind.
-struct Hosted(Arc<dyn BackupStore>);
+/// The bucket store under another kind, or cut off as if its credentials
+/// were revoked.
+struct Hosted(
+	Arc<dyn BackupStore>,
+	StoreKind,
+	Arc<std::sync::atomic::AtomicBool>,
+);
+
+impl Hosted {
+	fn live(&self) -> StoreResult<()> {
+		if self.2.load(std::sync::atomic::Ordering::SeqCst) {
+			Err(sd_backup::store::StoreError::Backend(
+				"credentials revoked".into(),
+			))
+		} else {
+			Ok(())
+		}
+	}
+}
 
 #[async_trait::async_trait]
 impl BackupStore for Hosted {
 	fn info(&self) -> StoreInfo {
 		StoreInfo {
-			kind: StoreKind::Cloud,
+			kind: self.1,
 			..self.0.info()
 		}
 	}
@@ -687,9 +703,11 @@ impl BackupStore for Hosted {
 		name: &ObjectName,
 		range: Option<std::ops::Range<u64>>,
 	) -> StoreResult<Bytes> {
+		self.live()?;
 		self.0.get_object(name, range).await
 	}
 	async fn read_head(&self, head: Head) -> StoreResult<Option<HeadRead>> {
+		self.live()?;
 		self.0.read_head(head).await
 	}
 	async fn commit_head(
@@ -738,7 +756,7 @@ impl BackupStore for Hosted {
 
 fn hosted(w: &World, n: &Node) -> Devices {
 	Devices::new(
-		Arc::new(Hosted(w.store.clone())),
+		Arc::new(Hosted(w.store.clone(), StoreKind::Cloud, Arc::default())),
 		n.keys.clone(),
 		drive_id(),
 		Incarnation(1),
@@ -896,4 +914,43 @@ async fn shared_sightings_keep_a_removal_after_the_head_rolls_back() {
 		.await
 		.unwrap();
 	assert!(fresh.removals.is_empty());
+}
+
+/// Shared sightings fetch through each reader's own store, so replacing a
+/// backend's credentials never leaves verification on the old ones.
+#[tokio::test]
+async fn shared_sightings_fetch_through_the_current_readers_store() {
+	use std::sync::atomic::{AtomicBool, Ordering};
+
+	use sd_backup::devices::{ChainMembership, Sightings};
+	use sd_backup::restore::{MembershipSource, ProviderKeys};
+
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	w.attach(&a, &b).await;
+	let v2 = a.devices.refresh().await.unwrap().current().unwrap();
+
+	let sightings = Arc::new(Sightings::default());
+	let revoked = Arc::new(AtomicBool::new(false));
+	let reader = |store: Arc<dyn BackupStore>| {
+		ChainMembership::with_sightings(
+			store,
+			Arc::new(ProviderKeys(b.keys.clone())),
+			sightings.clone(),
+		)
+	};
+	let old: Arc<dyn BackupStore> =
+		Arc::new(Hosted(w.store.clone(), StoreKind::Bucket, revoked.clone()));
+	reader(old)
+		.membership(&drive_id(), Incarnation(1), Version(2), &v2)
+		.await
+		.unwrap();
+
+	revoked.store(true, Ordering::SeqCst);
+	let m = reader(w.store.clone())
+		.membership(&drive_id(), Incarnation(1), Version(2), &v2)
+		.await
+		.unwrap();
+	assert_eq!(m.signers.len(), 2);
 }
