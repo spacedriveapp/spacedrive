@@ -87,7 +87,8 @@ impl LibraryAction for BackupCreateAction {
 		let store = drives::store_for(&context, &config.target)
 			.await
 			.map_err(ActionError::InvalidInput)?;
-		let drive = drives::drive_for(store, &config).map_err(ActionError::InvalidInput)?;
+		let chain = drives::chain_store(&context, &space).map_err(ActionError::Internal)?;
+		let drive = drives::drive_for(store, &config, chain).map_err(ActionError::InvalidInput)?;
 		let internal = |e: BackupError| ActionError::Internal(e.to_string());
 		let root_version = match drive
 			.create(CreateOptions {

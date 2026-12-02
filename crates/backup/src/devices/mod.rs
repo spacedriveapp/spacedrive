@@ -18,6 +18,7 @@
 
 pub mod attach;
 pub mod chain;
+pub mod checkpoint;
 pub mod fork;
 pub mod membership;
 pub mod policy;
@@ -38,6 +39,7 @@ use crate::store::StoreError;
 use crate::BackupError;
 
 pub use attach::{AttachInbox, AttachRequest, BucketAttachInbox, Fingerprint, MemAttachInbox};
+pub use checkpoint::{ChainRecord, ChainStore, FileChainStore, MemChainStore};
 pub use membership::{ChainMembership, Sightings};
 pub use registry::{Devices, ListView};
 pub use revoke::RevokeOutcome;
@@ -110,6 +112,9 @@ pub enum DeviceError {
 		"the wrapped key slot of device {0} for epoch {1:?} already holds another device's wrap"
 	)]
 	WrapTaken(DeviceId, sd_backup_format::ids::Epoch),
+
+	#[error("device list checkpoint: {0}")]
+	Checkpoint(String),
 
 	#[error("no tip pair this device may sign a recovery for")]
 	NotEligible,

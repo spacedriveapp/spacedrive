@@ -8,9 +8,11 @@
 //! what it holds and refuses one that would not be valid, so an honest
 //! writer never signs a chain fault.
 //!
-//! The held objects live in memory for the life of the value. A durable
-//! verified-chain checkpoint belongs with the read path and is not here, so
-//! a new [`Devices`] starts from the head again.
+//! The held objects live in memory for the life of the value. With a
+//! [`ChainStore`] attached they are also kept on disk: the first refresh
+//! loads what an earlier run held, and every refresh or commit that adds
+//! something saves it, so a restart neither forgets a removal it saw nor
+//! follows a head the store rolled back.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex};
@@ -28,6 +30,7 @@ use sd_backup_format::sign::sign_device_list;
 use sd_backup_format::wrap::wrapping_public_key;
 
 use super::chain::{root_accepted, Chain, ForkState, Held, Verdict};
+use super::checkpoint::{ChainRecord, ChainStore};
 use super::policy::{ListedDevicesOnly, SigningPolicy};
 use super::{DeviceError, Result};
 use crate::commit::{commit_record, find_root_version};
@@ -50,6 +53,11 @@ struct State {
 	raw: BTreeMap<ObjectName, Bytes>,
 	held: Held,
 	root_hint: Version,
+	/// Whether the checkpoint, if any, has been loaded into this state.
+	loaded: bool,
+	/// The size of what the checkpoint last held, so an unchanged state is
+	/// not written again. Every part only grows, so sizes are enough.
+	saved: (usize, usize, usize, usize, u32),
 }
 
 /// One read of the device list: what the head was, and what the reader
@@ -97,6 +105,7 @@ pub struct Devices {
 	pub(super) incarnation: Incarnation,
 	pub(super) device: DeviceId,
 	policy: Arc<dyn SigningPolicy>,
+	checkpoint: Option<Arc<dyn ChainStore>>,
 	state: Mutex<State>,
 }
 
@@ -122,22 +131,112 @@ impl Devices {
 			incarnation,
 			device,
 			policy: Arc::new(ListedDevicesOnly),
+			checkpoint: None,
 			state: Mutex::new(State {
 				raw: BTreeMap::new(),
 				held,
 				root_hint: Version(1),
+				loaded: false,
+				saved: (0, 0, 0, 0, 0),
 			}),
 		}
 	}
 
 	pub fn for_drive(drive: &crate::drive::Drive) -> Self {
-		Self::new(
+		let devices = Self::new(
 			drive.store.clone(),
 			drive.keys.clone(),
 			drive.drive,
 			drive.incarnation,
 			drive.device.clone(),
-		)
+		);
+		match drive.chain_store() {
+			Some(store) => devices.with_checkpoint(store),
+			None => devices,
+		}
+	}
+
+	/// Keeps what this value fetches and judges in `store`, and starts from
+	/// what an earlier run kept there.
+	pub fn with_checkpoint(mut self, store: Arc<dyn ChainStore>) -> Self {
+		self.checkpoint = Some(store);
+		self
+	}
+
+	/// Loads the checkpoint into the held state once. Objects are checked
+	/// against their names here and opened by the refresh that follows, so
+	/// a damaged record can only withhold versions, never vouch for one.
+	async fn load_checkpoint(&self) -> Result<()> {
+		let Some(store) = &self.checkpoint else {
+			return Ok(());
+		};
+		if self.state.lock().expect("device state").loaded {
+			return Ok(());
+		}
+		let record = store.load(&self.drive, self.incarnation).await?;
+		let mut st = self.state.lock().expect("device state");
+		if st.loaded {
+			return Ok(());
+		}
+		st.loaded = true;
+		let Some(record) = record else {
+			return Ok(());
+		};
+		for (name, bytes) in record.objects {
+			if name_of(&bytes) == name {
+				st.raw.entry(name).or_insert(bytes);
+			}
+		}
+		for (name, root) in record.roots {
+			st.held.roots.entry(name).or_insert(root);
+		}
+		for name in record.sighted {
+			st.held.sight(name);
+		}
+		if let (Some(ours), Some(theirs)) = (st.held.committed.as_mut(), record.committed) {
+			for (name, n) in theirs {
+				ours.entry(name).or_insert(n);
+			}
+		}
+		st.root_hint = st.root_hint.max(Version(record.root_hint));
+		Ok(())
+	}
+
+	/// Saves the held state when it grew since the last save.
+	async fn save_checkpoint(&self) -> Result<()> {
+		let Some(store) = &self.checkpoint else {
+			return Ok(());
+		};
+		let (record, size) = {
+			let st = self.state.lock().expect("device state");
+			let record = ChainRecord {
+				objects: st
+					.raw
+					.iter()
+					.filter(|(n, _)| st.held.get(n).is_some())
+					.map(|(n, b)| (*n, b.clone()))
+					.collect(),
+				roots: st.held.roots.clone(),
+				sighted: st.held.sighted.clone(),
+				committed: st.held.committed.clone(),
+				root_hint: st.root_hint.0,
+			};
+			let size = (
+				record.objects.len(),
+				record.roots.len(),
+				record.sighted.len(),
+				record.committed.as_ref().map_or(0, |c| c.len()),
+				record.root_hint,
+			);
+			if size == st.saved {
+				return Ok(());
+			}
+			(record, size)
+		};
+		store.save(&self.drive, self.incarnation, &record).await?;
+		let mut st = self.state.lock().expect("device state");
+		st.saved = size;
+		Ok(())
 	}
 
 	/// Replaces the signing policy. Only [`ListedDevicesOnly`] exists until
@@ -243,6 +342,7 @@ impl Devices {
 	}
 
 	pub(super) async fn refresh_with(&self, keyring: &Keyring) -> Result<ListView> {
+		self.load_checkpoint().await?;
 		let head = self.store.read_head(Head::DeviceList).await?;
 		let mut st = self.state.lock().expect("device state").clone();
 		let head = head.map(|h| {
@@ -341,6 +441,7 @@ impl Devices {
 			held: st.held.clone(),
 		};
 		*self.state.lock().expect("device state") = st;
+		self.save_checkpoint().await?;
 		Ok(view)
 	}
 
@@ -451,10 +552,13 @@ impl Devices {
 		.await?;
 		match outcome {
 			CommitOutcome::Committed { .. } => {
-				let mut st = self.state.lock().expect("device state");
-				st.raw.insert(sealed.name, Bytes::from(sealed.bytes));
-				st.held.insert_list(sealed.name, list, opened_under);
-				st.held.sight(sealed.name);
+				{
+					let mut st = self.state.lock().expect("device state");
+					st.raw.insert(sealed.name, Bytes::from(sealed.bytes));
+					st.held.insert_list(sealed.name, list, opened_under);
+					st.held.sight(sealed.name);
+				}
+				self.save_checkpoint().await?;
 				Ok(Some(sealed.name))
 			}
 			CommitOutcome::Stale { .. } => Ok(None),

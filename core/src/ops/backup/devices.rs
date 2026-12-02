@@ -126,12 +126,11 @@ async fn open(library: &Library, context: &CoreContext, space_id: Uuid) -> Resul
 /// bounds roots after the store serves an older device list head.
 pub fn install_device_list_verifier() {
 	static SIGHTINGS: LazyLock<Arc<Sightings>> = LazyLock::new(Arc::default);
-	super::restore::set_device_list_verifier(Arc::new(|store, keys| {
-		Arc::new(ChainMembership::with_sightings(
-			store,
-			keys,
-			SIGHTINGS.clone(),
-		))
+	super::restore::set_device_list_verifier(Arc::new(|store, keys, checkpoint| {
+		Arc::new(
+			ChainMembership::with_sightings(store, keys, SIGHTINGS.clone())
+				.with_checkpoint(checkpoint),
+		)
 	}));
 }
 
@@ -368,7 +367,8 @@ impl LibraryAction for BackupJoinAction {
 		let store = drives::store_for(&context, &config.target)
 			.await
 			.map_err(ActionError::InvalidInput)?;
-		let drive = drives::drive_for(store, &config).map_err(ActionError::InvalidInput)?;
+		let chain = drives::chain_store(&context, &space).map_err(ActionError::Internal)?;
+		let drive = drives::drive_for(store, &config, chain).map_err(ActionError::InvalidInput)?;
 		let inbox = inbox_for(&context, &config)
 			.await
 			.map_err(ActionError::InvalidInput)?;

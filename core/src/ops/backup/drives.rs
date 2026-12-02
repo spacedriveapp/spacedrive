@@ -12,14 +12,16 @@
 //! backup op fails with a clear message instead of inventing keys.
 
 use std::{
+	collections::HashMap,
 	path::PathBuf,
-	sync::{Arc, LazyLock, RwLock},
+	sync::{Arc, LazyLock, Mutex, RwLock},
 };
 
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 use sd_backup::{
+	devices::{ChainStore, FileChainStore},
 	drive::Drive,
 	keys::{KeyProvider, NoKeys},
 	store::{bucket::BucketStore, BackupStore},
@@ -158,7 +160,31 @@ pub struct OpenDrive {
 	pub state_path: PathBuf,
 }
 
-pub fn drive_for(store: Arc<dyn BackupStore>, config: &DriveConfig) -> Result<Drive, String> {
+static CHAIN_STORES: LazyLock<Mutex<HashMap<PathBuf, Arc<FileChainStore>>>> =
+	LazyLock::new(Default::default);
+
+/// Where a space's drive keeps the device list chain it verified, so a
+/// restart starts from it. One value per directory for the whole process,
+/// because its lock is what keeps concurrent saves from dropping each
+/// other's additions.
+pub fn chain_store(context: &CoreContext, space: &Space) -> Result<Arc<dyn ChainStore>, String> {
+	let dir = backup_dir(context, space)?.join("device-list");
+	let store: Arc<FileChainStore> = CHAIN_STORES
+		.lock()
+		.unwrap_or_else(|e| e.into_inner())
+		.entry(dir.clone())
+		.or_insert_with(|| Arc::new(FileChainStore::new(dir)))
+		.clone();
+	Ok(store)
+}
+
+/// A space's drive handle, keeping its verified device list chain in
+/// `chain`.
+pub fn drive_for(
+	store: Arc<dyn BackupStore>,
+	config: &DriveConfig,
+	chain: Arc<dyn ChainStore>,
+) -> Result<Drive, String> {
 	let device = DeviceId::new(config.device_id.clone()).map_err(|e| e.to_string())?;
 	Drive::new(
 		store,
@@ -167,6 +193,7 @@ pub fn drive_for(store: Arc<dyn BackupStore>, config: &DriveConfig) -> Result<Dr
 		Incarnation(config.incarnation),
 		device,
 	)
+	.map(|drive| drive.with_chain_store(chain))
 	.map_err(|e| e.to_string())
 }
 
@@ -181,7 +208,7 @@ pub async fn open(
 		.await?
 		.ok_or_else(|| format!("space {space_id} has no backup drive on this device"))?;
 	let store = store_for(context, &config.target).await?;
-	let drive = drive_for(store, &config)?;
+	let drive = drive_for(store, &config, chain_store(context, &space)?)?;
 	let state_path = backup_dir(context, &space)?.join(format!("{space_id}.db"));
 	Ok(OpenDrive {
 		space,

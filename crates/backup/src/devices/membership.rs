@@ -16,6 +16,7 @@ use sd_backup_format::ids::{DeviceId, DriveId, Incarnation, ObjectName, Version}
 use sd_backup_format::keys::Keyring;
 
 use super::chain::{self, ForkState};
+use super::checkpoint::ChainStore;
 use super::registry::Devices;
 use crate::keys::{DeviceKeys, KeyError, KeyProvider};
 use crate::restore::{KeyringSource, Membership, MembershipSource, ObjectKind, ReadError};
@@ -69,6 +70,7 @@ pub struct ChainMembership {
 	store: Arc<dyn BackupStore>,
 	keys: Arc<ReadKeys>,
 	sightings: Arc<Sightings>,
+	checkpoint: Option<Arc<dyn ChainStore>>,
 }
 
 impl ChainMembership {
@@ -88,7 +90,16 @@ impl ChainMembership {
 			store,
 			keys: Arc::new(ReadKeys(keys)),
 			sightings,
+			checkpoint: None,
 		}
+	}
+
+	/// Keeps what this verifier sees in `store` as well, and starts each
+	/// drive from what an earlier run kept there. It applies when the
+	/// sightings first take up a drive.
+	pub fn with_checkpoint(mut self, store: Arc<dyn ChainStore>) -> Self {
+		self.checkpoint = Some(store);
+		self
 	}
 }
 
@@ -110,13 +121,17 @@ impl MembershipSource for ChainMembership {
 	) -> Result<Membership, ReadError> {
 		let mut drives = self.sightings.0.lock().await;
 		let devices = drives.entry((*drive, incarnation)).or_insert_with(|| {
-			Devices::new(
+			let devices = Devices::new(
 				self.store.clone(),
 				self.keys.clone(),
 				*drive,
 				incarnation,
 				DeviceId::new(READER).expect("reader id is valid"),
-			)
+			);
+			match &self.checkpoint {
+				Some(store) => devices.with_checkpoint(store.clone()),
+				None => devices,
+			}
 		});
 		// Sightings outlive any one backend: a reader whose credentials were
 		// replaced fetches through its own store, never the first reader's.

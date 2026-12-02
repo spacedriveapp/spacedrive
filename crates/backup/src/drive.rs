@@ -36,7 +36,7 @@ use sd_backup_format::{
 
 use crate::{
 	commit::{commit_record, commit_root, find_root_version},
-	devices::{chain::root_accepted, DeviceError, Devices},
+	devices::{chain::root_accepted, ChainStore, DeviceError, Devices},
 	error::{BackupError, Result},
 	keys::{DeviceKeys, KeyProvider},
 	store::{BackupStore, CommitContext, CommitOutcome, Head, HeadTag, SlotWrite},
@@ -112,6 +112,9 @@ pub struct Drive {
 	/// The device list as this drive handle has seen it. Kept for the
 	/// handle's life so a fork whose other branch it saw earlier is noticed.
 	devices: tokio::sync::OnceCell<tokio::sync::Mutex<Devices>>,
+	/// Where every [`Devices`] made for this drive keeps its verified chain
+	/// across restarts.
+	chain: Option<Arc<dyn ChainStore>>,
 }
 
 impl Drive {
@@ -131,7 +134,19 @@ impl Drive {
 			incarnation,
 			device,
 			devices: tokio::sync::OnceCell::new(),
+			chain: None,
 		})
+	}
+
+	/// Keeps the device list this handle and every [`Devices`] made from it
+	/// verify in `store`, so a restart starts from it.
+	pub fn with_chain_store(mut self, store: Arc<dyn ChainStore>) -> Self {
+		self.chain = Some(store);
+		self
+	}
+
+	pub fn chain_store(&self) -> Option<Arc<dyn ChainStore>> {
+		self.chain.clone()
 	}
 
 	pub async fn keyring(&self) -> Result<Keyring> {
