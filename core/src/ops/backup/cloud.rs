@@ -12,6 +12,11 @@
 //! - `backup.cloud.drives.*` lists, creates, deletes and detaches drives.
 //! - `backup.cloud.keys.*` asks for a drive's keys, lists and answers key
 //!   requests, and collects approved keys.
+//! - `backup.cloud.credentials.mint` mints a scoped credential after the
+//!   user approves it, and `.credentials.list` shows live ones with the end
+//!   of their approval. The server cannot tell an approved mint from an
+//!   automatic one, so this action is the only code in the daemon that
+//!   mints, and nothing schedules it.
 //!
 //! The surface is off unless `backup.cloud_enabled` is set, a server origin
 //! is configured in `backup.cloud_origin` (there is no default), and a
@@ -22,6 +27,7 @@
 use std::{
 	collections::{BTreeMap, HashMap},
 	sync::{Arc, LazyLock, RwLock},
+	time::Duration,
 };
 
 use serde::{Deserialize, Serialize};
@@ -31,12 +37,19 @@ use uuid::Uuid;
 
 use sd_backup_cloud::{
 	account::{Account, Confirmation, SignIn},
+	broker::{
+		CloudBroker, CredentialError, CredentialRequest, StorageCredentialBroker, UserApproval,
+	},
 	http::{CloudConfig, Http},
 	risk::AtRiskDrive,
 	secrets::SecretStore,
+	wire::Access,
 	CloudError,
 };
-use sd_backup_format::ids::DriveId;
+use sd_backup_format::{
+	b64,
+	ids::{DeviceId, DriveId},
+};
 
 use crate::{
 	context::CoreContext,
@@ -50,6 +63,9 @@ static SECRETS: LazyLock<RwLock<Option<Arc<dyn SecretStore>>>> =
 	LazyLock::new(|| RwLock::new(None));
 static SIGN_IN: LazyLock<Mutex<Option<SignIn>>> = LazyLock::new(|| Mutex::new(None));
 static ACCOUNTS: LazyLock<Mutex<HashMap<String, Arc<Account>>>> =
+	LazyLock::new(|| Mutex::new(HashMap::new()));
+/// One broker per account, so renewals find what this daemon minted.
+static BROKERS: LazyLock<Mutex<HashMap<String, Arc<CloudBroker>>>> =
 	LazyLock::new(|| Mutex::new(HashMap::new()));
 static HTTP: LazyLock<Mutex<Option<(String, Arc<Http>)>>> = LazyLock::new(|| Mutex::new(None));
 
@@ -842,3 +858,209 @@ impl CoreAction for CloudKeyFinishAction {
 }
 
 crate::register_core_action!(CloudKeyFinishAction, "backup.cloud.keys.finish");
+
+/// Rights a scoped credential grants, as shown in the approval prompt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum CloudCredentialAccess {
+	Read,
+	ReadWrite,
+	/// Reserved by the server and never minted here.
+	Claim,
+}
+
+impl From<CloudCredentialAccess> for Access {
+	fn from(a: CloudCredentialAccess) -> Self {
+		match a {
+			CloudCredentialAccess::Read => Access::Read,
+			CloudCredentialAccess::ReadWrite => Access::ReadWrite,
+			CloudCredentialAccess::Claim => Access::Claim,
+		}
+	}
+}
+
+/// What the user saw and approved in the approval prompt. The daemon mints
+/// only from this action, so every credential traces back to one approval.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct CloudCredentialMintInput {
+	pub account_id: String,
+	/// The drive, by its format drive id.
+	pub drive_id: String,
+	/// The client's name as the prompt showed it.
+	pub audience_name: String,
+	/// The client's format device id in the drive.
+	pub audience_device_id: String,
+	/// The client's Ed25519 public key, base64url.
+	pub audience_key: String,
+	pub access: CloudCredentialAccess,
+	/// The drive's authority epoch the client holds.
+	pub epoch: u64,
+	/// The lifetime of one token, at most 900 seconds.
+	pub ttl_seconds: u64,
+	/// How long the user approved access for, 900 to 43200 seconds. Tokens
+	/// renew within it and never past it.
+	pub approval_seconds: u64,
+}
+
+#[derive(Clone, Serialize, Deserialize, Type)]
+pub struct CloudCredential {
+	pub credential_id: String,
+	/// Shown once, for handing to the client.
+	pub token: String,
+	pub access: CloudCredentialAccess,
+	/// Unix seconds. Can be sooner than the requested lifetime; this one
+	/// counts.
+	pub expires_at: u64,
+	/// Unix seconds. After this the user has to approve again.
+	pub approved_until: u64,
+}
+
+impl std::fmt::Debug for CloudCredential {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("CloudCredential")
+			.field("credential_id", &self.credential_id)
+			.field("access", &self.access)
+			.field("expires_at", &self.expires_at)
+			.field("approved_until", &self.approved_until)
+			.finish_non_exhaustive()
+	}
+}
+
+fn credential_err(e: CredentialError) -> ActionError {
+	match e {
+		CredentialError::Cloud(e) => act(e),
+		other => ActionError::InvalidInput(other.to_string()),
+	}
+}
+
+async fn broker(context: &CoreContext, account_id: &str) -> Result<Arc<CloudBroker>, ActionError> {
+	let a = account(context, account_id).await?;
+	let mut brokers = BROKERS.lock().await;
+	if let Some(b) = brokers.get(account_id) {
+		if Arc::ptr_eq(b.account(), &a) {
+			return Ok(b.clone());
+		}
+	}
+	let b = Arc::new(CloudBroker::new(a));
+	brokers.insert(account_id.to_string(), b.clone());
+	Ok(b)
+}
+
+pub struct CloudCredentialMintAction(CloudCredentialMintInput);
+
+impl CoreAction for CloudCredentialMintAction {
+	type Input = CloudCredentialMintInput;
+	type Output = CloudCredential;
+
+	fn from_input(input: Self::Input) -> Result<Self, String> {
+		if input.audience_name.is_empty() {
+			return Err("the approval prompt names the client".into());
+		}
+		if input.access == CloudCredentialAccess::Claim {
+			return Err("claim credentials are not available".into());
+		}
+		UserApproval::granted(Duration::from_secs(input.approval_seconds))
+			.map_err(|e| e.to_string())?;
+		Ok(Self(input))
+	}
+
+	async fn execute(self, context: Arc<CoreContext>) -> Result<Self::Output, ActionError> {
+		let i = self.0;
+		let invalid = |e: String| ActionError::InvalidInput(e);
+		let req = CredentialRequest {
+			drive: DriveId::parse(&i.drive_id).map_err(|e| invalid(e.to_string()))?,
+			audience: DeviceId::new(i.audience_device_id.clone())
+				.map_err(|e| invalid(e.to_string()))?,
+			audience_key: b64::decode_array::<32>(&i.audience_key)
+				.map_err(|e| invalid(e.to_string()))?,
+			access: i.access.into(),
+			epoch: i.epoch,
+			ttl: Duration::from_secs(i.ttl_seconds),
+			approval: UserApproval::granted(Duration::from_secs(i.approval_seconds))
+				.map_err(|e| invalid(e.to_string()))?,
+		};
+		let cred = broker(&context, &i.account_id)
+			.await?
+			.mint(req)
+			.await
+			.map_err(credential_err)?;
+		tracing::info!(
+			drive = %i.drive_id,
+			audience = %i.audience_name,
+			expires_at = cred.expires_at,
+			approved_until = cred.approved_until,
+			"minted a scoped credential the user approved"
+		);
+		Ok(CloudCredential {
+			credential_id: cred.id.0.clone(),
+			token: cred.token.to_string(),
+			access: i.access,
+			expires_at: cred.expires_at,
+			approved_until: cred.approved_until,
+		})
+	}
+
+	fn action_kind(&self) -> &'static str {
+		"backup.cloud.credentials.mint"
+	}
+}
+
+crate::register_core_action!(CloudCredentialMintAction, "backup.cloud.credentials.mint");
+
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct CloudCredentialsListInput {
+	pub account_id: String,
+	pub drive_id: String,
+}
+
+/// A live credential without its token.
+#[derive(Debug, Clone, Serialize, Deserialize, Type)]
+pub struct CloudCredentialInfo {
+	pub credential_id: String,
+	pub audience_device_id: String,
+	pub access: CloudCredentialAccess,
+	pub expires_at: u64,
+	pub approved_until: u64,
+}
+
+pub struct CloudCredentialsListQuery(CloudCredentialsListInput);
+
+impl CoreQuery for CloudCredentialsListQuery {
+	type Input = CloudCredentialsListInput;
+	type Output = Vec<CloudCredentialInfo>;
+
+	fn from_input(input: Self::Input) -> QueryResult<Self> {
+		Ok(Self(input))
+	}
+
+	async fn execute(
+		self,
+		context: Arc<CoreContext>,
+		_session: crate::infra::api::SessionContext,
+	) -> QueryResult<Self::Output> {
+		let drive =
+			DriveId::parse(&self.0.drive_id).map_err(|e| QueryError::Internal(e.to_string()))?;
+		let list = broker(&context, &self.0.account_id)
+			.await
+			.map_err(query_err)?
+			.list(drive)
+			.await
+			.map_err(|e| QueryError::Internal(e.to_string()))?;
+		Ok(list
+			.into_iter()
+			.map(|c| CloudCredentialInfo {
+				credential_id: c.id,
+				audience_device_id: c.audience,
+				access: match c.access {
+					Access::Read => CloudCredentialAccess::Read,
+					Access::ReadWrite => CloudCredentialAccess::ReadWrite,
+					Access::Claim => CloudCredentialAccess::Claim,
+				},
+				expires_at: c.expires_at,
+				approved_until: c.approved_until,
+			})
+			.collect())
+	}
+}
+
+crate::register_core_query!(CloudCredentialsListQuery, "backup.cloud.credentials.list");

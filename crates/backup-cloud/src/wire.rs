@@ -9,6 +9,8 @@ use serde::{Deserialize, Serialize};
 
 pub use sd_backup_format::model::{RecoveryBlob, WrappedKey};
 
+pub use crate::recovery::RecoveryProofKey;
+
 /// The RFC 8628 grant type.
 pub const DEVICE_CODE_GRANT: &str = "urn:ietf:params:oauth:grant-type:device_code";
 
@@ -136,6 +138,30 @@ pub struct FormatDriveCreate {
 	pub wrapped_keys: Vec<WrappedKey>,
 	#[serde(skip_serializing_if = "Option::is_none")]
 	pub recovery: Option<RecoveryBlob>,
+	/// Sent exactly when `recovery` is.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub recovery_proof_key: Option<RecoveryProofKey>,
+}
+
+/// A new key epoch. `recovery` replaces the drive's blob and must come with
+/// its proof key; a drive that has a blob refuses a rotation without one.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct KeysRotate {
+	pub key_epoch: u32,
+	pub wrapped_keys: Vec<WrappedKey>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub recovery: Option<RecoveryBlob>,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub recovery_proof_key: Option<RecoveryProofKey>,
+}
+
+/// Attach by recovery key: this device's own wraps for every epoch and a
+/// MAC proving it knows the key.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct SelfAttach {
+	pub format_device_id: String,
+	pub wrapped_keys: Vec<WrappedKey>,
+	pub recovery_proof: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
@@ -244,16 +270,38 @@ pub struct CredentialMint {
 	pub access: Access,
 	pub epoch: u64,
 	pub ttl_seconds: u64,
+	/// How long the user's approval lasts; renewals never pass it.
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub approval_seconds: Option<u64>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct CredentialResponse {
 	pub id: String,
 	pub token: String,
-	/// Unix seconds.
+	/// Unix seconds. Never later than `approved_until`, so it can be sooner
+	/// than the requested lifetime.
 	pub expires_at: u64,
+	/// Unix seconds. The end of the user's approval.
+	pub approved_until: u64,
 	pub epoch: u64,
 	pub access: Access,
+}
+
+/// One live credential as the list route shows it, without its token.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CredentialInfo {
+	pub id: String,
+	pub audience: String,
+	pub access: Access,
+	pub epoch: u64,
+	pub expires_at: u64,
+	pub approved_until: u64,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct CredentialList {
+	pub credentials: Vec<CredentialInfo>,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]

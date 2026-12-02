@@ -5,19 +5,28 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use reqwest::Method;
 use sd_backup_cloud::{
 	account::{Account, Confirmation},
-	broker::{CloudBroker, CredentialError, CredentialRequest, NoBroker, StorageCredentialBroker},
+	broker::{
+		ApprovalOutOfRange, CloudBroker, CredentialError, CredentialRequest, NoBroker,
+		StorageCredentialBroker, UserApproval,
+	},
 	clock::{Clock, FakeClock},
-	http::{CloudConfig, Http},
+	http::{CloudConfig, Http, Request},
 	mock::{Fault, MappingKind, MockCloud},
-	proof,
+	proof::{self, Purpose},
+	recovery::{is_recovery_missing, RecoveryProofKey, RecoveryUpload},
 	risk::RiskReason,
-	secrets::MemSecretStore,
+	secrets::{MemSecretStore, SecretStore},
 	wire::{Access, RecoveryBlob},
 	CloudError,
 };
-use sd_backup_format::ids::{DriveId, Epoch, Incarnation};
+use sd_backup_format::{
+	ids::{DriveId, Epoch, Incarnation},
+	keys::{DriveKey, Keyring},
+	recovery::RecoveryKey,
+};
 
 struct World {
 	mock: MockCloud,
@@ -54,6 +63,10 @@ async fn sign_in(w: &World, secrets: &Arc<MemSecretStore>, org: &str) -> Arc<Acc
 	w.mock.approve_grant(s.user_code(), &w.user, org);
 	w.clock.advance(5);
 	s.finish().await.unwrap()
+}
+
+fn approval(secs: u64) -> UserApproval {
+	UserApproval::granted(Duration::from_secs(secs)).unwrap()
 }
 
 fn drive_id(n: u8) -> DriveId {
@@ -666,9 +679,10 @@ async fn the_broker_caps_lifetime_and_renews_after_half_life() {
 		drive,
 		audience: sd_backup_cloud::drives::new_format_id(),
 		audience_key: a.signing_public_key(),
-		access: Access::Read,
+		access: Access::ReadWrite,
 		epoch: 0,
 		ttl: Duration::from_secs(ttl),
+		approval: approval(3600),
 	};
 	assert!(matches!(
 		broker.mint(req(901)).await,
@@ -752,9 +766,10 @@ async fn revoking_one_audience_keeps_another_renewable() {
 		drive,
 		audience: aud,
 		audience_key: a.signing_public_key(),
-		access: Access::Read,
+		access: Access::ReadWrite,
 		epoch: 0,
 		ttl: Duration::from_secs(600),
+		approval: approval(3600),
 	};
 	broker.mint(mint(x.clone())).await.unwrap();
 	let cy = broker.mint(mint(y)).await.unwrap();
@@ -786,6 +801,7 @@ async fn body_bound_routes_send_the_two_proof_headers() {
 			access: Access::Read,
 			epoch: 0,
 			ttl: Duration::from_secs(600),
+			approval: approval(3600),
 		})
 		.await
 		.unwrap();
@@ -907,4 +923,566 @@ async fn the_mock_accepts_only_unpadded_two_header_rebind_proofs() {
 		"a padded signature is refused"
 	);
 	assert_eq!(send(fresh()).await, 200);
+}
+
+fn recovery_key(n: u8) -> RecoveryKey {
+	RecoveryKey::from_bytes([n; 32])
+}
+
+fn proof_key_text(rk: &RecoveryKey) -> String {
+	serde_json::to_value(RecoveryProofKey::derive(rk))
+		.unwrap()
+		.as_str()
+		.unwrap()
+		.to_string()
+}
+
+fn sent(w: &World, method: &str, suffix: &str) -> serde_json::Value {
+	let r = w
+		.mock
+		.requests()
+		.into_iter()
+		.rev()
+		.find(|r| r.method == method && r.path.ends_with(suffix))
+		.unwrap();
+	serde_json::from_str(&r.body).unwrap()
+}
+
+async fn raw(
+	a: &Account,
+	org: &str,
+	method: Method,
+	path: String,
+	body: Option<serde_json::Value>,
+) -> Result<serde_json::Value, CloudError> {
+	let mut req = Request::new(method, path);
+	if let Some(b) = &body {
+		req = req.json(b);
+	}
+	let resp = a.call(org, req).await?;
+	Ok(resp
+		.parse::<serde_json::Value>()
+		.unwrap_or(serde_json::Value::Null))
+}
+
+fn drive_path(w: &World, res: &str, tail: &str) -> String {
+	format!("/v1/orgs/{}/drives/{res}{tail}", w.org)
+}
+
+#[tokio::test]
+async fn every_recovery_upload_carries_its_proof_key() {
+	let w = world().await;
+	let drive = drive_id(40);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	let rk = recovery_key(1);
+	a.create_drive_with_recovery(&w.org, drive, "Taxes", Some(&rk))
+		.await
+		.unwrap();
+	let create = sent(&w, "POST", "/drives");
+	assert!(create["recovery"].is_object());
+	assert_eq!(create["recovery_proof_key"], proof_key_text(&rk));
+	assert!(!proof_key_text(&rk).contains('='));
+
+	let rk2 = recovery_key(2);
+	a.put_recovery(&drive.to_string(), &rk2).await.unwrap();
+	let put = sent(&w, "PUT", "/recovery");
+	assert!(put["recovery"].is_object());
+	assert_eq!(put["recovery_proof_key"], proof_key_text(&rk2));
+
+	let plain = drive_id(41);
+	a.create_drive(&w.org, plain, "Plain").await.unwrap();
+	let create = sent(&w, "POST", "/drives");
+	assert!(create.get("recovery").is_none() && create.get("recovery_proof_key").is_none());
+}
+
+#[tokio::test]
+async fn half_a_recovery_upload_is_refused() {
+	let w = world().await;
+	let drive = drive_id(42);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	let rk = recovery_key(3);
+	let res = a
+		.create_drive_with_recovery(&w.org, drive, "Taxes", Some(&rk))
+		.await
+		.unwrap();
+	let full = serde_json::to_value(
+		RecoveryUpload::seal(&rk, &drive, Incarnation(1), &Keyring::new()).unwrap(),
+	)
+	.unwrap();
+	let path = drive_path(&w, &res.id, "/recovery");
+	for body in [
+		serde_json::json!({ "recovery": full["recovery"] }),
+		serde_json::json!({ "recovery_proof_key": full["recovery_proof_key"] }),
+		serde_json::json!({ "recovery": full["recovery"], "recovery_proof_key": "AAA=" }),
+	] {
+		let e = raw(&a, &w.org, Method::PUT, path.clone(), Some(body))
+			.await
+			.unwrap_err();
+		assert_eq!(e.code(), Some("validation_failed"));
+	}
+	let rotate = drive_path(&w, &res.id, "/keys/rotate");
+	let e = raw(
+		&a,
+		&w.org,
+		Method::POST,
+		rotate,
+		Some(
+			serde_json::json!({ "key_epoch": 2, "wrapped_keys": [], "recovery": full["recovery"] }),
+		),
+	)
+	.await
+	.unwrap_err();
+	assert_eq!(e.code(), Some("validation_failed"));
+}
+
+#[tokio::test]
+async fn a_rotation_must_replace_an_existing_recovery_blob() {
+	let w = world().await;
+	let drive = drive_id(43);
+	let sa = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &sa, &w.org).await;
+	let old = recovery_key(4);
+	let res = a
+		.create_drive_with_recovery(&w.org, drive, "Taxes", Some(&old))
+		.await
+		.unwrap();
+	let rotate = drive_path(&w, &res.id, "/keys/rotate");
+	let e = raw(
+		&a,
+		&w.org,
+		Method::POST,
+		rotate.clone(),
+		Some(serde_json::json!({ "key_epoch": 2, "wrapped_keys": [] })),
+	)
+	.await
+	.unwrap_err();
+	assert!(is_recovery_missing(&e), "{e:?}");
+
+	let new = recovery_key(5);
+	let mut ring = Keyring::new();
+	ring.insert(Epoch(1), DriveKey::from_bytes([1; 32]));
+	ring.insert(Epoch(2), DriveKey::from_bytes([2; 32]));
+	let upload = RecoveryUpload::seal(&new, &drive, Incarnation(1), &ring).unwrap();
+	let mut body = serde_json::to_value(&upload).unwrap();
+	body["key_epoch"] = 2.into();
+	body["wrapped_keys"] = serde_json::json!([]);
+	raw(&a, &w.org, Method::POST, rotate, Some(body))
+		.await
+		.unwrap();
+
+	// The old key's verifier went with the old blob; the new key attaches.
+	let sb = Arc::new(MemSecretStore::default());
+	let b = sign_in(&w, &sb, &w.org).await;
+	let fid = sd_backup_cloud::drives::new_format_id();
+	let forged = RecoveryProofKey::derive(&old).attach_proof(&drive, Incarnation(1), &fid);
+	let e = raw(
+		&b,
+		&w.org,
+		Method::POST,
+		drive_path(&w, &res.id, "/keys/self-attach"),
+		Some(serde_json::json!({
+			"format_device_id": fid.as_str(),
+			"wrapped_keys": [],
+			"recovery_proof": sd_backup_format::b64::encode(&forged),
+		})),
+	)
+	.await
+	.unwrap_err();
+	assert_eq!(e.code(), Some("forbidden"));
+	b.attach_with_recovery(&w.org, drive, &new).await.unwrap();
+	assert!(b
+		.index()
+		.await
+		.unwrap()
+		.drives
+		.contains_key(&drive.to_string()));
+}
+
+#[tokio::test]
+async fn recovery_attach_needs_a_stored_verifier() {
+	let w = world().await;
+	let drive = drive_id(44);
+	let sa = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &sa, &w.org).await;
+	let rk = recovery_key(6);
+	let res = a
+		.create_drive_with_recovery(&w.org, drive, "Taxes", Some(&rk))
+		.await
+		.unwrap();
+	let sb = Arc::new(MemSecretStore::default());
+	let b = sign_in(&w, &sb, &w.org).await;
+	let attach = drive_path(&w, &res.id, "/keys/self-attach");
+	let e = raw(
+		&b,
+		&w.org,
+		Method::POST,
+		attach.clone(),
+		Some(serde_json::json!({ "format_device_id": "abc", "wrapped_keys": [] })),
+	)
+	.await
+	.unwrap_err();
+	assert_eq!(e.code(), Some("validation_failed"), "no proof at all");
+
+	a.delete_recovery(&drive.to_string()).await.unwrap();
+	assert!(matches!(
+		b.attach_with_recovery(&w.org, drive, &rk).await,
+		Err(CloudError::RecoveryMissing)
+	));
+	assert!(
+		!has(&sb, "cloud_drive_"),
+		"nothing kept from a refused attach"
+	);
+	let fid = sd_backup_cloud::drives::new_format_id();
+	let proof = RecoveryProofKey::derive(&rk).attach_proof(&drive, Incarnation(1), &fid);
+	let e = raw(
+		&b,
+		&w.org,
+		Method::POST,
+		attach,
+		Some(serde_json::json!({
+			"format_device_id": fid.as_str(),
+			"wrapped_keys": [],
+			"recovery_proof": sd_backup_format::b64::encode(&proof),
+		})),
+	)
+	.await
+	.unwrap_err();
+	assert!(is_recovery_missing(&e), "{e:?}");
+	assert_eq!(e.status(), Some(409));
+}
+
+#[derive(Clone, Default)]
+struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for LogBuf {
+	fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+		self.0.lock().unwrap().extend_from_slice(b);
+		Ok(b.len())
+	}
+	fn flush(&mut self) -> std::io::Result<()> {
+		Ok(())
+	}
+}
+
+impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+	type Writer = LogBuf;
+	fn make_writer(&'a self) -> LogBuf {
+		self.clone()
+	}
+}
+
+#[tokio::test]
+async fn the_recovery_proof_key_never_leaves_a_request() {
+	let logs = LogBuf::default();
+	let subscriber = tracing_subscriber::fmt()
+		.with_max_level(tracing::Level::TRACE)
+		.with_writer(logs.clone())
+		.finish();
+	let _guard = tracing::subscriber::set_default(subscriber);
+
+	let w = world().await;
+	let drive = drive_id(45);
+	let sa = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &sa, &w.org).await;
+	let rk = recovery_key(7);
+	a.create_drive_with_recovery(&w.org, drive, "Taxes", Some(&rk))
+		.await
+		.unwrap();
+	a.put_recovery(&drive.to_string(), &rk).await.unwrap();
+	let sb = Arc::new(MemSecretStore::default());
+	let b = sign_in(&w, &sb, &w.org).await;
+	b.attach_with_recovery(&w.org, drive, &rk).await.unwrap();
+
+	let key = proof_key_text(&rk);
+	let raw_key = RecoveryProofKey::derive(&rk);
+	let hex: String = serde_json::to_vec(&raw_key)
+		.unwrap()
+		.iter()
+		.map(|b| format!("{b:02x}"))
+		.collect();
+	let logged = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+	assert!(logged.contains("recovery key"), "the capture saw the flow");
+	assert!(!logged.contains(&key));
+	for store in [&sa, &sb] {
+		for name in store.names() {
+			let value = store.get(&name).await.unwrap().unwrap_or_default();
+			let text = String::from_utf8_lossy(&value);
+			assert!(!text.contains(&key), "{name} holds the proof key");
+			assert!(!text.contains(&hex));
+		}
+	}
+	let upload = RecoveryUpload::seal(&rk, &drive, Incarnation(1), &Keyring::new()).unwrap();
+	assert!(!format!("{upload:?}").contains(&key));
+	assert!(!format!("{raw_key:?}").contains(&key));
+	assert_eq!(format!("{raw_key:?}"), "RecoveryProofKey(..)");
+	let status = serde_json::to_string(&a.status().await.unwrap()).unwrap();
+	assert!(!status.contains(&key));
+}
+
+fn rw(drive: DriveId, a: &Account, ttl: u64, approve: u64) -> CredentialRequest {
+	CredentialRequest {
+		drive,
+		audience: sd_backup_cloud::drives::new_format_id(),
+		audience_key: a.signing_public_key(),
+		access: Access::ReadWrite,
+		epoch: 0,
+		ttl: Duration::from_secs(ttl),
+		approval: approval(approve),
+	}
+}
+
+#[tokio::test]
+async fn the_returned_expiry_wins_and_renewal_stops_at_the_approval() {
+	let w = world().await;
+	let drive = drive_id(46);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	a.create_drive(&w.org, drive, "Work").await.unwrap();
+	let broker = CloudBroker::new(a.clone());
+	let t0 = w.clock.now();
+	let cred = broker.mint(rw(drive, &a, 900, 1000)).await.unwrap();
+	assert_eq!(cred.approved_until, t0 + 1000);
+	assert_eq!(cred.expires_at, t0 + 900);
+	assert_eq!(
+		sent(&w, "POST", "/storage-credentials")["approval_seconds"],
+		1000
+	);
+
+	w.clock.advance(450);
+	let renewed = broker.renew(&cred.id).await.unwrap();
+	assert_eq!(
+		renewed.expires_at,
+		t0 + 1000,
+		"capped by the approval, not now + ttl"
+	);
+	assert_eq!(renewed.approved_until, t0 + 1000, "renewal never moves it");
+	let listed = broker.list(drive).await.unwrap();
+	assert_eq!(listed.len(), 1);
+	assert_eq!(listed[0].approved_until, t0 + 1000);
+
+	w.clock.advance(550);
+	w.mock.clear_requests();
+	match broker.renew(&renewed.id).await {
+		Err(CredentialError::ApprovalExpired { approved_until, .. }) => {
+			assert_eq!(approved_until, t0 + 1000)
+		}
+		other => panic!("{other:?}"),
+	}
+	assert!(w.mock.requests().is_empty(), "no retry and no new mint");
+
+	// The server's own answer is not mistaken for an ended session.
+	let e = renew_raw(&w, &a, drive, &renewed.id.0).await;
+	let e = match e {
+		Err(e) => e,
+		Ok(_) => panic!("renewed past the approval"),
+	};
+	assert!(matches!(e, CloudError::ApprovalExpired), "{e:?}");
+	let reqs = w.mock.requests();
+	let renew_at = reqs
+		.iter()
+		.position(|r| r.path.ends_with("/renew"))
+		.unwrap();
+	assert!(
+		!reqs[renew_at..]
+			.iter()
+			.any(|r| r.path.ends_with("/devices/refresh")),
+		"no token refresh after the refusal"
+	);
+	assert_eq!(
+		reqs.iter().filter(|r| r.path.ends_with("/renew")).count(),
+		1
+	);
+	assert!(!reqs
+		.iter()
+		.any(|r| r.method == "POST" && r.path.ends_with("/storage-credentials")));
+}
+
+/// A renew sent straight to the server, past the broker's own checks.
+async fn renew_raw(
+	w: &World,
+	a: &Account,
+	drive: DriveId,
+	id: &str,
+) -> Result<sd_backup_cloud::http::Response, CloudError> {
+	let res = resource(a, drive).await;
+	let key = a.signing_key();
+	a.call(
+		&w.org,
+		Request::new(
+			Method::POST,
+			format!("{}/{id}/renew", drive_path(w, &res, "/storage-credentials")),
+		)
+		.proof(&key, Purpose::CredentialMint),
+	)
+	.await
+}
+
+async fn resource(a: &Account, drive: DriveId) -> String {
+	a.index().await.unwrap().drives[&drive.to_string()]
+		.resource_id
+		.clone()
+}
+
+#[tokio::test]
+async fn read_credentials_are_never_renewed() {
+	let w = world().await;
+	let drive = drive_id(47);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	a.create_drive(&w.org, drive, "Work").await.unwrap();
+	let broker = CloudBroker::new(a.clone());
+	let mut req = rw(drive, &a, 600, 3600);
+	req.access = Access::Read;
+	let cred = broker.mint(req).await.unwrap();
+	w.clock.advance(400);
+	w.mock.clear_requests();
+	assert!(matches!(
+		broker.renew(&cred.id).await,
+		Err(CredentialError::NotRenewable)
+	));
+	assert!(w.mock.requests().is_empty());
+	let e = renew_raw(&w, &a, drive, &cred.id.0).await.unwrap_err();
+	assert_eq!(e.code(), Some("not_renewable"));
+}
+
+#[tokio::test]
+async fn a_revoked_credential_is_dropped_not_re_approved() {
+	let w = world().await;
+	let drive = drive_id(48);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	a.create_drive(&w.org, drive, "Work").await.unwrap();
+	let broker = CloudBroker::new(a.clone());
+	let cred = broker.mint(rw(drive, &a, 600, 3600)).await.unwrap();
+	let res = resource(&a, drive).await;
+	raw(
+		&a,
+		&w.org,
+		Method::DELETE,
+		format!(
+			"{}/{}",
+			drive_path(&w, &res, "/storage-credentials"),
+			cred.id.0
+		),
+		None,
+	)
+	.await
+	.unwrap();
+	w.clock.advance(301);
+	assert!(matches!(
+		broker.renew(&cred.id).await,
+		Err(CredentialError::Revoked(_))
+	));
+	assert!(matches!(
+		broker.renew(&cred.id).await,
+		Err(CredentialError::Unknown)
+	));
+}
+
+#[tokio::test]
+async fn approvals_outside_the_window_are_refused() {
+	let w = world().await;
+	let drive = drive_id(49);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	a.create_drive(&w.org, drive, "Work").await.unwrap();
+	for secs in [899, 43_201] {
+		assert!(matches!(
+			UserApproval::granted(Duration::from_secs(secs)),
+			Err(ApprovalOutOfRange)
+		));
+	}
+	UserApproval::granted(Duration::from_secs(900)).unwrap();
+	UserApproval::granted(Duration::from_secs(43_200)).unwrap();
+
+	let res = resource(&a, drive).await;
+	let path = drive_path(&w, &res, "/storage-credentials");
+	let key = a.signing_key();
+	let mint = |approval: Option<u64>| {
+		let mut body = serde_json::json!({
+			"audience": "aud",
+			"audience_key": sd_backup_format::b64::encode(&a.signing_public_key()),
+			"access": "read_write",
+			"epoch": 0,
+			"ttl_seconds": 600,
+		});
+		if let Some(s) = approval {
+			body["approval_seconds"] = s.into();
+		}
+		Request::new(Method::POST, path.clone())
+			.json(&body)
+			.proof(&key, Purpose::CredentialMint)
+	};
+	let e = a.call(&w.org, mint(Some(899))).await.unwrap_err();
+	assert_eq!(e.code(), Some("validation_failed"));
+	let r: sd_backup_cloud::wire::CredentialResponse =
+		a.call(&w.org, mint(None)).await.unwrap().parse().unwrap();
+	assert_eq!(r.approved_until, w.clock.now() + 3600, "the server default");
+}
+
+#[tokio::test]
+async fn an_interrupted_recovery_attach_resumes() {
+	let w = world().await;
+	let sa = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &sa, &w.org).await;
+	let rk = recovery_key(8);
+	let sb = Arc::new(MemSecretStore::default());
+	let b = sign_in(&w, &sb, &w.org).await;
+	let unavailable = Fault {
+		status: 503,
+		code: "unavailable".into(),
+		retry_after: None,
+	};
+
+	// The request never reached the server.
+	let first = drive_id(50);
+	a.create_drive_with_recovery(&w.org, first, "Taxes", Some(&rk))
+		.await
+		.unwrap();
+	w.mock.inject("keys/self-attach", unavailable, 6);
+	assert!(b.attach_with_recovery(&w.org, first, &rk).await.is_err());
+	b.attach_with_recovery(&w.org, first, &rk).await.unwrap();
+
+	// The server attached, and only the answer was lost.
+	let second = drive_id(51);
+	a.create_drive_with_recovery(&w.org, second, "Photos", Some(&rk))
+		.await
+		.unwrap();
+	w.mock.lose_response("keys/self-attach", 6);
+	assert!(b.attach_with_recovery(&w.org, second, &rk).await.is_err());
+	let posts = || {
+		w.mock
+			.requests()
+			.iter()
+			.filter(|r| r.method == "POST" && r.path.ends_with("/keys/self-attach"))
+			.count()
+	};
+	let before = posts();
+	b.attach_with_recovery(&w.org, second, &rk).await.unwrap();
+	assert_eq!(
+		posts(),
+		before,
+		"the resumed attach found its wraps and sent nothing"
+	);
+	let idx = b.index().await.unwrap();
+	assert!(idx.drives.contains_key(&first.to_string()));
+	assert!(idx.drives.contains_key(&second.to_string()));
+}
+
+#[tokio::test]
+async fn listing_keeps_an_expired_token_renewable() {
+	let w = world().await;
+	let drive = drive_id(52);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	a.create_drive(&w.org, drive, "Work").await.unwrap();
+	let broker = CloudBroker::new(a.clone());
+	let cred = broker.mint(rw(drive, &a, 600, 3600)).await.unwrap();
+	w.clock.advance(601);
+	let listed = broker.list(drive).await.unwrap();
+	assert_eq!(listed.len(), 1, "still within its approval");
+	let renewed = broker.renew(&cred.id).await.unwrap();
+	assert_eq!(renewed.approved_until, cred.approved_until);
 }
