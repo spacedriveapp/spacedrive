@@ -23,8 +23,10 @@ use sd_backup::testing::chain::{LinearChain, StaticKeys};
 use sd_backup::testing::fixture::{DriveFixture, TestDevice, WrittenFile};
 use sd_backup::testing::unique_prefix;
 use sd_core::{
+	context::CoreContext,
 	domain::{Space, SpaceKind},
 	infra::{action::LibraryAction, api::SessionContext, query::LibraryQuery},
+	library::Library,
 	ops::{
 		actors::ActorKind,
 		files::undo::UndoJob,
@@ -47,7 +49,8 @@ struct Drives(Mutex<HashMap<Uuid, (ReaderDeps, DriveContext)>>);
 impl BackupReaders for Drives {
 	async fn open(
 		&self,
-		_library: Uuid,
+		_context: &Arc<CoreContext>,
+		_library: &Arc<Library>,
 		space: Uuid,
 		_drive: Option<Uuid>,
 		at: RootSelector,

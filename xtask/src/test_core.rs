@@ -300,6 +300,13 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"Backup restore live test",
 		&["--test", "backup_restore_live_test"],
 	),
+	// A space backed up, listed and restored through the daemon's RPC
+	// socket on the same server. Skips like the suite above.
+	acceptance(
+		"sd-core",
+		"Backup daemon restore test",
+		&["--test", "backup_daemon_restore_test"],
+	),
 	// Agents on a bucket source: track, grant a prefix, read, grep, and
 	// write with preconditions against the same server.
 	acceptance(
