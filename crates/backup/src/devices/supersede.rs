@@ -294,9 +294,12 @@ fn valid(chain: &Chain, fork: &ForkState, name: &ObjectName) -> bool {
 	root_accepted(chain, fork, name) == Some(true) && !replaces_removal_basis(chain, name, record)
 }
 
-/// Applies onto `tree` what changed between the trees `before` and `after`:
-/// files and symlinks that are new or different are set, and those that
-/// went away are deleted.
+/// Applies onto `tree` what changed between the trees `before` and `after`,
+/// directories included. Paths that went away or changed between a
+/// directory and a leaf are removed first, so a leaf replaced by a
+/// directory cannot take the new directory's contents with it. Then new
+/// directories are made and new or changed leaves, tombstones included, are
+/// set.
 async fn reapply(
 	tree: &mut Tree,
 	nodes: &Nodes<'_>,
@@ -306,24 +309,63 @@ async fn reapply(
 	if before == after {
 		return Ok(());
 	}
-	let old: BTreeMap<String, DirEntry> = Tree::new(before)
-		.leaves(nodes, "")
-		.await?
-		.into_iter()
-		.collect();
-	let new: BTreeMap<String, DirEntry> = Tree::new(after)
-		.leaves(nodes, "")
-		.await?
-		.into_iter()
-		.collect();
-	for (path, entry) in &new {
-		if old.get(path) != Some(entry) {
-			tree.set(nodes, path, entry.clone()).await?;
+	let old = listing(nodes, before).await?;
+	let new = listing(nodes, after).await?;
+	let at = now();
+	for (path, was) in &old {
+		let gone = match (was, new.get(path)) {
+			(_, None) => true,
+			(Node::Dir, Some(Node::Leaf(_))) | (Node::Leaf(_), Some(Node::Dir)) => true,
+			_ => false,
+		};
+		if gone {
+			tree.delete(nodes, path, &at).await?;
 		}
 	}
-	let at = now();
-	for path in old.keys().filter(|p| !new.contains_key(*p)) {
-		tree.delete(nodes, path, &at).await?;
+	for (path, node) in &new {
+		match node {
+			Node::Dir => {
+				if old.get(path) != Some(&Node::Dir) {
+					tree.mkdir(nodes, path).await?;
+				}
+			}
+			Node::Leaf(entry) => {
+				if old.get(path) != Some(node) {
+					tree.set(nodes, path, entry.clone()).await?;
+				}
+			}
+		}
 	}
 	Ok(())
+}
+
+#[derive(PartialEq)]
+enum Node {
+	Dir,
+	Leaf(DirEntry),
+}
+
+/// Every path below the directory `root`, parents before children.
+async fn listing(nodes: &Nodes<'_>, root: ObjectName) -> Result<BTreeMap<String, Node>> {
+	let mut out = BTreeMap::new();
+	let mut stack = vec![(root, String::new())];
+	while let Some((dir, prefix)) = stack.pop() {
+		for entry in nodes.read(&dir).await? {
+			let path = if prefix.is_empty() {
+				entry.name().to_owned()
+			} else {
+				format!("{prefix}/{}", entry.name())
+			};
+			match entry {
+				DirEntry::Directory { directory, .. } => {
+					out.insert(path.clone(), Node::Dir);
+					stack.push((directory, path));
+				}
+				leaf => {
+					out.insert(path, Node::Leaf(leaf));
+				}
+			}
+		}
+	}
+	Ok(out)
 }

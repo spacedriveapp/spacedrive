@@ -2409,3 +2409,74 @@ async fn a_reader_that_verified_the_superseded_root_accepts_the_repair() {
 		Err(sd_backup::restore::ReadError::Rollback { .. })
 	));
 }
+
+/// A surviving device's root above the refused one turns the file `swap`
+/// into a directory and adds an empty directory. The repair replays both:
+/// the file under the new directory survives the removal of the old leaf,
+/// and the empty directory is kept.
+#[tokio::test]
+async fn a_repair_replays_directory_changes_of_a_surviving_device() {
+	use sd_backup::restore::{DriveReader, RootSelector};
+	use sd_backup::upload::tree::{Nodes, Tree};
+
+	let mut env = Env::new();
+	let (v2, _) = three_listed(&env).await;
+	let root = env.dir();
+	write(&root, "kept.txt", b"honest root 2");
+	write(&root, "swap", b"a file for now");
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	let r2 = head_name(&env, Head::Root).await;
+	let base = head_root(&env).await;
+	commit_list(&env, 3, "laptop", &["laptop", "nas"], v2, basis(2, r2)).await;
+
+	let mut studio = base.clone();
+	studio.version = Version(3);
+	studio.parent_version = Some(Version(2));
+	studio.prior_root_hash = Some(r2);
+	studio.root = tree_plus(&env, base.root, "kept.txt", &["studio.txt"]).await;
+	let r3 = root_by(&env, "studio", studio.clone()).await;
+
+	let ring = env.ring().await;
+	let nodes = Nodes {
+		store: env.store.as_ref(),
+		keyring: &ring,
+		drive: DriveId::from_bytes(SPACE).unwrap(),
+	};
+	let mut tree = Tree::new(studio.root);
+	let mut inner = tree.get(&nodes, "kept.txt").await.unwrap().unwrap();
+	if let DirEntry::File { name, .. } = &mut inner {
+		*name = "inner.txt".into();
+	}
+	tree.set(&nodes, "swap/inner.txt", inner).await.unwrap();
+	tree.mkdir(&nodes, "empty").await.unwrap();
+	let mut honest = studio.clone();
+	honest.version = Version(4);
+	honest.parent_version = Some(Version(3));
+	honest.prior_root_hash = Some(r3);
+	honest.root = tree
+		.write(&nodes, ring.current().unwrap().0)
+		.await
+		.unwrap()
+		.0;
+	root_by(&env, "nas", honest).await;
+
+	let repair = devices_on(&env, env.store.clone(), "laptop")
+		.repair_root()
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(repair.rebased, vec![(Version(4), device("nas"))]);
+	assert_eq!(names_at_head(&env).await, vec!["empty", "kept.txt", "swap"]);
+	let reader = fresh_reader(&env, RootSelector::Head).await.unwrap();
+	let inside: Vec<String> = reader
+		.list("swap")
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|e| e.name)
+		.collect();
+	assert_eq!(inside, vec!["inner.txt"]);
+	assert!(reader.list("empty").await.unwrap().is_empty());
+	assert!(reader.stat("swap/inner.txt").await.is_ok());
+}
