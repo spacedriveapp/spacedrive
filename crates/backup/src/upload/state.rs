@@ -483,3 +483,38 @@ fn local_key(keyring: &Keyring, epoch: Epoch) -> Result<Zeroizing<[u8; 32]>> {
 		drive_key.expose(),
 	)))
 }
+
+/// The upload state's file table is the persisted hash index the reader
+/// asks for candidates. It holds the files of the last root this device
+/// committed, which the reader checks against the root it pinned.
+#[async_trait::async_trait]
+impl crate::hash_index::HashIndex for State {
+	async fn lookup(
+		&self,
+		_root: &crate::restore::VerifiedRoot,
+		hash: &ContentHash,
+	) -> std::result::Result<Vec<crate::hash_index::IndexedFile>, crate::restore::ReadError> {
+		let local =
+			|e: &dyn std::fmt::Display| crate::restore::ReadError::Io(format!("upload state: {e}"));
+		let rows = sqlx::query(
+			"SELECT path, file_version_id, manifest_name FROM backup_file WHERE confirmed_hash = ?",
+		)
+		.bind(hash.0.as_slice())
+		.fetch_all(&self.pool)
+		.await
+		.map_err(|e| local(&e))?;
+		rows.into_iter()
+			.map(|row| {
+				Ok(crate::hash_index::IndexedFile {
+					path: row.get("path"),
+					file_version_id: FileVersionId(
+						arr(row.get("file_version_id")).map_err(|e| local(&e))?,
+					),
+					manifest: ObjectName::from_bytes(
+						arr(row.get("manifest_name")).map_err(|e| local(&e))?,
+					),
+				})
+			})
+			.collect()
+	}
+}

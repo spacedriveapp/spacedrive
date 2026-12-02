@@ -272,6 +272,23 @@ async fn a_declare_reuses_user_spaces_and_hides_its_own() -> anyhow::Result<()> 
 	assert_eq!(status["handoff_ready"], false);
 	assert_eq!(status["handoff_blocker"], "cloud_backup_off");
 	assert_eq!(status["entries"].as_array().unwrap().len(), 2);
+	assert_eq!(
+		status["backends"],
+		json!([{ "kind": "local", "reachable": true }])
+	);
+	assert_eq!(status["last_snapshot"], Value::Null);
+
+	// Without a backup drive nothing is snapshotted, so a flush barrier is
+	// refused rather than reported as durable.
+	let refusal = owner
+		.call(
+			"action:bindings.snapshot.input",
+			json!({ "binding": handle }),
+			Some(&client),
+		)
+		.await
+		.unwrap_err();
+	assert_eq!(code(&refusal), "invalid", "{refusal}");
 
 	// Release frees the folders, leaves the files, and repeats.
 	let released = owner

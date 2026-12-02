@@ -1103,3 +1103,66 @@ pub fn removal_basis(
 		})
 		.min()
 }
+
+/// What a root citing one device list version may rely on.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CitedMembership {
+	pub signers: BTreeMap<DeviceId, [u8; 32]>,
+	/// Each removed signer's lowest `root_basis` version: a root by it above
+	/// that number is refused.
+	pub removals: BTreeMap<DeviceId, u32>,
+	pub forked: bool,
+}
+
+/// The per-version half of [`root_accepted`] for a reader that checks
+/// signatures and the root history itself: who a root citing `cited` may be
+/// signed by, and up to which root each of them stays trusted.
+///
+/// `None` when `cited` is not held, is not valid, signs a number other than
+/// `v`, or sits off the reader's line outside every recovery that put
+/// number `v` in doubt. A cited version on a recovery's resolved set keeps
+/// only the signers whose entry matches the line's version `v`. While the
+/// list is forked there is no current line, so the cited version's own line
+/// stands in; the reader accepts no newer root in that state.
+pub fn cited_membership(
+	chain: &Chain,
+	fs: &ForkState,
+	cited: &ObjectName,
+	v: Version,
+) -> Option<CitedMembership> {
+	let h = chain.held;
+	let list = h.list(cited).filter(|_| chain.is_valid(cited))?;
+	if list.version != v {
+		return None;
+	}
+	let line = h.line(&fs.current().unwrap_or(*cited));
+	let recs = recoveries_on(chain, &line);
+	let mut signers: BTreeMap<DeviceId, [u8; 32]> = list
+		.devices
+		.iter()
+		.map(|e| (e.device_id.clone(), e.signing_public_key))
+		.collect();
+	if !line.contains(cited) {
+		let in_scope = recs.iter().any(|(rh, f0, set)| {
+			*f0 <= v.0 && h.list(rh).is_some_and(|r| v < r.version) && set.contains(cited)
+		});
+		if !in_scope {
+			return None;
+		}
+		let on_line = line
+			.iter()
+			.filter_map(|n| h.list(n))
+			.find(|l| l.version == v)?;
+		signers.retain(|id, _| on_line.device(id) == list.device(id));
+	}
+	let all: Vec<&(ObjectName, u32, BTreeSet<ObjectName>)> = recs.iter().collect();
+	let removals = signers
+		.keys()
+		.filter_map(|id| removal_basis(chain, &line, &all, id, v).map(|b| (id.clone(), b)))
+		.collect();
+	Some(CitedMembership {
+		signers,
+		removals,
+		forked: fs.forked(),
+	})
+}

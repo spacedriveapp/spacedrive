@@ -7,29 +7,30 @@ publish = false
 [dependencies]
 sd-backup-format = { path = "../backup-format" }
 
-async-trait = { workspace = true }
+async-trait      = { workspace = true }
+blake3           = { workspace = true }
+bytes            = { workspace = true }
 chacha20poly1305 = "0.10"
-chrono      = { workspace = true }
-ed25519-dalek = { workspace = true }
-serde       = { workspace = true, features = ["derive"] }
-serde_json  = { workspace = true }
-hpke        = { version = "0.12", default-features = false, features = ["alloc", "x25519"] }
-sqlx        = { workspace = true, features = ["sqlite", "runtime-tokio"] }
-x25519-dalek = { version = "2.0", features = ["static_secrets"] }
-zeroize     = { workspace = true }
-blake3      = { workspace = true }
-bytes       = { workspace = true }
-futures     = { workspace = true }
-thiserror   = { workspace = true }
-tracing     = { workspace = true }
-tokio       = { workspace = true, features = ["fs", "rt", "sync", "time"] }
+chrono           = { workspace = true }
+ed25519-dalek    = { workspace = true }
+futures          = { workspace = true }
+hpke             = { version = "0.12", default-features = false, features = ["alloc", "x25519"] }
+serde            = { workspace = true, features = ["derive"] }
+serde_json       = { workspace = true }
+sqlx             = { workspace = true, features = ["sqlite", "runtime-tokio"] }
+thiserror        = { workspace = true }
+tokio            = { workspace = true, features = ["fs", "io-util", "rt", "sync", "time"] }
+tracing          = { workspace = true }
+x25519-dalek     = { version = "2.0", features = ["static_secrets"] }
+zeroize          = { workspace = true }
 
 [features]
-# The fault and recording wrappers in `testing`, for other crates' tests.
+# The fault and recording wrappers and the drive fixtures in `testing`, for
+# other crates' tests.
 test-support = []
 
 [dev-dependencies]
 sd-device-list-sim = { path = "../device-list-sim" }
 sd-backup = { path = ".", features = ["test-support"] }
-tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }
 tempfile = { workspace = true }
+tokio = { workspace = true, features = ["macros", "rt-multi-thread", "time"] }

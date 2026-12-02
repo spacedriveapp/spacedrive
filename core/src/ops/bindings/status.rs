@@ -1,9 +1,10 @@
 //! `bindings.status`: where a binding stands.
 //!
 //! Authority and Cloud backup do not exist yet, so a binding's epoch stays
-//! 0, authority is this device, the only backend is local, and handoff is
-//! never ready. `dirty` says whether anything changed under the binding
-//! since it was declared, since no snapshot op marks a clean point yet.
+//! 0, authority is this device and handoff is never ready. Entries the
+//! snapshot scheduler holds add a `drive` backend and report their last
+//! durable snapshot and pending bytes. Without them `dirty` says whether
+//! anything changed under the binding since it was declared.
 
 use std::sync::Arc;
 
@@ -45,7 +46,7 @@ pub struct BindingSnapshot {
 /// A place a binding is backed up to.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct BindingBackend {
-	/// `local` today.
+	/// `local`, and `drive` when entries are snapshotted into a backup drive.
 	pub kind: String,
 	pub reachable: bool,
 }
@@ -100,10 +101,38 @@ impl LibraryQuery for BindingStatusQuery {
 			.await
 			.map_err(BindingError::from)?
 			.ok_or(BindingError::NotFound)?;
+		let rows = store::entries(db, id).await.map_err(BindingError::from)?;
 		let mut entries = Vec::new();
-		for entry in store::entries(db, id).await.map_err(BindingError::from)? {
-			entries.push(store::info(&context, &entry).await);
+		for entry in &rows {
+			entries.push(store::info(&context, entry).await);
 		}
+		let ids: Vec<Uuid> = rows.iter().map(|entry| entry.uuid).collect();
+		let snapshots = crate::ops::backup::bindings::summary(&context, &ids);
+		let mut backends = vec![BindingBackend {
+			kind: "local".to_string(),
+			reachable: true,
+		}];
+		if snapshots.entries > 0 {
+			backends.push(BindingBackend {
+				kind: "drive".to_string(),
+				reachable: snapshots.reachable,
+			});
+		}
+		// With every entry snapshotted the scheduler knows what is durable;
+		// otherwise any change since declare still counts.
+		let dirty = if !rows.is_empty() && snapshots.entries == rows.len() {
+			snapshots.dirty
+		} else {
+			binding.event_seq > 0 || snapshots.dirty
+		};
+		let last_snapshot = snapshots.last_snapshot.and_then(|(at, seq)| {
+			Some(BindingSnapshot {
+				at: chrono::DateTime::parse_from_rfc3339(&at)
+					.ok()?
+					.with_timezone(&chrono::Utc),
+				seq,
+			})
+		});
 		let device = context
 			.device_manager
 			.device_id()
@@ -113,13 +142,10 @@ impl LibraryQuery for BindingStatusQuery {
 			state: BindingState::parse(&binding.state),
 			epoch: u64::try_from(binding.epoch).unwrap_or_default(),
 			authority: BindingAuthority { device },
-			dirty: binding.event_seq > 0,
-			last_snapshot: None,
-			pending_bytes: 0,
-			backends: vec![BindingBackend {
-				kind: "local".to_string(),
-				reachable: true,
-			}],
+			dirty,
+			last_snapshot,
+			pending_bytes: snapshots.pending_bytes,
+			backends,
 			handoff_ready: false,
 			handoff_blocker: Some("cloud_backup_off".to_string()),
 			entries,

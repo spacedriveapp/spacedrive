@@ -78,6 +78,7 @@ impl LibraryQuery for SemanticSearchQuery {
 			registered_root,
 			under,
 			not_under,
+			except_under,
 			space,
 		} = resolve_index_scope(
 			&context,
@@ -117,6 +118,7 @@ impl LibraryQuery for SemanticSearchQuery {
 				vector,
 				under: under.clone(),
 				not_under,
+				except_under,
 				scope: deep.clone(),
 				kinds: self
 					.input

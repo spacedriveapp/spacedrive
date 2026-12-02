@@ -1,0 +1,325 @@
+//! # Hidden spaces in searches
+//!
+//! A registered client declares the folders it works in, and a folder that no
+//! space of yours covers gets a hidden space. Hidden is a view rule, not a
+//! permission: your own searches still find everything. An agent lent a wider
+//! folder, though, should not wander into the folders a client declared, so
+//! its searches and listings leave hidden spaces below the searched folder
+//! out unless the grant is for that space.
+//!
+//! A hidden space can hold spaces of yours, because a client may declare a
+//! folder that contains them. Those stay searchable. A path takes the
+//! visibility of the innermost space below the searched folder that holds it,
+//! so a hidden space inside one of yours inside a hidden one is left out
+//! again. Spaces at or above the searched folder never leave anything out: a
+//! search that names a folder inside a hidden space asked for it.
+//!
+//! The same rule serves two shapes of search. Store queries get it as
+//! folders relative to the source root ([`in_source`]), so nothing inside a
+//! left-out folder is ranked. Walks and post-filters get absolute folders
+//! ([`LeftOut`]).
+
+use std::path::{Path, PathBuf};
+
+use uuid::Uuid;
+
+use crate::{
+	context::CoreContext,
+	domain::{Space, SpaceVisibility},
+};
+
+/// Who is searching, which decides the hidden spaces they may enter.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Searcher {
+	/// The person, through the app or the CLI. Nothing is left out.
+	User,
+	/// An agent holding a grant, which enters only the grant's own space.
+	Grant(Uuid),
+}
+
+tokio::task_local! {
+	static CURRENT: Searcher;
+}
+
+impl Searcher {
+	/// Run `future` with `self` as the searcher the library's search ops
+	/// see. An agent tool calls those ops with a plain device session, and
+	/// some ops call others, so the grant travels with the task instead.
+	pub async fn scope<F: std::future::Future>(self, future: F) -> F::Output {
+		CURRENT.scope(self, future).await
+	}
+
+	/// The searcher a search op serves: the one its task was scoped to,
+	/// else the person. Registered clients cannot call search ops.
+	pub fn current() -> Self {
+		CURRENT.try_with(|searcher| *searcher).unwrap_or(Self::User)
+	}
+
+	fn leaves_out(self, space: &Space) -> bool {
+		if space.visibility != SpaceVisibility::Hidden {
+			return false;
+		}
+		match self {
+			Self::User => false,
+			Self::Grant(space_id) => space.id != space_id,
+		}
+	}
+}
+
+/// The folders below a searched folder that a search leaves out, and the
+/// folders inside them it searches anyway, as absolute paths.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct LeftOut {
+	hidden: Vec<PathBuf>,
+	kept: Vec<PathBuf>,
+}
+
+impl LeftOut {
+	/// The rule for `searcher` under `folder` in a library, with space
+	/// folders resolved the way `folder` was, so links and firmlinks
+	/// compare equal. Unreadable spaces leave nothing out; the grant root
+	/// still bounds every search.
+	pub async fn below(
+		context: &CoreContext,
+		library_id: Uuid,
+		folder: &Path,
+		searcher: Searcher,
+	) -> Self {
+		if searcher == Searcher::User {
+			return Self::default();
+		}
+		let Some(library) = context.libraries().await.get_library(library_id).await else {
+			return Self::default();
+		};
+		let mut spaces = super::store::all(&library, context)
+			.await
+			.unwrap_or_default();
+		for space in &mut spaces {
+			if let Some(path) = space.path.take() {
+				space.path = Some(tokio::fs::canonicalize(&path).await.unwrap_or(path));
+			}
+		}
+		Self::of(&spaces, folder, searcher)
+	}
+
+	/// The rule over spaces whose `path` is already resolved.
+	pub fn of(spaces: &[Space], folder: &Path, searcher: Searcher) -> Self {
+		let below: Vec<(&Space, &Path)> = spaces
+			.iter()
+			.filter_map(|space| Some((space, space.path.as_deref()?)))
+			.filter(|(_, path)| *path != folder && path.starts_with(folder))
+			.collect();
+		let hidden: Vec<PathBuf> = below
+			.iter()
+			.filter(|(space, _)| searcher.leaves_out(space))
+			.map(|(_, path)| path.to_path_buf())
+			.collect();
+		if hidden.is_empty() {
+			return Self::default();
+		}
+		let kept = below
+			.iter()
+			.filter(|(space, _)| !searcher.leaves_out(space))
+			.map(|(_, path)| path.to_path_buf())
+			.filter(|path| hidden.iter().any(|hidden| path.starts_with(hidden)))
+			.collect();
+		Self { hidden, kept }
+	}
+
+	/// The same rule with every folder relative to `folder`, for a walk
+	/// that names entries by their path below the folder it started in.
+	pub fn relative_to(&self, folder: &Path) -> Self {
+		let strip = |folders: &[PathBuf]| {
+			folders
+				.iter()
+				.filter_map(|path| path.strip_prefix(folder).ok())
+				.map(Path::to_path_buf)
+				.collect()
+		};
+		Self {
+			hidden: strip(&self.hidden),
+			kept: strip(&self.kept),
+		}
+	}
+
+	pub fn is_empty(&self) -> bool {
+		self.hidden.is_empty()
+	}
+
+	/// Whether a path is left out: the innermost listed folder holding it is
+	/// a hidden one.
+	pub fn excludes(&self, path: &Path) -> bool {
+		let depth = |folders: &[PathBuf]| {
+			folders
+				.iter()
+				.filter(|folder| path.starts_with(folder))
+				.map(|folder| folder.components().count())
+				.max()
+		};
+		match (depth(&self.hidden), depth(&self.kept)) {
+			(Some(hidden), Some(kept)) => hidden > kept,
+			(Some(_), None) => true,
+			_ => false,
+		}
+	}
+
+	/// Whether a walk can skip a directory whole: it is left out and holds
+	/// no folder the search keeps.
+	pub fn prunes(&self, dir: &Path) -> bool {
+		self.excludes(dir)
+			&& !self
+				.kept
+				.iter()
+				.any(|kept| kept != dir && kept.starts_with(dir))
+	}
+}
+
+/// The rule for a store query over one source, as `not_under` and
+/// `except_under` folders relative to the source root. `under` is the
+/// searched folder in the same spelling, empty for the whole source.
+pub fn in_source(
+	spaces: &[Space],
+	source_id: Uuid,
+	under: &str,
+	searcher: Searcher,
+) -> (Vec<String>, Vec<String>) {
+	let below: Vec<&Space> = spaces
+		.iter()
+		.filter(|space| space.source_id == source_id && strictly_under(&space.root, under))
+		.collect();
+	let hidden: Vec<String> = below
+		.iter()
+		.filter(|space| searcher.leaves_out(space))
+		.map(|space| space.root.clone())
+		.collect();
+	if hidden.is_empty() {
+		return (Vec::new(), Vec::new());
+	}
+	let kept = below
+		.iter()
+		.filter(|space| !searcher.leaves_out(space))
+		.map(|space| space.root.clone())
+		.filter(|root| hidden.iter().any(|hidden| strictly_under(root, hidden)))
+		.collect();
+	(hidden, kept)
+}
+
+/// Whether `path` sits below `folder`, both `/`-separated and relative to
+/// one source root.
+pub(crate) fn strictly_under(path: &str, folder: &str) -> bool {
+	if folder.is_empty() {
+		return !path.is_empty();
+	}
+	path.strip_prefix(folder)
+		.is_some_and(|rest| rest.len() > 1 && rest.starts_with('/'))
+}
+
+#[cfg(test)]
+mod tests {
+	use chrono::Utc;
+
+	use super::*;
+	use crate::domain::{SpaceKind, SpaceOrigin};
+
+	fn space(name: &str, root: &str, visibility: SpaceVisibility, origin: SpaceOrigin) -> Space {
+		Space {
+			id: Uuid::new_v5(&Uuid::NAMESPACE_OID, name.as_bytes()),
+			name: name.to_string(),
+			kind: SpaceKind::Folder,
+			source_id: Uuid::nil(),
+			root: root.to_string(),
+			path: Some(Path::new("/home").join(root)),
+			content_indexing: true,
+			versioning: false,
+			protected: Vec::new(),
+			authority_epoch: 0,
+			retention_days: 30,
+			origin,
+			visibility,
+			used_by: Vec::new(),
+			created_at: Utc::now(),
+		}
+	}
+
+	fn client(id: u128) -> SpaceOrigin {
+		SpaceOrigin::Client {
+			client: Uuid::from_u128(id),
+			binding: Uuid::from_u128(id + 100),
+		}
+	}
+
+	/// A hidden space declared over two of yours, one of which holds
+	/// another client's hidden space, beside a plain hidden one.
+	fn nest() -> Vec<Space> {
+		use SpaceVisibility::*;
+		vec![
+			space("outer", "work", Hidden, client(1)),
+			space("mine", "work/mine", Visible, SpaceOrigin::User),
+			space("deeper", "work/mine/tmp", Hidden, client(2)),
+			space("also-mine", "work/also", Visible, SpaceOrigin::User),
+			space("tree", "trees/a", Hidden, client(2)),
+		]
+	}
+
+	#[test]
+	fn the_innermost_space_decides() {
+		let spaces = nest();
+		let deeper = spaces[2].id;
+		let rule = LeftOut::of(&spaces, Path::new("/home"), Searcher::Grant(Uuid::nil()));
+		let out = |path: &str| rule.excludes(&Path::new("/home").join(path));
+		assert!(out("work/notes.md"));
+		assert!(!out("work/mine/notes.md"));
+		assert!(out("work/mine/tmp/x"));
+		assert!(!out("work/also/x"));
+		assert!(out("trees/a/x"));
+		assert!(!out("trees/b/x"));
+		assert!(!out("workbench/x"));
+		assert!(!rule.prunes(Path::new("/home/work")));
+		assert!(rule.prunes(Path::new("/home/work/other")));
+		assert!(rule.prunes(Path::new("/home/trees/a")));
+
+		let own = LeftOut::of(&spaces, Path::new("/home"), Searcher::Grant(deeper));
+		assert!(!own.excludes(Path::new("/home/work/mine/tmp/x")));
+		assert!(own.excludes(Path::new("/home/work/x")));
+	}
+
+	#[test]
+	fn the_user_and_named_folders_leave_nothing_out() {
+		let spaces = nest();
+		assert!(LeftOut::of(&spaces, Path::new("/home"), Searcher::User).is_empty());
+		let inside = LeftOut::of(
+			&spaces,
+			Path::new("/home/work"),
+			Searcher::Grant(Uuid::nil()),
+		);
+		assert!(!inside.excludes(Path::new("/home/work/x")));
+		assert!(inside.excludes(Path::new("/home/work/mine/tmp/x")));
+	}
+
+	#[test]
+	fn a_store_query_gets_the_same_rule() {
+		let spaces = nest();
+		let (not_under, except_under) =
+			in_source(&spaces, Uuid::nil(), "", Searcher::Grant(Uuid::nil()));
+		assert_eq!(not_under, ["work", "work/mine/tmp", "trees/a"]);
+		assert_eq!(except_under, ["work/mine", "work/also"]);
+		let (not_under, except_under) =
+			in_source(&spaces, Uuid::nil(), "work", Searcher::Grant(Uuid::nil()));
+		assert_eq!(not_under, ["work/mine/tmp"]);
+		assert!(except_under.is_empty());
+		assert_eq!(
+			in_source(&spaces, Uuid::new_v4(), "", Searcher::Grant(Uuid::nil())),
+			(Vec::new(), Vec::new())
+		);
+	}
+
+	#[test]
+	fn only_folders_below_are_nested() {
+		assert!(strictly_under("Work/Inner", "Work"));
+		assert!(strictly_under("Work", ""));
+		assert!(!strictly_under("", ""));
+		assert!(!strictly_under("Work", "Work"));
+		assert!(!strictly_under("Workbench", "Work"));
+		assert!(!strictly_under("Home", "Work"));
+	}
+}

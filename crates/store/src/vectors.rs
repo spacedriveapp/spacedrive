@@ -327,6 +327,9 @@ pub struct VectorSearch {
 	pub under: String,
 	/// No files at or under these paths, relative to the source root.
 	pub not_under: Vec<String>,
+	/// Folders inside a `not_under` folder that are searched anyway, as in
+	/// [`TextSearch::except_under`](crate::TextSearch::except_under).
+	pub except_under: Vec<String>,
 	/// The source's deep scope. Vectors outside it are never returned, even
 	/// before a pass prunes them.
 	pub scope: DeepScope,
@@ -880,16 +883,16 @@ fn selection(search: &VectorSearch, ids: Option<&str>, with_text: bool) -> (Stri
 		));
 		folders.push(under);
 	}
-	for excluded in search
-		.not_under
-		.iter()
-		.map(|folder| folder.trim_matches('/'))
-		.filter(|folder| !folder.is_empty())
-	{
-		filter.push_str(&format!(
-			" AND NOT ({RECORD_PATH} = ? OR substr({RECORD_PATH}, 1, length(?)) = ?)"
-		));
+	let at_or_under = format!("({RECORD_PATH} = ? OR substr({RECORD_PATH}, 1, length(?)) = ?)");
+	for (excluded, kept) in crate::content_text::left_out(&search.not_under, &search.except_under) {
+		let mut test = at_or_under.clone();
 		folders.push(excluded);
+		if !kept.is_empty() {
+			let carve = vec![at_or_under.as_str(); kept.len()].join(" OR ");
+			test = format!("({test} AND NOT ({carve}))");
+			folders.extend(kept);
+		}
+		filter.push_str(&format!(" AND NOT {test}"));
 	}
 	let kinds = |kind: &str| {
 		if search.kinds.is_empty() {
@@ -990,6 +993,8 @@ pub struct HybridSearch {
 	pub under: String,
 	/// Folders left out before either ranking, relative to the source root.
 	pub not_under: Vec<String>,
+	/// Folders inside a `not_under` folder that both rankings search anyway.
+	pub except_under: Vec<String>,
 	pub scope: DeepScope,
 	pub kinds: Vec<String>,
 	pub limit: usize,
@@ -1018,6 +1023,7 @@ pub async fn hybrid_search(
 			expression,
 			under: search.under.clone(),
 			not_under: search.not_under.clone(),
+			except_under: search.except_under.clone(),
 			kinds: search.kinds.clone(),
 			scope: Some(search.scope.clone()),
 			limit: depth * 2,
@@ -1031,6 +1037,7 @@ pub async fn hybrid_search(
 			vector: search.vector.clone(),
 			under: search.under.clone(),
 			not_under: search.not_under.clone(),
+			except_under: search.except_under.clone(),
 			scope: search.scope.clone(),
 			kinds: search.kinds.clone(),
 			limit: depth,

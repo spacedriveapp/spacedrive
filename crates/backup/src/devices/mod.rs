@@ -19,6 +19,7 @@
 pub mod attach;
 pub mod chain;
 pub mod fork;
+pub mod membership;
 pub mod policy;
 pub mod registry;
 pub mod revoke;
@@ -37,6 +38,7 @@ use crate::store::StoreError;
 use crate::BackupError;
 
 pub use attach::{AttachInbox, AttachRequest, BucketAttachInbox, Fingerprint, MemAttachInbox};
+pub use membership::ChainMembership;
 pub use registry::{Devices, ListView};
 pub use revoke::RevokeOutcome;
 

@@ -20,8 +20,9 @@
 //! again, which costs one capture and never correctness, because the store's
 //! head is the record of what is durable.
 //!
-//! Nothing registers entries yet; the binding layer will. Until then the
-//! service is inert. `docs/core/design/snapshot-scheduler.md` has the design.
+//! Binding entries backed by a backup drive are registered by
+//! `crate::ops::backup::bindings`. `docs/core/design/snapshot-scheduler.md`
+//! has the design.
 //!
 //! ## Example
 //! ```rust,no_run

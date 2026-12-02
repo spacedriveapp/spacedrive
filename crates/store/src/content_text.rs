@@ -301,6 +301,10 @@ pub struct TextSearch {
 	/// No files at or under these paths, relative to the source root. A
 	/// folder listed here is left out before ranking, so it costs nothing.
 	pub not_under: Vec<String>,
+	/// Folders inside a `not_under` folder that are searched anyway. A file
+	/// is left out when it sits under a `not_under` folder and under none of
+	/// these that lie below that folder, so nesting can alternate.
+	pub except_under: Vec<String>,
 	/// Only files read by these extractors. Empty means every kind.
 	pub kinds: Vec<String>,
 	/// Only files in this deep scope, when set. Transcripts and descriptions
@@ -765,12 +769,7 @@ impl ContentTextIndex {
 		let scope_clause = search.scope.as_ref().map_or(String::new(), |scope| {
 			format!(" AND {}", scope.condition("r.parent_uuid"))
 		});
-		let not_under: Vec<&str> = search
-			.not_under
-			.iter()
-			.map(|folder| folder.trim_matches('/'))
-			.filter(|folder| !folder.is_empty())
-			.collect();
+		let not_under = left_out(&search.not_under, &search.except_under);
 		let under_clause = |binds: &mut Vec<Bind>| {
 			let mut clause = String::new();
 			let folder = |folder: &str, binds: &mut Vec<Bind>| {
@@ -783,8 +782,13 @@ impl ContentTextIndex {
 			if !under.is_empty() {
 				clause.push_str(&format!(" AND {}", folder(under, binds)));
 			}
-			for excluded in &not_under {
-				clause.push_str(&format!(" AND NOT {}", folder(excluded, binds)));
+			for (excluded, kept) in &not_under {
+				let mut test = folder(excluded, binds);
+				if !kept.is_empty() {
+					let kept: Vec<String> = kept.iter().map(|kept| folder(kept, binds)).collect();
+					test = format!("({test} AND NOT ({}))", kept.join(" OR "));
+				}
+				clause.push_str(&format!(" AND NOT {test}"));
 			}
 			clause.push_str(&scope_clause);
 			clause
@@ -1336,6 +1340,37 @@ fn split_snippet(snippet: &str) -> Vec<SnippetPart> {
 	}
 	push(&mut current, matched);
 	parts
+}
+
+/// Each folder a search leaves out, with the folders inside it that it
+/// searches anyway, trimmed of slashes. A carve-out applies only to the
+/// excluded folders it sits strictly below.
+pub(crate) fn left_out<'a>(
+	not_under: &'a [String],
+	except_under: &'a [String],
+) -> Vec<(&'a str, Vec<&'a str>)> {
+	let trimmed = |folders: &'a [String]| -> Vec<&'a str> {
+		folders
+			.iter()
+			.map(|folder| folder.trim_matches('/'))
+			.filter(|folder| !folder.is_empty())
+			.collect()
+	};
+	let kept = trimmed(except_under);
+	trimmed(not_under)
+		.into_iter()
+		.map(|excluded| {
+			let inside = kept
+				.iter()
+				.copied()
+				.filter(|kept| {
+					kept.strip_prefix(excluded)
+						.is_some_and(|rest| rest.starts_with('/'))
+				})
+				.collect();
+			(excluded, inside)
+		})
+		.collect()
 }
 
 #[cfg(test)]

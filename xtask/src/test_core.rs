@@ -313,6 +313,21 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"Backup devices test",
 		&["--test", "backup_devices_test"],
 	),
+	// A drive committed into the same server reads back, restores into a
+	// new directory and refuses a rolled back head. Skips like the suite
+	// above.
+	acceptance(
+		"sd-core",
+		"Backup restore live test",
+		&["--test", "backup_restore_live_test"],
+	),
+	// A space backed up, listed and restored through the daemon's RPC
+	// socket on the same server. Skips like the suite above.
+	acceptance(
+		"sd-core",
+		"Backup daemon restore test",
+		&["--test", "backup_daemon_restore_test"],
+	),
 	// Agents on a bucket source: track, grant a prefix, read, grep, and
 	// write with preconditions against the same server.
 	acceptance(
@@ -357,6 +372,20 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"sd-core",
 		"Space versioning test",
 		&["--test", "space_versioning_test"],
+	),
+	// Restores from a backup drive through the write path, with the
+	// backup as the fallback for versions local retention pruned.
+	acceptance(
+		"sd-core",
+		"Backup restore test",
+		&["--test", "backup_restore_test"],
+	),
+	// A backup drive read through the mount cache leaves no plaintext on
+	// disk.
+	acceptance(
+		"sd-core",
+		"Backup cache plaintext test",
+		&["--test", "backup_cache_plaintext_test"],
 	),
 	// The agent endpoint's security suites, against the M1 checklist in
 	// docs/core/design/agent-access-threat-model.md: the space endpoint's

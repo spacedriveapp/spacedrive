@@ -18,6 +18,10 @@ time. After that, every call fails with HTTP 401.
   such as a symlink that points elsewhere.
 - Paths in results are relative to the granted folder too, with "/"
   separators. Pass them back as they are.
+- Another app may have set aside a folder below the one you asked about for
+  its own work. list_dir, glob, grep and every search leave such folders out,
+  unless your grant is for that folder or you name a path inside it. Folders
+  of the owner's own inside one stay in.
 
 ## Tools
 
