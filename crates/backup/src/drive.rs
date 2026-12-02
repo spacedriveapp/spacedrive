@@ -414,18 +414,19 @@ impl Drive {
 			));
 		}
 		// A removal pins the root it was based on by hash, so the removed
-		// device cannot swap in another root at that same version.
-		let replaced = view.held.line(&current).iter().any(|y| {
-			let Some(removal) = view.held.list(y) else {
-				return false;
-			};
-			let removed_author = removal
-				.parent_hash
-				.and_then(|p| view.held.list(&p))
-				.is_some_and(|parent| {
-					parent.device(&record.author_device_id).is_some()
-						&& removal.device(&record.author_device_id).is_none()
-				});
+		// device cannot swap in another root at that same version. Every
+		// valid version held counts, not only the current line, so a removal
+		// on a branch a recovery discarded still binds.
+		let replaced = view.held.lists().any(|(y, held)| {
+			let removal = &held.list;
+			let removed_author = chain.is_valid(y)
+				&& removal
+					.parent_hash
+					.and_then(|p| view.held.list(&p))
+					.is_some_and(|parent| {
+						parent.device(&record.author_device_id).is_some()
+							&& removal.device(&record.author_device_id).is_none()
+					});
 			removed_author
 				&& removal
 					.root_basis
