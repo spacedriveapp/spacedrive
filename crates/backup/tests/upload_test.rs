@@ -2480,3 +2480,87 @@ async fn a_repair_replays_directory_changes_of_a_surviving_device() {
 	assert!(reader.list("empty").await.unwrap().is_empty());
 	assert!(reader.stat("swap/inner.txt").await.is_ok());
 }
+
+/// The removed studio lands root 3 above its removal's basis, and the nas,
+/// still listed, builds root 4 on it. Root 4's own author and citation are
+/// fine, but it sits on a refused root, so an upload refuses it. Once a
+/// repair supersedes root 4, the upload commits.
+#[tokio::test]
+async fn an_upload_refuses_a_listed_devices_head_on_a_refused_root() {
+	let mut env = Env::new();
+	let (v2, _) = three_listed(&env).await;
+	let root = env.dir();
+	write(&root, "kept.txt", b"honest root 2");
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	let r2 = head_name(&env, Head::Root).await;
+	let base = head_root(&env).await;
+	commit_list(&env, 3, "laptop", &["laptop", "nas"], v2, basis(2, r2)).await;
+	let removal = head_name(&env, Head::DeviceList).await;
+
+	let mut studio = base.clone();
+	studio.version = Version(3);
+	studio.parent_version = Some(Version(2));
+	studio.prior_root_hash = Some(r2);
+	let r3 = root_by(&env, "studio", studio.clone()).await;
+	let mut honest = studio;
+	honest.version = Version(4);
+	honest.parent_version = Some(Version(3));
+	honest.prior_root_hash = Some(r3);
+	honest.device_list_version = Version(3);
+	honest.device_list_hash = removal;
+	let r4 = root_by(&env, "nas", honest).await;
+
+	write(&root, "next.txt", b"waits for the repair");
+	for who in ["nas", "laptop"] {
+		let mut up = env.uploader(who, Arc::new(FsSource::new(&root))).await;
+		let err = up.run(RunMode::Incremental).await.unwrap_err();
+		assert!(bad_head(&err), "{who}: {err}");
+	}
+	assert_eq!(head_name(&env, Head::Root).await, r4);
+
+	let repair = devices_on(&env, env.store.clone(), "laptop")
+		.repair_root()
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!((repair.superseded, repair.parent), (r4, r2));
+	let mut up = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut up, RunMode::Incremental).await.committed);
+}
+
+/// With no removal on the drive nothing below the head can have been
+/// refused later, so reading the head fetches no older root.
+#[tokio::test]
+async fn reading_the_head_walks_nothing_without_a_removal() {
+	let mut env = Env::new();
+	let _ = three_listed(&env).await;
+	let root = env.dir();
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	let mut older = vec![head_name(&env, Head::Root).await];
+	for i in 0..3 {
+		write(&root, &format!("f{i}.txt"), b"x");
+		assert!(run(&mut nas, RunMode::Incremental).await.committed);
+		older.push(head_name(&env, Head::Root).await);
+	}
+	older.pop();
+	env.bucket.clear();
+	env.drive("laptop")
+		.read_head(&env.ring().await, Version(1), None)
+		.await
+		.unwrap()
+		.unwrap();
+	let fetched: Vec<String> = env
+		.bucket
+		.requests()
+		.into_iter()
+		.filter(|r| r.op == BucketOp::Get)
+		.map(|r| r.key)
+		.collect();
+	for name in older {
+		assert!(
+			!fetched.iter().any(|k| k.contains(&name.to_string())),
+			"{name} fetched: {fetched:?}"
+		);
+	}
+}

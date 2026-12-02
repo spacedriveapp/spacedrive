@@ -58,6 +58,9 @@ struct State {
 	/// The size of what the checkpoint last held, so an unchanged state is
 	/// not written again. Every part only grows, so sizes are enough.
 	saved: (usize, usize, usize, usize, u32),
+	/// Roots whose prior links down to where a chain walk may stop are all
+	/// held, so a later walk for a verdict can stop at one of them.
+	linked: BTreeSet<ObjectName>,
 }
 
 /// One read of the device list: what the head was, and what the reader
@@ -138,6 +141,7 @@ impl Devices {
 				root_hint: Version(1),
 				loaded: false,
 				saved: (0, 0, 0, 0, 0),
+				linked: BTreeSet::new(),
 			}),
 		}
 	}
@@ -305,6 +309,22 @@ impl Devices {
 			.expect("device state")
 			.held
 			.insert_root(name, root);
+	}
+
+	pub(super) fn is_linked(&self, name: &ObjectName) -> bool {
+		self.state
+			.lock()
+			.expect("device state")
+			.linked
+			.contains(name)
+	}
+
+	pub(super) fn mark_linked(&self, names: impl IntoIterator<Item = ObjectName>) {
+		self.state
+			.lock()
+			.expect("device state")
+			.linked
+			.extend(names);
 	}
 
 	/// The root version a head search starts from.
