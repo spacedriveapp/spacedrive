@@ -313,11 +313,10 @@ async fn reapply(
 	let new = listing(nodes, after).await?;
 	let at = now();
 	for (path, was) in &old {
-		let gone = match (was, new.get(path)) {
-			(_, None) => true,
-			(Node::Dir, Some(Node::Leaf(_))) | (Node::Leaf(_), Some(Node::Dir)) => true,
-			_ => false,
-		};
+		let gone = matches!(
+			(was, new.get(path)),
+			(_, None) | (Node::Dir, Some(Node::Leaf(_))) | (Node::Leaf(_), Some(Node::Dir))
+		);
 		if gone {
 			tree.delete(nodes, path, &at).await?;
 		}
