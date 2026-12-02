@@ -27,13 +27,14 @@ use sd_backup_format::{
 	keys::{derive, DriveKey, Keyring},
 	model::{DeviceEntry, DeviceList, DeviceListKind, DirectoryNode, RootKind, RootRecord},
 	object::{name_of, open_index, seal_index, IndexAad, DEFAULT_DECOMPRESSION_CAP},
-	sign::{sign_device_list, verify_device_list, verify_root, verifying_key},
+	sign::sign_device_list,
 	wrap::{wrap_drive_key, wrapping_public_key, WrapBinding},
 	SPEC_VERSION,
 };
 
 use crate::{
 	commit::{commit_record, commit_root, find_root_version},
+	devices::{chain::root_accepted, DeviceError, Devices},
 	error::{BackupError, Result},
 	keys::{DeviceKeys, KeyProvider},
 	store::{BackupStore, CommitContext, CommitOutcome, Head, HeadTag},
@@ -46,10 +47,6 @@ pub const CLIENT_VERSION: &str = "2.0.0";
 /// How many versions [`Drive::read_head`] tries in each direction when it
 /// looks for the number a head root opens under.
 pub const HEAD_SEARCH_CAP: u32 = 1 << 20;
-
-/// How many numbers a device list head is tried under. Device list
-/// versions move far less often than roots.
-const LIST_SEARCH_CAP: u32 = 4096;
 
 /// The current time in the format's one timestamp spelling.
 pub fn now() -> Timestamp {
@@ -110,6 +107,9 @@ pub struct Drive {
 	pub drive: DriveId,
 	pub incarnation: Incarnation,
 	pub device: DeviceId,
+	/// The device list as this drive handle has seen it. Kept for the
+	/// handle's life so a fork whose other branch it saw earlier is noticed.
+	devices: tokio::sync::OnceCell<tokio::sync::Mutex<Devices>>,
 }
 
 impl Drive {
@@ -128,6 +128,7 @@ impl Drive {
 			drive,
 			incarnation,
 			device,
+			devices: tokio::sync::OnceCell::new(),
 		})
 	}
 
@@ -331,19 +332,15 @@ impl Drive {
 
 	/// Reads the head root and checks it before a write.
 	///
-	/// The device list is walked from its head down to version 1 by parent
-	/// hash, and every version after the first must be signed by a device
-	/// its parent lists, under the key the parent lists. A device dropped
-	/// from the list therefore cannot sign its way back in. Versions that
-	/// skip a number, repair or recover are refused until the full chain
-	/// rules handle them. When `checkpoint` names the latest version this
-	/// device verified before, the walk must pass through it, so a sibling
-	/// line or an older head is refused instead of followed.
-	///
-	/// The root must cite a version on that line, be signed by a device the
-	/// cited version lists, and its author must still be listed in the
-	/// latest version unless the version that removed it set a root basis
-	/// at or above the root. This device must be in the latest version.
+	/// The device list is judged by the chain rules in
+	/// [`crate::devices::chain`]: a version that breaks them is skipped and
+	/// this device keeps writing under the last valid one, while a fork stops
+	/// every write until a recovery resolves it. The head root must be one
+	/// those rules accept, which covers its author's key in the version it
+	/// cites and the window a later removal leaves it. This device must be
+	/// listed in the current version, and when `checkpoint` names the latest
+	/// version it verified before, the current version must descend from it,
+	/// so an older head or a sibling line is refused even across restarts.
 	///
 	/// `hint` is the root version this device last saw, where the search for
 	/// the head's number starts.
@@ -373,128 +370,56 @@ impl Drive {
 		if newer_than(&record.min_client_version, CLIENT_VERSION) {
 			return Err(BackupError::ClientTooOld(record.min_client_version.clone()));
 		}
-		let chain = self
-			.walk_lists(keyring, record.device_list_version, checkpoint)
-			.await?;
-		let (latest, latest_name) = chain.last().expect("walk returns at least version 1");
-		self.check_listed(latest)?;
-		let (cited, cited_name) = chain
-			.get(record.device_list_version.0 as usize - 1)
-			.filter(|(list, _)| list.version == record.device_list_version)
-			.ok_or_else(|| {
-				BackupError::BadHead("root cites a device list version past the head".into())
-			})?;
-		if *cited_name != record.device_list_hash {
+
+		let devices = self
+			.devices
+			.get_or_init(|| async { tokio::sync::Mutex::new(Devices::for_drive(self)) })
+			.await
+			.lock()
+			.await;
+		devices.cite_root(name, record.clone());
+		devices
+			.fetch_named(record.device_list_hash)
+			.await
+			.map_err(device_error)?;
+		if let Some(checkpoint) = checkpoint {
+			devices
+				.fetch_named(checkpoint.name)
+				.await
+				.map_err(device_error)?;
+		}
+		let view = devices.refresh().await.map_err(device_error)?;
+		if view.forked() {
 			return Err(BackupError::BadHead(
-				"root cites a device list off the verified line".into(),
+				"the device list is forked; resolve it before writing".into(),
 			));
 		}
-		let author = cited
-			.device(&record.author_device_id)
-			.ok_or_else(|| BackupError::BadHead("root author is not in its device list".into()))?;
-		verify_root(&record, &verifying_key(&author.signing_public_key)?)
-			.map_err(|_| BackupError::BadHead("root signature".into()))?;
-		let author_key = author.signing_public_key;
-		for (list, _) in chain.iter().skip(record.device_list_version.0 as usize) {
-			let still = list
-				.device(&record.author_device_id)
-				.is_some_and(|d| d.signing_public_key == author_key);
-			if !still {
-				let basis = list.root_basis.as_ref().ok_or_else(|| {
-					BackupError::BadHead("device removal without a root basis".into())
-				})?;
-				if basis.version == record.version && basis.hash != name {
-					return Err(BackupError::BadHead(
-						"root differs from the root basis of a device removal".into(),
-					));
-				}
-				if record.version > basis.version {
-					return Err(BackupError::BadHead(
-						"root author was removed from the device list below this root".into(),
-					));
-				}
-				break;
+		let (current, list) = view
+			.current()
+			.zip(view.current_list())
+			.ok_or_else(|| BackupError::BadHead("no verified device list version".into()))?;
+		if let Some(checkpoint) = checkpoint {
+			if checkpoint.name != current && !view.held.is_ancestor(&checkpoint.name, &current) {
+				return Err(BackupError::BadHead(
+					"device list head is not a descendant of the version this device verified"
+						.into(),
+				));
 			}
+		}
+		self.check_listed(list)?;
+		let chain = devices.chain(&view.held);
+		if root_accepted(&chain, &view.fork, &name) != Some(true) {
+			return Err(BackupError::BadHead(
+				"the head root is not accepted under the device list".into(),
+			));
 		}
 		Ok(Some(VerifiedHead {
 			record,
 			name,
 			tag: head.tag,
-			list_version: latest.version,
-			list_name: *latest_name,
+			list_version: list.version,
+			list_name: current,
 		}))
-	}
-
-	/// The device list from version 1 to the head, each version checked
-	/// against its parent. Index `n` holds version `n + 1`.
-	async fn walk_lists(
-		&self,
-		keyring: &Keyring,
-		hint: Version,
-		checkpoint: Option<&ListCheckpoint>,
-	) -> Result<Vec<(DeviceList, ObjectName)>> {
-		let bad = |what: &str| BackupError::BadHead(what.into());
-		let Some(head) = self.store.read_head(Head::DeviceList).await? else {
-			return Err(bad("no device list"));
-		};
-		let head_name = name_of(&head.bytes);
-		let from = checkpoint.map_or(hint, |c| c.version.max(hint));
-		let (top, aad) = self
-			.open_list_search(keyring, &head_name, &head.bytes, from)
-			.ok_or_else(|| bad("device list head does not open"))?;
-		if aad != top.version {
-			return Err(bad("device list head skips a version"));
-		}
-		let mut chain = vec![(top, head_name)];
-		loop {
-			let (current, _) = chain.last().expect("non-empty");
-			if current.recovers.is_some() || current.repairs.is_some() {
-				return Err(bad(
-					"device list repairs and recoveries are not handled yet",
-				));
-			}
-			if current.version == Version(1) {
-				break;
-			}
-			let parent_name = current
-				.parent_hash
-				.ok_or_else(|| bad("device list version without a parent"))?;
-			let want = Version(current.version.0 - 1);
-			let bytes = self.store.get_object(&parent_name, None).await?;
-			let parent = self
-				.open_list_at(keyring, &parent_name, &bytes, want)
-				.filter(|list| list.version == want)
-				.ok_or_else(|| bad("device list parent does not open at its version"))?;
-			chain.push((parent, parent_name));
-		}
-		chain.reverse();
-		verify_list_self(&chain[0].0)?;
-		for pair in chain.windows(2) {
-			let (parent, child) = (&pair[0].0, &pair[1].0);
-			let signer = parent
-				.device(&child.author_device_id)
-				.filter(|d| d.role.is_none())
-				.ok_or_else(|| {
-					bad("device list version signed by a device its parent does not list")
-				})?;
-			verify_device_list(child, &verifying_key(&signer.signing_public_key)?)
-				.map_err(|_| bad("device list signature"))?;
-		}
-		check_membership_rules(&chain)?;
-		if let Some(checkpoint) = checkpoint {
-			let on_line =
-				chain
-					.get(checkpoint.version.0 as usize - 1)
-					.is_some_and(|(list, name)| {
-						list.version == checkpoint.version && *name == checkpoint.name
-					});
-			if !on_line {
-				return Err(bad(
-					"device list head is not a descendant of the version this device verified",
-				));
-			}
-		}
-		Ok(chain)
 	}
 
 	fn check_listed(&self, list: &DeviceList) -> Result<()> {
@@ -504,107 +429,11 @@ impl Drive {
 			Err(BackupError::DeviceRevoked)
 		}
 	}
-
-	fn open_list_search(
-		&self,
-		keyring: &Keyring,
-		name: &ObjectName,
-		bytes: &[u8],
-		from: Version,
-	) -> Option<(DeviceList, Version)> {
-		let start = from.0.max(1);
-		(start..start.saturating_add(LIST_SEARCH_CAP))
-			.chain((1..start).rev().take(LIST_SEARCH_CAP as usize))
-			.find_map(|v| {
-				self.open_list_at(keyring, name, bytes, Version(v))
-					.map(|list| (list, Version(v)))
-			})
-	}
-
-	fn open_list_at(
-		&self,
-		keyring: &Keyring,
-		name: &ObjectName,
-		bytes: &[u8],
-		aad_version: Version,
-	) -> Option<DeviceList> {
-		let json = open_index(
-			keyring,
-			name,
-			bytes,
-			IndexAad::DeviceList {
-				drive: self.drive,
-				incarnation: self.incarnation,
-				version: aad_version,
-			},
-			DEFAULT_DECOMPRESSION_CAP,
-		)
-		.ok()?;
-		let list: DeviceList = parse(&json).ok()?;
-		(list.validate().is_ok()
-			&& list.drive_id == self.drive
-			&& list.incarnation == self.incarnation)
-			.then_some(list)
-	}
 }
 
 struct CitedList {
 	version: Version,
 	name: ObjectName,
-}
-
-/// Membership rules along one line from version 1: a listed id keeps its
-/// key, a removed id or its key never comes back, no key sits under two
-/// ids, and every version that removes a device names a root basis.
-fn check_membership_rules(chain: &[(DeviceList, ObjectName)]) -> Result<()> {
-	let bad = |what: &str| BackupError::BadHead(what.into());
-	let mut removed_ids = std::collections::HashSet::new();
-	let mut removed_keys = std::collections::HashSet::new();
-	for (i, (list, _)) in chain.iter().enumerate() {
-		let mut keys = std::collections::HashSet::new();
-		for entry in &list.devices {
-			if !keys.insert(entry.signing_public_key) {
-				return Err(bad("device list lists one key under two ids"));
-			}
-			if removed_ids.contains(&entry.device_id)
-				|| removed_keys.contains(&entry.signing_public_key)
-			{
-				return Err(bad("device list re-lists a removed device"));
-			}
-		}
-		let Some((parent, _)) = i.checked_sub(1).map(|p| &chain[p]) else {
-			continue;
-		};
-		let mut removes = false;
-		for entry in &parent.devices {
-			match list.device(&entry.device_id) {
-				Some(now) if now.signing_public_key != entry.signing_public_key => {
-					return Err(bad("device list changes a listed device's key"));
-				}
-				Some(_) => {}
-				None => {
-					removes = true;
-					removed_ids.insert(entry.device_id.clone());
-					removed_keys.insert(entry.signing_public_key);
-				}
-			}
-		}
-		if removes && list.root_basis.is_none() {
-			return Err(bad("device list removes a device without a root basis"));
-		}
-	}
-	Ok(())
-}
-
-/// Checks a device list version's signature against its author's key as
-/// that same version lists it. A version whose author it does not list is
-/// refused, which is stricter than the chain rules and never accepts more.
-fn verify_list_self(list: &DeviceList) -> Result<()> {
-	let author = list
-		.device(&list.author_device_id)
-		.ok_or_else(|| BackupError::BadHead("device list author is not listed".into()))?;
-	verify_device_list(list, &verifying_key(&author.signing_public_key)?)
-		.map_err(|_| BackupError::BadHead("device list signature".into()))
 }
 
 /// Whether dotted version `a` is above `b`. Missing parts count as zero and
@@ -623,5 +452,16 @@ pub fn newer_than(a: &str, b: &str) -> bool {
 			a > b
 		}
 		_ => true,
+	}
+}
+
+/// A chain error as the head check reports it. Store and key failures keep
+/// their own kind so a caller can retry them; anything the chain rules
+/// refuse is a bad head.
+fn device_error(error: DeviceError) -> BackupError {
+	match error {
+		DeviceError::Backup(e) => e,
+		DeviceError::Store(e) => BackupError::Store(e),
+		other => BackupError::BadHead(other.to_string()),
 	}
 }

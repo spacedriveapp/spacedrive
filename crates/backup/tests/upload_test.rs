@@ -1243,15 +1243,38 @@ async fn revoked_device_refuses_before_uploading() {
 	assert_eq!(env.object_puts(), before);
 }
 
-/// Studio and laptop listed at version 2, studio removed by laptop at 3.
-async fn studio_revoked(env: &Env) -> (ObjectName, ObjectName) {
+/// Studio and laptop listed at version 2, studio removed by laptop at 3,
+/// and a root by the laptop citing version 3 right after, as a revoker
+/// commits one.
+async fn studio_revoked(env: &mut Env) -> (ObjectName, ObjectName) {
 	env.create().await;
 	let v1 = head_name(env, Head::DeviceList).await;
 	commit_list(env, 2, "studio", &["studio", "laptop"], v1, None).await;
 	let v2 = head_name(env, Head::DeviceList).await;
 	let r1 = head_name(env, Head::Root).await;
 	commit_list(env, 3, "laptop", &["laptop"], v2, basis(1, r1)).await;
-	(v2, head_name(env, Head::DeviceList).await)
+	let v3 = head_name(env, Head::DeviceList).await;
+	let root = env.dir();
+	write(&root, "revoked.txt", b"cites version 3");
+	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut laptop, RunMode::Incremental).await.committed);
+	assert_eq!(head_root(env).await.device_list_hash, v3);
+	(v2, v3)
+}
+
+/// The head root record, opened.
+async fn head_root(env: &Env) -> sd_backup_format::model::RootRecord {
+	let head = env.store.read_head(Head::Root).await.unwrap().unwrap();
+	sd_backup::commit::find_root_version(
+		&env.ring().await,
+		DriveId::from_bytes(SPACE).unwrap(),
+		Incarnation(1),
+		&name_of(&head.bytes),
+		&head.bytes,
+		Version(1),
+		1000,
+	)
+	.unwrap()
 }
 
 fn bad_head(err: &BackupError) -> bool {
@@ -1261,24 +1284,34 @@ fn bad_head(err: &BackupError) -> bool {
 #[tokio::test]
 async fn revoked_device_cannot_sign_itself_back_in() {
 	let mut env = Env::new();
-	let (_, v3) = studio_revoked(&env).await;
+	let (_, v3) = studio_revoked(&mut env).await;
 	let r1 = head_name(&env, Head::Root).await;
 	commit_list(&env, 4, "studio", &["studio", "laptop"], v3, basis(1, r1)).await;
 	let root = env.dir();
-	write(&root, "x.txt", b"should never upload");
+	write(&root, "x.txt", b"only the laptop uploads this");
+
+	// The forged version 4 is a chain fault: the revoked device stays out.
 	let before = env.object_puts();
-	for who in ["studio", "laptop"] {
-		let mut up = env.uploader(who, Arc::new(FsSource::new(&root))).await;
-		let err = up.run(RunMode::Incremental).await.unwrap_err();
-		assert!(bad_head(&err), "{who}: {err}");
-	}
+	let mut studio = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	let err = studio.run(RunMode::Incremental).await.unwrap_err();
+	assert!(
+		matches!(err, BackupError::DeviceRevoked | BackupError::BadHead(_)),
+		"{err}"
+	);
 	assert_eq!(env.object_puts(), before);
+
+	// The honest device keeps writing under version 3, the last valid one.
+	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut laptop, RunMode::Incremental).await.committed);
+	let head = head_root(&env).await;
+	assert_eq!(head.device_list_version, Version(3));
+	assert_eq!(head.device_list_hash, v3);
 }
 
 #[tokio::test]
 async fn revoked_device_cannot_fork_around_its_removal() {
 	let mut env = Env::new();
-	let (v2, _) = studio_revoked(&env).await;
+	let (v2, _) = studio_revoked(&mut env).await;
 	let root = env.dir();
 	write(&root, "a.txt", b"laptop sees version 3");
 	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
@@ -1300,9 +1333,23 @@ async fn removal_without_root_basis_is_refused() {
 	let v2 = head_name(&env, Head::DeviceList).await;
 	commit_list(&env, 3, "laptop", &["laptop"], v2, None).await;
 	let root = env.dir();
+	write(&root, "x.txt", b"never uploaded by the laptop");
+	// Version 3 is a chain fault, so the removal never happened and nothing
+	// the laptop committed makes its own version current.
+	let before = env.object_puts();
 	let mut laptop = env.uploader("laptop", Arc::new(FsSource::new(&root))).await;
 	let err = laptop.run(RunMode::Incremental).await.unwrap_err();
-	assert!(bad_head(&err), "{err}");
+	assert!(
+		matches!(err, BackupError::DeviceRevoked | BackupError::BadHead(_)),
+		"{err}"
+	);
+	assert_eq!(env.object_puts(), before);
+	let mut studio = env.uploader("studio", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut studio, RunMode::Incremental).await.committed);
+	assert_ne!(
+		head_root(&env).await.device_list_hash,
+		head_name(&env, Head::DeviceList).await
+	);
 }
 
 #[tokio::test]
