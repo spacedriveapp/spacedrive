@@ -9,8 +9,8 @@ use reqwest::Method;
 use sd_backup_cloud::{
 	account::{Account, Confirmation},
 	broker::{
-		CloudBroker, CredentialError, CredentialRequest, NoBroker, StorageCredentialBroker,
-		UserApproval,
+		ApprovalOutOfRange, CloudBroker, CredentialError, CredentialRequest, NoBroker,
+		StorageCredentialBroker, UserApproval,
 	},
 	clock::{Clock, FakeClock},
 	http::{CloudConfig, Http, Request},
@@ -1391,7 +1391,7 @@ async fn approvals_outside_the_window_are_refused() {
 	for secs in [899, 43_201] {
 		assert!(matches!(
 			UserApproval::granted(Duration::from_secs(secs)),
-			Err(CredentialError::ApprovalOutOfRange)
+			Err(ApprovalOutOfRange)
 		));
 	}
 	UserApproval::granted(Duration::from_secs(900)).unwrap();

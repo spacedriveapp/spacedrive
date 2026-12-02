@@ -70,8 +70,6 @@ pub enum CredentialError {
 	NotAuthorityHolder,
 	#[error("unknown credential")]
 	Unknown,
-	#[error("an approval lasts 900 to 43200 seconds")]
-	ApprovalOutOfRange,
 	/// The user's approval ended. Ask the user again; never retry or mint a
 	/// replacement on your own.
 	#[error("the user's approval for this credential ended at {approved_until}")]
@@ -88,6 +86,10 @@ pub enum CredentialError {
 	Cloud(#[from] CloudError),
 }
 
+#[derive(Debug, Error, Clone, Copy, PartialEq, Eq)]
+#[error("an approval lasts 900 to 43200 seconds")]
+pub struct ApprovalOutOfRange;
+
 /// How long the user agreed to let one audience into a drive, as shown in
 /// the approval prompt.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -97,9 +99,9 @@ pub struct UserApproval {
 
 impl UserApproval {
 	/// The approval the user granted, 900 to 43200 seconds.
-	pub fn granted(lifetime: Duration) -> Result<Self, CredentialError> {
+	pub fn granted(lifetime: Duration) -> Result<Self, ApprovalOutOfRange> {
 		if lifetime < MIN_APPROVAL || lifetime > MAX_APPROVAL {
-			return Err(CredentialError::ApprovalOutOfRange);
+			return Err(ApprovalOutOfRange);
 		}
 		Ok(UserApproval { lifetime })
 	}

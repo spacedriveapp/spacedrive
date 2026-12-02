@@ -977,7 +977,7 @@ impl CoreAction for CloudCredentialMintAction {
 			epoch: i.epoch,
 			ttl: Duration::from_secs(i.ttl_seconds),
 			approval: UserApproval::granted(Duration::from_secs(i.approval_seconds))
-				.map_err(credential_err)?,
+				.map_err(|e| invalid(e.to_string()))?,
 		};
 		let cred = broker(&context, &i.account_id)
 			.await?
