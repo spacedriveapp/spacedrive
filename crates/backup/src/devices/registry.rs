@@ -307,6 +307,19 @@ impl Devices {
 			.insert_root(name, root);
 	}
 
+	/// The root version a head search starts from.
+	pub(super) fn root_hint(&self) -> Version {
+		self.state.lock().expect("device state").root_hint
+	}
+
+	/// Holds a root this device read or committed as a citation, and raises
+	/// the head search start to it.
+	pub(super) fn note_root(&self, name: ObjectName, root: sd_backup_format::model::RootRecord) {
+		let mut st = self.state.lock().expect("device state");
+		st.root_hint = st.root_hint.max(root.version);
+		st.held.insert_root(name, root);
+	}
+
 	/// Fetches one object a caller names, such as a device list version a
 	/// root cites, so the next refresh judges it. A missing object or one
 	/// whose body does not hash to its name is skipped.

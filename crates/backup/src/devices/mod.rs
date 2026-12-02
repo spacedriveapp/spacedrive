@@ -122,6 +122,12 @@ pub enum DeviceError {
 	#[error("the drive has no verified root to sign a removal against")]
 	NoRootBasis,
 
+	#[error("the removal is not on the device list line this device reads")]
+	RemovalNotCurrent,
+
+	#[error("the root head is not accepted under the device list; the removal is committed, but a root citing it needs the head repaired first")]
+	RootNeedsRepair,
+
 	#[error("removing a device on a hosted backend needs its registration revoked first, which the hosted provider does")]
 	HostedRevocation,
 
