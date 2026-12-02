@@ -103,6 +103,14 @@ pub enum DeviceError {
 	#[error("another device rotated to epoch {0:?} at the same time; nothing was stored locally")]
 	RotationConflict(sd_backup_format::ids::Epoch),
 
+	#[error("device {0} is listed, so a rotation must keep it; revoke it first to cut it off")]
+	NotKept(DeviceId),
+
+	#[error(
+		"the wrapped key slot of device {0} for epoch {1:?} already holds another device's wrap"
+	)]
+	WrapTaken(DeviceId, sd_backup_format::ids::Epoch),
+
 	#[error("no tip pair this device may sign a recovery for")]
 	NotEligible,
 

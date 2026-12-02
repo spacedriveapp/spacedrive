@@ -498,7 +498,8 @@ rotate_drive_key: boolean };
 
 export type BackupRotateInput = { space_id: string; 
 /**
- * Devices that keep access, besides this one.
+ * Devices that keep access, besides this one. Every listed device must
+ * be named; revoke a device to cut it off.
  */
 keep: string[] };
 

@@ -32,7 +32,7 @@ use sd_backup_format::object::check_name;
 
 use super::{
 	BackupStore, CommitContext, CommitOutcome, Head, HeadRead, HeadTag, ObjectMeta, ProbeStep,
-	Result, StoreError, StoreInfo, StoreKind, SPEC_VERSION,
+	Result, SlotWrite, StoreError, StoreInfo, StoreKind, SPEC_VERSION,
 };
 
 /// The largest single PUT S3 accepts. Objects are written in one request, so
@@ -434,22 +434,29 @@ impl<B: ObjectBucket> BackupStore for BucketStore<B> {
 		}
 	}
 
-	/// Replaces any earlier wrap for the same slot. Every wrap of one epoch
-	/// to one device holds the same drive key, and readers authenticate what
-	/// they unwrap, so the last writer winning loses nothing.
-	async fn put_wrapped_key(
+	/// Creates the slot with `If-None-Match: *`. A refused write reads back
+	/// what the slot holds.
+	async fn create_wrapped_key(
 		&self,
 		incarnation: Incarnation,
 		device: &DeviceId,
 		epoch: Epoch,
 		bytes: Bytes,
-	) -> Result<()> {
+	) -> Result<SlotWrite> {
 		let key = self.wrapped_key_key(incarnation, device, epoch);
-		self.bucket
-			.put(&key, bytes, PutCondition::Unconditional)
-			.await
-			.map(drop)
-			.map_err(backend)
+		match self.bucket.put(&key, bytes, PutCondition::Absent).await {
+			Ok(_) => Ok(SlotWrite::Created),
+			Err(BucketError::PreconditionFailed) => match self.get_optional(&key).await? {
+				Some(held) => Ok(SlotWrite::Taken(held)),
+				// Only a delete outside the engine empties a slot. Refuse
+				// rather than write again, since the bytes that were there
+				// may already have been read.
+				None => Err(StoreError::Backend(
+					"a wrapped key slot was emptied while it was written".into(),
+				)),
+			},
+			Err(e) => Err(backend(e)),
+		}
 	}
 
 	async fn get_wrapped_key(

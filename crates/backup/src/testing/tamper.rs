@@ -14,7 +14,7 @@ use sd_backup_format::ids::{DeviceId, Epoch, Incarnation, ObjectName};
 use crate::restore::StoreHandle;
 use crate::store::{
 	BackupStore, CommitContext, CommitOutcome, Head, HeadRead, HeadTag, ObjectMeta, Result,
-	StoreError, StoreInfo,
+	SlotWrite, StoreError, StoreInfo,
 };
 
 pub struct TamperStore {
@@ -106,15 +106,15 @@ impl BackupStore for TamperStore {
 		self.inner.commit_head(head, bytes, expected, ctx).await
 	}
 
-	async fn put_wrapped_key(
+	async fn create_wrapped_key(
 		&self,
 		incarnation: Incarnation,
 		device: &DeviceId,
 		epoch: Epoch,
 		bytes: Bytes,
-	) -> Result<()> {
+	) -> Result<SlotWrite> {
 		self.inner
-			.put_wrapped_key(incarnation, device, epoch, bytes)
+			.create_wrapped_key(incarnation, device, epoch, bytes)
 			.await
 	}
 
