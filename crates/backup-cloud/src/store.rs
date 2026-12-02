@@ -2,15 +2,18 @@
 //!
 //! [`CloudStore`] is the [`BackupStore`] over one Cloud drive's heads. It
 //! carries what the device list needs: reading both heads inline, reading a
-//! committed root or device-list version by name, conditional device-list
-//! commits with a device proof, and this device's own wrapped keys.
+//! committed root or device-list version by name, conditional head commits
+//! with a device proof, and this device's own wrapped keys.
 //!
 //! On the server a head version is stored by name only through its head
 //! commit, never through an object upload. So `put_object` only stages the
 //! record a following `commit_head` carries, and a commit refuses to go
 //! ahead if anything else was staged, rather than drop an object silently.
-//! Chunk and object uploads, root commits and rotation have no route here
-//! yet and answer `Unsupported`.
+//! A root commit adds the epoch fields: `expected_epoch` is the epoch the
+//! writer built on and `authority_epoch` the one it stores, from the
+//! [`CommitContext`]. A device-list commit never carries them. Chunk and
+//! object uploads and rotation have no route here yet and answer
+//! `Unsupported`.
 //!
 //! [`CloudKeys`] is the matching [`KeyProvider`]: the account's one device
 //! key pair under the single format id this account holds in the drive, and
@@ -105,6 +108,10 @@ fn parse_tag(tag: &HeadTag) -> Result<(u32, ObjectName), StoreError> {
 	Ok((v, n))
 }
 
+fn epoch_field(epoch: u64) -> Result<u32, StoreError> {
+	u32::try_from(epoch).map_err(|_| StoreError::Backend("authority epoch out of range".into()))
+}
+
 fn unsupported<T>(what: &str) -> Result<T, StoreError> {
 	Err(StoreError::Unsupported(format!(
 		"{what} on Spacedrive Cloud (not built yet)"
@@ -197,15 +204,12 @@ impl BackupStore for CloudStore {
 		head: Head,
 		bytes: Bytes,
 		expected: Option<HeadTag>,
-		_ctx: CommitContext,
+		ctx: CommitContext,
 	) -> Result<CommitOutcome, StoreError> {
 		let name = name_of(&bytes);
 		let staged = std::mem::take(&mut *self.staged.lock().expect("staged"));
 		if staged.keys().any(|n| *n != name) {
 			return unsupported("object uploads");
-		}
-		if head == Head::Root {
-			return unsupported("root commits");
 		}
 		let (base_version, prior_hash) = match &expected {
 			Some(t) => {
@@ -221,14 +225,21 @@ impl BackupStore for CloudStore {
 			}
 			Some(v) => v + 1,
 		};
+		let (expected_epoch, authority_epoch) = match head {
+			Head::Root => (
+				Some(epoch_field(ctx.expected_epoch)?),
+				Some(epoch_field(ctx.stored_epoch())?),
+			),
+			Head::DeviceList => (None, None),
+		};
 		let body = wire::HeadCommit {
 			base_version,
 			prior_hash,
 			version,
 			record: b64::encode(&bytes),
-			refs: Vec::new(),
-			expected_epoch: None,
-			authority_epoch: None,
+			refs: ctx.refs.iter().map(ToString::to_string).collect(),
+			expected_epoch,
+			authority_epoch,
 		};
 		let key = self.account.signing_key();
 		let resp = self

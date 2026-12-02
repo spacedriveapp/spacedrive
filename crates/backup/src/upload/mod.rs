@@ -431,6 +431,7 @@ impl Uploader {
 				Some(head.tag.clone()),
 				CommitContext {
 					expected_epoch: head.record.authority_epoch,
+					..CommitContext::default()
 				},
 				&mut OsEntropy,
 			)

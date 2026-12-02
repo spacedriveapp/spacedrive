@@ -228,6 +228,7 @@ impl Drive {
 			None,
 			CommitContext {
 				expected_epoch: opts.authority_epoch,
+				..CommitContext::default()
 			},
 			&mut OsEntropy,
 		)

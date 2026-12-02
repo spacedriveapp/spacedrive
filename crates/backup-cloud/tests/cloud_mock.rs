@@ -5,7 +5,9 @@
 use std::sync::Arc;
 use std::time::Duration;
 
+use bytes::Bytes;
 use reqwest::Method;
+use sd_backup::store::{BackupStore, CommitContext, CommitOutcome, Head, StoreError};
 use sd_backup_cloud::{
 	account::{Account, Confirmation},
 	broker::{
@@ -19,12 +21,14 @@ use sd_backup_cloud::{
 	recovery::{is_recovery_missing, RecoveryProofKey, RecoveryUpload},
 	risk::RiskReason,
 	secrets::{MemSecretStore, SecretStore},
+	store::CloudStore,
 	wire::{Access, RecoveryBlob},
 	CloudError,
 };
 use sd_backup_format::{
 	ids::{DriveId, Epoch, Incarnation},
 	keys::{DriveKey, Keyring},
+	object::name_of,
 	recovery::RecoveryKey,
 };
 
@@ -1485,4 +1489,272 @@ async fn listing_keeps_an_expired_token_renewable() {
 	assert_eq!(listed.len(), 1, "still within its approval");
 	let renewed = broker.renew(&cred.id).await.unwrap();
 	assert_eq!(renewed.approved_until, cred.approved_until);
+}
+
+async fn cloud_store(w: &World, a: &Arc<Account>, drive: DriveId) -> CloudStore {
+	let res = resource(a, drive).await;
+	CloudStore::new(a.clone(), &w.org, &res, None)
+}
+
+async fn commit(
+	store: &CloudStore,
+	head: Head,
+	body: &'static [u8],
+	expected: Option<sd_backup::store::HeadTag>,
+	ctx: CommitContext,
+) -> Result<CommitOutcome, StoreError> {
+	let bytes = Bytes::from_static(body);
+	store.put_object(&name_of(&bytes), bytes.clone()).await?;
+	store.commit_head(head, bytes, expected, ctx).await
+}
+
+fn committed(outcome: Result<CommitOutcome, StoreError>) -> sd_backup::store::HeadTag {
+	match outcome.unwrap() {
+		CommitOutcome::Committed { tag } => tag,
+		other => panic!("expected a commit, got {other:?}"),
+	}
+}
+
+#[tokio::test]
+async fn a_root_head_commit_carries_both_epochs_and_its_refs() {
+	let w = world().await;
+	let drive = drive_id(60);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	let res = a.create_drive(&w.org, drive, "Work").await.unwrap().id;
+	let store = cloud_store(&w, &a, drive).await;
+
+	let node = name_of(b"directory node");
+	let list = name_of(b"device list");
+	let first = committed(
+		commit(
+			&store,
+			Head::Root,
+			b"root 1",
+			None,
+			CommitContext {
+				expected_epoch: 3,
+				authority_epoch: None,
+				refs: vec![node, list],
+			},
+		)
+		.await,
+	);
+	let body = sent(&w, "POST", "/heads/root");
+	assert_eq!(body["expected_epoch"], 3);
+	assert_eq!(body["authority_epoch"], 3);
+	assert_eq!(
+		body["refs"],
+		serde_json::json!([node.to_string(), list.to_string()])
+	);
+
+	let prior = name_of(b"root 1");
+	committed(
+		commit(
+			&store,
+			Head::Root,
+			b"root 2",
+			Some(first.clone()),
+			CommitContext {
+				expected_epoch: 3,
+				authority_epoch: Some(4),
+				refs: vec![node, prior, list],
+			},
+		)
+		.await,
+	);
+	let body = sent(&w, "POST", "/heads/root");
+	assert_eq!(body["expected_epoch"], 3);
+	assert_eq!(body["authority_epoch"], 4);
+	assert_eq!(body["refs"].as_array().unwrap().len(), 3);
+
+	let read = raw(
+		&a,
+		&w.org,
+		Method::GET,
+		drive_path(&w, &res, "/heads/root"),
+		None,
+	)
+	.await
+	.unwrap();
+	assert_eq!(
+		read["authority_epoch"], 4,
+		"the server stored the new epoch"
+	);
+}
+
+#[tokio::test]
+async fn a_default_context_sends_its_epoch_twice_and_no_refs() {
+	let w = world().await;
+	let drive = drive_id(61);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	a.create_drive(&w.org, drive, "Work").await.unwrap();
+	let store = cloud_store(&w, &a, drive).await;
+	committed(
+		commit(
+			&store,
+			Head::Root,
+			b"root 1",
+			None,
+			CommitContext::default(),
+		)
+		.await,
+	);
+	let body = sent(&w, "POST", "/heads/root");
+	assert_eq!(body["expected_epoch"], 0);
+	assert_eq!(body["authority_epoch"], 0);
+	assert_eq!(body["refs"], serde_json::json!([]));
+}
+
+#[tokio::test]
+async fn a_device_list_commit_carries_refs_and_no_epochs() {
+	let w = world().await;
+	let drive = drive_id(62);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	a.create_drive(&w.org, drive, "Work").await.unwrap();
+	let store = cloud_store(&w, &a, drive).await;
+	let read = sd_backup::store::BackupStore::read_head(&store, Head::DeviceList)
+		.await
+		.unwrap()
+		.unwrap();
+	let node = name_of(b"referenced");
+	committed(
+		commit(
+			&store,
+			Head::DeviceList,
+			b"devices 2",
+			Some(read.tag),
+			CommitContext {
+				expected_epoch: 9,
+				authority_epoch: Some(10),
+				refs: vec![node],
+			},
+		)
+		.await,
+	);
+	let body = sent(&w, "POST", "/heads/device-list");
+	assert!(body.get("expected_epoch").is_none());
+	assert!(body.get("authority_epoch").is_none());
+	assert_eq!(body["refs"], serde_json::json!([node.to_string()]));
+}
+
+#[tokio::test]
+async fn a_stale_expected_epoch_is_a_conflict_and_never_stale() {
+	let w = world().await;
+	let drive = drive_id(63);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	a.create_drive(&w.org, drive, "Work").await.unwrap();
+	let store = cloud_store(&w, &a, drive).await;
+	let first = committed(
+		commit(
+			&store,
+			Head::Root,
+			b"root 1",
+			None,
+			CommitContext {
+				expected_epoch: 1,
+				authority_epoch: Some(1),
+				refs: Vec::new(),
+			},
+		)
+		.await,
+	);
+	let second = committed(
+		commit(
+			&store,
+			Head::Root,
+			b"root 2",
+			Some(first),
+			CommitContext {
+				expected_epoch: 1,
+				authority_epoch: Some(2),
+				refs: Vec::new(),
+			},
+		)
+		.await,
+	);
+	let lost = commit(
+		&store,
+		Head::Root,
+		b"root 3",
+		Some(second),
+		CommitContext {
+			expected_epoch: 1,
+			authority_epoch: None,
+			refs: Vec::new(),
+		},
+	)
+	.await;
+	let Err(StoreError::Backend(msg)) = lost else {
+		panic!("a lost authority is an error, not a rebase: {lost:?}");
+	};
+	assert!(msg.contains("authority_epoch_conflict"), "{msg}");
+}
+
+#[tokio::test]
+async fn the_mock_enforces_the_epoch_and_ref_rules() {
+	let w = world().await;
+	let drive = drive_id(64);
+	let secrets = Arc::new(MemSecretStore::default());
+	let a = sign_in(&w, &secrets, &w.org).await;
+	let res = a.create_drive(&w.org, drive, "Work").await.unwrap().id;
+	let path = drive_path(&w, &res, "/heads/root");
+	let post = |body: serde_json::Value| {
+		let (a, org, path) = (a.clone(), w.org.clone(), path.clone());
+		async move {
+			let key = a.signing_key();
+			let req = Request::new(Method::POST, path)
+				.json(&body)
+				.proof(&key, Purpose::HeadCommit);
+			a.call(&org, req).await.map(|_| ())
+		}
+	};
+	let record = sd_backup_format::b64::encode(b"root");
+	let body = |extra: serde_json::Value| {
+		let mut b = serde_json::json!({
+			"base_version": null, "prior_hash": null, "version": 1,
+			"record": record, "refs": [],
+		});
+		b.as_object_mut()
+			.unwrap()
+			.extend(extra.as_object().unwrap().clone());
+		b
+	};
+	let code = |r: Result<(), CloudError>| r.unwrap_err().code().map(str::to_string);
+
+	let missing = post(body(serde_json::json!({"expected_epoch": 1}))).await;
+	assert_eq!(code(missing).as_deref(), Some("validation_failed"));
+	let jump = post(body(
+		serde_json::json!({"expected_epoch": 1, "authority_epoch": 3}),
+	))
+	.await;
+	assert_eq!(code(jump).as_deref(), Some("validation_failed"));
+	let first_advance = post(body(
+		serde_json::json!({"expected_epoch": 1, "authority_epoch": 2}),
+	))
+	.await;
+	assert_eq!(
+		code(first_advance).as_deref(),
+		Some("validation_failed"),
+		"a first commit adopts the epoch it names"
+	);
+	let junk = post(body(
+		serde_json::json!({"expected_epoch": 1, "authority_epoch": 1, "refs": ["not a name"]}),
+	))
+	.await;
+	assert_eq!(code(junk).as_deref(), Some("validation_failed"));
+	let n = name_of(b"n").to_string();
+	let repeated = post(body(
+		serde_json::json!({"expected_epoch": 1, "authority_epoch": 1, "refs": [n, n]}),
+	))
+	.await;
+	assert_eq!(code(repeated).as_deref(), Some("validation_failed"));
+	post(body(
+		serde_json::json!({"expected_epoch": 1, "authority_epoch": 1}),
+	))
+	.await
+	.unwrap();
 }

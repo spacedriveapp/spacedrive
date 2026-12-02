@@ -248,6 +248,7 @@ impl Devices {
 				Some(head.tag),
 				CommitContext {
 					expected_epoch: record.authority_epoch,
+					..CommitContext::default()
 				},
 				&mut OsEntropy,
 			)
