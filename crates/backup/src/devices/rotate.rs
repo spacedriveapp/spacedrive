@@ -18,6 +18,13 @@
 //! slots. Then both may lose after writing some slots, and each keeps its
 //! keyring as it was.
 //!
+//! The new key is derived from this device's signing secret, the drive and
+//! the epoch, so it is the same on every attempt and needs no local state
+//! before it is published. A rotation cut off after some slots were written
+//! resumes with that key: every slot holding this device's own wrap of the
+//! epoch already holds it. No other device can derive it, a removed one
+//! included.
+//!
 //! Rotation is never gated, because revocation depends on it. It writes the
 //! wraps before it stores the new keyring locally, so no root can name the
 //! new epoch before the devices that stay can read it. Rewriting a recovery
@@ -28,16 +35,19 @@
 use bytes::Bytes;
 
 use sd_backup_format::canonical::{canonicalize, parse};
-use sd_backup_format::entropy::{random, OsEntropy};
+use sd_backup_format::entropy::OsEntropy;
 use sd_backup_format::ids::{DeviceId, Epoch};
 use sd_backup_format::keys::{DriveKey, Keyring};
 use sd_backup_format::model::{DeviceEntry, WrappedKey};
 use sd_backup_format::wrap::{wrap_drive_key, WrapBinding};
+use zeroize::Zeroizing;
 
 use super::registry::Devices;
 use super::{DeviceError, Result};
 use crate::keys::DeviceKeys;
 use crate::store::SlotWrite;
+
+const ROTATION_KEY_CONTEXT: &str = "spacedrive backup 2026-12 drive key rotation";
 
 impl Devices {
 	/// Rotates the drive key to a new epoch and wraps it to every device the
@@ -73,15 +83,18 @@ impl Devices {
 				.checked_add(1)
 				.ok_or(DeviceError::Overflow(sd_backup_format::ids::Version(top.0)))?,
 		);
-		// A rotation another device already published, or one this device
-		// started and lost, is imported rather than replaced.
-		if self
+		// A rotation another device already published is imported rather
+		// than replaced. This device's own wrap means an earlier attempt was
+		// cut off, and the same key picks it up again.
+		if let Some(held) = self
 			.store
 			.get_wrapped_key(self.incarnation, &self.device, epoch)
 			.await?
-			.is_some()
 		{
-			return Err(DeviceError::RotationPending(epoch));
+			if !self.own_wrap(&held)? {
+				return Err(DeviceError::RotationPending(epoch));
+			}
+			tracing::info!(epoch = epoch.0, "resuming an interrupted rotation");
 		}
 		let mut recipients: Vec<DeviceEntry> = current.devices.clone();
 		recipients.sort_by(|a, b| a.device_id.cmp(&b.device_id));
@@ -92,14 +105,18 @@ impl Devices {
 			return Err(DeviceError::NotKept(left.device_id.clone()));
 		}
 
-		let key = DriveKey::from_bytes(random(&mut OsEntropy));
+		let key = self.rotation_key(&keys, epoch);
 		for (i, r) in recipients.iter().enumerate() {
 			let bytes = self.seal_wrap(&keys, r, epoch, &key)?;
 			let wrote = self
 				.store
 				.create_wrapped_key(self.incarnation, &r.device_id, epoch, bytes.clone())
 				.await?;
-			if !wrote.holds(&bytes) {
+			let ours = match &wrote {
+				SlotWrite::Created => true,
+				SlotWrite::Taken(held) => self.own_wrap(held)?,
+			};
+			if !ours {
 				if i > 0 {
 					tracing::warn!(
 						epoch = epoch.0,
@@ -151,14 +168,28 @@ impl Devices {
 			{
 				SlotWrite::Created => {}
 				SlotWrite::Taken(held) => {
-					let held: WrappedKey = parse(&held)?;
-					if held.wrapped_by_device_id != self.device {
+					if !self.own_wrap(&held)? {
 						return Err(DeviceError::WrapTaken(recipient.device_id.clone(), epoch));
 					}
 				}
 			}
 		}
 		Ok(())
+	}
+
+	/// Whether a stored wrap is one this device made.
+	fn own_wrap(&self, bytes: &[u8]) -> Result<bool> {
+		Ok(parse::<WrappedKey>(bytes)?.wrapped_by_device_id == self.device)
+	}
+
+	/// The drive key this device mints for `epoch`.
+	fn rotation_key(&self, keys: &DeviceKeys, epoch: Epoch) -> DriveKey {
+		let mut material = Zeroizing::new(Vec::with_capacity(32 + 16 + 8));
+		material.extend_from_slice(&keys.signing.to_bytes());
+		material.extend_from_slice(self.drive.as_bytes());
+		material.extend_from_slice(&self.incarnation.0.to_be_bytes());
+		material.extend_from_slice(&epoch.0.to_be_bytes());
+		DriveKey::from_bytes(blake3::derive_key(ROTATION_KEY_CONTEXT, &material))
 	}
 
 	fn seal_wrap(

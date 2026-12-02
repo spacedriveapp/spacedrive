@@ -760,6 +760,51 @@ async fn two_rotations_at_once_leave_one_epoch_key() {
 	}
 }
 
+/// A rotation cut off after its first slot is retried. The key comes from
+/// this device's secret and the epoch, so the retry mints the same key, keeps
+/// the slot the first attempt wrote, and finishes.
+#[tokio::test]
+async fn an_interrupted_rotation_resumes_with_the_same_key() {
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	w.attach(&a, &b).await;
+
+	w.bucket.fault_matching(
+		Op::Put,
+		"keys/1/b/2",
+		Fault::Fail(BucketError::Other("connection reset".into())),
+	);
+	assert!(b.devices.rotate(std::slice::from_ref(&a.id)).await.is_err());
+	let first = w
+		.store
+		.get_wrapped_key(Incarnation(1), &a.id, Epoch(2))
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(wrapped_by(&first), b.id);
+	assert!(keyring(&b).await.get(Epoch(2)).is_err());
+
+	w.bucket.clear_faults();
+	assert_eq!(
+		b.devices.rotate(std::slice::from_ref(&a.id)).await.unwrap(),
+		Epoch(2)
+	);
+	assert_eq!(
+		w.store
+			.get_wrapped_key(Incarnation(1), &a.id, Epoch(2))
+			.await
+			.unwrap()
+			.unwrap(),
+		first
+	);
+	assert_eq!(a.devices.import_keys().await.unwrap(), 1);
+	assert_eq!(
+		keyring(&a).await.get(Epoch(2)).unwrap().expose(),
+		keyring(&b).await.get(Epoch(2)).unwrap().expose()
+	);
+}
+
 /// A rotation wraps the new epoch to every listed device, so two rotations
 /// from one version always contend for the same first slot. Leaving a listed
 /// device out is refused; revoking it is how it loses access.
