@@ -933,6 +933,17 @@ export type ClientRootInfo = { path: string; max_mode: RootMode; allow_cloud: bo
  */
 source: string; granted_at: string };
 
+export type CloudAccountStatus = { account_id: string; fingerprint: string; orgs: CloudOrgStatus[]; drives: string[]; retired_records: number; 
+/**
+ * Orgs where the server revoked this device's record.
+ */
+removed_from: string[] };
+
+/**
+ * A drive that needs its name typed before the action goes ahead.
+ */
+export type CloudAtRiskDrive = { org_id: string; drive_id: string; name: string; reason: string };
+
 /**
  * Bring-your-own-key image captioning through a cloud service.
  * 
@@ -956,10 +967,122 @@ export type CloudCaptionStatus = { enabled: boolean; base_url: string | null; mo
  */
 has_key: boolean };
 
+export type CloudDrive = { resource_id: string; drive_id: string | null; incarnation: number | null; 
+/**
+ * Sealed on the server; this device shows the name it keeps locally.
+ */
+name: string | null; attached: boolean };
+
+export type CloudDriveCreateInput = { account_id: string; org_id: string; 
+/**
+ * The space the drive backs; the drive id equals the space id.
+ */
+space_id: string; name: string };
+
+export type CloudDriveDeleteInput = { account_id: string; drive_id: string; 
+/**
+ * The drive's name as the user typed it.
+ */
+typed_name: string };
+
+export type CloudDriveDetachInput = { account_id: string; drive_id: string; typed_name?: string | null };
+
+export type CloudDrivesListInput = { account_id: string; org_id: string };
+
+/**
+ * The answer of an action that may need typed confirmation first.
+ */
+export type CloudGatedOutput = { done: boolean; 
+/**
+ * Drives whose names must be typed before running the action again.
+ */
+needs_confirmation: CloudAtRiskDrive[]; 
+/**
+ * The server could not be reached to revoke; run again with
+ * `finish_offline` after a second confirmation.
+ */
+unreachable: boolean };
+
+export type CloudKeyAnswerInput = { account_id: string; drive_id: string; request_id: string; 
+/**
+ * The fingerprint the user typed from the requesting device's screen.
+ * Leave empty to deny.
+ */
+fingerprint: string | null };
+
+export type CloudKeyAnswerOutput = { 
+/**
+ * The device-list version that lists the new device, if approved.
+ */
+listed_in_version: number | null };
+
+export type CloudKeyFinishInput = { account_id: string; drive_id: string; 
+/**
+ * The fingerprint the approving device shows for itself.
+ */
+approver_fingerprint: string };
+
+export type CloudKeyFinishOutput = { epochs: number };
+
+export type CloudKeyRequest = { request_id: string; device_id: string; format_device_id: string; status: string; device_name: string | null; platform: string | null; 
+/**
+ * The fingerprint the user compares with the requesting device's
+ * screen. `None` until that device has registered its wrapping key.
+ */
+fingerprint: string | null };
+
+export type CloudKeyRequestInput = { account_id: string; org_id: string; resource_id: string; drive_id: string; name: string };
+
+export type CloudKeyRequestsInput = { account_id: string; drive_id: string };
+
+export type CloudOrgStatus = { org_id: string; device_id: string; signed_in: boolean; 
+/**
+ * The server reported this device's record revoked in the org.
+ */
+device_removed: boolean };
+
+export type CloudRemoveDeviceInput = { account_id: string; confirmed: boolean; typed?: { [key in string]: string }; 
+/**
+ * The user confirmed a second time to finish locally while the server
+ * cannot be reached.
+ */
+finish_offline?: boolean };
+
 /**
  * Cloud service type identifier
  */
 export type CloudServiceType = "s3" | "gdrive" | "dropbox" | "onedrive" | "gcs" | "azblob" | "b2" | "wasabi" | "spaces" | "cloud";
+
+export type CloudSignInPollInput = Record<string, never>;
+
+export type CloudSignInPollOutput = { 
+/**
+ * `None` while the user has not answered in the browser yet.
+ */
+account_id: string | null };
+
+export type CloudSignInStartInput = { device_name: string; platform: string; 
+/**
+ * Register this account's existing keys in one more org instead of
+ * signing in fresh.
+ */
+add_to_account: string | null };
+
+export type CloudSignInStartOutput = { user_code: string; verification_uri: string; expires_at: number; 
+/**
+ * What the approval page should show for this device.
+ */
+fingerprint: string };
+
+export type CloudSignOutInput = { account_id: string; 
+/**
+ * Typed drive names, by format drive id, for drives at risk.
+ */
+typed?: { [key in string]: string } };
+
+export type CloudStatusInput = Record<string, never>;
+
+export type CloudStatusOutput = { available: boolean; unavailable_reason: string | null; accounts: CloudAccountStatus[] };
 
 export type CloudStorageConfig = { type: "S3"; bucket: string; region: string; access_key_id: string; secret_access_key: string; endpoint: string | null } | 
 /**
@@ -8958,7 +9081,17 @@ undo: string | null };
 // ===== API Type Unions =====
 
 export type CoreAction =
-     { type: 'cli.install'; input: CliInstallInput; output: CliInstallOutput }
+     { type: 'backup.cloud.drives.create'; input: CloudDriveCreateInput; output: CloudDrive }
+  |  { type: 'backup.cloud.drives.delete'; input: CloudDriveDeleteInput; output: CloudGatedOutput }
+  |  { type: 'backup.cloud.drives.detach'; input: CloudDriveDetachInput; output: CloudGatedOutput }
+  |  { type: 'backup.cloud.keys.answer'; input: CloudKeyAnswerInput; output: CloudKeyAnswerOutput }
+  |  { type: 'backup.cloud.keys.finish'; input: CloudKeyFinishInput; output: CloudKeyFinishOutput }
+  |  { type: 'backup.cloud.keys.request'; input: CloudKeyRequestInput; output: CloudKeyRequest }
+  |  { type: 'backup.cloud.remove_device'; input: CloudRemoveDeviceInput; output: CloudGatedOutput }
+  |  { type: 'backup.cloud.sign_in.poll'; input: CloudSignInPollInput; output: CloudSignInPollOutput }
+  |  { type: 'backup.cloud.sign_in.start'; input: CloudSignInStartInput; output: CloudSignInStartOutput }
+  |  { type: 'backup.cloud.sign_out'; input: CloudSignOutInput; output: CloudGatedOutput }
+  |  { type: 'cli.install'; input: CliInstallInput; output: CliInstallOutput }
   |  { type: 'cli.uninstall'; input: CliUninstallInput; output: CliInstallStatus }
   |  { type: 'config.app.update'; input: UpdateAppConfigInput; output: UpdateAppConfigOutput }
   |  { type: 'core.index_reset'; input: IndexResetInput; output: IndexResetOutput }
@@ -9097,7 +9230,10 @@ export type LibraryAction =
 ;
 
 export type CoreQuery =
-     { type: 'bindings.protocol'; input: ProtocolInput; output: ProtocolOutput }
+     { type: 'backup.cloud.drives.list'; input: CloudDrivesListInput; output: [CloudDrive] }
+  |  { type: 'backup.cloud.keys.pending'; input: CloudKeyRequestsInput; output: [CloudKeyRequest] }
+  |  { type: 'backup.cloud.status'; input: CloudStatusInput; output: CloudStatusOutput }
+  |  { type: 'bindings.protocol'; input: ProtocolInput; output: ProtocolOutput }
   |  { type: 'cli.status'; input: CliStatusInput; output: CliInstallStatus }
   |  { type: 'config.app.get'; input: GetAppConfigQueryInput; output: AppConfigOutput }
   |  { type: 'core.events.list'; input: ListEventsInput; output: ListEventsOutput }
@@ -9249,6 +9385,16 @@ export type LibraryPreview =
 
 export const WIRE_METHODS = {
   coreActions: {
+    'backup.cloud.drives.create': 'action:backup.cloud.drives.create.input',
+    'backup.cloud.drives.delete': 'action:backup.cloud.drives.delete.input',
+    'backup.cloud.drives.detach': 'action:backup.cloud.drives.detach.input',
+    'backup.cloud.keys.answer': 'action:backup.cloud.keys.answer.input',
+    'backup.cloud.keys.finish': 'action:backup.cloud.keys.finish.input',
+    'backup.cloud.keys.request': 'action:backup.cloud.keys.request.input',
+    'backup.cloud.remove_device': 'action:backup.cloud.remove_device.input',
+    'backup.cloud.sign_in.poll': 'action:backup.cloud.sign_in.poll.input',
+    'backup.cloud.sign_in.start': 'action:backup.cloud.sign_in.start.input',
+    'backup.cloud.sign_out': 'action:backup.cloud.sign_out.input',
     'cli.install': 'action:cli.install.input',
     'cli.uninstall': 'action:cli.uninstall.input',
     'config.app.update': 'action:config.app.update.input',
@@ -9388,6 +9534,9 @@ export const WIRE_METHODS = {
   },
 
   coreQueries: {
+    'backup.cloud.drives.list': 'query:backup.cloud.drives.list',
+    'backup.cloud.keys.pending': 'query:backup.cloud.keys.pending',
+    'backup.cloud.status': 'query:backup.cloud.status',
     'bindings.protocol': 'query:bindings.protocol',
     'cli.status': 'query:cli.status',
     'config.app.get': 'query:config.app.get',

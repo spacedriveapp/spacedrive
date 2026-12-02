@@ -129,6 +129,19 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		features: None,
 		group: Group::Integration,
 	},
+	// The Spacedrive Cloud client against its in-process mock server. No
+	// real Cloud endpoint and no sd-core build.
+	TestSuite {
+		name: "Backup cloud crate tests",
+		package: "sd-backup-cloud",
+		test_args: &[],
+		features: None,
+		group: Group::Integration,
+	},
+	core(
+		"Backup cloud ops test",
+		&["--test", "backup_cloud_mock_test"],
+	),
 	core(
 		"Typescript bridge test",
 		&["--test", "typescript_bridge_test"],
