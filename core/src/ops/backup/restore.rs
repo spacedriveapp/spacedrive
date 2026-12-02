@@ -23,6 +23,7 @@ use specta::Type;
 use uuid::Uuid;
 
 use sd_backup::{
+	devices::ChainStore,
 	format::b64,
 	lease::{Lease, LeaseKind, LeaseTiming},
 	restore::{
@@ -49,8 +50,9 @@ use crate::{
 };
 
 /// Builds the device list verifier for one drive's store.
-pub type DeviceListVerifier =
-	dyn Fn(StoreHandle, Arc<dyn KeyringSource>) -> Arc<dyn MembershipSource> + Send + Sync;
+pub type DeviceListVerifier = dyn Fn(StoreHandle, Arc<dyn KeyringSource>, Arc<dyn ChainStore>) -> Arc<dyn MembershipSource>
+	+ Send
+	+ Sync;
 
 static VERIFIER: RwLock<Option<Arc<DeviceListVerifier>>> = RwLock::new(None);
 
@@ -106,12 +108,13 @@ impl BackupReaders for DaemonReaders {
 		)?;
 		let store = drives::store_for(context, &config.target).await?;
 		let lease = read_lease(store.clone()).await?;
-		let opened = drives::drive_for(store.clone(), &config)?;
+		let chain = drives::chain_store(context, &space)?;
+		let opened = drives::drive_for(store.clone(), &config, chain.clone())?;
 		let keys: Arc<dyn KeyringSource> = Arc::new(ProviderKeys(drives::key_provider()));
 		let deps = ReaderDeps {
 			store: store.clone(),
 			keys: keys.clone(),
-			membership: verifier(store, keys),
+			membership: verifier(store, keys, chain),
 			checkpoint: checkpoint_at(drives::backup_dir(context, &space)?.join("verified")),
 			hash_index: None,
 		};

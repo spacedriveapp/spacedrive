@@ -1218,3 +1218,118 @@ async fn shared_sightings_fetch_through_the_current_readers_store() {
 		.unwrap();
 	assert_eq!(m.signers.len(), 2);
 }
+
+/// A daemon restart between a removal and a rolled-back head. The reader
+/// and the writer that saw the removal kept it in a file checkpoint, so
+/// after the restart the reader still bounds C's roots and the writer still
+/// reads C as removed, though the store now serves the version before the
+/// removal as the head. Without the checkpoint both would follow the store.
+#[tokio::test]
+async fn a_restart_keeps_a_removal_after_the_head_rolls_back() {
+	use sd_backup::devices::{ChainMembership, ChainStore, FileChainStore, Sightings};
+	use sd_backup::restore::{MembershipSource, ProviderKeys};
+
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	let c = w.node("c");
+	w.attach(&a, &b).await;
+	w.attach(&a, &c).await;
+	let v3 = a.devices.refresh().await.unwrap().current().unwrap();
+	let v3_bytes = w.store.get_object(&v3, None).await.unwrap();
+	a.devices.revoke_device(&c.id, None).await.unwrap();
+
+	let dir = tempfile::tempdir().unwrap();
+	let file = || -> Arc<dyn ChainStore> { Arc::new(FileChainStore::new(dir.path())) };
+	let reader = |checkpoint: Option<Arc<dyn ChainStore>>| {
+		let r = ChainMembership::with_sightings(
+			w.store.clone(),
+			Arc::new(ProviderKeys(b.keys.clone())),
+			Arc::new(Sightings::default()),
+		);
+		match checkpoint {
+			Some(store) => r.with_checkpoint(store),
+			None => r,
+		}
+	};
+	let writer = |checkpoint: Arc<dyn ChainStore>| {
+		Devices::new(
+			w.store.clone(),
+			b.keys.clone(),
+			drive_id(),
+			Incarnation(1),
+			b.id.clone(),
+		)
+		.with_checkpoint(checkpoint)
+	};
+
+	let before = reader(Some(file()))
+		.membership(&drive_id(), Incarnation(1), Version(3), &v3)
+		.await
+		.unwrap();
+	assert_eq!(before.removals.get(&c.id), Some(&Version(1)));
+	let view = writer(file()).refresh().await.unwrap();
+	assert_eq!(ids(view.current_list().unwrap()), vec!["a", "b"]);
+
+	// The daemon restarts and the store rolls the head back.
+	w.set_head(v3_bytes).await;
+
+	let after = reader(Some(file()))
+		.membership(&drive_id(), Incarnation(1), Version(3), &v3)
+		.await
+		.unwrap();
+	assert_eq!(after.removals.get(&c.id), Some(&Version(1)));
+	let view = writer(file()).refresh().await.unwrap();
+	assert_eq!(view.current_list().unwrap().version, Version(4));
+	assert_eq!(ids(view.current_list().unwrap()), vec!["a", "b"]);
+
+	let forgot = reader(None)
+		.membership(&drive_id(), Incarnation(1), Version(3), &v3)
+		.await
+		.unwrap();
+	assert!(forgot.removals.is_empty());
+	let fresh = Devices::new(
+		w.store.clone(),
+		b.keys.clone(),
+		drive_id(),
+		Incarnation(1),
+		b.id.clone(),
+	);
+	let view = fresh.refresh().await.unwrap();
+	assert_eq!(ids(view.current_list().unwrap()), vec!["a", "b", "c"]);
+}
+
+/// The restart counterpart of the import test above: B verified version 2
+/// into a checkpoint, then A rotated and committed version 3 under epoch 2.
+/// A `Devices` started from the checkpoint trusts version 2, so it imports
+/// epoch 2 and reads version 3, where a fresh one fails closed.
+#[tokio::test]
+async fn a_restart_imports_after_a_rotation_and_a_commit_under_the_new_epoch() {
+	use sd_backup::devices::{ChainStore, MemChainStore};
+
+	let w = World::new();
+	let a = w.create("a").await;
+	let b = w.node("b");
+	w.attach(&a, &b).await;
+	let checkpoint: Arc<dyn ChainStore> = Arc::new(MemChainStore::default());
+	let restart = || {
+		Devices::new(
+			w.store.clone(),
+			b.keys.clone(),
+			drive_id(),
+			Incarnation(1),
+			b.id.clone(),
+		)
+		.with_checkpoint(checkpoint.clone())
+	};
+	restart().refresh().await.unwrap();
+
+	a.devices.rotate(std::slice::from_ref(&b.id)).await.unwrap();
+	let c = w.node("c");
+	assert_eq!(w.attach(&a, &c).await, Version(3));
+
+	let b_after = restart();
+	assert_eq!(b_after.import_keys().await.unwrap(), 1);
+	let view = b_after.refresh().await.unwrap();
+	assert_eq!(view.current_list().unwrap().version, Version(3));
+}
