@@ -363,6 +363,7 @@ impl LibraryAction for BackupJoinAction {
 				device_id: drives::this_device(&context).map_err(ActionError::Internal)?,
 				incarnation: 1,
 				excludes: default_excludes(),
+				gc: Default::default(),
 			},
 		};
 		let store = drives::store_for(&context, &config.target)

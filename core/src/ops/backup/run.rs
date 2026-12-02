@@ -88,6 +88,17 @@ impl From<RunReport> for BackupRunOutput {
 static RUNNING: LazyLock<Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>> =
 	LazyLock::new(Default::default);
 
+/// The lock runs and collections of one space on this device take turns
+/// on.
+pub(super) fn turn(space_id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+	RUNNING
+		.lock()
+		.expect("backup run lock")
+		.entry(space_id)
+		.or_default()
+		.clone()
+}
+
 /// Backs a space up once. Runs of one space on this device take turns,
 /// since they share the drive's upload state.
 pub async fn run_space(
@@ -97,12 +108,7 @@ pub async fn run_space(
 	mode: RunMode,
 ) -> Result<RunReport, String> {
 	drives::refuse_unless_enabled(&context).await?;
-	let turn = RUNNING
-		.lock()
-		.expect("backup run lock")
-		.entry(space_id)
-		.or_default()
-		.clone();
+	let turn = turn(space_id);
 	let _turn = turn.lock().await;
 	// A rotation must reach this device before it writes again, or it would
 	// keep sealing new bytes under a key a revoked device still holds.

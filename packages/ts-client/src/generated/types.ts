@@ -374,6 +374,28 @@ approver_fingerprint: string };
 
 export type BackupFinishAttachOutput = { epochs: number };
 
+export type BackupGcConfigureInput = { space_id: string; enabled: boolean; keep_last?: number | null; keep_days?: number | null };
+
+export type BackupGcInput = { space_id: string; 
+/**
+ * Report what would be deleted and delete nothing.
+ */
+dry_run?: boolean };
+
+export type BackupGcOutcome = "collected" | "dry_run" | 
+/**
+ * Another device was uploading, restoring or collecting, so nothing
+ * was deleted. Run it again later.
+ */
+"deferred";
+
+export type BackupGcOutput = { outcome: BackupGcOutcome; head_version: number; oldest_retained: number; retained_roots: number; scanned: number; kept: number; candidates: number; skipped_young: number; 
+/**
+ * Objects no root reaches, such as uploads that were never committed.
+ * They are kept.
+ */
+unclassified: number; unclassified_bytes: number; deleted: number; bytes_freed: number };
+
 export type BackupJoinInput = { space_id: string; 
 /**
  * The bucket URL of the drive to join, as `backup.create` took it.
@@ -3205,6 +3227,21 @@ path: string;
 grant_token?: string | null };
 
 export type FuseUnmountInput = { path: string };
+
+/**
+ * Garbage collection for one drive on this device. Off until turned on
+ * with `backup.gc.configure`, since collection is the only thing that
+ * deletes backup data.
+ */
+export type GcSettings = { enabled: boolean; 
+/**
+ * Root versions kept, counting the head. At least 1.
+ */
+keep_last: number; 
+/**
+ * Root versions created within this many days are kept as well.
+ */
+keep_days: number };
 
 /**
  * Generic progress information that all job types can convert into
@@ -9148,6 +9185,8 @@ export type LibraryAction =
   |  { type: 'backup.devices.repair'; input: BackupRepairInput; output: BackupRepairOutput }
   |  { type: 'backup.devices.revoke'; input: BackupRevokeInput; output: BackupRevokeOutput }
   |  { type: 'backup.devices.rotate'; input: BackupRotateInput; output: BackupRotateOutput }
+  |  { type: 'backup.gc'; input: BackupGcInput; output: BackupGcOutput }
+  |  { type: 'backup.gc.configure'; input: BackupGcConfigureInput; output: GcSettings }
   |  { type: 'backup.restore'; input: BackupRestoreInput; output: BackupRestoreOutput }
   |  { type: 'backup.run'; input: BackupRunInput; output: BackupRunOutput }
   |  { type: 'bindings.declare'; input: BindingDeclareInput; output: BindingDeclareOutput }
@@ -9452,6 +9491,8 @@ export const WIRE_METHODS = {
     'backup.devices.repair': 'action:backup.devices.repair.input',
     'backup.devices.revoke': 'action:backup.devices.revoke.input',
     'backup.devices.rotate': 'action:backup.devices.rotate.input',
+    'backup.gc': 'action:backup.gc.input',
+    'backup.gc.configure': 'action:backup.gc.configure.input',
     'backup.restore': 'action:backup.restore.input',
     'backup.run': 'action:backup.run.input',
     'bindings.declare': 'action:bindings.declare.input',

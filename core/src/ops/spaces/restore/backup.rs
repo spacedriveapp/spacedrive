@@ -10,6 +10,7 @@
 use std::sync::{Arc, RwLock};
 
 use async_trait::async_trait;
+use sd_backup::lease::Lease;
 use sd_backup::restore::{PinnedReader, ReaderDeps, RootSelector};
 use tokio::sync::OnceCell;
 use uuid::Uuid;
@@ -22,6 +23,9 @@ use crate::{context::CoreContext, library::Library, ops::backup::restore::Daemon
 pub struct OpenedBackup {
 	pub deps: ReaderDeps,
 	pub reader: Arc<PinnedReader>,
+	/// Held while the reader is open, so garbage collection on another
+	/// device defers instead of deleting a root this reader pinned.
+	pub lease: Option<Arc<Lease>>,
 }
 
 impl std::fmt::Debug for OpenedBackup {

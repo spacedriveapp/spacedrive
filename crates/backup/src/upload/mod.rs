@@ -41,6 +41,7 @@ use crate::{
 	commit::{commit_root, verify_before_commit, VERIFY_AFTER},
 	drive::{now, Drive, VerifiedHead},
 	error::{BackupError, Result},
+	lease::{Lease, LeaseKind, LeaseTiming},
 	store::{
 		memory::{Clock, SystemClock},
 		CommitContext, CommitOutcome, HeadTag,
@@ -58,6 +59,9 @@ use tree::{Nodes, Tree};
 
 /// How many times a run rebases onto a moved head before it gives up.
 pub const MAX_COMMIT_ATTEMPTS: u32 = 10;
+
+/// How many times a run starts over after its lease lapsed.
+const MAX_LEASE_RESTARTS: u32 = 3;
 
 /// How many times a file that changed while it was read is retried in one
 /// run.
@@ -139,6 +143,8 @@ pub struct Uploader {
 	/// Where the run reads the time for its upload ages. Tests move it to
 	/// cross the garbage collection grace window without waiting.
 	pub clock: Arc<dyn Clock>,
+	/// How the run's lease against garbage collection lives.
+	pub lease_timing: LeaseTiming,
 }
 
 struct Plan {
@@ -174,6 +180,7 @@ impl Uploader {
 			source,
 			state,
 			clock: Arc::new(SystemClock),
+			lease_timing: LeaseTiming::default(),
 		}
 	}
 
@@ -204,7 +211,53 @@ impl Uploader {
 		Ok(head)
 	}
 
+	/// Backs the space up once, holding a write lease from before the first
+	/// look at the store until the commit.
+	///
+	/// The lease keeps garbage collection from deleting anything the run
+	/// relies on, including old objects it found already stored and did not
+	/// upload again. A run whose lease lapsed, for example across a sleep,
+	/// cannot know what a collector deleted meanwhile, so it fences again
+	/// and starts over.
 	pub async fn run(&mut self, mode: RunMode) -> Result<RunReport> {
+		let mut lease = Lease::take(
+			self.drive.store.clone(),
+			LeaseKind::Write,
+			self.lease_timing,
+			self.clock.clone(),
+		)
+		.await?;
+		let mut restarts = 0;
+		let result = loop {
+			if let Some(lease) = &mut lease {
+				if let Err(e) = lease.fence().await {
+					break Err(e);
+				}
+				lease.keep_renewed();
+			}
+			match self.run_once(mode, lease.as_ref()).await {
+				Err(BackupError::LeaseLapsed) if restarts < MAX_LEASE_RESTARTS => {
+					restarts += 1;
+					warn!(
+						restarts,
+						"lease lapsed before the commit; starting the run over"
+					);
+					if let Some(lease) = &lease {
+						if let Err(e) = lease.renew().await {
+							break Err(e);
+						}
+					}
+				}
+				other => break other,
+			}
+		};
+		if let Some(lease) = lease {
+			lease.release().await;
+		}
+		result
+	}
+
+	async fn run_once(&mut self, mode: RunMode, lease: Option<&Lease>) -> Result<RunReport> {
 		let keyring = self.drive.keyring().await?;
 		self.state.set_keyring(keyring.clone());
 		let device_keys = self.drive.device_keys().await?;
@@ -366,6 +419,9 @@ impl Uploader {
 				}
 			}
 
+			if lease.is_some_and(|lease| !lease.intact()) {
+				return Err(BackupError::LeaseLapsed);
+			}
 			let record = next_root(&head, &self.drive, epoch, root_dir, stamp);
 			let (outcome, record, sealed) = commit_root(
 				store.as_ref(),

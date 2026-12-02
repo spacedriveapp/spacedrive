@@ -83,6 +83,7 @@ impl LibraryAction for BackupCreateAction {
 			device_id: drives::this_device(&context).map_err(ActionError::Internal)?,
 			incarnation: 1,
 			excludes: self.input.excludes.unwrap_or_else(default_excludes),
+			gc: Default::default(),
 		};
 		let store = drives::store_for(&context, &config.target)
 			.await
