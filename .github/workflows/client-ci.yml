@@ -86,6 +86,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: client-ci-${{ github.job }}
+          # The runner image carries a moving "stable" toolchain that the default key hashes; rust-toolchain.toml already pins the one this lane builds with.
+          add-rust-environment-hash-key: "false"
           save-if: ${{ env.SAVE_CACHE == 'true' }}
 
       - name: Setup sccache
@@ -131,6 +133,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: client-ci-${{ github.job }}
+          # The runner image carries a moving "stable" toolchain that the default key hashes; rust-toolchain.toml already pins the one this lane builds with.
+          add-rust-environment-hash-key: "false"
           save-if: ${{ env.SAVE_CACHE == 'true' }}
 
       - name: Setup sccache
@@ -188,6 +192,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: client-ci-${{ github.job }}
+          # The runner image carries a moving "stable" toolchain that the default key hashes; rust-toolchain.toml already pins the one this lane builds with.
+          add-rust-environment-hash-key: "false"
           save-if: ${{ env.SAVE_CACHE == 'true' }}
 
       - name: Setup sccache
