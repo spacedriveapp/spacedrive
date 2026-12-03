@@ -2,11 +2,13 @@
 # what it links, so a client PR gets its answer without waiting on the full
 # workspace jobs in ci.yml.
 #
-# Compiled output goes through sccache on the GitHub Actions cache backend.
 # rust-cache drops workspace crates from target/, which would rebuild sd-core
-# on every run, and sccache keys on file contents, so a fresh checkout still
-# hits. Only main writes the cache; pull requests read what main saved (and
-# their own branch's entries), so a PR cannot evict it.
+# on every run. sccache keys on file contents, so a fresh checkout still hits.
+# Its GitHub Actions backend stores one cache entry per object and loses most
+# writes to the service's rate limit (a cold run showed over 1000 write
+# errors), so each job keeps sccache on local disk and saves that directory as
+# a single actions/cache entry instead. Only main saves it; pull requests
+# restore what main saved, so a PR cannot evict it.
 
 name: Client CI
 
@@ -41,9 +43,8 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: short
   RUSTUP_MAX_RETRIES: 10
-  RUSTC_WRAPPER: sccache
-  SCCACHE_GHA_ENABLED: "true"
-  SCCACHE_GHA_RW_MODE: ${{ (github.ref == 'refs/heads/main' || github.head_ref == 'client-prep/client-ci') && 'READ_WRITE' || 'READ_ONLY' }}
+  SCCACHE_CACHE_SIZE: 4G
+  SAVE_CACHE: ${{ (github.ref == 'refs/heads/main' || github.head_ref == 'client-prep/client-ci') && 'true' || 'false' }}
 
 jobs:
   fmt:
@@ -52,8 +53,6 @@ jobs:
     timeout-minutes: 10
     permissions:
       contents: read
-    env:
-      RUSTC_WRAPPER: ""
     steps:
       - uses: actions/checkout@v4
 
@@ -68,7 +67,7 @@ jobs:
   clippy:
     name: Clippy (macos)
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
@@ -81,14 +80,41 @@ jobs:
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Use sccache on local disk
+        run: |
+          echo "SCCACHE_DIR=$HOME/.sccache" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+      - name: Restore build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.sccache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
+          restore-keys: client-ci-${{ runner.os }}-${{ github.job }}-
 
       - name: Run Clippy
         run: cargo clippy -p sd-native --all-targets --locked -- -D warnings
 
+      - name: Save build cache
+        if: ${{ always() && env.SAVE_CACHE == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.sccache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
+
   test:
     name: Test (macos)
     runs-on: macos-latest
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
@@ -102,15 +128,42 @@ jobs:
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
+      - name: Use sccache on local disk
+        run: |
+          echo "SCCACHE_DIR=$HOME/.sccache" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+      - name: Restore build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.sccache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
+          restore-keys: client-ci-${{ runner.os }}-${{ github.job }}-
+
       - name: Run tests
         run: cargo test -p sd-native --locked
+
+      - name: Save build cache
+        if: ${{ always() && env.SAVE_CACHE == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.sccache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
 
   # Linux is compile-only: it proves the crate still builds where gpui's
   # X11 and Wayland backends are used, and nothing here runs a window.
   build-linux:
     name: Build (linux, compile-only)
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
     permissions:
       contents: read
     steps:
@@ -134,5 +187,32 @@ jobs:
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
+      - name: Use sccache on local disk
+        run: |
+          echo "SCCACHE_DIR=$HOME/.sccache" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+      - name: Restore build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            ~/.sccache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
+          restore-keys: client-ci-${{ runner.os }}-${{ github.job }}-
+
       - name: Check sd-native
         run: cargo check -p sd-native --all-targets --locked
+
+      - name: Save build cache
+        if: ${{ always() && env.SAVE_CACHE == 'true' }}
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            ~/.sccache
+            ~/.cargo/registry/cache
+            ~/.cargo/registry/index
+            ~/.cargo/git/db
+          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
