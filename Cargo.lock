@@ -12340,7 +12340,7 @@ name = "sd-client"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "sd-core",
+ "sd-core-types",
  "serde",
  "serde_json",
  "tempfile",
@@ -12445,6 +12445,8 @@ dependencies = [
  "sd-backup-cloud",
  "sd-backup-format",
  "sd-bake",
+ "sd-client",
+ "sd-core-types",
  "sd-extension-ui",
  "sd-ffmpeg",
  "sd-fs-watcher",
@@ -12498,6 +12500,17 @@ dependencies = [
  "zbus",
  "zip",
  "zstd",
+]
+
+[[package]]
+name = "sd-core-types"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "serde",
+ "serde_json",
+ "specta",
+ "uuid",
 ]
 
 [[package]]

@@ -241,7 +241,7 @@ async fn run_job_monitor(ctx: &Context, args: JobMonitorArgs) -> Result<()> {
 
 /// Run simple progress bar monitoring with real-time events
 async fn run_simple_job_monitor(ctx: &Context, args: JobMonitorArgs) -> Result<()> {
-	use sd_core::infra::daemon::types::EventFilter;
+	use sd_client::EventFilter;
 	use sd_core::infra::event::Event;
 	use std::collections::HashMap;
 
@@ -269,7 +269,11 @@ async fn run_simple_job_monitor(ctx: &Context, args: JobMonitorArgs) -> Result<(
 	});
 
 	// Try to subscribe to events, fall back to polling if not supported
-	match ctx.core.subscribe_events(event_types, filter).await {
+	match ctx
+		.core
+		.subscribe_events::<Event>(event_types, filter)
+		.await
+	{
 		Ok(mut event_stream) => {
 			println!("Connected to real-time event stream");
 

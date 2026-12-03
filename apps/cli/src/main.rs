@@ -432,7 +432,7 @@ async fn main() -> Result<()> {
 			println!("Stopping daemon...");
 			let core = CoreClient::new(socket_addr.clone(), &data_dir);
 			let stop_result = core
-				.send_raw_request(&sd_core::infra::daemon::types::DaemonRequest::Shutdown)
+				.send_raw_request(&sd_client::DaemonRequest::Shutdown)
 				.await;
 
 			match stop_result {
@@ -472,7 +472,7 @@ async fn main() -> Result<()> {
 			println!("Stopping daemon...");
 			let core = CoreClient::new(socket_addr.clone(), &data_dir);
 			let stop_result = core
-				.send_raw_request(&sd_core::infra::daemon::types::DaemonRequest::Shutdown)
+				.send_raw_request(&sd_client::DaemonRequest::Shutdown)
 				.await;
 
 			match stop_result {
@@ -620,7 +620,7 @@ async fn run_client_command(
 			json,
 			library,
 		} => {
-			use sd_core::infra::daemon::types::{DaemonRequest, DaemonResponse};
+			use sd_client::{DaemonRequest, DaemonResponse};
 
 			let payload: serde_json::Value = serde_json::from_str(&json)
 				.map_err(|e| anyhow::anyhow!("--json is not valid JSON: {e}"))?;

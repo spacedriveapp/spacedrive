@@ -1,0 +1,11 @@
+[package]
+name    = "sd-core-types"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+chrono     = { version = "0.4", default-features = false, features = ["serde", "std", "clock"] }
+serde      = { workspace = true, features = ["derive"] }
+serde_json = { workspace = true }
+specta     = { workspace = true, features = ["chrono", "derive", "uuid"] }
+uuid       = { workspace = true, features = ["serde"] }

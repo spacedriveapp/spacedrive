@@ -6,12 +6,11 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use uuid::Uuid;
 
-use sd_client::{
-	BrokerOptions, BrokerSubscription, DaemonRequest, DaemonResponse, Event, EventFilter,
-	SubscriptionBroker,
-};
+use sd_client::{BrokerOptions, EventFilter, SubscriptionBroker};
 
-use common::{wait_until, MockDaemon};
+use common::{wait_until, DaemonRequest, DaemonResponse, Event, MockDaemon};
+
+type BrokerSubscription = sd_client::BrokerSubscription<Event>;
 
 fn test_options() -> BrokerOptions {
 	BrokerOptions {
@@ -55,7 +54,7 @@ async fn fan_out_shares_one_connection() {
 	let broker = SubscriptionBroker::with_options(mock.addr(), mock.data_dir(), test_options());
 
 	let mut subs: Vec<_> = (0..3)
-		.map(|_| broker.subscribe(vec!["LibraryOpened".into()], None))
+		.map(|_| broker.subscribe::<Event>(vec!["LibraryOpened".into()], None))
 		.collect();
 
 	wait_until(Duration::from_secs(2), || {
@@ -85,8 +84,8 @@ async fn equivalent_requests_reuse_one_connection() {
 	let mock = MockDaemon::start().await;
 	let broker = SubscriptionBroker::with_options(mock.addr(), mock.data_dir(), test_options());
 
-	let _a = broker.subscribe(vec!["Refresh".into(), "LibraryOpened".into()], None);
-	let _b = broker.subscribe(
+	let _a = broker.subscribe::<Event>(vec!["Refresh".into(), "LibraryOpened".into()], None);
+	let _b = broker.subscribe::<Event>(
 		vec!["LibraryOpened".into(), "Refresh".into(), "Refresh".into()],
 		Some(empty_filter()),
 	);
@@ -104,12 +103,12 @@ async fn distinct_filters_use_distinct_connections() {
 	let mock = MockDaemon::start().await;
 	let broker = SubscriptionBroker::with_options(mock.addr(), mock.data_dir(), test_options());
 
-	let mut by_type = broker.subscribe(vec!["LibraryOpened".into()], None);
-	let mut refresh_only = broker.subscribe(vec!["Refresh".into()], None);
+	let mut by_type = broker.subscribe::<Event>(vec!["LibraryOpened".into()], None);
+	let mut refresh_only = broker.subscribe::<Event>(vec!["Refresh".into()], None);
 	let mut by_library = empty_filter();
 	let library_id = Uuid::new_v4();
 	by_library.library_id = Some(library_id);
-	let mut filtered = broker.subscribe(vec!["LibraryOpened".into()], Some(by_library));
+	let mut filtered = broker.subscribe::<Event>(vec!["LibraryOpened".into()], Some(by_library));
 
 	wait_until(Duration::from_secs(2), || {
 		mock.open_subscription_count() == 3
@@ -144,7 +143,7 @@ async fn last_drop_lingers_then_closes_the_connection() {
 	let mock = MockDaemon::start().await;
 	let broker = SubscriptionBroker::with_options(mock.addr(), mock.data_dir(), test_options());
 
-	let sub = broker.subscribe(vec!["Refresh".into()], None);
+	let sub = broker.subscribe::<Event>(vec!["Refresh".into()], None);
 	wait_until(Duration::from_secs(2), || {
 		mock.open_subscription_count() == 1
 	})
@@ -157,7 +156,7 @@ async fn last_drop_lingers_then_closes_the_connection() {
 	assert_eq!(broker.connection_count(), 1);
 
 	// A remount inside the linger period reuses it: no second Subscribe.
-	let sub = broker.subscribe(vec!["Refresh".into()], None);
+	let sub = broker.subscribe::<Event>(vec!["Refresh".into()], None);
 	tokio::time::sleep(Duration::from_millis(400)).await;
 	assert_eq!(mock.subscribe_count(), 1);
 	assert_eq!(mock.open_subscription_count(), 1);
@@ -176,7 +175,7 @@ async fn reconnect_resubscribes_and_tolerates_replay_duplicates() {
 	let mock = MockDaemon::start().await;
 	let broker = SubscriptionBroker::with_options(mock.addr(), mock.data_dir(), test_options());
 
-	let mut sub = broker.subscribe(vec!["LibraryOpened".into()], None);
+	let mut sub = broker.subscribe::<Event>(vec!["LibraryOpened".into()], None);
 	wait_until(Duration::from_secs(2), || {
 		mock.open_subscription_count() == 1
 	})
@@ -212,7 +211,7 @@ async fn reconnect_backs_off_exponentially_and_recovers() {
 	let mock = MockDaemon::start().await;
 	let broker = SubscriptionBroker::with_options(mock.addr(), mock.data_dir(), test_options());
 
-	let mut sub = broker.subscribe(vec!["LibraryOpened".into()], None);
+	let mut sub = broker.subscribe::<Event>(vec!["LibraryOpened".into()], None);
 	wait_until(Duration::from_secs(2), || {
 		mock.open_subscription_count() == 1
 	})
@@ -259,8 +258,8 @@ async fn slow_subscriber_drops_oldest_without_blocking_peers() {
 	let mock = MockDaemon::start().await;
 	let broker = SubscriptionBroker::with_options(mock.addr(), mock.data_dir(), test_options());
 
-	let mut fast = broker.subscribe(vec!["LibraryOpened".into()], None);
-	let mut slow = broker.subscribe(vec!["LibraryOpened".into()], None);
+	let mut fast = broker.subscribe::<Event>(vec!["LibraryOpened".into()], None);
+	let mut slow = broker.subscribe::<Event>(vec!["LibraryOpened".into()], None);
 	wait_until(Duration::from_secs(2), || {
 		mock.open_subscription_count() == 1
 	})
@@ -296,7 +295,7 @@ async fn slow_subscriber_drops_oldest_without_blocking_peers() {
 async fn second_subscribe_on_a_connection_replaces_the_first() {
 	let mock = MockDaemon::start().await;
 
-	let mut stream = sd_core::infra::daemon::auth::connect(&mock.addr(), &mock.data_dir())
+	let mut stream = sd_client::auth::connect(&mock.addr(), &mock.data_dir())
 		.await
 		.unwrap();
 	let encode = |request: DaemonRequest| serde_json::to_string(&request).unwrap() + "\n";

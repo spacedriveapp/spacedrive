@@ -7,7 +7,7 @@ pub use args::*;
 use crate::context::Context;
 use anyhow::Result;
 use chrono::{DateTime, Utc};
-use sd_core::infra::daemon::types::EventFilter;
+use sd_client::EventFilter;
 use sd_core::infra::event::Event;
 use sd_core::volume::VolumeState;
 use std::collections::HashSet;
@@ -59,7 +59,11 @@ async fn run_events_monitor(ctx: &Context, args: EventsMonitorArgs) -> Result<()
 	// Subscribe to all events (we'll filter by type client-side)
 	let event_types = vec![];
 
-	match ctx.core.subscribe_events(event_types, Some(filter)).await {
+	match ctx
+		.core
+		.subscribe_events::<Event>(event_types, Some(filter))
+		.await
+	{
 		Ok(mut event_stream) => {
 			println!("Connected to event stream");
 			println!();

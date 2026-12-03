@@ -51,6 +51,26 @@ pub fn instance_data_dir(base: PathBuf, instance: Option<&str>) -> PathBuf {
 	}
 }
 
+/// The daemon events this app reacts to. Mirrors the resource variants of
+/// `sd_core::infra::event::Event`; the subscription broker skips any other
+/// variant, since it does not decode as this type.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all_fields = "snake_case")]
+pub enum Event {
+	ResourceChanged {
+		resource_type: String,
+		resource: serde_json::Value,
+		#[serde(default)]
+		metadata: Option<serde_json::Value>,
+	},
+	ResourceChangedBatch {
+		resource_type: String,
+		resources: serde_json::Value,
+		#[serde(default)]
+		metadata: Option<serde_json::Value>,
+	},
+}
+
 /// A path in the library. Mirrors `sd_core::domain::SdPath`. Only physical
 /// paths are taken apart here; the other variants keep their fields as the
 /// daemon sent them, so a path read from the daemon goes back to it intact.

@@ -5,7 +5,7 @@ edition = "2021"
 
 [dependencies]
 anyhow     = "1"
-sd-core    = { path = "../../core" }
+sd-core-types = { path = "../sd-core-types" }
 serde      = "1"
 serde_json = "1"
 tokio      = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
@@ -13,5 +13,7 @@ tracing    = "0.1"
 uuid       = { version = "1", features = ["serde", "v4"] }
 
 [dev-dependencies]
+sd-core-types = { path = "../sd-core-types" }
+serde         = { version = "1", features = ["derive"] }
 tempfile = "3.14"
 tokio    = { version = "1", features = ["rt-multi-thread"] }

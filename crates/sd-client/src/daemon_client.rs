@@ -1,12 +1,15 @@
+//! Request and stream connections to the daemon, one TCP connection each.
+
 use std::path::PathBuf;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::mpsc;
 
-use crate::infra::daemon::auth;
-use crate::infra::daemon::types::{DaemonRequest, DaemonResponse};
-use crate::infra::event::log_emitter::LogMessage;
-use crate::infra::event::Event;
+use serde::{de::DeserializeOwned, Serialize};
+
+use sd_core_types::{DaemonRequest, DaemonResponse, LogMessage};
+
+use crate::auth;
 
 #[derive(Clone)]
 pub struct DaemonClient {
@@ -33,10 +36,17 @@ impl DaemonClient {
 		self
 	}
 
-	pub async fn send(
+	/// Send one request and read its single response. The path type of the
+	/// request and the event type of the response are the caller's: core
+	/// passes its own, a light client keeps the JSON defaults.
+	pub async fn send<P, E>(
 		&self,
-		req: &DaemonRequest,
-	) -> Result<DaemonResponse, Box<dyn std::error::Error + Send + Sync>> {
+		req: &DaemonRequest<P>,
+	) -> Result<DaemonResponse<E>, Box<dyn std::error::Error + Send + Sync>>
+	where
+		P: Serialize,
+		E: DeserializeOwned,
+	{
 		let mut stream = auth::connect_as(
 			&self.socket_addr,
 			&self.data_dir,
@@ -64,18 +74,22 @@ impl DaemonClient {
 			.await
 			.map_err(|e| format!("Failed to read response from daemon: {}", e))?;
 
-		let response: DaemonResponse = serde_json::from_slice(&buf)
+		let response: DaemonResponse<E> = serde_json::from_slice(&buf)
 			.map_err(|e| format!("Failed to deserialize daemon response: {}", e))?;
 
 		Ok(response)
 	}
 
 	/// Start a streaming connection for real-time events
-	pub async fn stream(
+	pub async fn stream<P, E>(
 		&self,
-		request: &DaemonRequest,
-		event_tx: mpsc::UnboundedSender<Event>,
-	) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
+		request: &DaemonRequest<P>,
+		event_tx: mpsc::UnboundedSender<E>,
+	) -> Result<(), Box<dyn std::error::Error + Send + Sync>>
+	where
+		P: Serialize,
+		E: DeserializeOwned,
+	{
 		let mut stream = auth::connect(&self.socket_addr, &self.data_dir)
 			.await
 			.map_err(|e| format!("Failed to connect to daemon at {}: {}", self.socket_addr, e))?;
@@ -100,7 +114,7 @@ impl DaemonClient {
 			match buf_reader.read_line(&mut line).await {
 				Ok(0) => break, // EOF
 				Ok(_) => {
-					if let Ok(response) = serde_json::from_str::<DaemonResponse>(&line.trim()) {
+					if let Ok(response) = serde_json::from_str::<DaemonResponse<E>>(&line.trim()) {
 						match response {
 							DaemonResponse::Event(event) => {
 								if event_tx.send(event).is_err() {
@@ -129,9 +143,9 @@ impl DaemonClient {
 	}
 
 	/// Start a streaming connection for real-time log messages
-	pub async fn stream_logs(
+	pub async fn stream_logs<P: Serialize>(
 		&self,
-		request: &DaemonRequest,
+		request: &DaemonRequest<P>,
 		log_tx: mpsc::UnboundedSender<LogMessage>,
 	) -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 		let mut stream = auth::connect(&self.socket_addr, &self.data_dir)

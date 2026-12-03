@@ -563,10 +563,7 @@ macro_rules! register_library_query {
 /// Implements QueryTypeInfo trait for automatic type extraction
 #[macro_export]
 macro_rules! register_core_query {
-	($query:ty, $name:literal) => {
-		impl $crate::infra::wire::Wire for <$query as $crate::infra::query::CoreQuery>::Input {
-			const METHOD: &'static str = $crate::query_method!($name);
-		}
+	(@entries $query:ty, $name:literal) => {
 		inventory::submit! {
 			$crate::infra::wire::registry::CoreQueryEntry {
 				method: <<$query as $crate::infra::query::CoreQuery>::Input as $crate::infra::wire::Wire>::METHOD,
@@ -599,6 +596,18 @@ macro_rules! register_core_query {
 				identifier: $name,
 			}
 		}
+	};
+	($query:ty, $name:literal) => {
+		impl $crate::infra::wire::Wire for <$query as $crate::infra::query::CoreQuery>::Input {
+			const METHOD: &'static str = $crate::query_method!($name);
+		}
+		$crate::register_core_query!(@entries $query, $name);
+	};
+	// For a query whose input is `()`. The orphan rule keeps core from
+	// implementing `Wire` on a foreign type, so `sd-core-types` holds that
+	// one impl and a test in core checks the two names agree.
+	($query:ty, $name:literal, unit_input) => {
+		$crate::register_core_query!(@entries $query, $name);
 	};
 }
 

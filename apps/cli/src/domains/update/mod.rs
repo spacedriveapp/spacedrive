@@ -340,7 +340,7 @@ async fn attempt(
 	if daemon_was_running {
 		println!("Stopping daemon...");
 		client
-			.send_raw_request(&sd_core::infra::daemon::types::DaemonRequest::Shutdown)
+			.send_raw_request(&sd_client::DaemonRequest::Shutdown)
 			.await?;
 		tokio::time::sleep(std::time::Duration::from_secs(2)).await;
 	}

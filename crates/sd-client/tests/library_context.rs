@@ -3,7 +3,15 @@ mod common;
 use uuid::Uuid;
 
 use sd_client::{CoreClient, LibraryContext, Wire};
-use sd_core::ops::config::library::get::GetLibraryConfigQueryInput;
+
+/// Stands in for core's library config query; only its method name and its
+/// unit-struct wire shape matter here.
+#[derive(serde::Serialize)]
+struct GetLibraryConfigQueryInput;
+
+impl Wire for GetLibraryConfigQueryInput {
+	const METHOD: &'static str = "query:config.library.get";
+}
 
 use common::MockDaemon;
 

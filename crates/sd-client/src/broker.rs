@@ -24,6 +24,7 @@
 //! TCP connections.
 
 use std::collections::HashMap;
+use std::marker::PhantomData;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
@@ -31,8 +32,13 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::sync::{broadcast, mpsc, watch};
 
-use sd_core::infra::daemon::types::{DaemonRequest, DaemonResponse, EventFilter};
-use sd_core::infra::event::Event;
+use serde::de::DeserializeOwned;
+
+use sd_core_types::{DaemonRequest, DaemonResponse, EventFilter};
+
+/// Events travel the shared ring as JSON; each handle decodes them into the
+/// type its caller asked for.
+type Event = serde_json::Value;
 
 /// Tuning knobs for [`SubscriptionBroker`].
 #[derive(Debug, Clone)]
@@ -142,13 +148,17 @@ impl SubscriptionBroker {
 	/// The connection is established in the background; events flow into the
 	/// returned handle as they arrive, including any recent events the daemon
 	/// replays on subscribe. Duplicates are possible across reconnects.
-	pub fn subscribe(
+	///
+	/// `E` is the type each event decodes into. Events that do not decode as
+	/// `E` are skipped with a debug log, so a client built against an older
+	/// event set keeps working against a newer daemon.
+	pub fn subscribe<E: DeserializeOwned>(
 		&self,
 		event_types: Vec<String>,
 		filter: Option<EventFilter>,
-	) -> BrokerSubscription {
+	) -> BrokerSubscription<E> {
 		let (event_types, filter) = canonicalize(event_types, filter);
-		let request = DaemonRequest::Subscribe {
+		let request = DaemonRequest::<serde_json::Value>::Subscribe {
 			event_types,
 			filter,
 		};
@@ -190,6 +200,7 @@ impl SubscriptionBroker {
 
 		BrokerSubscription {
 			rx,
+			_event: PhantomData,
 			_guard: SubscriptionGuard {
 				inner: self.inner.clone(),
 				key,
@@ -222,21 +233,25 @@ impl BrokerState {
 /// Dropping the handle releases its share of the pooled connection; the
 /// connection closes once its last handle is gone and the linger period
 /// elapses without a new subscriber.
-pub struct BrokerSubscription {
+pub struct BrokerSubscription<E = serde_json::Value> {
 	rx: broadcast::Receiver<Event>,
+	_event: PhantomData<fn() -> E>,
 	_guard: SubscriptionGuard,
 }
 
-impl BrokerSubscription {
+impl<E: DeserializeOwned> BrokerSubscription<E> {
 	/// Receive the next event, waiting until one arrives.
 	///
 	/// Skips over any events lost to ring overflow (drop-oldest) and resumes
 	/// at the oldest retained one. Returns `None` once the broker is gone and
 	/// no buffered events remain.
-	pub async fn recv(&mut self) -> Option<Event> {
+	pub async fn recv(&mut self) -> Option<E> {
 		loop {
 			match self.rx.recv().await {
-				Ok(event) => return Some(event),
+				Ok(event) => match decode(event) {
+					Some(event) => return Some(event),
+					None => continue,
+				},
 				Err(broadcast::error::RecvError::Lagged(_)) => continue,
 				Err(broadcast::error::RecvError::Closed) => return None,
 			}
@@ -247,13 +262,26 @@ impl BrokerSubscription {
 	///
 	/// Returns `None` when no event is ready, or when the broker is gone and
 	/// no buffered events remain. Overflow is skipped as in [`Self::recv`].
-	pub fn try_recv(&mut self) -> Option<Event> {
+	pub fn try_recv(&mut self) -> Option<E> {
 		loop {
 			match self.rx.try_recv() {
-				Ok(event) => return Some(event),
+				Ok(event) => match decode(event) {
+					Some(event) => return Some(event),
+					None => continue,
+				},
 				Err(broadcast::error::TryRecvError::Lagged(_)) => continue,
 				Err(_) => return None,
 			}
+		}
+	}
+}
+
+fn decode<E: DeserializeOwned>(event: Event) -> Option<E> {
+	match serde_json::from_value(event) {
+		Ok(event) => Some(event),
+		Err(error) => {
+			tracing::debug!(%error, "skipping an event this client cannot decode");
+			None
 		}
 	}
 }
@@ -285,10 +313,10 @@ impl Drop for SubscriptionGuard {
 /// pool key: event types sorted and deduplicated, `include_descendants`
 /// pinned to its effective value, and a filter with no criteria collapsed to
 /// no filter at all (the daemon treats them identically).
-fn canonicalize(
+fn canonicalize<P>(
 	mut event_types: Vec<String>,
-	filter: Option<EventFilter>,
-) -> (Vec<String>, Option<EventFilter>) {
+	filter: Option<EventFilter<P>>,
+) -> (Vec<String>, Option<EventFilter<P>>) {
 	event_types.sort();
 	event_types.dedup();
 	let filter = filter.and_then(|mut f| {
@@ -324,7 +352,7 @@ async fn run_connection(
 ) {
 	let mut backoff = options.initial_backoff;
 	loop {
-		match sd_core::infra::daemon::auth::connect_as(
+		match crate::auth::connect_as(
 			&socket_addr,
 			&data_dir,
 			options.client_credential.as_deref(),
@@ -346,7 +374,7 @@ async fn run_connection(
 							}
 							line = lines.next_line() => match line {
 								Ok(Some(line)) => {
-									match serde_json::from_str::<DaemonResponse>(line.trim()) {
+									match serde_json::from_str::<DaemonResponse<Event>>(line.trim()) {
 										Ok(DaemonResponse::Event(event)) => {
 											// Send only fails with no live
 											// receivers; lingering entries
@@ -443,7 +471,7 @@ mod tests {
 
 	fn key(event_types: Vec<String>, filter: Option<EventFilter>) -> String {
 		let (event_types, filter) = canonicalize(event_types, filter);
-		serde_json::to_string(&DaemonRequest::Subscribe {
+		serde_json::to_string(&DaemonRequest::<serde_json::Value>::Subscribe {
 			event_types,
 			filter,
 		})

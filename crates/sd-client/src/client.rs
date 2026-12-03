@@ -2,12 +2,13 @@ use anyhow::Result;
 use serde::{de::DeserializeOwned, Serialize};
 use tokio::sync::mpsc;
 
-use sd_core::infra::action::preflight::Validation;
-use sd_core::infra::daemon::client::DaemonClient;
-use sd_core::infra::daemon::types::{DaemonRequest, DaemonResponse, EventFilter, LogFilter};
-use sd_core::infra::event::log_emitter::LogMessage;
-use sd_core::infra::event::Event;
-use sd_core::infra::wire::{preflight_method, Preflight, Wire};
+use sd_core_types::{preflight_method, EventFilter, LogFilter, LogMessage, Preflight, Wire};
+
+use crate::daemon_client::DaemonClient;
+
+/// Requests and responses this client builds itself, with JSON bodies.
+type DaemonRequest = sd_core_types::DaemonRequest;
+type DaemonResponse = sd_core_types::DaemonResponse;
 
 /// The wire method of a preflight check over an action's input type.
 fn preflight(action_method: &str, kind: Preflight) -> Result<String> {
@@ -89,14 +90,12 @@ impl CoreClient {
 		Ok(serde_json::from_value(json)?)
 	}
 
-	/// Whether and how an action would run, over the input it takes.
-	pub async fn validate<A>(
-		&self,
-		action: &A,
-		library_id: Option<uuid::Uuid>,
-	) -> Result<Validation>
+	/// Whether and how an action would run, over the input it takes. The
+	/// caller names the validation type, core's `Validation` or a mirror.
+	pub async fn validate<A, V>(&self, action: &A, library_id: Option<uuid::Uuid>) -> Result<V>
 	where
 		A: Wire + Serialize,
+		V: DeserializeOwned,
 	{
 		let json = self
 			.read(
@@ -148,6 +147,8 @@ impl CoreClient {
 		}
 	}
 
+	/// Send a request as built and return the daemon's response, with any
+	/// event body left as JSON.
 	pub async fn send_raw_request(&self, req: &DaemonRequest) -> Result<DaemonResponse> {
 		self.daemon
 			.send(req)
@@ -155,12 +156,16 @@ impl CoreClient {
 			.map_err(|e| anyhow::anyhow!(e.to_string()))
 	}
 
-	/// Subscribe to real-time events from the core
-	pub async fn subscribe_events(
+	/// Subscribe to real-time events from the core, decoded as `E`: core's
+	/// `Event`, a client's own mirror of it, or `serde_json::Value`.
+	pub async fn subscribe_events<E>(
 		&self,
 		event_types: Vec<String>,
 		filter: Option<EventFilter>,
-	) -> Result<EventStream> {
+	) -> Result<EventStream<E>>
+	where
+		E: DeserializeOwned + Send + 'static,
+	{
 		EventStream::new(self.daemon.clone(), event_types, filter).await
 	}
 
@@ -186,12 +191,12 @@ impl CoreClient {
 }
 
 /// Stream of events from the core
-pub struct EventStream {
-	event_rx: mpsc::UnboundedReceiver<Event>,
+pub struct EventStream<E = serde_json::Value> {
+	event_rx: mpsc::UnboundedReceiver<E>,
 	_handle: tokio::task::JoinHandle<()>,
 }
 
-impl EventStream {
+impl<E: DeserializeOwned + Send + 'static> EventStream<E> {
 	async fn new(
 		daemon: DaemonClient,
 		event_types: Vec<String>,
@@ -216,7 +221,7 @@ impl EventStream {
 		daemon: DaemonClient,
 		event_types: Vec<String>,
 		filter: Option<EventFilter>,
-		event_tx: mpsc::UnboundedSender<Event>,
+		event_tx: mpsc::UnboundedSender<E>,
 	) -> Result<()> {
 		let request = DaemonRequest::Subscribe {
 			event_types,
@@ -233,12 +238,12 @@ impl EventStream {
 	}
 
 	/// Receive the next event
-	pub async fn recv(&mut self) -> Option<Event> {
+	pub async fn recv(&mut self) -> Option<E> {
 		self.event_rx.recv().await
 	}
 
 	/// Try to receive an event without blocking
-	pub fn try_recv(&mut self) -> Result<Event, mpsc::error::TryRecvError> {
+	pub fn try_recv(&mut self) -> Result<E, mpsc::error::TryRecvError> {
 		self.event_rx.try_recv()
 	}
 }
