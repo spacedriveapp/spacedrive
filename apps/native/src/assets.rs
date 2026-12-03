@@ -157,6 +157,10 @@ static FILES: &[(&str, &[u8])] = &[
 		include_bytes!("../assets/icons/kinds/Video.webp"),
 	),
 	(
+		"icons/phosphor/bold/arrow-clockwise.svg",
+		include_bytes!("../assets/icons/phosphor/bold/arrow-clockwise.svg"),
+	),
+	(
 		"icons/phosphor/bold/arrow-counter-clockwise.svg",
 		include_bytes!("../assets/icons/phosphor/bold/arrow-counter-clockwise.svg"),
 	),
@@ -181,6 +185,18 @@ static FILES: &[(&str, &[u8])] = &[
 		include_bytes!("../assets/icons/phosphor/bold/books.svg"),
 	),
 	(
+		"icons/phosphor/bold/browsers.svg",
+		include_bytes!("../assets/icons/phosphor/bold/browsers.svg"),
+	),
+	(
+		"icons/phosphor/bold/calendar-blank.svg",
+		include_bytes!("../assets/icons/phosphor/bold/calendar-blank.svg"),
+	),
+	(
+		"icons/phosphor/bold/calendar.svg",
+		include_bytes!("../assets/icons/phosphor/bold/calendar.svg"),
+	),
+	(
 		"icons/phosphor/bold/camera.svg",
 		include_bytes!("../assets/icons/phosphor/bold/camera.svg"),
 	),
@@ -193,8 +209,48 @@ static FILES: &[(&str, &[u8])] = &[
 		include_bytes!("../assets/icons/phosphor/bold/caret-right.svg"),
 	),
 	(
+		"icons/phosphor/bold/chart-pie-slice.svg",
+		include_bytes!("../assets/icons/phosphor/bold/chart-pie-slice.svg"),
+	),
+	(
+		"icons/phosphor/bold/chat-circle.svg",
+		include_bytes!("../assets/icons/phosphor/bold/chat-circle.svg"),
+	),
+	(
+		"icons/phosphor/bold/chat.svg",
+		include_bytes!("../assets/icons/phosphor/bold/chat.svg"),
+	),
+	(
 		"icons/phosphor/bold/check.svg",
 		include_bytes!("../assets/icons/phosphor/bold/check.svg"),
+	),
+	(
+		"icons/phosphor/bold/circle-dashed.svg",
+		include_bytes!("../assets/icons/phosphor/bold/circle-dashed.svg"),
+	),
+	(
+		"icons/phosphor/bold/circle-notch.svg",
+		include_bytes!("../assets/icons/phosphor/bold/circle-notch.svg"),
+	),
+	(
+		"icons/phosphor/bold/clock-counter-clockwise.svg",
+		include_bytes!("../assets/icons/phosphor/bold/clock-counter-clockwise.svg"),
+	),
+	(
+		"icons/phosphor/bold/clock.svg",
+		include_bytes!("../assets/icons/phosphor/bold/clock.svg"),
+	),
+	(
+		"icons/phosphor/bold/columns.svg",
+		include_bytes!("../assets/icons/phosphor/bold/columns.svg"),
+	),
+	(
+		"icons/phosphor/bold/copy.svg",
+		include_bytes!("../assets/icons/phosphor/bold/copy.svg"),
+	),
+	(
+		"icons/phosphor/bold/cube.svg",
+		include_bytes!("../assets/icons/phosphor/bold/cube.svg"),
 	),
 	(
 		"icons/phosphor/bold/database.svg",
@@ -205,24 +261,144 @@ static FILES: &[(&str, &[u8])] = &[
 		include_bytes!("../assets/icons/phosphor/bold/device-mobile.svg"),
 	),
 	(
+		"icons/phosphor/bold/dots-three.svg",
+		include_bytes!("../assets/icons/phosphor/bold/dots-three.svg"),
+	),
+	(
+		"icons/phosphor/bold/eject-simple.svg",
+		include_bytes!("../assets/icons/phosphor/bold/eject-simple.svg"),
+	),
+	(
+		"icons/phosphor/bold/eject.svg",
+		include_bytes!("../assets/icons/phosphor/bold/eject.svg"),
+	),
+	(
+		"icons/phosphor/bold/export.svg",
+		include_bytes!("../assets/icons/phosphor/bold/export.svg"),
+	),
+	(
+		"icons/phosphor/bold/eye-slash.svg",
+		include_bytes!("../assets/icons/phosphor/bold/eye-slash.svg"),
+	),
+	(
 		"icons/phosphor/bold/eye.svg",
 		include_bytes!("../assets/icons/phosphor/bold/eye.svg"),
+	),
+	(
+		"icons/phosphor/bold/file-archive.svg",
+		include_bytes!("../assets/icons/phosphor/bold/file-archive.svg"),
+	),
+	(
+		"icons/phosphor/bold/file-code.svg",
+		include_bytes!("../assets/icons/phosphor/bold/file-code.svg"),
+	),
+	(
+		"icons/phosphor/bold/file-text.svg",
+		include_bytes!("../assets/icons/phosphor/bold/file-text.svg"),
+	),
+	(
+		"icons/phosphor/bold/file-zip.svg",
+		include_bytes!("../assets/icons/phosphor/bold/file-zip.svg"),
+	),
+	(
+		"icons/phosphor/bold/file.svg",
+		include_bytes!("../assets/icons/phosphor/bold/file.svg"),
+	),
+	(
+		"icons/phosphor/bold/files.svg",
+		include_bytes!("../assets/icons/phosphor/bold/files.svg"),
+	),
+	(
+		"icons/phosphor/bold/film-reel.svg",
+		include_bytes!("../assets/icons/phosphor/bold/film-reel.svg"),
+	),
+	(
+		"icons/phosphor/bold/film-strip.svg",
+		include_bytes!("../assets/icons/phosphor/bold/film-strip.svg"),
+	),
+	(
+		"icons/phosphor/bold/fingerprint.svg",
+		include_bytes!("../assets/icons/phosphor/bold/fingerprint.svg"),
+	),
+	(
+		"icons/phosphor/bold/folder-open.svg",
+		include_bytes!("../assets/icons/phosphor/bold/folder-open.svg"),
+	),
+	(
+		"icons/phosphor/bold/folder-plus.svg",
+		include_bytes!("../assets/icons/phosphor/bold/folder-plus.svg"),
+	),
+	(
+		"icons/phosphor/bold/folder-simple-plus.svg",
+		include_bytes!("../assets/icons/phosphor/bold/folder-simple-plus.svg"),
+	),
+	(
+		"icons/phosphor/bold/folder-simple.svg",
+		include_bytes!("../assets/icons/phosphor/bold/folder-simple.svg"),
+	),
+	(
+		"icons/phosphor/bold/folder.svg",
+		include_bytes!("../assets/icons/phosphor/bold/folder.svg"),
+	),
+	(
+		"icons/phosphor/bold/folders.svg",
+		include_bytes!("../assets/icons/phosphor/bold/folders.svg"),
+	),
+	(
+		"icons/phosphor/bold/gauge.svg",
+		include_bytes!("../assets/icons/phosphor/bold/gauge.svg"),
 	),
 	(
 		"icons/phosphor/bold/gear-six.svg",
 		include_bytes!("../assets/icons/phosphor/bold/gear-six.svg"),
 	),
 	(
+		"icons/phosphor/bold/grid-four.svg",
+		include_bytes!("../assets/icons/phosphor/bold/grid-four.svg"),
+	),
+	(
+		"icons/phosphor/bold/hard-drive.svg",
+		include_bytes!("../assets/icons/phosphor/bold/hard-drive.svg"),
+	),
+	(
 		"icons/phosphor/bold/hard-drives.svg",
 		include_bytes!("../assets/icons/phosphor/bold/hard-drives.svg"),
+	),
+	(
+		"icons/phosphor/bold/hash.svg",
+		include_bytes!("../assets/icons/phosphor/bold/hash.svg"),
 	),
 	(
 		"icons/phosphor/bold/heart.svg",
 		include_bytes!("../assets/icons/phosphor/bold/heart.svg"),
 	),
 	(
+		"icons/phosphor/bold/house.svg",
+		include_bytes!("../assets/icons/phosphor/bold/house.svg"),
+	),
+	(
 		"icons/phosphor/bold/image.svg",
 		include_bytes!("../assets/icons/phosphor/bold/image.svg"),
+	),
+	(
+		"icons/phosphor/bold/images.svg",
+		include_bytes!("../assets/icons/phosphor/bold/images.svg"),
+	),
+	(
+		"icons/phosphor/bold/info.svg",
+		include_bytes!("../assets/icons/phosphor/bold/info.svg"),
+	),
+	(
+		"icons/phosphor/bold/link-simple.svg",
+		include_bytes!("../assets/icons/phosphor/bold/link-simple.svg"),
+	),
+	(
+		"icons/phosphor/bold/list-bullets.svg",
+		include_bytes!("../assets/icons/phosphor/bold/list-bullets.svg"),
+	),
+	(
+		"icons/phosphor/bold/lock.svg",
+		include_bytes!("../assets/icons/phosphor/bold/lock.svg"),
 	),
 	(
 		"icons/phosphor/bold/magnifying-glass-minus.svg",
@@ -233,6 +409,18 @@ static FILES: &[(&str, &[u8])] = &[
 		include_bytes!("../assets/icons/phosphor/bold/magnifying-glass-plus.svg"),
 	),
 	(
+		"icons/phosphor/bold/magnifying-glass.svg",
+		include_bytes!("../assets/icons/phosphor/bold/magnifying-glass.svg"),
+	),
+	(
+		"icons/phosphor/bold/minus.svg",
+		include_bytes!("../assets/icons/phosphor/bold/minus.svg"),
+	),
+	(
+		"icons/phosphor/bold/music-note.svg",
+		include_bytes!("../assets/icons/phosphor/bold/music-note.svg"),
+	),
+	(
 		"icons/phosphor/bold/paper-plane-right.svg",
 		include_bytes!("../assets/icons/phosphor/bold/paper-plane-right.svg"),
 	),
@@ -241,12 +429,36 @@ static FILES: &[(&str, &[u8])] = &[
 		include_bytes!("../assets/icons/phosphor/bold/paperclip.svg"),
 	),
 	(
+		"icons/phosphor/bold/pause.svg",
+		include_bytes!("../assets/icons/phosphor/bold/pause.svg"),
+	),
+	(
+		"icons/phosphor/bold/pencil.svg",
+		include_bytes!("../assets/icons/phosphor/bold/pencil.svg"),
+	),
+	(
 		"icons/phosphor/bold/planet.svg",
 		include_bytes!("../assets/icons/phosphor/bold/planet.svg"),
 	),
 	(
+		"icons/phosphor/bold/play.svg",
+		include_bytes!("../assets/icons/phosphor/bold/play.svg"),
+	),
+	(
+		"icons/phosphor/bold/plugs.svg",
+		include_bytes!("../assets/icons/phosphor/bold/plugs.svg"),
+	),
+	(
 		"icons/phosphor/bold/plus.svg",
 		include_bytes!("../assets/icons/phosphor/bold/plus.svg"),
+	),
+	(
+		"icons/phosphor/bold/push-pin.svg",
+		include_bytes!("../assets/icons/phosphor/bold/push-pin.svg"),
+	),
+	(
+		"icons/phosphor/bold/puzzle-piece.svg",
+		include_bytes!("../assets/icons/phosphor/bold/puzzle-piece.svg"),
 	),
 	(
 		"icons/phosphor/bold/repeat.svg",
@@ -257,12 +469,56 @@ static FILES: &[(&str, &[u8])] = &[
 		include_bytes!("../assets/icons/phosphor/bold/robot.svg"),
 	),
 	(
+		"icons/phosphor/bold/rows.svg",
+		include_bytes!("../assets/icons/phosphor/bold/rows.svg"),
+	),
+	(
+		"icons/phosphor/bold/ruler.svg",
+		include_bytes!("../assets/icons/phosphor/bold/ruler.svg"),
+	),
+	(
+		"icons/phosphor/bold/scissors.svg",
+		include_bytes!("../assets/icons/phosphor/bold/scissors.svg"),
+	),
+	(
 		"icons/phosphor/bold/share-network.svg",
 		include_bytes!("../assets/icons/phosphor/bold/share-network.svg"),
 	),
 	(
+		"icons/phosphor/bold/shield-check.svg",
+		include_bytes!("../assets/icons/phosphor/bold/shield-check.svg"),
+	),
+	(
+		"icons/phosphor/bold/sidebar-simple.svg",
+		include_bytes!("../assets/icons/phosphor/bold/sidebar-simple.svg"),
+	),
+	(
+		"icons/phosphor/bold/sliders-horizontal.svg",
+		include_bytes!("../assets/icons/phosphor/bold/sliders-horizontal.svg"),
+	),
+	(
+		"icons/phosphor/bold/sliders.svg",
+		include_bytes!("../assets/icons/phosphor/bold/sliders.svg"),
+	),
+	(
+		"icons/phosphor/bold/sort-ascending.svg",
+		include_bytes!("../assets/icons/phosphor/bold/sort-ascending.svg"),
+	),
+	(
 		"icons/phosphor/bold/sparkle.svg",
 		include_bytes!("../assets/icons/phosphor/bold/sparkle.svg"),
+	),
+	(
+		"icons/phosphor/bold/spinner-gap.svg",
+		include_bytes!("../assets/icons/phosphor/bold/spinner-gap.svg"),
+	),
+	(
+		"icons/phosphor/bold/squares-four.svg",
+		include_bytes!("../assets/icons/phosphor/bold/squares-four.svg"),
+	),
+	(
+		"icons/phosphor/bold/stack.svg",
+		include_bytes!("../assets/icons/phosphor/bold/stack.svg"),
 	),
 	(
 		"icons/phosphor/bold/subtitles.svg",
@@ -285,8 +541,36 @@ static FILES: &[(&str, &[u8])] = &[
 		include_bytes!("../assets/icons/phosphor/bold/trash.svg"),
 	),
 	(
+		"icons/phosphor/bold/tree-structure.svg",
+		include_bytes!("../assets/icons/phosphor/bold/tree-structure.svg"),
+	),
+	(
 		"icons/phosphor/bold/x.svg",
 		include_bytes!("../assets/icons/phosphor/bold/x.svg"),
+	),
+	(
+		"icons/phosphor/fill/arrow-clockwise.svg",
+		include_bytes!("../assets/icons/phosphor/fill/arrow-clockwise.svg"),
+	),
+	(
+		"icons/phosphor/fill/arrow-counter-clockwise.svg",
+		include_bytes!("../assets/icons/phosphor/fill/arrow-counter-clockwise.svg"),
+	),
+	(
+		"icons/phosphor/fill/arrow-left.svg",
+		include_bytes!("../assets/icons/phosphor/fill/arrow-left.svg"),
+	),
+	(
+		"icons/phosphor/fill/arrow-right.svg",
+		include_bytes!("../assets/icons/phosphor/fill/arrow-right.svg"),
+	),
+	(
+		"icons/phosphor/fill/arrow-square-out.svg",
+		include_bytes!("../assets/icons/phosphor/fill/arrow-square-out.svg"),
+	),
+	(
+		"icons/phosphor/fill/arrows-out.svg",
+		include_bytes!("../assets/icons/phosphor/fill/arrows-out.svg"),
 	),
 	(
 		"icons/phosphor/fill/article.svg",
@@ -297,8 +581,52 @@ static FILES: &[(&str, &[u8])] = &[
 		include_bytes!("../assets/icons/phosphor/fill/books.svg"),
 	),
 	(
+		"icons/phosphor/fill/browsers.svg",
+		include_bytes!("../assets/icons/phosphor/fill/browsers.svg"),
+	),
+	(
+		"icons/phosphor/fill/calendar-blank.svg",
+		include_bytes!("../assets/icons/phosphor/fill/calendar-blank.svg"),
+	),
+	(
+		"icons/phosphor/fill/calendar.svg",
+		include_bytes!("../assets/icons/phosphor/fill/calendar.svg"),
+	),
+	(
+		"icons/phosphor/fill/camera.svg",
+		include_bytes!("../assets/icons/phosphor/fill/camera.svg"),
+	),
+	(
+		"icons/phosphor/fill/chart-pie-slice.svg",
+		include_bytes!("../assets/icons/phosphor/fill/chart-pie-slice.svg"),
+	),
+	(
+		"icons/phosphor/fill/chat-circle.svg",
+		include_bytes!("../assets/icons/phosphor/fill/chat-circle.svg"),
+	),
+	(
+		"icons/phosphor/fill/chat.svg",
+		include_bytes!("../assets/icons/phosphor/fill/chat.svg"),
+	),
+	(
 		"icons/phosphor/fill/check-circle.svg",
 		include_bytes!("../assets/icons/phosphor/fill/check-circle.svg"),
+	),
+	(
+		"icons/phosphor/fill/circle-dashed.svg",
+		include_bytes!("../assets/icons/phosphor/fill/circle-dashed.svg"),
+	),
+	(
+		"icons/phosphor/fill/circle-notch.svg",
+		include_bytes!("../assets/icons/phosphor/fill/circle-notch.svg"),
+	),
+	(
+		"icons/phosphor/fill/clock-counter-clockwise.svg",
+		include_bytes!("../assets/icons/phosphor/fill/clock-counter-clockwise.svg"),
+	),
+	(
+		"icons/phosphor/fill/clock.svg",
+		include_bytes!("../assets/icons/phosphor/fill/clock.svg"),
 	),
 	(
 		"icons/phosphor/fill/closed-captioning.svg",
@@ -309,32 +637,184 @@ static FILES: &[(&str, &[u8])] = &[
 		include_bytes!("../assets/icons/phosphor/fill/cloud-arrow-up.svg"),
 	),
 	(
+		"icons/phosphor/fill/columns.svg",
+		include_bytes!("../assets/icons/phosphor/fill/columns.svg"),
+	),
+	(
+		"icons/phosphor/fill/copy.svg",
+		include_bytes!("../assets/icons/phosphor/fill/copy.svg"),
+	),
+	(
+		"icons/phosphor/fill/cube.svg",
+		include_bytes!("../assets/icons/phosphor/fill/cube.svg"),
+	),
+	(
+		"icons/phosphor/fill/database.svg",
+		include_bytes!("../assets/icons/phosphor/fill/database.svg"),
+	),
+	(
+		"icons/phosphor/fill/dots-three.svg",
+		include_bytes!("../assets/icons/phosphor/fill/dots-three.svg"),
+	),
+	(
+		"icons/phosphor/fill/eject-simple.svg",
+		include_bytes!("../assets/icons/phosphor/fill/eject-simple.svg"),
+	),
+	(
+		"icons/phosphor/fill/eject.svg",
+		include_bytes!("../assets/icons/phosphor/fill/eject.svg"),
+	),
+	(
+		"icons/phosphor/fill/export.svg",
+		include_bytes!("../assets/icons/phosphor/fill/export.svg"),
+	),
+	(
+		"icons/phosphor/fill/eye-slash.svg",
+		include_bytes!("../assets/icons/phosphor/fill/eye-slash.svg"),
+	),
+	(
 		"icons/phosphor/fill/eye.svg",
 		include_bytes!("../assets/icons/phosphor/fill/eye.svg"),
+	),
+	(
+		"icons/phosphor/fill/file-archive.svg",
+		include_bytes!("../assets/icons/phosphor/fill/file-archive.svg"),
+	),
+	(
+		"icons/phosphor/fill/file-code.svg",
+		include_bytes!("../assets/icons/phosphor/fill/file-code.svg"),
+	),
+	(
+		"icons/phosphor/fill/file-text.svg",
+		include_bytes!("../assets/icons/phosphor/fill/file-text.svg"),
+	),
+	(
+		"icons/phosphor/fill/file-zip.svg",
+		include_bytes!("../assets/icons/phosphor/fill/file-zip.svg"),
+	),
+	(
+		"icons/phosphor/fill/file.svg",
+		include_bytes!("../assets/icons/phosphor/fill/file.svg"),
+	),
+	(
+		"icons/phosphor/fill/files.svg",
+		include_bytes!("../assets/icons/phosphor/fill/files.svg"),
+	),
+	(
+		"icons/phosphor/fill/film-reel.svg",
+		include_bytes!("../assets/icons/phosphor/fill/film-reel.svg"),
+	),
+	(
+		"icons/phosphor/fill/film-strip.svg",
+		include_bytes!("../assets/icons/phosphor/fill/film-strip.svg"),
+	),
+	(
+		"icons/phosphor/fill/fingerprint.svg",
+		include_bytes!("../assets/icons/phosphor/fill/fingerprint.svg"),
 	),
 	(
 		"icons/phosphor/fill/folder-open.svg",
 		include_bytes!("../assets/icons/phosphor/fill/folder-open.svg"),
 	),
 	(
+		"icons/phosphor/fill/folder-plus.svg",
+		include_bytes!("../assets/icons/phosphor/fill/folder-plus.svg"),
+	),
+	(
+		"icons/phosphor/fill/folder-simple-plus.svg",
+		include_bytes!("../assets/icons/phosphor/fill/folder-simple-plus.svg"),
+	),
+	(
+		"icons/phosphor/fill/folder-simple.svg",
+		include_bytes!("../assets/icons/phosphor/fill/folder-simple.svg"),
+	),
+	(
+		"icons/phosphor/fill/folder.svg",
+		include_bytes!("../assets/icons/phosphor/fill/folder.svg"),
+	),
+	(
+		"icons/phosphor/fill/folders.svg",
+		include_bytes!("../assets/icons/phosphor/fill/folders.svg"),
+	),
+	(
+		"icons/phosphor/fill/gauge.svg",
+		include_bytes!("../assets/icons/phosphor/fill/gauge.svg"),
+	),
+	(
+		"icons/phosphor/fill/gear-six.svg",
+		include_bytes!("../assets/icons/phosphor/fill/gear-six.svg"),
+	),
+	(
 		"icons/phosphor/fill/gear.svg",
 		include_bytes!("../assets/icons/phosphor/fill/gear.svg"),
+	),
+	(
+		"icons/phosphor/fill/grid-four.svg",
+		include_bytes!("../assets/icons/phosphor/fill/grid-four.svg"),
 	),
 	(
 		"icons/phosphor/fill/hard-drive.svg",
 		include_bytes!("../assets/icons/phosphor/fill/hard-drive.svg"),
 	),
 	(
+		"icons/phosphor/fill/hard-drives.svg",
+		include_bytes!("../assets/icons/phosphor/fill/hard-drives.svg"),
+	),
+	(
+		"icons/phosphor/fill/hash.svg",
+		include_bytes!("../assets/icons/phosphor/fill/hash.svg"),
+	),
+	(
 		"icons/phosphor/fill/heart.svg",
 		include_bytes!("../assets/icons/phosphor/fill/heart.svg"),
+	),
+	(
+		"icons/phosphor/fill/house.svg",
+		include_bytes!("../assets/icons/phosphor/fill/house.svg"),
+	),
+	(
+		"icons/phosphor/fill/image.svg",
+		include_bytes!("../assets/icons/phosphor/fill/image.svg"),
+	),
+	(
+		"icons/phosphor/fill/images.svg",
+		include_bytes!("../assets/icons/phosphor/fill/images.svg"),
+	),
+	(
+		"icons/phosphor/fill/info.svg",
+		include_bytes!("../assets/icons/phosphor/fill/info.svg"),
+	),
+	(
+		"icons/phosphor/fill/link-simple.svg",
+		include_bytes!("../assets/icons/phosphor/fill/link-simple.svg"),
+	),
+	(
+		"icons/phosphor/fill/list-bullets.svg",
+		include_bytes!("../assets/icons/phosphor/fill/list-bullets.svg"),
 	),
 	(
 		"icons/phosphor/fill/lock-simple.svg",
 		include_bytes!("../assets/icons/phosphor/fill/lock-simple.svg"),
 	),
 	(
+		"icons/phosphor/fill/lock.svg",
+		include_bytes!("../assets/icons/phosphor/fill/lock.svg"),
+	),
+	(
+		"icons/phosphor/fill/magnifying-glass.svg",
+		include_bytes!("../assets/icons/phosphor/fill/magnifying-glass.svg"),
+	),
+	(
 		"icons/phosphor/fill/map-pin.svg",
 		include_bytes!("../assets/icons/phosphor/fill/map-pin.svg"),
+	),
+	(
+		"icons/phosphor/fill/minus.svg",
+		include_bytes!("../assets/icons/phosphor/fill/minus.svg"),
+	),
+	(
+		"icons/phosphor/fill/music-note.svg",
+		include_bytes!("../assets/icons/phosphor/fill/music-note.svg"),
 	),
 	(
 		"icons/phosphor/fill/paper-plane-right.svg",
@@ -345,8 +825,60 @@ static FILES: &[(&str, &[u8])] = &[
 		include_bytes!("../assets/icons/phosphor/fill/pause.svg"),
 	),
 	(
+		"icons/phosphor/fill/pencil.svg",
+		include_bytes!("../assets/icons/phosphor/fill/pencil.svg"),
+	),
+	(
+		"icons/phosphor/fill/planet.svg",
+		include_bytes!("../assets/icons/phosphor/fill/planet.svg"),
+	),
+	(
 		"icons/phosphor/fill/play.svg",
 		include_bytes!("../assets/icons/phosphor/fill/play.svg"),
+	),
+	(
+		"icons/phosphor/fill/plugs.svg",
+		include_bytes!("../assets/icons/phosphor/fill/plugs.svg"),
+	),
+	(
+		"icons/phosphor/fill/plus.svg",
+		include_bytes!("../assets/icons/phosphor/fill/plus.svg"),
+	),
+	(
+		"icons/phosphor/fill/push-pin.svg",
+		include_bytes!("../assets/icons/phosphor/fill/push-pin.svg"),
+	),
+	(
+		"icons/phosphor/fill/puzzle-piece.svg",
+		include_bytes!("../assets/icons/phosphor/fill/puzzle-piece.svg"),
+	),
+	(
+		"icons/phosphor/fill/robot.svg",
+		include_bytes!("../assets/icons/phosphor/fill/robot.svg"),
+	),
+	(
+		"icons/phosphor/fill/rows.svg",
+		include_bytes!("../assets/icons/phosphor/fill/rows.svg"),
+	),
+	(
+		"icons/phosphor/fill/ruler.svg",
+		include_bytes!("../assets/icons/phosphor/fill/ruler.svg"),
+	),
+	(
+		"icons/phosphor/fill/scissors.svg",
+		include_bytes!("../assets/icons/phosphor/fill/scissors.svg"),
+	),
+	(
+		"icons/phosphor/fill/share-network.svg",
+		include_bytes!("../assets/icons/phosphor/fill/share-network.svg"),
+	),
+	(
+		"icons/phosphor/fill/shield-check.svg",
+		include_bytes!("../assets/icons/phosphor/fill/shield-check.svg"),
+	),
+	(
+		"icons/phosphor/fill/sidebar-simple.svg",
+		include_bytes!("../assets/icons/phosphor/fill/sidebar-simple.svg"),
 	),
 	(
 		"icons/phosphor/fill/skip-back.svg",
@@ -355,6 +887,18 @@ static FILES: &[(&str, &[u8])] = &[
 	(
 		"icons/phosphor/fill/skip-forward.svg",
 		include_bytes!("../assets/icons/phosphor/fill/skip-forward.svg"),
+	),
+	(
+		"icons/phosphor/fill/sliders-horizontal.svg",
+		include_bytes!("../assets/icons/phosphor/fill/sliders-horizontal.svg"),
+	),
+	(
+		"icons/phosphor/fill/sliders.svg",
+		include_bytes!("../assets/icons/phosphor/fill/sliders.svg"),
+	),
+	(
+		"icons/phosphor/fill/sort-ascending.svg",
+		include_bytes!("../assets/icons/phosphor/fill/sort-ascending.svg"),
 	),
 	(
 		"icons/phosphor/fill/sparkle.svg",
@@ -367,6 +911,34 @@ static FILES: &[(&str, &[u8])] = &[
 	(
 		"icons/phosphor/fill/speaker-slash.svg",
 		include_bytes!("../assets/icons/phosphor/fill/speaker-slash.svg"),
+	),
+	(
+		"icons/phosphor/fill/spinner-gap.svg",
+		include_bytes!("../assets/icons/phosphor/fill/spinner-gap.svg"),
+	),
+	(
+		"icons/phosphor/fill/squares-four.svg",
+		include_bytes!("../assets/icons/phosphor/fill/squares-four.svg"),
+	),
+	(
+		"icons/phosphor/fill/stack.svg",
+		include_bytes!("../assets/icons/phosphor/fill/stack.svg"),
+	),
+	(
+		"icons/phosphor/fill/tag.svg",
+		include_bytes!("../assets/icons/phosphor/fill/tag.svg"),
+	),
+	(
+		"icons/phosphor/fill/text-aa.svg",
+		include_bytes!("../assets/icons/phosphor/fill/text-aa.svg"),
+	),
+	(
+		"icons/phosphor/fill/trash.svg",
+		include_bytes!("../assets/icons/phosphor/fill/trash.svg"),
+	),
+	(
+		"icons/phosphor/fill/tree-structure.svg",
+		include_bytes!("../assets/icons/phosphor/fill/tree-structure.svg"),
 	),
 	(
 		"icons/phosphor/fill/warning.svg",
@@ -796,6 +1368,15 @@ mod tests {
 			.load(&Assets::phosphor("fill", "heart"))
 			.unwrap()
 			.is_some());
+		for name in ["calendar-blank", "ruler", "file-text"] {
+			assert!(
+				Assets
+					.load(&Assets::phosphor("bold", name))
+					.unwrap()
+					.is_some(),
+				"{name}"
+			);
+		}
 		assert!(Assets.load(&Assets::kind("Folder")).unwrap().is_some());
 		assert!(Assets
 			.load(&Assets::kind("Document_pdf"))
