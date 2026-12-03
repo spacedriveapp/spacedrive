@@ -42,9 +42,10 @@ use super::chain::{
 };
 use super::registry::{Devices, COMMIT_ATTEMPTS};
 use super::{DeviceError, Result};
-use crate::commit::{commit_root, find_root_version, open_root_at, prior_position};
+use crate::commit::{commit_root_leased, find_root_version, open_root_at, prior_position};
 use crate::drive::{now, HEAD_SEARCH_CAP};
 use crate::keys::DeviceKeys;
+use crate::lease::Lease;
 use crate::store::{CommitContext, CommitOutcome, Head, StoreError};
 use crate::upload::tree::{Nodes, Tree};
 
@@ -88,6 +89,24 @@ impl Devices {
 		&self,
 		keyring: &Keyring,
 		keys: &DeviceKeys,
+	) -> Result<Option<RootRepair>> {
+		let lease = self.write_lease().await?;
+		let result = self.repair_root_under(keyring, keys, lease.as_ref()).await;
+		if let Some(lease) = lease {
+			lease.release().await;
+		}
+		result
+	}
+
+	/// The repair itself, run under `lease`. Its root reuses the last valid
+	/// root's tree and objects of the skipped roots, none of which the head
+	/// it commits on reaches for certain, so each is checked after the
+	/// fence.
+	pub(super) async fn repair_root_under(
+		&self,
+		keyring: &Keyring,
+		keys: &DeviceKeys,
+		lease: Option<&Lease>,
 	) -> Result<Option<RootRepair>> {
 		for _ in 0..COMMIT_ATTEMPTS {
 			let Some(head) = self.store.read_head(Head::Root).await? else {
@@ -202,6 +221,7 @@ impl Devices {
 			let mut tree = Tree::new(base.root);
 			let mut rebased = Vec::new();
 			let mut excluded = Vec::new();
+			let mut replayed = BTreeMap::new();
 			// Oldest first, so a later change lands over an earlier one.
 			for i in (0..skip).rev() {
 				let (_, skipped) = &walked[i];
@@ -218,7 +238,7 @@ impl Devices {
 				// it, so none of its content is the author's change to keep.
 				let swapped = pinned.is_some() && i == at;
 				if listed && !swapped {
-					reapply(&mut tree, &nodes, below.root, skipped.root).await?;
+					reapply(&mut tree, &nodes, below.root, skipped.root, &mut replayed).await?;
 					rebased.push((skipped.version, author));
 				} else {
 					excluded.push((skipped.version, author));
@@ -229,6 +249,27 @@ impl Devices {
 			} else {
 				tree.write(&nodes, epoch).await?.0
 			};
+			// A collector deletes parents before children, so a present
+			// directory or manifest stands for everything below it. A replayed
+			// manifest a later skipped root replaced is not in the repair.
+			let mut reused = vec![base.root];
+			for (path, manifest) in &replayed {
+				let kept = match tree.get(&nodes, path).await? {
+					Some(DirEntry::File { file_manifest, .. }) => file_manifest == *manifest,
+					Some(DirEntry::Tombstone {
+						last_file_manifest, ..
+					}) => last_file_manifest == *manifest,
+					_ => false,
+				};
+				if kept {
+					reused.push(*manifest);
+				}
+			}
+			let present = self.store.have_objects(&reused).await?;
+			let missing = present.iter().filter(|p| !**p).count();
+			if missing > 0 {
+				return Err(DeviceError::ReusedObjectsMissing(missing));
+			}
 
 			let repair = RootRecord {
 				format: sd_backup_format::SPEC_VERSION,
@@ -250,7 +291,7 @@ impl Devices {
 				supersedes: Some(head_name),
 				signature: None,
 			};
-			let (committed, repair, sealed) = commit_root(
+			let committed = commit_root_leased(
 				self.store.as_ref(),
 				keyring,
 				&keys.signing,
@@ -261,8 +302,18 @@ impl Devices {
 					..CommitContext::default()
 				},
 				&mut OsEntropy,
+				lease,
 			)
-			.await?;
+			.await;
+			let (committed, repair, sealed) = match committed {
+				Err(crate::BackupError::LeaseLapsed) => {
+					if let Some(lease) = lease {
+						lease.refence_if_lapsed().await?;
+					}
+					continue;
+				}
+				other => other?,
+			};
 			if let CommitOutcome::Committed { .. } = committed {
 				tracing::info!(
 					root = repair.version.0,
@@ -408,6 +459,7 @@ async fn reapply(
 	nodes: &Nodes<'_>,
 	before: ObjectName,
 	after: ObjectName,
+	replayed: &mut BTreeMap<String, ObjectName>,
 ) -> Result<()> {
 	if before == after {
 		return Ok(());
@@ -433,6 +485,19 @@ async fn reapply(
 			}
 			Node::Leaf(entry) => {
 				if old.get(path) != Some(node) {
+					match entry {
+						DirEntry::File { file_manifest, .. } => {
+							replayed.insert(path.clone(), *file_manifest);
+						}
+						DirEntry::Tombstone {
+							last_file_manifest, ..
+						} => {
+							replayed.insert(path.clone(), *last_file_manifest);
+						}
+						_ => {
+							replayed.remove(path);
+						}
+					}
 					tree.set(nodes, path, entry.clone()).await?;
 				}
 			}

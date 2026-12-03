@@ -2959,3 +2959,331 @@ async fn collection_follows_pinned_parents_through_successive_repairs() {
 		.collect();
 	assert_eq!(names, vec!["kept.txt"]);
 }
+
+fn fast_leases() -> sd_backup::lease::LeaseTiming {
+	sd_backup::lease::LeaseTiming::default()
+		.with_wait(Duration::from_millis(300), Duration::from_millis(50))
+}
+
+fn leased_devices(env: &Env, who: &str) -> Devices {
+	devices_on(env, env.store.clone(), who).with_lease_timing(
+		fast_leases(),
+		Arc::new(sd_backup::store::memory::SystemClock),
+	)
+}
+
+/// Checks the requests since the last clear: a write lease taken before
+/// the root head is read, and released only after the root head commits.
+fn assert_lease_wraps_root_commit(env: &Env) {
+	let requests = env.bucket.requests();
+	let take = requests
+		.iter()
+		.position(|r| r.op == BucketOp::Put && r.key.contains("/leases/write-"))
+		.expect("a write lease is taken");
+	let lease = requests[take].key.clone();
+	let read = requests
+		.iter()
+		.position(|r| r.op == BucketOp::Get && r.key.ends_with("head/root"))
+		.expect("the root head is read");
+	let commit = requests
+		.iter()
+		.rposition(|r| r.op == BucketOp::Put && r.key.ends_with("head/root"))
+		.expect("the root head is committed");
+	let release = requests
+		.iter()
+		.rposition(|r| r.op == BucketOp::Delete && r.key == lease)
+		.expect("the lease is released");
+	assert!(
+		take < read,
+		"the lease comes before the first read of the head"
+	);
+	assert!(commit < release, "the lease is held until the root commits");
+}
+
+/// The studio, removed at root 2, lands root 3. The nas, still listed,
+/// lands root 4 on it, which adds `copy.txt` reusing the manifest of
+/// `kept.txt`. Returns roots 2 and 4 and that manifest.
+async fn refused_head_with_reuse(env: &mut Env) -> (ObjectName, ObjectName, ObjectName) {
+	let (v2, _) = three_listed(env).await;
+	let root = env.dir();
+	write(&root, "kept.txt", b"honest root 2");
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	let r2 = head_name(env, Head::Root).await;
+	let base = head_root(env).await;
+	commit_list(env, 3, "laptop", &["laptop", "nas"], v2, basis(2, r2)).await;
+
+	let mut studio = base.clone();
+	studio.version = Version(3);
+	studio.parent_version = Some(Version(2));
+	studio.prior_root_hash = Some(r2);
+	let r3 = root_by(env, "studio", studio.clone()).await;
+	let mut honest = studio;
+	honest.version = Version(4);
+	honest.parent_version = Some(Version(3));
+	honest.prior_root_hash = Some(r3);
+	honest.root = tree_plus(env, base.root, "kept.txt", &["copy.txt"]).await;
+	let r4 = root_by(env, "nas", honest).await;
+
+	use sd_backup::upload::tree::{Nodes, Tree};
+	let ring = env.ring().await;
+	let nodes = Nodes {
+		store: env.store.as_ref(),
+		keyring: &ring,
+		drive: DriveId::from_bytes(SPACE).unwrap(),
+	};
+	let Some(DirEntry::File { file_manifest, .. }) =
+		Tree::new(base.root).get(&nodes, "kept.txt").await.unwrap()
+	else {
+		panic!("kept.txt is a file");
+	};
+	(r2, r4, file_manifest)
+}
+
+#[tokio::test]
+async fn a_repair_root_holds_a_write_lease_around_its_commit() {
+	let mut env = Env::new();
+	let (r2, r4, _) = refused_head_with_reuse(&mut env).await;
+	env.bucket.clear();
+	let repair = leased_devices(&env, "laptop")
+		.repair_root()
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!((repair.superseded, repair.parent), (r4, r2));
+	assert_eq!(repair.rebased, vec![(Version(4), device("nas"))]);
+	assert_lease_wraps_root_commit(&env);
+	assert_eq!(names_at_head(&env).await, vec!["copy.txt", "kept.txt"]);
+}
+
+#[tokio::test]
+async fn a_repair_root_waits_for_a_running_collector() {
+	let mut env = Env::new();
+	let (_, r4, _) = refused_head_with_reuse(&mut env).await;
+	env.store.put_lease("gc-running").await.unwrap();
+	let err = leased_devices(&env, "laptop")
+		.repair_root()
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(
+			err,
+			sd_backup::devices::DeviceError::Backup(BackupError::CollectorRunning)
+		),
+		"{err}"
+	);
+	assert_eq!(head_name(&env, Head::Root).await, r4);
+
+	env.store.delete_lease("gc-running").await.unwrap();
+	let repair = leased_devices(&env, "laptop")
+		.repair_root()
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!(repair.superseded, r4);
+}
+
+/// A collector removed the manifest the repair would reuse before the
+/// repair fenced. The repair commits nothing rather than a root that
+/// reaches a missing object.
+#[tokio::test]
+async fn a_repair_root_refuses_to_reuse_a_collected_object() {
+	let mut env = Env::new();
+	let (_, r4, manifest) = refused_head_with_reuse(&mut env).await;
+	env.store.delete_object(&manifest).await.unwrap();
+	let err = leased_devices(&env, "laptop")
+		.repair_root()
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(
+			err,
+			sd_backup::devices::DeviceError::ReusedObjectsMissing(1)
+		),
+		"{err}"
+	);
+	assert_eq!(head_name(&env, Head::Root).await, r4);
+}
+
+/// The removal commits without a lease, since a device list version
+/// reuses nothing a collector deletes. The root citing it waits for the
+/// collector, and a second revoke finishes the citation under a lease.
+#[tokio::test]
+async fn a_root_citing_a_removal_holds_a_write_lease() {
+	let mut env = Env::new();
+	let _ = three_listed(&env).await;
+	let root = env.dir();
+	write(&root, "kept.txt", b"in root 2");
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	let before = head_name(&env, Head::Root).await;
+
+	env.store.put_lease("gc-running").await.unwrap();
+	let err = leased_devices(&env, "laptop")
+		.revoke_device(&device("studio"), None)
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(
+			err,
+			sd_backup::devices::DeviceError::Backup(BackupError::CollectorRunning)
+		),
+		"{err}"
+	);
+	assert_eq!(head_name(&env, Head::Root).await, before);
+	let removal = head_name(&env, Head::DeviceList).await;
+
+	env.store.delete_lease("gc-running").await.unwrap();
+	env.bucket.clear();
+	let out = leased_devices(&env, "laptop")
+		.revoke_device(&device("studio"), None)
+		.await
+		.unwrap();
+	assert_eq!(out.name, removal);
+	assert_eq!(head_root(&env).await.device_list_hash, removal);
+	assert_lease_wraps_root_commit(&env);
+}
+
+/// Uploads `bytes` as a file nothing references yet, and returns its entry
+/// and manifest.
+async fn loose_file(env: &Env, name: &str, bytes: &[u8]) -> (DirEntry, ObjectName) {
+	let ring = env.ring().await;
+	sd_backup::upload::pipeline::upload_bytes(
+		env.store.as_ref(),
+		&ring,
+		ring.current().unwrap().0,
+		DriveId::from_bytes(SPACE).unwrap(),
+		&device("nas"),
+		name,
+		bytes,
+		&mut Default::default(),
+	)
+	.await
+	.unwrap()
+}
+
+async fn tree_with(env: &Env, base: ObjectName, path: &str, entry: DirEntry) -> ObjectName {
+	use sd_backup::upload::tree::{Nodes, Tree};
+	let ring = env.ring().await;
+	let nodes = Nodes {
+		store: env.store.as_ref(),
+		keyring: &ring,
+		drive: DriveId::from_bytes(SPACE).unwrap(),
+	};
+	let mut tree = Tree::new(base);
+	tree.set(&nodes, path, entry).await.unwrap();
+	tree.write(&nodes, ring.current().unwrap().0)
+		.await
+		.unwrap()
+		.0
+}
+
+/// Two skipped roots of the nas set `report.txt`, first to a manifest
+/// that a collector later removed, then to one still stored. The repair
+/// keeps only the second, so the removed one does not stop it.
+#[tokio::test]
+async fn a_repair_root_ignores_a_replayed_manifest_a_later_root_replaced() {
+	let mut env = Env::new();
+	let (v2, _) = three_listed(&env).await;
+	let root = env.dir();
+	write(&root, "kept.txt", b"honest root 2");
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	let r2 = head_name(&env, Head::Root).await;
+	let base = head_root(&env).await;
+	commit_list(&env, 3, "laptop", &["laptop", "nas"], v2, basis(2, r2)).await;
+
+	let mut studio = base.clone();
+	studio.version = Version(3);
+	studio.parent_version = Some(Version(2));
+	studio.prior_root_hash = Some(r2);
+	let r3 = root_by(&env, "studio", studio.clone()).await;
+
+	let (first, first_manifest) = loose_file(&env, "report.txt", b"first draft").await;
+	let (second, _) = loose_file(&env, "report.txt", b"second draft").await;
+	let mut four = studio.clone();
+	four.version = Version(4);
+	four.parent_version = Some(Version(3));
+	four.prior_root_hash = Some(r3);
+	four.root = tree_with(&env, base.root, "report.txt", first).await;
+	let r4 = root_by(&env, "nas", four.clone()).await;
+	let mut five = four.clone();
+	five.version = Version(5);
+	five.parent_version = Some(Version(4));
+	five.prior_root_hash = Some(r4);
+	five.root = tree_with(&env, four.root, "report.txt", second).await;
+	let r5 = root_by(&env, "nas", five).await;
+
+	env.store.delete_object(&first_manifest).await.unwrap();
+	let repair = leased_devices(&env, "laptop")
+		.repair_root()
+		.await
+		.unwrap()
+		.unwrap();
+	assert_eq!((repair.superseded, repair.parent), (r5, r2));
+	let restored = read_back(env.store.as_ref(), &env.ring().await, 1).await;
+	assert_eq!(restored.files["report.txt"], b"second draft");
+	assert_eq!(restored.files["kept.txt"], b"honest root 2");
+}
+
+/// A lease that lapses while the named copy uploads stops the head write:
+/// the copy is stored, the head does not move.
+#[tokio::test]
+async fn a_leased_root_commit_checks_the_lease_after_the_named_copy() {
+	let mut env = Env::new();
+	let _ = three_listed(&env).await;
+	let root = env.dir();
+	write(&root, "kept.txt", b"in root 2");
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	let before = env.store.read_head(Head::Root).await.unwrap().unwrap();
+	let record = head_root(&env).await;
+
+	let clock: Arc<dyn sd_backup::store::memory::Clock> = env.clock.clone();
+	let lease = sd_backup::lease::Lease::write_fenced(
+		env.store.clone(),
+		sd_backup::lease::LeaseTiming::default(),
+		clock,
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	env.clock.advance(sd_backup::lease::LEASE_TTL);
+
+	let mut next = record.clone();
+	next.version = Version(record.version.0 + 1);
+	next.parent_version = Some(record.version);
+	next.prior_root_hash = Some(name_of(&before.bytes));
+	next.created_at = sd_backup::drive::now();
+	next.author_device_id = device("nas");
+	next.signature = None;
+	let copies = env.bucket.puts_to("/objects/").len();
+	let err = sd_backup::commit::commit_root_leased(
+		env.store.as_ref(),
+		&env.ring().await,
+		&MemKeyProvider::test_device_keys("nas").signing,
+		next,
+		Some(before.tag.clone()),
+		CommitContext::default(),
+		&mut OsEntropy,
+		Some(&lease),
+	)
+	.await
+	.unwrap_err();
+	assert!(matches!(err, BackupError::LeaseLapsed), "{err}");
+	assert_eq!(
+		env.store
+			.read_head(Head::Root)
+			.await
+			.unwrap()
+			.unwrap()
+			.bytes,
+		before.bytes
+	);
+	assert_eq!(
+		env.bucket.puts_to("/objects/").len(),
+		copies + 1,
+		"the named copy is stored before the lease check"
+	);
+	lease.release().await;
+}

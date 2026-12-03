@@ -37,9 +37,10 @@ use super::chain::{pinned_above, pinned_root, replaces_removal_basis, root_accep
 use super::registry::{Devices, ListView, COMMIT_ATTEMPTS};
 use super::supersede::RootRepair;
 use super::{DeviceError, Result};
-use crate::commit::{commit_root, find_root_version};
+use crate::commit::{commit_root_leased, find_root_version};
 use crate::drive::{now, HEAD_SEARCH_CAP};
 use crate::keys::DeviceKeys;
+use crate::lease::Lease;
 use crate::store::{CommitContext, CommitOutcome, Head, StoreKind};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -167,6 +168,27 @@ impl Devices {
 		removal: ObjectName,
 		version: Version,
 	) -> Result<RevokeOutcome> {
+		let lease = self.write_lease().await?;
+		let result = self
+			.cite_removal_under(keyring, keys, target, removal, version, lease.as_ref())
+			.await;
+		if let Some(lease) = lease {
+			lease.release().await;
+		}
+		result
+	}
+
+	/// The citation itself, run under `lease`. The citing root reuses the
+	/// head's tree, which the head it commits on reaches.
+	async fn cite_removal_under(
+		&self,
+		keyring: &Keyring,
+		keys: &DeviceKeys,
+		target: &DeviceId,
+		removal: ObjectName,
+		version: Version,
+		lease: Option<&Lease>,
+	) -> Result<RevokeOutcome> {
 		let outcome = RevokeOutcome {
 			name: removal,
 			version,
@@ -221,7 +243,7 @@ impl Devices {
 				// The repair cites the current version, which is the removal or
 				// a later one on its line, so it is the citation as well.
 				let repair = self
-					.repair_root_with(keyring, keys)
+					.repair_root_under(keyring, keys, lease)
 					.await?
 					.ok_or(DeviceError::RootNeedsRepair)?;
 				tracing::info!(
@@ -261,7 +283,7 @@ impl Devices {
 				supersedes: None,
 				signature: None,
 			};
-			let (committed, citing, sealed) = commit_root(
+			let committed = commit_root_leased(
 				self.store.as_ref(),
 				keyring,
 				&keys.signing,
@@ -272,8 +294,18 @@ impl Devices {
 					..CommitContext::default()
 				},
 				&mut OsEntropy,
+				lease,
 			)
-			.await?;
+			.await;
+			let (committed, citing, sealed) = match committed {
+				Err(crate::BackupError::LeaseLapsed) => {
+					if let Some(lease) = lease {
+						lease.refence_if_lapsed().await?;
+					}
+					continue;
+				}
+				other => other?,
+			};
 			if let CommitOutcome::Committed { .. } = committed {
 				tracing::info!(
 					device = %target.as_str(),

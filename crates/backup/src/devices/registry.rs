@@ -36,6 +36,8 @@ use super::{DeviceError, Result};
 use crate::commit::{commit_record, find_root_version};
 use crate::drive::{now, HEAD_SEARCH_CAP};
 use crate::keys::{DeviceKeys, KeyProvider};
+use crate::lease::{Lease, LeaseTiming};
+use crate::store::memory::{Clock, SystemClock};
 use crate::store::{
 	BackupStore, CommitContext, CommitOutcome, Head, HeadTag, StoreError, StoreKind,
 };
@@ -109,6 +111,8 @@ pub struct Devices {
 	pub(super) device: DeviceId,
 	policy: Arc<dyn SigningPolicy>,
 	checkpoint: Option<Arc<dyn ChainStore>>,
+	lease_timing: LeaseTiming,
+	clock: Arc<dyn Clock>,
 	state: Mutex<State>,
 }
 
@@ -135,6 +139,8 @@ impl Devices {
 			device,
 			policy: Arc::new(ListedDevicesOnly),
 			checkpoint: None,
+			lease_timing: LeaseTiming::default(),
+			clock: Arc::new(SystemClock),
 			state: Mutex::new(State {
 				raw: BTreeMap::new(),
 				held,
@@ -165,6 +171,20 @@ impl Devices {
 	pub fn with_checkpoint(mut self, store: Arc<dyn ChainStore>) -> Self {
 		self.checkpoint = Some(store);
 		self
+	}
+
+	/// Sets how the write lease of a root commit waits for a collector.
+	pub fn with_lease_timing(mut self, timing: LeaseTiming, clock: Arc<dyn Clock>) -> Self {
+		self.lease_timing = timing;
+		self.clock = clock;
+		self
+	}
+
+	/// The write lease a root commit holds from its first read of the store
+	/// until its head commit, so a collector never deletes an object the
+	/// root reuses. `None` on a store that collects its own garbage.
+	pub(super) async fn write_lease(&self) -> Result<Option<Lease>> {
+		Ok(Lease::write_fenced(self.store.clone(), self.lease_timing, self.clock.clone()).await?)
 	}
 
 	/// Loads the checkpoint into the held state once. Objects are checked

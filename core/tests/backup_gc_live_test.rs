@@ -387,12 +387,10 @@ async fn a_collector_racing_a_long_commit_never_strands_it(live: &Live) {
 	up.run(RunMode::Reconcile).await.unwrap();
 	case.bucket.age_matching("/objects/", 2 * DAY);
 
-	let short = LeaseTiming {
-		ttl: Duration::from_secs(8),
-		renew_every: Duration::from_secs(600),
-		wait_for_collector: Duration::from_secs(60),
-		poll: Duration::from_millis(200),
-	};
+	let short = LeaseTiming::default()
+		.with_renew_every(Duration::from_secs(600))
+		.with_wait(Duration::from_secs(60), Duration::from_millis(200))
+		.with_ttl(Duration::from_secs(8));
 	let collector = case.clone();
 	let seen: Arc<Mutex<Option<GcReport>>> = Arc::default();
 	let seen_in_hook = seen.clone();
@@ -400,7 +398,7 @@ async fn a_collector_racing_a_long_commit_never_strands_it(live: &Live) {
 		inner: case.store.clone(),
 		hook: Mutex::new(Some(Box::new(move || {
 			Box::pin(async move {
-				tokio::time::sleep(short.ttl + Duration::from_secs(1)).await;
+				tokio::time::sleep(short.ttl() + Duration::from_secs(1)).await;
 				let report = collector.gc(&options(1, short)).await;
 				*seen_in_hook.lock().unwrap() = Some(report);
 			})
