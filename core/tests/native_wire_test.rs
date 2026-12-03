@@ -170,6 +170,9 @@ fn constants_match() {
 
 /// Both resolve the data directory. Core's helper creates the directory it
 /// names, so the comparison runs in a child process under a throwaway home.
+/// Windows resolves the home folder without reading HOME, so it is skipped
+/// there.
+#[cfg(unix)]
 #[test]
 fn data_dirs_match() {
 	let home = tempfile::tempdir().expect("temp home");
@@ -181,7 +184,10 @@ fn data_dirs_match() {
 		.expect("child runs");
 	assert!(status.success());
 	assert!(home.path().join(".spacedrive").is_dir());
+}
 
+#[test]
+fn instance_dirs_match() {
 	let base = PathBuf::from("/data/spacedrive");
 	for instance in [None, Some("smbtest")] {
 		assert_eq!(
@@ -194,6 +200,7 @@ fn data_dirs_match() {
 /// Set on the child [`data_dirs_match`] starts.
 const CHILD: &str = "SD_NATIVE_WIRE_TEST_CHILD";
 
+#[cfg(unix)]
 #[test]
 fn data_dirs_match_in_child() {
 	if std::env::var_os(CHILD).is_none() {
