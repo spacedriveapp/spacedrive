@@ -1,7 +1,8 @@
 # Fast lane for the gpui client (apps/native). It builds only sd-native and
 # what it links, so a client PR gets its answer without waiting on the full
-# workspace jobs in ci.yml. It also replaces the old native-macos job, so its
-# paths include everything sd-native links (core/** and crates/**).
+# workspace jobs in ci.yml. It replaces the old native-macos job. Its paths are
+# every workspace crate sd-native links (cargo tree -p sd-native lists them) and
+# the root manifest and lockfile.
 #
 # Two caches work together. rust-cache restores third-party output, including
 # the proc-macros and build scripts that sccache cannot cache. rust-cache drops
@@ -20,21 +21,40 @@ on:
       - main
     paths:
       - "apps/native/**"
-      - "core/**"
-      - "crates/**"
-      - "rust-toolchain.toml"
+      - "crates/sd-client/**"
+      - "crates/sd-core-types/**"
+      - "crates/pvcache/**"
+      - "crates/bake/**"
+      - "crates/images/**"
+      - "crates/media-metadata/**"
+      - "crates/utils/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".rustfmt.toml"
+      - ".clippy.toml"
+      - ".cargo/**"
+      - ".github/actions/setup-rust/**"
       - ".github/workflows/client-ci.yml"
   pull_request:
     paths:
       - "apps/native/**"
-      - "core/**"
-      - "crates/**"
-      - "rust-toolchain.toml"
+      - "crates/sd-client/**"
+      - "crates/sd-core-types/**"
+      - "crates/pvcache/**"
+      - "crates/bake/**"
+      - "crates/images/**"
+      - "crates/media-metadata/**"
+      - "crates/utils/**"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".rustfmt.toml"
+      - ".clippy.toml"
+      - ".cargo/**"
+      - ".github/actions/setup-rust/**"
       - ".github/workflows/client-ci.yml"
+  merge_group:
 
 concurrency:
   group: ${{ github.workflow }}-${{ github.ref }}
@@ -51,7 +71,52 @@ env:
   SAVE_CACHE: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
 
 jobs:
+  # Path filters do not apply to merge_group, so a queued merge decides here
+  # whether the client lane has anything to check. Pull requests and pushes are
+  # already filtered by the paths above.
+  changes:
+    name: Client changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      client: ${{ github.event_name != 'merge_group' || steps.filter.outputs.client == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'merge_group'
+        with:
+          fetch-depth: 0
+
+      - name: Filter changed files
+        id: filter
+        if: github.event_name == 'merge_group'
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+        with:
+          base: ${{ github.event.merge_group.base_sha }}
+          ref: ${{ github.event.merge_group.head_sha }}
+          filters: |
+            client:
+              - 'apps/native/**'
+              - 'crates/sd-client/**'
+              - 'crates/sd-core-types/**'
+              - 'crates/pvcache/**'
+              - 'crates/bake/**'
+              - 'crates/images/**'
+              - 'crates/media-metadata/**'
+              - 'crates/utils/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - '.rustfmt.toml'
+              - '.clippy.toml'
+              - '.cargo/**'
+              - '.github/actions/setup-rust/**'
+              - '.github/workflows/client-ci.yml'
+
   fmt:
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
     name: Format
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -66,12 +131,17 @@ jobs:
           restore-cache: "false"
 
       - name: Check formatting
-        run: cargo fmt -p sd-native -p sd-client -p sd-pvcache -p sd-bake -- --check
+        run: cargo fmt -p sd-native -p sd-client -p sd-core-types -p sd-pvcache -p sd-bake -p sd-images -p sd-media-metadata -p sd-utils -- --check
 
-  clippy:
-    name: Clippy (macos)
+  # Clippy and the tests share one job on purpose: hosted macOS runners are
+  # scarce and each PR already queues several macOS jobs, so two jobs here
+  # meant waiting for two slots. One job also shares one build cache.
+  macos:
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
+    name: macOS (clippy and tests)
     runs-on: macos-latest
-    timeout-minutes: 75
+    timeout-minutes: 120
     permissions:
       contents: read
     steps:
@@ -108,50 +178,6 @@ jobs:
       - name: Run Clippy
         run: cargo clippy -p sd-native --all-targets --locked -- -D warnings
 
-      - name: Save build cache
-        if: ${{ always() && env.SAVE_CACHE == 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.sccache
-          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
-
-  test:
-    name: Test (macos)
-    runs-on: macos-latest
-    timeout-minutes: 75
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Setup Rust
-        uses: ./.github/actions/setup-rust
-        with:
-          restore-cache: "false"
-
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@v2
-        with:
-          # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash.
-          shared-key: client-ci-${{ github.job }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
-          add-rust-environment-hash-key: "false"
-          save-if: ${{ env.SAVE_CACHE == 'true' }}
-
-      - name: Setup sccache
-        uses: mozilla-actions/sccache-action@v0.0.11
-
-      - name: Use sccache on local disk
-        run: |
-          echo "SCCACHE_DIR=$HOME/.sccache" >> "$GITHUB_ENV"
-          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
-
-      - name: Restore build cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ~/.sccache
-          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
-          restore-keys: client-ci-${{ runner.os }}-${{ github.job }}-
-
       - name: Run tests
         run: cargo test -p sd-native --locked
 
@@ -165,6 +191,8 @@ jobs:
   # Linux is compile-only: it proves the crate still builds where gpui's
   # X11 and Wayland backends are used, and nothing here runs a window.
   build-linux:
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
     name: Build (linux, compile-only)
     runs-on: ubuntu-24.04
     timeout-minutes: 45

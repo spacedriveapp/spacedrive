@@ -1,6 +1,6 @@
 //! Photos: Spacedrive's native GPUI app.
 //!
-//! One window, one grid. Photos does not browse on its own. It follows a
+//! One window, one grid. Photos does not browse by itself. It follows a
 //! Spacedrive file explorer window through the daemon's navigation focus, so
 //! navigating in the explorer re-renders this window as the media view of that
 //! folder. All daemon traffic runs through the async data plane in [`data`];
