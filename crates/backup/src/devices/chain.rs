@@ -1024,7 +1024,13 @@ pub fn root_accepted(chain: &Chain, fs: &ForkState, root: &ObjectName) -> Option
 	let r = h.roots.get(root)?;
 	let cur = fs.current()?;
 	if let Some(p) = r.prior_root_hash.filter(|_| r.supersedes.is_none()) {
-		if root_accepted(chain, fs, &p) == Some(false) {
+		// A swapped basis root is refused by hash, not by author, so a root a
+		// listed device built on it is refused with it.
+		let swapped = h
+			.roots
+			.get(&p)
+			.is_some_and(|prior| replaces_removal_basis(chain, &p, prior));
+		if swapped || root_accepted(chain, fs, &p) == Some(false) {
 			return Some(false);
 		}
 	}
@@ -1032,9 +1038,14 @@ pub fn root_accepted(chain: &Chain, fs: &ForkState, root: &ObjectName) -> Option
 		if r.supersedes != r.prior_root_hash {
 			return Some(false);
 		}
+		if r.parent_version
+			.is_some_and(|v| pinned_root(chain, v) == Pin::Conflict)
+		{
+			return Some(false);
+		}
 		// Where the parent sits is the history reader's to judge; this half
 		// only refuses a repair that builds on a root it refuses itself.
-		if let Some(p) = superseded_parent(h, r) {
+		if let Some(p) = superseded_parent(chain, r) {
 			if root_accepted(chain, fs, &p) == Some(false) {
 				return Some(false);
 			}
@@ -1086,16 +1097,30 @@ pub fn root_accepted(chain: &Chain, fs: &ForkState, root: &ObjectName) -> Option
 }
 
 /// The last valid root a repair root `r` builds on, found among the held
-/// roots by walking down from the head it supersedes. `None` when the walk
-/// leaves what is held, or when the stored positions cannot lead to
+/// roots by walking down from the head it supersedes. When a removal pins
+/// `parent_version` and the root there has another hash, the removed device
+/// swapped it, and the parent is the pinned root instead. `None` when the
+/// walk leaves what is held, or when the stored positions cannot lead to
 /// `parent_version`; the history reader refuses the latter.
-fn superseded_parent(h: &Held, r: &RootRecord) -> Option<ObjectName> {
+fn superseded_parent(chain: &Chain, r: &RootRecord) -> Option<ObjectName> {
+	let h = chain.held;
 	let target = r.parent_version?;
+	let pinned = pinned_root(chain, target);
 	let mut at = r;
 	let mut first = true;
 	loop {
 		let (name, version) = crate::commit::prior_position(at)?;
-		if version >= at.version || version < target || (first && version == target) {
+		if version >= at.version || version < target {
+			return None;
+		}
+		if version == target {
+			match pinned {
+				Pin::Root(p) if p != name => return h.roots.contains_key(&p).then_some(p),
+				Pin::Conflict => return None,
+				_ => {}
+			}
+		}
+		if first && version == target {
 			return None;
 		}
 		let next = h.roots.get(&name).filter(|n| n.version == version)?;
@@ -1105,6 +1130,61 @@ fn superseded_parent(h: &Held, r: &RootRecord) -> Option<ObjectName> {
 		first = false;
 		at = next;
 	}
+}
+
+/// What the valid removals pin as their `root_basis` at one version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pin {
+	/// No valid removal pins the version.
+	Absent,
+	/// Every removal pinning the version names this root.
+	Root(ObjectName),
+	/// Removals pin different roots at the version, so no root there is
+	/// safe to build on or to read as history.
+	Conflict,
+}
+
+/// The root that every valid removal pinning `version` as its `root_basis`
+/// names. A repair whose parent sits at that version builds on this root.
+/// Removals that disagree leave no root to build on, so a repair or a
+/// reader that meets [`Pin::Conflict`] stops rather than pick one.
+pub fn pinned_root(chain: &Chain, version: Version) -> Pin {
+	let mut pins = chain
+		.held
+		.lists()
+		.filter(|(n, _)| chain.is_valid(n))
+		.filter_map(|(_, l)| {
+			l.list
+				.root_basis
+				.as_ref()
+				.filter(|b| b.version == version)
+				.map(|b| b.hash)
+		});
+	let Some(first) = pins.next() else {
+		return Pin::Absent;
+	};
+	if pins.all(|p| p == first) {
+		Pin::Root(first)
+	} else {
+		Pin::Conflict
+	}
+}
+
+/// The highest `root_basis.version` of a valid removal, when it is above
+/// `version`.
+///
+/// The device that signed the removal had verified that root as the head, and
+/// honest roots only climb from there, so a root head below it was rolled
+/// back. A writer that builds on such a head drops the pinned root from the
+/// history.
+pub fn pinned_above(chain: &Chain, version: Version) -> Option<Version> {
+	chain
+		.held
+		.lists()
+		.filter(|(n, _)| chain.is_valid(n))
+		.filter_map(|(_, l)| l.list.root_basis.as_ref().map(|b| b.version))
+		.max()
+		.filter(|b| *b > version)
 }
 
 /// Whether `root` sits at the root position a verified removal of its author

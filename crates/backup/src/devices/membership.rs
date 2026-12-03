@@ -217,4 +217,30 @@ impl MembershipSource for ChainMembership {
 		}
 		Ok(())
 	}
+
+	async fn pinned_root(
+		&self,
+		drive: &DriveId,
+		incarnation: Incarnation,
+		version: Version,
+	) -> Result<Option<ObjectName>, ReadError> {
+		let mut drives = self.sightings.0.lock().await;
+		let devices = self.devices(&mut drives, drive, incarnation);
+		let view = devices
+			.refresh()
+			.await
+			.map_err(|e| invalid(e.to_string()))?;
+		let chain = devices.chain(&view.held);
+		match chain::pinned_root(&chain, version) {
+			chain::Pin::Absent => Ok(None),
+			chain::Pin::Root(name) => Ok(Some(name)),
+			chain::Pin::Conflict => Err(ReadError::invalid(
+				ObjectKind::Root,
+				format!(
+					"device removals pin different roots at version {}",
+					version.0
+				),
+			)),
+		}
+	}
 }
