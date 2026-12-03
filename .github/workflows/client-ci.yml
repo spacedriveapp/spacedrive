@@ -48,7 +48,7 @@ env:
   RUST_BACKTRACE: short
   RUSTUP_MAX_RETRIES: 10
   SCCACHE_CACHE_SIZE: 4G
-  SAVE_CACHE: ${{ (github.ref == 'refs/heads/main' || github.head_ref == 'client-prep/client-ci') && 'true' || 'false' }}
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
 
 jobs:
   fmt:
@@ -71,7 +71,7 @@ jobs:
   clippy:
     name: Clippy (macos)
     runs-on: macos-latest
-    timeout-minutes: 90
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
@@ -118,7 +118,7 @@ jobs:
   test:
     name: Test (macos)
     runs-on: macos-latest
-    timeout-minutes: 90
+    timeout-minutes: 75
     permissions:
       contents: read
     steps:
@@ -167,7 +167,7 @@ jobs:
   build-linux:
     name: Build (linux, compile-only)
     runs-on: ubuntu-24.04
-    timeout-minutes: 90
+    timeout-minutes: 45
     permissions:
       contents: read
     steps:
