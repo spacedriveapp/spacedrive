@@ -318,6 +318,49 @@ jobs:
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
         run: cargo test --locked -p sd-backup-format
 
+  native-macos:
+    name: Native tests (macos)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Check if files have changed
+        uses: dorny/paths-filter@v3
+        continue-on-error: true
+        id: filter
+        with:
+          filters: |
+            changes:
+              - 'apps/native/**'
+              - 'core/**'
+              - 'crates/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - '.github/workflows/ci.yml'
+              - '.github/actions/setup-rust/**'
+
+      - name: Setup Rust
+        if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: "false"
+
+      - name: Cache Rust dependencies
+        if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-macos
+          cache-on-failure: "true"
+
+      - name: Test the native client
+        if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
+        run: cargo test --locked -p sd-native
+
   typescript:
     name: TypeScript
     runs-on: ubuntu-22.04
