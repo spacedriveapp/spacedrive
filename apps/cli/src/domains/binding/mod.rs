@@ -30,7 +30,7 @@ use crate::util::prelude::*;
 
 use envelope::{exit_code, Failure};
 use sd_client::CoreClient;
-use sd_core::infra::daemon::types::{DaemonRequest, DaemonResponse};
+use sd_client::{DaemonRequest, DaemonResponse};
 
 use sd_core::ops::{
 	bindings::protocol::{ProtocolOutput, PROTOCOL_VERSION},

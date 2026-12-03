@@ -11,9 +11,11 @@
 //! per distinct filter, and [`LibraryContext`] carries the current library
 //! selection (persisted, watchable) and injects it into calls.
 
+pub mod auth;
 mod broker;
 mod client;
 mod daemon;
+mod daemon_client;
 mod library;
 
 pub use broker::{BrokerOptions, BrokerSubscription, SubscriptionBroker};
@@ -22,10 +24,9 @@ pub use daemon::{
 	daemon_beside, daemon_binary_name, ensure_daemon, is_daemon_running, spawn_daemon,
 	wait_for_daemon_exit, DaemonLaunchConfig, EnsureDaemonOutcome, SpawnedDaemon,
 };
+pub use daemon_client::DaemonClient;
 pub use library::LibraryContext;
-pub use sd_core::infra::daemon::addr::daemon_socket_addr;
-pub use sd_core::infra::daemon::types::{
-	DaemonError, DaemonRequest, DaemonResponse, EventFilter, LogFilter,
+pub use sd_core_types::addr::{daemon_socket_addr, instance_data_dir};
+pub use sd_core_types::{
+	DaemonError, DaemonRequest, DaemonResponse, EventFilter, LogFilter, LogMessage, Wire,
 };
-pub use sd_core::infra::event::{log_emitter::LogMessage, Event};
-pub use sd_core::infra::wire::Wire;

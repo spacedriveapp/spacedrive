@@ -94,6 +94,23 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		features: None,
 		group: Group::Unit,
 	},
+	// The daemon protocol and the client built on it: the port and data
+	// directory rules, method names, and the broker against a mock daemon.
+	// Neither builds sd-core.
+	TestSuite {
+		name: "Protocol types tests",
+		package: "sd-core-types",
+		test_args: &[],
+		features: None,
+		group: Group::Unit,
+	},
+	TestSuite {
+		name: "Client crate tests",
+		package: "sd-client",
+		test_args: &[],
+		features: None,
+		group: Group::Unit,
+	},
 	core(
 		"Database migration test",
 		&["--test", "database_migration_test"],

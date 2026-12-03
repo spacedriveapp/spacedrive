@@ -169,4 +169,4 @@ impl CoreQuery for CoreStatusQuery {
 	}
 }
 
-crate::register_core_query!(CoreStatusQuery, "core.status");
+crate::register_core_query!(CoreStatusQuery, "core.status", unit_input);

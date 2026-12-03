@@ -26,14 +26,11 @@ use rmcp::{
 	},
 	service::{RequestContext, RoleServer, ServiceExt},
 };
-use sd_client::CoreClient;
-use sd_core::infra::{
-	daemon::types::{DaemonRequest, DaemonResponse},
-	wire::{
-		json_schema::{is_object_schema, json_schema},
-		type_extraction::{generate_spacedrive_api, OperationScope, QueryScope},
-		Preflight,
-	},
+use sd_client::{CoreClient, DaemonRequest, DaemonResponse};
+use sd_core::infra::wire::{
+	json_schema::{is_object_schema, json_schema},
+	type_extraction::{generate_spacedrive_api, OperationScope, QueryScope},
+	Preflight,
 };
 use serde_json::{json, Value};
 use uuid::Uuid;

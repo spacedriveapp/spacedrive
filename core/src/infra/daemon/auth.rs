@@ -33,41 +33,15 @@
 //! ```
 
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 
 use rand::RngCore;
-use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use tokio::io::AsyncWriteExt;
-use tokio::net::TcpStream;
 
-/// File name of the secret inside the daemon's data directory.
-pub const SECRET_FILE: &str = "rpc.secret";
-
-/// Longest first line the daemon reads before deciding; a real auth line is
-/// about 80 bytes, or about 170 with a client credential, so anything longer
-/// is refused without buffering it.
-pub const MAX_AUTH_LINE: u64 = 256;
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct AuthLine {
-	auth: Presented,
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(untagged)]
-enum Presented {
-	Secret(String),
-	WithClient(WithClient),
-}
-
-#[derive(Serialize, Deserialize)]
-#[serde(deny_unknown_fields)]
-struct WithClient {
-	secret: String,
-	client: String,
-}
+pub use sd_client::auth::{connect, connect_as, read};
+pub use sd_core_types::auth::{
+	auth_line, client_auth_line, parse_auth_line, secret_path, MAX_AUTH_LINE, SECRET_FILE,
+};
 
 /// What a connection presented besides the daemon's secret.
 #[derive(Default)]
@@ -86,11 +60,6 @@ impl std::fmt::Debug for Authenticated {
 			)
 			.finish()
 	}
-}
-
-/// Where the daemon owning `data_dir` keeps its RPC secret.
-pub fn secret_path(data_dir: &Path) -> PathBuf {
-	data_dir.join(SECRET_FILE)
 }
 
 /// The secret a running daemon expects. Debug output never shows it.
@@ -116,11 +85,7 @@ impl RpcSecret {
 	/// Both sides are hashed before comparing, so the comparison takes the same
 	/// time whatever the presented value is.
 	pub fn authenticate(&self, first_line: &str) -> Option<Authenticated> {
-		let line = serde_json::from_str::<AuthLine>(first_line.trim()).ok()?;
-		let (secret, client_credential) = match line.auth {
-			Presented::Secret(secret) => (secret, None),
-			Presented::WithClient(WithClient { secret, client }) => (secret, Some(client)),
-		};
+		let (secret, client_credential) = parse_auth_line(first_line)?;
 		let presented: [u8; 32] = Sha256::digest(secret.as_bytes()).into();
 		let matches = presented
 			.iter()
@@ -164,70 +129,6 @@ pub fn issue(data_dir: &Path) -> io::Result<RpcSecret> {
 	Ok(RpcSecret {
 		digest: Sha256::digest(secret.as_bytes()).into(),
 	})
-}
-
-/// Read the secret of the daemon owning `data_dir`.
-pub async fn read(data_dir: &Path) -> io::Result<String> {
-	let path = secret_path(data_dir);
-	let secret = tokio::fs::read_to_string(&path).await.map_err(|e| {
-		io::Error::new(
-			e.kind(),
-			format!(
-				"cannot read the daemon's RPC secret at {}: {e}; the daemon writes it at start, for its own OS user",
-				path.display()
-			),
-		)
-	})?;
-	Ok(secret.trim().to_string())
-}
-
-/// The first line a client sends on every connection.
-pub fn auth_line(secret: &str) -> String {
-	let mut line = serde_json::to_string(&AuthLine {
-		auth: Presented::Secret(secret.to_string()),
-	})
-	.expect("a string field always serializes");
-	line.push('\n');
-	line
-}
-
-/// The first line a registered client sends: the daemon's secret and the
-/// client's own credential.
-pub fn client_auth_line(secret: &str, credential: &str) -> String {
-	let mut line = serde_json::to_string(&AuthLine {
-		auth: Presented::WithClient(WithClient {
-			secret: secret.to_string(),
-			client: credential.to_string(),
-		}),
-	})
-	.expect("string fields always serialize");
-	line.push('\n');
-	line
-}
-
-/// Connect to the daemon at `socket_addr` and present the secret of the
-/// daemon owning `data_dir`. The request goes on the returned stream next.
-///
-/// Connecting comes first so a stopped daemon reads as a refused connection,
-/// as it always has, rather than as a missing secret.
-pub async fn connect(socket_addr: &str, data_dir: &Path) -> io::Result<TcpStream> {
-	connect_as(socket_addr, data_dir, None).await
-}
-
-/// [`connect`], presenting a registered client's credential when given one.
-pub async fn connect_as(
-	socket_addr: &str,
-	data_dir: &Path,
-	client_credential: Option<&str>,
-) -> io::Result<TcpStream> {
-	let mut stream = TcpStream::connect(socket_addr).await?;
-	let secret = read(data_dir).await?;
-	let line = match client_credential {
-		Some(credential) => client_auth_line(&secret, credential),
-		None => auth_line(&secret),
-	};
-	stream.write_all(line.as_bytes()).await?;
-	Ok(stream)
 }
 
 #[cfg(test)]
@@ -284,7 +185,7 @@ mod tests {
 	/// it refuses a credentialed line rather than ignoring the credential.
 	#[test]
 	fn an_older_daemon_refuses_a_credentialed_line() {
-		#[derive(Deserialize)]
+		#[derive(serde::Deserialize)]
 		struct OldAuthLine {
 			#[allow(dead_code)]
 			auth: String,

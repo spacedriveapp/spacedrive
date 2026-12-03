@@ -14,7 +14,7 @@ use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use tokio::sync::{watch, Mutex};
 use uuid::Uuid;
 
-use sd_core::infra::wire::Wire;
+use sd_core_types::Wire;
 
 use crate::client::CoreClient;
 
@@ -134,12 +134,10 @@ impl LibraryContext {
 
 	/// Ask whether and how an action would run, with the current library id
 	/// injected.
-	pub async fn validate<A>(
-		&self,
-		action: &A,
-	) -> Result<sd_core::infra::action::preflight::Validation>
+	pub async fn validate<A, V>(&self, action: &A) -> Result<V>
 	where
 		A: Wire + Serialize,
+		V: DeserializeOwned,
 	{
 		self.inner.client.validate(action, self.current()).await
 	}

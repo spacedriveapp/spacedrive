@@ -5,7 +5,7 @@ use std::process::{Command, ExitStatus, Stdio};
 use std::time::Duration;
 
 use anyhow::{Context, Result};
-use sd_core::infra::daemon::types::{DaemonRequest, DaemonResponse};
+use sd_core_types::{DaemonRequest, DaemonResponse};
 use tokio::net::TcpStream;
 use tokio::time::{sleep, timeout, Instant};
 
@@ -207,7 +207,7 @@ pub async fn spawn_daemon(
 mod tests {
 	use super::*;
 
-	use sd_core::infra::daemon::addr::instance_data_dir;
+	use sd_core_types::addr::instance_data_dir;
 
 	/// A named instance's daemon resolves its directory from the base it is
 	/// given; handed the instance's own directory it nested a second

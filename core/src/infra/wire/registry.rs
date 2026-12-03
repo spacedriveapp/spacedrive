@@ -559,14 +559,28 @@ macro_rules! register_library_query {
 	};
 }
 
+/// Byte equality usable in const context, for the `unit_input` check.
+#[doc(hidden)]
+pub const fn str_eq(a: &str, b: &str) -> bool {
+	let (a, b) = (a.as_bytes(), b.as_bytes());
+	if a.len() != b.len() {
+		return false;
+	}
+	let mut i = 0;
+	while i < a.len() {
+		if a[i] != b[i] {
+			return false;
+		}
+		i += 1;
+	}
+	true
+}
+
 /// Register a core query `Q` by short name; binds method to `Q::Input` and handler to `handle_core_query::<Q>`.
 /// Implements QueryTypeInfo trait for automatic type extraction
 #[macro_export]
 macro_rules! register_core_query {
-	($query:ty, $name:literal) => {
-		impl $crate::infra::wire::Wire for <$query as $crate::infra::query::CoreQuery>::Input {
-			const METHOD: &'static str = $crate::query_method!($name);
-		}
+	(@entries $query:ty, $name:literal) => {
 		inventory::submit! {
 			$crate::infra::wire::registry::CoreQueryEntry {
 				method: <<$query as $crate::infra::query::CoreQuery>::Input as $crate::infra::wire::Wire>::METHOD,
@@ -599,6 +613,25 @@ macro_rules! register_core_query {
 				identifier: $name,
 			}
 		}
+	};
+	($query:ty, $name:literal) => {
+		impl $crate::infra::wire::Wire for <$query as $crate::infra::query::CoreQuery>::Input {
+			const METHOD: &'static str = $crate::query_method!($name);
+		}
+		$crate::register_core_query!(@entries $query, $name);
+	};
+	// For a query whose input is `()`. The orphan rule keeps core from
+	// implementing `Wire` on a foreign type, so `sd-core-types` holds that
+	// one impl and this arm fails the build if the two names disagree.
+	($query:ty, $name:literal, unit_input) => {
+		const _: () = assert!(
+			$crate::infra::wire::registry::str_eq(
+				<() as $crate::infra::wire::Wire>::METHOD,
+				$crate::query_method!($name),
+			),
+			"the `()` Wire impl in sd-core-types names a different method",
+		);
+		$crate::register_core_query!(@entries $query, $name);
 	};
 }
 

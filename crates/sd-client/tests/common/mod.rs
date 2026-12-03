@@ -20,7 +20,67 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
 
-use sd_client::{DaemonRequest, DaemonResponse, Event, EventFilter};
+use std::path::PathBuf;
+
+use serde::{Deserialize, Serialize};
+use uuid::Uuid;
+
+use sd_client::EventFilter;
+
+pub type DaemonRequest = sd_client::DaemonRequest;
+pub type DaemonResponse = sd_client::DaemonResponse<Event>;
+
+/// The slice of core's event enum these tests emit, in the same wire shape.
+/// sd-client never links core, so it decodes events into whatever type its
+/// caller names.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all_fields = "snake_case")]
+pub enum Event {
+	LibraryCreated {
+		id: Uuid,
+		name: String,
+		path: PathBuf,
+	},
+	LibraryOpened {
+		id: Uuid,
+		name: String,
+		path: PathBuf,
+	},
+	LibraryClosed {
+		id: Uuid,
+		name: String,
+	},
+	Refresh,
+}
+
+impl Event {
+	fn variant_name(&self) -> &'static str {
+		match self {
+			Self::LibraryCreated { .. } => "LibraryCreated",
+			Self::LibraryOpened { .. } => "LibraryOpened",
+			Self::LibraryClosed { .. } => "LibraryClosed",
+			Self::Refresh => "Refresh",
+		}
+	}
+}
+
+/// The mock's RPC secret, checked the way the daemon checks it.
+struct MockSecret(String);
+
+impl MockSecret {
+	fn issue(data_dir: &std::path::Path) -> Self {
+		let secret = Uuid::new_v4().simple().to_string();
+		std::fs::write(sd_client::auth::secret_path(data_dir), &secret).expect("write mock secret");
+		Self(secret)
+	}
+
+	fn verify(&self, first_line: &str) -> bool {
+		matches!(
+			sd_core_types::auth::parse_auth_line(first_line),
+			Some((secret, _)) if secret == self.0
+		)
+	}
+}
 
 /// One `Subscribe` request as the mock saw it.
 #[derive(Clone)]
@@ -73,9 +133,7 @@ impl MockDaemon {
 		let addr = listener.local_addr().expect("mock daemon addr");
 		let state = Arc::new(Mutex::new(MockState::default()));
 		let data_dir = tempfile::tempdir().expect("mock daemon data dir");
-		let secret = Arc::new(
-			sd_core::infra::daemon::auth::issue(data_dir.path()).expect("issue mock secret"),
-		);
+		let secret = Arc::new(MockSecret::issue(data_dir.path()));
 
 		let accept_state = state.clone();
 		let accept_handle = tokio::spawn(async move {
@@ -203,11 +261,7 @@ async fn write_response(
 	writer.flush().await
 }
 
-async fn handle_conn(
-	stream: TcpStream,
-	state: Arc<Mutex<MockState>>,
-	secret: Arc<sd_core::infra::daemon::auth::RpcSecret>,
-) {
+async fn handle_conn(stream: TcpStream, state: Arc<Mutex<MockState>>, secret: Arc<MockSecret>) {
 	let conn_id = {
 		let mut s = state.lock().unwrap();
 		s.next_conn += 1;

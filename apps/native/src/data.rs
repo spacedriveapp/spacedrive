@@ -45,13 +45,13 @@ use tokio::task::JoinHandle;
 use uuid::Uuid;
 
 use sd_client::{
-	daemon_socket_addr, is_daemon_running, BrokerSubscription, CoreClient, Event, EventFilter,
+	daemon_socket_addr, is_daemon_running, BrokerSubscription, CoreClient, EventFilter,
 	SubscriptionBroker,
 };
 
 use crate::source::{Completion, Entry, Feed, VisibleRange};
 use crate::wire::{
-	self, ApplyTagsInput, CoreStatus, CoreStatusQuery, File, FileByIdQuery, FileSearchInput,
+	self, ApplyTagsInput, CoreStatus, CoreStatusQuery, Event, File, FileByIdQuery, FileSearchInput,
 	LocalPathInput, LocalPathOutput, MediaCursor, MediaSearchInput, MediaSearchOutput,
 	NavigationFocus, NavigationFocusInput, NavigationFocusOutput, SdPath, SearchFilters,
 	SearchScope, SearchTagsInput, SearchTagsOutput, Tag, TagTargets, ThumbRequestInput,
@@ -520,7 +520,7 @@ async fn run(
 /// `make` builds from them; events it maps to `None` are dropped. Ends when
 /// the subscription or the channel closes.
 fn pump(
-	mut subscription: BrokerSubscription,
+	mut subscription: BrokerSubscription<Event>,
 	results: mpsc::UnboundedSender<TaskResult>,
 	make: impl Fn(&Event) -> Option<TaskResult> + Send + 'static,
 ) -> JoinHandle<()> {

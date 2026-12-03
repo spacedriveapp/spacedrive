@@ -555,3 +555,49 @@ fn thumb_requests_decode() {
 	let mirrored: Vec<native::Thumbnail> = decode(&vec![baked.clone()]);
 	assert_eq!((mirrored[0].id, mirrored[0].ok), (baked.id, baked.ok));
 }
+
+#[test]
+fn resource_events_decode() {
+	use sd_core::infra::event::{Event, ResourceMetadata};
+
+	let metadata = ResourceMetadata {
+		no_merge_fields: vec!["tags".to_string()],
+		alternate_ids: vec![Uuid::new_v4()],
+		affected_paths: vec![physical("/photos/beach.jpg")],
+	};
+	let resource = serde_json::json!({ "id": Uuid::new_v4() });
+
+	let single: native::Event = decode(&Event::ResourceChanged {
+		resource_type: "file".to_string(),
+		resource: resource.clone(),
+		metadata: Some(metadata.clone()),
+	});
+	match single {
+		native::Event::ResourceChanged {
+			resource_type,
+			resource: got,
+			..
+		} => {
+			assert_eq!(resource_type, "file");
+			assert_eq!(got, resource);
+		}
+		other => panic!("decoded as {other:?}"),
+	}
+
+	let batch: native::Event = decode(&Event::ResourceChangedBatch {
+		resource_type: "file".to_string(),
+		resources: serde_json::json!([resource.clone()]),
+		metadata: Some(metadata),
+	});
+	match batch {
+		native::Event::ResourceChangedBatch {
+			resource_type,
+			resources,
+			..
+		} => {
+			assert_eq!(resource_type, "file");
+			assert_eq!(resources, serde_json::json!([resource]));
+		}
+		other => panic!("decoded as {other:?}"),
+	}
+}
