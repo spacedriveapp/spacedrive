@@ -249,7 +249,7 @@ impl<E: DeserializeOwned> BrokerSubscription<E> {
 	pub async fn recv(&mut self) -> Option<E> {
 		loop {
 			match self.rx.recv().await {
-				Ok(event) => match decode(event) {
+				Ok(event) => match decode(&event) {
 					Some(event) => return Some(event),
 					None => continue,
 				},
@@ -266,7 +266,7 @@ impl<E: DeserializeOwned> BrokerSubscription<E> {
 	pub fn try_recv(&mut self) -> Option<E> {
 		loop {
 			match self.rx.try_recv() {
-				Ok(event) => match decode(event) {
+				Ok(event) => match decode(&event) {
 					Some(event) => return Some(event),
 					None => continue,
 				},
@@ -277,7 +277,7 @@ impl<E: DeserializeOwned> BrokerSubscription<E> {
 	}
 }
 
-fn decode<E: DeserializeOwned>(event: Event) -> Option<E> {
+fn decode<E: DeserializeOwned>(event: &serde_json::value::RawValue) -> Option<E> {
 	match serde_json::from_str(event.get()) {
 		Ok(event) => Some(event),
 		Err(error) => {

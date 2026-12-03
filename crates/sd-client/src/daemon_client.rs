@@ -114,7 +114,7 @@ impl DaemonClient {
 			match buf_reader.read_line(&mut line).await {
 				Ok(0) => break, // EOF
 				Ok(_) => {
-					if let Ok(response) = serde_json::from_str::<DaemonResponse<E>>(&line.trim()) {
+					if let Ok(response) = serde_json::from_str::<DaemonResponse<E>>(line.trim()) {
 						match response {
 							DaemonResponse::Event(event) => {
 								if event_tx.send(event).is_err() {
@@ -172,7 +172,7 @@ impl DaemonClient {
 			match buf_reader.read_line(&mut line).await {
 				Ok(0) => break, // EOF
 				Ok(_) => {
-					if let Ok(response) = serde_json::from_str::<DaemonResponse>(&line.trim()) {
+					if let Ok(response) = serde_json::from_str::<DaemonResponse>(line.trim()) {
 						match response {
 							DaemonResponse::LogMessage(log_msg) => {
 								if log_tx.send(log_msg).is_err() {
