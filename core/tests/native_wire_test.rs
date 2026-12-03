@@ -168,16 +168,20 @@ fn constants_match() {
 	);
 }
 
-/// Both resolve the data directory under a throwaway home, since core's
-/// helper creates the directory it names.
+/// Both resolve the data directory. Core's helper creates the directory it
+/// names, so the comparison runs in a child process under a throwaway home.
 #[test]
 fn data_dirs_match() {
 	let home = tempfile::tempdir().expect("temp home");
-	std::env::set_var("HOME", home.path());
-	assert_eq!(
-		native::default_data_dir(),
-		Some(sd_core::config::default_data_dir().expect("core resolves a data dir"))
-	);
+	let status = std::process::Command::new(std::env::current_exe().expect("test binary"))
+		.args(["data_dirs_match_in_child", "--exact", "--nocapture"])
+		.env("HOME", home.path())
+		.env(CHILD, "1")
+		.status()
+		.expect("child runs");
+	assert!(status.success());
+	assert!(home.path().join(".spacedrive").is_dir());
+
 	let base = PathBuf::from("/data/spacedrive");
 	for instance in [None, Some("smbtest")] {
 		assert_eq!(
@@ -185,6 +189,20 @@ fn data_dirs_match() {
 			sd_core::infra::daemon::addr::instance_data_dir(base.clone(), instance)
 		);
 	}
+}
+
+/// Set on the child [`data_dirs_match`] starts.
+const CHILD: &str = "SD_NATIVE_WIRE_TEST_CHILD";
+
+#[test]
+fn data_dirs_match_in_child() {
+	if std::env::var_os(CHILD).is_none() {
+		return;
+	}
+	assert_eq!(
+		native::default_data_dir(),
+		Some(sd_core::config::default_data_dir().expect("core resolves a data dir"))
+	);
 }
 
 #[test]
