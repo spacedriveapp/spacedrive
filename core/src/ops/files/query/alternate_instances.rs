@@ -89,6 +89,7 @@ impl LibraryQuery for AlternateInstancesQuery {
 			instances.push(file);
 		}
 
+		crate::ops::indexing::kinds::decorate_content(&cache, &mut instances).await;
 		instances.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 
 		Ok(AlternateInstancesOutput {

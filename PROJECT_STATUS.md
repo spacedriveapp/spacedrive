@@ -41,7 +41,9 @@ lookups by path and by id and the directory listing now fill
 `content_identity` from the source store's content row, where before they
 always returned null, which left the inspector showing every file as unhashed.
 `thumbnail_path` stays null for generated thumbnails, since a tile has no file
-of its own; `sd file sidecars <path>` shows them. `sd start` also finds a
+of its own; `sd file sidecars <path>` shows them. Search hits (`search.files`,
+`search.media`), alternate instances and replica listings carry it too
+(FAN-16333). `sd start` also finds a
 daemon that keeps its release asset name. Not fixed: the default "My Library"
 a first start creates beside a library made by hand, and the `/` source still
 watched under `--no-default-sources`.

@@ -91,6 +91,15 @@ pub async fn decorate_content(volume_index: &VolumeIndex, files: &mut [File]) {
 	}
 }
 
+/// Decorate every file in `files`, all built from one store or replica
+/// database. A database that cannot answer leaves the files as they are.
+pub async fn decorate_content_from_store(db: &sd_store::SourceDb, files: &mut [File]) {
+	let positions: Vec<usize> = (0..files.len()).collect();
+	if let Err(error) = decorate_content_from_db(db, files, &positions).await {
+		tracing::debug!(%error, "content unavailable for store-built files");
+	}
+}
+
 /// Decorate the files at `positions`, all held by one store, from its
 /// content rows in one batched read.
 pub async fn decorate_content_from_db(
