@@ -476,6 +476,20 @@ impl Drive {
 	/// and the device list head's tag. Refuses while the list is forked or
 	/// its head has no verdict yet, since a collector must not delete while
 	/// a reader could still need an object it cannot place.
+	/// What the verified device removals pin as their `root_basis` at
+	/// `version`, so a repair root's parent can be found off its prior links.
+	pub async fn pinned_root(&self, version: Version) -> Result<crate::devices::chain::Pin> {
+		let devices = self
+			.devices
+			.get_or_init(|| async { tokio::sync::Mutex::new(Devices::for_drive(self)) })
+			.await
+			.lock()
+			.await;
+		let view = devices.refresh().await.map_err(device_error)?;
+		let chain = devices.chain(&view.held);
+		Ok(crate::devices::chain::pinned_root(&chain, version))
+	}
+
 	pub async fn device_list_objects(
 		&self,
 		roots: impl IntoIterator<Item = (ObjectName, RootRecord)>,

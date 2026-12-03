@@ -63,6 +63,7 @@ use sd_backup_format::{
 
 use crate::{
 	commit::{open_root_at, prior_position},
+	devices::chain::Pin,
 	drive::{Drive, ListCheckpoint},
 	error::{BackupError, Result},
 	lease::{Lease, LeaseKind, LeaseTiming},
@@ -589,6 +590,53 @@ async fn mark(
 
 	let oldest_retained = retained.last().map_or(0, |(_, r)| r.version.0);
 	let retained_roots = retained.len() as u32;
+	// A repair over a swapped removal basis builds on the pinned root, which
+	// is on none of its prior links, so it is marked here as the repair's
+	// parent. A pinned parent that is itself such a repair keeps its own
+	// pinned parent too, so history stays whole behind successive repairs.
+	let mut pending: Vec<RootRecord> = retained
+		.iter()
+		.filter(|(_, r)| r.supersedes.is_some())
+		.map(|(_, r)| r.clone())
+		.collect();
+	let mut parents = Vec::new();
+	while let Some(repair) = pending.pop() {
+		let Some(version) = repair.parent_version else {
+			continue;
+		};
+		let pinned = match drive.pinned_root(version).await? {
+			Pin::Absent => continue,
+			Pin::Root(name) => name,
+			Pin::Conflict => {
+				return Err(BackupError::GcRefused(format!(
+					"device removals pin different roots at version {}",
+					version.0
+				)))
+			}
+		};
+		if parents.iter().any(|(n, _)| *n == pinned) {
+			continue;
+		}
+		let bytes = drive.store.get_object(&pinned, None).await?;
+		let parent = open_root_at(
+			keyring,
+			drive.drive,
+			drive.incarnation,
+			&pinned,
+			&bytes,
+			version,
+		)
+		.map_err(|e| {
+			BackupError::GcRefused(format!("a retained repair's parent does not open: {e}"))
+		})?;
+		walker.walk(&parent, true, &mut kept, None, None).await?;
+		roots.insert(pinned);
+		if parent.supersedes.is_some() {
+			pending.push(parent.clone());
+		}
+		parents.push((pinned, parent));
+	}
+	retained.extend(parents);
 	let (lists, list_tag) = drive.device_list_objects(retained).await?;
 	let mut keep: HashSet<ObjectName> = kept.into_keys().collect();
 	keep.extend(roots);

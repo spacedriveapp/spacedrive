@@ -22,6 +22,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decides whether a pull request is client-only. Jobs gate on its output
+  # rather than the workflow using `paths:`, so a skipped job still reports
+  # and branch protection never waits on a check that was not created.
+  changes:
+    name: Detect core changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      core: ${{ steps.detect.outputs.core }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+
+      - name: Detect core changes
+        id: detect
+        uses: ./.github/actions/detect-changes
+
   rustfmt:
     name: Rust Formatting
     runs-on: ubuntu-22.04
@@ -86,6 +108,8 @@ jobs:
             label: ubuntu-24.04
             target: x86_64-unknown-linux-gnu
     name: Clippy (${{ matrix.settings.label }})
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.core == 'true') }}
     runs-on: ${{ matrix.settings.host }}
     permissions:
       contents: read
@@ -153,6 +177,8 @@ jobs:
   # wasm feature since no other job compiles that cfg.
   check-macos:
     name: Check (macos)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.core == 'true') }}
     runs-on: macos-latest
     timeout-minutes: 75
     permissions:
@@ -207,6 +233,8 @@ jobs:
   # from check-macos's cargo check, so it gets its own job and budget.
   contain-macos:
     name: Path containment (macos)
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.core == 'true') }}
     runs-on: macos-latest
     timeout-minutes: 60
     permissions:
@@ -376,6 +404,8 @@ jobs:
 
   generated-types:
     name: Generated types
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.core == 'true') }}
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     permissions:
@@ -522,3 +552,19 @@ jobs:
           grep -q "AGPL-3.0" NOTICE
           grep -q "$relicense_date" NOTICE
           echo "NOTICE records the AGPL-3.0 history up to $relicense_date, matching README"
+
+  # One check with a fixed name for branch protection to require; see the same
+  # job in core_tests.yml.
+  core-ci:
+    name: Core CI (required)
+    if: ${{ always() }}
+    needs: [clippy, check-macos, contain-macos, generated-types]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fail when a gated job failed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          case " $RESULTS " in *" failure "*|*" cancelled "*) exit 1 ;; esac

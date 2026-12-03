@@ -130,6 +130,9 @@ pub enum DeviceError {
 	#[error("the root head is not accepted under the device list, and no repair root can keep every honest root below it")]
 	RootNeedsRepair,
 
+	#[error("the root head is at version {head}, below the root a verified removal pinned at version {basis}; the head was rolled back")]
+	HeadBelowRemovalBasis { head: u32, basis: u32 },
+
 	#[error("removing a device on a hosted backend needs its registration revoked first, which the hosted provider does")]
 	HostedRevocation,
 

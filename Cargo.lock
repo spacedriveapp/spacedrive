@@ -12657,7 +12657,7 @@ name = "sd-native"
 version = "0.1.0"
 dependencies = [
  "anyhow",
- "chrono",
+ "dirs 5.0.1",
  "gpui",
  "gpui-component",
  "gpui_platform",
@@ -12669,8 +12669,8 @@ dependencies = [
  "raw-window-handle",
  "sd-bake",
  "sd-client",
- "sd-core",
  "sd-pvcache",
+ "serde",
  "serde_json",
  "smallvec",
  "tempfile",

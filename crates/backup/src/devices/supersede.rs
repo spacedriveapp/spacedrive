@@ -16,6 +16,15 @@
 //! head until retention passes it. The repair cites the current device list
 //! version, so it also cites a removal that made the head invalid.
 //!
+//! A removal pins the root it was based on by hash. When the removed device
+//! swapped that root for its own at the same version, the pinned root is on
+//! none of the head's prior links, so the repair skips the swapped root and
+//! everything above it and builds on the pinned root by its hash. Readers
+//! find the repair's parent the same way.
+//!
+//! A head below a removal's pinned root was rolled back, and building on it
+//! would drop the pinned root from the history, so the repair refuses it.
+//!
 //! Running it again on a repaired head commits nothing, and a repair that
 //! lost the head race reads the head again before it retries.
 
@@ -27,7 +36,10 @@ use sd_backup_format::keys::Keyring;
 use sd_backup_format::model::{DirEntry, RootKind, RootRecord};
 use sd_backup_format::object::name_of;
 
-use super::chain::{replaces_removal_basis, root_accepted, root_signed_by, Chain, ForkState};
+use super::chain::{
+	pinned_above, pinned_root, replaces_removal_basis, root_accepted, root_signed_by, Chain,
+	ForkState, Pin,
+};
 use super::registry::{Devices, COMMIT_ATTEMPTS};
 use super::{DeviceError, Result};
 use crate::commit::{commit_root, find_root_version, open_root_at, prior_position};
@@ -62,8 +74,10 @@ impl Devices {
 	///
 	/// `None` means the head is accepted, or the drive has no root yet.
 	/// Refuses while the device list is forked, when this device is not
-	/// listed, and with [`DeviceError::RootNeedsRepair`] when no valid root
-	/// can be found below the head on its own prior links.
+	/// listed, with [`DeviceError::HeadBelowRemovalBasis`] when the head
+	/// is below the root a verified removal pinned, and with
+	/// [`DeviceError::RootNeedsRepair`] when no valid root can be found below
+	/// the head on its own prior links or as a pinned root.
 	pub async fn repair_root(&self) -> Result<Option<RootRepair>> {
 		let keyring = self.keyring().await?;
 		let keys = self.device_keys().await?;
@@ -109,25 +123,62 @@ impl Devices {
 				continue;
 			}
 			let chain = self.chain(&view.held);
+			if let Some(basis) = pinned_above(&chain, record.version) {
+				return Err(DeviceError::HeadBelowRemovalBasis {
+					head: record.version.0,
+					basis: basis.0,
+				});
+			}
 			if valid(&chain, &view.fork, &head_name) {
 				return Ok(None);
 			}
-			let Some(at) = walked
-				.iter()
-				.position(|(n, _)| valid(&chain, &view.fork, n))
-			else {
+			// A root at a pinned position under another hash is the swapped
+			// basis: the repair builds on the pinned root instead. Removals
+			// that pin different roots leave nothing safe to build on.
+			let mut found = None;
+			for (i, (n, r)) in walked.iter().enumerate() {
+				match pinned_root(&chain, r.version) {
+					Pin::Conflict => break,
+					Pin::Root(p) if p != *n => {
+						found = Some((i, Some(p)));
+						break;
+					}
+					_ if valid(&chain, &view.fork, n) => {
+						found = Some((i, None));
+						break;
+					}
+					_ => {}
+				}
+			}
+			drop(chain);
+			let Some((at, pinned)) = found else {
 				return Err(DeviceError::RootNeedsRepair);
 			};
-			let (parent, base) = walked[at].clone();
+			let (skip, parent, base) = match pinned {
+				None => (at, walked[at].0, walked[at].1.clone()),
+				Some(p) => {
+					let version = walked[at].1.version;
+					let bytes = self.store.get_object(&p, None).await?;
+					let rec =
+						open_root_at(keyring, self.drive, self.incarnation, &p, &bytes, version)
+							.map_err(|_| DeviceError::RootNeedsRepair)?;
+					self.note_root(p, rec.clone());
+					(at + 1, p, rec)
+				}
+			};
+			let view = self.refresh_with(keyring).await?;
+			let chain = self.chain(&view.held);
+			if !valid(&chain, &view.fork, &parent) {
+				return Err(DeviceError::RootNeedsRepair);
+			}
 			// A root a removal pinned at or above the parent must be the parent
-			// or one the repair skips. One off this chain, such as the pinned
-			// root the removed device swapped out, holds honest content the
-			// repair could not keep, so it stops instead.
+			// or one the repair skips. One off this chain holds honest content
+			// the repair could not keep, so it stops instead.
 			let off_chain = view.held.lists().any(|(n, l)| {
 				chain.is_valid(n)
 					&& l.list.root_basis.as_ref().is_some_and(|b| {
 						b.version >= base.version
-							&& !walked[..=at].iter().any(|(w, _)| *w == b.hash)
+							&& b.hash != parent && !walked[..skip].iter().any(|(w, _)| *w == b.hash)
 					})
 			});
 			drop(chain);
@@ -152,14 +203,21 @@ impl Devices {
 			let mut rebased = Vec::new();
 			let mut excluded = Vec::new();
 			// Oldest first, so a later change lands over an earlier one.
-			for i in (0..at).rev() {
+			for i in (0..skip).rev() {
 				let (_, skipped) = &walked[i];
-				let (_, below) = &walked[i + 1];
+				let below = if i + 1 == skip {
+					&base
+				} else {
+					&walked[i + 1].1
+				};
 				let author = skipped.author_device_id.clone();
 				let listed = list
 					.device(&author)
 					.is_some_and(|e| root_signed_by(skipped, &e.signing_public_key));
-				if listed {
+				// The swapped root replaced the pinned one rather than changing
+				// it, so none of its content is the author's change to keep.
+				let swapped = pinned.is_some() && i == at;
+				if listed && !swapped {
 					reapply(&mut tree, &nodes, below.root, skipped.root).await?;
 					rebased.push((skipped.version, author));
 				} else {
