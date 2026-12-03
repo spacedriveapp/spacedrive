@@ -594,3 +594,53 @@ async fn ranges_past_the_end_are_errors_not_panics() {
 	assert!(bucket.get("abc", Some(3..4)).await.is_err());
 	assert_eq!(bucket.get("abc", Some(1..9)).await.unwrap(), "bc");
 }
+
+#[tokio::test]
+async fn the_epoch_fields_change_nothing_on_a_bucket() {
+	let plain_bucket = Arc::new(MemBucket::new());
+	let fielded_bucket = Arc::new(MemBucket::new());
+	let plain = BucketStore::new(plain_bucket.clone(), PREFIX);
+	let fielded = BucketStore::new(fielded_bucket.clone(), PREFIX);
+	let refs = vec![name_of(b"a"), name_of(b"b")];
+	let mut tags = Vec::new();
+	for (store, ctx) in [
+		(&plain, CommitContext::default()),
+		(
+			&fielded,
+			CommitContext {
+				expected_epoch: 7,
+				authority_epoch: Some(8),
+				refs,
+			},
+		),
+	] {
+		let CommitOutcome::Committed { tag } = store
+			.commit_head(Head::Root, Bytes::from_static(b"root"), None, ctx.clone())
+			.await
+			.unwrap()
+		else {
+			panic!("first commit on an empty store");
+		};
+		let read = store.read_head(Head::Root).await.unwrap().unwrap();
+		assert_eq!(read.bytes, Bytes::from_static(b"root"));
+		assert_eq!(read.tag, tag);
+		let stale = store
+			.commit_head(
+				Head::Root,
+				Bytes::from_static(b"other"),
+				Some(HeadTag("\"nope\"".into())),
+				ctx,
+			)
+			.await
+			.unwrap();
+		assert!(matches!(stale, CommitOutcome::Stale { current: Some(_) }));
+		tags.push(tag);
+	}
+	let version = |tag: &HeadTag| tag.0.rsplit('-').next().map(str::to_string);
+	assert_eq!(
+		version(&tags[0]),
+		version(&tags[1]),
+		"the fields do not move the version counter"
+	);
+	assert_eq!(plain_bucket.keys(), fielded_bucket.keys());
+}

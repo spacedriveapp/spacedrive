@@ -1466,6 +1466,22 @@ fn drive_route(
 			if c.base_version == Some(u32::MAX) {
 				return err(422, "version_overflow");
 			}
+			if !head_refs_valid(&c.refs) {
+				return err(422, "validation_failed");
+			}
+			let epochs = match (which, c.expected_epoch, c.authority_epoch) {
+				("root", Some(expected), Some(authority)) => {
+					if authority != expected && authority != expected.saturating_add(1) {
+						return err(422, "validation_failed");
+					}
+					if c.base_version.is_none() && authority != expected {
+						return err(422, "validation_failed");
+					}
+					Some((expected, authority))
+				}
+				("device-list", None, None) => None,
+				_ => return err(422, "validation_failed"),
+			};
 			if c.version != c.base_version.map_or(1, |b| b + 1) {
 				return err(422, "version_not_base_plus_one");
 			}
@@ -1482,11 +1498,21 @@ fn drive_route(
 			if prior != c.prior_hash {
 				return err(422, "prior_hash_mismatch");
 			}
+			if let (Some((expected, _)), Some(_)) = (epochs, c.base_version) {
+				if u64::from(expected) != drive.authority_epoch {
+					let mut extra = Map::new();
+					extra.insert("current_epoch".into(), json!(drive.authority_epoch));
+					return err_with(409, "authority_epoch_conflict", extra);
+				}
+			}
 			let Ok(record) = b64::decode(&c.record) else {
 				return err(422, "validation_failed");
 			};
 			let name = name_of(&record).to_string();
 			drive.copies.insert(name, (record.clone(), c.version));
+			if let Some((_, authority)) = epochs {
+				drive.authority_epoch = u64::from(authority);
+			}
 			drive.heads.insert(
 				which,
 				Head {
@@ -1592,6 +1618,14 @@ fn drive_route(
 		m.drives.insert(drive.id.clone(), drive);
 	}
 	resp
+}
+
+/// A head's declared references are object names with no repeats, within
+/// the server's limit of 32,768.
+fn head_refs_valid(refs: &[String]) -> bool {
+	refs.len() <= 32_768
+		&& refs.iter().all(|r| ObjectName::parse(r).is_ok())
+		&& refs.iter().collect::<BTreeSet<_>>().len() == refs.len()
 }
 
 fn head_key(which: &str) -> &'static str {

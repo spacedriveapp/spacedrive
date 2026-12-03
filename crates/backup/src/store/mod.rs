@@ -158,11 +158,31 @@ pub enum Head {
 /// Facts a commit carries beside the record itself.
 ///
 /// Spacedrive Cloud compares `expected_epoch` with the epoch it stores so it
-/// can refuse a stale writer early. A plain bucket ignores it, since readers
-/// reject such roots anyway.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+/// can refuse a stale writer early, stores `authority_epoch` as the drive's
+/// new epoch, and keeps the objects a head names in `refs` alive. A plain
+/// bucket ignores all three, since readers reject such roots anyway.
+///
+/// The default is a commit that keeps the epoch it was built on and declares
+/// no references, which is what every caller did before the two fields
+/// existed.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct CommitContext {
 	pub expected_epoch: u64,
+	/// The epoch the commit stores. `None` keeps `expected_epoch`. A writer
+	/// taking authority sets `expected_epoch + 1`; Cloud refuses any other
+	/// value. Only root commits carry it.
+	pub authority_epoch: Option<u64>,
+	/// Objects the committed record references, in the order they are
+	/// declared. For a root head these are its directory node, the root it
+	/// builds on and the device list it cites.
+	pub refs: Vec<ObjectName>,
+}
+
+impl CommitContext {
+	/// The epoch the commit stores.
+	pub fn stored_epoch(&self) -> u64 {
+		self.authority_epoch.unwrap_or(self.expected_epoch)
+	}
 }
 
 /// The step of [`BackupStore::probe`] that refused a store.
