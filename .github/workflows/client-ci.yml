@@ -68,7 +68,7 @@ env:
   RUST_BACKTRACE: short
   RUSTUP_MAX_RETRIES: 10
   SCCACHE_CACHE_SIZE: 4G
-  SAVE_CACHE: ${{ (github.ref == 'refs/heads/main' || github.head_ref == 'client-prep/client-ci-followup') && 'true' || 'false' }}
+  SAVE_CACHE: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
 
 jobs:
   # Path filters do not apply to merge_group, so a queued merge decides here
