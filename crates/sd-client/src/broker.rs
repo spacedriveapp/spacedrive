@@ -36,9 +36,10 @@ use serde::de::DeserializeOwned;
 
 use sd_core_types::{DaemonRequest, DaemonResponse, EventFilter};
 
-/// Events travel the shared ring as JSON; each handle decodes them into the
-/// type its caller asked for.
-type Event = serde_json::Value;
+/// Events travel the shared ring as the daemon's raw JSON text; each handle
+/// decodes them straight into the type its caller asked for, so nothing is
+/// lost to an intermediate `Value`.
+type Event = Box<serde_json::value::RawValue>;
 
 /// Tuning knobs for [`SubscriptionBroker`].
 #[derive(Debug, Clone)]
@@ -277,7 +278,7 @@ impl<E: DeserializeOwned> BrokerSubscription<E> {
 }
 
 fn decode<E: DeserializeOwned>(event: Event) -> Option<E> {
-	match serde_json::from_value(event) {
+	match serde_json::from_str(event.get()) {
 		Ok(event) => Some(event),
 		Err(error) => {
 			tracing::debug!(%error, "skipping an event this client cannot decode");

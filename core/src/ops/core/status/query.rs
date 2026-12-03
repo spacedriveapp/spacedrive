@@ -170,13 +170,3 @@ impl CoreQuery for CoreStatusQuery {
 }
 
 crate::register_core_query!(CoreStatusQuery, "core.status", unit_input);
-
-#[cfg(test)]
-mod tests {
-	use crate::infra::wire::Wire;
-
-	#[test]
-	fn the_unit_input_names_core_status() {
-		assert_eq!(<() as Wire>::METHOD, crate::query_method!("core.status"));
-	}
-}

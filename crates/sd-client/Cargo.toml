@@ -7,7 +7,7 @@ edition = "2021"
 anyhow     = "1"
 sd-core-types = { path = "../sd-core-types" }
 serde      = "1"
-serde_json = "1"
+serde_json = { version = "1", features = ["raw_value"] }
 tokio      = { version = "1", features = ["fs", "io-util", "macros", "net", "rt", "sync", "time"] }
 tracing    = "0.1"
 uuid       = { version = "1", features = ["serde", "v4"] }
