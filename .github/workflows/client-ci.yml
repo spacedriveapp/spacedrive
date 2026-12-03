@@ -1,13 +1,15 @@
 # Fast lane for the gpui client (apps/native). It builds only sd-native and
 # what it links, so a client PR gets its answer without waiting on the full
-# workspace jobs in ci.yml.
+# workspace jobs in ci.yml. It also replaces the old native-macos job, so its
+# paths include everything sd-native links (core/** and crates/**).
 #
-# rust-cache drops workspace crates from target/, which would rebuild sd-core
-# on every run. sccache keys on file contents, so a fresh checkout still hits.
-# Its GitHub Actions backend stores one cache entry per object and loses most
-# writes to the service's rate limit (a cold run showed over 1000 write
-# errors), so each job keeps sccache on local disk and saves that directory as
-# a single actions/cache entry instead. Only main saves it; pull requests
+# Two caches work together. rust-cache restores third-party output, including
+# the proc-macros and build scripts that sccache cannot cache. rust-cache drops
+# workspace crates from target/, so sccache, which keys on file contents,
+# covers those: a fresh checkout of unchanged sd-core still hits. sccache's
+# GitHub Actions backend stores one entry per object and loses most writes to
+# the service's rate limit, so it stays on local disk and is saved as one
+# actions/cache entry per job. Only main saves either cache; pull requests
 # restore what main saved, so a PR cannot evict it.
 
 name: Client CI
@@ -18,9 +20,8 @@ on:
       - main
     paths:
       - "apps/native/**"
-      - "crates/sd-client/**"
-      - "crates/pvcache/**"
-      - "crates/bake/**"
+      - "core/**"
+      - "crates/**"
       - "rust-toolchain.toml"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -28,9 +29,8 @@ on:
   pull_request:
     paths:
       - "apps/native/**"
-      - "crates/sd-client/**"
-      - "crates/pvcache/**"
-      - "crates/bake/**"
+      - "core/**"
+      - "crates/**"
       - "rust-toolchain.toml"
       - "Cargo.toml"
       - "Cargo.lock"
@@ -85,8 +85,8 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: client-ci-${{ github.job }}
-          # The runner image carries a moving "stable" toolchain that the default key hashes; rust-toolchain.toml already pins the one this lane builds with.
+          # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash.
+          shared-key: client-ci-${{ github.job }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           save-if: ${{ env.SAVE_CACHE == 'true' }}
 
@@ -132,8 +132,8 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: client-ci-${{ github.job }}
-          # The runner image carries a moving "stable" toolchain that the default key hashes; rust-toolchain.toml already pins the one this lane builds with.
+          # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash.
+          shared-key: client-ci-${{ github.job }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           save-if: ${{ env.SAVE_CACHE == 'true' }}
 
@@ -191,8 +191,8 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: client-ci-${{ github.job }}
-          # The runner image carries a moving "stable" toolchain that the default key hashes; rust-toolchain.toml already pins the one this lane builds with.
+          # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash.
+          shared-key: client-ci-${{ github.job }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           save-if: ${{ env.SAVE_CACHE == 'true' }}
 
