@@ -67,10 +67,20 @@ fn native_physical(path: &str) -> native::SdPath {
 	}
 }
 
-/// Every form a path takes, as the daemon writes them.
+/// Every form a path takes, as the daemon writes them. A variant added to
+/// core stops this match compiling, so it cannot go untested here.
 fn every_path() -> Vec<SdPath> {
+	fn covered(path: &SdPath) {
+		match path {
+			SdPath::Physical { .. }
+			| SdPath::Cloud { .. }
+			| SdPath::Content { .. }
+			| SdPath::Sidecar { .. } => {}
+		}
+	}
+
 	let content_id = Uuid::new_v4();
-	vec![
+	let paths = vec![
 		physical("/photos/a.jpg"),
 		SdPath::Cloud {
 			service: CloudServiceType::S3,
@@ -84,7 +94,9 @@ fn every_path() -> Vec<SdPath> {
 			variant: SidecarVariant::new("grid@2x"),
 			format: SidecarFormat::Webp,
 		},
-	]
+	];
+	paths.iter().for_each(covered);
+	paths
 }
 
 fn tag(name: &str) -> Tag {
@@ -156,11 +168,15 @@ fn constants_match() {
 	);
 }
 
+/// Both resolve the data directory under a throwaway home, since core's
+/// helper creates the directory it names.
 #[test]
 fn data_dirs_match() {
+	let home = tempfile::tempdir().expect("temp home");
+	std::env::set_var("HOME", home.path());
 	assert_eq!(
 		native::default_data_dir(),
-		sd_core::config::default_data_dir().ok()
+		Some(sd_core::config::default_data_dir().expect("core resolves a data dir"))
 	);
 	let base = PathBuf::from("/data/spacedrive");
 	for instance in [None, Some("smbtest")] {

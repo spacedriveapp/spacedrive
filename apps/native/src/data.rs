@@ -44,6 +44,12 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use sd_client::{
+	daemon_socket_addr, is_daemon_running, BrokerSubscription, CoreClient, Event, EventFilter,
+	SubscriptionBroker,
+};
+
+use crate::source::{Completion, Entry, Feed, VisibleRange};
 use crate::wire::{
 	self, ApplyTagsInput, CoreStatus, CoreStatusQuery, File, FileByIdQuery, FileSearchInput,
 	LocalPathInput, LocalPathOutput, MediaCursor, MediaSearchInput, MediaSearchOutput,
@@ -51,12 +57,6 @@ use crate::wire::{
 	SearchScope, SearchTagsInput, SearchTagsOutput, Tag, TagTargets, ThumbRequestInput,
 	ThumbRequestOutput, Thumbnail, UnapplyTagsInput, DEFAULT_GROUP,
 };
-use sd_client::{
-	daemon_socket_addr, is_daemon_running, BrokerSubscription, CoreClient, Event, EventFilter,
-	SubscriptionBroker,
-};
-
-use crate::source::{Completion, Entry, Feed, VisibleRange};
 
 /// How often the plane pings the daemon for liveness.
 const PING_INTERVAL: Duration = Duration::from_secs(3);
