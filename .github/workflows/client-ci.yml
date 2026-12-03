@@ -31,6 +31,10 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
+      - ".rustfmt.toml"
+      - ".clippy.toml"
+      - ".cargo/**"
+      - ".github/actions/setup-rust/**"
       - ".github/workflows/client-ci.yml"
   pull_request:
     paths:
@@ -45,6 +49,10 @@ on:
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
+      - ".rustfmt.toml"
+      - ".clippy.toml"
+      - ".cargo/**"
+      - ".github/actions/setup-rust/**"
       - ".github/workflows/client-ci.yml"
   merge_group:
 
@@ -100,6 +108,10 @@ jobs:
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
+              - '.rustfmt.toml'
+              - '.clippy.toml'
+              - '.cargo/**'
+              - '.github/actions/setup-rust/**'
               - '.github/workflows/client-ci.yml'
 
   fmt:
