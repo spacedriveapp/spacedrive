@@ -84,6 +84,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: core-tests-${{ matrix.suite.name }}
 
       # The runner's preinstalled libunwind blocks libgstreamer1.0-dev, which
@@ -170,6 +171,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: core-tests-backup-s3
 
       - name: Install system dependencies
@@ -225,6 +227,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: core-tests-zfs
 
       # The hosted runner's preinstalled libunwind blocks the gstreamer dev
@@ -320,6 +323,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: core-tests-macos-nfs
           cache-on-failure: "true"
 
@@ -364,6 +368,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: core-tests-windows
           # A red run still saves its build so the fix's run starts warm;
           # delete the key after a cancelled run (it saves a near-empty cache
