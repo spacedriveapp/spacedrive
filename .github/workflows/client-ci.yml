@@ -22,6 +22,8 @@ on:
       - "crates/pvcache/**"
       - "crates/bake/**"
       - "rust-toolchain.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/client-ci.yml"
   pull_request:
     paths:
@@ -30,6 +32,8 @@ on:
       - "crates/pvcache/**"
       - "crates/bake/**"
       - "rust-toolchain.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
       - ".github/workflows/client-ci.yml"
 
 concurrency:
@@ -89,12 +93,8 @@ jobs:
       - name: Restore build cache
         uses: actions/cache/restore@v4
         with:
-          path: |
-            ~/.sccache
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
-            ~/.cargo/git/db
-          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
+          path: ~/.sccache
+          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: client-ci-${{ runner.os }}-${{ github.job }}-
 
       - name: Run Clippy
@@ -104,12 +104,8 @@ jobs:
         if: ${{ always() && env.SAVE_CACHE == 'true' }}
         uses: actions/cache/save@v4
         with:
-          path: |
-            ~/.sccache
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
-            ~/.cargo/git/db
-          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
+          path: ~/.sccache
+          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   test:
     name: Test (macos)
@@ -136,12 +132,8 @@ jobs:
       - name: Restore build cache
         uses: actions/cache/restore@v4
         with:
-          path: |
-            ~/.sccache
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
-            ~/.cargo/git/db
-          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
+          path: ~/.sccache
+          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: client-ci-${{ runner.os }}-${{ github.job }}-
 
       - name: Run tests
@@ -151,12 +143,8 @@ jobs:
         if: ${{ always() && env.SAVE_CACHE == 'true' }}
         uses: actions/cache/save@v4
         with:
-          path: |
-            ~/.sccache
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
-            ~/.cargo/git/db
-          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
+          path: ~/.sccache
+          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   # Linux is compile-only: it proves the crate still builds where gpui's
   # X11 and Wayland backends are used, and nothing here runs a window.
@@ -195,12 +183,8 @@ jobs:
       - name: Restore build cache
         uses: actions/cache/restore@v4
         with:
-          path: |
-            ~/.sccache
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
-            ~/.cargo/git/db
-          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
+          path: ~/.sccache
+          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: client-ci-${{ runner.os }}-${{ github.job }}-
 
       - name: Check sd-native
@@ -210,9 +194,5 @@ jobs:
         if: ${{ always() && env.SAVE_CACHE == 'true' }}
         uses: actions/cache/save@v4
         with:
-          path: |
-            ~/.sccache
-            ~/.cargo/registry/cache
-            ~/.cargo/registry/index
-            ~/.cargo/git/db
-          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}
+          path: ~/.sccache
+          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
