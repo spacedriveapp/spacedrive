@@ -82,6 +82,13 @@ jobs:
         with:
           restore-cache: "false"
 
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: client-ci-${{ github.job }}
+          save-if: ${{ env.SAVE_CACHE == 'true' }}
+          cache-on-failure: "true"
+
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
 
@@ -120,6 +127,13 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           restore-cache: "false"
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: client-ci-${{ github.job }}
+          save-if: ${{ env.SAVE_CACHE == 'true' }}
+          cache-on-failure: "true"
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -171,6 +185,13 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           restore-cache: "false"
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: client-ci-${{ github.job }}
+          save-if: ${{ env.SAVE_CACHE == 'true' }}
+          cache-on-failure: "true"
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
