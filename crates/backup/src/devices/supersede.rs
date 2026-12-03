@@ -45,6 +45,7 @@ use super::{DeviceError, Result};
 use crate::commit::{commit_root, find_root_version, open_root_at, prior_position};
 use crate::drive::{now, HEAD_SEARCH_CAP};
 use crate::keys::DeviceKeys;
+use crate::lease::Lease;
 use crate::store::{CommitContext, CommitOutcome, Head, StoreError};
 use crate::upload::tree::{Nodes, Tree};
 
@@ -88,6 +89,24 @@ impl Devices {
 		&self,
 		keyring: &Keyring,
 		keys: &DeviceKeys,
+	) -> Result<Option<RootRepair>> {
+		let lease = self.write_lease().await?;
+		let result = self.repair_root_under(keyring, keys, lease.as_ref()).await;
+		if let Some(lease) = lease {
+			lease.release().await;
+		}
+		result
+	}
+
+	/// The repair itself, run under `lease`. Its root reuses the last valid
+	/// root's tree and objects of the skipped roots, none of which the head
+	/// it commits on reaches for certain, so each is checked after the
+	/// fence.
+	pub(super) async fn repair_root_under(
+		&self,
+		keyring: &Keyring,
+		keys: &DeviceKeys,
+		lease: Option<&Lease>,
 	) -> Result<Option<RootRepair>> {
 		for _ in 0..COMMIT_ATTEMPTS {
 			let Some(head) = self.store.read_head(Head::Root).await? else {
@@ -202,6 +221,7 @@ impl Devices {
 			let mut tree = Tree::new(base.root);
 			let mut rebased = Vec::new();
 			let mut excluded = Vec::new();
+			let mut reused = vec![base.root];
 			// Oldest first, so a later change lands over an earlier one.
 			for i in (0..skip).rev() {
 				let (_, skipped) = &walked[i];
@@ -218,7 +238,7 @@ impl Devices {
 				// it, so none of its content is the author's change to keep.
 				let swapped = pinned.is_some() && i == at;
 				if listed && !swapped {
-					reapply(&mut tree, &nodes, below.root, skipped.root).await?;
+					reapply(&mut tree, &nodes, below.root, skipped.root, &mut reused).await?;
 					rebased.push((skipped.version, author));
 				} else {
 					excluded.push((skipped.version, author));
@@ -229,6 +249,18 @@ impl Devices {
 			} else {
 				tree.write(&nodes, epoch).await?.0
 			};
+			// A collector deletes parents before children, so a present
+			// directory or manifest stands for everything below it.
+			let present = self.store.have_objects(&reused).await?;
+			let missing = present.iter().filter(|p| !**p).count();
+			if missing > 0 {
+				return Err(DeviceError::ReusedObjectsMissing(missing));
+			}
+			if let Some(lease) = lease {
+				if !lease.refence_if_lapsed().await? {
+					continue;
+				}
+			}
 
 			let repair = RootRecord {
 				format: sd_backup_format::SPEC_VERSION,
@@ -408,6 +440,7 @@ async fn reapply(
 	nodes: &Nodes<'_>,
 	before: ObjectName,
 	after: ObjectName,
+	reused: &mut Vec<ObjectName>,
 ) -> Result<()> {
 	if before == after {
 		return Ok(());
@@ -433,6 +466,13 @@ async fn reapply(
 			}
 			Node::Leaf(entry) => {
 				if old.get(path) != Some(node) {
+					match entry {
+						DirEntry::File { file_manifest, .. } => reused.push(*file_manifest),
+						DirEntry::Tombstone {
+							last_file_manifest, ..
+						} => reused.push(*last_file_manifest),
+						_ => {}
+					}
 					tree.set(nodes, path, entry.clone()).await?;
 				}
 			}

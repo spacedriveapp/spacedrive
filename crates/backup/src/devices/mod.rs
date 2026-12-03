@@ -133,6 +133,9 @@ pub enum DeviceError {
 	#[error("the root head is at version {head}, below the root a verified removal pinned at version {basis}; the head was rolled back")]
 	HeadBelowRemovalBasis { head: u32, basis: u32 },
 
+	#[error("{0} objects the repair root would reuse are gone from the store")]
+	ReusedObjectsMissing(usize),
+
 	#[error("removing a device on a hosted backend needs its registration revoked first, which the hosted provider does")]
 	HostedRevocation,
 

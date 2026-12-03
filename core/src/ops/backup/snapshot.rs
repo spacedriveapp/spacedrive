@@ -21,13 +21,19 @@
 //!
 //! Objects put and not yet named by a committed head are held in memory.
 //! After a restart the scheduler captures again, which uploads them again.
+//!
+//! A head commit holds a write lease from before it reads the drive until
+//! its root commits, because its root reuses the head's tree and objects
+//! uploaded before the lease. Held uploads are checked against the store
+//! after the fence; one a collector already removed is dropped and
+//! reported missing, so the scheduler puts it again.
 
 use std::{
 	collections::HashMap,
 	io::Cursor,
 	sync::{
 		atomic::{AtomicU32, Ordering},
-		Mutex,
+		Arc, Mutex,
 	},
 };
 
@@ -39,7 +45,8 @@ use sd_backup::{
 	commit::commit_root,
 	drive::{now, Drive, ListCheckpoint, VerifiedHead},
 	error::BackupError,
-	store::{CommitContext, CommitOutcome},
+	lease::{Lease, LeaseTiming},
+	store::{memory::SystemClock, CommitContext, CommitOutcome},
 	upload::{
 		next_root,
 		pipeline::{read_file, upload_bytes, Counters},
@@ -87,6 +94,7 @@ fn store_error(e: BackupError) -> StoreError {
 			StoreError::KeyUnavailable(e.to_string())
 		}
 		BackupError::Store(e) => StoreError::Unreachable(e.to_string()),
+		BackupError::CollectorRunning => StoreError::Unreachable(e.to_string()),
 		other => StoreError::Io(other.to_string()),
 	}
 }
@@ -106,6 +114,7 @@ pub struct DriveSnapshotStore {
 	/// head must descend from it.
 	checkpoint: Mutex<Option<ListCheckpoint>>,
 	commits: tokio::sync::Mutex<()>,
+	lease_timing: LeaseTiming,
 }
 
 impl DriveSnapshotStore {
@@ -116,7 +125,14 @@ impl DriveSnapshotStore {
 			seen: AtomicU32::new(1),
 			checkpoint: Mutex::new(None),
 			commits: tokio::sync::Mutex::new(()),
+			lease_timing: LeaseTiming::default(),
 		}
+	}
+
+	/// Sets how a head commit's write lease waits for a collector.
+	pub fn with_lease_timing(mut self, timing: LeaseTiming) -> Self {
+		self.lease_timing = timing;
+		self
 	}
 
 	async fn keyring(&self) -> Result<Keyring, StoreError> {
@@ -333,6 +349,35 @@ impl SnapshotStore for DriveSnapshotStore {
 		new: NewHead,
 	) -> Result<HeadRef, StoreError> {
 		let _turn = self.commits.lock().await;
+		let lease = Lease::write_fenced(
+			self.drive.store.clone(),
+			self.lease_timing,
+			Arc::new(SystemClock),
+		)
+		.await
+		.map_err(store_error)?;
+		let result = self
+			.commit_head_under(entry, expect, new, lease.as_ref())
+			.await;
+		if let Some(lease) = lease {
+			lease.release().await;
+		}
+		result
+	}
+
+	async fn barrier(&self) -> Result<(), StoreError> {
+		Ok(())
+	}
+}
+
+impl DriveSnapshotStore {
+	async fn commit_head_under(
+		&self,
+		entry: EntryKey,
+		expect: HeadExpect,
+		new: NewHead,
+		lease: Option<&Lease>,
+	) -> Result<HeadRef, StoreError> {
 		let keyring = self.keyring().await?;
 		let device_keys = self.drive.device_keys().await.map_err(store_error)?;
 		let (epoch, _) = keyring
@@ -381,7 +426,7 @@ impl SnapshotStore for DriveSnapshotStore {
 			for id in new.references.iter().chain(std::iter::once(&new.record)) {
 				let path = object_path(entry, id);
 				if let Some(file) = self.pending(entry, id) {
-					adds.push((path, file));
+					adds.push((*id, path, file));
 				} else if !matches!(
 					tree.get(&nodes, &path).await.map_err(store_error)?,
 					Some(DirEntry::File { .. })
@@ -389,10 +434,41 @@ impl SnapshotStore for DriveSnapshotStore {
 					absent.push(*id);
 				}
 			}
+			// A held upload may predate the lease, so only a check after the
+			// fence shows a collector has not removed it.
+			let held: Vec<ObjectName> = adds
+				.iter()
+				.filter_map(|(_, _, file)| match file {
+					DirEntry::File { file_manifest, .. } => Some(*file_manifest),
+					_ => None,
+				})
+				.collect();
+			let present = self
+				.drive
+				.store
+				.have_objects(&held)
+				.await
+				.map_err(|e| StoreError::Unreachable(e.to_string()))?;
+			let gone: Vec<ObjectName> = held
+				.iter()
+				.zip(present)
+				.filter(|(_, present)| !present)
+				.map(|(name, _)| *name)
+				.collect();
+			if !gone.is_empty() {
+				let mut pending = self.pending.lock().expect("pending objects");
+				for (id, _, file) in &adds {
+					if matches!(file, DirEntry::File { file_manifest, .. } if gone.contains(file_manifest))
+					{
+						pending.remove(&(entry, *id));
+						absent.push(*id);
+					}
+				}
+			}
 			if !absent.is_empty() {
 				return Err(StoreError::Missing(absent));
 			}
-			for (path, file) in &adds {
+			for (_, path, file) in &adds {
 				tree.set(&nodes, path, file.clone())
 					.await
 					.map_err(store_error)?;
@@ -401,6 +477,11 @@ impl SnapshotStore for DriveSnapshotStore {
 				.await
 				.map_err(store_error)?;
 			let (root_dir, _) = tree.write(&nodes, epoch).await.map_err(store_error)?;
+			if let Some(lease) = lease {
+				if !lease.refence_if_lapsed().await.map_err(store_error)? {
+					continue;
+				}
+			}
 			let record = next_root(&head, &self.drive, epoch, root_dir, now());
 			let (outcome, record, _): (CommitOutcome, _, ObjectName) = {
 				let (outcome, record, sealed) = commit_root(
@@ -438,25 +519,25 @@ impl SnapshotStore for DriveSnapshotStore {
 			"lost {MAX_COMMIT_ATTEMPTS} root races in a row"
 		)))
 	}
-
-	async fn barrier(&self) -> Result<(), StoreError> {
-		Ok(())
-	}
 }
 
 #[cfg(test)]
 mod tests {
 	use std::sync::Arc;
 
+	use std::time::Duration;
+
 	use sd_backup::{
 		drive::CreateOptions,
 		keys::MemKeyProvider,
 		store::{bucket::BucketStore, memory::MemBucket, BackupStore},
-		testing::RecordingBucket,
+		testing::{Op, RecordingBucket},
 	};
 	use sd_backup_format::ids::{DeviceId, Incarnation};
+	use uuid::Uuid;
 
 	use super::*;
+	use crate::ops::worktree_snapshot::store::BytesSource;
 	use crate::ops::worktree_snapshot::store_conformance;
 
 	const SPACE: [u8; 16] = [
@@ -498,5 +579,143 @@ mod tests {
 				.collect()
 		})
 		.await;
+	}
+
+	fn fast_leases() -> LeaseTiming {
+		LeaseTiming::default().with_wait(Duration::from_millis(300), Duration::from_millis(50))
+	}
+
+	async fn put_bytes(store: &DriveSnapshotStore, entry: EntryKey, bytes: &[u8]) -> ObjectId {
+		let id = ObjectId::of(bytes);
+		store
+			.put(
+				entry,
+				id,
+				ObjectKind::FileContent,
+				&BytesSource(bytes.to_vec()),
+			)
+			.await
+			.unwrap();
+		id
+	}
+
+	fn first_head(record: ObjectId) -> NewHead {
+		NewHead {
+			record,
+			seq: 1,
+			epoch: 0,
+			holder: "studio".into(),
+			references: Vec::new(),
+		}
+	}
+
+	#[tokio::test]
+	async fn a_head_commit_holds_a_write_lease_around_its_root_commit() {
+		let bucket = Arc::new(RecordingBucket::new(MemBucket::new()));
+		let store = DriveSnapshotStore::new(drive_on(bucket.clone()).await);
+		let entry = EntryKey(Uuid::new_v4());
+		let record = put_bytes(&store, entry, b"record").await;
+		bucket.clear();
+		store
+			.commit_head(entry, HeadExpect::Absent, first_head(record))
+			.await
+			.unwrap();
+
+		let requests = bucket.requests();
+		let take = requests
+			.iter()
+			.position(|r| r.op == Op::Put && r.key.contains("/leases/write-"))
+			.expect("a write lease is taken");
+		let lease = requests[take].key.clone();
+		let read = requests
+			.iter()
+			.position(|r| r.op == Op::Get && r.key.ends_with("head/root"))
+			.expect("the root head is read");
+		let commit = requests
+			.iter()
+			.rposition(|r| r.op == Op::Put && r.key.ends_with("head/root"))
+			.expect("the root head is committed");
+		let release = requests
+			.iter()
+			.rposition(|r| r.op == Op::Delete && r.key == lease)
+			.expect("the lease is released");
+		assert!(
+			take < read,
+			"the lease comes before the first read of the head"
+		);
+		assert!(commit < release, "the lease is held until the root commits");
+	}
+
+	#[tokio::test]
+	async fn a_head_commit_waits_for_a_running_collector() {
+		let drive = drive_on(Arc::new(MemBucket::new())).await;
+		let backend = drive.store.clone();
+		let store = DriveSnapshotStore::new(drive).with_lease_timing(fast_leases());
+		let entry = EntryKey(Uuid::new_v4());
+		let record = put_bytes(&store, entry, b"record").await;
+
+		backend.put_lease("gc-running").await.unwrap();
+		assert!(matches!(
+			store
+				.commit_head(entry, HeadExpect::Absent, first_head(record))
+				.await,
+			Err(StoreError::Unreachable(_))
+		));
+		assert_eq!(store.read_head(entry).await.unwrap(), None);
+
+		backend.delete_lease("gc-running").await.unwrap();
+		store
+			.commit_head(entry, HeadExpect::Absent, first_head(record))
+			.await
+			.unwrap();
+		assert_eq!(
+			store.read_head(entry).await.unwrap().unwrap().record,
+			record
+		);
+	}
+
+	#[tokio::test]
+	async fn a_held_upload_a_collector_removed_is_put_again() {
+		let drive = drive_on(Arc::new(MemBucket::new())).await;
+		let backend = drive.store.clone();
+		let store = DriveSnapshotStore::new(drive);
+		let entry = EntryKey(Uuid::new_v4());
+		let record = put_bytes(&store, entry, b"record held across a collection").await;
+		let Some(DirEntry::File { file_manifest, .. }) = store.pending(entry, &record) else {
+			panic!("the put is held until a head names it");
+		};
+		backend.delete_object(&file_manifest).await.unwrap();
+
+		assert_eq!(
+			store
+				.commit_head(entry, HeadExpect::Absent, first_head(record))
+				.await,
+			Err(StoreError::Missing(vec![record]))
+		);
+		assert_eq!(store.read_head(entry).await.unwrap(), None);
+		assert!(store.pending(entry, &record).is_none());
+
+		let receipt = store
+			.put(
+				entry,
+				record,
+				ObjectKind::FileContent,
+				&BytesSource(b"record held across a collection".to_vec()),
+			)
+			.await
+			.unwrap();
+		assert!(receipt.stored, "the object is uploaded again");
+		store
+			.commit_head(entry, HeadExpect::Absent, first_head(record))
+			.await
+			.unwrap();
+		let mut read = Vec::new();
+		tokio::io::AsyncReadExt::read_to_end(
+			&mut store.get(entry, record).await.unwrap(),
+			&mut read,
+		)
+		.await
+		.unwrap();
+		assert_eq!(read, b"record held across a collection");
 	}
 }
