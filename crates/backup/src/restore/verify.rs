@@ -85,9 +85,10 @@ pub trait MembershipSource: Send + Sync {
 	) -> Result<(), ReadError>;
 
 	/// The root that the verified removals pin as their `root_basis` at
-	/// `version`, when they agree. A repair root whose `parent_version` is
-	/// pinned builds on that root, even when the head it supersedes swapped
-	/// it out.
+	/// `version`. A repair root whose `parent_version` is pinned builds on
+	/// that root, even when the head it supersedes swapped it out. Removals
+	/// that pin different roots there are an error, never `None`, so a
+	/// reader cannot fall back to the swapped root.
 	async fn pinned_root(
 		&self,
 		drive: &DriveId,
@@ -590,7 +591,15 @@ async fn link_to_checkpoint(
 		}
 		match held {
 			Some(cp) if parent.version == cp.version => {
-				return if name == cp.hash {
+				// A reader that verified the swapped root before it saw the
+				// removal follows the repair onto the pinned root.
+				let swapped = superseded
+					.iter()
+					.any(|(n, v)| *n == cp.hash && *v == cp.version);
+				if swapped {
+					warn!(drive = %cx.drive, version = cp.version.0, "a repair root superseded the root this device verified last");
+				}
+				return if name == cp.hash || swapped {
 					Ok(())
 				} else {
 					Err(ReadError::Rollback {

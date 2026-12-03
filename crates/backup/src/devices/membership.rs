@@ -231,6 +231,16 @@ impl MembershipSource for ChainMembership {
 			.await
 			.map_err(|e| invalid(e.to_string()))?;
 		let chain = devices.chain(&view.held);
-		Ok(chain::pinned_root(&chain, version))
+		match chain::pinned_root(&chain, version) {
+			chain::Pin::Absent => Ok(None),
+			chain::Pin::Root(name) => Ok(Some(name)),
+			chain::Pin::Conflict => Err(ReadError::invalid(
+				ObjectKind::Root,
+				format!(
+					"device removals pin different roots at version {}",
+					version.0
+				),
+			)),
+		}
 	}
 }

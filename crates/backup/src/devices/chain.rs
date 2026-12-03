@@ -1038,6 +1038,11 @@ pub fn root_accepted(chain: &Chain, fs: &ForkState, root: &ObjectName) -> Option
 		if r.supersedes != r.prior_root_hash {
 			return Some(false);
 		}
+		if r.parent_version
+			.is_some_and(|v| pinned_root(chain, v) == Pin::Conflict)
+		{
+			return Some(false);
+		}
 		// Where the parent sits is the history reader's to judge; this half
 		// only refuses a repair that builds on a root it refuses itself.
 		if let Some(p) = superseded_parent(chain, r) {
@@ -1109,8 +1114,10 @@ fn superseded_parent(chain: &Chain, r: &RootRecord) -> Option<ObjectName> {
 			return None;
 		}
 		if version == target {
-			if let Some(p) = pinned.filter(|p| *p != name) {
-				return h.roots.contains_key(&p).then_some(p);
+			match pinned {
+				Pin::Root(p) if p != name => return h.roots.contains_key(&p).then_some(p),
+				Pin::Conflict => return None,
+				_ => {}
 			}
 		}
 		if first && version == target {
@@ -1125,11 +1132,23 @@ fn superseded_parent(chain: &Chain, r: &RootRecord) -> Option<ObjectName> {
 	}
 }
 
+/// What the valid removals pin as their `root_basis` at one version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Pin {
+	/// No valid removal pins the version.
+	Absent,
+	/// Every removal pinning the version names this root.
+	Root(ObjectName),
+	/// Removals pin different roots at the version, so no root there is
+	/// safe to build on or to read as history.
+	Conflict,
+}
+
 /// The root that every valid removal pinning `version` as its `root_basis`
-/// names, when they agree. A repair whose parent sits at that version builds
-/// on this root. Removals that disagree leave no root to build on, so the
-/// repair stops rather than pick one.
-pub fn pinned_root(chain: &Chain, version: Version) -> Option<ObjectName> {
+/// names. A repair whose parent sits at that version builds on this root.
+/// Removals that disagree leave no root to build on, so a repair or a
+/// reader that meets [`Pin::Conflict`] stops rather than pick one.
+pub fn pinned_root(chain: &Chain, version: Version) -> Pin {
 	let mut pins = chain
 		.held
 		.lists()
@@ -1141,8 +1160,14 @@ pub fn pinned_root(chain: &Chain, version: Version) -> Option<ObjectName> {
 				.filter(|b| b.version == version)
 				.map(|b| b.hash)
 		});
-	let first = pins.next()?;
-	pins.all(|p| p == first).then_some(first)
+	let Some(first) = pins.next() else {
+		return Pin::Absent;
+	};
+	if pins.all(|p| p == first) {
+		Pin::Root(first)
+	} else {
+		Pin::Conflict
+	}
 }
 
 /// The highest `root_basis.version` of a valid removal, when it is above

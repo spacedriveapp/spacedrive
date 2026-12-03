@@ -2623,9 +2623,12 @@ async fn a_restore_refuses_a_listed_devices_head_on_a_refused_root() {
 /// root 2 and loses its citing root, and the studio, which still holds
 /// bucket credentials, replaces the root head with its own root 2 on root 1.
 /// The nas's root 2 is then on none of the head's prior links. `saw` is a
-/// reader checkpoint that verified the nas's root 2 before the swap.
+/// reader checkpoint that verified the nas's root 2 before the swap. With
+/// `same_tree` the studio re-signs the nas's tree unchanged, so both roots 2
+/// reach the same directory.
 async fn swap_the_removal_basis(
 	env: &mut Env,
+	same_tree: bool,
 ) -> (
 	ObjectName,
 	ObjectName,
@@ -2661,7 +2664,9 @@ async fn swap_the_removal_basis(
 	assert_eq!(head_name(env, Head::Root).await, r2);
 
 	let mut swap = honest.clone();
-	swap.root = tree_plus(env, honest.root, "kept.txt", &["studio.txt"]).await;
+	if !same_tree {
+		swap.root = tree_plus(env, honest.root, "kept.txt", &["studio.txt"]).await;
+	}
 	let s2 = root_by(env, "studio", swap).await;
 	assert_ne!(s2, r2);
 	(r2, s2, saw)
@@ -2677,7 +2682,7 @@ async fn a_repair_builds_on_the_pinned_root_the_removed_device_swapped_out() {
 	use sd_backup::restore::{DriveReader, RootSelector};
 
 	let mut env = Env::new();
-	let (r2, s2, saw) = swap_the_removal_basis(&mut env).await;
+	let (r2, s2, saw) = swap_the_removal_basis(&mut env, false).await;
 	let root = env.dir();
 	write(&root, "later.txt", b"after the swap");
 	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
@@ -2702,6 +2707,23 @@ async fn a_repair_builds_on_the_pinned_root_the_removed_device_swapped_out() {
 
 	let reader = reader_with(&env, RootSelector::Head, saw).await.unwrap();
 	assert_eq!(reader.root().version, Version(3));
+	for (hash, follows) in [(s2, true), (ObjectName::from_bytes([7; 32]), false)] {
+		use sd_backup::restore::{ChainCheckpoint, Checkpoint, MemCheckpoint};
+		let held = Arc::new(MemCheckpoint::default());
+		held.advance(
+			&DriveId::from_bytes(SPACE).unwrap(),
+			Checkpoint {
+				incarnation: Incarnation(1),
+				version: Version(2),
+				hash,
+				device_list_version: Version(2),
+			},
+		)
+		.await
+		.unwrap();
+		let read = reader_with(&env, RootSelector::Head, held).await;
+		assert_eq!(read.is_ok(), follows, "{:?}", read.err());
+	}
 	let older = fresh_reader(&env, RootSelector::Version(Version(2)))
 		.await
 		.unwrap();
@@ -2723,7 +2745,7 @@ async fn a_repair_builds_on_the_pinned_root_the_removed_device_swapped_out() {
 #[tokio::test]
 async fn a_repair_over_a_swapped_basis_keeps_a_listed_devices_root_above_it() {
 	let mut env = Env::new();
-	let (r2, s2, _) = swap_the_removal_basis(&mut env).await;
+	let (r2, s2, _) = swap_the_removal_basis(&mut env, false).await;
 	let swapped = head_root(&env).await;
 	let mut above = swapped.clone();
 	above.version = Version(3);
@@ -2798,6 +2820,63 @@ async fn revoke_and_repair_refuse_a_head_below_the_pinned_root() {
 			.map(|_| ())
 	));
 	assert!(below(laptop.repair_root().await.map(|_| ())));
+	// A new removal would sign the rolled-back head as its basis, so it is
+	// refused before the device list is written.
+	assert!(below(
+		laptop.revoke_device(&device("nas"), None).await.map(|_| ())
+	));
 	assert_eq!(env.bucket.puts_to("head/").len(), heads);
 	assert_eq!(head_name(&env, Head::Root).await, s2);
+}
+
+/// Collection keeps the pinned root a retained repair builds on, though it
+/// is on none of the repair's prior links, so history at its version still
+/// opens after older roots are collected.
+#[tokio::test]
+async fn collection_keeps_the_pinned_root_a_retained_repair_builds_on() {
+	use sd_backup::gc::{collect, GcOptions, RetentionPolicy};
+	use sd_backup::restore::{DriveReader, RootSelector};
+
+	let mut env = Env::new();
+	let (r2, s2, _) = swap_the_removal_basis(&mut env, true).await;
+	let swapped = head_root(&env).await;
+	let mut above = swapped.clone();
+	above.version = Version(3);
+	above.parent_version = Some(Version(2));
+	above.prior_root_hash = Some(s2);
+	above.root = tree_plus(&env, swapped.root, "kept.txt", &["nas.txt"]).await;
+	root_by(&env, "nas", above).await;
+	let out = devices_on(&env, env.store.clone(), "laptop")
+		.revoke_device(&device("studio"), None)
+		.await
+		.unwrap();
+	assert_eq!(out.repaired_root.expect("superseded").parent, r2);
+
+	env.clock
+		.advance(std::time::Duration::from_secs(2 * 86_400));
+	let options = GcOptions {
+		retain: RetentionPolicy {
+			keep_last: 2,
+			keep_days: 0,
+		},
+		seen: Version(4),
+		hint: Version(4),
+		..GcOptions::default()
+	};
+	collect(&env.drive("laptop"), &options, env.clock.clone())
+		.await
+		.unwrap();
+	let older = fresh_reader(&env, RootSelector::Version(Version(2)))
+		.await
+		.unwrap();
+	assert_eq!(older.root().name, r2);
+	let mut names: Vec<String> = older
+		.list("")
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|e| e.name)
+		.collect();
+	names.sort();
+	assert_eq!(names, vec!["kept.txt"]);
 }

@@ -33,7 +33,7 @@ use sd_backup_format::keys::Keyring;
 use sd_backup_format::model::{RootBasis, RootKind, RootRecord};
 use sd_backup_format::object::name_of;
 
-use super::chain::{pinned_above, replaces_removal_basis, root_accepted};
+use super::chain::{pinned_above, pinned_root, replaces_removal_basis, root_accepted, Pin};
 use super::registry::{Devices, ListView, COMMIT_ATTEMPTS};
 use super::supersede::RootRepair;
 use super::{DeviceError, Result};
@@ -118,6 +118,19 @@ impl Devices {
 					b
 				}
 			};
+			let chain = self.chain(&view.held);
+			if let Some(pinned) = pinned_above(&chain, basis.version) {
+				return Err(DeviceError::HeadBelowRemovalBasis {
+					head: basis.version.0,
+					basis: pinned.0,
+				});
+			}
+			if !matches!(pinned_root(&chain, basis.version), Pin::Absent)
+				&& pinned_root(&chain, basis.version) != Pin::Root(basis.hash)
+			{
+				return Err(DeviceError::NoRootBasis);
+			}
+			drop(chain);
 			let number = Self::next(parent.version)?;
 			let devices = parent
 				.devices

@@ -38,7 +38,7 @@ use sd_backup_format::object::name_of;
 
 use super::chain::{
 	pinned_above, pinned_root, replaces_removal_basis, root_accepted, root_signed_by, Chain,
-	ForkState,
+	ForkState, Pin,
 };
 use super::registry::{Devices, COMMIT_ATTEMPTS};
 use super::{DeviceError, Result};
@@ -133,11 +133,23 @@ impl Devices {
 				return Ok(None);
 			}
 			// A root at a pinned position under another hash is the swapped
-			// basis: the repair builds on the pinned root instead.
-			let found = walked.iter().enumerate().find_map(|(i, (n, r))| {
-				let pin = pinned_root(&chain, r.version).filter(|p| p != n);
-				(pin.is_some() || valid(&chain, &view.fork, n)).then_some((i, pin))
-			});
+			// basis: the repair builds on the pinned root instead. Removals
+			// that pin different roots leave nothing safe to build on.
+			let mut found = None;
+			for (i, (n, r)) in walked.iter().enumerate() {
+				match pinned_root(&chain, r.version) {
+					Pin::Conflict => break,
+					Pin::Root(p) if p != *n => {
+						found = Some((i, Some(p)));
+						break;
+					}
+					_ if valid(&chain, &view.fork, n) => {
+						found = Some((i, None));
+						break;
+					}
+					_ => {}
+				}
+			}
 			drop(chain);
 			let Some((at, pinned)) = found else {
 				return Err(DeviceError::RootNeedsRepair);

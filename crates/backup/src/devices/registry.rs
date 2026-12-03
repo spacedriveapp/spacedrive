@@ -502,12 +502,21 @@ impl Devices {
 		let version = record.version;
 		{
 			let mut st = self.state.lock().expect("device state");
-			st.held.insert_root(name, record);
+			st.held.insert_root(name, record.clone());
 			st.root_hint = st.root_hint.max(version);
 		}
+		self.hold_head_chain(keyring, name, &record).await?;
 		let view = self.refresh_with(keyring).await?;
 		let chain = self.chain(&view.held);
-		if root_accepted(&chain, &view.fork, &name) != Some(true) {
+		if let Some(basis) = super::chain::pinned_above(&chain, version) {
+			return Err(DeviceError::HeadBelowRemovalBasis {
+				head: version.0,
+				basis: basis.0,
+			});
+		}
+		if root_accepted(&chain, &view.fork, &name) != Some(true)
+			|| super::chain::replaces_removal_basis(&chain, &name, &record)
+		{
 			return Err(DeviceError::NoRootBasis);
 		}
 		Ok(RootBasis {
