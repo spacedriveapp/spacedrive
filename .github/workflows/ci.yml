@@ -296,6 +296,7 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
+      pull-requests: read
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -308,6 +309,8 @@ jobs:
           filters: |
             changes:
               - 'apps/native/**'
+              - 'core/**'
+              - 'crates/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - '.github/workflows/ci.yml'
