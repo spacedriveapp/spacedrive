@@ -36,9 +36,9 @@ pub async fn decorate_from_store(db: &sd_store::SourceDb, files: &mut [File]) {
 	}
 }
 
-/// Decorate files of one replica: the owner's tags as of the generation its
-/// database was delivered at, with this device's claims still awaiting the
-/// owner's ack on top.
+/// Decorate files of one replica: the owner's tags and content as of the
+/// generation its database was delivered at, with this device's tag claims
+/// still awaiting the owner's ack on top.
 pub async fn decorate_replica(
 	context: &Arc<CoreContext>,
 	library_id: Uuid,
@@ -47,6 +47,7 @@ pub async fn decorate_replica(
 ) {
 	if let Some(db) = peer::open_replica_db(context, share.device_id, share.info.id).await {
 		decorate_from_store(&db, files).await;
+		crate::ops::indexing::kinds::decorate_content_from_store(&db, files).await;
 		db.pool().close().await;
 	}
 	if let Some(library) = context.libraries().await.get_library(library_id).await {

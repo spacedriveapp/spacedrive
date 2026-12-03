@@ -520,16 +520,7 @@ impl DirectoryListingQuery {
 		let mut listing = self.finalize_listing(files);
 		crate::ops::tags::decorate::decorate_from_store(&db, &mut listing.files).await;
 		crate::ops::search::capture::decorate_store_files(&db, &mut listing.files).await;
-		let positions: Vec<usize> = (0..listing.files.len()).collect();
-		if let Err(error) = crate::ops::indexing::kinds::decorate_content_from_db(
-			&db,
-			&mut listing.files,
-			&positions,
-		)
-		.await
-		{
-			tracing::debug!(%error, "content unavailable for store-built files");
-		}
+		crate::ops::indexing::kinds::decorate_content_from_store(&db, &mut listing.files).await;
 		Some(listing)
 	}
 

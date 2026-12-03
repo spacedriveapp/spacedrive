@@ -103,6 +103,11 @@ impl FileSearchQuery {
 		// the inspector reads capture time and place off a search hit as it
 		// does off a listing.
 		crate::ops::search::capture::decorate_results(cache, &mut page.results).await;
+		let mut files: Vec<_> = page.results.iter().map(|hit| hit.file.clone()).collect();
+		crate::ops::indexing::kinds::decorate_content(cache, &mut files).await;
+		for (hit, file) in page.results.iter_mut().zip(files) {
+			hit.file = file;
+		}
 
 		let execution_time = start_time.elapsed().as_millis() as u64;
 
