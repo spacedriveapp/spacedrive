@@ -22,12 +22,16 @@
 //! Esc leaves it. Space shows the original under the cursor in
 //! [`quick_look`], and the preview follows the cursor while it is open.
 
+#[allow(dead_code)]
+mod assets;
 mod data;
 mod grid;
 mod quick_look;
 mod source;
 mod tag_mode;
 mod theme;
+#[allow(dead_code)]
+mod tokens;
 mod ui;
 
 use std::sync::Arc;
