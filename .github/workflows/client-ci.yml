@@ -1,8 +1,8 @@
 # Fast lane for the gpui client (apps/native). It builds only sd-native and
 # what it links, so a client PR gets its answer without waiting on the full
 # workspace jobs in ci.yml. It replaces the old native-macos job. Its paths are
-# the client crates and sd-core-types, which is all sd-native links in the
-# workspace.
+# every workspace crate sd-native links (cargo tree -p sd-native lists them) and
+# the root manifest and lockfile.
 #
 # Two caches work together. rust-cache restores third-party output, including
 # the proc-macros and build scripts that sccache cannot cache. rust-cache drops
@@ -25,6 +25,10 @@ on:
       - "crates/sd-core-types/**"
       - "crates/pvcache/**"
       - "crates/bake/**"
+      - "crates/images/**"
+      - "crates/media-metadata/**"
+      - "crates/utils/**"
+      - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".github/workflows/client-ci.yml"
@@ -35,6 +39,10 @@ on:
       - "crates/sd-core-types/**"
       - "crates/pvcache/**"
       - "crates/bake/**"
+      - "crates/images/**"
+      - "crates/media-metadata/**"
+      - "crates/utils/**"
+      - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".github/workflows/client-ci.yml"
@@ -55,7 +63,48 @@ env:
   SAVE_CACHE: ${{ (github.ref == 'refs/heads/main' || github.head_ref == 'client-prep/client-ci-followup') && 'true' || 'false' }}
 
 jobs:
+  # Path filters do not apply to merge_group, so a queued merge decides here
+  # whether the client lane has anything to check. Pull requests and pushes are
+  # already filtered by the paths above.
+  changes:
+    name: Client changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      client: ${{ github.event_name != 'merge_group' || steps.filter.outputs.client == 'true' }}
+    steps:
+      - uses: actions/checkout@v4
+        if: github.event_name == 'merge_group'
+        with:
+          fetch-depth: 0
+
+      - name: Filter changed files
+        id: filter
+        if: github.event_name == 'merge_group'
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+        with:
+          base: ${{ github.event.merge_group.base_sha }}
+          ref: ${{ github.event.merge_group.head_sha }}
+          filters: |
+            client:
+              - 'apps/native/**'
+              - 'crates/sd-client/**'
+              - 'crates/sd-core-types/**'
+              - 'crates/pvcache/**'
+              - 'crates/bake/**'
+              - 'crates/images/**'
+              - 'crates/media-metadata/**'
+              - 'crates/utils/**'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - '.github/workflows/client-ci.yml'
+
   fmt:
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
     name: Format
     runs-on: ubuntu-24.04
     timeout-minutes: 10
@@ -70,12 +119,14 @@ jobs:
           restore-cache: "false"
 
       - name: Check formatting
-        run: cargo fmt -p sd-native -p sd-client -p sd-core-types -p sd-pvcache -p sd-bake -- --check
+        run: cargo fmt -p sd-native -p sd-client -p sd-core-types -p sd-pvcache -p sd-bake -p sd-images -p sd-media-metadata -p sd-utils -- --check
 
   # Clippy and the tests share one job on purpose: hosted macOS runners are
   # scarce and each PR already queues several macOS jobs, so two jobs here
   # meant waiting for two slots. One job also shares one build cache.
   macos:
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
     name: macOS (clippy and tests)
     runs-on: macos-latest
     timeout-minutes: 120
@@ -128,6 +179,8 @@ jobs:
   # Linux is compile-only: it proves the crate still builds where gpui's
   # X11 and Wayland backends are used, and nothing here runs a window.
   build-linux:
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
     name: Build (linux, compile-only)
     runs-on: ubuntu-24.04
     timeout-minutes: 45
