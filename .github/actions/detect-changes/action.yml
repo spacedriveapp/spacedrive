@@ -1,0 +1,49 @@
+name: Detect core changes
+description: >-
+  Reports whether a pull request touches anything outside the client-only
+  paths. Fails open: any other event, and any error in the filter, reports
+  core=true so the full suite runs.
+
+outputs:
+  core:
+    description: "'false' only when a pull request changed client-only paths and nothing else"
+    value: ${{ steps.result.outputs.core }}
+
+runs:
+  using: composite
+  steps:
+    # Client-only means files nothing in the core product reads: the gpui
+    # client in apps/native and its workflow. crates/pvcache and crates/bake
+    # are listed on purpose although sd-core, sd-server and the Tauri app
+    # depend on them, so a signature change there reaches main without a core
+    # build; the push run on main is the backstop. crates/sd-client is not
+    # listed because sd-cli uses it. Cargo.lock is not listed because a
+    # lockfile change can move a dependency sd-core builds against.
+    - name: Filter changed files
+      id: filter
+      uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+      continue-on-error: true
+      with:
+        predicate-quantifier: every
+        filters: |
+          core:
+            - '**'
+            - '!apps/native/**'
+            - '!crates/pvcache/**'
+            - '!crates/bake/**'
+            - '!.github/workflows/client-ci.yml'
+
+    - name: Decide
+      id: result
+      shell: bash
+      env:
+        EVENT: ${{ github.event_name }}
+        OUTCOME: ${{ steps.filter.outcome }}
+        CORE: ${{ steps.filter.outputs.core }}
+      run: |
+        if [ "$EVENT" = pull_request ] && [ "$OUTCOME" = success ] && [ "$CORE" = false ]; then
+          echo "core=false" >> "$GITHUB_OUTPUT"
+        else
+          echo "core=true" >> "$GITHUB_OUTPUT"
+        fi
+        echo "event=$EVENT filter=$OUTCOME core_filter=$CORE"

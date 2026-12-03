@@ -21,6 +21,28 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Decides whether a pull request is client-only. Jobs gate on its output
+  # rather than the workflow using `paths:`, so a skipped job still reports
+  # and branch protection never waits on a check that was not created.
+  changes:
+    name: Detect core changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      core: ${{ steps.detect.outputs.core }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+
+      - name: Detect core changes
+        id: detect
+        uses: ./.github/actions/detect-changes
+
   test:
     strategy:
       fail-fast: false
@@ -44,7 +66,8 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.core == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
 
     steps:
       - name: Checkout repository
@@ -131,7 +154,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.core == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
 
     steps:
       - name: Checkout repository
@@ -185,7 +209,8 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.core == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
 
     steps:
       - name: Checkout repository
@@ -279,7 +304,8 @@ jobs:
     timeout-minutes: 60
     permissions:
       contents: read
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.core == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
 
     steps:
       - name: Checkout repository
@@ -315,7 +341,8 @@ jobs:
     timeout-minutes: 90
     permissions:
       contents: read
-    if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.core == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
     env:
       # PDBs for every test binary and their link time are most of a Windows
       # debug build; the tests do not need symbols.
@@ -355,3 +382,19 @@ jobs:
       - name: Run the backup format tests
         run: cargo test --locked -p sd-backup-format
 
+  # One check with a fixed name for branch protection to require: a matrix job
+  # skipped by `if` reports under its unexpanded template name, so the matrix
+  # check names cannot be required directly. Skipped jobs pass, failed ones fail.
+  core-tests:
+    name: Core Tests (required)
+    if: ${{ always() }}
+    needs: [test, backup-s3, zfs, macos-nfs, windows]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    steps:
+      - name: Fail when a gated job failed
+        env:
+          RESULTS: ${{ join(needs.*.result, ' ') }}
+        run: |
+          echo "$RESULTS"
+          case " $RESULTS " in *" failure "*|*" cancelled "*) exit 1 ;; esac
