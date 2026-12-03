@@ -1,0 +1,138 @@
+# Fast lane for the gpui client (apps/native). It builds only sd-native and
+# what it links, so a client PR gets its answer without waiting on the full
+# workspace jobs in ci.yml.
+#
+# Compiled output goes through sccache on the GitHub Actions cache backend.
+# rust-cache drops workspace crates from target/, which would rebuild sd-core
+# on every run, and sccache keys on file contents, so a fresh checkout still
+# hits. Only main writes the cache; pull requests read what main saved (and
+# their own branch's entries), so a PR cannot evict it.
+
+name: Client CI
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/native/**"
+      - "crates/sd-client/**"
+      - "crates/pvcache/**"
+      - "crates/bake/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/client-ci.yml"
+  pull_request:
+    paths:
+      - "apps/native/**"
+      - "crates/sd-client/**"
+      - "crates/pvcache/**"
+      - "crates/bake/**"
+      - "rust-toolchain.toml"
+      - ".github/workflows/client-ci.yml"
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  # A cancelled main run would stop before saving its cache.
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: short
+  RUSTUP_MAX_RETRIES: 10
+  RUSTC_WRAPPER: sccache
+  SCCACHE_GHA_ENABLED: "true"
+  SCCACHE_GHA_RW_MODE: ${{ (github.ref == 'refs/heads/main' || github.head_ref == 'client-prep/client-ci') && 'READ_WRITE' || 'READ_ONLY' }}
+
+jobs:
+  fmt:
+    name: Format
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    env:
+      RUSTC_WRAPPER: ""
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: "false"
+
+      - name: Check formatting
+        run: cargo fmt -p sd-native -p sd-client -p sd-pvcache -p sd-bake -- --check
+
+  clippy:
+    name: Clippy (macos)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: "false"
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Run Clippy
+        run: cargo clippy -p sd-native --all-targets --locked -- -D warnings
+
+  test:
+    name: Test (macos)
+    runs-on: macos-latest
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: "false"
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Run tests
+        run: cargo test -p sd-native --locked
+
+  # Linux is compile-only: it proves the crate still builds where gpui's
+  # X11 and Wayland backends are used, and nothing here runs a window.
+  build-linux:
+    name: Build (linux, compile-only)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install gpui system libraries
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential clang cmake pkg-config libssl-dev \
+            libasound2-dev libfontconfig-dev libglib2.0-dev \
+            libwayland-dev libx11-xcb-dev libxcb1-dev \
+            libxkbcommon-dev libxkbcommon-x11-dev \
+            libva-dev libvulkan-dev
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: "false"
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Check sd-native
+        run: cargo check -p sd-native --all-targets --locked
