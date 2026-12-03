@@ -9,7 +9,8 @@ path = "src/main.rs"
 
 [dependencies]
 anyhow         = { workspace = true }
-chrono         = { workspace = true }
+# Finds the daemon's data directory, as sd-core does.
+dirs           = "5.0"
 gpui           = { workspace = true }
 gpui-component = { workspace = true }
 gpui_platform  = { workspace = true }
@@ -17,9 +18,8 @@ gpui_platform  = { workspace = true }
 image          = { workspace = true }
 sd-bake        = { path = "../../crates/bake" }
 sd-client      = { path = "../../crates/sd-client" }
-# Op input/output types (the same structs the daemon registers on the wire).
-sd-core        = { path = "../../core" }
 sd-pvcache     = { path = "../../crates/pvcache" }
+serde          = { workspace = true, features = ["derive"] }
 serde_json     = { workspace = true }
 smallvec       = "1"
 tokio          = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net"] }

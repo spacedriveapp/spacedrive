@@ -44,23 +44,17 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
 use uuid::Uuid;
 
+use crate::wire::{
+	self, ApplyTagsInput, CoreStatus, CoreStatusQuery, File, FileByIdQuery, FileSearchInput,
+	LocalPathInput, LocalPathOutput, MediaCursor, MediaSearchInput, MediaSearchOutput,
+	NavigationFocus, NavigationFocusInput, NavigationFocusOutput, SdPath, SearchFilters,
+	SearchScope, SearchTagsInput, SearchTagsOutput, Tag, TagTargets, ThumbRequestInput,
+	ThumbRequestOutput, Thumbnail, UnapplyTagsInput, DEFAULT_GROUP,
+};
 use sd_client::{
 	daemon_socket_addr, is_daemon_running, BrokerSubscription, CoreClient, Event, EventFilter,
 	SubscriptionBroker,
 };
-use sd_core::domain::{File, SdPath, Tag};
-use sd_core::ops::core::status::output::CoreStatus;
-use sd_core::ops::files::query::{FileByIdQuery, LocalPathInput, LocalPathOutput};
-use sd_core::ops::navigation::focus::DEFAULT_GROUP;
-use sd_core::ops::navigation::get::{NavigationFocusInput, NavigationFocusOutput};
-use sd_core::ops::navigation::NavigationFocus;
-use sd_core::ops::search::media::{MediaCursor, MediaSearchInput, MediaSearchOutput};
-use sd_core::ops::search::{FileSearchInput, SearchFilters, SearchScope};
-use sd_core::ops::tags::{
-	ApplyTagsInput, SearchTagsInput, SearchTagsOutput, TagTargets, UnapplyTagsInput,
-};
-use sd_core::ops::thumbs::request::{ThumbRequestInput, ThumbRequestOutput};
-use sd_core::service::thumbs::Thumbnail;
 
 use crate::source::{Completion, Entry, Feed, VisibleRange};
 
@@ -86,9 +80,6 @@ const MAX_TAG_TARGETS: usize = 1000;
 
 /// Records read back at once, when rows announced for them cannot be believed.
 const REREADS_IN_FLIGHT: usize = 8;
-
-/// The resource type file rows are announced under.
-const FILE_RESOURCE: &str = "file";
 
 /// Commands the UI sends into the plane. All fire-and-forget.
 enum Command {
@@ -339,8 +330,8 @@ impl DataHandle {
 pub fn spawn(instance: Option<String>, group: String) -> DataHandle {
 	let socket_addr = daemon_socket_addr(instance.as_deref()).to_string();
 	// The daemon's RPC secret lives in its data directory, resolved the same way the daemon and CLI do.
-	let data_dir = sd_core::infra::daemon::addr::instance_data_dir(
-		sd_core::config::default_data_dir().unwrap_or_default(),
+	let data_dir = wire::instance_data_dir(
+		wire::default_data_dir().unwrap_or_default(),
 		instance.as_deref(),
 	);
 	let (commands_tx, commands_rx) = mpsc::unbounded_channel();
@@ -467,8 +458,10 @@ async fn run(
 
 	// File rows, for what they say about tags. This window's tag requests come
 	// back this way, and so does every other client's.
-	let file_events =
-		broker.subscribe(resource_event_types(), Some(resource_filter(FILE_RESOURCE)));
+	let file_events = broker.subscribe(
+		resource_event_types(),
+		Some(resource_filter(File::RESOURCE_TYPE)),
+	);
 	pump(file_events, results_tx.clone(), |event| {
 		let rows = file_rows_from_event(event);
 		(!rows.is_empty()).then(|| TaskResult::FilesChanged(rows))
@@ -609,12 +602,12 @@ fn file_rows_from_event(event: &Event) -> Vec<(Uuid, Vec<Tag>)> {
 			resource_type,
 			resource,
 			..
-		} if resource_type == FILE_RESOURCE => file_row(resource).into_iter().collect(),
+		} if resource_type == File::RESOURCE_TYPE => file_row(resource).into_iter().collect(),
 		Event::ResourceChangedBatch {
 			resource_type,
 			resources,
 			..
-		} if resource_type == FILE_RESOURCE => resources
+		} if resource_type == File::RESOURCE_TYPE => resources
 			.as_array()
 			.map(|rows| rows.iter().filter_map(file_row).collect())
 			.unwrap_or_default(),
@@ -1016,8 +1009,7 @@ impl Plane {
 		let generation = self.generation;
 		let library_id = self.library_id;
 		tokio::spawn(async move {
-			let result = client
-				.action(&ThumbRequestInput { paths }, library_id)
+			let result = wire::action(&client, &ThumbRequestInput { paths }, library_id)
 				.await
 				.and_then(|value| {
 					serde_json::from_value::<ThumbRequestOutput>(value).map_err(Into::into)
@@ -1182,8 +1174,7 @@ impl Plane {
 		}
 		let client = self.client.clone();
 		tokio::spawn(async move {
-			let found = client
-				.query::<_, LocalPathOutput>(&LocalPathInput { path }, None)
+			let found = wire::query::<_, LocalPathOutput>(&client, &LocalPathInput { path }, None)
 				.await
 				.map(|output| output.path);
 			let _ = reply.send(found);
@@ -1205,8 +1196,7 @@ impl Plane {
 		let client = self.client.clone();
 		let results = self.results_tx.clone();
 		tokio::spawn(async move {
-			let result = client
-				.query::<_, CoreStatus>(&(), None)
+			let result = wire::query::<_, CoreStatus>(&client, &CoreStatusQuery, None)
 				.await
 				.map(|status| status.device_info.slug);
 			let _ = results.send(TaskResult::SlugFetched(result));
@@ -1222,8 +1212,7 @@ impl Plane {
 		let group = self.group.clone();
 		tokio::spawn(async move {
 			let input = NavigationFocusInput { group: Some(group) };
-			let result = client
-				.query::<_, NavigationFocusOutput>(&input, None)
+			let result = wire::query::<_, NavigationFocusOutput>(&client, &input, None)
 				.await
 				.map(|output| output.focus);
 			let _ = results.send(TaskResult::FocusFetched(result));
@@ -1319,8 +1308,8 @@ impl Plane {
 			let results = self.results_tx.clone();
 			let generation = self.generation;
 			tokio::spawn(async move {
-				let result = client
-					.query::<_, Option<File>>(&FileByIdQuery::new(record), Some(library_id))
+				let input = FileByIdQuery { file_id: record };
+				let result = wire::query::<_, Option<File>>(&client, &input, Some(library_id))
 					.await
 					.map(|file| file.map(|file| file.tags.iter().map(|tag| tag.id).collect()));
 				let _ = results.send(TaskResult::Reread {
@@ -1381,8 +1370,7 @@ impl Plane {
 				query: String::new(),
 				limit: None,
 			};
-			let result = client
-				.query::<_, SearchTagsOutput>(&input, Some(library_id))
+			let result = wire::query::<_, SearchTagsOutput>(&client, &input, Some(library_id))
 				.await
 				.map(|output| output.tags);
 			let _ = results.send(TaskResult::TagsFetched(result));
@@ -1433,13 +1421,19 @@ async fn send_tag(
 		let targets = TagTargets::File(batch.to_vec());
 		let tag_ids = vec![tag];
 		if apply {
-			client
-				.action(&ApplyTagsInput { targets, tag_ids }, Some(library_id))
-				.await?;
+			wire::action(
+				client,
+				&ApplyTagsInput { targets, tag_ids },
+				Some(library_id),
+			)
+			.await?;
 		} else {
-			client
-				.action(&UnapplyTagsInput { targets, tag_ids }, Some(library_id))
-				.await?;
+			wire::action(
+				client,
+				&UnapplyTagsInput { targets, tag_ids },
+				Some(library_id),
+			)
+			.await?;
 		}
 	}
 	Ok(())
@@ -1489,7 +1483,7 @@ async fn list_page(
 	library_id: Uuid,
 	request: &MediaSearchInput,
 ) -> anyhow::Result<MediaPage> {
-	let output: MediaSearchOutput = client.query(request, Some(library_id)).await?;
+	let output: MediaSearchOutput = wire::query(client, request, Some(library_id)).await?;
 	Ok(MediaPage {
 		media: output
 			.files
@@ -1554,7 +1548,6 @@ impl Fetch {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	use chrono::Utc;
 
 	fn plane_at(slug: Option<&str>) -> Plane {
 		let (results_tx, _results_rx) = mpsc::unbounded_channel();
@@ -1619,15 +1612,21 @@ mod tests {
 	fn tag(id: Uuid, name: &str) -> Tag {
 		Tag {
 			id,
-			path: format!("Places/{name}"),
 			name: name.to_string(),
 			color: Some("#3b82f6".to_string()),
-			icon: None,
 		}
 	}
 
 	fn file_json(record: Uuid, tags: &[Tag]) -> serde_json::Value {
 		serde_json::json!({ "id": record, "name": "IMG_0001", "tags": tags, "size": 42 })
+	}
+
+	fn searching_for(query: &str) -> FileSearchInput {
+		FileSearchInput {
+			query: query.to_string(),
+			scope: SearchScope::Library,
+			filters: SearchFilters::default(),
+		}
 	}
 
 	fn physical(device_slug: &str, path: &str) -> SdPath {
@@ -1639,7 +1638,6 @@ mod tests {
 
 	fn focus(group: &str, device_slug: &str, path: &str) -> NavigationFocus {
 		NavigationFocus {
-			id: NavigationFocus::id_for_group(group),
 			group: group.to_string(),
 			path: Some(SdPath::Physical {
 				device_slug: device_slug.to_string(),
@@ -1647,8 +1645,6 @@ mod tests {
 			}),
 			search: None,
 			library_id: None,
-			origin: Some("test".into()),
-			updated_at: Utc::now(),
 		}
 	}
 
@@ -1731,7 +1727,7 @@ mod tests {
 		let beach = tag(Uuid::new_v4(), "Beach");
 
 		let single = Event::ResourceChanged {
-			resource_type: FILE_RESOURCE.to_string(),
+			resource_type: File::RESOURCE_TYPE.to_string(),
 			resource: file_json(first, std::slice::from_ref(&beach)),
 			metadata: None,
 		};
@@ -1741,7 +1737,7 @@ mod tests {
 		);
 
 		let batch = Event::ResourceChangedBatch {
-			resource_type: FILE_RESOURCE.to_string(),
+			resource_type: File::RESOURCE_TYPE.to_string(),
 			resources: serde_json::json!([file_json(first, &[]), file_json(second, &[beach])]),
 			metadata: None,
 		};
@@ -1870,7 +1866,7 @@ mod tests {
 		);
 		assert_eq!(plane.title(), "photos");
 
-		let search = FileSearchInput::simple("beach".to_string());
+		let search = searching_for("beach");
 		plane.apply_focus(NavigationFocus {
 			search: Some(search.clone()),
 			..focus("default", "laptop", "/photos")
@@ -1884,7 +1880,7 @@ mod tests {
 		assert_eq!(plane.title(), "“beach”");
 
 		plane.apply_focus(NavigationFocus {
-			search: Some(FileSearchInput::simple(String::new())),
+			search: Some(searching_for("")),
 			..focus("default", "laptop", "/photos")
 		});
 		assert_eq!(plane.title(), "Search");
