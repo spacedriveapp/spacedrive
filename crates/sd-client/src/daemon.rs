@@ -17,6 +17,29 @@ pub fn daemon_binary_name() -> String {
 	format!("sd-daemon{}", std::env::consts::EXE_SUFFIX)
 }
 
+/// The daemon executable in `dir`, the CLI's own directory.
+///
+/// `sd update` installs it as [`daemon_binary_name`], but a binary downloaded
+/// by hand from a release keeps its asset name, such as
+/// `sd-daemon-linux-x86_64`. That name is used when only it exists, and the
+/// installed name otherwise, so an error names the path a user expects.
+pub fn daemon_beside(dir: &Path) -> PathBuf {
+	let installed = dir.join(daemon_binary_name());
+	if installed.exists() {
+		return installed;
+	}
+	let asset = dir.join(format!(
+		"sd-daemon-{}-{}{}",
+		std::env::consts::OS,
+		std::env::consts::ARCH,
+		std::env::consts::EXE_SUFFIX
+	));
+	if asset.exists() {
+		return asset;
+	}
+	installed
+}
+
 /// How to launch the daemon executable when it is not already running.
 pub struct DaemonLaunchConfig {
 	/// Path to the daemon executable.
@@ -207,6 +230,32 @@ mod tests {
 		assert_eq!(
 			instance_data_dir(PathBuf::from(args[1]), Some("smoke")),
 			base.join("instances").join("smoke")
+		);
+	}
+
+	/// A daemon downloaded from a release keeps its asset name, and the
+	/// installed name wins when both are present.
+	#[test]
+	fn the_daemon_is_found_under_its_release_asset_name() {
+		let dir = tempfile::tempdir().unwrap();
+		assert_eq!(
+			daemon_beside(dir.path()),
+			dir.path().join(daemon_binary_name())
+		);
+
+		let asset = dir.path().join(format!(
+			"sd-daemon-{}-{}{}",
+			std::env::consts::OS,
+			std::env::consts::ARCH,
+			std::env::consts::EXE_SUFFIX
+		));
+		std::fs::write(&asset, "").unwrap();
+		assert_eq!(daemon_beside(dir.path()), asset);
+
+		std::fs::write(dir.path().join(daemon_binary_name()), "").unwrap();
+		assert_eq!(
+			daemon_beside(dir.path()),
+			dir.path().join(daemon_binary_name())
 		);
 	}
 

@@ -398,22 +398,42 @@ pub async fn content_kind_counts(pool: &SqlitePool) -> Result<Vec<(i64, Option<S
 	.await?)
 }
 
-/// The stored kind and kind name of a batch of records, by record uuid.
-/// Only records with identified content answer; the rest keep whatever the
-/// caller derived from the name.
-pub async fn content_kinds_for_records(
+/// A record's content row, as a file listing presents it.
+#[derive(Debug, Clone, FromRow)]
+pub struct RecordContent {
+	pub record_uuid: Uuid,
+	pub content_uuid: Uuid,
+	pub sampled_hash: Option<String>,
+	pub integrity_hash: Option<String>,
+	pub size: Option<i64>,
+	pub kind: Option<i64>,
+	pub kind_name: Option<String>,
+	/// How many records in this store hold the same content.
+	pub copies: i64,
+	/// When the store first recorded the file, in Unix milliseconds.
+	pub indexed_ms: Option<i64>,
+}
+
+/// The content rows of a batch of records, by record uuid. Only records with
+/// identified content answer; the rest keep whatever the caller derived from
+/// the name.
+pub async fn contents_for_records(
 	pool: &SqlitePool,
 	record_uuids: &[Uuid],
-) -> Result<Vec<(Uuid, Option<i64>, Option<String>)>> {
+) -> Result<Vec<RecordContent>> {
 	if record_uuids.is_empty() {
 		return Ok(Vec::new());
 	}
 	let sql = format!(
-		"SELECT r.uuid, c.kind, c.kind_name FROM record r JOIN content c ON c.id = r.content_id
+		"SELECT r.uuid AS record_uuid, c.uuid AS content_uuid, c.sampled_hash, c.integrity_hash,
+				c.size, c.kind, c.kind_name,
+				(SELECT COUNT(*) FROM record o WHERE o.content_id = c.id) AS copies,
+				CAST(strftime('%s', r.indexed_at) AS INTEGER) * 1000 AS indexed_ms
+			 FROM record r JOIN content c ON c.id = r.content_id
 			 WHERE r.uuid IN ({})",
 		vec!["?"; record_uuids.len()].join(", ")
 	);
-	let mut query = sqlx::query_as::<_, (Uuid, Option<i64>, Option<String>)>(&sql);
+	let mut query = sqlx::query_as::<_, RecordContent>(&sql);
 	for id in record_uuids {
 		query = query.bind(*id);
 	}

@@ -26,7 +26,8 @@ cargo build --release --bin sd-cli --bin sd-daemon
 ```
 
 `start` and `restart` launch the `sd-daemon` next to `sd-cli`, so keep them
-from the same build. A desktop build (`just dev-desktop`) copies its release
+from the same build. Binaries downloaded from a release may keep their asset
+names, such as `sd-daemon-linux-x86_64`, and are found under them. A desktop build (`just dev-desktop`) copies its release
 sidecar over `target/debug/sd-daemon`; run `cargo build --bin sd-daemon` before
 `just cli restart` after one. After changing core, rebuild the daemon and
 restart it, since the CLI talks to whatever is running.
@@ -131,6 +132,13 @@ the walk finishes. `--mode missing` fills empty slots and keeps stale tiles,
 again. Relative paths resolve against your shell's directory and `sd://` URIs
 pass through; with `--device`, use absolute paths. It prints a JSON job receipt
 whatever `--format` says.
+
+A generated thumbnail is a tile in its volume's cache, not a file of its own,
+so `file info` and `file list` leave `thumbnail_path` null for it. That field
+only carries a catalog's own preview, such as an Apple Photos derivative. To
+check a file's thumbnail, run `file sidecars <path>`, which lists the `thumb`
+tile and every other file derived from it. `content_identity` in `file info`
+and `file list` fills in once hashing has reached the file.
 
 ## Tags
 

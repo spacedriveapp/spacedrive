@@ -69,7 +69,7 @@ impl LibraryQuery for FileByPathQuery {
 
 			let mut files = [file];
 			crate::ops::tags::decorate::decorate_files(&volume_index, &mut files).await;
-			crate::ops::indexing::kinds::decorate_kinds(&volume_index, &mut files).await;
+			crate::ops::indexing::kinds::decorate_content(&volume_index, &mut files).await;
 			let [mut file] = files;
 			file.sd_path = SdPath::local(self.path);
 			return Ok(Some(file));
