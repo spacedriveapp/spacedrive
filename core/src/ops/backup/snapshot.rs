@@ -42,7 +42,7 @@ use serde::{Deserialize, Serialize};
 use tokio::io::AsyncRead;
 
 use sd_backup::{
-	commit::commit_root,
+	commit::commit_root_leased,
 	drive::{now, Drive, ListCheckpoint, VerifiedHead},
 	error::BackupError,
 	lease::{Lease, LeaseTiming},
@@ -477,14 +477,9 @@ impl DriveSnapshotStore {
 				.await
 				.map_err(store_error)?;
 			let (root_dir, _) = tree.write(&nodes, epoch).await.map_err(store_error)?;
-			if let Some(lease) = lease {
-				if !lease.refence_if_lapsed().await.map_err(store_error)? {
-					continue;
-				}
-			}
 			let record = next_root(&head, &self.drive, epoch, root_dir, now());
 			let (outcome, record, _): (CommitOutcome, _, ObjectName) = {
-				let (outcome, record, sealed) = commit_root(
+				let committed = commit_root_leased(
 					self.drive.store.as_ref(),
 					&keyring,
 					&device_keys.signing,
@@ -495,9 +490,18 @@ impl DriveSnapshotStore {
 						..CommitContext::default()
 					},
 					&mut OsEntropy,
+					lease,
 				)
-				.await
-				.map_err(store_error)?;
+				.await;
+				let (outcome, record, sealed) = match committed {
+					Err(BackupError::LeaseLapsed) => {
+						if let Some(lease) = lease {
+							lease.refence_if_lapsed().await.map_err(store_error)?;
+						}
+						continue;
+					}
+					other => other.map_err(store_error)?,
+				};
 				(outcome, record, sealed.name)
 			};
 			if let CommitOutcome::Committed { .. } = outcome {

@@ -37,7 +37,7 @@ use super::chain::{pinned_above, pinned_root, replaces_removal_basis, root_accep
 use super::registry::{Devices, ListView, COMMIT_ATTEMPTS};
 use super::supersede::RootRepair;
 use super::{DeviceError, Result};
-use crate::commit::{commit_root, find_root_version};
+use crate::commit::{commit_root_leased, find_root_version};
 use crate::drive::{now, HEAD_SEARCH_CAP};
 use crate::keys::DeviceKeys;
 use crate::lease::Lease;
@@ -283,12 +283,7 @@ impl Devices {
 				supersedes: None,
 				signature: None,
 			};
-			if let Some(lease) = lease {
-				if !lease.refence_if_lapsed().await? {
-					continue;
-				}
-			}
-			let (committed, citing, sealed) = commit_root(
+			let committed = commit_root_leased(
 				self.store.as_ref(),
 				keyring,
 				&keys.signing,
@@ -299,8 +294,18 @@ impl Devices {
 					..CommitContext::default()
 				},
 				&mut OsEntropy,
+				lease,
 			)
-			.await?;
+			.await;
+			let (committed, citing, sealed) = match committed {
+				Err(crate::BackupError::LeaseLapsed) => {
+					if let Some(lease) = lease {
+						lease.refence_if_lapsed().await?;
+					}
+					continue;
+				}
+				other => other?,
+			};
 			if let CommitOutcome::Committed { .. } = committed {
 				tracing::info!(
 					device = %target.as_str(),

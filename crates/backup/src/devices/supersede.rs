@@ -42,7 +42,7 @@ use super::chain::{
 };
 use super::registry::{Devices, COMMIT_ATTEMPTS};
 use super::{DeviceError, Result};
-use crate::commit::{commit_root, find_root_version, open_root_at, prior_position};
+use crate::commit::{commit_root_leased, find_root_version, open_root_at, prior_position};
 use crate::drive::{now, HEAD_SEARCH_CAP};
 use crate::keys::DeviceKeys;
 use crate::lease::Lease;
@@ -221,7 +221,7 @@ impl Devices {
 			let mut tree = Tree::new(base.root);
 			let mut rebased = Vec::new();
 			let mut excluded = Vec::new();
-			let mut reused = vec![base.root];
+			let mut replayed = BTreeMap::new();
 			// Oldest first, so a later change lands over an earlier one.
 			for i in (0..skip).rev() {
 				let (_, skipped) = &walked[i];
@@ -238,7 +238,7 @@ impl Devices {
 				// it, so none of its content is the author's change to keep.
 				let swapped = pinned.is_some() && i == at;
 				if listed && !swapped {
-					reapply(&mut tree, &nodes, below.root, skipped.root, &mut reused).await?;
+					reapply(&mut tree, &nodes, below.root, skipped.root, &mut replayed).await?;
 					rebased.push((skipped.version, author));
 				} else {
 					excluded.push((skipped.version, author));
@@ -250,16 +250,25 @@ impl Devices {
 				tree.write(&nodes, epoch).await?.0
 			};
 			// A collector deletes parents before children, so a present
-			// directory or manifest stands for everything below it.
+			// directory or manifest stands for everything below it. A replayed
+			// manifest a later skipped root replaced is not in the repair.
+			let mut reused = vec![base.root];
+			for (path, manifest) in &replayed {
+				let kept = match tree.get(&nodes, path).await? {
+					Some(DirEntry::File { file_manifest, .. }) => file_manifest == *manifest,
+					Some(DirEntry::Tombstone {
+						last_file_manifest, ..
+					}) => last_file_manifest == *manifest,
+					_ => false,
+				};
+				if kept {
+					reused.push(*manifest);
+				}
+			}
 			let present = self.store.have_objects(&reused).await?;
 			let missing = present.iter().filter(|p| !**p).count();
 			if missing > 0 {
 				return Err(DeviceError::ReusedObjectsMissing(missing));
-			}
-			if let Some(lease) = lease {
-				if !lease.refence_if_lapsed().await? {
-					continue;
-				}
 			}
 
 			let repair = RootRecord {
@@ -282,7 +291,7 @@ impl Devices {
 				supersedes: Some(head_name),
 				signature: None,
 			};
-			let (committed, repair, sealed) = commit_root(
+			let committed = commit_root_leased(
 				self.store.as_ref(),
 				keyring,
 				&keys.signing,
@@ -293,8 +302,18 @@ impl Devices {
 					..CommitContext::default()
 				},
 				&mut OsEntropy,
+				lease,
 			)
-			.await?;
+			.await;
+			let (committed, repair, sealed) = match committed {
+				Err(crate::BackupError::LeaseLapsed) => {
+					if let Some(lease) = lease {
+						lease.refence_if_lapsed().await?;
+					}
+					continue;
+				}
+				other => other?,
+			};
 			if let CommitOutcome::Committed { .. } = committed {
 				tracing::info!(
 					root = repair.version.0,
@@ -440,7 +459,7 @@ async fn reapply(
 	nodes: &Nodes<'_>,
 	before: ObjectName,
 	after: ObjectName,
-	reused: &mut Vec<ObjectName>,
+	replayed: &mut BTreeMap<String, ObjectName>,
 ) -> Result<()> {
 	if before == after {
 		return Ok(());
@@ -467,11 +486,17 @@ async fn reapply(
 			Node::Leaf(entry) => {
 				if old.get(path) != Some(node) {
 					match entry {
-						DirEntry::File { file_manifest, .. } => reused.push(*file_manifest),
+						DirEntry::File { file_manifest, .. } => {
+							replayed.insert(path.clone(), *file_manifest);
+						}
 						DirEntry::Tombstone {
 							last_file_manifest, ..
-						} => reused.push(*last_file_manifest),
-						_ => {}
+						} => {
+							replayed.insert(path.clone(), *last_file_manifest);
+						}
+						_ => {
+							replayed.remove(path);
+						}
 					}
 					tree.set(nodes, path, entry.clone()).await?;
 				}
