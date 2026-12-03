@@ -13,12 +13,11 @@ runs:
   using: composite
   steps:
     # Client-only means files nothing in the core product reads: the gpui
-    # client in apps/native and its workflow. crates/pvcache and crates/bake
-    # are listed on purpose although sd-core, sd-server and the Tauri app
-    # depend on them, so a signature change there reaches main without a core
-    # build; the push run on main is the backstop. crates/sd-client is not
-    # listed because sd-cli uses it. Cargo.lock is not listed because a
-    # lockfile change can move a dependency sd-core builds against.
+    # client in apps/native and its workflow. Anything sd-core builds against
+    # is core, including crates/pvcache and crates/bake, so a change there
+    # runs the full suite. crates/sd-client is core because sd-cli uses it.
+    # Cargo.lock is core because a lockfile change can move a dependency
+    # sd-core builds against.
     - name: Filter changed files
       id: filter
       uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
@@ -29,8 +28,6 @@ runs:
           core:
             - '**'
             - '!apps/native/**'
-            - '!crates/pvcache/**'
-            - '!crates/bake/**'
             - '!.github/workflows/client-ci.yml'
 
     - name: Decide

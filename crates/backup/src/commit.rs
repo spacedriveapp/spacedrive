@@ -27,7 +27,8 @@ use sd_backup_format::{
 };
 
 use crate::{
-	error::Result,
+	error::{BackupError, Result},
+	lease::Lease,
 	store::{BackupStore, CommitContext, CommitOutcome, Head, HeadTag},
 };
 
@@ -89,6 +90,34 @@ pub async fn commit_root(
 ) -> Result<(CommitOutcome, RootRecord, SealedObject)> {
 	let (record, sealed) = seal_root(keyring, signer, record, entropy)?;
 	let outcome = commit_record(store, Head::Root, &sealed, expected, ctx).await?;
+	Ok((outcome, record, sealed))
+}
+
+/// [`commit_root`] for a writer that holds a write lease.
+///
+/// The lease is checked after the named copy is stored and just before the
+/// head write, so a slow upload or a sleep between the two cannot carry a
+/// lapsed lease into the commit. A lapsed lease fails with
+/// [`BackupError::LeaseLapsed`] and leaves the head alone; the caller fences
+/// again and re-checks what it reuses.
+#[allow(clippy::too_many_arguments)]
+pub async fn commit_root_leased(
+	store: &dyn BackupStore,
+	keyring: &Keyring,
+	signer: &SigningKey,
+	record: RootRecord,
+	expected: Option<HeadTag>,
+	ctx: CommitContext,
+	entropy: &mut (dyn Entropy + Send),
+	lease: Option<&Lease>,
+) -> Result<(CommitOutcome, RootRecord, SealedObject)> {
+	let (record, sealed) = seal_root(keyring, signer, record, entropy)?;
+	let bytes = Bytes::from(sealed.bytes.clone());
+	store.put_object(&sealed.name, bytes.clone()).await?;
+	if lease.is_some_and(|lease| !lease.intact()) {
+		return Err(BackupError::LeaseLapsed);
+	}
+	let outcome = store.commit_head(Head::Root, bytes, expected, ctx).await?;
 	Ok((outcome, record, sealed))
 }
 

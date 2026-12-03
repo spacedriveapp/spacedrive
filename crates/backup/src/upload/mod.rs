@@ -38,7 +38,7 @@ use sd_backup_format::{
 use tracing::{debug, info, warn};
 
 use crate::{
-	commit::{commit_root, verify_before_commit, VERIFY_AFTER},
+	commit::{commit_root_leased, verify_before_commit, VERIFY_AFTER},
 	drive::{now, Drive, VerifiedHead},
 	error::{BackupError, Result},
 	lease::{Lease, LeaseKind, LeaseTiming},
@@ -423,7 +423,7 @@ impl Uploader {
 				return Err(BackupError::LeaseLapsed);
 			}
 			let record = next_root(&head, &self.drive, epoch, root_dir, stamp);
-			let (outcome, record, sealed) = commit_root(
+			let (outcome, record, sealed) = commit_root_leased(
 				store.as_ref(),
 				&keyring,
 				&device_keys.signing,
@@ -434,6 +434,7 @@ impl Uploader {
 					..CommitContext::default()
 				},
 				&mut OsEntropy,
+				lease,
 			)
 			.await?;
 			match outcome {

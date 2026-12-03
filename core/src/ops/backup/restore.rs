@@ -140,10 +140,10 @@ impl BackupReaders for DaemonReaders {
 /// which it reports as missing. A collector that keeps running past the
 /// wait fails the open.
 async fn read_lease(store: Arc<dyn BackupStore>) -> Result<Option<Arc<Lease>>, String> {
-	let timing = LeaseTiming {
-		wait_for_collector: std::time::Duration::from_secs(60),
-		..LeaseTiming::default()
-	};
+	let timing = LeaseTiming::default().with_wait(
+		std::time::Duration::from_secs(60),
+		LeaseTiming::default().poll,
+	);
 	match Lease::take(store, LeaseKind::Read, timing, Arc::new(SystemClock)).await {
 		Ok(Some(mut lease)) => {
 			lease.fence().await.map_err(|e| e.to_string())?;

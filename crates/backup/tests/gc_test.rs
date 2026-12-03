@@ -374,11 +374,7 @@ async fn run(up: &mut Uploader) -> RunReport {
 }
 
 fn fast_leases() -> LeaseTiming {
-	LeaseTiming {
-		wait_for_collector: Duration::from_millis(300),
-		poll: Duration::from_millis(50),
-		..LeaseTiming::default()
-	}
+	LeaseTiming::default().with_wait(Duration::from_millis(300), Duration::from_millis(50))
 }
 
 /// Roots 2 to 5: `a.bin` changes each time, `b.txt` exists in 2 and 3 and
@@ -587,7 +583,7 @@ async fn a_live_upload_or_restore_lease_defers_collection() {
 	.await
 	.unwrap()
 	.unwrap();
-	env.age(LeaseTiming::default().ttl);
+	env.age(LeaseTiming::default().ttl());
 	let report = env.gc(1).await;
 	assert_eq!(report.outcome, GcOutcome::Collected);
 	assert!(report.deleted > 0);
