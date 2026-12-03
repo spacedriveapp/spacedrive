@@ -106,6 +106,8 @@ pub const CORE_TESTS: &[TestSuite] = &[
 	// A registered client's credential and the folder consent it needs.
 	core("Client auth test", &["--test", "client_auth_test"]),
 	core("Client consent test", &["--test", "client_consent_test"]),
+	// The native app's copies of the wire types it uses, against core's.
+	core("Native wire test", &["--test", "native_wire_test"]),
 	core("Bindings test", &["--test", "bindings_test"]),
 	// The published binding protocol: schemas, examples and the example client.
 	core(

@@ -32,13 +32,13 @@ use gpui::{
 	ScrollDelta, ScrollWheelEvent, SharedString, Style, TextAlign, TextRun, TouchPhase, Window,
 };
 use image::Frame;
-use sd_core::domain::SdPath;
 use smallvec::smallvec;
 use uuid::Uuid;
 
 use crate::data::DEFAULT_TAG_COLOR;
 use crate::source::TileSource;
 use crate::theme::ActiveTheme as _;
+use crate::wire::SdPath;
 pub use selection::Direction;
 use selection::{step, Selection};
 use stats::{resident_mb, FrameStats};

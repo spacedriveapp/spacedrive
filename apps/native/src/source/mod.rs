@@ -20,9 +20,9 @@ use std::sync::Arc;
 
 /// Envelope edge for every source, in physical pixels: the largest frame a
 /// tile can occupy on either axis. The daemon bakes into this geometry and the
-/// reader rejects a cache file with any other, so the constant is taken from
-/// the writer rather than restated here.
-pub use sd_core::service::thumbs::TILE;
+/// reader rejects a cache file with any other. The value mirrors the daemon's;
+/// sd-core's native wire test fails if the two part.
+pub use crate::wire::TILE;
 
 /// A finished tile: tight BGRA8 at the image's own proportions, which is what
 /// the grid draws. Dimensions are the frame's, never the envelope's — a

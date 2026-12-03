@@ -33,6 +33,7 @@ mod theme;
 #[allow(dead_code)]
 mod tokens;
 mod ui;
+mod wire;
 
 use std::sync::Arc;
 use std::time::Duration;
@@ -46,7 +47,6 @@ use gpui::{
 };
 use gpui_component::Root;
 use gpui_platform::application;
-use sd_core::domain::SdPath;
 use tokio::sync::mpsc;
 
 use crate::data::{DataHandle, FocusSnapshot, FolderChange, FolderState, TagSnapshot};
@@ -56,6 +56,7 @@ use crate::source::{EmptySource, PvcacheSource, SyntheticSource, TileSource};
 use crate::tag_mode::{Slot, TagBar, PALETTE_SIZE};
 use crate::theme::{ActiveTheme as _, Theme};
 use crate::ui::{Button, ButtonVariant};
+use crate::wire::SdPath;
 
 const TOOLBAR_HEIGHT: f32 = 44.0;
 const STATUS_BAR_HEIGHT: f32 = 26.0;
