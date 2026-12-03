@@ -117,10 +117,11 @@ async fn install_launchd_service(
 	let current_exe = std::env::current_exe()?;
 	// A link such as /usr/local/bin/sd keeps the daemon beside the real binary.
 	let current_exe = current_exe.canonicalize().unwrap_or(current_exe);
-	let daemon_path = current_exe
-		.parent()
-		.ok_or_else(|| anyhow::anyhow!("Could not determine binary directory"))?
-		.join(sd_client::daemon_binary_name());
+	let daemon_path = sd_client::daemon_beside(
+		current_exe
+			.parent()
+			.ok_or_else(|| anyhow::anyhow!("Could not determine binary directory"))?,
+	);
 
 	if !daemon_path.exists() {
 		return Err(anyhow::anyhow!(
@@ -355,10 +356,11 @@ async fn install_launchd_service(
 	let current_exe = std::env::current_exe()?;
 	// A link such as /usr/local/bin/sd keeps the daemon beside the real binary.
 	let current_exe = current_exe.canonicalize().unwrap_or(current_exe);
-	let daemon_path = current_exe
-		.parent()
-		.ok_or_else(|| anyhow::anyhow!("Could not determine binary directory"))?
-		.join(sd_client::daemon_binary_name());
+	let daemon_path = sd_client::daemon_beside(
+		current_exe
+			.parent()
+			.ok_or_else(|| anyhow::anyhow!("Could not determine binary directory"))?,
+	);
 
 	if !daemon_path.exists() {
 		return Err(anyhow::anyhow!(

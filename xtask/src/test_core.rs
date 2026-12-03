@@ -611,6 +611,13 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		"EXIF enrich acceptance test",
 		&["--test", "exif_enrich_acceptance_test"],
 	),
+	// What the file queries report about hashed, thumbnailed images: the
+	// content identity on listing and lookup, and the thumbnail tile.
+	acceptance(
+		"sd-core",
+		"File content listing acceptance test",
+		&["--test", "file_content_listing_test"],
+	),
 	// The extension runtime. Its own build with the `wasm` feature: wasmer
 	// in sd-core adds minutes to every test binary link, which took the
 	// integration group from 51 to 78 minutes when the whole group carried

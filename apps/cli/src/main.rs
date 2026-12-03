@@ -380,10 +380,7 @@ async fn main() -> Result<()> {
 			// A link such as /usr/local/bin/sd keeps the daemon beside the real binary.
 			let current_exe = current_exe.canonicalize().unwrap_or(current_exe);
 			let launch = DaemonLaunchConfig {
-				daemon_path: current_exe
-					.parent()
-					.unwrap()
-					.join(sd_client::daemon_binary_name()),
+				daemon_path: sd_client::daemon_beside(current_exe.parent().unwrap()),
 				base_data_dir: base_data_dir.clone(),
 				instance: instance.clone(),
 				no_default_sources,
@@ -510,10 +507,7 @@ async fn main() -> Result<()> {
 			// A link such as /usr/local/bin/sd keeps the daemon beside the real binary.
 			let current_exe = current_exe.canonicalize().unwrap_or(current_exe);
 			let launch = DaemonLaunchConfig {
-				daemon_path: current_exe
-					.parent()
-					.unwrap()
-					.join(sd_client::daemon_binary_name()),
+				daemon_path: sd_client::daemon_beside(current_exe.parent().unwrap()),
 				base_data_dir: base_data_dir.clone(),
 				instance: instance.clone(),
 				no_default_sources,

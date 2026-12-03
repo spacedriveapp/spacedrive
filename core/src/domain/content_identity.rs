@@ -28,6 +28,41 @@ pub struct ContentIdentity {
 	pub last_verified_at: DateTime<Utc>,
 }
 
+impl ContentIdentity {
+	/// The identity a source store holds for one record.
+	///
+	/// The store keys content by its sampled hash, so that is the content
+	/// hash here; the integrity hash rides beside it once a full read has
+	/// landed. A store keeps no verification time, so both timestamps are
+	/// when the store first recorded the file.
+	pub fn from_store(row: &sd_store::RecordContent) -> Self {
+		let seen = row
+			.indexed_ms
+			.and_then(DateTime::from_timestamp_millis)
+			.unwrap_or_else(Utc::now);
+		Self {
+			uuid: row.content_uuid,
+			kind: row
+				.kind
+				.and_then(|kind| i32::try_from(kind).ok())
+				.and_then(|kind| ContentKind::try_from(kind).ok())
+				.unwrap_or(ContentKind::Unknown),
+			content_hash: row
+				.sampled_hash
+				.clone()
+				.or_else(|| row.integrity_hash.clone())
+				.unwrap_or_default(),
+			integrity_hash: row.integrity_hash.clone(),
+			mime_type_id: None,
+			text_content: None,
+			total_size: row.size.unwrap_or(0),
+			entry_count: i32::try_from(row.copies).unwrap_or(i32::MAX),
+			first_seen_at: seen,
+			last_verified_at: seen,
+		}
+	}
+}
+
 /// Type of content
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, IntEnum, Type)]
 #[serde(rename_all = "snake_case")]

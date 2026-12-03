@@ -34,6 +34,8 @@ pub enum FileCmd {
 	Info(FileInfoArgs),
 	/// List directory contents
 	List(FileListArgs),
+	/// List the thumbnail and other files Spacedrive derived from a file
+	Sidecars(FileSidecarsArgs),
 	/// Compare what two indexed folders hold
 	Compare(FileCompareArgs),
 	/// Delete files, or from a folder what a comparison names
@@ -83,6 +85,37 @@ pub async fn run(ctx: &Context, cmd: FileCmd) -> Result<()> {
 			};
 			print_output!(ctx, &file, |file: &sd_core::domain::File| {
 				println!("{}", serde_json::to_string_pretty(file).unwrap());
+			});
+		}
+		FileCmd::Sidecars(args) => {
+			use sd_core::ops::files::query::{FileSidecarsInput, FileSidecarsOutput};
+			let path = requested_path(ctx, &args.path)?;
+			let out: Option<FileSidecarsOutput> = execute_query!(
+				ctx,
+				FileSidecarsInput {
+					path: SdPath::local(path.clone()),
+				}
+			);
+			let Some(out) = out else {
+				anyhow::bail!("{} is not on this device", path.display());
+			};
+			print_output!(ctx, &out, |out: &FileSidecarsOutput| {
+				if out.sidecars.is_empty() {
+					println!("Nothing derived from {} yet", path.display());
+				}
+				for sidecar in &out.sidecars {
+					println!(
+						"{}  {}.{}  {}  {}",
+						sidecar.kind,
+						sidecar.variant,
+						sidecar.format,
+						sidecar
+							.size
+							.map(|size| format_bytes(size))
+							.unwrap_or_else(|| "-".into()),
+						sidecar.path.display()
+					);
+				}
 			});
 		}
 		FileCmd::List(args) => {

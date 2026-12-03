@@ -106,7 +106,9 @@ pub use image::{
 };
 pub use migrate::SCHEMA_VERSION;
 pub use provenance::{ProvenanceQuery, ProvenanceRow};
-pub use read::{image_facets_for_records, video_facets_for_records, FsEntry, TitleMatches};
+pub use read::{
+	image_facets_for_records, video_facets_for_records, FsEntry, RecordContent, TitleMatches,
+};
 pub use record::{ContentIdentity, Record, RECORD_SCHEMA};
 pub use revision::Revision;
 pub use schema::{DataTypeSchema, FieldType, ModelDef};

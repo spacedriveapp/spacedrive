@@ -90,6 +90,12 @@ pub struct FileInfoArgs {
 }
 
 #[derive(Args, Debug, Clone)]
+pub struct FileSidecarsArgs {
+	/// File whose derived files to list
+	pub path: PathBuf,
+}
+
+#[derive(Args, Debug, Clone)]
 pub struct FileListArgs {
 	/// Directory path to list contents of
 	pub path: PathBuf,

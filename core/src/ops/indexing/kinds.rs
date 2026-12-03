@@ -14,7 +14,7 @@ use std::sync::Arc;
 
 use uuid::Uuid;
 
-use crate::domain::{ContentKind, File};
+use crate::domain::{ContentIdentity, ContentKind, File};
 use crate::filetype::FileTypeRegistry;
 use crate::ops::indexing::{SourceStore, VolumeIndex};
 
@@ -59,12 +59,13 @@ pub async fn name_kinds_in_open_stores(volume_index: &Arc<VolumeIndex>) {
 	}
 }
 
-/// Give files listed from an arena the kind their store rows carry. The
-/// arena holds one built-in kind per entry, derived from the name while it
-/// was walked; the store holds what the content identity phase found,
-/// including an extension kind's name, which is what the client resolves a
-/// preview and a label from and what survives the extension's unload.
-pub async fn decorate_kinds(volume_index: &VolumeIndex, files: &mut [File]) {
+/// Give files listed from an arena the content their store rows carry: the
+/// kind and the content identity. The arena holds one built-in kind per
+/// entry, derived from the name while it was walked, and no identity at all;
+/// the store holds what the content identity phase found, including an
+/// extension kind's name, which is what the client resolves a preview and a
+/// label from and what survives the extension's unload.
+pub async fn decorate_content(volume_index: &VolumeIndex, files: &mut [File]) {
 	let mut by_store: HashMap<Uuid, (Arc<SourceStore>, Vec<usize>)> = HashMap::new();
 	for (position, file) in files.iter().enumerate() {
 		if file.kind != crate::domain::EntryKind::File {
@@ -84,26 +85,40 @@ pub async fn decorate_kinds(volume_index: &VolumeIndex, files: &mut [File]) {
 	}
 
 	for (_, (store, positions)) in by_store {
-		let ids: Vec<Uuid> = positions.iter().map(|&p| files[p].id).collect();
-		let rows = match sd_store::read::content_kinds_for_records(store.db().pool(), &ids).await {
-			Ok(rows) => rows,
-			Err(error) => {
-				tracing::warn!(source = %store.id(), %error, "content kinds unavailable for listing");
-				continue;
-			}
-		};
-		let by_record: HashMap<Uuid, (Option<i64>, Option<String>)> = rows
-			.into_iter()
-			.map(|(uuid, kind, name)| (uuid, (kind, name)))
-			.collect();
-		for &position in &positions {
-			let Some((kind, name)) = by_record.get(&files[position].id) else {
-				continue;
-			};
-			if let Some(kind) = kind.and_then(|k| ContentKind::try_from(k as i32).ok()) {
-				files[position].content_kind = kind;
-			}
-			files[position].content_kind_name = name.clone();
+		if let Err(error) = decorate_content_from_db(store.db(), files, &positions).await {
+			tracing::warn!(source = %store.id(), %error, "content unavailable for listing");
 		}
 	}
+}
+
+/// Decorate the files at `positions`, all held by one store, from its
+/// content rows in one batched read.
+pub async fn decorate_content_from_db(
+	db: &sd_store::SourceDb,
+	files: &mut [File],
+	positions: &[usize],
+) -> Result<(), sd_store::Error> {
+	let ids: Vec<Uuid> = positions.iter().map(|&p| files[p].id).collect();
+	let by_record: HashMap<Uuid, sd_store::RecordContent> =
+		sd_store::read::contents_for_records(db.pool(), &ids)
+			.await?
+			.into_iter()
+			.map(|row| (row.record_uuid, row))
+			.collect();
+	for &position in positions {
+		let file = &mut files[position];
+		let Some(row) = by_record.get(&file.id) else {
+			continue;
+		};
+		if let Some(kind) = row
+			.kind
+			.and_then(|k| i32::try_from(k).ok())
+			.and_then(|k| ContentKind::try_from(k).ok())
+		{
+			file.content_kind = kind;
+		}
+		file.content_kind_name = row.kind_name.clone();
+		file.content_identity = Some(ContentIdentity::from_store(row));
+	}
+	Ok(())
 }
