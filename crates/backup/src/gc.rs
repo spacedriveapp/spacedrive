@@ -592,9 +592,15 @@ async fn mark(
 	let retained_roots = retained.len() as u32;
 	// A repair over a swapped removal basis builds on the pinned root, which
 	// is on none of its prior links, so it is marked here as the repair's
-	// parent.
+	// parent. A pinned parent that is itself such a repair keeps its own
+	// pinned parent too, so history stays whole behind successive repairs.
+	let mut pending: Vec<RootRecord> = retained
+		.iter()
+		.filter(|(_, r)| r.supersedes.is_some())
+		.map(|(_, r)| r.clone())
+		.collect();
 	let mut parents = Vec::new();
-	for (_, repair) in retained.iter().filter(|(_, r)| r.supersedes.is_some()) {
+	while let Some(repair) = pending.pop() {
 		let Some(version) = repair.parent_version else {
 			continue;
 		};
@@ -608,6 +614,9 @@ async fn mark(
 				)))
 			}
 		};
+		if parents.iter().any(|(n, _)| *n == pinned) {
+			continue;
+		}
 		let bytes = drive.store.get_object(&pinned, None).await?;
 		let parent = open_root_at(
 			keyring,
@@ -622,6 +631,9 @@ async fn mark(
 		})?;
 		walker.walk(&parent, true, &mut kept, None, None).await?;
 		roots.insert(pinned);
+		if parent.supersedes.is_some() {
+			pending.push(parent.clone());
+		}
 		parents.push((pinned, parent));
 	}
 	retained.extend(parents);

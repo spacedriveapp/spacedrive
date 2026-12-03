@@ -2880,3 +2880,82 @@ async fn collection_keeps_the_pinned_root_a_retained_repair_builds_on() {
 	names.sort();
 	assert_eq!(names, vec!["kept.txt"]);
 }
+
+/// A second removal pins the first repair, the device it removes swaps that
+/// repair out, and a second repair builds on it. Collection follows the
+/// pinned parents through both repairs, so history at the first pinned root
+/// still opens.
+#[tokio::test]
+async fn collection_follows_pinned_parents_through_successive_repairs() {
+	use sd_backup::gc::{collect, GcOptions, RetentionPolicy};
+	use sd_backup::restore::{DriveReader, RootSelector};
+
+	let mut env = Env::new();
+	let (r2, s2, _) = swap_the_removal_basis(&mut env, true).await;
+	let swapped = head_root(&env).await;
+	let mut above = swapped.clone();
+	above.version = Version(3);
+	above.parent_version = Some(Version(2));
+	above.prior_root_hash = Some(s2);
+	above.root = tree_plus(&env, swapped.root, "kept.txt", &["nas.txt"]).await;
+	let r3 = root_by(&env, "nas", above).await;
+	let laptop = devices_on(&env, env.store.clone(), "laptop");
+	let first = laptop
+		.revoke_device(&device("studio"), None)
+		.await
+		.unwrap()
+		.repaired_root
+		.expect("superseded");
+	assert_eq!((first.version, first.parent), (Version(4), r2));
+	let repaired = head_root(&env).await;
+
+	env.bucket.inner().fault_matching(
+		BucketOp::Put,
+		"head/root",
+		Fault::Fail(sd_backup::store::bucket::BucketError::Other(
+			"connection reset".into(),
+		)),
+	);
+	assert!(laptop.revoke_device(&device("nas"), None).await.is_err());
+	env.bucket.inner().clear_faults();
+	let mut swap = repaired.clone();
+	swap.version = Version(4);
+	swap.parent_version = Some(Version(3));
+	swap.prior_root_hash = Some(r3);
+	swap.supersedes = None;
+	root_by(&env, "nas", swap).await;
+	let second = laptop
+		.revoke_device(&device("nas"), None)
+		.await
+		.unwrap()
+		.repaired_root
+		.expect("superseded");
+	assert_eq!((second.version, second.parent), (Version(5), first.name));
+
+	env.clock
+		.advance(std::time::Duration::from_secs(2 * 86_400));
+	let options = GcOptions {
+		retain: RetentionPolicy {
+			keep_last: 3,
+			keep_days: 0,
+		},
+		seen: Version(5),
+		hint: Version(5),
+		..GcOptions::default()
+	};
+	collect(&env.drive("laptop"), &options, env.clock.clone())
+		.await
+		.unwrap();
+	let older = fresh_reader(&env, RootSelector::Version(Version(2)))
+		.await
+		.unwrap();
+	assert_eq!(older.root().name, r2);
+	let names: Vec<String> = older
+		.list("")
+		.await
+		.unwrap()
+		.into_iter()
+		.map(|e| e.name)
+		.collect();
+	assert_eq!(names, vec!["kept.txt"]);
+}
