@@ -166,6 +166,15 @@ impl MembershipSource for LinearChain {
 		Ok(())
 	}
 
+	async fn pinned_root(
+		&self,
+		_: &DriveId,
+		_: Incarnation,
+		_: Version,
+	) -> Result<Option<ObjectName>, ReadError> {
+		Ok(None)
+	}
+
 	async fn membership(
 		&self,
 		drive: &DriveId,

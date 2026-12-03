@@ -15,7 +15,9 @@
 //! again: it finds the committed removal and only commits the citing root.
 //! When the removed device landed a root in that gap, the root head is one
 //! the removal refuses. The rerun then commits a repair root over it
-//! ([`super::supersede`]), which cites the removal in the same commit.
+//! ([`super::supersede`]), which cites the removal in the same commit. A
+//! root head below the root the removal pinned was rolled back, so the rerun
+//! refuses it rather than cite on top and drop the pinned root.
 //!
 //! On a plain bucket the removed device's key can still sign a sibling of
 //! any version that listed it until it loses write access, so revocation is
@@ -31,7 +33,7 @@ use sd_backup_format::keys::Keyring;
 use sd_backup_format::model::{RootBasis, RootKind, RootRecord};
 use sd_backup_format::object::name_of;
 
-use super::chain::{replaces_removal_basis, root_accepted};
+use super::chain::{pinned_above, replaces_removal_basis, root_accepted};
 use super::registry::{Devices, ListView, COMMIT_ATTEMPTS};
 use super::supersede::RootRepair;
 use super::{DeviceError, Result};
@@ -193,6 +195,12 @@ impl Devices {
 			// The removed device can still write the root head on a bucket, so
 			// only an accepted head counts as a citation or a base.
 			let chain = self.chain(&view.held);
+			if let Some(basis) = pinned_above(&chain, record.version) {
+				return Err(DeviceError::HeadBelowRemovalBasis {
+					head: record.version.0,
+					basis: basis.0,
+				});
+			}
 			if root_accepted(&chain, &view.fork, &head_name) != Some(true)
 				|| replaces_removal_basis(&chain, &head_name, &record)
 			{

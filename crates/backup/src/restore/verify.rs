@@ -83,6 +83,17 @@ pub trait MembershipSource: Send + Sync {
 		head: &ObjectName,
 		record: &RootRecord,
 	) -> Result<(), ReadError>;
+
+	/// The root that the verified removals pin as their `root_basis` at
+	/// `version`, when they agree. A repair root whose `parent_version` is
+	/// pinned builds on that root, even when the head it supersedes swapped
+	/// it out.
+	async fn pinned_root(
+		&self,
+		drive: &DriveId,
+		incarnation: Incarnation,
+		version: Version,
+	) -> Result<Option<ObjectName>, ReadError>;
 }
 
 /// Supplies the drive keys this device holds for one incarnation.
@@ -331,9 +342,10 @@ pub async fn check_author(
 /// prior root.
 fn check_link(child: &RootRecord, parent: &RootRecord) -> Result<(), ReadError> {
 	// A repair root skips the invalid head it supersedes, so its parent sits
-	// at least two versions below it.
+	// below it: two or more versions down its prior links, or one when the
+	// parent is the pinned root that head swapped out.
 	let adjacent = if child.supersedes.is_some() {
-		parent.version.0 + 1 < child.version.0
+		parent.version < child.version
 	} else {
 		parent.version.0 + 1 == child.version.0
 	};
@@ -377,8 +389,10 @@ struct Step {
 
 /// Finds `child`'s parent. For a repair root that is the last valid root
 /// below the invalid head it supersedes, reached through that head's own
-/// prior links. The skipped roots are opened only to find the way down:
-/// they are never part of the history a reader returns.
+/// prior links, or the root a removal pinned at `parent_version` when the
+/// root on those links there has another hash. The skipped roots are opened
+/// only to find the way down: they are never part of the history a reader
+/// returns.
 async fn history_step(
 	deps: &VerifyDeps,
 	keyring: &Keyring,
@@ -399,6 +413,28 @@ async fn history_step(
 		// Positions only go down, so a planted chain cannot loop or climb.
 		if version >= at.version || version < target {
 			return Err(broken());
+		}
+		if child.supersedes.is_some() && version == target {
+			let pinned = deps
+				.membership
+				.pinned_root(&cx.drive, cx.incarnation, target)
+				.await?
+				.filter(|p| *p != name);
+			if let Some(pinned) = pinned {
+				let bytes = match deps.store.get_object(&pinned, None).await {
+					Ok(bytes) => bytes,
+					Err(StoreError::NotFound) => return Ok(None),
+					Err(e) => return Err(e.into()),
+				};
+				let record = open_root(keyring, cx, &pinned, &bytes, version)?;
+				check_link(child, &record)?;
+				superseded.push((name, version));
+				return Ok(Some(Step {
+					name: pinned,
+					record,
+					superseded,
+				}));
+			}
 		}
 		let bytes = match deps.store.get_object(&name, None).await {
 			Ok(bytes) => bytes,

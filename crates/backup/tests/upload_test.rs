@@ -1478,13 +1478,13 @@ async fn a_revoke_rerun_refuses_a_root_the_removed_device_wrote() {
 			.revoke_device(&device("studio"), None)
 			.await;
 		if swap_basis {
-			let err = rerun.unwrap_err();
-			assert!(
-				matches!(err, sd_backup::devices::DeviceError::RootNeedsRepair),
-				"{err}"
+			let repair = rerun.unwrap().repaired_root.expect("superseded");
+			assert_eq!(env.bucket.puts_to("head/root").len(), roots + 1);
+			assert_eq!((repair.superseded, repair.parent), (planted, r1));
+			assert_eq!(
+				(repair.version, repair.parent_version),
+				(Version(2), Version(1))
 			);
-			assert_eq!(env.bucket.puts_to("head/root").len(), roots);
-			assert_eq!(head_name(&env, Head::Root).await, planted);
 			continue;
 		}
 		let repair = rerun.unwrap().repaired_root.expect("superseded");
@@ -2617,4 +2617,187 @@ async fn a_restore_refuses_a_listed_devices_head_on_a_refused_root() {
 	let reader = fresh_reader(&env, RootSelector::Head).await.unwrap();
 	assert_eq!(reader.root().version, Version(5));
 	assert_eq!(names_at_head(&env).await, vec!["kept.txt"]);
+}
+
+/// The nas lands root 2, the laptop's revoke commits the removal pinned to
+/// root 2 and loses its citing root, and the studio, which still holds
+/// bucket credentials, replaces the root head with its own root 2 on root 1.
+/// The nas's root 2 is then on none of the head's prior links. `saw` is a
+/// reader checkpoint that verified the nas's root 2 before the swap.
+async fn swap_the_removal_basis(
+	env: &mut Env,
+) -> (
+	ObjectName,
+	ObjectName,
+	Arc<sd_backup::restore::MemCheckpoint>,
+) {
+	use sd_backup::restore::{DriveReader, RootSelector};
+
+	three_listed(env).await;
+	let root = env.dir();
+	write(&root, "kept.txt", b"honest root 2");
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	let r2 = head_name(env, Head::Root).await;
+	let honest = head_root(env).await;
+	let saw = Arc::new(sd_backup::restore::MemCheckpoint::default());
+	let reader = reader_with(env, RootSelector::Head, saw.clone())
+		.await
+		.unwrap();
+	assert_eq!(reader.root().name, r2);
+
+	env.bucket.inner().fault_matching(
+		BucketOp::Put,
+		"head/root",
+		Fault::Fail(sd_backup::store::bucket::BucketError::Other(
+			"connection reset".into(),
+		)),
+	);
+	assert!(devices_on(env, env.store.clone(), "laptop")
+		.revoke_device(&device("studio"), None)
+		.await
+		.is_err());
+	env.bucket.inner().clear_faults();
+	assert_eq!(head_name(env, Head::Root).await, r2);
+
+	let mut swap = honest.clone();
+	swap.root = tree_plus(env, honest.root, "kept.txt", &["studio.txt"]).await;
+	let s2 = root_by(env, "studio", swap).await;
+	assert_ne!(s2, r2);
+	(r2, s2, saw)
+}
+
+/// The removed device swapped the root its removal pinned. The repair skips
+/// the swapped root and builds on the pinned one by its hash, so the nas's
+/// file stays and the studio's is left out. A fresh reader, a reader that
+/// verified the pinned root, history at its version and an upload all accept
+/// the result.
+#[tokio::test]
+async fn a_repair_builds_on_the_pinned_root_the_removed_device_swapped_out() {
+	use sd_backup::restore::{DriveReader, RootSelector};
+
+	let mut env = Env::new();
+	let (r2, s2, saw) = swap_the_removal_basis(&mut env).await;
+	let root = env.dir();
+	write(&root, "later.txt", b"after the swap");
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(bad_head(&nas.run(RunMode::Incremental).await.unwrap_err()));
+	assert!(fresh_reader(&env, RootSelector::Head).await.is_err());
+
+	let laptop = devices_on(&env, env.store.clone(), "laptop");
+	let repair = laptop.repair_root().await.unwrap().expect("superseded");
+	assert_eq!((repair.superseded, repair.parent), (s2, r2));
+	assert_eq!(
+		(repair.version, repair.parent_version),
+		(Version(3), Version(2))
+	);
+	assert!(repair.rebased.is_empty());
+	assert_eq!(repair.excluded, vec![(Version(2), device("studio"))]);
+	let head = head_root(&env).await;
+	assert_eq!(
+		(head.prior_root_hash, head.supersedes, head.parent_version),
+		(Some(s2), Some(s2), Some(Version(2)))
+	);
+	assert_eq!(names_at_head(&env).await, vec!["kept.txt"]);
+
+	let reader = reader_with(&env, RootSelector::Head, saw).await.unwrap();
+	assert_eq!(reader.root().version, Version(3));
+	let older = fresh_reader(&env, RootSelector::Version(Version(2)))
+		.await
+		.unwrap();
+	assert_eq!(older.root().name, r2);
+
+	let heads = env.bucket.puts_to("head/").len();
+	assert_eq!(laptop.repair_root().await.unwrap(), None);
+	let out = laptop.revoke_device(&device("studio"), None).await.unwrap();
+	assert_eq!(out.repaired_root, None);
+	assert_eq!(env.bucket.puts_to("head/").len(), heads);
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	assert_eq!(names_at_head(&env).await, vec!["kept.txt", "later.txt"]);
+}
+
+/// The nas, which had not fetched the removal, built root 3 on the
+/// studio's swapped root 2. The repair keeps the nas's change, rebased onto
+/// the pinned root, and leaves the swapped root's out.
+#[tokio::test]
+async fn a_repair_over_a_swapped_basis_keeps_a_listed_devices_root_above_it() {
+	let mut env = Env::new();
+	let (r2, s2, _) = swap_the_removal_basis(&mut env).await;
+	let swapped = head_root(&env).await;
+	let mut above = swapped.clone();
+	above.version = Version(3);
+	above.parent_version = Some(Version(2));
+	above.prior_root_hash = Some(s2);
+	above.root = tree_plus(&env, swapped.root, "kept.txt", &["nas.txt"]).await;
+	let r3 = root_by(&env, "nas", above).await;
+
+	let out = devices_on(&env, env.store.clone(), "laptop")
+		.revoke_device(&device("studio"), None)
+		.await
+		.unwrap();
+	let repair = out.repaired_root.expect("superseded");
+	assert_eq!((repair.superseded, repair.parent), (r3, r2));
+	assert_eq!(
+		(repair.version, repair.parent_version),
+		(Version(4), Version(2))
+	);
+	assert_eq!(repair.rebased, vec![(Version(3), device("nas"))]);
+	assert_eq!(repair.excluded, vec![(Version(2), device("studio"))]);
+	assert_eq!(names_at_head(&env).await, vec!["kept.txt", "nas.txt"]);
+}
+
+/// After the removal pinned root 3, the studio put its own root 2 on root
+/// 1 over the head. Rule 8 accepts a root of the removed device at that
+/// version, but the head is below the root the removal pinned, so it was
+/// rolled back. The revoke rerun and the repair refuse it instead of citing
+/// on top, which would drop root 3 from the history.
+#[tokio::test]
+async fn revoke_and_repair_refuse_a_head_below_the_pinned_root() {
+	let mut env = Env::new();
+	let (_, r1) = three_listed(&env).await;
+	let first = head_root(&env).await;
+	let root = env.dir();
+	let mut nas = env.uploader("nas", Arc::new(FsSource::new(&root))).await;
+	write(&root, "a.txt", b"root 2");
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	write(&root, "b.txt", b"root 3");
+	assert!(run(&mut nas, RunMode::Incremental).await.committed);
+	let r3 = head_name(&env, Head::Root).await;
+	assert_eq!(head_root(&env).await.version, Version(3));
+
+	env.bucket.inner().fault_matching(
+		BucketOp::Put,
+		"head/root",
+		Fault::Fail(sd_backup::store::bucket::BucketError::Other(
+			"connection reset".into(),
+		)),
+	);
+	let laptop = devices_on(&env, env.store.clone(), "laptop");
+	assert!(laptop.revoke_device(&device("studio"), None).await.is_err());
+	env.bucket.inner().clear_faults();
+	assert_eq!(head_name(&env, Head::Root).await, r3);
+
+	let mut rolled = first.clone();
+	rolled.version = Version(2);
+	rolled.parent_version = Some(Version(1));
+	rolled.prior_root_hash = Some(r1);
+	let s2 = root_by(&env, "studio", rolled).await;
+
+	let heads = env.bucket.puts_to("head/").len();
+	let below = |r: Result<_, sd_backup::devices::DeviceError>| {
+		matches!(
+			r,
+			Err(sd_backup::devices::DeviceError::HeadBelowRemovalBasis { head: 2, basis: 3 })
+		)
+	};
+	assert!(below(
+		laptop
+			.revoke_device(&device("studio"), None)
+			.await
+			.map(|_| ())
+	));
+	assert!(below(laptop.repair_root().await.map(|_| ())));
+	assert_eq!(env.bucket.puts_to("head/").len(), heads);
+	assert_eq!(head_name(&env, Head::Root).await, s2);
 }
