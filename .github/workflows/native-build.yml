@@ -267,7 +267,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           NOTARIZED: ${{ steps.notarize.outputs.notarized || 'false' }}
-          SOURCE: ${{ github.event.pull_request && format('pull request #{0}', github.event.pull_request.number) || 'main' }}
+          SOURCE: "${{ github.event.pull_request && format('pull request #{0}', github.event.pull_request.number) || 'main' }}"
         run: |
           set -euo pipefail
           title="Spacedrive Native test build (unsupported)"
