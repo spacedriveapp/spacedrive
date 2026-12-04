@@ -36,7 +36,7 @@ use gpui::{
 	div, AnyView, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
 	Styled as _, Window,
 };
-use gpui_component::{Root, ThemeMode};
+use gpui_component::{window_border, ActiveTheme as _, ThemeMode};
 
 use sd_client::CoreClient;
 use sd_native::data::{self, FolderState};
@@ -472,6 +472,31 @@ fn install_theme(theme: ThemeName, cx: &mut App) {
 	gpui_component::Theme::change(mode, None, cx);
 }
 
+/// The window root a scene renders under, in place of gpui-component's
+/// `Root`, which the app uses. On macOS `Root::new` asks the window for its
+/// native handle, and gpui's headless window has none and panics. This draws
+/// what `Root` draws around a view: the theme's type, background and text
+/// color inside the window border. It leaves out `Root`'s dialogs, sheets,
+/// notifications, tooltips and text selection, which no scene opens.
+struct SceneRoot {
+	view: AnyView,
+}
+
+impl Render for SceneRoot {
+	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+		window.set_rem_size(cx.theme().font_size);
+		window_border().child(
+			div()
+				.relative()
+				.size_full()
+				.font_family(cx.theme().font_family.clone())
+				.bg(cx.theme().tokens.background)
+				.text_color(cx.theme().foreground)
+				.child(self.view.clone()),
+		)
+	}
+}
+
 /// Wraps a view to outline every element under it.
 struct Inspect {
 	view: AnyView,
@@ -492,7 +517,7 @@ fn build_view(
 	target: &Target,
 	window: &mut Window,
 	cx: &mut App,
-) -> (Entity<Root>, Entity<Photos>) {
+) -> (Entity<SceneRoot>, Entity<Photos>) {
 	match shot.scene.view {
 		View::Photos => {
 			let data = data::spawn_at(
@@ -512,7 +537,7 @@ fn build_view(
 			} else {
 				photos.clone().into()
 			};
-			let root = cx.new(|cx| Root::new(view, window, cx));
+			let root = cx.new(|_| SceneRoot { view });
 			(root, photos)
 		}
 	}

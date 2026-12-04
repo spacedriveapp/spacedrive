@@ -4,7 +4,11 @@
 real `sd-daemon` on a copy of the published demo library, points the views at it
 through the normal client path, waits for them to settle, and writes one PNG
 per scene, theme and viewport. Nothing in a scene is faked: the data comes
-from the daemon, and the views are the ones the app shows.
+from the daemon, and the views are the ones the app shows. The one stand-in
+is the window root: gpui-component's `Root` asks a macOS window for its
+native handle, which gpui's headless window lacks, so scenes render under a
+small root in the harness that draws the same theme, background and window
+border. On Linux both roots give identical pixels.
 
 It is a dev-only crate in `apps/native/preview`. It needs gpui's headless
 renderer, which gpui builds only with its `test-support` feature. Keeping it
