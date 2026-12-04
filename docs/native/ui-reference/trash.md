@@ -16,7 +16,7 @@ Captured from the React web build against the demo library at 1280 by 800, 1x. S
 
 ### Looks
 
-- The top bar center slot has an 18 px bold Trash icon and "Trash" in `text-sm font-semibold text-ink` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/trash/index.tsx:53-62@5bb883a).
+- The top bar center slot has an 18 px bold Trash icon and "Trash" in `text-sm font-semibold text-ink` (packages/interface/src/routes/trash/index.tsx:53-62@723724b).
 - Page: `flex h-full flex-col overflow-hidden bg-app/80 pt-1.5` (line 63).
 - Toolbar `flex items-center gap-3 px-4 py-2` (lines 64-103):
   - On the left, `flex-1 text-xs text-ink-dull` reads "{n} item(s) Spacedrive trashed, newest first". While loading it reads "Reading the journals…".
@@ -31,7 +31,7 @@ Captured from the React web build against the demo library at 1280 by 800, 1x. S
 
 ### Behavior
 
-- Data: `files.trash_list {limit: 500}` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/trash/index.tsx:20-23@5bb883a).
+- Data: `files.trash_list {limit: 500}` (packages/interface/src/routes/trash/index.tsx:20-23@723724b).
 - "Put back" opens the Undo dialog with `{job, label: "trashing {name}", effects: [sequence]}` and refetches when it completes (lines 27-33). panels.md section 4.8 covers that dialog.
 - "Remove for good" calls `files.trash_empty {os_trash}` (lines 35-49).
   - On success it shows a toast "Removed {purged + spacedrive_trash} items", plus " and emptied the platform's trash" when that happened.
@@ -43,19 +43,19 @@ Captured from the React web build against the demo library at 1280 by 800, 1x. S
 
 | What | File:line |
 |---|---|
-| Route | spacedriveapp/spacedrive-interface:packages/interface/src/router.tsx:82-85@5bb883a |
-| Page | spacedriveapp/spacedrive-interface:packages/interface/src/routes/trash/index.tsx:16-149@5bb883a |
-| Helpers | spacedriveapp/spacedrive-interface:packages/interface/src/routes/trash/index.tsx:151-160@5bb883a |
-| Undo dialog | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/UndoModal.tsx@5bb883a (panels.md 4.8) |
+| Route | packages/interface/src/router.tsx:82-85@723724b |
+| Page | packages/interface/src/routes/trash/index.tsx:16-149@723724b |
+| Helpers | packages/interface/src/routes/trash/index.tsx:151-160@723724b |
+| Undo dialog | packages/interface/src/components/modals/UndoModal.tsx@723724b (panels.md 4.8) |
 | Button, Switch, toast | @spacedrive/primitives (visual system area; extracted source in ~/.capy/work/study/prim/) |
 
 ### Wire ops
 
 | Wire string | Input | Output fields used | Call site |
 |---|---|---|---|
-| `query:files.trash_list` (library) | `{limit: 500}` | `items[].{job, sequence, from, location, trashed_at, size, is_dir, present, spacedrive_trash}` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/trash/index.tsx:20-23@5bb883a |
-| `action:files.trash_empty.input` | `{os_trash}` (`FileTrashEmptyInput`) | `purged, spacedrive_trash, os_trash_emptied, failed[]` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/trash/index.tsx:24, 37@5bb883a |
-| Undo plan and run | see panels.md 4.8 | | spacedriveapp/spacedrive-interface:packages/interface/src/routes/trash/index.tsx:27-33@5bb883a |
+| `query:files.trash_list` (library) | `{limit: 500}` | `items[].{job, sequence, from, location, trashed_at, size, is_dir, present, spacedrive_trash}` | packages/interface/src/routes/trash/index.tsx:20-23@723724b |
+| `action:files.trash_empty.input` | `{os_trash}` (`FileTrashEmptyInput`) | `purged, spacedrive_trash, os_trash_emptied, failed[]` | packages/interface/src/routes/trash/index.tsx:24, 37@723724b |
+| Undo plan and run | see panels.md 4.8 | | packages/interface/src/routes/trash/index.tsx:27-33@723724b |
 
 ### Replicate
 
@@ -68,10 +68,10 @@ Captured from the React web build against the demo library at 1280 by 800, 1x. S
 
 | Gap | Source | Call |
 |---|---|---|
-| **G-TRASH-1** Capped at 500 items, with no paging. | spacedriveapp/spacedrive-interface:packages/interface/src/routes/trash/index.tsx:22@5bb883a | known gap |
-| **G-TRASH-2** No error state for `files.trash_list`. A failure looks like an empty, finished load ("" count line plus the empty box). | spacedriveapp/spacedrive-interface:packages/interface/src/routes/trash/index.tsx:66-71, 106@5bb883a | known gap |
-| **G-TRASH-3** Paths split on "/", so Windows paths show whole. | spacedriveapp/spacedrive-interface:packages/interface/src/routes/trash/index.tsx:151-160@5bb883a | known gap |
-| **G-TRASH-4** "Remove for good" has no undo and no second confirm. | spacedriveapp/spacedrive-interface:packages/interface/src/routes/trash/index.tsx:72-91@5bb883a | replicate-as-is |
+| **G-TRASH-1** Capped at 500 items, with no paging. | packages/interface/src/routes/trash/index.tsx:22@723724b | known gap |
+| **G-TRASH-2** No error state for `files.trash_list`. A failure looks like an empty, finished load ("" count line plus the empty box). | packages/interface/src/routes/trash/index.tsx:66-71, 106@723724b | known gap |
+| **G-TRASH-3** Paths split on "/", so Windows paths show whole. | packages/interface/src/routes/trash/index.tsx:151-160@723724b | known gap |
+| **G-TRASH-4** "Remove for good" has no undo and no second confirm. | packages/interface/src/routes/trash/index.tsx:72-91@723724b | replicate-as-is |
 
 ### States to compare in the React app
 

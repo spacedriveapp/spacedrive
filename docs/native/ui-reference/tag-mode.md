@@ -16,7 +16,7 @@ Captured from the React web build against the demo library at 1280 by 800, 1x. S
 
 ### Looks
 
-A floating bar inside the main content area (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/TagAssignmentMode.tsx:95-170@5bb883a`, placed at `spacedriveapp/spacedrive-interface:packages/interface/src/ShellLayout.tsx:199-202@5bb883a`):
+A floating bar inside the main content area (`packages/interface/src/routes/explorer/TagAssignmentMode.tsx:95-170@723724b`, placed at `packages/interface/src/ShellLayout.tsx:199-202@723724b`):
 
 - Position `absolute bottom-2 left-1 right-1 z-50`; enters by sliding up 100 px and fading in over 0.2 s, ease `[0.25, 1, 0.5, 1]`.
 - Panel `bg-sidebar/80 backdrop-blur-xl border border-sidebar-line/50 rounded-xl px-4 py-3 shadow-lg`.
@@ -27,9 +27,9 @@ A floating bar inside the main content area (`spacedriveapp/spacedrive-interface
 
 ### Behavior
 
-1. Enter: T key (when not already active) or the tag button in the top bar (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:172-178@5bb883a`, `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ExplorerView.tsx:351-364@5bb883a`).
-2. Exit: Esc, Done, or the top bar tag button. Esc also clears the selection, because the explorer's raw Esc handler runs on the same key (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:282-284@5bb883a`) **(static)**.
-3. Number key n (1..9, 0 for the tenth) or a click toggles palette tag n on the selected files. A tag counts as active when every selected file has it; toggling an active tag removes it from all, otherwise it is applied to all (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/TagAssignmentMode.tsx:56-91@5bb883a`).
+1. Enter: T key (when not already active) or the tag button in the top bar (`packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:172-178@723724b`, `packages/interface/src/routes/explorer/ExplorerView.tsx:351-364@723724b`).
+2. Exit: Esc, Done, or the top bar tag button. Esc also clears the selection, because the explorer's raw Esc handler runs on the same key (`packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:282-284@723724b`) **(static)**.
+3. Number key n (1..9, 0 for the tenth) or a click toggles palette tag n on the selected files. A tag counts as active when every selected file has it; toggling an active tag removes it from all, otherwise it is applied to all (`packages/interface/src/routes/explorer/TagAssignmentMode.tsx:56-91@723724b`).
 4. Errors: a message containing "no tracked source" becomes "Tags live in a source. Add this folder to your library first."; others "Failed to toggle tag: …".
 5. Arrow keys, clicks and marquee keep working, so you can move through files and tag each.
 
@@ -37,18 +37,18 @@ A floating bar inside the main content area (`spacedriveapp/spacedrive-interface
 
 | Part | Location |
 |---|---|
-| Component and keybinds | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/TagAssignmentMode.tsx:25-171@5bb883a` |
-| Enter key | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:171-178@5bb883a` |
-| Top bar toggle | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ExplorerView.tsx:351-364@5bb883a` |
-| Placement | `spacedriveapp/spacedrive-interface:packages/interface/src/ShellLayout.tsx:198-202@5bb883a` |
+| Component and keybinds | `packages/interface/src/routes/explorer/TagAssignmentMode.tsx:25-171@723724b` |
+| Enter key | `packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:171-178@723724b` |
+| Top bar toggle | `packages/interface/src/routes/explorer/ExplorerView.tsx:351-364@723724b` |
+| Placement | `packages/interface/src/ShellLayout.tsx:198-202@723724b` |
 
 ### Wire ops
 
 | Wire method | Input | UI reads | Call site |
 |---|---|---|---|
-| `query:tags.search` | `{ query: "", limit: null }` | `tags[]` (first 10; `id`, `name`, color via `tagColor`) | `useNormalizedQuery` at `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/TagAssignmentMode.tsx:32-39@5bb883a` |
-| `action:tags.apply.input` | `ApplyTagsInput { targets: { type: "File", ids }, tag_ids: [id] }` | errors | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/TagAssignmentMode.tsx:27,72@5bb883a` |
-| `action:tags.unapply.input` | `UnapplyTagsInput { targets: { type: "File", ids }, tag_ids: [id] }` | errors | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/TagAssignmentMode.tsx:28,70@5bb883a` |
+| `query:tags.search` | `{ query: "", limit: null }` | `tags[]` (first 10; `id`, `name`, color via `tagColor`) | `useNormalizedQuery` at `packages/interface/src/routes/explorer/TagAssignmentMode.tsx:32-39@723724b` |
+| `action:tags.apply.input` | `ApplyTagsInput { targets: { type: "File", ids }, tag_ids: [id] }` | errors | `packages/interface/src/routes/explorer/TagAssignmentMode.tsx:27,72@723724b` |
+| `action:tags.unapply.input` | `UnapplyTagsInput { targets: { type: "File", ids }, tag_ids: [id] }` | errors | `packages/interface/src/routes/explorer/TagAssignmentMode.tsx:28,70@723724b` |
 
 ### Replicate
 

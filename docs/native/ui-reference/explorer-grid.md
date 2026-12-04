@@ -20,25 +20,25 @@ Captured from the React web build against the demo library at 1280 by 800, 1x. S
 
 ### Looks
 
-Layout (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx@5bb883a`):
+Layout (`packages/interface/src/routes/explorer/views/GridView/GridView.tsx@723724b`):
 
-- Scroll container `h-full overflow-auto` (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:289-294@5bb883a`).
-- Always virtualized by rows (`VIRTUALIZATION_THRESHOLD = 0`, `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:12@5bb883a`, `:63`). The non-virtual branch only runs for zero files and then draws an empty grid.
-- Usable width `W = container.offsetWidth - 24` (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:184-191@5bb883a`).
-- Column count: the largest `n >= 1` with `n * gridSize + (n - 1) * gapSize <= W` (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:205-226@5bb883a`). Example: W = 976, gridSize 120, gap 16 gives 7 columns.
-- Each virtual row: `absolute left-0 w-full px-3` (12px side padding), `top = rowIndex * (gridSize + gapSize + 4)`, height `gridSize + gapSize` (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:229-237@5bb883a`, `:316-322`). Inside, a CSS grid `repeat(columns, minmax(0, 1fr))` with `gap: gapSize`, so cells stretch to fill the row (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:325-331@5bb883a`). Overscan 5 rows.
-- The sizer has `paddingTop: 12px` and `paddingBottom: 12px`, but rows are absolutely positioned from y = 0, so this padding does not move them (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:296-306@5bb883a`). It fades in from opacity 0 over 100ms once the width is measured.
+- Scroll container `h-full overflow-auto` (`packages/interface/src/routes/explorer/views/GridView/GridView.tsx:289-294@723724b`).
+- Always virtualized by rows (`VIRTUALIZATION_THRESHOLD = 0`, `packages/interface/src/routes/explorer/views/GridView/GridView.tsx:12@723724b`, `:63`). The non-virtual branch only runs for zero files and then draws an empty grid.
+- Usable width `W = container.offsetWidth - 24` (`packages/interface/src/routes/explorer/views/GridView/GridView.tsx:184-191@723724b`).
+- Column count: the largest `n >= 1` with `n * gridSize + (n - 1) * gapSize <= W` (`packages/interface/src/routes/explorer/views/GridView/GridView.tsx:205-226@723724b`). Example: W = 976, gridSize 120, gap 16 gives 7 columns.
+- Each virtual row: `absolute left-0 w-full px-3` (12px side padding), `top = rowIndex * (gridSize + gapSize + 4)`, height `gridSize + gapSize` (`packages/interface/src/routes/explorer/views/GridView/GridView.tsx:229-237@723724b`, `:316-322`). Inside, a CSS grid `repeat(columns, minmax(0, 1fr))` with `gap: gapSize`, so cells stretch to fill the row (`packages/interface/src/routes/explorer/views/GridView/GridView.tsx:325-331@723724b`). Overscan 5 rows.
+- The sizer has `paddingTop: 12px` and `paddingBottom: 12px`, but rows are absolutely positioned from y = 0, so this padding does not move them (`packages/interface/src/routes/explorer/views/GridView/GridView.tsx:296-306@723724b`). It fades in from opacity 0 over 100ms once the width is measured.
 
-Card (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:183-316@5bb883a`), top to bottom:
+Card (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:183-316@723724b`), top to bottom:
 
-- Outer `relative` div, carries drag and drop handlers and `data-file-id`, `data-index`, `data-selectable` (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:184-193@5bb883a`).
-- `File` wrapper: `flex flex-col items-center gap-2 p-1 rounded-lg transition-all` (8px gap, 4px padding, 8px radius) (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:219-235@5bb883a`).
-- Thumb box: `relative rounded-lg p-2` (8px padding); `bg-app-box` when selected and not being dragged, else transparent (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:237-242@5bb883a`). Thumbnail size `max(gridSize * 0.6, 60)` px (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:168@5bb883a`). Default 120 gives 72px.
-- Video badges for video content at `absolute bottom-2.5 right-2.5` (10px from the thumb box corner) (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:244-255@5bb883a`).
-- Name pill: `text-sm truncate px-2 py-0.5 rounded-md inline-block max-w-full`; selected `bg-accent text-white`, else `text-ink` on no background (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:266-273@5bb883a`).
-- Size line, when Show File Size is on, the item is not a volume with capacity, and `size > 0`: `text-xs text-ink-dull mt-0.5`, `formatBytes(size)` (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:285-290@5bb883a`). Folders show a size when the daemon gives one.
+- Outer `relative` div, carries drag and drop handlers and `data-file-id`, `data-index`, `data-selectable` (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:184-193@723724b`).
+- `File` wrapper: `flex flex-col items-center gap-2 p-1 rounded-lg transition-all` (8px gap, 4px padding, 8px radius) (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:219-235@723724b`).
+- Thumb box: `relative rounded-lg p-2` (8px padding); `bg-app-box` when selected and not being dragged, else transparent (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:237-242@723724b`). Thumbnail size `max(gridSize * 0.6, 60)` px (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:168@723724b`). Default 120 gives 72px.
+- Video badges for video content at `absolute bottom-2.5 right-2.5` (10px from the thumb box corner) (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:244-255@723724b`).
+- Name pill: `text-sm truncate px-2 py-0.5 rounded-md inline-block max-w-full`; selected `bg-accent text-white`, else `text-ink` on no background (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:266-273@723724b`).
+- Size line, when Show File Size is on, the item is not a volume with capacity, and `size > 0`: `text-xs text-ink-dull mt-0.5`, `formatBytes(size)` (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:285-290@723724b`). Folders show a size when the daemon gives one.
 - Volume bar instead of the size line for synthesized volumes with capacity (section 12).
-- Tag dots when the file has tags: row `flex items-center gap-1 mt-1`, up to 3 `TagDot` (6px circles, color `tag.color` or `#3B82F6`), then `+N` in `text-[10px] text-ink-faint font-medium`; the row's tooltip lists all tag names joined by ", " (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:292-313@5bb883a`; `spacedriveapp/spacedrive-interface:packages/interface/src/components/Tags/TagDot.tsx:4-37@5bb883a`).
+- Tag dots when the file has tags: row `flex items-center gap-1 mt-1`, up to 3 `TagDot` (6px circles, color `tag.color` or `#3B82F6`), then `+N` in `text-[10px] text-ink-faint font-medium`; the row's tooltip lists all tag names joined by ", " (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:292-313@723724b`; `packages/interface/src/components/Tags/TagDot.tsx:4-37@723724b`).
 
 Computed card height at default settings (gridSize 120, gap 16, one-line name, size line): 4 + (72 + 16) + 8 + 22.3 + 18 + 4 = about 144px, against a row pitch of 140px.
 
@@ -46,54 +46,54 @@ States:
 
 | State | Visual | Citation |
 |---|---|---|
-| Hover | none (no hover style on cards) | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:219-235@5bb883a` |
-| Selected | thumb box `app-box` fill, name pill accent fill with white text | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:240@5bb883a`, `:269` |
-| Focused (keyboard) | no visual; `focused` prop is ignored | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:44@5bb883a` |
-| Dragging (source) | card `opacity-40`, selection visuals removed | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:221@5bb883a`, `:228` |
-| Drop target (folder, drag over) | inner `ring-2 ring-inset` accent ring, `rounded-lg`, over the whole card, plus `bg-accent/10` on the card | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:195-202@5bb883a`, `:229` |
-| Drop target with a copy validation error | ring `ring-red-500` (no CSS) and a top banner `absolute left-1 right-1 top-1 z-20 rounded px-1.5 py-0.5 text-[10px] font-medium truncate`, `bg-red-500` (no CSS) white text, finding message; warning uses `bg-amber-500` (no CSS) | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:136-162@5bb883a`, `:203-215` |
-| Renaming | name pill replaced by the rename field (section 13) | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:258-265@5bb883a` |
-| Plan preview | badge top right, row dimming, dashed outline (section 14) | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:216-218@5bb883a`, `:230-234` |
+| Hover | none (no hover style on cards) | `packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:219-235@723724b` |
+| Selected | thumb box `app-box` fill, name pill accent fill with white text | `packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:240@723724b`, `:269` |
+| Focused (keyboard) | no visual; `focused` prop is ignored | `packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:44@723724b` |
+| Dragging (source) | card `opacity-40`, selection visuals removed | `packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:221@723724b`, `:228` |
+| Drop target (folder, drag over) | inner `ring-2 ring-inset` accent ring, `rounded-lg`, over the whole card, plus `bg-accent/10` on the card | `packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:195-202@723724b`, `:229` |
+| Drop target with a copy validation error | ring `ring-red-500` (no CSS) and a top banner `absolute left-1 right-1 top-1 z-20 rounded px-1.5 py-0.5 text-[10px] font-medium truncate`, `bg-red-500` (no CSS) white text, finding message; warning uses `bg-amber-500` (no CSS) | `packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:136-162@723724b`, `:203-215` |
+| Renaming | name pill replaced by the rename field (section 13) | `packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:258-265@723724b` |
+| Plan preview | badge top right, row dimming, dashed outline (section 14) | `packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:216-218@723724b`, `:230-234` |
 | Cut (clipboard) | no visual | none in code |
 | Hidden file | never listed | section 3 |
-| Loading | blank, no spinner | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:30@5bb883a`, no loading branch |
-| Empty folder | blank | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:80-114@5bb883a` |
-| Empty tag | centered "No tagged files" (`text-ink-dull text-lg font-medium mb-1`) over "Files tagged with this tag will appear here" (`text-ink-dull text-sm`) | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:66-78@5bb883a` |
+| Loading | blank, no spinner | `packages/interface/src/routes/explorer/views/GridView/GridView.tsx:30@723724b`, no loading branch |
+| Empty folder | blank | `packages/interface/src/routes/explorer/views/GridView/GridView.tsx:80-114@723724b` |
+| Empty tag | centered "No tagged files" (`text-ink-dull text-lg font-medium mb-1`) over "Files tagged with this tag will appear here" (`text-ink-dull text-sm`) | `packages/interface/src/routes/explorer/views/GridView/GridView.tsx:66-78@723724b` |
 
 ### Behavior
 
-1. Click: `selectFile(file, allFiles, multi = metaKey || ctrlKey, range = shiftKey)` (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:63-67@5bb883a`). Selection semantics are the behavior pages ([keyboard.md](keyboard.md) and the pages it links).
-2. Double-click: virtual items and directories navigate to their `sd_path`; local files (`File` with a `Physical` path) open with the default app; anything else does nothing (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:69-86@5bb883a`).
-3. Right-click: selects the item first if it was not selected, then shows the file context menu (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:88-97@5bb883a`; menu is the behavior pages ([keyboard.md](keyboard.md) and the pages it links).
-4. Click on empty space (the container itself): clears selection. Right-click on empty space: empty-space context menu (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:48-60@5bb883a`).
-5. Arrow keys (window listener, while grid is mounted): Left/Right move by 1, Up/Down move by `columns`, clamped to the list; from no focus, start at index 0. The new item becomes the only selection and scrolls into view with `block: "nearest", behavior: "smooth"` (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:242-286@5bb883a`). No Shift+Arrow range in grid.
-6. Drag select (marquee) and file drag are the behavior pages ([keyboard.md](keyboard.md) and the pages it links) (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/DragSelect.tsx@5bb883a`, `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useDraggableFile.ts@5bb883a`). The marquee uses react-selecto's default look: 1px `#44aaff` border, `rgba(68,170,255,0.5)` fill (`selecto@1.26.3:src/consts.ts:8-9`), with no app override.
-7. While a drag hovers a folder card, the card asks `validate:files.copy` for the dragged paths into that folder (cached 5s) and shows the first error, else first warning (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:136-162@5bb883a`).
-8. Footage summaries load once per listing when any video detail toggle is on (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:31-36@5bb883a`).
-9. Card re-renders only when the file object, selection, focus, index, or footage changes (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:319-329@5bb883a`).
+1. Click: `selectFile(file, allFiles, multi = metaKey || ctrlKey, range = shiftKey)` (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:63-67@723724b`). Selection semantics are the behavior pages ([keyboard.md](keyboard.md) and the pages it links).
+2. Double-click: virtual items and directories navigate to their `sd_path`; local files (`File` with a `Physical` path) open with the default app; anything else does nothing (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:69-86@723724b`).
+3. Right-click: selects the item first if it was not selected, then shows the file context menu (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:88-97@723724b`; menu is the behavior pages ([keyboard.md](keyboard.md) and the pages it links).
+4. Click on empty space (the container itself): clears selection. Right-click on empty space: empty-space context menu (`packages/interface/src/routes/explorer/views/GridView/GridView.tsx:48-60@723724b`).
+5. Arrow keys (window listener, while grid is mounted): Left/Right move by 1, Up/Down move by `columns`, clamped to the list; from no focus, start at index 0. The new item becomes the only selection and scrolls into view with `block: "nearest", behavior: "smooth"` (`packages/interface/src/routes/explorer/views/GridView/GridView.tsx:242-286@723724b`). No Shift+Arrow range in grid.
+6. Drag select (marquee) and file drag are the behavior pages ([keyboard.md](keyboard.md) and the pages it links) (`packages/interface/src/routes/explorer/views/GridView/DragSelect.tsx@723724b`, `packages/interface/src/routes/explorer/hooks/useDraggableFile.ts@723724b`). The marquee uses react-selecto's default look: 1px `#44aaff` border, `rgba(68,170,255,0.5)` fill (`selecto@1.26.3:src/consts.ts:8-9`), with no app override.
+7. While a drag hovers a folder card, the card asks `validate:files.copy` for the dragged paths into that folder (cached 5s) and shows the first error, else first warning (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:136-162@723724b`).
+8. Footage summaries load once per listing when any video detail toggle is on (`packages/interface/src/routes/explorer/views/GridView/GridView.tsx:31-36@723724b`).
+9. Card re-renders only when the file object, selection, focus, index, or footage changes (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:319-329@723724b`).
 
 ### Source
 
 | Part | Citation |
 |---|---|
-| Column math | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:204-226@5bb883a` |
-| Row virtualizer and pitch | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:228-237@5bb883a` |
-| Row and inner grid | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:307-353@5bb883a` |
-| Keyboard | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:241-286@5bb883a` |
-| Tag empty state | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:66-78@5bb883a` |
-| Card layout | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:183-316@5bb883a` |
-| Thumb size | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:168@5bb883a` |
-| Drop target and validation | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:110-162@5bb883a`, `:194-215` |
-| Click handlers | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:63-97@5bb883a` |
-| Tag dot | `spacedriveapp/spacedrive-interface:packages/interface/src/components/Tags/TagDot.tsx:4-37@5bb883a` |
+| Column math | `packages/interface/src/routes/explorer/views/GridView/GridView.tsx:204-226@723724b` |
+| Row virtualizer and pitch | `packages/interface/src/routes/explorer/views/GridView/GridView.tsx:228-237@723724b` |
+| Row and inner grid | `packages/interface/src/routes/explorer/views/GridView/GridView.tsx:307-353@723724b` |
+| Keyboard | `packages/interface/src/routes/explorer/views/GridView/GridView.tsx:241-286@723724b` |
+| Tag empty state | `packages/interface/src/routes/explorer/views/GridView/GridView.tsx:66-78@723724b` |
+| Card layout | `packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:183-316@723724b` |
+| Thumb size | `packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:168@723724b` |
+| Drop target and validation | `packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:110-162@723724b`, `:194-215` |
+| Click handlers | `packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:63-97@723724b` |
+| Tag dot | `packages/interface/src/components/Tags/TagDot.tsx:4-37@723724b` |
 
 ### Wire ops
 
 | Wire string | Input | Output fields read | Call site |
 |---|---|---|---|
-| (listing) | see section 3 | `files` | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:30@5bb883a` |
-| `query:media.footage.summaries` | `{paths: SdPath[]}` of local videos, batches of 5000, staleTime 30s | `summaries[].{path, transcript, shots, duration_seconds}` | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:31-36@5bb883a`; `spacedriveapp/spacedrive-interface:packages/interface/src/components/Footage/useFootage.ts:170-221@5bb883a` |
-| `validate:files.copy` | `FileCopyInput {sources:{paths}, destination: folder sd_path, overwrite:false, verify_checksum:false, preserve_timestamps:true, move_files:false, copy_method:"Auto", on_conflict:"Skip"}` | `findings[].{severity, message}` | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:143-158@5bb883a` via `useLibraryValidate` (`spacedriveapp/spacedrive-interface:packages/ts-client/src/hooks/usePreflight.ts:27@5bb883a`) |
+| (listing) | see section 3 | `files` | `packages/interface/src/routes/explorer/views/GridView/GridView.tsx:30@723724b` |
+| `query:media.footage.summaries` | `{paths: SdPath[]}` of local videos, batches of 5000, staleTime 30s | `summaries[].{path, transcript, shots, duration_seconds}` | `packages/interface/src/routes/explorer/views/GridView/GridView.tsx:31-36@723724b`; `packages/interface/src/components/Footage/useFootage.ts:170-221@723724b` |
+| `validate:files.copy` | `FileCopyInput {sources:{paths}, destination: folder sd_path, overwrite:false, verify_checksum:false, preserve_timestamps:true, move_files:false, copy_method:"Auto", on_conflict:"Skip"}` | `findings[].{severity, message}` | `packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:143-158@723724b` via `useLibraryValidate` (`packages/ts-client/src/hooks/usePreflight.ts:27@723724b`) |
 
 ### Replicate
 
@@ -119,7 +119,7 @@ States:
 - **G-GRID-4** No loading or empty-folder state.
 - **G-GRID-5** `focused` prop is passed and ignored.
 - **G-GRID-6** The 12px top and bottom padding on the sizer have no effect.
-- **G-GRID-7** The drag preview card (the behavior pages ([keyboard.md](keyboard.md) and the pages it links)) labels the item with `file.name` only, so a dragged `photo.jpg` reads `photo` (`spacedriveapp/spacedrive-interface:packages/interface/src/components/DndProvider.tsx:455-471@5bb883a`, name passed at `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useDraggableFile.ts:29@5bb883a`). Bug.
+- **G-GRID-7** The drag preview card (the behavior pages ([keyboard.md](keyboard.md) and the pages it links)) labels the item with `file.name` only, so a dragged `photo.jpg` reads `photo` (`packages/interface/src/components/DndProvider.tsx:455-471@723724b`, name passed at `packages/interface/src/routes/explorer/hooks/useDraggableFile.ts:29@723724b`). Bug.
 
 ### States to compare in the React app
 

@@ -21,7 +21,7 @@ Captured from the React web build against the demo library at 1280 by 800, 1x. S
 
 ### Looks
 
-Web menu (`spacedriveapp/spacedrive-interface:packages/interface/src/contexts/WebContextMenuContext.tsx:53-172@5bb883a`), a Radix dropdown anchored at a 1x1 fixed span placed at the cursor:
+Web menu (`packages/interface/src/contexts/WebContextMenuContext.tsx:53-172@723724b`), a Radix dropdown anchored at a 1x1 fixed span placed at the cursor:
 
 - Panel: `bg-menu border border-menu-line rounded-lg py-1 shadow-2xl min-w-[200px] z-[100]`, `sideOffset` 2, `align="start"`, `collisionPadding` 8 (`:81-89`).
 - Item: `mx-1 flex items-center gap-2 rounded-md px-2 py-1 text-sm`; colors `text-menu-ink` (default), `text-status-error` (danger), `text-menu-faint` (dull); highlighted `bg-menu-hover`; disabled `opacity-50 cursor-not-allowed` (`:146-157`).
@@ -31,11 +31,11 @@ Web menu (`spacedriveapp/spacedrive-interface:packages/interface/src/contexts/We
 - Submenu: trigger shows `CaretRight` `size-3` bold `text-menu-faint` at the right; the sub-panel uses the same panel classes, `sideOffset` 4, `alignOffset` -4 (`:107-131`).
 - Opening a menu while one is open closes the first and reopens on the next animation frame at the new point (`:33-41`).
 
-Tauri native menu (`spacedriveapp/spacedrive-interface:apps/tauri/src/contextMenu.ts:7-51@5bb883a`): an OS menu built from the same items with text labels only. No icons, no danger color; `disabled` respected on plain items; the display string (for example `⌘C`) is passed as the accelerator; separators map to native separators. `menu.popup()` is called without a position, so it opens at the pointer. If building or showing fails, the web menu is used instead (`spacedriveapp/spacedrive-interface:packages/interface/src/hooks/useContextMenu.ts:146-162@5bb883a`).
+Tauri native menu (`apps/tauri/src/contextMenu.ts:7-51@723724b`): an OS menu built from the same items with text labels only. No icons, no danger color; `disabled` respected on plain items; the display string (for example `⌘C`) is passed as the accelerator; separators map to native separators. `menu.popup()` is called without a position, so it opens at the pointer. If building or showing fails, the web menu is used instead (`packages/interface/src/hooks/useContextMenu.ts:146-162@723724b`).
 
 ### Behavior
 
-`useContextMenu({items})` (`spacedriveapp/spacedrive-interface:packages/interface/src/hooks/useContextMenu.ts:131-173@5bb883a`):
+`useContextMenu({items})` (`packages/interface/src/hooks/useContextMenu.ts:131-173@723724b`):
 
 1. On `show(event)`: `preventDefault` and `stopPropagation`.
 2. Drop items whose `condition()` returns false (conditions are evaluated at open time, against the state of the last render).
@@ -48,9 +48,9 @@ Target rules:
 
 - Item (file or folder): right-click selects it alone if it was not selected (Section 2), then shows the file menu with `file` = the clicked item.
 - Multi-selection: right-click on any selected item; labels switch to counts.
-- Empty space: grid and list only, and only when the event target is the scroll container itself (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/GridView.tsx:54-60@5bb883a`, `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/ListView/ListView.tsx:94-100@5bb883a`). In grid the inner virtualized element covers the container, so the empty-space menu is effectively unreachable in grid **(static)**; in list it opens on the area below the last row. When no handler claims the event, the web build shows the browser's own menu, while Tauri suppresses the browser menu everywhere except context-menu windows (`spacedriveapp/spacedrive-interface:apps/tauri/src/App.tsx:69-83@5bb883a`).
+- Empty space: grid and list only, and only when the event target is the scroll container itself (`packages/interface/src/routes/explorer/views/GridView/GridView.tsx:54-60@723724b`, `packages/interface/src/routes/explorer/views/ListView/ListView.tsx:94-100@723724b`). In grid the inner virtualized element covers the container, so the empty-space menu is effectively unreachable in grid **(static)**; in list it opens on the area below the last row. When no handler claims the event, the web build shows the browser's own menu, while Tauri suppresses the browser menu everywhere except context-menu windows (`apps/tauri/src/App.tsx:69-83@723724b`).
 
-#### File menu (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:154-805@5bb883a`)
+#### File menu (`packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:154-805@723724b`)
 
 Definitions used below: `targets` = the selection if the clicked item is selected, else the clicked item, minus virtual items (devices, volumes, sources) (`:134-139`). `hasVirtual` = some target is virtual (`:148-152`). `local` = `file.is_local`. `Physical` = the item has a physical `sd_path`. "count" = `selectedFiles.length` when the clicked item is selected.
 
@@ -97,9 +97,9 @@ Notes on the table:
 
 - "count ≤ 1" uses `selectedFiles.length` even when the clicked item is not selected, but right-click selects it first, so in practice it means "one item selected".
 - On a virtual item (device, volume or source card in a virtual listing) every item gated on "no virtual" or on non-virtual targets hides. What can remain: Quick Look, Open (kind File or Directory), Open in New Tab (Directory), Open With, Show in Finder and Share (when their platform conditions hold), and Paste (clipboard not empty). Virtual listings have no current path, so New Folder hides too.
-- In the web build Open With, Show in Finder and Share never appear (no platform support, `spacedriveapp/spacedrive-interface:apps/web/src/platform.ts:9-41@5bb883a`), and Open on a file shows the toast "Opening files is not supported on this platform" (`spacedriveapp/spacedrive-interface:packages/interface/src/hooks/useOpenWith.ts:55-67@5bb883a`).
+- In the web build Open With, Show in Finder and Share never appear (no platform support, `apps/web/src/platform.ts:9-41@723724b`), and Open on a file shows the toast "Opening files is not supported on this platform" (`packages/interface/src/hooks/useOpenWith.ts:55-67@723724b`).
 
-#### Empty-space menu (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:16-107@5bb883a`)
+#### Empty-space menu (`packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:16-107@723724b`)
 
 | Label | Icon | Hint | Shown when | Does | Op |
 |---|---|---|---|---|---|
@@ -111,11 +111,11 @@ Notes on the table:
 
 | Target | Items | Source |
 |---|---|---|
-| Sidebar pinned/stored layout item | Open (FolderOpen, needs a route); Index Volume (Database, volume items; `volumes.index { fingerprint, scope: "Recursive" }`); separator; Show in Finder (MagnifyingGlass, `⌘⇧R`, Physical path items with reveal support); separator; Remove from Layout (Trash, danger; `layouts.delete_item { item_id }`) | `spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useLayoutItemContextMenu.ts:45-132@5bb883a`, used at `spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:124-155@5bb883a` |
-| Sidebar Space | Open (FolderOpen, when the space has a route); Give to an Agent… (Robot, when it has a path); separator; Space Settings… (GearSix) | `spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpacesSection.tsx:29-52,67@5bb883a` |
-| Volume (Overview volume bar, right-click or the `DotsThree` button, local volumes only) | Add to Library (Books; untracked and mounted); Untrack Volume (EyeSlash, danger; tracked; `volumes.untrack { volume_id }`); separator; Re-index Volume (Database; mounted and tracked; `volumes.index { fingerprint, scope: "Recursive" }`); Speed Test (Gauge; mounted; `volumes.speed_test { fingerprint }`); Eject (EjectSimple, `⌘E` hint; external and mounted; `volumes.eject { fingerprint }`) | `spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:42-128@5bb883a`, used at `spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx:43,206,316-325@5bb883a` |
-| Inspector sidecar row | Show in Finder (when reveal is supported) | `spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:1039-1064@5bb883a` |
-| Sidebar Places (system folders, sources), sidebar Tags, Extensions, tabs, path bar | No context menu | `spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:449-600@5bb883a`, `spacedriveapp/spacedrive-interface:packages/interface/src/components/TabManager/TabBar.tsx:21-56@5bb883a` |
+| Sidebar pinned/stored layout item | Open (FolderOpen, needs a route); Index Volume (Database, volume items; `volumes.index { fingerprint, scope: "Recursive" }`); separator; Show in Finder (MagnifyingGlass, `⌘⇧R`, Physical path items with reveal support); separator; Remove from Layout (Trash, danger; `layouts.delete_item { item_id }`) | `packages/interface/src/components/Sidebar/hooks/useLayoutItemContextMenu.ts:45-132@723724b`, used at `packages/interface/src/components/Sidebar/index.tsx:124-155@723724b` |
+| Sidebar Space | Open (FolderOpen, when the space has a route); Give to an Agent… (Robot, when it has a path); separator; Space Settings… (GearSix) | `packages/interface/src/components/Spaces/SpacesSection.tsx:29-52,67@723724b` |
+| Volume (Overview volume bar, right-click or the `DotsThree` button, local volumes only) | Add to Library (Books; untracked and mounted); Untrack Volume (EyeSlash, danger; tracked; `volumes.untrack { volume_id }`); separator; Re-index Volume (Database; mounted and tracked; `volumes.index { fingerprint, scope: "Recursive" }`); Speed Test (Gauge; mounted; `volumes.speed_test { fingerprint }`); Eject (EjectSimple, `⌘E` hint; external and mounted; `volumes.eject { fingerprint }`) | `packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:42-128@723724b`, used at `packages/interface/src/routes/overview/VolumeBar.tsx:43,206,316-325@723724b` |
+| Inspector sidecar row | Show in Finder (when reveal is supported) | `packages/interface/src/components/Inspector/variants/FileInspector.tsx:1039-1064@723724b` |
+| Sidebar Places (system folders, sources), sidebar Tags, Extensions, tabs, path bar | No context menu | `packages/interface/src/components/Sidebar/index.tsx:449-600@723724b`, `packages/interface/src/components/TabManager/TabBar.tsx:21-56@723724b` |
 
 Result handling for the volume and layout menus is console logging only; no toast on success or failure.
 
@@ -123,34 +123,34 @@ Result handling for the volume and layout menus is console logging only; no toas
 
 | Part | Location |
 |---|---|
-| Menu hook, filtering, separator collapse, platform dispatch | `spacedriveapp/spacedrive-interface:packages/interface/src/hooks/useContextMenu.ts:1-173@5bb883a` |
-| Web renderer | `spacedriveapp/spacedrive-interface:packages/interface/src/contexts/WebContextMenuContext.tsx:1-172@5bb883a`, provider at `spacedriveapp/spacedrive-interface:packages/interface/src/ShellLayout.tsx:259@5bb883a` |
-| Tauri native renderer | `spacedriveapp/spacedrive-interface:apps/tauri/src/contextMenu.ts:1-63@5bb883a`, registered at `spacedriveapp/spacedrive-interface:apps/tauri/src/App.tsx:64@5bb883a` |
-| Tauri context-menu window (unused) | `spacedriveapp/spacedrive-interface:apps/tauri/src/routes/ContextMenuWindow.tsx:1-153@5bb883a` |
-| File menu | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:70-806@5bb883a` |
-| Empty-space menu | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:9-108@5bb883a` |
+| Menu hook, filtering, separator collapse, platform dispatch | `packages/interface/src/hooks/useContextMenu.ts:1-173@723724b` |
+| Web renderer | `packages/interface/src/contexts/WebContextMenuContext.tsx:1-172@723724b`, provider at `packages/interface/src/ShellLayout.tsx:259@723724b` |
+| Tauri native renderer | `apps/tauri/src/contextMenu.ts:1-63@723724b`, registered at `apps/tauri/src/App.tsx:64@723724b` |
+| Tauri context-menu window (unused) | `apps/tauri/src/routes/ContextMenuWindow.tsx:1-153@723724b` |
+| File menu | `packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:70-806@723724b` |
+| Empty-space menu | `packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:9-108@723724b` |
 | Sidebar, space, volume menus | see table above |
 
 ### Wire ops
 
 | Wire method | Input | Call site |
 |---|---|---|
-| `action:thumbs.generate.input` | `ThumbnailGenerateInput { scope: SdPath, recursive?, mode?: "force" }` | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:87,164-168@5bb883a`, `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:12,25-29@5bb883a` |
-| `action:files.createFolder.input` | `CreateFolderInput { parent, name, items? }` | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:85,405-409,427-431@5bb883a`, `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:11,44-48@5bb883a` |
-| `action:tags.unapply.input` | `UnapplyTagsInput { targets: {type: "File", ids}, tag_ids }` | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:82-84,591-594@5bb883a` |
-| `query:files.local_path` | `LocalPathInput { path: SdPath }`, reads `path` | `spacedriveapp/spacedrive-interface:packages/interface/src/hooks/useOpenWith.ts:41-53@5bb883a`, used for Open/Open With on files from another device |
-| `action:layouts.delete_item.input` | `{ item_id }` | `spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useLayoutItemContextMenu.ts:42,122@5bb883a` |
-| `action:volumes.index.input` | `IndexVolumeInput { fingerprint, scope: "Recursive" }` | `spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useLayoutItemContextMenu.ts:43,72-75@5bb883a`, `spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:37,72-75@5bb883a` |
-| `action:volumes.untrack.input` | `{ volume_id }` | `spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:35,56-58@5bb883a` |
-| `action:volumes.speed_test.input` | `{ fingerprint }`, reads `read_speed_mbps`, `write_speed_mbps` (logged) | `spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:36,90-92@5bb883a` |
-| `action:volumes.eject.input` | `{ fingerprint }`, reads `success`, `message` (logged) | `spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:38,111-113@5bb883a` |
+| `action:thumbs.generate.input` | `ThumbnailGenerateInput { scope: SdPath, recursive?, mode?: "force" }` | `packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:87,164-168@723724b`, `packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:12,25-29@723724b` |
+| `action:files.createFolder.input` | `CreateFolderInput { parent, name, items? }` | `packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:85,405-409,427-431@723724b`, `packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:11,44-48@723724b` |
+| `action:tags.unapply.input` | `UnapplyTagsInput { targets: {type: "File", ids}, tag_ids }` | `packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:82-84,591-594@723724b` |
+| `query:files.local_path` | `LocalPathInput { path: SdPath }`, reads `path` | `packages/interface/src/hooks/useOpenWith.ts:41-53@723724b`, used for Open/Open With on files from another device |
+| `action:layouts.delete_item.input` | `{ item_id }` | `packages/interface/src/components/Sidebar/hooks/useLayoutItemContextMenu.ts:42,122@723724b` |
+| `action:volumes.index.input` | `IndexVolumeInput { fingerprint, scope: "Recursive" }` | `packages/interface/src/components/Sidebar/hooks/useLayoutItemContextMenu.ts:43,72-75@723724b`, `packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:37,72-75@723724b` |
+| `action:volumes.untrack.input` | `{ volume_id }` | `packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:35,56-58@723724b` |
+| `action:volumes.speed_test.input` | `{ fingerprint }`, reads `read_speed_mbps`, `write_speed_mbps` (logged) | `packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:36,90-92@723724b` |
+| `action:volumes.eject.input` | `{ fingerprint }`, reads `success`, `message` (logged) | `packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:38,111-113@723724b` |
 
-`useLibraryMutation(name)` always sends `WIRE_METHODS.libraryActions[name]`, which is `action:<name>.input` (`spacedriveapp/spacedrive-interface:packages/ts-client/src/hooks/useMutation.ts:85@5bb883a`, table at `spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts:9516@5bb883a` onward).
+`useLibraryMutation(name)` always sends `WIRE_METHODS.libraryActions[name]`, which is `action:<name>.input` (`packages/ts-client/src/hooks/useMutation.ts:85@723724b`, table at `packages/ts-client/src/generated/types.ts:9516@723724b` onward).
 
 ### Replicate
 
 - **R-MENU-1** [S5] One menu model (icon, label, hint from keybind id, variant, disabled, condition, submenu, separator) rendered natively on desktop; conditions evaluated at open time; separators collapsed.
-- **R-MENU-2** [S5] Menu panel 200px min width, 16px bold Phosphor icons, right-aligned faint hint, danger items in the error color.
+- **R-MENU-2** [S5] Menu panel 200px min width, 16px bold Phosphor icons, right-aligned faint hint, danger items in the error color. This is the web build's menu. It applies to GPUI only if the maintainers choose in-app menus over native ones (open decision 8 in known-gaps.md); with native menus, R-MENU-1 alone applies, as in the Tauri build.
 - **R-MENU-3** [S5] File menu items, order, labels (including count labels like "Copy 3 items"), visibility rules and actions exactly as the table in this section.
 - **R-MENU-4** [S5] Paste in the file menu targets the current folder, not the right-clicked folder; Merge into '<name>' targets the right-clicked folder.
 - **R-MENU-5** [S5] Empty-space menu: Regenerate Thumbnails, New Folder, Paste.
@@ -169,7 +169,7 @@ Result handling for the volume and layout menus is console logging only; no toas
 - **G-MENU-8** No context menu for tabs, sidebar places, tags, sources or the path bar. Gap.
 - **G-MENU-9** Grid `FileCard` is memoized with a comparator that ignores the `selectedFiles` prop, so the menu and drag data of a card that was already selected can hold an older selection. Example: select A, Cmd-click B, right-click A: the menu reads `selectedFiles` from A's last prop update ([A]) **(static)**. Column items have the same pattern. List and media rows read the selection from context and are not affected. Do not replicate.
 - **G-MENU-10** Tauri native menus receive display strings such as `⌘C` as accelerators; whether Tauri parses these is unverified, and on failure the web menu appears instead. Native menus lose icons and danger color. Verify on macOS.
-- **G-MENU-11** `spacedriveapp/spacedrive-interface:apps/tauri/src/routes/ContextMenuWindow.tsx@5bb883a` listens for `context-menu-data-<id>` events that nothing emits. Dead code.
+- **G-MENU-11** `apps/tauri/src/routes/ContextMenuWindow.tsx@723724b` listens for `context-menu-data-<id>` events that nothing emits. Dead code.
 
 ### States to compare in the React app
 

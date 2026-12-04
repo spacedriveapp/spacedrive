@@ -17,7 +17,7 @@ Captured from the React web build against the demo library at 1280 by 800, 1x. S
 
 ## Icon sheets
 
-Every file in `packages/assets/icons` at `5bb883a`, with its name, and the plain and `_Light` variants of eight icons on dark and light backgrounds. Use them to recognize the official art; copy files from the source, never from these sheets.
+Every file in `packages/assets/icons` at `723724b`, with its name, and the plain and `_Light` variants of eight icons on dark and light backgrounds. Use them to recognize the official art; copy files from the source, never from these sheets.
 
 ![Official icons, Album to Game](shots/icons-sheet-1.webp)
 
@@ -28,15 +28,15 @@ Every file in `packages/assets/icons` at `5bb883a`, with its name, and the plain
 ## 0. Key findings
 
 1. Two icon systems. File, device, drive and place art are 3D raster WebP files from `packages/assets/icons` (Spacedrive's own set). Every UI control glyph is Phosphor (`@phosphor-icons/react` 2.1.10, MIT). No other icon library is imported. A few ad hoc glyphs exist (two inline SVGs, text characters, one music-note character).
-2. The name `_Light` means "pale artwork for a light UI", and the plain name is the dark-bodied artwork. `getIcon(kind, isDark=true)` returns the plain file. Every `getIcon` caller in the app passes `isDark = true`, so file-kind icons are the dark-bodied art in both themes (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:84-89@5bb883a). Only the sidebar source icons switch with the theme, and they switch the other way: dark themes get the pale `_Light` art and the light theme gets the plain art (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:31-42@5bb883a).
+2. The name `_Light` means "pale artwork for a light UI", and the plain name is the dark-bodied artwork. `getIcon(kind, isDark=true)` returns the plain file. Every `getIcon` caller in the app passes `isDark = true`, so file-kind icons are the dark-bodied art in both themes (packages/interface/src/routes/explorer/File/Thumb.tsx:84-89@723724b). Only the sidebar source icons switch with the theme, and they switch the other way: dark themes get the pale `_Light` art and the light theme gets the plain art (packages/interface/src/components/Sources/sourceIcon.ts:31-42@723724b).
 3. Many content kinds have no art and fall back to `Document.webp`: code, font, config, binary, spreadsheet, presentation, email, calendar, contact, web, shortcut, model_entry, memory, and symlinks. Code, document and config files get a "bearded" language badge on top of the Document icon when one exists.
-4. The File Kinds page (`/file-kinds`) uses its own kind-to-icon table that differs from the explorer: code and font draw `Text`, binary draws `Executable`, web draws `Globe`, shortcut draws `Link`, model_entry draws `Mesh`, memory draws `Database` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/file-kinds/index.tsx:22-51@5bb883a).
-5. Device icons have three separate implementations with different rules: `getDeviceIcon` in ts-client (by hardware model, then OS), `sourceIcon` (by `form_factor`), and a dead `getDeviceIcon(os, model)` in `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/utils.ts@5bb883a`. Volume icons have two: `getVolumeIcon` in ts-client (by `mount_point` scheme, default `Drive`) and a different `getVolumeIcon` in `spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx@5bb883a` (by type and name, default `HDD`).
+4. The File Kinds page (`/file-kinds`) uses its own kind-to-icon table that differs from the explorer: code and font draw `Text`, binary draws `Executable`, web draws `Globe`, shortcut draws `Link`, model_entry draws `Mesh`, memory draws `Database` (packages/interface/src/routes/file-kinds/index.tsx:22-51@723724b).
+5. Device icons have three separate implementations with different rules: `getDeviceIcon` in ts-client (by hardware model, then OS), `sourceIcon` (by `form_factor`), and a dead `getDeviceIcon(os, model)` in `packages/interface/src/routes/explorer/utils.ts@723724b`. Volume icons have two: `getVolumeIcon` in ts-client (by `mount_point` scheme, default `Drive`) and a different `getVolumeIcon` in `packages/interface/src/routes/overview/DevicePanel.tsx@723724b` (by type and name, default `HDD`).
 6. The 26 `-20` files are 40x40 px monochrome outline glyphs, a different style from the 384x384 3D art. Only `Code-20.webp` is imported, by a component that is commented out. `getIcon20` is never called.
 7. Of 197 icon files, 65 base names are never used by React (see the inventory). `svgs/brands`, the top-level `svgs/*.svg`, `svgs/ext/Code`, `lottie/`, `videos/` and all of `images/` except `BallBlue.webp` are unused.
-8. Context menus show Phosphor icons only in the web build. In Tauri the menu is a native OS menu built from labels and accelerators, with no icons (spacedriveapp/spacedrive-interface:apps/tauri/src/contextMenu.ts:38-46@5bb883a).
+8. Context menus show Phosphor icons only in the web build. In Tauri the menu is a native OS menu built from labels and accelerators, with no icons (apps/tauri/src/contextMenu.ts:38-46@723724b).
 9. `apps/native/assets/icons/kinds` holds 35 files, all byte-identical copies of official plain files. It has no `_Light` or `-20` files and lacks several icons React draws (Devices, Indexed, Storage, Tags, SilverBox, MiniSilverBox, Mobile-Android, Tablet, FolderNoSpace, Globe, Link, all `_Light` source icons). `apps/native/assets/icons/phosphor` holds 111 valid Phosphor names in bold, fill and regular, but React also uses 33 more names and the duotone and thin weights.
-10. Licenses: the repo and `@sd/assets` are Apache-2.0 (LICENSE, NOTICE, spacedriveapp/spacedrive-interface:packages/assets/package.json:4@5bb883a). Phosphor is MIT. The extension badge SVGs and `spacedriveapp/spacedrive-interface:packages/assets/svgs/ext/icons.json@5bb883a` look like the Bearded Icons VS Code theme (the helper is named `getBeardedIcon`), which upstream publishes under GPL-3.0. The repo carries no attribution or license file for them. This is a question for a maintainer, not something to settle here.
+10. Licenses: the repo and `@sd/assets` are Apache-2.0 (LICENSE, NOTICE, packages/assets/package.json:4@723724b). Phosphor is MIT. The extension badge SVGs and `packages/assets/svgs/ext/icons.json@723724b` look like the Bearded Icons VS Code theme (the helper is named `getBeardedIcon`), which upstream publishes under GPL-3.0. The repo carries no attribution or license file for them. This is a question for a maintainer, not something to settle here.
 
 
 ## 1. The asset package `packages/assets`
@@ -45,31 +45,31 @@ Every file in `packages/assets/icons` at `5bb883a`, with its name, and the plain
 
 | Fact | Value | Source |
 |---|---|---|
-| Workspace name | `@sd/assets` (published as `@spacedriveapp/assets`) | spacedriveapp/spacedrive-interface:packages/assets/package.json:2-7@5bb883a |
-| License field | `Apache-2.0` | spacedriveapp/spacedrive-interface:packages/assets/package.json:4@5bb883a |
+| Workspace name | `@sd/assets` (published as `@spacedriveapp/assets`) | packages/assets/package.json:2-7@723724b |
+| License field | `Apache-2.0` | packages/assets/package.json:4@723724b |
 | Repo license | Apache License 2.0, "Copyright 2026 Spacedrive Technology Inc." Releases before 2026-03-24 were AGPL-3.0. | LICENSE:1-3, LICENSE:190, NOTICE:1-11 |
-| Exports | `./icons` (index.ts), `./icons/*`, `./images`, `./images/*`, `./svgs/*`, `./sounds`, `./sounds/*`, `./videos/*`, `./lottie/*`, `./util` | spacedriveapp/spacedrive-interface:packages/assets/package.json:10-21@5bb883a |
-| Generator script | `bun/pnpm run gen` runs `node ./scripts/generate.mjs` | spacedriveapp/spacedrive-interface:packages/assets/package.json:32-34@5bb883a |
-| README | One line: "Shared assets for Spacedrive applications." (title still says `@jamiepine/assets`) | spacedriveapp/spacedrive-interface:packages/assets/README.md:1-3@5bb883a |
-| Consumers | `packages/interface` and `apps/tauri` and `packages/ts-client` depend on it (`workspace:*`). `apps/tauri/src` imports nothing from it directly. | spacedriveapp/spacedrive-interface:packages/interface/package.json:41@5bb883a, spacedriveapp/spacedrive-interface:apps/tauri/package.json:24@5bb883a, spacedriveapp/spacedrive-interface:packages/ts-client/package.json:82@5bb883a |
+| Exports | `./icons` (index.ts), `./icons/*`, `./images`, `./images/*`, `./svgs/*`, `./sounds`, `./sounds/*`, `./videos/*`, `./lottie/*`, `./util` | packages/assets/package.json:10-21@723724b |
+| Generator script | `bun/pnpm run gen` runs `node ./scripts/generate.mjs` | packages/assets/package.json:32-34@723724b |
+| README | One line: "Shared assets for Spacedrive applications." (title still says `@jamiepine/assets`) | packages/assets/README.md:1-3@723724b |
+| Consumers | `packages/interface` and `apps/tauri` and `packages/ts-client` depend on it (`workspace:*`). `apps/tauri/src` imports nothing from it directly. | packages/interface/package.json:41@723724b, apps/tauri/package.json:24@723724b, packages/ts-client/package.json:82@723724b |
 
 File counts: `icons/` 197 WebP plus `index.ts`; `images/` 14 WebP; `svgs/` 9 top-level SVG, `svgs/brands/` 12 SVG, `svgs/ext/Code/` 17 SVG, `svgs/ext/Extras/` 393 SVG plus `urls.ts`; `sounds/` 6 sounds in OGG and MP3; `videos/` 3 MP4; `lottie/` 1 JSON.
 
-### 1.2 What `spacedriveapp/spacedrive-interface:packages/assets/scripts/generate.mjs@5bb883a` generates
+### 1.2 What `packages/assets/scripts/generate.mjs@723724b` generates
 
-It rewrites `index.ts` in `icons`, `images`, `videos` (eager imports) and in `svgs/brands`, `svgs/ext/Extras`, `svgs/ext/Code` (lazy `React.lazy` components), formatted with the repo prettier config (spacedriveapp/spacedrive-interface:packages/assets/scripts/generate.mjs:16-18, 23, 66-84@5bb883a).
+It rewrites `index.ts` in `icons`, `images`, `videos` (eager imports) and in `svgs/brands`, `svgs/ext/Extras`, `svgs/ext/Code` (lazy `React.lazy` components), formatted with the repo prettier config (packages/assets/scripts/generate.mjs:16-18, 23, 66-84@723724b).
 
-The export name is the file name before the first dot with every `-` removed (spacedriveapp/spacedrive-interface:packages/assets/scripts/generate.mjs:48, 62@5bb883a):
+The export name is the file name before the first dot with every `-` removed (packages/assets/scripts/generate.mjs:48, 62@723724b):
 
 ```js
 const variableName = fileName.split('.')[0].replace(/-/g, '');
 ```
 
-So `Folder-20.webp` exports as `Folder20`, `Drive-AmazonS3.webp` as `DriveAmazonS3`, `Mobile-Android.webp` as `MobileAndroid`, `Drive-box_Light.webp` as `Drivebox_Light`. Underscores stay. The checked-in `spacedriveapp/spacedrive-interface:packages/assets/icons/index.ts@5bb883a` matches the 197 files exactly (verified by diffing export names against the directory). Files named `index.ts` and `urls.ts` and dotfiles are skipped (spacedriveapp/spacedrive-interface:packages/assets/scripts/generate.mjs:46, 61@5bb883a). The script does not touch `spacedriveapp/spacedrive-interface:packages/assets/sounds/index.ts@5bb883a` or `spacedriveapp/spacedrive-interface:packages/assets/svgs/ext/index.ts@5bb883a`, which are hand-written. Its header comment says `pnpm assets gen` (spacedriveapp/spacedrive-interface:packages/assets/scripts/generate.mjs:7, 70@5bb883a), but the repo uses bun.
+So `Folder-20.webp` exports as `Folder20`, `Drive-AmazonS3.webp` as `DriveAmazonS3`, `Mobile-Android.webp` as `MobileAndroid`, `Drive-box_Light.webp` as `Drivebox_Light`. Underscores stay. The checked-in `packages/assets/icons/index.ts@723724b` matches the 197 files exactly (verified by diffing export names against the directory). Files named `index.ts` and `urls.ts` and dotfiles are skipped (packages/assets/scripts/generate.mjs:46, 61@723724b). The script does not touch `packages/assets/sounds/index.ts@723724b` or `packages/assets/svgs/ext/index.ts@723724b`, which are hand-written. Its header comment says `pnpm assets gen` (packages/assets/scripts/generate.mjs:7, 70@723724b), but the repo uses bun.
 
 ### 1.3 `types.d.ts`
 
-Module declarations for `@sd/assets/icons/*.webp`, `images/*.webp|jpg` (typed `number`, a React Native leftover), `svgs/*.svg` (React component), generic `*.svg` (URL string plus `ReactComponent`), `videos/*.mp4`, `sounds/*.mp3` (`number | string`), `lottie/*.json` (spacedriveapp/spacedrive-interface:packages/assets/types.d.ts:3-48@5bb883a). On web Vite turns a WebP import into a URL string.
+Module declarations for `@sd/assets/icons/*.webp`, `images/*.webp|jpg` (typed `number`, a React Native leftover), `svgs/*.svg` (React component), generic `*.svg` (URL string plus `ReactComponent`), `videos/*.mp4`, `sounds/*.mp3` (`number | string`), `lottie/*.json` (packages/assets/types.d.ts:3-48@723724b). On web Vite turns a WebP import into a URL string.
 
 ### 1.4 Naming convention and the three art styles
 
@@ -79,7 +79,7 @@ Look at `icons-assets/contact-sheet-*.png` and `plain-vs-light-on-dark-and-light
 |---|---|---|---|
 | `Name.webp` | Glossy 3D art, dark navy body for document-like and device-like icons, blue for folders | 384x384 RGBA (exceptions below) | Called the "dark" variant by `getIcon(..., isDark = true)` |
 | `Name_Light.webp` | Same art, pale lavender and white body | 384x384 | "Light" variant, `getIcon(..., isDark = false)` |
-| `Name-20.webp` | Flat monochrome outline glyph, light grey strokes | 40x40 (a 20 pt glyph at 2x) | Compact variant for "path bars" per the `getIcon20` doc comment (spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:116-122@5bb883a) |
+| `Name-20.webp` | Flat monochrome outline glyph, light grey strokes | 40x40 (a 20 pt glyph at 2x) | Compact variant for "path bars" per the `getIcon20` doc comment (packages/assets/util/index.ts:116-122@723724b) |
 | `Kind_ext.webp` | Kind art with an extension tag (DOC, PDF, XLS, SRT, XMP, a shield for memory, "txt" script) | 384x384 (Document_memory 384x399) | Extension override found by `getIcon` |
 | `Drive-Provider.webp` | Dark drive body with a cloud provider logo | 384x384 | Cloud volume art |
 
@@ -93,7 +93,7 @@ Names with a `-20` variant (26): Album, Alias, Archive, Audio, Book, Code, Colle
 
 ### 1.5 Full inventory of `packages/assets/icons`
 
-"Explorer Thumb via getIcon" means reachable from spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:84-89@5bb883a. "File Kinds page via getIcon" means spacedriveapp/spacedrive-interface:packages/interface/src/routes/file-kinds/index.tsx:142-147@5bb883a. "Inspector sidecar via getIcon" means spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:1029-1037@5bb883a. Direct imports list the import line.
+"Explorer Thumb via getIcon" means reachable from packages/interface/src/routes/explorer/File/Thumb.tsx:84-89@723724b. "File Kinds page via getIcon" means packages/interface/src/routes/file-kinds/index.tsx:142-147@723724b. "Inspector sidecar via getIcon" means packages/interface/src/components/Inspector/variants/FileInspector.tsx:1029-1037@723724b. Direct imports list the import line.
 
 | Base name | Plain (dark-bodied) | `_Light` (pale) | `-20` (outline glyph) | Plain px | Where React uses it |
 |---|---|---|---|---|---|
@@ -105,23 +105,23 @@ Names with a `-20` variant (26): Album, Alias, Archive, Audio, Book, Code, Colle
 | ApplePhotos | ApplePhotos.webp | (none) | (none) | 384x384 | unused |
 | Application | Application.webp | Application_Light.webp | (none) | 384x384 | unused |
 | Archive | Archive.webp | Archive_Light.webp | Archive-20.webp | 384x384 | explorer Thumb via getIcon; File Kinds page via getIcon |
-| Audio | Audio.webp | Audio_Light.webp | Audio-20.webp | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/ContentBreakdown.tsx:7@5bb883a; explorer Thumb via getIcon; File Kinds page via getIcon; inspector sidecar via getIcon |
+| Audio | Audio.webp | Audio_Light.webp | Audio-20.webp | 384x384 | packages/interface/src/routes/overview/ContentBreakdown.tsx:7@723724b; explorer Thumb via getIcon; File Kinds page via getIcon; inspector sidecar via getIcon |
 | BackBlaze | BackBlaze.webp | (none) | (none) | 384x384 | unused |
 | Ball | Ball.webp | (none) | (none) | 384x384 | unused |
 | Book | Book.webp | Book_Light.webp | Book-20.webp | 384x384 | explorer Thumb via getIcon; File Kinds page via getIcon |
 | BookBlue | BookBlue.webp | (none) | (none) | 384x384 | unused |
 | Box | Box.webp | (none) | (none) | 384x384 | unused |
 | CloudSync | CloudSync.webp | CloudSync_Light.webp | (none) | 384x384 | unused |
-| Code | (none) | (none) | Code-20.webp | 40x40 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/ContentBreakdown.tsx:6@5bb883a |
+| Code | (none) | (none) | Code-20.webp | 40x40 | packages/interface/src/routes/overview/ContentBreakdown.tsx:6@723724b |
 | Collection | Collection.webp | Collection_Light.webp | Collection-20.webp | 384x384 | unused |
 | CollectionSparkle | CollectionSparkle.webp | CollectionSparkle_Light.webp | (none) | 384x384 | unused |
 | Compute | Compute.webp | (none) | (none) | 384x400 | unused |
 | Config | (none) | (none) | Config-20.webp | 40x40 | unused |
 | DAV | DAV.webp | (none) | (none) | 384x384 | unused |
-| Database | Database.webp | Database_Light.webp | Database-20.webp | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:1@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:2@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:17@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:8@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:2@5bb883a; explorer Thumb via getIcon; File Kinds page via getIcon |
+| Database | Database.webp | Database_Light.webp | Database-20.webp | 384x384 | packages/interface/src/components/Sources/sourceIcon.ts:1@723724b; packages/interface/src/components/Sources/sourceIcon.ts:2@723724b; packages/interface/src/routes/explorer/components/PathBar.tsx:17@723724b; packages/interface/src/routes/overview/DevicePanel.tsx:8@723724b; packages/interface/src/routes/overview/HeroStats.tsx:2@723724b; explorer Thumb via getIcon; File Kinds page via getIcon |
 | DeleteLocation | DeleteLocation.webp | (none) | (none) | 384x384 | unused |
-| Devices | Devices.webp | (none) | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:3@5bb883a |
-| Document | Document.webp | Document_Light.webp | Document-20.webp | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/ContentBreakdown.tsx:5@5bb883a; explorer Thumb via getIcon; File Kinds page via getIcon; inspector sidecar via getIcon |
+| Devices | Devices.webp | (none) | (none) | 384x384 | packages/interface/src/routes/overview/HeroStats.tsx:3@723724b |
+| Document | Document.webp | Document_Light.webp | Document-20.webp | 384x384 | packages/interface/src/routes/overview/ContentBreakdown.tsx:5@723724b; explorer Thumb via getIcon; File Kinds page via getIcon; inspector sidecar via getIcon |
 | Document_doc | Document_doc.webp | Document_doc_Light.webp | (none) | 384x384 | explorer Thumb via getIcon |
 | Document_memory | Document_memory.webp | (none) | (none) | 384x399 | explorer Thumb via getIcon |
 | Document_pdf | Document_pdf.webp | Document_pdf_Light.webp | (none) | 384x384 | explorer Thumb via getIcon |
@@ -129,18 +129,18 @@ Names with a `-20` variant (26): Album, Alias, Archive, Audio, Book, Code, Colle
 | Document_xls | Document_xls.webp | Document_xls_Light.webp | (none) | 384x384 | explorer Thumb via getIcon |
 | Document_xmp | Document_xmp.webp | (none) | (none) | 384x384 | explorer Thumb via getIcon |
 | Dotfile | (none) | (none) | Dotfile-20.webp | 40x40 | unused |
-| Drive | Drive.webp | Drive_Light.webp | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:3@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:4@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:11@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:12@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/volumeIcons.ts:11@5bb883a |
-| Drive-AmazonS3 | Drive-AmazonS3.webp | Drive-AmazonS3_Light.webp | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:14@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:9@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/volumeIcons.ts:3@5bb883a |
-| Drive-BackBlaze | Drive-BackBlaze.webp | Drive-BackBlaze_Light.webp | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:18@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/volumeIcons.ts:7@5bb883a |
-| Drive-Box | Drive-Box.webp | (none) | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:20@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/volumeIcons.ts:9@5bb883a |
+| Drive | Drive.webp | Drive_Light.webp | (none) | 384x384 | packages/interface/src/components/Sources/sourceIcon.ts:3@723724b; packages/interface/src/components/Sources/sourceIcon.ts:4@723724b; packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:11@723724b; packages/interface/src/routes/overview/DevicePanel.tsx:12@723724b; packages/ts-client/src/volumeIcons.ts:11@723724b |
+| Drive-AmazonS3 | Drive-AmazonS3.webp | Drive-AmazonS3_Light.webp | (none) | 384x384 | packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:14@723724b; packages/interface/src/routes/overview/DevicePanel.tsx:9@723724b; packages/ts-client/src/volumeIcons.ts:3@723724b |
+| Drive-BackBlaze | Drive-BackBlaze.webp | Drive-BackBlaze_Light.webp | (none) | 384x384 | packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:18@723724b; packages/ts-client/src/volumeIcons.ts:7@723724b |
+| Drive-Box | Drive-Box.webp | (none) | (none) | 384x384 | packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:20@723724b; packages/ts-client/src/volumeIcons.ts:9@723724b |
 | Drive-DAV | Drive-DAV.webp | Drive-DAV_Light.webp | (none) | 384x384 | unused |
 | Drive-Darker | Drive-Darker.webp | (none) | (none) | 384x384 | unused |
-| Drive-Dropbox | Drive-Dropbox.webp | Drive-Dropbox_Light.webp | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:16@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:10@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/volumeIcons.ts:5@5bb883a |
-| Drive-GoogleDrive | Drive-GoogleDrive.webp | Drive-GoogleDrive_Light.webp | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:15@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:11@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/volumeIcons.ts:4@5bb883a |
+| Drive-Dropbox | Drive-Dropbox.webp | Drive-Dropbox_Light.webp | (none) | 384x384 | packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:16@723724b; packages/interface/src/routes/overview/DevicePanel.tsx:10@723724b; packages/ts-client/src/volumeIcons.ts:5@723724b |
+| Drive-GoogleDrive | Drive-GoogleDrive.webp | Drive-GoogleDrive_Light.webp | (none) | 384x384 | packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:15@723724b; packages/interface/src/routes/overview/DevicePanel.tsx:11@723724b; packages/ts-client/src/volumeIcons.ts:4@723724b |
 | Drive-Mega | Drive-Mega.webp | Drive-Mega_Light.webp | (none) | 384x384 | unused |
-| Drive-OneDrive | Drive-OneDrive.webp | Drive-OneDrive_Light.webp | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:17@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/volumeIcons.ts:6@5bb883a |
+| Drive-OneDrive | Drive-OneDrive.webp | Drive-OneDrive_Light.webp | (none) | 384x384 | packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:17@723724b; packages/ts-client/src/volumeIcons.ts:6@723724b |
 | Drive-OpenStack | Drive-OpenStack.webp | Drive-OpenStack_Light.webp | (none) | 384x384 | unused |
-| Drive-PCloud | Drive-PCloud.webp | Drive-PCloud_Light.webp | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:19@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/volumeIcons.ts:8@5bb883a |
+| Drive-PCloud | Drive-PCloud.webp | Drive-PCloud_Light.webp | (none) | 384x384 | packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:19@723724b; packages/ts-client/src/volumeIcons.ts:8@723724b |
 | Drive-box | (none) | Drive-box_Light.webp | (none) | 384x384 | unused |
 | Dropbox | Dropbox.webp | (none) | (none) | 384x384 | unused |
 | Encrypted | Encrypted.webp | Encrypted_Light.webp | Encrypted-20.webp | 384x384 | explorer Thumb via getIcon; File Kinds page via getIcon |
@@ -148,23 +148,23 @@ Names with a `-20` variant (26): Album, Alias, Archive, Audio, Book, Code, Colle
 | Executable | Executable.webp | Executable_Light.webp | Executable-20.webp | 384x384 | explorer Thumb via getIcon; File Kinds page via getIcon |
 | Executable_old | Executable_old.webp | Executable_Light_old.webp | (none) | 384x384 | unused |
 | Face | (none) | Face_Light.webp | (none) | 384x390 | unused |
-| Folder | Folder.webp | Folder_Light.webp | Folder-20.webp | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/DirectoryPreview.tsx:5@5bb883a (index import); spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:13@5bb883a (index import); spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:19@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:64@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:10@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:18@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useVirtualListing.ts:16@5bb883a (index import); spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/ContentBreakdown.tsx:8@5bb883a; explorer Thumb via getIcon |
+| Folder | Folder.webp | Folder_Light.webp | Folder-20.webp | 384x384 | packages/interface/src/components/QuickPreview/DirectoryPreview.tsx:5@723724b (index import); packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:13@723724b (index import); packages/interface/src/components/Sidebar/index.tsx:19@723724b; packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:64@723724b; packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:10@723724b; packages/interface/src/routes/explorer/components/PathBar.tsx:18@723724b; packages/interface/src/routes/explorer/hooks/useVirtualListing.ts:16@723724b (index import); packages/interface/src/routes/overview/ContentBreakdown.tsx:8@723724b; explorer Thumb via getIcon |
 | Folder-tag-xmp | Folder-tag-xmp.webp | (none) | (none) | 384x384 | unused |
 | FolderGrey | FolderGrey.webp | FolderGrey_Light.webp | (none) | 384x384 | unused |
-| FolderNoSpace | FolderNoSpace.webp | FolderNoSpace_Light.webp | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/components/overlays/DaemonDisconnectedOverlay.tsx:7@5bb883a |
+| FolderNoSpace | FolderNoSpace.webp | FolderNoSpace_Light.webp | (none) | 384x384 | packages/interface/src/components/overlays/DaemonDisconnectedOverlay.tsx:7@723724b |
 | Font | (none) | (none) | Font-20.webp | 40x40 | unused |
 | Game | Game.webp | Game_Light.webp | (none) | 384x384 | unused |
 | Globe | Globe.webp | Globe_Light.webp | (none) | 384x384 | File Kinds page via getIcon |
 | GlobeAlt | GlobeAlt.webp | (none) | (none) | 384x384 | unused |
 | GoogleDrive | GoogleDrive.webp | (none) | (none) | 384x384 | unused |
-| HDD | HDD.webp | HDD_Light.webp | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:5@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:6@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:65@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:12@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:19@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:13@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/volumeIcons.ts:10@5bb883a |
+| HDD | HDD.webp | HDD_Light.webp | (none) | 384x384 | packages/interface/src/components/Sources/sourceIcon.ts:5@723724b; packages/interface/src/components/Sources/sourceIcon.ts:6@723724b; packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:65@723724b; packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:12@723724b; packages/interface/src/routes/explorer/components/PathBar.tsx:19@723724b; packages/interface/src/routes/overview/DevicePanel.tsx:13@723724b; packages/ts-client/src/volumeIcons.ts:10@723724b |
 | Heart | Heart.webp | Heart_Light.webp | (none) | 384x384 | unused |
-| Home | Home.webp | Home_Light.webp | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:20@5bb883a |
-| Image | Image.webp | Image_Light.webp | Image-20.webp | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/ContentBreakdown.tsx:3@5bb883a; explorer Thumb via getIcon; File Kinds page via getIcon; inspector sidecar via getIcon |
-| Indexed | Indexed.webp | (none) | (none) | 384x376 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:4@5bb883a |
+| Home | Home.webp | Home_Light.webp | (none) | 384x384 | packages/interface/src/components/Sidebar/index.tsx:20@723724b |
+| Image | Image.webp | Image_Light.webp | Image-20.webp | 384x384 | packages/interface/src/routes/overview/ContentBreakdown.tsx:3@723724b; explorer Thumb via getIcon; File Kinds page via getIcon; inspector sidecar via getIcon |
+| Indexed | Indexed.webp | (none) | (none) | 384x376 | packages/interface/src/routes/overview/HeroStats.tsx:4@723724b |
 | Key | Key.webp | Key_Light.webp | Key-20.webp | 384x384 | explorer Thumb via getIcon; File Kinds page via getIcon |
 | Keys | Keys.webp | Keys_Light.webp | (none) | 384x384 | unused |
-| Laptop | Laptop.webp | Laptop_Light.webp | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:7@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:8@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:20@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/VirtualPathBar.tsx:4@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/utils.ts:1@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/deviceIcons.ts:3@5bb883a |
+| Laptop | Laptop.webp | Laptop_Light.webp | (none) | 384x384 | packages/interface/src/components/Sources/sourceIcon.ts:7@723724b; packages/interface/src/components/Sources/sourceIcon.ts:8@723724b; packages/interface/src/routes/explorer/components/PathBar.tsx:20@723724b; packages/interface/src/routes/explorer/components/VirtualPathBar.tsx:4@723724b; packages/interface/src/routes/explorer/utils.ts:1@723724b; packages/ts-client/src/deviceIcons.ts:3@723724b |
 | Link | Link.webp | Link_Light.webp | Link-20.webp | 384x384 | File Kinds page via getIcon |
 | Location | Location.webp | (none) | (none) | 384x384 | unused |
 | LocationManaged | LocationManaged.webp | (none) | (none) | 384x384 | unused |
@@ -172,16 +172,16 @@ Names with a `-20` variant (26): Album, Alias, Archive, Audio, Book, Code, Colle
 | Lock | Lock.webp | Lock_Light.webp | (none) | 384x384 | unused |
 | Mega | Mega.webp | (none) | (none) | 384x384 | unused |
 | Mesh | Mesh.webp | Mesh_Light.webp | Mesh-20.webp | 384x384 | explorer Thumb via getIcon; File Kinds page via getIcon; inspector sidecar via getIcon |
-| MiniSilverBox | MiniSilverBox.webp | (none) | (none) | 192x192 | spacedriveapp/spacedrive-interface:packages/ts-client/src/deviceIcons.ts:8@5bb883a |
-| Mobile | Mobile.webp | Mobile_Light.webp | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:11@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:9@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/utils.ts:2@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:5@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/deviceIcons.ts:4@5bb883a |
-| Mobile-Android | Mobile-Android.webp | (none) | (none) | 192x192 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:10@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/deviceIcons.ts:5@5bb883a |
+| MiniSilverBox | MiniSilverBox.webp | (none) | (none) | 192x192 | packages/ts-client/src/deviceIcons.ts:8@723724b |
+| Mobile | Mobile.webp | Mobile_Light.webp | (none) | 384x384 | packages/interface/src/components/Sources/sourceIcon.ts:11@723724b; packages/interface/src/components/Sources/sourceIcon.ts:9@723724b; packages/interface/src/routes/explorer/utils.ts:2@723724b; packages/interface/src/routes/overview/HeroStats.tsx:5@723724b; packages/ts-client/src/deviceIcons.ts:4@723724b |
+| Mobile-Android | Mobile-Android.webp | (none) | (none) | 192x192 | packages/interface/src/components/Sources/sourceIcon.ts:10@723724b; packages/ts-client/src/deviceIcons.ts:5@723724b |
 | MoveLocation | MoveLocation.webp | MoveLocation_Light.webp | (none) | 384x384 | unused |
 | Movie | Movie.webp | Movie_Light.webp | (none) | 384x384 | unused |
 | NewLocation | NewLocation.webp | (none) | (none) | 384x384 | unused |
 | Node | Node.webp | Node_Light.webp | (none) | 384x384 | unused |
 | OneDrive | OneDrive.webp | (none) | (none) | 384x384 | unused |
 | OpenStack | OpenStack.webp | (none) | (none) | 384x384 | unused |
-| PC | PC.webp | (none) | (none) | 192x192 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:12@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/utils.ts:4@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/deviceIcons.ts:9@5bb883a |
+| PC | PC.webp | (none) | (none) | 192x192 | packages/interface/src/components/Sources/sourceIcon.ts:12@723724b; packages/interface/src/routes/explorer/utils.ts:4@723724b; packages/ts-client/src/deviceIcons.ts:9@723724b |
 | PCloud | PCloud.webp | (none) | (none) | 384x384 | unused |
 | Package | Package.webp | Package_Light.webp | Package-20.webp | 384x384 | explorer Thumb via getIcon; File Kinds page via getIcon |
 | SD | SD.webp | SD_Light.webp | (none) | 384x384 | unused |
@@ -190,14 +190,14 @@ Names with a `-20` variant (26): Album, Alias, Archive, Audio, Book, Code, Colle
 | ScreenshotAlt | ScreenshotAlt.webp | (none) | (none) | 384x384 | unused |
 | Search | Search.webp | Search_Light.webp | (none) | 384x384 | unused |
 | SearchAlt | SearchAlt.webp | (none) | (none) | 384x384 | unused |
-| Server | Server.webp | Server_Light.webp | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:13@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:14@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:66@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:13@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/utils.ts:3@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:14@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/deviceIcons.ts:10@5bb883a |
-| SilverBox | SilverBox.webp | (none) | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/ts-client/src/deviceIcons.ts:7@5bb883a |
+| Server | Server.webp | Server_Light.webp | (none) | 384x384 | packages/interface/src/components/Sources/sourceIcon.ts:13@723724b; packages/interface/src/components/Sources/sourceIcon.ts:14@723724b; packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:66@723724b; packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:13@723724b; packages/interface/src/routes/explorer/utils.ts:3@723724b; packages/interface/src/routes/overview/DevicePanel.tsx:14@723724b; packages/ts-client/src/deviceIcons.ts:10@723724b |
+| SilverBox | SilverBox.webp | (none) | (none) | 384x384 | packages/ts-client/src/deviceIcons.ts:7@723724b |
 | Spacedrop | Spacedrop.webp | Spacedrop_Light.webp | (none) | 384x384 | unused |
 | Spacedrop-1 | Spacedrop-1.webp | (none) | (none) | 384x384 | unused |
-| Storage | Storage.webp | (none) | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:6@5bb883a |
+| Storage | Storage.webp | (none) | (none) | 384x384 | packages/interface/src/routes/overview/HeroStats.tsx:6@723724b |
 | Sync | Sync.webp | Sync_Light.webp | (none) | 384x384 | unused |
-| Tablet | Tablet.webp | Tablet_Light.webp | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:15@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:16@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/deviceIcons.ts:6@5bb883a |
-| Tags | Tags.webp | Tags_Light.webp | (none) | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:7@5bb883a |
+| Tablet | Tablet.webp | Tablet_Light.webp | (none) | 384x384 | packages/interface/src/components/Sources/sourceIcon.ts:15@723724b; packages/interface/src/components/Sources/sourceIcon.ts:16@723724b; packages/ts-client/src/deviceIcons.ts:6@723724b |
+| Tags | Tags.webp | Tags_Light.webp | (none) | 384x384 | packages/interface/src/routes/overview/HeroStats.tsx:7@723724b |
 | Terminal | Terminal.webp | Terminal_Light.webp | (none) | 384x384 | unused |
 | Text | Text.webp | Text_Light.webp | Text-20.webp | 384x384 | explorer Thumb via getIcon; File Kinds page via getIcon; inspector sidecar via getIcon |
 | TextAlt | TextAlt.webp | TextAlt_Light.webp | (none) | 384x384 | unused |
@@ -206,7 +206,7 @@ Names with a `-20` variant (26): Album, Alias, Archive, Audio, Book, Code, Colle
 | Trash | Trash.webp | Trash_Light.webp | (none) | 384x384 | unused |
 | Undefined | Undefined.webp | Undefined_Light.webp | (none) | 384x384 | unused |
 | Unknown | (none) | (none) | Unknown-20.webp | 40x40 | unused |
-| Video | Video.webp | Video_Light.webp | Video-20.webp | 384x384 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/ContentBreakdown.tsx:4@5bb883a; explorer Thumb via getIcon; File Kinds page via getIcon; inspector sidecar via getIcon |
+| Video | Video.webp | Video_Light.webp | Video-20.webp | 384x384 | packages/interface/src/routes/overview/ContentBreakdown.tsx:4@723724b; explorer Thumb via getIcon; File Kinds page via getIcon; inspector sidecar via getIcon |
 | WebPageArchive | (none) | (none) | WebPageArchive-20.webp | 40x40 | unused |
 | Widget | Widget.webp | Widget_Light.webp | Widget-20.webp | 384x384 | unused |
 
@@ -214,31 +214,31 @@ Names with a `-20` variant (26): Album, Alias, Archive, Audio, Book, Code, Colle
 
 | Folder | Files | Used by React | Source |
 |---|---|---|---|
-| `images/` | AlphaBg, AlphaBg_Light, AppLogo (512), AppLogoV2 (500), Ball (512), BallBlue (352), BloomOne/Two/Three (1500), Dropbox (2400x2236), GoogleDrive (1200x1076), Mega (506), Transparent (1600x900), iCloud (2560x1664) | Only `BallBlue`: the About page and the daemon startup overlay draw it behind an animated `Orb` | spacedriveapp/spacedrive-interface:packages/interface/src/Settings/pages/AboutSettings.tsx:2,17-24@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/overlays/DaemonStartupOverlay.tsx:2,50-58@5bb883a |
+| `images/` | AlphaBg, AlphaBg_Light, AppLogo (512), AppLogoV2 (500), Ball (512), BallBlue (352), BloomOne/Two/Three (1500), Dropbox (2400x2236), GoogleDrive (1200x1076), Mega (506), Transparent (1600x900), iCloud (2560x1664) | Only `BallBlue`: the About page and the daemon startup overlay draw it behind an animated `Orb` | packages/interface/src/Settings/pages/AboutSettings.tsx:2,17-24@723724b; packages/interface/src/components/overlays/DaemonStartupOverlay.tsx:2,50-58@723724b |
 | `svgs/*.svg` | alert, arrow-right, caret, chevron-double, ellipsis, info, macos_close, macos_fullscreen, macos_minimize, spinner | None | no imports of `@sd/assets/svgs/` other than `svgs/ext/Extras/urls` |
-| `svgs/brands/` | Academia, Apple, Discord, Docker, Dribbble, Github, Gitlab, Instagram, Opencollective, Twitch, Twitter, Website (lazy components) | None. The About page uses Phosphor `GithubLogo`, `DiscordLogo`, `GlobeHemisphereWest` instead | spacedriveapp/spacedrive-interface:packages/interface/src/Settings/pages/AboutSettings.tsx:77,86,95@5bb883a |
-| `svgs/ext/Code/` | 17 language SVGs (angular, bun, c, cmake, cpp, csharp, css, dartlang, go, html, java, js, kotlin, php, py, ts, vue) as `LayeredIcons.Code` | None (`getLayeredIcon` is never called) | spacedriveapp/spacedrive-interface:packages/assets/svgs/ext/index.ts:6-11@5bb883a |
-| `svgs/ext/Extras/` | 393 badge SVGs plus `urls.ts` (Vite `import.meta.glob` map name to URL) | Yes, the explorer extension badge | spacedriveapp/spacedrive-interface:packages/assets/svgs/ext/Extras/urls.ts:10-24@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:5,96-99@5bb883a |
-| `spacedriveapp/spacedrive-interface:packages/assets/svgs/ext/icons.json@5bb883a` | VS Code icon theme JSON: 397 `iconDefinitions`, 628 `fileExtensions`, 979 `fileNames`, 343 `languageIds`, a `light` block | `fileExtensions` and `fileNames` only | spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:3,92-114@5bb883a |
-| `spacedriveapp/spacedrive-interface:packages/assets/lottie/loading-pulse.json@5bb883a` | One animation | None | no imports |
-| `sounds/` | copy, job-done, pairing, splat, splat-trigger, startup (OGG and MP3) | See section 9 | spacedriveapp/spacedrive-interface:packages/assets/sounds/index.ts@5bb883a |
+| `svgs/brands/` | Academia, Apple, Discord, Docker, Dribbble, Github, Gitlab, Instagram, Opencollective, Twitch, Twitter, Website (lazy components) | None. The About page uses Phosphor `GithubLogo`, `DiscordLogo`, `GlobeHemisphereWest` instead | packages/interface/src/Settings/pages/AboutSettings.tsx:77,86,95@723724b |
+| `svgs/ext/Code/` | 17 language SVGs (angular, bun, c, cmake, cpp, csharp, css, dartlang, go, html, java, js, kotlin, php, py, ts, vue) as `LayeredIcons.Code` | None (`getLayeredIcon` is never called) | packages/assets/svgs/ext/index.ts:6-11@723724b |
+| `svgs/ext/Extras/` | 393 badge SVGs plus `urls.ts` (Vite `import.meta.glob` map name to URL) | Yes, the explorer extension badge | packages/assets/svgs/ext/Extras/urls.ts:10-24@723724b; packages/interface/src/routes/explorer/File/Thumb.tsx:5,96-99@723724b |
+| `packages/assets/svgs/ext/icons.json@723724b` | VS Code icon theme JSON: 397 `iconDefinitions`, 628 `fileExtensions`, 979 `fileNames`, 343 `languageIds`, a `light` block | `fileExtensions` and `fileNames` only | packages/assets/util/index.ts:3,92-114@723724b |
+| `packages/assets/lottie/loading-pulse.json@723724b` | One animation | None | no imports |
+| `sounds/` | copy, job-done, pairing, splat, splat-trigger, startup (OGG and MP3) | See section 9 | packages/assets/sounds/index.ts@723724b |
 | `videos/` | Fda.mp4, SdIntro.mp4, SdMobIntro.mp4 | None | no imports |
 
 
-## 2. Helper API: `spacedriveapp/spacedrive-interface:packages/assets/util/index.ts@5bb883a` and `spacedriveapp/spacedrive-interface:packages/assets/util/mobile.ts@5bb883a`
+## 2. Helper API: `packages/assets/util/index.ts@723724b` and `packages/assets/util/mobile.ts@723724b`
 
-`mobile.ts` is the same code with different comments. Both import every icon eagerly (`import * as icons from "../icons"`), so the whole icon set lands in the bundle (spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:1@5bb883a; spacedriveapp/spacedrive-interface:packages/assets/util/mobile.ts:6@5bb883a).
+`mobile.ts` is the same code with different comments. Both import every icon eagerly (`import * as icons from "../icons"`), so the whole icon set lands in the bundle (packages/assets/util/index.ts:1@723724b; packages/assets/util/mobile.ts:6@723724b).
 
 | Export | Rule | Used by React | Source |
 |---|---|---|---|
-| `IconTypes`, `iconNames`, `IconName` | Every export name without `_` | No | spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:10-21@5bb883a |
-| `getIconByName(name, isDark)` | If `!isDark` append `_Light`. Returns `undefined` when no `_Light` exists (no fallback) | No | spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:23-26@5bb883a |
-| `getIcon(kind, isDark, extension, isDir)` | See below | Yes, 3 call sites | spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:36-72@5bb883a |
-| `getLayeredIcon(kind, extension)` | `LayeredIcons[kind or "Extras"][extension]`, else `Extras[extension]` | No | spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:74-83@5bb883a |
-| `getBeardedIcon(extension, fileName)` | `fileNames[fileName.toLowerCase()]` first, else `fileExtensions[ext.toLowerCase() without leading dot]`, else `null`. `languageIds` and the `light` block are ignored | Yes, Thumb | spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:92-114@5bb883a |
-| `getIcon20(kind, isDir)` | `Folder20` for dirs, else `${kind}20` or `null` | No | spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:123-130@5bb883a |
+| `IconTypes`, `iconNames`, `IconName` | Every export name without `_` | No | packages/assets/util/index.ts:10-21@723724b |
+| `getIconByName(name, isDark)` | If `!isDark` append `_Light`. Returns `undefined` when no `_Light` exists (no fallback) | No | packages/assets/util/index.ts:23-26@723724b |
+| `getIcon(kind, isDark, extension, isDir)` | See below | Yes, 3 call sites | packages/assets/util/index.ts:36-72@723724b |
+| `getLayeredIcon(kind, extension)` | `LayeredIcons[kind or "Extras"][extension]`, else `Extras[extension]` | No | packages/assets/util/index.ts:74-83@723724b |
+| `getBeardedIcon(extension, fileName)` | `fileNames[fileName.toLowerCase()]` first, else `fileExtensions[ext.toLowerCase() without leading dot]`, else `null`. `languageIds` and the `light` block are ignored | Yes, Thumb | packages/assets/util/index.ts:92-114@723724b |
+| `getIcon20(kind, isDir)` | `Folder20` for dirs, else `${kind}20` or `null` | No | packages/assets/util/index.ts:123-130@723724b |
 
-`getIcon` resolution order (spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:42-71@5bb883a):
+`getIcon` resolution order (packages/assets/util/index.ts:42-71@723724b):
 
 ```ts
 if (isDir) return icons[isDark ? "Folder" : "Folder_Light"];
@@ -258,14 +258,14 @@ Consequences a port must keep: the override key is `<Kind>_<ext>` with the kind 
 
 ## 3. Surface: file-kind icons in the explorer (`Thumb`)
 
-Every file tile, row, column cell, inspector header, Quick Preview fallback, drag overlay and pinned sidebar item draws a file through `Thumb` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:21-192@5bb883a). Views and thumbnails themselves are the explorer pages ([explorer.md](explorer.md)); this section covers only the icon that shows before or instead of a thumbnail.
+Every file tile, row, column cell, inspector header, Quick Preview fallback, drag overlay and pinned sidebar item draws a file through `Thumb` (packages/interface/src/routes/explorer/File/Thumb.tsx:21-192@723724b). Views and thumbnails themselves are the explorer pages ([explorer.md](explorer.md)); this section covers only the icon that shows before or instead of a thumbnail.
 
 ### Looks
 
-- The icon is an `<img>` with `object-contain`, `width = height = size * iconScale` px, capped at 100% of the box, centered in a `size x size` box (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:29, 118-151@5bb883a). Defaults: `size = 100`, `iconScale = 1` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:23-26@5bb883a).
-- The icon is always the plain (dark-bodied) art. `isDark` is hard-coded `true` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:84-89@5bb883a, comment "Dark theme" at 86). The light theme shows the same dark navy document, archive and device art; folders are blue in both.
-- When a thumbnail loads, the icon fades to `opacity-0` (`transition-opacity`, Tailwind default 150 ms) and the thumbnail fades in over it (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:139-143, 155-163@5bb883a). On thumbnail error the icon stays.
-- Extension badge ("bearded" SVG): shown only for `kind === "File"`, when the resolved icon is the generic `Document.webp`, and the content kind is `code`, `document` or `config` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:107-113@5bb883a). Below a 60 px box the Document art is hidden and the badge is drawn alone at the full icon size; at 60 px and above it is drawn at 40% of the icon size, centered horizontally, center at 55% of the box height (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:101-104, 135, 174-183@5bb883a).
+- The icon is an `<img>` with `object-contain`, `width = height = size * iconScale` px, capped at 100% of the box, centered in a `size x size` box (packages/interface/src/routes/explorer/File/Thumb.tsx:29, 118-151@723724b). Defaults: `size = 100`, `iconScale = 1` (packages/interface/src/routes/explorer/File/Thumb.tsx:23-26@723724b).
+- The icon is always the plain (dark-bodied) art. `isDark` is hard-coded `true` (packages/interface/src/routes/explorer/File/Thumb.tsx:84-89@723724b, comment "Dark theme" at 86). The light theme shows the same dark navy document, archive and device art; folders are blue in both.
+- When a thumbnail loads, the icon fades to `opacity-0` (`transition-opacity`, Tailwind default 150 ms) and the thumbnail fades in over it (packages/interface/src/routes/explorer/File/Thumb.tsx:139-143, 155-163@723724b). On thumbnail error the icon stays.
+- Extension badge ("bearded" SVG): shown only for `kind === "File"`, when the resolved icon is the generic `Document.webp`, and the content kind is `code`, `document` or `config` (packages/interface/src/routes/explorer/File/Thumb.tsx:107-113@723724b). Below a 60 px box the Document art is hidden and the badge is drawn alone at the full icon size; at 60 px and above it is drawn at 40% of the icon size, centered horizontally, center at 55% of the box height (packages/interface/src/routes/explorer/File/Thumb.tsx:101-104, 135, 174-183@723724b).
 
 ```ts
 const smallIconThreshold = 60;
@@ -277,28 +277,28 @@ Icon sizes per surface (the `size` passed to `Thumb`; icon = size x iconScale):
 
 | Surface | size | iconScale | Source |
 |---|---|---|---|
-| Grid card | `max(gridSize * 0.6, 60)`; default gridSize 120 gives 72 | 1 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:168,243@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/context.tsx:269@5bb883a |
-| List row | 20 | 1 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/ListView/TableRow.tsx:249@5bb883a |
-| Column row | 20, children forced to 3 px radius | 1 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/ColumnView/ColumnItem.tsx:63-64@5bb883a |
-| Media tile | tile size, square crop | 0.5 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/MediaView/MediaViewItem.tsx:73-80@5bb883a |
-| Size view bubble overlay | bubble size | 0.7 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/SizeView/SizeView.tsx:289-295@5bb883a |
-| Knowledge view kind tile | 120 | 0.5 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:346-351@5bb883a |
-| Sidebar pinned item with a resolved file | 16 | 1 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:128-129@5bb883a |
-| Inspector header | 200 | 0.6 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:587-592@5bb883a |
-| Inspector Instances rows | 20 | 1 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:1251@5bb883a |
-| Multi-file inspector stack | 240 (one) or 180 (several) | 1 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/MultiFileInspector.tsx:111-113@5bb883a |
-| Quick Preview fallbacks | 256, 800, 200, 120, 200, 200, 200 | 1 | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/ContentRenderer.tsx:318,366,394,410,434,460,480@5bb883a |
-| Quick Preview mesh fallback | 200 | 1 | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/MeshViewer.tsx:1040@5bb883a |
-| Directory preview grid | `max(gridSize * 0.6, 60)` | 1 | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/DirectoryPreview.tsx:75,93@5bb883a |
-| Drag overlay | grid `max(gridSize * 0.6, 60)`, list 24 | 1 | spacedriveapp/spacedrive-interface:packages/interface/src/components/DndProvider.tsx:462-468, 485-488@5bb883a |
-| File operation dialog | 80 | 1 | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/FileOperationModal.tsx:236,273@5bb883a |
-| Copy job details | 32 | 0.7 | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/CopyJobDetails.tsx:142-147@5bb883a |
-| File stack | caller size | 1 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/FileStack.tsx:31@5bb883a |
+| Grid card | `max(gridSize * 0.6, 60)`; default gridSize 120 gives 72 | 1 | packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:168,243@723724b; packages/interface/src/routes/explorer/context.tsx:269@723724b |
+| List row | 20 | 1 | packages/interface/src/routes/explorer/views/ListView/TableRow.tsx:249@723724b |
+| Column row | 20, children forced to 3 px radius | 1 | packages/interface/src/routes/explorer/views/ColumnView/ColumnItem.tsx:63-64@723724b |
+| Media tile | tile size, square crop | 0.5 | packages/interface/src/routes/explorer/views/MediaView/MediaViewItem.tsx:73-80@723724b |
+| Size view bubble overlay | bubble size | 0.7 | packages/interface/src/routes/explorer/views/SizeView/SizeView.tsx:289-295@723724b |
+| Knowledge view kind tile | 120 | 0.5 | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:346-351@723724b |
+| Sidebar pinned item with a resolved file | 16 | 1 | packages/interface/src/components/Sidebar/index.tsx:128-129@723724b |
+| Inspector header | 200 | 0.6 | packages/interface/src/components/Inspector/variants/FileInspector.tsx:587-592@723724b |
+| Inspector Instances rows | 20 | 1 | packages/interface/src/components/Inspector/variants/FileInspector.tsx:1251@723724b |
+| Multi-file inspector stack | 240 (one) or 180 (several) | 1 | packages/interface/src/components/Inspector/variants/MultiFileInspector.tsx:111-113@723724b |
+| Quick Preview fallbacks | 256, 800, 200, 120, 200, 200, 200 | 1 | packages/interface/src/components/QuickPreview/ContentRenderer.tsx:318,366,394,410,434,460,480@723724b |
+| Quick Preview mesh fallback | 200 | 1 | packages/interface/src/components/QuickPreview/MeshViewer.tsx:1040@723724b |
+| Directory preview grid | `max(gridSize * 0.6, 60)` | 1 | packages/interface/src/components/QuickPreview/DirectoryPreview.tsx:75,93@723724b |
+| Drag overlay | grid `max(gridSize * 0.6, 60)`, list 24 | 1 | packages/interface/src/components/DndProvider.tsx:462-468, 485-488@723724b |
+| File operation dialog | 80 | 1 | packages/interface/src/components/modals/FileOperationModal.tsx:236,273@723724b |
+| Copy job details | 32 | 0.7 | packages/interface/src/components/JobManager/components/CopyJobDetails.tsx:142-147@723724b |
+| File stack | caller size | 1 | packages/interface/src/routes/explorer/File/FileStack.tsx:31@723724b |
 
 ### Behavior
 
-1. If the file is a virtual entity (device, volume or source shown as a file) and carries `_virtual.iconUrl`, that URL is drawn and nothing else is resolved (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:32-33, 82-83@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/virtualFiles.ts:18-22, 156-160@5bb883a).
-2. Otherwise `kind = getFileKindForIcon(file)` (spacedriveapp/spacedrive-interface:packages/ts-client/src/fileUtils.ts:26-35@5bb883a):
+1. If the file is a virtual entity (device, volume or source shown as a file) and carries `_virtual.iconUrl`, that URL is drawn and nothing else is resolved (packages/interface/src/routes/explorer/File/Thumb.tsx:32-33, 82-83@723724b; packages/ts-client/src/virtualFiles.ts:18-22, 156-160@723724b).
+2. Otherwise `kind = getFileKindForIcon(file)` (packages/ts-client/src/fileUtils.ts:26-35@723724b):
 
 ```ts
 const contentKind = file?.content_identity?.kind ?? file?.content_kind ?? "unknown";
@@ -308,10 +308,10 @@ const fileKind = contentKind && contentKind !== "unknown" ? contentKind
 return fileKind.charAt(0).toUpperCase() + fileKind.slice(1);
 ```
 
-3. `getIcon(kind, true, file.extension, file.kind === "Directory")` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:84-89@5bb883a). Directories always get `Folder.webp`; nothing distinguishes packages, bundles, mount points, hidden folders or symlinked folders.
-4. The badge name comes from `getBeardedIcon(file.extension, file.name)` and its URL from `beardedIconUrls[name]` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:96-99@5bb883a). For files the daemon sends `name` as the stem without the extension (core/src/domain/file.rs:224-236@723724b), although the type comment says "including the extension" (spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts:2693-2696@5bb883a). So file-name keys like `package.json` never match; only extensionless names (`Dockerfile`, `Makefile`, `LICENSE`) can.
+3. `getIcon(kind, true, file.extension, file.kind === "Directory")` (packages/interface/src/routes/explorer/File/Thumb.tsx:84-89@723724b). Directories always get `Folder.webp`; nothing distinguishes packages, bundles, mount points, hidden folders or symlinked folders.
+4. The badge name comes from `getBeardedIcon(file.extension, file.name)` and its URL from `beardedIconUrls[name]` (packages/interface/src/routes/explorer/File/Thumb.tsx:96-99@723724b). For files the daemon sends `name` as the stem without the extension (core/src/domain/file.rs:224-236@723724b), although the type comment says "including the extension" (packages/ts-client/src/generated/types.ts:2693-2696@723724b). So file-name keys like `package.json` never match; only extensionless names (`Dockerfile`, `Makefile`, `LICENSE`) can.
 
-Full mapping, content kind to explorer icon (all `ContentKind` values from spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts:1356@5bb883a):
+Full mapping, content kind to explorer icon (all `ContentKind` values from packages/ts-client/src/generated/types.ts:1356@723724b):
 
 | `content_kind` | Kind string passed | Explorer file | Extension overrides that exist | File Kinds page file | Knowledge view glyph (Phosphor) |
 |---|---|---|---|---|---|
@@ -353,19 +353,19 @@ Quirk to keep or flag: for an `unknown` kind the capitalized extension is used a
 
 | Part | Citation |
 |---|---|
-| Thumb component, sizes, icon and thumbnail layering | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:21-192@5bb883a |
-| Badge rules | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:91-113, 173-184@5bb883a |
-| Unused `Icon` export (24 px, same rules) | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:194-228@5bb883a; exported at spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/index.ts:3@5bb883a |
-| Kind string | spacedriveapp/spacedrive-interface:packages/ts-client/src/fileUtils.ts:7-35@5bb883a |
-| getIcon | spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:36-72@5bb883a |
-| getBeardedIcon, mapping file | spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:92-114@5bb883a; spacedriveapp/spacedrive-interface:packages/assets/svgs/ext/icons.json@5bb883a |
-| Badge URL map | spacedriveapp/spacedrive-interface:packages/assets/svgs/ext/Extras/urls.ts:10-24@5bb883a |
-| Virtual file icon override | spacedriveapp/spacedrive-interface:packages/ts-client/src/virtualFiles.ts:18-22, 29-160@5bb883a |
-| Knowledge view kind glyphs | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:25-52, 329, 355-359@5bb883a |
+| Thumb component, sizes, icon and thumbnail layering | packages/interface/src/routes/explorer/File/Thumb.tsx:21-192@723724b |
+| Badge rules | packages/interface/src/routes/explorer/File/Thumb.tsx:91-113, 173-184@723724b |
+| Unused `Icon` export (24 px, same rules) | packages/interface/src/routes/explorer/File/Thumb.tsx:194-228@723724b; exported at packages/interface/src/routes/explorer/File/index.ts:3@723724b |
+| Kind string | packages/ts-client/src/fileUtils.ts:7-35@723724b |
+| getIcon | packages/assets/util/index.ts:36-72@723724b |
+| getBeardedIcon, mapping file | packages/assets/util/index.ts:92-114@723724b; packages/assets/svgs/ext/icons.json@723724b |
+| Badge URL map | packages/assets/svgs/ext/Extras/urls.ts:10-24@723724b |
+| Virtual file icon override | packages/ts-client/src/virtualFiles.ts:18-22, 29-160@723724b |
+| Knowledge view kind glyphs | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:25-52, 329, 355-359@723724b |
 
 ### Wire ops
 
-`Thumb` calls no daemon op for the icon. The icon reads `File.kind`, `File.extension`, `File.name`, `File.content_kind`, `File.content_identity.kind` from whatever listing produced the `File` (for example `query:files.directory_listing`, see [data.md](data.md). Virtual device and volume tiles come from `query:devices.list` (`{include_offline: true, include_details: false}`), `query:volumes.list` and `query:sources.list` in spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useVirtualListing.ts:60-67@5bb883a and following.
+`Thumb` calls no daemon op for the icon. The icon reads `File.kind`, `File.extension`, `File.name`, `File.content_kind`, `File.content_identity.kind` from whatever listing produced the `File` (for example `query:files.directory_listing`, see [data.md](data.md). Virtual device and volume tiles come from `query:devices.list` (`{include_offline: true, include_details: false}`), `query:volumes.list` and `query:sources.list` in packages/interface/src/routes/explorer/hooks/useVirtualListing.ts:60-67@723724b and following.
 
 ### Replicate
 
@@ -374,9 +374,9 @@ Quirk to keep or flag: for an `unknown` kind the capitalized extension is used a
 - **R-ICON-3** [3] Resolve the kind string as `content_identity.kind ?? content_kind`, else capitalized extension, else `File`, first letter upper case only.
 - **R-ICON-4** [3] Resolve overrides as `<Kind>_<lowercased ext>` and fall back to `<Kind>` then `Document`.
 - **R-ICON-5** [3] Use the mapping table above for all 27 content kinds plus Directory and Symlink.
-- **R-ICON-6** [3] Badge only for File entries whose icon is generic Document and whose kind is code, document or config.
-- **R-ICON-7** [3] Badge lookup: `fileNames[name.toLowerCase()]` then `fileExtensions[ext]`; ignore `languageIds`.
-- **R-ICON-8** [3] Box under 60 px: hide Document, draw badge at full icon size. 60 px and up: badge at 40% of icon size, center at 50% x, 55% y.
+- **R-ICON-6** [3] Badge only for File entries whose icon is generic Document and whose kind is code, document or config. Blocked until the badge license is settled (open decision 1 in known-gaps.md). Until then GPUI draws the kind icon with no badge, the way React draws a file whose extension has no badge.
+- **R-ICON-7** [3] Badge lookup: `fileNames[name.toLowerCase()]` then `fileExtensions[ext]`; ignore `languageIds`. Blocked until the badge license is settled (open decision 1 in known-gaps.md). Until then GPUI draws the kind icon with no badge, the way React draws a file whose extension has no badge.
+- **R-ICON-8** [3] Box under 60 px: hide Document, draw badge at full icon size. 60 px and up: badge at 40% of icon size, center at 50% x, 55% y. Blocked until the badge license is settled (open decision 1 in known-gaps.md). Until then GPUI draws the kind icon with no badge, the way React draws a file whose extension has no badge.
 - **R-ICON-9** [3] Icon size = size x iconScale, aspect kept, never larger than the box.
 - **R-ICON-10** [3] Icon hides (opacity 0, 150 ms fade) only after the thumbnail image has loaded; it stays on thumbnail error.
 - **R-ICON-11** [3] Virtual files draw their `iconUrl` instead of any kind icon.
@@ -408,16 +408,16 @@ Quirk to keep or flag: for an `unknown` kind the capitalized extension is used a
 
 ### Looks
 
-- File Kinds page (`/file-kinds`): a grid `repeat(auto-fill, minmax(140px, 1fr))` with 8 px gaps; each tile is a square button, `p-4`, rounded 8 px, hover `bg-app-box/50`, with a 64x64 px icon (`w-16 h-16`, `mb-3`), a 14 px medium label (capitalized unless it is an extension kind) and a 12 px `text-ink-dull` count (spacedriveapp/spacedrive-interface:packages/interface/src/routes/file-kinds/index.tsx:123-178@5bb883a). The icon is the plain art, `getIcon(config.iconName, true, null, false)` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/file-kinds/index.tsx:142-147@5bb883a). A loading state shows "Loading file kinds..." centered (spacedriveapp/spacedrive-interface:packages/interface/src/routes/file-kinds/index.tsx:86-92@5bb883a).
-- Extension kinds (for example `com.spacedrive.photos:raw`) get their own tile with the parent kind's icon; no extension supplies its own icon (spacedriveapp/spacedrive-interface:packages/interface/src/routes/file-kinds/index.tsx:132-141@5bb883a; `ExtensionKindInfo` has no icon field, spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts:2620-2628@5bb883a).
-- Inspector Sidecars tab: each sidecar row shows a 24x24 px icon (`size-6 object-contain`) unless an image preview of the sidecar loads (spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:1029-1037, 1076@5bb883a). Formats `webp`, `jpg`, `jpeg`, `png` preview as images (spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:979@5bb883a).
-- Knowledge view kind tiles: when a kind has no sample files, a 48 px Phosphor glyph, `weight="thin"`, `text-ink-faint` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:355-359@5bb883a); section headers use 16 px bold `text-ink-dull` glyphs (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:300-316@5bb883a).
+- File Kinds page (`/file-kinds`): a grid `repeat(auto-fill, minmax(140px, 1fr))` with 8 px gaps; each tile is a square button, `p-4`, rounded 8 px, hover `bg-app-box/50`, with a 64x64 px icon (`w-16 h-16`, `mb-3`), a 14 px medium label (capitalized unless it is an extension kind) and a 12 px `text-ink-dull` count (packages/interface/src/routes/file-kinds/index.tsx:123-178@723724b). The icon is the plain art, `getIcon(config.iconName, true, null, false)` (packages/interface/src/routes/file-kinds/index.tsx:142-147@723724b). A loading state shows "Loading file kinds..." centered (packages/interface/src/routes/file-kinds/index.tsx:86-92@723724b).
+- Extension kinds (for example `com.spacedrive.photos:raw`) get their own tile with the parent kind's icon; no extension supplies its own icon (packages/interface/src/routes/file-kinds/index.tsx:132-141@723724b; `ExtensionKindInfo` has no icon field, packages/ts-client/src/generated/types.ts:2620-2628@723724b).
+- Inspector Sidecars tab: each sidecar row shows a 24x24 px icon (`size-6 object-contain`) unless an image preview of the sidecar loads (packages/interface/src/components/Inspector/variants/FileInspector.tsx:1029-1037, 1076@723724b). Formats `webp`, `jpg`, `jpeg`, `png` preview as images (packages/interface/src/components/Inspector/variants/FileInspector.tsx:979@723724b).
+- Knowledge view kind tiles: when a kind has no sample files, a 48 px Phosphor glyph, `weight="thin"`, `text-ink-faint` (packages/interface/src/routes/explorer/views/KnowledgeView.tsx:355-359@723724b); section headers use 16 px bold `text-ink-dull` glyphs (packages/interface/src/routes/explorer/views/KnowledgeView.tsx:300-316@723724b).
 
 ### Behavior
 
-File Kinds table (spacedriveapp/spacedrive-interface:packages/interface/src/routes/file-kinds/index.tsx:22-51@5bb883a): `image` Image, `video` Video, `audio` Audio, `document` Document, `archive` Archive, `code` Text, `text` Text, `database` Database, `book` Book, `font` Text, `mesh` Mesh, `config` Document, `encrypted` Encrypted, `key` Key, `executable` Executable, `binary` Executable, `spreadsheet` Document, `presentation` Document, `email` Document, `calendar` Document, `contact` Document, `web` Globe, `shortcut` Link, `package` Package, `model_entry` Mesh, `memory` Database, `unknown` Document. Unknown kinds use the `unknown` row. Each row also carries a `color` that nothing reads.
+File Kinds table (packages/interface/src/routes/file-kinds/index.tsx:22-51@723724b): `image` Image, `video` Video, `audio` Audio, `document` Document, `archive` Archive, `code` Text, `text` Text, `database` Database, `book` Book, `font` Text, `mesh` Mesh, `config` Document, `encrypted` Encrypted, `key` Key, `executable` Executable, `binary` Executable, `spreadsheet` Document, `presentation` Document, `email` Document, `calendar` Document, `contact` Document, `web` Globe, `shortcut` Link, `package` Package, `model_entry` Mesh, `memory` Database, `unknown` Document. Unknown kinds use the `unknown` row. Each row also carries a `color` that nothing reads.
 
-Sidecar icon rule (spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:1029-1037@5bb883a):
+Sidecar icon rule (packages/interface/src/components/Inspector/variants/FileInspector.tsx:1029-1037@723724b):
 
 ```ts
 if (sidecar.format === 'ply') return getIcon('Mesh', true);
@@ -428,25 +428,25 @@ if (PREVIEW_FORMATS.includes(sidecar.format)) return getIcon('Image', true);
 return getIcon('Document', true);
 ```
 
-Clicking a File Kinds tile only logs to the console (spacedriveapp/spacedrive-interface:packages/interface/src/routes/file-kinds/index.tsx:94-98@5bb883a).
+Clicking a File Kinds tile only logs to the console (packages/interface/src/routes/file-kinds/index.tsx:94-98@723724b).
 
 ### Source
 
 | Part | Citation |
 |---|---|
-| Kind table | spacedriveapp/spacedrive-interface:packages/interface/src/routes/file-kinds/index.tsx:19-51@5bb883a |
-| Tile render | spacedriveapp/spacedrive-interface:packages/interface/src/routes/file-kinds/index.tsx:132-178@5bb883a |
-| Sidecar icon | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:979, 1029-1037, 1076@5bb883a |
-| Knowledge view glyph table | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:25-52@5bb883a |
+| Kind table | packages/interface/src/routes/file-kinds/index.tsx:19-51@723724b |
+| Tile render | packages/interface/src/routes/file-kinds/index.tsx:132-178@723724b |
+| Sidecar icon | packages/interface/src/components/Inspector/variants/FileInspector.tsx:979, 1029-1037, 1076@723724b |
+| Knowledge view glyph table | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:25-52@723724b |
 
 ### Wire ops
 
 | Wire method | Input | Output fields read | Hook and call site |
 |---|---|---|---|
-| `query:files.content_kind_stats` | `ContentKindStatsInput = Record<string, never>` (`{}`) | `stats[].kind`, `stats[].name`, `stats[].file_count`, `total_files` | `useNormalizedQuery`, resourceType `content_kind`, spacedriveapp/spacedrive-interface:packages/interface/src/routes/file-kinds/index.tsx:72-79@5bb883a |
-| `query:extensions.list` | `ListExtensionsInput = {}` | `extensions[].kinds[].id`, `display_name` (labels only) | `useCoreQuery` with `staleTime: 30_000`, spacedriveapp/spacedrive-interface:packages/interface/src/hooks/useExtensionKinds.ts:13-19@5bb883a, used at spacedriveapp/spacedrive-interface:packages/interface/src/routes/file-kinds/index.tsx:70@5bb883a |
+| `query:files.content_kind_stats` | `ContentKindStatsInput = Record<string, never>` (`{}`) | `stats[].kind`, `stats[].name`, `stats[].file_count`, `total_files` | `useNormalizedQuery`, resourceType `content_kind`, packages/interface/src/routes/file-kinds/index.tsx:72-79@723724b |
+| `query:extensions.list` | `ListExtensionsInput = {}` | `extensions[].kinds[].id`, `display_name` (labels only) | `useCoreQuery` with `staleTime: 30_000`, packages/interface/src/hooks/useExtensionKinds.ts:13-19@723724b, used at packages/interface/src/routes/file-kinds/index.tsx:70@723724b |
 
-Wire strings are from spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts:9680@5bb883a and 9737.
+Wire strings are from packages/ts-client/src/generated/types.ts:9680@723724b and 9737.
 
 ### Replicate
 
@@ -475,17 +475,17 @@ Device art is plain 3D WebP. Sizes where it appears:
 
 | Where | Size | Extra styling | Source |
 |---|---|---|---|
-| Explorer path bar, leading device button | 20 px (`size-5`) | opacity 60%, 100% on hover when the device is known | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:868-891@5bb883a |
-| Virtual path bar (devices views) | 20 px | opacity 60% | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/VirtualPathBar.tsx:30-52@5bb883a |
-| `/explorer?view=devices` tiles | Thumb size of the view | as Thumb | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useVirtualListing.ts:73-77@5bb883a |
-| Overview device panel header | 32 px (`size-8`) | opacity 80%; Phosphor `HardDrive` 32 px duotone `text-ink` when no device | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:340, 373-383@5bb883a |
-| Overview hero stat "Connected Devices" | 40 px | opacity 80%, always `Mobile.webp` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:163-171@5bb883a |
-| Inspector Instances, device header | 16 px (`size-4`) | none | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:1192-1196@5bb883a |
-| Sidebar Places, replica source | 18 px | theme-aware, see section 6 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:45-60@5bb883a |
+| Explorer path bar, leading device button | 20 px (`size-5`) | opacity 60%, 100% on hover when the device is known | packages/interface/src/routes/explorer/components/PathBar.tsx:868-891@723724b |
+| Virtual path bar (devices views) | 20 px | opacity 60% | packages/interface/src/routes/explorer/components/VirtualPathBar.tsx:30-52@723724b |
+| `/explorer?view=devices` tiles | Thumb size of the view | as Thumb | packages/interface/src/routes/explorer/hooks/useVirtualListing.ts:73-77@723724b |
+| Overview device panel header | 32 px (`size-8`) | opacity 80%; Phosphor `HardDrive` 32 px duotone `text-ink` when no device | packages/interface/src/routes/overview/DevicePanel.tsx:340, 373-383@723724b |
+| Overview hero stat "Connected Devices" | 40 px | opacity 80%, always `Mobile.webp` | packages/interface/src/routes/overview/HeroStats.tsx:163-171@723724b |
+| Inspector Instances, device header | 16 px (`size-4`) | none | packages/interface/src/components/Inspector/variants/FileInspector.tsx:1192-1196@723724b |
+| Sidebar Places, replica source | 18 px | theme-aware, see section 6 | packages/interface/src/components/Sources/sourceIcon.ts:45-60@723724b |
 
 ### Behavior
 
-`getDeviceIcon(device)` in ts-client, used by the path bar, virtual listing, overview and inspector (spacedriveapp/spacedrive-interface:packages/ts-client/src/deviceIcons.ts:22-110@5bb883a). Rules in order:
+`getDeviceIcon(device)` in ts-client, used by the path bar, virtual listing, overview and inspector (packages/ts-client/src/deviceIcons.ts:22-110@723724b). Rules in order:
 
 | Test on `hardware_model` (lower-cased) | Icon |
 |---|---|
@@ -502,32 +502,32 @@ Device art is plain 3D WebP. Sizes where it appears:
 | `linux` | Server.webp if `name` contains "server", else PC.webp |
 | anything else | Laptop.webp |
 
-`getDeviceIconBySlug` returns Laptop.webp when the slug is unknown (spacedriveapp/spacedrive-interface:packages/ts-client/src/deviceIcons.ts:115-120@5bb883a). The path bar also falls back to Laptop.webp for unknown devices and for cloud paths (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:720-735@5bb883a). The virtual path bar uses Laptop.webp for "All Devices" (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/VirtualPathBar.tsx:30-35@5bb883a).
+`getDeviceIconBySlug` returns Laptop.webp when the slug is unknown (packages/ts-client/src/deviceIcons.ts:115-120@723724b). The path bar also falls back to Laptop.webp for unknown devices and for cloud paths (packages/interface/src/routes/explorer/components/PathBar.tsx:720-735@723724b). The virtual path bar uses Laptop.webp for "All Devices" (packages/interface/src/routes/explorer/components/VirtualPathBar.tsx:30-35@723724b).
 
-`sourceIcon` uses a different rule for replicas: `form_factor` Laptop gives Laptop, Desktop gives PC (no light variant), Mobile gives Mobile-Android on Android else Mobile, Tablet gives Tablet, anything else or unknown owner gives Server (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:45-60@5bb883a).
+`sourceIcon` uses a different rule for replicas: `form_factor` Laptop gives Laptop, Desktop gives PC (no light variant), Mobile gives Mobile-Android on Android else Mobile, Tablet gives Tablet, anything else or unknown owner gives Server (packages/interface/src/components/Sources/sourceIcon.ts:45-60@723724b).
 
-A third `getDeviceIcon(os, model)` in spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/utils.ts:34-50@5bb883a maps ios/android to Mobile, windows to PC, "server" to Server, else Laptop. Nothing imports it.
+A third `getDeviceIcon(os, model)` in packages/interface/src/routes/explorer/utils.ts:34-50@723724b maps ios/android to Mobile, windows to PC, "server" to Server, else Laptop. Nothing imports it.
 
 ### Source
 
 | Part | Citation |
 |---|---|
-| ts-client rule | spacedriveapp/spacedrive-interface:packages/ts-client/src/deviceIcons.ts:22-120@5bb883a |
-| Re-export used by the UI | spacedriveapp/spacedrive-interface:packages/interface/src/contexts/SpacedriveContext.tsx:29@5bb883a |
-| Path bar | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:720-735, 868-891@5bb883a |
-| Virtual path bar | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/VirtualPathBar.tsx:30-52@5bb883a |
-| Virtual listing | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useVirtualListing.ts:73-77@5bb883a |
-| Overview | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:340, 373-383@5bb883a |
-| Inspector | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:1192-1196@5bb883a |
-| Dead helper | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/utils.ts:34-50@5bb883a |
+| ts-client rule | packages/ts-client/src/deviceIcons.ts:22-120@723724b |
+| Re-export used by the UI | packages/interface/src/contexts/SpacedriveContext.tsx:29@723724b |
+| Path bar | packages/interface/src/routes/explorer/components/PathBar.tsx:720-735, 868-891@723724b |
+| Virtual path bar | packages/interface/src/routes/explorer/components/VirtualPathBar.tsx:30-52@723724b |
+| Virtual listing | packages/interface/src/routes/explorer/hooks/useVirtualListing.ts:73-77@723724b |
+| Overview | packages/interface/src/routes/overview/DevicePanel.tsx:340, 373-383@723724b |
+| Inspector | packages/interface/src/components/Inspector/variants/FileInspector.tsx:1192-1196@723724b |
+| Dead helper | packages/interface/src/routes/explorer/utils.ts:34-50@723724b |
 
 ### Wire ops
 
 | Wire method | Input | Output fields read | Call site |
 |---|---|---|---|
-| `query:devices.list` | `{include_offline: true, include_details: false, show_paired: true}` | `Device.hardware_model`, `Device.os` (`"MacOS" \| "Windows" \| "Linux" \| "IOs" \| "Android" \| "Other"`), `Device.name`, `Device.slug`, `Device.form_factor` | `useNormalizedQuery`, resourceType `device`: spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:86-96@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:228-245@5bb883a. Without `show_paired`: spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useVirtualListing.ts:60-67@5bb883a |
+| `query:devices.list` | `{include_offline: true, include_details: false, show_paired: true}` | `Device.hardware_model`, `Device.os` (`"MacOS" \| "Windows" \| "Linux" \| "IOs" \| "Android" \| "Other"`), `Device.name`, `Device.slug`, `Device.form_factor` | `useNormalizedQuery`, resourceType `device`: packages/interface/src/routes/overview/DevicePanel.tsx:86-96@723724b; packages/interface/src/components/Sidebar/index.tsx:228-245@723724b. Without `show_paired`: packages/interface/src/routes/explorer/hooks/useVirtualListing.ts:60-67@723724b |
 
-Types: spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts:1877@5bb883a (`Device`), 2016 (`DeviceFormFactor`), 5660 (`OperatingSystem`). `deviceIcons.ts` types its argument as `LibraryDeviceInfo`, which no longer exists in the generated types; the file is `@ts-nocheck` (spacedriveapp/spacedrive-interface:packages/ts-client/src/deviceIcons.ts:1-2@5bb883a).
+Types: packages/ts-client/src/generated/types.ts:1877@723724b (`Device`), 2016 (`DeviceFormFactor`), 5660 (`OperatingSystem`). `deviceIcons.ts` types its argument as `LibraryDeviceInfo`, which no longer exists in the generated types; the file is `@ts-nocheck` (packages/ts-client/src/deviceIcons.ts:1-2@723724b).
 
 ### Replicate
 
@@ -541,7 +541,7 @@ Types: spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types
 - **G-ICON-12** Two live device rules disagree (a Linux desktop with `form_factor: Desktop` named "server" draws Server in one and PC in the other; iOS without a model draws Tablet in one). Known gap; replicate per surface.
 - **G-ICON-13** `PC.webp`, `Mobile-Android.webp`, `MiniSilverBox.webp` are 192x192, half the resolution of the rest; at 32 to 40 px on a 2x screen they are sharp enough, but they are the only device art with no `_Light` variant.
 - **G-ICON-14** "Connected Devices" stat always shows a phone. Cosmetic; replicate.
-- **G-ICON-15** Dead `getDeviceIcon` in `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/utils.ts@5bb883a`. Do not port.
+- **G-ICON-15** Dead `getDeviceIcon` in `packages/interface/src/routes/explorer/utils.ts@723724b`. Do not port.
 
 ### States to compare in the React app
 
@@ -557,26 +557,26 @@ Types: spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types
 
 | Where | Art | Size | Theme switch | Source |
 |---|---|---|---|---|
-| Sidebar Places, each source | `sourceIcon(...)` | 18 px (`size-[18px] max-w-none`, overflowing the 16 px icon slot) | yes, pale `_Light` in dark themes | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:496-509@5bb883a |
-| Explorer device virtual view, sources and volumes | Folder.webp for sources, ts-client `getVolumeIcon` for volumes | Thumb size | no | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useVirtualListing.ts:102-117@5bb883a |
-| Overview volume bars | overview `getVolumeIcon` | 40 px, opacity 80% | no | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx:192, 211-215@5bb883a |
-| Path bar place popover: folder header | Folder.webp | 40 px | no | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:366@5bb883a |
-| Path bar place popover: source row | Database.webp | 40 px, `object-contain` | no | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:382-385@5bb883a |
-| Path bar place popover: drive row | HDD.webp | 40 px, `object-contain` | no | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:458-461@5bb883a |
-| Add to Library picker categories | Local Folder Folder.webp, Cloud Storage Drive.webp, Network Protocol Server.webp, External Drive HDD.webp | 48 px | no | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:28-53, 73@5bb883a |
-| Add to Library folder list rows | Folder.webp | 28 px | no | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:185@5bb883a |
-| Add to Library drive list rows | HDD.webp for every volume | 32 px | no | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:230@5bb883a |
-| Add to Library dialog header | pick: Phosphor Books 20 fill; folder: Folder.webp 20 px; drive: Phosphor HardDrive 20 fill; network: Server.webp 20 px; cloud: Phosphor CloudArrowUp 20 fill; provider: provider art 20 px; setup: HDD.webp or Folder.webp 20 px | 20 px | no | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:178-227, 320, 464-470@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:50@5bb883a |
-| Add to Library include card | HDD.webp or Folder.webp | 36 px | no | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:646-650@5bb883a |
-| Cloud provider grid | provider art | 40 px | no | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:36-47, 70@5bb883a |
-| Sources page, drive and replica cards | Phosphor HardDrive (not WebP) in a 36 px rounded tile `bg-app-selected/40` | 20 px bold, `text-ink-dull`, `text-ink-faint` when unavailable | n/a | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/DriveSourceCard.tsx:65-75@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/ReplicaSourceCard.tsx:61@5bb883a |
-| Sources page, adapter source cards and Adapters page | adapter-supplied SVG (`icon_svg`) or a text fallback chip | sm 20 px pad 2 px; md 32 px pad 6 px; lg 40 px pad 8 px; rounded 8 px | n/a | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourceTypeIcon.tsx:7-45@5bb883a |
+| Sidebar Places, each source | `sourceIcon(...)` | 18 px (`size-[18px] max-w-none`, overflowing the 16 px icon slot) | yes, pale `_Light` in dark themes | packages/interface/src/components/Sidebar/index.tsx:496-509@723724b |
+| Explorer device virtual view, sources and volumes | Folder.webp for sources, ts-client `getVolumeIcon` for volumes | Thumb size | no | packages/interface/src/routes/explorer/hooks/useVirtualListing.ts:102-117@723724b |
+| Overview volume bars | overview `getVolumeIcon` | 40 px, opacity 80% | no | packages/interface/src/routes/overview/VolumeBar.tsx:192, 211-215@723724b |
+| Path bar place popover: folder header | Folder.webp | 40 px | no | packages/interface/src/routes/explorer/components/PathBar.tsx:366@723724b |
+| Path bar place popover: source row | Database.webp | 40 px, `object-contain` | no | packages/interface/src/routes/explorer/components/PathBar.tsx:382-385@723724b |
+| Path bar place popover: drive row | HDD.webp | 40 px, `object-contain` | no | packages/interface/src/routes/explorer/components/PathBar.tsx:458-461@723724b |
+| Add to Library picker categories | Local Folder Folder.webp, Cloud Storage Drive.webp, Network Protocol Server.webp, External Drive HDD.webp | 48 px | no | packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:28-53, 73@723724b |
+| Add to Library folder list rows | Folder.webp | 28 px | no | packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:185@723724b |
+| Add to Library drive list rows | HDD.webp for every volume | 32 px | no | packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:230@723724b |
+| Add to Library dialog header | pick: Phosphor Books 20 fill; folder: Folder.webp 20 px; drive: Phosphor HardDrive 20 fill; network: Server.webp 20 px; cloud: Phosphor CloudArrowUp 20 fill; provider: provider art 20 px; setup: HDD.webp or Folder.webp 20 px | 20 px | no | packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:178-227, 320, 464-470@723724b; packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:50@723724b |
+| Add to Library include card | HDD.webp or Folder.webp | 36 px | no | packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:646-650@723724b |
+| Cloud provider grid | provider art | 40 px | no | packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:36-47, 70@723724b |
+| Sources page, drive and replica cards | Phosphor HardDrive (not WebP) in a 36 px rounded tile `bg-app-selected/40` | 20 px bold, `text-ink-dull`, `text-ink-faint` when unavailable | n/a | packages/interface/src/components/Sources/DriveSourceCard.tsx:65-75@723724b; packages/interface/src/components/Sources/ReplicaSourceCard.tsx:61@723724b |
+| Sources page, adapter source cards and Adapters page | adapter-supplied SVG (`icon_svg`) or a text fallback chip | sm 20 px pad 2 px; md 32 px pad 6 px; lg 40 px pad 8 px; rounded 8 px | n/a | packages/interface/src/components/Sources/SourceTypeIcon.tsx:7-45@723724b |
 
-Adapter fallback chip: `bg-accent/10 text-accent`, mono 10 px medium upper case, text from `{email: "mail", file: "doc", note: "note", bookmark: "link", history: "time", markdown: "md", session: "term"}` else the first four letters of the data type (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourceTypeIcon.tsx:13-21, 37-44@5bb883a).
+Adapter fallback chip: `bg-accent/10 text-accent`, mono 10 px medium upper case, text from `{email: "mail", file: "doc", note: "note", bookmark: "link", history: "time", markdown: "md", session: "term"}` else the first four letters of the data type (packages/interface/src/components/Sources/SourceTypeIcon.tsx:13-21, 37-44@723724b).
 
 ### Behavior
 
-`sourceIcon(source, lightTheme, owner)` (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:34-73@5bb883a). `pick(dark, pale)` returns the plain file in the light theme and the `_Light` file otherwise. Light theme means `<html>` has class `vanilla-theme` (spacedriveapp/spacedrive-interface:packages/interface/src/hooks/useTheme.ts:49-53@5bb883a).
+`sourceIcon(source, lightTheme, owner)` (packages/interface/src/components/Sources/sourceIcon.ts:34-73@723724b). `pick(dark, pale)` returns the plain file in the light theme and the `_Light` file otherwise. Light theme means `<html>` has class `vanilla-theme` (packages/interface/src/hooks/useTheme.ts:49-53@723724b).
 
 | Condition, first match wins | Light theme | Dark themes |
 |---|---|---|
@@ -593,9 +593,9 @@ Adapter fallback chip: `bg-accent/10 text-accent`, mono 10 px medium upper case,
 | `volume_type` Cloud | ts-client `getVolumeIcon({mount_point: root})` (plain only) | same |
 | anything else (Primary, UserData, Secondary, System, Unknown, null) | Drive.webp | Drive_Light.webp |
 
-The `volume_type` comes from the source row, so a disk that is unplugged keeps its icon (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:20-30@5bb883a). Unit tests pin this table (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.test.ts:18-105@5bb883a).
+The `volume_type` comes from the source row, so a disk that is unplugged keeps its icon (packages/interface/src/components/Sources/sourceIcon.ts:20-30@723724b). Unit tests pin this table (packages/interface/src/components/Sources/sourceIcon.test.ts:18-105@723724b).
 
-ts-client `getVolumeIcon(volume)` (spacedriveapp/spacedrive-interface:packages/ts-client/src/volumeIcons.ts:16-88@5bb883a): parse `^(\w+)://` from `mount_point`; if the scheme is a `CloudServiceType` use the provider map, else External or Removable give HDD.webp, else Drive.webp.
+ts-client `getVolumeIcon(volume)` (packages/ts-client/src/volumeIcons.ts:16-88@723724b): parse `^(\w+)://` from `mount_point`; if the scheme is a `CloudServiceType` use the provider map, else External or Removable give HDD.webp, else Drive.webp.
 
 | Scheme | Icon |
 |---|---|
@@ -607,35 +607,35 @@ ts-client `getVolumeIcon(volume)` (spacedriveapp/spacedrive-interface:packages/t
 | `b2` | Drive-BackBlaze.webp |
 | `cloud` | Drive-PCloud.webp |
 
-Overview `getVolumeIcon(volumeType, name)` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:55-72@5bb883a): name contains `S3` gives Drive-AmazonS3, `Google` gives Drive-GoogleDrive, `Dropbox` gives Drive-Dropbox; then type Cloud gives Drive.webp, Network gives Server.webp, Virtual gives Database.webp; everything else, including the internal system disk, gives HDD.webp.
+Overview `getVolumeIcon(volumeType, name)` (packages/interface/src/routes/overview/DevicePanel.tsx:55-72@723724b): name contains `S3` gives Drive-AmazonS3, `Google` gives Drive-GoogleDrive, `Dropbox` gives Drive-Dropbox; then type Cloud gives Drive.webp, Network gives Server.webp, Virtual gives Database.webp; everything else, including the internal system disk, gives HDD.webp.
 
-Cloud provider list in Add to Library (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:36-47@5bb883a): Amazon S3, Cloudflare R2, MinIO, Wasabi and DO Spaces all use Drive-AmazonS3; Backblaze B2 uses Drive-BackBlaze; Google Drive and Google Cloud use Drive-GoogleDrive; Dropbox Drive-Dropbox; OneDrive Drive-OneDrive; Azure Blob Drive-Box; pCloud Drive-PCloud.
+Cloud provider list in Add to Library (packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:36-47@723724b): Amazon S3, Cloudflare R2, MinIO, Wasabi and DO Spaces all use Drive-AmazonS3; Backblaze B2 uses Drive-BackBlaze; Google Drive and Google Cloud use Drive-GoogleDrive; Dropbox Drive-Dropbox; OneDrive Drive-OneDrive; Azure Blob Drive-Box; pCloud Drive-PCloud.
 
-Adapter icons: `useAdapterIcons().getIcon(adapterId)` returns `AdapterInfo.icon_svg` for the adapter, or `null` while loading or when missing (spacedriveapp/spacedrive-interface:packages/interface/src/hooks/useAdapterIcons.ts:8-23@5bb883a). `SourceTypeIcon` injects the SVG string with `dangerouslySetInnerHTML` and stretches the root `<svg>` to the box (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourceTypeIcon.tsx:28-34@5bb883a).
+Adapter icons: `useAdapterIcons().getIcon(adapterId)` returns `AdapterInfo.icon_svg` for the adapter, or `null` while loading or when missing (packages/interface/src/hooks/useAdapterIcons.ts:8-23@723724b). `SourceTypeIcon` injects the SVG string with `dangerouslySetInnerHTML` and stretches the root `<svg>` to the box (packages/interface/src/components/Sources/SourceTypeIcon.tsx:28-34@723724b).
 
 ### Source
 
 | Part | Citation |
 |---|---|
-| sourceIcon | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:1-73@5bb883a |
-| Sidebar use | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:496-509@5bb883a |
-| ts-client getVolumeIcon | spacedriveapp/spacedrive-interface:packages/ts-client/src/volumeIcons.ts:1-88@5bb883a |
-| Overview getVolumeIcon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:55-72@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx:16, 192, 211-215@5bb883a |
-| Add to Library | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:28-53, 73, 185, 230@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:178-227, 320, 464-470, 646-650@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:36-50, 70@5bb883a |
-| Path bar popovers | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:366, 382-385, 458-461@5bb883a |
-| Adapter icons | spacedriveapp/spacedrive-interface:packages/interface/src/hooks/useAdapterIcons.ts:8-23@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourceTypeIcon.tsx:1-46@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourceCard.tsx:28-40@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:126-130, 164-168@5bb883a |
-| Phosphor drive cards | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/DriveSourceCard.tsx:65-75@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/ReplicaSourceCard.tsx:61@5bb883a |
+| sourceIcon | packages/interface/src/components/Sources/sourceIcon.ts:1-73@723724b |
+| Sidebar use | packages/interface/src/components/Sidebar/index.tsx:496-509@723724b |
+| ts-client getVolumeIcon | packages/ts-client/src/volumeIcons.ts:1-88@723724b |
+| Overview getVolumeIcon | packages/interface/src/routes/overview/DevicePanel.tsx:55-72@723724b; packages/interface/src/routes/overview/VolumeBar.tsx:16, 192, 211-215@723724b |
+| Add to Library | packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:28-53, 73, 185, 230@723724b; packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:178-227, 320, 464-470, 646-650@723724b; packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:36-50, 70@723724b |
+| Path bar popovers | packages/interface/src/routes/explorer/components/PathBar.tsx:366, 382-385, 458-461@723724b |
+| Adapter icons | packages/interface/src/hooks/useAdapterIcons.ts:8-23@723724b; packages/interface/src/components/Sources/SourceTypeIcon.tsx:1-46@723724b; packages/interface/src/components/Sources/SourceCard.tsx:28-40@723724b; packages/interface/src/routes/sources/Adapters.tsx:126-130, 164-168@723724b |
+| Phosphor drive cards | packages/interface/src/components/Sources/DriveSourceCard.tsx:65-75@723724b; packages/interface/src/components/Sources/ReplicaSourceCard.tsx:61@723724b |
 
 ### Wire ops
 
 | Wire method | Input | Output fields read for icons | Call site |
 |---|---|---|---|
-| `query:sources.list` | `{data_type: null}` | `SourceInfo.data_type`, `volume_type`, `root`, `device_id`, `adapter_id` | `useLibraryQuery`, spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:222-225@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:109-112@5bb883a |
-| `query:volumes.list` | `{filter: 'All'}` (overview) | `Volume.volume_type`, `name`, `mount_point` | `useNormalizedQuery`, resourceType `volume`, spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:76-83@5bb883a |
-| `query:devices.list` | `{include_offline: true, include_details: false, show_paired: true}` | owner `form_factor`, `os` for replica icons | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:228-245@5bb883a |
-| `query:adapters.list` | `ListAdaptersInput = {}` | `AdapterInfo.id`, `icon_svg` | `useLibraryQuery`, spacedriveapp/spacedrive-interface:packages/interface/src/hooks/useAdapterIcons.ts:9-12@5bb883a |
+| `query:sources.list` | `{data_type: null}` | `SourceInfo.data_type`, `volume_type`, `root`, `device_id`, `adapter_id` | `useLibraryQuery`, packages/interface/src/components/Sidebar/index.tsx:222-225@723724b; packages/interface/src/routes/overview/DevicePanel.tsx:109-112@723724b |
+| `query:volumes.list` | `{filter: 'All'}` (overview) | `Volume.volume_type`, `name`, `mount_point` | `useNormalizedQuery`, resourceType `volume`, packages/interface/src/routes/overview/DevicePanel.tsx:76-83@723724b |
+| `query:devices.list` | `{include_offline: true, include_details: false, show_paired: true}` | owner `form_factor`, `os` for replica icons | packages/interface/src/components/Sidebar/index.tsx:228-245@723724b |
+| `query:adapters.list` | `ListAdaptersInput = {}` | `AdapterInfo.id`, `icon_svg` | `useLibraryQuery`, packages/interface/src/hooks/useAdapterIcons.ts:9-12@723724b |
 
-Wire strings: spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts:9715@5bb883a (`adapters.list`), 9731, 9768, 9789. `AdapterInfo` at spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts:47@5bb883a. `CloudServiceType` at spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts:1165@5bb883a. `VolumeType` (`Primary`, `UserData`, `External`, `Secondary`, `System`, `Network`, `Cloud`, `Virtual`, `Unknown`) at spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts:9044@5bb883a.
+Wire strings: packages/ts-client/src/generated/types.ts:9715@723724b (`adapters.list`), 9731, 9768, 9789. `AdapterInfo` at packages/ts-client/src/generated/types.ts:47@723724b. `CloudServiceType` at packages/ts-client/src/generated/types.ts:1165@723724b. `VolumeType` (`Primary`, `UserData`, `External`, `Secondary`, `System`, `Network`, `Cloud`, `Virtual`, `Unknown`) at packages/ts-client/src/generated/types.ts:9044@723724b.
 
 ### Replicate
 
@@ -650,7 +650,7 @@ Wire strings: spacedriveapp/spacedrive-interface:packages/ts-client/src/generate
 ### Known gaps
 
 - **G-ICON-16** Two `getVolumeIcon` functions disagree (internal disk is Drive in one, HDD in the other; overview matches providers by display name). Known gap; replicate per surface.
-- **G-ICON-17** ts-client `getVolumeIcon` tests `"Removable"`, which is not a `VolumeType` value (spacedriveapp/spacedrive-interface:packages/ts-client/src/volumeIcons.ts:82@5bb883a; spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts:9044@5bb883a). Dead branch.
+- **G-ICON-17** ts-client `getVolumeIcon` tests `"Removable"`, which is not a `VolumeType` value (packages/ts-client/src/volumeIcons.ts:82@723724b; packages/ts-client/src/generated/types.ts:9044@723724b). Dead branch.
 - **G-ICON-18** Provider art exists for Mega, OpenStack and DAV (`Drive-Mega`, `Drive-OpenStack`, `Drive-DAV`) but no scheme maps to them; Azure Blob reuses the Box logo; R2, MinIO, Wasabi and DO Spaces reuse the S3 logo. Known gap.
 - **G-ICON-19** `Drive-Box.webp` (capital B) has no light pair; the pale file is `Drive-box_Light.webp` (lower-case b). The generator exports them as `DriveBox` and `Drivebox_Light`, so a `_Light` lookup by name fails. Asset naming bug; list it.
 - **G-ICON-20** Cloud sources never switch to pale art in dark themes, unlike every other sidebar source. Light-theme inconsistency.
@@ -668,23 +668,23 @@ Wire strings: spacedriveapp/spacedrive-interface:packages/ts-client/src/generate
 
 ## 7. Surface: sidebar icons
 
-The sidebar is the shell pages ([shell.md](shell.md)); this section pins only its icons. Sidebar width is 220 px (spacedriveapp/spacedrive-interface:packages/interface/src/contexts/ShellGeometryContext.tsx:4@5bb883a).
+The sidebar is the shell pages ([shell.md](shell.md)); this section pins only its icons. Sidebar width is 220 px (packages/interface/src/contexts/ShellGeometryContext.tsx:4@723724b).
 
 ### Looks
 
-- Row: 32 px tall, 8 px horizontal padding, 8 px gap, 14 px medium label (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/SidebarItem.tsx:84-95@5bb883a). Icon slot: a 16x16 flex box (`size-4`), opacity 70% when the row is not active and 100% on row hover; 100% when active (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/SidebarItem.tsx:96-101@5bb883a).
-- A Phosphor `icon` renders at 16 px, `weight="bold"`, color inherited from the row (`text-sidebar-ink-dull` by default, `text-sidebar-ink-faint` for muted, `text-sidebar-ink` when active or hovered) (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/SidebarItem.tsx:87-92, 102-105@5bb883a).
-- An `iconNode` replaces the glyph. WebP place and source art is 18 px with `max-w-none`, so it overflows the 16 px slot by 1 px on each side (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:458-466, 497-509@5bb883a). Pinned items use 16 px instead (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:128-132@5bb883a).
-- Trailing status glyph for unavailable sources: 14 px bold in `text-sidebar-ink-faint`, inside a 16 px box with a tooltip on the right (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/SidebarItem.tsx:108-121@5bb883a).
-- Section header caret: Phosphor CaretRight 10 px bold, rotated 90 degrees when expanded, `transition-transform` (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/SidebarSection.tsx:37-45@5bb883a).
-- Spaces "New workspace" button: 20 px square, rounded, Plus 12 px bold, `text-sidebar-ink-faint`, hover `text-sidebar-ink-dull` and `bg-sidebar-box` (spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpacesSection.tsx:83-99@5bb883a).
-- Tag rows: no glyph, an 8 px colored dot (`TagDot size="md"`, `size-2`), color `tag.color` or `#3B82F6` (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:563-568@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Tags/TagDot.tsx:4-6, 21-36@5bb883a).
-- Footer: two `CircleButton size="lg"` (36x36 px) with an 18 px bold glyph. Activity shows ListBullets, or CircleNotch spinning (`[&>svg]:animate-spin`) while jobs run or sync is active; variant `accent` on `/activity` and `/jobs`. An accent badge (16 px min, 10 px semibold white) shows the active job count at the top right. Settings shows GearSix (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:623-667@5bb883a; @spacedrive/primitives @spacedrive/primitives@0.2.3:src/CircleButton.tsx:25-29, 81 via @spacedrive/primitives@0.2.3:dist/index.js.map).
-- Library switcher pill: Books 16 bold `text-accent`; menu items HardDrives, DeviceMobile, GearSix, Plus, Plus at 16 bold; the current library row shows Check 14 bold (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:47-48, 71, 96, 104-140@5bb883a).
+- Row: 32 px tall, 8 px horizontal padding, 8 px gap, 14 px medium label (packages/interface/src/components/Sidebar/SidebarItem.tsx:84-95@723724b). Icon slot: a 16x16 flex box (`size-4`), opacity 70% when the row is not active and 100% on row hover; 100% when active (packages/interface/src/components/Sidebar/SidebarItem.tsx:96-101@723724b).
+- A Phosphor `icon` renders at 16 px, `weight="bold"`, color inherited from the row (`text-sidebar-ink-dull` by default, `text-sidebar-ink-faint` for muted, `text-sidebar-ink` when active or hovered) (packages/interface/src/components/Sidebar/SidebarItem.tsx:87-92, 102-105@723724b).
+- An `iconNode` replaces the glyph. WebP place and source art is 18 px with `max-w-none`, so it overflows the 16 px slot by 1 px on each side (packages/interface/src/components/Sidebar/index.tsx:458-466, 497-509@723724b). Pinned items use 16 px instead (packages/interface/src/components/Sidebar/index.tsx:128-132@723724b).
+- Trailing status glyph for unavailable sources: 14 px bold in `text-sidebar-ink-faint`, inside a 16 px box with a tooltip on the right (packages/interface/src/components/Sidebar/SidebarItem.tsx:108-121@723724b).
+- Section header caret: Phosphor CaretRight 10 px bold, rotated 90 degrees when expanded, `transition-transform` (packages/interface/src/components/Sidebar/SidebarSection.tsx:37-45@723724b).
+- Spaces "New workspace" button: 20 px square, rounded, Plus 12 px bold, `text-sidebar-ink-faint`, hover `text-sidebar-ink-dull` and `bg-sidebar-box` (packages/interface/src/components/Spaces/SpacesSection.tsx:83-99@723724b).
+- Tag rows: no glyph, an 8 px colored dot (`TagDot size="md"`, `size-2`), color `tag.color` or `#3B82F6` (packages/interface/src/components/Sidebar/index.tsx:563-568@723724b; packages/interface/src/components/Tags/TagDot.tsx:4-6, 21-36@723724b).
+- Footer: two `CircleButton size="lg"` (36x36 px) with an 18 px bold glyph. Activity shows ListBullets, or CircleNotch spinning (`[&>svg]:animate-spin`) while jobs run or sync is active; variant `accent` on `/activity` and `/jobs`. An accent badge (16 px min, 10 px semibold white) shows the active job count at the top right. Settings shows GearSix (packages/interface/src/components/Sidebar/index.tsx:623-667@723724b; @spacedrive/primitives @spacedrive/primitives@0.2.3:src/CircleButton.tsx:25-29, 81 via @spacedrive/primitives@0.2.3:dist/index.js.map).
+- Library switcher pill: Books 16 bold `text-accent`; menu items HardDrives, DeviceMobile, GearSix, Plus, Plus at 16 bold; the current library row shows Check 14 bold (packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:47-48, 71, 96, 104-140@723724b).
 
 ### Behavior
 
-Fixed rows, in order (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:387-444@5bb883a):
+Fixed rows, in order (packages/interface/src/components/Sidebar/index.tsx:387-444@723724b):
 
 | Row | Glyph | Route | Shown when |
 |---|---|---|---|
@@ -701,13 +701,13 @@ Other rows:
 
 | Section | Icon | Rule | Source |
 |---|---|---|---|
-| Spaces | Planet (Phosphor) | every space; muted and disabled when not on this device | spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpacesSection.tsx:54-68@5bb883a |
-| Places, system folders | Home.webp when `folder.name === 'Home'`, else Folder.webp, 18 px, plain art in both themes | `query:paths.system_folders` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:450-480@5bb883a |
-| Places, sources | `sourceIcon` (section 6), 18 px | sources whose route is not already a system folder; the photo source is excluded | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:322-331, 481-550@5bb883a |
-| Places, source status | Plugs (offline), Eject (unmounted), Lock (locked) | when availability is not `available` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:75-82, 517-527@5bb883a |
-| Tags | TagDot 8 px | every tag | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:554-583@5bb883a |
-| Extensions | PuzzlePiece | every view an extension declares | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:585-598@5bb883a |
-| Pinned and custom groups | resolved file's Thumb at 16 px; else per item type: Overview House, Recents Clock, Favorites Heart, FileKinds Folders, Sources Database, Redundancy ShieldCheck, Collection Camera, Analyzer ChartPieSlice, Volume HardDrive, Tag Tag, Path Folder.webp (16 px), Source Database, anything else Folder.webp | layout items | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:90-104@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:124-155@5bb883a |
+| Spaces | Planet (Phosphor) | every space; muted and disabled when not on this device | packages/interface/src/components/Spaces/SpacesSection.tsx:54-68@723724b |
+| Places, system folders | Home.webp when `folder.name === 'Home'`, else Folder.webp, 18 px, plain art in both themes | `query:paths.system_folders` | packages/interface/src/components/Sidebar/index.tsx:450-480@723724b |
+| Places, sources | `sourceIcon` (section 6), 18 px | sources whose route is not already a system folder; the photo source is excluded | packages/interface/src/components/Sidebar/index.tsx:322-331, 481-550@723724b |
+| Places, source status | Plugs (offline), Eject (unmounted), Lock (locked) | when availability is not `available` | packages/interface/src/components/Sidebar/index.tsx:75-82, 517-527@723724b |
+| Tags | TagDot 8 px | every tag | packages/interface/src/components/Sidebar/index.tsx:554-583@723724b |
+| Extensions | PuzzlePiece | every view an extension declares | packages/interface/src/components/Sidebar/index.tsx:585-598@723724b |
+| Pinned and custom groups | resolved file's Thumb at 16 px; else per item type: Overview House, Recents Clock, Favorites Heart, FileKinds Folders, Sources Database, Redundancy ShieldCheck, Collection Camera, Analyzer ChartPieSlice, Volume HardDrive, Tag Tag, Path Folder.webp (16 px), Source Database, anything else Folder.webp | layout items | packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:90-104@723724b; packages/interface/src/components/Sidebar/index.tsx:124-155@723724b |
 
 Context menu glyphs on sidebar rows are listed in the Phosphor table (section 9) under `useLayoutItemContextMenu.ts`, `useVolumeContextMenu.ts` and `SpacesSection.tsx`.
 
@@ -715,24 +715,24 @@ Context menu glyphs on sidebar rows are listed in the Phosphor table (section 9)
 
 | Part | Citation |
 |---|---|
-| Row and icon slot | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/SidebarItem.tsx:71-123@5bb883a |
-| Section caret | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/SidebarSection.tsx:25-52@5bb883a |
-| Fixed rows, Places, Tags, Extensions, footer | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:387-667@5bb883a |
-| Pinned item icons | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:1-104@5bb883a |
-| Spaces | spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpacesSection.tsx:1-107@5bb883a |
-| Library switcher | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:44-140@5bb883a |
+| Row and icon slot | packages/interface/src/components/Sidebar/SidebarItem.tsx:71-123@723724b |
+| Section caret | packages/interface/src/components/Sidebar/SidebarSection.tsx:25-52@723724b |
+| Fixed rows, Places, Tags, Extensions, footer | packages/interface/src/components/Sidebar/index.tsx:387-667@723724b |
+| Pinned item icons | packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:1-104@723724b |
+| Spaces | packages/interface/src/components/Spaces/SpacesSection.tsx:1-107@723724b |
+| Library switcher | packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:44-140@723724b |
 
 ### Wire ops
 
 | Wire method | Input | Output fields read for icons | Call site |
 |---|---|---|---|
-| `query:paths.system_folders` | `null` | `folders[].name`, `folders[].sd_path`, `folders[].path` | `useLibraryQuery`, spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:216-219@5bb883a |
-| `query:sources.list` | `{data_type: null}` | see section 6 | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:222-225@5bb883a |
-| `query:devices.list` | `{include_offline: true, include_details: false, show_paired: true}` | `id`, `form_factor`, `os`, `is_current`, `slug` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:228-245@5bb883a |
-| `query:tags.search` | `{query: '', limit: null}` | `tags[].id`, `name`, `color`, `path` | `useNormalizedQuery`, resourceType `tag`, spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:248-256@5bb883a |
-| `query:extensions.list` | `{}` | `extensions[].views[]` | `useCoreQuery`, `staleTime: 30_000`, spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:258-265@5bb883a |
+| `query:paths.system_folders` | `null` | `folders[].name`, `folders[].sd_path`, `folders[].path` | `useLibraryQuery`, packages/interface/src/components/Sidebar/index.tsx:216-219@723724b |
+| `query:sources.list` | `{data_type: null}` | see section 6 | packages/interface/src/components/Sidebar/index.tsx:222-225@723724b |
+| `query:devices.list` | `{include_offline: true, include_details: false, show_paired: true}` | `id`, `form_factor`, `os`, `is_current`, `slug` | packages/interface/src/components/Sidebar/index.tsx:228-245@723724b |
+| `query:tags.search` | `{query: '', limit: null}` | `tags[].id`, `name`, `color`, `path` | `useNormalizedQuery`, resourceType `tag`, packages/interface/src/components/Sidebar/index.tsx:248-256@723724b |
+| `query:extensions.list` | `{}` | `extensions[].views[]` | `useCoreQuery`, `staleTime: 30_000`, packages/interface/src/components/Sidebar/index.tsx:258-265@723724b |
 
-Wire strings: spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts:9759@5bb883a (`paths.system_folders`), 9768, 9731, 9787 (`tags.search`), 9680.
+Wire strings: packages/ts-client/src/generated/types.ts:9759@723724b (`paths.system_folders`), 9768, 9731, 9787 (`tags.search`), 9680.
 
 ### Replicate
 
@@ -766,22 +766,22 @@ Wire strings: spacedriveapp/spacedrive-interface:packages/ts-client/src/generate
 
 | Where | Art | Size and style | Source |
 |---|---|---|---|
-| Overview hero stat: Total Storage | Devices.webp | 40 px, opacity 80% | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:110-119@5bb883a |
-| Files Indexed | Indexed.webp | 40 px, opacity 80% | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:144-152@5bb883a |
-| Connected Devices | Mobile.webp | 40 px, opacity 80% | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:163-171@5bb883a |
-| Library Size | Database.webp | 40 px, opacity 80% | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:178-186@5bb883a |
-| Sidecar Storage | Storage.webp | 40 px, opacity 80% | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:200-208@5bb883a |
-| Sources | Database.webp (same as Library Size) | 40 px, opacity 80% | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:222-230@5bb883a |
-| Tags | Tags.webp | 40 px, opacity 80% | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:237-245@5bb883a |
-| Hero stats scroll arrows | Phosphor CaretLeft, CaretRight in CircleButton | 18 px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:94-95, 257-258@5bb883a |
-| Overview device panel | device art, section 5 | 32 px | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:373-383@5bb883a |
-| Overview device specs | Phosphor Cpu, Memory | 14 px duotone, opacity 50% | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:424-427, 441-444@5bb883a |
-| Overview empty states | Phosphor HardDrive | 48 px and 32 px, opacity 20% | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:238, 489@5bb883a |
-| Quick Preview directory (empty or loading) | Folder.webp | 64 px, `mb-4`, centered | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/DirectoryPreview.tsx:36-66@5bb883a |
-| Daemon disconnected overlay | FolderNoSpace.webp | 128 px (`size-32`), not selectable, not draggable | spacedriveapp/spacedrive-interface:packages/interface/src/components/overlays/DaemonDisconnectedOverlay.tsx:7, 114-120@5bb883a |
-| Daemon startup overlay | images/BallBlue.webp behind an animated `Orb` | 256 px container (`w-64 h-64`), ball inset 8%, orb inset 15% | spacedriveapp/spacedrive-interface:packages/interface/src/components/overlays/DaemonStartupOverlay.tsx:2, 48-68@5bb883a |
-| Settings > About | images/BallBlue.webp behind `Orb palette="blue"` | 256 px container, scale 0.8 to 1 and fade in over 0.6 s ease-out | spacedriveapp/spacedrive-interface:packages/interface/src/Settings/pages/AboutSettings.tsx:11-35@5bb883a |
-| Content breakdown (not rendered) | Image, Document, Code-20, Video, Audio, Folder | 32 px | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/ContentBreakdown.tsx:3-8, 26-69, 123-126@5bb883a; commented out at spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/index.tsx:71@5bb883a |
+| Overview hero stat: Total Storage | Devices.webp | 40 px, opacity 80% | packages/interface/src/routes/overview/HeroStats.tsx:110-119@723724b |
+| Files Indexed | Indexed.webp | 40 px, opacity 80% | packages/interface/src/routes/overview/HeroStats.tsx:144-152@723724b |
+| Connected Devices | Mobile.webp | 40 px, opacity 80% | packages/interface/src/routes/overview/HeroStats.tsx:163-171@723724b |
+| Library Size | Database.webp | 40 px, opacity 80% | packages/interface/src/routes/overview/HeroStats.tsx:178-186@723724b |
+| Sidecar Storage | Storage.webp | 40 px, opacity 80% | packages/interface/src/routes/overview/HeroStats.tsx:200-208@723724b |
+| Sources | Database.webp (same as Library Size) | 40 px, opacity 80% | packages/interface/src/routes/overview/HeroStats.tsx:222-230@723724b |
+| Tags | Tags.webp | 40 px, opacity 80% | packages/interface/src/routes/overview/HeroStats.tsx:237-245@723724b |
+| Hero stats scroll arrows | Phosphor CaretLeft, CaretRight in CircleButton | 18 px bold | packages/interface/src/routes/overview/HeroStats.tsx:94-95, 257-258@723724b |
+| Overview device panel | device art, section 5 | 32 px | packages/interface/src/routes/overview/DevicePanel.tsx:373-383@723724b |
+| Overview device specs | Phosphor Cpu, Memory | 14 px duotone, opacity 50% | packages/interface/src/routes/overview/DevicePanel.tsx:424-427, 441-444@723724b |
+| Overview empty states | Phosphor HardDrive | 48 px and 32 px, opacity 20% | packages/interface/src/routes/overview/DevicePanel.tsx:238, 489@723724b |
+| Quick Preview directory (empty or loading) | Folder.webp | 64 px, `mb-4`, centered | packages/interface/src/components/QuickPreview/DirectoryPreview.tsx:36-66@723724b |
+| Daemon disconnected overlay | FolderNoSpace.webp | 128 px (`size-32`), not selectable, not draggable | packages/interface/src/components/overlays/DaemonDisconnectedOverlay.tsx:7, 114-120@723724b |
+| Daemon startup overlay | images/BallBlue.webp behind an animated `Orb` | 256 px container (`w-64 h-64`), ball inset 8%, orb inset 15% | packages/interface/src/components/overlays/DaemonStartupOverlay.tsx:2, 48-68@723724b |
+| Settings > About | images/BallBlue.webp behind `Orb palette="blue"` | 256 px container, scale 0.8 to 1 and fade in over 0.6 s ease-out | packages/interface/src/Settings/pages/AboutSettings.tsx:11-35@723724b |
+| Content breakdown (not rendered) | Image, Document, Code-20, Video, Audio, Folder | 32 px | packages/interface/src/routes/overview/ContentBreakdown.tsx:3-8, 26-69, 123-126@723724b; commented out at packages/interface/src/routes/overview/index.tsx:71@723724b |
 
 ### Behavior
 
@@ -821,7 +821,7 @@ None beyond `query:devices.list`, `query:volumes.list` and `query:sources.list` 
 
 ### Looks
 
-- Library: `@phosphor-icons/react` `^2.1.0` in spacedriveapp/spacedrive-interface:packages/interface/package.json:24@5bb883a and spacedriveapp/spacedrive-interface:apps/tauri/package.json:23@5bb883a, resolved to 2.1.10 (MIT) in `node_modules/.bun/@phosphor-icons+react@2.1.10+dfc90389513bb65c`. `@spacedrive/primitives` 0.2.3 also depends on it (packages/interface/node_modules/@spacedrive/primitives/package.json).
+- Library: `@phosphor-icons/react` `^2.1.0` in packages/interface/package.json:24@723724b and apps/tauri/package.json:23@723724b, resolved to 2.1.10 (MIT) in `node_modules/.bun/@phosphor-icons+react@2.1.10+dfc90389513bb65c`. `@spacedrive/primitives` 0.2.3 also depends on it (packages/interface/node_modules/@spacedrive/primitives/package.json).
 - No `IconContext.Provider` is used anywhere, so each glyph's defaults are Phosphor's: `size = "1em"` (font size), `weight = "regular"`, `color = currentColor`.
 - 143 distinct Phosphor icons are rendered by `packages/interface/src` and `apps/tauri/src`, plus `ArrowCircleDown` inside the primitives (144 names). 510 references in total. Weights in use: bold (most), regular, fill, duotone, thin. Light is never used.
 - Most used: X 17 references, CircleNotch 16, FileText 15, Trash, Eye, Warning, Copy 12 each, ArrowCounterClockwise, File, Sparkle, Database, ArrowLeft 11 each.
@@ -831,18 +831,18 @@ Render size and weight set by the common consumers:
 | Consumer | Glyph size and weight | Source |
 |---|---|---|
 | `CircleButton` (primitives) | 18 px (`size-[18px]`), bold, regardless of button size; button sm 28 px, md 32 px (default), lg 36 px | @spacedrive/primitives @spacedrive/primitives@0.2.3:src/CircleButton.tsx:25-29, 81 (sourcesContent in @spacedrive/primitives@0.2.3:dist/index.js.map) |
-| `SidebarItem` | 16 px bold; status glyph 14 px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/SidebarItem.tsx:104, 114-119@5bb883a |
-| Inspector `Section` header | 16 px (`size-4`) bold `text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/primitives/Section.tsx:15@5bb883a |
-| Inspector tabs | 16 px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/primitives/Tabs.tsx:53@5bb883a |
-| Web context menu (`WebContextMenuContext`) | 16 px bold, shrink-0 | spacedriveapp/spacedrive-interface:packages/interface/src/contexts/WebContextMenuContext.tsx:159-171@5bb883a |
-| Tauri context menu | no icon: native `MenuItem` gets only text, enabled and accelerator | spacedriveapp/spacedrive-interface:apps/tauri/src/contextMenu.ts:38-46@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/hooks/useContextMenu.ts:146-156@5bb883a |
-| Primitives `ContextMenu.Item` (Tauri `/contextmenu` window only) | 18 px regular; check indicator bold in a 14 px box; submenu caret 12 px fill | @spacedrive/primitives @spacedrive/primitives@0.2.3:src/ContextMenu.tsx:186-195, 230-248; spacedriveapp/spacedrive-interface:apps/tauri/src/routes/ContextMenuWindow.tsx:104-133@5bb883a |
-| Settings sidebar nav | 16 px bold, opacity 60% | spacedriveapp/spacedrive-interface:packages/interface/src/routes/settings/index.tsx:83@5bb883a |
-| Sort menu options | 16 px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/SortMenu.tsx:61@5bb883a |
-| View mode menu tiles | 24 px white, fill when the mode is active, else bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ViewModeMenu.tsx:115-118@5bb883a |
-| Path bar StateChip | 12 px, fill when active, else regular | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:137-160@5bb883a |
-| Footage job buttons | 13 px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Footage/FootageSection.tsx:357@5bb883a |
-| Job phase indicator | 16 px duotone current phase, 12 px duotone previous and next, 16 px duotone `text-ink-faint` single icon | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:60-122@5bb883a |
+| `SidebarItem` | 16 px bold; status glyph 14 px bold | packages/interface/src/components/Sidebar/SidebarItem.tsx:104, 114-119@723724b |
+| Inspector `Section` header | 16 px (`size-4`) bold `text-accent` | packages/interface/src/components/Inspector/primitives/Section.tsx:15@723724b |
+| Inspector tabs | 16 px bold | packages/interface/src/components/Inspector/primitives/Tabs.tsx:53@723724b |
+| Web context menu (`WebContextMenuContext`) | 16 px bold, shrink-0 | packages/interface/src/contexts/WebContextMenuContext.tsx:159-171@723724b |
+| Tauri context menu | no icon: native `MenuItem` gets only text, enabled and accelerator | apps/tauri/src/contextMenu.ts:38-46@723724b; packages/interface/src/hooks/useContextMenu.ts:146-156@723724b |
+| Primitives `ContextMenu.Item` (Tauri `/contextmenu` window only) | 18 px regular; check indicator bold in a 14 px box; submenu caret 12 px fill | @spacedrive/primitives @spacedrive/primitives@0.2.3:src/ContextMenu.tsx:186-195, 230-248; apps/tauri/src/routes/ContextMenuWindow.tsx:104-133@723724b |
+| Settings sidebar nav | 16 px bold, opacity 60% | packages/interface/src/routes/settings/index.tsx:83@723724b |
+| Sort menu options | 16 px bold | packages/interface/src/routes/explorer/SortMenu.tsx:61@723724b |
+| View mode menu tiles | 24 px white, fill when the mode is active, else bold | packages/interface/src/routes/explorer/ViewModeMenu.tsx:115-118@723724b |
+| Path bar StateChip | 12 px, fill when active, else regular | packages/interface/src/routes/explorer/components/PathBar.tsx:137-160@723724b |
+| Footage job buttons | 13 px bold | packages/interface/src/components/Footage/FootageSection.tsx:357@723724b |
+| Job phase indicator | 16 px duotone current phase, 12 px duotone previous and next, 16 px duotone `text-ink-faint` single icon | packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:60-122@723724b |
 | Primitives: Toast type icons | CheckCircle, WarningCircle, Info, Warning 16 px fill (green-500, red-500, yellow-500, default); close X bold | @spacedrive/primitives @spacedrive/primitives@0.2.3:src/Toast.tsx:100-140, 224 |
 | Primitives: SearchBar | MagnifyingGlass 18 px bold `text-ink-faint`; clear X 12 px bold | @spacedrive/primitives @spacedrive/primitives@0.2.3:src/SearchBar.tsx:52-55, 76 |
 | Primitives: SelectPill and SelectTriggerButton | CaretDown 12 px bold, 14 px bold | @spacedrive/primitives @spacedrive/primitives@0.2.3:src/SelectPill.tsx:56; @spacedrive/primitives@0.2.3:src/SelectTriggerButton.tsx:28 |
@@ -852,12 +852,12 @@ Render size and weight set by the common consumers:
 
 ### Behavior
 
-- Spinners are Phosphor glyphs with Tailwind `animate-spin` (1 s linear infinite): CircleNotch in the sidebar footer and elsewhere, SpinnerGap in the path bar while indexing, ArrowsClockwise in pairing (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:643-647@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:236-242, 344-347@5bb883a).
-- Path bar status glyph: CircleDashed while loading, SpinnerGap while the place is indexing, WarningCircle when there is a warning, else Stack (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:236-242@5bb883a).
-- Path bar place button: House for a system place, else PushPin (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:482-486@5bb883a).
-- Heart in the inspector: 14 px, fill when the file is a favorite, else bold (spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:230@5bb883a).
-- Search content hits: Image for captions, FilmStrip for transcripts and scenes, else FileText, 16 px regular (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/SearchView/ContentHits.tsx:99-107@5bb883a).
-- Daemon page status: CircleNotch spinning while loading, Check when running, Warning otherwise, 20 px fill (spacedriveapp/spacedrive-interface:packages/interface/src/routes/daemon/index.tsx:87-117@5bb883a).
+- Spinners are Phosphor glyphs with Tailwind `animate-spin` (1 s linear infinite): CircleNotch in the sidebar footer and elsewhere, SpinnerGap in the path bar while indexing, ArrowsClockwise in pairing (packages/interface/src/components/Sidebar/index.tsx:643-647@723724b; packages/interface/src/routes/explorer/components/PathBar.tsx:236-242, 344-347@723724b).
+- Path bar status glyph: CircleDashed while loading, SpinnerGap while the place is indexing, WarningCircle when there is a warning, else Stack (packages/interface/src/routes/explorer/components/PathBar.tsx:236-242@723724b).
+- Path bar place button: House for a system place, else PushPin (packages/interface/src/routes/explorer/components/PathBar.tsx:482-486@723724b).
+- Heart in the inspector: 14 px, fill when the file is a favorite, else bold (packages/interface/src/components/Inspector/variants/FileInspector.tsx:230@723724b).
+- Search content hits: Image for captions, FilmStrip for transcripts and scenes, else FileText, 16 px regular (packages/interface/src/routes/explorer/views/SearchView/ContentHits.tsx:99-107@723724b).
+- Daemon page status: CircleNotch spinning while loading, Check when running, Warning otherwise, 20 px fill (packages/interface/src/routes/daemon/index.tsx:87-117@723724b).
 - Context menu items keep their glyph in the web build; in Tauri every context menu is a native OS menu without glyphs, and the keybind display string (for example `⌘O`) is passed as the native accelerator.
 
 ### Source
@@ -866,404 +866,404 @@ The complete table follows. "Rendered as" gives size in px (Tailwind `size-N` re
 
 | Icon | Rendered as | Locations |
 |---|---|---|
-| ArrowClockwise | CircleButton glyph 18px bold (lg button 36px) | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:535@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:19@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:157@5bb883a |
-|  | 14px, regular, `'mr-1.5 size-3.5 ${toolsQuery.isFetching ? animate-spin : }'` | spacedriveapp/spacedrive-interface:packages/interface/src/Settings/pages/ServicesSettings.tsx:201@5bb883a |
-| ArrowCounterClockwise | 12px, regular, `mr-1 inline` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Activity/ActivityFeed.tsx:153@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpaceHistorySection.tsx:124@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpaceVersioning.tsx:201@5bb883a |
-|  | 10px, bold, `text-ink` | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/UndoButton.tsx:28@5bb883a |
-|  | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/UndoModal.tsx:123@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/ContentRenderer.tsx:301@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/MeshViewer.tsx:824@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/SizeView/SizeView.tsx:1142@5bb883a |
-|  | 18px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/VideoControls.tsx:262@5bb883a |
-|  | 12px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:553@5bb883a |
-|  | 14px, bold, `mr-1 size-3.5` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/trash/index.tsx:139@5bb883a |
-| ArrowDown | 14px, bold, `size-3.5` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/RenameModal.tsx:312@5bb883a |
-|  | 16px, bold, `size-4` | spacedriveapp/spacedrive-interface:packages/interface/src/components/SyncMonitor/components/ActivityFeed.tsx:53@5bb883a |
-|  | 10px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx:301@5bb883a |
-| ArrowLeft | 16px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/QuickPreviewFullscreen.tsx:126@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/QuickPreviewModal.tsx:107@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/QuickPreviewOverlay.tsx:93@5bb883a |
-|  | 16px, regular, `size-4` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/analyzer/index.tsx:155@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ExplorerView.tsx:285@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/redundancy/at-risk.tsx:77@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/redundancy/compare.tsx:132@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/redundancy/duplicates.tsx:72@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:51@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/index.tsx:64@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:228@5bb883a |
-| ArrowRight | 24px, bold, `size-6 text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/FileOperationModal.tsx:267@5bb883a |
-|  | 20px, bold, `size-5 flex-shrink-0 text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/MergeFoldersModal.tsx:150@5bb883a |
-|  | 16px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/QuickPreviewFullscreen.tsx:133@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/QuickPreviewModal.tsx:114@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/QuickPreviewOverlay.tsx:100@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ExplorerView.tsx:290@5bb883a |
-|  | 16px, regular, `text-ink-dull flex-shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/redundancy/index.tsx:164@5bb883a |
-| ArrowSquareOut | 16px, bold, `text-sidebar-inkDull hover:text-sidebar-ink size-4 transition-colors` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/Inspector.tsx:115@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:217@5bb883a |
-| ArrowSquareUp | 16px, regular, `text-blue-400` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:487@5bb883a |
-| ArrowUp | 14px, bold, `size-3.5` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/RenameModal.tsx:303@5bb883a |
-|  | 10px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx:307@5bb883a |
-| ArrowsClockwise | 20px, bold, `size-5 animate-spin` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PairingModal.tsx:256,529@5bb883a |
-|  | 1em (inherits font size), regular | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/SyncSetupModal.tsx:212@5bb883a |
-|  | 16px, bold, `size-4` | spacedriveapp/spacedrive-interface:packages/interface/src/components/SyncMonitor/components/ActivityFeed.tsx:51,57@5bb883a |
-|  | 16px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/SyncMonitor/SyncMonitorPopover.tsx:52@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:264@5bb883a |
-| ArrowsLeftRight | 16px, bold, `size-4` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/FileOperationModal.tsx:309@5bb883a |
-|  | 18px, bold, `text-ink` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/redundancy/compare.tsx:136@5bb883a |
-|  | 16px, regular, `text-ink-dull flex-shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/redundancy/compare.tsx:178@5bb883a |
-| ArrowsOut | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/JobManagerPopover.tsx:72@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/SyncMonitor/SyncMonitorPopover.tsx:76@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/SizeView/SizeView.tsx:1137@5bb883a |
-|  | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/VideoControls.tsx:301@5bb883a |
-| Article | 20px, fill | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/VideoControls.tsx:224@5bb883a |
-| Books | 20px, fill | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/CreateLibraryModal.tsx:213,241,302@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:181@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:44@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:331@5bb883a |
-|  | 16px, bold, `text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:48@5bb883a |
-|  | settings nav 16px bold opacity-60 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/settings/index.tsx:42@5bb883a |
-| Broadcast | settings nav 16px bold opacity-60 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/settings/index.tsx:44@5bb883a |
-| Browsers | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:204@5bb883a |
-| Calendar | Inspector Section header 16px bold text-accent | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:633@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/MultiFileInspector.tsx:187@5bb883a |
-| CalendarBlank | sort option 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/SortMenu.tsx:26,27@5bb883a |
-| Camera | SidebarItem (pinned item) 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:97@5bb883a |
-|  | SidebarItem 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:411@5bb883a |
-|  | 14px, bold, `mr-1.5 inline` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpaceVersioning.tsx:239@5bb883a |
-|  | sort option 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/SortMenu.tsx:28@5bb883a |
-|  | view mode tile 24px white, fill when active else bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ViewModeMenu.tsx:45@5bb883a |
-| CaretDown | 12px, bold, `text-ink-dull` | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/renderers/FileCopyRenderer.tsx:208@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/renderers/GenericRenderer.tsx:47@5bb883a |
-|  | 12px, bold, `clsx(size-3 transition-transform, showAdvanced && rotate-180)` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PairingModal.tsx:336@5bb883a |
-|  | 12px, regular, `size-3 flex-shrink-0 text-ink-faint` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/ListView/ListView.tsx:214@5bb883a |
-|  | 12px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/SearchView/ContentHits.tsx:62@5bb883a |
-| CaretLeft | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:95@5bb883a |
-| CaretRight | 10px, bold, `clsx( 'transition-transform', !collapsed && 'rotate-90' )` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/SidebarSection.tsx:38@5bb883a |
-|  | 12px, regular, `text-ink-faint shrink-0 opacity-50` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourcePathBar.tsx:28@5bb883a |
-|  | 12px, bold, `text-menu-faint ml-auto size-3 shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/contexts/WebContextMenuContext.tsx:115@5bb883a |
-|  | 12px, regular | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:967@5bb883a |
-|  | 12px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/SearchView/ContentHits.tsx:60@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:258@5bb883a |
-| ChartPieSlice | SidebarItem (pinned item) 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:98@5bb883a |
-|  | view mode tile 24px white, fill when active else bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ViewModeMenu.tsx:59@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/index.tsx:92@5bb883a |
-| Chat | KnowledgeView Section header 16px bold text-ink-dull | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:238@5bb883a |
-| ChatCircle | Inspector tab 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:115@5bb883a |
-| Check | 14px, regular | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/GiveToAgentModal.tsx:355@5bb883a |
-|  | 20px, bold, `size-5 text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PairingModal.tsx:192@5bb883a |
-|  | 14px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:71,96@5bb883a |
-|  | 20px (size-5), fill, spins while loading | spacedriveapp/spacedrive-interface:packages/interface/src/routes/daemon/index.tsx:89@5bb883a |
-|  | 16px, bold, `size-4` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/SortMenu.tsx:63@5bb883a |
-| CheckCircle | 14px, fill, `text-ink-dull flex-shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/CopyJobDetails.tsx:129@5bb883a |
-|  | 16px, duotone | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/EmptyState.tsx:11@5bb883a |
-|  | job phase icon duotone: current 16px, prev/next 12px; no-phase 16px | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:22,29@5bb883a |
-|  | 48px, fill, `size-12 text-green-500` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/CreateLibraryModal.tsx:245@5bb883a |
-|  | 48px, regular, `text-green-500` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/SyncSetupModal.tsx:508@5bb883a |
-|  | 16px, bold, `size-4` | spacedriveapp/spacedrive-interface:packages/interface/src/components/SyncMonitor/components/ActivityFeed.tsx:55@5bb883a |
-|  | 20px, fill, `text-green-500` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:860@5bb883a |
-|  | 16px, fill, `text-status-success size-4 shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/Settings/pages/ModelsSettings.tsx:156@5bb883a |
-|  | 16px, fill, `size-4 shrink-0 text-status-success` | spacedriveapp/spacedrive-interface:packages/interface/src/Settings/pages/ServicesSettings.tsx:67@5bb883a |
-| Circle | 14px, bold, `text-ink-dull flex-shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/CopyJobDetails.tsx:135@5bb883a |
-|  | 14px, regular, `text-ink-faint flex-shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/CopyJobDetails.tsx:137@5bb883a |
-|  | 32px, duotone, `size-8 text-ink-faint mb-2` | spacedriveapp/spacedrive-interface:packages/interface/src/components/SyncMonitor/components/ActivityFeed.tsx:21@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/SyncMonitor/components/PeerList.tsx:15@5bb883a |
-|  | 16px, bold, `size-4` | spacedriveapp/spacedrive-interface:packages/interface/src/components/SyncMonitor/components/ActivityFeed.tsx:63@5bb883a |
-| CircleDashed | CircleButton glyph 18px bold (spins while indexing) | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:237@5bb883a |
-| CircleNotch | 16px, bold, `animate-spin` | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/JobManagerPopover.tsx:42@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/SyncMonitor/SyncMonitorPopover.tsx:46@5bb883a |
-|  | 48px, bold, `size-12 text-accent animate-spin` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/CreateLibraryModal.tsx:217@5bb883a |
-|  | 14px, bold, `size-3.5 animate-spin` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PreflightPanel.tsx:55@5bb883a |
-|  | 32px, regular, `animate-spin` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/SyncSetupModal.tsx:236,317@5bb883a |
-|  | 48px, regular, `animate-spin` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/SyncSetupModal.tsx:489@5bb883a |
-|  | 20px, bold, `size-5 animate-spin text-white` | spacedriveapp/spacedrive-interface:packages/interface/src/components/overlays/DaemonStartupOverlay.tsx:81@5bb883a |
-|  | CircleButton lg glyph 18px bold, spins when active | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:631@5bb883a |
-|  | 20px (size-5), fill, spins while loading | spacedriveapp/spacedrive-interface:packages/interface/src/routes/daemon/index.tsx:88@5bb883a |
-|  | 16px, bold, `size-4 animate-spin` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/daemon/index.tsx:239,251@5bb883a |
-|  | 12px, bold, `animate-spin` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DeviceJobActivity.tsx:23@5bb883a |
-|  | 14px, regular, `size-3.5 animate-spin` | spacedriveapp/spacedrive-interface:packages/interface/src/Settings/pages/ModelsSettings.tsx:218@5bb883a |
-|  | 14px, regular, `mr-1.5 size-3.5 animate-spin` | spacedriveapp/spacedrive-interface:packages/interface/src/Settings/pages/ServicesSettings.tsx:98@5bb883a |
-|  | 16px, regular, `size-4 animate-spin` | spacedriveapp/spacedrive-interface:packages/interface/src/Settings/pages/ServicesSettings.tsx:211@5bb883a |
-| Clock | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/DndProvider.tsx:433@5bb883a |
-|  | SidebarItem (pinned item) 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:92@5bb883a |
-|  | SidebarItem 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:397@5bb883a |
-| ClockCounterClockwise | Inspector tab 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:118@5bb883a |
-|  | Inspector Section header 16px bold text-accent | spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpaceHistorySection.tsx:88@5bb883a |
-| ClosedCaptioning | 20px, fill | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/VideoControls.tsx:213@5bb883a |
-| CloudArrowUp | 20px, fill | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:50@5bb883a |
-| Columns | view mode tile 24px white, fill when active else bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ViewModeMenu.tsx:52@5bb883a |
-| Copy | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:apps/tauri/src/components/DragDemo.tsx:21@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:58@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:448,492,567@5bb883a |
-|  | 16px, bold, `size-4` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/FileOperationModal.tsx:302@5bb883a |
-|  | 14px, regular | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/GiveToAgentModal.tsx:355@5bb883a |
-|  | 16px, bold, `size-4 text-ink-dull` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PairingModal.tsx:286@5bb883a |
-|  | 12px, bold, `size-3 text-ink-dull` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PairingModal.tsx:306,359,374@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/overlays/DaemonDisconnectedOverlay.tsx:29@5bb883a |
-| Cpu | 14px, duotone, `size-3.5 opacity-50` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:424@5bb883a |
-| Cube | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/ContentRenderer.tsx:208,269@5bb883a |
-|  | settings nav 16px bold opacity-60 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/settings/index.tsx:45@5bb883a |
-| Database | job icon 16px duotone text-ink-faint | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:57@5bb883a |
-|  | SidebarItem (pinned item) 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:95,102@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useLayoutItemContextMenu.ts:63@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:68@5bb883a |
-|  | 14px, regular, `text-ink-faint shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourcePathBar.tsx:19@5bb883a |
-|  | PathBar StateChip 12px, fill when active else regular | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:402@5bb883a |
-|  | CircleButton glyph 18px bold (lg button 36px) | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:577@5bb883a |
-|  | KnowledgeView kind tile 48px thin text-ink-faint | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:33@5bb883a |
-|  | KnowledgeView Section header 16px bold text-ink-dull | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:255@5bb883a |
-|  | 20px, bold, `size-5 text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:415@5bb883a |
-| Desktop | 15px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Activity/ActivityFeed.tsx:80@5bb883a |
-| DeviceMobile | 24px, bold, `size-6 text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PairingModal.tsx:122@5bb883a |
-|  | 48px, regular, `text-ink-faint` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/SyncSetupModal.tsx:244,326@5bb883a |
-|  | 20px, regular | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/SyncSetupModal.tsx:270@5bb883a |
-|  | 16px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:115@5bb883a |
-| DiscordLogo | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/Settings/pages/AboutSettings.tsx:95@5bb883a |
-| DotsThree | Inspector tab 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:120@5bb883a |
-|  | Inspector Section header 16px bold text-accent | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:1540@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx:319@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:470@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/TopBar/OverflowMenu.tsx:20@5bb883a |
-| Eject | SidebarItem status 14px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:80@5bb883a |
-| EjectSimple | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:107@5bb883a |
-| Export | FootageButton 13px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Footage/FootageSection.tsx:132@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:364@5bb883a |
-| Eye | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:apps/tauri/src/components/DragDemo.tsx:28@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:177@5bb883a |
-|  | 14px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:214@5bb883a |
-|  | 16px, bold, `mr-1.5 size-4` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/DeleteModal.tsx:202@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/FileOperationModal.tsx:387@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/MergeFoldersModal.tsx:225@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/RearrangeModal.tsx:339@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/RenameModal.tsx:262@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/UndoModal.tsx:170@5bb883a |
-|  | PathBar StateChip 12px, fill when active else regular | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:396@5bb883a |
-|  | 22px, regular, `text-ink-dull shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:441@5bb883a |
-|  | 16px, fill, `size-4 flex-shrink-0 text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PlanPreviewBanner.tsx:33@5bb883a |
-| EyeSlash | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:52@5bb883a |
-|  | 14px, bold, `text-ink-faint/50` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx:224@5bb883a |
-| File | Thumbnail primitive (unused) thin 32/48/64px | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/primitives/Thumbnail.tsx:13,21@5bb883a |
-|  | KnowledgeView kind tile 48px thin text-ink-faint | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:36,38,39,40,41,48,50,51,52@5bb883a |
-| FileArchive | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/ArchiveModal.tsx:241@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:702@5bb883a |
-| FileCode | Thumbnail primitive (unused) thin 32/48/64px | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/primitives/Thumbnail.tsx:19@5bb883a |
-| FileText | Thumbnail primitive (unused) thin 32/48/64px | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/primitives/Thumbnail.tsx:20@5bb883a |
-|  | sort option 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/SortMenu.tsx:30@5bb883a |
-|  | KnowledgeView kind tile 48px thin text-ink-faint | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:29,31,32,34,35,37,42,43,44,45,46,47@5bb883a |
-|  | 16px regular text-ink-dull | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/SearchView/ContentHits.tsx:102@5bb883a |
-| FileZip | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/ArchiveModal.tsx:109@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:686@5bb883a |
-| Files | Inspector Section header 16px bold text-accent | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/MultiFileInspector.tsx:137@5bb883a |
-|  | job phase icon duotone: current 16px, prev/next 12px; no-phase 16px | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:20@5bb883a |
-|  | job icon 16px duotone text-ink-faint | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:52@5bb883a |
-|  | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/FileOperationModal.tsx:221@5bb883a |
-|  | size-20, fill, `size-20 text-ink-dull` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/FileOperationModal.tsx:255@5bb883a |
-| FilmReel | Inspector Section header 16px bold text-accent | spacedriveapp/spacedrive-interface:packages/interface/src/components/Footage/FootageSection.tsx:90@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:352@5bb883a |
-| FilmSlate | FootageButton 13px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Footage/useFootage.ts:24@5bb883a |
-| FilmStrip | FootageButton 13px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Footage/useFootage.ts:25@5bb883a |
-|  | 10px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Footage/VideoBadges.tsx:42@5bb883a |
-|  | Thumbnail primitive (unused) thin 32/48/64px | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/primitives/Thumbnail.tsx:17@5bb883a |
-|  | SidebarItem 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:417@5bb883a |
-|  | KnowledgeView kind tile 48px thin text-ink-faint | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:27@5bb883a |
-|  | 16px regular text-ink-dull | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/SearchView/ContentHits.tsx:101@5bb883a |
-|  | 18px, bold, `text-ink-dull` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/videos/index.tsx:63@5bb883a |
-| Fingerprint | Inspector Section header 16px bold text-accent | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:1489@5bb883a |
-| Folder | Inspector Section header 16px bold text-accent | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/MultiFileInspector.tsx:144@5bb883a |
-|  | KnowledgeView kind tile 48px thin text-ink-faint | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:30,49@5bb883a |
-|  | KnowledgeView Section header 16px bold text-ink-dull | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:169@5bb883a |
-| FolderOpen | job icon 16px duotone text-ink-faint | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:55@5bb883a |
-|  | 16px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/CreateLibraryModal.tsx:348@5bb883a |
-|  | size-20, fill, `size-20 text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/FileOperationModal.tsx:283@5bb883a |
-|  | 16px, fill, `size-4 flex-shrink-0 text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/MergeFoldersModal.tsx:154@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useLayoutItemContextMenu.ts:47@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpacesSection.tsx:32@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:188@5bb883a |
-|  | 24px, fill, `text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:129@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:86@5bb883a |
-| FolderPlus | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:39@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:400,419@5bb883a |
-| FolderSimple | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/RearrangeModal.tsx:247@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:672@5bb883a |
-| FolderSimplePlus | 16px, bold, `size-4` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/FileOperationModal.tsx:317@5bb883a |
-|  | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/MergeFoldersModal.tsx:132@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:542@5bb883a |
-| Folders | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/DndProvider.tsx:439@5bb883a |
-|  | SidebarItem (pinned item) 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:94@5bb883a |
-| FunnelSimple | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/JobManagerPopover.tsx:79@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/JobsScreen/index.tsx:70@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/SyncMonitor/SyncMonitorPopover.tsx:82@5bb883a |
-| Gauge | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:86@5bb883a |
-| Gear | 20px, fill | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/VideoControls.tsx:232@5bb883a |
-|  | settings nav 16px bold opacity-60 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/settings/index.tsx:40@5bb883a |
-| GearSix | CircleButton glyph 18px bold (lg button 36px) | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:662@5bb883a |
-|  | 16px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:122@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpacesSection.tsx:50@5bb883a |
-| GithubLogo | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/Settings/pages/AboutSettings.tsx:86@5bb883a |
-| GlobeHemisphereWest | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/Settings/pages/AboutSettings.tsx:77@5bb883a |
-| GridFour | view mode tile 24px white, fill when active else bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ViewModeMenu.tsx:31@5bb883a |
-| HardDrive | Inspector Section header 16px bold text-accent | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:822@5bb883a |
-|  | SidebarItem (pinned item) 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:99@5bb883a |
-|  | 20px, bold, ` availability === available ? text-ink-dull : text-ink-faint ` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/DriveSourceCard.tsx:66@5bb883a |
-|  | 20px, bold, ` availability === 'available' ? 'text-ink-dull' : 'text-ink-faint' ` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/ReplicaSourceCard.tsx:61@5bb883a |
-|  | 40px, regular, `text-ink-faint/40 size-10` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/analyzer/index.tsx:101@5bb883a |
-|  | 20px, fill | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:200@5bb883a |
-|  | CircleButton glyph 18px bold (lg button 36px) | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:606@5bb883a |
-|  | 48px, regular, `mx-auto mb-3 size-12 opacity-20` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:238@5bb883a |
-|  | 32px, duotone, `text-ink size-8 flex-shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:380@5bb883a |
-|  | 32px, regular, `mx-auto mb-2 size-8 opacity-20` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:489@5bb883a |
-| HardDrives | SidebarItem 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:423@5bb883a |
-|  | 16px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:108@5bb883a |
-| Hash | Inspector Section header 16px bold text-accent | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:1521@5bb883a |
-| Heart | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/DndProvider.tsx:436@5bb883a |
-|  | 14px, isFavorite ? 'fill' : 'bold' | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:230@5bb883a |
-|  | SidebarItem (pinned item) 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:93@5bb883a |
-| House | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/DndProvider.tsx:430@5bb883a |
-|  | SidebarItem (pinned item) 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:91@5bb883a |
-|  | SidebarItem 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:391@5bb883a |
-|  | CircleButton lg glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:484@5bb883a |
-| Image | Thumbnail primitive (unused) thin 32/48/64px | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/primitives/Thumbnail.tsx:16@5bb883a |
-|  | Inspector tab 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:112@5bb883a |
-|  | 12px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:442@5bb883a |
-|  | Inspector Section header 16px bold text-accent | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:667,725,769@5bb883a |
-|  | job phase icon duotone: current 16px, prev/next 12px; no-phase 16px | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:28@5bb883a |
-|  | job icon 16px duotone text-ink-faint | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:49@5bb883a |
-|  | KnowledgeView kind tile 48px thin text-ink-faint | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:26@5bb883a |
-|  | 16px regular text-ink-dull | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/SearchView/ContentHits.tsx:99@5bb883a |
-| Images | SidebarItem 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:404@5bb883a |
-| Info | Inspector tab 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:111@5bb883a |
-|  | Inspector Section header 16px bold text-accent | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:622@5bb883a |
-|  | 16px fill | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PreflightPanel.tsx:102@5bb883a |
-|  | CircleButton glyph 18px bold (lg button 36px) | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:624@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ExplorerView.tsx:407@5bb883a |
-|  | settings nav 16px bold opacity-60 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/settings/index.tsx:49@5bb883a |
-| Lightning | 16px, fill, `size-4 text-yellow-500` | spacedriveapp/spacedrive-interface:packages/interface/src/components/SyncMonitor/components/PeerList.tsx:56@5bb883a |
-| LinkSimple | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:732@5bb883a |
-| ListBullets | 16px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/JobManagerPopover.tsx:44@5bb883a |
-|  | CircleButton lg glyph 18px bold, spins when active | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:632@5bb883a |
-| Lock | SidebarItem status 14px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:81@5bb883a |
-|  | 10px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/DriveSourceCard.tsx:85@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/ReplicaSourceCard.tsx:82@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx:254@5bb883a |
-|  | 14px, bold, `text-ink-dull` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:308@5bb883a |
-| LockSimple | 16px, fill, `size-4 flex-shrink-0 text-ink-dull` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AwaitingPermissionBanner.tsx:15@5bb883a |
-| MagicWand | FootageButton 13px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Footage/useFootage.ts:26@5bb883a |
-| MagnifyingGlass | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:1042@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useLayoutItemContextMenu.ts:86@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:237@5bb883a |
-|  | job phase icon duotone: current 16px, prev/next 12px; no-phase 16px | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:19,27@5bb883a |
-|  | job icon 16px duotone text-ink-faint | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:46@5bb883a |
-|  | 16px, regular, `text-ink-dull flex-shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Tags/TagSelector.tsx:147@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/ExpandableSearchButton.tsx:84@5bb883a |
-|  | settings nav 16px bold opacity-60 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/settings/index.tsx:43@5bb883a |
-| MagnifyingGlassMinus | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/ContentRenderer.tsx:293@5bb883a |
-|  | 18px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/VideoControls.tsx:246@5bb883a |
-| MagnifyingGlassPlus | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/ContentRenderer.tsx:286@5bb883a |
-|  | 18px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/VideoControls.tsx:254@5bb883a |
-| MapPin | 14px, fill | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/LocationMap.tsx:383@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:465@5bb883a |
-|  | Inspector tab 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:113@5bb883a |
-| Memory | 14px, duotone, `size-3.5 opacity-50` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:441@5bb883a |
-| Minus | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/SizeView/SizeView.tsx:1124@5bb883a |
-| MusicNote | Thumbnail primitive (unused) thin 32/48/64px | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/primitives/Thumbnail.tsx:18@5bb883a |
-|  | KnowledgeView kind tile 48px thin text-ink-faint | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:28@5bb883a |
-| Palette | settings nav 16px bold opacity-60 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/settings/index.tsx:41@5bb883a |
-| PaperPlaneRight | 4px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:1457@5bb883a |
-|  | 16px, fill, `size-4` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/KnowledgeInspector.tsx:161@5bb883a |
-| Paperclip | 4px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:1440@5bb883a |
-|  | 16px, bold, `size-4` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/KnowledgeInspector.tsx:131@5bb883a |
-| Pause | 12px, fill, `text-ink` | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/JobsScreen/JobRow.tsx:168@5bb883a |
-|  | 10px, fill, `text-ink` | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/renderers/FileCopyRenderer.tsx:222@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/renderers/GenericRenderer.tsx:62@5bb883a |
-|  | 28px, fill | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/AudioPlayer.tsx:269@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/MeshViewer.tsx:830@5bb883a |
-|  | 20px, fill | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/VideoControls.tsx:175@5bb883a |
-| Pencil | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:373,387@5bb883a |
-| Planet | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpaceDialogs.tsx:106,219@5bb883a |
-|  | Inspector Section header 16px bold text-accent | spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpaceInspectorSection.tsx:20@5bb883a |
-|  | SidebarItem 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpacesSection.tsx:58@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:311@5bb883a |
-| Play | 12px, fill, `text-ink` | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/JobsScreen/JobRow.tsx:170@5bb883a |
-|  | 10px, fill, `text-ink` | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/renderers/FileCopyRenderer.tsx:224@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/renderers/GenericRenderer.tsx:64@5bb883a |
-|  | 28px, fill, `translate-x-0.5` | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/AudioPlayer.tsx:271@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/MeshViewer.tsx:830@5bb883a |
-|  | 20px, fill | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/VideoControls.tsx:177@5bb883a |
-| Plugs | SidebarItem status 14px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:79@5bb883a |
-|  | 14px, regular, `text-ink-faint size-3.5 shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/analyzer/index.tsx:111@5bb883a |
-| PlugsConnected | 16px, bold, `size-4` | spacedriveapp/spacedrive-interface:packages/interface/src/components/SyncMonitor/components/ActivityFeed.tsx:59@5bb883a |
-|  | settings nav 16px bold opacity-60 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/settings/index.tsx:47@5bb883a |
-| Plus | 12px, bold, `size-3` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/RenameModal.tsx:199@5bb883a |
-|  | 16px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:129,136@5bb883a |
-|  | 12px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpacesSection.tsx:98@5bb883a |
-|  | 14px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/TabManager/TabBar.tsx:80@5bb883a |
-|  | 16px, bold, `flex-shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Tags/TagSelector.tsx:176@5bb883a |
-|  | CircleButton glyph 18px bold (lg button 36px) | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:591@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/SizeView/SizeView.tsx:1130@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/OverviewTopBar.tsx:40@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/index.tsx:103@5bb883a |
-| Power | 16px, bold, `size-4` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/daemon/index.tsx:241,253@5bb883a |
-| PushPin | CircleButton lg glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:485@5bb883a |
-| PuzzlePiece | SidebarItem 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:592@5bb883a |
-| QrCode | 20px, bold, `size-5 text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PairingModal.tsx:234,437@5bb883a |
-| Repeat | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/VideoControls.tsx:191@5bb883a |
-| Robot | 15px, bold, `text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Activity/ActivityFeed.tsx:79@5bb883a |
-|  | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/GiveToAgentModal.tsx:129@5bb883a |
-|  | 14px, bold, `mr-1.5 inline` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpaceDialogs.tsx:278@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpacesSection.tsx:42@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:294@5bb883a |
-| Rows | view mode tile 24px white, fill when active else bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ViewModeMenu.tsx:38@5bb883a |
-| Ruler | sort option 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/SortMenu.tsx:29@5bb883a |
-| Scissors | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:470@5bb883a |
-| Share | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:apps/tauri/src/components/DragDemo.tsx:35@5bb883a |
-|  | 24px, regular, `mt-1 text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/SyncSetupModal.tsx:358@5bb883a |
-| ShareNetwork | 14px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:241@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:268@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/windows/Spacedrop.tsx:80@5bb883a |
-| ShieldCheck | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/ClientConsentModal.tsx:109@5bb883a |
-|  | SidebarItem (pinned item) 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:96@5bb883a |
-|  | SidebarItem 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:433@5bb883a |
-|  | 48px, thin | spacedriveapp/spacedrive-interface:packages/interface/src/routes/redundancy/compare.tsx:226@5bb883a |
-|  | 20px, bold, `text-ink` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/redundancy/index.tsx:47@5bb883a |
-|  | settings nav 16px bold opacity-60 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/settings/index.tsx:46@5bb883a |
-| ShieldWarning | 18px, bold, `text-status-warning` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/redundancy/at-risk.tsx:81@5bb883a |
-| SidebarSimple | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ExplorerView.tsx:271@5bb883a |
-| SignIn | 24px, regular, `mt-1 text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/SyncSetupModal.tsx:384@5bb883a |
-| SkipBack | 24px, fill | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/AudioPlayer.tsx:261@5bb883a |
-| SkipForward | 24px, fill | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/AudioPlayer.tsx:280@5bb883a |
-| Sliders | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/MeshViewer.tsx:816@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ViewSettings.tsx:278@5bb883a |
-| SlidersHorizontal | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/AttributesModal.tsx:98@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:720@5bb883a |
-| SortAscending | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/SortMenu.tsx:120@5bb883a |
-| Sparkle | Inspector Section header 16px bold text-accent | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:897@5bb883a |
-|  | 3px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:1463@5bb883a |
-|  | 16px, fill, `size-4 text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/KnowledgeInspector.tsx:55@5bb883a |
-|  | 14px, fill, `size-3.5 text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/KnowledgeInspector.tsx:88@5bb883a |
-|  | job phase icon duotone: current 16px, prev/next 12px; no-phase 16px | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:21@5bb883a |
-|  | view mode tile 24px white, fill when active else bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ViewModeMenu.tsx:66@5bb883a |
-|  | 32px, fill, `size-8 text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:157@5bb883a |
-|  | KnowledgeView Section header 16px bold text-ink-dull | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:212@5bb883a |
-|  | 12px, fill, `size-3 text-accent shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:390@5bb883a |
-|  | 12px, byMeaning ? 'fill' : 'regular' | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/SearchView/SearchView.tsx:72@5bb883a |
-|  | 12px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/SearchView/SemanticHits.tsx:16@5bb883a |
-| SpeakerHigh | 20px, fill | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/AudioPlayer.tsx:300@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/VideoControls.tsx:276@5bb883a |
-| SpeakerSlash | 20px, fill | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/AudioPlayer.tsx:298@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/VideoControls.tsx:274@5bb883a |
-| Spinner | 14px, regular, `text-accent animate-spin flex-shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/CopyJobDetails.tsx:131@5bb883a |
-| SpinnerGap | CircleButton glyph 18px bold (spins while indexing) | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:239@5bb883a |
-| SquaresFour | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ViewModeMenu.tsx:178@5bb883a |
-| Stack | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/DeleteModal.tsx:152@5bb883a |
-|  | CircleButton glyph 18px bold (spins while indexing) | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:242@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:604,631@5bb883a |
-|  | 18px, bold, `text-ink` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/redundancy/duplicates.tsx:76@5bb883a |
-| Subtitles | FootageButton 13px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Footage/useFootage.ts:23@5bb883a |
-|  | 10px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Footage/VideoBadges.tsx:37@5bb883a |
-|  | 14px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/ListView/TableRow.tsx:230@5bb883a |
-| Tag | Inspector Section header 16px bold text-accent | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:837@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/MultiFileInspector.tsx:157@5bb883a |
-|  | SidebarItem (pinned item) 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:100@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ExplorerView.tsx:358@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:581@5bb883a |
-|  | 16px, bold, `text-accent` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/TagAssignmentMode.tsx:108@5bb883a |
-|  | KnowledgeView Section header 16px bold text-ink-dull | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/KnowledgeView.tsx:184@5bb883a |
-| TextAa | 16px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:904@5bb883a |
-|  | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/RenameModal.tsx:167@5bb883a |
-|  | sort option 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/SortMenu.tsx:25@5bb883a |
-| Timer | 12px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:491@5bb883a |
-| Trash | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:apps/tauri/src/components/DragDemo.tsx:50@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useLayoutItemContextMenu.ts:118@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:746,777@5bb883a |
-|  | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/DeleteModal.tsx:152@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/Settings/pages/ConnectedAppsSettings.tsx:370@5bb883a |
-|  | SidebarItem 16px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:440@5bb883a |
-|  | 14px, bold, `mr-1.5 inline` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpaceDialogs.tsx:302@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpaceVersioning.tsx:266@5bb883a |
-|  | 12px, regular | spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpaceVersioning.tsx:213@5bb883a |
-|  | 16px, regular | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:498@5bb883a |
-|  | 18px, bold, `text-ink` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/trash/index.tsx:57@5bb883a |
-| TreeStructure | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/RearrangeModal.tsx:111@5bb883a |
-|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:657@5bb883a |
-| User | 15px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Activity/ActivityFeed.tsx:81@5bb883a |
-| Users | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/windows/Spacedrop.tsx:77@5bb883a |
-|  | 48px, regular, `size-12 text-sidebar-inkFaint` | spacedriveapp/spacedrive-interface:packages/interface/src/windows/Spacedrop.tsx:94@5bb883a |
-| Warning | 20px, fill, `text-red-500` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/CreateLibraryModal.tsx:269@5bb883a |
-|  | 48px, fill, `size-12 text-red-500` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/CreateLibraryModal.tsx:278@5bb883a |
-|  | 14px, regular, `text-status-warning mt-0.5 shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/GiveToAgentModal.tsx:264@5bb883a |
-|  | 12px, regular, `text-status-warning mt-0.5 shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/GiveToAgentModal.tsx:320@5bb883a |
-|  | 20px, bold, `size-5 text-red-500 shrink-0 mt-0.5` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PairingModal.tsx:407,539@5bb883a |
-|  | 16px fill | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PreflightPanel.tsx:101@5bb883a |
-|  | 16px, bold, `size-4` | spacedriveapp/spacedrive-interface:packages/interface/src/components/SyncMonitor/components/ActivityFeed.tsx:61@5bb883a |
-|  | 20px (size-5), fill, spins while loading | spacedriveapp/spacedrive-interface:packages/interface/src/routes/daemon/index.tsx:89@5bb883a |
-|  | 20px, fill, `size-5 text-yellow-500 flex-shrink-0 mt-0.5` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/daemon/index.tsx:213@5bb883a |
-|  | 16px, fill, `mt-px shrink-0 text-yellow-500` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:769@5bb883a |
-|  | 32px, fill, `text-status-warning flex-shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/redundancy/index.tsx:147@5bb883a |
-| WarningCircle | CircleButton glyph 18px bold (spins while indexing) | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:241@5bb883a |
-|  | 16px, regular | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:417@5bb883a |
-|  | 14px, regular | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PathBar.tsx:434@5bb883a |
-|  | 16px, fill, `size-4 shrink-0 text-status-warning` | spacedriveapp/spacedrive-interface:packages/interface/src/Settings/pages/ServicesSettings.tsx:72@5bb883a |
-| WifiHigh | connection badge 12px regular | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:271@5bb883a |
-| WifiSlash | connection badge 12px regular | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:292@5bb883a |
-| Wrench | settings nav 16px bold opacity-60 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/settings/index.tsx:48@5bb883a |
-| X | 20px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/LocationMap.tsx:354@5bb883a |
-|  | size === "sm" ? 8 : 10, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/primitives/Tag.tsx:41@5bb883a |
-|  | 14px, bold, `text-red-500 flex-shrink-0` | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/CopyJobDetails.tsx:133@5bb883a |
-|  | CircleButton glyph 18px bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/JobsScreen/index.tsx:82@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/windows/Spacedrop.tsx:71@5bb883a |
-|  | 12px, bold, `text-ink hover:text-white` | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/JobsScreen/JobRow.tsx:180@5bb883a |
-|  | 10px, bold, `text-ink hover:text-white` | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/renderers/FileCopyRenderer.tsx:235@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/renderers/GenericRenderer.tsx:74@5bb883a |
-|  | 20px, bold, `size-5 text-ink-dull` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PairingModal.tsx:132@5bb883a |
-|  | 14px, bold, `size-3.5` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/RenameModal.tsx:320@5bb883a |
-|  | 16px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/QuickPreview.tsx:149@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/QuickPreviewFullscreen.tsx:156@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/QuickPreviewModal.tsx:127@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/QuickPreviewOverlay.tsx:113@5bb883a |
-|  | 10px, bold | spacedriveapp/spacedrive-interface:packages/interface/src/components/TabManager/TabBar.tsx:51@5bb883a |
-|  | 14px, bold, `mr-1 size-3.5` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PlanPreviewBanner.tsx:39@5bb883a |
-|  | 12px, bold, `size-3` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/SearchToolbar.tsx:151@5bb883a |
-| XCircle | 16px fill | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PreflightPanel.tsx:99@5bb883a |
+| ArrowClockwise | CircleButton glyph 18px bold (lg button 36px) | packages/interface/src/routes/explorer/components/PathBar.tsx:535@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:19@723724b; packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:157@723724b |
+|  | 14px, regular, `'mr-1.5 size-3.5 ${toolsQuery.isFetching ? animate-spin : }'` | packages/interface/src/Settings/pages/ServicesSettings.tsx:201@723724b |
+| ArrowCounterClockwise | 12px, regular, `mr-1 inline` | packages/interface/src/components/Activity/ActivityFeed.tsx:153@723724b; packages/interface/src/components/Spaces/SpaceHistorySection.tsx:124@723724b; packages/interface/src/components/Spaces/SpaceVersioning.tsx:201@723724b |
+|  | 10px, bold, `text-ink` | packages/interface/src/components/JobManager/components/UndoButton.tsx:28@723724b |
+|  | 20px, bold | packages/interface/src/components/modals/UndoModal.tsx:123@723724b; packages/interface/src/components/QuickPreview/ContentRenderer.tsx:301@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/components/QuickPreview/MeshViewer.tsx:824@723724b; packages/interface/src/routes/explorer/views/SizeView/SizeView.tsx:1142@723724b |
+|  | 18px, bold | packages/interface/src/components/QuickPreview/VideoControls.tsx:262@723724b |
+|  | 12px, bold | packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:553@723724b |
+|  | 14px, bold, `mr-1 size-3.5` | packages/interface/src/routes/trash/index.tsx:139@723724b |
+| ArrowDown | 14px, bold, `size-3.5` | packages/interface/src/components/modals/RenameModal.tsx:312@723724b |
+|  | 16px, bold, `size-4` | packages/interface/src/components/SyncMonitor/components/ActivityFeed.tsx:53@723724b |
+|  | 10px, bold | packages/interface/src/routes/overview/VolumeBar.tsx:301@723724b |
+| ArrowLeft | 16px, bold | packages/interface/src/components/QuickPreview/QuickPreviewFullscreen.tsx:126@723724b; packages/interface/src/components/QuickPreview/QuickPreviewModal.tsx:107@723724b; packages/interface/src/components/QuickPreview/QuickPreviewOverlay.tsx:93@723724b |
+|  | 16px, regular, `size-4` | packages/interface/src/routes/analyzer/index.tsx:155@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/routes/explorer/ExplorerView.tsx:285@723724b; packages/interface/src/routes/redundancy/at-risk.tsx:77@723724b; packages/interface/src/routes/redundancy/compare.tsx:132@723724b; packages/interface/src/routes/redundancy/duplicates.tsx:72@723724b; packages/interface/src/routes/sources/Adapters.tsx:51@723724b; packages/interface/src/routes/sources/index.tsx:64@723724b; packages/interface/src/routes/sources/SourceDetail.tsx:228@723724b |
+| ArrowRight | 24px, bold, `size-6 text-accent` | packages/interface/src/components/modals/FileOperationModal.tsx:267@723724b |
+|  | 20px, bold, `size-5 flex-shrink-0 text-accent` | packages/interface/src/components/modals/MergeFoldersModal.tsx:150@723724b |
+|  | 16px, bold | packages/interface/src/components/QuickPreview/QuickPreviewFullscreen.tsx:133@723724b; packages/interface/src/components/QuickPreview/QuickPreviewModal.tsx:114@723724b; packages/interface/src/components/QuickPreview/QuickPreviewOverlay.tsx:100@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/routes/explorer/ExplorerView.tsx:290@723724b |
+|  | 16px, regular, `text-ink-dull flex-shrink-0` | packages/interface/src/routes/redundancy/index.tsx:164@723724b |
+| ArrowSquareOut | 16px, bold, `text-sidebar-inkDull hover:text-sidebar-ink size-4 transition-colors` | packages/interface/src/components/Inspector/Inspector.tsx:115@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:217@723724b |
+| ArrowSquareUp | 16px, regular, `text-blue-400` | packages/interface/src/routes/sources/SourceDetail.tsx:487@723724b |
+| ArrowUp | 14px, bold, `size-3.5` | packages/interface/src/components/modals/RenameModal.tsx:303@723724b |
+|  | 10px, bold | packages/interface/src/routes/overview/VolumeBar.tsx:307@723724b |
+| ArrowsClockwise | 20px, bold, `size-5 animate-spin` | packages/interface/src/components/modals/PairingModal.tsx:256,529@723724b |
+|  | 1em (inherits font size), regular | packages/interface/src/components/modals/SyncSetupModal.tsx:212@723724b |
+|  | 16px, bold, `size-4` | packages/interface/src/components/SyncMonitor/components/ActivityFeed.tsx:51,57@723724b |
+|  | 16px, bold | packages/interface/src/components/SyncMonitor/SyncMonitorPopover.tsx:52@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/routes/sources/SourceDetail.tsx:264@723724b |
+| ArrowsLeftRight | 16px, bold, `size-4` | packages/interface/src/components/modals/FileOperationModal.tsx:309@723724b |
+|  | 18px, bold, `text-ink` | packages/interface/src/routes/redundancy/compare.tsx:136@723724b |
+|  | 16px, regular, `text-ink-dull flex-shrink-0` | packages/interface/src/routes/redundancy/compare.tsx:178@723724b |
+| ArrowsOut | CircleButton glyph 18px bold | packages/interface/src/components/JobManager/JobManagerPopover.tsx:72@723724b; packages/interface/src/components/SyncMonitor/SyncMonitorPopover.tsx:76@723724b; packages/interface/src/routes/explorer/views/SizeView/SizeView.tsx:1137@723724b |
+|  | 20px, bold | packages/interface/src/components/QuickPreview/VideoControls.tsx:301@723724b |
+| Article | 20px, fill | packages/interface/src/components/QuickPreview/VideoControls.tsx:224@723724b |
+| Books | 20px, fill | packages/interface/src/components/modals/CreateLibraryModal.tsx:213,241,302@723724b; packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:181@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:44@723724b; packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:331@723724b |
+|  | 16px, bold, `text-accent` | packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:48@723724b |
+|  | settings nav 16px bold opacity-60 | packages/interface/src/routes/settings/index.tsx:42@723724b |
+| Broadcast | settings nav 16px bold opacity-60 | packages/interface/src/routes/settings/index.tsx:44@723724b |
+| Browsers | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:204@723724b |
+| Calendar | Inspector Section header 16px bold text-accent | packages/interface/src/components/Inspector/variants/FileInspector.tsx:633@723724b; packages/interface/src/components/Inspector/variants/MultiFileInspector.tsx:187@723724b |
+| CalendarBlank | sort option 16px bold | packages/interface/src/routes/explorer/SortMenu.tsx:26,27@723724b |
+| Camera | SidebarItem (pinned item) 16px bold | packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:97@723724b |
+|  | SidebarItem 16px bold | packages/interface/src/components/Sidebar/index.tsx:411@723724b |
+|  | 14px, bold, `mr-1.5 inline` | packages/interface/src/components/Spaces/SpaceVersioning.tsx:239@723724b |
+|  | sort option 16px bold | packages/interface/src/routes/explorer/SortMenu.tsx:28@723724b |
+|  | view mode tile 24px white, fill when active else bold | packages/interface/src/routes/explorer/ViewModeMenu.tsx:45@723724b |
+| CaretDown | 12px, bold, `text-ink-dull` | packages/interface/src/components/JobManager/renderers/FileCopyRenderer.tsx:208@723724b; packages/interface/src/components/JobManager/renderers/GenericRenderer.tsx:47@723724b |
+|  | 12px, bold, `clsx(size-3 transition-transform, showAdvanced && rotate-180)` | packages/interface/src/components/modals/PairingModal.tsx:336@723724b |
+|  | 12px, regular, `size-3 flex-shrink-0 text-ink-faint` | packages/interface/src/routes/explorer/views/ListView/ListView.tsx:214@723724b |
+|  | 12px, bold | packages/interface/src/routes/explorer/views/SearchView/ContentHits.tsx:62@723724b |
+| CaretLeft | CircleButton glyph 18px bold | packages/interface/src/routes/overview/HeroStats.tsx:95@723724b |
+| CaretRight | 10px, bold, `clsx( 'transition-transform', !collapsed && 'rotate-90' )` | packages/interface/src/components/Sidebar/SidebarSection.tsx:38@723724b |
+|  | 12px, regular, `text-ink-faint shrink-0 opacity-50` | packages/interface/src/components/Sources/SourcePathBar.tsx:28@723724b |
+|  | 12px, bold, `text-menu-faint ml-auto size-3 shrink-0` | packages/interface/src/contexts/WebContextMenuContext.tsx:115@723724b |
+|  | 12px, regular | packages/interface/src/routes/explorer/components/PathBar.tsx:967@723724b |
+|  | 12px, bold | packages/interface/src/routes/explorer/views/SearchView/ContentHits.tsx:60@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/routes/overview/HeroStats.tsx:258@723724b |
+| ChartPieSlice | SidebarItem (pinned item) 16px bold | packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:98@723724b |
+|  | view mode tile 24px white, fill when active else bold | packages/interface/src/routes/explorer/ViewModeMenu.tsx:59@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/routes/sources/index.tsx:92@723724b |
+| Chat | KnowledgeView Section header 16px bold text-ink-dull | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:238@723724b |
+| ChatCircle | Inspector tab 16px bold | packages/interface/src/components/Inspector/variants/FileInspector.tsx:115@723724b |
+| Check | 14px, regular | packages/interface/src/components/modals/GiveToAgentModal.tsx:355@723724b |
+|  | 20px, bold, `size-5 text-accent` | packages/interface/src/components/modals/PairingModal.tsx:192@723724b |
+|  | 14px, bold | packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:71,96@723724b |
+|  | 20px (size-5), fill, spins while loading | packages/interface/src/routes/daemon/index.tsx:89@723724b |
+|  | 16px, bold, `size-4` | packages/interface/src/routes/explorer/SortMenu.tsx:63@723724b |
+| CheckCircle | 14px, fill, `text-ink-dull flex-shrink-0` | packages/interface/src/components/JobManager/components/CopyJobDetails.tsx:129@723724b |
+|  | 16px, duotone | packages/interface/src/components/JobManager/components/EmptyState.tsx:11@723724b |
+|  | job phase icon duotone: current 16px, prev/next 12px; no-phase 16px | packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:22,29@723724b |
+|  | 48px, fill, `size-12 text-green-500` | packages/interface/src/components/modals/CreateLibraryModal.tsx:245@723724b |
+|  | 48px, regular, `text-green-500` | packages/interface/src/components/modals/SyncSetupModal.tsx:508@723724b |
+|  | 16px, bold, `size-4` | packages/interface/src/components/SyncMonitor/components/ActivityFeed.tsx:55@723724b |
+|  | 20px, fill, `text-green-500` | packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:860@723724b |
+|  | 16px, fill, `text-status-success size-4 shrink-0` | packages/interface/src/Settings/pages/ModelsSettings.tsx:156@723724b |
+|  | 16px, fill, `size-4 shrink-0 text-status-success` | packages/interface/src/Settings/pages/ServicesSettings.tsx:67@723724b |
+| Circle | 14px, bold, `text-ink-dull flex-shrink-0` | packages/interface/src/components/JobManager/components/CopyJobDetails.tsx:135@723724b |
+|  | 14px, regular, `text-ink-faint flex-shrink-0` | packages/interface/src/components/JobManager/components/CopyJobDetails.tsx:137@723724b |
+|  | 32px, duotone, `size-8 text-ink-faint mb-2` | packages/interface/src/components/SyncMonitor/components/ActivityFeed.tsx:21@723724b; packages/interface/src/components/SyncMonitor/components/PeerList.tsx:15@723724b |
+|  | 16px, bold, `size-4` | packages/interface/src/components/SyncMonitor/components/ActivityFeed.tsx:63@723724b |
+| CircleDashed | CircleButton glyph 18px bold (spins while indexing) | packages/interface/src/routes/explorer/components/PathBar.tsx:237@723724b |
+| CircleNotch | 16px, bold, `animate-spin` | packages/interface/src/components/JobManager/JobManagerPopover.tsx:42@723724b; packages/interface/src/components/SyncMonitor/SyncMonitorPopover.tsx:46@723724b |
+|  | 48px, bold, `size-12 text-accent animate-spin` | packages/interface/src/components/modals/CreateLibraryModal.tsx:217@723724b |
+|  | 14px, bold, `size-3.5 animate-spin` | packages/interface/src/components/modals/PreflightPanel.tsx:55@723724b |
+|  | 32px, regular, `animate-spin` | packages/interface/src/components/modals/SyncSetupModal.tsx:236,317@723724b |
+|  | 48px, regular, `animate-spin` | packages/interface/src/components/modals/SyncSetupModal.tsx:489@723724b |
+|  | 20px, bold, `size-5 animate-spin text-white` | packages/interface/src/components/overlays/DaemonStartupOverlay.tsx:81@723724b |
+|  | CircleButton lg glyph 18px bold, spins when active | packages/interface/src/components/Sidebar/index.tsx:631@723724b |
+|  | 20px (size-5), fill, spins while loading | packages/interface/src/routes/daemon/index.tsx:88@723724b |
+|  | 16px, bold, `size-4 animate-spin` | packages/interface/src/routes/daemon/index.tsx:239,251@723724b |
+|  | 12px, bold, `animate-spin` | packages/interface/src/routes/overview/DeviceJobActivity.tsx:23@723724b |
+|  | 14px, regular, `size-3.5 animate-spin` | packages/interface/src/Settings/pages/ModelsSettings.tsx:218@723724b |
+|  | 14px, regular, `mr-1.5 size-3.5 animate-spin` | packages/interface/src/Settings/pages/ServicesSettings.tsx:98@723724b |
+|  | 16px, regular, `size-4 animate-spin` | packages/interface/src/Settings/pages/ServicesSettings.tsx:211@723724b |
+| Clock | 20px, bold | packages/interface/src/components/DndProvider.tsx:433@723724b |
+|  | SidebarItem (pinned item) 16px bold | packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:92@723724b |
+|  | SidebarItem 16px bold | packages/interface/src/components/Sidebar/index.tsx:397@723724b |
+| ClockCounterClockwise | Inspector tab 16px bold | packages/interface/src/components/Inspector/variants/FileInspector.tsx:118@723724b |
+|  | Inspector Section header 16px bold text-accent | packages/interface/src/components/Spaces/SpaceHistorySection.tsx:88@723724b |
+| ClosedCaptioning | 20px, fill | packages/interface/src/components/QuickPreview/VideoControls.tsx:213@723724b |
+| CloudArrowUp | 20px, fill | packages/interface/src/routes/explorer/components/CloudStorageSteps.tsx:50@723724b |
+| Columns | view mode tile 24px white, fill when active else bold | packages/interface/src/routes/explorer/ViewModeMenu.tsx:52@723724b |
+| Copy | context menu item: web menu 16px bold; Tauri native menu shows no icon | apps/tauri/src/components/DragDemo.tsx:21@723724b; packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:58@723724b; packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:448,492,567@723724b |
+|  | 16px, bold, `size-4` | packages/interface/src/components/modals/FileOperationModal.tsx:302@723724b |
+|  | 14px, regular | packages/interface/src/components/modals/GiveToAgentModal.tsx:355@723724b |
+|  | 16px, bold, `size-4 text-ink-dull` | packages/interface/src/components/modals/PairingModal.tsx:286@723724b |
+|  | 12px, bold, `size-3 text-ink-dull` | packages/interface/src/components/modals/PairingModal.tsx:306,359,374@723724b; packages/interface/src/components/overlays/DaemonDisconnectedOverlay.tsx:29@723724b |
+| Cpu | 14px, duotone, `size-3.5 opacity-50` | packages/interface/src/routes/overview/DevicePanel.tsx:424@723724b |
+| Cube | CircleButton glyph 18px bold | packages/interface/src/components/QuickPreview/ContentRenderer.tsx:208,269@723724b |
+|  | settings nav 16px bold opacity-60 | packages/interface/src/routes/settings/index.tsx:45@723724b |
+| Database | job icon 16px duotone text-ink-faint | packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:57@723724b |
+|  | SidebarItem (pinned item) 16px bold | packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:95,102@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/components/Sidebar/hooks/useLayoutItemContextMenu.ts:63@723724b; packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:68@723724b |
+|  | 14px, regular, `text-ink-faint shrink-0` | packages/interface/src/components/Sources/SourcePathBar.tsx:19@723724b |
+|  | PathBar StateChip 12px, fill when active else regular | packages/interface/src/routes/explorer/components/PathBar.tsx:402@723724b |
+|  | CircleButton glyph 18px bold (lg button 36px) | packages/interface/src/routes/explorer/components/PathBar.tsx:577@723724b |
+|  | KnowledgeView kind tile 48px thin text-ink-faint | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:33@723724b |
+|  | KnowledgeView Section header 16px bold text-ink-dull | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:255@723724b |
+|  | 20px, bold, `size-5 text-accent` | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:415@723724b |
+| Desktop | 15px, bold | packages/interface/src/components/Activity/ActivityFeed.tsx:80@723724b |
+| DeviceMobile | 24px, bold, `size-6 text-accent` | packages/interface/src/components/modals/PairingModal.tsx:122@723724b |
+|  | 48px, regular, `text-ink-faint` | packages/interface/src/components/modals/SyncSetupModal.tsx:244,326@723724b |
+|  | 20px, regular | packages/interface/src/components/modals/SyncSetupModal.tsx:270@723724b |
+|  | 16px, bold | packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:115@723724b |
+| DiscordLogo | CircleButton glyph 18px bold | packages/interface/src/Settings/pages/AboutSettings.tsx:95@723724b |
+| DotsThree | Inspector tab 16px bold | packages/interface/src/components/Inspector/variants/FileInspector.tsx:120@723724b |
+|  | Inspector Section header 16px bold text-accent | packages/interface/src/components/Inspector/variants/FileInspector.tsx:1540@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/routes/overview/VolumeBar.tsx:319@723724b; packages/interface/src/routes/sources/SourceDetail.tsx:470@723724b; packages/interface/src/TopBar/OverflowMenu.tsx:20@723724b |
+| Eject | SidebarItem status 14px bold | packages/interface/src/components/Sidebar/index.tsx:80@723724b |
+| EjectSimple | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:107@723724b |
+| Export | FootageButton 13px bold | packages/interface/src/components/Footage/FootageSection.tsx:132@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:364@723724b |
+| Eye | context menu item: web menu 16px bold; Tauri native menu shows no icon | apps/tauri/src/components/DragDemo.tsx:28@723724b; packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:177@723724b |
+|  | 14px, bold | packages/interface/src/components/Inspector/variants/FileInspector.tsx:214@723724b |
+|  | 16px, bold, `mr-1.5 size-4` | packages/interface/src/components/modals/DeleteModal.tsx:202@723724b; packages/interface/src/components/modals/FileOperationModal.tsx:387@723724b; packages/interface/src/components/modals/MergeFoldersModal.tsx:225@723724b; packages/interface/src/components/modals/RearrangeModal.tsx:339@723724b; packages/interface/src/components/modals/RenameModal.tsx:262@723724b; packages/interface/src/components/modals/UndoModal.tsx:170@723724b |
+|  | PathBar StateChip 12px, fill when active else regular | packages/interface/src/routes/explorer/components/PathBar.tsx:396@723724b |
+|  | 22px, regular, `text-ink-dull shrink-0` | packages/interface/src/routes/explorer/components/PathBar.tsx:441@723724b |
+|  | 16px, fill, `size-4 flex-shrink-0 text-accent` | packages/interface/src/routes/explorer/components/PlanPreviewBanner.tsx:33@723724b |
+| EyeSlash | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:52@723724b |
+|  | 14px, bold, `text-ink-faint/50` | packages/interface/src/routes/overview/VolumeBar.tsx:224@723724b |
+| File | Thumbnail primitive (unused) thin 32/48/64px | packages/interface/src/components/Inspector/primitives/Thumbnail.tsx:13,21@723724b |
+|  | KnowledgeView kind tile 48px thin text-ink-faint | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:36,38,39,40,41,48,50,51,52@723724b |
+| FileArchive | 20px, bold | packages/interface/src/components/modals/ArchiveModal.tsx:241@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:702@723724b |
+| FileCode | Thumbnail primitive (unused) thin 32/48/64px | packages/interface/src/components/Inspector/primitives/Thumbnail.tsx:19@723724b |
+| FileText | Thumbnail primitive (unused) thin 32/48/64px | packages/interface/src/components/Inspector/primitives/Thumbnail.tsx:20@723724b |
+|  | sort option 16px bold | packages/interface/src/routes/explorer/SortMenu.tsx:30@723724b |
+|  | KnowledgeView kind tile 48px thin text-ink-faint | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:29,31,32,34,35,37,42,43,44,45,46,47@723724b |
+|  | 16px regular text-ink-dull | packages/interface/src/routes/explorer/views/SearchView/ContentHits.tsx:102@723724b |
+| FileZip | 20px, bold | packages/interface/src/components/modals/ArchiveModal.tsx:109@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:686@723724b |
+| Files | Inspector Section header 16px bold text-accent | packages/interface/src/components/Inspector/variants/MultiFileInspector.tsx:137@723724b |
+|  | job phase icon duotone: current 16px, prev/next 12px; no-phase 16px | packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:20@723724b |
+|  | job icon 16px duotone text-ink-faint | packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:52@723724b |
+|  | 20px, bold | packages/interface/src/components/modals/FileOperationModal.tsx:221@723724b |
+|  | size-20, fill, `size-20 text-ink-dull` | packages/interface/src/components/modals/FileOperationModal.tsx:255@723724b |
+| FilmReel | Inspector Section header 16px bold text-accent | packages/interface/src/components/Footage/FootageSection.tsx:90@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:352@723724b |
+| FilmSlate | FootageButton 13px bold | packages/interface/src/components/Footage/useFootage.ts:24@723724b |
+| FilmStrip | FootageButton 13px bold | packages/interface/src/components/Footage/useFootage.ts:25@723724b |
+|  | 10px, bold | packages/interface/src/components/Footage/VideoBadges.tsx:42@723724b |
+|  | Thumbnail primitive (unused) thin 32/48/64px | packages/interface/src/components/Inspector/primitives/Thumbnail.tsx:17@723724b |
+|  | SidebarItem 16px bold | packages/interface/src/components/Sidebar/index.tsx:417@723724b |
+|  | KnowledgeView kind tile 48px thin text-ink-faint | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:27@723724b |
+|  | 16px regular text-ink-dull | packages/interface/src/routes/explorer/views/SearchView/ContentHits.tsx:101@723724b |
+|  | 18px, bold, `text-ink-dull` | packages/interface/src/routes/videos/index.tsx:63@723724b |
+| Fingerprint | Inspector Section header 16px bold text-accent | packages/interface/src/components/Inspector/variants/FileInspector.tsx:1489@723724b |
+| Folder | Inspector Section header 16px bold text-accent | packages/interface/src/components/Inspector/variants/MultiFileInspector.tsx:144@723724b |
+|  | KnowledgeView kind tile 48px thin text-ink-faint | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:30,49@723724b |
+|  | KnowledgeView Section header 16px bold text-ink-dull | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:169@723724b |
+| FolderOpen | job icon 16px duotone text-ink-faint | packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:55@723724b |
+|  | 16px, bold | packages/interface/src/components/modals/CreateLibraryModal.tsx:348@723724b |
+|  | size-20, fill, `size-20 text-accent` | packages/interface/src/components/modals/FileOperationModal.tsx:283@723724b |
+|  | 16px, fill, `size-4 flex-shrink-0 text-accent` | packages/interface/src/components/modals/MergeFoldersModal.tsx:154@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/components/Sidebar/hooks/useLayoutItemContextMenu.ts:47@723724b; packages/interface/src/components/Spaces/SpacesSection.tsx:32@723724b; packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:188@723724b |
+|  | 24px, fill, `text-accent` | packages/interface/src/routes/explorer/components/AddToLibraryPicker.tsx:129@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/routes/sources/Adapters.tsx:86@723724b |
+| FolderPlus | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:39@723724b; packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:400,419@723724b |
+| FolderSimple | 20px, bold | packages/interface/src/components/modals/RearrangeModal.tsx:247@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:672@723724b |
+| FolderSimplePlus | 16px, bold, `size-4` | packages/interface/src/components/modals/FileOperationModal.tsx:317@723724b |
+|  | 20px, bold | packages/interface/src/components/modals/MergeFoldersModal.tsx:132@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:542@723724b |
+| Folders | 20px, bold | packages/interface/src/components/DndProvider.tsx:439@723724b |
+|  | SidebarItem (pinned item) 16px bold | packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:94@723724b |
+| FunnelSimple | CircleButton glyph 18px bold | packages/interface/src/components/JobManager/JobManagerPopover.tsx:79@723724b; packages/interface/src/components/JobManager/JobsScreen/index.tsx:70@723724b; packages/interface/src/components/SyncMonitor/SyncMonitorPopover.tsx:82@723724b |
+| Gauge | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:86@723724b |
+| Gear | 20px, fill | packages/interface/src/components/QuickPreview/VideoControls.tsx:232@723724b |
+|  | settings nav 16px bold opacity-60 | packages/interface/src/routes/settings/index.tsx:40@723724b |
+| GearSix | CircleButton glyph 18px bold (lg button 36px) | packages/interface/src/components/Sidebar/index.tsx:662@723724b |
+|  | 16px, bold | packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:122@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/components/Spaces/SpacesSection.tsx:50@723724b |
+| GithubLogo | CircleButton glyph 18px bold | packages/interface/src/Settings/pages/AboutSettings.tsx:86@723724b |
+| GlobeHemisphereWest | CircleButton glyph 18px bold | packages/interface/src/Settings/pages/AboutSettings.tsx:77@723724b |
+| GridFour | view mode tile 24px white, fill when active else bold | packages/interface/src/routes/explorer/ViewModeMenu.tsx:31@723724b |
+| HardDrive | Inspector Section header 16px bold text-accent | packages/interface/src/components/Inspector/variants/FileInspector.tsx:822@723724b |
+|  | SidebarItem (pinned item) 16px bold | packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:99@723724b |
+|  | 20px, bold, ` availability === available ? text-ink-dull : text-ink-faint ` | packages/interface/src/components/Sources/DriveSourceCard.tsx:66@723724b |
+|  | 20px, bold, ` availability === 'available' ? 'text-ink-dull' : 'text-ink-faint' ` | packages/interface/src/components/Sources/ReplicaSourceCard.tsx:61@723724b |
+|  | 40px, regular, `text-ink-faint/40 size-10` | packages/interface/src/routes/analyzer/index.tsx:101@723724b |
+|  | 20px, fill | packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:200@723724b |
+|  | CircleButton glyph 18px bold (lg button 36px) | packages/interface/src/routes/explorer/components/PathBar.tsx:606@723724b |
+|  | 48px, regular, `mx-auto mb-3 size-12 opacity-20` | packages/interface/src/routes/overview/DevicePanel.tsx:238@723724b |
+|  | 32px, duotone, `text-ink size-8 flex-shrink-0` | packages/interface/src/routes/overview/DevicePanel.tsx:380@723724b |
+|  | 32px, regular, `mx-auto mb-2 size-8 opacity-20` | packages/interface/src/routes/overview/DevicePanel.tsx:489@723724b |
+| HardDrives | SidebarItem 16px bold | packages/interface/src/components/Sidebar/index.tsx:423@723724b |
+|  | 16px, bold | packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:108@723724b |
+| Hash | Inspector Section header 16px bold text-accent | packages/interface/src/components/Inspector/variants/FileInspector.tsx:1521@723724b |
+| Heart | 20px, bold | packages/interface/src/components/DndProvider.tsx:436@723724b |
+|  | 14px, isFavorite ? 'fill' : 'bold' | packages/interface/src/components/Inspector/variants/FileInspector.tsx:230@723724b |
+|  | SidebarItem (pinned item) 16px bold | packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:93@723724b |
+| House | 20px, bold | packages/interface/src/components/DndProvider.tsx:430@723724b |
+|  | SidebarItem (pinned item) 16px bold | packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:91@723724b |
+|  | SidebarItem 16px bold | packages/interface/src/components/Sidebar/index.tsx:391@723724b |
+|  | CircleButton lg glyph 18px bold | packages/interface/src/routes/explorer/components/PathBar.tsx:484@723724b |
+| Image | Thumbnail primitive (unused) thin 32/48/64px | packages/interface/src/components/Inspector/primitives/Thumbnail.tsx:16@723724b |
+|  | Inspector tab 16px bold | packages/interface/src/components/Inspector/variants/FileInspector.tsx:112@723724b |
+|  | 12px, bold | packages/interface/src/components/Inspector/variants/FileInspector.tsx:442@723724b |
+|  | Inspector Section header 16px bold text-accent | packages/interface/src/components/Inspector/variants/FileInspector.tsx:667,725,769@723724b |
+|  | job phase icon duotone: current 16px, prev/next 12px; no-phase 16px | packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:28@723724b |
+|  | job icon 16px duotone text-ink-faint | packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:49@723724b |
+|  | KnowledgeView kind tile 48px thin text-ink-faint | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:26@723724b |
+|  | 16px regular text-ink-dull | packages/interface/src/routes/explorer/views/SearchView/ContentHits.tsx:99@723724b |
+| Images | SidebarItem 16px bold | packages/interface/src/components/Sidebar/index.tsx:404@723724b |
+| Info | Inspector tab 16px bold | packages/interface/src/components/Inspector/variants/FileInspector.tsx:111@723724b |
+|  | Inspector Section header 16px bold text-accent | packages/interface/src/components/Inspector/variants/FileInspector.tsx:622@723724b |
+|  | 16px fill | packages/interface/src/components/modals/PreflightPanel.tsx:102@723724b |
+|  | CircleButton glyph 18px bold (lg button 36px) | packages/interface/src/routes/explorer/components/PathBar.tsx:624@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/routes/explorer/ExplorerView.tsx:407@723724b |
+|  | settings nav 16px bold opacity-60 | packages/interface/src/routes/settings/index.tsx:49@723724b |
+| Lightning | 16px, fill, `size-4 text-yellow-500` | packages/interface/src/components/SyncMonitor/components/PeerList.tsx:56@723724b |
+| LinkSimple | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:732@723724b |
+| ListBullets | 16px, bold | packages/interface/src/components/JobManager/JobManagerPopover.tsx:44@723724b |
+|  | CircleButton lg glyph 18px bold, spins when active | packages/interface/src/components/Sidebar/index.tsx:632@723724b |
+| Lock | SidebarItem status 14px bold | packages/interface/src/components/Sidebar/index.tsx:81@723724b |
+|  | 10px, bold | packages/interface/src/components/Sources/DriveSourceCard.tsx:85@723724b; packages/interface/src/components/Sources/ReplicaSourceCard.tsx:82@723724b; packages/interface/src/routes/overview/VolumeBar.tsx:254@723724b |
+|  | 14px, bold, `text-ink-dull` | packages/interface/src/routes/sources/SourceDetail.tsx:308@723724b |
+| LockSimple | 16px, fill, `size-4 flex-shrink-0 text-ink-dull` | packages/interface/src/routes/explorer/components/AwaitingPermissionBanner.tsx:15@723724b |
+| MagicWand | FootageButton 13px bold | packages/interface/src/components/Footage/useFootage.ts:26@723724b |
+| MagnifyingGlass | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/components/Inspector/variants/FileInspector.tsx:1042@723724b; packages/interface/src/components/Sidebar/hooks/useLayoutItemContextMenu.ts:86@723724b; packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:237@723724b |
+|  | job phase icon duotone: current 16px, prev/next 12px; no-phase 16px | packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:19,27@723724b |
+|  | job icon 16px duotone text-ink-faint | packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:46@723724b |
+|  | 16px, regular, `text-ink-dull flex-shrink-0` | packages/interface/src/components/Tags/TagSelector.tsx:147@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/routes/explorer/components/ExpandableSearchButton.tsx:84@723724b |
+|  | settings nav 16px bold opacity-60 | packages/interface/src/routes/settings/index.tsx:43@723724b |
+| MagnifyingGlassMinus | 20px, bold | packages/interface/src/components/QuickPreview/ContentRenderer.tsx:293@723724b |
+|  | 18px, bold | packages/interface/src/components/QuickPreview/VideoControls.tsx:246@723724b |
+| MagnifyingGlassPlus | 20px, bold | packages/interface/src/components/QuickPreview/ContentRenderer.tsx:286@723724b |
+|  | 18px, bold | packages/interface/src/components/QuickPreview/VideoControls.tsx:254@723724b |
+| MapPin | 14px, fill | packages/interface/src/components/Inspector/LocationMap.tsx:383@723724b; packages/interface/src/components/Inspector/variants/FileInspector.tsx:465@723724b |
+|  | Inspector tab 16px bold | packages/interface/src/components/Inspector/variants/FileInspector.tsx:113@723724b |
+| Memory | 14px, duotone, `size-3.5 opacity-50` | packages/interface/src/routes/overview/DevicePanel.tsx:441@723724b |
+| Minus | CircleButton glyph 18px bold | packages/interface/src/routes/explorer/views/SizeView/SizeView.tsx:1124@723724b |
+| MusicNote | Thumbnail primitive (unused) thin 32/48/64px | packages/interface/src/components/Inspector/primitives/Thumbnail.tsx:18@723724b |
+|  | KnowledgeView kind tile 48px thin text-ink-faint | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:28@723724b |
+| Palette | settings nav 16px bold opacity-60 | packages/interface/src/routes/settings/index.tsx:41@723724b |
+| PaperPlaneRight | 4px, bold | packages/interface/src/components/Inspector/variants/FileInspector.tsx:1457@723724b |
+|  | 16px, fill, `size-4` | packages/interface/src/components/Inspector/variants/KnowledgeInspector.tsx:161@723724b |
+| Paperclip | 4px, bold | packages/interface/src/components/Inspector/variants/FileInspector.tsx:1440@723724b |
+|  | 16px, bold, `size-4` | packages/interface/src/components/Inspector/variants/KnowledgeInspector.tsx:131@723724b |
+| Pause | 12px, fill, `text-ink` | packages/interface/src/components/JobManager/JobsScreen/JobRow.tsx:168@723724b |
+|  | 10px, fill, `text-ink` | packages/interface/src/components/JobManager/renderers/FileCopyRenderer.tsx:222@723724b; packages/interface/src/components/JobManager/renderers/GenericRenderer.tsx:62@723724b |
+|  | 28px, fill | packages/interface/src/components/QuickPreview/AudioPlayer.tsx:269@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/components/QuickPreview/MeshViewer.tsx:830@723724b |
+|  | 20px, fill | packages/interface/src/components/QuickPreview/VideoControls.tsx:175@723724b |
+| Pencil | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:373,387@723724b |
+| Planet | 20px, bold | packages/interface/src/components/Spaces/SpaceDialogs.tsx:106,219@723724b |
+|  | Inspector Section header 16px bold text-accent | packages/interface/src/components/Spaces/SpaceInspectorSection.tsx:20@723724b |
+|  | SidebarItem 16px bold | packages/interface/src/components/Spaces/SpacesSection.tsx:58@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:311@723724b |
+| Play | 12px, fill, `text-ink` | packages/interface/src/components/JobManager/JobsScreen/JobRow.tsx:170@723724b |
+|  | 10px, fill, `text-ink` | packages/interface/src/components/JobManager/renderers/FileCopyRenderer.tsx:224@723724b; packages/interface/src/components/JobManager/renderers/GenericRenderer.tsx:64@723724b |
+|  | 28px, fill, `translate-x-0.5` | packages/interface/src/components/QuickPreview/AudioPlayer.tsx:271@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/components/QuickPreview/MeshViewer.tsx:830@723724b |
+|  | 20px, fill | packages/interface/src/components/QuickPreview/VideoControls.tsx:177@723724b |
+| Plugs | SidebarItem status 14px bold | packages/interface/src/components/Sidebar/index.tsx:79@723724b |
+|  | 14px, regular, `text-ink-faint size-3.5 shrink-0` | packages/interface/src/routes/analyzer/index.tsx:111@723724b |
+| PlugsConnected | 16px, bold, `size-4` | packages/interface/src/components/SyncMonitor/components/ActivityFeed.tsx:59@723724b |
+|  | settings nav 16px bold opacity-60 | packages/interface/src/routes/settings/index.tsx:47@723724b |
+| Plus | 12px, bold, `size-3` | packages/interface/src/components/modals/RenameModal.tsx:199@723724b |
+|  | 16px, bold | packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:129,136@723724b |
+|  | 12px, bold | packages/interface/src/components/Spaces/SpacesSection.tsx:98@723724b |
+|  | 14px, bold | packages/interface/src/components/TabManager/TabBar.tsx:80@723724b |
+|  | 16px, bold, `flex-shrink-0` | packages/interface/src/components/Tags/TagSelector.tsx:176@723724b |
+|  | CircleButton glyph 18px bold (lg button 36px) | packages/interface/src/routes/explorer/components/PathBar.tsx:591@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/routes/explorer/views/SizeView/SizeView.tsx:1130@723724b; packages/interface/src/routes/overview/OverviewTopBar.tsx:40@723724b; packages/interface/src/routes/sources/index.tsx:103@723724b |
+| Power | 16px, bold, `size-4` | packages/interface/src/routes/daemon/index.tsx:241,253@723724b |
+| PushPin | CircleButton lg glyph 18px bold | packages/interface/src/routes/explorer/components/PathBar.tsx:485@723724b |
+| PuzzlePiece | SidebarItem 16px bold | packages/interface/src/components/Sidebar/index.tsx:592@723724b |
+| QrCode | 20px, bold, `size-5 text-accent` | packages/interface/src/components/modals/PairingModal.tsx:234,437@723724b |
+| Repeat | 20px, bold | packages/interface/src/components/QuickPreview/VideoControls.tsx:191@723724b |
+| Robot | 15px, bold, `text-accent` | packages/interface/src/components/Activity/ActivityFeed.tsx:79@723724b |
+|  | 20px, bold | packages/interface/src/components/modals/GiveToAgentModal.tsx:129@723724b |
+|  | 14px, bold, `mr-1.5 inline` | packages/interface/src/components/Spaces/SpaceDialogs.tsx:278@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/components/Spaces/SpacesSection.tsx:42@723724b; packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:294@723724b |
+| Rows | view mode tile 24px white, fill when active else bold | packages/interface/src/routes/explorer/ViewModeMenu.tsx:38@723724b |
+| Ruler | sort option 16px bold | packages/interface/src/routes/explorer/SortMenu.tsx:29@723724b |
+| Scissors | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:470@723724b |
+| Share | context menu item: web menu 16px bold; Tauri native menu shows no icon | apps/tauri/src/components/DragDemo.tsx:35@723724b |
+|  | 24px, regular, `mt-1 text-accent` | packages/interface/src/components/modals/SyncSetupModal.tsx:358@723724b |
+| ShareNetwork | 14px, bold | packages/interface/src/components/Inspector/variants/FileInspector.tsx:241@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:268@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/windows/Spacedrop.tsx:80@723724b |
+| ShieldCheck | 20px, bold | packages/interface/src/components/modals/ClientConsentModal.tsx:109@723724b |
+|  | SidebarItem (pinned item) 16px bold | packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:96@723724b |
+|  | SidebarItem 16px bold | packages/interface/src/components/Sidebar/index.tsx:433@723724b |
+|  | 48px, thin | packages/interface/src/routes/redundancy/compare.tsx:226@723724b |
+|  | 20px, bold, `text-ink` | packages/interface/src/routes/redundancy/index.tsx:47@723724b |
+|  | settings nav 16px bold opacity-60 | packages/interface/src/routes/settings/index.tsx:46@723724b |
+| ShieldWarning | 18px, bold, `text-status-warning` | packages/interface/src/routes/redundancy/at-risk.tsx:81@723724b |
+| SidebarSimple | CircleButton glyph 18px bold | packages/interface/src/routes/explorer/ExplorerView.tsx:271@723724b |
+| SignIn | 24px, regular, `mt-1 text-accent` | packages/interface/src/components/modals/SyncSetupModal.tsx:384@723724b |
+| SkipBack | 24px, fill | packages/interface/src/components/QuickPreview/AudioPlayer.tsx:261@723724b |
+| SkipForward | 24px, fill | packages/interface/src/components/QuickPreview/AudioPlayer.tsx:280@723724b |
+| Sliders | CircleButton glyph 18px bold | packages/interface/src/components/QuickPreview/MeshViewer.tsx:816@723724b; packages/interface/src/routes/explorer/ViewSettings.tsx:278@723724b |
+| SlidersHorizontal | 20px, bold | packages/interface/src/components/modals/AttributesModal.tsx:98@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:720@723724b |
+| SortAscending | CircleButton glyph 18px bold | packages/interface/src/routes/explorer/SortMenu.tsx:120@723724b |
+| Sparkle | Inspector Section header 16px bold text-accent | packages/interface/src/components/Inspector/variants/FileInspector.tsx:897@723724b |
+|  | 3px, bold | packages/interface/src/components/Inspector/variants/FileInspector.tsx:1463@723724b |
+|  | 16px, fill, `size-4 text-accent` | packages/interface/src/components/Inspector/variants/KnowledgeInspector.tsx:55@723724b |
+|  | 14px, fill, `size-3.5 text-accent` | packages/interface/src/components/Inspector/variants/KnowledgeInspector.tsx:88@723724b |
+|  | job phase icon duotone: current 16px, prev/next 12px; no-phase 16px | packages/interface/src/components/JobManager/components/JobStatusIndicator.tsx:21@723724b |
+|  | view mode tile 24px white, fill when active else bold | packages/interface/src/routes/explorer/ViewModeMenu.tsx:66@723724b |
+|  | 32px, fill, `size-8 text-accent` | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:157@723724b |
+|  | KnowledgeView Section header 16px bold text-ink-dull | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:212@723724b |
+|  | 12px, fill, `size-3 text-accent shrink-0` | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:390@723724b |
+|  | 12px, byMeaning ? 'fill' : 'regular' | packages/interface/src/routes/explorer/views/SearchView/SearchView.tsx:72@723724b |
+|  | 12px, bold | packages/interface/src/routes/explorer/views/SearchView/SemanticHits.tsx:16@723724b |
+| SpeakerHigh | 20px, fill | packages/interface/src/components/QuickPreview/AudioPlayer.tsx:300@723724b; packages/interface/src/components/QuickPreview/VideoControls.tsx:276@723724b |
+| SpeakerSlash | 20px, fill | packages/interface/src/components/QuickPreview/AudioPlayer.tsx:298@723724b; packages/interface/src/components/QuickPreview/VideoControls.tsx:274@723724b |
+| Spinner | 14px, regular, `text-accent animate-spin flex-shrink-0` | packages/interface/src/components/JobManager/components/CopyJobDetails.tsx:131@723724b |
+| SpinnerGap | CircleButton glyph 18px bold (spins while indexing) | packages/interface/src/routes/explorer/components/PathBar.tsx:239@723724b |
+| SquaresFour | CircleButton glyph 18px bold | packages/interface/src/routes/explorer/ViewModeMenu.tsx:178@723724b |
+| Stack | 20px, bold | packages/interface/src/components/modals/DeleteModal.tsx:152@723724b |
+|  | CircleButton glyph 18px bold (spins while indexing) | packages/interface/src/routes/explorer/components/PathBar.tsx:242@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:604,631@723724b |
+|  | 18px, bold, `text-ink` | packages/interface/src/routes/redundancy/duplicates.tsx:76@723724b |
+| Subtitles | FootageButton 13px bold | packages/interface/src/components/Footage/useFootage.ts:23@723724b |
+|  | 10px, bold | packages/interface/src/components/Footage/VideoBadges.tsx:37@723724b |
+|  | 14px, bold | packages/interface/src/routes/explorer/views/ListView/TableRow.tsx:230@723724b |
+| Tag | Inspector Section header 16px bold text-accent | packages/interface/src/components/Inspector/variants/FileInspector.tsx:837@723724b; packages/interface/src/components/Inspector/variants/MultiFileInspector.tsx:157@723724b |
+|  | SidebarItem (pinned item) 16px bold | packages/interface/src/components/Sidebar/hooks/layoutItemUtils.ts:100@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/routes/explorer/ExplorerView.tsx:358@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:581@723724b |
+|  | 16px, bold, `text-accent` | packages/interface/src/routes/explorer/TagAssignmentMode.tsx:108@723724b |
+|  | KnowledgeView Section header 16px bold text-ink-dull | packages/interface/src/routes/explorer/views/KnowledgeView.tsx:184@723724b |
+| TextAa | 16px, bold | packages/interface/src/components/Inspector/variants/FileInspector.tsx:904@723724b |
+|  | 20px, bold | packages/interface/src/components/modals/RenameModal.tsx:167@723724b |
+|  | sort option 16px bold | packages/interface/src/routes/explorer/SortMenu.tsx:25@723724b |
+| Timer | 12px, bold | packages/interface/src/components/Inspector/variants/FileInspector.tsx:491@723724b |
+| Trash | context menu item: web menu 16px bold; Tauri native menu shows no icon | apps/tauri/src/components/DragDemo.tsx:50@723724b; packages/interface/src/components/Sidebar/hooks/useLayoutItemContextMenu.ts:118@723724b; packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:746,777@723724b |
+|  | 20px, bold | packages/interface/src/components/modals/DeleteModal.tsx:152@723724b; packages/interface/src/Settings/pages/ConnectedAppsSettings.tsx:370@723724b |
+|  | SidebarItem 16px bold | packages/interface/src/components/Sidebar/index.tsx:440@723724b |
+|  | 14px, bold, `mr-1.5 inline` | packages/interface/src/components/Spaces/SpaceDialogs.tsx:302@723724b; packages/interface/src/components/Spaces/SpaceVersioning.tsx:266@723724b |
+|  | 12px, regular | packages/interface/src/components/Spaces/SpaceVersioning.tsx:213@723724b |
+|  | 16px, regular | packages/interface/src/routes/sources/SourceDetail.tsx:498@723724b |
+|  | 18px, bold, `text-ink` | packages/interface/src/routes/trash/index.tsx:57@723724b |
+| TreeStructure | 20px, bold | packages/interface/src/components/modals/RearrangeModal.tsx:111@723724b |
+|  | context menu item: web menu 16px bold; Tauri native menu shows no icon | packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:657@723724b |
+| User | 15px, bold | packages/interface/src/components/Activity/ActivityFeed.tsx:81@723724b |
+| Users | CircleButton glyph 18px bold | packages/interface/src/windows/Spacedrop.tsx:77@723724b |
+|  | 48px, regular, `size-12 text-sidebar-inkFaint` | packages/interface/src/windows/Spacedrop.tsx:94@723724b |
+| Warning | 20px, fill, `text-red-500` | packages/interface/src/components/modals/CreateLibraryModal.tsx:269@723724b |
+|  | 48px, fill, `size-12 text-red-500` | packages/interface/src/components/modals/CreateLibraryModal.tsx:278@723724b |
+|  | 14px, regular, `text-status-warning mt-0.5 shrink-0` | packages/interface/src/components/modals/GiveToAgentModal.tsx:264@723724b |
+|  | 12px, regular, `text-status-warning mt-0.5 shrink-0` | packages/interface/src/components/modals/GiveToAgentModal.tsx:320@723724b |
+|  | 20px, bold, `size-5 text-red-500 shrink-0 mt-0.5` | packages/interface/src/components/modals/PairingModal.tsx:407,539@723724b |
+|  | 16px fill | packages/interface/src/components/modals/PreflightPanel.tsx:101@723724b |
+|  | 16px, bold, `size-4` | packages/interface/src/components/SyncMonitor/components/ActivityFeed.tsx:61@723724b |
+|  | 20px (size-5), fill, spins while loading | packages/interface/src/routes/daemon/index.tsx:89@723724b |
+|  | 20px, fill, `size-5 text-yellow-500 flex-shrink-0 mt-0.5` | packages/interface/src/routes/daemon/index.tsx:213@723724b |
+|  | 16px, fill, `mt-px shrink-0 text-yellow-500` | packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx:769@723724b |
+|  | 32px, fill, `text-status-warning flex-shrink-0` | packages/interface/src/routes/redundancy/index.tsx:147@723724b |
+| WarningCircle | CircleButton glyph 18px bold (spins while indexing) | packages/interface/src/routes/explorer/components/PathBar.tsx:241@723724b |
+|  | 16px, regular | packages/interface/src/routes/explorer/components/PathBar.tsx:417@723724b |
+|  | 14px, regular | packages/interface/src/routes/explorer/components/PathBar.tsx:434@723724b |
+|  | 16px, fill, `size-4 shrink-0 text-status-warning` | packages/interface/src/Settings/pages/ServicesSettings.tsx:72@723724b |
+| WifiHigh | connection badge 12px regular | packages/interface/src/routes/overview/DevicePanel.tsx:271@723724b |
+| WifiSlash | connection badge 12px regular | packages/interface/src/routes/overview/DevicePanel.tsx:292@723724b |
+| Wrench | settings nav 16px bold opacity-60 | packages/interface/src/routes/settings/index.tsx:48@723724b |
+| X | 20px, bold | packages/interface/src/components/Inspector/LocationMap.tsx:354@723724b |
+|  | size === "sm" ? 8 : 10, bold | packages/interface/src/components/Inspector/primitives/Tag.tsx:41@723724b |
+|  | 14px, bold, `text-red-500 flex-shrink-0` | packages/interface/src/components/JobManager/components/CopyJobDetails.tsx:133@723724b |
+|  | CircleButton glyph 18px bold | packages/interface/src/components/JobManager/JobsScreen/index.tsx:82@723724b; packages/interface/src/windows/Spacedrop.tsx:71@723724b |
+|  | 12px, bold, `text-ink hover:text-white` | packages/interface/src/components/JobManager/JobsScreen/JobRow.tsx:180@723724b |
+|  | 10px, bold, `text-ink hover:text-white` | packages/interface/src/components/JobManager/renderers/FileCopyRenderer.tsx:235@723724b; packages/interface/src/components/JobManager/renderers/GenericRenderer.tsx:74@723724b |
+|  | 20px, bold, `size-5 text-ink-dull` | packages/interface/src/components/modals/PairingModal.tsx:132@723724b |
+|  | 14px, bold, `size-3.5` | packages/interface/src/components/modals/RenameModal.tsx:320@723724b |
+|  | 16px, bold | packages/interface/src/components/QuickPreview/QuickPreview.tsx:149@723724b; packages/interface/src/components/QuickPreview/QuickPreviewFullscreen.tsx:156@723724b; packages/interface/src/components/QuickPreview/QuickPreviewModal.tsx:127@723724b; packages/interface/src/components/QuickPreview/QuickPreviewOverlay.tsx:113@723724b |
+|  | 10px, bold | packages/interface/src/components/TabManager/TabBar.tsx:51@723724b |
+|  | 14px, bold, `mr-1 size-3.5` | packages/interface/src/routes/explorer/components/PlanPreviewBanner.tsx:39@723724b |
+|  | 12px, bold, `size-3` | packages/interface/src/routes/explorer/SearchToolbar.tsx:151@723724b |
+| XCircle | 16px fill | packages/interface/src/components/modals/PreflightPanel.tsx:99@723724b |
 
 ### Wire ops
 
@@ -1285,9 +1285,9 @@ None. Glyphs are static. Some glyph choices depend on state from ops covered els
 
 - **G-ICON-30** Context menus lose all glyphs in Tauri (native menus). The GPUI app is native too; whether menus show glyphs is a product decision for the maintainers. List it.
 - **G-ICON-31** The same idea uses different glyphs in different places (for example HardDrive vs HardDrives vs Database for storage; Folder vs FolderOpen vs Folders; Gear vs GearSix). Replicate per call site.
-- **G-ICON-32** Inspector Section for video and audio metadata uses the Image glyph (spacedriveapp/spacedrive-interface:packages/interface/src/components/Inspector/variants/FileInspector.tsx:725, 769@5bb883a). Looks like a copy-paste slip; replicate as is, list it.
+- **G-ICON-32** Inspector Section for video and audio metadata uses the Image glyph (packages/interface/src/components/Inspector/variants/FileInspector.tsx:725, 769@723724b). Looks like a copy-paste slip; replicate as is, list it.
 - **G-ICON-33** Weight is set by consumers, not by a theme or context, so sizes drift (10, 12, 13, 14, 16, 18, 20, 22, 24, 28, 32, 48 px all occur).
-- **G-ICON-34** `spacedriveapp/spacedrive-interface:apps/tauri/src/components/DragDemo.tsx@5bb883a` is a dev route (`/drag-demo`) using Copy, Eye, Share, Trash. Do not port.
+- **G-ICON-34** `apps/tauri/src/components/DragDemo.tsx@723724b` is a dev route (`/drag-demo`) using Copy, Eye, Share, Trash. Do not port.
 
 ### States to compare in the React app
 
@@ -1305,17 +1305,17 @@ None. Glyphs are static. Some glyph choices depend on state from ops covered els
 
 | Glyph | Where | How it is drawn | Source |
 |---|---|---|---|
-| Selection check on media tiles | Media view, selected tile | Inline SVG, Heroicons-style path `M5 13l4 4L19 7`, stroke 3, 12 px white inside a 20 px `bg-accent` circle at top-left | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/MediaView/MediaViewItem.tsx:102-118@5bb883a |
-| Folder chevron in column rows | Column view, directories | Inline SVG, path `M9 5l7 7-7 7`, stroke 2, 12 px `text-ink-dull` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/ColumnView/ColumnItem.tsx:67-80@5bb883a |
-| Check mark in tag assignment mode | Tag assignment mode | Text `✓`, 12 px | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/TagAssignmentMode.tsx:148@5bb883a |
-| Return key hint | Tag selector "create" row | Text `↵` | spacedriveapp/spacedrive-interface:packages/interface/src/components/Tags/TagSelector.tsx:185@5bb883a |
-| Rename arrow | Batch rename preview | Text `→` in `text-ink-faint` | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/RenameModal.tsx:224@5bb883a |
-| Navigation hint | Quick Preview overlay | Text `←` and `→` | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/QuickPreviewOverlay.tsx:130-131@5bb883a |
-| Music note placeholder | Audio player without art | Text `♪`, 60 px (`text-6xl`) bold, `text-white/30` | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/AudioPlayer.tsx:202@5bb883a |
-| Keyboard symbols | Menus and tooltips | `⌘ ⌃ ⌥ ⇧ ↑ ↓ ← → ⌫ ⌦ ⏎ ⇥` from the keybind formatter on macOS | spacedriveapp/spacedrive-interface:packages/interface/src/util/keybinds/platform.ts:88-113@5bb883a |
-| Charts | Analyzer sunburst, size view, job speed graph | Inline `<svg>` drawings, not icons | spacedriveapp/spacedrive-interface:packages/interface/src/routes/analyzer/Sunburst.tsx:167@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/SizeView/SizeView.tsx:1082@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/SpeedGraph.tsx:119@5bb883a |
+| Selection check on media tiles | Media view, selected tile | Inline SVG, Heroicons-style path `M5 13l4 4L19 7`, stroke 3, 12 px white inside a 20 px `bg-accent` circle at top-left | packages/interface/src/routes/explorer/views/MediaView/MediaViewItem.tsx:102-118@723724b |
+| Folder chevron in column rows | Column view, directories | Inline SVG, path `M9 5l7 7-7 7`, stroke 2, 12 px `text-ink-dull` | packages/interface/src/routes/explorer/views/ColumnView/ColumnItem.tsx:67-80@723724b |
+| Check mark in tag assignment mode | Tag assignment mode | Text `✓`, 12 px | packages/interface/src/routes/explorer/TagAssignmentMode.tsx:148@723724b |
+| Return key hint | Tag selector "create" row | Text `↵` | packages/interface/src/components/Tags/TagSelector.tsx:185@723724b |
+| Rename arrow | Batch rename preview | Text `→` in `text-ink-faint` | packages/interface/src/components/modals/RenameModal.tsx:224@723724b |
+| Navigation hint | Quick Preview overlay | Text `←` and `→` | packages/interface/src/components/QuickPreview/QuickPreviewOverlay.tsx:130-131@723724b |
+| Music note placeholder | Audio player without art | Text `♪`, 60 px (`text-6xl`) bold, `text-white/30` | packages/interface/src/components/QuickPreview/AudioPlayer.tsx:202@723724b |
+| Keyboard symbols | Menus and tooltips | `⌘ ⌃ ⌥ ⇧ ↑ ↓ ← → ⌫ ⌦ ⏎ ⇥` from the keybind formatter on macOS | packages/interface/src/util/keybinds/platform.ts:88-113@723724b |
+| Charts | Analyzer sunburst, size view, job speed graph | Inline `<svg>` drawings, not icons | packages/interface/src/routes/analyzer/Sunburst.tsx:167@723724b; packages/interface/src/routes/explorer/views/SizeView/SizeView.tsx:1082@723724b; packages/interface/src/components/JobManager/components/SpeedGraph.tsx:119@723724b |
 
-No emoji characters are rendered in UI strings (the only emoji-range characters are `✓`/`✗` inside console log strings in spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/MeshViewer.tsx:262, 454@5bb883a). No other icon library is imported: no lucide, no `@radix-ui/react-icons`, no `react-icons`, no heroicons package (spacedriveapp/spacedrive-interface:packages/interface/package.json:24-41@5bb883a lists Phosphor and Radix primitives only).
+No emoji characters are rendered in UI strings (the only emoji-range characters are `✓`/`✗` inside console log strings in packages/interface/src/components/QuickPreview/MeshViewer.tsx:262, 454@723724b). No other icon library is imported: no lucide, no `@radix-ui/react-icons`, no `react-icons`, no heroicons package (packages/interface/package.json:24-41@723724b lists Phosphor and Radix primitives only).
 
 ### Behavior
 
@@ -1335,7 +1335,7 @@ None.
 
 ### Known gaps
 
-- **G-ICON-35** The two inline SVGs and the text check mark are not from Phosphor or `packages/assets`; the hard-coded `⌘` keybind labels in several menus show on Windows and Linux too (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/ViewModeMenu.tsx:33-68@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:198, 260@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:123@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/TabManager/TabBar.tsx:78@5bb883a). Keybinds are the behavior pages ([keyboard.md](keyboard.md) and the pages it links).
+- **G-ICON-35** The two inline SVGs and the text check mark are not from Phosphor or `packages/assets`; the hard-coded `⌘` keybind labels in several menus show on Windows and Linux too (packages/interface/src/routes/explorer/ViewModeMenu.tsx:33-68@723724b; packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:198, 260@723724b; packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:123@723724b; packages/interface/src/components/TabManager/TabBar.tsx:78@723724b). Keybinds are the behavior pages ([keyboard.md](keyboard.md) and the pages it links).
 
 ### States to compare in the React app
 
@@ -1346,14 +1346,14 @@ None.
 
 | Sound | Volume | When | Source |
 |---|---|---|---|
-| `copy` | 0.3 | a job whose type contains `copy`/`Copy` completes | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/hooks/useJobsDesktop.ts:40-42@5bb883a |
-| `jobDone` | 0.4 | any other job completes | spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/hooks/useJobsDesktop.ts:43-44@5bb883a |
-| `pairing` | 0.5 | pairing session reaches Completed; the modal closes 2 s later | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PairingModal.tsx:84-92@5bb883a |
-| `splat` | 0.05 | a Gaussian splat finishes loading in Quick Preview | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/ContentRenderer.tsx:121-127@5bb883a |
-| `splatTrigger` | 0.3 | the "Show 3D Splat" button (Phosphor Cube) is pressed | spacedriveapp/spacedrive-interface:packages/interface/src/components/QuickPreview/ContentRenderer.tsx:266-272@5bb883a |
-| `startup` | 0.5 | never; the call is commented out | spacedriveapp/spacedrive-interface:apps/tauri/src/App.tsx:92@5bb883a |
+| `copy` | 0.3 | a job whose type contains `copy`/`Copy` completes | packages/interface/src/components/JobManager/hooks/useJobsDesktop.ts:40-42@723724b |
+| `jobDone` | 0.4 | any other job completes | packages/interface/src/components/JobManager/hooks/useJobsDesktop.ts:43-44@723724b |
+| `pairing` | 0.5 | pairing session reaches Completed; the modal closes 2 s later | packages/interface/src/components/modals/PairingModal.tsx:84-92@723724b |
+| `splat` | 0.05 | a Gaussian splat finishes loading in Quick Preview | packages/interface/src/components/QuickPreview/ContentRenderer.tsx:121-127@723724b |
+| `splatTrigger` | 0.3 | the "Show 3D Splat" button (Phosphor Cube) is pressed | packages/interface/src/components/QuickPreview/ContentRenderer.tsx:266-272@723724b |
+| `startup` | 0.5 | never; the call is commented out | apps/tauri/src/App.tsx:92@723724b |
 
-Job sounds are throttled to one per 5 s (`SOUND_THROTTLE_MS = 5000`) and deduplicated per job id for 5 s (spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/hooks/useJobsDesktop.ts:14, 32-49@5bb883a). Playback prefers OGG Vorbis and falls back to MP3; failures only log a warning (spacedriveapp/spacedrive-interface:packages/assets/sounds/index.ts:18-41@5bb883a). `spacedriveapp/spacedrive-interface:packages/assets/lottie/loading-pulse.json@5bb883a` is not used.
+Job sounds are throttled to one per 5 s (`SOUND_THROTTLE_MS = 5000`) and deduplicated per job id for 5 s (packages/interface/src/components/JobManager/hooks/useJobsDesktop.ts:14, 32-49@723724b). Playback prefers OGG Vorbis and falls back to MP3; failures only log a warning (packages/assets/sounds/index.ts:18-41@723724b). `packages/assets/lottie/loading-pulse.json@723724b` is not used.
 
 
 ## 12. `apps/native/assets/icons` compared with the official sets (filenames only)
@@ -1403,7 +1403,7 @@ The folder also carries 3 bold, 69 fill and 70 regular files whose weight React 
 
 | Asset | License | Evidence |
 |---|---|---|
-| Spacedrive code and `packages/assets` (3D WebP art, images, sounds, videos, brand SVGs) | Apache-2.0, Copyright 2026 Spacedrive Technology Inc.; earlier releases AGPL-3.0 | LICENSE:1-3, 190; NOTICE:1-11; spacedriveapp/spacedrive-interface:packages/assets/package.json:4@5bb883a |
+| Spacedrive code and `packages/assets` (3D WebP art, images, sounds, videos, brand SVGs) | Apache-2.0, Copyright 2026 Spacedrive Technology Inc.; earlier releases AGPL-3.0 | LICENSE:1-3, 190; NOTICE:1-11; packages/assets/package.json:4@723724b |
 | Phosphor icons (`@phosphor-icons/react` 2.1.10) | MIT | `"license": "MIT"` in @phosphor-icons+react@2.1.10+dfc90389513bb65c:react/package.json; `apps/native/assets/icons/phosphor/LICENSE` exists |
-| `svgs/ext/Extras/*.svg`, `svgs/ext/Code/*.svg`, `spacedriveapp/spacedrive-interface:packages/assets/svgs/ext/icons.json@5bb883a` | Not stated in the repo. The helper calls them "bearded" icons (spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:85-114@5bb883a) and the JSON is a VS Code file icon theme. The upstream Bearded Icons project (github.com/BeardedBear/bearded-icons) is GPL-3.0. | Needs a product decision before GPUI ships them |
+| `svgs/ext/Extras/*.svg`, `svgs/ext/Code/*.svg`, `packages/assets/svgs/ext/icons.json@723724b` | Not stated in the repo. The helper calls them "bearded" icons (packages/assets/util/index.ts:85-114@723724b) and the JSON is a VS Code file icon theme. The upstream Bearded Icons project (github.com/BeardedBear/bearded-icons) is GPL-3.0. | Needs a product decision before GPUI ships them |
 | Brand logos in `svgs/brands` and provider logos inside the Drive-* art | Trademarks of their owners; unused brand SVGs | n/a |

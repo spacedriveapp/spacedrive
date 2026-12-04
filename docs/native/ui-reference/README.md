@@ -6,16 +6,13 @@ Read [apps/native/AGENTS.md](../../../apps/native/AGENTS.md) before you build an
 
 ## Where the React source lives
 
-The React client moved to [spacedriveapp/spacedrive-interface](https://github.com/spacedriveapp/spacedrive-interface) with its paths unchanged. Every React citation points at commit `5bb883a` there. That commit is the rewritten copy of this repository's `723724b`, the frozen split point: the trees of `packages/interface`, `packages/assets`, `packages/ts-client`, `packages/config`, `apps/web`, `apps/tauri`, `apps/mobile` and `docs/react` are identical in both.
-
-To read a cited file:
+The React client lives in this repository, in `packages/interface`, `packages/assets`, `packages/ts-client`, `packages/config`, `apps/web`, `apps/tauri` and `apps/mobile`. Every citation is pinned to commit `723724b`, so it stays valid when that code changes or moves. To read a cited file:
 
 ```sh
-git clone https://github.com/spacedriveapp/spacedrive-interface
-cd spacedrive-interface && git checkout 5bb883a
+git show 723724b:packages/interface/src/Shell.tsx
 ```
 
-Until the removal lands, `git show 723724b:<path>` in this repository gives the same bytes.
+A copy of the React client is also published as [spacedriveapp/spacedrive-interface](https://github.com/spacedriveapp/spacedrive-interface). Its commit `5bb883a` is the rewritten copy of `723724b`, and the trees of the folders above, plus `docs/react`, are identical in both, so every citation path resolves there too.
 
 The design tokens and primitives are npm packages, not repository code: `@spacedrive/tokens` 0.2.3 and `@spacedrive/primitives` 0.2.3. The primitives package ships only `dist/`. Its sources are embedded in `dist/index.js.map` as `sourcesContent`, and line numbers in primitives citations are lines of that embedded source.
 
@@ -23,15 +20,15 @@ The design tokens and primitives are npm packages, not repository code: `@spaced
 
 | Form | Means |
 |---|---|
-| `spacedriveapp/spacedrive-interface:packages/interface/src/Shell.tsx:43-97@5bb883a` | React client source, lines 43 to 97, at `5bb883a` |
-| `core/src/domain/file.rs:224-239@723724b` | This repository (daemon, server, docs), at `723724b` |
+| `packages/interface/src/Shell.tsx:43-97@723724b` | React client source, lines 43 to 97, at `723724b` |
+| `core/src/domain/file.rs:224-239@723724b` | Daemon, server and docs source, at the same commit |
 | `@spacedrive/tokens@0.2.3:src/css/theme.css:3` | A file inside the published npm package |
 | `@spacedrive/primitives@0.2.3:src/Dialog.tsx:324-337` | A primitives source, from the source map |
 | a bare `:63` after a citation | Another line in the file cited just before it |
 
-On GitHub, `spacedriveapp/spacedrive-interface:<path>:<a>-<b>@5bb883a` opens as `https://github.com/spacedriveapp/spacedrive-interface/blob/5bb883a/<path>#L<a>-L<b>`.
+On GitHub, `<path>:<a>-<b>@723724b` opens as `https://github.com/spacedriveapp/spacedrive/blob/723724b/<path>#L<a>-L<b>`.
 
-Every citation was checked by script against those commits: the file exists and every line number is inside it. The line ranges were written by reading the code, so treat a range as "the code that decides this", and read around it.
+Every citation was checked by script against that commit: the file exists and every line number is inside it. The line ranges were written by reading the code, so treat a range as "the code that decides this", and read around it.
 
 ## Pages
 
@@ -129,7 +126,7 @@ What differs from a desktop build:
 
 - This is the web build. Window chrome, traffic lights, native context menus, the startup and disconnected overlays, the pop-out windows and every Tauri-only control are not in these shots. The pages describe them from source.
 - Text renders in the container's Linux fonts, not SF Pro. Use the shots for layout, color, spacing and state, and the pages for type.
-- The device shows the cloud machine's hardware, and the one volume (`hosts`, ext4) is the container's.
+- The device and volume are fixtures, not the capture host: the devices row was set to "Demo CPU", 8 cores and 16 GB of memory, and the one volume (`demo`, ext4, 8 GB) is a disk image made for the demo. Its read and write speeds come from the daemon's own speed test on that image.
 - Relative dates are relative to the capture day, 2026-12-04, the demo library's reference date.
 - The Settings tab never applies the theme, so every Settings shot is dark. That is a known gap, not a capture error ([settings.md](settings.md)).
 

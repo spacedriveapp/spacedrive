@@ -19,7 +19,7 @@ This covers the Storage home, the Adapters screen (`/sources/adapters`) and a so
 
 ### Looks
 
-Storage home (spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/index.tsx@5bb883a):
+Storage home (packages/interface/src/routes/sources/index.tsx@723724b):
 - Top bar left: a `CircleButton` with ArrowLeft that calls `navigate(-1)`, then `h1` "Storage" in `text-ink text-xl font-bold` (lines 61-72).
 - Top bar right, in order (lines 76-109):
   - A `SearchBar` (primitives), 256 px wide (`w-64`), placeholder "Search sources...". Its value is fixed to "" and its handlers do nothing.
@@ -34,22 +34,22 @@ Storage home (spacedriveapp/spacedrive-interface:packages/interface/src/routes/s
     - an accent button "Add Source" with classes `bg-accent hover:bg-accent-deep mt-4 rounded-lg px-3.5 py-1.5 text-sm font-medium text-white`
   - Grid: `grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3`. Drive cards come first, then replica cards, then adapter source cards (lines 146-170).
 
-All three card types share one shell: a `button` with `border-app-line bg-app-box hover:border-app-line/80 hover:bg-app-hover group relative rounded-lg border p-4 text-left transition-all`. The header row is `mb-3 flex items-center gap-3` and the footer row is `text-ink-faint flex items-center justify-between text-xs` (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourceCard.tsx:33-60@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/DriveSourceCard.tsx:62-103@5bb883a).
+All three card types share one shell: a `button` with `border-app-line bg-app-box hover:border-app-line/80 hover:bg-app-hover group relative rounded-lg border p-4 text-left transition-all`. The header row is `mb-3 flex items-center gap-3` and the footer row is `text-ink-faint flex items-center justify-between text-xs` (packages/interface/src/components/Sources/SourceCard.tsx:33-60@723724b; packages/interface/src/components/Sources/DriveSourceCard.tsx:62-103@723724b).
 
 | Card | Icon tile | Title / subtitle | Badge | Footer left | Footer right | Source |
 |---|---|---|---|---|---|---|
-| DriveSourceCard (local filesystem) | 36 px `bg-app-selected/40 rounded-lg` with a HardDrive (20 px bold) in `text-ink-dull`, or `text-ink-faint` when not available | last path segment of `root` / "filesystem" | pill `bg-app-selected/40 text-ink-faint rounded-full px-2 py-0.5 text-[10px] font-medium`, showing "locked", "unmounted" or "offline" and/or "offline copy" or "catalog on the drive", comma-joined, with a 10 px Lock when locked | "{entry_count} items" or "indexing", plus " · {size}" | `lastSeenLabel(last_seen_secs)`: "just now" under 60 s, "{m}m ago", "{h}h ago", "{d}d ago" | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/DriveSourceCard.tsx:18-106@5bb883a |
-| ReplicaSourceCard (paired device's filesystem source) | same | `name` / `device_label` or "paired device" | availability pill (if any) plus a second pill "replica" | "{item_count} items" | "synced just now", "synced {m}m ago", "{h}h ago", "{d}d ago", or "never synced" | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/ReplicaSourceCard.tsx:20-106@5bb883a |
-| SourceCard (adapter source) | `SourceTypeIcon` md (32 px, `p-1.5`) using the adapter's SVG | `name` / `adapter_id` or `data_type` | `SourceStatusBadge`: a 6 px dot (`bg-accent animate-pulse` when syncing, `bg-red-400` on error, else `bg-ink-faint`) and the raw status text in `text-ink-faint text-[11px] font-medium` | "{n} item" or "{n} items" | "just now", "{m}m ago", "{h}h ago", "{d}d ago" under 30 days, else `toLocaleDateString()`, or "Never synced" | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourceCard.tsx:11-63@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourceStatusBadge.tsx:5-20@5bb883a |
+| DriveSourceCard (local filesystem) | 36 px `bg-app-selected/40 rounded-lg` with a HardDrive (20 px bold) in `text-ink-dull`, or `text-ink-faint` when not available | last path segment of `root` / "filesystem" | pill `bg-app-selected/40 text-ink-faint rounded-full px-2 py-0.5 text-[10px] font-medium`, showing "locked", "unmounted" or "offline" and/or "offline copy" or "catalog on the drive", comma-joined, with a 10 px Lock when locked | "{entry_count} items" or "indexing", plus " · {size}" | `lastSeenLabel(last_seen_secs)`: "just now" under 60 s, "{m}m ago", "{h}h ago", "{d}d ago" | packages/interface/src/components/Sources/DriveSourceCard.tsx:18-106@723724b |
+| ReplicaSourceCard (paired device's filesystem source) | same | `name` / `device_label` or "paired device" | availability pill (if any) plus a second pill "replica" | "{item_count} items" | "synced just now", "synced {m}m ago", "{h}h ago", "{d}d ago", or "never synced" | packages/interface/src/components/Sources/ReplicaSourceCard.tsx:20-106@723724b |
+| SourceCard (adapter source) | `SourceTypeIcon` md (32 px, `p-1.5`) using the adapter's SVG | `name` / `adapter_id` or `data_type` | `SourceStatusBadge`: a 6 px dot (`bg-accent animate-pulse` when syncing, `bg-red-400` on error, else `bg-ink-faint`) and the raw status text in `text-ink-faint text-[11px] font-medium` | "{n} item" or "{n} items" | "just now", "{m}m ago", "{h}h ago", "{d}d ago" under 30 days, else `toLocaleDateString()`, or "Never synced" | packages/interface/src/components/Sources/SourceCard.tsx:11-63@723724b; packages/interface/src/components/Sources/SourceStatusBadge.tsx:5-20@723724b |
 
-The card title is `text-ink truncate text-sm font-medium` and the subtitle is `text-ink-faint text-xs` (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/DriveSourceCard.tsx:77-80@5bb883a). The card tooltip is the availability sentence, then the root, then the name (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/DriveSourceCard.tsx:61@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/ReplicaSourceCard.tsx:52-56@5bb883a).
+The card title is `text-ink truncate text-sm font-medium` and the subtitle is `text-ink-faint text-xs` (packages/interface/src/components/Sources/DriveSourceCard.tsx:77-80@723724b). The card tooltip is the availability sentence, then the root, then the name (packages/interface/src/components/Sources/DriveSourceCard.tsx:61@723724b; packages/interface/src/components/Sources/ReplicaSourceCard.tsx:52-56@723724b).
 
-SourceTypeIcon (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourceTypeIcon.tsx@5bb883a):
+SourceTypeIcon (packages/interface/src/components/Sources/SourceTypeIcon.tsx@723724b):
 - Sizes: sm is `h-5 w-5 p-0.5`, md is `h-8 w-8 p-1.5` and lg is `h-10 w-10 p-2` (lines 7-11).
 - With an SVG, it injects the markup into a `rounded-lg` box that stretches the svg to full size (lines 28-34).
 - Without an SVG, it draws a `bg-accent/10 text-accent rounded-lg font-mono text-[10px] font-medium uppercase` tile with a short label (lines 37-44). The labels are: email "mail", file "doc", note "note", bookmark "link", history "time", markdown "md", session "term". Any other type shows its first 4 characters (lines 13-21).
 
-Adapters screen (spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx@5bb883a):
+Adapters screen (packages/interface/src/routes/sources/Adapters.tsx@723724b):
 - Top bar left: ArrowLeft `navigate(-1)`, then "Data Adapters" in `text-ink whitespace-nowrap text-xs font-medium` (lines 43-64).
 - Top bar right: an `ExpandableSearchButton` with placeholder "Search adapters...", then a `CircleButton` with FolderOpen titled "Install adapter from directory" that does nothing (lines 66-94). ExpandableSearchButton belongs to the explorer behavior area.
 - Body `p-6`. The states are:
@@ -74,10 +74,10 @@ Adapters screen (spacedriveapp/spacedrive-interface:packages/interface/src/route
   - The form's loading text is "Loading...". A config load error reads "Failed to load config: {e}" (lines 262-276).
   - Result view (lines 278-298): "Source added" and the text `"Source created. Sync is running in the background \u2014 check the job manager for progress."`, with an accent "Done" button that closes and goes to `/sources`.
 
-Source detail (spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx@5bb883a) for non-photo sources:
+Source detail (packages/interface/src/routes/sources/SourceDetail.tsx@723724b) for non-photo sources:
 - Top bar left: an ArrowLeft back button that goes to `/sources`, then `SourcePathBar` (lines 219-243).
   - SourcePathBar is a 32 px pill with `border-app-line/50 bg-app-overlay/80 rounded-full border px-3 backdrop-blur-xl`.
-  - It holds a 14 px Database icon, a "Sources" link in `text-sidebar-inkDull hover:text-sidebar-ink text-xs font-medium`, a 12 px CaretRight at 50% opacity, the source name in `text-sidebar-ink`, and "{n} items" in `text-ink-faint ml-1 text-[11px]` (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourcePathBar.tsx:15-38@5bb883a).
+  - It holds a 14 px Database icon, a "Sources" link in `text-sidebar-inkDull hover:text-sidebar-ink text-xs font-medium`, a 12 px CaretRight at 50% opacity, the source name in `text-sidebar-ink`, and "{n} items" in `text-ink-faint ml-1 text-[11px]` (packages/interface/src/components/Sources/SourcePathBar.tsx:15-38@723724b).
 - Top bar right (lines 244-293):
   - an ExpandableSearchButton with placeholder "Search items..."
   - a Sync `CircleButton` (ArrowsClockwise, title "Sync"), shown active while the mutation is pending or `status === "syncing"`
@@ -91,7 +91,7 @@ Source detail (spacedriveapp/spacedrive-interface:packages/interface/src/routes/
   - Update or sync failure: a red box with "Update failed: {e}" or "Sync failed: {e}".
 - List: a virtualized column with an estimated row height of 64 px and 20 rows of overscan (lines 132-144).
   - Each row is a `SourceDataRow`: `hover:bg-app-hover flex flex-col gap-0.5 rounded-lg px-3 py-2.5`.
-  - The title is `text-ink truncate text-sm`, the subtitle `text-ink-faint truncate text-xs`, and the preview `text-ink-faint/70 truncate text-xs` with whitespace collapsed (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourceDataRow.tsx:22-55@5bb883a). A date slot exists but SourceDetail never passes it.
+  - The title is `text-ink truncate text-sm`, the subtitle `text-ink-faint truncate text-xs`, and the preview `text-ink-faint/70 truncate text-xs` with whitespace collapsed (packages/interface/src/components/Sources/SourceDataRow.tsx:22-55@723724b). A date slot exists but SourceDetail never passes it.
 - List states (lines 347-399):
   - "Loading items..." while the first page loads
   - "No matching items" when a search matches nothing
@@ -103,78 +103,78 @@ Source detail (spacedriveapp/spacedrive-interface:packages/interface/src/routes/
   - Buttons: a bordered "Cancel", and "Delete" (or "Deleting...") in `bg-red-500 text-white hover:bg-red-500/80`.
 - Whole-page loading shows "Loading..." (lines 192-198). An error or missing source shows "Failed to load source: {error or 'Not found'}" in a red box (lines 200-211).
 
-Photo sources: when `source.data_type === "photo"`, the page renders `SourceMediaView` instead (spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:213-215@5bb883a). That enters explorer source mode and renders `<ExplorerView defaultViewMode="media" />` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceMediaView.tsx:10-21@5bb883a). The explorer agents own that view.
+Photo sources: when `source.data_type === "photo"`, the page renders `SourceMediaView` instead (packages/interface/src/routes/sources/SourceDetail.tsx:213-215@723724b). That enters explorer source mode and renders `<ExplorerView defaultViewMode="media" />` (packages/interface/src/routes/sources/SourceMediaView.tsx:10-21@723724b). The explorer agents own that view.
 
 ### Behavior
 
-- The Storage home merges three lists (spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/index.tsx:19-55@5bb883a):
+- The Storage home merges three lists (packages/interface/src/routes/sources/index.tsx:19-55@723724b):
   - Adapter sources: `sources.list` minus `data_type === "filesystem"`.
   - Replica sources: filesystem sources with a `device_id`.
   - Drive sources: `core.index_status.sources`, the volume index's registry.
   The total of all three decides the empty state. The empty state is gated on `sources` being loaded (line 128).
-- Clicking a drive card navigates to `/explorer?path={encodeURIComponent(JSON.stringify({Physical: {device_slug, path: root}}))}`, using the current device's slug (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/DriveSourceCard.tsx:50-56@5bb883a). A replica card uses its owner's slug from `devices.list` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/index.tsx:51-53, 159-163@5bb883a; ReplicaSourceCard.tsx). With no slug the click does nothing.
-- Clicking an adapter source card navigates to `/sources/{id}` (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourceCard.tsx:32@5bb883a).
-- Availability mapping (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceAvailability.ts:14-66@5bb883a):
+- Clicking a drive card navigates to `/explorer?path={encodeURIComponent(JSON.stringify({Physical: {device_slug, path: root}}))}`, using the current device's slug (packages/interface/src/components/Sources/DriveSourceCard.tsx:50-56@723724b). A replica card uses its owner's slug from `devices.list` (packages/interface/src/routes/sources/index.tsx:51-53, 159-163@723724b; ReplicaSourceCard.tsx). With no slug the click does nothing.
+- Clicking an adapter source card navigates to `/sources/{id}` (packages/interface/src/components/Sources/SourceCard.tsx:32@723724b).
+- Availability mapping (packages/interface/src/components/Sources/sourceAvailability.ts:14-66@723724b):
   - `volume_state` Locked gives locked, Unmounted gives unmounted, and Mounted gives available. Otherwise the source is available if `attached`, else offline.
   - Badges: "Locked", "Unmounted", "Offline", or none.
   - Sentences:
     - locked: "{Volume} is locked: its encryption key is not loaded. Files stay listed from the last index and cannot be opened until the key is loaded."
     - unmounted: "{Volume} is not mounted. Files stay listed from the last index and cannot be opened until it mounts."
     - offline: "The drive is not connected. Files stay listed from the last index."
-  - The default volume name is "Its volume". The cards pass no volume name, so they always say "Its volume". The detail page passes the name from `volumes.list` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:89-100@5bb883a), and only for filesystem sources.
-- "Add Source" (top bar or empty state) calls `createTab('Adapters', '/sources/adapters')`, which opens a new tab rather than navigating (spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/index.tsx:104-106, 136-138@5bb883a).
-- Adapters: the search filters by name, description and data type, case-insensitive (spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:29-38@5bb883a). Clicking a card opens the configure overlay.
-- Submit (spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:218-260@5bb883a):
+  - The default volume name is "Its volume". The cards pass no volume name, so they always say "Its volume". The detail page passes the name from `volumes.list` (packages/interface/src/routes/sources/SourceDetail.tsx:89-100@723724b), and only for filesystem sources.
+- "Add Source" (top bar or empty state) calls `createTab('Adapters', '/sources/adapters')`, which opens a new tab rather than navigating (packages/interface/src/routes/sources/index.tsx:104-106, 136-138@723724b).
+- Adapters: the search filters by name, description and data type, case-insensitive (packages/interface/src/routes/sources/Adapters.tsx:29-38@723724b). Clicking a card opens the configure overlay.
+- Submit (packages/interface/src/routes/sources/Adapters.tsx:218-260@723724b):
   1. Require a name ("Source name is required"). Then go through the fields: a required empty field gives "{field} is required" and empty optional fields are skipped.
   2. Convert `integer` with `parseInt`, `boolean` with `=== "true"`, and anything else as a string.
   3. Call `sources.create`, then `sources.sync` on the new id, then show the result.
   The submit button is disabled only while `sources.create` is pending.
-- Source detail paging (spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:61-190@5bb883a):
+- Source detail paging (packages/interface/src/routes/sources/SourceDetail.tsx:61-190@723724b):
   - The first page is `sources.list_items {limit: 100, offset: 0}`. Later pages load with the same query at the current offset when the last virtual row is within 10 rows of the end. Paging stops when a page returns fewer than 100 items.
   - Paging pauses while a search is active. The search is client-side over title, subtitle and preview, so it only filters loaded rows (lines 120-129).
   - Changing `sourceId` resets the list (lines 77-81).
-- The detail page sets the active tab title to the source name (spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:112-117@5bb883a).
+- The detail page sets the active tab title to the source name (packages/interface/src/routes/sources/SourceDetail.tsx:112-117@723724b).
 - Sync calls `sources.sync {source_id}`. Update calls `adapters.update {adapter_id}`, where the adapter must match `source.adapter_id` with `update_available` (lines 102-109, 263-289). Delete calls `sources.delete {source_id}` and navigates to `/sources` on success (lines 430-437).
 
 ### Source
 
 | What | File:line |
 |---|---|
-| Routes | spacedriveapp/spacedrive-interface:packages/interface/src/router.tsx:70-81@5bb883a |
-| Storage home | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/index.tsx:16-174@5bb883a |
-| Drive card | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/DriveSourceCard.tsx:18-106@5bb883a |
-| Replica card | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/ReplicaSourceCard.tsx:20-106@5bb883a |
-| Adapter source card | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourceCard.tsx:11-63@5bb883a |
-| Status badge | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourceStatusBadge.tsx:5-20@5bb883a |
-| Type icon | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourceTypeIcon.tsx:7-46@5bb883a |
-| Availability | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceAvailability.ts:12-66@5bb883a |
-| Adapter icon lookup | spacedriveapp/spacedrive-interface:packages/interface/src/hooks/useAdapterIcons.ts@5bb883a (`adapters.list`, `icon_svg` by id) |
-| Adapters screen | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:16-184@5bb883a |
-| Configure form | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:186-367@5bb883a |
-| Source detail | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:31-452@5bb883a |
-| More actions popover | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:454-504@5bb883a |
-| Path pill | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourcePathBar.tsx:9-39@5bb883a |
-| Item row | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourceDataRow.tsx:8-55@5bb883a |
-| Photo source | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceMediaView.tsx:10-21@5bb883a |
-| Sidebar icon per source (shell chrome / icons area) | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/sourceIcon.ts:36-73@5bb883a, used only by spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:59@5bb883a |
+| Routes | packages/interface/src/router.tsx:70-81@723724b |
+| Storage home | packages/interface/src/routes/sources/index.tsx:16-174@723724b |
+| Drive card | packages/interface/src/components/Sources/DriveSourceCard.tsx:18-106@723724b |
+| Replica card | packages/interface/src/components/Sources/ReplicaSourceCard.tsx:20-106@723724b |
+| Adapter source card | packages/interface/src/components/Sources/SourceCard.tsx:11-63@723724b |
+| Status badge | packages/interface/src/components/Sources/SourceStatusBadge.tsx:5-20@723724b |
+| Type icon | packages/interface/src/components/Sources/SourceTypeIcon.tsx:7-46@723724b |
+| Availability | packages/interface/src/components/Sources/sourceAvailability.ts:12-66@723724b |
+| Adapter icon lookup | packages/interface/src/hooks/useAdapterIcons.ts@723724b (`adapters.list`, `icon_svg` by id) |
+| Adapters screen | packages/interface/src/routes/sources/Adapters.tsx:16-184@723724b |
+| Configure form | packages/interface/src/routes/sources/Adapters.tsx:186-367@723724b |
+| Source detail | packages/interface/src/routes/sources/SourceDetail.tsx:31-452@723724b |
+| More actions popover | packages/interface/src/routes/sources/SourceDetail.tsx:454-504@723724b |
+| Path pill | packages/interface/src/components/Sources/SourcePathBar.tsx:9-39@723724b |
+| Item row | packages/interface/src/components/Sources/SourceDataRow.tsx:8-55@723724b |
+| Photo source | packages/interface/src/routes/sources/SourceMediaView.tsx:10-21@723724b |
+| Sidebar icon per source (shell chrome / icons area) | packages/interface/src/components/Sources/sourceIcon.ts:36-73@723724b, used only by packages/interface/src/components/Sidebar/index.tsx:59@723724b |
 
 ### Wire ops
 
 | Wire string | Input | Output fields used | Call site |
 |---|---|---|---|
-| `query:sources.list` (library) | `{data_type: null}` | `SourceInfo[]`: `id, name, data_type, adapter_id, item_count, last_synced, status, root, device_id, device_label, attached, volume_state` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/index.tsx:23-26@5bb883a |
-| `query:core.index_status` (core) | `{}` | `sources[]` (`IndexSourceInfo`: `id, root, attached, volume_state, last_seen_secs, entry_count, total_bytes, catalog`) | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/index.tsx:39-42@5bb883a |
-| `query:devices.list` (library) | `{include_offline: true, include_details: false, show_paired: true}`, normalized on `device` | `id, slug, is_current` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/index.tsx:44-48@5bb883a |
-| `query:adapters.list` (library) | `{}` | `AdapterInfo[]`: `id, name, description, version, author, data_type, icon_svg, update_available` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:20-23@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:83-86@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/hooks/useAdapterIcons.ts@5bb883a |
-| `query:adapters.config` (library) | `{adapter_id}` | `AdapterConfigField[]`: `key, name, description, field_type, required, secret, default` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:197-204@5bb883a |
-| `action:sources.create.input` | `{name, adapter_id, config}` | `id` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:206, 243-247@5bb883a |
-| `action:sources.sync.input` | `{source_id}` | `JobReceipt` (unused) | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:207, 250-252@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:102, 266-268@5bb883a |
-| `query:sources.get` (library) | `{source_id}` | `SourceInfo` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:52-59@5bb883a |
-| `query:sources.list_items` (library) | `{source_id, limit: 100, offset}` | `SourceItem[]`: `id, title, preview, subtitle` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:62-65, 147-157@5bb883a |
-| `query:volumes.list` (library) | `{filter: "All"}`, only for filesystem sources | `volumes[].{id, name}` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:89-92@5bb883a |
-| `action:adapters.update.input` | `{adapter_id}` | `adapter_id, old_version, new_version, schema_changed` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:104, 286@5bb883a |
-| `action:sources.delete.input` | `{source_id}` | none used | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:103, 430-437@5bb883a |
-| `query:sources.media_listing` (photo sources, via the explorer) | `{source_id, limit: 2000, offset: 0}` | files | spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useExplorerFiles.ts:274-284@5bb883a |
+| `query:sources.list` (library) | `{data_type: null}` | `SourceInfo[]`: `id, name, data_type, adapter_id, item_count, last_synced, status, root, device_id, device_label, attached, volume_state` | packages/interface/src/routes/sources/index.tsx:23-26@723724b |
+| `query:core.index_status` (core) | `{}` | `sources[]` (`IndexSourceInfo`: `id, root, attached, volume_state, last_seen_secs, entry_count, total_bytes, catalog`) | packages/interface/src/routes/sources/index.tsx:39-42@723724b |
+| `query:devices.list` (library) | `{include_offline: true, include_details: false, show_paired: true}`, normalized on `device` | `id, slug, is_current` | packages/interface/src/routes/sources/index.tsx:44-48@723724b |
+| `query:adapters.list` (library) | `{}` | `AdapterInfo[]`: `id, name, description, version, author, data_type, icon_svg, update_available` | packages/interface/src/routes/sources/Adapters.tsx:20-23@723724b; packages/interface/src/routes/sources/SourceDetail.tsx:83-86@723724b; packages/interface/src/hooks/useAdapterIcons.ts@723724b |
+| `query:adapters.config` (library) | `{adapter_id}` | `AdapterConfigField[]`: `key, name, description, field_type, required, secret, default` | packages/interface/src/routes/sources/Adapters.tsx:197-204@723724b |
+| `action:sources.create.input` | `{name, adapter_id, config}` | `id` | packages/interface/src/routes/sources/Adapters.tsx:206, 243-247@723724b |
+| `action:sources.sync.input` | `{source_id}` | `JobReceipt` (unused) | packages/interface/src/routes/sources/Adapters.tsx:207, 250-252@723724b; packages/interface/src/routes/sources/SourceDetail.tsx:102, 266-268@723724b |
+| `query:sources.get` (library) | `{source_id}` | `SourceInfo` | packages/interface/src/routes/sources/SourceDetail.tsx:52-59@723724b |
+| `query:sources.list_items` (library) | `{source_id, limit: 100, offset}` | `SourceItem[]`: `id, title, preview, subtitle` | packages/interface/src/routes/sources/SourceDetail.tsx:62-65, 147-157@723724b |
+| `query:volumes.list` (library) | `{filter: "All"}`, only for filesystem sources | `volumes[].{id, name}` | packages/interface/src/routes/sources/SourceDetail.tsx:89-92@723724b |
+| `action:adapters.update.input` | `{adapter_id}` | `adapter_id, old_version, new_version, schema_changed` | packages/interface/src/routes/sources/SourceDetail.tsx:104, 286@723724b |
+| `action:sources.delete.input` | `{source_id}` | none used | packages/interface/src/routes/sources/SourceDetail.tsx:103, 430-437@723724b |
+| `query:sources.media_listing` (photo sources, via the explorer) | `{source_id, limit: 2000, offset: 0}` | files | packages/interface/src/routes/explorer/hooks/useExplorerFiles.ts:274-284@723724b |
 
 ### Replicate
 
@@ -193,16 +193,16 @@ Photo sources: when `source.data_type === "photo"`, the page renders `SourceMedi
 
 | Gap | Source | Call |
 |---|---|---|
-| **G-STOR-1** The Storage search bar is inert (`value=""`, `onChange={() => {}}`). | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/index.tsx:78-84@5bb883a | replicate-as-is |
-| **G-STOR-2** "Install adapter from directory" does nothing (code TODO). | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:85-91@5bb883a | replicate-as-is |
-| **G-STOR-3** SourcePathBar's "Sources" link uses the dead `text-sidebar-inkDull`. The intended color is sidebar-ink-dull, but it renders at the inherited sidebar-ink. | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/SourcePathBar.tsx:23@5bb883a | A maintainer decides whether to use the intended or the rendered color. |
-| **G-STOR-4** Cards never pass a volume name, so tooltips say "Its volume is locked...". | spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/DriveSourceCard.tsx:61@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Sources/ReplicaSourceCard.tsx:52-56@5bb883a | replicate-as-is |
+| **G-STOR-1** The Storage search bar is inert (`value=""`, `onChange={() => {}}`). | packages/interface/src/routes/sources/index.tsx:78-84@723724b | replicate-as-is |
+| **G-STOR-2** "Install adapter from directory" does nothing (code TODO). | packages/interface/src/routes/sources/Adapters.tsx:85-91@723724b | replicate-as-is |
+| **G-STOR-3** SourcePathBar's "Sources" link uses the dead `text-sidebar-inkDull`. The intended color is sidebar-ink-dull, but it renders at the inherited sidebar-ink. | packages/interface/src/components/Sources/SourcePathBar.tsx:23@723724b | A maintainer decides whether to use the intended or the rendered color. |
+| **G-STOR-4** Cards never pass a volume name, so tooltips say "Its volume is locked...". | packages/interface/src/components/Sources/DriveSourceCard.tsx:61@723724b; packages/interface/src/components/Sources/ReplicaSourceCard.tsx:52-56@723724b | replicate-as-is |
 | **G-STOR-5** DriveSourceCard and ReplicaSourceCard are near duplicates with different time wording ("5m ago" vs "synced 5m ago"). | both files | replicate-as-is |
-| **G-STOR-6** The detail search filters only loaded rows and pauses paging. | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/SourceDetail.tsx:120-129, 180@5bb883a | known gap |
-| **G-STOR-7** The ConfigureForm result check `result.startsWith("Sync failed")` can never be true, because errors go to `error`, not `result`. | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:254-259, 279@5bb883a | replicate-as-is (no error result view) |
-| **G-STOR-8** `adaptersRaw as any[]` drops the generated type. | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:24@5bb883a | Use `AdapterInfo` in GPUI. |
-| **G-STOR-9** A sync or create failure after `sources.create` succeeds leaves the dialog open with an error, though the source exists. | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:243-259@5bb883a | known gap |
-| **G-STOR-10** The page title is "Storage", the sidebar label is "Storage", and the add tab is titled "Adapters" while the screen says "Data Adapters". | spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/index.tsx:69-71@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/sources/Adapters.tsx:60-62@5bb883a | replicate-as-is |
+| **G-STOR-6** The detail search filters only loaded rows and pauses paging. | packages/interface/src/routes/sources/SourceDetail.tsx:120-129, 180@723724b | known gap |
+| **G-STOR-7** The ConfigureForm result check `result.startsWith("Sync failed")` can never be true, because errors go to `error`, not `result`. | packages/interface/src/routes/sources/Adapters.tsx:254-259, 279@723724b | replicate-as-is (no error result view) |
+| **G-STOR-8** `adaptersRaw as any[]` drops the generated type. | packages/interface/src/routes/sources/Adapters.tsx:24@723724b | Use `AdapterInfo` in GPUI. |
+| **G-STOR-9** A sync or create failure after `sources.create` succeeds leaves the dialog open with an error, though the source exists. | packages/interface/src/routes/sources/Adapters.tsx:243-259@723724b | known gap |
+| **G-STOR-10** The page title is "Storage", the sidebar label is "Storage", and the add tab is titled "Adapters" while the screen says "Data Adapters". | packages/interface/src/routes/sources/index.tsx:69-71@723724b; packages/interface/src/routes/sources/Adapters.tsx:60-62@723724b | replicate-as-is |
 
 ### States to compare in the React app
 

@@ -28,7 +28,7 @@ Looks
 - Panel (the form): `my-8 min-w-[300px] max-w-[400px] rounded-xl border border-app-line bg-app-box text-ink shadow-app-shade` (@spacedrive/primitives@0.2.3:src/Dialog.tsx:346-350). Most dialogs override the width with `formClassName` to a fixed 480, 520 or 600 px (see each dialog).
 - Header (unless hidden): `flex items-center gap-2.5 border-b border-app-line bg-app-input/60 p-3 font-bold`, optional 20 px icon then the title (@spacedrive/primitives@0.2.3:src/Dialog.tsx:352-357).
 - Body: `flex-1 overflow-auto p-5` (20 px). Optional description `mb-2 text-sm text-ink-dull` (@spacedrive/primitives@0.2.3:src/Dialog.tsx:358-366).
-- Footer: `flex items-center justify-end space-x-2 border-t border-app-line bg-app-input/60 p-3`. A spinner shows while submitting; then optional side content; then buttons in this order: Close (gray sm, label `closeLabel` or "Close"), optional Cancel, then the CTA (accent sm; `ctaDanger` uses variant `colored`) (@spacedrive/primitives@0.2.3:src/Dialog.tsx:367-402). Buttons are `size="sm"`: `px-2 py-0.5 text-sm font-medium`, default rounding `rounded-xl` (12 px) (spacedriveapp/spacedrive-interface:apps/mobile/src/components/primitive/Button.tsx:31-86@5bb883a in the same map).
+- Footer: `flex items-center justify-end space-x-2 border-t border-app-line bg-app-input/60 p-3`. A spinner shows while submitting; then optional side content; then buttons in this order: Close (gray sm, label `closeLabel` or "Close"), optional Cancel, then the CTA (accent sm; `ctaDanger` uses variant `colored`) (@spacedrive/primitives@0.2.3:src/Dialog.tsx:367-402). Buttons are `size="sm"`: `px-2 py-0.5 text-sm font-medium`, default rounding `rounded-xl` (12 px) (apps/mobile/src/components/primitive/Button.tsx:31-86@723724b in the same map).
 - Open and close animation: react-spring, opacity 0 to 1 and translateY 20 px to 0, config mass 0.4, tension 200, friction 10; exit reverses (@spacedrive/primitives@0.2.3:src/Dialog.tsx:216-225).
 
 Behavior
@@ -37,7 +37,7 @@ Behavior
 - Escape and clicking outside close it (Radix default) unless `ignoreClickOutside` (@spacedrive/primitives@0.2.3:src/Dialog.tsx:334-336). Close and Cancel buttons close it.
 - The CTA is disabled while submitting, when `submitDisabled`, or when the react-hook-form state is invalid (@spacedrive/primitives@0.2.3:src/Dialog.tsx:255-270).
 
-Shared preflight pattern (spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/FileOperationModal.README.md:1-19, 165-176@5bb883a). Every file-operation dialog does the same thing:
+Shared preflight pattern (packages/interface/src/components/modals/FileOperationModal.README.md:1-19, 165-176@723724b). Every file-operation dialog does the same thing:
 
 1. Build the exact action input from its controls.
 2. Run `validate:<op>` and `preview:<op>` on every change (react-query keyed by input).
@@ -45,9 +45,9 @@ Shared preflight pattern (spacedriveapp/spacedrive-interface:packages/interface/
 4. Disable the CTA when validation has an error finding, while validation loads, while dispatching, and (for some) when the plan changes nothing.
 5. On confirm, dispatch `action:<op>.input` with the same input; on success toast and close; on `RefusedError` show the findings joined with "; " in a red box.
 6. Enter submits when allowed and focus is not in an input (window keydown).
-7. "Browse the result" (outline sm button, Phosphor Eye 16 px) closes the dialog and enters the explorer's plan preview mode with the plan; [file-operations.md](file-operations.md) and [file-items.md](file-items.md) cover that mode (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/usePlanPreview.ts@5bb883a).
+7. "Browse the result" (outline sm button, Phosphor Eye 16 px) closes the dialog and enters the explorer's plan preview mode with the plan; [file-operations.md](file-operations.md) and [file-items.md](file-items.md) cover that mode (packages/interface/src/routes/explorer/hooks/usePlanPreview.ts@723724b).
 
-PreflightPanel (spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PreflightPanel.tsx@5bb883a)
+PreflightPanel (packages/interface/src/components/modals/PreflightPanel.tsx@723724b)
 
 - Findings (lines 61-116): each finding is a row `rounded-md border px-2.5 py-2 gap-2` with a 16 px filled icon. Error: XCircle, `bg-red-500/10 border-red-500/20 text-red-500`. Warning: Warning, amber-500 equivalents. Info: Info, `bg-app-box border-app-line text-ink-dull`. Message `text-xs text-ink`, below it `code · file name` `text-[10px] text-ink-faint`.
 - Facts line `text-xs text-ink-faint` (dimmed to 60% while revalidating): "runs on X · via Y · N files, S estimated · S free after" or "S short on the destination" (lines 71-92).
@@ -60,7 +60,7 @@ PreflightPanel (spacedriveapp/spacedrive-interface:packages/interface/src/compon
 
 ### 4.1 File Operation (copy and move)
 
-Opened by drag and drop, paste, and context menus (spacedriveapp/spacedrive-interface:packages/interface/src/components/DndProvider.tsx:60@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:47@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:90@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:14@5bb883a). Source: spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/FileOperationModal.tsx@5bb883a.
+Opened by drag and drop, paste, and context menus (packages/interface/src/components/DndProvider.tsx:60@723724b; packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:47@723724b; packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:90@723724b; packages/interface/src/routes/explorer/hooks/useEmptySpaceContextMenu.ts:14@723724b). Source: packages/interface/src/components/modals/FileOperationModal.tsx@723724b.
 
 - Title "File Operation", icon Phosphor Files 20 px bold, width 480 px (lines 217-227).
 - Source and destination row (lines 231-293): left a source thumb (80 px; a FileStack for 2 or 3 sources, fetched with `files.by_path`) with "Source" and the name or "N items"; a 24 px accent ArrowRight; right the destination thumb or a filled accent FolderOpen 80 px with "To" and the folder name.
@@ -74,7 +74,7 @@ Opened by drag and drop, paste, and context menus (spacedriveapp/spacedrive-inte
 
 ### 4.2 Merge folders
 
-Opened from the File Operation merge button, drag and drop, and the context menu (spacedriveapp/spacedrive-interface:packages/interface/src/components/DndProvider.tsx:61@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:91@5bb883a). Source: spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/MergeFoldersModal.tsx@5bb883a.
+Opened from the File Operation merge button, drag and drop, and the context menu (packages/interface/src/components/DndProvider.tsx:61@723724b; packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:91@723724b). Source: packages/interface/src/components/modals/MergeFoldersModal.tsx@723724b.
 
 - Title "Merge folders", icon FolderSimplePlus, width 520 (lines 128-139).
 - Header row: "Merge" over the source names, an accent ArrowRight 20 px, "Into" with a filled FolderOpen 16 px and the destination name (lines 141-158).
@@ -84,9 +84,9 @@ Opened from the File Operation merge button, drag and drop, and the context menu
 
 ### 4.3 Delete / Trash
 
-Opened by `explorer.delete` (macOS Cmd+Backspace, others Delete; opens set to Trash) and `explorer.permanentDelete` (macOS Cmd+Alt+Backspace, others Shift+Delete; opens with the permanent switch on) (spacedriveapp/spacedrive-interface:packages/interface/src/util/keybinds/registry.ts:73-91@5bb883a), and the context menu (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:48, 191-211@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:92@5bb883a), and by Redundancy > Duplicates (spacedriveapp/spacedrive-interface:packages/interface/src/routes/redundancy/duplicates.tsx:31@5bb883a). Source: spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/DeleteModal.tsx@5bb883a.
+Opened by `explorer.delete` (macOS Cmd+Backspace, others Delete; opens set to Trash) and `explorer.permanentDelete` (macOS Cmd+Alt+Backspace, others Shift+Delete; opens with the permanent switch on) (packages/interface/src/util/keybinds/registry.ts:73-91@723724b), and the context menu (packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:48, 191-211@723724b; packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:92@723724b), and by Redundancy > Duplicates (packages/interface/src/routes/redundancy/duplicates.tsx:31@723724b). Source: packages/interface/src/components/modals/DeleteModal.tsx@723724b.
 
-- Title given by the caller, for example "Trash 'name'", "Delete 'name'", "Trash N items" (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:194-198@5bb883a). Icon Trash, or Stack for duplicate and comparison targets. Width 520 (lines 147-160).
+- Title given by the caller, for example "Trash 'name'", "Delete 'name'", "Trash N items" (packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:194-198@723724b). Icon Trash, or Stack for duplicate and comparison targets. Width 520 (lines 147-160).
 - Description by target (lines 48-70): paths "Removes {name}." or "Removes N items."; duplicates "Of each content held more than once under {scope or 'the library'}, the first copy stays and the others go." or "The chosen copy stays; every other copy of its content under X goes."; comparison "Removes from A the files whose bytes B already holds, wherever they sit in it."
 - Switch row "Delete permanently" with hint "Off, the items go to the trash." ("copies" for duplicates). Default off unless opened with `permanent` (lines 75, 164-172).
 - CTA (danger): "Trash N items (S)" or "Delete N items (S)" ("copy/copies" for duplicates), or "Trash"/"Delete" before the plan (lines 138-145). Disabled when nothing would go; then "Nothing to remove." or "Nothing to remove: no surplus copies." (lines 90, 182-186).
@@ -94,7 +94,7 @@ Opened by `explorer.delete` (macOS Cmd+Backspace, others Delete; opens set to Tr
 
 ### 4.4 Batch rename
 
-Opened by Enter or the context menu with several files selected (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:49@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:93@5bb883a). Source: spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/RenameModal.tsx@5bb883a.
+Opened by Enter or the context menu with several files selected (packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:49@723724b; packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:93@723724b). Source: packages/interface/src/components/modals/RenameModal.tsx@723724b.
 
 - Title "Rename N items", icon TextAa, width 600 (lines 162-174).
 - Rule list: each row `rounded-md bg-app-box px-2 py-1.5 gap-2` with the rule name (80 px, `text-xs font-medium`), its fields, and three 14 px icon buttons: ArrowUp "Apply earlier" (disabled first), ArrowDown "Apply later" (disabled last), X "Remove the rule" (hover red) (lines 271-324).
@@ -114,7 +114,7 @@ Opened by Enter or the context menu with several files selected (spacedriveapp/s
 
 ### 4.5 Organize and Flatten
 
-Opened from a folder's context menu (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:94-95@5bb883a). Source: spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/RearrangeModal.tsx@5bb883a.
+Opened from a folder's context menu (packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:94-95@723724b). Source: packages/interface/src/components/modals/RearrangeModal.tsx@723724b.
 
 Organize (lines 53-178): title "Organize {folder}", icon TreeStructure, width 520. "Subfolders named by" with selects: Date / Kind / Extension (default Date); for Date also a field select modified / created / captured (default modified) and a granularity select whose options read "2024", "2024-05", "2024-05-06" (default 2024-05). Captured adds the note "The capture time from photos and videos, or the modification time where none is known." Switch "Include files in subfolders" (default off). CTA "Move N files"; empty "Nothing moves with this rule."; toast "Organizing {folder}".
 
@@ -124,7 +124,7 @@ Shared helpers: `useSubmitOnEnter` ignores Enter in INPUT, SELECT and TEXTAREA (
 
 ### 4.6 Compress and Extract
 
-Opened from the context menu (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:96-97@5bb883a). Source: spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/ArchiveModal.tsx@5bb883a.
+Opened from the context menu (packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:96-97@723724b). Source: packages/interface/src/components/modals/ArchiveModal.tsx@723724b.
 
 Compress (lines 53-158): title "Compress {name}" or "Compress N items", icon FileZip, width 520. Name input (placeholder "Archive name", default the single source's name without extension, or "Archive") and a format select ".zip" / ".tar.zst" (default zip). Note "Written in {folder} under a temporary name until complete." Switch "Move the originals to the trash" with hint "Once the archive is complete. Validation says which are the last copy of their content." CTA "Compress". Toast "Writing {archive name}".
 
@@ -132,7 +132,7 @@ Extract (lines 187-309): title "Extract {archive}", icon FileArchive, width 520.
 
 ### 4.7 Attributes
 
-Opened from the context menu (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:98@5bb883a). Source: spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/AttributesModal.tsx@5bb883a.
+Opened from the context menu (packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:98@723724b). Source: packages/interface/src/components/modals/AttributesModal.tsx@723724b.
 
 - Title "Attributes of {name}" or "Attributes of N items", icon SlidersHorizontal, width 480 (lines 90-105).
 - "Each field left empty stays as it is." Rows (`rounded-md bg-app-box px-3 py-2`): "Permission mode" with hint "Octal, such as 644 or 755." and an 80 px input (placeholder 644, accepts 3 or 4 octal digits); "Modified" with a `datetime-local` input 208 px wide; "Hidden" with a select "as it is" / "hidden" / "visible" (lines 107-140).
@@ -140,7 +140,7 @@ Opened from the context menu (spacedriveapp/spacedrive-interface:packages/interf
 
 ### 4.8 Undo
 
-Opened from the job list Undo button, Cmd/Ctrl+Z in the explorer (most recent undoable job; "Nothing to undo" toast otherwise), the Activity feed, Space History, and the Trash view (spacedriveapp/spacedrive-interface:packages/interface/src/components/JobManager/components/UndoButton.tsx:16@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:218-231@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/trash/index.tsx:19@5bb883a). Source: spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/UndoModal.tsx@5bb883a.
+Opened from the job list Undo button, Cmd/Ctrl+Z in the explorer (most recent undoable job; "Nothing to undo" toast otherwise), the Activity feed, Space History, and the Trash view (packages/interface/src/components/JobManager/components/UndoButton.tsx:16@723724b; packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:218-231@723724b; packages/interface/src/routes/trash/index.tsx:19@723724b). Source: packages/interface/src/components/modals/UndoModal.tsx@723724b.
 
 - Title "Undo {label}", icon ArrowCounterClockwise, width 520 (lines 118-130).
 - Text "Reverses what the job did, newest effect first. A file that changed since is left as it is." (lines 132-135).
@@ -149,18 +149,18 @@ Opened from the job list Undo button, Cmd/Ctrl+Z in the explorer (most recent un
 
 ### 4.9 Give to an agent
 
-Opened from a folder's context menu, the Spaces sidebar section, and space dialogs (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:99@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpacesSection.tsx:22@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/Spaces/SpaceDialogs.tsx:161@5bb883a). Source: spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/GiveToAgentModal.tsx@5bb883a.
+Opened from a folder's context menu, the Spaces sidebar section, and space dialogs (packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:99@723724b; packages/interface/src/components/Spaces/SpacesSection.tsx:22@723724b; packages/interface/src/components/Spaces/SpaceDialogs.tsx:161@723724b). Source: packages/interface/src/components/modals/GiveToAgentModal.tsx@723724b.
 
 - Title "Give {name} to an agent", icon Robot, width 600 (lines 124-136).
 - Before minting (lines 146-203): two access tiles in a 2-column grid (`rounded-md border px-3 py-2`, selected `border-accent bg-accent/10`): "Read only" ("List, read, grep and search.") and "Read and write" ("Also write, move and delete. Every change can be undone." plus the protected-paths sentence from `grants.setup`, for example "Cannot touch .git, .env files, or patterns set on a space that holds this folder."). Default read and write. Then an input "Agent name (optional)" (max 255) and a lifetime select: 5 minutes, 15 minutes, 30 minutes, 1 hour, 2 hours (default), 4 hours, 8 hours, 12 hours (lines 34-57, 85-87). Note "The agent can reach {path} and nothing outside it. Access ends on its own after the lifetime, or when you revoke it."
 - CTA "Create access"; after minting it reads "Done" and closes (lines 107-122, 130).
-- After minting (SetupPanel, lines 220-331): warning strip "Read and write access until {time}. Copy the setup now: the token is shown once." Then underline tabs (`border-b-2`, active `border-accent text-ink`): Claude Code, Codex, .mcp.json, stdio, Mount, and Skill (when provided). Default tab Claude Code. Each shows a hint, a code block (`bg-app-darkBox` (dead class, see top), `max-h-56`, mono 11 px, copy button with Check feedback for 1.5 s), optional shell line with its hint, and a warning. Snippet texts are built in spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/agentSetup.ts:52-165@5bb883a (token env `SPACEDRIVE_GRANT_TOKEN`, mount token file `~/.sd-token`).
+- After minting (SetupPanel, lines 220-331): warning strip "Read and write access until {time}. Copy the setup now: the token is shown once." Then underline tabs (`border-b-2`, active `border-accent text-ink`): Claude Code, Codex, .mcp.json, stdio, Mount, and Skill (when provided). Default tab Claude Code. Each shows a hint, a code block (`bg-app-darkBox` (dead class, see top), `max-h-56`, mono 11 px, copy button with Check feedback for 1.5 s), optional shell line with its hint, and a warning. Snippet texts are built in packages/interface/src/components/modals/agentSetup.ts:52-165@723724b (token env `SPACEDRIVE_GRANT_TOKEN`, mount token file `~/.sd-token`).
 - Endpoint off strip: "The agent endpoint is off, so an agent cannot connect yet. It listens on this computer only." with an accent "Turn on" button that calls `config.app.update {agent_mcp_enabled: true}`; then "The agent endpoint starts the next time Spacedrive starts. It listens on this computer only." (lines 361-393).
 - Active access list (lines 410-514): heading "ACTIVE ACCESS" `text-[11px] uppercase tracking-wide text-ink-faint`; bordered rows with label (or "Unnamed agent") plus "read and write"/"read only", then "This folder" or the subtree, "ends {time}", "last used {time}" or "not used yet". Buttons "+1 h", "+4 h" (disabled when 12 h remain) and "Revoke". Toasts "Access extended", "Access revoked". This folder's grants sort first. Time format: time only today, else "Mon D, time" (lines 516-524).
 
 ### 4.10 Create library
 
-Opened from the library switcher (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:126@5bb883a). Source: spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/CreateLibraryModal.tsx@5bb883a.
+Opened from the library switcher (packages/interface/src/components/Sidebar/LibrarySwitcher.tsx:126@723724b). Source: packages/interface/src/components/modals/CreateLibraryModal.tsx@723724b.
 
 - Form step: title "Create New Library", icon Books (fill), description "A library is a container for your files, tags, and organization", fields "Library Name" (placeholder "My Library", autofocus, required: "Library name is required") and "Location (optional)" (placeholder "Default location", a gray folder button on desktop that opens "Choose library location"), hint "Leave empty to use the default location". CTA "Create Library", Close button (lines 296-358).
 - Creating step: "Creating Library", 48 px spinning accent CircleNotch, "Creating your library..." and "This may take a moment"; no buttons (lines 207-232).
@@ -170,7 +170,7 @@ Opened from the library switcher (spacedriveapp/spacedrive-interface:packages/in
 
 ### 4.11 Device pairing
 
-A custom modal, not the shared Dialog. Opened from the library switcher "Pair device" (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/index.tsx:382, 672-675@5bb883a). Source: spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PairingModal.tsx@5bb883a.
+A custom modal, not the shared Dialog. Opened from the library switcher "Pair device" (packages/interface/src/components/Sidebar/index.tsx:382, 672-675@723724b). Source: packages/interface/src/components/modals/PairingModal.tsx@723724b.
 
 - Backdrop `bg-black/50 backdrop-blur-sm`, panel `max-w-xl` (576 px) `bg-app-box border-app-line rounded-xl shadow-2xl`, scale 0.95 to 1 over 0.2 s (lines 99-118).
 - Header `px-6 py-4 border-b`: DeviceMobile 24 px accent, "Device Pairing" `text-lg font-semibold`, "Connect another device to share files" `text-xs text-ink-dull`, close X (lines 120-134).
@@ -182,7 +182,7 @@ A custom modal, not the shared Dialog. Opened from the library switcher "Pair de
 
 ### 4.12 Client consent
 
-Opened automatically by `ClientConsentWatcher` (mounted in the Shell, spacedriveapp/spacedrive-interface:packages/interface/src/Shell.tsx:129, 171@5bb883a) when a `ClientConsentRequested` event arrives for the current library, at most once per prompt (spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/ClientConsentModal.tsx:39-64@5bb883a).
+Opened automatically by `ClientConsentWatcher` (mounted in the Shell, packages/interface/src/Shell.tsx:129, 171@723724b) when a `ClientConsentRequested` event arrives for the current library, at most once per prompt (packages/interface/src/components/modals/ClientConsentModal.tsx:39-64@723724b).
 
 - Title "{client} wants access", icon ShieldCheck, width 520, close label "Decide later", no CTA (lines 104-113).
 - Text "The registered client **{name}** asked to use these folders. Approve or deny each one. You will be asked again for anything not approved here." (lines 115-122).
@@ -191,7 +191,7 @@ Opened automatically by `ClientConsentWatcher` (mounted in the Shell, spacedrive
 
 ### 4.13 Unused dialogs
 
-- SyncSetupModal ("Setup Library Sync", uses `core.status`, `network.devices.list`, `network.sync_setup.discover`, `network.sync_setup`) has no caller (spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/SyncSetupModal.tsx:45-79, 210@5bb883a). Do not port.
+- SyncSetupModal ("Setup Library Sync", uses `core.status`, `network.devices.list`, `network.sync_setup.discover`, `network.sync_setup`) has no caller (packages/interface/src/components/modals/SyncSetupModal.tsx:45-79, 210@723724b). Do not port.
 
 ### Wire ops (dialogs)
 
@@ -210,9 +210,9 @@ Opened automatically by `ClientConsentWatcher` (mounted in the Shell, spacedrive
 | Give to agent | `query:grants.setup` (core), `query:grants.list`, `action:grants.create.input`, `action:grants.extend.input`, `action:grants.revoke.input`, `action:config.app.update.input` (core) | `{}`; `{include_inactive:false}`; `{path, caps, ttl_seconds, label}`; `{id, ttl_seconds}`; `{id}`; `{agent_mcp_enabled:true}` | setup `endpoint_enabled, mcp_url, mount_url, loopback_only, mount_writes, protected{names, patterns}, skill`; grants `id, label, caps, subtree, expires_at, last_used_at`; mint `grant, token` |
 | Create library | `action:libraries.create.input` (core); event `LibraryCreated` via `client.subscribe` | `{name, path}` | `library_id` |
 | Pairing | `action:network.pair.generate.input`, `action:network.pair.join.input`, `action:network.pair.cancel.input`, `query:network.pair.status` (all core) | `{}`; `{code, node_id}`; `{session_id}`; `null` | `code, session_id, expires_at, qr_json, node_id`; `device_name`; `sessions[0].state, id` |
-| Client consent | `query:clients.prompts.get`, `action:clients.prompts.decide.input`; events `ClientRegistered`, `ClientConsentRequested`, `ClientRevoked` via `subscribeFiltered({event_types})` (spacedriveapp/spacedrive-interface:packages/interface/src/hooks/useClientEvents.ts:6-10@5bb883a) | `{prompt_id}`; `{prompt_id, roots:[{path, verdict}]}` | `Prompt {client_name, roots[] {path, mode, cloud, verdict}, state}` |
+| Client consent | `query:clients.prompts.get`, `action:clients.prompts.decide.input`; events `ClientRegistered`, `ClientConsentRequested`, `ClientRevoked` via `subscribeFiltered({event_types})` (packages/interface/src/hooks/useClientEvents.ts:6-10@723724b) | `{prompt_id}`; `{prompt_id, roots:[{path, verdict}]}` | `Prompt {client_name, roots[] {path, mode, cloud, verdict}, state}` |
 
-Validation and preview strings come from `WIRE_METHODS` (spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts:9804, 9807-9819@5bb883a) through `useLibraryValidate` and `useLibraryPreview` (spacedriveapp/spacedrive-interface:packages/ts-client/src/hooks/usePreflight.ts:41-66@5bb883a).
+Validation and preview strings come from `WIRE_METHODS` (packages/ts-client/src/generated/types.ts:9804, 9807-9819@723724b) through `useLibraryValidate` and `useLibraryPreview` (packages/ts-client/src/hooks/usePreflight.ts:41-66@723724b).
 
 ### Replicate (dialogs)
 
@@ -231,14 +231,14 @@ Validation and preview strings come from `WIRE_METHODS` (spacedriveapp/spacedriv
 | Gap | Where | GPUI |
 |---|---|---|
 | **G-DLG-1** The single danger CTA uses the `colored` variant, which has no background class; the red fill class is only applied in the two-button branch. The Delete CTA may render as white text with no fill. Needs a screenshot. | @spacedrive/primitives@0.2.3:src/Dialog.tsx:262-278 vs 280-289 (primitives source) | Confirm by screenshot; known gap. |
-| **G-DLG-2** Create library sets `dialog.state.open = false` directly instead of calling `dialogManager.setState`, so the dialog likely never closes after success and stays on "Initializing...". | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/CreateLibraryModal.tsx:129, 181@5bb883a | Known gap; needs a screenshot. |
-| **G-DLG-3** Rename "Add a rule" select is fixed to value `replace`, so it displays "Replace text" instead of the placeholder, and picking "Replace text" again does not fire a change (Radix Select does not report the current value), so a second Replace rule cannot be added. | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/RenameModal.tsx:190-204@5bb883a | Known gap. |
-| **G-DLG-4** File Operation shows `⌘1/⌘2/⌘3` on every platform though Ctrl works off macOS; names shown without extension. | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/FileOperationModal.tsx:175-189, 244, 304-319@5bb883a | Known gap; GPUI should show the platform modifier (maintainer decision). |
-| **G-DLG-5** File Operation Enter submits even while validation loads; Organize, Flatten, Archive, Extract Enter ignores `validation.isLoading`. | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/FileOperationModal.tsx:166-169@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/RearrangeModal.tsx:104, 240@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/ArchiveModal.tsx:102, 234@5bb883a | Known gap. |
-| **G-DLG-6** File Operation calls `useLibraryQuery` inside `.map` (hook count follows the source count). | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/FileOperationModal.tsx:97-99@5bb883a | Implementation detail; ignore. |
-| **G-DLG-7** Give to agent code blocks use `bg-app-darkBox`, a class with no CSS, so they have no background. Failure box uses `bg-status-error/10` (works). | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/GiveToAgentModal.tsx:346@5bb883a | See the dead-class note at the top. |
-| **G-DLG-8** SyncSetupModal is unreachable. Pairing modal uses `any` props and its own frame. | SyncSetupModal.tsx; spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PairingModal.tsx:214, 427@5bb883a | Do not port SyncSetup. |
-| **G-DLG-9** Pairing copy buttons give no feedback; QR is drawn by a canvas library. | spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PairingModal.tsx:78-82, 551-567@5bb883a | Replicate copy, add nothing. |
+| **G-DLG-2** Create library sets `dialog.state.open = false` directly instead of calling `dialogManager.setState`, so the dialog likely never closes after success and stays on "Initializing...". | packages/interface/src/components/modals/CreateLibraryModal.tsx:129, 181@723724b | Known gap; needs a screenshot. |
+| **G-DLG-3** Rename "Add a rule" select is fixed to value `replace`, so it displays "Replace text" instead of the placeholder, and picking "Replace text" again does not fire a change (Radix Select does not report the current value), so a second Replace rule cannot be added. | packages/interface/src/components/modals/RenameModal.tsx:190-204@723724b | Known gap. |
+| **G-DLG-4** File Operation shows `⌘1/⌘2/⌘3` on every platform though Ctrl works off macOS; names shown without extension. | packages/interface/src/components/modals/FileOperationModal.tsx:175-189, 244, 304-319@723724b | Known gap; GPUI should show the platform modifier (maintainer decision). |
+| **G-DLG-5** File Operation Enter submits even while validation loads; Organize, Flatten, Archive, Extract Enter ignores `validation.isLoading`. | packages/interface/src/components/modals/FileOperationModal.tsx:166-169@723724b; packages/interface/src/components/modals/RearrangeModal.tsx:104, 240@723724b; packages/interface/src/components/modals/ArchiveModal.tsx:102, 234@723724b | Known gap. |
+| **G-DLG-6** File Operation calls `useLibraryQuery` inside `.map` (hook count follows the source count). | packages/interface/src/components/modals/FileOperationModal.tsx:97-99@723724b | Implementation detail; ignore. |
+| **G-DLG-7** Give to agent code blocks use `bg-app-darkBox`, a class with no CSS, so they have no background. Failure box uses `bg-status-error/10` (works). | packages/interface/src/components/modals/GiveToAgentModal.tsx:346@723724b | See the dead-class note at the top. |
+| **G-DLG-8** SyncSetupModal is unreachable. Pairing modal uses `any` props and its own frame. | SyncSetupModal.tsx; packages/interface/src/components/modals/PairingModal.tsx:214, 427@723724b | Do not port SyncSetup. |
+| **G-DLG-9** Pairing copy buttons give no feedback; QR is drawn by a canvas library. | packages/interface/src/components/modals/PairingModal.tsx:78-82, 551-567@723724b | Replicate copy, add nothing. |
 
 ### States to compare in the React app (dialogs)
 

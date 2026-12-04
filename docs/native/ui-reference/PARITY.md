@@ -5,7 +5,7 @@ Part of the [React UI reference](README.md). One row per surface. Tick a row in 
 A row is done when:
 
 - every `R-` item on its page matches React, checked against the page's screenshots and the cited source,
-- the pull request shows a GPUI preview next to each React screenshot of that page, dark and light,
+- the pull request shows a GPUI preview next to each React screenshot of that page, dark and light, at that screenshot's viewport (1280 by 800, or 860 by 800 for the narrow top bar shots),
 - the page's known gaps are reproduced, or each difference names its `G-` id in the pull request.
 
 Write the pull request number after the tick, for example `[x] ... (#1234)`. The Knowledge view and the finder comparison have no row: the first is a development prototype, the second is a reference.

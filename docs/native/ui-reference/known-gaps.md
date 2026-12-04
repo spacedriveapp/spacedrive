@@ -6,6 +6,7 @@ Part of the [React UI reference](README.md). The React client has defects and mi
 
 - GPUI parity work reproduces what React renders and does today, gaps included. A gap entry that says "do not replicate" is the exception, and the entry says why.
 - A fix for a gap is its own pull request. It names the gap id, says what changes for the user, and updates the gap entry on its page.
+- Many gap entries say what GPUI "should" do. That is the recommended fix for the later pull request, not an instruction for parity work. Parity work copies React unless the entry says "do not replicate".
 - Nothing here is fixed silently. If a parity pull request has to differ from React, its body says where and why, with the gap id.
 - Light-theme problems and missing settings are known. They are listed so they can be improved on purpose, after parity.
 
@@ -34,15 +35,15 @@ Part of the [React UI reference](README.md). The React client has defects and mi
 
 ## Open decisions
 
-These need a maintainer before GPUI does anything other than copy React. Until then, copy React.
+These need a maintainer before GPUI does anything other than copy React. Until then, copy React, except for decision 1, which blocks the badge art itself.
 
-1. Extension badge SVGs (`packages/assets/svgs/ext`, mapped by `icons.json`) look like the Bearded Icons theme, which is GPL-3.0 upstream, and the repository has no attribution for them. Settle the license before GPUI ships them ([icons.md](icons.md), section 13).
+1. Extension badge SVGs (`packages/assets/svgs/ext`, mapped by `icons.json`) look like the Bearded Icons theme, which is GPL-3.0 upstream, and the repository has no attribution for them. Settle the license before GPUI ships them ([icons.md](icons.md), section 13). Until it is settled, R-ITEM-6 and R-ICON-6 to R-ICON-8 are blocked: GPUI draws the kind icon with no badge, the way React draws a file whose extension has no badge, and draws no other art in its place.
 2. `@spacedrive/tokens` and `@spacedrive/primitives` declare no license in `package.json` and ship no LICENSE file; their READMEs say MIT (G-VIS-26).
 3. Dead color classes: keep the rendered result, or render the intended tokens (G-VIS-1). Copy the rendered result until decided.
 4. Light-theme icons: keep the dark art, or use the official `_Light` variants that already exist (G-ITEM-1).
 5. Rename on blur: cancel as React does, or commit as Finder does (G-ITEM-9).
 6. Views menu shortcuts: remove the wrong hints, or bind view keys (G-EXP-12).
 7. Folder view memory: reset to grid, or keep the tab's view as Finder does (G-EXP-4).
-8. Context menus on desktop: Tauri uses native menus without glyphs; the web build shows Phosphor glyphs. Pick one for GPUI ([icons.md](icons.md), [context-menus.md](context-menus.md)).
+8. Context menus on desktop: Tauri uses native menus without glyphs; the web build shows Phosphor glyphs. Pick one for GPUI ([icons.md](icons.md), [context-menus.md](context-menus.md)). Until then the desktop target is the native menu of R-MENU-1, as in the Tauri build; R-MENU-2 describes the web build's menu and applies only if GPUI draws menus itself.
 9. The Quick Look menu item does nothing (G-MENU-1).
 10. Knowledge view: a development prototype with fake data. Not a product surface; do not build it unless asked ([explorer-knowledge.md](explorer-knowledge.md)).

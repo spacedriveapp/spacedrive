@@ -36,6 +36,16 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+GPUI parity reference (Capy FAN-16778, December 4). `docs/native/ui-reference`
+documents every React surface at `723724b`, with dark and light screenshots of
+the web build on the demo library, pinned source citations, wire ops, a
+replicate list and a known-gaps list per page. `PARITY.md` is the rollout
+register for the GPUI client: one row per page, ticked by the pull request that
+reaches parity. `apps/native/AGENTS.md` holds the rules: copy React, gaps
+included, use only official icons, and fix a gap in its own pull request. The
+extension badge art stays out until its license is settled (open decision 1 in
+`known-gaps.md`).
+
 Demo library snapshot (Capy FAN-16713, December 4). `scripts/demo-corpus`
 builds a home folder from pinned public-domain and CC0 files, and
 `.github/workflows/demo-library.yml` runs a real daemon over it and publishes the

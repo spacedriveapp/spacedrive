@@ -17,9 +17,9 @@ Captured from the React web build against the demo library at 1280 by 800, 1x. S
 
 ### Looks
 
-- Top bar: the left slot has `h1` "Home" in `text-ink text-xl font-bold` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/OverviewTopBar.tsx:28-32@5bb883a). The right slot has a `CircleButton` with a Plus icon and the label "Add Storage", forced to an accent fill with `!bg-accent hover:!bg-accent-deep !text-white` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/OverviewTopBar.tsx:34-46@5bb883a). The component ignores the `libraryName` prop on purpose: "Home owns the first storage action; library scope lives in the sidebar" (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/OverviewTopBar.tsx:11-12@5bb883a).
-- Body: a column `flex flex-col h-full overflow-hidden`, then a scroller `flex-1 overflow-auto p-3 space-y-4` that holds HeroStats and then DevicePanel (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/index.tsx:46-72@5bb883a).
-- HeroStats (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx@5bb883a):
+- Top bar: the left slot has `h1` "Home" in `text-ink text-xl font-bold` (packages/interface/src/routes/overview/OverviewTopBar.tsx:28-32@723724b). The right slot has a `CircleButton` with a Plus icon and the label "Add Storage", forced to an accent fill with `!bg-accent hover:!bg-accent-deep !text-white` (packages/interface/src/routes/overview/OverviewTopBar.tsx:34-46@723724b). The component ignores the `libraryName` prop on purpose: "Home owns the first storage action; library scope lives in the sidebar" (packages/interface/src/routes/overview/OverviewTopBar.tsx:11-12@723724b).
+- Body: a column `flex flex-col h-full overflow-hidden`, then a scroller `flex-1 overflow-auto p-3 space-y-4` that holds HeroStats and then DevicePanel (packages/interface/src/routes/overview/index.tsx:46-72@723724b).
+- HeroStats (packages/interface/src/routes/overview/HeroStats.tsx@723724b):
   - A `px-8 py-8` block holding one horizontal row `flex gap-8 overflow-x-auto` with no scrollbar (`scrollbar-hide`, `scrollbarWidth: none`) (lines 87, 103-108).
   - Each StatCard is `min-w-[280px] flex-shrink-0` and holds a `flex gap-3` row. On the left is a 40 px icon image at 80% opacity. On the right are the value in `text-ink mb-1 text-3xl font-bold`, the label in `text-ink-dull mb-1 text-xs` and the subtitle in `text-ink-faint text-xs` (lines 290-320).
   - Units after a byte value are `text-ink-faint text-xl` (for example lines 120-125).
@@ -29,17 +29,17 @@ Seven cards, in order:
 
 | # | Icon (webp) | Value | Label | Subtitle | Source |
 |---|---|---|---|---|---|
-| 1 | Devices | `total_capacity` as "{value} {unit}" | "Total Storage" | accent "{used} {unit}" plus " used" (unit `text-accent/70 text-[10px]`) | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:109-140@5bb883a |
-| 2 | Indexed | `total_files.toLocaleString()` | "Files Indexed" | "{n} unique files", or "content hashing pending" when `unique_content_count` is 0 | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:142-157@5bb883a |
-| 3 | Mobile | `device_count` | "Connected Devices" | "registered in library" | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:159-171@5bb883a |
-| 4 | Database | `database_size` | "Library Size" | "database on disk" | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:173-197@5bb883a |
-| 5 | Storage | `sidecar_size` | "Sidecar Storage" | "{sidecar_count} files generated" | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:199-219@5bb883a |
-| 6 | Database | `source_count` | "Sources" | "kept in this library" | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:221-234@5bb883a |
-| 7 | Tags | `tag_count` | "Tags" | "organization labels" | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:236-249@5bb883a |
+| 1 | Devices | `total_capacity` as "{value} {unit}" | "Total Storage" | accent "{used} {unit}" plus " used" (unit `text-accent/70 text-[10px]`) | packages/interface/src/routes/overview/HeroStats.tsx:109-140@723724b |
+| 2 | Indexed | `total_files.toLocaleString()` | "Files Indexed" | "{n} unique files", or "content hashing pending" when `unique_content_count` is 0 | packages/interface/src/routes/overview/HeroStats.tsx:142-157@723724b |
+| 3 | Mobile | `device_count` | "Connected Devices" | "registered in library" | packages/interface/src/routes/overview/HeroStats.tsx:159-171@723724b |
+| 4 | Database | `database_size` | "Library Size" | "database on disk" | packages/interface/src/routes/overview/HeroStats.tsx:173-197@723724b |
+| 5 | Storage | `sidecar_size` | "Sidecar Storage" | "{sidecar_count} files generated" | packages/interface/src/routes/overview/HeroStats.tsx:199-219@723724b |
+| 6 | Database | `source_count` | "Sources" | "kept in this library" | packages/interface/src/routes/overview/HeroStats.tsx:221-234@723724b |
+| 7 | Tags | `tag_count` | "Tags" | "organization labels" | packages/interface/src/routes/overview/HeroStats.tsx:236-249@723724b |
 
-Used storage is `total_capacity - available_capacity` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/index.tsx:52-55@5bb883a). The `progress`, `color` and `badge` props are passed but never drawn: `progress: _progress` and `color: _color` are unused, and no card passes `badge` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:280-296@5bb883a).
+Used storage is `total_capacity - available_capacity` (packages/interface/src/routes/overview/index.tsx:52-55@723724b). The `progress`, `color` and `badge` props are passed but never drawn: `progress: _progress` and `color: _color` are unused, and no card passes `badge` (packages/interface/src/routes/overview/HeroStats.tsx:280-296@723724b).
 
-- DevicePanel (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx@5bb883a):
+- DevicePanel (packages/interface/src/routes/overview/DevicePanel.tsx@723724b):
   - A masonry of device cards, 3 columns by default, 2 at a window width of 1600 px or less, and 1 at 1000 px or less (lines 203-215). The breakpoints are window widths, not container widths (`window.innerWidth <= breakpoint` in react-masonry-css 1.0.16). The gutter is `-ml-4` on the row and `pl-4` on each column.
   - Device card: `bg-app-darkBox border-app-line mb-4 overflow-hidden rounded-xl border` (line 367). `bg-app-darkBox` is a dead class, so the body has no fill and shows the app background through it.
   - The card header is `bg-app-box border-b px-6 py-4` (line 369).
@@ -57,16 +57,16 @@ Used storage is `total_capacity - available_capacity` (spacedriveapp/spacedrive-
 | RelayProxy | "Relay" | "Connected via relay proxy" | `bg-yellow-500` dot |
 | offline | "Offline" | "Device is currently offline" | WifiSlash 12 px |
 
-The state is `current ? 'Current' : online ? method : 'Offline'`, and a missing `connection_method` defaults to LocalNetwork (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:267-301, 390-394@5bb883a).
+The state is `current ? 'Current' : online ? method : 'Offline'`, and a missing `connection_method` defaults to LocalNetwork (packages/interface/src/routes/overview/DevicePanel.tsx:267-301, 390-394@723724b).
 
   - Card body: if the device has running or paused jobs, a strip `border-app-line bg-app/50 space-y-2 border-b px-3 py-3` lists JobCards with pause, resume and cancel (lines 455-468). The JobCard look belongs to the jobs/activity area. After that comes `space-y-3 px-3 py-3` with the device's VolumeBars, then any SourceRows (lines 471-497).
   - Empty volume list with no source rows: a 32 px HardDrive at 20% opacity and "No volumes" in `text-xs text-ink-faint` (lines 486-492).
   - No devices at all: a box with a 48 px HardDrive at 20% opacity, "No devices detected" and "Pair a device to get started" (lines 235-245).
   - SourceRow is for a filesystem source whose volume the card does not list. It is `bg-app-box border-app-line/50 rounded-lg border` and 64 px tall. It shows the HDD icon (40 px, 80% opacity) and the name in `text-sm font-semibold`. The badges are a gray "Replica" or "Source" (replica when `device_id` is set) and an accent "{n} files". On the right are the total size in `text-sm font-medium` and "synced {toLocaleTimeString}" in `text-[10px] text-ink-dull` (lines 505-546).
-- VolumeBar (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx@5bb883a):
+- VolumeBar (packages/interface/src/routes/overview/VolumeBar.tsx@723724b):
   - A `motion.div` that fades in from y 10 with a delay of `index * 0.05` s. It uses `bg-app-box border-app-line/50 rounded-lg border` (lines 201-207).
   - The top row is 64 px tall with `gap-3 px-3` (line 209).
-    - Icon: 40 px at 80% opacity, from `getVolumeIcon`. The name decides first: containing "S3" gives Drive-AmazonS3, "Google" gives Drive-GoogleDrive, and "Dropbox" gives Drive-Dropbox. Then the type decides: Cloud gives Drive, Network gives Server, Virtual gives Database, and anything else gives HDD (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:55-72@5bb883a; spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx:192, 211-215@5bb883a).
+    - Icon: 40 px at 80% opacity, from `getVolumeIcon`. The name decides first: containing "S3" gives Drive-AmazonS3, "Google" gives Drive-GoogleDrive, and "Dropbox" gives Drive-Dropbox. Then the type decides: Cloud gives Drive, Network gives Server, Virtual gives Database, and anything else gives HDD (packages/interface/src/routes/overview/DevicePanel.tsx:55-72@723724b; packages/interface/src/routes/overview/VolumeBar.tsx:192, 211-215@723724b).
     - Name: `display_name || name` in `text-ink truncate text-sm font-semibold`. An EyeSlash (14 px bold, `text-ink-faint/50`) appears when the volume is not tracked (lines 219-230).
     - Badge row: 18 px tall, `text-[10px]`, each badge `bg-app-box border-app-line rounded border px-1.5 py-0.5`. The badges are the file system, the disk type, the volume type, and then either "locked" with a 10 px Lock (title "The encryption key is not loaded") or "unmounted" in `text-ink-faint`. Values equal to "unknown" are hidden (lines 168-172, 233-263).
     - File-count badge: during indexing it reads "{n} files ({rate}/s)" in `bg-accent/20 border-accent/30 text-accent font-medium`. Otherwise it reads "{n} files" in `bg-accent/10 border-accent/20 text-accent`. The count is `volume.total_files`, or the sum of the sources' `item_count` when that sum is above 0 (lines 47-52, 264-280).
@@ -79,13 +79,13 @@ The state is `current ? 'Current' : online ? method : 'Offline'`, and a missing 
 
 ### Behavior
 
-- Loading: until `libraries.info` answers, the top bar renders with "Loading..." passed as the library name. That prop is ignored, so the bar looks the same. The body shows a centered "Loading library statistics..." in `text-ink-dull` inside `p-6` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/index.tsx:25-38@5bb883a). There is no error state, so a failed query stays on the loading text.
-- DevicePanel blocks only on `devices.list`. While that loads it shows a box with "Devices" and "Loading devices..." (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:132-143@5bb883a). Volumes and sources fill in later.
-- Volumes with `is_user_visible === false` are dropped. Volumes are grouped by `device_id` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:148-164@5bb883a).
-- Each filesystem source is placed by its owner. The owner is `source.device_id`, or the current device for a local source. When the source's `volume_uuid` belongs to a volume listed under that owner, it joins that VolumeBar's count. Otherwise it gets a SourceRow on the owner's card. Adapter sources do not appear on Home (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:166-188@5bb883a).
-- Jobs: local jobs come from `useJobsContext()`. Remote jobs from `jobs.remote.all_devices` are mapped into `JobListItem` shape and merged, then grouped by `device_id` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:98-130, 190-201@5bb883a). Only `running` and `paused` jobs show (lines 361-364).
-- VolumeBar returns nothing when `total_capacity` is 0 or missing (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx:144-146@5bb883a).
-- Duplicate share formula (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx:158-166@5bb883a):
+- Loading: until `libraries.info` answers, the top bar renders with "Loading..." passed as the library name. That prop is ignored, so the bar looks the same. The body shows a centered "Loading library statistics..." in `text-ink-dull` inside `p-6` (packages/interface/src/routes/overview/index.tsx:25-38@723724b). There is no error state, so a failed query stays on the loading text.
+- DevicePanel blocks only on `devices.list`. While that loads it shows a box with "Devices" and "Loading devices..." (packages/interface/src/routes/overview/DevicePanel.tsx:132-143@723724b). Volumes and sources fill in later.
+- Volumes with `is_user_visible === false` are dropped. Volumes are grouped by `device_id` (packages/interface/src/routes/overview/DevicePanel.tsx:148-164@723724b).
+- Each filesystem source is placed by its owner. The owner is `source.device_id`, or the current device for a local source. When the source's `volume_uuid` belongs to a volume listed under that owner, it joins that VolumeBar's count. Otherwise it gets a SourceRow on the owner's card. Adapter sources do not appear on Home (packages/interface/src/routes/overview/DevicePanel.tsx:166-188@723724b).
+- Jobs: local jobs come from `useJobsContext()`. Remote jobs from `jobs.remote.all_devices` are mapped into `JobListItem` shape and merged, then grouped by `device_id` (packages/interface/src/routes/overview/DevicePanel.tsx:98-130, 190-201@723724b). Only `running` and `paused` jobs show (lines 361-364).
+- VolumeBar returns nothing when `total_capacity` is 0 or missing (packages/interface/src/routes/overview/VolumeBar.tsx:144-146@723724b).
+- Duplicate share formula (packages/interface/src/routes/overview/VolumeBar.tsx:158-166@723724b):
 
 ```
 duplicateFraction = unique_bytes != null && indexed_bytes > 0
@@ -94,38 +94,38 @@ duplicateBytes = floor(used * duplicateFraction); uniqueBytes = used - duplicate
 uniquePercent = uniqueBytes / total * 100; duplicatePercent = duplicateBytes / total * 100
 ```
 
-- Live indexing progress: each VolumeBar subscribes to `JobProgress`, `JobCompleted`, `JobFailed` and `JobCancelled` events. It keeps only those whose `job_id` matches `useVolumeIndexingStore.getJobId(volume.fingerprint)`. From `generic_progress` it reads `completion.completed`, `completion.bytes_completed`, `percentage` and `performance.rate`. A terminal event clears the overlay (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx:55-142@5bb883a).
-- Right-click on a local VolumeBar, or its DotsThree button, opens the volume context menu from `useVolumeContextMenu`. The items are "Add to Library", "Untrack Volume", "Re-index Volume", "Speed Test" and "Eject" (spacedriveapp/spacedrive-interface:packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:45-108@5bb883a; the shell chrome agent owns it). Remote volumes get no menu (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx:206, 317@5bb883a).
-- "Add Storage" opens the Add to Library dialog. On success it navigates to `/explorer?path={encodeURIComponent(JSON.stringify(sdPath))}` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/OverviewTopBar.tsx:16-24@5bb883a). The dialog belongs to the explorer behavior area (spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx@5bb883a).
-- HeroStats arrows scroll by `(280 + 32) * 4 = 1248` px with smooth behavior. The arrows' visibility is recomputed on scroll and window resize (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:60-84@5bb883a).
+- Live indexing progress: each VolumeBar subscribes to `JobProgress`, `JobCompleted`, `JobFailed` and `JobCancelled` events. It keeps only those whose `job_id` matches `useVolumeIndexingStore.getJobId(volume.fingerprint)`. From `generic_progress` it reads `completion.completed`, `completion.bytes_completed`, `percentage` and `performance.rate`. A terminal event clears the overlay (packages/interface/src/routes/overview/VolumeBar.tsx:55-142@723724b).
+- Right-click on a local VolumeBar, or its DotsThree button, opens the volume context menu from `useVolumeContextMenu`. The items are "Add to Library", "Untrack Volume", "Re-index Volume", "Speed Test" and "Eject" (packages/interface/src/components/Sidebar/hooks/useVolumeContextMenu.ts:45-108@723724b; the shell chrome agent owns it). Remote volumes get no menu (packages/interface/src/routes/overview/VolumeBar.tsx:206, 317@723724b).
+- "Add Storage" opens the Add to Library dialog. On success it navigates to `/explorer?path={encodeURIComponent(JSON.stringify(sdPath))}` (packages/interface/src/routes/overview/OverviewTopBar.tsx:16-24@723724b). The dialog belongs to the explorer behavior area (packages/interface/src/routes/explorer/components/AddToLibraryModal.tsx@723724b).
+- HeroStats arrows scroll by `(280 + 32) * 4 = 1248` px with smooth behavior. The arrows' visibility is recomputed on scroll and window resize (packages/interface/src/routes/overview/HeroStats.tsx:60-84@723724b).
 
 ### Source
 
 | What | File:line |
 |---|---|
-| Route | spacedriveapp/spacedrive-interface:packages/interface/src/router.tsx:30-33@5bb883a |
-| Page, loading, stats mapping | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/index.tsx:13-77@5bb883a |
-| Top bar | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/OverviewTopBar.tsx:12-50@5bb883a |
-| Hero row and StatCard | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:36-322@5bb883a |
-| Device masonry, grouping | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:74-249@5bb883a |
-| ConnectionBadge | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:266-320@5bb883a |
-| DeviceCard | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:331-501@5bb883a |
-| SourceRow | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:505-547@5bb883a |
-| VolumeBar | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx:38-404@5bb883a |
-| Unused files | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/ContentBreakdown.tsx@5bb883a (commented out at spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/index.tsx:71@5bb883a), spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DeviceJobActivity.tsx@5bb883a and spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/mockData.ts@5bb883a (no importers) |
+| Route | packages/interface/src/router.tsx:30-33@723724b |
+| Page, loading, stats mapping | packages/interface/src/routes/overview/index.tsx:13-77@723724b |
+| Top bar | packages/interface/src/routes/overview/OverviewTopBar.tsx:12-50@723724b |
+| Hero row and StatCard | packages/interface/src/routes/overview/HeroStats.tsx:36-322@723724b |
+| Device masonry, grouping | packages/interface/src/routes/overview/DevicePanel.tsx:74-249@723724b |
+| ConnectionBadge | packages/interface/src/routes/overview/DevicePanel.tsx:266-320@723724b |
+| DeviceCard | packages/interface/src/routes/overview/DevicePanel.tsx:331-501@723724b |
+| SourceRow | packages/interface/src/routes/overview/DevicePanel.tsx:505-547@723724b |
+| VolumeBar | packages/interface/src/routes/overview/VolumeBar.tsx:38-404@723724b |
+| Unused files | packages/interface/src/routes/overview/ContentBreakdown.tsx@723724b (commented out at packages/interface/src/routes/overview/index.tsx:71@723724b), packages/interface/src/routes/overview/DeviceJobActivity.tsx@723724b and packages/interface/src/routes/overview/mockData.ts@723724b (no importers) |
 
 ### Wire ops
 
 | Wire string | Input | Output fields used | Call site |
 |---|---|---|---|
-| `query:libraries.info` (library) | `null`, normalized on `library` | `name`; `statistics.{total_capacity, available_capacity, total_files, source_count, tag_count, device_count, unique_content_count, database_size, sidecar_count, sidecar_size}` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/index.tsx:19-23@5bb883a |
-| `query:volumes.list` (library) | `{filter: "All"}`, normalized on `volume` | `volumes[].{id, device_id, is_user_visible, total_capacity, available_space, unique_bytes, indexed_bytes, total_files, fingerprint, name, display_name, is_tracked, file_system, disk_type, volume_type, locked, is_mounted, last_seen_at, read_speed_mbps, write_speed_mbps}` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:76-83@5bb883a |
-| `query:devices.list` (library) | `{include_offline: true, include_details: false, show_paired: true}`, normalized on `device` | `id, name, is_current, is_online, connection_method, form_factor, manufacturer, cpu_model, cpu_cores_physical, cpu_cores_logical, memory_total_bytes` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:86-96@5bb883a |
-| `query:jobs.remote.all_devices` (core) | `{}` | `jobs_by_device{[device]: [{job_id, job_type, device_id, status, progress}]}` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:103-106@5bb883a |
-| `query:sources.list` (library) | `{data_type: null}` | `id, name, data_type, device_id, volume_uuid, item_count, total_bytes, last_synced` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:109-112@5bb883a |
-| Events `JobProgress`, `JobCompleted`, `JobFailed`, `JobCancelled` | `subscribeFiltered({event_types, resource_type: undefined, path_scope: undefined, library_id: undefined})` | `job_id`, `generic_progress` | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/VolumeBar.tsx:117-136@5bb883a |
+| `query:libraries.info` (library) | `null`, normalized on `library` | `name`; `statistics.{total_capacity, available_capacity, total_files, source_count, tag_count, device_count, unique_content_count, database_size, sidecar_count, sidecar_size}` | packages/interface/src/routes/overview/index.tsx:19-23@723724b |
+| `query:volumes.list` (library) | `{filter: "All"}`, normalized on `volume` | `volumes[].{id, device_id, is_user_visible, total_capacity, available_space, unique_bytes, indexed_bytes, total_files, fingerprint, name, display_name, is_tracked, file_system, disk_type, volume_type, locked, is_mounted, last_seen_at, read_speed_mbps, write_speed_mbps}` | packages/interface/src/routes/overview/DevicePanel.tsx:76-83@723724b |
+| `query:devices.list` (library) | `{include_offline: true, include_details: false, show_paired: true}`, normalized on `device` | `id, name, is_current, is_online, connection_method, form_factor, manufacturer, cpu_model, cpu_cores_physical, cpu_cores_logical, memory_total_bytes` | packages/interface/src/routes/overview/DevicePanel.tsx:86-96@723724b |
+| `query:jobs.remote.all_devices` (core) | `{}` | `jobs_by_device{[device]: [{job_id, job_type, device_id, status, progress}]}` | packages/interface/src/routes/overview/DevicePanel.tsx:103-106@723724b |
+| `query:sources.list` (library) | `{data_type: null}` | `id, name, data_type, device_id, volume_uuid, item_count, total_bytes, last_synced` | packages/interface/src/routes/overview/DevicePanel.tsx:109-112@723724b |
+| Events `JobProgress`, `JobCompleted`, `JobFailed`, `JobCancelled` | `subscribeFiltered({event_types, resource_type: undefined, path_scope: undefined, library_id: undefined})` | `job_id`, `generic_progress` | packages/interface/src/routes/overview/VolumeBar.tsx:117-136@723724b |
 
-`statistics` is a `LibraryStatistics` (spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts@5bb883a). Its optional fields are read with `?? 0` (spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/index.tsx:52-65@5bb883a).
+`statistics` is a `LibraryStatistics` (packages/ts-client/src/generated/types.ts@723724b). Its optional fields are read with `?? 0` (packages/interface/src/routes/overview/index.tsx:52-65@723724b).
 
 ### Replicate
 
@@ -148,15 +148,15 @@ uniquePercent = uniqueBytes / total * 100; duplicatePercent = duplicateBytes / t
 
 | Gap | Source | Call |
 |---|---|---|
-| **G-HOME-1** The device card fill `bg-app-darkBox` is a dead class. The intended token is `--color-app-dark-box`. The rendered card body has no fill and shows the page background. | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:367@5bb883a | A maintainer decides whether to use the intended or the rendered color. |
-| **G-HOME-2** No error state for `libraries.info`; a failure shows "Loading library statistics..." forever. | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/index.tsx:25-38@5bb883a | known gap |
-| **G-HOME-3** Icon choices do not match labels: Total Storage uses Devices.webp, Connected Devices uses Mobile.webp, and both Library Size and Sources use Database.webp. | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:2-7, 109-249@5bb883a | replicate-as-is |
-| **G-HOME-4** StatCard `progress` (usage percent) and `color` gradients are computed and passed but never drawn. | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:52-53, 280-289@5bb883a | replicate-as-is (draw nothing) |
-| **G-HOME-5** Hard-coded "Apple A16 Bionic" for any Apple phone without a CPU model. | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:351-354@5bb883a | replicate-as-is |
-| **G-HOME-6** Remote jobs are fetched once and are not reactive (code TODO). Remote progress shows `progress \|\| 0`. | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:101-106, 125@5bb883a | known gap |
-| **G-HOME-7** "Connected Devices" counts library devices, not online ones ("registered in library"). | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/HeroStats.tsx:159-171@5bb883a | replicate-as-is |
-| **G-HOME-8** OverviewTopBar ignores `libraryName`, so "Loading..." is never seen. | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/OverviewTopBar.tsx:12@5bb883a | replicate-as-is |
-| **G-HOME-9** SourceRow uses the HDD icon for every source and shows `toLocaleTimeString` without a date. | spacedriveapp/spacedrive-interface:packages/interface/src/routes/overview/DevicePanel.tsx:509-541@5bb883a | replicate-as-is |
+| **G-HOME-1** The device card fill `bg-app-darkBox` is a dead class. The intended token is `--color-app-dark-box`. The rendered card body has no fill and shows the page background. | packages/interface/src/routes/overview/DevicePanel.tsx:367@723724b | A maintainer decides whether to use the intended or the rendered color. |
+| **G-HOME-2** No error state for `libraries.info`; a failure shows "Loading library statistics..." forever. | packages/interface/src/routes/overview/index.tsx:25-38@723724b | known gap |
+| **G-HOME-3** Icon choices do not match labels: Total Storage uses Devices.webp, Connected Devices uses Mobile.webp, and both Library Size and Sources use Database.webp. | packages/interface/src/routes/overview/HeroStats.tsx:2-7, 109-249@723724b | replicate-as-is |
+| **G-HOME-4** StatCard `progress` (usage percent) and `color` gradients are computed and passed but never drawn. | packages/interface/src/routes/overview/HeroStats.tsx:52-53, 280-289@723724b | replicate-as-is (draw nothing) |
+| **G-HOME-5** Hard-coded "Apple A16 Bionic" for any Apple phone without a CPU model. | packages/interface/src/routes/overview/DevicePanel.tsx:351-354@723724b | replicate-as-is |
+| **G-HOME-6** Remote jobs are fetched once and are not reactive (code TODO). Remote progress shows `progress \|\| 0`. | packages/interface/src/routes/overview/DevicePanel.tsx:101-106, 125@723724b | known gap |
+| **G-HOME-7** "Connected Devices" counts library devices, not online ones ("registered in library"). | packages/interface/src/routes/overview/HeroStats.tsx:159-171@723724b | replicate-as-is |
+| **G-HOME-8** OverviewTopBar ignores `libraryName`, so "Loading..." is never seen. | packages/interface/src/routes/overview/OverviewTopBar.tsx:12@723724b | replicate-as-is |
+| **G-HOME-9** SourceRow uses the HDD icon for every source and shows `toLocaleTimeString` without a date. | packages/interface/src/routes/overview/DevicePanel.tsx:509-541@723724b | replicate-as-is |
 | **G-HOME-10** ContentBreakdown, DeviceJobActivity and mockData are dead code. | overview/*.tsx | do not port |
 
 ### States to compare in the React app

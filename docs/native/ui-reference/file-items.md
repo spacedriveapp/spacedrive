@@ -25,13 +25,13 @@ Captured from the React web build against the demo library at 1280 by 800, 1x. S
 
 ### Looks
 
-Thumbnail box (`File.Thumb`, `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:21-192@5bb883a`):
+Thumbnail box (`File.Thumb`, `packages/interface/src/routes/explorer/File/Thumb.tsx:21-192@723724b`):
 
-- A square `size x size` box (min, max, width, height all `size`), flex centered, `pointer-events-none`, no shrink or grow (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:118-132@5bb883a`). Default `size` 100.
-- Layer 1, kind icon: `<img>` `object-contain`, width and height `size * iconScale` (capped at 100%), `transition-opacity`. It turns `opacity-0` only after a thumbnail image has loaded (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:135-151@5bb883a`).
-- Layer 2, thumbnail: `<img>` `absolute inset-0 m-auto max-h-full max-w-full object-contain transition-opacity`, starts at `opacity-0` until loaded. Default frame `border border-app-line/50 bg-app-box/30` with border radius `min(8, max(2, size * 0.08))` px. A caller can pass `frameClassName` to replace the frame and the radius (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:115-116@5bb883a`, `:153-171`).
-- Layer 3, code badge: when the icon is the generic `Document` icon, the item is a `File`, the content kind is `code`, `document`, or `config`, and a Bearded icon matches the file name or extension, a Bearded SVG is drawn centered at `left: 50%`, `top: 55%`. Size: `size * iconScale * 0.4` when `size >= 60`; when `size < 60` the Bearded icon replaces the document icon at full icon size (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:91-113@5bb883a`, `:133-135`, `:173-184`).
-- Layer 4, video scrubber: for `content kind === "video"` and only after the thumbnail loaded (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:186-189@5bb883a`). See behavior.
+- A square `size x size` box (min, max, width, height all `size`), flex centered, `pointer-events-none`, no shrink or grow (`packages/interface/src/routes/explorer/File/Thumb.tsx:118-132@723724b`). Default `size` 100.
+- Layer 1, kind icon: `<img>` `object-contain`, width and height `size * iconScale` (capped at 100%), `transition-opacity`. It turns `opacity-0` only after a thumbnail image has loaded (`packages/interface/src/routes/explorer/File/Thumb.tsx:135-151@723724b`).
+- Layer 2, thumbnail: `<img>` `absolute inset-0 m-auto max-h-full max-w-full object-contain transition-opacity`, starts at `opacity-0` until loaded. Default frame `border border-app-line/50 bg-app-box/30` with border radius `min(8, max(2, size * 0.08))` px. A caller can pass `frameClassName` to replace the frame and the radius (`packages/interface/src/routes/explorer/File/Thumb.tsx:115-116@723724b`, `:153-171`).
+- Layer 3, code badge: when the icon is the generic `Document` icon, the item is a `File`, the content kind is `code`, `document`, or `config`, and a Bearded icon matches the file name or extension, a Bearded SVG is drawn centered at `left: 50%`, `top: 55%`. Size: `size * iconScale * 0.4` when `size >= 60`; when `size < 60` the Bearded icon replaces the document icon at full icon size (`packages/interface/src/routes/explorer/File/Thumb.tsx:91-113@723724b`, `:133-135`, `:173-184`).
+- Layer 4, video scrubber: for `content kind === "video"` and only after the thumbnail loaded (`packages/interface/src/routes/explorer/File/Thumb.tsx:186-189@723724b`). See behavior.
 
 Kind icon call sites. The icon set is [icons.md](icons.md); the calls are:
 
@@ -43,7 +43,7 @@ const icon = iconOverride || getIcon(
   file.kind === "Directory",
 );
 ```
-(`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:82-89@5bb883a`; the same call in `Icon`, `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:211-218@5bb883a`). `iconOverride` is `file._virtual.iconUrl` for synthesized devices, volumes, and sources (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:31-33@5bb883a`). `getFileKindForIcon` returns the content kind (`content_identity.kind`, else `content_kind`) capitalized; when that is `unknown` it uses the extension for files or the entry kind, capitalized (`spacedriveapp/spacedrive-interface:packages/ts-client/src/fileUtils.ts:7-35@5bb883a`). `getIcon` resolution order: folder if `isDir`; else `<Kind>_<ext>`; else `<Kind>_Light` (light only); else `<Kind>`; else `Document` (`spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:36-72@5bb883a`). Bearded name lookup: exact file name first, then lowercased extension (`spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:92-114@5bb883a`); URLs from `@sd/assets/svgs/ext/Extras/urls` (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:5@5bb883a`).
+(`packages/interface/src/routes/explorer/File/Thumb.tsx:82-89@723724b`; the same call in `Icon`, `packages/interface/src/routes/explorer/File/Thumb.tsx:211-218@723724b`). `iconOverride` is `file._virtual.iconUrl` for synthesized devices, volumes, and sources (`packages/interface/src/routes/explorer/File/Thumb.tsx:31-33@723724b`). `getFileKindForIcon` returns the content kind (`content_identity.kind`, else `content_kind`) capitalized; when that is `unknown` it uses the extension for files or the entry kind, capitalized (`packages/ts-client/src/fileUtils.ts:7-35@723724b`). `getIcon` resolution order: folder if `isDir`; else `<Kind>_<ext>`; else `<Kind>_Light` (light only); else `<Kind>`; else `Document` (`packages/assets/util/index.ts:36-72@723724b`). Bearded name lookup: exact file name first, then lowercased extension (`packages/assets/util/index.ts:92-114@723724b`); URLs from `@sd/assets/svgs/ext/Extras/urls` (`packages/interface/src/routes/explorer/File/Thumb.tsx:5@723724b`).
 
 Label: every view renders the display name as
 
@@ -51,12 +51,12 @@ Label: every view renders the display name as
 {file.name}{file.extension && `.${file.extension}`}
 ```
 
-because the daemon sends `name` as the stem and `extension` lowercased without the dot for files (`core/src/domain/file.rs:224-239@723724b`), despite the type comment saying "including the extension" (`spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts:2694@5bb883a`). Directories have no extension. Truncation is CSS end ellipsis on one line (`truncate`) everywhere. There is no middle ellipsis and no two-line wrapping in any view.
+because the daemon sends `name` as the stem and `extension` lowercased without the dot for files (`core/src/domain/file.rs:224-239@723724b`), despite the type comment saying "including the extension" (`packages/ts-client/src/generated/types.ts:2694@723724b`). Directories have no extension. Truncation is CSS end ellipsis on one line (`truncate`) everywhere. There is no middle ellipsis and no two-line wrapping in any view.
 
-Formatting helpers (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/utils.ts@5bb883a`):
+Formatting helpers (`packages/interface/src/routes/explorer/utils.ts@723724b`):
 
 ```ts
-// formatBytes, spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/utils.ts:7-16@5bb883a
+// formatBytes, packages/interface/src/routes/explorer/utils.ts:7-16@723724b
 if (bytes === null) return "0 B"; if (n === 0) return "0 B";
 const k = 1024; const sizes = ["B","KB","MB","GB","TB"];
 const i = Math.floor(Math.log(n) / Math.log(k));
@@ -64,7 +64,7 @@ return Math.round(n / Math.pow(k, i)) + " " + sizes[i];   // integers only: "3 M
 ```
 
 ```ts
-// formatRelativeTime, spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/utils.ts:18-32@5bb883a
+// formatRelativeTime, packages/interface/src/routes/explorer/utils.ts:18-32@723724b
 if (days > 7) return d.toLocaleDateString();   // runtime locale, short date
 if (days > 0) return `${days}d ago`;
 if (hours > 0) return `${hours}h ago`;
@@ -72,74 +72,74 @@ if (minutes > 0) return `${minutes}m ago`;
 return "Just now";
 ```
 
-Video timecode (`spacedriveapp/spacedrive-interface:packages/interface/src/components/Footage/useFootage.ts:133-139@5bb883a`): `m:ss`, or `h:mm:ss` when an hour or more. Duration source order: `video_media_data.duration_seconds`, then `file.duration_seconds`, then the footage summary's `duration_seconds` (`spacedriveapp/spacedrive-interface:packages/interface/src/components/Footage/useFootage.ts:123-130@5bb883a`).
+Video timecode (`packages/interface/src/components/Footage/useFootage.ts:133-139@723724b`): `m:ss`, or `h:mm:ss` when an hour or more. Duration source order: `video_media_data.duration_seconds`, then `file.duration_seconds`, then the footage summary's `duration_seconds` (`packages/interface/src/components/Footage/useFootage.ts:123-130@723724b`).
 
-Theme: icons always use the dark variant (`true` at `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:86@5bb883a`, `:215`), so light theme shows dark-theme folder and document art.
+Theme: icons always use the dark variant (`true` at `packages/interface/src/routes/explorer/File/Thumb.tsx:86@723724b`, `:215`), so light theme shows dark-theme folder and document art.
 
 ### Behavior
 
-Thumbnail source rule, evaluated per render (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:40-65@5bb883a`):
+Thumbnail source rule, evaluated per render (`packages/interface/src/routes/explorer/File/Thumb.tsx:40-65@723724b`):
 
 1. `wantsHotTile` is true when the item is not a directory and its content kind is `image` or `video`.
 2. If the hot tier returned a URL, use it.
 3. Else if the hot tier is still pending for this path, use nothing (keep the icon). Never load the original meanwhile.
-4. Else if the platform has no `convertFileSrc` (the web build has none, `spacedriveapp/spacedrive-interface:apps/web/src/platform.ts:9-41@5bb883a`) or the file is not local, use nothing.
-5. Else if `file.thumbnail_path` is set, use `convertFileSrc(thumbnail_path)` (Tauri asset protocol, `spacedriveapp/spacedrive-interface:apps/tauri/src/platform.ts:109-111@5bb883a`).
+4. Else if the platform has no `convertFileSrc` (the web build has none, `apps/web/src/platform.ts:9-41@723724b`) or the file is not local, use nothing.
+5. Else if `file.thumbnail_path` is set, use `convertFileSrc(thumbnail_path)` (Tauri asset protocol, `apps/tauri/src/platform.ts:109-111@723724b`).
 6. Else if the item is an image, has a physical path, and `0 < size < 15,000,000` bytes, use `convertFileSrc(physical path)`.
 7. Else nothing.
 
-Load and error: load state is keyed to the exact source URL, so a recycled virtualized cell never shows a stale "loaded" state; an error hides the thumbnail for that URL only and the icon stays (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:67-75@5bb883a`, `:165-169`).
+Load and error: load state is keyed to the exact source URL, so a recycled virtualized cell never shows a stale "loaded" state; an error hides the thumbnail for that URL only and the icon stays (`packages/interface/src/routes/explorer/File/Thumb.tsx:67-75@723724b`, `:165-169`).
 
-Hot tier (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useHotThumb.ts@5bb883a`):
+Hot tier (`packages/interface/src/routes/explorer/hooks/useHotThumb.ts@723724b`):
 
-1. Each mounted cell with a physical path queues its `SdPath`. All paths queued in one animation frame go out in one `action:thumbs.request.input` call, in mount order, which is the order the daemon bakes in (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useHotThumb.ts:50-70@5bb883a`, `:166-189`).
-2. The answer is one `TileIdentity | null` per path, cached by path for the session (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useHotThumb.ts:28-29@5bb883a`, `:72-77`).
-3. URL: `${serverUrl}/hot-thumb/${source_id}/${uuid}/${version}` (`spacedriveapp/spacedrive-interface:packages/interface/src/contexts/ServerContext.tsx:186-195@5bb883a`). `serverUrl` on web is `window.location.origin` (`spacedriveapp/spacedrive-interface:apps/web/src/platform.ts:19-24@5bb883a`).
-4. One subscription for `resource_type: "thumbnail"` updates the tile version when a bake succeeds (`ok: true`) and bumps a per-uuid epoch on every non-failed bake; the cell then appends `?b=<epoch>` to force a refetch (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useHotThumb.ts:80-134@5bb883a`, `:191-214`). A failed bake (`ok: false`) is ignored, so the icon stays.
-5. The hot tier is one tile size. The hook comment says "one 256px tile per entry" (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useHotThumb.ts:16-18@5bb883a`); `ThumbSource.tile_size` reports the envelope edge (`spacedriveapp/spacedrive-interface:packages/ts-client/src/generated/types.ts:8058-8066@5bb883a`). No view requests a different size for a different zoom; the same tile is scaled by the `img`.
-6. Sidecar thumbnails (`buildSidecarUrl`, `/sidecar/<library>/<content_uuid>/<kind>/<variant>.<format>`) are not used by any explorer view (`spacedriveapp/spacedrive-interface:packages/interface/src/contexts/ServerContext.tsx:170-182@5bb883a`); they are used by Quick Preview and the inspector (the panel and route pages ([inspector.md](inspector.md), [quick-preview.md](quick-preview.md), [dialogs.md](dialogs.md), [routes.md](routes.md))).
+1. Each mounted cell with a physical path queues its `SdPath`. All paths queued in one animation frame go out in one `action:thumbs.request.input` call, in mount order, which is the order the daemon bakes in (`packages/interface/src/routes/explorer/hooks/useHotThumb.ts:50-70@723724b`, `:166-189`).
+2. The answer is one `TileIdentity | null` per path, cached by path for the session (`packages/interface/src/routes/explorer/hooks/useHotThumb.ts:28-29@723724b`, `:72-77`).
+3. URL: `${serverUrl}/hot-thumb/${source_id}/${uuid}/${version}` (`packages/interface/src/contexts/ServerContext.tsx:186-195@723724b`). `serverUrl` on web is `window.location.origin` (`apps/web/src/platform.ts:19-24@723724b`).
+4. One subscription for `resource_type: "thumbnail"` updates the tile version when a bake succeeds (`ok: true`) and bumps a per-uuid epoch on every non-failed bake; the cell then appends `?b=<epoch>` to force a refetch (`packages/interface/src/routes/explorer/hooks/useHotThumb.ts:80-134@723724b`, `:191-214`). A failed bake (`ok: false`) is ignored, so the icon stays.
+5. The hot tier is one tile size. The hook comment says "one 256px tile per entry" (`packages/interface/src/routes/explorer/hooks/useHotThumb.ts:16-18@723724b`); `ThumbSource.tile_size` reports the envelope edge (`packages/ts-client/src/generated/types.ts:8058-8066@723724b`). No view requests a different size for a different zoom; the same tile is scaled by the `img`.
+6. Sidecar thumbnails (`buildSidecarUrl`, `/sidecar/<library>/<content_uuid>/<kind>/<variant>.<format>`) are not used by any explorer view (`packages/interface/src/contexts/ServerContext.tsx:170-182@723724b`); they are used by Quick Preview and the inspector (the panel and route pages ([inspector.md](inspector.md), [quick-preview.md](quick-preview.md), [dialogs.md](dialogs.md), [routes.md](routes.md))).
 
-Video scrubber (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/ThumbstripScrubber.tsx@5bb883a`):
+Video scrubber (`packages/interface/src/routes/explorer/File/ThumbstripScrubber.tsx@723724b`):
 
-1. An `absolute inset-0` overlay with `pointer-events-auto` and `z-10` sits over the thumbnail (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/ThumbstripScrubber.tsx:132-139@5bb883a`).
-2. On mouse enter it asks `action:thumbstrips.request.input {path}` once and listens on `resource_type: "thumbstrip"` for completion (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useHotThumbstrip.ts:65-124@5bb883a`). URL `${serverUrl}/hot-thumbstrip/${source_id}/${uuid}/${version}` (`spacedriveapp/spacedrive-interface:packages/interface/src/contexts/ServerContext.tsx:197-206@5bb883a`). Grid default 5 columns by 5 rows until the identity says otherwise (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useHotThumbstrip.ts:126-137@5bb883a`).
-3. While hovering and ready, it draws a sprite box `rounded-lg bg-app-darkBox/95 backdrop-blur-sm overflow-hidden shadow-lg`. Box size: non-square mode `size x size/1.778` (16:9 assumed); square mode (media view) `size x size` with background sized to cover (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/ThumbstripScrubber.tsx:37-74@5bb883a`, `:141-155`).
-4. Frame index `min(floor(progress * cols * rows), cols*rows - 1)` where `progress = clamp((mouseX - left) / width, 0, 1)`; frames advance left to right across the whole overlay width (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/ThumbstripScrubber.tsx:79-119@5bb883a`).
-5. A 2px progress bar sits 4px from the bottom and sides, `bg-black/50` track with accent fill at `progress * 100%` (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/ThumbstripScrubber.tsx:157-162@5bb883a`).
-6. Mouse leave hides the sprite and resets progress to 0 (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/ThumbstripScrubber.tsx:126-130@5bb883a`).
+1. An `absolute inset-0` overlay with `pointer-events-auto` and `z-10` sits over the thumbnail (`packages/interface/src/routes/explorer/File/ThumbstripScrubber.tsx:132-139@723724b`).
+2. On mouse enter it asks `action:thumbstrips.request.input {path}` once and listens on `resource_type: "thumbstrip"` for completion (`packages/interface/src/routes/explorer/hooks/useHotThumbstrip.ts:65-124@723724b`). URL `${serverUrl}/hot-thumbstrip/${source_id}/${uuid}/${version}` (`packages/interface/src/contexts/ServerContext.tsx:197-206@723724b`). Grid default 5 columns by 5 rows until the identity says otherwise (`packages/interface/src/routes/explorer/hooks/useHotThumbstrip.ts:126-137@723724b`).
+3. While hovering and ready, it draws a sprite box `rounded-lg bg-app-darkBox/95 backdrop-blur-sm overflow-hidden shadow-lg`. Box size: non-square mode `size x size/1.778` (16:9 assumed); square mode (media view) `size x size` with background sized to cover (`packages/interface/src/routes/explorer/File/ThumbstripScrubber.tsx:37-74@723724b`, `:141-155`).
+4. Frame index `min(floor(progress * cols * rows), cols*rows - 1)` where `progress = clamp((mouseX - left) / width, 0, 1)`; frames advance left to right across the whole overlay width (`packages/interface/src/routes/explorer/File/ThumbstripScrubber.tsx:79-119@723724b`).
+5. A 2px progress bar sits 4px from the bottom and sides, `bg-black/50` track with accent fill at `progress * 100%` (`packages/interface/src/routes/explorer/File/ThumbstripScrubber.tsx:157-162@723724b`).
+6. Mouse leave hides the sprite and resets progress to 0 (`packages/interface/src/routes/explorer/File/ThumbstripScrubber.tsx:126-130@723724b`).
 
-FileStack (used by the file operation modal, the panel and route pages ([inspector.md](inspector.md), [quick-preview.md](quick-preview.md), [dialogs.md](dialogs.md), [routes.md](routes.md)): up to 3 thumbnails stacked with rotations -4, 0, 4 degrees and `translateY(index * -2px)`; a `+N` badge 24px accent circle with a 2px `app` border at bottom right when more than 3 (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/FileStack.tsx:13-42@5bb883a`).
+FileStack (used by the file operation modal, the panel and route pages ([inspector.md](inspector.md), [quick-preview.md](quick-preview.md), [dialogs.md](dialogs.md), [routes.md](routes.md)): up to 3 thumbnails stacked with rotations -4, 0, 4 degrees and `translateY(index * -2px)`; a `+N` badge 24px accent circle with a 2px `app` border at bottom right when more than 3 (`packages/interface/src/routes/explorer/File/FileStack.tsx:13-42@723724b`).
 
 ### Source
 
 | Part | Citation |
 |---|---|
-| Thumb component | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:21-192@5bb883a` |
-| Icon-only component | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:194-228@5bb883a` |
-| Source rule | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:40-65@5bb883a` |
-| Radius formula | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:115-116@5bb883a` |
-| Bearded badge rule | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:91-113@5bb883a` |
-| Hot tier batching and events | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useHotThumb.ts:28-215@5bb883a` |
-| Thumbstrip hook | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useHotThumbstrip.ts:1-138@5bb883a` |
-| Scrubber | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/ThumbstripScrubber.tsx:23-167@5bb883a` |
-| URL builders | `spacedriveapp/spacedrive-interface:packages/interface/src/contexts/ServerContext.tsx:170-206@5bb883a` |
-| Kind for icon | `spacedriveapp/spacedrive-interface:packages/ts-client/src/fileUtils.ts:7-35@5bb883a` |
-| getIcon / getBeardedIcon | `spacedriveapp/spacedrive-interface:packages/assets/util/index.ts:36-114@5bb883a` |
-| formatBytes / formatRelativeTime | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/utils.ts:7-32@5bb883a` |
-| Timecode and duration | `spacedriveapp/spacedrive-interface:packages/interface/src/components/Footage/useFootage.ts:123-139@5bb883a` |
+| Thumb component | `packages/interface/src/routes/explorer/File/Thumb.tsx:21-192@723724b` |
+| Icon-only component | `packages/interface/src/routes/explorer/File/Thumb.tsx:194-228@723724b` |
+| Source rule | `packages/interface/src/routes/explorer/File/Thumb.tsx:40-65@723724b` |
+| Radius formula | `packages/interface/src/routes/explorer/File/Thumb.tsx:115-116@723724b` |
+| Bearded badge rule | `packages/interface/src/routes/explorer/File/Thumb.tsx:91-113@723724b` |
+| Hot tier batching and events | `packages/interface/src/routes/explorer/hooks/useHotThumb.ts:28-215@723724b` |
+| Thumbstrip hook | `packages/interface/src/routes/explorer/hooks/useHotThumbstrip.ts:1-138@723724b` |
+| Scrubber | `packages/interface/src/routes/explorer/File/ThumbstripScrubber.tsx:23-167@723724b` |
+| URL builders | `packages/interface/src/contexts/ServerContext.tsx:170-206@723724b` |
+| Kind for icon | `packages/ts-client/src/fileUtils.ts:7-35@723724b` |
+| getIcon / getBeardedIcon | `packages/assets/util/index.ts:36-114@723724b` |
+| formatBytes / formatRelativeTime | `packages/interface/src/routes/explorer/utils.ts:7-32@723724b` |
+| Timecode and duration | `packages/interface/src/components/Footage/useFootage.ts:123-139@723724b` |
 | Name stem and lowercase extension | `core/src/domain/file.rs:224-239@723724b` |
-| FileStack | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/FileStack.tsx:13-42@5bb883a` |
-| File wrapper (div, layout column or row) | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/File.tsx:23-66@5bb883a` |
+| FileStack | `packages/interface/src/routes/explorer/File/FileStack.tsx:13-42@723724b` |
+| File wrapper (div, layout column or row) | `packages/interface/src/routes/explorer/File/File.tsx:23-66@723724b` |
 
 ### Wire ops
 
 | Wire string | Input | Output fields read | Call site |
 |---|---|---|---|
-| `action:thumbs.request.input` | `ThumbRequestInput {paths: SdPath[]}` | `tiles[i].{source_id, uuid, version}` | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useHotThumb.ts:56-60@5bb883a` |
-| `action:thumbstrips.request.input` | `ThumbstripRequestInput {path}` | `thumbstrip.{source_id, uuid, version, columns, rows, ready, pending}` | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useHotThumbstrip.ts:82-86@5bb883a` |
-| Subscription `resource_type: "thumbnail"` | default event types | rows `{id, ok, source_id, version}` from `ResourceChanged` / `ResourceChangedBatch` | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useHotThumb.ts:84-128@5bb883a` |
-| Subscription `resource_type: "thumbstrip"` | default event types | `ResourceChanged.resource.{id, source_id, version, ok}` | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/useHotThumbstrip.ts:46-58@5bb883a` |
-| HTTP GET | `/hot-thumb/{source_id}/{uuid}/{version}` (optional `?b=N`), `/hot-thumbstrip/{source_id}/{uuid}/{version}` | image bytes | `spacedriveapp/spacedrive-interface:packages/interface/src/contexts/ServerContext.tsx:186-206@5bb883a` |
+| `action:thumbs.request.input` | `ThumbRequestInput {paths: SdPath[]}` | `tiles[i].{source_id, uuid, version}` | `packages/interface/src/routes/explorer/hooks/useHotThumb.ts:56-60@723724b` |
+| `action:thumbstrips.request.input` | `ThumbstripRequestInput {path}` | `thumbstrip.{source_id, uuid, version, columns, rows, ready, pending}` | `packages/interface/src/routes/explorer/hooks/useHotThumbstrip.ts:82-86@723724b` |
+| Subscription `resource_type: "thumbnail"` | default event types | rows `{id, ok, source_id, version}` from `ResourceChanged` / `ResourceChangedBatch` | `packages/interface/src/routes/explorer/hooks/useHotThumb.ts:84-128@723724b` |
+| Subscription `resource_type: "thumbstrip"` | default event types | `ResourceChanged.resource.{id, source_id, version, ok}` | `packages/interface/src/routes/explorer/hooks/useHotThumbstrip.ts:46-58@723724b` |
+| HTTP GET | `/hot-thumb/{source_id}/{uuid}/{version}` (optional `?b=N`), `/hot-thumbstrip/{source_id}/{uuid}/{version}` | image bytes | `packages/interface/src/contexts/ServerContext.tsx:186-206@723724b` |
 
 ### Replicate
 
@@ -148,7 +148,7 @@ FileStack (used by the file operation modal, the panel and route pages ([inspect
 - [ ] **R-ITEM-3** Batch tile identity requests per frame in draw order. (5)
 - [ ] **R-ITEM-4** Default frame: 1px `app-line` at 50% border, `app-box` at 30% fill, radius `clamp(size*0.08, 2, 8)`. (5)
 - [ ] **R-ITEM-5** Object-contain thumbnails centered in a square box (cover only in media view). (5, 8)
-- [ ] **R-ITEM-6** Bearded overlay for code, document, config files on the generic document icon; 40% size at 55% from top, or full size below 60px. (5)
+- [ ] **R-ITEM-6** Bearded overlay for code, document, config files on the generic document icon; 40% size at 55% from top, or full size below 60px. Blocked until the badge license is settled (open decision 1 in known-gaps.md). Until then GPUI draws the kind icon with no badge, the way React draws a file whose extension has no badge. (5)
 - [ ] **R-ITEM-7** Video scrubber on hover after a thumbnail exists: 16:9 box, sprite frame by horizontal position, 2px accent progress bar. (5)
 - [ ] **R-ITEM-8** Display name = stem + "." + lowercased extension; single line, end ellipsis. (5)
 - [ ] **R-ITEM-9** Sizes: base 1024, integer rounding, units B KB MB GB TB. (5)
@@ -157,11 +157,11 @@ FileStack (used by the file operation modal, the panel and route pages ([inspect
 
 ### Known gaps
 
-- **G-ITEM-1** Icons always use the dark variant, also in light theme (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Thumb.tsx:86@5bb883a`, `:215`). Light-theme bug; GPUI should pick by theme and note the change in PARITY.md, or replicate and flag. Needs a decision.
+- **G-ITEM-1** Icons always use the dark variant, also in light theme (`packages/interface/src/routes/explorer/File/Thumb.tsx:86@723724b`, `:215`). Light-theme bug; GPUI should pick by theme and note the change in PARITY.md, or replicate and flag. Needs a decision.
 - **G-ITEM-2** Web build never shows a thumbnail for files outside the hot tier, because the web platform has no `convertFileSrc` (steps 4 to 6 never run). Documents, PDFs, and anything not image or video show only icons. That is the current behavior on web.
 - **G-ITEM-3** One tile size for all zoom levels. At grid size 400 the thumbnail box is 240px, which is close to the 256px tile, so it stays sharp; there is no high-DPI variant.
 - **G-ITEM-4** `bg-app-darkBox/95` on the scrubber has no CSS; the sprite box has no fill behind it.
-- **G-ITEM-5** `File.Title` and `File.Metadata` are exported but unused by any view (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Title.tsx@5bb883a`, `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/File/Metadata.tsx@5bb883a`). `Title` would also double the extension. Do not port them.
+- **G-ITEM-5** `File.Title` and `File.Metadata` are exported but unused by any view (`packages/interface/src/routes/explorer/File/Title.tsx@723724b`, `packages/interface/src/routes/explorer/File/Metadata.tsx@723724b`). `Title` would also double the extension. Do not port them.
 - **G-ITEM-6** Display names lose the original extension case: `IMG_0001.JPG` shows as `IMG_0001.jpg` (`core/src/domain/file.rs:233-236@723724b`). Daemon behavior; GPUI shows what it receives.
 
 ### States to compare in the React app
@@ -176,7 +176,7 @@ FileStack (used by the file operation modal, the panel and route pages ([inspect
 
 ### Looks
 
-Video badges in grid (`spacedriveapp/spacedrive-interface:packages/interface/src/components/Footage/VideoBadges.tsx:13-51@5bb883a`): a row `pointer-events-none flex items-center gap-1 text-[10px] font-medium leading-none text-white`, placed `absolute bottom-2.5 right-2.5` in the thumb box. In order, each `rounded bg-black/60`:
+Video badges in grid (`packages/interface/src/components/Footage/VideoBadges.tsx:13-51@723724b`): a row `pointer-events-none flex items-center gap-1 text-[10px] font-medium leading-none text-white`, placed `absolute bottom-2.5 right-2.5` in the thumb box. In order, each `rounded bg-black/60`:
 1. Transcript (when the toggle is on and a transcript exists): 10px bold `Subtitles` icon, `p-[3px]`, tooltip "Has a transcript".
 2. Shots (toggle on and shot count known): 10px bold `FilmStrip` plus the count, `px-1 py-[3px] tabular-nums`, tooltip "{n} shots".
 3. Duration (toggle on, default on): timecode `px-1 py-[3px] tabular-nums`.
@@ -186,7 +186,7 @@ Media view duration badge: section 8.
 
 Tags: grid dots (section 6), list pills (section 7).
 
-Volume bar for synthesized volume items with known capacity, in grid only, when Show File Size is on (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/VolumeSizeBar.tsx:13-38@5bb883a`; `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:276-283@5bb883a`): wrapper `w-full px-2 py-1 mt-1.5`; bar 6px tall `bg-app-box rounded-full` with an accent fill at used percent; under it `text-[10px] text-ink-dull` "{free} free" left and "{total}" right.
+Volume bar for synthesized volume items with known capacity, in grid only, when Show File Size is on (`packages/interface/src/routes/explorer/components/VolumeSizeBar.tsx:13-38@723724b`; `packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:276-283@723724b`): wrapper `w-full px-2 py-1 mt-1.5`; bar 6px tall `bg-app-box rounded-full` with an accent fill at used percent; under it `text-[10px] text-ink-dull` "{free} free" left and "{total}" right.
 
 Plan badge: section 14.
 
@@ -200,9 +200,9 @@ Not present anywhere: extension badge text, sync or cloud status, symlink or ali
 
 | Part | Citation |
 |---|---|
-| VideoBadges | `spacedriveapp/spacedrive-interface:packages/interface/src/components/Footage/VideoBadges.tsx:13-51@5bb883a` |
-| Grid placement | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:244-255@5bb883a` |
-| VolumeSizeBar | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/VolumeSizeBar.tsx:13-38@5bb883a` |
+| VideoBadges | `packages/interface/src/components/Footage/VideoBadges.tsx:13-51@723724b` |
+| Grid placement | `packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:244-255@723724b` |
+| VolumeSizeBar | `packages/interface/src/routes/explorer/components/VolumeSizeBar.tsx:13-38@723724b` |
 
 ### Wire ops
 
@@ -226,23 +226,23 @@ Not present anywhere: extension badge text, sync or cloud status, symlink or ali
 
 ### Looks
 
-- Replaces the name text in grid and list (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:258-265@5bb883a`, `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/ListView/TableRow.tsx:253-262@5bb883a`). Not available in media, column, or size views.
-- `inline-flex items-center`: an `Input` (primitives) with `variant="transparent"`, `size="xs"`, classes `min-w-[60px] !h-auto !py-0.5 !px-1 text-center`, input text centered; then, for files with an extension, a static `.ext` in `text-ink-dull text-sm` (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/InlineNameEdit.tsx:86-107@5bb883a`).
+- Replaces the name text in grid and list (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:258-265@723724b`, `packages/interface/src/routes/explorer/views/ListView/TableRow.tsx:253-262@723724b`). Not available in media, column, or size views.
+- `inline-flex items-center`: an `Input` (primitives) with `variant="transparent"`, `size="xs"`, classes `min-w-[60px] !h-auto !py-0.5 !px-1 text-center`, input text centered; then, for files with an extension, a static `.ext` in `text-ink-dull text-sm` (`packages/interface/src/routes/explorer/components/InlineNameEdit.tsx:86-107@723724b`).
 - The transparent variant has a transparent border, transparent background, and no focus ring (`@spacedrive/primitives@0.2.3:dist/index.js:110-136`, transparent variant at `:122-125`). The inner input is `px-3 text-sm` (`@spacedrive/primitives@0.2.3:dist/index.js:185-191`). So the field shows only text, caret, and the system text selection; there is no visible box.
 - While saving: disabled and 50% opacity.
 
 ### Behavior
 
-1. Starts focused with all of the stem selected (the extension is outside the field and cannot be edited) (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/InlineNameEdit.tsx:20-35@5bb883a`).
-2. Enter saves: trimmed value plus `.ext`; empty or unchanged cancels (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/InlineNameEdit.tsx:37-77@5bb883a`).
-3. Escape cancels. Blur cancels unless a save is in flight, "following macOS Finder behavior" per the comment (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/InlineNameEdit.tsx:79-84@5bb883a`).
-4. A save error keeps the field open (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/InlineNameEdit.tsx:58-64@5bb883a`). Start and commit of rename are the behavior pages ([keyboard.md](keyboard.md) and the pages it links) (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/SelectionContext.tsx:241-265@5bb883a`, Enter keybind `explorer.renameFile`).
+1. Starts focused with all of the stem selected (the extension is outside the field and cannot be edited) (`packages/interface/src/routes/explorer/components/InlineNameEdit.tsx:20-35@723724b`).
+2. Enter saves: trimmed value plus `.ext`; empty or unchanged cancels (`packages/interface/src/routes/explorer/components/InlineNameEdit.tsx:37-77@723724b`).
+3. Escape cancels. Blur cancels unless a save is in flight, "following macOS Finder behavior" per the comment (`packages/interface/src/routes/explorer/components/InlineNameEdit.tsx:79-84@723724b`).
+4. A save error keeps the field open (`packages/interface/src/routes/explorer/components/InlineNameEdit.tsx:58-64@723724b`). Start and commit of rename are the behavior pages ([keyboard.md](keyboard.md) and the pages it links) (`packages/interface/src/routes/explorer/SelectionContext.tsx:241-265@723724b`, Enter keybind `explorer.renameFile`).
 
 ### Source
 
 | Part | Citation |
 |---|---|
-| Component | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/InlineNameEdit.tsx:1-107@5bb883a` |
+| Component | `packages/interface/src/routes/explorer/components/InlineNameEdit.tsx:1-107@723724b` |
 | Input primitive | `@spacedrive/primitives@0.2.3:dist/index.js:103-200` |
 
 ### Wire ops
@@ -270,9 +270,9 @@ Not present anywhere: extension badge text, sync or cloud status, symlink or ali
 
 ### Looks
 
-Banner (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PlanPreviewBanner.tsx:11-44@5bb883a`): `mx-2 mb-1.5 flex items-center gap-3 rounded-md border border-accent/30 bg-accent/10 px-3 py-1.5 text-xs`; a 16px filled accent `Eye`; text "Previewing: {label}" in `font-medium text-ink` then ` · ` and the parts in `text-ink-dull`; right side an outline small button with a 14px bold `X` and "Exit preview". Parts in order: "{n} new ({bytes})", "{n} replaced", "{n} moved", "{n} deleted", "{n} skipped" (confirmed plus candidate duplicates plus policy), "{n} conflicts"; each only when above zero.
+Banner (`packages/interface/src/routes/explorer/components/PlanPreviewBanner.tsx:11-44@723724b`): `mx-2 mb-1.5 flex items-center gap-3 rounded-md border border-accent/30 bg-accent/10 px-3 py-1.5 text-xs`; a 16px filled accent `Eye`; text "Previewing: {label}" in `font-medium text-ink` then ` · ` and the parts in `text-ink-dull`; right side an outline small button with a 14px bold `X` and "Exit preview". Parts in order: "{n} new ({bytes})", "{n} replaced", "{n} moved", "{n} deleted", "{n} skipped" (confirmed plus candidate duplicates plus policy), "{n} conflicts"; each only when above zero.
 
-Row marks (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PlanMark.tsx:10-53@5bb883a`):
+Row marks (`packages/interface/src/routes/explorer/components/PlanMark.tsx:10-53@723724b`):
 
 | Change | Row class | Badge tone |
 |---|---|---|
@@ -283,26 +283,26 @@ Row marks (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/exp
 | conflict | none | red (no CSS) |
 | merge_into, set_attributes | none | accent |
 
-Badge: `pointer-events-none rounded px-1 py-px text-[10px] font-medium leading-tight`, text from `changeLabel` (`spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PreflightPanel.tsx:246-284@5bb883a`): "new", "new folder", "replace" or "replace, newer", "merge into", "same bytes", "same bytes, unverified", "junk", "kept", "skip", "move", "delete" or "delete, last copy", "file vs folder", "link vs file", "two sources", "conflict", "attributes".
+Badge: `pointer-events-none rounded px-1 py-px text-[10px] font-medium leading-tight`, text from `changeLabel` (`packages/interface/src/components/modals/PreflightPanel.tsx:246-284@723724b`): "new", "new folder", "replace" or "replace, newer", "merge into", "same bytes", "same bytes, unverified", "junk", "kept", "skip", "move", "delete" or "delete, last copy", "file vs folder", "link vs file", "two sources", "conflict", "attributes".
 
-Grid places the badge `absolute right-1 top-1 z-20` and adds a 1px dashed `outline-accent/50` for create, create_directory, and move (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:216-234@5bb883a`). List places it inline after the name (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/views/ListView/TableRow.tsx:264@5bb883a`).
+Grid places the badge `absolute right-1 top-1 z-20` and adds a 1px dashed `outline-accent/50` for create, create_directory, and move (`packages/interface/src/routes/explorer/views/GridView/FileCard.tsx:216-234@723724b`). List places it inline after the name (`packages/interface/src/routes/explorer/views/ListView/TableRow.tsx:264@723724b`).
 
-Permission banner (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AwaitingPermissionBanner.tsx:9-26@5bb883a`): `mx-2 mb-1.5 flex items-center gap-3 rounded-md border border-app-line bg-app-box px-3 py-1.5 text-xs`; 16px filled `LockSimple` in `text-ink-dull`; "Waiting for permission to open this folder." (`font-medium text-ink`) followed by " Allow access in the system prompt or in your privacy settings. The folder fills in once access is granted." (`text-ink-dull`).
+Permission banner (`packages/interface/src/routes/explorer/components/AwaitingPermissionBanner.tsx:9-26@723724b`): `mx-2 mb-1.5 flex items-center gap-3 rounded-md border border-app-line bg-app-box px-3 py-1.5 text-xs`; 16px filled `LockSimple` in `text-ink-dull`; "Waiting for permission to open this folder." (`font-medium text-ink`) followed by " Allow access in the system prompt or in your privacy settings. The folder fills in once access is granted." (`text-ink-dull`).
 
 ### Behavior
 
-- Exit preview clears the preview and its rows (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/usePlanPreview.ts:51@5bb883a`).
-- Rows are matched by full name `name.ext` (`spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/usePlanPreview.ts:72-84@5bb883a`).
+- Exit preview clears the preview and its rows (`packages/interface/src/routes/explorer/hooks/usePlanPreview.ts:51@723724b`).
+- Rows are matched by full name `name.ext` (`packages/interface/src/routes/explorer/hooks/usePlanPreview.ts:72-84@723724b`).
 
 ### Source
 
 | Part | Citation |
 |---|---|
-| Banner | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PlanPreviewBanner.tsx:11-44@5bb883a` |
-| Marks | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/PlanMark.tsx:10-53@5bb883a` |
-| Labels | `spacedriveapp/spacedrive-interface:packages/interface/src/components/modals/PreflightPanel.tsx:246-284@5bb883a` |
-| Store | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/hooks/usePlanPreview.ts:28-89@5bb883a` |
-| Permission banner | `spacedriveapp/spacedrive-interface:packages/interface/src/routes/explorer/components/AwaitingPermissionBanner.tsx:9-26@5bb883a` |
+| Banner | `packages/interface/src/routes/explorer/components/PlanPreviewBanner.tsx:11-44@723724b` |
+| Marks | `packages/interface/src/routes/explorer/components/PlanMark.tsx:10-53@723724b` |
+| Labels | `packages/interface/src/components/modals/PreflightPanel.tsx:246-284@723724b` |
+| Store | `packages/interface/src/routes/explorer/hooks/usePlanPreview.ts:28-89@723724b` |
+| Permission banner | `packages/interface/src/routes/explorer/components/AwaitingPermissionBanner.tsx:9-26@723724b` |
 
 ### Wire ops
 
