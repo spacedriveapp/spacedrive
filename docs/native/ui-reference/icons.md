@@ -376,7 +376,7 @@ Quirk to keep or flag: for an `unknown` kind the capitalized extension is used a
 - **R-ICON-5** [3] Use the mapping table above for all 27 content kinds plus Directory and Symlink.
 - **R-ICON-6** [3] Badge only for File entries whose icon is generic Document and whose kind is code, document or config.
 - **R-ICON-7** [3] Badge lookup: `fileNames[name.toLowerCase()]` then `fileExtensions[ext]`; ignore `languageIds`.
-- **R-ICON-8** [3] Box under 60 px: hide Document, draw badge at full icon size. 60 px and up: badge at 40% of icon size, center at 50% x, 55% y.
+- **R-ICON-8** [3] Box under 60 px: hide Document, draw badge at full icon size. 60 px and up: badge at 40% of icon size, center at 50% x, 55% y. Only when a badge SVG resolves: a mapped name with no file in `Extras/` (for example `word` for .docx) draws no badge and keeps the Document icon at every size (packages/interface/src/routes/explorer/File/Thumb.tsx:96-113@723724b).
 - **R-ICON-9** [3] Icon size = size x iconScale, aspect kept, never larger than the box.
 - **R-ICON-10** [3] Icon hides (opacity 0, 150 ms fade) only after the thumbnail image has loaded; it stays on thumbnail error.
 - **R-ICON-11** [3] Virtual files draw their `iconUrl` instead of any kind icon.
