@@ -110,7 +110,7 @@ jobs:
           app="dist/Spacedrive Native.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
           cp target/release/spacedrive-native target/release/sd-daemon "$app/Contents/MacOS/"
-          cp apps/tauri/src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
+          cp apps/native/bundle/icon.icns "$app/Contents/Resources/icon.icns"
           cat > "$app/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -154,7 +154,7 @@ jobs:
           p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
 
       # Inside out, with the hardened runtime and a secure timestamp that
-      # notarization requires. The entitlements are the desktop app's.
+      # notarization requires. The entitlements live in apps/native/bundle.
       - name: Sign the app
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
@@ -165,17 +165,17 @@ jobs:
             exit 1
           fi
           app="dist/Spacedrive Native.app"
-          tauri=apps/tauri/src-tauri
+          bundle=apps/native/bundle
           codesign --force --options runtime --timestamp \
-            --entitlements "$tauri/DaemonEntitlements.plist" \
+            --entitlements "$bundle/DaemonEntitlements.plist" \
             --identifier com.spacedrive.sd-daemon --sign "$APPLE_SIGNING_IDENTITY" \
             "$app/Contents/MacOS/sd-daemon"
           codesign --force --options runtime --timestamp \
-            --entitlements "$tauri/Entitlements.plist" \
+            --entitlements "$bundle/Entitlements.plist" \
             --identifier com.spacedrive.native --sign "$APPLE_SIGNING_IDENTITY" \
             "$app/Contents/MacOS/spacedrive-native"
           codesign --force --options runtime --timestamp \
-            --entitlements "$tauri/Entitlements.plist" \
+            --entitlements "$bundle/Entitlements.plist" \
             --sign "$APPLE_SIGNING_IDENTITY" "$app"
 
       - name: Verify the signature
