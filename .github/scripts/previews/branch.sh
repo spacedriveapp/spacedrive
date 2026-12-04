@@ -3,7 +3,8 @@
 # "prune" removes directories. The branch is rewritten as a single parentless
 # commit each time, so removed images do not stay in its history.
 #
-#   branch.sh publish <pr> <sha> <stage-dir>
+#   branch.sh publish <pr> <sha> <stage-dir>   adds pr-<n>/<sha>, keeps the PR's older shas
+#   branch.sh trim <pr> <sha>                  removes the PR's shas except <sha>
 #   branch.sh prune <pr>...           removes pr-<n>
 #   branch.sh prune-closed            removes every pr-<n> whose pull request is not open
 #
@@ -61,11 +62,21 @@ case "$cmd" in
 publish)
 	pr="$1"; sha="$2"; stage="$(cd "$3" && pwd)"
 	apply_publish() {
-		rm -rf "$work/pr-$pr"
+		rm -rf "$work/pr-$pr/$sha"
 		mkdir -p "$work/pr-$pr/$sha"
 		cp -R "$stage"/. "$work/pr-$pr/$sha/"
 	}
 	edit_branch apply_publish
+	;;
+trim)
+	pr="$1"; keep="$2"
+	apply_trim() {
+		for dir in "$work/pr-$pr"/*; do
+			[ -d "$dir" ] || continue
+			[ "${dir##*/}" = "$keep" ] || rm -rf "$dir"
+		done
+	}
+	edit_branch apply_trim
 	;;
 prune)
 	apply_prune() {

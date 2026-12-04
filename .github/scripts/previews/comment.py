@@ -21,11 +21,13 @@ def img(base_url, side, name, width):
     return f'<img src="{base_url}/{side}/{name}" width="{width}" alt="{label(name)}">'
 
 
-def build(report, base_url, head_sha, baseline, run_url):
+def build(report, base_url, head_sha, baseline, run_url, stub=False):
     changed, new, removed, unchanged = (report[k] for k in ("changed", "new", "removed", "unchanged"))
     lines = [MARKER, "## Previews", ""]
     counts = f"{len(changed)} changed, {len(new)} new, {len(removed)} removed, {len(unchanged)} unchanged"
     lines.append(f"Scenes rendered at `{head_sha[:9]}` against the merge base: {counts}.")
+    if stub:
+        lines += ["", "> These are placeholder images from the stub renderer, not the app."]
     if not baseline:
         lines += ["", "The merge base could not render previews, so every scene shows as new."]
     if base_url is None:
@@ -69,11 +71,12 @@ def main():
     parser.add_argument("--base-url")
     parser.add_argument("--head-sha", required=True)
     parser.add_argument("--no-baseline", action="store_true")
+    parser.add_argument("--stub", action="store_true")
     parser.add_argument("--run-url", default="")
     parser.add_argument("--out", type=Path, required=True)
     args = parser.parse_args()
     report = json.loads(args.report.read_text())
-    args.out.write_text(build(report, args.base_url, args.head_sha, not args.no_baseline, args.run_url))
+    args.out.write_text(build(report, args.base_url, args.head_sha, not args.no_baseline, args.run_url, args.stub))
 
 
 if __name__ == "__main__":

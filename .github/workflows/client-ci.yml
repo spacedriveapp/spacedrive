@@ -86,19 +86,9 @@ jobs:
     timeout-minutes: 5
     permissions:
       contents: read
-      pull-requests: read
     outputs:
       client: ${{ github.event_name != 'merge_group' || steps.filter.outputs.client == 'true' }}
-      native: ${{ steps.native.outputs.native == 'true' }}
     steps:
-      - name: Filter files for previews
-        id: native
-        if: github.event_name == 'pull_request'
-        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
-        with:
-          filters: |
-            native:
-              - 'apps/native/**'
 
       - uses: actions/checkout@v4
         if: github.event_name == 'merge_group'
@@ -266,14 +256,35 @@ jobs:
           path: ~/.sccache
           key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
 
+  # Kept apart from the job above so a failed file lookup here can only skip
+  # previews, never the checks every client PR needs.
+  previews-changes:
+    name: Preview changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      native: ${{ steps.filter.outputs.native }}
+    steps:
+      - name: Filter changed files
+        id: filter
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+        with:
+          filters: |
+            native:
+              - 'apps/native/**'
+
   # Renders every scene twice on one runner: at the PR head, then at the merge
   # base, in the same checkout directory so sccache and the target directory
   # see the same paths. The scripts are copied out first because the merge base
   # may not have them. Only main saves the caches; this job restores the macOS
   # job's, so a warm run only rebuilds sd-native and what changed.
   previews-render:
-    needs: changes
-    if: needs.changes.outputs.native == 'true'
+    needs: previews-changes
+    if: needs.previews-changes.outputs.native == 'true'
     name: Previews (render)
     runs-on: macos-latest
     timeout-minutes: 60
@@ -339,9 +350,13 @@ jobs:
       - name: Describe the run
         if: always()
         run: |
+          if [ "${{ steps.base.outcome }}" != "success" ]; then
+            rm -rf "$RUNNER_TEMP/out/before"
+          fi
           mkdir -p "$RUNNER_TEMP/out/before"
-          printf '{"baseline": %s, "head": "%s", "merge_base": "%s"}\n' \
+          printf '{"baseline": %s, "stub": %s, "head": "%s", "merge_base": "%s"}\n' \
             "${{ steps.base.outcome == 'success' && 'true' || 'false' }}" \
+            "${{ env.PREVIEW_STUB == '1' && 'true' || 'false' }}" \
             "${{ github.event.pull_request.head.sha }}" "$MERGE_BASE" > "$RUNNER_TEMP/out/meta.json"
 
       - uses: actions/upload-artifact@v4
@@ -384,8 +399,17 @@ jobs:
           "$RUNNER_TEMP/venv/bin/python" .github/scripts/previews/diff.py \
             --before out/before --after out/after --stage stage --report report.json
 
-      - name: Publish the images
+      # A pull request that closed while this run was in flight has already
+      # had its images pruned. Publishing now would bring them back.
+      - name: Check the pull request is still open
+        id: open
         if: env.CAN_WRITE == 'true'
+        run: |
+          state=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json state --jq .state)
+          echo "open=$([ "$state" = OPEN ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the images
+        if: env.CAN_WRITE == 'true' && steps.open.outputs.open == 'true'
         run: .github/scripts/previews/branch.sh publish "$PR" "$HEAD_SHA" stage
 
       - name: Write the comment
@@ -398,12 +422,20 @@ jobs:
           if [ "$(python3 -c 'import json;print(json.load(open("out/meta.json"))["baseline"])')" = "False" ]; then
             args+=(--no-baseline)
           fi
+          if [ "$(python3 -c 'import json;print(json.load(open("out/meta.json"))["stub"])')" = "True" ]; then
+            args+=(--stub)
+          fi
           python3 .github/scripts/previews/comment.py "${args[@]}"
           cat comment.md >> "$GITHUB_STEP_SUMMARY"
 
       - name: Post the comment
-        if: env.CAN_WRITE == 'true'
+        if: env.CAN_WRITE == 'true' && steps.open.outputs.open == 'true'
         run: .github/scripts/previews/post-comment.sh "$PR" comment.md
+
+      # Old images go only after the comment points at the new ones.
+      - name: Remove superseded images
+        if: env.CAN_WRITE == 'true' && steps.open.outputs.open == 'true'
+        run: .github/scripts/previews/branch.sh trim "$PR" "$HEAD_SHA"
 
       - name: Say why nothing was published
         if: env.CAN_WRITE != 'true'
