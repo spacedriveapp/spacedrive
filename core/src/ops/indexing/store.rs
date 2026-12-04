@@ -153,6 +153,9 @@ pub struct SourceStore {
 	text: std::sync::OnceLock<Arc<sd_store::ContentTextIndex>>,
 	/// The semantic vector index beside the text index, opened on first use.
 	vectors: std::sync::OnceLock<Arc<sd_store::VectorIndex>>,
+	/// What decision models said about this source's files, opened on first
+	/// use.
+	decisions: std::sync::OnceLock<Arc<sd_store::DecisionIndex>>,
 }
 
 impl std::fmt::Debug for SourceStore {
@@ -219,6 +222,7 @@ impl SourceStore {
 			disk_full,
 			text: std::sync::OnceLock::new(),
 			vectors: std::sync::OnceLock::new(),
+			decisions: std::sync::OnceLock::new(),
 		}))
 	}
 
@@ -323,6 +327,23 @@ impl SourceStore {
 			.with_context(|| format!("open the content text index for source {id}"))?;
 		// Two first callers may both open it; the second pool is dropped.
 		Ok(self.text.get_or_init(|| Arc::new(opened)).clone())
+	}
+
+	/// The decision index kept beside this store.
+	pub async fn decision_index(&self) -> Result<Arc<sd_store::DecisionIndex>> {
+		if let Some(index) = self.decisions.get() {
+			return Ok(index.clone());
+		}
+		let dir = self
+			.path
+			.parent()
+			.with_context(|| format!("store {} has no directory", self.path.display()))?
+			.to_path_buf();
+		let id = self.id;
+		let opened = sd_store::DecisionIndex::open(&dir)
+			.await
+			.with_context(|| format!("open the decision index for source {id}"))?;
+		Ok(self.decisions.get_or_init(|| Arc::new(opened)).clone())
 	}
 
 	/// The semantic vector index kept beside the text index.
@@ -2802,6 +2823,7 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 			disk_full: DiskFull::default(),
 			text: std::sync::OnceLock::new(),
 			vectors: std::sync::OnceLock::new(),
+			decisions: std::sync::OnceLock::new(),
 		};
 
 		let metadata = EntryMetadata::from(dir_entry(&root.join("late.txt")));

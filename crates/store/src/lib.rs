@@ -58,6 +58,7 @@ pub mod content;
 pub mod content_sidecar;
 pub mod content_text;
 pub mod db;
+pub mod decisions;
 pub mod deep_scope;
 pub mod error;
 pub mod file;
@@ -90,6 +91,10 @@ pub use content_text::{
 	TRANSCRIPT_KIND,
 };
 pub use db::{ItemRow, OverlayEvidence, SourceDb, Stamp};
+pub use decisions::{
+	DecisionFile, DecisionIndex, DecisionRow, DecisionScope, DuplicateGroup, StoredDecision,
+	DECISION_INDEX_FILE,
+};
 pub use deep_scope::DeepScope;
 pub use error::{Error, Result};
 pub use file::{

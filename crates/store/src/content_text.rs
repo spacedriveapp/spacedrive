@@ -1054,6 +1054,19 @@ impl ContentTextIndex {
 		self.delete_transcripts(&sql, under).await
 	}
 
+	/// The first `max_chars` characters of the text extracted from a file,
+	/// or None when the pass has not read it or found nothing to index.
+	pub async fn text_of(&self, record_uuid: Uuid, max_chars: usize) -> Result<Option<String>> {
+		Ok(sqlx::query_scalar(
+			"SELECT substr(t.body, 1, ?) FROM text_doc d JOIN text_fts t ON t.rowid = d.id \
+			 WHERE d.record_uuid = ? AND d.skipped IS NULL",
+		)
+		.bind(max_chars as i64)
+		.bind(record_uuid)
+		.fetch_optional(&self.pool)
+		.await?)
+	}
+
 	/// Remove transcripts whose record is gone.
 	pub async fn prune_transcripts(&self) -> Result<u64> {
 		self.delete_transcripts(

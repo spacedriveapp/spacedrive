@@ -20,6 +20,7 @@ pub mod clients;
 pub mod config;
 // pub mod content;
 pub mod core;
+pub mod decisions;
 pub mod devices;
 pub mod extension_test;
 pub mod extensions;

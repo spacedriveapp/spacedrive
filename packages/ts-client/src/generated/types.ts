@@ -129,7 +129,7 @@ mount_writes: boolean };
  * cloud provider here. Nothing is sent anywhere while `enabled` is false,
  * which is the default, even when a key is stored.
  */
-export type AiSettings = { cloud_caption?: CloudCaptionSettings };
+export type AiSettings = { cloud_caption?: CloudCaptionSettings; decisions?: DecisionSettings };
 
 /**
  * Input for alternate instances query
@@ -157,6 +157,15 @@ total_count: number };
  * Which file the scene scores were read from.
  */
 export type AnalyzedMedia = "proxy" | "original";
+
+/**
+ * One question's answer, in the model's wire format.
+ */
+export type Answer = { type: "choice"; choice: string; probabilities: { [key in string]: number }; confidence?: number | null } | { type: "score"; score: number; probabilities: { [key in string]: number }; confidence?: number | null } | 
+/**
+ * The probability that the answer is yes.
+ */
+{ type: "noul"; noul: number };
 
 /**
  * Represents an APFS container (physical storage with multiple volumes)
@@ -1804,6 +1813,144 @@ export type DecidePromptInput = { prompt_id: string;
  */
 roots: RootDecision[] };
 
+/**
+ * Each named field replaces the stored one; `reset` puts every field back
+ * to its default first.
+ */
+export type DecisionBackendConfigureInput = { backend?: DecisionBackendKind | null; 
+/**
+ * Base URL of the local runtime. Must be a loopback address.
+ */
+endpoint?: string | null; model?: string | null; reset?: boolean };
+
+export type DecisionBackendKind = 
+/**
+ * Ollama's `/v1/systemone` endpoint on this device.
+ */
+"ollama" | 
+/**
+ * Refuse every run.
+ */
+"off";
+
+/**
+ * The library's backend with its defaults filled in.
+ */
+export type DecisionBackendStatus = { backend: DecisionBackendKind; endpoint: string; model: string };
+
+export type DecisionGetInput = { path: SdPath };
+
+export type DecisionGetOutput = { record_uuid: string; 
+/**
+ * One entry per schema asked about the file, by schema id.
+ */
+decisions: FileDecision[] };
+
+/**
+ * What a file contributes to the state the model reads.
+ */
+export type DecisionReads = 
+/**
+ * The name, folder and the start of the text the content text pass
+ * extracted.
+ */
+"text" | 
+/**
+ * The name, folder and the image, scaled down.
+ */
+"image" | 
+/**
+ * Names, folders and dates only.
+ */
+"metadata";
+
+export type DecisionRunInput = { 
+/**
+ * Files and folders on this device. A folder is read at any depth,
+ * hidden files left out.
+ */
+paths: SdPath[]; 
+/**
+ * The id of a schema `decisions.schemas.list` returns.
+ */
+schema: string; 
+/**
+ * Ask again even where a current answer exists.
+ */
+force?: boolean };
+
+export type DecisionRunOutput = { 
+/**
+ * One job per source the paths fall in.
+ */
+job_ids: string[]; schema: string; schema_version: number; 
+/**
+ * The backend and model that will answer, such as `ollama/clef-flash`.
+ */
+model: string; 
+/**
+ * Files, or groups of copies, without a current answer.
+ */
+pending: number };
+
+/**
+ * A named set of questions and what they are asked about.
+ */
+export type DecisionSchema = { 
+/**
+ * Lowercase letters, digits and underscores.
+ */
+id: string; 
+/**
+ * Raised whenever the questions change, so earlier answers become
+ * pending again.
+ */
+version: number; title: string; subject: DecisionSubject; reads: DecisionReads; 
+/**
+ * Lowercase extensions of the files a file schema reads. Empty reads
+ * every file.
+ */
+extensions?: string[]; questions: { [key in string]: Question } };
+
+export type DecisionSchemasInput = Record<string, never>;
+
+export type DecisionSchemasOutput = { schemas: RegisteredSchema[]; 
+/**
+ * Where `*.json` schema files are read from.
+ */
+user_schema_dir: string; backend: DecisionBackendStatus };
+
+/**
+ * Which decision model answers `decisions.run`.
+ * 
+ * Decisions only run against a model on this device: the endpoint must be a
+ * loopback address. Nothing runs until a person asks for a schema over a
+ * path, whatever is set here.
+ */
+export type DecisionSettings = { backend?: DecisionBackendKind; 
+/**
+ * Base URL of the local runtime. `http://127.0.0.1:11434` when absent.
+ */
+endpoint?: string | null; 
+/**
+ * The decision model to load. `clef-flash` when absent.
+ */
+model?: string | null };
+
+/**
+ * What a schema asks about.
+ */
+export type DecisionSubject = 
+/**
+ * One file at a time.
+ */
+"file" | 
+/**
+ * Every copy of the same bytes at once. The options of each choice
+ * question are the copies, so the schema leaves `criteria` out.
+ */
+"duplicate_group";
+
 export type DeleteGroupInput = { group_id: string };
 
 export type DeleteGroupOutput = { success: boolean };
@@ -2808,6 +2955,34 @@ copy_method: CopyMethod;
  * How to handle file conflicts (set by CLI confirmation)
  */
 on_conflict: FileConflictResolution | null };
+
+/**
+ * One schema's answers for one file.
+ */
+export type FileDecision = { schema: string; schema_version: number; 
+/**
+ * The backend and model that answered, such as `ollama/clef-flash`.
+ */
+model: string; 
+/**
+ * Unix milliseconds.
+ */
+decided_at: number; 
+/**
+ * The file changed after it was decided, so the answers describe
+ * bytes it no longer holds.
+ */
+stale: boolean; 
+/**
+ * Why the file was not decided. The answers are empty then.
+ */
+skipped: string | null; 
+/**
+ * Every question's answer with the probability of each option. For a
+ * duplicate group schema, each question holds the probability that
+ * this copy is the one to keep.
+ */
+answers: { [key in string]: Answer } };
 
 /**
  * Input for deleting files
@@ -6183,6 +6358,23 @@ export type ProxySidecar = { variant: string; format: string;
  */
 version: number };
 
+/**
+ * One typed question, in the model's wire format.
+ */
+export type Question = 
+/**
+ * One of several named options.
+ */
+{ type: "choice"; instructions: string; criteria?: { [key in string]: string } } | 
+/**
+ * A level on an ordered rubric, indexed from 0.
+ */
+{ type: "score"; instructions: string; criteria: string[] } | 
+/**
+ * Yes or no, answered with the probability of yes.
+ */
+{ type: "noul"; instructions: string };
+
 export type ReadSizeBucket = { range: string; reads: number };
 
 /**
@@ -6255,6 +6447,11 @@ export type RegisterClientOutput = { client: ClientInfo;
  * The `sdc_` credential. It is not stored and cannot be shown again.
  */
 credential: string };
+
+/**
+ * A schema and where it was loaded from.
+ */
+export type RegisteredSchema = { schema: DecisionSchema; origin: SchemaOrigin };
 
 /**
  * State of a job running on a remote device
@@ -6508,6 +6705,11 @@ job: string;
 state?: JsonValue | null };
 
 export type RunExtensionJobOutput = { job_id: string };
+
+/**
+ * Where a schema came from.
+ */
+export type SchemaOrigin = { kind: "builtin" } | { kind: "user"; path: string };
 
 /**
  * Detailed breakdown of how the score was calculated
@@ -9286,6 +9488,8 @@ export type LibraryAction =
   |  { type: 'clients.revoke'; input: RevokeClientInput; output: RevokeClientOutput }
   |  { type: 'clients.roots.revoke'; input: RevokeClientRootInput; output: RevokeClientRootOutput }
   |  { type: 'config.library.update'; input: UpdateLibraryConfigInput; output: UpdateLibraryConfigOutput }
+  |  { type: 'decisions.backend.configure'; input: DecisionBackendConfigureInput; output: DecisionBackendStatus }
+  |  { type: 'decisions.run'; input: DecisionRunInput; output: DecisionRunOutput }
   |  { type: 'extensions.run_job'; input: RunExtensionJobInput; output: RunExtensionJobOutput }
   |  { type: 'files.archive'; input: FileArchiveInput; output: JobReceipt }
   |  { type: 'files.copy'; input: FileCopyInput; output: JobReceipt }
@@ -9420,6 +9624,8 @@ export type LibraryQuery =
   |  { type: 'clients.prompts.list'; input: ListPromptsInput; output: ListPromptsOutput }
   |  { type: 'clients.whoami'; input: WhoamiInput; output: WhoamiOutput }
   |  { type: 'config.library.get'; input: GetLibraryConfigQueryInput; output: LibrarySettingsOutput }
+  |  { type: 'decisions.get'; input: DecisionGetInput; output: DecisionGetOutput }
+  |  { type: 'decisions.schemas.list'; input: DecisionSchemasInput; output: DecisionSchemasOutput }
   |  { type: 'devices.list'; input: ListLibraryDevicesInput; output: [Device] }
   |  { type: 'extensions.models'; input: ExtensionModelsInput; output: ExtensionModelsOutput }
   |  { type: 'files.alternate_instances'; input: AlternateInstancesInput; output: AlternateInstancesOutput }
@@ -9594,6 +9800,8 @@ export const WIRE_METHODS = {
     'clients.revoke': 'action:clients.revoke.input',
     'clients.roots.revoke': 'action:clients.roots.revoke.input',
     'config.library.update': 'action:config.library.update.input',
+    'decisions.backend.configure': 'action:decisions.backend.configure.input',
+    'decisions.run': 'action:decisions.run.input',
     'extensions.run_job': 'action:extensions.run_job.input',
     'files.archive': 'action:files.archive.input',
     'files.copy': 'action:files.copy.input',
@@ -9728,6 +9936,8 @@ export const WIRE_METHODS = {
     'clients.prompts.list': 'query:clients.prompts.list',
     'clients.whoami': 'query:clients.whoami',
     'config.library.get': 'query:config.library.get',
+    'decisions.get': 'query:decisions.get',
+    'decisions.schemas.list': 'query:decisions.schemas.list',
     'devices.list': 'query:devices.list',
     'extensions.models': 'query:extensions.models',
     'files.alternate_instances': 'query:files.alternate_instances',
