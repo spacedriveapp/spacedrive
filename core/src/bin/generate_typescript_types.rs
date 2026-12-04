@@ -5,7 +5,6 @@
 
 use std::path::Path;
 
-// Import our type extraction system
 use sd_core::infra::wire::type_extraction::{
 	create_spacedrive_api_structure, generate_spacedrive_api, ApiOperationType, ApiQueryType,
 	SpacedriveApiStructure,
