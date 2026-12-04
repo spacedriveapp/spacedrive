@@ -3,7 +3,8 @@
  * this package.json, so `@sd/assets/icons/*` and `@sd/assets/images/*` resolve inside the
  * package on every platform, in a packed tarball, and under Metro. The copies are ignored by git.
  *
- * Runs on install and before `gen` and `pack`. Run it by hand after you change `assets/`.
+ * Runs from the root postinstall, before `gen` and `pack`, and before the apps dev and build
+ * scripts. Run it by hand after you change `assets/`.
  */
 import fs from 'node:fs/promises';
 import { dirname, join } from 'node:path';
