@@ -134,3 +134,12 @@ What differs from a desktop build:
 - The Settings tab never applies the theme, so every Settings shot is dark. That is a known gap, not a capture error ([settings.md](settings.md)).
 
 States the demo library could not produce: tags and tagged files, spaces with content, adapter sources, more than one device or peer, sync activity, a running job, extension views, PDF and HEIC thumbnails (the snapshot was built on Linux), and the Knowledge view (development builds only). Each page lists such states under States to compare, with how to reach them in the React app.
+
+### Content in the screenshots
+
+The files shown come from the demo corpus. Every file in it is CC0 or in the public domain, except two trailers that appear in the Videos and Quick Preview shots, both under [Creative Commons Attribution 3.0](https://creativecommons.org/licenses/by/3.0/):
+
+- Big Buck Bunny trailer, (c) copyright 2008, Blender Foundation, www.bigbuckbunny.org
+- Sintel trailer, (c) copyright Blender Foundation, durian.blender.org
+
+The corpus's `manifest.tsv` lists the source, license and author of every file (`scripts/demo-corpus/README.md`).
