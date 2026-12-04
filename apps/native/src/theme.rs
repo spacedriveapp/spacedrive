@@ -128,7 +128,7 @@ impl Theme {
 			ink_dull: hsl(235.0, 10.0, 70.0),
 			ink_faint: hsl(235.0, 10.0, 55.0),
 
-			app: hsl(235.0, 15.0, 13.0),
+			app: hsl(235.0, 15.0, 24.0),
 			app_box: hsl(235.0, 15.0, 18.0),
 			app_dark_box: hsl(235.0, 15.0, 15.0),
 			app_darker_box: hsl(235.0, 16.0, 11.0),
