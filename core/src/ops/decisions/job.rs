@@ -8,16 +8,20 @@
 //! schema exists stamped with its current size, mtime and extension, the
 //! schema's version and the model. That makes the job resumable for free, an
 //! edited file is decided again on the next run, and a renamed one is not.
+//! A forced run asks again about every row written before it started,
+//! replacing each answer only once the new one arrives, so a model that is
+//! down leaves the earlier answers in place.
 
 use std::path::PathBuf;
 
-use sd_store::{ContentTextIndex, DecisionIndex, DecisionScope};
+use sd_store::{DecisionIndex, DecisionScope};
 use serde::{Deserialize, Serialize};
 
 use super::{
 	backend,
 	decide::{Decider, Outcome},
 	schema::{find_schema, DecisionReads, DecisionSubject},
+	state::TextSource,
 };
 use crate::infra::job::{generic_progress::GenericProgress, prelude::*};
 
@@ -33,12 +37,10 @@ pub struct DecisionJob {
 	/// whole source.
 	targets: Vec<String>,
 	schema: String,
-	/// Ask again even when a current answer exists.
-	force: bool,
-	/// The forced pass has dropped the old rows, so a resumed run does not
-	/// drop the ones it already wrote.
+	/// Unix milliseconds. Rows written before this are asked again, which
+	/// is how a forced run works; 0 for a normal run.
 	#[serde(default)]
-	forgotten: bool,
+	asked_before: i64,
 	/// The target the pass has reached.
 	#[serde(default)]
 	target: usize,
@@ -52,13 +54,12 @@ pub struct DecisionJob {
 }
 
 impl DecisionJob {
-	pub fn new(root: PathBuf, targets: Vec<String>, schema: String, force: bool) -> Self {
+	pub fn new(root: PathBuf, targets: Vec<String>, schema: String, asked_before: i64) -> Self {
 		Self {
 			root,
 			targets,
 			schema,
-			force,
-			forgotten: false,
+			asked_before,
 			target: 0,
 			cursor: 0,
 			hash_cursor: String::new(),
@@ -76,6 +77,9 @@ pub struct DecisionJobOutput {
 	pub skipped: u64,
 	/// Files the model refused. Left pending.
 	pub failed: u64,
+	/// Files whose text the text pass has not read yet. Left pending.
+	#[serde(default)]
+	pub waiting: u64,
 	/// Rows removed because their file is gone.
 	pub pruned: u64,
 }
@@ -130,9 +134,28 @@ impl JobHandler for DecisionJob {
 		let settings = ctx.library().config().await.settings.ai.decisions;
 		let backend = backend::from_settings(&settings).map_err(|e| e.to_string())?;
 		let index = store.decision_index().await.map_err(|e| e.to_string())?;
-		let text = match schema.reads {
+		let text_index = match schema.reads {
 			DecisionReads::Text => Some(store.text_index().await.map_err(|e| e.to_string())?),
 			_ => None,
+		};
+		let text = match &text_index {
+			Some(index) => {
+				let reads_content = volume_index
+					.source_config_at(&self.root)
+					.is_some_and(|config| config.identify_content);
+				let catching_up = reads_content
+					&& index
+						.pending_count(
+							&crate::ops::indexing::content_text::text_filter(&store)
+								.await
+								.map_err(|e| e.to_string())?,
+						)
+						.await
+						.map_err(|e| e.to_string())?
+						> 0;
+				Some(TextSource { index, catching_up })
+			}
+			None => None,
 		};
 
 		let decider = Decider::new(&schema, backend.as_ref());
@@ -142,24 +165,12 @@ impl JobHandler for DecisionJob {
 			pruned: index.prune().await.map_err(|e| e.to_string())?,
 			..Default::default()
 		};
-		if self.force && !self.forgotten {
-			let mut dropped = 0;
-			for target in &self.targets {
-				dropped += index
-					.forget(&schema.id, target)
-					.await
-					.map_err(|e| e.to_string())?;
-			}
-			self.forgotten = true;
-			ctx.checkpoint().await?;
-			ctx.log(format!("Dropped {dropped} answers to ask again"));
-		}
-
 		let mut pass = Pass {
 			decider,
 			index: &index,
-			text: text.as_deref(),
+			text: text.as_ref(),
 			outstanding: 0,
+			asked_before: self.asked_before,
 			done: 0,
 		};
 		pass.outstanding = pass.outstanding(self).await?;
@@ -197,6 +208,12 @@ impl JobHandler for DecisionJob {
 			"Decided {}, skipped {}, {} failed",
 			output.decided, output.skipped, output.failed
 		));
+		if output.waiting > 0 {
+			ctx.log(format!(
+				"{} files wait for the text index; run again once it finishes",
+				output.waiting
+			));
+		}
 		Ok(output)
 	}
 }
@@ -205,9 +222,10 @@ impl JobHandler for DecisionJob {
 struct Pass<'a> {
 	decider: Decider<'a>,
 	index: &'a DecisionIndex,
-	text: Option<&'a ContentTextIndex>,
+	text: Option<&'a TextSource<'a>>,
 	/// Pending at the start, for progress.
 	outstanding: u64,
+	asked_before: i64,
 	done: u64,
 }
 
@@ -220,6 +238,7 @@ impl Pass<'_> {
 			model: &self.decider.model,
 			extensions: &schema.extensions,
 			under,
+			asked_before: self.asked_before,
 		}
 	}
 
@@ -228,18 +247,10 @@ impl Pass<'_> {
 		for target in job.targets.iter().skip(job.target) {
 			let scope = self.scope(target);
 			total += match self.decider.schema.subject {
-				DecisionSubject::File => self
-					.index
-					.pending(&scope, 0, usize::MAX >> 1)
-					.await
-					.map(|files| files.len()),
-				DecisionSubject::DuplicateGroup => self
-					.index
-					.pending_duplicates(&scope, "", usize::MAX >> 1)
-					.await
-					.map(|groups| groups.len()),
+				DecisionSubject::File => self.index.pending_count(&scope).await,
+				DecisionSubject::DuplicateGroup => self.index.pending_duplicate_count(&scope).await,
 			}
-			.map_err(|e| e.to_string())? as u64;
+			.map_err(|e| e.to_string())?;
 		}
 		Ok(total)
 	}
@@ -271,6 +282,10 @@ impl Pass<'_> {
 			Outcome::Skipped(row) => {
 				output.skipped += 1;
 				vec![row]
+			}
+			Outcome::Waiting => {
+				output.waiting += 1;
+				return Ok(());
 			}
 			Outcome::Failed(error) if error.is_fatal() => {
 				return Err(JobError::execution(error.to_string()))

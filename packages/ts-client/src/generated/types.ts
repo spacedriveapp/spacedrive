@@ -1840,7 +1840,12 @@ export type DecisionBackendStatus = { backend: DecisionBackendKind; endpoint: st
 
 export type DecisionGetInput = { path: SdPath };
 
-export type DecisionGetOutput = { record_uuid: string; 
+export type DecisionGetOutput = { 
+/**
+ * The file's record, or None when no source of this library records
+ * the file. `decisions` is empty then.
+ */
+record_uuid: string | null; 
 /**
  * One entry per schema asked about the file, by schema id.
  */
@@ -1881,7 +1886,8 @@ force?: boolean };
 
 export type DecisionRunOutput = { 
 /**
- * One job per source the paths fall in.
+ * One job per source the paths fall in that has work. Empty when every
+ * file already has a current answer.
  */
 job_ids: string[]; schema: string; schema_version: number; 
 /**
@@ -1889,7 +1895,8 @@ job_ids: string[]; schema: string; schema_version: number;
  */
 model: string; 
 /**
- * Files, or groups of copies, without a current answer.
+ * Files, or groups of copies, the jobs will ask about: those without a
+ * current answer, or under `force`, every one in scope.
  */
 pending: number };
 

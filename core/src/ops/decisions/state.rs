@@ -12,7 +12,7 @@ use std::io::Cursor;
 use std::path::Path;
 
 use image::{imageops::FilterType, DynamicImage};
-use sd_store::{ContentTextIndex, DecisionFile, DuplicateGroup};
+use sd_store::{ContentTextIndex, DecisionFile, DuplicateGroup, TextExcerpt};
 use serde_json::{json, Value};
 
 use super::schema::{DecisionReads, DecisionSchema, Question};
@@ -25,8 +25,24 @@ pub const IMAGE_SIDE: u32 = 384;
 
 /// A file's state and images, or why it cannot be decided.
 pub enum FileState {
-	Ready { state: Value, images: Vec<Vec<u8>> },
+	Ready {
+		state: Value,
+		images: Vec<Vec<u8>>,
+	},
 	Skipped(String),
+	/// The text pass has not read the file's current bytes yet and still has
+	/// work on this source, so the file waits for its text rather than being
+	/// decided from its name.
+	Waiting,
+}
+
+/// The content text a text schema reads.
+pub struct TextSource<'a> {
+	pub index: &'a ContentTextIndex,
+	/// The text pass still has files to read in this source. When it has
+	/// none, a file it has not read is one it never reads, such as a file
+	/// outside the deep scope, and is decided from its name.
+	pub catching_up: bool,
 }
 
 /// The state for one file under `root`.
@@ -34,7 +50,7 @@ pub async fn file_state(
 	schema: &DecisionSchema,
 	root: &Path,
 	file: &DecisionFile,
-	text: Option<&ContentTextIndex>,
+	text: Option<&TextSource<'_>>,
 ) -> anyhow::Result<FileState> {
 	let (folder, name) = match file.external_id.rsplit_once('/') {
 		Some((folder, name)) => (folder, name),
@@ -47,13 +63,28 @@ pub async fn file_state(
 			images: Vec::new(),
 		}),
 		DecisionReads::Text => {
-			let excerpt = match text {
-				Some(index) => index
-					.text_of(file.record_uuid, TEXT_EXCERPT_CHARS * 4)
-					.await?
-					.map(|body| excerpt(&body, TEXT_EXCERPT_CHARS))
-					.filter(|excerpt| !excerpt.is_empty()),
-				None => None,
+			let read = match text {
+				Some(source) => {
+					source
+						.index
+						.text_of(
+							file.record_uuid,
+							file.size,
+							file.mtime,
+							TEXT_EXCERPT_CHARS * 4,
+						)
+						.await?
+				}
+				None => TextExcerpt::NotRead,
+			};
+			let excerpt = match read {
+				TextExcerpt::Text(body) => {
+					Some(excerpt(&body, TEXT_EXCERPT_CHARS)).filter(|excerpt| !excerpt.is_empty())
+				}
+				TextExcerpt::NotRead if text.is_some_and(|source| source.catching_up) => {
+					return Ok(FileState::Waiting)
+				}
+				TextExcerpt::NoText | TextExcerpt::NotRead => None,
 			};
 			// A scanned PDF has no text; its name still says a lot about it.
 			state["text_excerpt"] = excerpt.map(Value::String).unwrap_or(Value::Null);

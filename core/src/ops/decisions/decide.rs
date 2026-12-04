@@ -5,12 +5,12 @@
 
 use std::path::Path;
 
-use sd_store::{ContentTextIndex, DecisionFile, DecisionRow, DuplicateGroup};
+use sd_store::{DecisionFile, DecisionRow, DuplicateGroup, GroupStamp};
 
 use super::{
-	backend::{Answer, Answers, BackendError, DecisionBackend, DecisionRequest},
+	backend::{check_answers, Answer, Answers, BackendError, DecisionBackend, DecisionRequest},
 	schema::DecisionSchema,
-	state::{duplicate_state, file_state, FileState},
+	state::{duplicate_state, file_state, FileState, TextSource},
 };
 
 /// What asking about a file or a group came to.
@@ -20,8 +20,11 @@ pub enum Outcome {
 	/// The file cannot be read the way the schema needs. The row records
 	/// why, so the file is not tried again until it changes.
 	Skipped(DecisionRow),
-	/// The model did not answer. Nothing is written, so the file stays
-	/// pending.
+	/// The file's text is not extracted yet. Nothing is written, so the
+	/// file stays pending for the next run.
+	Waiting,
+	/// The model did not answer, or answered in a shape that does not fit
+	/// the questions. Nothing is written, so the file stays pending.
 	Failed(BackendError),
 }
 
@@ -45,7 +48,7 @@ impl<'a> Decider<'a> {
 		&self,
 		root: &Path,
 		file: &DecisionFile,
-		text: Option<&ContentTextIndex>,
+		text: Option<&TextSource<'_>>,
 	) -> anyhow::Result<Outcome> {
 		let (state, images) = match file_state(self.schema, root, file, text).await? {
 			FileState::Skipped(reason) => {
@@ -53,8 +56,10 @@ impl<'a> Decider<'a> {
 					file,
 					&Answers::new(),
 					Some(reason),
+					None,
 				)?))
 			}
+			FileState::Waiting => return Ok(Outcome::Waiting),
 			FileState::Ready { state, images } => (state, images),
 		};
 		let request = DecisionRequest {
@@ -62,8 +67,8 @@ impl<'a> Decider<'a> {
 			images,
 			questions: self.schema.questions.clone(),
 		};
-		Ok(match self.backend.decide(request).await {
-			Ok(answers) => Outcome::Decided(vec![self.row(file, &answers, None)?]),
+		Ok(match self.ask(request).await {
+			Ok(answers) => Outcome::Decided(vec![self.row(file, &answers, None, None)?]),
 			Err(error) => Outcome::Failed(error),
 		})
 	}
@@ -77,7 +82,7 @@ impl<'a> Decider<'a> {
 			images: Vec::new(),
 			questions,
 		};
-		let answers = match self.backend.decide(request).await {
+		let answers = match self.ask(request).await {
 			Ok(answers) => answers,
 			Err(error) => return Ok(Outcome::Failed(error)),
 		};
@@ -96,9 +101,22 @@ impl<'a> Decider<'a> {
 					_ => None,
 				})
 				.collect();
-			rows.push(self.row(copy, &per_copy, None)?);
+			let group = GroupStamp {
+				path: copy.external_id.clone(),
+				size: group.copies.len() as i64,
+			};
+			rows.push(self.row(copy, &per_copy, None, Some(group))?);
 		}
 		Ok(Outcome::Decided(rows))
+	}
+
+	/// The backend's answers, checked against the questions whichever
+	/// backend gave them, so a partial distribution is never stored.
+	async fn ask(&self, request: DecisionRequest) -> Result<Answers, BackendError> {
+		let questions = request.questions.clone();
+		let answers = self.backend.decide(request).await?;
+		check_answers(&questions, &answers)?;
+		Ok(answers)
 	}
 
 	fn row(
@@ -106,6 +124,7 @@ impl<'a> Decider<'a> {
 		file: &DecisionFile,
 		answers: &Answers,
 		skipped: Option<String>,
+		group: Option<GroupStamp>,
 	) -> anyhow::Result<DecisionRow> {
 		Ok(DecisionRow {
 			record_uuid: file.record_uuid,
@@ -115,6 +134,7 @@ impl<'a> Decider<'a> {
 			size: file.size,
 			mtime: file.mtime,
 			extension: file.extension.clone(),
+			group,
 			answers: serde_json::to_string(answers)?,
 			skipped,
 			decided_at: chrono::Utc::now().timestamp_millis(),

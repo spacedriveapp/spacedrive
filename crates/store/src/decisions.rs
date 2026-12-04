@@ -18,7 +18,11 @@
 //! mtime and extension the file had when it was decided. A file whose facet
 //! no longer matches, or whose row came from another schema version or
 //! model, is pending again. A rename keeps the record uuid, so it costs
-//! nothing. A deleted record's row is removed by [`DecisionIndex::prune`].
+//! nothing for a file schema. A duplicate group's answer also depends on
+//! which copies there are and where they sit, so a group row records the
+//! copy's path and the group's size, and the group is pending again when
+//! either changes. A deleted record's row is removed by
+//! [`DecisionIndex::prune`].
 
 use std::path::{Path, PathBuf};
 use std::str::FromStr;
@@ -45,6 +49,8 @@ const DECISION_SCHEMA: [&str; 2] = [
     size INTEGER,
     mtime INTEGER,
     extension TEXT NOT NULL,
+    group_path TEXT,
+    group_size INTEGER,
     answers TEXT NOT NULL,
     skipped TEXT,
     decided_at INTEGER NOT NULL,
@@ -52,6 +58,12 @@ const DECISION_SCHEMA: [&str; 2] = [
 )",
 	"CREATE INDEX IF NOT EXISTS decision_schema ON decision (schema)",
 ];
+
+/// A file a pass may ask about: a regular file, not a link, and neither
+/// hidden nor under a hidden folder. Needs the aliases `r`, `f` and `p`.
+fn eligible() -> String {
+	format!("r.type = 'file' AND f.link_target IS NULL AND instr('/' || {RECORD_PATH}, '/.') = 0")
+}
 
 /// A file a schema has not decided, or decided from other bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -79,6 +91,15 @@ pub struct DuplicateGroup {
 	pub copies: Vec<DecisionFile>,
 }
 
+/// What a group answer read besides the copy's own bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GroupStamp {
+	/// The copy's path when the group was decided.
+	pub path: String,
+	/// How many copies the group held.
+	pub size: i64,
+}
+
 /// One schema's answers for one file.
 #[derive(Debug, Clone, PartialEq)]
 pub struct DecisionRow {
@@ -89,6 +110,8 @@ pub struct DecisionRow {
 	pub size: Option<i64>,
 	pub mtime: Option<i64>,
 	pub extension: String,
+	/// Set for a copy decided as part of a duplicate group.
+	pub group: Option<GroupStamp>,
 	/// The answers as JSON, one entry per question.
 	pub answers: String,
 	/// Why the file was not decided, such as an image no decoder reads.
@@ -103,8 +126,9 @@ pub struct DecisionRow {
 #[derive(Debug, Clone, PartialEq)]
 pub struct StoredDecision {
 	pub row: DecisionRow,
-	/// The file's size, mtime or extension no longer match the stamp, so the
-	/// answers describe bytes the file no longer holds.
+	/// The answers describe something that is no longer so: the file's
+	/// size, mtime or extension changed, or for a group answer, the copies
+	/// or their paths did.
 	pub stale: bool,
 }
 
@@ -119,7 +143,65 @@ pub struct DecisionScope<'a> {
 	/// A file or directory relative to the source root. Empty is the whole
 	/// source.
 	pub under: &'a str,
+	/// Unix milliseconds. A row written before this counts as pending, which
+	/// is how a forced pass asks again while the answers it replaces stay
+	/// readable until the new ones land. 0 asks nothing again.
+	pub asked_before: i64,
 }
+
+/// A value bound into a query assembled from optional parts.
+enum Arg {
+	Text(String),
+	Int(i64),
+}
+
+type SqliteQuery<'q> = sqlx::query::Query<'q, sqlx::Sqlite, sqlx::sqlite::SqliteArguments<'q>>;
+
+fn bind_all(mut query: SqliteQuery<'_>, args: Vec<Arg>) -> SqliteQuery<'_> {
+	for arg in args {
+		query = match arg {
+			Arg::Text(text) => query.bind(text),
+			Arg::Int(value) => query.bind(value),
+		};
+	}
+	query
+}
+
+/// The condition that `path` is the scope's target or under it, pushing its
+/// binds. Empty for a scope that is the whole source.
+fn under_clause(path: &str, under: &str, args: &mut Vec<Arg>) -> String {
+	let under = under.trim_matches('/');
+	if under.is_empty() {
+		return String::new();
+	}
+	let prefix = format!("{under}/");
+	args.push(Arg::Text(under.to_string()));
+	args.push(Arg::Int(prefix.chars().count() as i64));
+	args.push(Arg::Text(prefix));
+	format!("({path} = ? OR substr({path}, 1, ?) = ?)")
+}
+
+/// A condition over decision row `d` that holds when the file's bytes
+/// changed since it was decided.
+fn bytes_changed(size: &str, mtime: &str, extension: &str) -> String {
+	format!("d.size IS NOT {size} OR d.mtime IS NOT {mtime} OR d.extension IS NOT {extension}")
+}
+
+/// A condition over decision row `d` that holds when its answers no longer
+/// count: the bytes changed, another schema version or model wrote it, or
+/// a forced pass wants it again. Pushes its binds.
+fn outdated(scope: &DecisionScope<'_>, file: (&str, &str, &str), args: &mut Vec<Arg>) -> String {
+	args.push(Arg::Int(scope.schema_version));
+	args.push(Arg::Text(scope.model.to_string()));
+	args.push(Arg::Int(scope.asked_before));
+	format!(
+		"{} OR d.schema_version IS NOT ? OR d.model IS NOT ? OR d.decided_at < ?",
+		bytes_changed(file.0, file.1, file.2)
+	)
+}
+
+const FILE_COLUMNS: (&str, &str, &str) = ("f.size", "f.mtime", "lower(coalesce(f.extension, ''))");
+const COPY_COLUMNS: (&str, &str, &str) = ("k.size", "k.mtime", "k.extension");
 
 /// The decision index of one source.
 #[derive(Debug, Clone)]
@@ -134,7 +216,7 @@ impl DecisionIndex {
 	pub async fn open(source_dir: &Path) -> Result<Self> {
 		let path = source_dir.join(DECISION_INDEX_FILE);
 		let store = source_dir.join("data.db");
-		if !store.exists() {
+		if !tokio::fs::try_exists(&store).await? {
 			return Err(Error::SourceNotFound(store.display().to_string()));
 		}
 		let store = store
@@ -174,6 +256,35 @@ impl DecisionIndex {
 		&self.path
 	}
 
+	/// `FROM` and `WHERE` for the files under the scope with no current
+	/// answer, pushing the binds.
+	fn pending_files_from(scope: &DecisionScope<'_>, args: &mut Vec<Arg>) -> String {
+		args.push(Arg::Text(scope.schema.to_string()));
+		let mut sql = format!(
+			"FROM src.record r \
+			 JOIN src.facet_file f ON f.record_uuid = r.uuid \
+			 LEFT JOIN src.directory_path p ON p.record_uuid = r.parent_uuid \
+			 LEFT JOIN src.content c ON c.id = r.content_id \
+			 LEFT JOIN decision d ON d.record_uuid = r.uuid AND d.schema = ? \
+			 WHERE {} AND (d.id IS NULL OR {})",
+			eligible(),
+			outdated(scope, FILE_COLUMNS, args)
+		);
+		if !scope.extensions.is_empty() {
+			sql.push_str(&format!(
+				" AND lower(f.extension) IN ({})",
+				vec!["?"; scope.extensions.len()].join(", ")
+			));
+			args.extend(scope.extensions.iter().map(|e| Arg::Text(e.clone())));
+		}
+		let under = under_clause(RECORD_PATH, scope.under, args);
+		if !under.is_empty() {
+			sql.push_str(" AND ");
+			sql.push_str(&under);
+		}
+		sql
+	}
+
 	/// Files under the scope with no current answer, after record row
 	/// `after`, in record order. Hidden files and files under hidden folders
 	/// are never asked about.
@@ -183,106 +294,106 @@ impl DecisionIndex {
 		after: i64,
 		limit: usize,
 	) -> Result<Vec<DecisionFile>> {
-		let mut sql = format!(
+		let mut args = Vec::new();
+		let from = Self::pending_files_from(scope, &mut args);
+		let sql = format!(
 			"SELECT r.rowid, r.uuid, r.parent_uuid, p.path, r.title, f.size, f.mtime, \
 			 lower(coalesce(f.extension, '')), COALESCE(c.candidate_uuid, c.uuid) \
+			 {from} AND r.rowid > ? ORDER BY r.rowid LIMIT ?"
+		);
+		args.push(Arg::Int(after));
+		args.push(Arg::Int(limit.min(i64::MAX as usize) as i64));
+		let rows = bind_all(sqlx::query(&sql), args)
+			.fetch_all(&self.pool)
+			.await?;
+		Ok(rows.iter().filter_map(decision_file).collect())
+	}
+
+	/// How many files [`Self::pending`] would return from the start.
+	pub async fn pending_count(&self, scope: &DecisionScope<'_>) -> Result<u64> {
+		let mut args = Vec::new();
+		let sql = format!(
+			"SELECT COUNT(*) {}",
+			Self::pending_files_from(scope, &mut args)
+		);
+		let count: i64 = bind_all(sqlx::query(&sql), args)
+			.fetch_one(&self.pool)
+			.await?
+			.get(0);
+		Ok(count.max(0) as u64)
+	}
+
+	/// The sampled hashes of groups with a copy under the scope and a copy
+	/// without a current answer, after `after`, pushing the binds.
+	fn pending_groups_sql(scope: &DecisionScope<'_>, after: &str, args: &mut Vec<Arg>) -> String {
+		args.push(Arg::Text(scope.schema.to_string()));
+		args.push(Arg::Text(after.to_string()));
+		let outdated = outdated(scope, COPY_COLUMNS, args);
+		let in_scope = under_clause("k.path", scope.under, args);
+		let in_scope = if in_scope.is_empty() {
+			String::new()
+		} else {
+			format!(" AND SUM({in_scope}) > 0")
+		};
+		format!(
+			"WITH k AS (SELECT r.uuid AS uuid, f.size AS size, f.mtime AS mtime, \
+			 lower(coalesce(f.extension, '')) AS extension, c.sampled_hash AS hash, \
+			 {RECORD_PATH} AS path, COUNT(*) OVER (PARTITION BY c.sampled_hash) AS copies \
 			 FROM src.record r \
 			 JOIN src.facet_file f ON f.record_uuid = r.uuid \
+			 JOIN src.content c ON c.id = r.content_id \
 			 LEFT JOIN src.directory_path p ON p.record_uuid = r.parent_uuid \
-			 LEFT JOIN src.content c ON c.id = r.content_id \
-			 LEFT JOIN decision d ON d.record_uuid = r.uuid AND d.schema = ? \
-			 WHERE r.type = 'file' AND f.link_target IS NULL \
-			 AND instr('/' || {RECORD_PATH}, '/.') = 0 \
-			 AND (d.id IS NULL OR {}) AND r.rowid > ?",
-			changed("d")
-		);
-		if !scope.extensions.is_empty() {
-			sql.push_str(&format!(
-				" AND lower(f.extension) IN ({})",
-				vec!["?"; scope.extensions.len()].join(", ")
-			));
-		}
-		let under = scope.under.trim_matches('/');
-		if !under.is_empty() {
-			sql.push_str(&format!(
-				" AND ({RECORD_PATH} = ? OR substr({RECORD_PATH}, 1, ?) = ?)"
-			));
-		}
-		sql.push_str(" ORDER BY r.rowid LIMIT ?");
-		let mut query = sqlx::query(&sql)
-			.bind(scope.schema)
-			.bind(scope.schema_version)
-			.bind(scope.model)
-			.bind(after);
-		for extension in scope.extensions {
-			query = query.bind(extension.as_str());
-		}
-		if !under.is_empty() {
-			let prefix = format!("{under}/");
-			query = query
-				.bind(under.to_string())
-				.bind(prefix.chars().count() as i64)
-				.bind(prefix);
-		}
-		let rows = query.bind(limit as i64).fetch_all(&self.pool).await?;
-		Ok(rows.iter().filter_map(decision_file).collect())
+			 WHERE {} AND c.sampled_hash IS NOT NULL) \
+			 SELECT k.hash FROM k \
+			 LEFT JOIN decision d ON d.record_uuid = k.uuid AND d.schema = ? \
+			 WHERE k.copies > 1 AND k.hash > ? \
+			 GROUP BY k.hash \
+			 HAVING SUM(d.id IS NULL OR {outdated} \
+			 OR d.group_size IS NOT k.copies OR d.group_path IS NOT k.path) > 0{in_scope}",
+			eligible()
+		)
 	}
 
 	/// Groups of copies with the same bytes where some copy is under the
 	/// scope and some copy has no current answer, after sampled hash
-	/// `after`, in hash order.
+	/// `after`, in hash order. A copy's answer stops being current when its
+	/// bytes change, when it moves, and when a copy joins or leaves.
 	///
 	/// Copies group by sampled hash, the way the duplicates view groups them.
 	/// That is candidate evidence, which is enough to suggest a keeper and
 	/// never enough to delete one: a caller acting on the suggestion confirms
-	/// the bytes first. A group holds every copy in this source, including
-	/// copies outside the scope, since which copy to keep is a question about
-	/// all of them.
+	/// the bytes first. A group holds every visible copy in this source,
+	/// including copies outside the scope, since which copy to keep is a
+	/// question about all of them. Hidden copies are left out, as they are
+	/// for a file pass.
 	pub async fn pending_duplicates(
 		&self,
 		scope: &DecisionScope<'_>,
 		after: &str,
 		limit: usize,
 	) -> Result<Vec<DuplicateGroup>> {
-		let under = scope.under.trim_matches('/');
-		let in_scope = if under.is_empty() {
-			String::new()
-		} else {
-			format!(" AND ({RECORD_PATH} = ? OR substr({RECORD_PATH}, 1, ?) = ?)")
-		};
-		let copies = "src.record r JOIN src.facet_file f ON f.record_uuid = r.uuid \
-			 JOIN src.content c ON c.id = r.content_id \
-			 LEFT JOIN src.directory_path p ON p.record_uuid = r.parent_uuid";
+		let mut args = Vec::new();
 		let sql = format!(
-			"SELECT c.sampled_hash FROM {copies} \
-			 LEFT JOIN decision d ON d.record_uuid = r.uuid AND d.schema = ? \
-			 WHERE r.type = 'file' AND f.link_target IS NULL \
-			 AND c.sampled_hash IS NOT NULL AND c.sampled_hash > ? \
-			 GROUP BY c.sampled_hash \
-			 HAVING COUNT(*) > 1 AND SUM(d.id IS NULL OR {}) > 0 \
-			 AND SUM(1{in_scope}) > 0 \
-			 ORDER BY c.sampled_hash LIMIT ?",
-			changed("d")
+			"{} ORDER BY k.hash LIMIT ?",
+			Self::pending_groups_sql(scope, after, &mut args)
 		);
-		let mut query = sqlx::query_scalar::<_, String>(&sql)
-			.bind(scope.schema)
-			.bind(after)
-			.bind(scope.schema_version)
-			.bind(scope.model);
-		if !under.is_empty() {
-			let prefix = format!("{under}/");
-			query = query
-				.bind(under.to_string())
-				.bind(prefix.chars().count() as i64)
-				.bind(prefix);
-		}
-		let hashes = query.bind(limit as i64).fetch_all(&self.pool).await?;
+		args.push(Arg::Int(limit.min(i64::MAX as usize) as i64));
+		let hashes: Vec<String> = bind_all(sqlx::query(&sql), args)
+			.fetch_all(&self.pool)
+			.await?
+			.iter()
+			.map(|row| row.get(0))
+			.collect();
 		let mut groups = Vec::with_capacity(hashes.len());
 		for hash in hashes {
 			let rows = sqlx::query(&format!(
 				"SELECT r.rowid, r.uuid, r.parent_uuid, p.path, r.title, f.size, f.mtime, \
-				 lower(coalesce(f.extension, '')), c.uuid FROM {copies} \
-				 WHERE c.sampled_hash = ? AND r.type = 'file' AND f.link_target IS NULL"
+				 lower(coalesce(f.extension, '')), c.uuid FROM src.record r \
+				 JOIN src.facet_file f ON f.record_uuid = r.uuid \
+				 JOIN src.content c ON c.id = r.content_id \
+				 LEFT JOIN src.directory_path p ON p.record_uuid = r.parent_uuid \
+				 WHERE c.sampled_hash = ? AND {}",
+				eligible()
 			))
 			.bind(&hash)
 			.fetch_all(&self.pool)
@@ -296,16 +407,33 @@ impl DecisionIndex {
 		Ok(groups)
 	}
 
+	/// How many groups [`Self::pending_duplicates`] would return from the
+	/// start.
+	pub async fn pending_duplicate_count(&self, scope: &DecisionScope<'_>) -> Result<u64> {
+		let mut args = Vec::new();
+		let sql = format!(
+			"SELECT COUNT(*) FROM ({})",
+			Self::pending_groups_sql(scope, "", &mut args)
+		);
+		let count: i64 = bind_all(sqlx::query(&sql), args)
+			.fetch_one(&self.pool)
+			.await?
+			.get(0);
+		Ok(count.max(0) as u64)
+	}
+
 	/// Write answers, replacing any earlier row for the same file and schema.
 	pub async fn write(&self, rows: &[DecisionRow]) -> Result<()> {
 		let mut tx = self.pool.begin().await?;
 		for row in rows {
 			sqlx::query(
 				"INSERT INTO decision (record_uuid, schema, schema_version, model, size, mtime, \
-				 extension, answers, skipped, decided_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+				 extension, group_path, group_size, answers, skipped, decided_at) \
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
 				 ON CONFLICT (record_uuid, schema) DO UPDATE SET \
 				 schema_version = excluded.schema_version, model = excluded.model, \
 				 size = excluded.size, mtime = excluded.mtime, extension = excluded.extension, \
+				 group_path = excluded.group_path, group_size = excluded.group_size, \
 				 answers = excluded.answers, skipped = excluded.skipped, \
 				 decided_at = excluded.decided_at",
 			)
@@ -316,6 +444,8 @@ impl DecisionIndex {
 			.bind(row.size)
 			.bind(row.mtime)
 			.bind(&row.extension)
+			.bind(row.group.as_ref().map(|group| group.path.as_str()))
+			.bind(row.group.as_ref().map(|group| group.size))
 			.bind(&row.answers)
 			.bind(&row.skipped)
 			.bind(row.decided_at)
@@ -327,22 +457,30 @@ impl DecisionIndex {
 	}
 
 	/// Every schema's answers for one file, each marked stale when the file
-	/// changed after it was decided.
+	/// changed after it was decided, or for a group answer, when the group
+	/// changed.
 	pub async fn for_record(&self, record_uuid: Uuid) -> Result<Vec<StoredDecision>> {
-		let rows = sqlx::query(
+		let rows = sqlx::query(&format!(
 			"SELECT d.record_uuid, d.schema, d.schema_version, d.model, d.size, d.mtime, \
-			 d.extension, d.answers, d.skipped, d.decided_at, \
-			 (f.record_uuid IS NULL OR d.size IS NOT f.size OR d.mtime IS NOT f.mtime \
-			  OR d.extension IS NOT lower(coalesce(f.extension, ''))) \
+			 d.extension, d.group_path, d.group_size, d.answers, d.skipped, d.decided_at, \
+			 (f.record_uuid IS NULL OR {}) \
 			 FROM decision d LEFT JOIN src.facet_file f ON f.record_uuid = d.record_uuid \
 			 WHERE d.record_uuid = ? ORDER BY d.schema",
-		)
+			bytes_changed(FILE_COLUMNS.0, FILE_COLUMNS.1, FILE_COLUMNS.2)
+		))
 		.bind(record_uuid)
 		.fetch_all(&self.pool)
 		.await?;
-		Ok(rows
-			.into_iter()
-			.map(|row| StoredDecision {
+		let mut stored = Vec::with_capacity(rows.len());
+		for row in rows {
+			let group = match (
+				row.get::<Option<String>, _>(7),
+				row.get::<Option<i64>, _>(8),
+			) {
+				(Some(path), Some(size)) => Some(GroupStamp { path, size }),
+				_ => None,
+			};
+			let mut decision = StoredDecision {
 				row: DecisionRow {
 					record_uuid: row.get(0),
 					schema: row.get(1),
@@ -351,38 +489,47 @@ impl DecisionIndex {
 					size: row.get(4),
 					mtime: row.get(5),
 					extension: row.get(6),
-					answers: row.get(7),
-					skipped: row.get(8),
-					decided_at: row.get(9),
+					group,
+					answers: row.get(9),
+					skipped: row.get(10),
+					decided_at: row.get(11),
 				},
-				stale: row.get(10),
-			})
-			.collect())
+				stale: row.get(12),
+			};
+			if let (false, Some(group)) = (decision.stale, &decision.row.group) {
+				decision.stale = self
+					.group_changed(record_uuid, &decision.row.schema, group.size)
+					.await?;
+			}
+			stored.push(decision);
+		}
+		Ok(stored)
 	}
 
-	/// Drop one schema's answers at or under a path, so the next pass asks
-	/// again. Returns how many rows went.
-	pub async fn forget(&self, schema: &str, under: &str) -> Result<u64> {
-		let under = under.trim_matches('/');
-		let mut sql = String::from(
-			"DELETE FROM decision WHERE schema = ? AND record_uuid IN (SELECT r.uuid \
-			 FROM src.record r LEFT JOIN src.directory_path p ON p.record_uuid = r.parent_uuid",
-		);
-		if !under.is_empty() {
-			sql.push_str(&format!(
-				" WHERE {RECORD_PATH} = ? OR substr({RECORD_PATH}, 1, ?) = ?"
-			));
-		}
-		sql.push(')');
-		let mut query = sqlx::query(&sql).bind(schema);
-		if !under.is_empty() {
-			let prefix = format!("{under}/");
-			query = query
-				.bind(under.to_string())
-				.bind(prefix.chars().count() as i64)
-				.bind(prefix);
-		}
-		Ok(query.execute(&self.pool).await?.rows_affected())
+	/// Whether the copies sharing the record's bytes differ from the group a
+	/// schema decided: a copy joined or left, moved, or changed.
+	async fn group_changed(&self, record_uuid: Uuid, schema: &str, size: i64) -> Result<bool> {
+		let row = sqlx::query(&format!(
+			"SELECT COUNT(*), COALESCE(SUM(d.id IS NULL OR d.group_size IS NOT ? \
+			 OR d.group_path IS NOT {RECORD_PATH} OR {}), 0) \
+			 FROM src.record r \
+			 JOIN src.facet_file f ON f.record_uuid = r.uuid \
+			 JOIN src.content c ON c.id = r.content_id \
+			 LEFT JOIN src.directory_path p ON p.record_uuid = r.parent_uuid \
+			 LEFT JOIN decision d ON d.record_uuid = r.uuid AND d.schema = ? \
+			 WHERE {} AND c.sampled_hash = (SELECT c2.sampled_hash FROM src.record r2 \
+			 JOIN src.content c2 ON c2.id = r2.content_id WHERE r2.uuid = ?)",
+			bytes_changed(FILE_COLUMNS.0, FILE_COLUMNS.1, FILE_COLUMNS.2),
+			eligible()
+		))
+		.bind(size)
+		.bind(schema)
+		.bind(record_uuid)
+		.fetch_one(&self.pool)
+		.await?;
+		let copies: i64 = row.get(0);
+		let changed: i64 = row.get(1);
+		Ok(copies != size || changed > 0)
 	}
 
 	/// Remove rows whose record is gone.
@@ -395,17 +542,6 @@ impl DecisionIndex {
 		.await?
 		.rows_affected())
 	}
-}
-
-/// A condition over the decision row `alias` that holds when its answers no
-/// longer describe the file: the bytes changed, or another schema version or
-/// model wrote it. Binds the schema version and the model, in that order.
-fn changed(alias: &str) -> String {
-	format!(
-		"{alias}.size IS NOT f.size OR {alias}.mtime IS NOT f.mtime \
-		 OR {alias}.extension IS NOT lower(coalesce(f.extension, '')) \
-		 OR {alias}.schema_version IS NOT ? OR {alias}.model IS NOT ?"
-	)
 }
 
 fn decision_file(row: &sqlx::sqlite::SqliteRow) -> Option<DecisionFile> {

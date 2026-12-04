@@ -14,6 +14,7 @@ use crate::{
 	context::CoreContext,
 	domain::SdPath,
 	infra::query::{LibraryQuery, QueryError, QueryResult},
+	ops::sources::registry,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -23,7 +24,9 @@ pub struct DecisionGetInput {
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct DecisionGetOutput {
-	pub record_uuid: Uuid,
+	/// The file's record, or None when no source of this library records
+	/// the file. `decisions` is empty then.
+	pub record_uuid: Option<Uuid>,
 	/// One entry per schema asked about the file, by schema id.
 	pub decisions: Vec<FileDecision>,
 }
@@ -55,8 +58,7 @@ pub struct DecisionGetQuery {
 
 impl LibraryQuery for DecisionGetQuery {
 	type Input = DecisionGetInput;
-	/// None for a file no source on this device records.
-	type Output = Option<DecisionGetOutput>;
+	type Output = DecisionGetOutput;
 
 	fn from_input(input: Self::Input) -> QueryResult<Self> {
 		local_path(&input.path).map_err(QueryError::InvalidInput)?;
@@ -66,21 +68,49 @@ impl LibraryQuery for DecisionGetQuery {
 	async fn execute(
 		self,
 		context: Arc<CoreContext>,
-		_session: crate::infra::api::SessionContext,
+		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
 		let path = local_path(&self.input.path).map_err(QueryError::InvalidInput)?;
+		let library_id = session
+			.current_library_id
+			.ok_or_else(|| QueryError::Internal("No library in session".to_string()))?;
+		let library = context
+			.libraries()
+			.await
+			.get_library(library_id)
+			.await
+			.ok_or_else(|| QueryError::Internal("Library not found".to_string()))?;
+		let not_found = DecisionGetOutput {
+			record_uuid: None,
+			decisions: Vec::new(),
+		};
 		let index = context.volume_index();
-		let Some(root) = index
-			.source_id_for(&path)
-			.and_then(|source| index.source_root(source))
-		else {
-			return Ok(None);
+		let Some(source_id) = index.source_id_for(&path) else {
+			return Ok(not_found);
+		};
+		// Tracking refuses a path two libraries would share, so a source
+		// another library registered never answers for this one.
+		if registry::get(library.db().conn(), source_id).await.is_err() {
+			return Ok(not_found);
+		}
+		let Some(root) = index.source_root(source_id) else {
+			return Ok(not_found);
 		};
 		let Some(store) = index.store_for(&root).await else {
-			return Ok(None);
+			return Ok(not_found);
 		};
-		let Some(relative) = relative_under(&root, &path).await else {
-			return Ok(None);
+		// Reading saved answers needs only the indexed path, so a file that
+		// is gone or moved still finds the answers its record holds.
+		let relative = match relative_under(&root, &path).await {
+			Some(relative) => relative,
+			None => match path.strip_prefix(&root) {
+				Ok(relative) => relative
+					.components()
+					.map(|component| component.as_os_str().to_string_lossy())
+					.collect::<Vec<_>>()
+					.join("/"),
+				Err(_) => return Ok(not_found),
+			},
 		};
 		let internal = |e: &dyn std::fmt::Display| QueryError::Internal(e.to_string());
 		let Some(record_uuid) = store
@@ -89,7 +119,7 @@ impl LibraryQuery for DecisionGetQuery {
 			.await
 			.map_err(|e| internal(&e))?
 		else {
-			return Ok(None);
+			return Ok(not_found);
 		};
 		let stored = store
 			.decision_index()
@@ -113,10 +143,10 @@ impl LibraryQuery for DecisionGetQuery {
 				})
 			})
 			.collect::<QueryResult<Vec<_>>>()?;
-		Ok(Some(DecisionGetOutput {
-			record_uuid,
+		Ok(DecisionGetOutput {
+			record_uuid: Some(record_uuid),
 			decisions,
-		}))
+		})
 	}
 }
 

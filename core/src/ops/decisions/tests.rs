@@ -17,7 +17,7 @@ use super::{
 	backend::{Answer, Answers, BackendError, DecisionBackend, DecisionRequest, Ollama},
 	decide::{Decider, Outcome},
 	schema::{builtin, DecisionSchema, Question},
-	state::IMAGE_SIDE,
+	state::{TextSource, IMAGE_SIDE},
 };
 
 /// Answers every question with fixed probabilities: the first option of a
@@ -173,6 +173,7 @@ fn scope<'a>(schema: &'a DecisionSchema, model: &'a str, under: &'a str) -> Deci
 		model,
 		extensions: &schema.extensions,
 		under,
+		asked_before: 0,
 	}
 }
 
@@ -181,12 +182,13 @@ async fn decide_all(
 	index: &DecisionIndex,
 	root: &Path,
 	files: &[DecisionFile],
-	text: Option<&ContentTextIndex>,
+	text: Option<&TextSource<'_>>,
 ) {
 	for file in files {
 		match decider.file(root, file, text).await.unwrap() {
 			Outcome::Decided(rows) => index.write(&rows).await.unwrap(),
 			Outcome::Skipped(row) => index.write(&[row]).await.unwrap(),
+			Outcome::Waiting => panic!("{} waits for its text", file.external_id),
 			Outcome::Failed(error) => panic!("{error}"),
 		}
 	}
@@ -228,7 +230,11 @@ async fn documents_are_decided_once_and_again_after_they_change() {
 	let names: Vec<&str> = pending.iter().map(|f| f.external_id.as_str()).collect();
 	assert_eq!(names, ["Documents/invoice.txt", "Documents/notes.md"]);
 
-	decide_all(&decider, &index, &f.root(), &pending, Some(&text)).await;
+	let caught_up = TextSource {
+		index: &text,
+		catching_up: false,
+	};
+	decide_all(&decider, &index, &f.root(), &pending, Some(&caught_up)).await;
 	{
 		let requests = backend.requests.lock().unwrap();
 		assert_eq!(requests[0].state["file_name"], "invoice.txt");
@@ -268,6 +274,28 @@ async fn documents_are_decided_once_and_again_after_they_change() {
 	assert_eq!(again.len(), 1);
 	assert_eq!(again[0].record_uuid, uuids[0]);
 
+	// The text index still holds the old bytes' text. While the text pass
+	// has work the file waits; once it has none, the old text is not used.
+	let catching_up = TextSource {
+		index: &text,
+		catching_up: true,
+	};
+	assert!(matches!(
+		decider
+			.file(&f.root(), &again[0], Some(&catching_up))
+			.await
+			.unwrap(),
+		Outcome::Waiting
+	));
+	let Outcome::Decided(_) = decider
+		.file(&f.root(), &again[0], Some(&caught_up))
+		.await
+		.unwrap()
+	else {
+		panic!("decided from its name");
+	};
+	assert!(backend.requests.lock().unwrap().last().unwrap().state["text_excerpt"].is_null());
+
 	// A new schema version or another model asks every file again.
 	let mut next = schema.clone();
 	next.version = 2;
@@ -288,14 +316,74 @@ async fn documents_are_decided_once_and_again_after_they_change() {
 		2
 	);
 
+	// A forced pass asks again about rows written before it started, and
+	// the old answers stay readable until new ones replace them.
+	let forced = DecisionScope {
+		asked_before: i64::MAX,
+		..scope(&schema, &decider.model, "Documents")
+	};
+	assert_eq!(index.pending_count(&forced).await.unwrap(), 2);
+	assert_eq!(index.for_record(uuids[1]).await.unwrap().len(), 1);
 	assert_eq!(
 		index
-			.forget(&schema.id, "Documents/notes.md")
+			.pending_count(&scope(&schema, &decider.model, "Documents"))
 			.await
 			.unwrap(),
 		1
 	);
-	assert!(index.for_record(uuids[1]).await.unwrap().is_empty());
+}
+
+/// Leaves one option out of every choice.
+struct PartialBackend;
+
+#[async_trait]
+impl DecisionBackend for PartialBackend {
+	fn model(&self) -> String {
+		"partial/test".into()
+	}
+
+	async fn decide(&self, request: DecisionRequest) -> Result<Answers, BackendError> {
+		Ok(request
+			.questions
+			.iter()
+			.map(|(id, question)| {
+				let answer = match question {
+					Question::Choice { criteria, .. } => {
+						let first = criteria.keys().next().unwrap().clone();
+						Answer::Choice {
+							choice: first.clone(),
+							probabilities: BTreeMap::from([(first, 1.0)]),
+							confidence: None,
+						}
+					}
+					Question::Score { .. } => Answer::Score {
+						score: 0.0,
+						probabilities: BTreeMap::from([("0".into(), 1.0)]),
+						confidence: None,
+					},
+					Question::Noul { .. } => Answer::Noul { noul: 1.5 },
+				};
+				(id.clone(), answer)
+			})
+			.collect())
+	}
+}
+
+#[tokio::test]
+async fn an_incomplete_distribution_is_never_stored() {
+	let mut f = Fixture::new().await;
+	f.observe(&[("Documents/notes.md", 80)]).await;
+	let schema = schema("document_type");
+	let decider = Decider::new(&schema, &PartialBackend);
+	let index = f.decisions().await;
+	let scope = scope(&schema, &decider.model, "");
+	let pending = index.pending(&scope, 0, 10).await.unwrap();
+	let Outcome::Failed(error) = decider.file(&f.root(), &pending[0], None).await.unwrap() else {
+		panic!("a partial answer fails");
+	};
+	assert!(matches!(error, BackendError::Malformed(_)), "{error}");
+	assert!(!error.is_fatal());
+	assert_eq!(index.pending_count(&scope).await.unwrap(), 1);
 }
 
 #[tokio::test]
@@ -417,11 +505,43 @@ async fn every_copy_gets_its_probability_of_being_the_keeper() {
 	};
 	assert_eq!(keeper(uuids[0]).await, Answer::Noul { noul: 0.9 });
 	assert_eq!(keeper(uuids[1]).await, Answer::Noul { noul: 0.1 });
-	assert!(index
-		.pending_duplicates(&scope(&schema, &decider.model, ""), "", 100)
+	let all = scope(&schema, &decider.model, "");
+	assert_eq!(index.pending_duplicate_count(&all).await.unwrap(), 0);
+	let stale = |uuid| {
+		let index = &index;
+		async move { index.for_record(uuid).await.unwrap()[0].stale }
+	};
+	assert!(!stale(uuids[1]).await);
+
+	// A hidden copy is never part of a group.
+	let more = f
+		.observe(&[(".Trash/cat.jpg", 30), ("Backup/cat.jpg", 30)])
+		.await;
+	f.db.set_content_identity(more[0], &identity("aaaa"))
 		.await
-		.unwrap()
-		.is_empty());
+		.unwrap();
+	assert_eq!(index.pending_duplicate_count(&all).await.unwrap(), 0);
+
+	// A copy joining makes the group's answers stale and pending again.
+	f.db.set_content_identity(more[1], &identity("aaaa"))
+		.await
+		.unwrap();
+	assert!(stale(uuids[1]).await);
+	let groups = index.pending_duplicates(&all, "", 100).await.unwrap();
+	assert_eq!(groups.len(), 1);
+	assert_eq!(groups[0].copies.len(), 3);
+
+	// Once it leaves, the answers given for the two copies hold again; when
+	// a second one leaves, the remaining copy is no duplicate at all.
+	f.db.set_content_identity(more[1], &identity("cccc"))
+		.await
+		.unwrap();
+	assert!(!stale(uuids[1]).await);
+	assert_eq!(index.pending_duplicate_count(&all).await.unwrap(), 0);
+	f.db.set_content_identity(uuids[0], &identity("dddd"))
+		.await
+		.unwrap();
+	assert!(stale(uuids[1]).await);
 }
 
 #[tokio::test]
@@ -455,6 +575,19 @@ async fn the_ollama_client_speaks_systemone_and_reports_a_missing_model() {
 					})),
 				)
 			}
+		}),
+	);
+	// Whatever listens on the port can try to send the request elsewhere.
+	let app = app.route(
+		"/redirect/v1/systemone",
+		post(|| async {
+			(
+				StatusCode::TEMPORARY_REDIRECT,
+				[(
+					axum::http::header::LOCATION,
+					"http://192.0.2.1:11434/v1/systemone",
+				)],
+			)
 		}),
 	);
 	let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -501,6 +634,20 @@ async fn the_ollama_client_speaks_systemone_and_reports_a_missing_model() {
 	let error = missing.decide(request).await.unwrap_err();
 	assert!(error.is_fatal(), "{error}");
 	assert!(error.to_string().contains("ollama pull not-pulled"));
+
+	let redirected = Ollama::new(&format!("{endpoint}/redirect/"), "clef-flash").unwrap();
+	let error = redirected
+		.decide(DecisionRequest {
+			state: serde_json::json!({}),
+			images: Vec::new(),
+			questions: questions.clone(),
+		})
+		.await
+		.unwrap_err();
+	assert!(
+		matches!(&error, BackendError::Rejected(message) if message.starts_with("307")),
+		"{error}"
+	);
 
 	let unreachable = Ollama::new("http://127.0.0.1:9", "clef-flash").unwrap();
 	let error = unreachable

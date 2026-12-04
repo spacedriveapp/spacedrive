@@ -1054,17 +1054,39 @@ impl ContentTextIndex {
 		self.delete_transcripts(&sql, under).await
 	}
 
-	/// The first `max_chars` characters of the text extracted from a file,
-	/// or None when the pass has not read it or found nothing to index.
-	pub async fn text_of(&self, record_uuid: Uuid, max_chars: usize) -> Result<Option<String>> {
-		Ok(sqlx::query_scalar(
-			"SELECT substr(t.body, 1, ?) FROM text_doc d JOIN text_fts t ON t.rowid = d.id \
-			 WHERE d.record_uuid = ? AND d.skipped IS NULL",
+	/// The first `max_chars` characters of the text extracted from a file
+	/// with the given size and mtime.
+	///
+	/// A row stamped with other bytes is [`TextExcerpt::NotRead`], the same
+	/// as no row, so a caller never mistakes the old file's text for the
+	/// new one's while the text pass catches up.
+	pub async fn text_of(
+		&self,
+		record_uuid: Uuid,
+		size: Option<i64>,
+		mtime: Option<i64>,
+		max_chars: usize,
+	) -> Result<TextExcerpt> {
+		let row = sqlx::query(
+			"SELECT d.size, d.mtime, d.skipped, substr(t.body, 1, ?) FROM text_doc d \
+			 LEFT JOIN text_fts t ON t.rowid = d.id WHERE d.record_uuid = ?",
 		)
-		.bind(max_chars as i64)
+		.bind(max_chars.min(i64::MAX as usize) as i64)
 		.bind(record_uuid)
 		.fetch_optional(&self.pool)
-		.await?)
+		.await?;
+		let Some(row) = row else {
+			return Ok(TextExcerpt::NotRead);
+		};
+		if row.get::<Option<i64>, _>(0) != size || row.get::<Option<i64>, _>(1) != mtime {
+			return Ok(TextExcerpt::NotRead);
+		}
+		let skipped: Option<String> = row.get(2);
+		let body: Option<String> = row.get(3);
+		Ok(match body {
+			Some(body) if skipped.is_none() && !body.trim().is_empty() => TextExcerpt::Text(body),
+			_ => TextExcerpt::NoText,
+		})
 	}
 
 	/// Remove transcripts whose record is gone.
@@ -1172,6 +1194,17 @@ impl ContentTextIndex {
 		tx.commit().await?;
 		Ok(ids.len() as u64)
 	}
+}
+
+/// What the text pass holds for a file's current bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextExcerpt {
+	/// The start of the extracted text.
+	Text(String),
+	/// The pass read these bytes and found no text to index.
+	NoText,
+	/// The pass has not read these bytes, or never reads this file.
+	NotRead,
 }
 
 /// A value bound into a query assembled from optional parts.

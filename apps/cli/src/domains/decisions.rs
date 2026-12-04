@@ -192,7 +192,7 @@ async fn start(ctx: &Context, args: RunArgs) -> Result<()> {
 }
 
 async fn get(ctx: &Context, args: GetArgs) -> Result<()> {
-	let output: Option<DecisionGetOutput> = execute_query!(
+	let output: DecisionGetOutput = execute_query!(
 		ctx,
 		DecisionGetInput {
 			path: sd_path(ctx, &args.path)?,
@@ -202,10 +202,10 @@ async fn get(ctx: &Context, args: GetArgs) -> Result<()> {
 		crate::util::output::print_json(&output);
 		return Ok(());
 	}
-	let Some(output) = output else {
-		println!("No source on this device records that file.");
+	if output.record_uuid.is_none() {
+		println!("No source in this library records that file.");
 		return Ok(());
-	};
+	}
 	if output.decisions.is_empty() {
 		println!("No decisions yet. Run `sd decisions run <path> --schema <id>`.");
 	}

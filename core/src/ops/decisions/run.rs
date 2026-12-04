@@ -45,8 +45,8 @@ pub struct DecisionRunOutput {
 	pub schema_version: u32,
 	/// The backend and model that will answer, such as `ollama/clef-flash`.
 	pub model: String,
-	/// Files, or groups of copies, without a current answer. A forced run
-	/// asks about these and every file whose answer it drops.
+	/// Files, or groups of copies, the jobs will ask about: those without a
+	/// current answer, or under `force`, every one in scope.
 	pub pending: u32,
 }
 
@@ -125,7 +125,14 @@ impl LibraryAction for DecisionRunAction {
 		}
 
 		let model = backend.model();
-		let mut pending = 0usize;
+		// A forced run asks again about every answer written before now, and
+		// each old answer stays until its replacement lands.
+		let asked_before = if self.input.force {
+			chrono::Utc::now().timestamp_millis()
+		} else {
+			0
+		};
+		let mut pending = 0u64;
 		let mut job_ids = Vec::with_capacity(by_root.len());
 		for (root, mut targets) in by_root {
 			targets.sort();
@@ -137,7 +144,7 @@ impl LibraryAction for DecisionRunAction {
 				.decision_index()
 				.await
 				.map_err(|e| ActionError::Internal(e.to_string()))?;
-			let mut root_pending = 0usize;
+			let mut root_pending = 0u64;
 			for under in &targets {
 				let scope = sd_store::DecisionScope {
 					schema: &schema.id,
@@ -145,29 +152,24 @@ impl LibraryAction for DecisionRunAction {
 					model: &model,
 					extensions: &schema.extensions,
 					under,
+					asked_before,
 				};
 				root_pending += match schema.subject {
-					DecisionSubject::File => decisions
-						.pending(&scope, 0, 1 << 30)
-						.await
-						.map(|files| files.len()),
-					DecisionSubject::DuplicateGroup => decisions
-						.pending_duplicates(&scope, "", 1 << 30)
-						.await
-						.map(|groups| groups.len()),
+					DecisionSubject::File => decisions.pending_count(&scope).await,
+					DecisionSubject::DuplicateGroup => {
+						decisions.pending_duplicate_count(&scope).await
+					}
 				}
 				.map_err(|e| ActionError::Internal(e.to_string()))?;
 			}
 			pending += root_pending;
-			// A forced run drops the current answers first, so it has work
-			// even when nothing is pending now.
-			if root_pending == 0 && !self.input.force {
+			if root_pending == 0 {
 				continue;
 			}
 			let handle = library
 				.jobs()
 				.dispatch_with_priority(
-					DecisionJob::new(root, targets, schema.id.clone(), self.input.force),
+					DecisionJob::new(root, targets, schema.id.clone(), asked_before),
 					JobPriority::LOW,
 					None,
 				)

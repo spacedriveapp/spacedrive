@@ -5,8 +5,8 @@
 //! contract, so another local runtime is one more implementation.
 //!
 //! The only shipped backend is Ollama on this device. Its endpoint must be a
-//! loopback address and the client ignores proxy settings, so no file
-//! content leaves the device on the way to the model. `Off` refuses every
+//! loopback address, and the client ignores proxy settings and never follows
+//! a redirect, so no file content leaves the device on the way to the model. `Off` refuses every
 //! run, for a person who wants the feature gone.
 
 use std::collections::BTreeMap;
@@ -154,10 +154,12 @@ impl Ollama {
 		let url = local_endpoint(endpoint)?
 			.join("v1/systemone")
 			.map_err(|e| BackendError::Config(e.to_string()))?;
-		// A proxy from the environment would carry file content off the
-		// device, so the client never uses one.
+		// A proxy from the environment, or a redirect from whatever listens on
+		// the port, would carry file content off the device, so the client
+		// takes neither.
 		let client = reqwest::Client::builder()
 			.no_proxy()
+			.redirect(reqwest::redirect::Policy::none())
 			.timeout(REQUEST_TIMEOUT)
 			.build()
 			.map_err(|e| BackendError::Config(e.to_string()))?;
@@ -224,35 +226,72 @@ impl DecisionBackend for Ollama {
 		struct Response {
 			answers: Answers,
 		}
-		let answers = serde_json::from_slice::<Response>(&bytes)
+		Ok(serde_json::from_slice::<Response>(&bytes)
 			.map_err(|e| BackendError::Malformed(e.to_string()))?
-			.answers;
-		check_answers(&request.questions, &answers)?;
-		Ok(answers)
+			.answers)
 	}
 }
 
-/// Every question answered with its own type.
+/// Every question answered with its own type and a probability in [0, 1]
+/// for exactly the options it asked about.
 pub fn check_answers(
 	questions: &BTreeMap<String, Question>,
 	answers: &Answers,
 ) -> Result<(), BackendError> {
+	let malformed = |id: &str, why: &str| BackendError::Malformed(format!("question {id}: {why}"));
+	let probability = |p: f64| p.is_finite() && (0.0..=1.0).contains(&p);
+	let options_match = |id: &str,
+	                     probabilities: &BTreeMap<String, f64>,
+	                     expected: Vec<String>|
+	 -> Result<(), BackendError> {
+		if !probabilities.keys().eq(expected.iter()) {
+			return Err(malformed(
+				id,
+				"the probabilities do not cover exactly the options asked",
+			));
+		}
+		if !probabilities.values().all(|p| probability(*p)) {
+			return Err(malformed(id, "a probability falls outside 0 to 1"));
+		}
+		Ok(())
+	};
 	for (id, question) in questions {
-		let matches = match (question, answers.get(id)) {
-			(Question::Choice { .. }, Some(Answer::Choice { .. }))
-			| (Question::Score { .. }, Some(Answer::Score { .. }))
-			| (Question::Noul { .. }, Some(Answer::Noul { .. })) => true,
-			_ => false,
-		};
-		if !matches {
-			return Err(BackendError::Malformed(format!(
-				"no {} answer for question {id}",
-				match question {
-					Question::Choice { .. } => "choice",
-					Question::Score { .. } => "score",
-					Question::Noul { .. } => "noul",
+		match (question, answers.get(id)) {
+			(
+				Question::Choice { criteria, .. },
+				Some(Answer::Choice {
+					choice,
+					probabilities,
+					..
+				}),
+			) => {
+				let mut expected: Vec<String> = criteria.keys().cloned().collect();
+				expected.sort();
+				options_match(id, probabilities, expected)?;
+				if !criteria.contains_key(choice) {
+					return Err(malformed(id, "the choice is not one of the options"));
 				}
-			)));
+			}
+			(Question::Score { criteria, .. }, Some(Answer::Score { probabilities, .. })) => {
+				let mut expected: Vec<String> =
+					(0..criteria.len()).map(|level| level.to_string()).collect();
+				expected.sort();
+				options_match(id, probabilities, expected)?;
+			}
+			(Question::Noul { .. }, Some(Answer::Noul { noul })) if probability(*noul) => {}
+			(Question::Noul { .. }, Some(Answer::Noul { .. })) => {
+				return Err(malformed(id, "the probability falls outside 0 to 1"));
+			}
+			_ => {
+				return Err(malformed(
+					id,
+					match question {
+						Question::Choice { .. } => "no choice answer",
+						Question::Score { .. } => "no score answer",
+						Question::Noul { .. } => "no noul answer",
+					},
+				))
+			}
 		}
 	}
 	Ok(())

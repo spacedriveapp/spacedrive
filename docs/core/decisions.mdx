@@ -17,7 +17,8 @@ source's `decisions.db`, beside `text.db`.
 
 The model runs on your device. The only backend is Ollama on a loopback
 address: `decisions.backend.configure` refuses any other host, and the HTTP
-client ignores proxy settings, so file content never leaves the device. A
+client ignores proxy settings and never follows a redirect, so file content
+never leaves the device. A
 library can set the backend to `off`, which refuses every run.
 
 Nothing runs on its own. A job starts when a person asks for one schema over
@@ -73,7 +74,8 @@ A `duplicate_group` schema asks choice questions without `criteria`: the
 options are the copies, grouped by sampled hash the way the duplicates view
 groups them. Each copy gets its own row holding the probability that it is
 the copy to keep. That is a suggestion over candidate evidence. Confirm the
-bytes before you delete anything.
+bytes before you delete anything. Hidden copies are left out of a group, as
+hidden files are left out of every run.
 
 ## Storage
 
@@ -84,7 +86,19 @@ decision writes a tag or an overlay in the record store, not a row here.
 A row is keyed by record uuid and schema, and stamped with the file's size,
 mtime and extension, the schema version and the model. A file whose stamp no
 longer matches is pending again, and `decisions.get` marks its old answer
-stale. A rename keeps the record uuid, so it costs nothing.
+stale. A rename keeps the record uuid, so it costs nothing for a file schema.
+A copy's keeper answer also records its path and how many copies the group
+held, so a copy joining, leaving or moving makes the group pending again.
+
+A text schema reads the text the content text pass extracted for the file's
+current bytes, never text stamped with older ones. While that pass still has
+files to read in the source, a file it has not reached waits for the next
+run. Once it has none, a file it never reads, such as one outside the deep
+scope, is decided from its name and folder.
+
+`--force` asks again about every answer written before the run started. Each
+old answer stays until its replacement lands, so a run that fails because
+Ollama is down loses nothing.
 
 ## Ops
 
