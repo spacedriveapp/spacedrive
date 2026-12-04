@@ -6,7 +6,7 @@
 
 use crate::config::{WatchConfig, WatcherConfig};
 use crate::error::{Result, WatcherError};
-use crate::event::{FsEvent, RawNotifyEvent};
+use crate::event::{FsEvent, FsEventKind, RawEventKind, RawNotifyEvent, RawRenameMode};
 use crate::platform::PlatformHandler;
 use crate::spelling::{self, Subscription};
 use notify::{RecommendedWatcher, RecursiveMode, Watcher as NotifyWatcher};
@@ -146,6 +146,32 @@ impl FsWatcherInner {
 
 		debug!("Started watching: {}", path.display());
 		Ok(())
+	}
+
+	/// Whether the watch covering `path` filters it out. A path under no
+	/// watch is processed anyway.
+	async fn is_filtered(&self, path: &Path) -> bool {
+		let watched = self.watched_paths.read().await;
+		watched
+			.iter()
+			.find(|(watched_path, _)| path.starts_with(watched_path))
+			.is_some_and(|(_, state)| state.config.filters.should_skip(path))
+	}
+
+	/// Applies the path filters to an event a handler produced. A rename with
+	/// one filtered end is a removal or a creation as far as consumers can
+	/// see, so it is reported as that instead of as a move between files one
+	/// of which they were never told about.
+	async fn filter_output(&self, event: FsEvent) -> Option<FsEvent> {
+		let FsEventKind::Rename { from, to } = &event.kind else {
+			return (!self.is_filtered(&event.path).await).then_some(event);
+		};
+		match (self.is_filtered(from).await, self.is_filtered(to).await) {
+			(false, false) => Some(event),
+			(false, true) => Some(FsEvent::remove(from.clone())),
+			(true, false) => Some(FsEvent::create(to.clone())),
+			(true, true) => None,
+		}
 	}
 
 	/// Rewrite an event's paths from the spelling the platform delivered into
@@ -441,21 +467,21 @@ impl FsWatcher {
 					Some(mut raw_event) = raw_rx.recv() => {
 						inner.restore_spelling(&mut raw_event).await;
 
-						// Check if path should be filtered
-						let should_process = if let Some(path) = raw_event.primary_path() {
-							let watched = inner.watched_paths.read().await;
-							// Find the watch config for this path
-							let config = watched.iter().find(|(watched_path, _)| {
-								path.starts_with(watched_path)
-							}).map(|(_, state)| &state.config);
+						// The filters judge a path on its own, so they cannot be
+						// applied to the halves of a Windows rename before the
+						// handler pairs them: one visible half would pair with an
+						// unrelated filtered one and report a move between two
+						// files. Those events go to the handler first and the
+						// filters judge what it produces.
+						let pairs_before_filtering = cfg!(target_os = "windows")
+							&& matches!(
+								raw_event.kind,
+								RawEventKind::Rename(RawRenameMode::From | RawRenameMode::To)
+							);
 
-							if let Some(config) = config {
-								!config.filters.should_skip(path)
-							} else {
-								true // No filter config, process anyway
-							}
-						} else {
-							false
+						let should_process = match raw_event.primary_path() {
+							Some(path) => pairs_before_filtering || !inner.is_filtered(path).await,
+							None => false,
 						};
 
 						if should_process {
@@ -463,6 +489,12 @@ impl FsWatcher {
 							match inner.platform_handler.process(raw_event).await {
 								Ok(events) => {
 									for event in events {
+										let event = if pairs_before_filtering {
+											inner.filter_output(event).await
+										} else {
+											Some(event)
+										};
+										let Some(event) = event else { continue };
 										inner.events_emitted.fetch_add(1, Ordering::Relaxed);
 										if let Err(e) = inner.event_tx.send(event) {
 											trace!("No event subscribers: {}", e);
@@ -481,6 +513,9 @@ impl FsWatcher {
 						match inner.platform_handler.tick().await {
 							Ok(events) => {
 								for event in events {
+									let Some(event) = inner.filter_output(event).await else {
+										continue;
+									};
 									inner.events_emitted.fetch_add(1, Ordering::Relaxed);
 									if let Err(e) = inner.event_tx.send(event) {
 										trace!("No event subscribers: {}", e);
@@ -509,8 +544,6 @@ impl Default for FsWatcher {
 #[cfg(test)]
 mod tests {
 	use super::*;
-	#[cfg(any(target_os = "windows", target_os = "linux"))]
-	use crate::event::FsEventKind;
 	use std::time::Duration;
 	use tempfile::TempDir;
 
@@ -713,10 +746,12 @@ mod tests {
 
 		let temp_dir = TempDir::new().unwrap();
 		let old = temp_dir.path().join("before.txt");
-		std::fs::write(&old, b"hello").unwrap();
+		tokio::fs::write(&old, b"hello").await.unwrap();
 		let moved_dir = temp_dir.path().join("folder-before");
-		std::fs::create_dir(&moved_dir).unwrap();
-		std::fs::write(moved_dir.join("inner.txt"), b"inner").unwrap();
+		tokio::fs::create_dir(&moved_dir).await.unwrap();
+		tokio::fs::write(moved_dir.join("inner.txt"), b"inner")
+			.await
+			.unwrap();
 
 		let mut events = watcher.subscribe();
 		let _handle = watcher
@@ -727,13 +762,17 @@ mod tests {
 		// The backend needs a moment before it is actually subscribed.
 		tokio::time::sleep(Duration::from_millis(500)).await;
 
-		std::fs::rename(&old, temp_dir.path().join("after.txt")).unwrap();
+		tokio::fs::rename(&old, temp_dir.path().join("after.txt"))
+			.await
+			.unwrap();
 		next_event_matching(&mut events, "the file rename", |event| {
 			is_rename_of(event, "before.txt", "after.txt")
 		})
 		.await;
 
-		std::fs::rename(&moved_dir, temp_dir.path().join("folder-after")).unwrap();
+		tokio::fs::rename(&moved_dir, temp_dir.path().join("folder-after"))
+			.await
+			.unwrap();
 		next_event_matching(&mut events, "the directory rename", |event| {
 			is_rename_of(event, "folder-before", "folder-after")
 		})
@@ -763,7 +802,7 @@ mod tests {
 
 		let temp_dir = TempDir::new().unwrap();
 		let doomed = temp_dir.path().join("doomed.txt");
-		std::fs::write(&doomed, b"bye").unwrap();
+		tokio::fs::write(&doomed, b"bye").await.unwrap();
 
 		let mut events = watcher.subscribe();
 		let _handle = watcher
@@ -772,8 +811,10 @@ mod tests {
 			.unwrap();
 		tokio::time::sleep(Duration::from_millis(500)).await;
 
-		std::fs::remove_file(&doomed).unwrap();
-		std::fs::write(temp_dir.path().join("fresh.txt"), b"new").unwrap();
+		tokio::fs::remove_file(&doomed).await.unwrap();
+		tokio::fs::write(temp_dir.path().join("fresh.txt"), b"new")
+			.await
+			.unwrap();
 
 		next_event_matching(&mut events, "the removal", |event| {
 			event.kind.is_remove() && event.path.file_name().is_some_and(|n| n == "doomed.txt")
@@ -789,6 +830,98 @@ mod tests {
 			assert!(
 				!event.kind.is_rename(),
 				"a delete and a create were reported as a rename: {:?}",
+				event
+			);
+		}
+
+		watcher.stop().await.unwrap();
+	}
+
+	/// The filters have to judge what a rename became, not its halves.
+	///
+	/// Renaming `a.txt` to `a.tmp` and `b.tmp` to `b.txt` leaves one visible
+	/// half on each side. If those paired up, consumers would be told that
+	/// `a.txt` became `b.txt`, a move between two unrelated files, and rebind
+	/// one's record to the other.
+	#[tokio::test]
+	async fn a_rename_with_one_filtered_end_is_a_remove_or_a_create() {
+		let watcher = FsWatcher::new(WatcherConfig::default());
+		let temp_dir = TempDir::new().unwrap();
+		let _handle = watcher
+			.watch(temp_dir.path(), WatchConfig::recursive())
+			.await
+			.unwrap();
+		let inner = &watcher.inner;
+		let visible = temp_dir.path().join("a.txt");
+		let hidden = temp_dir.path().join("a.tmp");
+
+		let event = inner
+			.filter_output(FsEvent::rename(visible.clone(), hidden.clone()))
+			.await
+			.unwrap();
+		assert!(event.kind.is_remove());
+		assert_eq!(event.path, visible);
+
+		let event = inner
+			.filter_output(FsEvent::rename(hidden.clone(), visible.clone()))
+			.await
+			.unwrap();
+		assert!(event.kind.is_create());
+		assert_eq!(event.path, visible);
+
+		assert!(inner
+			.filter_output(FsEvent::rename(hidden, temp_dir.path().join("b.tmp")))
+			.await
+			.is_none());
+
+		let both = FsEvent::rename(visible, temp_dir.path().join("b.txt"));
+		assert_eq!(inner.filter_output(both.clone()).await, Some(both));
+	}
+
+	/// The same sequence made live: two renames with a filtered end each, close
+	/// together, must not pair across each other.
+	#[cfg(target_os = "windows")]
+	#[tokio::test]
+	async fn renames_with_a_filtered_end_do_not_pair_across_each_other() {
+		let watcher = FsWatcher::new(WatcherConfig::default());
+		watcher.start().await.unwrap();
+
+		let temp_dir = TempDir::new().unwrap();
+		tokio::fs::write(temp_dir.path().join("a.txt"), b"a")
+			.await
+			.unwrap();
+		tokio::fs::write(temp_dir.path().join("b.tmp"), b"b")
+			.await
+			.unwrap();
+
+		let mut events = watcher.subscribe();
+		let _handle = watcher
+			.watch(temp_dir.path(), WatchConfig::recursive())
+			.await
+			.unwrap();
+		tokio::time::sleep(Duration::from_millis(500)).await;
+
+		tokio::fs::rename(temp_dir.path().join("a.txt"), temp_dir.path().join("a.tmp"))
+			.await
+			.unwrap();
+		tokio::fs::rename(temp_dir.path().join("b.tmp"), temp_dir.path().join("b.txt"))
+			.await
+			.unwrap();
+
+		next_event_matching(&mut events, "the removal of a.txt", |event| {
+			event.kind.is_remove() && event.path.file_name().is_some_and(|n| n == "a.txt")
+		})
+		.await;
+		next_event_matching(&mut events, "the creation of b.txt", |event| {
+			event.kind.is_create() && event.path.file_name().is_some_and(|n| n == "b.txt")
+		})
+		.await;
+
+		tokio::time::sleep(Duration::from_millis(500)).await;
+		while let Ok(event) = events.try_recv() {
+			assert!(
+				!event.kind.is_rename(),
+				"a filtered end paired with an unrelated file: {:?}",
 				event
 			);
 		}

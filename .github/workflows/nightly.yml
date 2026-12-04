@@ -45,6 +45,7 @@ on:
     paths:
       - .github/workflows/nightly.yml
       - scripts/ci/check-pe-imports.py
+      - scripts/ci/test_check_pe_imports.py
       - Cargo.toml
       - Cargo.lock
   workflow_dispatch:
@@ -122,6 +123,7 @@ jobs:
         if: runner.os == 'Windows'
         shell: bash
         run: |
+          python scripts/ci/test_check_pe_imports.py
           python scripts/ci/check-pe-imports.py \
             target/${{ matrix.settings.target }}/release/sd-cli.exe \
             target/${{ matrix.settings.target }}/release/sd-daemon.exe

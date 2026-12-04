@@ -391,6 +391,7 @@ jobs:
         run: >-
           cargo test --locked -p sd-fs-watcher --lib --
           platform::windows a_live_rename a_delete_and_an_unrelated_create
+          a_rename_with_one_filtered_end renames_with_a_filtered_end
 
       # The backup format vectors must regenerate byte for byte here too.
       - name: Run the backup format tests
