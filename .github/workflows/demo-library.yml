@@ -1,0 +1,281 @@
+# Demo library snapshot for previews and test builds.
+#
+# Fetches the demo corpus (scripts/demo-corpus), runs a real sd-daemon over it
+# on a fresh data directory, lets every default job finish, and packs the data
+# directory and the corpus into demo-library.tar.zst on the rolling
+# `demo-library` prerelease. The release is edited in place and its assets
+# replaced, so watching the repository does not notify on every refresh.
+#
+# Only a person dispatching with create_release creates the release or its
+# tag. Push and schedule runs refresh an existing release and skip publishing
+# when there is none. Pull requests never publish, and the job that runs their
+# code holds a read-only token.
+#
+# Consumers (the gpui preview harness, `sdn demo`) are described in
+# scripts/demo-corpus/README.md. Everything in the release is test data:
+# public-domain and CC0 files plus two CC-BY Blender trailers, and a library
+# nobody uses.
+#
+# Binaries: the nightly build when it is the commit being snapshotted, else a
+# release build from source, because a schema change that has not reached the
+# nightly yet would otherwise be missing from the snapshot.
+name: Demo library
+
+on:
+  workflow_dispatch:
+    inputs:
+      binaries:
+        description: Which sd-cli and sd-daemon to run
+        type: choice
+        options: [auto, nightly, source]
+        default: auto
+      create_release:
+        description: Create the demo-library release if it does not exist (a person's decision; refreshes never create it)
+        type: boolean
+        default: false
+  schedule:
+    - cron: '23 3 * * 1'
+  push:
+    branches:
+      - main
+    paths:
+      - scripts/demo-corpus/**
+      - core/src/infra/db/migration/**
+      - crates/store/src/migrate.rs
+      - .github/workflows/demo-library.yml
+  # A pull request runs the whole build and the unpack check on the nightly
+  # binaries and never publishes.
+  pull_request:
+    paths:
+      - scripts/demo-corpus/**
+      - .github/workflows/demo-library.yml
+
+permissions:
+  contents: read
+
+defaults:
+  run:
+    shell: bash
+
+env:
+  RELEASE_TAG: demo-library
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUSTUP_MAX_RETRIES: 10
+
+# A build can take an hour; queue rather than cancel so a publish in flight
+# is never cut off halfway through replacing the assets.
+concurrency:
+  group: demo-library
+  cancel-in-progress: false
+
+jobs:
+  plan:
+    name: Choose binaries
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    outputs:
+      source: ${{ steps.pick.outputs.source }}
+    steps:
+      - name: Pick nightly or source
+        id: pick
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT: ${{ github.event_name }}
+          INPUT: ${{ inputs.binaries }}
+        run: |
+          set -euo pipefail
+          mode=${INPUT:-auto}
+          [ "$EVENT" = pull_request ] && mode=nightly
+          if [ "$mode" = auto ]; then
+            gh release download nightly -R "$GITHUB_REPOSITORY" -p nightly.sha -O nightly.sha
+            if [ "$(cat nightly.sha)" = "$GITHUB_SHA" ]; then mode=nightly; else mode=source; fi
+          fi
+          echo "binaries: $mode"
+          echo "source=$([ "$mode" = source ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+  binaries:
+    name: Build sd-cli and sd-daemon
+    needs: plan
+    if: needs.plan.outputs.source == 'true'
+    # Same host and flags as nightly.yml, whose Linux build needs 22.04.
+    runs-on: ubuntu-22.04
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          target: x86_64-unknown-linux-gnu
+
+      - name: Install Linux build dependencies
+        run: |
+          sudo apt-get remove libunwind-* || true
+          ./scripts/setup.sh
+
+      - name: Build
+        env:
+          SD_GIT_SHA: ${{ github.sha }}
+          OPENSSL_STATIC: '1'
+          OPENSSL_NO_VENDOR: '0'
+        run: |
+          cargo build --release --locked \
+            -p sd-cli -p sd-core --bin sd-cli --bin sd-daemon \
+            --features sd-cli/fuse
+          mkdir -p dist
+          cp target/release/sd-cli dist/sd-cli
+          cp target/release/sd-daemon dist/sd-daemon
+          dist/sd-cli --version
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: demo-binaries
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 1
+
+  snapshot:
+    name: Build and check the snapshot
+    needs: [plan, binaries]
+    if: ${{ !cancelled() && needs.plan.result == 'success' && (needs.binaries.result == 'success' || needs.binaries.result == 'skipped') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends ffmpeg libheif-examples libheif-plugin-x265 libheif-plugin-libde265 sqlite3 jq zstd
+
+      - name: Get nightly binaries
+        if: needs.plan.outputs.source != 'true'
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/dl" "$RUNNER_TEMP/bin"
+          cd "$RUNNER_TEMP/dl"
+          gh release download nightly -p 'sd-linux-x86_64*' -p 'sd-daemon-linux-x86_64*' -p nightly.sha
+          sha256sum -c ./*.sha256
+          cp sd-linux-x86_64 "$RUNNER_TEMP/bin/sd-cli"
+          cp sd-daemon-linux-x86_64 "$RUNNER_TEMP/bin/sd-daemon"
+          chmod +x "$RUNNER_TEMP/bin/"*
+
+      - name: Get source-built binaries
+        if: needs.plan.outputs.source == 'true'
+        uses: actions/download-artifact@v4
+        with:
+          name: demo-binaries
+          path: ${{ runner.temp }}/bin
+
+      - name: Check the binaries run
+        run: |
+          chmod +x "$RUNNER_TEMP/bin/"*
+          "$RUNNER_TEMP/bin/sd-cli" --version
+
+      # Wikimedia throttles bursts, so a warm cache keeps most runs off it.
+      # The key is the manifest: a changed pin is a new cache.
+      - name: Restore corpus downloads
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/corpus-cache
+          key: demo-corpus-${{ hashFiles('scripts/demo-corpus/manifest.tsv', 'scripts/demo-corpus/fetch.py') }}
+
+      - name: Fetch corpus
+        run: |
+          python3 scripts/demo-corpus/fetch.py \
+            --dest "$RUNNER_TEMP/demo-home" \
+            --cache "$RUNNER_TEMP/corpus-cache" \
+            --require-heic
+
+      - name: Build snapshot
+        run: |
+          scripts/demo-corpus/build-library.sh \
+            "$RUNNER_TEMP/out" "$RUNNER_TEMP/bin" "$RUNNER_TEMP/demo-home" 2>&1 | tee "$RUNNER_TEMP/build.log"
+
+      - name: Unpack elsewhere and check
+        run: |
+          scripts/demo-corpus/check.sh \
+            "$RUNNER_TEMP/out/demo-library.tar.zst" "$RUNNER_TEMP/check" "$RUNNER_TEMP/out/bin" 2>&1 | tee "$RUNNER_TEMP/check.log"
+
+      - name: Upload manifest and logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-library-manifest
+          path: |
+            ${{ runner.temp }}/out/manifest.json
+            ${{ runner.temp }}/out/demo-library.tar.zst.sha256
+            ${{ runner.temp }}/build.log
+            ${{ runner.temp }}/check.log
+          if-no-files-found: warn
+
+      # The tarball is already compressed, so the artifact skips compression.
+      - name: Upload the checked snapshot
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-library-snapshot
+          path: |
+            ${{ runner.temp }}/out/demo-library.tar.zst
+            ${{ runner.temp }}/out/demo-library.tar.zst.sha256
+            ${{ runner.temp }}/out/manifest.json
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Publish the rolling prerelease
+    needs: snapshot
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      CREATE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: demo-library-snapshot
+          path: out
+
+      - name: Check the archive against its checksum
+        run: |
+          cd out
+          sha256sum -c demo-library.tar.zst.sha256
+
+      # The release is edited in place and never deleted, so watchers are not
+      # notified. Only a person's dispatch creates it.
+      - name: Publish
+        run: |
+          set -euo pipefail
+          core_sha=$(jq -r .core.sha out/manifest.json)
+          cat > notes.md <<EOF
+          Test data for gpui previews and test builds. Not a product release: a real Spacedrive library (index, thumbnails, content identity) over a public-domain and CC0 demo corpus, replaced in place by .github/workflows/demo-library.yml.
+
+          Built with core \`$core_sha\` by run ${GITHUB_RUN_ID} of ${GITHUB_REF_NAME} at ${GITHUB_SHA}. Counts, sizes and schema versions are in \`manifest.json\`. How to unpack it, point it at a new location and keep it read-only: scripts/demo-corpus/README.md.
+
+          Two videos from the Blender open movies (Big Buck Bunny, Sintel) are CC-BY 3.0, (c) Blender Foundation. Every other file is CC0 or public domain. Sources and licenses are in scripts/demo-corpus/manifest.tsv, and the archive carries a copy.
+          EOF
+          title="Demo library for previews (test data)"
+          if gh release view "$RELEASE_TAG" >/dev/null 2>view.err; then
+            gh release edit "$RELEASE_TAG" --prerelease --title "$title" --notes-file notes.md
+          else
+            grep -q "release not found" view.err || { cat view.err; exit 1; }
+            if [ "$CREATE_RELEASE" != true ]; then
+              echo "::notice::no $RELEASE_TAG release yet; dispatch this workflow with create_release to make it"
+              exit 0
+            fi
+            gh release create "$RELEASE_TAG" --target "${GITHUB_SHA}" --prerelease --title "$title" --notes-file notes.md
+          fi
+          gh release upload "$RELEASE_TAG" --clobber out/demo-library.tar.zst out/demo-library.tar.zst.sha256 out/manifest.json
+          gh release view "$RELEASE_TAG" --json assets --jq '.assets[] | "\(.name) \(.size)"'
+
