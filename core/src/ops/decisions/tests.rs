@@ -218,6 +218,20 @@ async fn documents_are_decided_once_and_again_after_they_change() {
 	}])
 	.await
 	.unwrap();
+	// Text another extension's extractor read is not this file's text.
+	let stamp = (Some(120), Some(1_700_000_000_120));
+	assert!(matches!(
+		text.text_of(uuids[0], stamp.0, stamp.1, "txt", 100, None)
+			.await
+			.unwrap(),
+		sd_store::TextExcerpt::Text(_)
+	));
+	assert_eq!(
+		text.text_of(uuids[0], stamp.0, stamp.1, "md", 100, None)
+			.await
+			.unwrap(),
+		sd_store::TextExcerpt::NotRead
+	);
 
 	let schema = schema("document_type");
 	let backend = FixedBackend::default();

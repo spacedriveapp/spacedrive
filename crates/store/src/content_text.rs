@@ -1056,10 +1056,11 @@ impl ContentTextIndex {
 	}
 
 	/// The first `max_chars` characters of the text extracted from a file
-	/// with the given size and mtime, or whether a pass under `pass` is yet
+	/// with the given size, mtime and lowercase extension, or whether a pass under `pass` is yet
 	/// to read it.
 	///
-	/// A row stamped with other bytes counts as no row, so a caller never
+	/// A row stamped with other bytes, or read by another extension's
+	/// extractor, counts as no row, so a caller never
 	/// mistakes the old file's text for the new one's while the text pass
 	/// catches up. One statement answers both, so text the pass commits in
 	/// between cannot read as a file it never reads.
@@ -1068,6 +1069,7 @@ impl ContentTextIndex {
 		record_uuid: Uuid,
 		size: Option<i64>,
 		mtime: Option<i64>,
+		extension: &str,
 		max_chars: usize,
 		pass: Option<&TextFilter>,
 	) -> Result<TextExcerpt> {
@@ -1081,7 +1083,8 @@ impl ContentTextIndex {
 			None => "0".to_string(),
 		};
 		let sql = format!(
-			"SELECT d.size, d.mtime, d.skipped, substr(t.body, 1, ?), d.id IS NOT NULL, {pending} \
+			"SELECT d.size, d.mtime, d.skipped, substr(t.body, 1, ?), d.id IS NOT NULL, {pending}, \
+			 d.extension \
 			 FROM (SELECT 1) LEFT JOIN text_doc d ON d.record_uuid = ? \
 			 LEFT JOIN text_fts t ON t.rowid = d.id"
 		);
@@ -1091,7 +1094,8 @@ impl ContentTextIndex {
 			.await?;
 		let current = row.get::<bool, _>(4)
 			&& row.get::<Option<i64>, _>(0) == size
-			&& row.get::<Option<i64>, _>(1) == mtime;
+			&& row.get::<Option<i64>, _>(1) == mtime
+			&& row.get::<Option<String>, _>(6).as_deref() == Some(extension);
 		if !current {
 			return Ok(if row.get::<bool, _>(5) {
 				TextExcerpt::Pending

@@ -70,6 +70,7 @@ pub async fn file_state(
 							file.record_uuid,
 							file.size,
 							file.mtime,
+							&file.extension,
 							TEXT_EXCERPT_CHARS * 4,
 							source.pass.as_ref(),
 						)
