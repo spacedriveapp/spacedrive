@@ -9,6 +9,7 @@ use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _};
+use tempfile::TempDir;
 
 use sd_client::{daemon_beside, daemon_socket_addr, is_daemon_running, CoreClient};
 
@@ -49,7 +50,8 @@ pub fn find_binary(explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 pub struct Daemon {
 	child: Child,
 	/// The scratch directory: the base data directory the daemon is given.
-	work: PathBuf,
+	/// Dropping it deletes it.
+	work: Option<TempDir>,
 	log: PathBuf,
 	pub socket_addr: String,
 	/// The instance's own data directory, where the snapshot was copied.
@@ -65,10 +67,14 @@ impl Daemon {
 			bail!("something already listens on {socket_addr}; is another preview running?");
 		}
 
-		let work = std::env::temp_dir().join(format!("sd-preview-{}", std::process::id()));
-		if work.exists() {
-			fs::remove_dir_all(&work).with_context(|| format!("clear {}", work.display()))?;
-		}
+		// Created atomically and owner-only, and removed on any early return,
+		// since it holds a copy of the library.
+		let mut builder = tempfile::Builder::new();
+		builder.prefix("sd-preview-");
+		#[cfg(unix)]
+		builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
+		let scratch = builder.tempdir().context("create a scratch directory")?;
+		let work = scratch.path().to_path_buf();
 		let data_dir = wire::instance_data_dir(work.clone(), Some(INSTANCE));
 		copy_dir(&snapshot.data, &data_dir).with_context(|| {
 			format!("copy {} to {}", snapshot.data.display(), data_dir.display())
@@ -95,7 +101,7 @@ impl Daemon {
 
 		Ok(Daemon {
 			child,
-			work,
+			work: Some(scratch),
 			log,
 			socket_addr: socket_addr.to_string(),
 			data_dir,
@@ -109,7 +115,12 @@ impl Daemon {
 			if let Some(status) = self.child.try_wait()? {
 				bail!("the daemon exited during startup ({status})");
 			}
-			if is_daemon_running(client).await {
+			// The client has no read timeout, so a daemon that accepts and
+			// never answers is cut off at the same deadline.
+			let probe = async {
+				if !is_daemon_running(client).await {
+					return false;
+				}
 				let libraries: anyhow::Result<Vec<wire::LibraryInfo>> = wire::query(
 					client,
 					&wire::ListLibrariesInput {
@@ -118,9 +129,13 @@ impl Daemon {
 					None,
 				)
 				.await;
-				if libraries.is_ok_and(|libraries| !libraries.is_empty()) {
-					return Ok(());
-				}
+				libraries.is_ok_and(|libraries| !libraries.is_empty())
+			};
+			if tokio::time::timeout_at(deadline.into(), probe)
+				.await
+				.unwrap_or(false)
+			{
+				return Ok(());
 			}
 			if Instant::now() > deadline {
 				bail!(
@@ -151,13 +166,15 @@ impl Drop for Daemon {
 		// The copy is scratch, so nothing needs a clean shutdown.
 		let _ = self.child.kill();
 		let _ = self.child.wait();
+		let Some(work) = self.work.take() else {
+			return;
+		};
 		if std::env::var_os("SD_PREVIEW_KEEP").is_some() {
+			let kept = work.keep();
 			eprintln!(
 				"sd-native-preview: kept {} (SD_PREVIEW_KEEP)",
-				self.work.display()
+				kept.display()
 			);
-		} else {
-			let _ = fs::remove_dir_all(&self.work);
 		}
 	}
 }
@@ -274,8 +291,12 @@ fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
 		} else if kind.is_file() {
 			fs::copy(entry.path(), &target)?;
 		} else if kind.is_symlink() {
-			#[cfg(unix)]
-			std::os::unix::fs::symlink(fs::read_link(entry.path())?, &target)?;
+			// A link could lead the daemon to open and migrate a database
+			// outside the scratch copy.
+			bail!(
+				"{} is a symlink; a library snapshot must not hold any",
+				entry.path().display()
+			);
 		}
 	}
 	Ok(())

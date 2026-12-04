@@ -341,6 +341,21 @@ fn render(args: RenderArgs) -> anyhow::Result<()> {
 		}
 	}
 
+	#[cfg(target_os = "linux")]
+	if std::env::var_os("SD_PREVIEW_HEADLESS").is_none() {
+		if std::env::var_os("DISPLAY").is_none() {
+			bail!(
+				"no DISPLAY; run under an X server, as apps/native/scripts/preview-linux.sh does"
+			);
+		}
+		let sizes: Vec<_> = args
+			.viewports
+			.iter()
+			.map(|viewport| viewport.size)
+			.collect();
+		x11::check_fits(&sizes, args.scale)?;
+	}
+
 	let binary = daemon::find_binary(args.daemon.clone())?;
 	let runtime = tokio::runtime::Builder::new_multi_thread()
 		.worker_threads(2)
@@ -510,6 +525,9 @@ enum Progress {
 	Waiting(String),
 	/// Settled, with this many visible cells still without a tile.
 	Settled { unfilled: u32 },
+	/// Settled on a state no scene is meant to capture, such as a failed
+	/// listing; capturing it would save the wrong view under the scene's name.
+	Failed(String),
 }
 
 fn progress(photos: &Entity<Photos>, expected: &Option<SdPath>, cx: &App) -> Progress {
@@ -524,6 +542,8 @@ fn progress(photos: &Entity<Photos>, expected: &Option<SdPath>, cx: &App) -> Pro
 	match &focus.folder {
 		FolderState::Loading => Progress::Waiting("the listing".into()),
 		FolderState::Idle if expected.is_some() => Progress::Waiting("the folder".into()),
+		FolderState::Idle => Progress::Settled { unfilled: 0 },
+		FolderState::Empty if expected.is_some() => Progress::Settled { unfilled: 0 },
 		FolderState::Ready(_) => {
 			let grid = photos.grid().read(cx);
 			if photos.title().is_none() {
@@ -536,7 +556,7 @@ fn progress(photos: &Entity<Photos>, expected: &Option<SdPath>, cx: &App) -> Pro
 				}
 			}
 		}
-		_ => Progress::Settled { unfilled: 0 },
+		other => Progress::Failed(format!("the view shows {other:?}")),
 	}
 }
 
@@ -574,6 +594,7 @@ impl Settle {
 				self.since = None;
 				false
 			}
+			Progress::Failed(state) => bail!("scene {}: {state}", scene.name),
 			Progress::Settled { unfilled } => {
 				let quiet = if *unfilled == 0 {
 					Self::QUIET

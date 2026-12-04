@@ -26,9 +26,6 @@ pub fn configure(scale: f32) {
 }
 
 pub fn render(run: Run) -> anyhow::Result<()> {
-	if std::env::var_os("DISPLAY").is_none() {
-		bail!("no DISPLAY; run under an X server, as apps/native/scripts/preview-linux.sh does");
-	}
 	let result: Rc<RefCell<Option<anyhow::Result<()>>>> = Rc::new(RefCell::new(None));
 	let outcome = result.clone();
 	gpui_platform::application().run(move |cx| {
@@ -42,6 +39,29 @@ pub fn render(run: Run) -> anyhow::Result<()> {
 	});
 	let result = result.borrow_mut().take();
 	result.unwrap_or_else(|| bail!("the app quit before rendering"))
+}
+
+/// Fail before any daemon starts when a viewport at `scale` is larger than
+/// the X screen, since a window is read back only where it is on screen.
+pub fn check_fits(viewports: &[(u32, u32)], scale: f32) -> anyhow::Result<()> {
+	let (conn, screen) = x11rb::connect(None).context("connect to the X server")?;
+	let root = &conn.setup().roots[screen];
+	let (screen_w, screen_h) = (
+		u32::from(root.width_in_pixels),
+		u32::from(root.height_in_pixels),
+	);
+	for &(width, height) in viewports {
+		let (w, h) = (
+			(width as f32 * scale).round() as u32,
+			(height as f32 * scale).round() as u32,
+		);
+		if w > screen_w || h > screen_h {
+			bail!(
+				"viewport {width}x{height} at {scale}x needs {w}x{h} pixels, larger than the {screen_w}x{screen_h} X screen"
+			);
+		}
+	}
+	Ok(())
 }
 
 async fn render_shots(run: &Run, cx: &mut gpui::AsyncApp) -> anyhow::Result<()> {
