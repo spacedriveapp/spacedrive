@@ -56,12 +56,27 @@ pub fn index_spelling_owned(path: PathBuf) -> PathBuf {
 	}
 }
 
+/// Read the alias table now. Core startup calls this on a blocking thread,
+/// so no request pays for the file read and stats on the async runtime.
+pub fn load() {
+	aliases();
+}
+
 fn aliases() -> &'static [Alias] {
 	ALIASES.get_or_init(discover)
 }
 
 /// Swap the longest matching `short` prefix for its `long` spelling.
+///
+/// A path with a `..` is left alone: `/Users/../usr` names `/usr`, which the
+/// rewrite would turn into a directory on the data volume.
 fn rewrite<'a>(aliases: &[Alias], path: &'a Path) -> Cow<'a, Path> {
+	if path
+		.components()
+		.any(|component| component == std::path::Component::ParentDir)
+	{
+		return Cow::Borrowed(path);
+	}
 	let best = aliases
 		.iter()
 		.filter(|alias| path.starts_with(&alias.short))
@@ -164,6 +179,7 @@ mod tests {
 			"/Usersx/me",
 			"relative/Users",
 			"/",
+			"/Users/../usr/bin",
 		] {
 			assert!(matches!(rewrite(&table, Path::new(path)), Cow::Borrowed(_)));
 		}

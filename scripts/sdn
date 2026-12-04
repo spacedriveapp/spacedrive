@@ -49,7 +49,8 @@ install() {
 	new="$work/Spacedrive Native.app"
 	verify "$new" com.spacedrive.native
 	verify "$new/Contents/MacOS/sd-daemon" com.spacedrive.sd-daemon
-	verify "$new/Contents/MacOS/sd-cli" com.spacedrive.sd-cli
+	# Builds before sd-cli was bundled install too; only sdn demo needs it.
+	if [ -e "$new/Contents/MacOS/sd-cli" ]; then verify "$new/Contents/MacOS/sd-cli" com.spacedrive.sd-cli; fi
 	quit_app
 	rm -rf "$app"
 	mv "$new" "$app"

@@ -65,6 +65,7 @@ Unpack it anywhere outside the repository, for example
       manifest.json  what is in it, and which core built it
       manifest.tsv   every file's source URL, license, author and sha256
       ATTRIBUTION.md the CC-BY 3.0 notice for the two Blender trailers
+      repoint.py     the same re-point for daemons older than sources.relocate
       README.md      this file
 
     tar -xzf demo-library.tar.gz -C <dir>
@@ -82,8 +83,12 @@ point the source at the corpus once:
 
 `sources relocate` keeps the source's id, store, settings and thumbnails and
 only changes where it is anchored. A copy that moves again needs another run.
-Archives published before it existed also ship `repoint.py`, which did the same
-by editing the database with Python while no daemon ran.
+
+A daemon older than `sources.relocate` answers "Unknown method". For one of
+those, stop it and run `python3 -I demo-library/repoint.py --data-dir
+demo-library/data --corpus demo-library/corpus` instead, which edits the
+database directly. The archive keeps shipping it until the nightly daemon,
+which the preview CI lane runs, has the op.
 
 ### 3. Start a daemon on it
 

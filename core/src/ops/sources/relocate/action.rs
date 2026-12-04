@@ -131,10 +131,13 @@ impl LibraryAction for RelocateSourceAction {
 		}
 
 		// A store placed on the source travels with its folder. A root
-		// without it would open an empty catalog in its place.
+		// without its database would open an empty catalog in its place and
+		// leave the assertions behind.
 		let config = index.source_config(id).unwrap_or_default();
 		if config.placement == StorePlacement::OnSource {
-			let store = on_source_stores_dir(&root).join(id.simple().to_string());
+			let store = on_source_stores_dir(&root)
+				.join(id.simple().to_string())
+				.join("data.db");
 			if !tokio::fs::try_exists(&store).await.unwrap_or(false) {
 				return Err(ActionError::InvalidInput(format!(
 					"the source keeps its catalog on the drive, and {} has none at {}",

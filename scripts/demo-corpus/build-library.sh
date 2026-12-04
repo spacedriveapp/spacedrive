@@ -139,7 +139,7 @@ STORE_SCHEMA=$(sqlite3 "$(ls "$INST"/sources/*/data.db | sed -n 1p)" "pragma use
 SUMMARY=$(python3 -I "$HERE/summarize.py" "$CORPUS")
 CORPUS_MANIFEST_SHA=$(sha256sum "$HERE/manifest.tsv" | cut -d' ' -f1)
 
-cp "$HERE/README.md" "$HERE/manifest.tsv" "$HERE/ATTRIBUTION.md" "$ROOT/"
+cp "$HERE/repoint.py" "$HERE/README.md" "$HERE/manifest.tsv" "$HERE/ATTRIBUTION.md" "$ROOT/"
 jq -n \
   --arg version "$VERSION" --arg core_sha "$CORE_SHA" \
   --arg built_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \

@@ -1131,9 +1131,14 @@ impl VolumeIndex {
 	/// Flush and close a source's open store handles. The next use opens
 	/// them again from wherever the registration then puts the store.
 	async fn release_store(&self, id: Uuid) {
+		self.close_store_handles(id).await;
+		self.store_open_gates.lock().remove(&id);
+	}
+
+	/// Flush and close a source's open handles, keeping its open gate.
+	async fn close_store_handles(&self, id: Uuid) {
 		let store = self.stores.write().remove(&id);
 		let reader = self.read_stores.write().remove(&id);
-		self.store_open_gates.lock().remove(&id);
 		if let Some(store) = store {
 			if let Err(error) = store.flush().await {
 				tracing::warn!(source = %id, %error, "store released without a clean flush");
@@ -1171,21 +1176,32 @@ impl VolumeIndex {
 			.find_source(id)
 			.ok_or_else(|| anyhow::anyhow!("source {id} is not registered on this machine"))?;
 
-		// An on-source store lives under the root, so its handles have to
-		// reopen from the new one.
-		self.release_store(id).await;
-		let after = self
-			.update_registry(id, |registry| registry.relocate(id, root, volume.as_ref()))
-			.ok_or_else(|| {
-				anyhow::anyhow!(
-					"another source of this library is already registered at {}",
-					root.display()
-				)
-			})?;
-		if let Err(error) = self.persist(&after).await {
-			self.update_registry(id, |registry| registry.restore(before.record.clone()));
-			return Err(error.context("could not save the new root"));
-		}
+		// A store handle is bound to the root it was opened under. The open
+		// gate is held while the root changes, so an open in flight finishes
+		// first and is closed here, and the next one reads the new root.
+		let gate = self
+			.store_open_gates
+			.lock()
+			.entry(id)
+			.or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+			.clone();
+		let after = {
+			let _open = gate.lock().await;
+			self.close_store_handles(id).await;
+			let after = self
+				.update_registry(id, |registry| registry.relocate(id, root, volume.as_ref()))
+				.ok_or_else(|| {
+					anyhow::anyhow!(
+						"another source of this library is already registered at {}",
+						root.display()
+					)
+				})?;
+			if let Err(error) = self.persist(&after).await {
+				self.update_registry(id, |registry| registry.restore(before.record.clone()));
+				return Err(error.context("could not save the new root"));
+			}
+			after
+		};
 
 		let located = self
 			.find_source(id)
@@ -1193,21 +1209,17 @@ impl VolumeIndex {
 
 		if before.record.is_locatable() && before.record.root != after.root {
 			self.announce(RootAnnouncement::Unavailable(before.record.root.clone()));
-			// A folder that moved left its old entries behind in the drive's
-			// map. One that was copied is still there, and so are they.
+			// The old folder's entries carry the source's record ids, which
+			// now belong under the new root. A folder that was copied rather
+			// than moved is walked afresh if it is browsed again.
 			let old_slot = self.slots.read().get(&before.volume).cloned();
 			if let Some(old_slot) = old_slot {
-				if !tokio::fs::try_exists(&before.record.root)
+				let index = old_slot.index();
+				index
+					.write()
 					.await
-					.unwrap_or(true)
-				{
-					let index = old_slot.index();
-					index
-						.write()
-						.await
-						.remove_directory_tree(&before.record.root);
-					old_slot.indexed_paths.write().remove(&before.record.root);
-				}
+					.remove_directory_tree(&before.record.root);
+				old_slot.indexed_paths.write().remove(&before.record.root);
 			}
 		}
 
@@ -1260,8 +1272,14 @@ impl VolumeIndex {
 		if fresh {
 			self.ensure_restored(&after.root).await;
 		}
+		// Whatever a browse already mapped at the new root carries ids the
+		// store does not know; the store's ids are the source's.
 		let filling = slot.filling_from_store.read().contains(&after.root);
 		if !filling && self.root_attached(&slot.volume, &after.root) {
+			slot.index()
+				.write()
+				.await
+				.remove_directory_tree(&after.root);
 			self.rebuild_from_store(id).await;
 		}
 
@@ -1770,11 +1788,8 @@ impl VolumeIndex {
 	/// directory. Browsing keeps working in both cases, which is what makes the
 	/// arena the read path and the store an addition to it.
 	pub async fn store_for(&self, path: &Path) -> Option<Arc<SourceStore>> {
-		let record = self.resolve_source(path)?.record;
-		let store_dir = self.store_dir_of(&record)?;
-		let stores_dir = store_dir.parent()?.to_path_buf();
-
-		if let Some(store) = self.stores.read().get(&record.id) {
+		let id = self.resolve_source(path)?.record.id;
+		if let Some(store) = self.stores.read().get(&id) {
 			return Some(store.clone());
 		}
 
@@ -1785,15 +1800,22 @@ impl VolumeIndex {
 		let gate = {
 			let mut gates = self.store_open_gates.lock();
 			gates
-				.entry(record.id)
+				.entry(id)
 				.or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
 				.clone()
 		};
 		let _open = gate.lock().await;
 
-		if let Some(store) = self.stores.read().get(&record.id) {
+		if let Some(store) = self.stores.read().get(&id) {
 			return Some(store.clone());
 		}
+
+		// Read the registration under the gate: a relocation holds it while
+		// it moves the root, and a store opened on the old root would reject
+		// every path under the new one.
+		let record = self.find_source(id)?.record;
+		let store_dir = self.store_dir_of(&record)?;
+		let stores_dir = store_dir.parent()?.to_path_buf();
 
 		let store = match SourceStore::open(&stores_dir, record.id, record.root.clone()).await {
 			Ok(store) => store,

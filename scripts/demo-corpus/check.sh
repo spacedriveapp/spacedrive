@@ -32,7 +32,6 @@ INSTANCE=$(jq -r .layout.instance "$M")
 sd() { "$SD_CLI" --data-dir "$DATA" --instance "$INSTANCE" "$@"; }
 sdj() { sd --format json "$@"; }
 
-[ ! -e "$LIB/repoint.py" ] || fail "the archive still ships repoint.py; sources relocate replaced it"
 chmod -R a-w "$CORPUS"
 trap 'chmod -R u+w "$CORPUS" 2>/dev/null || true; sd stop >/dev/null 2>&1 || true' EXIT
 

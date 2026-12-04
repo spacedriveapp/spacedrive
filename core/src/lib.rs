@@ -104,6 +104,10 @@ impl Core {
 		// own, so the data dir is known before it runs.
 		crate::config::mark_own_data_dir(&data_dir);
 
+		// The path spelling table is read from disk once; read it here, off
+		// the runtime, before any request can ask for it.
+		let _ = tokio::task::spawn_blocking(crate::volume::spelling::load).await;
+
 		// A daemon that exited without shutting down left its share mounted
 		// with no server behind it. Unmount it before anything lists mounts.
 		crate::service::mounts::attach::detach(&data_dir).await;
