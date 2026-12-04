@@ -6,7 +6,8 @@
 # prerelease `native-latest`; a pull request labelled `build` publishes it to
 # `native-pr-<number>`. Each run replaces that release's assets in place, so
 # there are no versioned tags and nothing here counts as a Spacedrive release.
-# `scripts/sdn` installs from them.
+# `scripts/sdn` installs from them. The bundled sd-daemon is built from core,
+# so a change to core or any crate refreshes `native-latest` too.
 #
 # Notarization is best effort. A failure is reported and the signed zip is
 # still published, because a tester can open a signed app that Gatekeeper has
@@ -20,13 +21,8 @@ on:
       - main
     paths:
       - "apps/native/**"
-      - "crates/sd-client/**"
-      - "crates/sd-core-types/**"
-      - "crates/pvcache/**"
-      - "crates/bake/**"
-      - "crates/images/**"
-      - "crates/media-metadata/**"
-      - "crates/utils/**"
+      - "core/**"
+      - "crates/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -86,7 +82,9 @@ jobs:
         with:
           shared-key: native-build-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # A labelled pull request saves too, so its next push reuses the
+          # dependency build; cache-cleanup.yml drops it when the PR closes.
+          save-if: "true"
 
       # A test build favors build time over binary size: no LTO and parallel
       # codegen, where the release profile links sd-core with fat LTO.
@@ -160,13 +158,12 @@ jobs:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
         run: |
           set -euo pipefail
+          if [ "$HAS_CERTIFICATE" != "true" ]; then
+            echo "::error::The Developer ID signing secrets are not set, so nothing is published"
+            exit 1
+          fi
           app="dist/Spacedrive Native.app"
           tauri=apps/tauri/src-tauri
-          if [ "$HAS_CERTIFICATE" != "true" ]; then
-            echo "::warning::Signing secrets are not set; the app is only ad-hoc signed"
-            codesign --force --deep --sign - "$app"
-            exit 0
-          fi
           codesign --force --options runtime --timestamp \
             --entitlements "$tauri/DaemonEntitlements.plist" \
             --identifier com.spacedrive.sd-daemon --sign "$APPLE_SIGNING_IDENTITY" \
@@ -180,7 +177,6 @@ jobs:
             --sign "$APPLE_SIGNING_IDENTITY" "$app"
 
       - name: Verify the signature
-        if: env.HAS_CERTIFICATE == 'true'
         run: |
           set -euo pipefail
           app="dist/Spacedrive Native.app"
@@ -233,7 +229,8 @@ jobs:
           echo "ASSET=$name" >> "$GITHUB_ENV"
 
       # The daemon starts before the window opens, so this shows it coming up
-      # even when the runner has no display for the window.
+      # even when the runner has no display for the window. The test instance's
+      # port opens only once the daemon has bound its RPC listener.
       - name: Smoke test the packaged app
         run: |
           set -uo pipefail
@@ -242,11 +239,13 @@ jobs:
           unzip -q "out/$ASSET" -d "$RUNNER_TEMP/smoke-app"
           exe="$RUNNER_TEMP/smoke-app/Spacedrive Native.app/Contents/MacOS/spacedrive-native"
           data="$home/Library/Application Support/Spacedrive Native Test"
+          port=$(printf %s native-test | od -An -tu1 | awk '{for (i = 1; i <= NF; i++) s += $i} END {print 6970 + s % 1000}')
           HOME="$home" "$exe" > "$RUNNER_TEMP/smoke.log" 2>&1 &
           app_pid=$!
           ok=false
           for _ in $(seq 1 60); do
-            if pgrep -f "sd-daemon --data-dir $data" > /dev/null && [ -d "$data/instances" ]; then
+            if pgrep -f "sd-daemon --data-dir $data" > /dev/null \
+              && lsof -nP -iTCP:"$port" -sTCP:LISTEN > /dev/null 2>&1; then
               ok=true
               break
             fi
@@ -254,12 +253,13 @@ jobs:
           done
           echo "--- app log"; cat "$RUNNER_TEMP/smoke.log"
           echo "--- daemon process"; pgrep -fl "sd-daemon" || true
+          echo "--- daemon listening on $port"; lsof -nP -iTCP:"$port" -sTCP:LISTEN || true
           echo "--- data dir"; find "$data" -maxdepth 3 | head -20
           echo "--- real library untouched"; ls -a "$home/.spacedrive" 2>&1 || true
           kill "$app_pid" 2>/dev/null || true
           pkill -f "sd-daemon --data-dir $data" || true
           if [ "$ok" != "true" ]; then
-            echo "::error::The bundled daemon did not start against the test data dir"
+            echo "::error::The bundled daemon did not start and listen against the test data dir"
             exit 1
           fi
 

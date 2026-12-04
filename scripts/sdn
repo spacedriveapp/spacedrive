@@ -6,7 +6,7 @@
 # Needs curl and macOS. No gh and no login: the release assets are public.
 set -eu
 
-repo=${SDN_REPO:-spacedriveapp/spacedrive}
+repo=spacedriveapp/spacedrive
 app="/Applications/Spacedrive Native.app"
 
 installed() { /usr/libexec/PlistBuddy -c "Print :SDNativeSha" "$app/Contents/Info.plist" 2>/dev/null || echo "not installed"; }
@@ -34,11 +34,21 @@ curl -fL --progress-bar -o "$work/$name" "$base/$name"
 curl -fsSL -o "$work/$name.sha256" "$base/$name.sha256"
 (cd "$work" && shasum -a 256 -c "$name.sha256")
 
+ditto -x -k "$work/$name" "$work"
+new="$work/Spacedrive Native.app"
+codesign --verify --deep --strict "$new" "$new/Contents/MacOS/sd-daemon"
+for f in "$new" "$new/Contents/MacOS/sd-daemon"; do
+	codesign -dv --verbose=4 "$f" 2>&1 | grep -q "^Authority=Developer ID Application" ||
+		{ echo "$f is not Developer ID signed; not installing" >&2; exit 1; }
+done
+test_data="$HOME/Library/Application Support/Spacedrive Native Test"
+
 osascript -e 'tell application "Spacedrive Native" to quit' >/dev/null 2>&1 || true
 pkill -x spacedrive-native 2>/dev/null || true
-ditto -x -k "$work/$name" "$work"
+pkill -f "sd-daemon --data-dir $test_data" 2>/dev/null || true
+while pgrep -f "sd-daemon --data-dir $test_data" >/dev/null; do sleep 0.2; done
 rm -rf "$app"
-mv "$work/Spacedrive Native.app" "$app"
+mv "$new" "$app"
 xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
 echo "Installed $(installed)"
 open "$app"

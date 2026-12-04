@@ -1,6 +1,9 @@
 //! # Bundled daemon
 //!
-//! A packaged test build ships `sd-daemon` beside the app binary. Such a build
+//! A packaged test build ships `sd-daemon` beside the app binary, inside a
+//! bundle whose `Info.plist` names `com.spacedrive.native`. A loose
+//! `spacedrive-native` next to a built `sd-daemon`, as in a workspace
+//! `target` directory, is not a packaged build and keeps the default daemon. Such a build
 //! runs its own daemon instance against a separate data directory, so trying
 //! a build never touches the library of a real install. Any explicit choice
 //! turns that off: `SD_NATIVE_DATA_DIR` or `--data-dir <path>` picks the base
@@ -15,10 +18,14 @@ use sd_client::{
 	DaemonLaunchConfig, EnsureDaemonOutcome,
 };
 
+use tracing::{info, warn};
+
 use crate::wire;
 
 /// The instance a bundled build runs, which gives it a port of its own.
 const TEST_INSTANCE: &str = "native-test";
+
+const BUNDLE_ID: &str = "com.spacedrive.native";
 
 /// The daemon this process talks to, and how to start one.
 pub struct Target {
@@ -29,10 +36,7 @@ pub struct Target {
 
 impl Target {
 	pub fn resolve() -> Self {
-		let bundled = std::env::current_exe()
-			.ok()
-			.and_then(|exe| exe.parent().map(daemon_beside))
-			.filter(|daemon| daemon.exists());
+		let bundled = std::env::current_exe().ok().and_then(bundled_daemon);
 		let chosen_dir = data_dir_override();
 		let chosen_instance = std::env::var("SD_NATIVE_INSTANCE").ok();
 
@@ -66,22 +70,28 @@ impl Target {
 			.build()
 		{
 			Ok(runtime) => runtime,
-			Err(error) => return eprintln!("could not start the bundled daemon: {error}"),
+			Err(error) => return warn!(%error, "could not start the bundled daemon"),
 		};
 		let addr = daemon_socket_addr(self.instance.as_deref()).to_string();
 		let data_dir = instance_data_dir(self.base_dir.clone(), self.instance.as_deref());
 		let client = CoreClient::new(addr, data_dir);
 		match runtime.block_on(ensure_daemon(&client, launch)) {
-			Ok(EnsureDaemonOutcome::AlreadyRunning) => eprintln!("a daemon is already running"),
+			Ok(EnsureDaemonOutcome::AlreadyRunning) => info!("a daemon is already running"),
 			Ok(EnsureDaemonOutcome::Started { pid, responsive }) => {
-				eprintln!(
-					"started the bundled daemon (pid {pid}, responsive {responsive}), data dir {}",
-					self.base_dir.display()
-				)
+				info!(pid, responsive, dir = %self.base_dir.display(), "started the bundled daemon")
 			}
-			Err(error) => eprintln!("could not start the bundled daemon: {error}"),
+			Err(error) => warn!(%error, "could not start the bundled daemon"),
 		}
 	}
+}
+
+/// The `sd-daemon` inside the bundle `exe` belongs to, when it is a packaged
+/// build of this app.
+fn bundled_daemon(exe: PathBuf) -> Option<PathBuf> {
+	let macos = exe.parent()?;
+	let plist = std::fs::read_to_string(macos.parent()?.join("Info.plist")).ok()?;
+	let daemon = daemon_beside(macos);
+	(plist.contains(BUNDLE_ID) && daemon.exists()).then_some(daemon)
 }
 
 fn data_dir_override() -> Option<PathBuf> {

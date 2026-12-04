@@ -111,6 +111,9 @@ fn bind_keys(cx: &mut App) {
 }
 
 fn main() {
+	tracing_subscriber::fmt()
+		.with_writer(std::io::stderr)
+		.init();
 	let (cells, bench) = grid::config_from_env();
 	let target = bundle::Target::resolve();
 	target.ensure_daemon();
