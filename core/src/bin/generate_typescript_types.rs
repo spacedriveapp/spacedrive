@@ -159,8 +159,14 @@ fn parse_out_dir() -> Result<Option<PathBuf>, String> {
 	while let Some(arg) = args.next() {
 		if arg == "--out" {
 			let dir = args.next().ok_or("--out needs a directory")?;
+			if dir.is_empty() || dir.starts_with('-') {
+				return Err(format!("--out needs a directory, got: {dir:?}"));
+			}
 			out = Some(PathBuf::from(dir));
 		} else if let Some(dir) = arg.strip_prefix("--out=") {
+			if dir.is_empty() {
+				return Err("--out= needs a directory".to_string());
+			}
 			out = Some(PathBuf::from(dir));
 		} else {
 			return Err(format!(
