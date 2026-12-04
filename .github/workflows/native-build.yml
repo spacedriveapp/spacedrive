@@ -83,6 +83,7 @@ jobs:
         with:
           shared-key: native-build-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
+          cache-on-failure: true
           # A labelled pull request saves too, so its next push reuses the
           # dependency build; cache-cleanup.yml drops it when the PR closes.
           save-if: "true"
@@ -337,7 +338,14 @@ jobs:
           echo "$sources" | jq -c '.[0] | {root, item_count, attached}'
           want=$(jq .library.item_count "$run/manifest.json")
           echo "$sources" | jq -e --arg root "$run/corpus" --argjson n "$want" '.[0].root == $root and .[0].attached == true and .[0].item_count == $n'
-          sdj file list "$run/corpus/Photos" | jq -e '.files | length > 0'
+          # The first listing of a folder starts its indexing, so it can come back empty.
+          for _ in $(seq 1 30); do
+            n=$(sdj file list "$run/corpus/Photos" | jq '.files | length')
+            [ "$n" -gt 0 ] && break
+            sleep 2
+          done
+          echo "Photos lists $n entries"
+          [ "$n" -gt 0 ]
           pkill -x spacedrive-native || true
           sleep 3
           pkill -f "Spacedrive Native.app/Contents/MacOS/sd-daemon" || true

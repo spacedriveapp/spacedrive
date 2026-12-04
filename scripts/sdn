@@ -82,10 +82,10 @@ demo() {
 	python3 -I "$work/repoint.py" --data-dir "$run/data" --instance demo --corpus "$run/corpus"
 	chmod -R a-w "$run/corpus"
 	SD_NATIVE_DATA_DIR="$run/data" SD_NATIVE_INSTANCE=demo nohup "$app/Contents/MacOS/spacedrive-native" >/dev/null 2>&1 &
-	# The daemon's port comes from its instance name, so read it from the process.
+	# The RPC port comes from the instance name and varies by build, so read it from the process. Its other listener is an ephemeral port, always higher.
 	for _ in $(seq 1 60); do
 		pid=$(pgrep -f "^$daemon --data-dir $run/data " | head -n 1 || true)
-		port=$([ -z "$pid" ] || lsof -nP -a -p "$pid" -iTCP@127.0.0.1 -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n.*:\([0-9]*\)$/\1/p' | head -n 1)
+		port=$([ -z "$pid" ] || lsof -nP -a -p "$pid" -iTCP@127.0.0.1 -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n.*:\([0-9]*\)$/\1/p' | sort -n | head -n 1)
 		[ -z "$port" ] || break
 		sleep 1
 	done
