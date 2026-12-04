@@ -6,9 +6,12 @@
 //! between the two sources is visible in review. Dark theme only for now; the
 //! struct-of-values shape means later themes are data, not code.
 //!
-//! This module depends only on gpui — it extracts to the spaceui repo later.
+//! This module depends only on gpui and the token sets in `tokens`, so it
+//! extracts to the spaceui repo later.
 
 use gpui::{px, App, Global, Hsla, Pixels};
+
+use crate::tokens::ThemeName;
 
 /// A CSS `hsl(h, s%, l%)` triple as gpui's normalized [`Hsla`].
 const fn hsl(h: f32, s: f32, l: f32) -> Hsla {
@@ -194,6 +197,63 @@ impl Theme {
 	/// Install the theme as the app-wide global.
 	pub fn init(cx: &mut App) {
 		cx.set_global(Theme::dark());
+	}
+
+	/// The theme with one of the token sets' colors, and the dark theme's
+	/// radii and type scale, which the token sets do not carry.
+	pub fn from_tokens(name: ThemeName) -> Self {
+		let t = name.tokens();
+		Theme {
+			accent: t.accent,
+			accent_faint: t.accent_faint,
+			accent_deep: t.accent_deep,
+			ink: t.ink,
+			ink_dull: t.ink_dull,
+			ink_faint: t.ink_faint,
+			app: t.app,
+			app_box: t.app_box,
+			app_dark_box: t.app_dark_box,
+			app_darker_box: t.app_darker_box,
+			app_light_box: t.app_light_box,
+			app_overlay: t.app_overlay,
+			app_input: t.app_input,
+			app_focus: t.app_focus,
+			app_line: t.app_line,
+			app_divider: t.app_divider,
+			app_button: t.app_button,
+			app_selected: t.app_selected,
+			app_selected_item: t.app_selected_item,
+			app_hover: t.app_hover,
+			app_active: t.app_active,
+			app_shade: t.app_shade,
+			app_frame: t.app_frame,
+			app_slider: t.app_slider,
+			app_explorer_scrollbar: t.app_explorer_scrollbar,
+			sidebar: t.sidebar,
+			sidebar_box: t.sidebar_box,
+			sidebar_line: t.sidebar_line,
+			sidebar_ink: t.sidebar_ink,
+			sidebar_ink_dull: t.sidebar_ink_dull,
+			sidebar_ink_faint: t.sidebar_ink_faint,
+			sidebar_divider: t.sidebar_divider,
+			sidebar_button: t.sidebar_button,
+			sidebar_selected: t.sidebar_selected,
+			sidebar_shade: t.sidebar_shade,
+			menu: t.menu,
+			menu_line: t.menu_line,
+			menu_ink: t.menu_ink,
+			menu_faint: t.menu_faint,
+			menu_hover: t.menu_hover,
+			menu_selected: t.menu_selected,
+			menu_shade: t.menu_shade,
+			status_success: t.status_success,
+			status_warning: t.status_warning,
+			status_error: t.status_error,
+			status_info: t.status_info,
+			black: t.black,
+			white: t.white,
+			..Theme::dark()
+		}
 	}
 }
 

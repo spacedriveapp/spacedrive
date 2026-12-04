@@ -3,6 +3,10 @@ name    = "sd-native"
 version = "0.1.0"
 edition = "2021"
 
+[lib]
+name = "sd_native"
+path = "src/lib.rs"
+
 [[bin]]
 name = "spacedrive-native"
 path = "src/main.rs"

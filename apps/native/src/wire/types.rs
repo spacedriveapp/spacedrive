@@ -202,6 +202,59 @@ pub struct NavigationFocusOutput {
 	pub focus: NavigationFocus,
 }
 
+/// Mirrors `sd_core::ops::navigation::set::SetNavigationFocusInput`. The
+/// preview publishes a scene's folder this way, as an explorer window would.
+#[derive(Debug, Clone, Serialize)]
+pub struct SetNavigationFocusInput {
+	pub group: Option<String>,
+	pub path: Option<SdPath>,
+	pub search: Option<FileSearchInput>,
+	pub library_id: Option<Uuid>,
+	pub origin: Option<String>,
+}
+
+impl Op for SetNavigationFocusInput {
+	const METHOD: &'static str = "action:navigation.set_focus.input";
+}
+
+/// Mirrors `sd_core::ops::libraries::list::ListLibrariesInput`. Answers
+/// `Vec<LibraryInfo>`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ListLibrariesInput {
+	pub include_stats: bool,
+}
+
+impl Op for ListLibrariesInput {
+	const METHOD: &'static str = "query:libraries.list";
+}
+
+/// Mirrors `sd_core::ops::libraries::list::LibraryInfo`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct LibraryInfo {
+	pub id: Uuid,
+	pub name: String,
+}
+
+/// Mirrors `sd_core::ops::sources::list::ListSourcesInput`. Answers
+/// `Vec<SourceInfo>`.
+#[derive(Debug, Clone, Serialize)]
+pub struct ListSourcesInput {
+	pub data_type: Option<String>,
+	pub include_hidden: bool,
+}
+
+impl Op for ListSourcesInput {
+	const METHOD: &'static str = "query:sources.list";
+}
+
+/// Mirrors `sd_core::ops::sources::list::SourceInfo`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SourceInfo {
+	pub id: Uuid,
+	pub name: String,
+	pub root: Option<String>,
+}
+
 /// Mirrors `sd_core::ops::navigation::NavigationFocus`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct NavigationFocus {

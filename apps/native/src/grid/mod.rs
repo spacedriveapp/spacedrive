@@ -267,6 +267,10 @@ pub struct GridView {
 	auto: Option<AutoScroll>,
 	finished: bool,
 	frame_index: u64,
+	/// Tiles taken from the source on the last paint.
+	drained: usize,
+	/// Visible cells the last paint drew as placeholders.
+	unfilled: u32,
 }
 
 impl GridView {
@@ -309,6 +313,8 @@ impl GridView {
 			auto: bench.then(AutoScroll::new),
 			finished: false,
 			frame_index: 0,
+			drained: 0,
+			unfilled: 0,
 		}
 	}
 
@@ -354,6 +360,22 @@ impl GridView {
 	pub fn set_tag_colors(&mut self, colors: HashMap<Uuid, Hsla>, cx: &mut Context<Self>) {
 		self.tag_colors = colors;
 		cx.notify();
+	}
+
+	/// Whether the grid is idle: its source is swapped in, owes no reads,
+	/// and the last paint took no new tiles. A cell still waiting for the
+	/// daemon to name its tile owes nothing yet, so [`Self::unfilled`] says
+	/// whether the paint was complete. The preview waits on both.
+	pub fn settled(&self) -> bool {
+		self.frame_index > 0
+			&& self.next.is_none()
+			&& !self.source.has_pending()
+			&& self.drained == 0
+	}
+
+	/// Visible cells the last paint drew without a tile.
+	pub fn unfilled(&self) -> u32 {
+		self.unfilled
 	}
 
 	pub fn selection_len(&self) -> usize {
@@ -662,7 +684,9 @@ impl GridView {
 		// gpui uploads it into the sprite atlas lazily on its first paint. A
 		// redelivery (stale pixels refreshed by a rebake) replaces the cached
 		// image, so the old one's atlas tile is released explicitly.
-		for (idx, bitmap) in self.source.drain(DRAIN_PER_FRAME) {
+		let tiles = self.source.drain(DRAIN_PER_FRAME);
+		self.drained = tiles.len();
+		for (idx, bitmap) in tiles {
 			let aspect = bitmap.width as f32 / bitmap.height.max(1) as f32;
 			let buffer = image::RgbaImage::from_raw(bitmap.width, bitmap.height, bitmap.bgra)
 				.expect("tile buffer has exact dimensions");
@@ -686,6 +710,7 @@ impl GridView {
 
 		self.tick += 1;
 		let mut painted = 0usize;
+		let mut unfilled = 0u32;
 		for idx in first..last {
 			let row = idx / cols;
 			let col = idx % cols;
@@ -701,6 +726,7 @@ impl GridView {
 					painted += 1;
 				}
 				None => {
+					unfilled += 1;
 					// No pixels yet: placeholder quad, and ask the source.
 					// The request is idempotent while one is outstanding, and
 					// a source that knows nothing will come drops it.
@@ -718,6 +744,8 @@ impl GridView {
 				paint_tag_dots(window, cx, cell_bounds, tags, &self.tag_colors, &chrome);
 			}
 		}
+
+		self.unfilled = unfilled;
 
 		// LRU eviction: drop both our CPU copy and gpui's atlas tile.
 		while self.cache.len() > CACHE_CAP {

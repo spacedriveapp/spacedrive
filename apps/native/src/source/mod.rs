@@ -57,6 +57,10 @@ pub trait TileSource {
 	/// Total cell count. May grow after construction (a folder walk landing).
 	fn len(&self) -> u32;
 
+	fn is_empty(&self) -> bool {
+		self.len() == 0
+	}
+
 	/// Envelope edge in physical pixels: the buffer size a reader allocates,
 	/// and the ceiling on any delivered [`Bitmap`].
 	#[cfg_attr(not(test), allow(dead_code))]
