@@ -155,9 +155,10 @@ impl Daemon {
 		};
 		let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
 		let _ = file.seek(SeekFrom::Start(len.saturating_sub(TAIL)));
-		let mut tail = String::new();
-		let _ = file.read_to_string(&mut tail);
-		tail
+		// Bytes, since the seek can land inside a multibyte character.
+		let mut tail = Vec::new();
+		let _ = file.read_to_end(&mut tail);
+		String::from_utf8_lossy(&tail).into_owned()
 	}
 }
 
