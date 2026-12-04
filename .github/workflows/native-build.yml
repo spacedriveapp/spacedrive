@@ -88,6 +88,27 @@ jobs:
           # dependency build; cache-cleanup.yml drops it when the PR closes.
           save-if: "true"
 
+      # rust-cache drops workspace crates from target/, so they rebuild every
+      # run. sccache on local disk, saved as one actions/cache entry, covers
+      # them, as in client-ci.yml. sd-core itself still recompiles on each new
+      # commit, since its build embeds the commit and the build time; the
+      # other workspace crates hit.
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Use sccache on local disk
+        run: |
+          echo "SCCACHE_DIR=$HOME/.sccache" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=6G" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+      - name: Restore build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.sccache
+          key: native-build-sccache-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: native-build-sccache-
+
       # A test build favors build time over binary size: no LTO and parallel
       # codegen, where the release profile links sd-core with fat LTO.
       - name: Build spacedrive-native and sd-daemon
@@ -103,6 +124,16 @@ jobs:
           cargo build --release --locked -p sd-native -p sd-core \
             --bin spacedrive-native --bin sd-daemon
           echo "Cargo build took $(( $(date +%s) - started ))s"
+
+      # Saved right after the build, so a later failure in signing or
+      # publishing still keeps it. cache-cleanup.yml drops a PR's entries
+      # when it closes.
+      - name: Save build cache
+        if: ${{ always() }}
+        uses: actions/cache/save@v4
+        with:
+          path: ~/.sccache
+          key: native-build-sccache-${{ github.run_id }}-${{ github.run_attempt }}
 
       - name: Assemble the app
         run: |

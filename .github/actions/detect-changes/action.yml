@@ -13,7 +13,7 @@ runs:
   using: composite
   steps:
     # Client-only means files nothing in the core product reads: the gpui
-    # client in apps/native and its workflow. Anything sd-core builds against
+    # client in apps/native, its workflow, and archive/, which nothing builds. Anything sd-core builds against
     # is core, including crates/pvcache and crates/bake, so a change there
     # runs the full suite. crates/sd-client is core because sd-cli uses it.
     # Cargo.lock is core because a lockfile change can move a dependency
@@ -28,6 +28,7 @@ runs:
           core:
             - '**'
             - '!apps/native/**'
+            - '!archive/**'
             - '!.github/workflows/client-ci.yml'
 
     - name: Decide

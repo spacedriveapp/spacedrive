@@ -1,4 +1,4 @@
-//! # Bundled daemon
+//! # Which daemon to use
 //!
 //! A packaged test build ships `sd-daemon` beside the app binary, inside a
 //! bundle whose `Info.plist` names `com.spacedrive.native`. A loose
@@ -13,22 +13,13 @@
 //! The app stops a daemon it started when it quits, and never one it found.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
-use sd_client::{
-	daemon_beside, daemon_socket_addr, ensure_daemon, instance_data_dir, CoreClient,
-	DaemonLaunchConfig, DaemonRequest, EnsureDaemonOutcome,
-};
+use sd_client::{daemon_beside, daemon_socket_addr, instance_data_dir, DaemonLaunchConfig};
 
-use tracing::{info, warn};
-
-use sd_native::wire;
+use crate::wire;
 
 /// The instance a bundled build runs, which gives it a port of its own.
 const TEST_INSTANCE: &str = "native-test";
-
-/// How long quitting waits for the daemon to take its shutdown request.
-const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 
 const BUNDLE_ID: &str = "com.spacedrive.native";
 
@@ -66,78 +57,31 @@ impl Target {
 		}
 	}
 
-	/// Start the bundled daemon when nothing answers at the socket, and return
-	/// a handle to stop it. Whatever answers is used as it is and never
-	/// stopped, so a daemon someone else started is left alone. Without a
-	/// bundled daemon this does nothing, and the app waits for one to appear.
-	pub fn ensure_daemon(&self) -> Option<StartedDaemon> {
-		let launch = self.launch.as_ref()?;
-		let runtime = match tokio::runtime::Builder::new_current_thread()
-			.enable_all()
-			.build()
-		{
-			Ok(runtime) => runtime,
-			Err(error) => {
-				warn!(%error, "could not start the bundled daemon");
-				return None;
-			}
-		};
-		let addr = daemon_socket_addr(self.instance.as_deref()).to_string();
-		let data_dir = instance_data_dir(self.base_dir.clone(), self.instance.as_deref());
-		let client = CoreClient::new(addr, data_dir);
-		match runtime.block_on(ensure_daemon(&client, launch)) {
-			Ok(EnsureDaemonOutcome::AlreadyRunning) => {
-				info!("a daemon is already running");
-				None
-			}
-			Ok(EnsureDaemonOutcome::Started { pid, responsive }) => {
-				info!(pid, responsive, dir = %self.base_dir.display(), "started the bundled daemon");
-				Some(StartedDaemon { client })
-			}
-			Err(error) => {
-				warn!(%error, "could not start the bundled daemon");
-				None
-			}
-		}
+	/// The loopback address the daemon answers on.
+	pub fn socket_addr(&self) -> String {
+		daemon_socket_addr(self.instance.as_deref()).to_string()
 	}
-}
 
-/// A daemon this process started, which it asks to shut down when it quits.
-pub struct StartedDaemon {
-	client: CoreClient,
-}
+	/// The instance's own data directory, which the client reads its device
+	/// identity from.
+	pub fn data_dir(&self) -> PathBuf {
+		instance_data_dir(self.base_dir.clone(), self.instance.as_deref())
+	}
 
-impl StartedDaemon {
-	/// Ask the daemon to shut down. Its core saves state and pauses running
-	/// jobs after the reply, so the app does not wait for it to finish.
-	///
-	/// The request runs on its own thread under a deadline, so a daemon that
-	/// is already shutting down cannot hold the quit.
-	pub fn shut_down(&self) {
-		let client = self.client.clone();
-		let (done, finished) = std::sync::mpsc::channel();
-		std::thread::spawn(move || {
-			let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-				.enable_all()
-				.build()
-			else {
-				return;
-			};
-			let sent = runtime.block_on(async {
-				tokio::time::timeout(
-					SHUTDOWN_DEADLINE,
-					client.send_raw_request(&DaemonRequest::Shutdown),
-				)
-				.await
-			});
-			match sent {
-				Ok(Err(error)) => warn!(%error, "could not ask the bundled daemon to shut down"),
-				Err(_) => warn!("the bundled daemon did not answer the shutdown request"),
-				Ok(Ok(_)) => {}
-			}
-			let _ = done.send(());
-		});
-		let _ = finished.recv_timeout(SHUTDOWN_DEADLINE);
+	/// How to start the bundled daemon, when this is a packaged build.
+	pub fn launch(&self) -> Option<&DaemonLaunchConfig> {
+		self.launch.as_ref()
+	}
+
+	/// Where the daemon's stderr goes when this app starts it. It sits in the
+	/// user cache folder, never in the daemon's data directory, which only
+	/// the daemon writes.
+	pub fn stderr_log(&self) -> PathBuf {
+		let name = self.instance.as_deref().unwrap_or("default");
+		dirs::cache_dir()
+			.unwrap_or_else(std::env::temp_dir)
+			.join("Spacedrive Native")
+			.join(format!("daemon-{name}.stderr.log"))
 	}
 }
 

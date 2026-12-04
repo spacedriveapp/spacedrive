@@ -4,7 +4,7 @@
 #
 #   apps/native/scripts/preview-linux.sh list
 #   apps/native/scripts/preview-linux.sh render --out previews
-#   apps/native/scripts/preview-linux.sh render --scene photos-grid --theme light --viewport narrow --out previews
+#   apps/native/scripts/preview-linux.sh render --scene shell-ready --theme light --viewport narrow --out previews
 #   apps/native/scripts/preview-linux.sh compare before.png after.png --out compare.png
 #
 # For render, without --library it uses the published demo library, and
