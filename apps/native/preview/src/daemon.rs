@@ -1,0 +1,282 @@
+//! The daemon a preview renders against: a real `sd-daemon` on a scratch
+//! copy of a library snapshot, so a run never writes to the snapshot itself.
+
+use std::fs::{self, File};
+use std::io::{Read as _, Seek as _, SeekFrom};
+use std::net::TcpStream;
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+use anyhow::{bail, Context as _};
+
+use sd_client::{daemon_beside, daemon_socket_addr, is_daemon_running, CoreClient};
+
+use sd_native::wire;
+
+/// The daemon instance a preview runs: the demo library's own instance name.
+/// A named instance gets its own port (7391 for this one), so a preview never
+/// answers for, or reaches, the daemon on 6969.
+const INSTANCE: &str = "demo";
+
+/// How long the daemon may take to answer and open its libraries.
+const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The daemon binary: `explicit`, else the one beside this executable (a
+/// cargo target directory), else the first on `PATH`. Release asset names
+/// such as `sd-daemon-macos-aarch64` count.
+pub fn find_binary(explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
+	if let Some(path) = explicit {
+		if !path.is_file() {
+			bail!("--daemon {}: no such file", path.display());
+		}
+		return Ok(path);
+	}
+	let beside_exe = std::env::current_exe()
+		.ok()
+		.and_then(|exe| exe.parent().map(Path::to_path_buf));
+	let path_dirs = std::env::var_os("PATH")
+		.map(|path| std::env::split_paths(&path).collect::<Vec<_>>())
+		.unwrap_or_default();
+	beside_exe
+		.into_iter()
+		.chain(path_dirs)
+		.map(|dir| daemon_beside(&dir))
+		.find(|candidate| candidate.is_file())
+		.context("no sd-daemon next to this binary or on PATH; pass --daemon <path>")
+}
+
+pub struct Daemon {
+	child: Child,
+	/// The scratch directory: the base data directory the daemon is given.
+	work: PathBuf,
+	log: PathBuf,
+	pub socket_addr: String,
+	/// The instance's own data directory, where the snapshot was copied.
+	pub data_dir: PathBuf,
+}
+
+impl Daemon {
+	/// Copy `library` to a scratch directory and start `binary` on it.
+	pub fn start(library: &Path, binary: &Path) -> anyhow::Result<Self> {
+		let snapshot = Snapshot::find(library)?;
+		let socket_addr = daemon_socket_addr(Some(INSTANCE));
+		if TcpStream::connect_timeout(&socket_addr, Duration::from_millis(200)).is_ok() {
+			bail!("something already listens on {socket_addr}; is another preview running?");
+		}
+
+		let work = std::env::temp_dir().join(format!("sd-preview-{}", std::process::id()));
+		if work.exists() {
+			fs::remove_dir_all(&work).with_context(|| format!("clear {}", work.display()))?;
+		}
+		let data_dir = wire::instance_data_dir(work.clone(), Some(INSTANCE));
+		copy_dir(&snapshot.data, &data_dir).with_context(|| {
+			format!("copy {} to {}", snapshot.data.display(), data_dir.display())
+		})?;
+		if let Some(repoint) = &snapshot.repoint {
+			repoint.run(&work)?;
+		}
+
+		let log = work.join("daemon.log");
+		let out = File::create(&log)?;
+		// No default sources: the daemon tracks only what the snapshot holds,
+		// and never the volume or home folder of the machine it runs on.
+		let child = Command::new(binary)
+			.arg("--data-dir")
+			.arg(&work)
+			.arg("--instance")
+			.arg(INSTANCE)
+			.arg("--no-default-sources")
+			.stdin(Stdio::null())
+			.stdout(out.try_clone()?)
+			.stderr(out)
+			.spawn()
+			.with_context(|| format!("start {}", binary.display()))?;
+
+		Ok(Daemon {
+			child,
+			work,
+			log,
+			socket_addr: socket_addr.to_string(),
+			data_dir,
+		})
+	}
+
+	/// Wait until the daemon answers and has opened the snapshot's libraries.
+	pub async fn wait_ready(&mut self, client: &CoreClient) -> anyhow::Result<()> {
+		let deadline = Instant::now() + STARTUP_TIMEOUT;
+		loop {
+			if let Some(status) = self.child.try_wait()? {
+				bail!("the daemon exited during startup ({status})");
+			}
+			if is_daemon_running(client).await {
+				let libraries: anyhow::Result<Vec<wire::LibraryInfo>> = wire::query(
+					client,
+					&wire::ListLibrariesInput {
+						include_stats: false,
+					},
+					None,
+				)
+				.await;
+				if libraries.is_ok_and(|libraries| !libraries.is_empty()) {
+					return Ok(());
+				}
+			}
+			if Instant::now() > deadline {
+				bail!(
+					"the daemon did not open a library within {}s",
+					STARTUP_TIMEOUT.as_secs()
+				);
+			}
+			tokio::time::sleep(Duration::from_millis(100)).await;
+		}
+	}
+
+	/// The last few kilobytes of the daemon's output, for an error message.
+	pub fn log_tail(&self) -> String {
+		const TAIL: u64 = 4096;
+		let Ok(mut file) = File::open(&self.log) else {
+			return String::new();
+		};
+		let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
+		let _ = file.seek(SeekFrom::Start(len.saturating_sub(TAIL)));
+		let mut tail = String::new();
+		let _ = file.read_to_string(&mut tail);
+		tail
+	}
+}
+
+impl Drop for Daemon {
+	fn drop(&mut self) {
+		// The copy is scratch, so nothing needs a clean shutdown.
+		let _ = self.child.kill();
+		let _ = self.child.wait();
+		if std::env::var_os("SD_PREVIEW_KEEP").is_some() {
+			eprintln!(
+				"sd-native-preview: kept {} (SD_PREVIEW_KEEP)",
+				self.work.display()
+			);
+		} else {
+			let _ = fs::remove_dir_all(&self.work);
+		}
+	}
+}
+
+/// A library snapshot as `--library` names it.
+struct Snapshot {
+	/// The daemon data directory to copy: the one holding `libraries/`.
+	data: PathBuf,
+	repoint: Option<Repoint>,
+}
+
+/// The published demo library's re-point step. Its source records the build
+/// machine's volume, so before a daemon opens a copy, `repoint.py` points the
+/// source at the corpus folder on this machine.
+struct Repoint {
+	script: PathBuf,
+	corpus: PathBuf,
+}
+
+impl Snapshot {
+	/// The published demo library is unpacked as `demo-library/` with
+	/// `data/instances/demo`, `corpus/` and `repoint.py`. Anything else must be
+	/// a daemon data directory.
+	fn find(library: &Path) -> anyhow::Result<Self> {
+		let demo = library.join("data").join("instances").join("demo");
+		let script = library.join("repoint.py");
+		let corpus = library.join("corpus");
+		if demo.join("libraries").is_dir() && script.is_file() && corpus.is_dir() {
+			// The daemon reads the corpus in place, so it must not be able to
+			// write to it.
+			make_read_only(&corpus)
+				.with_context(|| format!("make {} read-only", corpus.display()))?;
+			return Ok(Snapshot {
+				data: demo,
+				repoint: Some(Repoint {
+					script,
+					corpus: fs::canonicalize(&corpus)?,
+				}),
+			});
+		}
+		if library.join("libraries").is_dir() {
+			return Ok(Snapshot {
+				data: library.to_path_buf(),
+				repoint: None,
+			});
+		}
+		bail!(
+			"--library {}: neither an unpacked demo library nor a daemon data directory (no libraries/)",
+			library.display()
+		)
+	}
+}
+
+impl Repoint {
+	/// Point the copy under `base` at the corpus. The corpus itself is read
+	/// in place and never written.
+	fn run(&self, base: &Path) -> anyhow::Result<()> {
+		// -I keeps the script's own folder off the import path: the archive is
+		// downloaded data, so a module planted beside the script never loads.
+		let output = Command::new("python3")
+			.arg("-I")
+			.arg(&self.script)
+			.arg("--data-dir")
+			.arg(base)
+			.arg("--instance")
+			.arg(INSTANCE)
+			.arg("--corpus")
+			.arg(&self.corpus)
+			.output()
+			.context("run python3 repoint.py")?;
+		// Stdout is reserved for PNG paths.
+		eprint!("{}", String::from_utf8_lossy(&output.stdout));
+		eprint!("{}", String::from_utf8_lossy(&output.stderr));
+		if !output.status.success() {
+			bail!("repoint.py failed ({})", output.status);
+		}
+		Ok(())
+	}
+}
+
+/// Clear every write bit under `dir`, children before their folder.
+fn make_read_only(dir: &Path) -> anyhow::Result<()> {
+	for entry in fs::read_dir(dir)? {
+		let entry = entry?;
+		let kind = entry.file_type()?;
+		if kind.is_dir() {
+			make_read_only(&entry.path())?;
+		} else if kind.is_file() {
+			set_read_only(&entry.path())?;
+		}
+	}
+	set_read_only(dir)
+}
+
+fn set_read_only(path: &Path) -> anyhow::Result<()> {
+	let mut permissions = fs::metadata(path)?.permissions();
+	if !permissions.readonly() {
+		permissions.set_readonly(true);
+		fs::set_permissions(path, permissions)?;
+	}
+	Ok(())
+}
+
+/// Copy a directory tree. Symlinks are copied as links; sockets and other
+/// special files a daemon leaves behind are skipped.
+fn copy_dir(from: &Path, to: &Path) -> anyhow::Result<()> {
+	fs::create_dir_all(to)?;
+	for entry in fs::read_dir(from)? {
+		let entry = entry?;
+		let kind = entry.file_type()?;
+		let target = to.join(entry.file_name());
+		if kind.is_dir() {
+			copy_dir(&entry.path(), &target)?;
+		} else if kind.is_file() {
+			fs::copy(entry.path(), &target)?;
+		} else if kind.is_symlink() {
+			#[cfg(unix)]
+			std::os::unix::fs::symlink(fs::read_link(entry.path())?, &target)?;
+		}
+	}
+	Ok(())
+}

@@ -1,0 +1,31 @@
+[package]
+name    = "sd-native-preview"
+version = "0.1.0"
+edition = "2021"
+publish = false
+description = "Renders the native app's views to PNG against a real daemon. Dev only; never linked into the app."
+
+[[bin]]
+name = "sd-native-preview"
+path = "src/main.rs"
+
+[dependencies]
+anyhow         = { workspace = true }
+# test-support carries gpui's headless window and offscreen renderer.
+gpui           = { workspace = true, features = ["test-support"] }
+gpui-component = { workspace = true }
+gpui_platform  = { workspace = true, features = ["test-support"] }
+image          = { workspace = true }
+sd-client      = { path = "../../../crates/sd-client" }
+sd-native      = { path = ".." }
+tokio          = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
+uuid           = { workspace = true }
+
+# On Linux it reads the window back from the X server. gpui's X11 client
+# already builds both.
+[target.'cfg(target_os = "linux")'.dependencies]
+raw-window-handle = "0.6"
+x11rb             = "0.13"
+
+[dev-dependencies]
+tempfile = { workspace = true }
