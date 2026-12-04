@@ -1029,7 +1029,11 @@ struct RebuildRow {
 }
 
 /// A page of entries for rebuilding an arena, in rowid order after
-/// `after_rowid`, with the last rowid read.
+/// `after_rowid`, with the last rowid read and whether more rows may follow.
+///
+/// A row of a kind this build does not know is skipped, so a full page can
+/// hold fewer entries than `limit`. The flag says whether the page read
+/// `limit` rows, which is the only safe end-of-store test.
 ///
 /// The same rows [`all_entries_page`] returns, minus the content join and
 /// its columns: a rebuild derives content kinds from extensions the way a
@@ -1039,7 +1043,7 @@ pub async fn rebuild_entries_page(
 	pool: &SqlitePool,
 	after_rowid: i64,
 	limit: usize,
-) -> Result<(Vec<RebuildEntry>, i64)> {
+) -> Result<(Vec<RebuildEntry>, i64, bool)> {
 	let rows: Vec<RebuildRow> = sqlx::query_as(
 		"SELECT r.rowid AS rowid, r.uuid AS uuid, r.type AS kind, 		 COALESCE(own.path, parent.path || '/' || r.title, COALESCE(r.title, '')) AS rel_path, 		 f.size AS size, f.mtime AS mtime_ms, f.atime AS atime_ms, r.created_at AS created_ms, 		 COALESCE(f.is_hidden, 0) AS is_hidden, f.link_target AS link_target, 		 f.inode AS inode, f.mode AS mode, f.uid AS uid, f.gid AS gid 		 FROM record r 		 LEFT JOIN directory_path own ON own.record_uuid = r.uuid 		 LEFT JOIN directory_path parent ON parent.record_uuid = r.parent_uuid 		 LEFT JOIN facet_file f ON f.record_uuid = r.uuid 		 WHERE r.rowid > ? ORDER BY r.rowid LIMIT ?",
 	)
@@ -1048,6 +1052,7 @@ pub async fn rebuild_entries_page(
 	.fetch_all(pool)
 	.await?;
 	let last = rows.last().map(|row| row.rowid).unwrap_or(after_rowid);
+	let more = rows.len() >= limit;
 	let entries = rows
 		.into_iter()
 		.filter_map(|row| {
@@ -1069,7 +1074,7 @@ pub async fn rebuild_entries_page(
 			})
 		})
 		.collect();
-	Ok((entries, last))
+	Ok((entries, last, more))
 }
 
 /// Case-folded substring search over record titles.
@@ -1126,6 +1131,47 @@ mod tests {
 	use super::*;
 	use crate::file::filesystem_schema;
 	use crate::source::SourceManager;
+
+	/// A row of an unknown kind leaves a full page short of entries, and
+	/// reading on past it still reaches every later row.
+	#[tokio::test]
+	async fn a_skipped_row_does_not_end_a_rebuild_early() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let manager = SourceManager::new(dir.path().to_path_buf());
+		manager
+			.create("rebuild", &filesystem_schema())
+			.await
+			.expect("source created");
+		let db = manager.open("rebuild").await.expect("open");
+		for (title, kind) in [
+			("a", "file"),
+			("b", "mystery"),
+			("c", "file"),
+			("d", "file"),
+		] {
+			sqlx::query("INSERT INTO record (uuid, type, title) VALUES (?, ?, ?)")
+				.bind(Uuid::now_v7())
+				.bind(kind)
+				.bind(title)
+				.execute(db.pool())
+				.await
+				.expect("insert");
+		}
+
+		let mut read = Vec::new();
+		let mut after = 0i64;
+		loop {
+			let (entries, last, more) = rebuild_entries_page(db.pool(), after, 2)
+				.await
+				.expect("page");
+			read.extend(entries.into_iter().map(|entry| entry.relative_path));
+			after = last;
+			if !more {
+				break;
+			}
+		}
+		assert_eq!(read, ["a", "c", "d"]);
+	}
 
 	/// The steps of a query's plan, as SQLite describes them.
 	async fn plan(

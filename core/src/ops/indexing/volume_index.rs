@@ -215,11 +215,11 @@ pub(crate) async fn fill_arena_from_store(
 	let mut added = 0usize;
 	let mut after_rowid = 0i64;
 	loop {
-		let (entries, last) =
+		let (entries, last, more) =
 			sd_store::read::rebuild_entries_page(db.pool(), after_rowid, REBUILD_PAGE)
 				.await
 				.map_err(|e| anyhow::anyhow!("database page failed: {e}"))?;
-		let done = entries.len() < REBUILD_PAGE;
+		let done = !more;
 		after_rowid = last;
 
 		let mut index = index.write().await;
@@ -2497,7 +2497,7 @@ impl VolumeIndex {
 			let first_row = match &db {
 				Some(db) => sd_store::read::rebuild_entries_page(db.pool(), 0, 1)
 					.await
-					.map(|(rows, _)| !rows.is_empty())
+					.map(|(rows, _, more)| !rows.is_empty() || more)
 					.unwrap_or(false),
 				None => false,
 			};
@@ -4486,13 +4486,13 @@ pub(crate) mod tests {
 			let mut rows = 0usize;
 			let mut after = 0i64;
 			loop {
-				let (entries, last) =
+				let (entries, last, more) =
 					sd_store::read::rebuild_entries_page(db.pool(), after, REBUILD_PAGE)
 						.await
 						.expect("page");
 				rows += entries.len();
 				after = last;
-				if entries.len() < REBUILD_PAGE {
+				if !more {
 					break;
 				}
 			}

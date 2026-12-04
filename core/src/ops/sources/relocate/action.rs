@@ -220,8 +220,8 @@ async fn catalog_reads(pool: &sqlx::SqlitePool) -> bool {
 	let mut after = 0i64;
 	loop {
 		match sd_store::read::rebuild_entries_page(pool, after, 2_000).await {
-			Ok((rows, _)) if rows.len() < 2_000 => return true,
-			Ok((_, last)) => after = last,
+			Ok((_, _, false)) => return true,
+			Ok((_, last, true)) => after = last,
 			Err(_) => return false,
 		}
 	}
