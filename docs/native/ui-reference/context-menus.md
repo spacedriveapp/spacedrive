@@ -150,7 +150,7 @@ Result handling for the volume and layout menus is console logging only; no toas
 ### Replicate
 
 - **R-MENU-1** [S5] One menu model (icon, label, hint from keybind id, variant, disabled, condition, submenu, separator) rendered natively on desktop; conditions evaluated at open time; separators collapsed.
-- **R-MENU-2** [S5] Menu panel 200px min width, 16px bold Phosphor icons, right-aligned faint hint, danger items in the error color. This is the web build's menu. It applies to GPUI only if the maintainers choose in-app menus over native ones (open decision 8 in known-gaps.md); with native menus, R-MENU-1 alone applies, as in the Tauri build.
+- **R-MENU-2** [S5] Menu panel 200px min width, 16px bold Phosphor icons, right-aligned faint hint, danger items in the error color. This is the web build's menu. It applies to GPUI only if the maintainers choose in-app menus over native ones (open decision 8 in known-gaps.md); with native menus, R-MENU-1 replaces it, as in the Tauri build. R-MENU-3 to R-MENU-7 apply to both renderers.
 - **R-MENU-3** [S5] File menu items, order, labels (including count labels like "Copy 3 items"), visibility rules and actions exactly as the table in this section.
 - **R-MENU-4** [S5] Paste in the file menu targets the current folder, not the right-clicked folder; Merge into '<name>' targets the right-clicked folder.
 - **R-MENU-5** [S5] Empty-space menu: Regenerate Thumbnails, New Folder, Paste.

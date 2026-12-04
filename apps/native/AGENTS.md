@@ -48,7 +48,7 @@ Read the React source. Do not guess from a screenshot or from how another app do
 
 ## Show the result next to React
 
-- Every pull request that changes a surface attaches a preview render of the same state next to the React screenshot, dark and light. Render with `sd-native-preview` at the reference shot's size: `--viewport wide` (1280 by 800) for nearly all of them, `--viewport 860x800` for the two narrow top bar shots and pair it with the reference shot using `sd-native-preview compare <react.webp> <gpui.png> --label-before react --label-after gpui`. See [PREVIEWS.md](PREVIEWS.md). It reads the WebP shots as they are.
+- Every pull request that changes a surface attaches a preview render of the same state next to the React screenshot, dark and light. Render with `sd-native-preview` at the reference shot's size: `--viewport wide` (1280 by 800) for nearly all of them, `--viewport 860x800` for the two narrow top bar shots. Pair it with the reference shot using `sd-native-preview compare <react.webp> <gpui.png> --label-before react --label-after gpui`. See [PREVIEWS.md](PREVIEWS.md). It reads the WebP shots as they are. A native context menu is drawn by the OS, so the preview renderer cannot capture it: for those states attach a desktop screenshot of the open menu, or a note naming the platform you checked it on, and keep preview renders for everything GPUI draws itself.
 - Tick the surface's row in [PARITY.md](../../docs/native/ui-reference/PARITY.md) in the same pull request, once every R item on its page matches.
 
 ## Changing the reference
