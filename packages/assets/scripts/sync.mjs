@@ -20,21 +20,33 @@ const canonicalRoot = join(packageRoot, '..', '..', 'assets');
 
 const read = (path) => fs.readFile(path).catch(() => null);
 
+// Staged beside the folders, outside the package's `files` list, so an interrupted run never ships.
+const staging = join(packageRoot, '.sync');
+await fs.mkdir(staging, { recursive: true });
+
 for (const folder of canonicalFolders) {
 	const source = join(canonicalRoot, folder);
 	const target = join(packageRoot, folder);
 	await fs.mkdir(target, { recursive: true });
 
 	const names = await fs.readdir(source);
+	const existing = new Set(await fs.readdir(target));
 	for (const name of names) {
-		const [wanted, current] = await Promise.all([read(join(source, name)), read(join(target, name))]);
+		// An exact name match only: on a case-insensitive disk, a read of `folder.webp` would find `Folder.webp`.
+		const current = existing.has(name) ? await read(join(target, name)) : null;
+		const wanted = await fs.readFile(join(source, name));
 		if (current && wanted.equals(current)) continue;
-		const temporary = join(target, `.${name}.${process.pid}.tmp`);
+		if (!existing.has(name)) {
+			const old = [...existing].find((other) => other.toLowerCase() === name.toLowerCase());
+			if (old) await fs.rm(join(target, old), { force: true });
+		}
+		const temporary = join(staging, `${folder}-${name}.${process.pid}`);
 		await fs.writeFile(temporary, wanted);
 		await fs.rename(temporary, join(target, name));
 	}
 
-	for (const name of await fs.readdir(target)) {
-		if (!names.includes(name) && !name.endsWith('.tmp')) await fs.rm(join(target, name), { recursive: true, force: true });
+	const wantedNames = new Set(names);
+	for (const name of existing) {
+		if (!wantedNames.has(name)) await fs.rm(join(target, name), { recursive: true, force: true });
 	}
 }
