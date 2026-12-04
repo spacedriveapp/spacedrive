@@ -55,12 +55,17 @@ nightly() {
 	if [ ! -x "$cache/$asset" ]; then
 		echo "downloading $asset from the nightly release" >&2
 		local base="https://github.com/spacedriveapp/spacedrive/releases/download/nightly"
-		local sha
+		local sha part
 		sha="$(curl -fsSL "$base/$asset.sha256" | cut -d' ' -f1)"
-		curl -fsSL -o "$cache/$asset.part" "$base/$asset"
-		echo "$sha  $cache/$asset.part" | sha256sum -c --quiet - >&2
-		chmod +x "$cache/$asset.part"
-		mv "$cache/$asset.part" "$cache/$asset"
+		# A private name, so a concurrent download never touches this file;
+		# the rename publishes it whole.
+		part="$(mktemp "$cache/$asset.XXXXXX")"
+		# This runs in a command substitution, so the trap fires as it ends.
+		trap "rm -f $(printf %q "$part")" EXIT
+		curl -fsSL -o "$part" "$base/$asset"
+		echo "$sha  $part" | sha256sum -c --quiet - >&2
+		chmod +x "$part"
+		mv -f "$part" "$cache/$asset"
 	fi
 	echo "$cache/$asset"
 }
@@ -73,15 +78,20 @@ demo_library() {
 	local dir="$cache/demo-library-$sha"
 	if [ ! -f "$dir/demo-library/repoint.py" ]; then
 		echo "downloading the demo library ($sha)" >&2
-		# Unpacked beside the cache entry and moved in only once it checks
-		# out, so a failed or interrupted download never looks finished.
-		local part="$dir.part"
-		rm -rf "$dir" "$part" && mkdir -p "$part"
+		# Unpacked in a private directory and moved in only once it checks
+		# out, so a failed, interrupted or concurrent download never shows
+		# up as finished. If another run published first, its copy stays.
+		local part
+		part="$(mktemp -d "$dir.XXXXXX")"
+		trap "rm -rf $(printf %q "$part")" EXIT
 		curl -fsSL -o "$part/demo-library.tar.zst" "$base/demo-library.tar.zst"
 		echo "$sha  $part/demo-library.tar.zst" | sha256sum -c --quiet - >&2
 		zstd -dc "$part/demo-library.tar.zst" | tar -xf - -C "$part"
 		rm "$part/demo-library.tar.zst"
-		mv "$part" "$dir"
+		chmod 755 "$part"
+		# An entry without repoint.py is a leftover from an older layout.
+		[ -f "$dir/demo-library/repoint.py" ] || rm -rf "$dir"
+		mv -T "$part" "$dir" 2>/dev/null || true
 	fi
 	echo "$dir/demo-library"
 }

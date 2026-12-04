@@ -164,7 +164,9 @@ libraries). For `render` with no `--daemon` it uses `sd-daemon` from
 `--library` it downloads the demo library once, checks its hash and keeps it
 in `~/.cache/sd-preview` under that hash. It builds `sd-native-preview` and
 runs it under Xvfb with every argument you gave. A warm render of every
-scene in both themes at `wide` and `narrow` takes about 20 seconds.
+scene in both themes at `wide` and `narrow` takes about 20 seconds. The cached
+corpus is read-only, so clear the cache with
+`chmod -R u+w ~/.cache/sd-preview && rm -rf ~/.cache/sd-preview`.
 
 CI renders every scene in both themes at `wide` and `narrow` on macOS, in
 the `macOS (clippy and tests)` job of `.github/workflows/client-ci.yml`, and

@@ -64,10 +64,14 @@ fn side_by_side(
 	right: &RgbaImage,
 	right_label: &str,
 ) -> RgbaImage {
-	// A panel is as wide as its image or its label, so a long label never
-	// runs into the other one.
-	let left_width = left.width().max(text_width(left_label));
-	let right_width = right.width().max(text_width(right_label));
+	// A panel is as wide as its image or its label, up to a cap, and a label
+	// is cut to its panel, so it never runs into the other one.
+	let panel =
+		|image: &RgbaImage, label: &str| image.width().max(text_width(label).min(MAX_LABEL_WIDTH));
+	let left_width = panel(left, left_label);
+	let right_width = panel(right, right_label);
+	let left_label = &fit(left_label, left_width);
+	let right_label = &fit(right_label, right_width);
 	let width = MARGIN * 3 + left_width + right_width;
 	let height = MARGIN + LABEL_HEIGHT + left.height().max(right.height()) + MARGIN;
 	let mut sheet = RgbaImage::from_pixel(width, height, BACKGROUND);
@@ -82,6 +86,15 @@ fn side_by_side(
 
 /// Pixels from one glyph cell to the next.
 const ADVANCE: u32 = (GLYPH_W + 1) * TEXT_SCALE;
+
+/// The widest a label may make its panel.
+const MAX_LABEL_WIDTH: u32 = 1200;
+
+/// `text` cut to the characters that fit in `width` pixels.
+fn fit(text: &str, width: u32) -> String {
+	let chars = ((width + TEXT_SCALE) / ADVANCE) as usize;
+	text.chars().take(chars).collect()
+}
 
 fn text_width(text: &str) -> u32 {
 	(text.chars().count() as u32 * ADVANCE).saturating_sub(TEXT_SCALE)
@@ -198,5 +211,17 @@ mod tests {
 			*sheet.get_pixel(right_x, MARGIN + LABEL_HEIGHT),
 			Rgba([255, 0, 0, 255])
 		);
+	}
+
+	#[test]
+	fn label_width_is_capped() {
+		let image = RgbaImage::from_pixel(10, 10, Rgba([255, 0, 0, 255]));
+		let label = "x".repeat(4096);
+		let sheet = side_by_side(&image, &label, &image, "b");
+		assert_eq!(
+			sheet.width(),
+			MARGIN * 3 + MAX_LABEL_WIDTH + text_width("b")
+		);
+		assert!(text_width(&fit(&label, MAX_LABEL_WIDTH)) <= MAX_LABEL_WIDTH);
 	}
 }
