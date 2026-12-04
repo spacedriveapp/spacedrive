@@ -9,13 +9,9 @@ use gpui::{
 	Styled as _, Window,
 };
 
-use crate::theme::ActiveTheme as _;
+use sd_native_theme::ActiveTheme as _;
 
 /// Visual variants, named after the web component's `variant` prop.
-///
-/// Component API here is extraction-ready surface; not every variant or
-/// builder has an in-app caller yet.
-#[allow(dead_code)]
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
 pub enum ButtonVariant {
 	/// Transparent fill, hairline border; fills on hover.

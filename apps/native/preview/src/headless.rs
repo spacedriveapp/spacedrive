@@ -9,7 +9,7 @@ use std::sync::Arc;
 use anyhow::{bail, Context as _};
 use gpui::{px, size, AnyWindowHandle, HeadlessAppContext};
 
-use super::{build_view, install_theme, progress, save, Run, Settle, FRAME};
+use super::{build_view, install_theme, save, Run, Settle, FRAME};
 
 /// gpui's headless window draws at 2x, whatever the display.
 const HEADLESS_SCALE: f32 = 2.0;
@@ -26,13 +26,13 @@ pub fn render(run: Run) -> anyhow::Result<()> {
 	let text_system = gpui_platform::current_platform(true).text_system();
 	let mut cx = HeadlessAppContext::with_platform(
 		text_system,
-		Arc::new(()),
+		Arc::new(sd_native_theme::Assets),
 		gpui_platform::current_headless_renderer,
 	);
 	cx.update(gpui_component::init);
 	let rendered = render_shots(&run, &mut cx);
 	// Dropping the context shuts the app down through the test scheduler,
-	// which deadlocks against the data planes' foreign wakers. The process
+	// which deadlocks against the services' foreign wakers. The process
 	// is about to exit, so let it go without the shutdown.
 	std::mem::forget(cx);
 	rendered
@@ -42,21 +42,20 @@ fn render_shots(run: &Run, cx: &mut HeadlessAppContext) -> anyhow::Result<()> {
 	for shot in &run.shots {
 		let (width, height) = shot.viewport.size;
 		cx.update(|cx| install_theme(shot.theme, cx));
-		let expected = run.target.path(shot.scene);
-		let mut photos = None;
+		let mut built = None;
 		let window = cx.open_window(size(px(width as f32), px(height as f32)), |window, cx| {
-			let (root, view) = build_view(shot, &run.target, window, cx);
-			photos = Some(view);
+			let (root, scene) = build_view(shot, &run.env, window, cx);
+			built = Some(scene);
 			root
 		})?;
 		let window: AnyWindowHandle = window.into();
-		let photos = photos.context("the window built no view")?;
+		let built = built.context("the window built no view")?;
 
 		let mut settle = Settle::new(run.timeout);
 		loop {
 			cx.run_until_parked();
 			cx.update_window(window, |_, window, cx| window.draw(cx).clear(cx))?;
-			let progress = cx.update(|cx| progress(&photos, &expected, cx));
+			let progress = cx.update(|cx| (built.progress)(cx));
 			if settle.observe(progress, shot.scene)? {
 				break;
 			}

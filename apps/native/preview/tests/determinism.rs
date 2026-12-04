@@ -25,7 +25,7 @@ fn same_scene_renders_the_same_pixels() {
 
 	let render = |out: &Path| {
 		let output = Command::new(env!("CARGO_BIN_EXE_sd-native-preview"))
-			.args(["render", "--scene", "photos-grid", "--theme", "dark"])
+			.args(["render", "--scene", "shell-ready", "--theme", "dark"])
 			.args(["--viewport", "narrow", "--library"])
 			.arg(&library)
 			.arg("--daemon")
