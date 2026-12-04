@@ -27,6 +27,9 @@ use crate::wire;
 /// The instance a bundled build runs, which gives it a port of its own.
 const TEST_INSTANCE: &str = "native-test";
 
+/// Records the daemon this app started, the only one it will ever stop.
+const STARTED_PID_FILE: &str = "native-daemon.pid";
+
 const BUNDLE_ID: &str = "com.spacedrive.native";
 
 /// The daemon this process talks to, and how to start one.
@@ -69,12 +72,24 @@ impl Target {
 		(CoreClient::new(addr.clone(), data_dir), addr)
 	}
 
-	/// Shut the bundled daemon down through its RPC, so its core saves state
-	/// and pauses running jobs, and wait for it to exit. The installer runs
-	/// this before it replaces the app. Without a bundled daemon this does
-	/// nothing, so it can never stop a daemon this build did not start.
+	fn pid_file(&self) -> PathBuf {
+		self.base_dir.join(STARTED_PID_FILE)
+	}
+
+	/// Shut the daemon this app started down through its RPC, so its core
+	/// saves state and pauses running jobs, and wait for it to exit. The
+	/// installer runs this before it replaces the app. A daemon that someone
+	/// else started, or that answers here without a recorded pid of ours, is
+	/// left alone.
 	pub fn stop_daemon(&self) {
-		if self.launch.is_none() {
+		let Some(pid) = std::fs::read_to_string(self.pid_file())
+			.ok()
+			.and_then(|text| text.trim().parse::<u32>().ok())
+		else {
+			return;
+		};
+		if !process_alive(pid) {
+			let _ = std::fs::remove_file(self.pid_file());
 			return;
 		}
 		let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
@@ -92,7 +107,9 @@ impl Target {
 				warn!(%error, "could not ask the bundled daemon to shut down");
 				return;
 			}
-			if !wait_for_daemon_exit(&addr, Duration::from_secs(60)).await {
+			if wait_for_daemon_exit(&addr, Duration::from_secs(60)).await {
+				let _ = std::fs::remove_file(self.pid_file());
+			} else {
 				warn!("the bundled daemon is still shutting down");
 			}
 		});
@@ -113,7 +130,9 @@ impl Target {
 		match runtime.block_on(ensure_daemon(&client, launch)) {
 			Ok(EnsureDaemonOutcome::AlreadyRunning) => info!("a daemon is already running"),
 			Ok(EnsureDaemonOutcome::Started { pid, responsive }) => {
-				info!(pid, responsive, dir = %self.base_dir.display(), "started the bundled daemon")
+				info!(pid, responsive, dir = %self.base_dir.display(), "started the bundled daemon");
+				let _ = std::fs::create_dir_all(&self.base_dir);
+				let _ = std::fs::write(self.pid_file(), pid.to_string());
 			}
 			Err(error) => warn!(%error, "could not start the bundled daemon"),
 		}
@@ -127,6 +146,14 @@ fn bundled_daemon(exe: PathBuf) -> Option<PathBuf> {
 	let plist = std::fs::read_to_string(macos.parent()?.join("Info.plist")).ok()?;
 	let daemon = daemon_beside(macos);
 	(plist.contains(BUNDLE_ID) && daemon.exists()).then_some(daemon)
+}
+
+fn process_alive(pid: u32) -> bool {
+	std::process::Command::new("kill")
+		.args(["-0", &pid.to_string()])
+		.stderr(std::process::Stdio::null())
+		.status()
+		.is_ok_and(|status| status.success())
 }
 
 fn data_dir_override() -> Option<PathBuf> {
