@@ -11,6 +11,10 @@
 #     "true";
 #   - a manual run publishes when its "publish" input is ticked.
 #
+# Only runs on main and on v* tags can publish. A manual run on any other
+# branch builds the artifact and stops, so an unmerged schema never takes the
+# "main" dist-tag.
+#
 # Publishing uses npm trusted publishing (OIDC), so no npm token is stored. npm
 # only lets you add a trusted publisher to a package that already exists, so
 # the first version is published by hand from the tarball artifact. See
@@ -108,8 +112,20 @@ jobs:
           sudo apt-get remove libunwind-* || true
           ./scripts/setup.sh
 
+      # The types must cover what the released daemon serves. release.yml
+      # builds the desktop daemon with sd-core's footage features, which
+      # register operations the default feature set leaves out.
       - name: Generate TypeScript types
-        run: cargo run --locked --bin generate_typescript_types -- --out "$RUNNER_TEMP/types"
+        run: cargo run --locked -p sd-core --features footage --bin generate_typescript_types -- --out "$RUNNER_TEMP/types"
+
+      - name: Check feature-gated operations are present
+        run: |
+          for method in media.timeline.export media.footage.read; do
+            if ! grep -q "type: '$method'" "$RUNNER_TEMP/types/types.ts"; then
+              echo "::error::$method is missing from the generated types; the feature set no longer matches the released daemon."
+              exit 1
+            fi
+          done
 
       - name: Capture normalized cache fixtures
         run: cargo test --locked -p sd-core --test normalized_cache_fixtures_test -- --nocapture
@@ -144,7 +160,8 @@ jobs:
     name: Publish to npm
     needs: build
     if: >-
-      github.repository == 'spacedriveapp/spacedrive' && (
+      github.repository == 'spacedriveapp/spacedrive' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && (
         (github.event_name == 'workflow_dispatch' && inputs.publish) ||
         (github.event_name == 'push' && vars.NPM_PUBLISH_ENABLED == 'true')
       )

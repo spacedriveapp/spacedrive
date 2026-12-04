@@ -33,7 +33,20 @@ if ! [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$ ]]; then
 	exit 2
 fi
 
-rm -rf "$out_dir"
+if [ ! -f "$types_dir/types.ts" ]; then
+	echo "no types.ts in $types_dir" >&2
+	exit 2
+fi
+if [ -n "$fixtures_dir" ] && [ ! -f "$fixtures_dir/backend_events.json" ]; then
+	echo "no backend_events.json in $fixtures_dir" >&2
+	exit 2
+fi
+
+# Never clear a directory the caller already uses.
+if [ -e "$out_dir" ] && [ -n "$(ls -A "$out_dir")" ]; then
+	echo "output directory is not empty: $out_dir" >&2
+	exit 2
+fi
 mkdir -p "$out_dir/src"
 out_dir=$(realpath "$out_dir")
 

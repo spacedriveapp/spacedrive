@@ -112,7 +112,14 @@ async fn capture_event_fixtures_for_typescript(
 		.try_init();
 
 	let temp_dir = TempDir::new()?;
-	let core = Core::new(temp_dir.path().to_path_buf()).await?;
+	// A fixed device name keeps the runner's hostname out of the fixtures that
+	// ship in the published types package.
+	let core = Core::new_with_config(
+		temp_dir.path().to_path_buf(),
+		None,
+		Some("fixture-device".to_string()),
+	)
+	.await?;
 
 	// Create test directory structure
 	let test_dir = temp_dir.path().join("test_source");
@@ -383,10 +390,10 @@ async fn capture_event_fixtures_for_typescript(
 	// by the caller so nothing lands in the tree.
 	if let Some(out_dir) = std::env::var_os("SD_FIXTURES_OUT") {
 		let out_dir = PathBuf::from(out_dir);
-		std::fs::create_dir_all(&out_dir)?;
+		tokio::fs::create_dir_all(&out_dir).await?;
 		let out_path = out_dir.join("backend_events.json");
-		std::fs::copy(&temp_fixtures_path, &out_path)?;
-		println!("\nFixtures written to: {}", out_path.display());
+		tokio::fs::copy(&temp_fixtures_path, &out_path).await?;
+		tracing::info!(path = %out_path.display(), "Fixtures written to SD_FIXTURES_OUT");
 	}
 
 	// Only copy to source if explicitly requested (similar to snapshot system)
