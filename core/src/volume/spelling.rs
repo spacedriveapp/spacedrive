@@ -140,7 +140,8 @@ fn same_directory(a: &Path, b: &Path) -> bool {
 	}
 }
 
-#[cfg(test)]
+// The table holds macOS paths, which are not absolute on Windows.
+#[cfg(all(test, unix))]
 mod tests {
 	use super::*;
 
