@@ -61,28 +61,19 @@ env:
 # Runs from other refs (pull requests, manual runs on a branch) get a group of
 # their own so they cannot displace the pending run for main.
 concurrency:
-  group: nightly${{ github.ref == 'refs/heads/main' && '' || format('-{0}', github.ref) }}
+  group: nightly-${{ github.ref == 'refs/heads/main' && 'main' || github.ref }}
   cancel-in-progress: false
 
 jobs:
   build:
     strategy:
       fail-fast: false
+      # A pull request builds only the Windows exes, which is what its path
+      # filter is about; every other trigger builds all three platforms. The
+      # job-level `if` cannot read the matrix, so the matrix itself shrinks.
       matrix:
-        settings:
-          - host: macos-15
-            target: aarch64-apple-darwin
-            platform: macos-aarch64
-          - host: ubuntu-22.04
-            target: x86_64-unknown-linux-gnu
-            platform: linux-x86_64
-          # Unsigned like the others; SmartScreen warns on first run of a
-          # browser download.
-          - host: windows-latest
-            target: x86_64-pc-windows-msvc
-            platform: windows-x86_64
+        settings: ${{ fromJSON(github.event_name == 'pull_request' && '[{"host":"windows-latest","target":"x86_64-pc-windows-msvc","platform":"windows-x86_64"}]' || '[{"host":"macos-15","target":"aarch64-apple-darwin","platform":"macos-aarch64"},{"host":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","platform":"linux-x86_64"},{"host":"windows-latest","target":"x86_64-pc-windows-msvc","platform":"windows-x86_64"}]') }}
     name: Build ${{ matrix.settings.platform }}
-    if: ${{ github.event_name != 'pull_request' || matrix.settings.platform == 'windows-x86_64' }}
     runs-on: ${{ matrix.settings.host }}
     timeout-minutes: 90
     permissions:
