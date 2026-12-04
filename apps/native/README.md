@@ -57,3 +57,4 @@ Every native crate carries the same `[lints]` table: no `unsafe`, `todo!`,
 `unimplemented!`, `dbg!` or printing (use `tracing`), and the UI crates deny
 string slicing. The `preview` feature exists for the preview crate alone; a
 release build that enables it does not compile.
+
