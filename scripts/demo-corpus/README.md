@@ -1,0 +1,153 @@
+# Demo library
+
+A real Spacedrive library over a believable home folder, for gpui previews and
+test builds. A real core indexed the files, hashed their content, read EXIF and
+made thumbnails, so what a client shows is what the core produces. Nothing here
+is a fixture. Everything in it is test data.
+
+CI builds it into `demo-library.tar.zst` and publishes it on the rolling
+`demo-library` prerelease ("Demo library for previews (test data)"):
+
+    https://github.com/spacedriveapp/spacedrive/releases/download/demo-library/demo-library.tar.zst
+    https://github.com/spacedriveapp/spacedrive/releases/download/demo-library/demo-library.tar.zst.sha256
+    https://github.com/spacedriveapp/spacedrive/releases/download/demo-library/manifest.json
+
+The assets are replaced in place, so the URL never changes. The archive is
+about 840 MB and unpacks to about 1.1 GB on disk (the thumbnail cache is a sparse
+file where the filesystem supports it).
+
+## What is in the folder
+
+A home folder of 3,014 files in 221 directories: 299 photos (JPEG, 30 of them
+HEIC, many with EXIF and GPS), 9 video clips, 43 music tracks, 58 PDFs, markdown,
+text and docx documents, a pinned checkout of the SQLite source (`Code/sqlite`),
+and a Downloads folder with partial downloads, a zip and screenshots. It has
+nested folders, 200-character names, Unicode and emoji names, 68 groups of
+duplicate files (the same bytes under different names and folders), hidden files
+and relative symlinks. Every modification time is set from fixed rules, so two
+builds give the same tree. `manifest.json` has the exact counts by kind, the
+core commit, the schema versions and the sizes.
+
+Every download is pinned in `manifest.tsv` with its URL, license, author and
+sha256, and `fetch.py` refuses a file whose hash differs. Files are CC0 or
+public domain, except two CC-BY 3.0 Blender trailers (Big Buck Bunny, Sintel;
+copyright Blender Foundation) in `Videos/Blender`. The Project Gutenberg texts
+are public domain in the USA, and the documents derived from them (notes,
+excerpts, journal entries) are marked as such by their source. The SQLite
+source is public domain.
+
+## Consumer contract
+
+### 1. Download and unpack
+
+Download the tarball and check it against the `.sha256` asset. Unpack it
+anywhere outside the repository, for example
+`~/Library/Caches/spacedrive-demo-library` on a Mac. It contains one folder:
+
+    demo-library/
+      data/          a daemon data directory (instance "demo")
+      corpus/        the home folder the library indexes
+      manifest.json  what is in it, and which core built it
+      repoint.py     re-points the source at corpus/ (next section)
+      README.md      this file
+
+Unpack with `zstd -dc demo-library.tar.zst | tar -xf - -C <dir>`. macOS ships
+bsdtar, which reads this archive; `brew install zstd` if `zstd` is missing.
+
+### 2. Re-point the source
+
+Do this once per copy, with no daemon running on it.
+
+    python3 demo-library/repoint.py --data-dir demo-library/data --corpus demo-library/corpus
+
+The library records its source as a volume uuid plus a path inside that volume,
+and the volume uuid belongs to the machine that built the snapshot. The core has
+no relative source root and no relocate operation, so after unpacking anywhere
+else the source points at a path that does not exist and a listing under the new
+folder is empty. `repoint.py` rewrites the source into the core's own unanchored
+form (no volume, absolute root), moves the thumbnail cache to the key that form
+uses, and drops the build machine's volume row. It changes nothing else, and it
+is safe to run again. It needs only Python 3 and its `sqlite3` module.
+
+A copy that moves again needs another run. Run it each time you copy.
+
+### 3. Start a daemon on it
+
+Use a build of `sd-daemon` and `sd-cli` from the same commit, or newer than
+`manifest.json`'s `core.sha`. A newer daemon migrates its copy when it opens it,
+which is why you always run a copy. What an older one does with it is not defined.
+
+    sd-daemon --data-dir demo-library/data --instance demo --no-default-sources
+
+or, through the CLI, which finds the daemon beside it:
+
+    sd-cli --data-dir demo-library/data --instance demo start --no-default-sources
+    sd-cli --data-dir demo-library/data --instance demo --format json sources list
+
+Instance `demo` listens on 127.0.0.1:7391, not on the default 6969 where a
+desktop app's daemon lives. A different instance name means a different port
+and a different folder (`<data-dir>/instances/<name>`), so keep `demo` unless
+you move that folder too. `--no-default-sources` matters: without it the
+daemon's first indexing pass adds the real home folder and the system volume to
+the library. The library has one library ("Demo library") with one source
+("Demo Home"). Pass `--data-dir` and `--instance` to every `sd-cli` command.
+
+The device in the library is the CI runner that built it. Its identity travels
+in `data/instances/demo/device.json` and `device_key`, which are throwaway
+credentials of a machine that no longer exists.
+
+### 4. Keep it read-only
+
+The daemon writes only inside `data/`, but nothing stops a client from asking it
+to move or delete a file, and the watcher writes to the library when files
+change. So:
+
+- Never run a daemon on the downloaded copy. Copy `demo-library/` to a scratch
+  folder per run (`cp -cR` clones it instantly on APFS) and delete the copy
+  afterwards. The download stays pristine.
+- Make the corpus read-only in the scratch copy with `chmod -R a-w corpus`.
+  File operations then fail instead of changing it.
+- Start the daemon with `--no-default-sources`, and do not call `sources track`,
+  `file copy`, `file delete` or any other write on it.
+- `chmod -R u+w` the scratch copy before deleting it.
+
+### 5. Thumbnails the Linux build could not make
+
+The snapshot is built with the Linux CLI, which has no libheif or pdfium. It
+holds thumbnails for JPEG, PNG, SVG and video (`manifest.json` has the counts
+by kind) but not for HEIC and PDF. A Mac build that uses the system codecs fills
+the gap in about a minute:
+
+    sd-cli --data-dir demo-library/data --instance demo thumbs generate demo-library/corpus --recursive --mode missing
+
+## How it is built
+
+`.github/workflows/demo-library.yml` runs on manual dispatch, weekly, and on
+push to `main` when this folder or the core migrations change. It uses the
+nightly binaries when the nightly is the commit being built, and builds
+`sd-cli` and `sd-daemon` from source otherwise. A pull request that changes this
+folder runs the build and the unpack check below, and publishes only when it
+carries the `publish-demo-library` label.
+
+1. `fetch.py` downloads and verifies the corpus and builds the folder.
+2. `build-library.sh` starts a daemon on a fresh data directory, tracks the
+   folder as a source, waits for every job (walk, content identity, EXIF, text,
+   thumbnails), stops the daemon, writes `manifest.json` and packs the archive.
+3. `check.sh` unpacks the archive in a different folder, runs `repoint.py`,
+   starts a daemon and compares what it lists with `manifest.json`: item count,
+   file count, unique content count, a listing of each top folder and a
+   thumbnail.
+
+To run it yourself:
+
+    python3 scripts/demo-corpus/fetch.py --dest /tmp/demo-home --cache /tmp/demo-cache --require-heic
+    scripts/demo-corpus/build-library.sh /tmp/demo-out <dir with sd-cli and sd-daemon> /tmp/demo-home
+    scripts/demo-corpus/check.sh /tmp/demo-out/demo-library.tar.zst /tmp/demo-check /tmp/demo-out/bin
+
+`fetch.py` needs only Python 3 and git. HEIC needs `heif-enc` with an HEVC
+encoder (`libheif-examples` and `libheif-plugin-x265` on Ubuntu). The build needs
+`jq`, `sqlite3` and `zstd`, and video thumbnails need `ffmpeg`.
+
+`pin.py` regenerates `manifest.tsv` from Wikimedia Commons. Run it only to
+change what the corpus holds: `python3 scripts/demo-corpus/pin.py --cache <dir>
+--reselect`, review the diff, and commit the result.

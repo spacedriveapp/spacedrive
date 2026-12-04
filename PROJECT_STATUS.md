@@ -36,6 +36,14 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+Demo library snapshot (Capy FAN-16713, December 4). `scripts/demo-corpus`
+builds a home folder from pinned public-domain and CC0 files, and
+`.github/workflows/demo-library.yml` runs a real daemon over it and publishes the
+library and corpus as `demo-library.tar.zst` on the rolling `demo-library`
+prerelease. gpui previews and `sdn demo` read it; the consumer contract is
+`scripts/demo-corpus/README.md`. The core has no relative source root, so a
+consumer re-points the source with `repoint.py` after unpacking.
+
 File queries carry content identity (Capy FAN-15764, December 3). The file
 lookups by path and by id and the directory listing now fill
 `content_identity` from the source store's content row, where before they
