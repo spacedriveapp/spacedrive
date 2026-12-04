@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-pub use host::{LiveHost, Owned, OwnedDaemon};
+pub use host::{LiveHost, Owned};
 pub use target::Target;
 
 /// How long a started daemon may take to answer before the launch fails.

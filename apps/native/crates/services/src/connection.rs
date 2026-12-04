@@ -7,7 +7,6 @@
 //! gpui.
 
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use tokio::sync::watch;
@@ -59,7 +58,7 @@ impl Connection {
 	/// Find or start the daemon `target` names, then follow it.
 	pub fn launch(target: Target) -> Self {
 		let (tx, state) = watch::channel(ConnectionState::Looking);
-		let owned: Owned = Arc::new(Mutex::new(None));
+		let owned = Owned::default();
 		let started = owned.clone();
 		run(tx, move |tx| async move {
 			let client = LiveClient::new(target.socket_addr(), target.data_dir());
@@ -90,7 +89,7 @@ impl Connection {
 		});
 		Connection {
 			state,
-			owned: Arc::default(),
+			owned: Owned::default(),
 		}
 	}
 
@@ -101,10 +100,7 @@ impl Connection {
 	/// Stop the daemon if this app started it, including one still starting
 	/// or one that never answered. A daemon it found is left running.
 	pub fn shut_down(&self) {
-		let owned = self.owned.lock().unwrap_or_else(|p| p.into_inner()).take();
-		if let Some(daemon) = owned {
-			daemon.shut_down();
-		}
+		self.owned.shut_down();
 	}
 }
 

@@ -26,10 +26,33 @@ const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 /// The most of the daemon's stderr a failure reads, from the end.
 const STDERR_TAIL_BYTES: usize = 16 * 1024;
 
-/// The daemon this app started, if any. The host fills it the moment the
-/// process spawns, so quitting while the daemon is still starting, or after
-/// it never answered, still stops it.
-pub type Owned = Arc<Mutex<Option<OwnedDaemon>>>;
+/// The daemon this app started, if any, shared by the launch and the quit.
+///
+/// The host spawns the daemon and records it under this lock, and quitting
+/// takes the record under the same lock and marks the app as quitting, so a
+/// quit either finds the child or stops the launch from spawning one. That
+/// holds while the daemon is still starting, and after it never answered.
+#[derive(Clone, Default)]
+pub struct Owned(Arc<Mutex<Lifecycle>>);
+
+#[derive(Default)]
+enum Lifecycle {
+	#[default]
+	NotStarted,
+	Running(OwnedDaemon),
+	Quitting,
+}
+
+impl Owned {
+	/// Stop the daemon this app started, if it started one, and keep any
+	/// launch still in flight from starting one.
+	pub fn shut_down(&self) {
+		let previous = std::mem::replace(&mut *lock(&self.0), Lifecycle::Quitting);
+		if let Lifecycle::Running(daemon) = previous {
+			daemon.shut_down();
+		}
+	}
+}
 
 /// The host a running app launches with.
 pub struct LiveHost {
@@ -76,17 +99,24 @@ impl Host for LiveHost {
 			.stdin(Stdio::null())
 			.stdout(Stdio::null())
 			.stderr(stderr);
-		let child = command.spawn().map_err(|error| {
-			anyhow::anyhow!("could not run {}: {error}", launch.daemon_path.display())
-		})?;
-		let pid = child.id();
-		let child = Arc::new(Mutex::new(child));
 		let answered = Arc::new(AtomicBool::new(false));
-		*lock(&self.owned) = Some(OwnedDaemon {
-			client: self.client.clone(),
-			child: child.clone(),
-			answered: answered.clone(),
-		});
+		let (child, pid) = {
+			let mut lifecycle = lock(&self.owned.0);
+			if matches!(*lifecycle, Lifecycle::Quitting) {
+				anyhow::bail!("the app is quitting");
+			}
+			let child = command.spawn().map_err(|error| {
+				anyhow::anyhow!("could not run {}: {error}", launch.daemon_path.display())
+			})?;
+			let pid = child.id();
+			let child = Arc::new(Mutex::new(child));
+			*lifecycle = Lifecycle::Running(OwnedDaemon {
+				client: self.client.clone(),
+				child: child.clone(),
+				answered: answered.clone(),
+			});
+			(child, pid)
+		};
 		info!(pid, dir = %self.target.base_dir.display(), "started the bundled daemon");
 
 		let deadline = Instant::now() + START_LIMIT;
@@ -120,7 +150,7 @@ impl Host for LiveHost {
 }
 
 /// A daemon this app started, which it stops when it quits.
-pub struct OwnedDaemon {
+struct OwnedDaemon {
 	client: CoreClient,
 	child: Arc<Mutex<Child>>,
 	/// Set once the launch saw this child's daemon answer.
@@ -141,7 +171,7 @@ impl OwnedDaemon {
 	/// A child that never answered (still starting, or past the start limit)
 	/// has no RPC server to ask, and whatever answers on its port is not it,
 	/// so it gets SIGTERM instead and nothing is sent over the socket.
-	pub fn shut_down(&self) {
+	fn shut_down(&self) {
 		if let Ok(Some(_)) = lock(&self.child).try_wait() {
 			return;
 		}
