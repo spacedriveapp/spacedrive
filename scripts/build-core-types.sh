@@ -43,9 +43,15 @@ if [ -n "$fixtures_dir" ] && [ ! -f "$fixtures_dir/backend_events.json" ]; then
 fi
 
 # Never clear a directory the caller already uses.
-if [ -e "$out_dir" ] && [ -n "$(ls -A "$out_dir")" ]; then
-	echo "output directory is not empty: $out_dir" >&2
-	exit 2
+if [ -e "$out_dir" ]; then
+	if ! existing=$(ls -A "$out_dir"); then
+		echo "cannot list output directory: $out_dir" >&2
+		exit 2
+	fi
+	if [ -n "$existing" ]; then
+		echo "output directory is not empty: $out_dir" >&2
+		exit 2
+	fi
 fi
 mkdir -p "$out_dir/src"
 out_dir=$(realpath "$out_dir")
