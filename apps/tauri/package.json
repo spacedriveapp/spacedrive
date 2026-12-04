@@ -9,6 +9,8 @@
 	"scripts": {
 		"dev": "vite dev",
 		"dev:with-daemon": "bun ./scripts/dev-with-daemon.ts",
+		"predev": "node ../../packages/assets/scripts/sync.mjs",
+		"prebuild": "node ../../packages/assets/scripts/sync.mjs",
 		"build": "vite build",
 		"build:daemon": "bash -c 'cargo build --bin sd-daemon --manifest-path ../../Cargo.toml ${CARGO_BUILD_TARGET:+--target $CARGO_BUILD_TARGET}'",
 		"preview": "vite preview",

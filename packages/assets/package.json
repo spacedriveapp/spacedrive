@@ -33,7 +33,6 @@
 	"scripts": {
 		"sync": "node ./scripts/sync.mjs",
 		"gen": "node ./scripts/sync.mjs && node ./scripts/generate.mjs",
-		"postinstall": "node ./scripts/sync.mjs",
 		"prepack": "node ./scripts/sync.mjs"
 	},
 	"dependencies": {

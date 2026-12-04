@@ -3,6 +3,7 @@
   "private": true,
   "scripts": {
     "preinstall": "npx only-allow bun",
+    "postinstall": "node packages/assets/scripts/sync.mjs",
     "typecheck": "bun run --filter @sd/tauri typecheck"
   },
   "devDependencies": {
