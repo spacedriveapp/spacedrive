@@ -138,15 +138,14 @@ impl LibraryAction for RelocateSourceAction {
 			let store = on_source_stores_dir(&root)
 				.join(id.simple().to_string())
 				.join("data.db");
-			// Every page is read before anything changes, since the refill
-			// after the move has no original to fall back to.
+			// The catalog is read the way the refill after the move reads it,
+			// every page, before anything changes: that refill has no
+			// original to fall back to.
 			let readable = match sd_store::SourceManager::open_file_read_only(&store).await {
 				Ok(db) => {
-					let check: Result<String, _> = sqlx::query_scalar("PRAGMA quick_check")
-						.fetch_one(db.pool())
-						.await;
+					let readable = catalog_reads(db.pool()).await;
 					db.pool().close().await;
-					check.is_ok_and(|result| result == "ok")
+					readable
 				}
 				Err(_) => false,
 			};
@@ -208,6 +207,25 @@ impl LibraryAction for RelocateSourceAction {
 }
 
 crate::register_library_action!(RelocateSourceAction, "sources.relocate");
+
+/// Whether a catalog passes SQLite's page check and every record decodes
+/// through the query that refills a map from it.
+async fn catalog_reads(pool: &sqlx::SqlitePool) -> bool {
+	let check: Result<String, _> = sqlx::query_scalar("PRAGMA quick_check")
+		.fetch_one(pool)
+		.await;
+	if !check.is_ok_and(|result| result == "ok") {
+		return false;
+	}
+	let mut after = 0i64;
+	loop {
+		match sd_store::read::rebuild_entries_page(pool, after, 2_000).await {
+			Ok((rows, _)) if rows.len() < 2_000 => return true,
+			Ok((_, last)) => after = last,
+			Err(_) => return false,
+		}
+	}
+}
 
 #[cfg(test)]
 mod tests {
