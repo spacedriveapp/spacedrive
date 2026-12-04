@@ -2,6 +2,7 @@
 //! with its stderr captured to a file.
 
 use std::process::{Child, Stdio};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -80,9 +81,11 @@ impl Host for LiveHost {
 		})?;
 		let pid = child.id();
 		let child = Arc::new(Mutex::new(child));
+		let answered = Arc::new(AtomicBool::new(false));
 		*lock(&self.owned) = Some(OwnedDaemon {
 			client: self.client.clone(),
 			child: child.clone(),
+			answered: answered.clone(),
 		});
 		info!(pid, dir = %self.target.base_dir.display(), "started the bundled daemon");
 
@@ -92,6 +95,7 @@ impl Host for LiveHost {
 				return Ok(Started::Exited(status.to_string()));
 			}
 			if self.answers().await {
+				answered.store(true, Ordering::SeqCst);
 				return Ok(Started::Ready);
 			}
 			if Instant::now() >= deadline {
@@ -119,18 +123,31 @@ impl Host for LiveHost {
 pub struct OwnedDaemon {
 	client: CoreClient,
 	child: Arc<Mutex<Child>>,
+	/// Set once the launch saw this child's daemon answer.
+	answered: Arc<AtomicBool>,
 }
 
 impl OwnedDaemon {
-	/// Ask the daemon to shut down. Its core saves state and pauses running
-	/// jobs after the reply, so the app does not wait for it to finish. A
-	/// daemon that cannot take the request, because it is still starting or
-	/// never answered, gets SIGTERM instead.
+	/// Stop the daemon this app started.
 	///
-	/// The request runs on its own thread under a deadline, so a daemon that
-	/// is already shutting down cannot hold the quit.
+	/// A daemon that answered during the launch and is still this app's
+	/// running child gets the shutdown request, the daemon's graceful path:
+	/// its core saves state and pauses running jobs after the reply, so the
+	/// app does not wait for it to finish. The request runs on its own thread
+	/// under a deadline, so a daemon that is already shutting down cannot hold
+	/// the quit. Two daemons cannot hold one port, so while the child lives
+	/// the request reaches it and not some other process's daemon.
+	///
+	/// A child that never answered (still starting, or past the start limit)
+	/// has no RPC server to ask, and whatever answers on its port is not it,
+	/// so it gets SIGTERM instead and nothing is sent over the socket.
 	pub fn shut_down(&self) {
 		if let Ok(Some(_)) = lock(&self.child).try_wait() {
+			return;
+		}
+		if !self.answered.load(Ordering::SeqCst) {
+			info!("stopping the bundled daemon, which never answered");
+			terminate(&self.child);
 			return;
 		}
 		let client = self.client.clone();
@@ -149,18 +166,25 @@ impl OwnedDaemon {
 				)
 				.await
 			});
-			let _ = done.send(matches!(sent, Ok(Ok(_))));
+			match sent {
+				Ok(Err(error)) => warn!(%error, "could not ask the bundled daemon to shut down"),
+				Err(_) => warn!("the bundled daemon did not answer the shutdown request"),
+				Ok(Ok(_)) => {}
+			}
+			let _ = done.send(());
 		});
-		if finished.recv_timeout(SHUTDOWN_DEADLINE).unwrap_or(false) {
-			return;
-		}
-		warn!("the bundled daemon did not take the shutdown request; terminating it");
-		terminate(&mut lock(&self.child));
+		let _ = finished.recv_timeout(SHUTDOWN_DEADLINE);
 	}
 }
 
-/// SIGTERM where there is one, so the daemon can still close its stores.
-fn terminate(child: &mut Child) {
+/// SIGTERM the child if it is still running. The lock is held from the exit
+/// check through the signal, so the launch cannot reap the child and free its
+/// pid for reuse in between.
+fn terminate(child: &Mutex<Child>) {
+	let mut child = lock(child);
+	if !matches!(child.try_wait(), Ok(None)) {
+		return;
+	}
 	#[cfg(unix)]
 	{
 		let sent = std::process::Command::new("kill")
