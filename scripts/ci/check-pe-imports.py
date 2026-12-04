@@ -16,7 +16,7 @@ import struct
 import sys
 
 FORBIDDEN = re.compile(
-    r"^(vcruntime|msvcp|msvcr|vcomp|concrt|vccorlib|vcamp|mfc)\d*u?d?(_[a-z0-9]+)*\.dll$",
+    r"^(vcruntime|msvcp|msvcr|vcomp|concrt|vccorlib|vcamp|mfc)\d+u?d?(_[a-z0-9]+)*\.dll$",
     re.IGNORECASE,
 )
 

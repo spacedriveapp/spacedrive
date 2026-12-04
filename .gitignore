@@ -493,3 +493,6 @@ docs/local/
 
 # Claude Code session state
 .claude/scheduled_tasks.lock
+
+__pycache__/
+*.pyc

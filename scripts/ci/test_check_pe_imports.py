@@ -36,6 +36,7 @@ class ForbiddenNames(unittest.TestCase):
             "ucrtbase.dll",
             "api-ms-win-crt-runtime-l1-1-0.dll",
             "bcryptprimitives.dll",
+            "msvcp_win.dll",
             "WS2_32.dll",
         ]:
             self.assertFalse(module.FORBIDDEN.match(name), name)
