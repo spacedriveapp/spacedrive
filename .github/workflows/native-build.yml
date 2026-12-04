@@ -348,6 +348,11 @@ jobs:
           [ "$n" -gt 0 ]
           # A thumbnail comes only from the snapshot's cache, never from a fresh walk.
           photo=$(find "$run/corpus/Photos" -type f -iname '*.jpg' | sort | sed -n 1p)
+          # The daemon refills its index after the repoint, so poll for it.
+          for _ in $(seq 1 30); do
+            sdj file sidecars "$photo" | jq -e '[.sidecars[].kind] | index("thumb") != null' && break
+            sleep 2
+          done
           sdj file sidecars "$photo" | jq -e '[.sidecars[].kind] | index("thumb") != null'
           pkill -x spacedrive-native || true
           sleep 3
