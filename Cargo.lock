@@ -12756,6 +12756,8 @@ dependencies = [
  "smallvec",
  "tempfile",
  "tokio",
+ "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

@@ -155,9 +155,10 @@ impl Daemon {
 		};
 		let len = file.metadata().map(|meta| meta.len()).unwrap_or(0);
 		let _ = file.seek(SeekFrom::Start(len.saturating_sub(TAIL)));
-		let mut tail = String::new();
-		let _ = file.read_to_string(&mut tail);
-		tail
+		// Bytes, since the seek can land inside a multibyte character.
+		let mut tail = Vec::new();
+		let _ = file.read_to_end(&mut tail);
+		String::from_utf8_lossy(&tail).into_owned()
 	}
 }
 
@@ -211,7 +212,7 @@ impl Snapshot {
 				data: demo,
 				repoint: Some(Repoint {
 					script,
-					corpus: fs::canonicalize(&corpus)?,
+					corpus: volume_spelling(fs::canonicalize(&corpus)?),
 				}),
 			});
 		}
@@ -253,6 +254,44 @@ impl Repoint {
 		}
 		Ok(())
 	}
+}
+
+/// `path` as the daemon spells it on its volume.
+///
+/// On macOS the daemon spells a path on the data volume from that volume's
+/// mount point, `/System/Volumes/Data/Users/...`, and a folder is matched
+/// against a source root by spelling. `repoint.py` writes the corpus root as
+/// given, so it is given this spelling, or no folder in it would match.
+fn volume_spelling(path: PathBuf) -> PathBuf {
+	#[cfg(target_os = "macos")]
+	{
+		use std::os::unix::fs::MetadataExt as _;
+
+		let data = Path::new("/System/Volumes/Data");
+		if path.starts_with(data) {
+			return path;
+		}
+		let Ok(relative) = path.strip_prefix("/") else {
+			return path;
+		};
+		let spelled = data.join(relative);
+		// Only a folder on the data volume itself; one on another disk keeps
+		// the spelling its own mount gives it.
+		let same = match (
+			fs::metadata(&path),
+			fs::metadata(&spelled),
+			fs::metadata(data),
+		) {
+			(Ok(a), Ok(b), Ok(volume)) => {
+				a.dev() == volume.dev() && a.dev() == b.dev() && a.ino() == b.ino()
+			}
+			_ => false,
+		};
+		if same {
+			return spelled;
+		}
+	}
+	path
 }
 
 /// Clear every write bit under `dir`, children before their folder.

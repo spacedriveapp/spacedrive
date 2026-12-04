@@ -380,6 +380,7 @@ fn render(args: RenderArgs) -> anyhow::Result<()> {
 	};
 	#[cfg(not(target_os = "linux"))]
 	let rendered = headless::render(run);
+	let rendered = rendered.with_context(|| format!("daemon log:\n{}", daemon.log_tail()));
 	drop(daemon);
 	rendered
 }

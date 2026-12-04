@@ -26,6 +26,8 @@ sd-pvcache     = { path = "../../crates/pvcache" }
 serde          = { workspace = true, features = ["derive"] }
 serde_json     = { workspace = true }
 smallvec       = "1"
+tracing        = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
 tokio          = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net"] }
 # v5: demo record uuids are derived deterministically from file paths.
 uuid           = { workspace = true, features = ["v5"] }
