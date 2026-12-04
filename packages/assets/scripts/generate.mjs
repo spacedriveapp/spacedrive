@@ -13,8 +13,8 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import prettier from 'prettier';
 
-// Raw files for these live in the top-level `assets/` folder. The index files stay in
-// `src/` and import through the `icons` and `images` symlinks next to this package.json.
+// Raw files for these live in the top-level `assets/` folder; sync.mjs copies them next to
+// this package.json. The index files are written to `src/` and import those copies.
 const canonicalFolders = ['icons', 'images'];
 
 const assetFolders = ['videos'];
