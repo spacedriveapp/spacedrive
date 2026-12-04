@@ -81,6 +81,13 @@ form (no volume, absolute root), moves the thumbnail cache to the key that form
 uses, and drops the build machine's volume row. It changes nothing else, and it
 is safe to run again. It needs only Python 3 and its `sqlite3` module.
 
+On macOS it writes the root the way the core spells a path on the data volume,
+`/System/Volumes/Data/Users/...` rather than `/Users/...`. The core matches a
+folder against a source root by that spelling, so a root written the short way
+reaches no folder, and every listing under it comes back with no source.
+Archives published before this change ship a `repoint.py` without it. Pass
+`--corpus` in the long spelling yourself when you use one of those on a Mac.
+
 A copy that moves again needs another run. Run it each time you copy.
 
 ### 3. Start a daemon on it

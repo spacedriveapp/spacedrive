@@ -331,6 +331,12 @@ pub fn spawn(instance: Option<String>, base_dir: PathBuf, group: String) -> Data
 	let socket_addr = daemon_socket_addr(instance.as_deref()).to_string();
 	// The daemon's RPC secret lives in its data directory, resolved the same way the daemon and CLI do.
 	let data_dir = wire::instance_data_dir(base_dir, instance.as_deref());
+	spawn_at(socket_addr, data_dir, group)
+}
+
+/// Start the data plane against the daemon at `socket_addr`, whose data
+/// directory (and RPC secret) is `data_dir`.
+pub fn spawn_at(socket_addr: String, data_dir: PathBuf, group: String) -> DataHandle {
 	let (commands_tx, commands_rx) = mpsc::unbounded_channel();
 	let (focus_tx, focus_rx) = watch::channel(Arc::new(FocusSnapshot::new(group.clone())));
 	let (tags_tx, tags_rx) = watch::channel(Arc::new(TagSnapshot::default()));
@@ -1037,8 +1043,16 @@ impl Plane {
 	fn handle_slug_fetched(&mut self, result: anyhow::Result<String>) {
 		match result {
 			Ok(slug) => {
+				// The first answer can be this fetch rather than a ping, and
+				// then the ping sees no change, so the position and tags are
+				// read here.
+				let came_online = !self.online;
 				self.online = true;
 				self.device_slug = Some(slug);
+				if came_online {
+					self.request_focus();
+					self.request_tags();
+				}
 				self.publish();
 			}
 			Err(error) => {

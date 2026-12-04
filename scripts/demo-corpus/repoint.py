@@ -41,10 +41,31 @@ def volume_key_dir(volume_uuid_bytes, root):
     return uuid5(VOLUME_INDEX_NAMESPACE, root.encode()).hex
 
 
+def daemon_spelling(path):
+    """The path as the core spells it. On macOS the core spells a folder on the
+    data volume from that volume's mount point, /System/Volumes/Data/Users/...,
+    and matches a folder against a source root by that spelling, so a root
+    written as /Users/... would never match a folder under it."""
+    if sys.platform != "darwin":
+        return path
+    data = "/System/Volumes/Data"
+    if path == data or path.startswith(data + "/"):
+        return path
+    # Only a folder on the data volume itself; one on another disk keeps
+    # the spelling its own mount gives it.
+    if not os.path.exists(data) or os.stat(path).st_dev != os.stat(data).st_dev:
+        return path
+    spelled = data + path
+    if os.path.exists(spelled) and os.path.samefile(path, spelled):
+        return spelled
+    return path
+
+
 def repoint(data_dir, instance, corpus):
     corpus = os.path.realpath(corpus)
     if not os.path.isdir(corpus):
         sys.exit(f"{corpus} is not a directory")
+    corpus = daemon_spelling(corpus)
     inst = instance_dir(data_dir, instance)
     dbs = sorted(glob.glob(os.path.join(inst, "libraries", "*.sdlibrary", "library.db")))
     if not dbs:

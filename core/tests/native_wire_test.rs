@@ -24,11 +24,15 @@ use sd_core::ops::core::status::output::{
 	CoreStatus, DeviceInfo, ServiceState, ServiceStatus, SystemInfo,
 };
 use sd_core::ops::files::query::{FileByIdQuery, LocalPathInput, LocalPathOutput};
+use sd_core::ops::libraries::list::query::ListLibrariesInput;
+use sd_core::ops::libraries::list::LibraryInfo;
 use sd_core::ops::navigation::get::{NavigationFocusInput, NavigationFocusOutput};
+use sd_core::ops::navigation::set::SetNavigationFocusInput;
 use sd_core::ops::navigation::NavigationFocus;
 use sd_core::ops::network::status::output::NetworkStatus;
 use sd_core::ops::search::media::{MediaCursor, MediaSearchInput, MediaSearchOutput};
 use sd_core::ops::search::{FileSearchInput, SearchFilters, SearchScope, TagFilter};
+use sd_core::ops::sources::list::{ListSourcesInput, SourceInfo};
 use sd_core::ops::tags::{
 	ApplyTagsInput, SearchTagsInput, SearchTagsOutput, TagTargets, UnapplyTagsInput,
 };
@@ -250,6 +254,18 @@ fn methods_match() {
 		<native::ThumbRequestInput as Op>::METHOD,
 		<ThumbRequestInput as Wire>::METHOD
 	);
+	assert_eq!(
+		<native::SetNavigationFocusInput as Op>::METHOD,
+		<SetNavigationFocusInput as Wire>::METHOD
+	);
+	assert_eq!(
+		<native::ListLibrariesInput as Op>::METHOD,
+		<ListLibrariesInput as Wire>::METHOD
+	);
+	assert_eq!(
+		<native::ListSourcesInput as Op>::METHOD,
+		<ListSourcesInput as Wire>::METHOD
+	);
 }
 
 /// A path read from the daemon goes back to it unchanged, in every form.
@@ -418,6 +434,77 @@ fn navigation_focus_decodes() {
 	let empty: native::NavigationFocus = decode(&NavigationFocus::empty("default".to_string()));
 	assert_eq!(empty.path, None);
 	assert_eq!(empty.search, None);
+}
+
+/// The preview publishes a scene's folder the way an explorer window does.
+#[test]
+fn set_navigation_focus_decodes() {
+	let library_id = Uuid::new_v4();
+	let input: SetNavigationFocusInput = decode(&native::SetNavigationFocusInput {
+		group: Some("preview".to_string()),
+		path: Some(native_physical("/photos")),
+		search: None,
+		library_id: Some(library_id),
+		origin: Some("preview".to_string()),
+	});
+	assert_eq!(input.group.as_deref(), Some("preview"));
+	assert_eq!(input.path, Some(physical("/photos")));
+	assert!(input.search.is_none());
+	assert_eq!(input.library_id, Some(library_id));
+	assert_eq!(input.origin.as_deref(), Some("preview"));
+}
+
+#[test]
+fn library_and_source_lists_decode() {
+	let input: ListLibrariesInput = decode(&native::ListLibrariesInput {
+		include_stats: false,
+	});
+	assert!(!input.include_stats);
+	let library_id = Uuid::new_v4();
+	let libraries: Vec<native::LibraryInfo> = decode(&vec![LibraryInfo::new(
+		library_id,
+		"Demo".to_string(),
+		PathBuf::from("/data/libraries/Demo.sdlibrary"),
+		None,
+	)]);
+	assert_eq!(libraries[0].id, library_id);
+	assert_eq!(libraries[0].name, "Demo");
+
+	let input: ListSourcesInput = decode(&native::ListSourcesInput {
+		data_type: None,
+		include_hidden: true,
+	});
+	assert_eq!(input.data_type, None);
+	assert!(input.include_hidden);
+	let source_id = Uuid::new_v4();
+	let source = SourceInfo {
+		id: source_id,
+		name: "demo".to_string(),
+		data_type: "filesystem".to_string(),
+		adapter_id: None,
+		item_count: 0,
+		last_synced: None,
+		status: "idle".to_string(),
+		root: Some("/photos".to_string()),
+		volume_uuid: None,
+		attached: true,
+		volume_state: None,
+		volume_type: None,
+		total_bytes: None,
+		last_seen_at: None,
+		device_id: None,
+		device_label: None,
+		transfer: None,
+		placement: None,
+		store_path: None,
+		settings: None,
+		offline_copy: None,
+		awaiting_permission: Vec::new(),
+	};
+	let sources: Vec<native::SourceInfo> = decode(&vec![source]);
+	assert_eq!(sources[0].id, source_id);
+	assert_eq!(sources[0].name, "demo");
+	assert_eq!(sources[0].root.as_deref(), Some("/photos"));
 }
 
 #[test]

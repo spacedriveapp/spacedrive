@@ -22,7 +22,7 @@ use sd_client::{
 
 use tracing::{info, warn};
 
-use crate::wire;
+use sd_native::wire;
 
 /// The instance a bundled build runs, which gives it a port of its own.
 const TEST_INSTANCE: &str = "native-test";
