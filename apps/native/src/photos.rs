@@ -574,7 +574,7 @@ impl Render for Photos {
 			.size_full()
 			.flex()
 			.flex_col()
-			.bg(theme.app)
+			.bg(theme.app_box)
 			.text_color(theme.ink)
 			.text_size(theme.text_sm)
 			.track_focus(&self.focus_handle)
