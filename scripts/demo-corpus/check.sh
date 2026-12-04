@@ -26,8 +26,10 @@ CORPUS="$LIB/corpus"
 M="$LIB/manifest.json"
 INSTANCE=$(jq -r .layout.instance "$M")
 BUILD_ROOT=$(sqlite3 "$(ls "$DATA/instances/$INSTANCE"/libraries/*.sdlibrary/library.db | sed -n 1p)" "select root from sources where data_type = 'filesystem'")
-case "$BUILD_ROOT" in
-  */"${CORPUS#/}") fail "unpacked at the build path, so this proves nothing" ;;
+# core stores a root on a volume relative to its mount point, so on a volume
+# mounted at / the same folder reads without its leading slash.
+case "$CORPUS" in
+  "$BUILD_ROOT" | "/${BUILD_ROOT#/}") fail "unpacked at the build path, so this proves nothing" ;;
 esac
 
 sd() { "$SD_CLI" --data-dir "$DATA" --instance "$INSTANCE" "$@"; }

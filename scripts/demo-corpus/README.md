@@ -13,12 +13,12 @@ CI builds it into `demo-library.tar.zst` and publishes it on the rolling
     https://github.com/spacedriveapp/spacedrive/releases/download/demo-library/manifest.json
 
 The assets are replaced in place, so the URL never changes. The archive is
-about 840 MB and unpacks to about 1.1 GB on disk (the thumbnail cache is a sparse
+about 875 MB and unpacks to about 1.1 GB on disk (the thumbnail cache is a sparse
 file where the filesystem supports it).
 
 ## What is in the folder
 
-A home folder of 3,014 files in 221 directories: 299 photos (JPEG, 30 of them
+A home folder of 3,016 files in 225 directories: 299 photos (JPEG, 30 of them
 HEIC, many with EXIF and GPS), 9 video clips, 43 music tracks, 58 PDFs, markdown,
 text and docx documents, a pinned checkout of the SQLite source (`Code/sqlite`),
 and a Downloads folder with partial downloads, a zip and screenshots. It has

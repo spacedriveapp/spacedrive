@@ -69,9 +69,11 @@ def gutenberg_url(book_id):
 
 
 STATIC = [
-    ("video", "Videos/Blender/Big Buck Bunny - Trailer (480p).mov", "https://download.blender.org/peach/trailer/trailer_480p.mov",
+    ("video", "Videos/Blender/Big Buck Bunny - Trailer (400p).ogv",
+     "https://upload.wikimedia.org/wikipedia/commons/b/b3/Big_Buck_Bunny_Trailer_400p.ogv",
      "CC-BY-3.0", "(c) copyright 2008, Blender Foundation / www.bigbuckbunny.org", "Big Buck Bunny trailer"),
-    ("video", "Videos/Blender/Sintel - Trailer (480p).mp4", "https://download.blender.org/durian/trailer/sintel_trailer-480p.mp4",
+    ("video", "Videos/Blender/Sintel - Trailer (1080p).ogv",
+     "https://upload.wikimedia.org/wikipedia/commons/0/06/Sintel_trailer-1080p.ogv",
      "CC-BY-3.0", "(c) copyright Blender Foundation | durian.blender.org", "Sintel trailer"),
 ] + [
     ("text", f"Documents/Books/{title} - {author}.txt", gutenberg_url(i), "Public domain (USA)", f"{author} via Project Gutenberg", title)

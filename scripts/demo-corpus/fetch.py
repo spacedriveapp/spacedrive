@@ -295,8 +295,9 @@ def main():
         add(f"Desktop/{os.path.basename(row['dest'])}", path, stamp + 3600)
     for n, (row, path, stamp) in enumerate(songs[:3]):
         add(f"Downloads/{os.path.splitext(os.path.basename(row['dest']))[0]} copy{os.path.splitext(row['dest'])[1]}", path, stamp)
-    if videos:
-        row, path, stamp = videos[0]
+    free_videos = [t for t in videos if not t[0]["license"].startswith("CC-BY")]
+    if free_videos:
+        row, path, stamp = free_videos[0]
         add(f"Desktop/{os.path.splitext(os.path.basename(row['dest']))[0]} copy{os.path.splitext(row['dest'])[1]}", path, stamp)
     for n, (row, path, stamp) in enumerate(photos[25:55]):
         add(f"Photos/Screenshots/IMG_{7001 + n:04d}.JPG", path, stamp)
@@ -309,8 +310,8 @@ def main():
             with open(path, "rb") as f:
                 z.writestr(info, f.read())
     fixed["Downloads/old-docs-backup.zip"] = derived_mtime("zip")
-    if videos:
-        with open(videos[0][1], "rb") as f:
+    if free_videos:
+        with open(free_videos[0][1], "rb") as f:
             add_bytes("Downloads/Unconfirmed 481726.crdownload", f.read(1 << 20))
 
     with open(os.path.join(HERE, "ATTRIBUTION.md"), "rb") as f:
