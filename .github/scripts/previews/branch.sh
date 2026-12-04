@@ -67,6 +67,11 @@ publish)
 		! \( -type d \( -path "$stage/before" -o -path "$stage/after" -o -path "$stage/sheet" -o -path "$stage/thumb" \) \) \
 		! \( -type f -name '*.png' \( -path "$stage/before/*" -o -path "$stage/after/*" -o -path "$stage/sheet/*" -o -path "$stage/thumb/*" \) \) \
 		-print)"
+	while IFS= read -r file; do
+		if [ "$(head -c 8 "$file" | od -An -tx1 | tr -d ' \n')" != "89504e470d0a1a0a" ]; then
+			unexpected+="$file (not a PNG)"$'\n'
+		fi
+	done < <(find "$stage" -type f -name '*.png')
 	if [ -n "$unexpected" ]; then
 		echo "Unexpected files in the stage, nothing published:" >&2
 		echo "$unexpected" >&2
