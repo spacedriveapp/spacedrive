@@ -185,6 +185,7 @@ jobs:
             info=$(codesign -dv --verbose=4 "$f" 2>&1)
             echo "$info"
             grep -q "^Authority=Developer ID Application" <<< "$info"
+            grep -q "^TeamIdentifier=YB4V2VA9YY$" <<< "$info"
             grep -q "flags=.*(runtime)" <<< "$info"
           done
 

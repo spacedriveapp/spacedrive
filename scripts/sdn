@@ -8,6 +8,7 @@ set -eu
 
 repo=spacedriveapp/spacedrive
 app="/Applications/Spacedrive Native.app"
+team=YB4V2VA9YY
 
 installed() { /usr/libexec/PlistBuddy -c "Print :SDNativeSha" "$app/Contents/Info.plist" 2>/dev/null || echo "not installed"; }
 
@@ -37,14 +38,29 @@ curl -fsSL -o "$work/$name.sha256" "$base/$name.sha256"
 ditto -x -k "$work/$name" "$work"
 new="$work/Spacedrive Native.app"
 codesign --verify --deep --strict "$new" "$new/Contents/MacOS/sd-daemon"
-for f in "$new" "$new/Contents/MacOS/sd-daemon"; do
-	codesign -dv --verbose=4 "$f" 2>&1 | grep -q "^Authority=Developer ID Application" ||
-		{ echo "$f is not Developer ID signed; not installing" >&2; exit 1; }
-done
+check_signature() {
+	info=$(codesign -dv --verbose=4 "$1" 2>&1)
+	for want in "Identifier=$2" "TeamIdentifier=$team" "Authority=Developer ID Application:"; do
+		printf '%s\n' "$info" | grep -q "^$want" ||
+			{ echo "$1 is not signed as Spacedrive ($want); not installing" >&2; exit 1; }
+	done
+}
+check_signature "$new" com.spacedrive.native
+check_signature "$new/Contents/MacOS/sd-daemon" com.spacedrive.sd-daemon
 
 osascript -e 'tell application "Spacedrive Native" to quit' >/dev/null 2>&1 || true
 pkill -x spacedrive-native 2>/dev/null || true
-"$new/Contents/MacOS/spacedrive-native" --stop-daemon
+# The app asks the daemon it started to shut down as it quits. Wait for both
+# to go, and never kill a daemon that is still saving its state.
+daemon="$app/Contents/MacOS/sd-daemon"
+for _ in $(seq 1 120); do
+	pgrep -x spacedrive-native >/dev/null || pgrep -f "$daemon" >/dev/null || break
+	sleep 0.5
+done
+if pgrep -f "$daemon" >/dev/null; then
+	echo "The old daemon is still running; stop it, then run sdn again" >&2
+	exit 1
+fi
 rm -rf "$app"
 mv "$new" "$app"
 xattr -dr com.apple.quarantine "$app" 2>/dev/null || true

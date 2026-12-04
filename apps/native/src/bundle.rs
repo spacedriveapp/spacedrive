@@ -10,14 +10,13 @@
 //! directory, and `SD_NATIVE_INSTANCE` picks the instance. A directory given
 //! without an instance targets the default daemon, so
 //! `--data-dir ~/.spacedrive` opens the real library on purpose.
-//! `--stop-daemon` shuts the bundled daemon down and exits, for the installer.
+//! The app stops a daemon it started when it quits, and never one it found.
 
 use std::path::PathBuf;
-use std::time::Duration;
 
 use sd_client::{
-	daemon_beside, daemon_socket_addr, ensure_daemon, instance_data_dir, is_daemon_running,
-	wait_for_daemon_exit, CoreClient, DaemonLaunchConfig, DaemonRequest, EnsureDaemonOutcome,
+	daemon_beside, daemon_socket_addr, ensure_daemon, instance_data_dir, CoreClient,
+	DaemonLaunchConfig, DaemonRequest, EnsureDaemonOutcome,
 };
 
 use tracing::{info, warn};
@@ -26,9 +25,6 @@ use crate::wire;
 
 /// The instance a bundled build runs, which gives it a port of its own.
 const TEST_INSTANCE: &str = "native-test";
-
-/// Records the daemon this app started, the only one it will ever stop.
-const STARTED_PID_FILE: &str = "native-daemon.pid";
 
 const BUNDLE_ID: &str = "com.spacedrive.native";
 
@@ -66,75 +62,60 @@ impl Target {
 		}
 	}
 
-	fn client(&self) -> (CoreClient, String) {
+	/// Start the bundled daemon when nothing answers at the socket, and return
+	/// a handle to stop it. Whatever answers is used as it is and never
+	/// stopped, so a daemon someone else started is left alone. Without a
+	/// bundled daemon this does nothing, and the app waits for one to appear.
+	pub fn ensure_daemon(&self) -> Option<StartedDaemon> {
+		let launch = self.launch.as_ref()?;
+		let runtime = match tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+		{
+			Ok(runtime) => runtime,
+			Err(error) => {
+				warn!(%error, "could not start the bundled daemon");
+				return None;
+			}
+		};
 		let addr = daemon_socket_addr(self.instance.as_deref()).to_string();
 		let data_dir = instance_data_dir(self.base_dir.clone(), self.instance.as_deref());
-		(CoreClient::new(addr.clone(), data_dir), addr)
-	}
-
-	fn pid_file(&self) -> PathBuf {
-		self.base_dir.join(STARTED_PID_FILE)
-	}
-
-	/// Shut the daemon this app started down through its RPC, so its core
-	/// saves state and pauses running jobs, and wait for it to exit. The
-	/// installer runs this before it replaces the app. A daemon that someone
-	/// else started, or that answers here without a recorded pid of ours, is
-	/// left alone.
-	pub fn stop_daemon(&self) {
-		let Some(pid) = std::fs::read_to_string(self.pid_file())
-			.ok()
-			.and_then(|text| text.trim().parse::<u32>().ok())
-		else {
-			return;
-		};
-		if !process_alive(pid) {
-			let _ = std::fs::remove_file(self.pid_file());
-			return;
+		let client = CoreClient::new(addr, data_dir);
+		match runtime.block_on(ensure_daemon(&client, launch)) {
+			Ok(EnsureDaemonOutcome::AlreadyRunning) => {
+				info!("a daemon is already running");
+				None
+			}
+			Ok(EnsureDaemonOutcome::Started { pid, responsive }) => {
+				info!(pid, responsive, dir = %self.base_dir.display(), "started the bundled daemon");
+				Some(StartedDaemon { client })
+			}
+			Err(error) => {
+				warn!(%error, "could not start the bundled daemon");
+				None
+			}
 		}
+	}
+}
+
+/// A daemon this process started, which it asks to shut down when it quits.
+pub struct StartedDaemon {
+	client: CoreClient,
+}
+
+impl StartedDaemon {
+	/// Ask the daemon to shut down. Its core saves state and pauses running
+	/// jobs after the reply, so the app does not wait for it to finish.
+	pub fn shut_down(&self) {
 		let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
 			.enable_all()
 			.build()
 		else {
 			return;
 		};
-		let (client, addr) = self.client();
-		runtime.block_on(async {
-			if !is_daemon_running(&client).await {
-				return;
-			}
-			if let Err(error) = client.send_raw_request(&DaemonRequest::Shutdown).await {
-				warn!(%error, "could not ask the bundled daemon to shut down");
-				return;
-			}
-			if wait_for_daemon_exit(&addr, Duration::from_secs(60)).await {
-				let _ = std::fs::remove_file(self.pid_file());
-			} else {
-				warn!("the bundled daemon is still shutting down");
-			}
-		});
-	}
-
-	/// Start the bundled daemon when nothing answers at the socket. Without a
-	/// bundled daemon this does nothing, and the app waits for one to appear.
-	pub fn ensure_daemon(&self) {
-		let Some(launch) = &self.launch else { return };
-		let runtime = match tokio::runtime::Builder::new_current_thread()
-			.enable_all()
-			.build()
+		if let Err(error) = runtime.block_on(self.client.send_raw_request(&DaemonRequest::Shutdown))
 		{
-			Ok(runtime) => runtime,
-			Err(error) => return warn!(%error, "could not start the bundled daemon"),
-		};
-		let (client, _) = self.client();
-		match runtime.block_on(ensure_daemon(&client, launch)) {
-			Ok(EnsureDaemonOutcome::AlreadyRunning) => info!("a daemon is already running"),
-			Ok(EnsureDaemonOutcome::Started { pid, responsive }) => {
-				info!(pid, responsive, dir = %self.base_dir.display(), "started the bundled daemon");
-				let _ = std::fs::create_dir_all(&self.base_dir);
-				let _ = std::fs::write(self.pid_file(), pid.to_string());
-			}
-			Err(error) => warn!(%error, "could not start the bundled daemon"),
+			warn!(%error, "could not ask the bundled daemon to shut down");
 		}
 	}
 }
@@ -146,14 +127,6 @@ fn bundled_daemon(exe: PathBuf) -> Option<PathBuf> {
 	let plist = std::fs::read_to_string(macos.parent()?.join("Info.plist")).ok()?;
 	let daemon = daemon_beside(macos);
 	(plist.contains(BUNDLE_ID) && daemon.exists()).then_some(daemon)
-}
-
-fn process_alive(pid: u32) -> bool {
-	std::process::Command::new("kill")
-		.args(["-0", &pid.to_string()])
-		.stderr(std::process::Stdio::null())
-		.status()
-		.is_ok_and(|status| status.success())
 }
 
 fn data_dir_override() -> Option<PathBuf> {
