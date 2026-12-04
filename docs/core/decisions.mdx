@@ -91,12 +91,12 @@ A copy's keeper answer also records its path and how many copies the group
 held, so a copy joining, leaving or moving makes the group pending again.
 
 A text schema reads the text the content text pass extracted for the file's
-current bytes, never text stamped with older ones. While that pass still has
-files to read in the source, a file it has not reached waits for the next
-run. Once it has none, a file it never reads, such as one outside the deep
-scope, is decided from its name and folder.
+current bytes, never text stamped with older ones. A file the pass has yet
+to read waits for the next run. A file it never reads, such as one outside
+the deep scope, is decided from its name and folder.
 
-`--force` asks again about every answer written before the run started. Each
+`--force` asks again about every answer stored when the run starts, whatever
+the clock says. Each
 old answer stays until its replacement lands, so a run that fails because
 Ollama is down loses nothing.
 

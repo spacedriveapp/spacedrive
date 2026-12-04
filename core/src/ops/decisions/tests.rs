@@ -232,7 +232,7 @@ async fn documents_are_decided_once_and_again_after_they_change() {
 
 	let caught_up = TextSource {
 		index: &text,
-		catching_up: false,
+		pass: None,
 	};
 	decide_all(&decider, &index, &f.root(), &pending, Some(&caught_up)).await;
 	{
@@ -274,21 +274,33 @@ async fn documents_are_decided_once_and_again_after_they_change() {
 	assert_eq!(again.len(), 1);
 	assert_eq!(again[0].record_uuid, uuids[0]);
 
-	// The text index still holds the old bytes' text. While the text pass
-	// has work the file waits; once it has none, the old text is not used.
-	let catching_up = TextSource {
+	// The text index still holds the old bytes' text. A pass that reads the
+	// file makes it wait; when the pass never reads it, it is decided from
+	// its name even while other files wait for text, and the old text is
+	// never used.
+	let reads_txt = TextSource {
 		index: &text,
-		catching_up: true,
+		pass: Some(sd_store::TextFilter::everywhere(&["txt"])),
 	};
 	assert!(matches!(
 		decider
-			.file(&f.root(), &again[0], Some(&catching_up))
+			.file(&f.root(), &again[0], Some(&reads_txt))
 			.await
 			.unwrap(),
 		Outcome::Waiting
 	));
+	let reads_md = TextSource {
+		index: &text,
+		pass: Some(sd_store::TextFilter::everywhere(&["md"])),
+	};
+	assert_eq!(
+		text.pending_count(reads_md.pass.as_ref().unwrap())
+			.await
+			.unwrap(),
+		1
+	);
 	let Outcome::Decided(_) = decider
-		.file(&f.root(), &again[0], Some(&caught_up))
+		.file(&f.root(), &again[0], Some(&reads_md))
 		.await
 		.unwrap()
 	else {
@@ -323,6 +335,28 @@ async fn documents_are_decided_once_and_again_after_they_change() {
 		..scope(&schema, &decider.model, "Documents")
 	};
 	assert_eq!(index.pending_count(&forced).await.unwrap(), 2);
+
+	// A row from a clock that ran ahead is still covered by the cutoff, and a
+	// row the forced pass writes is past it.
+	let mut ahead = index.for_record(uuids[1]).await.unwrap()[0].row.clone();
+	ahead.decided_at = i64::MAX / 2;
+	index.write(&[ahead]).await.unwrap();
+	let cutoff = index.force_cutoff(&schema.id).await.unwrap();
+	assert!(cutoff > i64::MAX / 2);
+	let forced = DecisionScope {
+		asked_before: cutoff,
+		..scope(&schema, &decider.model, "Documents")
+	};
+	assert_eq!(index.pending_count(&forced).await.unwrap(), 2);
+	let mut forcing = Decider::new(&schema, &backend);
+	forcing.not_before = cutoff;
+	let notes = index.pending(&forced, 0, 10).await.unwrap();
+	let notes = notes.iter().find(|f| f.record_uuid == uuids[1]).unwrap();
+	let Outcome::Decided(rows) = forcing.file(&f.root(), notes, None).await.unwrap() else {
+		panic!("decided");
+	};
+	index.write(&rows).await.unwrap();
+	assert_eq!(index.pending_count(&forced).await.unwrap(), 1);
 	assert_eq!(index.for_record(uuids[1]).await.unwrap().len(), 1);
 	assert_eq!(
 		index

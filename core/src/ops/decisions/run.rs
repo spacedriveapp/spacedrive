@@ -125,13 +125,6 @@ impl LibraryAction for DecisionRunAction {
 		}
 
 		let model = backend.model();
-		// A forced run asks again about every answer written before now, and
-		// each old answer stays until its replacement lands.
-		let asked_before = if self.input.force {
-			chrono::Utc::now().timestamp_millis()
-		} else {
-			0
-		};
 		let mut pending = 0u64;
 		let mut job_ids = Vec::with_capacity(by_root.len());
 		for (root, mut targets) in by_root {
@@ -144,6 +137,16 @@ impl LibraryAction for DecisionRunAction {
 				.decision_index()
 				.await
 				.map_err(|e| ActionError::Internal(e.to_string()))?;
+			// A forced run asks again about every answer written so far, and
+			// each old answer stays until its replacement lands.
+			let asked_before = if self.input.force {
+				decisions
+					.force_cutoff(&schema.id)
+					.await
+					.map_err(|e| ActionError::Internal(e.to_string()))?
+			} else {
+				0
+			};
 			let mut root_pending = 0u64;
 			for under in &targets {
 				let scope = sd_store::DecisionScope {

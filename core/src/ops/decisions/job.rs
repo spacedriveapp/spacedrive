@@ -143,22 +143,22 @@ impl JobHandler for DecisionJob {
 				let reads_content = volume_index
 					.source_config_at(&self.root)
 					.is_some_and(|config| config.identify_content);
-				let catching_up = reads_content
-					&& index
-						.pending_count(
-							&crate::ops::indexing::content_text::text_filter(&store)
-								.await
-								.map_err(|e| e.to_string())?,
-						)
-						.await
-						.map_err(|e| e.to_string())?
-						> 0;
-				Some(TextSource { index, catching_up })
+				let pass = if reads_content {
+					Some(
+						crate::ops::indexing::content_text::text_filter(&store)
+							.await
+							.map_err(|e| e.to_string())?,
+					)
+				} else {
+					None
+				};
+				Some(TextSource { index, pass })
 			}
 			None => None,
 		};
 
-		let decider = Decider::new(&schema, backend.as_ref());
+		let mut decider = Decider::new(&schema, backend.as_ref());
+		decider.not_before = self.asked_before;
 		let mut output = DecisionJobOutput {
 			schema: schema.id.clone(),
 			model: decider.model.clone(),

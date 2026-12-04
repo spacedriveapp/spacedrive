@@ -532,6 +532,22 @@ impl DecisionIndex {
 		Ok(copies != size || changed > 0)
 	}
 
+	/// The `asked_before` for a forced pass over a schema: later than now and
+	/// than every row written so far, so the cutoff covers each answer even
+	/// after the clock moved backward.
+	pub async fn force_cutoff(&self, schema: &str) -> Result<i64> {
+		let latest: Option<i64> =
+			sqlx::query_scalar("SELECT MAX(decided_at) FROM decision WHERE schema = ?")
+				.bind(schema)
+				.fetch_one(&self.pool)
+				.await?;
+		let now = std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.map(|elapsed| elapsed.as_millis() as i64)
+			.unwrap_or(0);
+		Ok(now.max(latest.map_or(0, |latest| latest.saturating_add(1))))
+	}
+
 	/// Remove rows whose record is gone.
 	pub async fn prune(&self) -> Result<u64> {
 		Ok(sqlx::query(

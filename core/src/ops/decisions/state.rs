@@ -12,7 +12,7 @@ use std::io::Cursor;
 use std::path::Path;
 
 use image::{imageops::FilterType, DynamicImage};
-use sd_store::{ContentTextIndex, DecisionFile, DuplicateGroup, TextExcerpt};
+use sd_store::{ContentTextIndex, DecisionFile, DuplicateGroup, TextExcerpt, TextFilter};
 use serde_json::{json, Value};
 
 use super::schema::{DecisionReads, DecisionSchema, Question};
@@ -30,19 +30,18 @@ pub enum FileState {
 		images: Vec<Vec<u8>>,
 	},
 	Skipped(String),
-	/// The text pass has not read the file's current bytes yet and still has
-	/// work on this source, so the file waits for its text rather than being
-	/// decided from its name.
+	/// The text pass has not read the file's current bytes yet and will, so
+	/// the file waits for its text rather than being decided from its name.
 	Waiting,
 }
 
 /// The content text a text schema reads.
 pub struct TextSource<'a> {
 	pub index: &'a ContentTextIndex,
-	/// The text pass still has files to read in this source. When it has
-	/// none, a file it has not read is one it never reads, such as a file
-	/// outside the deep scope, and is decided from its name.
-	pub catching_up: bool,
+	/// What the source's text pass reads, or None when the source reads no
+	/// file contents. A file the pass never reads, such as one outside the
+	/// deep scope, is decided from its name.
+	pub pass: Option<TextFilter>,
 }
 
 /// The state for one file under `root`.
@@ -81,10 +80,15 @@ pub async fn file_state(
 				TextExcerpt::Text(body) => {
 					Some(excerpt(&body, TEXT_EXCERPT_CHARS)).filter(|excerpt| !excerpt.is_empty())
 				}
-				TextExcerpt::NotRead if text.is_some_and(|source| source.catching_up) => {
-					return Ok(FileState::Waiting)
-				}
-				TextExcerpt::NoText | TextExcerpt::NotRead => None,
+				TextExcerpt::NotRead => match text
+					.and_then(|source| Some((source.index, source.pass.as_ref()?)))
+				{
+					Some((index, filter)) if index.will_read(filter, file.record_uuid).await? => {
+						return Ok(FileState::Waiting)
+					}
+					_ => None,
+				},
+				TextExcerpt::NoText => None,
 			};
 			// A scanned PDF has no text; its name still says a lot about it.
 			state["text_excerpt"] = excerpt.map(Value::String).unwrap_or(Value::Null);

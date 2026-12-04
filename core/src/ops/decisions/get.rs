@@ -2,6 +2,7 @@
 
 use std::sync::Arc;
 
+use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use uuid::Uuid;
@@ -13,8 +14,10 @@ use super::{
 use crate::{
 	context::CoreContext,
 	domain::SdPath,
-	infra::query::{LibraryQuery, QueryError, QueryResult},
-	ops::sources::registry,
+	infra::{
+		db::entities::source,
+		query::{LibraryQuery, QueryError, QueryResult},
+	},
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -90,7 +93,12 @@ impl LibraryQuery for DecisionGetQuery {
 		};
 		// Tracking refuses a path two libraries would share, so a source
 		// another library registered never answers for this one.
-		if registry::get(library.db().conn(), source_id).await.is_err() {
+		let registered = source::Entity::find()
+			.filter(source::Column::Uuid.eq(source_id))
+			.one(library.db().conn())
+			.await
+			.map_err(|e| QueryError::Internal(e.to_string()))?;
+		if registered.is_none() {
 			return Ok(not_found);
 		}
 		let Some(root) = index.source_root(source_id) else {

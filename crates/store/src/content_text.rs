@@ -519,6 +519,24 @@ impl ContentTextIndex {
 			.collect())
 	}
 
+	/// Whether a pass under `filter` still has to read the file, so its
+	/// text is on the way.
+	pub async fn will_read(&self, filter: &TextFilter, record_uuid: Uuid) -> Result<bool> {
+		if filter.is_empty() {
+			return Ok(false);
+		}
+		let mut binds = Vec::new();
+		let sql = format!(
+			"SELECT 1 {} AND r.uuid = ? LIMIT 1",
+			pending_clause(filter, &mut binds)
+		);
+		Ok(bind_all(sqlx::query(&sql), binds)
+			.bind(record_uuid)
+			.fetch_optional(&self.pool)
+			.await?
+			.is_some())
+	}
+
 	/// How many files [`Self::pending`] would hand out from the start.
 	pub async fn pending_count(&self, filter: &TextFilter) -> Result<u64> {
 		self.pending_count_under(filter, "").await
