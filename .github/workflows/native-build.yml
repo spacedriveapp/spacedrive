@@ -70,6 +70,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ env.SHA }}
+          persist-credentials: false
 
       - name: Setup Rust
         uses: ./.github/actions/setup-rust
@@ -82,6 +83,7 @@ jobs:
         with:
           shared-key: native-build-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
+          cache-on-failure: true
           # A labelled pull request saves too, so its next push reuses the
           # dependency build; cache-cleanup.yml drops it when the PR closes.
           save-if: "true"
@@ -304,6 +306,54 @@ jobs:
           spctl -a -vv -t exec "/Applications/Spacedrive Native.app" || true
           sleep 20
           pgrep -fl "Spacedrive Native.app" || true
+          pkill -x spacedrive-native || true
+          sleep 3
+          pkill -f "Spacedrive Native.app/Contents/MacOS/sd-daemon" || true
+
+      # The demo library opened by the published build, then read back through
+      # the nightly CLI (a test tool only), so a daemon that bound its port but
+      # could not open the library still fails here.
+      #
+      # The demo library is published on its own schedule. A snapshot newer
+      # than this build's store schema fails this step, after the build has
+      # published, and that failure is the signal to rebuild.
+      - name: Open the demo library with sdn
+        timeout-minutes: 15
+        run: |
+          set -euo pipefail
+          scripts/sdn demo
+          run="$HOME/Library/Caches/spacedrive-demo-library/run"
+          tool="$RUNNER_TEMP/demo-cli"
+          mkdir -p "$tool"
+          nightly="https://github.com/$GITHUB_REPOSITORY/releases/download/nightly"
+          curl -fsSL -o "$tool/sd-macos-aarch64" "$nightly/sd-macos-aarch64"
+          curl -fsSL -o "$tool/sd-macos-aarch64.sha256" "$nightly/sd-macos-aarch64.sha256"
+          (cd "$tool" && shasum -a 256 -c sd-macos-aarch64.sha256)
+          cli="$tool/sd-macos-aarch64"
+          chmod +x "$cli"
+          sdj() { "$cli" --data-dir "$run/data" --instance demo --format json "$@"; }
+          for _ in $(seq 1 60); do sdj status > /dev/null 2>&1 && break; sleep 1; done
+          sdj status | jq -e '.library_count == 1'
+          sources=$(sdj sources list)
+          echo "$sources" | jq -c '.[0] | {root, item_count, attached}'
+          want=$(jq .library.item_count "$run/manifest.json")
+          echo "$sources" | jq -e --arg root "$run/corpus" --argjson n "$want" '.[0].root == $root and .[0].attached == true and .[0].item_count == $n'
+          # The first listing of a folder starts its indexing, so it can come back empty.
+          for _ in $(seq 1 30); do
+            n=$(sdj file list "$run/corpus/Photos" | jq '.files | length')
+            [ "$n" -gt 0 ] && break
+            sleep 2
+          done
+          echo "Photos lists $n entries"
+          [ "$n" -gt 0 ]
+          # A thumbnail comes only from the snapshot's cache, never from a fresh walk.
+          photo=$(find "$run/corpus/Photos" -type f -iname '*.jpg' | sort | sed -n 1p)
+          # The daemon refills its index after the repoint, so poll for it.
+          for _ in $(seq 1 30); do
+            sdj file sidecars "$photo" | jq -e '[.sidecars[].kind] | index("thumb") != null' && break
+            sleep 2
+          done
+          sdj file sidecars "$photo" | jq -e '[.sidecars[].kind] | index("thumb") != null'
           pkill -x spacedrive-native || true
           sleep 3
           pkill -f "Spacedrive Native.app/Contents/MacOS/sd-daemon" || true
