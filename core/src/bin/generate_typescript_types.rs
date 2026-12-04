@@ -2,12 +2,10 @@
 //!
 //! This binary automatically discovers all registered operations and queries
 //! and generates comprehensive TypeScript types for the complete Spacedrive API.
-//!
-//! This is the TypeScript equivalent of generate_swift_types.rs
 
 use std::path::Path;
 
-// Import our type extraction system (same as Swift)
+// Import our type extraction system
 use sd_core::infra::wire::type_extraction::{
 	create_spacedrive_api_structure, generate_spacedrive_api, ApiOperationType, ApiQueryType,
 	SpacedriveApiStructure,

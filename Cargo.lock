@@ -12537,7 +12537,6 @@ dependencies = [
  "smallvec",
  "specta",
  "specta-serde",
- "specta-swift",
  "specta-typescript",
  "sqlx",
  "strum 0.26.3",
@@ -13957,17 +13956,6 @@ version = "0.0.9"
 source = "git+https://github.com/jamiepine/specta?branch=main#9bfc2a4e3ec1a70ddaaffc86cb75281325a18e25"
 dependencies = [
  "specta",
-]
-
-[[package]]
-name = "specta-swift"
-version = "0.0.1"
-source = "git+https://github.com/jamiepine/specta?branch=main#9bfc2a4e3ec1a70ddaaffc86cb75281325a18e25"
-dependencies = [
- "serde",
- "specta",
- "specta-serde",
- "thiserror 1.0.69",
 ]
 
 [[package]]
