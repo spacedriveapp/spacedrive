@@ -51,8 +51,8 @@ install() {
 	quit_app
 	rm -rf "$app"
 	mv "$new" "$app"
-	xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
 	echo "Installed $(installed)"
+	open "$app"
 }
 
 # Each run opens a scratch copy, so the daemon never writes to the download.
@@ -104,4 +104,4 @@ esac
 [ "$(uname -s)" = Darwin ] || { echo "sdn installs a macOS app" >&2; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-if [ -n "$tag" ]; then install "$tag"; open "$app"; else demo; fi
+if [ -n "$tag" ]; then install "$tag"; else demo; fi
