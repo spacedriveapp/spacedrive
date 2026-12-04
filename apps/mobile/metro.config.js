@@ -19,7 +19,6 @@ const config = getDefaultConfig(projectRoot);
 config.watchFolders = existingPaths([
 	path.resolve(projectRoot, "src"),
 	path.resolve(workspaceRoot, "packages"),
-	path.resolve(workspaceRoot, "assets"),
 	path.resolve(workspaceRoot, "node_modules"),
 	spaceUiTokensRoot,
 	spaceUiTokensNodeModules,
