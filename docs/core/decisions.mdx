@@ -102,8 +102,23 @@ EPYC, no GPU), against about 270 files of the demo library labelled by hand.
 The demo library holds no receipts, invoices, tax forms or IDs, so 18
 synthetic ones were scored as a separate set.
 
-MEASUREMENTS_TABLE
+| Schema | Files | Accuracy | Per file, p50 / p95 | Input tokens |
+|--------|-------|----------|---------------------|--------------|
+| `document_type`, demo library | 63 | 60/63 (95%), 55/56 on unambiguous labels | 11.1 s / 14.4 s | about 530 |
+| `document_type`, synthetic receipts, invoices, tax forms, IDs, letters, manuals | 18 | 18/18 | 10.0 s / 10.9 s | about 420 |
+| `duplicate_keeper` | 67 groups | 67/67 | 6.4 s / 7.9 s | about 280 |
+| `photo_triage` kind | 199 | 191/199 (96%) | 13.4 s / 19.4 s | about 570 |
+| `photo_triage` kind, synthetic document photos | 18 | 18/18 | 12.9 s / 15.6 s | about 550 |
+| `photo_triage` low quality | 199, 6 positive | recall 5/6, precision 0.33, AUC 0.98 | same request | |
+| `photo_triage` keep (0 to 2) | 199 | 65% exact, 97% within one level, junk against the rest AUC 0.94 | same request | |
+| `image_tags`, 11 tags | 50 | micro F1 0.83 at p ≥ 0.5 (precision 0.72, recall 0.98), 0.86 at p ≥ 0.8 | 25.9 s / 29.8 s | about 1,100 |
 
-The model takes about 11 GB of memory. Prefill on CPU runs near 45 tokens a
+The duplicate keeper's instructions state the rule (an organized folder and
+the original name win), so its score shows the model applies a stated rule.
+Camera photos in a folder named `Screenshots` were called screenshots once in
+30, so a misleading folder name does not decide the answer. Yes or no
+questions lean toward yes: read a tag at 0.8 rather than 0.5.
+
+The model takes about 11.5 GB of memory. Prefill on CPU runs near 45 tokens a
 second, so latency follows the state's length; a GPU or Apple silicon is
 much faster. Run it on demand over a folder, not over a whole disk.

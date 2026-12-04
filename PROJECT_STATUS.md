@@ -36,6 +36,18 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+Decisions with a local decision model (Capy FAN-16771, December 4, in PR).
+`decisions.run` asks a schema of typed questions about files or folders and
+stores every option's probability in the source's `decisions.db`, stamped
+with the file, schema version and model. The model is Clef-Flash through
+Ollama on a loopback address, or off; no hosted backend. Four built-in
+schemas (document type, photo triage, image tags, duplicate keeper), and
+JSON schemas under `<data dir>/decisions/` need no code. `decisions.get`,
+`decisions.schemas.list`, `decisions.backend.configure` and `sd decisions`.
+On the demo library on CPU: document type 95%, photo kind 96%, keeper 67/67,
+6 to 26 s a file. `docs/core/decisions.mdx` has the table. Next: review,
+then a client surface.
+
 Demo library snapshot (Capy FAN-16713, December 4). `scripts/demo-corpus`
 builds a home folder from pinned public-domain and CC0 files, and
 `.github/workflows/demo-library.yml` runs a real daemon over it and publishes the
