@@ -17,6 +17,14 @@
 # first run of a browser download; `sd update` replaces binaries in place and
 # is not affected.
 #
+# The Windows binaries link the MSVC runtime statically (+crt-static). A
+# dynamic link imports VCRUNTIME140.dll, which a clean Windows install does not
+# have, so the exe exits with 0xC0000135 and no message while the runner, which
+# has the redistributable, never shows it. scripts/ci/check-pe-imports.py
+# fails the build if either exe imports that runtime again. A pull request that
+# touches this workflow, the check or the dependency set builds the Windows
+# exes and runs the check; it publishes nothing.
+#
 # The binaries are built with sd-core's default features plus `fuse`, which
 # only compiles on Linux and links no libfuse: the daemon calls fusermount3 when
 # someone mounts, so a machine without FUSE still runs it. The macOS binaries
@@ -33,6 +41,12 @@ on:
     branches:
       # The branch the nightly channel tracks.
       - main
+  pull_request:
+    paths:
+      - .github/workflows/nightly.yml
+      - scripts/ci/check-pe-imports.py
+      - Cargo.toml
+      - Cargo.lock
   workflow_dispatch:
 
 env:
@@ -44,8 +58,10 @@ env:
 # A build takes about 45 minutes, so cancelling on every push means a busy
 # main never publishes. Queue instead: the running build finishes, and GitHub
 # keeps only the newest pending run, which builds the latest commit next.
+# Runs from other refs (pull requests, manual runs on a branch) get a group of
+# their own so they cannot displace the pending run for main.
 concurrency:
-  group: nightly
+  group: nightly${{ github.ref == 'refs/heads/main' && '' || format('-{0}', github.ref) }}
   cancel-in-progress: false
 
 jobs:
@@ -66,6 +82,7 @@ jobs:
             target: x86_64-pc-windows-msvc
             platform: windows-x86_64
     name: Build ${{ matrix.settings.platform }}
+    if: ${{ github.event_name != 'pull_request' || matrix.settings.platform == 'windows-x86_64' }}
     runs-on: ${{ matrix.settings.host }}
     timeout-minutes: 90
     permissions:
@@ -101,11 +118,22 @@ jobs:
           SD_GIT_SHA: ${{ github.sha }}
           OPENSSL_STATIC: '1'
           OPENSSL_NO_VENDOR: '0'
+          # Scoped to the Windows target, so no other target and no build
+          # script or proc macro (built for the host) sees it.
+          CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: -C target-feature=+crt-static
         run: |
           cargo build --release --locked \
             -p sd-cli -p sd-core --bin sd-cli --bin sd-daemon \
             --features "sd-cli/fuse${{ contains(matrix.settings.target, 'apple') && ',sd-cli/nfs' || '' }}" \
             --target ${{ matrix.settings.target }}
+
+      - name: Check the Windows binaries import no Visual C++ runtime
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          python scripts/ci/check-pe-imports.py \
+            target/${{ matrix.settings.target }}/release/sd-cli.exe \
+            target/${{ matrix.settings.target }}/release/sd-daemon.exe
 
       # Names are <binary>-<platform>, plus .exe on Windows; the updater
       # strips both and expects exactly `sd` and `sd-daemon`.
@@ -141,6 +169,7 @@ jobs:
   publish:
     name: Publish nightly prerelease
     needs: build
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

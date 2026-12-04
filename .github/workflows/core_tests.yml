@@ -384,6 +384,14 @@ jobs:
       - name: Run sd-cli tests
         run: cargo test --locked -p sd-cli
 
+      # The watcher crate's other tests assume a Unix home directory, so only
+      # the Windows handler and the live rename tests run here. A rename seen
+      # as two unpaired events is the bug these catch.
+      - name: Run the Windows file watcher tests
+        run: >-
+          cargo test --locked -p sd-fs-watcher --lib --
+          platform::windows a_live_rename a_delete_and_an_unrelated_create
+
       # The backup format vectors must regenerate byte for byte here too.
       - name: Run the backup format tests
         run: cargo test --locked -p sd-backup-format

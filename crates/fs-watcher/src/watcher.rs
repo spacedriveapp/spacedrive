@@ -509,6 +509,8 @@ impl Default for FsWatcher {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	#[cfg(any(target_os = "windows", target_os = "linux"))]
+	use crate::event::FsEventKind;
 	use std::time::Duration;
 	use tempfile::TempDir;
 
@@ -663,6 +665,132 @@ mod tests {
 				}
 				Ok(Err(_)) | Err(_) => panic!("no event arrived as {}", expected.display()),
 			}
+		}
+
+		watcher.stop().await.unwrap();
+	}
+
+	/// Waits for the first event the predicate accepts, or fails the test.
+	#[cfg(any(target_os = "windows", target_os = "linux"))]
+	async fn next_event_matching(
+		events: &mut tokio::sync::broadcast::Receiver<FsEvent>,
+		what: &str,
+		accept: impl Fn(&FsEvent) -> bool,
+	) -> FsEvent {
+		let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+		loop {
+			let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+			assert!(!remaining.is_zero(), "timed out waiting for {what}");
+			match tokio::time::timeout(remaining, events.recv()).await {
+				Ok(Ok(event)) if accept(&event) => return event,
+				Ok(Ok(_)) => continue,
+				Ok(Err(_)) | Err(_) => panic!("timed out waiting for {what}"),
+			}
+		}
+	}
+
+	#[cfg(any(target_os = "windows", target_os = "linux"))]
+	fn is_rename_of(event: &FsEvent, from: &str, to: &str) -> bool {
+		match &event.kind {
+			FsEventKind::Rename { from: f, to: t } => {
+				f.file_name().is_some_and(|n| n == from) && t.file_name().is_some_and(|n| n == to)
+			}
+			_ => false,
+		}
+	}
+
+	/// A rename made while the watcher runs has to arrive as one rename.
+	///
+	/// On Windows notify reports the old and the new name as two separate
+	/// events, and a handler that does not pair them reports the new name as
+	/// a removal instead, so the index never learns of the rename until a
+	/// restart reconciles it.
+	#[cfg(any(target_os = "windows", target_os = "linux"))]
+	#[tokio::test]
+	async fn a_live_rename_arrives_as_one_rename() {
+		let watcher = FsWatcher::new(WatcherConfig::default());
+		watcher.start().await.unwrap();
+
+		let temp_dir = TempDir::new().unwrap();
+		let old = temp_dir.path().join("before.txt");
+		std::fs::write(&old, b"hello").unwrap();
+		let moved_dir = temp_dir.path().join("folder-before");
+		std::fs::create_dir(&moved_dir).unwrap();
+		std::fs::write(moved_dir.join("inner.txt"), b"inner").unwrap();
+
+		let mut events = watcher.subscribe();
+		let _handle = watcher
+			.watch(temp_dir.path(), WatchConfig::recursive())
+			.await
+			.unwrap();
+
+		// The backend needs a moment before it is actually subscribed.
+		tokio::time::sleep(Duration::from_millis(500)).await;
+
+		std::fs::rename(&old, temp_dir.path().join("after.txt")).unwrap();
+		next_event_matching(&mut events, "the file rename", |event| {
+			is_rename_of(event, "before.txt", "after.txt")
+		})
+		.await;
+
+		std::fs::rename(&moved_dir, temp_dir.path().join("folder-after")).unwrap();
+		next_event_matching(&mut events, "the directory rename", |event| {
+			is_rename_of(event, "folder-before", "folder-after")
+		})
+		.await;
+
+		// Nothing after a rename may report the new name as gone.
+		tokio::time::sleep(Duration::from_millis(500)).await;
+		while let Ok(event) = events.try_recv() {
+			let name = event.path.file_name().map(|n| n.to_owned());
+			assert!(
+				!(event.kind.is_remove()
+					&& name.is_some_and(|n| n == "after.txt" || n == "folder-after")),
+				"the new name was reported as removed: {:?}",
+				event
+			);
+		}
+
+		watcher.stop().await.unwrap();
+	}
+
+	/// A delete and an unrelated create are two events, never a rename.
+	#[cfg(any(target_os = "windows", target_os = "linux"))]
+	#[tokio::test]
+	async fn a_delete_and_an_unrelated_create_are_not_a_rename() {
+		let watcher = FsWatcher::new(WatcherConfig::default());
+		watcher.start().await.unwrap();
+
+		let temp_dir = TempDir::new().unwrap();
+		let doomed = temp_dir.path().join("doomed.txt");
+		std::fs::write(&doomed, b"bye").unwrap();
+
+		let mut events = watcher.subscribe();
+		let _handle = watcher
+			.watch(temp_dir.path(), WatchConfig::recursive())
+			.await
+			.unwrap();
+		tokio::time::sleep(Duration::from_millis(500)).await;
+
+		std::fs::remove_file(&doomed).unwrap();
+		std::fs::write(temp_dir.path().join("fresh.txt"), b"new").unwrap();
+
+		next_event_matching(&mut events, "the removal", |event| {
+			event.kind.is_remove() && event.path.file_name().is_some_and(|n| n == "doomed.txt")
+		})
+		.await;
+		next_event_matching(&mut events, "the creation", |event| {
+			event.kind.is_create() && event.path.file_name().is_some_and(|n| n == "fresh.txt")
+		})
+		.await;
+
+		tokio::time::sleep(Duration::from_millis(500)).await;
+		while let Ok(event) = events.try_recv() {
+			assert!(
+				!event.kind.is_rename(),
+				"a delete and a create were reported as a rename: {:?}",
+				event
+			);
 		}
 
 		watcher.stop().await.unwrap();
