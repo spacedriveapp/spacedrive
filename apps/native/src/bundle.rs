@@ -10,12 +10,14 @@
 //! directory, and `SD_NATIVE_INSTANCE` picks the instance. A directory given
 //! without an instance targets the default daemon, so
 //! `--data-dir ~/.spacedrive` opens the real library on purpose.
+//! `--stop-daemon` shuts the bundled daemon down and exits, for the installer.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use sd_client::{
-	daemon_beside, daemon_socket_addr, ensure_daemon, instance_data_dir, CoreClient,
-	DaemonLaunchConfig, EnsureDaemonOutcome,
+	daemon_beside, daemon_socket_addr, ensure_daemon, instance_data_dir, is_daemon_running,
+	wait_for_daemon_exit, CoreClient, DaemonLaunchConfig, DaemonRequest, EnsureDaemonOutcome,
 };
 
 use tracing::{info, warn};
@@ -61,6 +63,41 @@ impl Target {
 		}
 	}
 
+	fn client(&self) -> (CoreClient, String) {
+		let addr = daemon_socket_addr(self.instance.as_deref()).to_string();
+		let data_dir = instance_data_dir(self.base_dir.clone(), self.instance.as_deref());
+		(CoreClient::new(addr.clone(), data_dir), addr)
+	}
+
+	/// Shut the bundled daemon down through its RPC, so its core saves state
+	/// and pauses running jobs, and wait for it to exit. The installer runs
+	/// this before it replaces the app. Without a bundled daemon this does
+	/// nothing, so it can never stop a daemon this build did not start.
+	pub fn stop_daemon(&self) {
+		if self.launch.is_none() {
+			return;
+		}
+		let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+		else {
+			return;
+		};
+		let (client, addr) = self.client();
+		runtime.block_on(async {
+			if !is_daemon_running(&client).await {
+				return;
+			}
+			if let Err(error) = client.send_raw_request(&DaemonRequest::Shutdown).await {
+				warn!(%error, "could not ask the bundled daemon to shut down");
+				return;
+			}
+			if !wait_for_daemon_exit(&addr, Duration::from_secs(60)).await {
+				warn!("the bundled daemon is still shutting down");
+			}
+		});
+	}
+
 	/// Start the bundled daemon when nothing answers at the socket. Without a
 	/// bundled daemon this does nothing, and the app waits for one to appear.
 	pub fn ensure_daemon(&self) {
@@ -72,9 +109,7 @@ impl Target {
 			Ok(runtime) => runtime,
 			Err(error) => return warn!(%error, "could not start the bundled daemon"),
 		};
-		let addr = daemon_socket_addr(self.instance.as_deref()).to_string();
-		let data_dir = instance_data_dir(self.base_dir.clone(), self.instance.as_deref());
-		let client = CoreClient::new(addr, data_dir);
+		let (client, _) = self.client();
 		match runtime.block_on(ensure_daemon(&client, launch)) {
 			Ok(EnsureDaemonOutcome::AlreadyRunning) => info!("a daemon is already running"),
 			Ok(EnsureDaemonOutcome::Started { pid, responsive }) => {

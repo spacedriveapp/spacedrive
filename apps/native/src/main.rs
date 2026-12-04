@@ -111,6 +111,10 @@ fn bind_keys(cx: &mut App) {
 }
 
 fn main() {
+	if std::env::args().any(|arg| arg == "--stop-daemon") {
+		bundle::Target::resolve().stop_daemon();
+		return;
+	}
 	tracing_subscriber::fmt()
 		.with_writer(std::io::stderr)
 		.init();

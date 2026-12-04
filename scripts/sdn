@@ -41,12 +41,10 @@ for f in "$new" "$new/Contents/MacOS/sd-daemon"; do
 	codesign -dv --verbose=4 "$f" 2>&1 | grep -q "^Authority=Developer ID Application" ||
 		{ echo "$f is not Developer ID signed; not installing" >&2; exit 1; }
 done
-test_data="$HOME/Library/Application Support/Spacedrive Native Test"
 
 osascript -e 'tell application "Spacedrive Native" to quit' >/dev/null 2>&1 || true
 pkill -x spacedrive-native 2>/dev/null || true
-pkill -f "sd-daemon --data-dir $test_data" 2>/dev/null || true
-while pgrep -f "sd-daemon --data-dir $test_data" >/dev/null; do sleep 0.2; done
+"$new/Contents/MacOS/spacedrive-native" --stop-daemon
 rm -rf "$app"
 mv "$new" "$app"
 xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
