@@ -1,0 +1,46 @@
+name: Demo tmp
+on:
+  pull_request:
+    paths:
+      - ".github/workflows/demo-tmp.yml"
+      - "scripts/sdn"
+permissions:
+  contents: read
+jobs:
+  demo:
+    runs-on: macos-15
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: sdn and demo
+        run: |
+          set -euo pipefail
+          scripts/sdn pr 3416
+          scripts/sdn demo
+          run="$HOME/Library/Caches/spacedrive-demo-library/run"
+          lsof -nP -iTCP -sTCP:LISTEN | grep -i "sd-daemon" || true
+          tool="$RUNNER_TEMP/demo-cli"
+          mkdir -p "$tool"
+          nightly="https://github.com/$GITHUB_REPOSITORY/releases/download/nightly"
+          curl -fsSL -o "$tool/sd-macos-aarch64" "$nightly/sd-macos-aarch64"
+          curl -fsSL -o "$tool/sd-macos-aarch64.sha256" "$nightly/sd-macos-aarch64.sha256"
+          (cd "$tool" && shasum -a 256 -c sd-macos-aarch64.sha256)
+          cli="$tool/sd-macos-aarch64"
+          chmod +x "$cli"
+          sdj() { "$cli" --data-dir "$run/data" --instance demo --format json "$@"; }
+          for _ in $(seq 1 60); do sdj status > /dev/null 2>&1 && break; sleep 1; done
+          sdj status | jq -c .
+          sdj sources list | jq -c .
+          for i in $(seq 1 30); do
+            n=$(sdj file list "$run/corpus/Photos" | tee "$RUNNER_TEMP/list.json" | jq '.files | length' || echo err)
+            echo "try $i: $n"
+            [ "$n" != 0 ] && [ "$n" != err ] && break
+            sleep 2
+          done
+          head -c 600 "$RUNNER_TEMP/list.json"; echo
+          ls "$run/corpus" | head
+          ls "$run/data/instances/demo/logs" 2>/dev/null | head
+          tail -n 40 "$run/data/instances/demo/logs/"* 2>/dev/null | head -80 || true
+          pkill -x spacedrive-native || true
