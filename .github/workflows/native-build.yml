@@ -289,6 +289,35 @@ jobs:
           gh release view "$TAG" --json tagName,isPrerelease,name,assets \
             --jq '{tag: .tagName, prerelease: .isPrerelease, name: .name, assets: [.assets[] | {name, size}]}'
 
+      # The published build, installed and opened the way a tester does it.
+      - name: Install with sdn and open the demo library
+        timeout-minutes: 20
+        run: |
+          set -uo pipefail
+          if [ -n "${{ github.event.pull_request.number }}" ]; then
+            scripts/sdn pr "${{ github.event.pull_request.number }}"
+          else
+            scripts/sdn
+          fi
+          scripts/sdn --version
+          codesign -dv --verbose=4 "/Applications/Spacedrive Native.app" 2>&1 | grep -E "^(Identifier|TeamIdentifier|Authority)"
+          spctl -a -vv -t exec "/Applications/Spacedrive Native.app" || true
+          scripts/sdn demo
+          ok=false
+          for _ in $(seq 1 90); do
+            if lsof -nP -iTCP:7391 -sTCP:LISTEN > /dev/null 2>&1; then ok=true; break; fi
+            sleep 1
+          done
+          pgrep -fl "sd-daemon" || true
+          lsof -nP -iTCP:7391 -sTCP:LISTEN || true
+          pkill -x spacedrive-native || true
+          sleep 5
+          pkill -f "Spacedrive Native.app/Contents/MacOS/sd-daemon" || true
+          if [ "$ok" != "true" ]; then
+            echo "::error::The demo library daemon never listened on 7391"
+            exit 1
+          fi
+
       - name: Report
         if: always()
         run: |

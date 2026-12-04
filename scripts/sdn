@@ -2,64 +2,89 @@
 # Install a Spacedrive Native test build from its rolling GitHub prerelease.
 #   sdn           install the latest main build
 #   sdn pr <n>    install the build of pull request <n>
+#   sdn demo      open the installed build on a fresh copy of the demo library
 #   sdn --version show the installed build's commit
 # Needs curl and macOS. No gh and no login: the release assets are public.
 set -eu
 
 repo=spacedriveapp/spacedrive
 app="/Applications/Spacedrive Native.app"
+daemon="$app/Contents/MacOS/sd-daemon"
 team=YB4V2VA9YY
 
 installed() { /usr/libexec/PlistBuddy -c "Print :SDNativeSha" "$app/Contents/Info.plist" 2>/dev/null || echo "not installed"; }
 
-case "${1:-}" in
-	--version) installed; exit 0 ;;
-	"") tag=native-latest ;;
-	pr) tag="native-pr-${2:?usage: sdn pr <number>}" ;;
-	*) echo "usage: sdn [pr <number>] | --version" >&2; exit 2 ;;
-esac
+# The app asks the daemon it started to shut down as it quits. Wait for both
+# to go, and never kill a daemon that is still saving its state.
+quit_app() {
+	osascript -e 'tell application "Spacedrive Native" to quit' >/dev/null 2>&1 || true
+	for _ in $(seq 1 120); do
+		pgrep -x spacedrive-native >/dev/null || pgrep -f "^$daemon " >/dev/null || return 0
+		sleep 0.5
+	done
+	echo "The old daemon is still running; stop it, then run sdn again" >&2
+	exit 1
+}
 
-[ "$(uname -s)" = Darwin ] || { echo "sdn installs a macOS app" >&2; exit 1; }
-base="https://github.com/$repo/releases/download/$tag"
-work=$(mktemp -d)
-trap 'rm -rf "$work"' EXIT
-
-# The asset name carries the commit, which the release page lists, so ask the
-# release for it rather than guess.
-name=$(curl -fsSL "https://api.github.com/repos/$repo/releases/tags/$tag" |
-	sed -n 's/.*"name": *"\(Spacedrive-Native-[0-9a-f]*\.zip\)".*/\1/p' | head -n 1)
-[ -n "$name" ] || { echo "no build found at $tag" >&2; exit 1; }
-
-echo "Downloading $name"
-curl -fL --progress-bar -o "$work/$name" "$base/$name"
-curl -fsSL -o "$work/$name.sha256" "$base/$name.sha256"
-(cd "$work" && shasum -a 256 -c "$name.sha256")
-
-ditto -x -k "$work/$name" "$work"
-new="$work/Spacedrive Native.app"
 # Exact identifier, Spacedrive's Team ID and a Developer ID chain, not display output.
 verify() {
 	codesign --verify --deep --strict "-R=identifier \"$2\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\"" "$1" ||
 		{ echo "$1 is not signed as Spacedrive; not installing" >&2; exit 1; }
 }
-verify "$new" com.spacedrive.native
-verify "$new/Contents/MacOS/sd-daemon" com.spacedrive.sd-daemon
 
-osascript -e 'tell application "Spacedrive Native" to quit' >/dev/null 2>&1 || true
-pkill -x spacedrive-native 2>/dev/null || true
-# The app asks the daemon it started to shut down as it quits. Wait for both
-# to go, and never kill a daemon that is still saving its state.
-daemon="$app/Contents/MacOS/sd-daemon"
-for _ in $(seq 1 120); do
-	pgrep -x spacedrive-native >/dev/null || pgrep -f "^$daemon " >/dev/null || break
-	sleep 0.5
-done
-if pgrep -f "^$daemon " >/dev/null; then
-	echo "The old daemon is still running; stop it, then run sdn again" >&2
-	exit 1
-fi
-rm -rf "$app"
-mv "$new" "$app"
-xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
-echo "Installed $(installed)"
-open "$app"
+install() {
+	base="https://github.com/$repo/releases/download/$1"
+	name=$(curl -fsSL "https://api.github.com/repos/$repo/releases/tags/$1" |
+		sed -n 's/.*"name": *"\(Spacedrive-Native-[0-9a-f]*\.zip\)".*/\1/p' | head -n 1)
+	[ -n "$name" ] || { echo "no build found at $1" >&2; exit 1; }
+	echo "Downloading $name"
+	curl -fL --progress-bar -o "$work/$name" "$base/$name"
+	curl -fsSL -o "$work/$name.sha256" "$base/$name.sha256"
+	(cd "$work" && shasum -a 256 -c "$name.sha256")
+	ditto -x -k "$work/$name" "$work"
+	new="$work/Spacedrive Native.app"
+	verify "$new" com.spacedrive.native
+	verify "$new/Contents/MacOS/sd-daemon" com.spacedrive.sd-daemon
+	quit_app
+	rm -rf "$app"
+	mv "$new" "$app"
+	xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
+	echo "Installed $(installed)"
+}
+
+# Each run opens a copy, so the daemon never writes to the download.
+demo() {
+	cache="$HOME/Library/Caches/spacedrive-demo-library"
+	base="https://github.com/$repo/releases/download/demo-library"
+	mkdir -p "$cache"
+	curl -fsSL -o "$work/demo.sha256" "$base/demo-library.tar.zst.sha256"
+	if [ "$(cut -d' ' -f1 "$work/demo.sha256")" != "$(cat "$cache/downloaded.sha256" 2>/dev/null)" ]; then
+		echo "Downloading the demo library"
+		curl -fL --progress-bar -o "$work/demo-library.tar.zst" "$base/demo-library.tar.zst"
+		(cd "$work" && printf '%s  demo-library.tar.zst\n' "$(cut -d' ' -f1 demo.sha256)" | shasum -a 256 -c)
+		rm -rf "$cache/download" && mkdir "$cache/download"
+		tar -xf "$work/demo-library.tar.zst" -C "$cache/download"
+		cut -d' ' -f1 "$work/demo.sha256" > "$cache/downloaded.sha256"
+	fi
+	quit_app
+	[ -d "$app" ] || { echo "Install a build first: sdn" >&2; exit 1; }
+	[ ! -d "$cache/run" ] || { chmod -R u+w "$cache/run"; rm -rf "$cache/run"; }
+	cp -cR "$cache/download/demo-library" "$cache/run" 2>/dev/null || cp -R "$cache/download/demo-library" "$cache/run"
+	python3 "$cache/run/repoint.py" --data-dir "$cache/run/data" --corpus "$cache/run/corpus"
+	chmod -R a-w "$cache/run/corpus"
+	echo "Opening the demo library"
+	SD_NATIVE_DATA_DIR="$cache/run/data" SD_NATIVE_INSTANCE=demo nohup "$app/Contents/MacOS/spacedrive-native" >/dev/null 2>&1 &
+}
+
+case "${1:-}" in
+	--version) installed; exit 0 ;;
+	"") tag=native-latest ;;
+	pr) tag="native-pr-${2:?usage: sdn pr <number>}" ;;
+	demo) tag= ;;
+	*) echo "usage: sdn [pr <number> | demo] | --version" >&2; exit 2 ;;
+esac
+
+[ "$(uname -s)" = Darwin ] || { echo "sdn installs a macOS app" >&2; exit 1; }
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+if [ -n "$tag" ]; then install "$tag"; open "$app"; else demo; fi
