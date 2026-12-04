@@ -346,6 +346,9 @@ jobs:
           done
           echo "Photos lists $n entries"
           [ "$n" -gt 0 ]
+          # A thumbnail comes only from the snapshot's cache, never from a fresh walk.
+          photo=$(find "$run/corpus/Photos" -type f -iname '*.jpg' | sort | sed -n 1p)
+          sdj file sidecars "$photo" | jq -e '[.sidecars[].kind] | index("thumb") != null'
           pkill -x spacedrive-native || true
           sleep 3
           pkill -f "Spacedrive Native.app/Contents/MacOS/sd-daemon" || true
