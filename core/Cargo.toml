@@ -111,7 +111,6 @@ specta = { git = "https://github.com/jamiepine/specta", branch = "main", feature
 	"uuid"
 ] }
 specta-serde = { git = "https://github.com/jamiepine/specta", branch = "main" }
-specta-swift = { git = "https://github.com/jamiepine/specta", branch = "main" }
 specta-typescript = { git = "https://github.com/jamiepine/specta", branch = "main" }
 strum = { version = "0.26", features = ["derive"] }
 toml = "0.8"
