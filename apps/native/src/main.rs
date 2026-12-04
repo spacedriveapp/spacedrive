@@ -24,6 +24,7 @@
 
 #[allow(dead_code)]
 mod assets;
+mod bundle;
 mod data;
 mod grid;
 mod quick_look;
@@ -110,9 +111,15 @@ fn bind_keys(cx: &mut App) {
 }
 
 fn main() {
+	tracing_subscriber::fmt()
+		.with_writer(std::io::stderr)
+		.init();
 	let (cells, bench) = grid::config_from_env();
+	let target = bundle::Target::resolve();
+	let started_daemon = target.ensure_daemon();
 	let data = data::spawn(
-		std::env::var("SD_NATIVE_INSTANCE").ok(),
+		target.instance,
+		target.base_dir,
 		data::focus_group_from_env(),
 	);
 
@@ -120,6 +127,14 @@ fn main() {
 		gpui_component::init(cx);
 		Theme::init(cx);
 		bind_keys(cx);
+
+		if let Some(daemon) = started_daemon {
+			cx.on_app_quit(move |_| {
+				daemon.shut_down();
+				async {}
+			})
+			.detach();
+		}
 
 		// The window is the whole app. Closing it quits, so the next launch
 		// from the Apps menu opens a window instead of finding a process
