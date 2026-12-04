@@ -54,6 +54,7 @@ const DECISION_SCHEMA: [&str; 2] = [
     answers TEXT NOT NULL,
     skipped TEXT,
     decided_at INTEGER NOT NULL,
+    refresh_mark INTEGER NOT NULL,
     UNIQUE (record_uuid, schema)
 )",
 	"CREATE INDEX IF NOT EXISTS decision_schema ON decision (schema)",
@@ -120,6 +121,10 @@ pub struct DecisionRow {
 	pub skipped: Option<String>,
 	/// Unix milliseconds.
 	pub decided_at: i64,
+	/// What a forced pass compares against its cutoff: `decided_at`, or
+	/// the cutoff of the forced pass that wrote the row when that is later.
+	/// Kept apart from `decided_at` so the decision time stays true.
+	pub refresh_mark: i64,
 }
 
 /// A stored decision and whether the file has changed since.
@@ -195,7 +200,7 @@ fn outdated(scope: &DecisionScope<'_>, file: (&str, &str, &str), args: &mut Vec<
 	args.push(Arg::Text(scope.model.to_string()));
 	args.push(Arg::Int(scope.asked_before));
 	format!(
-		"{} OR d.schema_version IS NOT ? OR d.model IS NOT ? OR d.decided_at < ?",
+		"{} OR d.schema_version IS NOT ? OR d.model IS NOT ? OR d.refresh_mark < ?",
 		bytes_changed(file.0, file.1, file.2)
 	)
 }
@@ -428,14 +433,14 @@ impl DecisionIndex {
 		for row in rows {
 			sqlx::query(
 				"INSERT INTO decision (record_uuid, schema, schema_version, model, size, mtime, \
-				 extension, group_path, group_size, answers, skipped, decided_at) \
-				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
+				 extension, group_path, group_size, answers, skipped, decided_at, refresh_mark) \
+				 VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?) \
 				 ON CONFLICT (record_uuid, schema) DO UPDATE SET \
 				 schema_version = excluded.schema_version, model = excluded.model, \
 				 size = excluded.size, mtime = excluded.mtime, extension = excluded.extension, \
 				 group_path = excluded.group_path, group_size = excluded.group_size, \
 				 answers = excluded.answers, skipped = excluded.skipped, \
-				 decided_at = excluded.decided_at",
+				 decided_at = excluded.decided_at, refresh_mark = excluded.refresh_mark",
 			)
 			.bind(row.record_uuid)
 			.bind(&row.schema)
@@ -449,6 +454,7 @@ impl DecisionIndex {
 			.bind(&row.answers)
 			.bind(&row.skipped)
 			.bind(row.decided_at)
+			.bind(row.refresh_mark)
 			.execute(&mut *tx)
 			.await?;
 		}
@@ -462,7 +468,7 @@ impl DecisionIndex {
 	pub async fn for_record(&self, record_uuid: Uuid) -> Result<Vec<StoredDecision>> {
 		let rows = sqlx::query(&format!(
 			"SELECT d.record_uuid, d.schema, d.schema_version, d.model, d.size, d.mtime, \
-			 d.extension, d.group_path, d.group_size, d.answers, d.skipped, d.decided_at, \
+			 d.extension, d.group_path, d.group_size, d.answers, d.skipped, d.decided_at, d.refresh_mark, \
 			 (f.record_uuid IS NULL OR {}) \
 			 FROM decision d LEFT JOIN src.facet_file f ON f.record_uuid = d.record_uuid \
 			 WHERE d.record_uuid = ? ORDER BY d.schema",
@@ -493,8 +499,9 @@ impl DecisionIndex {
 					answers: row.get(9),
 					skipped: row.get(10),
 					decided_at: row.get(11),
+					refresh_mark: row.get(12),
 				},
-				stale: row.get(12),
+				stale: row.get(13),
 			};
 			if let (false, Some(group)) = (decision.stale, &decision.row.group) {
 				decision.stale = self
@@ -537,7 +544,7 @@ impl DecisionIndex {
 	/// after the clock moved backward.
 	pub async fn force_cutoff(&self, schema: &str) -> Result<i64> {
 		let latest: Option<i64> =
-			sqlx::query_scalar("SELECT MAX(decided_at) FROM decision WHERE schema = ?")
+			sqlx::query_scalar("SELECT MAX(refresh_mark) FROM decision WHERE schema = ?")
 				.bind(schema)
 				.fetch_one(&self.pool)
 				.await?;

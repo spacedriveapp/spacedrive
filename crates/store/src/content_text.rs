@@ -519,24 +519,6 @@ impl ContentTextIndex {
 			.collect())
 	}
 
-	/// Whether a pass under `filter` still has to read the file, so its
-	/// text is on the way.
-	pub async fn will_read(&self, filter: &TextFilter, record_uuid: Uuid) -> Result<bool> {
-		if filter.is_empty() {
-			return Ok(false);
-		}
-		let mut binds = Vec::new();
-		let sql = format!(
-			"SELECT 1 {} AND r.uuid = ? LIMIT 1",
-			pending_clause(filter, &mut binds)
-		);
-		Ok(bind_all(sqlx::query(&sql), binds)
-			.bind(record_uuid)
-			.fetch_optional(&self.pool)
-			.await?
-			.is_some())
-	}
-
 	/// How many files [`Self::pending`] would hand out from the start.
 	pub async fn pending_count(&self, filter: &TextFilter) -> Result<u64> {
 		self.pending_count_under(filter, "").await
@@ -912,6 +894,7 @@ impl ContentTextIndex {
 			query = match bind {
 				Bind::Text(text) => query.bind(text),
 				Bind::Int(value) => query.bind(value),
+				Bind::Uuid(uuid) => query.bind(uuid),
 			};
 		}
 		let rows = query
@@ -1073,31 +1056,48 @@ impl ContentTextIndex {
 	}
 
 	/// The first `max_chars` characters of the text extracted from a file
-	/// with the given size and mtime.
+	/// with the given size and mtime, or whether a pass under `pass` is yet
+	/// to read it.
 	///
-	/// A row stamped with other bytes is [`TextExcerpt::NotRead`], the same
-	/// as no row, so a caller never mistakes the old file's text for the
-	/// new one's while the text pass catches up.
+	/// A row stamped with other bytes counts as no row, so a caller never
+	/// mistakes the old file's text for the new one's while the text pass
+	/// catches up. One statement answers both, so text the pass commits in
+	/// between cannot read as a file it never reads.
 	pub async fn text_of(
 		&self,
 		record_uuid: Uuid,
 		size: Option<i64>,
 		mtime: Option<i64>,
 		max_chars: usize,
+		pass: Option<&TextFilter>,
 	) -> Result<TextExcerpt> {
-		let row = sqlx::query(
-			"SELECT d.size, d.mtime, d.skipped, substr(t.body, 1, ?) FROM text_doc d \
-			 LEFT JOIN text_fts t ON t.rowid = d.id WHERE d.record_uuid = ?",
-		)
-		.bind(max_chars.min(i64::MAX as usize) as i64)
-		.bind(record_uuid)
-		.fetch_optional(&self.pool)
-		.await?;
-		let Some(row) = row else {
-			return Ok(TextExcerpt::NotRead);
+		let mut binds = vec![Bind::Int(max_chars.min(i64::MAX as usize) as i64)];
+		let pending = match pass.filter(|filter| !filter.is_empty()) {
+			Some(filter) => {
+				let clause = pending_clause(filter, &mut binds);
+				binds.push(Bind::Uuid(record_uuid));
+				format!("EXISTS (SELECT 1 {clause} AND r.uuid = ?)")
+			}
+			None => "0".to_string(),
 		};
-		if row.get::<Option<i64>, _>(0) != size || row.get::<Option<i64>, _>(1) != mtime {
-			return Ok(TextExcerpt::NotRead);
+		let sql = format!(
+			"SELECT d.size, d.mtime, d.skipped, substr(t.body, 1, ?), d.id IS NOT NULL, {pending} \
+			 FROM (SELECT 1) LEFT JOIN text_doc d ON d.record_uuid = ? \
+			 LEFT JOIN text_fts t ON t.rowid = d.id"
+		);
+		let row = bind_all(sqlx::query(&sql), binds)
+			.bind(record_uuid)
+			.fetch_one(&self.pool)
+			.await?;
+		let current = row.get::<bool, _>(4)
+			&& row.get::<Option<i64>, _>(0) == size
+			&& row.get::<Option<i64>, _>(1) == mtime;
+		if !current {
+			return Ok(if row.get::<bool, _>(5) {
+				TextExcerpt::Pending
+			} else {
+				TextExcerpt::NotRead
+			});
 		}
 		let skipped: Option<String> = row.get(2);
 		let body: Option<String> = row.get(3);
@@ -1221,7 +1221,10 @@ pub enum TextExcerpt {
 	Text(String),
 	/// The pass read these bytes and found no text to index.
 	NoText,
-	/// The pass has not read these bytes, or never reads this file.
+	/// The pass is yet to read these bytes.
+	Pending,
+	/// The pass has not read these bytes and never will, such as a file
+	/// outside the deep scope.
 	NotRead,
 }
 
@@ -1229,6 +1232,7 @@ pub enum TextExcerpt {
 enum Bind {
 	Text(String),
 	Int(i64),
+	Uuid(Uuid),
 }
 
 async fn delete_description(
@@ -1316,6 +1320,7 @@ fn bind_all<'q>(
 		query = match bind {
 			Bind::Text(text) => query.bind(text),
 			Bind::Int(value) => query.bind(value),
+			Bind::Uuid(uuid) => query.bind(uuid),
 		};
 	}
 	query

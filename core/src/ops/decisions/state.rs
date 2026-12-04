@@ -71,6 +71,7 @@ pub async fn file_state(
 							file.size,
 							file.mtime,
 							TEXT_EXCERPT_CHARS * 4,
+							source.pass.as_ref(),
 						)
 						.await?
 				}
@@ -80,15 +81,8 @@ pub async fn file_state(
 				TextExcerpt::Text(body) => {
 					Some(excerpt(&body, TEXT_EXCERPT_CHARS)).filter(|excerpt| !excerpt.is_empty())
 				}
-				TextExcerpt::NotRead => match text
-					.and_then(|source| Some((source.index, source.pass.as_ref()?)))
-				{
-					Some((index, filter)) if index.will_read(filter, file.record_uuid).await? => {
-						return Ok(FileState::Waiting)
-					}
-					_ => None,
-				},
-				TextExcerpt::NoText => None,
+				TextExcerpt::Pending => return Ok(FileState::Waiting),
+				TextExcerpt::NoText | TextExcerpt::NotRead => None,
 			};
 			// A scanned PDF has no text; its name still says a lot about it.
 			state["text_excerpt"] = excerpt.map(Value::String).unwrap_or(Value::Null);

@@ -33,8 +33,9 @@ pub struct Decider<'a> {
 	pub backend: &'a dyn DecisionBackend,
 	/// `backend.model()`, kept so every row of a run names the same model.
 	pub model: String,
-	/// The earliest `decided_at` a row may carry, the forced run's cutoff, so
-	/// a row it writes never counts as pending again however the clock moves.
+	/// The forced run's cutoff, the least `refresh_mark` a row it writes
+	/// carries, so the row never counts as pending again however the clock
+	/// moves.
 	pub not_before: i64,
 }
 
@@ -130,6 +131,7 @@ impl<'a> Decider<'a> {
 		skipped: Option<String>,
 		group: Option<GroupStamp>,
 	) -> anyhow::Result<DecisionRow> {
+		let now = chrono::Utc::now().timestamp_millis();
 		Ok(DecisionRow {
 			record_uuid: file.record_uuid,
 			schema: self.schema.id.clone(),
@@ -141,7 +143,8 @@ impl<'a> Decider<'a> {
 			group,
 			answers: serde_json::to_string(answers)?,
 			skipped,
-			decided_at: chrono::Utc::now().timestamp_millis().max(self.not_before),
+			decided_at: now,
+			refresh_mark: now.max(self.not_before),
 		})
 	}
 }

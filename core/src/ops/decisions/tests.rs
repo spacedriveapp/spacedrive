@@ -339,7 +339,7 @@ async fn documents_are_decided_once_and_again_after_they_change() {
 	// A row from a clock that ran ahead is still covered by the cutoff, and a
 	// row the forced pass writes is past it.
 	let mut ahead = index.for_record(uuids[1]).await.unwrap()[0].row.clone();
-	ahead.decided_at = i64::MAX / 2;
+	ahead.refresh_mark = i64::MAX / 2;
 	index.write(&[ahead]).await.unwrap();
 	let cutoff = index.force_cutoff(&schema.id).await.unwrap();
 	assert!(cutoff > i64::MAX / 2);
@@ -357,6 +357,12 @@ async fn documents_are_decided_once_and_again_after_they_change() {
 	};
 	index.write(&rows).await.unwrap();
 	assert_eq!(index.pending_count(&forced).await.unwrap(), 1);
+	let rewritten = &index.for_record(uuids[1]).await.unwrap()[0].row;
+	assert!(rewritten.refresh_mark >= cutoff);
+	assert!(
+		rewritten.decided_at < i64::MAX / 2,
+		"the decision time stays true"
+	);
 	assert_eq!(index.for_record(uuids[1]).await.unwrap().len(), 1);
 	assert_eq!(
 		index
