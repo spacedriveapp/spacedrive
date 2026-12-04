@@ -1,6 +1,6 @@
 # Project Status
 
-> Last updated: 2026-11-28
+> Last updated: 2026-12-04
 > Code baseline: `02d68eb`
 > Branch of record: `main` (fast-forwarded from `sources` on 2026-10-05)
 > Purpose: short-term working context across development sessions while
@@ -39,10 +39,15 @@ Physical-drive identity remains separate from product recognition and visuals.
 Demo library snapshot (Capy FAN-16713, December 4). `scripts/demo-corpus`
 builds a home folder from pinned public-domain and CC0 files, and
 `.github/workflows/demo-library.yml` runs a real daemon over it and publishes the
-library and corpus as `demo-library.tar.zst` on the rolling `demo-library`
-prerelease. gpui previews and `sdn demo` read it; the consumer contract is
-`scripts/demo-corpus/README.md`. The core has no relative source root, so a
-consumer re-points the source with `repoint.py` after unpacking.
+library and corpus as `demo-library.tar.zst` and `demo-library.tar.gz` on the
+rolling `demo-library` prerelease. gpui previews and `sdn demo` read it; the
+consumer contract is `scripts/demo-corpus/README.md`. A consumer points the
+copied source at its corpus with `sd sources relocate` (`sources.relocate`,
+Capy SPAC-196, December 4), which replaced `repoint.py`; the preview harness
+still falls back to an archive's `repoint.py` for a nightly daemon without the
+op. Paths a caller hands the daemon take the index's spelling on macOS
+(`/Users/...` becomes `/System/Volumes/Data/Users/...`), so both spellings
+reach the same source.
 
 File queries carry content identity (Capy FAN-15764, December 3). The file
 lookups by path and by id and the directory listing now fill

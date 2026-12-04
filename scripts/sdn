@@ -4,15 +4,16 @@
 #   sdn pr <n>    install the build of pull request <n>
 #   sdn demo      open the installed build on a fresh copy of the demo library
 #   sdn --version show the installed build's commit
-# Needs curl and macOS. No gh and no login: the release assets are public.
+# Needs curl and macOS, nothing else: no gh, no login, no Homebrew, no Python.
+# The release assets are public. SDN_DEMO_BASE overrides where the demo
+# library is downloaded from (a mirror, or a file:// folder).
 set -eu
 
 repo=spacedriveapp/spacedrive
 app="/Applications/Spacedrive Native.app"
 daemon="$app/Contents/MacOS/sd-daemon"
+cli="$app/Contents/MacOS/sd-cli"
 team=YB4V2VA9YY
-# repoint.py comes from this commit of the repo, never from the downloaded archive.
-repoint_ref=aeedd8db15e2d5d378b62989c9aff0c461545414
 
 installed() { /usr/libexec/PlistBuddy -c "Print :SDNativeSha" "$app/Contents/Info.plist" 2>/dev/null || echo "not installed"; }
 
@@ -48,6 +49,7 @@ install() {
 	new="$work/Spacedrive Native.app"
 	verify "$new" com.spacedrive.native
 	verify "$new/Contents/MacOS/sd-daemon" com.spacedrive.sd-daemon
+	verify "$new/Contents/MacOS/sd-cli" com.spacedrive.sd-cli
 	quit_app
 	rm -rf "$app"
 	mv "$new" "$app"
@@ -56,31 +58,42 @@ install() {
 }
 
 # Each run opens a scratch copy, so the daemon never writes to the download.
+# The archive is the .tar.gz, which the bsdtar every Mac ships reads on its
+# own. The copy is pointed at its corpus by the build's own sd-cli.
 demo() {
 	cache="$HOME/Library/Caches/spacedrive-demo-library"
-	base="https://github.com/$repo/releases/download/demo-library"
+	base="${SDN_DEMO_BASE:-https://github.com/$repo/releases/download/demo-library}"
 	run="$cache/run"
 	[ -d "$app" ] || { echo "Install a build first: sdn" >&2; exit 1; }
+	[ -x "$cli" ] || { echo "This build has no sd-cli; install a newer one first: sdn" >&2; exit 1; }
 	mkdir -p "$cache"
 	mkdir "$cache/lock" 2>/dev/null || { echo "Another sdn demo is running; if not, remove $cache/lock" >&2; exit 1; }
 	trap 'rm -rf "$work" "$cache/lock"' EXIT
-	want=$(curl -fsSL "$base/demo-library.tar.zst.sha256" | cut -d' ' -f1)
+	# A release published before the .tar.gz existed has only the .tar.zst,
+	# which needs zstd.
+	archive=demo-library.tar.gz
+	if ! want=$(curl -fsSL "$base/$archive.sha256" 2>/dev/null | cut -d' ' -f1) || [ -z "$want" ]; then
+		command -v zstd >/dev/null || { echo "The demo library has no .tar.gz yet and zstd is not installed" >&2; exit 1; }
+		archive=demo-library.tar.zst
+		want=$(curl -fsSL "$base/$archive.sha256" | cut -d' ' -f1)
+	fi
 	[ "${#want}" = 64 ] && [ -z "$(printf %s "$want" | tr -d 0-9a-f)" ] || { echo "Could not read the demo library checksum" >&2; exit 1; }
 	if [ "$want" != "$(cat "$cache/unpacked.sha256" 2>/dev/null)" ]; then
 		echo "Downloading the demo library"
-		curl -fL --progress-bar -o "$work/demo-library.tar.zst" "$base/demo-library.tar.zst"
-		printf '%s  demo-library.tar.zst\n' "$want" | (cd "$work" && shasum -a 256 -c)
+		curl -fL --progress-bar -o "$work/$archive" "$base/$archive"
+		printf '%s  %s\n' "$want" "$archive" | (cd "$work" && shasum -a 256 -c)
 		rm -rf "$cache/download" && mkdir "$cache/download"
-		if command -v zstd >/dev/null; then zstd -dc "$work/demo-library.tar.zst" | tar -xf - -C "$cache/download"
-		else tar -xf "$work/demo-library.tar.zst" -C "$cache/download"; fi
+		case "$archive" in
+			*.gz) tar -xzf "$work/$archive" -C "$cache/download" ;;
+			*) zstd -dc "$work/$archive" | tar -xf - -C "$cache/download" ;;
+		esac
 		echo "$want" > "$cache/unpacked.sha256"
 	fi
-	curl -fsSL -o "$work/repoint.py" "https://raw.githubusercontent.com/$repo/$repoint_ref/scripts/demo-corpus/repoint.py"
 	quit_app
 	[ ! -d "$run" ] || { chmod -R u+w "$run"; rm -rf "$run"; }
 	cp -cpR "$cache/download/demo-library" "$run" 2>/dev/null || cp -pR "$cache/download/demo-library" "$run"
-	python3 -I "$work/repoint.py" --data-dir "$run/data" --instance demo --corpus "$run/corpus"
 	chmod -R a-w "$run/corpus"
+	relocate "$run"
 	SD_NATIVE_DATA_DIR="$run/data" SD_NATIVE_INSTANCE=demo nohup "$app/Contents/MacOS/spacedrive-native" >/dev/null 2>&1 &
 	# The RPC port comes from the instance name and varies by build, so read it from the process. Its other listener is an ephemeral port, always higher.
 	for _ in $(seq 1 60); do
@@ -91,6 +104,25 @@ demo() {
 	done
 	[ -n "${port:-}" ] || { echo "The demo daemon never started listening" >&2; exit 1; }
 	echo "Demo library open: daemon on 127.0.0.1:$port, data in $run"
+}
+
+# The library's source still names the volume of the machine that built it.
+# The build's own daemon re-points it at this copy's corpus, then stops, so
+# the app starts the daemon it expects.
+relocate() {
+	data="$1/data"
+	source=$(plutil -extract library.source_name raw -o - "$1/manifest.json" 2>/dev/null || echo "Demo Home")
+	"$cli" --data-dir "$data" --instance demo start --no-default-sources >/dev/null
+	for _ in $(seq 1 60); do "$cli" --data-dir "$data" --instance demo status >/dev/null 2>&1 && break; sleep 1; done
+	"$cli" --data-dir "$data" --instance demo sources relocate "$source" "$1/corpus" ||
+		{ "$cli" --data-dir "$data" --instance demo stop >/dev/null 2>&1 || true; echo "Could not point the demo library at $1/corpus" >&2; exit 1; }
+	"$cli" --data-dir "$data" --instance demo stop >/dev/null
+	for _ in $(seq 1 120); do
+		pgrep -f "$daemon --data-dir $data " >/dev/null || return 0
+		sleep 0.5
+	done
+	echo "The relocating daemon did not stop" >&2
+	exit 1
 }
 
 case "${1:-}" in

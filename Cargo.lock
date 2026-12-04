@@ -12773,6 +12773,7 @@ dependencies = [
  "raw-window-handle",
  "sd-client",
  "sd-native",
+ "serde",
  "tempfile",
  "tokio",
  "uuid",

@@ -79,30 +79,34 @@ frame until `frames` exists to step it.
 ## The library
 
 `--library` takes the published demo library, unpacked. It is a GitHub
-release asset, `demo-library.tar.zst` under the `demo-library` tag, with a
-`.sha256` beside it. Check the hash, then unpack it:
+release asset, `demo-library.tar.gz` (or the smaller `demo-library.tar.zst`)
+under the `demo-library` tag, with a `.sha256` beside it. Check the hash, then
+unpack it:
 
 ```bash
 base=https://github.com/spacedriveapp/spacedrive/releases/download/demo-library
-curl -fLO "$base/demo-library.tar.zst" -O "$base/demo-library.tar.zst.sha256"
-shasum -a 256 -c demo-library.tar.zst.sha256
-zstd -dc demo-library.tar.zst | tar -xf -
+curl -fLO "$base/demo-library.tar.gz" -O "$base/demo-library.tar.gz.sha256"
+shasum -a 256 -c demo-library.tar.gz.sha256
+tar -xzf demo-library.tar.gz
 ```
 
-That gives `demo-library/` with `data/instances/demo` (the daemon's data),
-`corpus/` (the files its one source tracks) and `repoint.py`. For each
-render the harness:
+That gives `demo-library/` with `data/instances/demo` (the daemon's data)
+and `corpus/` (the files its one source tracks). For each render the harness:
 
 1. copies `data/instances/demo` to a temp directory,
-2. runs `python3 -I repoint.py` on the copy, with no daemon running, so the
-   source points at `corpus/` on this machine,
-3. clears every write bit in `corpus/`, which the daemon reads in place,
-4. starts `sd-daemon --data-dir <temp> --instance demo --no-default-sources`
-   and waits until it has opened the library.
+2. clears every write bit in `corpus/`, which the daemon reads in place,
+3. starts `sd-daemon --data-dir <temp> --instance demo --no-default-sources`
+   and waits until it has opened the library,
+4. runs `sources.relocate` on the copy, so the source points at `corpus/` on
+   this machine.
+
+A daemon older than `sources.relocate` answers that it has no such method.
+The harness then stops it, runs the archive's `repoint.py` with
+`python3 -I` when the archive ships one, and starts it again.
 
 The download itself is never opened by a daemon and never written, apart
-from `corpus/` losing its write bits. A daemon data directory without
-`repoint.py` beside it is copied and opened as is. A data directory holding
+from `corpus/` losing its write bits. A daemon data directory with no
+`corpus/` beside it is copied and opened as is. A data directory holding
 a symlink is refused, since the daemon could follow it out of the copy. The
 copy lives in an owner-only temp directory that is removed when the run
 ends.

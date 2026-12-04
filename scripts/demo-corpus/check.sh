@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
 # Prove a demo-library tarball works when unpacked somewhere else.
 #
-#   check.sh <demo-library.tar.zst> <work-dir> <bin-dir>
+#   check.sh <demo-library.tar.gz|.tar.zst> <work-dir> <bin-dir>
 #
-# Unpacks into <work-dir>/unpacked, re-points the source at the new corpus
-# folder, starts a daemon on a copy of the data, and compares what the daemon
-# lists with the counts recorded in manifest.json.
+# Unpacks into <work-dir>/unpacked, starts a daemon on the data, points the
+# source at the new corpus folder with `sources relocate`, and compares what
+# the daemon lists with the counts recorded in manifest.json.
 set -euo pipefail
 
 TARBALL=$(realpath "${1:?tarball}")
@@ -19,7 +19,10 @@ fail() { echo "::error::check failed: $*" >&2; exit 1; }
 
 rm -rf "$WORK/unpacked"
 mkdir -p "$WORK/unpacked"
-zstd -dc "$TARBALL" | tar -xf - -C "$WORK/unpacked"
+case "$TARBALL" in
+  *.tar.gz) tar -xzf "$TARBALL" -C "$WORK/unpacked" ;;
+  *) zstd -dc "$TARBALL" | tar -xf - -C "$WORK/unpacked" ;;
+esac
 LIB="$WORK/unpacked/demo-library"
 DATA="$LIB/data"
 CORPUS="$LIB/corpus"
@@ -29,13 +32,16 @@ INSTANCE=$(jq -r .layout.instance "$M")
 sd() { "$SD_CLI" --data-dir "$DATA" --instance "$INSTANCE" "$@"; }
 sdj() { sd --format json "$@"; }
 
-python3 -I "$LIB/repoint.py" --data-dir "$DATA" --instance "$INSTANCE" --corpus "$CORPUS"
+[ ! -e "$LIB/repoint.py" ] || fail "the archive still ships repoint.py; sources relocate replaced it"
 chmod -R a-w "$CORPUS"
 trap 'chmod -R u+w "$CORPUS" 2>/dev/null || true; sd stop >/dev/null 2>&1 || true' EXIT
 
 sd start --no-default-sources
 for _ in $(seq 60); do sdj status >/dev/null 2>&1 && break; sleep 1; done
 sdj status | jq -e '.library_count == 1' >/dev/null || fail "expected one library"
+
+# The source still names the build machine's volume until it is relocated.
+sdj sources relocate "$(jq -r .library.source_name "$M")" "$CORPUS" | jq -c '{id, previous_root, root}'
 
 want_items=$(jq .library.item_count "$M")
 want_files=$(jq .library.total_files "$M")

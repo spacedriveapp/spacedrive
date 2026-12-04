@@ -126,12 +126,16 @@ pub(crate) async fn resolve_local_scope(
 		.await
 		.ok_or(QueryError::LibraryNotFound(library_id))?;
 
-	let canonical = tokio::fs::canonicalize(&requested)
-		.await
-		.map_err(|source| QueryError::Io {
-			path: requested.display().to_string(),
-			source,
-		})?;
+	// Canonicalizing can land on a firmlink (`/tmp` resolves to `/private`),
+	// so the result takes the index's spelling too.
+	let canonical = crate::volume::spelling::index_spelling_owned(
+		tokio::fs::canonicalize(&requested)
+			.await
+			.map_err(|source| QueryError::Io {
+				path: requested.display().to_string(),
+				source,
+			})?,
+	);
 
 	let index = context.volume_index();
 	let not_tracked = || {
@@ -148,9 +152,11 @@ pub(crate) async fn resolve_local_scope(
 		.await
 		.map_err(|_| not_tracked())?;
 	let registered_root = index.source_root(source_id).ok_or_else(not_tracked)?;
-	let root = tokio::fs::canonicalize(&registered_root)
-		.await
-		.unwrap_or_else(|_| registered_root.clone());
+	let root = crate::volume::spelling::index_spelling_owned(
+		tokio::fs::canonicalize(&registered_root)
+			.await
+			.unwrap_or_else(|_| registered_root.clone()),
+	);
 	let Ok(relative) = canonical.strip_prefix(&root).map(Path::to_path_buf) else {
 		return Err(QueryError::InvalidInput(format!(
 			"{} resolves outside its source",

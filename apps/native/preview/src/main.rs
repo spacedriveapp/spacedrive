@@ -390,6 +390,7 @@ fn render(args: RenderArgs) -> anyhow::Result<()> {
 async fn prepare(daemon: &mut daemon::Daemon, shots: &[Shot]) -> anyhow::Result<Target> {
 	let client = CoreClient::new(daemon.socket_addr.clone(), &daemon.data_dir);
 	daemon.wait_ready(&client).await?;
+	daemon.relocate(&client).await?;
 
 	let status: wire::CoreStatus = wire::query(&client, &wire::CoreStatusQuery, None).await?;
 	let (library_id, root) = find_source(&client).await?;

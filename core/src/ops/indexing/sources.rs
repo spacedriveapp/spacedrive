@@ -25,10 +25,12 @@
 //! on media Spacedrive does not track, keep an absolute root and match on it.
 
 use chrono::{DateTime, Utc};
+use std::borrow::Cow;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::infra::db::entities::source;
+use crate::volume::spelling::index_spelling;
 
 /// A source's capture policy: what its walk and its watcher record.
 ///
@@ -221,8 +223,17 @@ impl SourceRecord {
 	/// A row whose volume is absent resolves to its relative root on its own,
 	/// which is the drive-in-a-drawer case: the record stands, its snapshot
 	/// still restores, and nothing on disk answers.
+	///
+	/// An unanchored root is read in the index's spelling, so a row written
+	/// as `/Users/me` before the spelling was settled still matches the paths
+	/// callers hand in. The row takes that spelling the next time it is saved.
 	pub fn from_row(row: source::Model, mount_point: Option<&Path>) -> Self {
-		let relative_root = row.root.unwrap_or_default();
+		let mut relative_root = row.root.unwrap_or_default();
+		if row.volume_uuid.is_none() {
+			if let Cow::Owned(spelled) = index_spelling(Path::new(&relative_root)) {
+				relative_root = spelled.to_string_lossy().into_owned();
+			}
+		}
 		let root = match (row.volume_uuid, mount_point) {
 			(Some(_), Some(mount)) => join_relative(mount, &relative_root),
 			_ => PathBuf::from(&relative_root),
@@ -375,6 +386,7 @@ impl SourceRegistry {
 		adopt: Option<Uuid>,
 	) -> (SourceRecord, bool) {
 		let now = Utc::now();
+		let root = &*index_spelling(root);
 		let (key, anchor) = Self::key_for(root, volume);
 
 		let existing = self.sources.iter_mut().find(|source| {
@@ -457,6 +469,7 @@ impl SourceRegistry {
 	/// Two records can share a root when a volume is replaced by another at the
 	/// same mount point, so the most recently seen of those wins.
 	pub fn resolve(&self, path: &Path) -> Option<&SourceRecord> {
+		let path = index_spelling(path);
 		self.sources
 			.iter()
 			.filter(|source| source.is_locatable() && path.starts_with(&source.root))
@@ -486,6 +499,36 @@ impl SourceRegistry {
 				source.clone()
 			})
 			.collect()
+	}
+
+	/// Point a source at a new root, keeping its identity, name, settings and
+	/// counts, and return the changed record to persist.
+	///
+	/// The anchor is recomputed the way a registration computes it, so a root
+	/// under `volume`'s mount point is stored relative to it and anything else
+	/// stands on its absolute path. Refuses with `None` when another source of
+	/// this registry already holds that anchor, since two records with one key
+	/// are one source.
+	pub fn relocate(
+		&mut self,
+		id: Uuid,
+		root: &Path,
+		volume: Option<&VolumeAnchor>,
+	) -> Option<SourceRecord> {
+		let root = &*index_spelling(root);
+		let (key, anchor) = Self::key_for(root, volume);
+		let volume_uuid = anchor.map(|a| a.uuid);
+		if self.sources.iter().any(|source| {
+			source.id != id && source.volume_uuid == volume_uuid && source.relative_root == key
+		}) {
+			return None;
+		}
+		let record = self.sources.iter_mut().find(|source| source.id == id)?;
+		record.root = root.to_path_buf();
+		record.relative_root = key;
+		record.volume_uuid = volume_uuid;
+		record.last_seen_at = Utc::now();
+		Some(record.clone())
 	}
 
 	/// Record what the last snapshot held, so listings can show a size without
@@ -518,6 +561,16 @@ impl SourceRegistry {
 		let record = self.sources.iter_mut().find(|source| source.id == id)?;
 		record.name = name;
 		Some(record.clone())
+	}
+
+	/// Put a record back as it was, for a change that could not be saved.
+	pub fn restore(&mut self, record: SourceRecord) -> Option<()> {
+		let slot = self
+			.sources
+			.iter_mut()
+			.find(|source| source.id == record.id)?;
+		*slot = record;
+		Some(())
 	}
 
 	/// Drop a registration. The caller owns deleting the source's directory.
@@ -806,5 +859,74 @@ mod tests {
 		// absolute path is unavailable, which is exactly what is true.
 		assert_eq!(record.record_count, Some(12));
 		assert_eq!(record.relative_root, "Photos");
+	}
+
+	/// A copied library's source points at a folder on this machine and keeps
+	/// everything else it had: identity, name, settings and counts.
+	#[test]
+	fn a_relocated_source_keeps_its_identity_under_the_new_anchor() {
+		let mut registry = SourceRegistry::default();
+		let builder = VolumeAnchor {
+			uuid: Uuid::from_u128(7),
+			mount_point: PathBuf::from("/"),
+		};
+		let original = registry.register(Path::new("/home/runner/demo/corpus"), Some(&builder));
+		registry.set_name(original.id, "Demo Home".to_string());
+		registry.set_config(
+			original.id,
+			SourceConfig {
+				unfiltered: true,
+				..SourceConfig::default()
+			},
+		);
+
+		let here = anchor("/Volumes/Work");
+		let moved = registry
+			.relocate(
+				original.id,
+				Path::new("/Volumes/Work/demo/corpus"),
+				Some(&here),
+			)
+			.expect("the source is registered");
+		assert_eq!(moved.id, original.id);
+		assert_eq!(moved.name, "Demo Home");
+		assert!(moved.config.unfiltered);
+		assert_eq!(moved.root, Path::new("/Volumes/Work/demo/corpus"));
+		assert_eq!(moved.relative_root, "demo/corpus");
+		assert_eq!(moved.volume_uuid, Some(here.uuid));
+		assert_eq!(
+			registry
+				.resolve(Path::new("/Volumes/Work/demo/corpus/Photos"))
+				.map(|source| source.id),
+			Some(original.id)
+		);
+		assert!(registry
+			.resolve(Path::new("/home/runner/demo/corpus/Photos"))
+			.is_none());
+
+		let unanchored = registry
+			.relocate(original.id, Path::new("/srv/corpus"), None)
+			.expect("the source is registered");
+		assert_eq!(unanchored.relative_root, "/srv/corpus");
+		assert_eq!(unanchored.volume_uuid, None);
+	}
+
+	/// Two records under one anchor would be one source answering twice.
+	#[test]
+	fn relocating_onto_another_sources_root_is_refused() {
+		let mut registry = SourceRegistry::default();
+		let drive = anchor("/Volumes/Work");
+		let a = registry.register(Path::new("/Volumes/Work/a"), Some(&drive));
+		let b = registry.register(Path::new("/Volumes/Work/b"), Some(&drive));
+		assert!(registry
+			.relocate(b.id, Path::new("/Volumes/Work/a"), Some(&drive))
+			.is_none());
+		assert_eq!(
+			registry.by_id(b.id).unwrap().root,
+			Path::new("/Volumes/Work/b")
+		);
+		assert!(registry
+			.relocate(a.id, Path::new("/Volumes/Work/a"), Some(&drive))
+			.is_some());
 	}
 }

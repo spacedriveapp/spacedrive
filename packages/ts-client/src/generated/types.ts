@@ -6256,6 +6256,28 @@ export type RegisterClientOutput = { client: ClientInfo;
  */
 credential: string };
 
+export type RelocateSourceInput = { source_id: string; 
+/**
+ * Where the source's files are now: an absolute path to a directory on
+ * this device.
+ */
+root: string };
+
+export type RelocateSourceOutput = { id: string; 
+/**
+ * The root the source resolved to before, when it resolved to one.
+ */
+previous_root: string | null; 
+/**
+ * The new root, as the index spells it.
+ */
+root: string; 
+/**
+ * The volume the source is now anchored to, when Spacedrive tracks one
+ * under the new root.
+ */
+volume_uuid: string | null };
+
 /**
  * State of a job running on a remote device
  */
@@ -9329,6 +9351,7 @@ export type LibraryAction =
   |  { type: 'sources.create'; input: CreateSourceInput; output: CreateSourceOutput }
   |  { type: 'sources.delete'; input: DeleteSourceInput; output: DeleteSourceOutput }
   |  { type: 'sources.freeze'; input: FreezeSourceInput; output: FreezeSourceOutput }
+  |  { type: 'sources.relocate'; input: RelocateSourceInput; output: RelocateSourceOutput }
   |  { type: 'sources.sync'; input: SyncSourceInput; output: JobReceipt }
   |  { type: 'sources.track'; input: TrackSourceInput; output: TrackSourceOutput }
   |  { type: 'sources.update'; input: UpdateSourceInput; output: UpdateSourceOutput }
@@ -9637,6 +9660,7 @@ export const WIRE_METHODS = {
     'sources.create': 'action:sources.create.input',
     'sources.delete': 'action:sources.delete.input',
     'sources.freeze': 'action:sources.freeze.input',
+    'sources.relocate': 'action:sources.relocate.input',
     'sources.sync': 'action:sources.sync.input',
     'sources.track': 'action:sources.track.input',
     'sources.update': 'action:sources.update.input',
