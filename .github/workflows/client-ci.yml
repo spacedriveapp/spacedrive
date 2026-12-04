@@ -515,6 +515,9 @@ jobs:
       GH_TOKEN: ${{ github.token }}
       PR: ${{ github.event.pull_request.number }}
       HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      # One directory per run attempt, so a rerun never overwrites images a
+      # comment already links to.
+      PUBLISH_KEY: ${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
       CAN_WRITE: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
     steps:
       - uses: actions/checkout@v4
@@ -537,14 +540,14 @@ jobs:
 
       - name: Publish the images
         if: env.CAN_WRITE == 'true' && steps.open.outputs.open == 'true'
-        run: .github/scripts/previews/branch.sh publish "$PR" "$HEAD_SHA" out/stage
+        run: .github/scripts/previews/branch.sh publish "$PR" "$PUBLISH_KEY" out/stage
 
       - name: Write the comment
         run: |
           args=(--report out/report.json --head-sha "$HEAD_SHA" --out comment.md \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
           if [ "$CAN_WRITE" = "true" ] && [ "${{ steps.open.outputs.open }}" = "true" ]; then
-            args+=(--base-url "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/previews/pr-$PR/$HEAD_SHA")
+            args+=(--base-url "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/previews/pr-$PR/$PUBLISH_KEY")
           fi
           if [ "$(python3 -c 'import json;print(json.load(open("out/meta.json"))["baseline"])')" = "False" ]; then
             args+=(--no-baseline)
@@ -559,7 +562,7 @@ jobs:
       # Old images go only after the comment points at the new ones.
       - name: Remove superseded images
         if: env.CAN_WRITE == 'true' && steps.open.outputs.open == 'true'
-        run: .github/scripts/previews/branch.sh trim "$PR" "$HEAD_SHA"
+        run: .github/scripts/previews/branch.sh trim "$PR" "$PUBLISH_KEY"
 
       - name: Say why nothing was published
         if: env.CAN_WRITE != 'true'
