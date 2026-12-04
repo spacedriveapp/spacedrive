@@ -944,16 +944,6 @@ cargo ios
 cargo xtask build-ios
 ```
 
-#### Swift client compilation errors
-
-If you've updated Rust types, regenerate Swift bindings:
-
-```bash
-# The swift-client uses generated types from specta
-# Rebuild the core to regenerate types
-cargo build -p sd-core
-```
-
 ### Test Failures
 
 If tests fail locally:
@@ -1061,7 +1051,6 @@ apps/
 extensions/       # WASM extensions
 packages/
   ts-client/      # Minimal TypeScript client
-  swift-client/   # Shared Swift client
   ui/             # Minimal shared UI
 ```
 
