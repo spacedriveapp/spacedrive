@@ -201,16 +201,6 @@ Operation Registry
 
 Native prototypes embed the core directly as a library via FFI rather than connecting to a daemon. These are located in `apps/ios/` and `apps/macos/` but are private and not documented for public use.
 
-**Swift Client Generation:**
-
-For the prototypes, Swift types can be generated:
-
-```bash
-cargo run --bin generate_swift_types
-```
-
-Output: `packages/swift-client/Sources/SpacedriveClient/`
-
 ### Extension System (WASM)
 
 Extensions run as sandboxed WASM modules that interact with Spacedrive core via host functions. Extensions are distributed as compiled `.wasm` files.
