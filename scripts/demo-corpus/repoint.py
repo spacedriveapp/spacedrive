@@ -51,6 +51,10 @@ def daemon_spelling(path):
     data = "/System/Volumes/Data"
     if path == data or path.startswith(data + "/"):
         return path
+    # Only a folder on the data volume itself; one on another disk keeps
+    # the spelling its own mount gives it.
+    if not os.path.exists(data) or os.stat(path).st_dev != os.stat(data).st_dev:
+        return path
     spelled = data + path
     if os.path.exists(spelled) and os.path.samefile(path, spelled):
         return spelled

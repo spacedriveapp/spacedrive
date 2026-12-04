@@ -275,8 +275,16 @@ fn volume_spelling(path: PathBuf) -> PathBuf {
 			return path;
 		};
 		let spelled = data.join(relative);
-		let same = match (fs::metadata(&path), fs::metadata(&spelled)) {
-			(Ok(a), Ok(b)) => a.dev() == b.dev() && a.ino() == b.ino(),
+		// Only a folder on the data volume itself; one on another disk keeps
+		// the spelling its own mount gives it.
+		let same = match (
+			fs::metadata(&path),
+			fs::metadata(&spelled),
+			fs::metadata(data),
+		) {
+			(Ok(a), Ok(b), Ok(volume)) => {
+				a.dev() == volume.dev() && a.dev() == b.dev() && a.ino() == b.ino()
+			}
 			_ => false,
 		};
 		if same {
