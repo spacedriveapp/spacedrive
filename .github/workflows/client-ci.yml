@@ -416,7 +416,7 @@ jobs:
         run: |
           args=(--report report.json --head-sha "$HEAD_SHA" --out comment.md \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
-          if [ "$CAN_WRITE" = "true" ]; then
+          if [ "$CAN_WRITE" = "true" ] && [ "${{ steps.open.outputs.open }}" = "true" ]; then
             args+=(--base-url "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/previews/pr-$PR/$HEAD_SHA")
           fi
           if [ "$(python3 -c 'import json;print(json.load(open("out/meta.json"))["baseline"])')" = "False" ]; then

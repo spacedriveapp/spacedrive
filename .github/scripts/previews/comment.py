@@ -33,7 +33,7 @@ def build(report, base_url, head_sha, baseline, run_url, stub=False):
     if base_url is None:
         lines += [
             "",
-            "Images are not embedded because this pull request comes from a fork, whose token cannot publish them. "
+            "Images are not embedded because they were not published: a fork or bot token cannot write, or the pull request is closed. "
             f"Download the `previews` artifact from [the run]({run_url}).",
         ]
         for title, items in (("Changed", changed), ("New", new), ("Removed", removed)):
