@@ -38,7 +38,10 @@ for (const folder of canonicalFolders) {
 		if (current && wanted.equals(current)) continue;
 		if (!existing.has(name)) {
 			const old = [...existing].find((other) => other.toLowerCase() === name.toLowerCase());
-			if (old) await fs.rm(join(target, old), { force: true });
+			if (old) {
+				await fs.rm(join(target, old), { force: true });
+				existing.delete(old);
+			}
 		}
 		const temporary = join(staging, `${folder}-${name}.${process.pid}`);
 		await fs.writeFile(temporary, wanted);
