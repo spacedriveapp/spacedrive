@@ -493,3 +493,8 @@ docs/local/
 
 # Claude Code session state
 .claude/scheduled_tasks.lock
+
+# Copies of the canonical assets/ files, made by packages/assets/scripts/sync.mjs
+/packages/assets/icons/
+/packages/assets/images/
+/packages/assets/.sync/

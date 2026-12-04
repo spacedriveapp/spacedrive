@@ -5,6 +5,8 @@
 	"type": "module",
 	"scripts": {
 		"dev": "vite",
+		"predev": "node ../../packages/assets/scripts/sync.mjs",
+		"prebuild": "node ../../packages/assets/scripts/sync.mjs",
 		"build": "vite build",
 		"preview": "vite preview"
 	},

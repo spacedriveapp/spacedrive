@@ -8,9 +8,9 @@
 	"sideEffects": false,
 	"types": "./types.d.ts",
 	"exports": {
-		"./icons": "./icons/index.ts",
+		"./icons": "./src/icons/index.ts",
 		"./icons/*": "./icons/*",
-		"./images": "./images/index.ts",
+		"./images": "./src/images/index.ts",
 		"./images/*": "./images/*",
 		"./svgs/*": "./svgs/*",
 		"./sounds": "./sounds/index.ts",
@@ -22,6 +22,7 @@
 	"files": [
 		"icons",
 		"images",
+		"src",
 		"lottie",
 		"sounds",
 		"svgs",
@@ -30,7 +31,9 @@
 		"types.d.ts"
 	],
 	"scripts": {
-		"gen": "node ./scripts/generate.mjs"
+		"sync": "node ./scripts/sync.mjs",
+		"gen": "node ./scripts/sync.mjs && node ./scripts/generate.mjs",
+		"prepack": "node ./scripts/sync.mjs"
 	},
 	"dependencies": {
 		"react": "^19.0.0"

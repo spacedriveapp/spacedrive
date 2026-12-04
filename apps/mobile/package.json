@@ -4,6 +4,9 @@
 	"private": true,
 	"main": "expo-router/entry",
 	"scripts": {
+		"prestart": "node ../../packages/assets/scripts/sync.mjs",
+		"preios": "node ../../packages/assets/scripts/sync.mjs",
+		"preandroid": "node ../../packages/assets/scripts/sync.mjs",
 		"start": "bunx expo start",
 		"android": "bunx expo run:android",
 		"ios": "bunx expo run:ios",
