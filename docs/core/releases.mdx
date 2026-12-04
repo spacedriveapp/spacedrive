@@ -205,6 +205,9 @@ Nightly builds are not a release:
   attribute and Gatekeeper refuses it until you remove that attribute. The
   Windows binaries have no Authenticode signature, so SmartScreen warns the
   first time you run one you downloaded in a browser.
+- The Windows binaries link the Visual C++ runtime statically, so they start
+  on a Windows install that has no redistributable. The nightly workflow fails
+  if either exe imports `VCRUNTIME140.dll` or another runtime DLL again.
 - They can break, lose data, or change schemas without migrations. Keep
   backups of any library you point a nightly build at.
 - They carry sd-core's default features only: no bundled FFmpeg, libheif, or
