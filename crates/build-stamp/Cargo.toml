@@ -2,8 +2,8 @@
 name = "sd-build-stamp"
 version = "0.1.0"
 edition = "2021"
-description = "Build-script helper that stamps a binary with the commit and time it was built"
+description = "The commit and time of the current build, for binaries to hand to the core"
 
-[dependencies]
+[build-dependencies]
 chrono = { workspace = true }
 vergen = { version = "8", features = ["git", "gitcl"] }

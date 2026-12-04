@@ -130,7 +130,10 @@ pub unsafe extern "C" fn initialize_core(
 	}
 
 	// Initialize core
-	sd_core::build_info::set(sd_core::build_info!());
+	sd_core::build_info::set(sd_core::build_info::BuildInfo {
+		built_at: sd_build_stamp::BUILT_AT,
+		git_sha: sd_build_stamp::GIT_SHA,
+	});
 	let core = rt.block_on(async { Core::new_with_config(data_path, None, device_name_opt).await });
 
 	let mut core = match core {

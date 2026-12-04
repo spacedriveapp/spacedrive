@@ -2,18 +2,14 @@
 //!
 //! The commit and build time of the running binary, as `core.status` and the
 //! backup manifest report them. The binary sets it once at startup, before the
-//! core starts:
-//!
-//! ```rust,ignore
-//! sd_core::build_info::set(sd_core::build_info!());
-//! ```
+//! core starts. sd-daemon takes the values from sd-core's build script; other
+//! binaries take them from `sd-build-stamp`.
 //!
 //! The library never reads these values at compile time. They change on every
 //! build, so a library that embedded them would never match a compiler cache and
 //! sd-core would recompile on every commit, even one that leaves core untouched.
-//! A binary whose build script calls `sd_build_stamp::emit()` supplies them
-//! instead. An embedder that never sets them, such as a test or an example,
-//! reports "unknown".
+//! An embedder that never sets them, such as a test or an example, reports
+//! "unknown".
 
 use std::sync::OnceLock;
 
@@ -41,16 +37,4 @@ pub fn set(info: BuildInfo) {
 /// The running binary's stamp, or "unknown" for both values when none was set.
 pub fn get() -> &'static BuildInfo {
 	BUILD_INFO.get().unwrap_or(&UNKNOWN)
-}
-
-/// Builds a [`BuildInfo`] from the calling crate's compile-time environment,
-/// which its build script fills with `sd_build_stamp::emit()`.
-#[macro_export]
-macro_rules! build_info {
-	() => {
-		$crate::build_info::BuildInfo {
-			built_at: env!("BUILD_TIMESTAMP"),
-			git_sha: env!("VERGEN_GIT_SHA"),
-		}
-	};
 }

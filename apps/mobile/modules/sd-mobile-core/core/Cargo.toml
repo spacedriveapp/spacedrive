@@ -10,6 +10,7 @@ crate-type = ["staticlib", "cdylib"]
 [dependencies]
 # Import the real Spacedrive core (FFmpeg and HEIF disabled for iOS build issues)
 sd-core = { path = "../../../../../core", default-features = false }
+sd-build-stamp = { path = "../../../../../crates/build-stamp" }
 
 # Minimal dependencies for mobile
 anyhow.workspace = true
@@ -22,9 +23,6 @@ tracing-subscriber = { workspace = true, features = ["env-filter"] }
 uuid = { workspace = true, features = ["serde", "v4"] }
 libc.workspace = true
 openssl-sys = { version = "0.9", features = ["vendored"] }
-
-[build-dependencies]
-sd-build-stamp = { path = "../../../../../crates/build-stamp" }
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

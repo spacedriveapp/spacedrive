@@ -57,7 +57,10 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
-	sd_core::build_info::set(sd_core::build_info!());
+	sd_core::build_info::set(sd_core::build_info::BuildInfo {
+		built_at: env!("BUILD_TIMESTAMP"),
+		git_sha: env!("VERGEN_GIT_SHA"),
+	});
 	let args = Args::parse();
 
 	// Resolve base data directory

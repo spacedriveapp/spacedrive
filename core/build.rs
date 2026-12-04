@@ -3,7 +3,11 @@ use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	// For the sd-daemon binary only; the library reads the stamp at runtime.
-	sd_build_stamp::emit()?;
+	println!(
+		"cargo:rustc-env=BUILD_TIMESTAMP={}",
+		sd_build_stamp::BUILT_AT
+	);
+	println!("cargo:rustc-env=VERGEN_GIT_SHA={}", sd_build_stamp::GIT_SHA);
 
 	// ONNX Runtime's prebuilt macOS archive guards newer APIs with `@available`,
 	// which calls a clang runtime helper that rustc's -nodefaultlibs link drops.

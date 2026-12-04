@@ -3,7 +3,6 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 fn main() {
-	sd_build_stamp::emit().expect("stamp the build with its commit and time");
 	println!("cargo:rerun-if-changed=build.rs");
 	println!("cargo:rerun-if-env-changed=SD_SKIP_WEB_BUILD");
 
