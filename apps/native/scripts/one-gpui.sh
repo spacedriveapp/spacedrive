@@ -7,12 +7,12 @@ set -euo pipefail
 
 cd "$(dirname "$0")/../../.."
 
-tree="$(cargo tree --locked --target all -e normal,build,dev --prefix none --format '{p}' \
+tree="$(cargo tree --color never --locked --target all -e normal,build,dev --prefix none --format '{p}' \
 	-p sd-native -p sd-native-preview)"
 
 status=0
 for crate in gpui gpui_platform gpui_macros; do
-	found="$(printf '%s\n' "$tree" | awk -v name="$crate" '$1 == name' | sed 's/ (\*)$//' | sort -u)"
+	found="$(printf '%s\n' "$tree" | awk -v name="$crate" '$1 == name' | sed 's/ (\*)//g' | sort -u)"
 	count="$(printf '%s' "$found" | grep -c . || true)"
 	echo "$crate: $count"
 	printf '%s\n' "$found" | sed 's/^/  /'
