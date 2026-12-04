@@ -4,7 +4,7 @@ Part of the [React UI reference](README.md). One row per surface. Tick a row in 
 
 A row is done when:
 
-- every `R-` item on its page matches React, checked against the page's screenshots and the cited source,
+- every `R-` item on its page matches React, checked against the page's screenshots and the cited source, except items marked blocked, which follow the fallback the item states,
 - the pull request shows a GPUI preview next to each React screenshot of that page, dark and light, at that screenshot's viewport (1280 by 800, or 860 by 800 for the narrow top bar shots),
 - the page's known gaps are reproduced, or each difference names its `G-` id in the pull request.
 
