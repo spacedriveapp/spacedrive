@@ -148,7 +148,7 @@ FileStack (used by the file operation modal, the panel and route pages ([inspect
 - [ ] **R-ITEM-3** Batch tile identity requests per frame in draw order. (5)
 - [ ] **R-ITEM-4** Default frame: 1px `app-line` at 50% border, `app-box` at 30% fill, radius `clamp(size*0.08, 2, 8)`. (5)
 - [ ] **R-ITEM-5** Object-contain thumbnails centered in a square box (cover only in media view). (5, 8)
-- [ ] **R-ITEM-6** Bearded overlay for code, document, config files on the generic document icon; 40% size at 55% from top, or full size below 60px. Blocked until the badge license is settled (open decision 1 in known-gaps.md). Until then GPUI draws the kind icon with no badge, the way React draws a file whose extension has no badge. (5)
+- [ ] **R-ITEM-6** Bearded overlay for code, document, config files on the generic document icon; 40% size at 55% from top, or full size below 60px. (5)
 - [ ] **R-ITEM-7** Video scrubber on hover after a thumbnail exists: 16:9 box, sprite frame by horizontal position, 2px accent progress bar. (5)
 - [ ] **R-ITEM-8** Display name = stem + "." + lowercased extension; single line, end ellipsis. (5)
 - [ ] **R-ITEM-9** Sizes: base 1024, integer rounding, units B KB MB GB TB. (5)

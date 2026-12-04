@@ -51,8 +51,8 @@ replicate list and a known-gaps list per page. `PARITY.md` is the rollout
 register for the GPUI client: one row per page, ticked by the pull request that
 reaches parity. `apps/native/AGENTS.md` holds the rules: copy React, gaps
 included, use only official icons, and fix a gap in its own pull request. The
-extension badge art stays out until its license is settled (open decision 1 in
-`known-gaps.md`).
+extension badges are Bearded Icons, used with the author's permission and
+credited in `packages/assets/svgs/ext/CREDITS.md`; they are in scope for parity.
 
 Demo library snapshot (Capy FAN-16713, December 4). `scripts/demo-corpus`
 builds a home folder from pinned public-domain and CC0 files, and

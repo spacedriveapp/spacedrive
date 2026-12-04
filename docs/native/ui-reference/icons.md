@@ -36,7 +36,7 @@ Every file in `packages/assets/icons` at `723724b`, with its name, and the plain
 7. Of 197 icon files, 65 base names are never used by React (see the inventory). `svgs/brands`, the top-level `svgs/*.svg`, `svgs/ext/Code`, `lottie/`, `videos/` and all of `images/` except `BallBlue.webp` are unused.
 8. Context menus show Phosphor icons only in the web build. In Tauri the menu is a native OS menu built from labels and accelerators, with no icons (apps/tauri/src/contextMenu.ts:38-46@723724b).
 9. `apps/native/crates/theme/assets/icons/kinds` holds 35 files, all byte-identical copies of official plain files. It has no `_Light` or `-20` files and lacks several icons React draws (Devices, Indexed, Storage, Tags, SilverBox, MiniSilverBox, Mobile-Android, Tablet, FolderNoSpace, Globe, Link, all `_Light` source icons). `apps/native/crates/theme/assets/icons/phosphor` holds 111 valid Phosphor names in bold, fill and regular, but React also uses 33 more names and the duotone and thin weights.
-10. Licenses: the repo and `@sd/assets` are Apache-2.0 (LICENSE, NOTICE, packages/assets/package.json:4@723724b). Phosphor is MIT. The extension badge SVGs and `packages/assets/svgs/ext/icons.json@723724b` look like the Bearded Icons VS Code theme (the helper is named `getBeardedIcon`), which upstream publishes under GPL-3.0. The repo carries no attribution or license file for them. This is a question for a maintainer, not something to settle here.
+10. Licenses: the repo and `@sd/assets` are Apache-2.0 (LICENSE, NOTICE, packages/assets/package.json:4@723724b). Phosphor is MIT. The extension badge SVGs and `packages/assets/svgs/ext/icons.json@723724b` are Bearded Icons by BeardedBear (github.com/BeardedBear/bearded-icons), used with the author's permission. The helper is named `getBeardedIcon`. The attribution sits beside them in `packages/assets/svgs/ext/CREDITS.md`, and GPUI ships them with the same credit.
 
 
 ## 1. The asset package `packages/assets`
@@ -374,9 +374,9 @@ Quirk to keep or flag: for an `unknown` kind the capitalized extension is used a
 - **R-ICON-3** [3] Resolve the kind string as `content_identity.kind ?? content_kind`, else capitalized extension, else `File`, first letter upper case only.
 - **R-ICON-4** [3] Resolve overrides as `<Kind>_<lowercased ext>` and fall back to `<Kind>` then `Document`.
 - **R-ICON-5** [3] Use the mapping table above for all 27 content kinds plus Directory and Symlink.
-- **R-ICON-6** [3] Badge only for File entries whose icon is generic Document and whose kind is code, document or config. Blocked until the badge license is settled (open decision 1 in known-gaps.md). Until then GPUI draws the kind icon with no badge, the way React draws a file whose extension has no badge.
-- **R-ICON-7** [3] Badge lookup: `fileNames[name.toLowerCase()]` then `fileExtensions[ext]`; ignore `languageIds`. Blocked until the badge license is settled (open decision 1 in known-gaps.md). Until then GPUI draws the kind icon with no badge, the way React draws a file whose extension has no badge.
-- **R-ICON-8** [3] Box under 60 px: hide Document, draw badge at full icon size. 60 px and up: badge at 40% of icon size, center at 50% x, 55% y. Blocked until the badge license is settled (open decision 1 in known-gaps.md). Until then GPUI draws the kind icon with no badge, the way React draws a file whose extension has no badge.
+- **R-ICON-6** [3] Badge only for File entries whose icon is generic Document and whose kind is code, document or config.
+- **R-ICON-7** [3] Badge lookup: `fileNames[name.toLowerCase()]` then `fileExtensions[ext]`; ignore `languageIds`.
+- **R-ICON-8** [3] Box under 60 px: hide Document, draw badge at full icon size. 60 px and up: badge at 40% of icon size, center at 50% x, 55% y.
 - **R-ICON-9** [3] Icon size = size x iconScale, aspect kept, never larger than the box.
 - **R-ICON-10** [3] Icon hides (opacity 0, 150 ms fade) only after the thumbnail image has loaded; it stays on thumbnail error.
 - **R-ICON-11** [3] Virtual files draw their `iconUrl` instead of any kind icon.
@@ -1407,5 +1407,5 @@ The folder also carries 3 bold, 69 fill and 70 regular files whose weight React 
 |---|---|---|
 | Spacedrive code and `packages/assets` (3D WebP art, images, sounds, videos, brand SVGs) | Apache-2.0, Copyright 2026 Spacedrive Technology Inc.; earlier releases AGPL-3.0 | LICENSE:1-3, 190; NOTICE:1-11; packages/assets/package.json:4@723724b |
 | Phosphor icons (`@phosphor-icons/react` 2.1.10) | MIT | `"license": "MIT"` in @phosphor-icons+react@2.1.10+dfc90389513bb65c:react/package.json; `apps/native/crates/theme/assets/icons/phosphor/LICENSE` exists |
-| `svgs/ext/Extras/*.svg`, `svgs/ext/Code/*.svg`, `packages/assets/svgs/ext/icons.json@723724b` | Not stated in the repo. The helper calls them "bearded" icons (packages/assets/util/index.ts:85-114@723724b) and the JSON is a VS Code file icon theme. The upstream Bearded Icons project (github.com/BeardedBear/bearded-icons) is GPL-3.0. | Needs a product decision before GPUI ships them |
+| `svgs/ext/Extras/*.svg`, `svgs/ext/Code/*.svg`, `packages/assets/svgs/ext/icons.json@723724b` | Bearded Icons by BeardedBear (github.com/BeardedBear/bearded-icons), used with the author's permission. The helper calls them "bearded" icons (packages/assets/util/index.ts:85-114@723724b) and the JSON is a VS Code file icon theme. | packages/assets/svgs/ext/CREDITS.md |
 | Brand logos in `svgs/brands` and provider logos inside the Drive-* art | Trademarks of their owners; unused brand SVGs | n/a |

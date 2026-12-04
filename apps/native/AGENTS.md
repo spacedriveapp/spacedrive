@@ -22,7 +22,7 @@ The reference is [docs/native/ui-reference/](../../docs/native/ui-reference/READ
 - File, folder, device, volume, source and place art comes only from the official Spacedrive set in `packages/assets` (`packages/assets@723724b`), mapped exactly as the tables in icons.md map it. That includes the dark and `_Light` choice and the sizes per surface.
 - UI glyphs are Phosphor, with the name, weight and size icons.md lists for that place.
 - Never draw, generate, recolor or substitute an icon, and never take one from another set. If an icon you need is not in `apps/native/crates/theme/assets/icons`, copy the official file from `packages/assets` at `723724b` and say so in the pull request.
-- The extension badge SVGs (`svgs/ext`) have an open license question (see known-gaps.md). Do not add them until a maintainer settles it. Until then the badge items (R-ITEM-6, R-ICON-6 to R-ICON-8) are blocked, and GPUI draws the kind icon with no badge, the way React draws a file whose extension has no badge.
+- The extension badge SVGs (`svgs/ext`) are Bearded Icons by BeardedBear (github.com/BeardedBear/bearded-icons), used with the author's permission. Copy them like any other official asset, and keep that credit beside the copies, as `packages/assets/svgs/ext/CREDITS.md` does.
 
 ## Behave like the existing explorer and Finder
 

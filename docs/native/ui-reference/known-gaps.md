@@ -35,9 +35,9 @@ Part of the [React UI reference](README.md). The React client has defects and mi
 
 ## Open decisions
 
-These need a maintainer before GPUI does anything other than copy React. Until then, copy React, except for decision 1, which blocks the badge art itself.
+These need a maintainer before GPUI does anything other than copy React. Until then, copy React.
 
-1. Extension badge SVGs (`packages/assets/svgs/ext`, mapped by `icons.json`) look like the Bearded Icons theme, which is GPL-3.0 upstream, and the repository has no attribution for them. Settle the license before GPUI ships them ([icons.md](icons.md), section 13). Until it is settled, R-ITEM-6 and R-ICON-6 to R-ICON-8 are blocked: GPUI draws the kind icon with no badge, the way React draws a file whose extension has no badge, and draws no other art in its place.
+1. Settled: the extension badge SVGs (`packages/assets/svgs/ext`, mapped by `icons.json`) are Bearded Icons by BeardedBear (github.com/BeardedBear/bearded-icons), used with the author's permission. The credit is in `packages/assets/svgs/ext/CREDITS.md`. The badge items (R-ITEM-6, R-ICON-6 to R-ICON-8) are in scope for GPUI parity, and GPUI carries the same credit beside the copies it ships ([icons.md](icons.md)).
 2. `@spacedrive/tokens` and `@spacedrive/primitives` declare no license in `package.json` and ship no LICENSE file; their READMEs say MIT (G-VIS-26).
 3. Dead color classes: keep the rendered result, or render the intended tokens (G-VIS-1). Copy the rendered result until decided.
 4. Light-theme icons: keep the dark art, or use the official `_Light` variants that already exist (G-ITEM-1).
