@@ -6,8 +6,8 @@
 //! between the two sources is visible in review. Dark theme only for now; the
 //! struct-of-values shape means later themes are data, not code.
 //!
-//! This module depends only on gpui and the token sets in `tokens`, so it
-//! extracts to the spaceui repo later.
+//! This module depends only on gpui and the token sets in `tokens`, so views
+//! can share a theme without depending on the app's data plane.
 
 use gpui::{px, App, Global, Hsla, Pixels};
 

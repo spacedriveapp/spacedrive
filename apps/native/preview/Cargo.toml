@@ -18,6 +18,7 @@ gpui_platform  = { workspace = true, features = ["test-support"] }
 image          = { workspace = true }
 sd-client      = { path = "../../../crates/sd-client" }
 sd-native      = { path = ".." }
+tempfile       = { workspace = true }
 tokio          = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
 uuid           = { workspace = true }
 
@@ -26,6 +27,3 @@ uuid           = { workspace = true }
 [target.'cfg(target_os = "linux")'.dependencies]
 raw-window-handle = "0.6"
 x11rb             = "0.13"
-
-[dev-dependencies]
-tempfile = { workspace = true }

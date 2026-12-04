@@ -64,20 +64,44 @@ fn side_by_side(
 	right: &RgbaImage,
 	right_label: &str,
 ) -> RgbaImage {
-	let width = MARGIN * 3 + left.width() + right.width();
+	// A panel is as wide as its image or its label, up to a cap, and a label
+	// is cut to its panel, so it never runs into the other one.
+	let panel =
+		|image: &RgbaImage, label: &str| image.width().max(text_width(label).min(MAX_LABEL_WIDTH));
+	let left_width = panel(left, left_label);
+	let right_width = panel(right, right_label);
+	let left_label = &fit(left_label, left_width);
+	let right_label = &fit(right_label, right_width);
+	let width = MARGIN * 3 + left_width + right_width;
 	let height = MARGIN + LABEL_HEIGHT + left.height().max(right.height()) + MARGIN;
 	let mut sheet = RgbaImage::from_pixel(width, height, BACKGROUND);
 	let top = MARGIN + LABEL_HEIGHT;
 	draw_text(&mut sheet, MARGIN, MARGIN, left_label);
 	image::imageops::overlay(&mut sheet, left, i64::from(MARGIN), i64::from(top));
-	let right_x = MARGIN * 2 + left.width();
+	let right_x = MARGIN * 2 + left_width;
 	draw_text(&mut sheet, right_x, MARGIN, right_label);
 	image::imageops::overlay(&mut sheet, right, i64::from(right_x), i64::from(top));
 	sheet
 }
 
+/// Pixels from one glyph cell to the next.
+const ADVANCE: u32 = (GLYPH_W + 1) * TEXT_SCALE;
+
+/// The widest a label may make its panel.
+const MAX_LABEL_WIDTH: u32 = 1200;
+
+/// `text` cut to the characters that fit in `width` pixels.
+fn fit(text: &str, width: u32) -> String {
+	let chars = ((width + TEXT_SCALE) / ADVANCE) as usize;
+	text.chars().take(chars).collect()
+}
+
+fn text_width(text: &str) -> u32 {
+	(text.chars().count() as u32 * ADVANCE).saturating_sub(TEXT_SCALE)
+}
+
 fn draw_text(image: &mut RgbaImage, x: u32, y: u32, text: &str) {
-	let advance = (GLYPH_W + 1) * TEXT_SCALE;
+	let advance = ADVANCE;
 	for (index, c) in text.chars().enumerate() {
 		let rows = glyph(c);
 		let gx = x + index as u32 * advance;
@@ -163,16 +187,41 @@ mod tests {
 
 	#[test]
 	fn sheet_holds_both_images_under_labels() {
-		let left = RgbaImage::from_pixel(10, 20, Rgba([255, 0, 0, 255]));
-		let right = RgbaImage::from_pixel(30, 10, Rgba([0, 0, 255, 255]));
+		let left = RgbaImage::from_pixel(30, 20, Rgba([255, 0, 0, 255]));
+		let right = RgbaImage::from_pixel(40, 10, Rgba([0, 0, 255, 255]));
 		let sheet = side_by_side(&left, "a", &right, "b");
-		assert_eq!(sheet.width(), MARGIN * 3 + 40);
+		assert_eq!(sheet.width(), MARGIN * 3 + 70);
 		assert_eq!(sheet.height(), MARGIN * 2 + LABEL_HEIGHT + 20);
 		let top = MARGIN + LABEL_HEIGHT;
 		assert_eq!(*sheet.get_pixel(MARGIN, top), Rgba([255, 0, 0, 255]));
 		assert_eq!(
-			*sheet.get_pixel(MARGIN * 2 + 10, top),
+			*sheet.get_pixel(MARGIN * 2 + 30, top),
 			Rgba([0, 0, 255, 255])
 		);
+	}
+
+	#[test]
+	fn long_label_widens_its_panel() {
+		let image = RgbaImage::from_pixel(10, 10, Rgba([255, 0, 0, 255]));
+		let label = "a long label";
+		let sheet = side_by_side(&image, label, &image, "b");
+		let right_x = MARGIN * 2 + text_width(label);
+		assert_eq!(sheet.width(), right_x + text_width("b") + MARGIN);
+		assert_eq!(
+			*sheet.get_pixel(right_x, MARGIN + LABEL_HEIGHT),
+			Rgba([255, 0, 0, 255])
+		);
+	}
+
+	#[test]
+	fn label_width_is_capped() {
+		let image = RgbaImage::from_pixel(10, 10, Rgba([255, 0, 0, 255]));
+		let label = "x".repeat(4096);
+		let sheet = side_by_side(&image, &label, &image, "b");
+		assert_eq!(
+			sheet.width(),
+			MARGIN * 3 + MAX_LABEL_WIDTH + text_width("b")
+		);
+		assert!(text_width(&fit(&label, MAX_LABEL_WIDTH)) <= MAX_LABEL_WIDTH);
 	}
 }

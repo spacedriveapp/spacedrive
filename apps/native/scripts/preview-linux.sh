@@ -15,6 +15,9 @@
 # is set in the fonts installed here, and macOS is the platform of record.
 
 set -euo pipefail
+# A failed step inside "$(demo_library)" or "$(nightly ...)" fails the script.
+# Keep such calls out of "||" and "if", where Bash ignores errexit.
+shopt -s inherit_errexit
 
 repo="$(cd "$(dirname "$0")/../../.." && pwd)"
 cache="${SD_PREVIEW_CACHE:-$HOME/.cache/sd-preview}"
@@ -51,10 +54,18 @@ nightly() {
 	local asset="$1"
 	if [ ! -x "$cache/$asset" ]; then
 		echo "downloading $asset from the nightly release" >&2
-		curl -fsSL -o "$cache/$asset.part" \
-			"https://github.com/spacedriveapp/spacedrive/releases/download/nightly/$asset"
-		chmod +x "$cache/$asset.part"
-		mv "$cache/$asset.part" "$cache/$asset"
+		local base="https://github.com/spacedriveapp/spacedrive/releases/download/nightly"
+		local sha part
+		sha="$(curl -fsSL "$base/$asset.sha256" | cut -d' ' -f1)"
+		# A private name, so a concurrent download never touches this file;
+		# the rename publishes it whole.
+		part="$(mktemp "$cache/$asset.XXXXXX")"
+		# This runs in a command substitution, so the trap fires as it ends.
+		trap "rm -f $(printf %q "$part")" EXIT
+		curl -fsSL -o "$part" "$base/$asset"
+		echo "$sha  $part" | sha256sum -c --quiet - >&2
+		chmod +x "$part"
+		mv -f "$part" "$cache/$asset"
 	fi
 	echo "$cache/$asset"
 }
@@ -67,11 +78,23 @@ demo_library() {
 	local dir="$cache/demo-library-$sha"
 	if [ ! -f "$dir/demo-library/repoint.py" ]; then
 		echo "downloading the demo library ($sha)" >&2
-		rm -rf "$dir" && mkdir -p "$dir"
-		curl -fsSL -o "$dir/demo-library.tar.zst" "$base/demo-library.tar.zst"
-		echo "$sha  $dir/demo-library.tar.zst" | sha256sum -c - >&2
-		zstd -dc "$dir/demo-library.tar.zst" | tar -xf - -C "$dir"
-		rm "$dir/demo-library.tar.zst"
+		# Unpacked in a private directory and moved in only once it checks
+		# out, so a failed, interrupted or concurrent download never shows
+		# up as finished. If another run published first, its copy stays.
+		local part
+		part="$(mktemp -d "$dir.XXXXXX")"
+		trap "rm -rf $(printf %q "$part")" EXIT
+		curl -fsSL -o "$part/demo-library.tar.zst" "$base/demo-library.tar.zst"
+		echo "$sha  $part/demo-library.tar.zst" | sha256sum -c --quiet - >&2
+		zstd -dc "$part/demo-library.tar.zst" | tar -xf - -C "$part"
+		rm "$part/demo-library.tar.zst"
+		chmod 755 "$part"
+		# The rename never replaces an entry. When it fails, another run
+		# published first, and its copy is the one to use.
+		if ! mv -T "$part" "$dir" 2>/dev/null && [ ! -f "$dir/demo-library/repoint.py" ]; then
+			echo "$dir exists but holds no demo library; remove it and retry" >&2
+			exit 1
+		fi
 	fi
 	echo "$dir/demo-library"
 }
@@ -85,11 +108,14 @@ if [ "${1:-}" = "render" ]; then
 				break
 			fi
 		done
-		[ -z "$daemon" ] && daemon="$(nightly "sd-daemon-linux-$arch")"
+		if [ -z "$daemon" ]; then
+			daemon="$(nightly "sd-daemon-linux-$arch")"
+		fi
 		args+=(--daemon "$daemon")
 	fi
 	if ! has --library; then
-		args+=(--library "$(demo_library)")
+		library="$(demo_library)"
+		args+=(--library "$library")
 	fi
 fi
 

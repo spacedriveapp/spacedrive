@@ -98,7 +98,10 @@ render the harness:
 
 The download itself is never opened by a daemon and never written, apart
 from `corpus/` losing its write bits. A daemon data directory without
-`repoint.py` beside it is copied and opened as is.
+`repoint.py` beside it is copied and opened as is. A data directory holding
+a symlink is refused, since the daemon could follow it out of the copy. The
+copy lives in an owner-only temp directory that is removed when the run
+ends.
 
 Scene paths are relative to the root of the library's first filesystem
 source, taking libraries and sources in name order. In the demo library
@@ -121,6 +124,9 @@ source, so it is skipped.
   on the folder it was sent to, the listing is in, the grid owes no tile and
   took none on the last frame, and that has held for 300 ms. If visible cells
   are still blank, it waits 3 s of no change before capturing them blank.
+- A scene that ends anywhere else fails the run instead of saving the wrong
+  view: a listing error, no source for the folder, no library, or an empty
+  state for a scene with no folder.
 - On macOS the window renders through gpui's headless platform. Nothing is
   shown on screen, the backing scale is a fixed 2x, the clock stays at zero
   because the harness never moves it, and the frame is read back from Metal.
@@ -128,7 +134,9 @@ source, so it is skipped.
 - On Linux the window is a real X11 window on Xvfb, drawn by Mesa's lavapipe
   and read back from the X server. Text is set in whatever fonts the machine
   has; the script installs DejaVu. Treat Linux output as a quick look. macOS
-  is the platform of record.
+  is the platform of record. A viewport larger than the X screen at the
+  scale is refused before the daemon starts; the script's screen is
+  5120x3200.
 - A test, `same_scene_renders_the_same_pixels`, renders one scene twice in
   fresh processes, each with its own daemon, and compares the decoded pixels.
   It runs when `SD_PREVIEW_LIBRARY` and `SD_PREVIEW_DAEMON` are set, as CI
@@ -156,7 +164,9 @@ libraries). For `render` with no `--daemon` it uses `sd-daemon` from
 `--library` it downloads the demo library once, checks its hash and keeps it
 in `~/.cache/sd-preview` under that hash. It builds `sd-native-preview` and
 runs it under Xvfb with every argument you gave. A warm render of every
-scene in both themes at `wide` and `narrow` takes about 20 seconds.
+scene in both themes at `wide` and `narrow` takes about 20 seconds. The cached
+corpus is read-only, so clear the cache with
+`chmod -R u+w ~/.cache/sd-preview && rm -rf ~/.cache/sd-preview`.
 
 CI renders every scene in both themes at `wide` and `narrow` on macOS, in
 the `macOS (clippy and tests)` job of `.github/workflows/client-ci.yml`, and
