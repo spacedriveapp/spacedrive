@@ -89,9 +89,12 @@ demo_library() {
 		zstd -dc "$part/demo-library.tar.zst" | tar -xf - -C "$part"
 		rm "$part/demo-library.tar.zst"
 		chmod 755 "$part"
-		# An entry without repoint.py is a leftover from an older layout.
-		[ -f "$dir/demo-library/repoint.py" ] || rm -rf "$dir"
-		mv -T "$part" "$dir" 2>/dev/null || true
+		# The rename never replaces an entry. When it fails, another run
+		# published first, and its copy is the one to use.
+		if ! mv -T "$part" "$dir" 2>/dev/null && [ ! -f "$dir/demo-library/repoint.py" ]; then
+			echo "$dir exists but holds no demo library; remove it and retry" >&2
+			exit 1
+		fi
 	fi
 	echo "$dir/demo-library"
 }
