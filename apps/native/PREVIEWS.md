@@ -1,10 +1,13 @@
 # Previews
 
-`sd-native-preview` renders the native app's real views to PNG. It starts a
-real `sd-daemon` on a copy of the published demo library, points the views at it
-through the normal client path, waits for them to settle, and writes one PNG
-per scene, theme and viewport. Nothing in a scene is faked: the data comes
-from the daemon, and the views are the ones the app shows. The one stand-in
+`sd-native-preview` renders the native app's real views to PNG, one per scene,
+theme and viewport. Scenes come from the app's scene registry, where each
+surface registers its own. A live scene reads a real `sd-daemon` running on a
+copy of the published demo library, through the normal client path, and is
+captured once it settles. A state that passes too quickly to catch live, or
+that depends on the machine (a daemon starting, a daemon that failed), has a
+pinned scene: the real view over a fixed state, named "(pinned state)" in its
+description. The views are always the ones the app shows. The one stand-in
 is the window root: gpui-component's `Root` asks a macOS window for its
 native handle, which gpui's headless window lacks, so scenes render under a
 small root in the harness that draws the same theme, background and window
@@ -13,7 +16,9 @@ border. On Linux both roots give identical pixels.
 It is a dev-only crate in `apps/native/preview`. It needs gpui's headless
 renderer, which gpui builds only with its `test-support` feature. Keeping it
 out of `sd-native` keeps that feature, and proptest with it, out of the app.
-`cargo build -p sd-native` never builds it.
+`cargo build -p sd-native` never builds it. The scene registry is behind the
+`preview` feature of `sd-native` and `sd-native-ui`, which only this crate
+enables, and a release build with that feature fails to compile.
 
 This file is the contract for the commands and for adding a scene. CI, the PR
 screenshot gallery and other threads build on it, so the commands and flags
@@ -23,7 +28,7 @@ below stay stable. Add flags; don't rename or remove them.
 
 ```text
 sd-native-preview list
-sd-native-preview render --library <dir> --out <dir> [--scene <name>]...
+sd-native-preview render [--library <dir>] --out <dir> [--scene <name>]...
     [--theme <name>|both]... [--viewport wide|medium|narrow|WxH]...
     [--scale 2] [--inspect] [--daemon <path>] [--timeout <secs>]
 sd-native-preview compare <before.png> <after.png> --out <file.png>
@@ -45,8 +50,8 @@ needs no daemon.
 
 | Flag | Meaning |
 | --- | --- |
-| `--library <dir>` | The unpacked demo library (the `demo-library/` folder), or any daemon data directory, the one holding `libraries/`. The data is copied to a temp directory first, so a run never changes it. Required. See [The library](#the-library). |
-| `--out <dir>` | Where PNGs go, as `<scene>__<theme>__<viewport>.png`, for example `photos-grid__light__narrow.png`. Required. |
+| `--library <dir>` | The unpacked demo library (the `demo-library/` folder), or any daemon data directory, the one holding `libraries/`. The data is copied to a temp directory first, so a run never changes it. Required when a chosen scene reads the daemon (`shell-ready` does); a run of pinned scenes and the gallery needs no daemon. See [The library](#the-library). |
+| `--out <dir>` | Where PNGs go, as `<scene>__<theme>__<viewport>.png`, for example `shell-ready__light__narrow.png`. Required. |
 | `--scene <name>` | A scene to render. Repeat for more. Default: every scene. |
 | `--theme <name>` | `dark`, `light`, `midnight`, `mocha`, `noir`, `nord`, `slate`, or `both` for dark and light. Repeat for more. Default: `both`. |
 | `--viewport <v>` | `wide` (1280x800), `medium` (960x640), `narrow` (420x800), or `WxH` in logical pixels. Repeat for more. Default: `wide`. A `WxH` viewport is named `WxH` in the file name. |
@@ -60,8 +65,13 @@ dark and light at `wide`.
 
 The daemon's output goes to a log in the temp directory, and its tail is
 printed when the daemon fails to start. Set `SD_PREVIEW_KEEP=1` to keep the
-temp directory. Only one render runs at a time on a machine: the daemon is
-the named instance `demo`, which owns one port (7391).
+temp directory.
+
+Renders run side by side on one machine. A named daemon instance's port is a
+hash of its name, so each run picks an instance name (`preview-<n>`) whose
+port nothing is listening on, and starts its daemon as that instance. If
+another process takes the port before the daemon binds it, the run tries a
+new name, up to three times.
 
 ### compare
 
@@ -91,13 +101,15 @@ tar -xzf demo-library.tar.gz
 ```
 
 That gives `demo-library/` with `data/instances/demo` (the daemon's data)
-and `corpus/` (the files its one source tracks). For each render the harness:
+and `corpus/` (the files its one source tracks). For each render with a live
+scene the harness:
 
-1. copies `data/instances/demo` to a temp directory,
-2. clears every write bit in `corpus/`, which the daemon reads in place,
-3. starts `sd-daemon --data-dir <temp> --instance demo --no-default-sources`
+1. picks an instance name with a free port, as above,
+2. copies `data/instances/demo` to `instances/<name>` in a temp directory,
+3. clears every write bit in `corpus/`, which the daemon reads in place,
+4. starts `sd-daemon --data-dir <temp> --instance <name> --no-default-sources`
    and waits until it has opened the library,
-4. runs `sources.relocate` on the copy, so the source points at `corpus/` on
+5. runs `sources.relocate` on the copy, so the source points at `corpus/` on
    this machine.
 
 A daemon older than `sources.relocate` answers that it has no such method.
@@ -111,11 +123,6 @@ a symlink is refused, since the daemon could follow it out of the copy. The
 copy lives in an owner-only temp directory that is removed when the run
 ends.
 
-Scene paths are relative to the root of the library's first filesystem
-source, taking libraries and sources in name order. In the demo library
-that root is `corpus/`. A library the daemon creates for itself holds no
-source, so it is skipped.
-
 ## What keeps the output stable
 
 - The demo library fixes every id, name, timestamp and file.
@@ -123,18 +130,15 @@ source, so it is skipped.
   library holds. No client asks it for `indexing.startup`, so it arms no
   watchers. At startup it compares the source with `corpus/`, which is
   read-only, so it finds nothing to change.
-- The harness pins the app's clock (`sd_native::clock`) to
+- The harness pins the app's clock (`sd_native_ui::clock`) to
   2026-12-04T00:00:00Z, the demo library's reference date. A view that shows
   a time relative to now reads it there, so it renders the same on any day.
-- Each scene's window follows its own focus group, `preview-<scene>`, which
-  the harness publishes into before any window opens.
-- A scene is captured only once it settles: the daemon answers, the window is
-  on the folder it was sent to, the listing is in, the grid owes no tile and
-  took none on the last frame, and that has held for 300 ms. If visible cells
-  are still blank, it waits 3 s of no change before capturing them blank.
-- A scene that ends anywhere else fails the run instead of saving the wrong
-  view: a listing error, no source for the folder, no library, or an empty
-  state for a scene with no folder.
+- A scene is captured only once its own progress check says it has settled
+  and that has held for 300 ms. `shell-ready` settles when the shell is
+  connected and names a library.
+- A scene that settles somewhere it is not meant to show fails the run
+  instead of saving the wrong view: for `shell-ready`, a daemon with no
+  library, or a launch failure.
 - On macOS the window renders through gpui's headless platform. Nothing is
   shown on screen, the backing scale is a fixed 2x, the clock stays at zero
   because the harness never moves it, and the frame is read back from Metal.
@@ -184,47 +188,53 @@ once.
 
 ## Adding a scene
 
-1. Add an entry to `SCENES` in `apps/native/preview/src/scenes.rs`:
+Scenes live with the surface they show, so two surfaces never edit the same
+file to be previewed.
+
+1. In the surface's folder, add the scene to its `scenes.rs`
+   (`apps/native/src/<surface>/scenes.rs`, behind `#[cfg(feature = "preview")]`).
+   `apps/native/src/shell/scenes.rs` is the example:
 
    ```rust
    Scene {
-   	name: "photos-grid",
-   	description: "Photos following the Photos folder, every visible tile drawn",
-   	view: View::Photos,
-   	path: Some("Photos"),
+   	name: "shell-ready",
+   	description: "The shell connected to the demo library",
+   	needs_daemon: true,
+   	build: |env, _, cx| ready(env, cx),
    },
    ```
 
    - `name` is `[a-z0-9-]`, unique, and starts the file name. Start it with
-     the view, for example `explorer-list-empty`.
-   - `description` is one line for `list` and the PR gallery.
-   - `view` is the view to build. A new view adds a variant to `View`, an
-     arm to `build_view` in `apps/native/preview/src/main.rs` that builds the
-     view the way the app does on the real data plane, and an arm in
-     `progress` that says when it has settled. Views come from the
-     `sd_native` library, so a view the preview builds must be public there.
-   - `path` is the folder in the demo library the view is pointed at,
-     relative to the source root, or `None` for a view pointed nowhere.
-     Pick a folder the demo library has. If a scene needs files the library
-     lacks, add them to the demo corpus first.
+     the surface, for example `explorer-list-empty`.
+   - `description` is one line for `list` and the PR gallery. End it with
+     "(pinned state)" when the scene pins its state instead of reading it.
+   - `needs_daemon` says the scene reads the harness's daemon. Its `build`
+     then finds the daemon's address and data directory in `env.daemon` and
+     connects the way the app does.
+   - `build` returns the view, an optional focus handle, and a `progress`
+     check the harness reads every frame. `Built::still` is for a view that
+     is ready on its first frame. A view that loads in stages must not say
+     `Settled` before the last stage, or the capture races it.
 
-2. Render it on Linux and look at both themes and the narrow viewport:
+2. A new surface adds one line to `apps/native/src/scenes.rs`. A new UI kit
+   component goes into `sd_native_ui::gallery` instead, which the
+   `ui-gallery` scene renders.
+
+3. Render it on Linux and look at both themes and the narrow viewport:
 
    ```bash
    apps/native/scripts/preview-linux.sh render --scene <name> --viewport narrow --viewport wide --out /tmp/previews
    ```
 
-3. Run `cargo test -p sd-native-preview`. A test checks that scene names
+4. Run `cargo test -p sd-native-preview`. A test checks that scene names
    are unique and file safe.
-
-A scene renders real state, so it is only as stable as the view's way of
-saying it is done. If a view loads in stages, `progress` has to wait for the
-last stage, or the capture races it.
 
 ## Scenes
 
 | Name | Shows |
 | --- | --- |
-| `photos-grid` | Photos following `Photos/`, every visible tile drawn. |
-| `photos-no-media` | Photos following `Documents/Notes/`, which has no photos or videos. |
-| `photos-no-folder` | Photos before any explorer window has named a folder. |
+| `shell-ready` | The shell connected to the demo library, named in the title bar. |
+| `shell-starting` | The shell while the bundled daemon starts (pinned state). |
+| `shell-waiting` | A dev build with no daemon running yet (pinned state). |
+| `shell-failed` | The bundled daemon exited while starting, with its stderr tail (pinned state). |
+| `ui-gallery` | Every UI kit component and variant. |

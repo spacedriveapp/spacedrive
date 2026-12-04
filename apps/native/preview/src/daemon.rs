@@ -3,7 +3,7 @@
 
 use std::fs::{self, File};
 use std::io::{Read as _, Seek as _, SeekFrom};
-use std::net::TcpStream;
+use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant};
@@ -13,12 +13,14 @@ use tempfile::TempDir;
 
 use sd_client::{daemon_beside, daemon_socket_addr, is_daemon_running, CoreClient};
 
-use sd_native::wire;
+use sd_native_services::{rpc, wire};
 
-/// The daemon instance a preview runs: the demo library's own instance name.
-/// A named instance gets its own port (7391 for this one), so a preview never
-/// answers for, or reaches, the daemon on 6969.
-const INSTANCE: &str = "demo";
+/// The instance the published demo library's data is saved under.
+const SNAPSHOT_INSTANCE: &str = "demo";
+
+/// How many instance names a run tries before it gives up on finding a free
+/// port.
+const PORT_TRIES: u32 = 64;
 
 /// How long the daemon may take to answer and open its libraries.
 const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -52,6 +54,9 @@ pub struct Daemon {
 	binary: PathBuf,
 	/// The base data directory the daemon is given: the scratch directory.
 	base: PathBuf,
+	/// The instance this run's daemon is: a name of its own, so its port is
+	/// its own and renders on one machine can run side by side.
+	pub instance: String,
 	/// The scratch directory: the base data directory the daemon is given.
 	/// Dropping it deletes it.
 	work: Option<TempDir>,
@@ -62,8 +67,9 @@ pub struct Daemon {
 	relocation: Option<Relocation>,
 }
 
-/// Start `binary` on the data directory `base`, appending its output to `log`.
-fn spawn(binary: &Path, base: &Path, log: &Path) -> anyhow::Result<Child> {
+/// Start `binary` as `instance` on the data directory `base`, appending its
+/// output to `log`.
+fn spawn(binary: &Path, base: &Path, instance: &str, log: &Path) -> anyhow::Result<Child> {
 	let out = fs::OpenOptions::new().append(true).open(log)?;
 	// No default sources: the daemon tracks only what the snapshot holds,
 	// and never the volume or home folder of the machine it runs on.
@@ -71,7 +77,7 @@ fn spawn(binary: &Path, base: &Path, log: &Path) -> anyhow::Result<Child> {
 		.arg("--data-dir")
 		.arg(base)
 		.arg("--instance")
-		.arg(INSTANCE)
+		.arg(instance)
 		.arg("--no-default-sources")
 		.stdin(Stdio::null())
 		.stdout(out.try_clone()?)
@@ -93,8 +99,10 @@ impl wire::Op for RelocateSourceInput {
 
 /// The first library, by name, holding a filesystem source, and that source.
 /// The scenes render under the same one.
-async fn first_source(client: &CoreClient) -> anyhow::Result<(uuid::Uuid, wire::SourceInfo)> {
-	let mut libraries: Vec<wire::LibraryInfo> = wire::query(
+async fn first_source(
+	client: &CoreClient,
+) -> anyhow::Result<(wire::LibraryInfo, wire::SourceInfo)> {
+	let mut libraries: Vec<wire::LibraryInfo> = rpc::query(
 		client,
 		&wire::ListLibrariesInput {
 			include_stats: false,
@@ -103,8 +111,8 @@ async fn first_source(client: &CoreClient) -> anyhow::Result<(uuid::Uuid, wire::
 	)
 	.await?;
 	libraries.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-	for library in &libraries {
-		let mut sources: Vec<wire::SourceInfo> = wire::query(
+	for library in libraries {
+		let mut sources: Vec<wire::SourceInfo> = rpc::query(
 			client,
 			&wire::ListSourcesInput {
 				data_type: Some("filesystem".to_string()),
@@ -115,20 +123,21 @@ async fn first_source(client: &CoreClient) -> anyhow::Result<(uuid::Uuid, wire::
 		.await?;
 		sources.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
 		if let Some(source) = sources.into_iter().next() {
-			return Ok((library.id, source));
+			return Ok((library, source));
 		}
 	}
 	bail!("no library in the demo snapshot has a filesystem source")
 }
 
 impl Daemon {
-	/// Copy `library` to a scratch directory and start `binary` on it.
+	/// Copy `library` to a scratch directory and start `binary` on it, as an
+	/// instance whose port nothing on this machine is using.
+	///
+	/// A port can still be taken between the check and the daemon binding
+	/// it; [`Daemon::port_was_taken`] tells the caller to try again.
 	pub fn start(library: &Path, binary: &Path) -> anyhow::Result<Self> {
 		let snapshot = Snapshot::find(library)?;
-		let socket_addr = daemon_socket_addr(Some(INSTANCE));
-		if TcpStream::connect_timeout(&socket_addr, Duration::from_millis(200)).is_ok() {
-			bail!("something already listens on {socket_addr}; is another preview running?");
-		}
+		let (instance, socket_addr) = free_instance()?;
 
 		// Created atomically and owner-only, and removed on any early return,
 		// since it holds a copy of the library.
@@ -138,19 +147,20 @@ impl Daemon {
 		builder.permissions(std::os::unix::fs::PermissionsExt::from_mode(0o700));
 		let scratch = builder.tempdir().context("create a scratch directory")?;
 		let work = scratch.path().to_path_buf();
-		let data_dir = wire::instance_data_dir(work.clone(), Some(INSTANCE));
+		let data_dir = wire::instance_data_dir(work.clone(), Some(&instance));
 		copy_dir(&snapshot.data, &data_dir).with_context(|| {
 			format!("copy {} to {}", snapshot.data.display(), data_dir.display())
 		})?;
 
 		let log = work.join("daemon.log");
 		File::create(&log)?;
-		let child = spawn(binary, &work, &log)?;
+		let child = spawn(binary, &work, &instance, &log)?;
 
 		Ok(Daemon {
 			child,
 			binary: binary.to_path_buf(),
 			base: work,
+			instance,
 			work: Some(scratch),
 			log,
 			socket_addr: socket_addr.to_string(),
@@ -170,12 +180,12 @@ impl Daemon {
 		let Some(relocation) = self.relocation.take() else {
 			return Ok(());
 		};
-		let (library_id, source) = first_source(client).await?;
+		let (library, source) = first_source(client).await?;
 		let input = RelocateSourceInput {
 			source_id: source.id.to_string(),
 			root: relocation.corpus.clone(),
 		};
-		match wire::action(client, &input, Some(library_id)).await {
+		match rpc::action(client, &input, Some(library.id)).await {
 			Ok(_) => Ok(()),
 			Err(error) if error.to_string().contains("Unknown method") => {
 				let Some(script) = relocation.script else {
@@ -186,11 +196,22 @@ impl Daemon {
 				);
 				let _ = self.child.kill();
 				let _ = self.child.wait();
-				run_repoint(&script, &self.base, &volume_spelling(relocation.corpus))?;
-				self.child = spawn(&self.binary, &self.base, &self.log)?;
+				run_repoint(
+					&script,
+					&self.base,
+					&self.instance,
+					&volume_spelling(relocation.corpus),
+				)?;
+				self.child = spawn(&self.binary, &self.base, &self.instance, &self.log)?;
 				self.wait_ready(client).await
 			}
-			Err(error) => Err(error.context("relocate the demo library's source")),
+			Err(error) => Err(error).with_context(|| {
+				format!(
+					"relocate source {} to {}",
+					source.name,
+					relocation.corpus.display()
+				)
+			}),
 		}
 	}
 
@@ -207,7 +228,7 @@ impl Daemon {
 				if !is_daemon_running(client).await {
 					return false;
 				}
-				let libraries: anyhow::Result<Vec<wire::LibraryInfo>> = wire::query(
+				let libraries: anyhow::Result<Vec<wire::LibraryInfo>> = rpc::query(
 					client,
 					&wire::ListLibrariesInput {
 						include_stats: false,
@@ -231,6 +252,14 @@ impl Daemon {
 			}
 			tokio::time::sleep(Duration::from_millis(100)).await;
 		}
+	}
+
+	/// Whether the daemon died because another process took its port first.
+	pub fn port_was_taken(&self) -> bool {
+		let tail = self.log_tail();
+		["Address already in use", "os error 48", "os error 98"]
+			.iter()
+			.any(|needle| tail.contains(needle))
 	}
 
 	/// The last few kilobytes of the daemon's output, for an error message.
@@ -278,7 +307,7 @@ struct Snapshot {
 struct Relocation {
 	corpus: PathBuf,
 	/// The archive's own re-point script, for a daemon that predates
-	/// `sources.relocate`. Archives published since then ship none.
+	/// `sources.relocate`.
 	script: Option<PathBuf>,
 }
 
@@ -287,7 +316,10 @@ impl Snapshot {
 	/// `data/instances/demo` and `corpus/`. Anything else must be a daemon
 	/// data directory.
 	fn find(library: &Path) -> anyhow::Result<Self> {
-		let demo = library.join("data").join("instances").join("demo");
+		let demo = library
+			.join("data")
+			.join("instances")
+			.join(SNAPSHOT_INSTANCE);
 		let script = library.join("repoint.py");
 		let corpus = library.join("corpus");
 		if demo.join("libraries").is_dir() && corpus.is_dir() {
@@ -316,9 +348,9 @@ impl Snapshot {
 	}
 }
 
-/// Point the copy under `base` at `corpus` with the archive's script. The
-/// corpus itself is read in place and never written.
-fn run_repoint(script: &Path, base: &Path, corpus: &Path) -> anyhow::Result<()> {
+/// Point the copy of `instance` under `base` at `corpus` with the archive's
+/// script. The corpus itself is read in place and never written.
+fn run_repoint(script: &Path, base: &Path, instance: &str, corpus: &Path) -> anyhow::Result<()> {
 	// -I keeps the script's own folder off the import path: the archive is
 	// downloaded data, so a module planted beside the script never loads.
 	let output = Command::new("python3")
@@ -327,7 +359,7 @@ fn run_repoint(script: &Path, base: &Path, corpus: &Path) -> anyhow::Result<()> 
 		.arg("--data-dir")
 		.arg(base)
 		.arg("--instance")
-		.arg(INSTANCE)
+		.arg(instance)
 		.arg("--corpus")
 		.arg(corpus)
 		.output()
@@ -341,12 +373,34 @@ fn run_repoint(script: &Path, base: &Path, corpus: &Path) -> anyhow::Result<()> 
 	Ok(())
 }
 
-/// `path` as a daemon older than `sources.relocate` spells it on its volume.
+/// An instance name for this run whose port is free, and that port.
 ///
-/// On macOS such a daemon spells a path on the data volume from that volume's
-/// mount point, `/System/Volumes/Data/Users/...`, and matches a folder against
-/// a source root by spelling. `repoint.py` writes the corpus root as given, so
-/// it is given this spelling, or no folder in it would match.
+/// A named instance's port is a hash of its name, so trying names is how a
+/// run picks a port. The starting name varies by process, so parallel runs
+/// rarely try the same one first.
+fn free_instance() -> anyhow::Result<(String, std::net::SocketAddr)> {
+	let seed = std::process::id()
+		^ std::time::SystemTime::now()
+			.duration_since(std::time::UNIX_EPOCH)
+			.map(|since| since.subsec_nanos())
+			.unwrap_or(0);
+	for attempt in 0..PORT_TRIES {
+		let instance = format!("preview-{}", seed.wrapping_add(attempt) % 10_000);
+		let addr = daemon_socket_addr(Some(&instance));
+		let listening = TcpStream::connect_timeout(&addr, Duration::from_millis(100)).is_ok();
+		if !listening && TcpListener::bind(addr).is_ok() {
+			return Ok((instance, addr));
+		}
+	}
+	bail!("no free port for a preview daemon after {PORT_TRIES} tries")
+}
+
+/// `path` as the daemon spells it on its volume.
+///
+/// On macOS the daemon spells a path on the data volume from that volume's
+/// mount point, `/System/Volumes/Data/Users/...`, and a folder is matched
+/// against a source root by spelling. `repoint.py` writes the corpus root as
+/// given, so it is given this spelling, or no folder in it would match.
 fn volume_spelling(path: PathBuf) -> PathBuf {
 	#[cfg(target_os = "macos")]
 	{

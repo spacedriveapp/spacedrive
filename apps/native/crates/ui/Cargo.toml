@@ -1,0 +1,29 @@
+[package]
+name        = "sd-native-ui"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "The native client's UI kit and its gallery."
+
+[features]
+# Scene registration for sd-native-preview. Dev only: a release build that
+# enables it fails to compile.
+preview = []
+
+[dependencies]
+gpui            = { workspace = true }
+sd-native-theme = { path = "../theme" }
+smallvec        = "1"
+
+# The same table is in every native crate; keep them in step. UI crates also
+# deny string slicing, which panics on a multibyte boundary.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro     = "deny"
+print_stderr  = "deny"
+print_stdout  = "deny"
+string_slice  = "deny"
+todo          = "deny"
+unimplemented = "deny"

@@ -1,6 +1,6 @@
 # Bundled assets
 
-Embedded by `src/assets.rs`. No fonts: the type stack is Inter, then the system font.
+Embedded by `src/assets.rs`, which `build.rs` fills with every SVG and WebP under `icons/`. No fonts: the type stack is Inter, then the system font.
 
 ## icons/phosphor
 

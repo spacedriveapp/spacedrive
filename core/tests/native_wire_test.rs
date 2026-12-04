@@ -1,8 +1,9 @@
 //! The native app's wire mirrors against the core types they copy.
 //!
 //! `apps/native` keeps its own copies of the op inputs, outputs and constants
-//! it uses (`apps/native/src/wire/types.rs`) so it can build without sd-core.
-//! This test compiles that file as-is, encodes real core values and decodes
+//! it uses, one file per domain under
+//! `apps/native/crates/services/src/wire/`, so it can build without sd-core.
+//! This test compiles that module as-is, encodes real core values and decodes
 //! them as the mirrors, and decodes the mirrored inputs as the core types. A
 //! core change that would break the app fails here, in core CI.
 
@@ -41,7 +42,7 @@ use sd_core::service::thumbs::{Thumbnail, TileIdentity};
 use sd_core::volume::backend::CloudServiceType;
 
 #[allow(dead_code)]
-#[path = "../../apps/native/src/wire/types.rs"]
+#[path = "../../apps/native/crates/services/src/wire/mod.rs"]
 mod native;
 
 use native::Op;

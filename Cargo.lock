@@ -9117,17 +9117,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "objc2-quick-look-ui"
-version = "0.3.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ef5bce23577f7bcbb88339d4f4fcba83bcc376ca6a7f556d1707e49e7986d329"
-dependencies = [
- "objc2 0.6.3",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
-]
-
-[[package]]
 name = "objc2-security"
 version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -12737,28 +12726,23 @@ dependencies = [
 name = "sd-native"
 version = "0.1.0"
 dependencies = [
- "anyhow",
- "dirs 5.0.1",
  "gpui",
  "gpui-component",
  "gpui_platform",
- "image",
- "objc2 0.6.3",
- "objc2-app-kit 0.3.2",
- "objc2-foundation 0.3.2",
- "objc2-quick-look-ui",
- "raw-window-handle",
- "sd-bake",
- "sd-client",
- "sd-pvcache",
- "serde",
- "serde_json",
- "smallvec",
- "tempfile",
+ "sd-native-platform",
+ "sd-native-services",
+ "sd-native-theme",
+ "sd-native-ui",
  "tokio",
  "tracing",
  "tracing-subscriber",
- "uuid",
+]
+
+[[package]]
+name = "sd-native-platform"
+version = "0.1.0"
+dependencies = [
+ "gpui",
 ]
 
 [[package]]
@@ -12773,11 +12757,45 @@ dependencies = [
  "raw-window-handle",
  "sd-client",
  "sd-native",
+ "sd-native-services",
+ "sd-native-theme",
+ "sd-native-ui",
  "serde",
  "tempfile",
  "tokio",
- "uuid",
  "x11rb",
+]
+
+[[package]]
+name = "sd-native-services"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "dirs 5.0.1",
+ "sd-client",
+ "serde",
+ "serde_json",
+ "tokio",
+ "tracing",
+ "uuid",
+]
+
+[[package]]
+name = "sd-native-theme"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "gpui",
+]
+
+[[package]]
+name = "sd-native-ui"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "sd-native-theme",
+ "smallvec",
 ]
 
 [[package]]

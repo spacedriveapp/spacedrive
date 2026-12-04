@@ -1,5 +1,6 @@
 [workspace]
-exclude = ["crates/json-sample-derive", "extensions/*"]
+# archive/ holds reference code that is never built.
+exclude = ["archive", "crates/json-sample-derive", "extensions/*"]
 members = [
 	# "apps/cloud",
 	# "apps/desktop/crates/*",
@@ -11,6 +12,7 @@ members = [
 	"apps/server",
 	"apps/cli",
 	"apps/native",
+	"apps/native/crates/*",
 	"apps/native/preview",
 	"apps/tauri/sd-tauri-core",
 	"apps/tauri/src-tauri",
@@ -21,8 +23,8 @@ members = [
 ]
 # Exclude Tauri from default builds - it requires frontend to be built first
 # Use `cd apps/tauri && bun run tauri:dev` to run the Tauri app
-# apps/native (and its dev-only preview crate) is also excluded so default
-# checks don't build the gpui tree;
+# apps/native (its crates and its dev-only preview crate) is also excluded so
+# default checks don't build the gpui tree;
 # run it with `cargo run --release -p sd-native`
 default-members = [
 	"apps/server",

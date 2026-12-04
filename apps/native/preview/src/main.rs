@@ -1,10 +1,11 @@
 //! # sd-native-preview
 //!
 //! Renders the native app's real views to PNG, so a change to the client can
-//! be looked at without anyone running it. A render starts a real `sd-daemon`
-//! on a copy of a library snapshot and points the real views at it through
-//! the normal client path, the same data plane the app uses. Nothing in a
-//! scene is faked.
+//! be looked at without anyone running it. A render that includes a scene
+//! with live data starts a real `sd-daemon` on a copy of a library snapshot,
+//! on a port of its own, and points the real views at it through the normal
+//! client path. Scenes come from the app's scene registry
+//! (`sd_native::scenes`), one line per surface.
 //!
 //! This is a dev-only crate. It needs gpui's headless renderer, which gpui
 //! builds only with its test-support feature, and keeping it out of
@@ -14,7 +15,7 @@
 //! names and timestamps. The daemon runs without default sources, and with no
 //! client asking for `indexing.startup` it arms no watchers, so the library
 //! cannot change while a scene renders. A scene is captured only once it
-//! settles (the listing in, every visible tile drawn). On macOS it renders
+//! says it has settled. On macOS it renders
 //! through gpui's headless platform, whose clock stays at zero because the
 //! harness never moves it.
 //!
@@ -24,11 +25,11 @@
 mod compare;
 mod daemon;
 mod headless;
-mod scenes;
 #[cfg(target_os = "linux")]
 mod x11;
 
 use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 
 use anyhow::{bail, Context as _};
@@ -36,25 +37,26 @@ use gpui::{
 	div, AnyView, App, AppContext as _, Context, Entity, IntoElement, ParentElement as _, Render,
 	Styled as _, Window,
 };
-use gpui_component::{window_border, ActiveTheme as _, ThemeMode};
+use gpui_component::{window_border, ActiveTheme as _};
 
 use sd_client::CoreClient;
-use sd_native::data::{self, FolderState};
-use sd_native::grid::GridView;
-use sd_native::photos::Photos;
-use sd_native::source::EmptySource;
-use sd_native::theme::Theme;
-use sd_native::tokens::ThemeName;
-use sd_native::wire::{self, SdPath};
+use sd_native::appearance;
+use sd_native_theme::ThemeName;
+use sd_native_ui::scene::{Built, DaemonEnv, Progress, Scene, SceneEnv};
 
-pub use scenes::{Scene, View, SCENES};
+/// Every registered scene, in registry order.
+pub fn scenes() -> &'static [Scene] {
+	static SCENES: OnceLock<Vec<Scene>> = OnceLock::new();
+	SCENES.get_or_init(sd_native::scenes::all)
+}
 
 const USAGE: &str = "\
-Render the native app's views to PNG against a real daemon on a library snapshot.
+Render the native app's views to PNG; scenes with live data run against a real
+daemon on a library snapshot.
 
 Usage:
   sd-native-preview list
-  sd-native-preview render --library <dir> --out <dir> [--scene <name>]...
+  sd-native-preview render [--library <dir>] --out <dir> [--scene <name>]...
       [--theme <name>|both]... [--viewport wide|medium|narrow|WxH]...
       [--scale 2] [--inspect] [--daemon <path>] [--timeout <secs>]
   sd-native-preview compare <before.png> <after.png> --out <file.png>
@@ -62,6 +64,7 @@ Usage:
 
 Render options:
   --library <dir>     A daemon data directory to copy and run sd-daemon on.
+                      Needed when a chosen scene reads the daemon.
   --out <dir>         Where PNGs go: <scene>__<theme>__<viewport>.png.
   --scene <name>      A scene to render; repeat for more. Default: every scene.
   --theme <name>      dark, light, midnight, mocha, noir, nord, slate, or both
@@ -109,33 +112,7 @@ pub struct Run {
 	pub shots: Vec<Shot>,
 	pub scale: f32,
 	pub timeout: Duration,
-	pub target: Target,
-}
-
-/// The running daemon as the views reach it, and where in its library the
-/// scenes' paths resolve.
-pub struct Target {
-	pub socket_addr: String,
-	pub data_dir: PathBuf,
-	/// The root of the library's first filesystem source.
-	pub root: PathBuf,
-	pub device_slug: String,
-}
-
-impl Target {
-	/// The focus group a scene's window follows, so scenes never see each
-	/// other's folders.
-	fn group(scene: &Scene) -> String {
-		format!("preview-{}", scene.name)
-	}
-
-	/// The path a scene's window is expected to land on.
-	fn path(&self, scene: &Scene) -> Option<SdPath> {
-		scene.path.map(|relative| SdPath::Physical {
-			device_slug: self.device_slug.clone(),
-			path: self.root.join(relative),
-		})
-	}
+	pub env: SceneEnv,
 }
 
 fn main() {
@@ -150,7 +127,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
 	let mut args = args.into_iter();
 	match args.next().as_deref() {
 		Some("list") => {
-			for scene in SCENES {
+			for scene in scenes() {
 				println!("{}\t{}", scene.name, scene.description);
 			}
 			Ok(())
@@ -166,7 +143,7 @@ fn run(args: Vec<String>) -> anyhow::Result<()> {
 }
 
 struct RenderArgs {
-	library: PathBuf,
+	library: Option<PathBuf>,
 	out: PathBuf,
 	daemon: Option<PathBuf>,
 	scenes: Vec<&'static Scene>,
@@ -197,7 +174,7 @@ fn parse_render(args: Vec<String>) -> anyhow::Result<RenderArgs> {
 			"--daemon" => daemon = Some(PathBuf::from(value()?)),
 			"--scene" => {
 				let name = value()?;
-				let scene = SCENES
+				let scene = crate::scenes()
 					.iter()
 					.find(|scene| scene.name == name)
 					.with_context(|| format!("no scene named {name}; `list` prints them"))?;
@@ -247,7 +224,7 @@ fn parse_render(args: Vec<String>) -> anyhow::Result<RenderArgs> {
 		bail!("--inspect needs a debug build; gpui draws element outlines only there");
 	}
 	if scenes.is_empty() {
-		scenes = SCENES.iter().collect();
+		scenes = crate::scenes().iter().collect();
 	}
 	if themes.is_empty() {
 		themes = vec![ThemeName::Dark, ThemeName::Light];
@@ -255,8 +232,11 @@ fn parse_render(args: Vec<String>) -> anyhow::Result<RenderArgs> {
 	if viewports.is_empty() {
 		viewports.push(viewport_named("wide")?);
 	}
+	if library.is_none() && scenes.iter().any(|scene| scene.needs_daemon) {
+		bail!("render needs --library <dir> for a scene that reads the daemon");
+	}
 	Ok(RenderArgs {
-		library: library.context("render needs --library <dir>")?,
+		library,
 		out: out.context("render needs --out <dir>")?,
 		daemon,
 		scenes,
@@ -312,7 +292,7 @@ fn viewport_named(raw: &str) -> anyhow::Result<Viewport> {
 const CLOCK: Duration = Duration::from_secs(1_796_342_400);
 
 fn render(args: RenderArgs) -> anyhow::Result<()> {
-	sd_native::clock::pin(std::time::UNIX_EPOCH + CLOCK);
+	sd_native_ui::clock::pin(std::time::UNIX_EPOCH + CLOCK);
 	headless::check_scale(args.scale)?;
 	#[cfg(target_os = "linux")]
 	x11::configure(args.scale);
@@ -356,21 +336,47 @@ fn render(args: RenderArgs) -> anyhow::Result<()> {
 		x11::check_fits(&sizes, args.scale)?;
 	}
 
-	let binary = daemon::find_binary(args.daemon.clone())?;
-	let runtime = tokio::runtime::Builder::new_multi_thread()
-		.worker_threads(2)
-		.enable_all()
-		.build()?;
-	let mut daemon = daemon::Daemon::start(&args.library, &binary)?;
-	let target = runtime
-		.block_on(prepare(&mut daemon, &shots))
-		.with_context(|| format!("daemon log:\n{}", daemon.log_tail()))?;
+	let mut daemon = None;
+	let mut env = SceneEnv { daemon: None };
+	if let Some(library) = args
+		.library
+		.as_deref()
+		.filter(|_| shots.iter().any(|shot| shot.scene.needs_daemon))
+	{
+		let binary = daemon::find_binary(args.daemon.clone())?;
+		let runtime = tokio::runtime::Builder::new_multi_thread()
+			.worker_threads(2)
+			.enable_all()
+			.build()?;
+		// Another process can take the port between the check and the bind;
+		// a fresh instance name gives a fresh port.
+		let mut attempt = 0;
+		let (started, ready) = loop {
+			attempt += 1;
+			let mut started = daemon::Daemon::start(library, &binary)?;
+			match runtime.block_on(prepare(&mut started)) {
+				Ok(ready) => break (started, ready),
+				Err(error) if attempt < 3 && started.port_was_taken() => {
+					eprintln!(
+						"sd-native-preview: instance {} lost its port; trying another ({error:#})",
+						started.instance
+					);
+				}
+				Err(error) => {
+					return Err(error)
+						.with_context(|| format!("daemon log:\n{}", started.log_tail()));
+				}
+			}
+		};
+		env.daemon = Some(ready);
+		daemon = Some(started);
+	}
 
 	let run = Run {
 		shots,
 		scale: args.scale,
 		timeout: args.timeout,
-		target,
+		env,
 	};
 	#[cfg(target_os = "linux")]
 	let rendered = if std::env::var_os("SD_PREVIEW_HEADLESS").is_none() {
@@ -380,98 +386,28 @@ fn render(args: RenderArgs) -> anyhow::Result<()> {
 	};
 	#[cfg(not(target_os = "linux"))]
 	let rendered = headless::render(run);
-	let rendered = rendered.with_context(|| format!("daemon log:\n{}", daemon.log_tail()));
-	drop(daemon);
-	rendered
+	match daemon {
+		Some(daemon) => rendered.with_context(|| format!("daemon log:\n{}", daemon.log_tail())),
+		None => rendered,
+	}
 }
 
-/// Wait for the daemon, find the library the scenes live in, and publish
-/// each scene's folder into its own focus group, as an explorer would.
-async fn prepare(daemon: &mut daemon::Daemon, shots: &[Shot]) -> anyhow::Result<Target> {
+/// Wait until the daemon has opened the snapshot's library, and point its
+/// source at this machine's copy of the corpus.
+async fn prepare(daemon: &mut daemon::Daemon) -> anyhow::Result<DaemonEnv> {
 	let client = CoreClient::new(daemon.socket_addr.clone(), &daemon.data_dir);
 	daemon.wait_ready(&client).await?;
 	daemon.relocate(&client).await?;
-
-	let status: wire::CoreStatus = wire::query(&client, &wire::CoreStatusQuery, None).await?;
-	let (library_id, root) = find_source(&client).await?;
-	let target = Target {
+	Ok(DaemonEnv {
 		socket_addr: daemon.socket_addr.clone(),
 		data_dir: daemon.data_dir.clone(),
-		root,
-		device_slug: status.device_info.slug,
-	};
-
-	let mut published = Vec::new();
-	for shot in shots {
-		let scene = shot.scene;
-		if published.contains(&scene.name) {
-			continue;
-		}
-		published.push(scene.name);
-		let Some(path) = target.path(scene) else {
-			continue;
-		};
-		let input = wire::SetNavigationFocusInput {
-			group: Some(Target::group(scene)),
-			path: Some(path),
-			search: None,
-			library_id: Some(library_id),
-			origin: Some("preview".to_string()),
-		};
-		wire::action(&client, &input, None)
-			.await
-			.with_context(|| format!("publish the folder for scene {}", scene.name))?;
-	}
-	Ok(target)
+	})
 }
 
-/// The first library, by name, holding a filesystem source, and that
-/// source's root. Libraries the daemon makes for itself hold none.
-async fn find_source(client: &CoreClient) -> anyhow::Result<(uuid::Uuid, PathBuf)> {
-	let mut libraries: Vec<wire::LibraryInfo> = wire::query(
-		client,
-		&wire::ListLibrariesInput {
-			include_stats: false,
-		},
-		None,
-	)
-	.await?;
-	libraries.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-	for library in &libraries {
-		let mut sources: Vec<wire::SourceInfo> = wire::query(
-			client,
-			&wire::ListSourcesInput {
-				data_type: Some("filesystem".to_string()),
-				include_hidden: false,
-			},
-			Some(library.id),
-		)
-		.await?;
-		sources.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
-		if let Some(root) = sources.into_iter().find_map(|source| source.root) {
-			return Ok((library.id, PathBuf::from(root)));
-		}
-	}
-	let names: Vec<&str> = libraries
-		.iter()
-		.map(|library| library.name.as_str())
-		.collect();
-	bail!(
-		"no library in the snapshot has a filesystem source with a root (libraries: {})",
-		names.join(", ")
-	)
-}
-
-/// Make `theme` the app's theme, and gpui-component's light or dark mode to
-/// match it.
+/// Make `theme` the app's theme, as the app does when the system appearance
+/// changes.
 fn install_theme(theme: ThemeName, cx: &mut App) {
-	cx.set_global(Theme::from_tokens(theme));
-	let mode = if theme == ThemeName::Light {
-		ThemeMode::Light
-	} else {
-		ThemeMode::Dark
-	};
-	gpui_component::Theme::change(mode, None, cx);
+	appearance::install(theme, cx);
 }
 
 /// The window root a scene renders under, in place of gpui-component's
@@ -513,86 +449,30 @@ impl Render for Inspect {
 	}
 }
 
-/// Build a scene's window contents: the real view on its own data plane.
+/// Build a scene's window contents: the scene's real view under the
+/// harness root, and how it says it has settled.
 fn build_view(
 	shot: &Shot,
-	target: &Target,
+	env: &SceneEnv,
 	window: &mut Window,
 	cx: &mut App,
-) -> (Entity<SceneRoot>, Entity<Photos>) {
-	match shot.scene.view {
-		View::Photos => {
-			let data = data::spawn_at(
-				target.socket_addr.clone(),
-				target.data_dir.clone(),
-				Target::group(shot.scene),
-			);
-			let grid = cx.new(|cx| GridView::new(Box::new(EmptySource), false, cx));
-			let photos = cx.new(|cx| Photos::new(grid, data, None, false, cx));
-			let focus = photos.read(cx).focus_handle().clone();
-			window.focus(&focus, cx);
-			let view: AnyView = if shot.inspect {
-				cx.new(|_| Inspect {
-					view: photos.clone().into(),
-				})
-				.into()
-			} else {
-				photos.clone().into()
-			};
-			let root = cx.new(|_| SceneRoot { view });
-			(root, photos)
-		}
+) -> (Entity<SceneRoot>, Built) {
+	let built = (shot.scene.build)(env, window, cx);
+	if let Some(focus) = &built.focus {
+		window.focus(focus, cx);
 	}
+	let view: AnyView = if shot.inspect {
+		let view = built.view.clone();
+		cx.new(|_| Inspect { view }).into()
+	} else {
+		built.view.clone()
+	};
+	let root = cx.new(|_| SceneRoot { view });
+	(root, built)
 }
 
-/// How far a scene is from ready to capture.
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum Progress {
-	/// Still loading; the string says what it waits on.
-	Waiting(String),
-	/// Settled, with this many visible cells still without a tile.
-	Settled { unfilled: u32 },
-	/// Settled on a state no scene is meant to capture, such as a failed
-	/// listing; capturing it would save the wrong view under the scene's name.
-	Failed(String),
-}
-
-fn progress(photos: &Entity<Photos>, expected: &Option<SdPath>, cx: &App) -> Progress {
-	let photos = photos.read(cx);
-	let focus = photos.focus();
-	if !focus.online {
-		return Progress::Waiting("the daemon to answer".into());
-	}
-	if expected.is_some() && focus.path != *expected {
-		return Progress::Waiting(format!("focus on {expected:?}, have {:?}", focus.path));
-	}
-	match &focus.folder {
-		FolderState::Loading => Progress::Waiting("the listing".into()),
-		FolderState::Idle if expected.is_some() => Progress::Waiting("the folder".into()),
-		FolderState::Idle => Progress::Settled { unfilled: 0 },
-		FolderState::Empty if expected.is_some() => Progress::Settled { unfilled: 0 },
-		FolderState::Ready(_) => {
-			let grid = photos.grid().read(cx);
-			if photos.title().is_none() {
-				Progress::Waiting("the window to take the listing".into())
-			} else if !grid.settled() {
-				Progress::Waiting("tiles".into())
-			} else {
-				Progress::Settled {
-					unfilled: grid.unfilled(),
-				}
-			}
-		}
-		other => Progress::Failed(format!("the view shows {other:?}")),
-	}
-}
-
-/// Watches a scene's progress frame by frame and says when to capture.
-///
-/// A settled scene with every visible tile drawn is captured after a short
-/// quiet period. One with cells still blank waits longer, since a tile the
-/// daemon names late arrives without the grid owing anything first, and is
-/// captured blank only once nothing has changed for that long.
+/// Watches a scene's progress frame by frame and says when to capture: once
+/// it has been settled, unchanged, for a short quiet period.
 struct Settle {
 	started: Instant,
 	timeout: Duration,
@@ -602,7 +482,6 @@ struct Settle {
 
 impl Settle {
 	const QUIET: Duration = Duration::from_millis(300);
-	const QUIET_UNFILLED: Duration = Duration::from_secs(3);
 
 	fn new(timeout: Duration) -> Self {
 		Settle {
@@ -622,20 +501,13 @@ impl Settle {
 				false
 			}
 			Progress::Failed(state) => bail!("scene {}: {state}", scene.name),
-			Progress::Settled { unfilled } => {
-				let quiet = if *unfilled == 0 {
-					Self::QUIET
-				} else {
-					Self::QUIET_UNFILLED
-				};
-				match &self.since {
-					Some((at, seen)) if *seen == progress => now.duration_since(*at) >= quiet,
-					_ => {
-						self.since = Some((now, progress.clone()));
-						false
-					}
+			Progress::Settled => match &self.since {
+				Some((at, seen)) if *seen == progress => now.duration_since(*at) >= Self::QUIET,
+				_ => {
+					self.since = Some((now, progress.clone()));
+					false
 				}
-			}
+			},
 		};
 		self.last = progress;
 		if !ready && now.duration_since(self.started) > self.timeout {
@@ -696,6 +568,28 @@ mod tests {
 		assert_eq!((custom.name.as_str(), custom.size), ("640x480", (640, 480)));
 		assert!(viewport_named("10x10").is_err());
 		assert!(viewport_named("huge").is_err());
+	}
+
+	#[test]
+	fn scene_names_are_unique_and_file_safe() {
+		let scenes = scenes();
+		assert!(!scenes.is_empty());
+		for (index, scene) in scenes.iter().enumerate() {
+			assert!(
+				!scene.name.is_empty()
+					&& scene
+						.name
+						.chars()
+						.all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-'),
+				"scene name {:?} is not [a-z0-9-]",
+				scene.name
+			);
+			assert!(
+				scenes[..index].iter().all(|other| other.name != scene.name),
+				"scene name {:?} is used twice",
+				scene.name
+			);
+		}
 	}
 
 	#[test]
