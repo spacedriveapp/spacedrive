@@ -2,28 +2,10 @@
 # disabled for now because we have some dead code that doesn't really need reviewed yet
 # * @spacedriveapp
 
-
-# frontend apps (Rust bridges and tech functionality -- no real visual implications)
-/apps/desktop/ @spacedriveapp/backend
-/apps/web/ @spacedriveapp/backend
-
-# mobile
-/apps/mobile/ @spacedriveapp/mobile
-
 # core logic
 /core/ @spacedriveapp/backend
 /crates/ @spacedriveapp/backend
 
-# server app
+# apps
+/apps/cli/ @spacedriveapp/backend
 /apps/server/ @spacedriveapp/backend
-
-# landing site
-/apps/landing/ @spacedriveapp/frontend
-
-# interface
-/interface/ @spacedriveapp/frontend
-
-# UI
-/packages/ @spacedriveapp/frontend
-
-

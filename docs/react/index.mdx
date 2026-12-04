@@ -1,30 +1,14 @@
 ---
 title: Interface
-description: Documentation for Spacedrive's React interface
+description: The React interface moved to spacedriveapp/spacedrive-interface
 ---
 
-The React interface powers the desktop and web clients. These docs cover the UI component library, data hooks, and the patterns the interface is built on.
+The React interface, its TypeScript client and the Tauri desktop app now live in their own repository, [spacedriveapp/spacedrive-interface](https://github.com/spacedriveapp/spacedrive-interface). The mobile app moved there too and is frozen.
 
-<Cards>
-	<Card title="Colors" href="/react/ui/colors">
-		The color system and theme tokens.
-	</Card>
-	<Card title="Primitives" href="/react/ui/primitives">
-		Buttons, inputs, forms, and the rest of the component library.
-	</Card>
-	<Card title="Hooks" href="/react/ui/hooks">
-		Data fetching and client state hooks.
-	</Card>
-	<Card title="Normalized Cache" href="/react/ui/normalized-cache">
-		Real-time normalized caching with TanStack Query.
-	</Card>
-	<Card title="Platform" href="/react/ui/platform">
-		The platform abstraction between desktop and web.
-	</Card>
-	<Card title="Explorer" href="/react/ui/explorer">
-		The file explorer architecture.
-	</Card>
-	<Card title="Popout Windows" href="/react/ui/popout-windows">
-		Multi-window support in the desktop app.
-	</Card>
-</Cards>
+The repository was split from this one at commit `723724bdb615b0094f231ae44bffe67722555f47`. Every moved path kept its name and its history, so a path such as `packages/interface/src/routes/explorer` is the same file in both repositories. The pages that used to be here, on colors, primitives, hooks, the normalized cache, the platform layer, the explorer and popout windows, are in its `docs/react` folder.
+
+What stays here:
+
+- The daemon, the CLI and the wire API. The TypeScript types for that API are generated from this repository with `generate_typescript_types` and published to npm as `@spacedrive/core-types` by `types.yml`.
+- The native GPUI client in `apps/native`, which is the desktop app.
+- `sd-server`, which embeds the web UI built from spacedrive-interface at the commit pinned in `apps/server/web-ui.rev`. Run `scripts/fetch-web-ui.sh` to build it.

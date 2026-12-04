@@ -377,8 +377,8 @@ fastlane/test_output
 iOSInjectionProject/
 
 ### Project ###
-!apps/desktop/dist
-!apps/web/dist
+# The web UI sd-server embeds; scripts/fetch-web-ui.sh writes it.
+apps/server/web-dist/
 cli/turbo
 cli/turbo-new
 cli/turbo-new.exe
@@ -390,10 +390,7 @@ packages/turbo-server/data/
 packages/turbo-server/uploads/
 apps/*/stats.html
 apps/.deps
-apps/mobile/.deps
 apps/releases/.vscode
-apps/desktop/src-tauri/tauri.conf.patch.json
-apps/desktop/src-tauri/*.dll
 docs/public/*.st
 docs/public/*.toml
 dev.db
@@ -476,10 +473,6 @@ apps/ios/sd-ios-core/sd_ios_core.xcframework/**
 *.blg
 *.out
 whitepaper/*.log
-
-# GitHub Actions build artifacts
-# Note: dist/ folders in .github/actions/ must be committed for custom JS actions
-
 
 test_data
 :memory:

@@ -69,7 +69,6 @@ Reset-Path
 
 # Get project dir (get grandparent dir from script location: <PROJECT_ROOT>\scripts\setup.ps1)
 $projectRoot = Split-Path -Path $PSScriptRoot -Parent
-$packageJson = Get-Content -Raw -Path "$projectRoot\package.json" | ConvertFrom-Json
 
 # Valid winget exit status
 $wingetValidExit = 0, -1978335189, -1978335153, -1978335135
@@ -83,12 +82,10 @@ Write-Host @"
 
 To set up your machine for Spacedrive development, this script will do the following:
 1) Install Windows C++ build tools
-2) Install Edge Webview 2
-3) Install Rust and Cargo
-4) Install Rust tools
-5) Install Strawberry perl (used by to build the openssl-sys crate)
-6) Install Node.js and Bun
-7) Install LLVM $llvmVersion (compiler for ffmpeg-sys-next crate)
+2) Install Rust and Cargo
+3) Install Rust tools
+4) Install Strawberry perl (used by to build the openssl-sys crate)
+5) Install LLVM $llvmVersion (compiler for ffmpeg-sys-next crate)
 "@
 
 # Install System dependencies (GitHub Actions already has all of those installed)
@@ -134,16 +131,6 @@ https://learn.microsoft.com/windows/package-manager/winget/
     }
 
     Write-Host
-    Write-Host 'Installing Edge Webview 2...' -ForegroundColor Yellow
-    # This is normally already available, but on some early Windows 10 versions it isn't
-    winget install -e --accept-source-agreements --disable-interactivity --id Microsoft.EdgeWebView2Runtime
-    if (-not ($wingetValidExit -contains $LASTEXITCODE)) {
-        Exit-WithError 'Failed to install Edge Webview 2'
-    } else {
-        $LASTEXITCODE = 0
-    }
-
-    Write-Host
     Write-Host 'Installing Rust and Cargo...' -ForegroundColor Yellow
     winget install -e --accept-source-agreements --disable-interactivity --id Rustlang.Rustup
     if (-not ($wingetValidExit -contains $LASTEXITCODE)) {
@@ -169,26 +156,6 @@ https://learn.microsoft.com/windows/package-manager/winget/
     } else {
         $LASTEXITCODE = 0
     }
-
-    Write-Host
-    Write-Host 'Installing NodeJS...' -ForegroundColor Yellow
-    # Check if Node.JS is already installed and if it's compatible with the project
-    $currentNode = Get-Command node -ea 0
-    $currentNodeVersion = if (-not $currentNode) { $null } elseif ($currentNode.Version) { $currentNode.Version } elseif ((node --version) -match '(?sm)(\d+(\.\d+)*)') { [Version]$matches[1] } else { $null }
-    $enginesNodeVersion = if ($packageJson.engines.node -match '(?sm)(\d+(\.\d+)*)') { [Version]$matches[1] } else { $null }
-    if ($currentNodeVersion -and $enginesNodeVersion -and $currentNodeVersion.CompareTo($enginesNodeVersion) -lt 0) {
-        Exit-WithError "Current Node.JS version: $currentNodeVersion (required: $enginesNodeVersion)" `
-            'Uninstall the current version of Node.JS and run this script again'
-    }
-    # Install Node.JS
-    winget install -e --accept-source-agreements --disable-interactivity --id OpenJS.NodeJS
-    if (-not ($wingetValidExit -contains $LASTEXITCODE)) {
-        Exit-WithError 'Failed to install NodeJS'
-    } else {
-        $LASTEXITCODE = 0
-    }
-    # Add NodeJS to the PATH
-    Add-DirectoryToPath "$env:SystemDrive\Program Files\nodejs"
 
     Write-Host
     Write-Host 'Checking for LLVM...' -ForegroundColor Yellow
@@ -223,32 +190,6 @@ https://learn.microsoft.com/windows/package-manager/winget/
     cargo install cargo-watch
     if ($LASTEXITCODE -ne 0) {
         Exit-WithError 'Failed to install Rust tools'
-    }
-
-    Write-Host
-    Write-Host 'Installing Bun...' -ForegroundColor Yellow
-    # Check if Bun is already installed and if it's compatible with the project
-    $currentBunVersion = if (-not (Get-Command bun -ea 0)) { $null } elseif ((bun --version) -match '(?sm)(\d+(\.\d+)*)') { [Version]$matches[1] } else { $null }
-    $enginesBunVersion = if ($packageJson.engines.bun -match '(?sm)(\d+(\.\d+)*)') { [Version]$matches[1] } else { $null }
-
-    if (-not $currentBunVersion) {
-        # Install Bun using PowerShell installer
-        Write-Host 'Downloading and installing Bun...' -ForegroundColor Cyan
-        $ProgressPreference = 'SilentlyContinue'
-        Invoke-Expression "& { $(Invoke-RestMethod https://bun.sh/install.ps1) }"
-        $ProgressPreference = 'Continue'
-        
-        if (-not $?) {
-            Exit-WithError 'Failed to install Bun'
-        }
-
-        # Add Bun to the PATH
-        if (Test-Path "$env:USERPROFILE\.bun\bin" -PathType Container) {
-            Add-DirectoryToPath "$env:USERPROFILE\.bun\bin"
-        }
-    } elseif ($currentBunVersion -and $enginesBunVersion -and $currentBunVersion.CompareTo($enginesBunVersion) -lt 0) {
-        Exit-WithError "Current Bun version: $currentBunVersion (required: $enginesBunVersion)" `
-            'Uninstall the current version of Bun and run this script again'
     }
 }
 

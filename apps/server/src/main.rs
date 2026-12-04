@@ -37,14 +37,16 @@ use tracing::{info, warn};
 mod auth;
 mod login_limit;
 
-/// Embedded web UI assets, built from `apps/web` via `bun run build`.
-/// In debug builds, files are read from disk at request time, so editing
-/// `apps/web/dist/` after a rebuild of the frontend is picked up live.
-/// In release builds, contents are baked into the binary.
+/// Embedded web UI assets: the `apps/web` bundle from
+/// spacedriveapp/spacedrive-interface, which `scripts/fetch-web-ui.sh` builds
+/// into `apps/server/web-dist/` at the commit pinned in `web-ui.rev`.
+/// In debug builds, files are read from disk at request time, so replacing
+/// `web-dist/` is picked up live. In release builds, contents are baked into
+/// the binary.
 /// Source maps stay on disk for debugging and are excluded from the embed, since
 /// they are several times the size of the bundles they describe.
 #[derive(Embed)]
-#[folder = "../web/dist/"]
+#[folder = "web-dist/"]
 #[exclude = "*.map"]
 struct WebAssets;
 
@@ -81,13 +83,13 @@ async fn serve_web(uri: Uri) -> Response {
 			.expect("index.html response is well-formed");
 	}
 
-	// Web bundle is missing entirely — sd-server was built without `apps/web/dist`.
+	// Web bundle is missing entirely — sd-server was built without `web-dist/`.
 	Response::builder()
 		.status(StatusCode::NOT_FOUND)
 		.header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
 		.body(Body::from(
 			"Spacedrive web UI is not bundled in this build. \
-			 Run `bun run build` in `apps/web/` and rebuild sd-server.",
+			 Run `scripts/fetch-web-ui.sh` and rebuild sd-server.",
 		))
 		.expect("missing-bundle response is well-formed")
 }

@@ -162,14 +162,6 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		&["--test", "backup_cloud_mock_test"],
 	),
 	core(
-		"Typescript bridge test",
-		&["--test", "typescript_bridge_test"],
-	),
-	core(
-		"Typescript search bridge test",
-		&["--test", "typescript_search_bridge_test"],
-	),
-	core(
 		"Normalized cache fixtures test",
 		&["--test", "normalized_cache_fixtures_test"],
 	),
@@ -209,10 +201,6 @@ pub const CORE_TESTS: &[TestSuite] = &[
 	// A walk running when the core shuts down is paused, not run out.
 	core("Job shutdown test", &["--test", "job_shutdown_test"]),
 	core("Copy progress test", &["--test", "copy_progress_test"]),
-	core(
-		"Browse streaming bridge test",
-		&["--test", "browse_streaming_bridge_test"],
-	),
 	core(
 		"Proxy pairing protocol test",
 		&["--test", "proxy_pairing_protocol_test"],

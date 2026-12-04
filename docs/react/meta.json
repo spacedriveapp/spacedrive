@@ -3,5 +3,5 @@
 	"icon": "Palette",
 	"root": true,
 	"pagesIndex": "index",
-	"pages": ["ui"]
+	"pages": []
 }

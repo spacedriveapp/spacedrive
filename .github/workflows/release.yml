@@ -11,13 +11,9 @@ on:
         type: boolean
         default: true
       sign:
-        description: Sign and notarize the macOS desktop app and CLI binaries in a dry run, then verify them; still creates no tag or release
+        description: Sign and notarize the macOS CLI binaries in a dry run, then verify them; still creates no tag or release
         type: boolean
         default: false
-      features:
-        description: sd-core features to add to the desktop app's daemon in a dry run, on top of footage, comma separated (for example fuse); ignored outside a dry run
-        type: string
-        default: ''
 
 # Every job reads the repository only; the release job alone gets write access,
 # and it never runs in a dry run.
@@ -31,9 +27,8 @@ env:
   RUSTUP_MAX_RETRIES: 10
 
 jobs:
-  # A release must never publish an unsigned macOS app or desktop bundles
-  # without updater signatures, so a real run stops here before any build when
-  # a signing secret is missing. A dry run only reports which ones are set.
+  # A release must never publish unsigned macOS binaries, so a real run stops
+  # here before any build when a signing secret is missing. A dry run only reports which ones are set.
   # Only presence flags reach the shell, never the values.
   signing-preflight:
     runs-on: ubuntu-latest
@@ -49,14 +44,10 @@ jobs:
           APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER != '' }}
           APPLE_API_KEY: ${{ secrets.APPLE_API_KEY != '' }}
           APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 != '' }}
-          APPLE_PROVIDER_SHORT_NAME: ${{ secrets.APPLE_PROVIDER_SHORT_NAME != '' }}
-          TAURI_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY != '' }}
-          TAURI_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD != '' }}
         run: |
           missing=()
           for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
-            APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_BASE64 APPLE_PROVIDER_SHORT_NAME \
-            TAURI_PRIVATE_KEY TAURI_KEY_PASSWORD; do
+            APPLE_API_ISSUER APPLE_API_KEY APPLE_API_KEY_BASE64; do
             if [ "${!name}" = "true" ]; then
               echo "$name: set"
             else
@@ -120,15 +111,15 @@ jobs:
         env:
           TARGET_TRIPLE: ${{ matrix.settings.target }}
 
+      # The web UI comes from spacedriveapp/spacedrive-interface at the
+      # commit apps/server/web-ui.rev pins; sd-server embeds it.
       - name: Setup Bun
         uses: oven-sh/setup-bun@v1
         with:
           bun-version: "1.3.4"
 
-      - name: Build web frontend
-        run: |
-          bun install
-          cd apps/web && bun run build
+      - name: Build the web UI
+        run: ./scripts/fetch-web-ui.sh
 
       - name: Build server and CLI binaries
         run: |
@@ -165,7 +156,7 @@ jobs:
   # Standalone CLI and daemon for every platform. The names match what
   # `sd update` looks for on the stable channel (see nightly.yml and
   # docs/core/releases.mdx). The macOS binaries are Developer ID signed and
-  # notarized when signing is on, the same as the desktop app; the checksum
+  # notarized when signing is on; the checksum
   # beside each one is what the updater verifies.
   cli-build:
     needs: signing-preflight
@@ -359,488 +350,13 @@ jobs:
         if: always() && runner.os == 'macOS'
         run: security delete-keychain signing_temp.keychain || true
 
-  # V2 Desktop builds. A dry run builds every bundle a release ships. Unless
-  # the sign input is set it passes no Apple secrets, so tauri ad-hoc signs the
-  # app and skips notarization.
-  desktop-main:
-    needs: signing-preflight
-    strategy:
-      fail-fast: false
-      matrix:
-        settings:
-          - host: macos-26
-            target: aarch64-apple-darwin
-            bundles: dmg,app
-            os: darwin
-            arch: aarch64
-          - host: macos-26
-            target: x86_64-apple-darwin
-            bundles: dmg,app
-            os: darwin
-            arch: x86_64
-          - host: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-            bundles: deb
-            os: linux
-            arch: x86_64
-          - host: ubuntu-24.04-arm
-            target: aarch64-unknown-linux-gnu
-            bundles: deb
-            os: linux
-            arch: aarch64
-    name: Desktop - Main ${{ matrix.settings.target }}
-    runs-on: ${{ matrix.settings.host }}
-    env:
-      SIGN_MACOS: ${{ (inputs.dry_run != true || inputs.sign == true) && matrix.settings.os == 'darwin' }}
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      # Fat LTO links sd-core into several binaries at once, which needs more
-      # memory than the hosted Linux runners have; without swap the arm64
-      # runner is killed mid-link.
-      - name: Add swap
-        if: runner.os == 'Linux'
-        run: |
-          sudo fallocate -l 16G /ci-swapfile
-          sudo chmod 600 /ci-swapfile
-          sudo mkswap /ci-swapfile
-          sudo swapon /ci-swapfile
-          free -h
-          df -h /
-
-      - name: Install VA-API libraries
-        if: matrix.settings.target == 'aarch64-unknown-linux-gnu'
-        run: sudo apt-get update && sudo apt-get install -y libva-dev libva-drm2
-
-      # tauri only warns and skips notarization when it cannot find the key, so
-      # the path is passed explicitly and a missing key fails the build.
-      - name: Install Apple API key
-        if: env.SIGN_MACOS == 'true'
-        env:
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
-        run: |
-          set -euo pipefail
-          dir=~/.appstoreconnect/private_keys
-          mkdir -p "$dir"
-          key="$dir/AuthKey_$APPLE_API_KEY.p8"
-          echo "$APPLE_API_KEY_BASE64" | base64 --decode > "$key"
-          test -s "$key"
-          echo "APPLE_API_KEY_PATH=$key" >> "$GITHUB_ENV"
-
-      - name: Install Codesigning Certificate
-        if: env.SIGN_MACOS == 'true'
-        uses: apple-actions/import-codesign-certs@v2
-        with:
-          p12-file-base64: ${{ secrets.APPLE_CERTIFICATE }}
-          p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-
-      # Prints only the certificate's subject and validity, so an expired or
-      # revoked Developer ID shows up here instead of as a signing error.
-      - name: Show signing certificate
-        if: env.SIGN_MACOS == 'true'
-        run: |
-          security find-identity -v -p codesigning
-          security find-certificate -a -c "Developer ID Application" -p \
-            | openssl x509 -noout -subject -startdate -enddate
-
-      - name: Setup System and Rust
-        uses: ./.github/actions/setup-system
-        env:
-          APPLE_SIGNING_IDENTITY: ${{ env.SIGN_MACOS == 'true' && secrets.APPLE_SIGNING_IDENTITY || '' }}
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-          target: ${{ matrix.settings.target }}
-          # The Linux bundles ship apps/.deps/lib.
-          native-deps: 'true'
-
-      - name: Setup Bun and dependencies
-        uses: ./.github/actions/setup-bun
-        with:
-          token: ${{ secrets.GITHUB_TOKEN }}
-
-      - name: Verify native deps were downloaded
-        if: runner.os == 'Linux'
-        run: |
-          echo "=== Native dependencies verification ==="
-          if [ ! -d "apps/.deps/lib" ]; then
-            echo "ERROR: apps/.deps/lib directory does not exist"
-            exit 1
-          fi
-
-          echo "Contents of apps/.deps/lib/:"
-          ls -lh apps/.deps/lib/ | head -20
-
-          SO_COUNT=$(find apps/.deps/lib/ -name "*.so*" | wc -l)
-          echo "Found $SO_COUNT .so files"
-
-          if [ "$SO_COUNT" -eq 0 ]; then
-            echo "ERROR: No .so files found in apps/.deps/lib/"
-            exit 1
-          fi
-
-          echo "✓ Native dependencies verified"
-
-      - name: Set ARM crypto flags
-        if: ${{ matrix.settings.arch == 'aarch64' }}
-        shell: bash
-        run: |
-          echo "CFLAGS=-march=armv8.2-a+crypto" >> $GITHUB_ENV
-          echo "CXXFLAGS=-march=armv8.2-a+crypto" >> $GITHUB_ENV
-
-      # The desktop daemon ships the footage features, because the app ships
-      # the codec framework speech-to-text links. A dry run may add more
-      # sd-core features on top. ensure-daemon-sidecar.sh builds the CLI the
-      # app bundles in the same cargo run with the same features, and
-      # SD_GIT_SHA gives both the same version line. The standalone CLI
-      # binaries ship no codec framework, so they keep the default feature
-      # set. ort has no ONNX Runtime build for Intel Macs, so that daemon
-      # leaves out local inference and keeps the cloud caption provider. The
-      # bundled CLI gets the mount frontend the platform supports, the same
-      # one the standalone CLI ships, so `sd mount` works from the app.
-      - name: Select daemon features
-        shell: bash
-        env:
-          FEATURES: ${{ inputs.dry_run == true && inputs.features || '' }}
-          FOOTAGE: ${{ matrix.settings.target == 'x86_64-apple-darwin' && 'footage-without-onnx' || 'footage' }}
-          MOUNT: ${{ matrix.settings.os == 'darwin' && 'sd-cli/nfs' || 'sd-cli/fuse' }}
-        run: |
-          set -euo pipefail
-          set -f
-          list="sd-core/$FOOTAGE,$MOUNT"
-          for feature in ${FEATURES//,/ }; do
-            if ! [[ "$feature" =~ ^[a-z0-9-]+$ ]]; then
-              echo "::error::Invalid feature name: $feature"
-              exit 1
-            fi
-            list="$list,sd-core/$feature"
-          done
-          echo "Daemon features: $list"
-          echo "SD_DAEMON_FEATURES=$list" >> "$GITHUB_ENV"
-          echo "SD_GIT_SHA=$GITHUB_SHA" >> "$GITHUB_ENV"
-          # whisper.cpp builds for the build machine's CPU unless this is set,
-          # which fails on the macOS runners and would not run on older Macs.
-          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
-
-      # tauri treats a set but empty APPLE_CERTIFICATE as a certificate to
-      # import, so the Apple variables exist only in a signed build.
-      - name: Export macOS signing environment
-        if: env.SIGN_MACOS == 'true'
-        env:
-          APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
-          APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
-          APPLE_PROVIDER_SHORT_NAME: ${{ secrets.APPLE_PROVIDER_SHORT_NAME }}
-          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
-          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
-        run: |
-          set -euo pipefail
-          for name in APPLE_CERTIFICATE APPLE_CERTIFICATE_PASSWORD APPLE_SIGNING_IDENTITY \
-            APPLE_PROVIDER_SHORT_NAME APPLE_API_ISSUER APPLE_API_KEY; do
-            delimiter="EOF_$(openssl rand -hex 16)"
-            printf '%s<<%s\n%s\n%s\n' "$name" "$delimiter" "${!name}" "$delimiter" >> "$GITHUB_ENV"
-          done
-
-      # The app bundles the Videos extension from extensions/videos and
-      # installs it into the data directory on launch. Rebuilding the wasm here
-      # makes the bundled copy match this commit rather than the one in the tree.
-      - name: Build the Videos extension
-        working-directory: extensions/videos
-        shell: bash
-        run: |
-          set -euo pipefail
-          rustup target add wasm32-unknown-unknown
-          cargo build --release
-          cp target/wasm32-unknown-unknown/release/videos_extension.wasm videos.wasm
-          ls -l videos.wasm
-
-      # The updater key signs in a dry run too, so a dry run proves the
-      # signatures verify against the public key the app ships with. Without a
-      # tag or release id tauri-action only builds, it never uploads.
-      - name: Build with tauri-action
-        uses: tauri-apps/tauri-action@v0
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          # Turns on the in-app update check. Builds made anywhere else,
-          # including local release builds, never offer an update.
-          VITE_SD_UPDATER: 'true'
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_KEY_PASSWORD }}
-          SENTRY_AUTH_TOKEN: ${{ secrets.SENTRY_AUTH_TOKEN }}
-          CPATH: ${{ github.workspace }}/apps/.deps/include
-          C_INCLUDE_PATH: ${{ github.workspace }}/apps/.deps/include
-        with:
-          projectPath: apps/tauri
-          args: >-
-            --target ${{ matrix.settings.target }}
-            --bundles ${{ matrix.settings.bundles }}
-
-      # A cross build that bundled a host daemon or CLI would ship an app whose
-      # sidecars cannot start on the target Mac.
-      - name: Verify macOS binary architectures
-        if: matrix.settings.os == 'darwin'
-        run: |
-          set -euo pipefail
-          app="target/${{ matrix.settings.target }}/release/bundle/macos/Spacedrive.app"
-          arch=${{ matrix.settings.arch == 'aarch64' && 'arm64' || matrix.settings.arch }}
-          for bin in "$app/Contents/MacOS/Spacedrive" "$app/Contents/MacOS/sd-daemon" "$app/Contents/MacOS/sd-cli"; do
-            lipo -info "$bin"
-            if ! lipo "$bin" -verify_arch "$arch"; then
-              echo "::error::$(basename "$bin") in Spacedrive.app is not built for $arch"
-              exit 1
-            fi
-          done
-
-      # tauri warns and carries on when it cannot sign or notarize, so a real
-      # release checks the result itself and fails rather than ship an app
-      # Gatekeeper rejects.
-      - name: Verify macOS signature and notarization
-        if: env.SIGN_MACOS == 'true'
-        run: |
-          set -euo pipefail
-          app="target/${{ matrix.settings.target }}/release/bundle/macos/Spacedrive.app"
-          if [ ! -d "$app" ]; then
-            echo "::error::$app was not built"
-            exit 1
-          fi
-          codesign --verify --deep --strict --verbose=2 "$app"
-          if ! codesign -dvv "$app" 2>&1 | grep -q "^Authority=Developer ID Application"; then
-            echo "::error::Spacedrive.app is not signed with a Developer ID Application certificate"
-            exit 1
-          fi
-          if ! xcrun stapler validate "$app"; then
-            echo "::error::Spacedrive.app has no notarization ticket. Check the notarization output of the build step; an unaccepted Apple Developer agreement fails there."
-            exit 1
-          fi
-          spctl --assess --type execute --verbose=2 "$app"
-          # Users run the bundled CLI from a link outside the app, so it has to
-          # carry the same Developer ID signature a standalone binary does.
-          for bin in "$app/Contents/MacOS/sd-daemon" "$app/Contents/MacOS/sd-cli"; do
-            codesign --verify --strict --verbose=2 "$bin"
-            info=$(codesign -dvv "$bin" 2>&1)
-            echo "$info"
-            if ! grep -q "^Authority=Developer ID Application" <<< "$info"; then
-              echo "::error::$(basename "$bin") is not signed with a Developer ID Application certificate"
-              exit 1
-            fi
-            if ! grep -q "flags=.*(runtime)" <<< "$info"; then
-              echo "::error::$(basename "$bin") is not signed with the hardened runtime"
-              exit 1
-            fi
-            if ! grep -q "^Timestamp=" <<< "$info"; then
-              echo "::error::$(basename "$bin") has no secure timestamp"
-              exit 1
-            fi
-          done
-          # Without this entitlement tccd refuses to prompt for the Photos library.
-          for bin in "$app" "$app/Contents/MacOS/sd-daemon"; do
-            entitlements=$(codesign -d --entitlements - --xml "$bin" 2>/dev/null)
-            if ! grep -q "com.apple.security.personal-information.photos-library" <<<"$entitlements"; then
-              echo "::error::$bin is missing the Photos library entitlement"
-              exit 1
-            fi
-            codesign -d --entitlements - "$bin"
-          done
-
-      # tauri notarizes only the app inside the disk image, so a downloaded
-      # .dmg would still prompt on first open without its own ticket.
-      - name: Notarize and staple macOS disk image
-        if: env.SIGN_MACOS == 'true'
-        run: |
-          set -euo pipefail
-          dmg=$(ls target/${{ matrix.settings.target }}/release/bundle/dmg/*.dmg)
-          codesign --force --timestamp --sign "$APPLE_SIGNING_IDENTITY" "$dmg"
-          result=$(xcrun notarytool submit "$dmg" \
-            --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" \
-            --wait --output-format json)
-          echo "$result"
-          id=$(jq -r .id <<< "$result")
-          if [ "$(jq -r .status <<< "$result")" != "Accepted" ]; then
-            xcrun notarytool log "$id" \
-              --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" || true
-            echo "::error::$(basename "$dmg") was not accepted by notarization (submission $id)"
-            exit 1
-          fi
-          xcrun stapler staple "$dmg"
-          xcrun stapler validate "$dmg"
-          spctl -a -t open --context context:primary-signature -v "$dmg"
-
-      # Checks what a user installs rather than the build tree: the CLI is in
-      # the package beside the daemon, built for the target, and reports the
-      # same version line. The version check runs only where the runner can
-      # execute the target's binaries.
-      - name: Verify bundled CLI
-        shell: bash
-        run: |
-          set -euo pipefail
-          bundle=target/${{ matrix.settings.target }}/release/bundle
-          if [ "${{ matrix.settings.os }}" = darwin ]; then
-            dmg=$(ls "$bundle"/dmg/*.dmg)
-            mount=$(mktemp -d)
-            hdiutil attach -nobrowse -readonly -mountpoint "$mount" "$dmg"
-            trap 'hdiutil detach "$mount" || true' EXIT
-            bin="$mount/Spacedrive.app/Contents/MacOS"
-            arch=${{ matrix.settings.arch == 'aarch64' && 'arm64' || matrix.settings.arch }}
-            for name in sd-daemon sd-cli; do
-              test -x "$bin/$name" || { echo "::error::$(basename "$dmg") has no Contents/MacOS/$name"; exit 1; }
-              file "$bin/$name"
-              lipo "$bin/$name" -verify_arch "$arch"
-              codesign -dvv "$bin/$name" 2>&1 | grep -E "^(Identifier|Authority|TeamIdentifier|Timestamp|CodeDirectory)" || true
-            done
-            [ "$(uname -m)" = "$arch" ] || { echo "Skipping the version check: $(uname -m) runner, $arch binaries"; exit 0; }
-          else
-            deb=$(ls "$bundle"/deb/*.deb)
-            root=$(mktemp -d)
-            dpkg-deb -x "$deb" "$root"
-            bin="$root/usr/bin"
-            for name in sd-daemon sd-cli; do
-              test -x "$bin/$name" || { echo "::error::$(basename "$deb") has no usr/bin/$name"; exit 1; }
-              file "$bin/$name"
-            done
-            export LD_LIBRARY_PATH="$root/usr/lib/spacedrive:${LD_LIBRARY_PATH:-}"
-          fi
-          daemon=$("$bin/sd-daemon" --version | cut -d' ' -f2-)
-          cli=$("$bin/sd-cli" --version | cut -d' ' -f2-)
-          echo "sd-daemon: $daemon"
-          echo "sd-cli:    $cli"
-          if [ "$daemon" != "$cli" ] || [ "$cli" != "$(jq -r .version apps/tauri/src-tauri/tauri.conf.json) ($GITHUB_SHA)" ]; then
-            echo "::error::The bundled CLI and daemon do not report the same version for $GITHUB_SHA"
-            exit 1
-          fi
-          # Nothing listens on port 9, so a CLI with a mount frontend fails to
-          # connect, while one without it refuses before trying.
-          mountpoint=$(mktemp -d)
-          out=$("$bin/sd-cli" mount http://127.0.0.1:9 "$mountpoint" --token sdg_check 2>&1 || true)
-          echo "sd mount: $out"
-          if grep -q "needs Linux with the fuse feature or macOS with the nfs feature" <<<"$out"; then
-            echo "::error::The bundled CLI was built without its mount frontend"
-            exit 1
-          fi
-
-      - name: Package frontend
-        if: ${{ runner.os == 'Linux' }}
-        run: |
-          set -eux
-          XZ_OPT='-T0 -7' tar -cJf apps/tauri/dist.tar.xz -C apps/tauri/dist .
-
-      - name: Publish Artifacts
-        uses: ./.github/actions/publish-artifacts
-        with:
-          os: ${{ matrix.settings.os }}
-          arch: ${{ matrix.settings.arch }}
-          target: ${{ matrix.settings.target }}
-          profile: release
-
-      # The updater installs the macOS .app.tar.gz, and on Linux the .deb that
-      # Publish Artifacts already uploads; tauri signs both. A missing
-      # signature fails here rather than ship an update the app refuses.
-      - name: Collect updater bundle and signature
-        run: |
-          set -euo pipefail
-          bundle=target/${{ matrix.settings.target }}/release/bundle
-          base=Spacedrive-${{ matrix.settings.os }}-${{ matrix.settings.arch }}
-          mkdir -p updater
-          if [ "${{ matrix.settings.os }}" = darwin ]; then
-            cp "$bundle/macos/Spacedrive.app.tar.gz" "updater/$base.app.tar.gz"
-            cp "$bundle/macos/Spacedrive.app.tar.gz.sig" "updater/$base.app.tar.gz.sig"
-          else
-            deb=$(ls "$bundle"/deb/*.deb)
-            cp "$deb.sig" "updater/$base.deb.sig"
-          fi
-          ls -l updater
-
-      - name: Upload updater bundle and signature
-        uses: actions/upload-artifact@v4
-        with:
-          name: updater-${{ matrix.settings.os }}-${{ matrix.settings.arch }}
-          path: updater/*
-          if-no-files-found: error
-
-      - name: Cleanup keychain
-        if: always() && runner.os == 'macOS'
-        run: security delete-keychain signing_temp.keychain || true
-
-  # latest.json is what the desktop updater reads from the latest release.
-  # Every signature is checked against the public key in tauri.conf.json
-  # before the manifest is written, so a key mismatch fails the run.
-  updater-manifest:
-    needs: desktop-main
-    runs-on: ubuntu-24.04
-    name: Updater manifest
-    steps:
-      - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Download updater signatures and macOS bundles
-        uses: actions/download-artifact@v4
-        with:
-          pattern: updater-*
-          path: updater
-          merge-multiple: true
-
-      - name: Download Linux packages
-        uses: actions/download-artifact@v4
-        with:
-          pattern: Spacedrive-linux-*.deb
-          path: updater
-          merge-multiple: true
-
-      - name: Install minisign
-        run: sudo apt-get update && sudo apt-get install -y minisign
-
-      - name: Verify signatures and write latest.json
-        env:
-          REF_NAME: ${{ github.ref_name }}
-          IS_TAG: ${{ startsWith(github.ref, 'refs/tags/') }}
-        run: |
-          set -euo pipefail
-          conf=apps/tauri/src-tauri/tauri.conf.json
-          version=$(jq -r .version "$conf")
-          tag="v$version"
-          if [ "$IS_TAG" = "true" ] && [ "$REF_NAME" != "$tag" ]; then
-            echo "::error::Tag $REF_NAME does not match tauri.conf.json version $version"
-            exit 1
-          fi
-          jq -r .plugins.updater.pubkey "$conf" | base64 --decode > updater.pub
-          echo "Updater public key: $(head -1 updater.pub)"
-
-          platforms='{}'
-          for entry in darwin-aarch64:app.tar.gz darwin-x86_64:app.tar.gz linux-x86_64:deb linux-aarch64:deb; do
-            platform=${entry%%:*}
-            asset="Spacedrive-$platform.${entry#*:}"
-            base64 --decode "updater/$asset.sig" > "$asset.minisig"
-            minisign -V -p updater.pub -m "updater/$asset" -x "$asset.minisig"
-            platforms=$(jq -c \
-              --arg p "$platform" \
-              --arg sig "$(cat "updater/$asset.sig")" \
-              --arg url "https://github.com/spacedriveapp/spacedrive/releases/download/$tag/$asset" \
-              '. + {($p): {signature: $sig, url: $url}}' <<< "$platforms")
-          done
-
-          mkdir -p manifest
-          jq -n \
-            --arg version "$version" \
-            --arg notes "https://github.com/spacedriveapp/spacedrive/releases/tag/$tag" \
-            --arg pub_date "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
-            --argjson platforms "$platforms" \
-            '{version: $version, notes: $notes, pub_date: $pub_date, platforms: $platforms}' \
-            > manifest/latest.json
-          cat manifest/latest.json
-
-      - name: Upload latest.json
-        uses: actions/upload-artifact@v4
-        with:
-          name: updater-manifest
-          path: manifest/latest.json
-          if-no-files-found: error
-
-  # Create unified release with Server, CLI, and Desktop artifacts
+  # Create the release with the server and CLI artifacts. The desktop app
+  # builds in spacedriveapp/spacedrive-interface.
   release:
     if: startsWith(github.ref, 'refs/tags/') && inputs.dry_run != true
     runs-on: ubuntu-24.04
     name: Create Release
-    needs: [server-build, cli-build, desktop-main, updater-manifest]
+    needs: [server-build, cli-build]
     permissions:
       contents: write
     steps:
@@ -856,9 +372,3 @@ jobs:
           files: |
             server-*/*
             cli-*/*
-            */*.dmg
-            */*.deb
-            */*.tar.xz
-            */*.tar.gz
-            */*.sig
-            */*.json

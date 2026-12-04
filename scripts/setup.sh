@@ -53,13 +53,6 @@ if [ "${CI:-}" != "true" ]; then
   echo 'Press Enter to continue'
   read -r
 
-  if ! has bun; then
-    err 'bun was not found.' \
-      "Ensure the 'bun' command is in your \$PATH." \
-      'You must use bun for this project; yarn, npm, and pnpm are not allowed.' \
-      'https://bun.sh/docs/installation'
-  fi
-
   if ! has rustc cargo; then
     err 'Rust was not found.' \
       "Ensure the 'rustc' and 'cargo' binaries are in your \$PATH." \

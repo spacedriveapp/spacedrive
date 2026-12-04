@@ -381,7 +381,7 @@ fn no_production_source_names_the_entry_substrate() {
 		.parent()
 		.expect("workspace root")
 		.to_path_buf();
-	let roots = ["core/src", "apps", "crates", "packages/ts-client/src"];
+	let roots = ["core/src", "apps", "crates"];
 	let needles = [
 		"entities::entry",
 		"entry_closure::Entity",

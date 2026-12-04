@@ -1,29 +1,18 @@
 [workspace]
 exclude = ["crates/json-sample-derive", "extensions/*"]
 members = [
-	# "apps/cloud",
-	# "apps/desktop/crates/*",
-	# "apps/desktop/src-tauri",
-	# "apps/mobile/modules/sd-core/android/crate",
-	# "apps/mobile/modules/sd-core/core",
-	# "apps/mobile/modules/sd-core/ios/crate",
-	"apps/mobile/modules/sd-mobile-core/core",
 	"apps/server",
 	"apps/cli",
 	"apps/native",
 	"apps/native/preview",
-	"apps/tauri/sd-tauri-core",
-	"apps/tauri/src-tauri",
 	"core",
 	"core/benchmarks",
 	"crates/*",
 	"xtask"
 ]
-# Exclude Tauri from default builds - it requires frontend to be built first
-# Use `cd apps/tauri && bun run tauri:dev` to run the Tauri app
-# apps/native (and its dev-only preview crate) is also excluded so default
-# checks don't build the gpui tree;
-# run it with `cargo run --release -p sd-native`
+# apps/native (and its dev-only preview crate) is excluded from default builds
+# so default checks don't build the gpui tree; run it with
+# `cargo run --release -p sd-native`
 default-members = [
 	"apps/server",
 	"apps/cli",

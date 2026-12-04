@@ -26,7 +26,6 @@
 
 mod bump;
 mod config;
-mod contributors;
 mod native_deps;
 mod system;
 mod test_core;
@@ -69,18 +68,13 @@ fn main() -> Result<()> {
 		);
 		eprintln!("                              the daemon with the ffmpeg and heif features");
 		eprintln!("  build-ios    Build sd-ios-core XCFramework for iOS devices and simulator");
-		eprintln!("  build-mobile Build sd-mobile-core for React Native iOS/Android");
 		eprintln!("  test-core    Run all core tests with progress tracking (--unit, --integration, --acceptance or --hosted to pick a group)");
 		eprintln!("  bump <ver>   Bump version across all packages (e.g. bump 2.0.0-alpha.2)");
-		eprintln!(
-			"  update-contributors  Fetch contributors from GitHub and update contributors.json"
-		);
 		eprintln!();
 		eprintln!("Examples:");
 		eprintln!("  cargo xtask setup          # First time setup");
 		eprintln!("  cargo xtask setup --native-deps  # ...with the bundled codecs");
 		eprintln!("  cargo xtask build-ios      # Build iOS framework");
-		eprintln!("  cargo xtask build-mobile   # Build mobile core for React Native");
 		eprintln!("  cargo xtask test-core      # Run all core tests");
 		eprintln!("  cargo ios                  # Convenient alias for build-ios");
 		std::process::exit(1);
@@ -89,7 +83,6 @@ fn main() -> Result<()> {
 	match args[1].as_str() {
 		"setup" => setup(args.iter().any(|arg| arg == "--native-deps"))?,
 		"build-ios" => build_ios()?,
-		"build-mobile" => build_mobile()?,
 		"test-core" => {
 			let flags = &args[2..];
 			let verbose = flags.iter().any(|s| s == "--verbose" || s == "-v");
@@ -114,10 +107,6 @@ fn main() -> Result<()> {
 			});
 			let root = find_workspace_root()?;
 			bump::bump(&root, &version)?;
-		}
-		"update-contributors" => {
-			let project_root = find_workspace_root()?;
-			contributors::update(&project_root)?;
 		}
 		_ => {
 			eprintln!("Unknown command: {}", args[1]);
@@ -302,60 +291,6 @@ fn setup(with_native_deps: bool) -> Result<()> {
 		mobile_deps,
 	)?;
 
-	// Build the release daemon and CLI for Tauri bundler validation
-	// The Tauri config references both in externalBin, so we need to build them
-	// once even for dev mode to satisfy Tauri's path validation
-	println!();
-	let target_triple = system.target_triple();
-	let mut args = vec![
-		"build",
-		"--release",
-		"--bin",
-		"sd-daemon",
-		"--bin",
-		"sd-cli",
-	];
-
-	if has_native_deps {
-		println!("Building release daemon and CLI for Tauri (with ffmpeg,heif features)...");
-		args.extend_from_slice(&["--features", "sd-core/ffmpeg,sd-core/heif"]);
-	} else {
-		println!("Building release daemon and CLI for Tauri...");
-	}
-
-	args.extend_from_slice(&["--target", &target_triple]);
-
-	let status = Command::new("cargo")
-		.args(&args)
-		.current_dir(&project_root)
-		.status()
-		.context("Failed to build release daemon and CLI")?;
-
-	if !status.success() {
-		anyhow::bail!("Failed to build release daemon and CLI");
-	}
-	println!("   ✓ Release daemon and CLI built");
-
-	// Create target-suffixed sidecar binaries for Tauri bundler
-	// Tauri's externalBin appends the target triple to binary names
-	let exe_ext = if cfg!(windows) { ".exe" } else { "" };
-	for name in ["sd-daemon", "sd-cli"] {
-		let source = project_root.join(format!(
-			"target/{}/release/{}{}",
-			target_triple, name, exe_ext
-		));
-		let target = project_root.join(format!(
-			"target/release/{}-{}{}",
-			name, target_triple, exe_ext
-		));
-
-		if source.exists() {
-			fs::copy(&source, &target)
-				.with_context(|| format!("Failed to create target-suffixed {name} binary"))?;
-			println!("   ✓ Created {}-{}{}", name, target_triple, exe_ext);
-		}
-	}
-
 	// On Windows, copy DLLs to target directories so executables can find them at runtime
 	#[cfg(windows)]
 	{
@@ -403,13 +338,10 @@ fn setup(with_native_deps: bool) -> Result<()> {
 	println!("Setup complete!");
 	println!();
 	println!("Next steps:");
-	println!("   • cargo build              			- Build the CLI with daemon");
-	println!("   • cargo xtask build-mobile 			- Build mobile framework for React Native");
+	println!("   • cargo build                         - Build the CLI with daemon");
+	println!("   • cargo run --release -p sd-native    - Launch the native app");
 	println!();
-	println!("Then launch an app:");
-	println!("   • cd apps/tauri && bun run tauri:dev   - Launch the Tauri app");
-	println!("   • cd apps/mobile && bun run ios 		- Launch the React Native ios app");
-	println!("   • cd apps/mobile && bun run android 	- Launch the React Native android app");
+	println!("The React web and desktop apps live in spacedriveapp/spacedrive-interface.");
 	println!();
 
 	Ok(())
@@ -570,140 +502,6 @@ fn build_ios() -> Result<()> {
 	println!("Xcode will automatically use the updated framework");
 	println!();
 	println!("iOS Core build complete! Ready to test.");
-
-	Ok(())
-}
-
-/// Build sd-mobile-core for React Native (iOS and Android)
-///
-/// This task builds the mobile core for use with Expo/React Native.
-/// For iOS: Builds static libraries for device and simulator targets
-/// For Android: Builds shared libraries for arm64-v8a (and optionally x86_64)
-fn build_mobile() -> Result<()> {
-	println!("Building Spacedrive Mobile Core for React Native...");
-	println!();
-
-	let project_root = find_workspace_root()?;
-
-	// Check which iOS targets are installed (macOS only)
-	#[cfg(target_os = "macos")]
-	{
-		let rust_targets = system::get_rust_targets().unwrap_or_default();
-		let ios_targets = [
-			("aarch64-apple-ios", "Device", false),
-			("aarch64-apple-ios-sim", "Simulator (arm64)", true),
-		];
-
-		let available_ios_targets: Vec<_> = ios_targets
-			.iter()
-			.filter(|(target, _, _)| rust_targets.contains(&target.to_string()))
-			.collect();
-
-		if !available_ios_targets.is_empty() {
-			println!("Building for iOS targets...");
-			for (target, name, _is_sim) in available_ios_targets {
-				println!("  Building for iOS {} ({})...", name, target);
-
-				let status = Command::new("cargo")
-					.args([
-						"build",
-						"--release",
-						"-p",
-						"sd-mobile-core",
-						"--target",
-						target,
-					])
-					.current_dir(&project_root)
-					.env("IPHONEOS_DEPLOYMENT_TARGET", "18.0")
-					.status()
-					.context(format!("Failed to build for {}", target))?;
-
-				if !status.success() {
-					anyhow::bail!("Build failed for target: {}", target);
-				}
-
-				println!("  ✓ {} build complete", name);
-			}
-		} else {
-			println!("No iOS targets installed. Skipping iOS builds.");
-			println!("  To add iOS support, run:");
-			println!("  rustup target add aarch64-apple-ios aarch64-apple-ios-sim");
-		}
-	}
-
-	// Check which Android targets are installed
-	let rust_targets = system::get_rust_targets().unwrap_or_default();
-	let android_targets = [
-		("aarch64-linux-android", "Device", false),
-		("x86_64-linux-android", "Android Emulator", true),
-	];
-
-	let available_android_targets: Vec<_> = android_targets
-		.iter()
-		.filter(|(target, _, _)| rust_targets.contains(&target.to_string()))
-		.collect();
-
-	if !available_android_targets.is_empty() {
-		println!("Building for Android targets...");
-		for (target, name, _is_emulator) in available_android_targets {
-			println!("  Building for Android {} ({})...", name, target);
-
-			let status = Command::new("cargo")
-				.args([
-					"build",
-					"--release",
-					"-p",
-					"sd-mobile-core",
-					"--target",
-					target,
-				])
-				.current_dir(&project_root)
-				.status()
-				.context(format!("Failed to build for {}", target))?;
-
-			if !status.success() {
-				anyhow::bail!("Build failed for target: {}", target);
-			}
-
-			println!("  ✓ {} build complete", name);
-		}
-	} else {
-		println!("No Android targets installed. Skipping Android builds.");
-		println!("  To add Android support, run:");
-		println!("  rustup target add aarch64-linux-android x86_64-linux-android");
-	}
-
-	// Copy built libraries to the iOS module directory
-	let ios_module_dir = project_root.join("apps/mobile/modules/sd-mobile-core/ios");
-	let target_dir = project_root.join("target");
-
-	// Create libs directory structure
-	let libs_dir = ios_module_dir.join("libs");
-	fs::create_dir_all(libs_dir.join("device"))?;
-	fs::create_dir_all(libs_dir.join("simulator"))?;
-
-	// Copy device library
-	let device_lib = target_dir.join("aarch64-apple-ios/release/libsd_mobile_core.a");
-	if device_lib.exists() {
-		fs::copy(&device_lib, libs_dir.join("device/libsd_mobile_core.a"))?;
-		println!("  ✓ Copied device library");
-	}
-
-	// Copy simulator library
-	let sim_lib = target_dir.join("aarch64-apple-ios-sim/release/libsd_mobile_core.a");
-	if sim_lib.exists() {
-		fs::copy(&sim_lib, libs_dir.join("simulator/libsd_mobile_core.a"))?;
-		println!("  ✓ Copied simulator library");
-	}
-
-	println!();
-	println!("Mobile core build complete!");
-	println!();
-	println!("Libraries are in: {}", libs_dir.display());
-	println!();
-	println!("Next steps:");
-	println!("  cd apps/mobile && bun run prebuild:clean");
-	println!();
 
 	Ok(())
 }

@@ -1,10 +1,17 @@
 # Spacedrive Server Docker Image
-# Builds sd-server with the apps/web bundle embedded via rust-embed.
-#
-# Prerequisite: `apps/web/dist/` must exist in the build context — run
-# `bun install && bun run build` in `apps/web/` before `docker build`.
-# CI workflows handle this
-# automatically; this Dockerfile assumes the dist directory is ready.
+# Builds sd-server with the web UI embedded via rust-embed. The UI comes from
+# spacedriveapp/spacedrive-interface at the commit pinned in
+# apps/server/web-ui.rev; the first stage builds it.
+
+FROM oven/bun:1.3.4 AS web
+
+RUN apt-get update && apt-get install -y --no-install-recommends curl ca-certificates \
+	&& rm -rf /var/lib/apt/lists/*
+
+WORKDIR /web
+COPY scripts/fetch-web-ui.sh ./scripts/
+COPY apps/server/web-ui.rev ./apps/server/
+RUN ./scripts/fetch-web-ui.sh /web/dist
 
 FROM debian:bookworm-slim AS builder
 
@@ -40,16 +47,14 @@ COPY core ./core
 COPY crates ./crates
 COPY apps/server ./apps/server
 
-# Embedded web UI assets — must be pre-built before `docker build` runs.
-COPY apps/web/dist ./apps/web/dist
+# Embedded web UI assets from the first stage.
+COPY --from=web /web/dist ./apps/server/web-dist
 
 # Build server with media processing features.
-# SD_SKIP_WEB_BUILD tells build.rs to use the pre-built apps/web/dist instead
-# of trying to run `bun run build` (bun isn't installed in this stage).
 RUN --mount=type=cache,target=/root/.cargo/registry \
 	--mount=type=cache,target=/root/.cargo/git \
 	--mount=type=cache,target=/build/target \
-	SD_SKIP_WEB_BUILD=1 cargo build --release -p sd-server --features sd-core/heif,sd-core/ffmpeg && \
+	cargo build --release -p sd-server --features sd-core/heif,sd-core/ffmpeg && \
 	cp target/release/sd-server /usr/local/bin/sd-server
 
 #--
