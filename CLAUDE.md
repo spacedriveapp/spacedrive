@@ -38,7 +38,7 @@ Daemon-client: one `sd-daemon` process owns the core; the CLI, Tauri desktop app
 - `core/` — the core crate (`sd_core`). Domain types in `src/domain/`, operations in `src/ops/` split into actions (writes) and queries (reads), each feature a module with `input.rs`/`output.rs`/`action.rs` (and `job.rs` for long-running work).
 - `crates/` — supporting crates. `crates/store` is the source store (one SQLite file per source, `record`/facet/`content`/`edge` tables) that is replacing the old `entry`/`location` schema. `crates/sdk` + `sdk-macros` are the WASM extension SDK.
 - `adapters/` — non-filesystem sources (gmail, slack, obsidian, etc.); an adapter source differs from a filesystem source only in ingest.
-- `apps/` — cli, server, tauri (primary desktop app), mobile, native (gpui prototype), web.
+- `apps/` — cli, server, tauri (primary desktop app), mobile, native (gpui client), web.
 - `packages/` — TypeScript: `interface` (React UI), `ts-client` (generated from Rust via Specta), `ui`, plus `swift-client` for the iOS/macOS prototypes.
 - `extensions/` — WASM extensions built against the SDK (excluded from the workspace; built with `--target wasm32-unknown-unknown`).
 

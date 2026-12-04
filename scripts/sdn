@@ -37,8 +37,14 @@ verify() {
 install() {
 	base="https://github.com/$repo/releases/download/$1"
 	# The release page lists the asset without the API, which rate-limits anonymous callers.
-	name=$(curl -fsSL "https://github.com/$repo/releases/expanded_assets/$1" |
-		grep -o 'Spacedrive-Native-[0-9a-f]*\.zip' | sort -u | head -n 1)
+	# A release published a moment ago can answer 403 for a few seconds, so retry.
+	name=
+	for _ in 1 2 3 4 5 6; do
+		name=$(curl -fsSL "https://github.com/$repo/releases/expanded_assets/$1" |
+			grep -o 'Spacedrive-Native-[0-9a-f]*\.zip' | sort -u | head -n 1) || true
+		[ -z "$name" ] || break
+		sleep 5
+	done
 	[ -n "$name" ] || { echo "no build found at $1" >&2; exit 1; }
 	echo "Downloading $name"
 	curl -fL --progress-bar -o "$work/$name" "$base/$name"

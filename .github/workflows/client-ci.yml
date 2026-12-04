@@ -1,8 +1,10 @@
-# Fast lane for the gpui client (apps/native). It builds only sd-native and
-# what it links, so a client PR gets its answer without waiting on the full
-# workspace jobs in ci.yml. It replaces the old native-macos job. Its paths are
-# every workspace crate sd-native links (cargo tree -p sd-native lists them) and
-# the root manifest and lockfile.
+# Fast lane for the gpui client (apps/native). It builds only the native
+# crates (sd-native and apps/native/crates/*) and what they link, so a client
+# PR gets its answer without waiting on the full workspace jobs in ci.yml. It
+# replaces the old native-macos job. Its paths are every workspace crate the
+# native crates link (apps/native/scripts/one-gpui.sh's cargo tree lists them)
+# and the root manifest and lockfile. archive/ is reference code that nothing
+# builds, so it is not a path here.
 #
 # Two caches work together. rust-cache restores third-party output, including
 # the proc-macros and build scripts that sccache cannot cache. rust-cache drops
@@ -29,11 +31,6 @@ on:
       - "apps/native/**"
       - "crates/sd-client/**"
       - "crates/sd-core-types/**"
-      - "crates/pvcache/**"
-      - "crates/bake/**"
-      - "crates/images/**"
-      - "crates/media-metadata/**"
-      - "crates/utils/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -47,11 +44,6 @@ on:
       - "apps/native/**"
       - "crates/sd-client/**"
       - "crates/sd-core-types/**"
-      - "crates/pvcache/**"
-      - "crates/bake/**"
-      - "crates/images/**"
-      - "crates/media-metadata/**"
-      - "crates/utils/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -107,11 +99,6 @@ jobs:
               - 'apps/native/**'
               - 'crates/sd-client/**'
               - 'crates/sd-core-types/**'
-              - 'crates/pvcache/**'
-              - 'crates/bake/**'
-              - 'crates/images/**'
-              - 'crates/media-metadata/**'
-              - 'crates/utils/**'
               - 'Cargo.toml'
               - 'Cargo.lock'
               - 'rust-toolchain.toml'
@@ -138,7 +125,7 @@ jobs:
           restore-cache: "false"
 
       - name: Check formatting
-        run: cargo fmt -p sd-native -p sd-native-preview -p sd-client -p sd-core-types -p sd-pvcache -p sd-bake -p sd-images -p sd-media-metadata -p sd-utils -- --check
+        run: cargo fmt -p sd-native -p sd-native-theme -p sd-native-ui -p sd-native-services -p sd-native-platform -p sd-native-preview -p sd-client -p sd-core-types -- --check
 
   # Clippy and the tests share one job on purpose: hosted macOS runners are
   # scarce and each PR already queues several macOS jobs, so two jobs here
@@ -183,14 +170,15 @@ jobs:
           restore-keys: client-ci-${{ runner.os }}-${{ github.job }}-
 
       - name: Run Clippy
-        run: cargo clippy -p sd-native --all-targets --locked -- -D warnings
+        run: cargo clippy -p sd-native -p sd-native-theme -p sd-native-ui -p sd-native-services -p sd-native-platform --all-targets --locked -- -D warnings
 
       - name: Run tests
-        run: cargo test -p sd-native --locked
+        run: cargo test -p sd-native -p sd-native-theme -p sd-native-ui -p sd-native-services -p sd-native-platform --locked
 
-      # Previews (apps/native/PREVIEWS.md): the real views rendered by the
-      # dev-only sd-native-preview crate against the nightly sd-daemon on the
-      # published demo library, so this lane still never compiles sd-core.
+      # Previews (apps/native/PREVIEWS.md): the registered scenes rendered by
+      # the dev-only sd-native-preview crate, the live ones against the nightly
+      # sd-daemon on the published demo library, so this lane still never
+      # compiles sd-core.
       - name: Fetch the nightly daemon
         env:
           GH_TOKEN: ${{ github.token }}
@@ -330,10 +318,15 @@ jobs:
           key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: client-ci-${{ runner.os }}-${{ github.job }}-
 
+      # Two gpui copies in one graph build fine and then draw no text, so the
+      # graph is checked on every target before anything compiles.
+      - name: Check for one gpui
+        run: apps/native/scripts/one-gpui.sh
+
       # The preview crate carries Linux-only code (the X11 capture), so this
       # is where it is linted.
-      - name: Check sd-native
-        run: cargo clippy -p sd-native -p sd-native-preview --all-targets --locked -- -D warnings
+      - name: Check the native crates
+        run: cargo clippy -p sd-native -p sd-native-theme -p sd-native-ui -p sd-native-services -p sd-native-platform -p sd-native-preview --all-targets --locked -- -D warnings
 
       - name: Save build cache
         if: ${{ always() && env.SAVE_CACHE == 'true' }}

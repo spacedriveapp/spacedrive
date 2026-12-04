@@ -1,0 +1,23 @@
+[package]
+name        = "sd-native-theme"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "The native client's design tokens, theme and bundled icon assets."
+
+[dependencies]
+anyhow = { workspace = true }
+gpui   = { workspace = true }
+
+# The same table is in every native crate; keep them in step. UI crates also
+# deny string slicing, which panics on a multibyte boundary.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro     = "deny"
+print_stderr  = "deny"
+print_stdout  = "deny"
+string_slice  = "deny"
+todo          = "deny"
+unimplemented = "deny"
