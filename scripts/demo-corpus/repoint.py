@@ -62,9 +62,10 @@ def daemon_spelling(path):
 
 
 def repoint(data_dir, instance, corpus):
-    corpus = daemon_spelling(os.path.realpath(corpus))
+    corpus = os.path.realpath(corpus)
     if not os.path.isdir(corpus):
         sys.exit(f"{corpus} is not a directory")
+    corpus = daemon_spelling(corpus)
     inst = instance_dir(data_dir, instance)
     dbs = sorted(glob.glob(os.path.join(inst, "libraries", "*.sdlibrary", "library.db")))
     if not dbs:
