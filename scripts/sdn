@@ -1,0 +1,44 @@
+#!/bin/sh
+# Install a Spacedrive Native test build from its rolling GitHub prerelease.
+#   sdn           install the latest main build
+#   sdn pr <n>    install the build of pull request <n>
+#   sdn --version show the installed build's commit
+# Needs curl and macOS. No gh and no login: the release assets are public.
+set -eu
+
+repo=${SDN_REPO:-spacedriveapp/spacedrive}
+app="/Applications/Spacedrive Native.app"
+
+installed() { /usr/libexec/PlistBuddy -c "Print :SDNativeSha" "$app/Contents/Info.plist" 2>/dev/null || echo "not installed"; }
+
+case "${1:-}" in
+	--version) installed; exit 0 ;;
+	"") tag=native-latest ;;
+	pr) tag="native-pr-${2:?usage: sdn pr <number>}" ;;
+	*) echo "usage: sdn [pr <number>] | --version" >&2; exit 2 ;;
+esac
+
+[ "$(uname -s)" = Darwin ] || { echo "sdn installs a macOS app" >&2; exit 1; }
+base="https://github.com/$repo/releases/download/$tag"
+work=$(mktemp -d)
+trap 'rm -rf "$work"' EXIT
+
+# The asset name carries the commit, which the release page lists, so ask the
+# release for it rather than guess.
+name=$(curl -fsSL "https://api.github.com/repos/$repo/releases/tags/$tag" |
+	sed -n 's/.*"name": *"\(Spacedrive-Native-[0-9a-f]*\.zip\)".*/\1/p' | head -n 1)
+[ -n "$name" ] || { echo "no build found at $tag" >&2; exit 1; }
+
+echo "Downloading $name"
+curl -fL --progress-bar -o "$work/$name" "$base/$name"
+curl -fsSL -o "$work/$name.sha256" "$base/$name.sha256"
+(cd "$work" && shasum -a 256 -c "$name.sha256")
+
+osascript -e 'tell application "Spacedrive Native" to quit' >/dev/null 2>&1 || true
+pkill -x spacedrive-native 2>/dev/null || true
+ditto -x -k "$work/$name" "$work"
+rm -rf "$app"
+mv "$work/Spacedrive Native.app" "$app"
+xattr -dr com.apple.quarantine "$app" 2>/dev/null || true
+echo "Installed $(installed)"
+open "$app"

@@ -1,0 +1,312 @@
+# Signed Apple-silicon builds of the gpui client (apps/native) for hand testing.
+#
+# A build is the spacedrive-native app with the matching sd-daemon inside the
+# bundle, signed with the same Developer ID as release.yml and notarized when
+# the Apple API secrets are set. A push to main publishes it to the rolling
+# prerelease `native-latest`; a pull request labelled `build` publishes it to
+# `native-pr-<number>`. Each run replaces that release's assets in place, so
+# there are no versioned tags and nothing here counts as a Spacedrive release.
+# `scripts/sdn` installs from them.
+#
+# Notarization is best effort. A failure is reported and the signed zip is
+# still published, because a tester can open a signed app that Gatekeeper has
+# not cleared. Signing itself must succeed.
+
+name: Native Build
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - "apps/native/**"
+      - "crates/sd-client/**"
+      - "crates/sd-core-types/**"
+      - "crates/pvcache/**"
+      - "crates/bake/**"
+      - "crates/images/**"
+      - "crates/media-metadata/**"
+      - "crates/utils/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - ".github/workflows/native-build.yml"
+  pull_request:
+    types: [labeled, synchronize, reopened, closed]
+
+concurrency:
+  group: native-build-${{ github.event.pull_request.number || github.ref }}
+  # A cancelled main run would stop before it publishes.
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  CARGO_TERM_COLOR: always
+  RUST_BACKTRACE: short
+  RUSTUP_MAX_RETRIES: 10
+
+jobs:
+  build:
+    name: Build and publish
+    if: >-
+      github.event_name == 'push' ||
+      (github.event.action != 'closed' &&
+      (github.event.action != 'labeled' || github.event.label.name == 'build') &&
+      contains(github.event.pull_request.labels.*.name, 'build') &&
+      github.event.pull_request.head.repo.full_name == github.repository)
+    runs-on: macos-15
+    timeout-minutes: 120
+    permissions:
+      contents: write
+    env:
+      SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+      TAG: ${{ github.event.pull_request && format('native-pr-{0}', github.event.pull_request.number) || 'native-latest' }}
+      HAS_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE != '' && secrets.APPLE_CERTIFICATE_PASSWORD != '' && secrets.APPLE_SIGNING_IDENTITY != '' }}
+      HAS_NOTARY_KEY: ${{ secrets.APPLE_API_KEY != '' && secrets.APPLE_API_ISSUER != '' && secrets.APPLE_API_KEY_BASE64 != '' }}
+    steps:
+      - name: Start the build clock
+        run: echo "BUILD_STARTED=$(date +%s)" >> "$GITHUB_ENV"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ env.SHA }}
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          target: aarch64-apple-darwin
+          restore-cache: "false"
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: native-build-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          add-rust-environment-hash-key: "false"
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      # A test build favors build time over binary size: no LTO and parallel
+      # codegen, where the release profile links sd-core with fat LTO.
+      - name: Build spacedrive-native and sd-daemon
+        env:
+          SD_GIT_SHA: ${{ env.SHA }}
+          OPENSSL_STATIC: "1"
+          OPENSSL_NO_VENDOR: "0"
+          CARGO_PROFILE_RELEASE_LTO: "off"
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
+          CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
+        run: |
+          started=$(date +%s)
+          cargo build --release --locked -p sd-native -p sd-core \
+            --bin spacedrive-native --bin sd-daemon
+          echo "Cargo build took $(( $(date +%s) - started ))s"
+
+      - name: Assemble the app
+        run: |
+          set -euo pipefail
+          app="dist/Spacedrive Native.app"
+          mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
+          cp target/release/spacedrive-native target/release/sd-daemon "$app/Contents/MacOS/"
+          cp apps/tauri/src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
+          cat > "$app/Contents/Info.plist" <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0">
+          <dict>
+            <key>CFBundleName</key><string>Spacedrive Native</string>
+            <key>CFBundleDisplayName</key><string>Spacedrive Native</string>
+            <key>CFBundleIdentifier</key><string>com.spacedrive.native</string>
+            <key>CFBundleExecutable</key><string>spacedrive-native</string>
+            <key>CFBundleIconFile</key><string>icon</string>
+            <key>CFBundlePackageType</key><string>APPL</string>
+            <key>CFBundleShortVersionString</key><string>0.1.0</string>
+            <key>CFBundleVersion</key><string>${SHA:0:8}</string>
+            <key>SDNativeSha</key><string>${SHA:0:8}</string>
+            <key>LSMinimumSystemVersion</key><string>13.0</string>
+            <key>NSHighResolutionCapable</key><true/>
+          </dict>
+          </plist>
+          PLIST
+          plutil -lint "$app/Contents/Info.plist"
+
+      - name: Install Apple API key
+        if: env.HAS_CERTIFICATE == 'true' && env.HAS_NOTARY_KEY == 'true'
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_KEY_BASE64: ${{ secrets.APPLE_API_KEY_BASE64 }}
+        run: |
+          set -euo pipefail
+          dir="$RUNNER_TEMP/private_keys"
+          mkdir -p "$dir"
+          key="$dir/AuthKey_$APPLE_API_KEY.p8"
+          echo "$APPLE_API_KEY_BASE64" | base64 --decode > "$key"
+          chmod 600 "$key"
+          echo "APPLE_API_KEY_PATH=$key" >> "$GITHUB_ENV"
+
+      - name: Install Codesigning Certificate
+        if: env.HAS_CERTIFICATE == 'true'
+        uses: apple-actions/import-codesign-certs@v2
+        with:
+          p12-file-base64: ${{ secrets.APPLE_CERTIFICATE }}
+          p12-password: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
+
+      # Inside out, with the hardened runtime and a secure timestamp that
+      # notarization requires. The entitlements are the desktop app's.
+      - name: Sign the app
+        env:
+          APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
+        run: |
+          set -euo pipefail
+          app="dist/Spacedrive Native.app"
+          tauri=apps/tauri/src-tauri
+          if [ "$HAS_CERTIFICATE" != "true" ]; then
+            echo "::warning::Signing secrets are not set; the app is only ad-hoc signed"
+            codesign --force --deep --sign - "$app"
+            exit 0
+          fi
+          codesign --force --options runtime --timestamp \
+            --entitlements "$tauri/DaemonEntitlements.plist" \
+            --identifier com.spacedrive.sd-daemon --sign "$APPLE_SIGNING_IDENTITY" \
+            "$app/Contents/MacOS/sd-daemon"
+          codesign --force --options runtime --timestamp \
+            --entitlements "$tauri/Entitlements.plist" \
+            --identifier com.spacedrive.native --sign "$APPLE_SIGNING_IDENTITY" \
+            "$app/Contents/MacOS/spacedrive-native"
+          codesign --force --options runtime --timestamp \
+            --entitlements "$tauri/Entitlements.plist" \
+            --sign "$APPLE_SIGNING_IDENTITY" "$app"
+
+      - name: Verify the signature
+        if: env.HAS_CERTIFICATE == 'true'
+        run: |
+          set -euo pipefail
+          app="dist/Spacedrive Native.app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+          for f in "$app" "$app/Contents/MacOS/sd-daemon"; do
+            info=$(codesign -dv --verbose=4 "$f" 2>&1)
+            echo "$info"
+            grep -q "^Authority=Developer ID Application" <<< "$info"
+            grep -q "flags=.*(runtime)" <<< "$info"
+          done
+
+      # A failure here is reported and the build still publishes, signed.
+      - name: Notarize and staple
+        id: notarize
+        if: env.HAS_CERTIFICATE == 'true' && env.HAS_NOTARY_KEY == 'true'
+        continue-on-error: true
+        env:
+          APPLE_API_KEY: ${{ secrets.APPLE_API_KEY }}
+          APPLE_API_ISSUER: ${{ secrets.APPLE_API_ISSUER }}
+        run: |
+          set -uo pipefail
+          app="dist/Spacedrive Native.app"
+          zip="$RUNNER_TEMP/native-notarize.zip"
+          ditto -c -k --keepParent "$app" "$zip"
+          result=$(xcrun notarytool submit "$zip" \
+            --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" \
+            --wait --output-format json) || true
+          echo "$result"
+          id=$(jq -r '.id // empty' <<< "$result")
+          if [ "$(jq -r '.status // empty' <<< "$result")" != "Accepted" ]; then
+            if [ -n "$id" ]; then
+              xcrun notarytool log "$id" \
+                --key "$APPLE_API_KEY_PATH" --key-id "$APPLE_API_KEY" --issuer "$APPLE_API_ISSUER" || true
+            fi
+            echo "::warning::Notarization did not accept the build (submission ${id:-none}); publishing it signed only"
+            exit 1
+          fi
+          xcrun stapler staple "$app"
+          xcrun stapler validate "$app"
+          spctl -a -vv -t exec "$app"
+          echo "notarized=true" >> "$GITHUB_OUTPUT"
+
+      - name: Package
+        run: |
+          set -euo pipefail
+          name="Spacedrive-Native-${SHA:0:8}.zip"
+          mkdir -p out
+          ditto -c -k --keepParent "dist/Spacedrive Native.app" "out/$name"
+          (cd out && shasum -a 256 "$name" > "$name.sha256" && cat "$name.sha256")
+          echo "ASSET=$name" >> "$GITHUB_ENV"
+
+      # The daemon starts before the window opens, so this shows it coming up
+      # even when the runner has no display for the window.
+      - name: Smoke test the packaged app
+        run: |
+          set -uo pipefail
+          home="$RUNNER_TEMP/smoke-home"
+          rm -rf "$home" && mkdir -p "$home"
+          unzip -q "out/$ASSET" -d "$RUNNER_TEMP/smoke-app"
+          exe="$RUNNER_TEMP/smoke-app/Spacedrive Native.app/Contents/MacOS/spacedrive-native"
+          data="$home/Library/Application Support/Spacedrive Native Test"
+          HOME="$home" "$exe" > "$RUNNER_TEMP/smoke.log" 2>&1 &
+          app_pid=$!
+          ok=false
+          for _ in $(seq 1 60); do
+            if pgrep -f "sd-daemon --data-dir $data" > /dev/null && [ -d "$data/instances" ]; then
+              ok=true
+              break
+            fi
+            sleep 1
+          done
+          echo "--- app log"; cat "$RUNNER_TEMP/smoke.log"
+          echo "--- daemon process"; pgrep -fl "sd-daemon" || true
+          echo "--- data dir"; find "$data" -maxdepth 3 | head -20
+          echo "--- real library untouched"; ls -a "$home/.spacedrive" 2>&1 || true
+          kill "$app_pid" 2>/dev/null || true
+          pkill -f "sd-daemon --data-dir $data" || true
+          if [ "$ok" != "true" ]; then
+            echo "::error::The bundled daemon did not start against the test data dir"
+            exit 1
+          fi
+
+      - name: Publish the rolling prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          NOTARIZED: ${{ steps.notarize.outputs.notarized || 'false' }}
+          SOURCE: ${{ github.event.pull_request && format('pull request #{0}', github.event.pull_request.number) || 'main' }}
+        run: |
+          set -euo pipefail
+          title="Spacedrive Native test build (unsupported)"
+          notes="Unsupported test build of the gpui client from $SOURCE at ${SHA:0:8}. Developer ID signed; notarized: $NOTARIZED. It runs its own daemon against ~/Library/Application Support/Spacedrive Native Test and never touches a real library. Install: scripts/sdn"
+          if gh release view "$TAG" > /dev/null 2>&1; then
+            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" -f sha="$SHA" -F force=true > /dev/null
+            gh release edit "$TAG" --title "$title" --notes "$notes" --prerelease --latest=false
+            for old in $(gh release view "$TAG" --json assets --jq '.assets[].name'); do
+              gh release delete-asset "$TAG" "$old" --yes
+            done
+            gh release upload "$TAG" out/* --clobber
+          else
+            gh release create "$TAG" out/* --target "$SHA" --title "$title" --notes "$notes" --prerelease --latest=false
+          fi
+          gh release view "$TAG" --json tagName,isPrerelease,name,assets \
+            --jq '{tag: .tagName, prerelease: .isPrerelease, name: .name, assets: [.assets[] | {name, size}]}'
+
+      - name: Report
+        if: always()
+        run: |
+          elapsed=$(( $(date +%s) - BUILD_STARTED ))
+          msg="Native build time: $(( elapsed / 60 ))m $(( elapsed % 60 ))s (notarized: ${{ steps.notarize.outputs.notarized || 'false' }})"
+          echo "$msg"
+          echo "$msg" >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Cleanup keychain
+        if: always()
+        run: security delete-keychain signing_temp.keychain || true
+
+  # A closed pull request's test build has no further use.
+  cleanup:
+    name: Remove the pull request build
+    if: github.event_name == 'pull_request' && github.event.action == 'closed'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Delete the release and its tag
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release delete "native-pr-${{ github.event.pull_request.number }}" --repo "$GITHUB_REPOSITORY" --cleanup-tag --yes || true

@@ -325,15 +325,12 @@ impl DataHandle {
 /// Start the data plane on its own runtime and return the UI handle.
 ///
 /// `instance` selects a named daemon instance (its own port and data
-/// directory); `None` targets the default daemon. `group` is the focus group
+/// directory under `base_dir`); `None` targets the default daemon. `group` is the focus group
 /// to follow.
-pub fn spawn(instance: Option<String>, group: String) -> DataHandle {
+pub fn spawn(instance: Option<String>, base_dir: PathBuf, group: String) -> DataHandle {
 	let socket_addr = daemon_socket_addr(instance.as_deref()).to_string();
 	// The daemon's RPC secret lives in its data directory, resolved the same way the daemon and CLI do.
-	let data_dir = wire::instance_data_dir(
-		wire::default_data_dir().unwrap_or_default(),
-		instance.as_deref(),
-	);
+	let data_dir = wire::instance_data_dir(base_dir, instance.as_deref());
 	let (commands_tx, commands_rx) = mpsc::unbounded_channel();
 	let (focus_tx, focus_rx) = watch::channel(Arc::new(FocusSnapshot::new(group.clone())));
 	let (tags_tx, tags_rx) = watch::channel(Arc::new(TagSnapshot::default()));
