@@ -78,7 +78,7 @@ demo() {
 	curl -fsSL -o "$work/repoint.py" "https://raw.githubusercontent.com/$repo/$repoint_ref/scripts/demo-corpus/repoint.py"
 	quit_app
 	[ ! -d "$run" ] || { chmod -R u+w "$run"; rm -rf "$run"; }
-	cp -cR "$cache/download/demo-library" "$run" 2>/dev/null || cp -pR "$cache/download/demo-library" "$run"
+	cp -cpR "$cache/download/demo-library" "$run" 2>/dev/null || cp -pR "$cache/download/demo-library" "$run"
 	python3 -I "$work/repoint.py" --data-dir "$run/data" --instance demo --corpus "$run/corpus"
 	chmod -R a-w "$run/corpus"
 	SD_NATIVE_DATA_DIR="$run/data" SD_NATIVE_INSTANCE=demo nohup "$app/Contents/MacOS/spacedrive-native" >/dev/null 2>&1 &
