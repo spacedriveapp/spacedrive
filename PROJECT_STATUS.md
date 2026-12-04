@@ -36,6 +36,14 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+gpui client fresh start (Capy FAN-16758, December 4). The Photos prototype
+moved to `archive/native-photos` (reference only, never built). `apps/native`
+is now a skeleton for parallel work: theme, UI kit with a gallery, platform,
+and a gpui-free services crate with a `Client` trait, the wire mirrors one file
+per domain, and the bundled-daemon launcher off the main thread. The app opens
+one shell window showing daemon starting, ready and failed states. Previews
+render per-surface scenes and pick a free daemon port per run.
+
 Decisions with a local decision model (Capy FAN-16771, December 4, in PR).
 `decisions.run` asks a schema of typed questions about files or folders and
 stores every option's probability in the source's `decisions.db`, stamped

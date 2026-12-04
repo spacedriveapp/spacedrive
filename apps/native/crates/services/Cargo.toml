@@ -1,0 +1,37 @@
+[package]
+name        = "sd-native-services"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "The native client's daemon side: wire mirrors, the client interface, the launcher and the connection. No gpui."
+
+[features]
+# The in-memory client, for other crates' unit tests. Enable it only from
+# [dev-dependencies].
+test-support = []
+
+[dependencies]
+anyhow      = { workspace = true }
+async-trait = { workspace = true }
+# Finds the daemon's data directory, as sd-core does.
+dirs        = "5.0"
+sd-client   = { path = "../../../../crates/sd-client" }
+serde       = { workspace = true, features = ["derive"] }
+serde_json  = { workspace = true }
+tokio       = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tracing     = { workspace = true }
+uuid        = { workspace = true, features = ["serde"] }
+
+[dev-dependencies]
+tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "test-util"] }
+
+# The same table is in every native crate; keep them in step.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro     = "deny"
+print_stderr  = "deny"
+print_stdout  = "deny"
+todo          = "deny"
+unimplemented = "deny"

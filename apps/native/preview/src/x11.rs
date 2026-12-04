@@ -13,13 +13,14 @@ use x11rb::connection::Connection as _;
 use x11rb::protocol::xproto::{AtomEnum, ConnectionExt as _, ImageFormat, ImageOrder, PropMode};
 use x11rb::wrapper::ConnectionExt as _;
 
-use super::{build_view, install_theme, progress, save, Run, Settle, FRAME};
+use super::{build_view, install_theme, save, Run, Settle, FRAME};
 
 /// gpui's X11 client reads its scale from here before anything else.
 const SCALE_ENV: &str = "GPUI_X11_SCALE_FACTOR";
 
 /// Set the scale gpui's X11 client starts with. Call before any thread
 /// starts, since it writes the environment.
+#[allow(unsafe_code)]
 pub fn configure(scale: f32) {
 	// SAFETY: called from main before the preview starts its own threads.
 	unsafe { std::env::set_var(SCALE_ENV, scale.to_string()) };
@@ -28,15 +29,17 @@ pub fn configure(scale: f32) {
 pub fn render(run: Run) -> anyhow::Result<()> {
 	let result: Rc<RefCell<Option<anyhow::Result<()>>>> = Rc::new(RefCell::new(None));
 	let outcome = result.clone();
-	gpui_platform::application().run(move |cx| {
-		gpui_component::init(cx);
-		cx.spawn(async move |cx| {
-			let rendered = render_shots(&run, cx).await;
-			*outcome.borrow_mut() = Some(rendered);
-			cx.update(|cx| cx.quit());
-		})
-		.detach();
-	});
+	gpui_platform::application()
+		.with_assets(sd_native_theme::Assets)
+		.run(move |cx| {
+			gpui_component::init(cx);
+			cx.spawn(async move |cx| {
+				let rendered = render_shots(&run, cx).await;
+				*outcome.borrow_mut() = Some(rendered);
+				cx.update(|cx| cx.quit());
+			})
+			.detach();
+		});
 	let result = result.borrow_mut().take();
 	result.unwrap_or_else(|| bail!("the app quit before rendering"))
 }
@@ -72,7 +75,6 @@ async fn render_shots(run: &Run, cx: &mut gpui::AsyncApp) -> anyhow::Result<()> 
 	for shot in &run.shots {
 		let (width, height) = shot.viewport.size;
 		cx.update(|cx| install_theme(shot.theme, cx));
-		let expected = run.target.path(shot.scene);
 		let options = WindowOptions {
 			window_bounds: Some(WindowBounds::Windowed(Bounds {
 				origin: point(px(0.0), px(0.0)),
@@ -82,14 +84,14 @@ async fn render_shots(run: &Run, cx: &mut gpui::AsyncApp) -> anyhow::Result<()> 
 			is_resizable: false,
 			..Default::default()
 		};
-		let photos = Rc::new(RefCell::new(None));
-		let built = photos.clone();
+		let slot = Rc::new(RefCell::new(None));
+		let filled = slot.clone();
 		let window = cx.open_window(options, |window, cx| {
-			let (root, view) = build_view(shot, &run.target, window, cx);
-			*built.borrow_mut() = Some(view);
+			let (root, scene) = build_view(shot, &run.env, window, cx);
+			*filled.borrow_mut() = Some(scene);
 			root
 		})?;
-		let photos = photos
+		let built = slot
 			.borrow_mut()
 			.take()
 			.context("the window built no view")?;
@@ -103,7 +105,7 @@ async fn render_shots(run: &Run, cx: &mut gpui::AsyncApp) -> anyhow::Result<()> 
 			cx.background_executor().timer(FRAME).await;
 			server.poke(id)?;
 			window.update(cx, |_, window, _| window.refresh())?;
-			let progress = cx.update(|cx| progress(&photos, &expected, cx));
+			let progress = cx.update(|cx| (built.progress)(cx));
 			if settle.observe(progress, shot.scene)? {
 				break;
 			}

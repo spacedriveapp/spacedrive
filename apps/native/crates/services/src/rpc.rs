@@ -1,16 +1,14 @@
-//! What this app sends to the daemon and reads back from it.
+//! Sending a mirrored op to the daemon and decoding its answer.
 //!
-//! The shapes live in [`types`], which sd-core also compiles to check them
-//! against its own. See that module for the rules.
-
-mod types;
+//! The shapes live in [`crate::wire`], which sd-core also compiles to check
+//! them against its own.
 
 use serde::de::DeserializeOwned;
 use uuid::Uuid;
 
 use sd_client::{CoreClient, DaemonRequest, DaemonResponse};
 
-pub use types::*;
+use crate::wire::Op;
 
 /// Run a query and decode its answer.
 pub async fn query<Q: Op, O: DeserializeOwned>(
