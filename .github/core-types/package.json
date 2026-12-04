@@ -1,0 +1,33 @@
+{
+	"name": "@spacedrive/core-types",
+	"version": "0.0.0",
+	"description": "Generated TypeScript types and wire method table for the Spacedrive core API",
+	"license": "Apache-2.0",
+	"repository": {
+		"type": "git",
+		"url": "git+https://github.com/spacedriveapp/spacedrive.git"
+	},
+	"type": "module",
+	"sideEffects": false,
+	"main": "./dist/index.js",
+	"types": "./dist/index.d.ts",
+	"exports": {
+		".": {
+			"types": "./dist/index.d.ts",
+			"default": "./dist/index.js"
+		},
+		"./fixtures/backend_events.json": "./fixtures/backend_events.json",
+		"./package.json": "./package.json"
+	},
+	"files": [
+		"dist",
+		"fixtures",
+		"README.md",
+		"LICENSE",
+		"NOTICE"
+	],
+	"publishConfig": {
+		"access": "public",
+		"provenance": true
+	}
+}

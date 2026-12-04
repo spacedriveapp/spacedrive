@@ -11,6 +11,9 @@
 //! ```bash
 //! SD_REGENERATE_FIXTURES=1 cargo test normalized_cache_fixtures_test --nocapture
 //! ```
+//!
+//! `SD_FIXTURES_OUT=<dir>` also writes `backend_events.json` into `<dir>`. The
+//! types workflow uses it to ship the fixtures in the published package.
 
 use sd_core::{
 	infra::{action::LibraryAction, event::Event, job::types::JobId},
@@ -375,6 +378,16 @@ async fn capture_event_fixtures_for_typescript(
 		fixtures_path = %temp_fixtures_path.display(),
 		"Fixtures written to temp directory"
 	);
+
+	// CI publishes the fixtures with the types package; the directory is chosen
+	// by the caller so nothing lands in the tree.
+	if let Some(out_dir) = std::env::var_os("SD_FIXTURES_OUT") {
+		let out_dir = PathBuf::from(out_dir);
+		std::fs::create_dir_all(&out_dir)?;
+		let out_path = out_dir.join("backend_events.json");
+		std::fs::copy(&temp_fixtures_path, &out_path)?;
+		println!("\nFixtures written to: {}", out_path.display());
+	}
 
 	// Only copy to source if explicitly requested (similar to snapshot system)
 	if std::env::var("SD_REGENERATE_FIXTURES").is_ok() {
