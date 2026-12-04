@@ -2,7 +2,6 @@
 # Install a Spacedrive Native test build from its rolling GitHub prerelease.
 #   sdn           install the latest main build
 #   sdn pr <n>    install the build of pull request <n>
-#   sdn demo      open the installed build on a fresh copy of the demo library
 #   sdn --version show the installed build's commit
 # Needs curl and macOS. No gh and no login: the release assets are public.
 set -eu
@@ -52,39 +51,15 @@ install() {
 	echo "Installed $(installed)"
 }
 
-# Each run opens a copy, so the daemon never writes to the download.
-demo() {
-	cache="$HOME/Library/Caches/spacedrive-demo-library"
-	base="https://github.com/$repo/releases/download/demo-library"
-	mkdir -p "$cache"
-	curl -fsSL -o "$work/demo.sha256" "$base/demo-library.tar.zst.sha256"
-	if [ "$(cut -d' ' -f1 "$work/demo.sha256")" != "$(cat "$cache/downloaded.sha256" 2>/dev/null)" ]; then
-		echo "Downloading the demo library"
-		curl -fL --progress-bar -o "$work/demo-library.tar.zst" "$base/demo-library.tar.zst"
-		(cd "$work" && printf '%s  demo-library.tar.zst\n' "$(cut -d' ' -f1 demo.sha256)" | shasum -a 256 -c)
-		rm -rf "$cache/download" && mkdir "$cache/download"
-		tar -xf "$work/demo-library.tar.zst" -C "$cache/download"
-		cut -d' ' -f1 "$work/demo.sha256" > "$cache/downloaded.sha256"
-	fi
-	quit_app
-	[ -d "$app" ] || { echo "Install a build first: sdn" >&2; exit 1; }
-	[ ! -d "$cache/run" ] || { chmod -R u+w "$cache/run"; rm -rf "$cache/run"; }
-	cp -cR "$cache/download/demo-library" "$cache/run" 2>/dev/null || cp -R "$cache/download/demo-library" "$cache/run"
-	python3 "$cache/run/repoint.py" --data-dir "$cache/run/data" --corpus "$cache/run/corpus"
-	chmod -R a-w "$cache/run/corpus"
-	echo "Opening the demo library"
-	SD_NATIVE_DATA_DIR="$cache/run/data" SD_NATIVE_INSTANCE=demo nohup "$app/Contents/MacOS/spacedrive-native" >/dev/null 2>&1 &
-}
-
 case "${1:-}" in
 	--version) installed; exit 0 ;;
 	"") tag=native-latest ;;
 	pr) tag="native-pr-${2:?usage: sdn pr <number>}" ;;
-	demo) tag= ;;
-	*) echo "usage: sdn [pr <number> | demo] | --version" >&2; exit 2 ;;
+	*) echo "usage: sdn [pr <number>] | --version" >&2; exit 2 ;;
 esac
 
 [ "$(uname -s)" = Darwin ] || { echo "sdn installs a macOS app" >&2; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-if [ -n "$tag" ]; then install "$tag"; open "$app"; else demo; fi
+install "$tag"
+open "$app"

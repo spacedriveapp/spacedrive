@@ -123,8 +123,14 @@ impl StartedDaemon {
 			else {
 				return;
 			};
-			let request = client.send_raw_request(&DaemonRequest::Shutdown);
-			match runtime.block_on(tokio::time::timeout(SHUTDOWN_DEADLINE, request)) {
+			let sent = runtime.block_on(async {
+				tokio::time::timeout(
+					SHUTDOWN_DEADLINE,
+					client.send_raw_request(&DaemonRequest::Shutdown),
+				)
+				.await
+			});
+			match sent {
 				Ok(Err(error)) => warn!(%error, "could not ask the bundled daemon to shut down"),
 				Err(_) => warn!("the bundled daemon did not answer the shutdown request"),
 				Ok(Ok(_)) => {}

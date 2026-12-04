@@ -8,7 +8,7 @@ The gpui client. The binary is `spacedrive-native`.
 curl -fsSL https://raw.githubusercontent.com/spacedriveapp/spacedrive/main/scripts/sdn | sh
 ```
 
-This installs the latest main build to `/Applications/Spacedrive Native.app`. To install a pull request's build, add `-s pr <number>` after `sh`. To open the installed build on a fresh copy of the demo library (test data, about 1.1 GB, kept in `~/Library/Caches/spacedrive-demo-library`), run `scripts/sdn demo`. To see which commit is installed, run `scripts/sdn --version`.
+This installs the latest main build to `/Applications/Spacedrive Native.app`. To install a pull request's build, add `-s pr <number>` after `sh`. To see which commit is installed, run `scripts/sdn --version`.
 
 Test builds are Apple silicon only, unsupported, and published by `.github/workflows/native-build.yml` to the rolling prereleases `native-latest` and `native-pr-<number>`. Label a pull request `build` to get its own.
 
