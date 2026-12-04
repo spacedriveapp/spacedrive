@@ -3,9 +3,11 @@ use std::path::Path;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
 	// For the sd-daemon binary only; the library reads the stamp at runtime.
+	// The time is taken here so any rerun of this script refreshes it, as when a
+	// watched core module changes without a new commit.
 	println!(
 		"cargo:rustc-env=BUILD_TIMESTAMP={}",
-		sd_build_stamp::BUILT_AT
+		chrono::Utc::now().to_rfc3339()
 	);
 	println!("cargo:rustc-env=VERGEN_GIT_SHA={}", sd_build_stamp::GIT_SHA);
 
