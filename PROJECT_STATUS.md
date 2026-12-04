@@ -36,6 +36,14 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+gpui client fresh start (Capy FAN-16758, December 4). The Photos prototype
+moved to `archive/native-photos` (reference only, never built). `apps/native`
+is now a skeleton for parallel work: theme, UI kit with a gallery, platform,
+and a gpui-free services crate with a `Client` trait, the wire mirrors one file
+per domain, and the bundled-daemon launcher off the main thread. The app opens
+one shell window showing daemon starting, ready and failed states. Previews
+render per-surface scenes and pick a free daemon port per run.
+
 GPUI parity reference (Capy FAN-16778, December 4). `docs/native/ui-reference`
 documents every React surface at `723724b`, with dark and light screenshots of
 the web build on the demo library, pinned source citations, wire ops, a

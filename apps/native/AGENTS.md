@@ -21,7 +21,7 @@ The reference is [docs/native/ui-reference/](../../docs/native/ui-reference/READ
 
 - File, folder, device, volume, source and place art comes only from the official Spacedrive set in `packages/assets` (`packages/assets@723724b`), mapped exactly as the tables in icons.md map it. That includes the dark and `_Light` choice and the sizes per surface.
 - UI glyphs are Phosphor, with the name, weight and size icons.md lists for that place.
-- Never draw, generate, recolor or substitute an icon, and never take one from another set. If an icon you need is not in `apps/native/assets/icons`, copy the official file from `packages/assets` at `723724b` and say so in the pull request.
+- Never draw, generate, recolor or substitute an icon, and never take one from another set. If an icon you need is not in `apps/native/crates/theme/assets/icons`, copy the official file from `packages/assets` at `723724b` and say so in the pull request.
 - The extension badge SVGs (`svgs/ext`) have an open license question (see known-gaps.md). Do not add them until a maintainer settles it. Until then the badge items (R-ITEM-6, R-ICON-6 to R-ICON-8) are blocked, and GPUI draws the kind icon with no badge, the way React draws a file whose extension has no badge.
 
 ## Behave like the existing explorer and Finder
@@ -48,7 +48,7 @@ Read the React source. Do not guess from a screenshot or from how another app do
 
 ## Show the result next to React
 
-- Every pull request that changes a surface attaches a preview render of the same state next to the React screenshot, dark and light. Render with `sd-native-preview` at the reference shot's size: `--viewport wide` (1280 by 800) for nearly all of them, `--viewport 860x800` for the two narrow top bar shots. Pair it with the reference shot using `sd-native-preview compare <react.webp> <gpui.png> --label-before react --label-after gpui`. See [PREVIEWS.md](PREVIEWS.md). It reads the WebP shots as they are. A native context menu is drawn by the OS, so the preview renderer cannot capture it: for those states attach a desktop screenshot of the open menu, or a note naming the platform you checked it on, and keep preview renders for everything GPUI draws itself.
+- Every pull request that changes a surface attaches a preview render of the same state next to the React screenshot, dark and light. Render with `sd-native-preview` at the reference shot's size: `--viewport wide` (1280 by 800) for nearly all of them, `--viewport 860x800` for the two narrow top bar shots. The React shots are 1x, so add `--scale 1` on Linux; macOS renders at 2x only. Pair it with the reference shot using `sd-native-preview compare <react.webp> <gpui.png> --out <sheet.png> --label-before react --label-after gpui`. See [PREVIEWS.md](PREVIEWS.md). It reads the WebP shots as they are. A native context menu is drawn by the OS, so the preview renderer cannot capture it: for those states attach a desktop screenshot of the open menu, or a note naming the platform you checked it on, and keep preview renders for everything GPUI draws itself.
 - Tick the surface's row in [PARITY.md](../../docs/native/ui-reference/PARITY.md) in the same pull request, once every R item on its page matches.
 
 ## Changing the reference

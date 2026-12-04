@@ -103,10 +103,13 @@ or, through the CLI, which finds the daemon beside it:
     sd-cli --data-dir demo-library/data --instance demo start --no-default-sources
     sd-cli --data-dir demo-library/data --instance demo --format json sources list
 
-Instance `demo` listens on 127.0.0.1:7391, not on the default 6969 where a
-desktop app's daemon lives. A different instance name means a different port
-and a different folder (`<data-dir>/instances/<name>`), so keep `demo` unless
-you move that folder too. `--no-default-sources` matters: without it the
+A named instance listens on a loopback port derived from its name, never on
+the default 6969 where a desktop app's daemon lives, so it runs beside one. Do
+not hard-code the port: reach the daemon through `sd-cli --instance demo`, or
+read the port from the running process (`lsof -nP -a -p <pid> -iTCP -sTCP:LISTEN`
+lists it with the daemon's other listeners). A different instance name means a
+different port and a different folder (`<data-dir>/instances/<name>`), so keep
+`demo` unless you move that folder too. `--no-default-sources` matters: without it the
 daemon's first indexing pass adds the real home folder and the system volume to
 the library. The library has one library ("Demo library") with one source
 ("Demo Home"). Pass `--data-dir` and `--instance` to every `sd-cli` command.

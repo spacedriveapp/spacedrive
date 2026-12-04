@@ -3,27 +3,39 @@ name    = "sd-native-preview"
 version = "0.1.0"
 edition = "2021"
 publish = false
-description = "Renders the native app's views to PNG against a real daemon. Dev only; never linked into the app."
+description = "Renders the native app's scenes to PNG, against a real daemon where a scene reads one. Dev only; never linked into the app."
 
 [[bin]]
 name = "sd-native-preview"
 path = "src/main.rs"
 
 [dependencies]
-anyhow         = { workspace = true }
+anyhow             = { workspace = true }
 # test-support carries gpui's headless window and offscreen renderer.
-gpui           = { workspace = true, features = ["test-support"] }
-gpui-component = { workspace = true }
-gpui_platform  = { workspace = true, features = ["test-support"] }
-image          = { workspace = true }
-sd-client      = { path = "../../../crates/sd-client" }
-sd-native      = { path = ".." }
-tempfile       = { workspace = true }
-tokio          = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
-uuid           = { workspace = true }
+gpui               = { workspace = true, features = ["test-support"] }
+gpui-component     = { workspace = true }
+gpui_platform      = { workspace = true, features = ["test-support"] }
+image              = { workspace = true }
+sd-client          = { path = "../../../crates/sd-client" }
+sd-native          = { path = "..", features = ["preview"] }
+sd-native-services = { path = "../crates/services" }
+sd-native-theme    = { path = "../crates/theme" }
+sd-native-ui       = { path = "../crates/ui", features = ["preview"] }
+tempfile           = { workspace = true }
+tokio              = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
 
 # On Linux it reads the window back from the X server. gpui's X11 client
 # already builds both.
 [target.'cfg(target_os = "linux")'.dependencies]
 raw-window-handle = "0.6"
 x11rb             = "0.13"
+
+# The native crates' table, except that this is a command-line tool whose
+# stdout is its contract and whose diagnostics go to stderr.
+[lints.rust]
+unsafe_code = "deny"
+
+[lints.clippy]
+dbg_macro     = "deny"
+todo          = "deny"
+unimplemented = "deny"

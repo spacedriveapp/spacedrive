@@ -35,7 +35,7 @@ Every file in `packages/assets/icons` at `723724b`, with its name, and the plain
 6. The 26 `-20` files are 40x40 px monochrome outline glyphs, a different style from the 384x384 3D art. Only `Code-20.webp` is imported, by a component that is commented out. `getIcon20` is never called.
 7. Of 197 icon files, 65 base names are never used by React (see the inventory). `svgs/brands`, the top-level `svgs/*.svg`, `svgs/ext/Code`, `lottie/`, `videos/` and all of `images/` except `BallBlue.webp` are unused.
 8. Context menus show Phosphor icons only in the web build. In Tauri the menu is a native OS menu built from labels and accelerators, with no icons (apps/tauri/src/contextMenu.ts:38-46@723724b).
-9. `apps/native/assets/icons/kinds` holds 35 files, all byte-identical copies of official plain files. It has no `_Light` or `-20` files and lacks several icons React draws (Devices, Indexed, Storage, Tags, SilverBox, MiniSilverBox, Mobile-Android, Tablet, FolderNoSpace, Globe, Link, all `_Light` source icons). `apps/native/assets/icons/phosphor` holds 111 valid Phosphor names in bold, fill and regular, but React also uses 33 more names and the duotone and thin weights.
+9. `apps/native/crates/theme/assets/icons/kinds` holds 35 files, all byte-identical copies of official plain files. It has no `_Light` or `-20` files and lacks several icons React draws (Devices, Indexed, Storage, Tags, SilverBox, MiniSilverBox, Mobile-Android, Tablet, FolderNoSpace, Globe, Link, all `_Light` source icons). `apps/native/crates/theme/assets/icons/phosphor` holds 111 valid Phosphor names in bold, fill and regular, but React also uses 33 more names and the duotone and thin weights.
 10. Licenses: the repo and `@sd/assets` are Apache-2.0 (LICENSE, NOTICE, packages/assets/package.json:4@723724b). Phosphor is MIT. The extension badge SVGs and `packages/assets/svgs/ext/icons.json@723724b` look like the Bearded Icons VS Code theme (the helper is named `getBeardedIcon`), which upstream publishes under GPL-3.0. The repo carries no attribution or license file for them. This is a question for a maintainer, not something to settle here.
 
 
@@ -1356,9 +1356,11 @@ None.
 Job sounds are throttled to one per 5 s (`SOUND_THROTTLE_MS = 5000`) and deduplicated per job id for 5 s (packages/interface/src/components/JobManager/hooks/useJobsDesktop.ts:14, 32-49@723724b). Playback prefers OGG Vorbis and falls back to MP3; failures only log a warning (packages/assets/sounds/index.ts:18-41@723724b). `packages/assets/lottie/loading-pulse.json@723724b` is not used.
 
 
-## 12. `apps/native/assets/icons` compared with the official sets (filenames only)
+## 12. `apps/native/crates/theme/assets/icons` compared with the official sets (filenames only)
 
-Layout: `apps/native/assets/icons/kinds/` (35 WebP) and `apps/native/assets/icons/phosphor/{bold,fill,regular}/` (98, 99 and 89 SVG) plus `phosphor/LICENSE`. `apps/native/assets/README.md@723724b` exists and was not read. No Rust source was read.
+At `723724b` these files were under `apps/native/assets/`. They have since moved to `apps/native/crates/theme/assets/` with the same names and counts.
+
+Layout: `apps/native/crates/theme/assets/icons/kinds/` (35 WebP) and `apps/native/crates/theme/assets/icons/phosphor/{bold,fill,regular}/` (98, 99 and 89 SVG) plus `phosphor/LICENSE`. `apps/native/crates/theme/assets/README.md` exists and was not read. No Rust source was read.
 
 ### kinds/
 
@@ -1404,6 +1406,6 @@ The folder also carries 3 bold, 69 fill and 70 regular files whose weight React 
 | Asset | License | Evidence |
 |---|---|---|
 | Spacedrive code and `packages/assets` (3D WebP art, images, sounds, videos, brand SVGs) | Apache-2.0, Copyright 2026 Spacedrive Technology Inc.; earlier releases AGPL-3.0 | LICENSE:1-3, 190; NOTICE:1-11; packages/assets/package.json:4@723724b |
-| Phosphor icons (`@phosphor-icons/react` 2.1.10) | MIT | `"license": "MIT"` in @phosphor-icons+react@2.1.10+dfc90389513bb65c:react/package.json; `apps/native/assets/icons/phosphor/LICENSE` exists |
+| Phosphor icons (`@phosphor-icons/react` 2.1.10) | MIT | `"license": "MIT"` in @phosphor-icons+react@2.1.10+dfc90389513bb65c:react/package.json; `apps/native/crates/theme/assets/icons/phosphor/LICENSE` exists |
 | `svgs/ext/Extras/*.svg`, `svgs/ext/Code/*.svg`, `packages/assets/svgs/ext/icons.json@723724b` | Not stated in the repo. The helper calls them "bearded" icons (packages/assets/util/index.ts:85-114@723724b) and the JSON is a VS Code file icon theme. The upstream Bearded Icons project (github.com/BeardedBear/bearded-icons) is GPL-3.0. | Needs a product decision before GPUI ships them |
 | Brand logos in `svgs/brands` and provider logos inside the Drive-* art | Trademarks of their owners; unused brand SVGs | n/a |

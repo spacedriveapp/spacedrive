@@ -1,0 +1,44 @@
+[package]
+name    = "sd-native"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+name = "sd_native"
+path = "src/lib.rs"
+
+[[bin]]
+name = "spacedrive-native"
+path = "src/main.rs"
+
+[dependencies]
+anyhow         = { workspace = true }
+# Finds the daemon's data directory, as sd-core does.
+dirs           = "5.0"
+gpui           = { workspace = true }
+gpui-component = { workspace = true }
+gpui_platform  = { workspace = true }
+# Match gpui's own versions: RenderImage is built from image::Frame, via smallvec.
+image          = { workspace = true }
+sd-bake        = { path = "../../crates/bake" }
+sd-client      = { path = "../../crates/sd-client" }
+sd-pvcache     = { path = "../../crates/pvcache" }
+serde          = { workspace = true, features = ["derive"] }
+serde_json     = { workspace = true }
+smallvec       = "1"
+tracing        = { workspace = true }
+tracing-subscriber = { workspace = true, features = ["fmt"] }
+tokio          = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time", "macros", "net"] }
+# v5: demo record uuids are derived deterministically from file paths.
+uuid           = { workspace = true, features = ["v5"] }
+
+# Quick Look: the system preview panel, and the AppKit around it.
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2               = "0.6"
+objc2-app-kit       = { version = "0.3", default-features = false, features = ["std", "NSEvent", "NSResponder", "NSView", "NSWindow"] }
+objc2-foundation    = { version = "0.3", default-features = false, features = ["std", "NSObject", "NSString", "NSURL"] }
+objc2-quick-look-ui = { version = "0.3", default-features = false, features = ["std", "objc2-app-kit", "QLPreviewItem", "QLPreviewPanel"] }
+raw-window-handle   = "0.6"
+
+[dev-dependencies]
+tempfile = { workspace = true }
