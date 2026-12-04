@@ -365,9 +365,13 @@ jobs:
 
   # Renders every scene twice on one runner: at the PR head, then at the merge
   # base, in the same checkout directory so sccache and the target directory
-  # see the same paths. The scripts are copied out first because the merge base
-  # may not have them. Only main saves the caches; this job restores the macOS
-  # job's, so a warm run only rebuilds sd-native and what changed.
+  # see the same paths. Both renders use the same demo library and the same
+  # nightly daemon, so only the views differ. The scripts are copied out first
+  # because the merge base may not have them. The diff and the labelled
+  # side-by-side sheets are made here too: decoding PNGs and running the
+  # compare command belong in the job with the read-only token. Only main saves
+  # the caches; this job restores the macOS job's, so a warm run only rebuilds
+  # what changed.
   previews-render:
     needs: previews-changes
     if: needs.previews-changes.outputs.native == 'true'
@@ -377,8 +381,6 @@ jobs:
     permissions:
       contents: read
     env:
-      # Until the preview command lands in sd-native this writes two dummy PNGs.
-      PREVIEW_STUB: "1"
       GH_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v4
@@ -387,6 +389,8 @@ jobs:
 
       - name: Find the merge base
         run: |
+          echo "PREVIEW_LIBRARY=$RUNNER_TEMP/demo/demo-library" >> "$GITHUB_ENV"
+          echo "PREVIEW_DAEMON=$RUNNER_TEMP/sd/sd-daemon-macos-aarch64" >> "$GITHUB_ENV"
           base=$(gh api "repos/${{ github.repository }}/compare/${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}" --jq .merge_base_commit.sha)
           git fetch --no-tags --depth=1 origin "$base"
           echo "MERGE_BASE=$base" >> "$GITHUB_ENV"
@@ -420,11 +424,50 @@ jobs:
           key: client-ci-${{ runner.os }}-macos-${{ github.run_id }}-${{ github.run_attempt }}
           restore-keys: client-ci-${{ runner.os }}-macos-
 
+      - name: Fetch the nightly daemon
+        run: |
+          mkdir -p "$(dirname "$PREVIEW_DAEMON")"
+          cd "$(dirname "$PREVIEW_DAEMON")"
+          gh release download nightly --repo "$GITHUB_REPOSITORY" --pattern 'sd-daemon-macos-aarch64*'
+          shasum -a 256 -c sd-daemon-macos-aarch64.sha256
+          chmod +x sd-daemon-macos-aarch64
+
+      # The archive is cached under its own sha256, the same key the macOS job
+      # uses, so a new publish is a new key and an unchanged one is not
+      # downloaded twice.
+      - name: Look up the demo library
+        id: demo
+        run: |
+          mkdir -p "$(dirname "$PREVIEW_LIBRARY")"
+          cd "$(dirname "$PREVIEW_LIBRARY")"
+          gh release download demo-library --repo "$GITHUB_REPOSITORY" --pattern 'demo-library.tar.zst.sha256'
+          echo "sha=$(cut -d' ' -f1 demo-library.tar.zst.sha256)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the demo library
+        id: demo-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/demo/demo-library.tar.zst
+          key: demo-library-${{ steps.demo.outputs.sha }}
+
+      - name: Download the demo library
+        if: steps.demo-cache.outputs.cache-hit != 'true'
+        run: |
+          cd "$(dirname "$PREVIEW_LIBRARY")"
+          gh release download demo-library --repo "$GITHUB_REPOSITORY" --pattern 'demo-library.tar.zst'
+
+      - name: Unpack the demo library
+        run: |
+          cd "$(dirname "$PREVIEW_LIBRARY")"
+          shasum -a 256 -c demo-library.tar.zst.sha256
+          zstd -dc demo-library.tar.zst | tar -xf -
+
       - name: Render the PR head
         run: |
           "$RUNNER_TEMP/previews/render.sh" "$RUNNER_TEMP/out/after"
+          cp target/debug/sd-native-preview "$RUNNER_TEMP/sd-native-preview"
 
-      # A merge base without the preview command cannot render. The comment
+      # A merge base without the preview crate cannot render. The comment
       # then lists every scene as new instead of failing the PR.
       - name: Render the merge base
         id: base
@@ -433,16 +476,21 @@ jobs:
           git checkout --quiet --detach "$MERGE_BASE"
           "$RUNNER_TEMP/previews/render.sh" "$RUNNER_TEMP/out/before"
 
-      - name: Describe the run
+      - name: Diff the scenes
         if: always()
         run: |
           if [ "${{ steps.base.outcome }}" != "success" ]; then
             rm -rf "$RUNNER_TEMP/out/before"
           fi
           mkdir -p "$RUNNER_TEMP/out/before"
-          printf '{"baseline": %s, "stub": %s, "head": "%s", "merge_base": "%s"}\n' \
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --disable-pip-version-check pillow==11.3.0
+          "$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP/previews/diff.py" \
+            --before "$RUNNER_TEMP/out/before" --after "$RUNNER_TEMP/out/after" \
+            --stage "$RUNNER_TEMP/out/stage" --report "$RUNNER_TEMP/out/report.json" \
+            --compare "$RUNNER_TEMP/sd-native-preview"
+          printf '{"baseline": %s, "head": "%s", "merge_base": "%s"}\n' \
             "${{ steps.base.outcome == 'success' && 'true' || 'false' }}" \
-            "${{ env.PREVIEW_STUB == '1' && 'true' || 'false' }}" \
             "${{ github.event.pull_request.head.sha }}" "$MERGE_BASE" > "$RUNNER_TEMP/out/meta.json"
 
       - uses: actions/upload-artifact@v4
@@ -451,9 +499,9 @@ jobs:
           path: ${{ runner.temp }}/out
           retention-days: 7
 
-  # Diffs the two sets, publishes the images to the orphan previews branch and
-  # keeps one sticky comment up to date. A fork's token is read-only, so for
-  # those pull requests it only writes the job summary. The comment embeds
+  # Publishes the staged images to the orphan previews branch and keeps one
+  # sticky comment up to date. A fork's token is read-only, so for those pull
+  # requests it only writes the job summary. The comment embeds
   # raw.githubusercontent.com URLs, which work because this repository is public.
   previews-publish:
     needs: previews-render
@@ -478,13 +526,6 @@ jobs:
           name: previews
           path: out
 
-      - name: Diff the scenes
-        run: |
-          python3 -m venv "$RUNNER_TEMP/venv"
-          "$RUNNER_TEMP/venv/bin/pip" install --quiet --disable-pip-version-check pillow==11.3.0
-          "$RUNNER_TEMP/venv/bin/python" .github/scripts/previews/diff.py \
-            --before out/before --after out/after --stage stage --report report.json
-
       # A pull request that closed while this run was in flight has already
       # had its images pruned. Publishing now would bring them back.
       - name: Check the pull request is still open
@@ -496,20 +537,17 @@ jobs:
 
       - name: Publish the images
         if: env.CAN_WRITE == 'true' && steps.open.outputs.open == 'true'
-        run: .github/scripts/previews/branch.sh publish "$PR" "$HEAD_SHA" stage
+        run: .github/scripts/previews/branch.sh publish "$PR" "$HEAD_SHA" out/stage
 
       - name: Write the comment
         run: |
-          args=(--report report.json --head-sha "$HEAD_SHA" --out comment.md \
+          args=(--report out/report.json --head-sha "$HEAD_SHA" --out comment.md \
             --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
           if [ "$CAN_WRITE" = "true" ] && [ "${{ steps.open.outputs.open }}" = "true" ]; then
             args+=(--base-url "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/previews/pr-$PR/$HEAD_SHA")
           fi
           if [ "$(python3 -c 'import json;print(json.load(open("out/meta.json"))["baseline"])')" = "False" ]; then
             args+=(--no-baseline)
-          fi
-          if [ "$(python3 -c 'import json;print(json.load(open("out/meta.json"))["stub"])')" = "True" ]; then
-            args+=(--stub)
           fi
           python3 .github/scripts/previews/comment.py "${args[@]}"
           cat comment.md >> "$GITHUB_STEP_SUMMARY"

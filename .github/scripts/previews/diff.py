@@ -6,11 +6,18 @@ than --fuzz percent on any channel, or when the sizes differ. Antialiasing and
 GPU noise stay under that bar, a changed glyph does not.
 
 Writes report.json with changed, new, removed and unchanged lists, and stages
-the images a comment needs under <stage>/before and <stage>/after.
+what a comment needs under <stage>:
+
+  before/, after/   full-size images of changed, removed and new scenes
+  sheet/            for each changed scene, the compare command's labelled
+                    side-by-side sheet
+  thumb/            small copies for the comment: unchanged, new and removed
+                    scenes, and a reduced copy of each sheet as sheet__<name>
 """
 import argparse
 import json
 import shutil
+import subprocess
 import sys
 from pathlib import Path
 
@@ -50,16 +57,38 @@ def classify(before_dir, after_dir, fuzz_percent, min_pixels):
     }
 
 
-def stage(report, before_dir, after_dir, stage_dir):
+def thumbnail(source, target, box):
+    image = Image.open(source)
+    image.thumbnail(box)
+    image.save(target, optimize=True)
+
+
+def stage(report, before_dir, after_dir, stage_dir, compare):
     shutil.rmtree(stage_dir, ignore_errors=True)
-    (stage_dir / "before").mkdir(parents=True)
-    (stage_dir / "after").mkdir(parents=True)
+    for sub in ("before", "after", "sheet", "thumb"):
+        (stage_dir / sub).mkdir(parents=True)
     for key in ("changed", "removed"):
         for item in report[key]:
             shutil.copy2(before_dir / item["name"], stage_dir / "before" / item["name"])
-    for key in ("changed", "new", "unchanged"):
+            if key == "removed":
+                thumbnail(before_dir / item["name"], stage_dir / "thumb" / item["name"], (480, 480))
+    for key in ("changed", "new"):
         for item in report[key]:
             shutil.copy2(after_dir / item["name"], stage_dir / "after" / item["name"])
+            if key == "new":
+                thumbnail(after_dir / item["name"], stage_dir / "thumb" / item["name"], (480, 480))
+    for item in report["unchanged"]:
+        thumbnail(after_dir / item["name"], stage_dir / "thumb" / item["name"], (480, 480))
+    for item in report["changed"]:
+        name = item["name"]
+        sheet = stage_dir / "sheet" / name
+        made = compare is not None and subprocess.run(
+            [compare, "compare", str(before_dir / name), str(after_dir / name), "--out", str(sheet)],
+            stdout=subprocess.DEVNULL,
+        ).returncode == 0
+        item["sheet"] = made and sheet.exists()
+        if item["sheet"]:
+            thumbnail(sheet, stage_dir / "thumb" / f"sheet__{name}", (1400, 1400))
 
 
 def main():
@@ -70,12 +99,13 @@ def main():
     parser.add_argument("--report", type=Path, required=True)
     parser.add_argument("--fuzz", type=float, default=2.0)
     parser.add_argument("--min-pixels", type=int, default=16)
+    parser.add_argument("--compare", help="sd-native-preview binary that makes the side-by-side sheets")
     args = parser.parse_args()
 
     report = classify(args.before, args.after, args.fuzz, args.min_pixels)
     report["fuzz_percent"] = args.fuzz
     report["min_pixels"] = args.min_pixels
-    stage(report, args.before, args.after, args.stage)
+    stage(report, args.before, args.after, args.stage, args.compare)
     args.report.write_text(json.dumps(report, indent=2) + "\n")
     print({k: len(v) for k, v in report.items() if isinstance(v, list)})
 

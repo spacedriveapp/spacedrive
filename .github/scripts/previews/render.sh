@@ -1,19 +1,20 @@
 #!/usr/bin/env bash
-# Renders every preview scene into the directory given as $1.
+# Renders every scene, in dark and light at the wide and narrow viewports, into
+# the directory given as $1. Run from the repository root.
 #
-# PREVIEW_STUB=1 writes two dummy PNGs instead, so the gallery plumbing can be
-# proven before the real renderer is wired in.
+# Needs PREVIEW_LIBRARY (the unpacked demo library) and PREVIEW_DAEMON (an
+# sd-daemon binary). The command and its flags are the contract in
+# apps/native/PREVIEWS.md.
 set -euo pipefail
 
 out="${1:?usage: render.sh <out-dir>}"
-here="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 rm -rf "$out"
 mkdir -p "$out"
 
-if [ "${PREVIEW_STUB:-}" = "1" ]; then
-	python3 "$here/stub.py" "$out"
-	exit 0
-fi
-
-cargo run -p sd-native --bin spacedrive-native --locked -- preview --all --out-dir "$out"
+cargo build -p sd-native-preview --locked
+target/debug/sd-native-preview render \
+	--library "$PREVIEW_LIBRARY" \
+	--daemon "$PREVIEW_DAEMON" \
+	--theme both --viewport wide --viewport narrow \
+	--out "$out" > /dev/null
