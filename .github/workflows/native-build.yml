@@ -308,6 +308,32 @@ jobs:
           sleep 3
           pkill -f "Spacedrive Native.app/Contents/MacOS/sd-daemon" || true
 
+      # The demo library opened by the published build, then read back through
+      # the nightly CLI (a test tool only), so a daemon that bound its port but
+      # could not open the library still fails here.
+      - name: Open the demo library with sdn
+        timeout-minutes: 15
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          scripts/sdn demo
+          run="$HOME/Library/Caches/spacedrive-demo-library/run"
+          cli="$RUNNER_TEMP/sd-cli"
+          gh release download nightly -R "$GITHUB_REPOSITORY" -p sd-macos-aarch64 -O "$cli" --clobber
+          chmod +x "$cli"
+          sdj() { "$cli" --data-dir "$run/data" --instance demo --format json "$@"; }
+          for _ in $(seq 1 60); do sdj status > /dev/null 2>&1 && break; sleep 1; done
+          sdj status | jq -e '.library_count == 1'
+          sources=$(sdj sources list)
+          echo "$sources" | jq -c '.[0] | {root, item_count, attached}'
+          want=$(jq .library.item_count "$run/manifest.json")
+          echo "$sources" | jq -e --arg root "$run/corpus" --argjson n "$want" '.[0].root == $root and .[0].attached == true and .[0].item_count == $n'
+          sdj file list "$run/corpus/Photos" | jq -e '.files | length > 0'
+          pkill -x spacedrive-native || true
+          sleep 3
+          pkill -f "Spacedrive Native.app/Contents/MacOS/sd-daemon" || true
+
       - name: Report
         if: always()
         run: |

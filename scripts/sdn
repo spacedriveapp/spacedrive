@@ -2,6 +2,7 @@
 # Install a Spacedrive Native test build from its rolling GitHub prerelease.
 #   sdn           install the latest main build
 #   sdn pr <n>    install the build of pull request <n>
+#   sdn demo      open the installed build on a fresh copy of the demo library
 #   sdn --version show the installed build's commit
 # Needs curl and macOS. No gh and no login: the release assets are public.
 set -eu
@@ -10,6 +11,8 @@ repo=spacedriveapp/spacedrive
 app="/Applications/Spacedrive Native.app"
 daemon="$app/Contents/MacOS/sd-daemon"
 team=YB4V2VA9YY
+# repoint.py comes from this commit of the repo, never from the downloaded archive.
+repoint_ref=aeedd8db15e2d5d378b62989c9aff0c461545414
 
 installed() { /usr/libexec/PlistBuddy -c "Print :SDNativeSha" "$app/Contents/Info.plist" 2>/dev/null || echo "not installed"; }
 
@@ -51,15 +54,50 @@ install() {
 	echo "Installed $(installed)"
 }
 
+# Each run opens a scratch copy, so the daemon never writes to the download.
+demo() {
+	cache="$HOME/Library/Caches/spacedrive-demo-library"
+	base="https://github.com/$repo/releases/download/demo-library"
+	run="$cache/run"
+	[ -d "$app" ] || { echo "Install a build first: sdn" >&2; exit 1; }
+	mkdir -p "$cache"
+	want=$(curl -fsSL "$base/demo-library.tar.zst.sha256" | cut -d' ' -f1)
+	if [ "$want" != "$(cat "$cache/unpacked.sha256" 2>/dev/null)" ]; then
+		echo "Downloading the demo library"
+		curl -fL --progress-bar -o "$work/demo-library.tar.zst" "$base/demo-library.tar.zst"
+		printf '%s  demo-library.tar.zst\n' "$want" | (cd "$work" && shasum -a 256 -c)
+		rm -rf "$cache/download" && mkdir "$cache/download"
+		if command -v zstd >/dev/null; then zstd -dc "$work/demo-library.tar.zst" | tar -xf - -C "$cache/download"
+		else tar -xf "$work/demo-library.tar.zst" -C "$cache/download"; fi
+		echo "$want" > "$cache/unpacked.sha256"
+	fi
+	curl -fsSL -o "$work/repoint.py" "https://raw.githubusercontent.com/$repo/$repoint_ref/scripts/demo-corpus/repoint.py"
+	quit_app
+	[ ! -d "$run" ] || { chmod -R u+w "$run"; rm -rf "$run"; }
+	cp -cR "$cache/download/demo-library" "$run" 2>/dev/null || cp -R "$cache/download/demo-library" "$run"
+	python3 -I "$work/repoint.py" --data-dir "$run/data" --instance demo --corpus "$run/corpus"
+	chmod -R a-w "$run/corpus"
+	SD_NATIVE_DATA_DIR="$run/data" SD_NATIVE_INSTANCE=demo nohup "$app/Contents/MacOS/spacedrive-native" >/dev/null 2>&1 &
+	# The daemon's port comes from its instance name, so read it from the process.
+	for _ in $(seq 1 60); do
+		pid=$(pgrep -f "^$daemon --data-dir $run/data " | head -n 1 || true)
+		port=$([ -z "$pid" ] || lsof -nP -a -p "$pid" -iTCP@127.0.0.1 -sTCP:LISTEN -Fn 2>/dev/null | sed -n 's/^n.*:\([0-9]*\)$/\1/p' | head -n 1)
+		[ -z "$port" ] || break
+		sleep 1
+	done
+	[ -n "${port:-}" ] || { echo "The demo daemon never started listening" >&2; exit 1; }
+	echo "Demo library open: daemon on 127.0.0.1:$port, data in $run"
+}
+
 case "${1:-}" in
 	--version) installed; exit 0 ;;
+	demo) tag= ;;
 	"") tag=native-latest ;;
 	pr) tag="native-pr-${2:?usage: sdn pr <number>}" ;;
-	*) echo "usage: sdn [pr <number>] | --version" >&2; exit 2 ;;
+	*) echo "usage: sdn [pr <number> | demo] | --version" >&2; exit 2 ;;
 esac
 
 [ "$(uname -s)" = Darwin ] || { echo "sdn installs a macOS app" >&2; exit 1; }
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-install "$tag"
-open "$app"
+if [ -n "$tag" ]; then install "$tag"; open "$app"; else demo; fi
