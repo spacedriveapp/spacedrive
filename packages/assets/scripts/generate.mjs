@@ -13,7 +13,11 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import prettier from 'prettier';
 
-const assetFolders = ['icons', 'images', 'videos'];
+// Raw files for these live in the top-level `assets/` folder. The index files stay in
+// `src/` and import through the `icons` and `images` symlinks next to this package.json.
+const canonicalFolders = ['icons', 'images'];
+
+const assetFolders = ['videos'];
 
 const lazyAssetFolders = ['svgs/brands', 'svgs/ext/Extras', 'svgs/ext/Code'];
 
@@ -23,11 +27,18 @@ const __dirname = dirname(__filename);
 prettier.resolveConfig(join(__dirname, '..', '..', '..', '.prettierrc.js')).then((options) =>
 	Promise.all(
 		[
+			...canonicalFolders.map((e) => /** @type {const} */ ([e, false])),
 			...assetFolders.map((e) => /** @type {const} */ ([e, false])),
 			...lazyAssetFolders.map((e) => /** @type {const} */ ([e, true]))
 		].map(async ([folder, lazy]) => {
-			const indexFilePath = join(__dirname, '..', folder, 'index.ts');
-			const assetsFolderPath = join(__dirname, '..', folder);
+			const canonical = canonicalFolders.includes(folder);
+			const indexFilePath = canonical
+				? join(__dirname, '..', 'src', folder, 'index.ts')
+				: join(__dirname, '..', folder, 'index.ts');
+			const assetsFolderPath = canonical
+				? join(__dirname, '..', '..', '..', 'assets', folder)
+				: join(__dirname, '..', folder);
+			const importPrefix = canonical ? `../../${folder}/` : './';
 
 			if (
 				await fs.access(indexFilePath).then(
@@ -48,11 +59,11 @@ prettier.resolveConfig(join(__dirname, '..', '..', '..', '.prettierrc.js')).then
 					const variableName = fileName.split('.')[0].replace(/-/g, '');
 					if (folder.startsWith('svgs')) {
 						if (lazy)
-							return `const ${variableName} = React.lazy(async () => ({ default: (await import('./${fileName}')).ReactComponent }));`;
+							return `const ${variableName} = React.lazy(async () => ({ default: (await import('${importPrefix}${fileName}')).ReactComponent }));`;
 
-						return `import { ReactComponent as ${variableName} } from './${fileName}';`;
+						return `import { ReactComponent as ${variableName} } from '${importPrefix}${fileName}';`;
 					}
-					return `import ${variableName} from './${fileName}';`;
+					return `import ${variableName} from '${importPrefix}${fileName}';`;
 				})
 				.join('\n');
 
