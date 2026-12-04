@@ -157,7 +157,7 @@ impl CoreQuery for CoreStatusQuery {
 
 		Ok(CoreStatus {
 			version: env!("CARGO_PKG_VERSION").to_string(),
-			built_at: env!("BUILD_TIMESTAMP").to_string(),
+			built_at: crate::build_info::get().built_at.to_string(),
 			library_count: libs.len(),
 			device_info,
 			libraries,

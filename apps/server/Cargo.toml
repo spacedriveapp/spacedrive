@@ -67,3 +67,6 @@ base64 = { workspace = true }
 [[bin]]
 name = "sd-server"
 path = "src/main.rs"
+
+[build-dependencies]
+sd-build-stamp = { path = "../../crates/build-stamp" }

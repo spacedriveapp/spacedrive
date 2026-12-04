@@ -23,5 +23,8 @@ uuid = { workspace = true, features = ["serde", "v4"] }
 libc.workspace = true
 openssl-sys = { version = "0.9", features = ["vendored"] }
 
+[build-dependencies]
+sd-build-stamp = { path = "../../../../../crates/build-stamp" }
+
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21"

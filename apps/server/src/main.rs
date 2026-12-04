@@ -604,6 +604,8 @@ struct Args {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
+	sd_core::build_info::set(sd_core::build_info!());
+
 	// Initialize logging
 	tracing_subscriber::fmt()
 		.with_env_filter(
