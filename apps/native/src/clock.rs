@@ -19,3 +19,4 @@ pub fn now() -> SystemTime {
 pub fn pin(at: SystemTime) {
 	let _ = PINNED.set(at);
 }
+// timing probe, reverted next
