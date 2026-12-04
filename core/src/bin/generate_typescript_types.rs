@@ -4,8 +4,12 @@
 //! and generates comprehensive TypeScript types for the complete Spacedrive API.
 //!
 //! This is the TypeScript equivalent of generate_swift_types.rs
+//!
+//! With no arguments the file lands in `packages/ts-client/src/generated/`.
+//! `--out <dir>` writes `types.ts` into `<dir>` instead, so CI can publish the
+//! types without touching the tree.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 // Import our type extraction system (same as Swift)
 use sd_core::infra::wire::type_extraction::{
@@ -145,7 +149,31 @@ fn print_summary(api_structure: &SpacedriveApiStructure) {
 	);
 }
 
+/// Reads `--out <dir>` or `--out=<dir>` from the command line.
+///
+/// Anything else is rejected so a typo cannot silently fall back to rewriting
+/// the committed file.
+fn parse_out_dir() -> Result<Option<PathBuf>, String> {
+	let mut args = std::env::args().skip(1);
+	let mut out = None;
+	while let Some(arg) = args.next() {
+		if arg == "--out" {
+			let dir = args.next().ok_or("--out needs a directory")?;
+			out = Some(PathBuf::from(dir));
+		} else if let Some(dir) = arg.strip_prefix("--out=") {
+			out = Some(PathBuf::from(dir));
+		} else {
+			return Err(format!(
+				"unknown argument: {arg}\nusage: generate_typescript_types [--out <dir>]"
+			));
+		}
+	}
+	Ok(out)
+}
+
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+	let out_dir = parse_out_dir()?;
+
 	println!("️Generating TypeScript types using Specta + rspc-inspired type extraction...");
 
 	// Use our automatic type extraction system to discover all operations and queries
@@ -174,12 +202,14 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	);
 
 	// Generate TypeScript types from the discovered types
-	// Write to the shared ts-client package at repo root (parent of core/)
-	let core_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
-	let output_path = core_dir
-		.parent()
-		.expect("core should have parent directory")
-		.join("packages/ts-client/src/generated/types.ts");
+	// Default: the shared ts-client package at repo root (parent of core/).
+	let output_path = match out_dir {
+		Some(dir) => dir.join("types.ts"),
+		None => Path::new(env!("CARGO_MANIFEST_DIR"))
+			.parent()
+			.expect("core should have parent directory")
+			.join("packages/ts-client/src/generated/types.ts"),
+	};
 	if let Some(parent) = output_path.parent() {
 		std::fs::create_dir_all(parent)?;
 	}
@@ -316,7 +346,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 	// Generate a summary of what was created
 	print_summary(&api_structure);
 	println!("\nNext steps:");
-	println!("   1. Check packages/ts-client/src/generated/types.ts");
+	println!("   1. Check {}", output_path.display());
 	println!("   2. Import types in your client code");
 	println!("   3. Use WIRE_METHODS for JSON-RPC calls");
 
