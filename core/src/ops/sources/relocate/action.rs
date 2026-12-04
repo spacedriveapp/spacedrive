@@ -138,9 +138,17 @@ impl LibraryAction for RelocateSourceAction {
 			let store = on_source_stores_dir(&root)
 				.join(id.simple().to_string())
 				.join("data.db");
-			if !tokio::fs::try_exists(&store).await.unwrap_or(false) {
+			let readable = match sd_store::SourceManager::open_file_read_only(&store).await {
+				Ok(db) => {
+					let read = sd_store::read::rebuild_entries_page(db.pool(), 0, 1).await;
+					db.pool().close().await;
+					read.is_ok()
+				}
+				Err(_) => false,
+			};
+			if !readable {
 				return Err(ActionError::InvalidInput(format!(
-					"the source keeps its catalog on the drive, and {} has none at {}",
+					"the source keeps its catalog on the drive, and {} has no readable one at {}",
 					root.display(),
 					store.display()
 				)));

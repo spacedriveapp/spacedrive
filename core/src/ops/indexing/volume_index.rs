@@ -457,6 +457,10 @@ pub struct VolumeIndex {
 	/// One async gate per source, so concurrent first opens coalesce into a
 	/// single pool, ledger load, and writer task. See [`Self::store_for`].
 	store_open_gates: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
+	/// One relocation at a time, from reading the old root to refilling
+	/// the new one, so two moves of a source never clean up after a root
+	/// the other already replaced.
+	relocating: tokio::sync::Mutex<()>,
 	/// Fallback partition for paths on no tracked drive.
 	scratch: Arc<Partition>,
 	/// Drives this machine maps, whether or not anything is kept off them.
@@ -533,6 +537,7 @@ impl VolumeIndex {
 			stores: RwLock::new(HashMap::new()),
 			read_stores: RwLock::new(HashMap::new()),
 			store_open_gates: Mutex::new(HashMap::new()),
+			relocating: tokio::sync::Mutex::new(()),
 			restored_roots: RwLock::new(None),
 			dirty_stubs: Mutex::new(HashSet::new()),
 			refused_watches: Mutex::new(HashMap::new()),
@@ -1172,9 +1177,29 @@ impl VolumeIndex {
 		root: &Path,
 		volume: Option<VolumeAnchor>,
 	) -> anyhow::Result<(SourceRecord, SourceRecord)> {
+		let _relocating = self.relocating.lock().await;
 		let before = self
 			.find_source(id)
 			.ok_or_else(|| anyhow::anyhow!("source {id} is not registered on this machine"))?;
+
+		// Sources nested in one another share the drive's map, and moving
+		// one would clear or overwrite the other's entries.
+		let root = &*crate::volume::spelling::index_spelling(root);
+		if let Some((_, other)) = self.all_sources().into_iter().find(|(_, other)| {
+			let other_root = &other.record.root;
+			other.record.id != id
+				&& other.record.is_locatable()
+				&& (other_root.starts_with(root)
+					|| root.starts_with(other_root)
+					|| (before.record.is_locatable()
+						&& other_root.starts_with(&before.record.root)))
+		}) {
+			anyhow::bail!(
+				"source {} at {} is inside or around this move; a source with another source in or around it cannot be relocated",
+				other.record.name,
+				other.record.root.display()
+			);
+		}
 
 		// A store handle is bound to the root it was opened under. The open
 		// gate is held while the root changes, so an open in flight finishes

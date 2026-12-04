@@ -2,8 +2,8 @@
 //! at the new folder and keeps its identity. The records it already had answer
 //! under the new root with the uuids they had, nothing answers under the old
 //! one, the library row is rewritten so the move survives a restart, and a
-//! relocation onto another source or onto something that is not a folder is
-//! refused.
+//! relocation onto another source, onto something that is not a folder, or of
+//! a source with another nested in it is refused.
 //!
 //! One `Core` over temporary directories. The temporary root sits on a
 //! detected volume, so the move stays on one drive and the source stays
@@ -133,6 +133,23 @@ async fn a_moved_source_keeps_its_records_under_the_new_root() -> anyhow::Result
 	assert!(index
 		.store_dir(tracked.id)
 		.is_some_and(|dir| dir.join("data.db").exists()));
+
+	// A source with another inside it shares the drive's map with it, so
+	// moving the outer one is refused rather than clearing the inner one.
+	let outer = harness.create_test_dir("Outer").await?;
+	outer.write_file("Inner/d.txt", "delta").await?;
+	let outer_tracked = outer.track().await?;
+	let inner = harness.create_test_dir("Outer/Inner").await?;
+	inner.track().await?;
+	let copy = harness.create_test_dir("OuterCopy").await?;
+	copy.write_file("Inner/d.txt", "delta").await?;
+	assert!(relocate(&harness, outer_tracked.id, copy.path())
+		.await
+		.is_err());
+	assert_eq!(
+		index.source_root(outer_tracked.id),
+		Some(outer_tracked.root.clone())
+	);
 
 	harness.shutdown().await
 }
