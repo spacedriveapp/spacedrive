@@ -25,13 +25,6 @@ DATA="$LIB/data"
 CORPUS="$LIB/corpus"
 M="$LIB/manifest.json"
 INSTANCE=$(jq -r .layout.instance "$M")
-BUILD_ROOT=$(sqlite3 "$(ls "$DATA/instances/$INSTANCE"/libraries/*.sdlibrary/library.db | sed -n 1p)" "select root from sources where data_type = 'filesystem'")
-# Unpacking at the build path still exercises the re-point, which drops the
-# volume anchor, but it proves nothing about a new location, so say so.
-case "$CORPUS" in
-  "$BUILD_ROOT" | "/${BUILD_ROOT#/}") echo "::notice::unpacked at the build path; the new-location part of this check is not exercised" ;;
-esac
-
 
 sd() { "$SD_CLI" --data-dir "$DATA" --instance "$INSTANCE" "$@"; }
 sdj() { sd --format json "$@"; }
