@@ -181,11 +181,14 @@ jobs:
           set -euo pipefail
           app="dist/Spacedrive Native.app"
           codesign --verify --deep --strict --verbose=2 "$app"
-          for f in "$app" "$app/Contents/MacOS/sd-daemon"; do
+          team=YB4V2VA9YY
+          for f in "$app:com.spacedrive.native" "$app/Contents/MacOS/sd-daemon:com.spacedrive.sd-daemon"; do
+            id=${f##*:}
+            f=${f%:*}
+            codesign --verify --deep --strict "-R=identifier \"$id\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\"" "$f"
             info=$(codesign -dv --verbose=4 "$f" 2>&1)
             echo "$info"
             grep -q "^Authority=Developer ID Application" <<< "$info"
-            grep -q "^TeamIdentifier=YB4V2VA9YY$" <<< "$info"
             grep -q "flags=.*(runtime)" <<< "$info"
           done
 

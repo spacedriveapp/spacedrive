@@ -37,16 +37,13 @@ curl -fsSL -o "$work/$name.sha256" "$base/$name.sha256"
 
 ditto -x -k "$work/$name" "$work"
 new="$work/Spacedrive Native.app"
-codesign --verify --deep --strict "$new" "$new/Contents/MacOS/sd-daemon"
-check_signature() {
-	info=$(codesign -dv --verbose=4 "$1" 2>&1)
-	for want in "Identifier=$2" "TeamIdentifier=$team" "Authority=Developer ID Application:"; do
-		printf '%s\n' "$info" | grep -q "^$want" ||
-			{ echo "$1 is not signed as Spacedrive ($want); not installing" >&2; exit 1; }
-	done
+# Exact identifier, Spacedrive's Team ID and a Developer ID chain, not display output.
+verify() {
+	codesign --verify --deep --strict "-R=identifier \"$2\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\"" "$1" ||
+		{ echo "$1 is not signed as Spacedrive; not installing" >&2; exit 1; }
 }
-check_signature "$new" com.spacedrive.native
-check_signature "$new/Contents/MacOS/sd-daemon" com.spacedrive.sd-daemon
+verify "$new" com.spacedrive.native
+verify "$new/Contents/MacOS/sd-daemon" com.spacedrive.sd-daemon
 
 osascript -e 'tell application "Spacedrive Native" to quit' >/dev/null 2>&1 || true
 pkill -x spacedrive-native 2>/dev/null || true
@@ -54,10 +51,10 @@ pkill -x spacedrive-native 2>/dev/null || true
 # to go, and never kill a daemon that is still saving its state.
 daemon="$app/Contents/MacOS/sd-daemon"
 for _ in $(seq 1 120); do
-	pgrep -x spacedrive-native >/dev/null || pgrep -f "$daemon" >/dev/null || break
+	pgrep -x spacedrive-native >/dev/null || pgrep -f "^$daemon " >/dev/null || break
 	sleep 0.5
 done
-if pgrep -f "$daemon" >/dev/null; then
+if pgrep -f "^$daemon " >/dev/null; then
 	echo "The old daemon is still running; stop it, then run sdn again" >&2
 	exit 1
 fi

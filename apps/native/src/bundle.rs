@@ -13,6 +13,7 @@
 //! The app stops a daemon it started when it quits, and never one it found.
 
 use std::path::PathBuf;
+use std::time::Duration;
 
 use sd_client::{
 	daemon_beside, daemon_socket_addr, ensure_daemon, instance_data_dir, CoreClient,
@@ -25,6 +26,9 @@ use crate::wire;
 
 /// The instance a bundled build runs, which gives it a port of its own.
 const TEST_INSTANCE: &str = "native-test";
+
+/// How long quitting waits for the daemon to take its shutdown request.
+const SHUTDOWN_DEADLINE: Duration = Duration::from_secs(2);
 
 const BUNDLE_ID: &str = "com.spacedrive.native";
 
@@ -106,17 +110,28 @@ pub struct StartedDaemon {
 impl StartedDaemon {
 	/// Ask the daemon to shut down. Its core saves state and pauses running
 	/// jobs after the reply, so the app does not wait for it to finish.
+	///
+	/// The request runs on its own thread under a deadline, so a daemon that
+	/// is already shutting down cannot hold the quit.
 	pub fn shut_down(&self) {
-		let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
-			.enable_all()
-			.build()
-		else {
-			return;
-		};
-		if let Err(error) = runtime.block_on(self.client.send_raw_request(&DaemonRequest::Shutdown))
-		{
-			warn!(%error, "could not ask the bundled daemon to shut down");
-		}
+		let client = self.client.clone();
+		let (done, finished) = std::sync::mpsc::channel();
+		std::thread::spawn(move || {
+			let Ok(runtime) = tokio::runtime::Builder::new_current_thread()
+				.enable_all()
+				.build()
+			else {
+				return;
+			};
+			let request = client.send_raw_request(&DaemonRequest::Shutdown);
+			match runtime.block_on(tokio::time::timeout(SHUTDOWN_DEADLINE, request)) {
+				Ok(Err(error)) => warn!(%error, "could not ask the bundled daemon to shut down"),
+				Err(_) => warn!("the bundled daemon did not answer the shutdown request"),
+				Ok(Ok(_)) => {}
+			}
+			let _ = done.send(());
+		});
+		let _ = finished.recv_timeout(SHUTDOWN_DEADLINE);
 	}
 }
 
