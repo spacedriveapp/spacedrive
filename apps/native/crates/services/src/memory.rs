@@ -17,6 +17,8 @@ pub struct MemoryClient {
 #[derive(Default)]
 struct State {
 	online: bool,
+	/// Answers pings but never answers the library list.
+	stalled: bool,
 	libraries: Vec<LibraryInfo>,
 }
 
@@ -26,6 +28,7 @@ impl MemoryClient {
 		MemoryClient {
 			state: Mutex::new(State {
 				online: true,
+				stalled: false,
 				libraries,
 			}),
 		}
@@ -33,6 +36,10 @@ impl MemoryClient {
 
 	pub fn set_online(&self, online: bool) {
 		self.lock().online = online;
+	}
+
+	pub fn set_stalled(&self, stalled: bool) {
+		self.lock().stalled = stalled;
 	}
 
 	pub fn set_libraries(&self, libraries: Vec<LibraryInfo>) {
@@ -53,10 +60,18 @@ impl Client for MemoryClient {
 	}
 
 	async fn libraries(&self) -> anyhow::Result<Vec<LibraryInfo>> {
-		let state = self.lock();
-		if !state.online {
-			anyhow::bail!("the daemon is not answering");
+		let (stalled, answer) = {
+			let state = self.lock();
+			let answer = if state.online {
+				Ok(state.libraries.clone())
+			} else {
+				Err(anyhow::anyhow!("the daemon is not answering"))
+			};
+			(state.stalled, answer)
+		};
+		if stalled {
+			std::future::pending::<()>().await;
 		}
-		Ok(state.libraries.clone())
+		answer
 	}
 }

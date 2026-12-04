@@ -14,7 +14,7 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 
-pub use host::{LiveHost, OwnedDaemon};
+pub use host::{LiveHost, Owned, OwnedDaemon};
 pub use target::Target;
 
 /// How long a started daemon may take to answer before the launch fails.
@@ -76,8 +76,8 @@ pub trait Host: Send + Sync {
 	fn can_start(&self) -> bool;
 	/// Start the bundled daemon and wait for it to answer or exit.
 	async fn start(&self) -> anyhow::Result<Started>;
-	/// The daemon's stderr since this app last started it.
-	fn stderr(&self) -> String;
+	/// The end of the daemon's stderr since this app last started it.
+	async fn stderr(&self) -> String;
 	/// The address the daemon answers on, for messages.
 	fn addr(&self) -> String;
 }
@@ -102,25 +102,20 @@ pub async fn launch(host: &dyn Host, report: &(dyn Fn(Phase) + Send + Sync)) -> 
 		}
 	}
 	report(Phase::Starting);
-	let failed = |reason: String| {
-		let stderr = host.stderr();
-		let reason = port_in_use(&stderr, &host.addr()).unwrap_or(reason);
-		Outcome::Failed(Failure {
-			reason,
-			log_tail: tail(&stderr),
-		})
-	};
-	match host.start().await {
-		Ok(Started::Ready) => Outcome::Started,
-		Ok(Started::Exited(status)) => {
-			failed(format!("The daemon exited while starting ({status})."))
-		}
-		Ok(Started::Unresponsive) => failed(format!(
+	let reason = match host.start().await {
+		Ok(Started::Ready) => return Outcome::Started,
+		Ok(Started::Exited(status)) => format!("The daemon exited while starting ({status})."),
+		Ok(Started::Unresponsive) => format!(
 			"The daemon did not answer within {} seconds.",
 			START_LIMIT.as_secs()
-		)),
-		Err(error) => failed(format!("Could not start the daemon: {error:#}")),
-	}
+		),
+		Err(error) => format!("Could not start the daemon: {error:#}"),
+	};
+	let stderr = host.stderr().await;
+	Outcome::Failed(Failure {
+		reason: port_in_use(&stderr, &host.addr()).unwrap_or(reason),
+		log_tail: tail(&stderr),
+	})
 }
 
 /// A clearer reason when the daemon died because its port was taken. The
@@ -188,7 +183,7 @@ mod tests {
 				.clone()
 				.ok_or_else(|| anyhow::anyhow!("no such file"))
 		}
-		fn stderr(&self) -> String {
+		async fn stderr(&self) -> String {
 			self.stderr.clone()
 		}
 		fn addr(&self) -> String {

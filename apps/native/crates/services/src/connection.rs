@@ -14,10 +14,14 @@ use tokio::sync::watch;
 use tracing::warn;
 
 use crate::client::{Client, LiveClient};
-use crate::launcher::{self, Failure, LiveHost, Outcome, OwnedDaemon, Phase, Target};
+use crate::launcher::{self, Failure, LiveHost, Outcome, Owned, Phase, Target};
 
 /// How often a connected app checks the daemon and its libraries.
 pub const FOLLOW_POLL: Duration = Duration::from_secs(2);
+
+/// How long the library list may take. A daemon that answers pings and then
+/// stalls must not stop the follower from noticing.
+const LIBRARIES_LIMIT: Duration = Duration::from_secs(5);
 
 /// What the shell shows about the daemon.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -48,18 +52,18 @@ impl From<Phase> for ConnectionState {
 /// A running connection. Dropping every receiver of its state stops it.
 pub struct Connection {
 	state: watch::Receiver<ConnectionState>,
-	owned: Arc<Mutex<Option<OwnedDaemon>>>,
+	owned: Owned,
 }
 
 impl Connection {
 	/// Find or start the daemon `target` names, then follow it.
 	pub fn launch(target: Target) -> Self {
 		let (tx, state) = watch::channel(ConnectionState::Looking);
-		let owned = Arc::new(Mutex::new(None));
+		let owned: Owned = Arc::new(Mutex::new(None));
 		let started = owned.clone();
 		run(tx, move |tx| async move {
 			let client = LiveClient::new(target.socket_addr(), target.data_dir());
-			let host = LiveHost::new(target);
+			let host = LiveHost::new(target, started);
 			let phases = tx.clone();
 			let report = move |phase: Phase| {
 				phases.send_replace(phase.into());
@@ -69,10 +73,7 @@ impl Connection {
 					tx.send_replace(ConnectionState::Failed(failure));
 					return;
 				}
-				Outcome::Started => {
-					*started.lock().unwrap_or_else(|p| p.into_inner()) = Some(host.owned());
-				}
-				Outcome::Attached => {}
+				Outcome::Started | Outcome::Attached => {}
 			}
 			follow(&client, &tx, FOLLOW_POLL).await;
 		});
@@ -97,8 +98,8 @@ impl Connection {
 		self.state.clone()
 	}
 
-	/// Stop the daemon if this app started it. A daemon it found is left
-	/// running.
+	/// Stop the daemon if this app started it, including one still starting
+	/// or one that never answered. A daemon it found is left running.
 	pub fn shut_down(&self) {
 		let owned = self.owned.lock().unwrap_or_else(|p| p.into_inner()).take();
 		if let Some(daemon) = owned {
@@ -137,12 +138,15 @@ where
 /// Publish the daemon's state every `every` until nobody reads it.
 ///
 /// The library shown is the first by name. A daemon that answers but whose
-/// library list fails counts as still looking, which covers one still opening
+/// library list fails or stalls counts as still looking, which covers one still opening
 /// its libraries.
 pub async fn follow(client: &dyn Client, tx: &watch::Sender<ConnectionState>, every: Duration) {
 	while !tx.is_closed() {
 		let next = if client.ping().await {
-			match client.libraries().await {
+			let libraries = tokio::time::timeout(LIBRARIES_LIMIT, client.libraries())
+				.await
+				.unwrap_or_else(|_| Err(anyhow::anyhow!("no answer in {LIBRARIES_LIMIT:?}")));
+			match libraries {
 				Ok(mut libraries) => {
 					libraries.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
 					ConnectionState::Ready {
@@ -218,5 +222,27 @@ mod tests {
 		follower
 			.await
 			.expect("the follower ends once nobody reads it");
+	}
+
+	#[tokio::test(start_paused = true)]
+	async fn a_stalled_library_list_counts_as_lost() {
+		let client = Arc::new(MemoryClient::online(vec![library("Demo")]));
+		let (tx, mut rx) = watch::channel(ConnectionState::Looking);
+		let follower = {
+			let client = client.clone();
+			tokio::spawn(async move { follow(client.as_ref(), &tx, FOLLOW_POLL).await })
+		};
+		assert_eq!(
+			next(&mut rx).await,
+			ConnectionState::Ready {
+				library: Some("Demo".into())
+			}
+		);
+
+		client.set_stalled(true);
+		assert_eq!(next(&mut rx).await, ConnectionState::Looking);
+
+		drop(rx);
+		follower.abort();
 	}
 }
