@@ -1182,20 +1182,24 @@ impl VolumeIndex {
 			.find_source(id)
 			.ok_or_else(|| anyhow::anyhow!("source {id} is not registered on this machine"))?;
 
-		// Sources nested in one another share the drive's map, and moving
-		// one would clear or overwrite the other's entries.
+		// Sources nested in one another share a drive's map, and moving one
+		// would clear or overwrite the other's entries there. Only the maps
+		// the move touches count: the old root's drive and the new one's.
 		let root = &*crate::volume::spelling::index_spelling(root);
+		let destination = volume.as_ref().map(|anchor| VolumeKey::Id(anchor.uuid));
+		let overlaps = |a: &Path, b: &Path| a.starts_with(b) || b.starts_with(a);
 		if let Some((_, other)) = self.all_sources().into_iter().find(|(_, other)| {
 			let other_root = &other.record.root;
 			other.record.id != id
 				&& other.record.is_locatable()
-				&& (other_root.starts_with(root)
-					|| root.starts_with(other_root)
-					|| (before.record.is_locatable()
-						&& other_root.starts_with(&before.record.root)))
+				&& ((before.record.is_locatable()
+					&& other.volume == before.volume
+					&& overlaps(other_root, &before.record.root))
+					|| (destination.as_ref().is_none_or(|key| *key == other.volume)
+						&& overlaps(other_root, root)))
 		}) {
 			anyhow::bail!(
-				"source {} at {} is inside or around this move; a source with another source in or around it cannot be relocated",
+				"source {} at {} shares the folder tree this move changes; a source with another source inside or around it cannot be relocated",
 				other.record.name,
 				other.record.root.display()
 			);

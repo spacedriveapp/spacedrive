@@ -138,11 +138,15 @@ impl LibraryAction for RelocateSourceAction {
 			let store = on_source_stores_dir(&root)
 				.join(id.simple().to_string())
 				.join("data.db");
+			// Every page is read before anything changes, since the refill
+			// after the move has no original to fall back to.
 			let readable = match sd_store::SourceManager::open_file_read_only(&store).await {
 				Ok(db) => {
-					let read = sd_store::read::rebuild_entries_page(db.pool(), 0, 1).await;
+					let check: Result<String, _> = sqlx::query_scalar("PRAGMA quick_check")
+						.fetch_one(db.pool())
+						.await;
 					db.pool().close().await;
-					read.is_ok()
+					check.is_ok_and(|result| result == "ok")
 				}
 				Err(_) => false,
 			};

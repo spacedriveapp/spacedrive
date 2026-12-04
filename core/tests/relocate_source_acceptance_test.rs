@@ -150,6 +150,16 @@ async fn a_moved_source_keeps_its_records_under_the_new_root() -> anyhow::Result
 		index.source_root(outer_tracked.id),
 		Some(outer_tracked.root.clone())
 	);
+	// Nor can the inner one move out from under the outer one.
+	let inner_id = index
+		.source_id_for(&outer_tracked.root.join("Inner/d.txt"))
+		.expect("the inner source answers for its files");
+	assert!(relocate(&harness, inner_id, &copy.path().join("Inner"))
+		.await
+		.is_err());
+	assert!(index
+		.source_root(inner_id)
+		.is_some_and(|root| root.ends_with("Outer/Inner")));
 
 	harness.shutdown().await
 }
