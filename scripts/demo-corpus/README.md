@@ -26,7 +26,17 @@ nested folders, 200-character names, Unicode and emoji names, 68 groups of
 duplicate files (the same bytes under different names and folders), hidden files
 and relative symlinks. Every modification time is set from fixed rules, so two
 builds give the same tree. `manifest.json` has the exact counts by kind, the
-core commit, the schema versions and the sizes.
+core commit, the schema versions and the sizes. The archive also carries
+`manifest.tsv` (every source, license and author) and `ATTRIBUTION.md`.
+
+Edge states a client should handle are in the tree on purpose: four empty
+folders, a zero-byte file, a folder of 1,297 entries (`Code/sqlite/test`, for
+scrolling), 200-byte names, Unicode and emoji names, 11 levels of nesting,
+hidden files, symlinks, duplicates and files dated from 2005 to October 2026.
+All times are fixed, so pin a client clock of 2026-12-04T00:00:00Z when you
+render relative dates and the result is the same on every machine. Offline and
+error states are not in the data. Detach the source by pointing it at a missing
+folder or stopping the daemon.
 
 Every download is pinned in `manifest.tsv` with its URL, license, author and
 sha256, and `fetch.py` refuses a file whose hash differs. Files are CC0 or
@@ -48,6 +58,8 @@ anywhere outside the repository, for example
       data/          a daemon data directory (instance "demo")
       corpus/        the home folder the library indexes
       manifest.json  what is in it, and which core built it
+      manifest.tsv   every file's source URL, license, author and sha256
+      ATTRIBUTION.md the CC-BY 3.0 notice for the two Blender trailers
       repoint.py     re-points the source at corpus/ (next section)
       README.md      this file
 
@@ -92,9 +104,11 @@ daemon's first indexing pass adds the real home folder and the system volume to
 the library. The library has one library ("Demo library") with one source
 ("Demo Home"). Pass `--data-dir` and `--instance` to every `sd-cli` command.
 
-The device in the library is the CI runner that built it. Its identity travels
-in `data/instances/demo/device.json` and `device_key`, which are throwaway
-credentials of a machine that no longer exists.
+The library's device is the CI runner that built it, renamed "Demo device" with
+its hardware details cleared. Its identity travels in
+`data/instances/demo/device.json` and `device_key`, which are throwaway
+credentials of a machine that no longer exists. The daemon records your own
+hardware on its first start.
 
 ### 4. Keep it read-only
 
@@ -126,8 +140,11 @@ the gap in about a minute:
 push to `main` when this folder or the core migrations change. It uses the
 nightly binaries when the nightly is the commit being built, and builds
 `sd-cli` and `sd-daemon` from source otherwise. A pull request that changes this
-folder runs the build and the unpack check below, and publishes only when it
-carries the `publish-demo-library` label.
+folder runs the build and the unpack check below and publishes nothing. The job
+that runs repository code holds a read-only token; a separate job publishes the
+checked archive. Push and schedule runs refresh the `demo-library` release in
+place and never create it: only a person dispatching the workflow with
+`create_release` does that.
 
 1. `fetch.py` downloads and verifies the corpus and builds the folder.
 2. `build-library.sh` starts a daemon on a fresh data directory, tracks the

@@ -179,8 +179,9 @@ def apply_mtimes(dest_root, fixed):
             full = os.path.join(dirpath, name)
             if not os.path.islink(full):
                 newest = max(newest, int(os.stat(full).st_mtime))
-        if newest:
-            os.utime(dirpath, (newest, newest))
+        if not newest:
+            newest = derived_mtime(os.path.relpath(dirpath, dest_root) + "/")
+        os.utime(dirpath, (newest, newest))
 
 
 def main():
@@ -312,6 +313,8 @@ def main():
         with open(videos[0][1], "rb") as f:
             add_bytes("Downloads/Unconfirmed 481726.crdownload", f.read(1 << 20))
 
+    with open(os.path.join(HERE, "ATTRIBUTION.md"), "rb") as f:
+        add_bytes("Videos/Blender/ATTRIBUTION.txt", f.read())
     add_bytes("Downloads/notes.txt", b"remember to delete this folder\n")
     filler = bytes((i * 7 + 3) % 256 for i in range(6148))
     for rel in ("Desktop/.DS_Store", "Documents/.DS_Store", "Photos/.DS_Store", "Downloads/.DS_Store"):
@@ -334,6 +337,10 @@ def main():
         os.makedirs(os.path.dirname(link), exist_ok=True)
         os.symlink(target_rel, link)
         fixed[rel] = derived_mtime(rel)
+
+    for rel in ("Documents/Empty Folder", "Downloads/Untitled Folder", "Desktop/New Folder", "Music/Playlists"):
+        os.makedirs(os.path.join(dest, rel), exist_ok=True)
+    add_bytes("Documents/Empty file.txt", b"")
 
     apply_mtimes(dest, fixed)
     count = sum(len(f) for _, _, f in os.walk(dest))

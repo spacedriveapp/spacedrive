@@ -11,6 +11,7 @@ import json
 import os
 import sqlite3
 import sys
+import time
 
 KINDS = {
     "photo": {".jpg", ".jpeg", ".heic", ".heif"},
@@ -33,12 +34,27 @@ def kind_of(rel, name):
     return "other"
 
 
+def longest_name(root):
+    longest = 0
+    for _, dirnames, filenames in os.walk(root):
+        for name in dirnames + filenames:
+            longest = max(longest, len(name.encode()))
+    return longest
+
+
 def corpus(root):
     kinds = collections.Counter()
     sizes = collections.Counter()
     digests = collections.defaultdict(list)
-    files = dirs = symlinks = hidden = total = 0
+    files = dirs = symlinks = hidden = total = empty_dirs = empty_files = 0
+    oldest = newest = None
+    largest = ("", 0)
     for dirpath, dirnames, filenames in os.walk(root):
+        entries = len(dirnames) + len(filenames)
+        if entries == 0:
+            empty_dirs += 1
+        if entries > largest[1]:
+            largest = (os.path.relpath(dirpath, root), entries)
         dirs += len([d for d in dirnames if not os.path.islink(os.path.join(dirpath, d))])
         symlinks += len([d for d in dirnames if os.path.islink(os.path.join(dirpath, d))])
         for name in filenames:
@@ -49,6 +65,10 @@ def corpus(root):
                 continue
             files += 1
             size = os.path.getsize(full)
+            empty_files += size == 0
+            stamp = int(os.path.getmtime(full))
+            oldest = stamp if oldest is None else min(oldest, stamp)
+            newest = stamp if newest is None else max(newest, stamp)
             total += size
             hidden += name.startswith(".")
             kind = kind_of(rel, name)
@@ -66,6 +86,12 @@ def corpus(root):
         "directories": dirs,
         "symlinks": symlinks,
         "hidden_files": hidden,
+        "empty_directories": empty_dirs,
+        "empty_files": empty_files,
+        "largest_directory": {"path": largest[0], "entries": largest[1]},
+        "longest_name_bytes": longest_name(root),
+        "oldest_mtime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(oldest)),
+        "newest_mtime": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(newest)),
         "bytes": total,
         "by_kind": {k: {"files": kinds[k], "bytes": sizes[k]} for k in sorted(kinds)},
         "duplicate_groups": len(groups),

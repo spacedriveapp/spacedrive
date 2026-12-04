@@ -6,6 +6,11 @@
 # `demo-library` prerelease. The release is edited in place and its assets
 # replaced, so watching the repository does not notify on every refresh.
 #
+# Only a person dispatching with create_release creates the release or its
+# tag. Push and schedule runs refresh an existing release and skip publishing
+# when there is none. Pull requests never publish, and the job that runs their
+# code holds a read-only token.
+#
 # Consumers (the gpui preview harness, `sdn demo`) are described in
 # scripts/demo-corpus/README.md. Everything in the release is test data:
 # public-domain and CC0 files plus two CC-BY Blender trailers, and a library
@@ -24,6 +29,10 @@ on:
         type: choice
         options: [auto, nightly, source]
         default: auto
+      create_release:
+        description: Create the demo-library release if it does not exist (a person's decision; refreshes never create it)
+        type: boolean
+        default: false
   schedule:
     - cron: '23 3 * * 1'
   push:
@@ -35,15 +44,18 @@ on:
       - crates/store/src/migrate.rs
       - .github/workflows/demo-library.yml
   # A pull request runs the whole build and the unpack check on the nightly
-  # binaries. It publishes only when it carries the publish-demo-library label.
+  # binaries and never publishes.
   pull_request:
-    types: [opened, synchronize, reopened, labeled]
     paths:
       - scripts/demo-corpus/**
       - .github/workflows/demo-library.yml
 
 permissions:
   contents: read
+
+defaults:
+  run:
+    shell: bash
 
 env:
   RELEASE_TAG: demo-library
@@ -130,7 +142,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 180
     permissions:
-      contents: write
+      contents: read
     env:
       GH_TOKEN: ${{ github.token }}
       GH_REPO: ${{ github.repository }}
@@ -203,26 +215,67 @@ jobs:
             ${{ runner.temp }}/check.log
           if-no-files-found: warn
 
-      - name: Publish the rolling prerelease
-        if: github.event_name != 'pull_request' || contains(github.event.pull_request.labels.*.name, 'publish-demo-library')
+      # The tarball is already compressed, so the artifact skips compression.
+      - name: Upload the checked snapshot
+        if: github.event_name != 'pull_request'
+        uses: actions/upload-artifact@v4
+        with:
+          name: demo-library-snapshot
+          path: |
+            ${{ runner.temp }}/out/demo-library.tar.zst
+            ${{ runner.temp }}/out/demo-library.tar.zst.sha256
+            ${{ runner.temp }}/out/manifest.json
+          compression-level: 0
+          retention-days: 1
+          if-no-files-found: error
+
+  publish:
+    name: Publish the rolling prerelease
+    needs: snapshot
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      CREATE_RELEASE: ${{ github.event_name == 'workflow_dispatch' && inputs.create_release }}
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: demo-library-snapshot
+          path: out
+
+      - name: Check the archive against its checksum
+        run: |
+          cd out
+          sha256sum -c demo-library.tar.zst.sha256
+
+      # The release is edited in place and never deleted, so watchers are not
+      # notified. Only a person's dispatch creates it.
+      - name: Publish
         run: |
           set -euo pipefail
-          out="$RUNNER_TEMP/out"
-          core_sha=$(jq -r .core.sha "$out/manifest.json")
+          core_sha=$(jq -r .core.sha out/manifest.json)
           cat > notes.md <<EOF
           Test data for gpui previews and test builds. Not a product release: a real Spacedrive library (index, thumbnails, content identity) over a public-domain and CC0 demo corpus, replaced in place by .github/workflows/demo-library.yml.
 
-          Built with core \`$core_sha\` from ${GITHUB_REF_NAME} at ${GITHUB_SHA}. Counts, sizes and schema versions are in \`manifest.json\`. How to unpack it, point it at a new location and keep it read-only: scripts/demo-corpus/README.md.
+          Built with core \`$core_sha\` by run ${GITHUB_RUN_ID} of ${GITHUB_REF_NAME} at ${GITHUB_SHA}. Counts, sizes and schema versions are in \`manifest.json\`. How to unpack it, point it at a new location and keep it read-only: scripts/demo-corpus/README.md.
 
-          Videos from the Blender open movies (Big Buck Bunny, Sintel) are CC-BY 3.0, (c) Blender Foundation. Every other file is CC0 or public domain; sources and licenses are in scripts/demo-corpus/manifest.tsv.
+          Two videos from the Blender open movies (Big Buck Bunny, Sintel) are CC-BY 3.0, (c) Blender Foundation. Every other file is CC0 or public domain. Sources and licenses are in scripts/demo-corpus/manifest.tsv, and the archive carries a copy.
           EOF
           title="Demo library for previews (test data)"
           if gh release view "$RELEASE_TAG" >/dev/null 2>view.err; then
             gh release edit "$RELEASE_TAG" --prerelease --title "$title" --notes-file notes.md
           else
             grep -q "release not found" view.err || { cat view.err; exit 1; }
-            gh release create "$RELEASE_TAG" --target "${{ github.event.repository.default_branch }}" --prerelease --title "$title" --notes-file notes.md
+            if [ "$CREATE_RELEASE" != true ]; then
+              echo "::notice::no $RELEASE_TAG release yet; dispatch this workflow with create_release to make it"
+              exit 0
+            fi
+            gh release create "$RELEASE_TAG" --target "${GITHUB_SHA}" --prerelease --title "$title" --notes-file notes.md
           fi
-          gh release upload "$RELEASE_TAG" --clobber \
-            "$out/demo-library.tar.zst" "$out/demo-library.tar.zst.sha256" "$out/manifest.json"
+          gh release upload "$RELEASE_TAG" --clobber out/demo-library.tar.zst out/demo-library.tar.zst.sha256 out/manifest.json
           gh release view "$RELEASE_TAG" --json assets --jq '.assets[] | "\(.name) \(.size)"'
+

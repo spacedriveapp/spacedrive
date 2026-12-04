@@ -17,14 +17,15 @@ INSTANCE=demo
 LIB_NAME="Demo library"
 SOURCE_NAME="Demo Home"
 
-pick() {
-  if [ -x "$BIN/$1" ]; then echo "$BIN/$1"; return; fi
-  ls "$BIN/$1"-* 2>/dev/null | grep -v '\.sha256$' | sed -n 1p
+find_bin() {
+  local name
+  for name in "$@"; do
+    if [ -f "$BIN/$name" ]; then echo "$BIN/$name"; return 0; fi
+  done
+  return 1
 }
-SD_CLI=$(pick sd-cli)
-[ -n "$SD_CLI" ] || SD_CLI=$(ls "$BIN"/sd-linux-* "$BIN"/sd-macos-* 2>/dev/null | grep -v '\.sha256$' | sed -n 1p)
-SD_DAEMON=$(pick sd-daemon)
-[ -n "$SD_CLI" ] && [ -n "$SD_DAEMON" ] || { echo "sd-cli or sd-daemon not found in $BIN" >&2; exit 1; }
+SD_CLI=$(find_bin sd-cli sd-cli-linux-x86_64 sd-linux-x86_64 sd-cli-macos-aarch64 sd-macos-aarch64) || { echo "no sd-cli in $BIN" >&2; exit 1; }
+SD_DAEMON=$(find_bin sd-daemon sd-daemon-linux-x86_64 sd-daemon-macos-aarch64) || { echo "no sd-daemon in $BIN" >&2; exit 1; }
 # start launches the sd-daemon beside the CLI, so both get their plain names.
 mkdir -p "$OUT/bin"
 cp "$SD_CLI" "$OUT/bin/sd-cli"
@@ -123,6 +124,9 @@ while IFS= read -r wal; do
 done < <(find "$INST" -name '*-wal')
 find "$INST" \( -name '*-wal' -o -name '*-shm' \) -type f -delete
 
+step "scrubbing the builder's device details"
+python3 -I "$HERE/scrub.py" --data-dir "$DATA" --instance "$INSTANCE"
+
 step "manifest"
 THUMBS=$(python3 -I "$HERE/summarize.py" thumbs "$INST")
 VERSION=$("$SD_CLI" --version)
@@ -134,13 +138,13 @@ STORE_SCHEMA=$(sqlite3 "$(ls "$INST"/sources/*/data.db | sed -n 1p)" "pragma use
 SUMMARY=$(python3 -I "$HERE/summarize.py" "$CORPUS")
 CORPUS_MANIFEST_SHA=$(sha256sum "$HERE/manifest.tsv" | cut -d' ' -f1)
 
-cp "$HERE/repoint.py" "$HERE/README.md" "$ROOT/"
+cp "$HERE/repoint.py" "$HERE/README.md" "$HERE/manifest.tsv" "$HERE/ATTRIBUTION.md" "$ROOT/"
 jq -n \
   --arg version "$VERSION" --arg core_sha "$CORE_SHA" \
   --arg built_at "$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
   --arg instance "$INSTANCE" --arg library "$LIB_NAME" --arg source_name "$SOURCE_NAME" \
   --argjson migrations "$MIGRATIONS" --arg last_migration "$LAST_MIGRATION" --argjson store_schema "$STORE_SCHEMA" \
-  --arg corpus_manifest_sha256 "$CORPUS_MANIFEST_SHA" --arg build_root "$CORPUS" \
+  --arg corpus_manifest_sha256 "$CORPUS_MANIFEST_SHA" \
   --argjson corpus "$SUMMARY" --argjson sources "$SOURCES" --argjson statistics "$STATS" \
   --argjson jobs "$JOBS" --argjson thumbnails "$THUMBS" \
   '{
@@ -148,7 +152,7 @@ jq -n \
     built_at: $built_at,
     core: {version: $version, sha: $core_sha},
     schema: {library_db_migrations: $migrations, last_library_migration: $last_migration, source_store_version: $store_schema},
-    layout: {data_dir: "data", instance: $instance, corpus_dir: "corpus", build_root: $build_root},
+    layout: {data_dir: "data", instance: $instance, corpus_dir: "corpus"},
     library: {name: $library, source_name: $source_name, item_count: $sources[0].item_count,
       total_files: $statistics.total_files, total_size: $statistics.total_size,
       unique_content_count: $statistics.unique_content_count, source_count: $statistics.source_count},

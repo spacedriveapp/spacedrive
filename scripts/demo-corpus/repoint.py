@@ -14,6 +14,7 @@ Stop the daemon first. Stdlib only, so it runs on a stock Mac.
 """
 import argparse
 import glob
+import hashlib
 import json
 import os
 import sqlite3
@@ -28,10 +29,16 @@ def instance_dir(data_dir, instance):
     return nested if os.path.isdir(nested) else data_dir
 
 
+def uuid5(namespace, name):
+    """UUIDv5 over raw name bytes. uuid.uuid5 wants a str on older Pythons, and the core hashes bytes."""
+    digest = hashlib.sha1(namespace.bytes + name).digest()[:16]
+    return uuid.UUID(bytes=digest, version=5)
+
+
 def volume_key_dir(volume_uuid_bytes, root):
     if volume_uuid_bytes is not None:
-        return uuid.uuid5(VOLUME_INDEX_NAMESPACE, bytes(volume_uuid_bytes)).hex
-    return uuid.uuid5(VOLUME_INDEX_NAMESPACE, root).hex
+        return uuid5(VOLUME_INDEX_NAMESPACE, bytes(volume_uuid_bytes)).hex
+    return uuid5(VOLUME_INDEX_NAMESPACE, root.encode()).hex
 
 
 def repoint(data_dir, instance, corpus):
