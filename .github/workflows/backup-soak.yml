@@ -42,6 +42,8 @@ jobs:
           shared-key: core-linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           # The environment hash varies with each workflow's CARGO_* variables and would split the shared key, and it also drops rust-cache's lockfile hash, so the lockfile and toolchain hash is in the shared-key instead.
           add-rust-environment-hash-key: "false"
+          # Restore only: a scheduled run saving a stale lockfile generation would make the pruner keep the wrong one.
+          save-if: "false"
 
       - name: Install system dependencies
         run: ./scripts/setup.sh
