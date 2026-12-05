@@ -14,6 +14,12 @@
 # the service's rate limit, so it stays on local disk and is saved as one
 # actions/cache entry per job. Only main saves either cache; pull requests
 # restore what main saved, so a PR cannot evict it.
+#
+# Pull requests that touch apps/native also get a preview gallery: one macOS
+# job renders every scene at the PR head and at the merge base, a second job
+# diffs the two sets and posts one "Previews" comment. Rendering runs PR code
+# with a read-only token. Only the publish job holds write permissions, and it
+# runs nothing from the build. The scripts live in .github/scripts/previews.
 
 name: Client CI
 
@@ -75,6 +81,7 @@ jobs:
     outputs:
       client: ${{ github.event_name != 'merge_group' || steps.filter.outputs.client == 'true' }}
     steps:
+
       - uses: actions/checkout@v4
         if: github.event_name == 'merge_group'
         with:
@@ -327,3 +334,229 @@ jobs:
         with:
           path: ~/.sccache
           key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
+
+  # Kept apart from the job above so a failed file lookup here can only skip
+  # previews, never the checks every client PR needs.
+  previews-changes:
+    name: Preview changes
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      pull-requests: read
+    outputs:
+      native: ${{ steps.filter.outputs.native }}
+    steps:
+      - name: Filter changed files
+        id: filter
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+        with:
+          filters: |
+            native:
+              - 'apps/native/**'
+
+  # Renders every scene twice on one runner: at the PR head, then at the merge
+  # base, in the same checkout directory so sccache and the target directory
+  # see the same paths. Both renders use the same demo library and the same
+  # nightly daemon, so only the views differ. The scripts are copied out first
+  # because the merge base may not have them. The diff and the labelled
+  # side-by-side sheets are made here too: decoding PNGs and running the
+  # compare command belong in the job with the read-only token. Only main saves
+  # the caches; this job restores the macOS job's, so a warm run only rebuilds
+  # what changed.
+  previews-render:
+    needs: previews-changes
+    if: needs.previews-changes.outputs.native == 'true'
+    name: Previews (render)
+    runs-on: macos-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      GH_TOKEN: ${{ github.token }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+
+      - name: Find the merge base
+        run: |
+          echo "PREVIEW_LIBRARY=$RUNNER_TEMP/demo/demo-library" >> "$GITHUB_ENV"
+          echo "PREVIEW_DAEMON=$RUNNER_TEMP/sd/sd-daemon-macos-aarch64" >> "$GITHUB_ENV"
+          base=$(gh api "repos/${{ github.repository }}/compare/${{ github.event.pull_request.base.sha }}...${{ github.event.pull_request.head.sha }}" --jq .merge_base_commit.sha)
+          git fetch --no-tags --depth=1 origin "$base"
+          echo "MERGE_BASE=$base" >> "$GITHUB_ENV"
+          cp -R .github/scripts/previews "$RUNNER_TEMP/previews"
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: "false"
+
+      - name: Cache dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          # Same key as the macOS job above, which is the one main saves.
+          shared-key: client-ci-macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          add-rust-environment-hash-key: "false"
+          save-if: "false"
+
+      - name: Setup sccache
+        uses: mozilla-actions/sccache-action@v0.0.11
+
+      - name: Use sccache on local disk
+        run: |
+          echo "SCCACHE_DIR=$HOME/.sccache" >> "$GITHUB_ENV"
+          echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
+
+      - name: Restore build cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ~/.sccache
+          key: client-ci-${{ runner.os }}-macos-${{ github.run_id }}-${{ github.run_attempt }}
+          restore-keys: client-ci-${{ runner.os }}-macos-
+
+      - name: Fetch the nightly daemon
+        run: |
+          mkdir -p "$(dirname "$PREVIEW_DAEMON")"
+          cd "$(dirname "$PREVIEW_DAEMON")"
+          gh release download nightly --repo "$GITHUB_REPOSITORY" --pattern 'sd-daemon-macos-aarch64*'
+          shasum -a 256 -c sd-daemon-macos-aarch64.sha256
+          chmod +x sd-daemon-macos-aarch64
+
+      # The archive is cached under its own sha256, the same key the macOS job
+      # uses, so a new publish is a new key and an unchanged one is not
+      # downloaded twice.
+      - name: Look up the demo library
+        id: demo
+        run: |
+          mkdir -p "$(dirname "$PREVIEW_LIBRARY")"
+          cd "$(dirname "$PREVIEW_LIBRARY")"
+          gh release download demo-library --repo "$GITHUB_REPOSITORY" --pattern 'demo-library.tar.zst.sha256'
+          echo "sha=$(cut -d' ' -f1 demo-library.tar.zst.sha256)" >> "$GITHUB_OUTPUT"
+
+      - name: Restore the demo library
+        id: demo-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: ${{ runner.temp }}/demo/demo-library.tar.zst
+          key: demo-library-${{ steps.demo.outputs.sha }}
+
+      - name: Download the demo library
+        if: steps.demo-cache.outputs.cache-hit != 'true'
+        run: |
+          cd "$(dirname "$PREVIEW_LIBRARY")"
+          gh release download demo-library --repo "$GITHUB_REPOSITORY" --pattern 'demo-library.tar.zst'
+
+      - name: Unpack the demo library
+        run: |
+          cd "$(dirname "$PREVIEW_LIBRARY")"
+          shasum -a 256 -c demo-library.tar.zst.sha256
+          zstd -dc demo-library.tar.zst | tar -xf -
+
+      - name: Render the PR head
+        run: |
+          "$RUNNER_TEMP/previews/render.sh" "$RUNNER_TEMP/out/after"
+          cp target/debug/sd-native-preview "$RUNNER_TEMP/sd-native-preview"
+
+      # A merge base without the preview crate cannot render. The comment
+      # then lists every scene as new instead of failing the PR.
+      - name: Render the merge base
+        id: base
+        continue-on-error: true
+        run: |
+          git checkout --quiet --detach "$MERGE_BASE"
+          "$RUNNER_TEMP/previews/render.sh" "$RUNNER_TEMP/out/before"
+
+      - name: Diff the scenes
+        if: always()
+        run: |
+          if [ "${{ steps.base.outcome }}" != "success" ]; then
+            rm -rf "$RUNNER_TEMP/out/before"
+          fi
+          mkdir -p "$RUNNER_TEMP/out/before"
+          python3 -m venv "$RUNNER_TEMP/venv"
+          "$RUNNER_TEMP/venv/bin/pip" install --quiet --disable-pip-version-check pillow==11.3.0
+          "$RUNNER_TEMP/venv/bin/python" "$RUNNER_TEMP/previews/diff.py" \
+            --before "$RUNNER_TEMP/out/before" --after "$RUNNER_TEMP/out/after" \
+            --stage "$RUNNER_TEMP/out/stage" --report "$RUNNER_TEMP/out/report.json" \
+            --compare "$RUNNER_TEMP/sd-native-preview"
+          printf '{"baseline": %s, "head": "%s", "merge_base": "%s"}\n' \
+            "${{ steps.base.outcome == 'success' && 'true' || 'false' }}" \
+            "${{ github.event.pull_request.head.sha }}" "$MERGE_BASE" > "$RUNNER_TEMP/out/meta.json"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: previews
+          path: ${{ runner.temp }}/out
+          retention-days: 7
+
+  # Publishes the staged images to the orphan previews branch and keeps one
+  # sticky comment up to date. A fork's token is read-only, so for those pull
+  # requests it only writes the job summary. The comment embeds
+  # raw.githubusercontent.com URLs, which work because this repository is public.
+  previews-publish:
+    needs: previews-render
+    name: Previews (comment)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+      pull-requests: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      PR: ${{ github.event.pull_request.number }}
+      HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      # One directory per run attempt, so a rerun never overwrites images a
+      # comment already links to.
+      PUBLISH_KEY: ${{ github.event.pull_request.head.sha }}-${{ github.run_id }}-${{ github.run_attempt }}
+      CAN_WRITE: ${{ github.event.pull_request.head.repo.full_name == github.repository && github.actor != 'dependabot[bot]' }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github/scripts/previews
+
+      - uses: actions/download-artifact@v4
+        with:
+          name: previews
+          path: out
+
+      # A pull request that closed while this run was in flight has already
+      # had its images pruned. Publishing now would bring them back.
+      - name: Check the pull request is still open
+        id: open
+        if: env.CAN_WRITE == 'true'
+        run: |
+          state=$(gh pr view "$PR" --repo "$GITHUB_REPOSITORY" --json state --jq .state)
+          echo "open=$([ "$state" = OPEN ] && echo true || echo false)" >> "$GITHUB_OUTPUT"
+
+      - name: Publish the images
+        if: env.CAN_WRITE == 'true' && steps.open.outputs.open == 'true'
+        run: .github/scripts/previews/branch.sh publish "$PR" "$PUBLISH_KEY" out/stage
+
+      - name: Write the comment
+        run: |
+          args=(--report out/report.json --head-sha "$HEAD_SHA" --out comment.md \
+            --run-url "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID")
+          if [ "$CAN_WRITE" = "true" ] && [ "${{ steps.open.outputs.open }}" = "true" ]; then
+            args+=(--base-url "https://raw.githubusercontent.com/$GITHUB_REPOSITORY/previews/pr-$PR/$PUBLISH_KEY")
+          fi
+          if [ "$(python3 -c 'import json;print(json.load(open("out/meta.json"))["baseline"])')" = "False" ]; then
+            args+=(--no-baseline)
+          fi
+          python3 .github/scripts/previews/comment.py "${args[@]}"
+          cat comment.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Post the comment
+        if: env.CAN_WRITE == 'true' && steps.open.outputs.open == 'true'
+        run: .github/scripts/previews/post-comment.sh "$PR" comment.md
+
+      # Old images go only after the comment points at the new ones.
+      - name: Remove superseded images
+        if: env.CAN_WRITE == 'true' && steps.open.outputs.open == 'true'
+        run: .github/scripts/previews/branch.sh trim "$PR" "$PUBLISH_KEY"
+
+      - name: Say why nothing was published
+        if: env.CAN_WRITE != 'true'
+        run: echo "::notice::Previews are not published for fork or bot pull requests, whose token cannot write. The previews artifact and the job summary hold the result."
