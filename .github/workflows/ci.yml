@@ -156,10 +156,12 @@ jobs:
         uses: ./.github/actions/setup-system
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          # Only main saves the cache; pull requests restore it. Nothing else
-          # saves this key (cache-factory is disabled), so without this every
-          # run starts cold.
-          save-cache: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
+          # Clippy no longer keeps its own 2 GB cache, which was the largest
+          # entry against the repo's 10 GB budget. It restores the Linux core
+          # cache core_tests.yml saves, so third-party build scripts and
+          # proc-macros start warm, and never saves.
+          restore-cache: 'false'
+          restore-core-linux: 'true'
 
       - name: Run Clippy
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
