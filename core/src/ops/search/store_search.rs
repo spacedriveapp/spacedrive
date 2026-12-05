@@ -55,7 +55,7 @@ pub async fn search_source_store(
 	for entry in &matches.entries {
 		let absolute = source_root.join(&entry.relative_path);
 		if let Some(scope) = scope {
-			if !absolute.starts_with(scope) {
+			if !absolute.starts_with(scope) || absolute == scope {
 				continue;
 			}
 		}
@@ -164,4 +164,107 @@ pub(super) fn passes_store_filters(
 	}
 
 	true
+}
+
+#[cfg(test)]
+mod tests {
+	use std::path::PathBuf;
+
+	use sd_store::file::{FileKind, FileWrite, Ledger, Observation};
+
+	use super::*;
+
+	fn observe(path: &str, kind: FileKind) -> Observation {
+		Observation {
+			external_id: path.to_string(),
+			kind,
+			name: path.rsplit('/').next().unwrap_or(path).to_string(),
+			size: 1,
+			mtime: 1_700_000_000_000,
+			created: None,
+			accessed: None,
+			inode: None,
+			mode: Some(0o644),
+			uid: None,
+			gid: None,
+			link_target: None,
+			extension: path.rsplit_once('.').map(|(_, e)| e.to_string()),
+			is_hidden: false,
+			identity: None,
+		}
+	}
+
+	/// The store answers a scoped search as the arena does: the folder the
+	/// search runs in does not match its own name.
+	#[tokio::test]
+	async fn a_scoped_search_does_not_return_the_scope_itself() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let manager = sd_store::SourceManager::new(dir.path().to_path_buf());
+		manager
+			.create("src-1", &sd_store::filesystem_schema())
+			.await
+			.expect("create");
+		let db = manager.open("src-1").await.expect("open");
+		db.begin_sync().await.expect("epoch");
+		let mut ledger = Ledger::load(db.pool()).await.expect("ledger");
+
+		let folder = observe("photos", FileKind::Directory);
+		let folder_write = FileWrite {
+			resolution: ledger.resolve(&folder),
+			parent_uuid: None,
+			observation: folder,
+		};
+		let mut writes = vec![];
+		for name in ["photos/photo.png", "photos/notes.txt"] {
+			let file = observe(name, FileKind::File);
+			writes.push(FileWrite {
+				resolution: ledger.resolve(&file),
+				parent_uuid: Some(folder_write.uuid()),
+				observation: file,
+			});
+		}
+		writes.insert(0, folder_write);
+		db.apply_files(&writes, &[], &[], None)
+			.await
+			.expect("apply");
+
+		let root = PathBuf::from("/vol");
+		let registry = FileTypeRegistry::new();
+		let found = |scope: Option<PathBuf>| {
+			let db = &db;
+			let root = &root;
+			let registry = &registry;
+			async move {
+				let mut paths: Vec<PathBuf> = search_source_store(
+					db,
+					root,
+					"local",
+					"photo",
+					scope.as_deref(),
+					&SearchFilters::default(),
+					registry,
+				)
+				.await
+				.expect("search")
+				.results
+				.iter()
+				.filter_map(|hit| hit.file.sd_path.as_local_path().map(Path::to_path_buf))
+				.collect();
+				paths.sort();
+				paths
+			}
+		};
+
+		assert_eq!(
+			found(Some(PathBuf::from("/vol/photos"))).await,
+			vec![PathBuf::from("/vol/photos/photo.png")]
+		);
+		assert_eq!(
+			found(None).await,
+			vec![
+				PathBuf::from("/vol/photos"),
+				PathBuf::from("/vol/photos/photo.png"),
+			]
+		);
+	}
 }

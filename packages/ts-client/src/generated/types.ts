@@ -6887,7 +6887,7 @@ export type SearchScope =
  */
 "Library" | 
 /**
- * Restrict search to a specific directory path and all its descendants
+ * Restrict search to the descendants of a directory path, not the directory itself
  */
 { Path: { path: SdPath } };
 
