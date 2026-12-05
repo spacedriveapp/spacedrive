@@ -5,11 +5,14 @@ test builds. A real core indexed the files, hashed their content, read EXIF and
 made thumbnails, so what a client shows is what the core produces. Nothing here
 is a fixture. Everything in it is test data.
 
-CI builds it into `demo-library.tar.zst` and publishes it on the rolling
-`demo-library` prerelease ("Demo library for previews (test data)"):
+CI builds it into `demo-library.tar.zst` and `demo-library.tar.gz` and
+publishes both on the rolling `demo-library` prerelease ("Demo library for
+previews (test data)"):
 
     https://github.com/spacedriveapp/spacedrive/releases/download/demo-library/demo-library.tar.zst
     https://github.com/spacedriveapp/spacedrive/releases/download/demo-library/demo-library.tar.zst.sha256
+    https://github.com/spacedriveapp/spacedrive/releases/download/demo-library/demo-library.tar.gz
+    https://github.com/spacedriveapp/spacedrive/releases/download/demo-library/demo-library.tar.gz.sha256
     https://github.com/spacedriveapp/spacedrive/releases/download/demo-library/manifest.json
 
 The assets are replaced in place, so the URL never changes. The archive is
@@ -50,8 +53,10 @@ source is public domain.
 
 ### 1. Download and unpack
 
-Download the tarball and check it against the `.sha256` asset. Unpack it
-anywhere outside the repository, for example
+Download an archive and check it against its `.sha256` asset. There are two
+with the same contents: `demo-library.tar.gz`, which the `tar` every Mac ships
+reads on its own, and the smaller `demo-library.tar.zst`, which needs `zstd`.
+Unpack it anywhere outside the repository, for example
 `~/Library/Caches/spacedrive-demo-library` on a Mac. It contains one folder:
 
     demo-library/
@@ -60,35 +65,30 @@ anywhere outside the repository, for example
       manifest.json  what is in it, and which core built it
       manifest.tsv   every file's source URL, license, author and sha256
       ATTRIBUTION.md the CC-BY 3.0 notice for the two Blender trailers
-      repoint.py     re-points the source at corpus/ (next section)
+      repoint.py     the same re-point for daemons older than sources.relocate
       README.md      this file
 
-Unpack with `zstd -dc demo-library.tar.zst | tar -xf - -C <dir>`. macOS ships
-bsdtar, which reads this archive; `brew install zstd` if `zstd` is missing.
+    tar -xzf demo-library.tar.gz -C <dir>
+    zstd -dc demo-library.tar.zst | tar -xf - -C <dir>
 
-### 2. Re-point the source
+### 2. Point the source at the corpus
 
-Do this once per copy, with no daemon running on it.
+The library records its source as a volume plus a path inside that volume, and
+that volume belongs to the machine that built the snapshot. After you unpack it
+anywhere else, the source points at a path that does not exist and a listing
+under the new folder is empty. Start a daemon on your copy (next section), then
+point the source at the corpus once:
 
-    python3 demo-library/repoint.py --data-dir demo-library/data --corpus demo-library/corpus
+    sd-cli --data-dir demo-library/data --instance demo sources relocate "Demo Home" demo-library/corpus
 
-The library records its source as a volume uuid plus a path inside that volume,
-and the volume uuid belongs to the machine that built the snapshot. The core has
-no relative source root and no relocate operation, so after unpacking anywhere
-else the source points at a path that does not exist and a listing under the new
-folder is empty. `repoint.py` rewrites the source into the core's own unanchored
-form (no volume, absolute root), moves the thumbnail cache to the key that form
-uses, and drops the build machine's volume row. It changes nothing else, and it
-is safe to run again. It needs only Python 3 and its `sqlite3` module.
+`sources relocate` keeps the source's id, store, settings and thumbnails and
+only changes where it is anchored. A copy that moves again needs another run.
 
-On macOS it writes the root the way the core spells a path on the data volume,
-`/System/Volumes/Data/Users/...` rather than `/Users/...`. The core matches a
-folder against a source root by that spelling, so a root written the short way
-reaches no folder, and every listing under it comes back with no source.
-Archives published before this change ship a `repoint.py` without it. Pass
-`--corpus` in the long spelling yourself when you use one of those on a Mac.
-
-A copy that moves again needs another run. Run it each time you copy.
+A daemon older than `sources.relocate` answers "Unknown method". For one of
+those, stop it and run `python3 -I demo-library/repoint.py --data-dir
+demo-library/data --corpus demo-library/corpus` instead, which edits the
+database directly. The archive keeps shipping it until the nightly daemon,
+which the preview CI lane runs, has the op.
 
 ### 3. Start a daemon on it
 
@@ -160,8 +160,8 @@ place and never create it: only a person dispatching the workflow with
 2. `build-library.sh` starts a daemon on a fresh data directory, tracks the
    folder as a source, waits for every job (walk, content identity, EXIF, text,
    thumbnails), stops the daemon, writes `manifest.json` and packs the archive.
-3. `check.sh` unpacks the archive in a different folder, runs `repoint.py`,
-   starts a daemon and compares what it lists with `manifest.json`: item count,
+3. `check.sh` unpacks the `.tar.gz` in a different folder, starts a daemon,
+   runs `sources relocate` and compares what it lists with `manifest.json`: item count,
    file count, unique content count, a listing of each top folder and a
    thumbnail.
 
@@ -169,7 +169,7 @@ To run it yourself:
 
     python3 scripts/demo-corpus/fetch.py --dest /tmp/demo-home --cache /tmp/demo-cache --require-heic
     scripts/demo-corpus/build-library.sh /tmp/demo-out <dir with sd-cli and sd-daemon> /tmp/demo-home
-    scripts/demo-corpus/check.sh /tmp/demo-out/demo-library.tar.zst /tmp/demo-check /tmp/demo-out/bin
+    scripts/demo-corpus/check.sh /tmp/demo-out/demo-library.tar.gz /tmp/demo-check /tmp/demo-out/bin
 
 `fetch.py` needs only Python 3 and git. HEIC needs `heif-enc` with an HEVC
 encoder (`libheif-examples` and `libheif-plugin-x265` on Ubuntu). The build needs

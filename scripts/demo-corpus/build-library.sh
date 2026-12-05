@@ -6,7 +6,8 @@
 # bin-dir holds sd-cli and sd-daemon from the same build; release asset names
 # such as sd-daemon-linux-x86_64 are found too. The corpus is copied to
 # <out-dir>/demo-library/corpus, a fresh daemon instance indexes it, and the
-# result is packed into <out-dir>/demo-library.tar.zst with manifest.json.
+# result is packed into <out-dir>/demo-library.tar.zst and .tar.gz with
+# manifest.json. The .tar.gz is for a stock Mac, whose tar has no zstd.
 set -euo pipefail
 
 OUT=$(realpath -m "${1:?out dir}")
@@ -40,7 +41,7 @@ ROOT="$OUT/demo-library"
 DATA="$ROOT/data"
 CORPUS="$ROOT/corpus"
 INST="$DATA/instances/$INSTANCE"
-rm -rf "$ROOT" "$OUT/demo-library.tar.zst"
+rm -rf "$ROOT" "$OUT/demo-library.tar.zst" "$OUT/demo-library.tar.gz"
 mkdir -p "$ROOT"
 
 step "copying corpus"
@@ -163,13 +164,20 @@ jq -n \
 
 step "packing"
 find "$INST" \( -name '*-wal' -o -name '*-shm' \) -type f -size 0 -delete
-pack() { tar --sparse --sort=name --owner=0 --group=0 --numeric-owner -C "$OUT" -cf - demo-library | zstd -T0 -3 -q -f -o "$OUT/demo-library.tar.zst"; }
+# One tar stream, compressed twice: both archives hold the same bytes.
+pack() {
+  tar --sparse --sort=name --owner=0 --group=0 --numeric-owner -C "$OUT" -cf "$OUT/demo-library.tar" demo-library
+  zstd -T0 -3 -q -f -o "$OUT/demo-library.tar.zst" "$OUT/demo-library.tar"
+  gzip -6 -n -c "$OUT/demo-library.tar" > "$OUT/demo-library.tar.gz"
+  rm -f "$OUT/demo-library.tar"
+}
 pack
 jq --argjson d "$(du -sb "$DATA" | cut -f1)" --argjson t "$(stat -c %s "$OUT/demo-library.tar.zst")" \
-  '. + {sizes: {corpus_bytes: .corpus.bytes, data_dir_bytes: $d, tarball_bytes: $t}}' "$ROOT/manifest.json" > "$ROOT/manifest.tmp"
+  --argjson g "$(stat -c %s "$OUT/demo-library.tar.gz")" \
+  '. + {sizes: {corpus_bytes: .corpus.bytes, data_dir_bytes: $d, tarball_bytes: $t, tarball_gz_bytes: $g}}' "$ROOT/manifest.json" > "$ROOT/manifest.tmp"
 mv "$ROOT/manifest.tmp" "$ROOT/manifest.json"
 pack
 cp "$ROOT/manifest.json" "$OUT/manifest.json"
-(cd "$OUT" && sha256sum demo-library.tar.zst | tee demo-library.tar.zst.sha256)
+(cd "$OUT" && sha256sum demo-library.tar.zst | tee demo-library.tar.zst.sha256 && sha256sum demo-library.tar.gz | tee demo-library.tar.gz.sha256)
 step "done"
 cat "$OUT/manifest.json"

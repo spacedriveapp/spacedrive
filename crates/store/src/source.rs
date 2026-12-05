@@ -255,7 +255,7 @@ impl SourceManager {
 	/// This is how a delivered replica database is read: it sits beside the
 	/// other replica artifacts rather than in this machine's source layout.
 	pub async fn open_file_read_only(db_path: &Path) -> Result<SourceDb> {
-		if !db_path.exists() {
+		if !tokio::fs::try_exists(db_path).await.unwrap_or(false) {
 			return Err(Error::SourceNotFound(db_path.display().to_string()));
 		}
 

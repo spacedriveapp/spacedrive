@@ -1,6 +1,9 @@
 #!/usr/bin/env python3
 """Point a demo library's source at a corpus folder on this machine.
 
+Kept for daemons older than `sources.relocate`, which does this through the
+daemon (`sd-cli sources relocate "Demo Home" <corpus>`). Use that instead.
+
 The core anchors a source to a volume uuid plus a path inside that volume, and
 a volume uuid belongs to the machine that built the snapshot. After unpacking
 the tarball anywhere else, the source resolves to nothing. This script rewrites

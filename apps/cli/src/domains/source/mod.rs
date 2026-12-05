@@ -13,6 +13,7 @@ use sd_core::ops::sources::{
 	delete::action::{DeleteSourceInput, DeleteSourceOutput},
 	freeze::action::{FreezeSourceInput, FreezeSourceOutput},
 	list::{output::SourceInfo, query::ListSourcesInput},
+	relocate::action::{RelocateSourceInput, RelocateSourceOutput},
 	track::action::{TrackSourceInput, TrackSourceOutput},
 	update::action::{UpdateSourceInput, UpdateSourceOutput},
 	verify::action::{VerifySourceInput, VerifySourceOutput},
@@ -37,6 +38,9 @@ pub enum SourceCmd {
 	Update(SourceUpdateArgs),
 	/// Remove a source from the library, keeping its catalog unless asked
 	Untrack(SourceUntrackArgs),
+	/// Point a source at the folder its files are in now, after the folder
+	/// or the library moved, keeping its catalog and settings
+	Relocate(SourceRelocateArgs),
 	/// Control how this device copies paired devices' source indexes
 	#[command(subcommand)]
 	Replication(ReplicationCmd),
@@ -97,6 +101,14 @@ pub struct SourceUntrackArgs {
 	/// Also delete the catalog: records, content evidence and assertions
 	#[arg(long)]
 	pub delete_catalog: bool,
+}
+
+#[derive(Args, Debug)]
+pub struct SourceRelocateArgs {
+	/// The source's id or its name, from `sources list`
+	pub source: String,
+	/// The folder the source's files are in now
+	pub root: PathBuf,
 }
 
 #[derive(Args, Debug)]
@@ -242,6 +254,37 @@ pub async fn run(ctx: &Context, cmd: SourceCmd) -> Result<()> {
 				println!("{}", o.message);
 			});
 		}
+		SourceCmd::Relocate(args) => {
+			let source_id = match uuid::Uuid::parse_str(args.source.trim()) {
+				Ok(id) => id.to_string(),
+				Err(_) => {
+					let sources: Vec<SourceInfo> = execute_query!(
+						ctx,
+						ListSourcesInput {
+							data_type: Some("filesystem".to_string()),
+							include_hidden: true,
+						}
+					);
+					source_id_by_name(&sources, &args.source)?
+				}
+			};
+			// The daemon has its own working directory.
+			let root = std::path::absolute(&args.root)?;
+			let input = RelocateSourceInput { source_id, root };
+
+			let out: RelocateSourceOutput = execute_action!(ctx, input);
+			print_output!(ctx, &out, |o: &RelocateSourceOutput| {
+				match &o.previous_root {
+					Some(previous) => println!(
+						"Source {} moved from {} to {}",
+						o.id,
+						previous.display(),
+						o.root.display()
+					),
+					None => println!("Source {} now at {}", o.id, o.root.display()),
+				}
+			});
+		}
 		SourceCmd::Untrack(args) => {
 			let input = DeleteSourceInput {
 				source_id: args.source_id,
@@ -275,6 +318,18 @@ pub async fn run(ctx: &Context, cmd: SourceCmd) -> Result<()> {
 	}
 
 	Ok(())
+}
+
+/// The id of the one filesystem source called `name`.
+fn source_id_by_name(sources: &[SourceInfo], name: &str) -> Result<String> {
+	let mut named = sources.iter().filter(|source| source.name == name);
+	match (named.next(), named.next()) {
+		(Some(source), None) => Ok(source.id.to_string()),
+		(None, _) => anyhow::bail!("no filesystem source is named {name:?}; see `sources list`"),
+		(Some(_), Some(_)) => {
+			anyhow::bail!("more than one source is named {name:?}; pass its id from `sources list`")
+		}
+	}
 }
 
 /// One `sd sources list` row.
@@ -392,6 +447,21 @@ mod tests {
 		let mut adapter = source(true, None);
 		adapter.data_type = "github".to_string();
 		assert_eq!(source_state_label(&adapter), "online");
+	}
+
+	#[test]
+	fn a_source_is_found_by_its_unique_name() {
+		let mut other = source(true, None);
+		other.id = uuid::Uuid::from_u128(2);
+		other.name = "photos".to_string();
+		let sources = vec![source(true, None), other];
+		assert_eq!(
+			source_id_by_name(&sources, "photos").unwrap(),
+			uuid::Uuid::from_u128(2).to_string()
+		);
+		assert!(source_id_by_name(&sources, "missing").is_err());
+		let twice = vec![source(true, None), source(false, None)];
+		assert!(source_id_by_name(&twice, "vault").is_err());
 	}
 
 	#[test]

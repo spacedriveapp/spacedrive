@@ -1,7 +1,7 @@
 # Signed Apple-silicon builds of the gpui client (apps/native) for hand testing.
 #
-# A build is the spacedrive-native app with the matching sd-daemon inside the
-# bundle, signed with the same Developer ID as release.yml and notarized when
+# A build is the spacedrive-native app with the matching sd-daemon and sd-cli
+# inside the bundle, signed with the same Developer ID as release.yml and notarized when
 # the Apple API secrets are set. A push to main publishes it to the rolling
 # prerelease `native-latest`; a pull request labelled `build` publishes it to
 # `native-pr-<number>`. Each run replaces that release's assets in place, so
@@ -111,7 +111,7 @@ jobs:
 
       # A test build favors build time over binary size: no LTO and parallel
       # codegen, where the release profile links sd-core with fat LTO.
-      - name: Build spacedrive-native and sd-daemon
+      - name: Build spacedrive-native, sd-daemon and sd-cli
         env:
           SD_GIT_SHA: ${{ env.SHA }}
           OPENSSL_STATIC: "1"
@@ -121,8 +121,8 @@ jobs:
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
         run: |
           started=$(date +%s)
-          cargo build --release --locked -p sd-native -p sd-core \
-            --bin spacedrive-native --bin sd-daemon
+          cargo build --release --locked -p sd-native -p sd-core -p sd-cli \
+            --bin spacedrive-native --bin sd-daemon --bin sd-cli
           echo "Cargo build took $(( $(date +%s) - started ))s"
 
       # Saved right after the build, so a later failure in signing or
@@ -140,7 +140,7 @@ jobs:
           set -euo pipefail
           app="dist/Spacedrive Native.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          cp target/release/spacedrive-native target/release/sd-daemon "$app/Contents/MacOS/"
+          cp target/release/spacedrive-native target/release/sd-daemon target/release/sd-cli "$app/Contents/MacOS/"
           cp apps/tauri/src-tauri/icons/icon.icns "$app/Contents/Resources/icon.icns"
           cat > "$app/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>
@@ -202,6 +202,9 @@ jobs:
             --identifier com.spacedrive.sd-daemon --sign "$APPLE_SIGNING_IDENTITY" \
             "$app/Contents/MacOS/sd-daemon"
           codesign --force --options runtime --timestamp \
+            --identifier com.spacedrive.sd-cli --sign "$APPLE_SIGNING_IDENTITY" \
+            "$app/Contents/MacOS/sd-cli"
+          codesign --force --options runtime --timestamp \
             --entitlements "$tauri/Entitlements.plist" \
             --identifier com.spacedrive.native --sign "$APPLE_SIGNING_IDENTITY" \
             "$app/Contents/MacOS/spacedrive-native"
@@ -215,7 +218,7 @@ jobs:
           app="dist/Spacedrive Native.app"
           codesign --verify --deep --strict --verbose=2 "$app"
           team=YB4V2VA9YY
-          for f in "$app:com.spacedrive.native" "$app/Contents/MacOS/sd-daemon:com.spacedrive.sd-daemon"; do
+          for f in "$app:com.spacedrive.native" "$app/Contents/MacOS/sd-daemon:com.spacedrive.sd-daemon" "$app/Contents/MacOS/sd-cli:com.spacedrive.sd-cli"; do
             id=${f##*:}
             f=${f%:*}
             codesign --verify --deep --strict "-R=identifier \"$id\" and anchor apple generic and certificate 1[field.1.2.840.113635.100.6.2.6] exists and certificate leaf[field.1.2.840.113635.100.6.1.13] exists and certificate leaf[subject.OU] = \"$team\"" "$f"
@@ -341,9 +344,11 @@ jobs:
           sleep 3
           pkill -f "Spacedrive Native.app/Contents/MacOS/sd-daemon" || true
 
-      # The demo library opened by the published build, then read back through
-      # the nightly CLI (a test tool only), so a daemon that bound its port but
-      # could not open the library still fails here.
+      # The demo library opened by the published build and read back through
+      # the build's own sd-cli, so a daemon that bound its port but could not
+      # open the library still fails here. sdn needs nothing a stock Mac lacks:
+      # it unpacks the .tar.gz with the system tar and re-points the copy with
+      # the bundled sd-cli.
       #
       # The demo library is published on its own schedule. A snapshot newer
       # than this build's store schema fails this step, after the build has
@@ -354,21 +359,16 @@ jobs:
           set -euo pipefail
           scripts/sdn demo
           run="$HOME/Library/Caches/spacedrive-demo-library/run"
-          tool="$RUNNER_TEMP/demo-cli"
-          mkdir -p "$tool"
-          nightly="https://github.com/$GITHUB_REPOSITORY/releases/download/nightly"
-          curl -fsSL -o "$tool/sd-macos-aarch64" "$nightly/sd-macos-aarch64"
-          curl -fsSL -o "$tool/sd-macos-aarch64.sha256" "$nightly/sd-macos-aarch64.sha256"
-          (cd "$tool" && shasum -a 256 -c sd-macos-aarch64.sha256)
-          cli="$tool/sd-macos-aarch64"
-          chmod +x "$cli"
+          cli="/Applications/Spacedrive Native.app/Contents/MacOS/sd-cli"
           sdj() { "$cli" --data-dir "$run/data" --instance demo --format json "$@"; }
           for _ in $(seq 1 60); do sdj status > /dev/null 2>&1 && break; sleep 1; done
           sdj status | jq -e '.library_count == 1'
           sources=$(sdj sources list)
           echo "$sources" | jq -c '.[0] | {root, item_count, attached}'
           want=$(jq .library.item_count "$run/manifest.json")
-          echo "$sources" | jq -e --arg root "$run/corpus" --argjson n "$want" '.[0].root == $root and .[0].attached == true and .[0].item_count == $n'
+          # The daemon spells a folder on the data volume from its mount
+          # point, /System/Volumes/Data/Users/..., so compare the tail.
+          echo "$sources" | jq -e --arg tail "/spacedrive-demo-library/run/corpus" --argjson n "$want" '(.[0].root | endswith($tail)) and .[0].attached == true and .[0].item_count == $n'
           # The first listing of a folder starts its indexing, so it can come back empty.
           for _ in $(seq 1 30); do
             n=$(sdj file list "$run/corpus/Photos" | jq '.files | length')
@@ -377,14 +377,19 @@ jobs:
           done
           echo "Photos lists $n entries"
           [ "$n" -gt 0 ]
-          # A thumbnail comes only from the snapshot's cache, never from a fresh walk.
+          # A thumbnail comes only from the snapshot's cache, never from a
+          # fresh walk. The photo is named the short way, /Users/..., which
+          # must reach the same record as the daemon's spelling.
           photo=$(find "$run/corpus/Photos" -type f -iname '*.jpg' | sort | sed -n 1p)
-          # The daemon refills its index after the repoint, so poll for it.
+          # The daemon refills its index after the relocation, so poll for it.
           for _ in $(seq 1 30); do
             sdj file sidecars "$photo" | jq -e '[.sidecars[].kind] | index("thumb") != null' && break
             sleep 2
           done
           sdj file sidecars "$photo" | jq -e '[.sidecars[].kind] | index("thumb") != null'
+          # Content search refused a /Users/... folder before the daemon
+          # normalized the spelling of paths it is handed.
+          sdj search content the "$run/corpus" | jq -c '{hits: (.hits | length), pending_files}'
           pkill -x spacedrive-native || true
           sleep 3
           pkill -f "Spacedrive Native.app/Contents/MacOS/sd-daemon" || true

@@ -2,8 +2,9 @@
 #
 # Fetches the demo corpus (scripts/demo-corpus), runs a real sd-daemon over it
 # on a fresh data directory, lets every default job finish, and packs the data
-# directory and the corpus into demo-library.tar.zst on the rolling
-# `demo-library` prerelease. The release is edited in place and its assets
+# directory and the corpus into demo-library.tar.zst and demo-library.tar.gz
+# (for a stock Mac, whose tar has no zstd) on the rolling `demo-library`
+# prerelease. The release is edited in place and its assets
 # replaced, so watching the repository does not notify on every refresh.
 #
 # Only a person dispatching with create_release creates the release or its
@@ -18,7 +19,9 @@
 #
 # Binaries: the nightly build when it is the commit being snapshotted, else a
 # release build from source, because a schema change that has not reached the
-# nightly yet would otherwise be missing from the snapshot.
+# nightly yet would otherwise be missing from the snapshot. A pull request
+# builds from source too: its scripts can depend on a CLI change in the same
+# pull request, such as `sources relocate`, that no nightly has.
 name: Demo library
 
 on:
@@ -43,8 +46,8 @@ on:
       - core/src/infra/db/migration/**
       - crates/store/src/migrate.rs
       - .github/workflows/demo-library.yml
-  # A pull request runs the whole build and the unpack check on the nightly
-  # binaries and never publishes.
+  # A pull request runs the whole build and the unpack check on binaries built
+  # from its own source and never publishes.
   pull_request:
     paths:
       - scripts/demo-corpus/**
@@ -86,7 +89,7 @@ jobs:
         run: |
           set -euo pipefail
           mode=${INPUT:-auto}
-          [ "$EVENT" = pull_request ] && mode=nightly
+          [ "$EVENT" = pull_request ] && mode=source
           if [ "$mode" = auto ]; then
             gh release download nightly -R "$GITHUB_REPOSITORY" -p nightly.sha -O nightly.sha
             if [ "$(cat nightly.sha)" = "$GITHUB_SHA" ]; then mode=nightly; else mode=source; fi
@@ -201,7 +204,7 @@ jobs:
       - name: Unpack elsewhere and check
         run: |
           scripts/demo-corpus/check.sh \
-            "$RUNNER_TEMP/out/demo-library.tar.zst" "$RUNNER_TEMP/check" "$RUNNER_TEMP/out/bin" 2>&1 | tee "$RUNNER_TEMP/check.log"
+            "$RUNNER_TEMP/out/demo-library.tar.gz" "$RUNNER_TEMP/check" "$RUNNER_TEMP/out/bin" 2>&1 | tee "$RUNNER_TEMP/check.log"
 
       - name: Upload manifest and logs
         if: always()
@@ -211,6 +214,7 @@ jobs:
           path: |
             ${{ runner.temp }}/out/manifest.json
             ${{ runner.temp }}/out/demo-library.tar.zst.sha256
+            ${{ runner.temp }}/out/demo-library.tar.gz.sha256
             ${{ runner.temp }}/build.log
             ${{ runner.temp }}/check.log
           if-no-files-found: warn
@@ -224,6 +228,8 @@ jobs:
           path: |
             ${{ runner.temp }}/out/demo-library.tar.zst
             ${{ runner.temp }}/out/demo-library.tar.zst.sha256
+            ${{ runner.temp }}/out/demo-library.tar.gz
+            ${{ runner.temp }}/out/demo-library.tar.gz.sha256
             ${{ runner.temp }}/out/manifest.json
           compression-level: 0
           retention-days: 1
@@ -250,7 +256,7 @@ jobs:
       - name: Check the archive against its checksum
         run: |
           cd out
-          sha256sum -c demo-library.tar.zst.sha256
+          sha256sum -c demo-library.tar.zst.sha256 demo-library.tar.gz.sha256
 
       # The release is edited in place and never deleted, so watchers are not
       # notified. Only a person's dispatch creates it.
@@ -276,6 +282,7 @@ jobs:
             fi
             gh release create "$RELEASE_TAG" --target "${GITHUB_SHA}" --prerelease --title "$title" --notes-file notes.md
           fi
-          gh release upload "$RELEASE_TAG" --clobber out/demo-library.tar.zst out/demo-library.tar.zst.sha256 out/manifest.json
+          gh release upload "$RELEASE_TAG" --clobber out/demo-library.tar.zst out/demo-library.tar.zst.sha256 \
+            out/demo-library.tar.gz out/demo-library.tar.gz.sha256 out/manifest.json
           gh release view "$RELEASE_TAG" --json assets --jq '.assets[] | "\(.name) \(.size)"'
 

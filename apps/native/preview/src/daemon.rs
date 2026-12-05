@@ -51,6 +51,9 @@ pub fn find_binary(explicit: Option<PathBuf>) -> anyhow::Result<PathBuf> {
 
 pub struct Daemon {
 	child: Child,
+	binary: PathBuf,
+	/// The base data directory the daemon is given: the scratch directory.
+	base: PathBuf,
 	/// The instance this run's daemon is: a name of its own, so its port is
 	/// its own and renders on one machine can run side by side.
 	pub instance: String,
@@ -61,6 +64,69 @@ pub struct Daemon {
 	pub socket_addr: String,
 	/// The instance's own data directory, where the snapshot was copied.
 	pub data_dir: PathBuf,
+	relocation: Option<Relocation>,
+}
+
+/// Start `binary` as `instance` on the data directory `base`, appending its
+/// output to `log`.
+fn spawn(binary: &Path, base: &Path, instance: &str, log: &Path) -> anyhow::Result<Child> {
+	let out = fs::OpenOptions::new().append(true).open(log)?;
+	// No default sources: the daemon tracks only what the snapshot holds,
+	// and never the volume or home folder of the machine it runs on.
+	Command::new(binary)
+		.arg("--data-dir")
+		.arg(base)
+		.arg("--instance")
+		.arg(instance)
+		.arg("--no-default-sources")
+		.stdin(Stdio::null())
+		.stdout(out.try_clone()?)
+		.stderr(out)
+		.spawn()
+		.with_context(|| format!("start {}", binary.display()))
+}
+
+/// Mirrors `sd_core::ops::sources::relocate::RelocateSourceInput`.
+#[derive(serde::Serialize)]
+struct RelocateSourceInput {
+	source_id: String,
+	root: PathBuf,
+}
+
+impl wire::Op for RelocateSourceInput {
+	const METHOD: &'static str = "action:sources.relocate.input";
+}
+
+/// The first library, by name, holding a filesystem source, and that source.
+/// The scenes render under the same one.
+async fn first_source(
+	client: &CoreClient,
+) -> anyhow::Result<(wire::LibraryInfo, wire::SourceInfo)> {
+	let mut libraries: Vec<wire::LibraryInfo> = rpc::query(
+		client,
+		&wire::ListLibrariesInput {
+			include_stats: false,
+		},
+		None,
+	)
+	.await?;
+	libraries.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+	for library in libraries {
+		let mut sources: Vec<wire::SourceInfo> = rpc::query(
+			client,
+			&wire::ListSourcesInput {
+				data_type: Some("filesystem".to_string()),
+				include_hidden: false,
+			},
+			Some(library.id),
+		)
+		.await?;
+		sources.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
+		if let Some(source) = sources.into_iter().next() {
+			return Ok((library, source));
+		}
+	}
+	bail!("no library in the demo snapshot has a filesystem source")
 }
 
 impl Daemon {
@@ -85,34 +151,68 @@ impl Daemon {
 		copy_dir(&snapshot.data, &data_dir).with_context(|| {
 			format!("copy {} to {}", snapshot.data.display(), data_dir.display())
 		})?;
-		if let Some(repoint) = &snapshot.repoint {
-			repoint.run(&work, &instance)?;
-		}
 
 		let log = work.join("daemon.log");
-		let out = File::create(&log)?;
-		// No default sources: the daemon tracks only what the snapshot holds,
-		// and never the volume or home folder of the machine it runs on.
-		let child = Command::new(binary)
-			.arg("--data-dir")
-			.arg(&work)
-			.arg("--instance")
-			.arg(&instance)
-			.arg("--no-default-sources")
-			.stdin(Stdio::null())
-			.stdout(out.try_clone()?)
-			.stderr(out)
-			.spawn()
-			.with_context(|| format!("start {}", binary.display()))?;
+		File::create(&log)?;
+		let child = spawn(binary, &work, &instance, &log)?;
 
 		Ok(Daemon {
 			child,
+			binary: binary.to_path_buf(),
+			base: work,
 			instance,
 			work: Some(scratch),
 			log,
 			socket_addr: socket_addr.to_string(),
 			data_dir,
+			relocation: snapshot.relocation,
 		})
+	}
+
+	/// Point the demo library's source at the corpus on this machine, once
+	/// the daemon has opened it. A data directory needs nothing.
+	///
+	/// The source records the build machine's volume, so without this every
+	/// folder in the corpus lists with no source. A daemon older than the
+	/// `sources.relocate` op is stopped, re-pointed with the archive's
+	/// `repoint.py` when it ships one, and started again.
+	pub async fn relocate(&mut self, client: &CoreClient) -> anyhow::Result<()> {
+		let Some(relocation) = self.relocation.take() else {
+			return Ok(());
+		};
+		let (library, source) = first_source(client).await?;
+		let input = RelocateSourceInput {
+			source_id: source.id.to_string(),
+			root: relocation.corpus.clone(),
+		};
+		match rpc::action(client, &input, Some(library.id)).await {
+			Ok(_) => Ok(()),
+			Err(error) if error.to_string().contains("Unknown method") => {
+				let Some(script) = relocation.script else {
+					bail!("this daemon has no sources.relocate and the archive ships no repoint.py; use a newer sd-daemon");
+				};
+				eprintln!(
+					"sd-native-preview: the daemon predates sources.relocate; using repoint.py"
+				);
+				let _ = self.child.kill();
+				let _ = self.child.wait();
+				run_repoint(
+					&script,
+					&self.base,
+					&self.instance,
+					&volume_spelling(relocation.corpus),
+				)?;
+				self.child = spawn(&self.binary, &self.base, &self.instance, &self.log)?;
+				self.wait_ready(client).await
+			}
+			Err(error) => Err(error).with_context(|| {
+				format!(
+					"relocate source {} to {}",
+					source.name,
+					relocation.corpus.display()
+				)
+			}),
+		}
 	}
 
 	/// Wait until the daemon answers and has opened the snapshot's libraries.
@@ -199,21 +299,22 @@ impl Drop for Daemon {
 struct Snapshot {
 	/// The daemon data directory to copy: the one holding `libraries/`.
 	data: PathBuf,
-	repoint: Option<Repoint>,
+	relocation: Option<Relocation>,
 }
 
-/// The published demo library's re-point step. Its source records the build
-/// machine's volume, so before a daemon opens a copy, `repoint.py` points the
-/// source at the corpus folder on this machine.
-struct Repoint {
-	script: PathBuf,
+/// Where the published demo library's source has to point on this machine.
+/// Its source records the build machine's volume.
+struct Relocation {
 	corpus: PathBuf,
+	/// The archive's own re-point script, for a daemon that predates
+	/// `sources.relocate`.
+	script: Option<PathBuf>,
 }
 
 impl Snapshot {
 	/// The published demo library is unpacked as `demo-library/` with
-	/// `data/instances/demo`, `corpus/` and `repoint.py`. Anything else must be
-	/// a daemon data directory.
+	/// `data/instances/demo` and `corpus/`. Anything else must be a daemon
+	/// data directory.
 	fn find(library: &Path) -> anyhow::Result<Self> {
 		let demo = library
 			.join("data")
@@ -221,23 +322,23 @@ impl Snapshot {
 			.join(SNAPSHOT_INSTANCE);
 		let script = library.join("repoint.py");
 		let corpus = library.join("corpus");
-		if demo.join("libraries").is_dir() && script.is_file() && corpus.is_dir() {
+		if demo.join("libraries").is_dir() && corpus.is_dir() {
 			// The daemon reads the corpus in place, so it must not be able to
 			// write to it.
 			make_read_only(&corpus)
 				.with_context(|| format!("make {} read-only", corpus.display()))?;
 			return Ok(Snapshot {
 				data: demo,
-				repoint: Some(Repoint {
-					script,
-					corpus: volume_spelling(fs::canonicalize(&corpus)?),
+				relocation: Some(Relocation {
+					corpus: fs::canonicalize(&corpus)?,
+					script: script.is_file().then_some(script),
 				}),
 			});
 		}
 		if library.join("libraries").is_dir() {
 			return Ok(Snapshot {
 				data: library.to_path_buf(),
-				repoint: None,
+				relocation: None,
 			});
 		}
 		bail!(
@@ -247,31 +348,29 @@ impl Snapshot {
 	}
 }
 
-impl Repoint {
-	/// Point the copy of `instance` under `base` at the corpus. The corpus
-	/// itself is read in place and never written.
-	fn run(&self, base: &Path, instance: &str) -> anyhow::Result<()> {
-		// -I keeps the script's own folder off the import path: the archive is
-		// downloaded data, so a module planted beside the script never loads.
-		let output = Command::new("python3")
-			.arg("-I")
-			.arg(&self.script)
-			.arg("--data-dir")
-			.arg(base)
-			.arg("--instance")
-			.arg(instance)
-			.arg("--corpus")
-			.arg(&self.corpus)
-			.output()
-			.context("run python3 repoint.py")?;
-		// Stdout is reserved for PNG paths.
-		eprint!("{}", String::from_utf8_lossy(&output.stdout));
-		eprint!("{}", String::from_utf8_lossy(&output.stderr));
-		if !output.status.success() {
-			bail!("repoint.py failed ({})", output.status);
-		}
-		Ok(())
+/// Point the copy of `instance` under `base` at `corpus` with the archive's
+/// script. The corpus itself is read in place and never written.
+fn run_repoint(script: &Path, base: &Path, instance: &str, corpus: &Path) -> anyhow::Result<()> {
+	// -I keeps the script's own folder off the import path: the archive is
+	// downloaded data, so a module planted beside the script never loads.
+	let output = Command::new("python3")
+		.arg("-I")
+		.arg(script)
+		.arg("--data-dir")
+		.arg(base)
+		.arg("--instance")
+		.arg(instance)
+		.arg("--corpus")
+		.arg(corpus)
+		.output()
+		.context("run python3 repoint.py")?;
+	// Stdout is reserved for PNG paths.
+	eprint!("{}", String::from_utf8_lossy(&output.stdout));
+	eprint!("{}", String::from_utf8_lossy(&output.stderr));
+	if !output.status.success() {
+		bail!("repoint.py failed ({})", output.status);
 	}
+	Ok(())
 }
 
 /// An instance name for this run whose port is free, and that port.

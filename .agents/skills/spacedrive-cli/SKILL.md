@@ -120,6 +120,14 @@ sources come back watched and hashing resumes.
   existing source and walks for what was skipped; `false` narrows future
   captures and removes nothing.
 - Source ids for `update`, `verify` and `freeze` come from `sources list`.
+- `sources relocate <id or name> <folder>` points a source at the folder its
+  files are in now, after the folder or a copied library moved. It keeps the
+  source's id, catalog, settings and thumbnails and walks nothing. If the
+  files changed while they moved, `sources track <folder>` walks it again
+  under the same id.
+- On macOS the daemon spells paths on the data volume the long way,
+  `/System/Volumes/Data/Users/...`. Passing `/Users/...` to any command reaches
+  the same source.
 - `index start <path>` walks a path into the volume index without registering
   a source. Its `--persistent` and `--include-hidden` flags are parsed and
   ignored. Use `sources track` for anything that should last.

@@ -76,7 +76,7 @@ demo_library() {
 	local sha
 	sha="$(curl -fsSL "$base/demo-library.tar.zst.sha256" | cut -d' ' -f1)"
 	local dir="$cache/demo-library-$sha"
-	if [ ! -f "$dir/demo-library/repoint.py" ]; then
+	if [ ! -f "$dir/demo-library/manifest.json" ]; then
 		echo "downloading the demo library ($sha)" >&2
 		# Unpacked in a private directory and moved in only once it checks
 		# out, so a failed, interrupted or concurrent download never shows
@@ -91,7 +91,7 @@ demo_library() {
 		chmod 755 "$part"
 		# The rename never replaces an entry. When it fails, another run
 		# published first, and its copy is the one to use.
-		if ! mv -T "$part" "$dir" 2>/dev/null && [ ! -f "$dir/demo-library/repoint.py" ]; then
+		if ! mv -T "$part" "$dir" 2>/dev/null && [ ! -f "$dir/demo-library/manifest.json" ]; then
 			echo "$dir exists but holds no demo library; remove it and retry" >&2
 			exit 1
 		fi

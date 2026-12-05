@@ -147,10 +147,14 @@ impl LibraryAction for TranscribeAction {
 /// `path` relative to the source root in the store's spelling, or None when
 /// it resolves outside the source.
 async fn relative_under(root: &std::path::Path, path: &std::path::Path) -> Option<String> {
-	let canonical_root = tokio::fs::canonicalize(root)
-		.await
-		.unwrap_or_else(|_| root.to_path_buf());
-	let canonical = tokio::fs::canonicalize(path).await.ok()?;
+	use crate::volume::spelling::index_spelling_owned;
+
+	let canonical_root = index_spelling_owned(
+		tokio::fs::canonicalize(root)
+			.await
+			.unwrap_or_else(|_| root.to_path_buf()),
+	);
+	let canonical = index_spelling_owned(tokio::fs::canonicalize(path).await.ok()?);
 	let relative = canonical.strip_prefix(&canonical_root).ok()?;
 	Some(
 		relative

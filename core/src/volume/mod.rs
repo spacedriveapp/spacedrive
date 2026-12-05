@@ -12,6 +12,7 @@ pub mod fs;
 pub mod manager;
 pub mod platform;
 pub mod speed;
+pub mod spelling;
 pub mod types;
 pub mod utils;
 

@@ -392,10 +392,12 @@ fn render(args: RenderArgs) -> anyhow::Result<()> {
 	}
 }
 
-/// Wait until the daemon has opened the snapshot's library.
+/// Wait until the daemon has opened the snapshot's library, and point its
+/// source at this machine's copy of the corpus.
 async fn prepare(daemon: &mut daemon::Daemon) -> anyhow::Result<DaemonEnv> {
 	let client = CoreClient::new(daemon.socket_addr.clone(), &daemon.data_dir);
 	daemon.wait_ready(&client).await?;
+	daemon.relocate(&client).await?;
 	Ok(DaemonEnv {
 		socket_addr: daemon.socket_addr.clone(),
 		data_dir: daemon.data_dir.clone(),

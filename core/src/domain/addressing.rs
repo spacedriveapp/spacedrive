@@ -102,10 +102,21 @@ impl<'de> Deserialize<'de> for SdPath {
 		let helper = SdPathHelper::deserialize(deserializer)?;
 
 		match helper {
-			SdPathHelper::Physical { Physical: physical } => Ok(SdPath::Physical {
-				device_slug: physical.device_slug,
-				path: PathBuf::from(physical.path),
-			}),
+			SdPathHelper::Physical { Physical: physical } => {
+				// A path for this device takes the index's spelling as it
+				// arrives, so `/Users/me` and its data volume spelling reach
+				// the same source on macOS. Another device spells its own.
+				let path = PathBuf::from(physical.path);
+				let path = if Self::is_current_device(&physical.device_slug) {
+					crate::volume::spelling::index_spelling_owned(path)
+				} else {
+					path
+				};
+				Ok(SdPath::Physical {
+					device_slug: physical.device_slug,
+					path,
+				})
+			}
 			SdPathHelper::Cloud { Cloud: cloud } => {
 				let service = crate::volume::backend::CloudServiceType::from_scheme(&cloud.service)
 					.ok_or_else(|| {
