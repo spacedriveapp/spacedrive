@@ -168,9 +168,11 @@ pub(super) fn passes_store_filters(
 
 #[cfg(test)]
 mod tests {
-	use super::*;
-	use sd_store::file::{FileKind, FileWrite, Ledger, Observation};
 	use std::path::PathBuf;
+
+	use sd_store::file::{FileKind, FileWrite, Ledger, Observation};
+
+	use super::*;
 
 	fn observe(path: &str, kind: FileKind) -> Observation {
 		Observation {
