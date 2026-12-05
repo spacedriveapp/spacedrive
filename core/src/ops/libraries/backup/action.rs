@@ -332,9 +332,7 @@ impl LibraryBackupAction {
 				.device_manager
 				.device_id()
 				.map_err(|e| e.to_string())?,
-			build_sha: option_env!("VERGEN_GIT_SHA")
-				.unwrap_or("unknown")
-				.to_string(),
+			build_sha: crate::build_info::get().git_sha.to_string(),
 			core_version: env!("CARGO_PKG_VERSION").to_string(),
 			library: LibraryEntry {
 				id: library_id,

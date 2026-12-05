@@ -15,6 +15,7 @@ ai = ["sd-core/ai"]
 # Spacedrive core
 sd-sidecar-path = { path = "../../crates/sidecar-path" }
 sd-pvcache = { path = "../../crates/pvcache" }
+sd-build-stamp = { path = "../../crates/build-stamp" }
 sd-core = { path = "../../core" }
 sd-extension-ui = { path = "../../crates/extension-ui" }
 image = { workspace = true }
@@ -67,3 +68,4 @@ base64 = { workspace = true }
 [[bin]]
 name = "sd-server"
 path = "src/main.rs"
+
