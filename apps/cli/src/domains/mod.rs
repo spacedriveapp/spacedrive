@@ -3,6 +3,7 @@ pub mod client;
 pub mod cloud;
 pub mod config;
 pub mod daemon;
+pub mod decisions;
 pub mod devices;
 pub mod events;
 pub mod file;

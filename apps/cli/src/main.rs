@@ -38,6 +38,7 @@ use crate::domains::{
 	client::{self, ClientCmd},
 	cloud, config as config_cmd,
 	daemon::{self, DaemonCmd},
+	decisions::{self, DecisionsCmd},
 	devices::{self, DevicesCmd},
 	events::{self, EventsCmd},
 	file::{self, FileCmd},
@@ -277,6 +278,9 @@ enum Commands {
 	/// Thumbnail generation and regeneration
 	#[command(subcommand)]
 	Thumbs(ThumbsCmd),
+	/// Ask a local decision model typed questions about files
+	#[command(subcommand)]
+	Decisions(DecisionsCmd),
 	/// Footage clips, shots and transcripts, and rough-cut export
 	#[cfg(feature = "footage-clips")]
 	#[command(subcommand)]
@@ -889,6 +893,7 @@ async fn run_client_command(
 		Commands::Nfs(cmd) => nfs::run(&ctx, cmd).await?,
 		Commands::Index(cmd) => index::run(&ctx, cmd).await?,
 		Commands::Thumbs(cmd) => thumbs::run(&ctx, cmd).await?,
+		Commands::Decisions(cmd) => decisions::run(&ctx, cmd).await?,
 		#[cfg(feature = "footage-clips")]
 		Commands::Media(cmd) => domains::media::run(&ctx, cmd).await?,
 		Commands::Sources(cmd) => source::run(&ctx, cmd).await?,

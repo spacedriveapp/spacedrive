@@ -894,6 +894,7 @@ impl ContentTextIndex {
 			query = match bind {
 				Bind::Text(text) => query.bind(text),
 				Bind::Int(value) => query.bind(value),
+				Bind::Uuid(uuid) => query.bind(uuid),
 			};
 		}
 		let rows = query
@@ -1054,6 +1055,62 @@ impl ContentTextIndex {
 		self.delete_transcripts(&sql, under).await
 	}
 
+	/// The first `max_chars` characters of the text extracted from a file
+	/// with the given size, mtime and lowercase extension, or whether a pass under `pass` is yet
+	/// to read it.
+	///
+	/// A row stamped with other bytes, or read by another extension's
+	/// extractor, counts as no row, so a caller never
+	/// mistakes the old file's text for the new one's while the text pass
+	/// catches up. One statement answers both, so text the pass commits in
+	/// between cannot read as a file it never reads.
+	pub async fn text_of(
+		&self,
+		record_uuid: Uuid,
+		size: Option<i64>,
+		mtime: Option<i64>,
+		extension: &str,
+		max_chars: usize,
+		pass: Option<&TextFilter>,
+	) -> Result<TextExcerpt> {
+		let mut binds = vec![Bind::Int(max_chars.min(i64::MAX as usize) as i64)];
+		let pending = match pass.filter(|filter| !filter.is_empty()) {
+			Some(filter) => {
+				let clause = pending_clause(filter, &mut binds);
+				binds.push(Bind::Uuid(record_uuid));
+				format!("EXISTS (SELECT 1 {clause} AND r.uuid = ?)")
+			}
+			None => "0".to_string(),
+		};
+		let sql = format!(
+			"SELECT d.size, d.mtime, d.skipped, substr(t.body, 1, ?), d.id IS NOT NULL, {pending}, \
+			 d.extension \
+			 FROM (SELECT 1) LEFT JOIN text_doc d ON d.record_uuid = ? \
+			 LEFT JOIN text_fts t ON t.rowid = d.id"
+		);
+		let row = bind_all(sqlx::query(&sql), binds)
+			.bind(record_uuid)
+			.fetch_one(&self.pool)
+			.await?;
+		let current = row.get::<bool, _>(4)
+			&& row.get::<Option<i64>, _>(0) == size
+			&& row.get::<Option<i64>, _>(1) == mtime
+			&& row.get::<Option<String>, _>(6).as_deref() == Some(extension);
+		if !current {
+			return Ok(if row.get::<bool, _>(5) {
+				TextExcerpt::Pending
+			} else {
+				TextExcerpt::NotRead
+			});
+		}
+		let skipped: Option<String> = row.get(2);
+		let body: Option<String> = row.get(3);
+		Ok(match body {
+			Some(body) if skipped.is_none() && !body.trim().is_empty() => TextExcerpt::Text(body),
+			_ => TextExcerpt::NoText,
+		})
+	}
+
 	/// Remove transcripts whose record is gone.
 	pub async fn prune_transcripts(&self) -> Result<u64> {
 		self.delete_transcripts(
@@ -1161,10 +1218,25 @@ impl ContentTextIndex {
 	}
 }
 
+/// What the text pass holds for a file's current bytes.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TextExcerpt {
+	/// The start of the extracted text.
+	Text(String),
+	/// The pass read these bytes and found no text to index.
+	NoText,
+	/// The pass is yet to read these bytes.
+	Pending,
+	/// The pass has not read these bytes and never will, such as a file
+	/// outside the deep scope.
+	NotRead,
+}
+
 /// A value bound into a query assembled from optional parts.
 enum Bind {
 	Text(String),
 	Int(i64),
+	Uuid(Uuid),
 }
 
 async fn delete_description(
@@ -1252,6 +1324,7 @@ fn bind_all<'q>(
 		query = match bind {
 			Bind::Text(text) => query.bind(text),
 			Bind::Int(value) => query.bind(value),
+			Bind::Uuid(uuid) => query.bind(uuid),
 		};
 	}
 	query

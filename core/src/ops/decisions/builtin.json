@@ -1,0 +1,95 @@
+[
+	{
+		"id": "document_type",
+		"version": 1,
+		"title": "Document type",
+		"subject": "file",
+		"reads": "text",
+		"extensions": ["pdf", "txt", "md", "markdown", "docx", "rtf", "html", "htm", "eml"],
+		"questions": {
+			"doc_type": {
+				"type": "choice",
+				"instructions": "What kind of document is this file?",
+				"criteria": {
+					"receipt": "Proof of a completed purchase: items, total paid, payment method",
+					"invoice": "A bill asking for payment: invoice number, amount due, due date",
+					"tax": "A tax return, tax form, wage statement or tax assessment",
+					"id": "An identity document: passport, ID card, driver's license",
+					"manual": "Instructions or a guide: user manual, how-to, tutorial, handbook",
+					"letter": "Correspondence addressed to someone, with a greeting or sign-off",
+					"other": "Anything else: reports, papers, notes, books, slides, maps, programs"
+				}
+			}
+		}
+	},
+	{
+		"id": "photo_triage",
+		"version": 1,
+		"title": "Photo triage",
+		"subject": "file",
+		"reads": "image",
+		"extensions": ["jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp", "tif", "tiff"],
+		"questions": {
+			"kind": {
+				"type": "choice",
+				"instructions": "What is this image mainly?",
+				"criteria": {
+					"screenshot": "A capture of a computer or phone screen",
+					"document_photo": "A photo or scan of a paper document, receipt, form or page of text",
+					"people": "People are the main subject",
+					"scenery": "A landscape, cityscape, building or place",
+					"closeup": "An animal, plant, food or object is the main subject",
+					"graphic": "A logo, icon, diagram, chart, map or drawing, not a camera photo"
+				}
+			},
+			"low_quality": {
+				"type": "noul",
+				"instructions": "Is the image blurry, badly exposed, accidental or otherwise low quality?"
+			},
+			"keep": {
+				"type": "score",
+				"instructions": "How worth keeping is this image?",
+				"criteria": [
+					"Junk: accidental, blurry or useless",
+					"Ordinary: fine but unremarkable",
+					"Keeper: a good photo or a useful image"
+				]
+			}
+		}
+	},
+	{
+		"id": "image_tags",
+		"version": 1,
+		"title": "Image tags",
+		"subject": "file",
+		"reads": "image",
+		"extensions": ["jpg", "jpeg", "png", "webp", "heic", "heif", "gif", "bmp", "tif", "tiff"],
+		"questions": {
+			"nature": { "type": "noul", "instructions": "Does it show landscape, sky, water or plants?" },
+			"animals": { "type": "noul", "instructions": "Does it show an animal?" },
+			"food": { "type": "noul", "instructions": "Does it show food?" },
+			"buildings": { "type": "noul", "instructions": "Does it show buildings or architecture?" },
+			"vehicles": { "type": "noul", "instructions": "Does it show a car, train, boat or plane?" },
+			"people": { "type": "noul", "instructions": "Are people a visible part of it?" },
+			"art": { "type": "noul", "instructions": "Is it artwork or a museum object?" },
+			"maps": { "type": "noul", "instructions": "Is it a map?" },
+			"logos": { "type": "noul", "instructions": "Is it a logo or icon?" },
+			"diagrams": { "type": "noul", "instructions": "Is it a diagram or chart?" },
+			"software": { "type": "noul", "instructions": "Is it about software or computers?" }
+		}
+	},
+	{
+		"id": "duplicate_keeper",
+		"version": 1,
+		"title": "Duplicate keeper",
+		"subject": "duplicate_group",
+		"reads": "metadata",
+		"extensions": [],
+		"questions": {
+			"keeper": {
+				"type": "choice",
+				"instructions": "These files have identical bytes. Which copy should stay as the main copy? Prefer an organized folder and the original name over downloads, desktop clutter, misfiled folders and names with copy markers."
+			}
+		}
+	}
+]

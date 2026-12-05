@@ -88,6 +88,35 @@ pub struct LibrarySettings {
 pub struct AiSettings {
 	#[serde(default)]
 	pub cloud_caption: CloudCaptionSettings,
+	#[serde(default)]
+	pub decisions: DecisionSettings,
+}
+
+/// Which decision model answers `decisions.run`.
+///
+/// Decisions only run against a model on this device: the endpoint must be a
+/// loopback address. Nothing runs until a person asks for a schema over a
+/// path, whatever is set here.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+pub struct DecisionSettings {
+	#[serde(default)]
+	pub backend: DecisionBackendKind,
+	/// Base URL of the local runtime. `http://127.0.0.1:11434` when absent.
+	#[serde(default)]
+	pub endpoint: Option<String>,
+	/// The decision model to load. `clef-flash` when absent.
+	#[serde(default)]
+	pub model: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, Type)]
+#[serde(rename_all = "snake_case")]
+pub enum DecisionBackendKind {
+	/// Ollama's `/v1/systemone` endpoint on this device.
+	#[default]
+	Ollama,
+	/// Refuse every run.
+	Off,
 }
 
 /// Bring-your-own-key image captioning through a cloud service.

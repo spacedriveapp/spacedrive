@@ -3,6 +3,7 @@
 //!
 //! A Virtual Distributed File System (VDFS) implementation in Rust.
 
+pub mod build_info;
 pub mod common;
 pub mod config;
 pub mod context;

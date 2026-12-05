@@ -1614,20 +1614,6 @@ dependencies = [
 
 [[package]]
 name = "cargo_metadata"
-version = "0.18.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2d886547e41f740c616ae73108f6eb70afe6d940c7bc697cb30f13daec073037"
-dependencies = [
- "camino",
- "cargo-platform",
- "semver",
- "serde",
- "serde_json",
- "thiserror 1.0.69",
-]
-
-[[package]]
-name = "cargo_metadata"
 version = "0.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "dd5eb614ed4c27c5d706420e4320fbe3216ab31fa1c33cd8246ac36dae4479ba"
@@ -12362,6 +12348,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "sd-build-stamp"
+version = "0.1.0"
+dependencies = [
+ "chrono",
+ "vergen",
+]
+
+[[package]]
 name = "sd-cli"
 version = "2.0.0-beta.1"
 dependencies = [
@@ -12502,6 +12496,7 @@ dependencies = [
  "sd-backup-cloud",
  "sd-backup-format",
  "sd-bake",
+ "sd-build-stamp",
  "sd-client",
  "sd-core-types",
  "sd-extension-ui",
@@ -12546,7 +12541,6 @@ dependencies = [
  "trash",
  "url",
  "uuid",
- "vergen",
  "wasmer",
  "wasmer-middlewares",
  "webp",
@@ -12713,6 +12707,7 @@ dependencies = [
  "libc",
  "once_cell",
  "openssl-sys",
+ "sd-build-stamp",
  "sd-core",
  "serde",
  "serde_json",
@@ -12836,6 +12831,7 @@ dependencies = [
  "mime_guess",
  "reqwest 0.12.23",
  "rust-embed",
+ "sd-build-stamp",
  "sd-core",
  "sd-extension-ui",
  "sd-pvcache",
@@ -15220,7 +15216,7 @@ checksum = "f6b8bbe426abdbf52d050e52ed693130dbd68375b9ad82a3fb17efb4c8d85673"
 dependencies = [
  "anyhow",
  "brotli",
- "cargo_metadata 0.19.2",
+ "cargo_metadata",
  "ctor 0.2.9",
  "dunce",
  "glob",
@@ -16553,9 +16549,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "2990d9ea5967266ea0ccf413a4aa5c42a93dbcfda9cb49a97de6931726b12566"
 dependencies = [
  "anyhow",
- "cargo_metadata 0.18.1",
  "cfg-if",
- "regex",
  "rustversion",
  "time",
 ]

@@ -304,7 +304,7 @@ owo-colors     = "4.1"
 ratatui        = "0.29"
 serde_json     = "1.0"
 supports-color = "3.0"
-vergen         = { version = "8", features = ["cargo", "git", "gitcl"] }
+sd-build-stamp = { path = "../crates/build-stamp" }
 
 # Platform specific
 [target.'cfg(unix)'.dependencies]
