@@ -214,12 +214,9 @@ jobs:
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
         uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Restore only: this lane's cache was 1.2 GB and pushed the repo past its 10 GB budget, evicting the macOS client caches.
+          save-if: "false"
           shared-key: check-macos
-          # A red run still saves its build so the fix's run starts warm;
-          # delete the key after a cancelled run (it saves a near-empty cache
-          # that rust-cache never overwrites).
-          cache-on-failure: "true"
 
       - name: Check sd-cli and sd-daemon
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
@@ -315,9 +312,9 @@ jobs:
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
         uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Restore only: this lane's cache was 0.8 GB and pushed the repo past its 10 GB budget, evicting the macOS client caches.
+          save-if: "false"
           shared-key: backup-format-macos
-          cache-on-failure: "true"
 
       - name: Test the backup format crate
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'

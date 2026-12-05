@@ -286,7 +286,8 @@ jobs:
           # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash. cache-cleanup.yml drops superseded generations.
           shared-key: client-ci-${{ github.job }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
-          save-if: ${{ env.SAVE_CACHE == 'true' }}
+          # Restore only: the Linux compile check took 1m15s warm, and its 1 GB cache competed with the macOS lanes for the 10 GB budget.
+          save-if: "false"
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
@@ -312,13 +313,6 @@ jobs:
       # is where it is linted.
       - name: Check the native crates
         run: cargo clippy -p sd-native -p sd-native-theme -p sd-native-ui -p sd-native-services -p sd-native-platform -p sd-native-preview --all-targets --locked -- -D warnings
-
-      - name: Save build cache
-        if: ${{ always() && env.SAVE_CACHE == 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.sccache
-          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
 
   # Kept apart from the job above so a failed file lookup here can only skip
   # previews, never the checks every client PR needs.
