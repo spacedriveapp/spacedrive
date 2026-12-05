@@ -156,10 +156,10 @@ jobs:
         uses: ./.github/actions/setup-system
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          # Only main saves the cache; pull requests restore it. Nothing else
-          # saves this key (cache-factory is disabled), so without this every
-          # run starts cold.
-          save-cache: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
+          # Restore only. This 2 GB cache was the largest single entry against
+          # the repo's 10 GB budget, and keeping it evicted the macOS client
+          # caches; clippy only checks, so a cold run is the cheaper loss.
+          save-cache: 'false'
 
       - name: Run Clippy
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
