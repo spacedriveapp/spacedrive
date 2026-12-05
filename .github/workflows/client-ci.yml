@@ -314,13 +314,6 @@ jobs:
       - name: Check the native crates
         run: cargo clippy -p sd-native -p sd-native-theme -p sd-native-ui -p sd-native-services -p sd-native-platform -p sd-native-preview --all-targets --locked -- -D warnings
 
-      - name: Save build cache
-        if: ${{ always() && env.SAVE_CACHE == 'true' }}
-        uses: actions/cache/save@v4
-        with:
-          path: ~/.sccache
-          key: client-ci-${{ runner.os }}-${{ github.job }}-${{ github.run_id }}-${{ github.run_attempt }}
-
   # Kept apart from the job above so a failed file lookup here can only skip
   # previews, never the checks every client PR needs.
   previews-changes:

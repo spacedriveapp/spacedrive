@@ -380,10 +380,6 @@ jobs:
           # Restore only: this lane's cache was 2.1 GB and pushed the repo past its 10 GB budget, evicting the macOS client caches.
           save-if: "false"
           shared-key: core-tests-windows
-          # A red run still saves its build so the fix's run starts warm;
-          # delete the key after a cancelled run (it saves a near-empty cache
-          # that rust-cache never overwrites).
-          cache-on-failure: "true"
 
       - name: Build sd-cli and sd-daemon
         run: cargo build --locked -p sd-cli -p sd-core --bin sd-cli --bin sd-daemon
