@@ -53,7 +53,7 @@ jobs:
           GH_REPO: ${{ github.repository }}
         run: |
           gh cache list --ref refs/heads/main --limit 500 --json id,key \
-            --jq '.[] | select(.key | test("^(demo-library-|client-ci-Linux-build-linux-|v0-rust-(stable-cache-v6-|generated-types|contain-macos|check-macos|backup-format-macos|client-ci-build-linux|core-tests-windows|core-tests-(unit|integration|acceptance|backup-s3|zfs|macos-nfs))-)")) | .id' \
+            --jq '.[] | select(.key | test("^(demo-library-|client-ci-Linux-build-linux-|v0-rust-(stable-cache-v6|generated-types|contain-macos|check-macos|backup-format-macos|client-ci-build-linux|core-tests-windows|core-tests-(unit|integration|acceptance|backup-s3|zfs|macos-nfs))-)")) | .id' \
             | while read -r id; do
                 gh cache delete "$id"
               done
