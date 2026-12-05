@@ -52,7 +52,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: device-list-sim
+          shared-key: core-linux
           cache-on-failure: "true"
 
       - name: Test the simulator
@@ -81,7 +81,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: device-list-sim
+          shared-key: core-linux
           cache-on-failure: "true"
 
       - name: Run the 50k campaign under rev 14

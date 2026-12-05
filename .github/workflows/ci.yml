@@ -208,14 +208,15 @@ jobs:
         with:
           restore-cache: "false"
 
-      # Own key: the nightly's macOS cache holds release artifacts a debug
-      # check cannot reuse, and sharing a key would only evict it.
+      # One key for the macOS core lanes, shared with core_tests.yml: they
+      # build the same debug dependencies, and a key per lane stored them
+      # once per lane against a 10 GB budget.
       - name: Cache Rust dependencies
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: check-macos
+          shared-key: core-macos
           # A red run still saves its build so the fix's run starts warm;
           # delete the key after a cancelled run (it saves a near-empty cache
           # that rust-cache never overwrites).
@@ -269,7 +270,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: contain-macos
+          shared-key: core-macos
           cache-on-failure: "true"
 
       - name: Test path containment
@@ -314,7 +315,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: backup-format-macos
+          shared-key: core-macos
           cache-on-failure: "true"
 
       - name: Test the backup format crate
@@ -439,14 +440,14 @@ jobs:
         with:
           restore-cache: "false"
 
-      # Own key: this job builds a debug sd-core binary, which no other ci.yml
-      # job produces, so sharing a key with clippy would only evict its cache.
+      # Shares the Linux core key with core_tests.yml: both build debug sd-core
+      # dependencies, and a second key stored them twice.
       - name: Cache Rust dependencies
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: generated-types
+          shared-key: core-linux
 
       # The runner's preinstalled libunwind blocks libgstreamer1.0-dev, which
       # setup.sh installs.

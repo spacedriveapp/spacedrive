@@ -92,9 +92,9 @@ jobs:
         uses: ./.github/actions/setup-rust
         with:
           target: ${{ matrix.settings.target }}
-          # Save the cargo cache so a warm build does not pay the cold
-          # dependency compile on every push.
-          save-cache: 'true'
+          # Release dependency builds are 1.4 GB each and the nightly runs once a
+          # day, so it restores what main saved and never saves its own.
+          save-cache: 'false'
 
       # Same workaround as setup-system: the runner's preinstalled libunwind
       # blocks libgstreamer1.0-dev, which setup.sh installs.

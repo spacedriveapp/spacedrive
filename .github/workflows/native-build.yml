@@ -81,12 +81,12 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: native-build-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          shared-key: native-build
           add-rust-environment-hash-key: "false"
           cache-on-failure: true
-          # A labelled pull request saves too, so its next push reuses the
-          # dependency build; cache-cleanup.yml drops it when the PR closes.
-          save-if: "true"
+          # Only main saves: a labelled pull request restores main's cache, and
+          # a save per pull request filled the repo's 10 GB budget.
+          save-if: ${{ github.event_name == 'push' }}
 
       # rust-cache drops workspace crates from target/, so they rebuild every
       # run. sccache on local disk, saved as one actions/cache entry, covers
@@ -99,7 +99,7 @@ jobs:
       - name: Use sccache on local disk
         run: |
           echo "SCCACHE_DIR=$HOME/.sccache" >> "$GITHUB_ENV"
-          echo "SCCACHE_CACHE_SIZE=6G" >> "$GITHUB_ENV"
+          echo "SCCACHE_CACHE_SIZE=2G" >> "$GITHUB_ENV"
           echo "RUSTC_WRAPPER=sccache" >> "$GITHUB_ENV"
 
       - name: Restore build cache
@@ -129,7 +129,7 @@ jobs:
       # publishing still keeps it. cache-cleanup.yml drops a PR's entries
       # when it closes.
       - name: Save build cache
-        if: ${{ always() }}
+        if: ${{ always() && github.event_name == 'push' }}
         uses: actions/cache/save@v4
         with:
           path: ~/.sccache

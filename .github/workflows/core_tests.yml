@@ -79,13 +79,14 @@ jobs:
         with:
           restore-cache: "false"
 
-      # Each suite keeps its own key: the jobs build different test targets
-      # and would otherwise overwrite each other.
+      # One key for every Linux core lane: they build the same dependency set,
+      # and a key per suite stored it once per suite against a 10 GB budget.
+      # The first lane to finish on main saves it, the rest restore it.
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: core-tests-${{ matrix.suite.name }}
+          shared-key: core-linux
 
       # The runner's preinstalled libunwind blocks libgstreamer1.0-dev, which
       # setup.sh installs.
@@ -172,7 +173,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: core-tests-backup-s3
+          shared-key: core-linux
 
       - name: Install system dependencies
         run: ./scripts/setup.sh
@@ -228,7 +229,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: core-tests-zfs
+          shared-key: core-linux
 
       # The hosted runner's preinstalled libunwind blocks the gstreamer dev
       # package setup.sh installs, as nightly.yml works around too.
@@ -324,7 +325,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: core-tests-macos-nfs
+          shared-key: core-macos
           cache-on-failure: "true"
 
       - name: Run the NFS mount suite

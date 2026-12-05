@@ -39,7 +39,7 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: core-tests-backup-s3
+          shared-key: core-linux
 
       - name: Install system dependencies
         run: ./scripts/setup.sh
