@@ -86,8 +86,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: core-linux
-          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
+          shared-key: core-linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          # The environment hash varies with each workflow's CARGO_* variables and would split the shared key, and it also drops rust-cache's lockfile hash, so the lockfile and toolchain hash is in the shared-key instead.
           add-rust-environment-hash-key: "false"
 
       # The runner's preinstalled libunwind blocks libgstreamer1.0-dev, which
@@ -175,8 +175,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: core-linux
-          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
+          shared-key: core-linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          # The environment hash varies with each workflow's CARGO_* variables and would split the shared key, and it also drops rust-cache's lockfile hash, so the lockfile and toolchain hash is in the shared-key instead.
           add-rust-environment-hash-key: "false"
 
       - name: Install system dependencies
@@ -233,8 +233,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: core-linux
-          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
+          shared-key: core-linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          # The environment hash varies with each workflow's CARGO_* variables and would split the shared key, and it also drops rust-cache's lockfile hash, so the lockfile and toolchain hash is in the shared-key instead.
           add-rust-environment-hash-key: "false"
 
       # The hosted runner's preinstalled libunwind blocks the gstreamer dev
@@ -331,8 +331,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: core-macos
-          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
+          shared-key: core-macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          # The environment hash varies with each workflow's CARGO_* variables and would split the shared key, and it also drops rust-cache's lockfile hash, so the lockfile and toolchain hash is in the shared-key instead.
           add-rust-environment-hash-key: "false"
           cache-on-failure: "true"
 

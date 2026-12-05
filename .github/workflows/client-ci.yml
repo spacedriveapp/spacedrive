@@ -149,8 +149,8 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain. rust-cache already adds the Cargo.lock hash, so a lockfile change restores the previous entry as a fallback and cache-cleanup.yml drops the stale one.
-          shared-key: client-ci-${{ github.job }}
+          # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash. cache-cleanup.yml drops superseded generations.
+          shared-key: client-ci-${{ github.job }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           save-if: ${{ env.SAVE_CACHE == 'true' }}
 
@@ -283,8 +283,8 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain. rust-cache already adds the Cargo.lock hash, so a lockfile change restores the previous entry as a fallback and cache-cleanup.yml drops the stale one.
-          shared-key: client-ci-${{ github.job }}
+          # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash. cache-cleanup.yml drops superseded generations.
+          shared-key: client-ci-${{ github.job }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           save-if: ${{ env.SAVE_CACHE == 'true' }}
 
@@ -383,7 +383,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           # Same key as the macOS job above, which is the one main saves.
-          shared-key: client-ci-macos
+          shared-key: client-ci-macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           save-if: "false"
 

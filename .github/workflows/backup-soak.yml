@@ -39,8 +39,8 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: core-linux
-          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
+          shared-key: core-linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          # The environment hash varies with each workflow's CARGO_* variables and would split the shared key, and it also drops rust-cache's lockfile hash, so the lockfile and toolchain hash is in the shared-key instead.
           add-rust-environment-hash-key: "false"
 
       - name: Install system dependencies

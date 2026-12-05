@@ -52,9 +52,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: core-linux
-          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
-          add-rust-environment-hash-key: "false"
+          shared-key: device-list-sim
           cache-on-failure: "true"
 
       - name: Test the simulator
@@ -83,9 +81,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: core-linux
-          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
-          add-rust-environment-hash-key: "false"
+          shared-key: device-list-sim
           cache-on-failure: "true"
 
       - name: Run the 50k campaign under rev 14

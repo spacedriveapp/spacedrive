@@ -208,17 +208,14 @@ jobs:
         with:
           restore-cache: "false"
 
-      # One key for the macOS core lanes, shared with core_tests.yml: they
-      # build the same debug dependencies, and a key per lane stored them
-      # once per lane against a 10 GB budget.
+      # Own key: the nightly's macOS cache holds release artifacts a debug
+      # check cannot reuse, and sharing a key would only evict it.
       - name: Cache Rust dependencies
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: core-macos
-          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
-          add-rust-environment-hash-key: "false"
+          shared-key: check-macos
           # A red run still saves its build so the fix's run starts warm;
           # delete the key after a cancelled run (it saves a near-empty cache
           # that rust-cache never overwrites).
@@ -272,8 +269,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: core-macos
-          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
+          shared-key: core-macos-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          # The environment hash varies with each workflow's CARGO_* variables and would split the shared key, and it also drops rust-cache's lockfile hash, so the lockfile and toolchain hash is in the shared-key instead.
           add-rust-environment-hash-key: "false"
           cache-on-failure: "true"
 
@@ -451,8 +448,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: core-linux
-          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
+          shared-key: core-linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          # The environment hash varies with each workflow's CARGO_* variables and would split the shared key, and it also drops rust-cache's lockfile hash, so the lockfile and toolchain hash is in the shared-key instead.
           add-rust-environment-hash-key: "false"
 
       # The runner's preinstalled libunwind blocks libgstreamer1.0-dev, which

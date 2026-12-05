@@ -81,7 +81,7 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: native-build
+          shared-key: native-build-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           cache-on-failure: true
           # Only main saves: a labelled pull request restores main's cache, and
