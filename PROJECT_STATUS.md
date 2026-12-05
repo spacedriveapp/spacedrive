@@ -44,6 +44,16 @@ per domain, and the bundled-daemon launcher off the main thread. The app opens
 one shell window showing daemon starting, ready and failed states. Previews
 render per-surface scenes and pick a free daemon port per run.
 
+GPUI parity reference (Capy FAN-16778, December 4). `docs/native/ui-reference`
+documents every React surface at `723724b`, with dark and light screenshots of
+the web build on the demo library, pinned source citations, wire ops, a
+replicate list and a known-gaps list per page. `PARITY.md` is the rollout
+register for the GPUI client: one row per page, ticked by the pull request that
+reaches parity. `apps/native/AGENTS.md` holds the rules: copy React, gaps
+included, use only official icons, and fix a gap in its own pull request. The
+extension badges are Bearded Icons, used with the author's permission and
+credited in `packages/assets/svgs/ext/CREDITS.md`; they are in scope for parity.
+
 Decisions with a local decision model (Capy FAN-16771, December 4, in PR).
 `decisions.run` asks a schema of typed questions about files or folders and
 stores every option's probability in the source's `decisions.db`, stamped

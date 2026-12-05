@@ -195,6 +195,10 @@ RpcServer (Rust)
 Operation Registry
 ```
 
+### GPUI Client (apps/native)
+
+The GPUI client in `apps/native/` rebuilds the React client one surface at a time. Before you touch it, read [apps/native/AGENTS.md](apps/native/AGENTS.md) and the React UI reference in [docs/native/ui-reference/](docs/native/ui-reference/README.md): one page per surface with screenshots, pinned React citations, the wire ops it uses, and the parity checklist.
+
 ### Native Prototypes (iOS, macOS)
 
 **Note:** iOS and macOS apps are experimental prototypes, not production apps.
