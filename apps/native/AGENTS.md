@@ -54,3 +54,4 @@ Read the React source. Do not guess from a screenshot or from how another app do
 ## Changing the reference
 
 The reference describes React at `723724b`. Change it only to tick PARITY.md or to correct a claim you have checked against that source. Put the evidence in the pull request.
+
