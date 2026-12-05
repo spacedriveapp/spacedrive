@@ -65,7 +65,7 @@ env:
   CARGO_TERM_COLOR: always
   RUST_BACKTRACE: short
   RUSTUP_MAX_RETRIES: 10
-  SCCACHE_CACHE_SIZE: 4G
+  SCCACHE_CACHE_SIZE: 1500M
   SAVE_CACHE: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
 
 jobs:
@@ -149,7 +149,7 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash.
+          # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash. cache-cleanup.yml drops superseded generations.
           shared-key: client-ci-${{ github.job }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           save-if: ${{ env.SAVE_CACHE == 'true' }}
@@ -190,8 +190,8 @@ jobs:
           shasum -a 256 -c sd-daemon-macos-aarch64.sha256
           chmod +x sd-daemon-macos-aarch64
 
-      # The archive is cached under its own sha256, so a new publish is a
-      # new key and an unchanged one is never downloaded twice.
+      # The release download is fast enough that caching the 0.8 GB archive
+      # only spent Actions cache budget.
       - name: Look up the demo library
         id: demo
         env:
@@ -203,28 +203,13 @@ jobs:
             --pattern 'demo-library.tar.zst.sha256'
           echo "sha=$(cut -d' ' -f1 demo-library.tar.zst.sha256)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore the demo library
-        id: demo-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/demo/demo-library.tar.zst
-          key: demo-library-${{ steps.demo.outputs.sha }}
-
       - name: Download the demo library
-        if: steps.demo-cache.outputs.cache-hit != 'true'
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd "$RUNNER_TEMP/demo"
           gh release download demo-library --repo spacedriveapp/spacedrive \
             --pattern 'demo-library.tar.zst'
-
-      - name: Save the demo library
-        if: steps.demo-cache.outputs.cache-hit != 'true' && github.ref == 'refs/heads/main'
-        uses: actions/cache/save@v4
-        with:
-          path: ${{ runner.temp }}/demo/demo-library.tar.zst
-          key: demo-library-${{ steps.demo.outputs.sha }}
 
       # The harness copies the data per render and points it at this corpus,
       # which it makes read-only.
@@ -298,7 +283,7 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash.
+          # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash. cache-cleanup.yml drops superseded generations.
           shared-key: client-ci-${{ github.job }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           save-if: ${{ env.SAVE_CACHE == 'true' }}
@@ -425,9 +410,7 @@ jobs:
           shasum -a 256 -c sd-daemon-macos-aarch64.sha256
           chmod +x sd-daemon-macos-aarch64
 
-      # The archive is cached under its own sha256, the same key the macOS job
-      # uses, so a new publish is a new key and an unchanged one is not
-      # downloaded twice.
+      # Downloaded fresh: see the macOS job.
       - name: Look up the demo library
         id: demo
         run: |
@@ -436,15 +419,7 @@ jobs:
           gh release download demo-library --repo "$GITHUB_REPOSITORY" --pattern 'demo-library.tar.zst.sha256'
           echo "sha=$(cut -d' ' -f1 demo-library.tar.zst.sha256)" >> "$GITHUB_OUTPUT"
 
-      - name: Restore the demo library
-        id: demo-cache
-        uses: actions/cache/restore@v4
-        with:
-          path: ${{ runner.temp }}/demo/demo-library.tar.zst
-          key: demo-library-${{ steps.demo.outputs.sha }}
-
       - name: Download the demo library
-        if: steps.demo-cache.outputs.cache-hit != 'true'
         run: |
           cd "$(dirname "$PREVIEW_LIBRARY")"
           gh release download demo-library --repo "$GITHUB_REPOSITORY" --pattern 'demo-library.tar.zst'

@@ -11,6 +11,9 @@ on:
   pull_request_target:
     types:
       - closed
+  schedule:
+    - cron: "17 */6 * * *"
+  workflow_dispatch:
 
 permissions:
   actions: write
@@ -19,6 +22,7 @@ permissions:
 jobs:
   cleanup:
     name: Delete pull request caches
+    if: github.event_name == 'pull_request_target'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -32,3 +36,38 @@ jobs:
           for id in $ids; do
             gh cache delete "$id"
           done
+
+  prune-main:
+    name: Prune superseded main caches
+    if: github.event_name != 'pull_request_target'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      # A new Cargo.lock hash is a new rust-cache key and a new run id is a new
+      # sccache key, so each change adds an entry and the old one only leaves
+      # by LRU eviction, which also takes macOS client caches. Keep the newest
+      # entry of every family and delete the rest.
+      - name: Delete retired cache families on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh cache list --ref refs/heads/main --limit 500 --json id,key \
+            --jq '.[] | select(.key | test("^(demo-library-|v0-rust-(generated-types|contain-macos|core-tests-(unit|integration|acceptance|backup-s3|zfs|macos-nfs))-)")) | .id' \
+            | while read -r id; do
+                gh cache delete "$id"
+              done
+
+      - name: Keep the newest cache of each family on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh cache list --ref refs/heads/main --limit 500 --json id,key,createdAt \
+            --jq 'map(select(.key | test("^(v0-rust-.*|(client-ci|native-build)-.*-[0-9]+-[0-9]+)$"))
+              | .family = (.key | sub("-[0-9a-f]{64}"; "") | sub("-[0-9a-f]{8}$"; "") | sub("-[0-9]+-[0-9]+$"; ""))
+              ) | group_by(.family) | .[] | sort_by(.createdAt) | reverse | .[1:] | .[].id' \
+            | while read -r id; do
+                gh cache delete "$id"
+              done
+          gh api "repos/$GH_REPO/actions/cache/usage" --jq '"Cache usage after pruning: \(.active_caches_size_in_bytes / 1048576 | floor) MB"'
