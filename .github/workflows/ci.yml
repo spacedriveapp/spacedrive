@@ -217,6 +217,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: core-macos
+          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
+          add-rust-environment-hash-key: "false"
           # A red run still saves its build so the fix's run starts warm;
           # delete the key after a cancelled run (it saves a near-empty cache
           # that rust-cache never overwrites).
@@ -271,6 +273,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: core-macos
+          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
+          add-rust-environment-hash-key: "false"
           cache-on-failure: "true"
 
       - name: Test path containment
@@ -315,7 +319,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
-          shared-key: core-macos
+          shared-key: backup-format-macos
           cache-on-failure: "true"
 
       - name: Test the backup format crate
@@ -448,6 +452,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: core-linux
+          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
+          add-rust-environment-hash-key: "false"
 
       # The runner's preinstalled libunwind blocks libgstreamer1.0-dev, which
       # setup.sh installs.

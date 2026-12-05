@@ -87,6 +87,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: core-linux
+          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
+          add-rust-environment-hash-key: "false"
 
       # The runner's preinstalled libunwind blocks libgstreamer1.0-dev, which
       # setup.sh installs.
@@ -174,6 +176,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: core-linux
+          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
+          add-rust-environment-hash-key: "false"
 
       - name: Install system dependencies
         run: ./scripts/setup.sh
@@ -230,6 +234,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: core-linux
+          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
+          add-rust-environment-hash-key: "false"
 
       # The hosted runner's preinstalled libunwind blocks the gstreamer dev
       # package setup.sh installs, as nightly.yml works around too.
@@ -326,6 +332,8 @@ jobs:
         with:
           save-if: ${{ github.ref == 'refs/heads/main' }}
           shared-key: core-macos
+          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
+          add-rust-environment-hash-key: "false"
           cache-on-failure: "true"
 
       - name: Run the NFS mount suite

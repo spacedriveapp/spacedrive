@@ -47,6 +47,17 @@ jobs:
       # sccache key, so each change adds an entry and the old one only leaves
       # by LRU eviction, which also takes macOS client caches. Keep the newest
       # entry of every family and delete the rest.
+      - name: Delete retired cache families on main
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+        run: |
+          gh cache list --ref refs/heads/main --limit 500 --json id,key \
+            --jq '.[] | select(.key | test("^(demo-library-|v0-rust-(generated-types|check-macos|contain-macos|device-list-sim|core-tests-(unit|integration|acceptance|backup-s3|zfs|macos-nfs))-)")) | .id' \
+            | while read -r id; do
+                gh cache delete "$id"
+              done
+
       - name: Keep the newest cache of each family on main
         env:
           GH_TOKEN: ${{ github.token }}

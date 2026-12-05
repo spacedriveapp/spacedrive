@@ -40,6 +40,8 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           shared-key: core-linux
+          # The default environment hash varies with each workflow's CARGO_* variables and would split the shared key.
+          add-rust-environment-hash-key: "false"
 
       - name: Install system dependencies
         run: ./scripts/setup.sh
