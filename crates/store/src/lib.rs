@@ -58,6 +58,7 @@ pub mod content;
 pub mod content_sidecar;
 pub mod content_text;
 pub mod db;
+pub mod decisions;
 pub mod deep_scope;
 pub mod error;
 pub mod file;
@@ -85,11 +86,15 @@ pub use content::{uuid_for, ContentId, CONTENT_NAMESPACE};
 pub use content_sidecar::{ContentSidecarKey, ContentSidecarRow};
 pub use content_text::{
 	any_word_expression, match_expression, ContentTextIndex, DescriptionDoc, DescriptionSpan,
-	PendingText, PendingTranscript, SnippetPart, TextDoc, TextFilter, TextHit, TextIndexCounts,
-	TextSearch, TranscriptDoc, TranscriptSpan, CAPTION_KIND, SCENE_KIND, TEXT_INDEX_FILE,
-	TRANSCRIPT_KIND,
+	PendingText, PendingTranscript, SnippetPart, TextDoc, TextExcerpt, TextFilter, TextHit,
+	TextIndexCounts, TextSearch, TranscriptDoc, TranscriptSpan, CAPTION_KIND, SCENE_KIND,
+	TEXT_INDEX_FILE, TRANSCRIPT_KIND,
 };
 pub use db::{ItemRow, OverlayEvidence, SourceDb, Stamp};
+pub use decisions::{
+	DecisionFile, DecisionIndex, DecisionRow, DecisionScope, DuplicateGroup, GroupStamp,
+	StoredDecision, DECISION_INDEX_FILE,
+};
 pub use deep_scope::DeepScope;
 pub use error::{Error, Result};
 pub use file::{

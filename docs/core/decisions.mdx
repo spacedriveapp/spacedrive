@@ -1,0 +1,138 @@
+---
+title: Decisions
+description: Typed questions about files, answered by a local decision model
+---
+
+`decisions.run` asks a decision model a schema of typed questions about files
+and stores the probability of every option. A decision model reads a state
+(text, JSON or images) and a set of `choice`, `score` and `noul` questions,
+and answers all of them in one forward pass with no free text. Cloudflare's
+Clef-Flash, a 9B Apache-2.0 model post-trained from Qwen3.5-9B with vision,
+is the reference model. Ollama serves it at `/v1/systemone`.
+
+The code lives in `core/src/ops/decisions/`. The answers live in each
+source's `decisions.db`, beside `text.db`.
+
+## What runs where
+
+The model runs on your device. The only backend is Ollama on a loopback
+address: `decisions.backend.configure` refuses any other host, and the HTTP
+client ignores proxy settings and never follows a redirect, so file content
+never leaves the device. A
+library can set the backend to `off`, which refuses every run.
+
+Nothing runs on its own. A job starts when a person asks for one schema over
+a path or a selection, the same rule footage work follows.
+
+```bash
+ollama pull clef-flash
+sd decisions schemas
+sd decisions run ~/Documents --schema document_type
+sd decisions get ~/Documents/scan.pdf
+sd decisions backend --model clef-flash:9b-q8_0
+sd decisions backend --backend off
+```
+
+## Schemas
+
+A schema is data. Four ship with the core in `builtin.json`:
+
+| Schema | Asks about | Reads | Questions |
+|--------|------------|-------|-----------|
+| `document_type` | documents | name, folder, first 1,200 characters of extracted text | `doc_type`: receipt, invoice, tax, id, manual, letter, other |
+| `photo_triage` | images | name, folder, image at 384 px | `kind`, `low_quality`, `keep` (0 to 2) |
+| `image_tags` | images | name, folder, image at 384 px | one yes or no per tag in a fixed palette |
+| `duplicate_keeper` | groups of copies | each copy's path and date | `keeper`: which copy to keep |
+
+Add a schema by dropping a JSON file in `<data dir>/decisions/`. A file holds
+one schema or an array of them, and a file with a built-in's id replaces the
+built-in. Questions use the model's wire format unchanged:
+
+```json
+{
+	"id": "recipes",
+	"version": 1,
+	"title": "Recipes",
+	"subject": "file",
+	"reads": "text",
+	"extensions": ["md", "txt", "pdf"],
+	"questions": {
+		"is_recipe": { "type": "noul", "instructions": "Is this a recipe?" },
+		"course": {
+			"type": "choice",
+			"instructions": "Which course is it?",
+			"criteria": { "starter": "Starters and soups", "main": "Main dishes", "dessert": "Desserts" }
+		}
+	}
+}
+```
+
+Raise `version` when you change the questions. Every answer from the old
+version becomes pending again.
+
+A `duplicate_group` schema asks choice questions without `criteria`: the
+options are the copies, grouped by sampled hash the way the duplicates view
+groups them. Each copy gets its own row holding the probability that it is
+the copy to keep. That is a suggestion over candidate evidence. Confirm the
+bytes before you delete anything. Hidden copies are left out of a group, as
+hidden files are left out of every run.
+
+## Storage
+
+`decisions.db` is generation data. Every row can be asked for again while the
+origin answers, so the file holds no assertion: a person confirming a
+decision writes a tag or an overlay in the record store, not a row here.
+
+A row is keyed by record uuid and schema, and stamped with the file's size,
+mtime and extension, the schema version and the model. A file whose stamp no
+longer matches is pending again, and `decisions.get` marks its old answer
+stale. A rename keeps the record uuid, so it costs nothing for a file schema.
+A copy's keeper answer also records its path and how many copies the group
+held, so a copy joining, leaving or moving makes the group pending again.
+
+A text schema reads the text the content text pass extracted for the file's
+current bytes, never text stamped with older ones. A file the pass has yet
+to read waits for the next run. A file it never reads, such as one outside
+the deep scope, is decided from its name and folder.
+
+`--force` asks again about every answer stored when the run starts, whatever
+the clock says. Each
+old answer stays until its replacement lands, so a run that fails because
+Ollama is down loses nothing.
+
+## Ops
+
+| Op | Kind | What it does |
+|----|------|--------------|
+| `decisions.schemas.list` | library query | The registry, where user schemas are read from, and the backend |
+| `decisions.run` | library action | Queues one job per source over files and folders; answers the job ids and the pending count |
+| `decisions.get` | library query | Every schema's answers for one file, with their model, version and staleness |
+| `decisions.backend.configure` | library action | Sets the backend (`ollama` or `off`), the loopback endpoint and the model |
+
+## Measured on the demo library
+
+Clef-Flash `9b-q8_0` through Ollama 0.40 on 8 CPU cores (16 threads, AMD
+EPYC, no GPU), against about 270 files of the demo library labelled by hand.
+The demo library holds no receipts, invoices, tax forms or IDs, so 18
+synthetic ones were scored as a separate set.
+
+| Schema | Files | Accuracy | Per file, p50 / p95 | Input tokens |
+|--------|-------|----------|---------------------|--------------|
+| `document_type`, demo library | 63 | 60/63 (95%), 55/56 on unambiguous labels | 11.1 s / 14.4 s | about 530 |
+| `document_type`, synthetic receipts, invoices, tax forms, IDs, letters, manuals | 18 | 18/18 | 10.0 s / 10.9 s | about 420 |
+| `duplicate_keeper` | 67 groups | 67/67 | 6.4 s / 7.9 s | about 280 |
+| `photo_triage` kind | 199 | 191/199 (96%) | 13.4 s / 19.4 s | about 570 |
+| `photo_triage` kind, synthetic document photos | 18 | 18/18 | 12.9 s / 15.6 s | about 550 |
+| `photo_triage` low quality | 199, 6 positive | recall 5/6, precision 0.33, AUC 0.98 | same request | |
+| `photo_triage` keep (0 to 2) | 199 | 65% exact, 97% within one level, junk against the rest AUC 0.94 | same request | |
+| `image_tags`, 11 tags | 50 | micro F1 0.83 at p ≥ 0.5 (precision 0.72, recall 0.98), 0.86 at p ≥ 0.8 | 25.9 s / 29.8 s | about 1,100 |
+
+The duplicate keeper's instructions state the rule (an organized folder and
+the original name win), so its score shows the model applies a stated rule.
+Camera photos in a folder named `Screenshots` were called screenshots once in
+30, so a misleading folder name does not decide the answer. Yes or no
+questions lean toward yes: read a tag at 0.8 rather than 0.5.
+
+The model takes about 11.5 GB of memory. Prefill on CPU runs near 45 tokens a
+second, so latency follows the state's length; a GPU or Apple silicon is
+much faster. Run it on demand over a folder, not over a whole disk.
