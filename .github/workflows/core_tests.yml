@@ -377,7 +377,8 @@ jobs:
       - name: Cache Rust dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          save-if: ${{ github.ref == 'refs/heads/main' }}
+          # Restore only: this lane's cache was 2.1 GB and pushed the repo past its 10 GB budget, evicting the macOS client caches.
+          save-if: "false"
           shared-key: core-tests-windows
           # A red run still saves its build so the fix's run starts warm;
           # delete the key after a cancelled run (it saves a near-empty cache

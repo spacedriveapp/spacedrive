@@ -286,7 +286,8 @@ jobs:
           # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash. cache-cleanup.yml drops superseded generations.
           shared-key: client-ci-${{ github.job }}-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
-          save-if: ${{ env.SAVE_CACHE == 'true' }}
+          # Restore only: the Linux compile check took 1m15s warm, and its 1 GB cache competed with the macOS lanes for the 10 GB budget.
+          save-if: "false"
 
       - name: Setup sccache
         uses: mozilla-actions/sccache-action@v0.0.11
