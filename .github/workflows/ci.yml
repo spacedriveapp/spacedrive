@@ -156,10 +156,12 @@ jobs:
         uses: ./.github/actions/setup-system
         with:
           token: ${{ secrets.GITHUB_TOKEN }}
-          # Restore only. This 2 GB cache was the largest single entry against
-          # the repo's 10 GB budget, and keeping it evicted the macOS client
-          # caches; clippy only checks, so a cold run is the cheaper loss.
-          save-cache: 'false'
+          # Clippy no longer keeps its own 2 GB cache, which was the largest
+          # entry against the repo's 10 GB budget. It restores the Linux core
+          # cache core_tests.yml saves, so third-party build scripts and
+          # proc-macros start warm, and never saves.
+          restore-cache: 'false'
+          restore-core-linux: 'true'
 
       - name: Run Clippy
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'

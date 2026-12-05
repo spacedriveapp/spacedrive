@@ -16,6 +16,14 @@ inputs:
     description: Whether to save the System cache
     required: false
     default: 'false'
+  restore-cache:
+    description: Whether to restore the Rust cache
+    required: false
+    default: 'true'
+  restore-core-linux:
+    description: Restore, never save, the Linux core cache that core_tests.yml saves
+    required: false
+    default: 'false'
   native-deps:
     description: Download the FFmpeg, libheif and Pdfium bundle into apps/.deps
     required: false
@@ -95,6 +103,8 @@ runs:
       with:
         target: ${{ inputs.target }}
         save-cache: ${{ inputs.save-cache }}
+        restore-cache: ${{ inputs.restore-cache }}
+        restore-core-linux: ${{ inputs.restore-core-linux }}
 
     - name: Run setup.sh script
       shell: bash

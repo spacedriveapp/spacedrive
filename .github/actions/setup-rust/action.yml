@@ -12,6 +12,10 @@ inputs:
     description: Whether to restore the Rust cache
     required: false
     default: 'true'
+  restore-core-linux:
+    description: Restore, never save, the Linux core cache that core_tests.yml saves
+    required: false
+    default: 'false'
 runs:
   using: 'composite'
   steps:
@@ -71,6 +75,14 @@ runs:
         key: ${{ inputs.target }}
         save-if: ${{ inputs.save-cache }}
         shared-key: stable-cache-v6
+
+    - name: Restore the shared Linux core cache
+      if: ${{ inputs.restore-core-linux == 'true' }}
+      uses: Swatinem/rust-cache@v2
+      with:
+        shared-key: core-linux-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+        add-rust-environment-hash-key: "false"
+        save-if: "false"
 
     # TODO: Re-enable cargo config generation when preprep.mjs is ported
     # For now, use cargo's defaults which work fine without native deps
