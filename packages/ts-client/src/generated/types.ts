@@ -6455,6 +6455,11 @@ export type RegisterClientOutput = { client: ClientInfo;
  */
 credential: string };
 
+/**
+ * A schema and where it was loaded from.
+ */
+export type RegisteredSchema = { schema: DecisionSchema; origin: SchemaOrigin };
+
 export type RelocateSourceInput = { source_id: string; 
 /**
  * Where the source's files are now: an absolute path to a directory on
@@ -6476,11 +6481,6 @@ root: string;
  * under the new root.
  */
 volume_uuid: string | null };
-
-/**
- * A schema and where it was loaded from.
- */
-export type RegisteredSchema = { schema: DecisionSchema; origin: SchemaOrigin };
 
 /**
  * State of a job running on a remote device
