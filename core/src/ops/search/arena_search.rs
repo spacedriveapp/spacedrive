@@ -441,10 +441,12 @@ fn matches_in(
 	let query = query.to_lowercase();
 	let paths = index.find_containing(&query);
 
+	// A search in a folder looks inside it, as entries_beneath does, so the
+	// folder never matches its own name.
 	match scope {
 		Some(root) => paths
 			.into_iter()
-			.filter(|path| path.starts_with(root))
+			.filter(|path| path.starts_with(root) && path != root)
 			.collect(),
 		None => paths,
 	}
@@ -1069,6 +1071,40 @@ mod tests {
 			vec![
 				PathBuf::from("/vol/photos/a.png"),
 				PathBuf::from("/vol/photos/trip"),
+			]
+		);
+	}
+
+	/// A search in a folder looks inside it: the folder does not match its own
+	/// name, the same as a filter-only search through entries_beneath.
+	#[test]
+	fn a_scoped_search_does_not_return_the_scope_itself() {
+		let mut index = crate::ops::indexing::Arena::new().expect("index");
+		let mut folder = metadata("photos", 0, None);
+		folder.kind = EntryKind::Directory;
+		index
+			.add_entry(folder.path.clone(), Uuid::now_v7(), folder)
+			.expect("folder");
+		for name in ["photos/photo.png", "photos/notes.txt"] {
+			let entry = metadata(name, 1, None);
+			index
+				.add_entry(entry.path.clone(), Uuid::now_v7(), entry)
+				.expect("entry");
+		}
+
+		let scope = PathBuf::from("/vol/photos");
+		assert_eq!(
+			matches_in(&index, "photo", Some(&scope), &SearchFilters::default()),
+			vec![PathBuf::from("/vol/photos/photo.png")]
+		);
+
+		let mut everywhere = matches_in(&index, "photo", None, &SearchFilters::default());
+		everywhere.sort();
+		assert_eq!(
+			everywhere,
+			vec![
+				PathBuf::from("/vol/photos"),
+				PathBuf::from("/vol/photos/photo.png"),
 			]
 		);
 	}
