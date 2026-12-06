@@ -56,7 +56,7 @@ env:
   RUSTUP_MAX_RETRIES: 10
   NIGHTLY_TAG: nightly
 
-# A build takes about 45 minutes, so cancelling on every push means a busy
+# A build takes about 45 minutes warm and well over 90 cold, so cancelling on every push means a busy
 # main never publishes. Queue instead: the running build finishes, and GitHub
 # keeps only the newest pending run, which builds the latest commit next.
 # Runs from other refs (pull requests, manual runs on a branch) get a group of
@@ -76,7 +76,7 @@ jobs:
         settings: ${{ fromJSON(github.event_name == 'pull_request' && '[{"host":"windows-latest","target":"x86_64-pc-windows-msvc","platform":"windows-x86_64"}]' || '[{"host":"macos-15","target":"aarch64-apple-darwin","platform":"macos-aarch64"},{"host":"ubuntu-22.04","target":"x86_64-unknown-linux-gnu","platform":"linux-x86_64"},{"host":"windows-latest","target":"x86_64-pc-windows-msvc","platform":"windows-x86_64"}]') }}
     name: Build ${{ matrix.settings.platform }}
     runs-on: ${{ matrix.settings.host }}
-    timeout-minutes: 90
+    timeout-minutes: 180
     permissions:
       contents: read
     steps:
