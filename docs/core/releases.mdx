@@ -422,6 +422,36 @@ Release notes state:
 Each release's notes are a page under [Release notes](./release-notes/beta-1).
 The same text is the body of the GitHub release.
 
+## Types package
+
+The `Types` workflow (`.github/workflows/types.yml`) publishes the generated
+TypeScript types as `@spacedrive/core-types` on npm. It runs on every push to
+`main` and every `v*` tag. It builds `types.ts` with
+`cargo run --bin generate_typescript_types -- --out <dir>`, captures the
+normalized cache fixtures, and type-checks the package with `tsc` before it
+uploads a tarball. The committed `packages/ts-client/src/generated/types.ts`
+stays in place and is still checked by CI.
+
+Pushes to `main` publish `0.0.0-main.<yyyymmddhhmm>.g<sha>` under the `main`
+dist-tag. A tag publishes its own version: `v2.0.0-beta.2` becomes
+`2.0.0-beta.2` under `beta`, and `v2.0.0` becomes `2.0.0` under `latest`. A
+client release pins the exact version published for the tag of the `sd-daemon`
+it bundles.
+
+Publishing uses npm trusted publishing, so the repository holds no npm token.
+The publish job skips until the repository variable `NPM_PUBLISH_ENABLED` is
+`true`, or until you tick `publish` on a manual run. npm accepts a trusted
+publisher only for a package that already exists, so someone with publish
+rights on the `@spacedrive` scope publishes the first version by hand from the
+tarball artifact of a manual run. Then add the trusted publisher on npmjs.com:
+organization `spacedriveapp`, repository `spacedrive`, workflow `types.yml`,
+no environment. A new trusted publisher expires after two days unless a
+publish succeeds through it.
+
+After a publish, the `notify` job sends a `core-types-published` dispatch to
+`spacedriveapp/spacedrive-interface`, which opens a types-bump PR. It does
+nothing until the `INTERFACE_DISPATCH_TOKEN` secret exists.
+
 ## Hotfixes
 
 A hotfix branches from the affected stable tag, contains the smallest safe

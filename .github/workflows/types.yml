@@ -1,0 +1,230 @@
+# Publishes the generated TypeScript types as @spacedrive/core-types.
+#
+# Every push to main and every v* tag generates types.ts from the Rust source
+# into a temp directory, captures the normalized cache fixtures, builds the npm
+# package with scripts/build-core-types.sh (which type-checks the types with
+# tsc), and uploads the tarball as a workflow artifact. Publishing is a
+# separate job that stays skipped until it is switched on, so the build runs
+# from day one and nothing breaks before the npm side is ready:
+#
+#   - a push publishes only when the repository variable NPM_PUBLISH_ENABLED is
+#     "true";
+#   - a manual run publishes when its "publish" input is ticked.
+#
+# Only runs on main and on v* tags can publish. A manual run on any other
+# branch builds the artifact and stops, so an unmerged schema never takes the
+# "main" dist-tag.
+#
+# Publishing uses npm trusted publishing (OIDC), so no npm token is stored. npm
+# only lets you add a trusted publisher to a package that already exists, so
+# the first version is published by hand from the tarball artifact. See
+# .github/core-types/README.md for the versioning scheme.
+#
+# After a publish, the notify job tells spacedriveapp/spacedrive-interface to
+# open a types-bump PR. It stays inert until the INTERFACE_DISPATCH_TOKEN
+# secret exists.
+name: Types
+
+on:
+  push:
+    branches:
+      - main
+    tags:
+      - "v*"
+  pull_request:
+    paths:
+      - ".github/workflows/types.yml"
+      - ".github/core-types/**"
+      - "scripts/build-core-types.sh"
+      - "core/src/bin/generate_typescript_types.rs"
+      - "core/tests/normalized_cache_fixtures_test.rs"
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: "Publish to npm after building"
+        type: boolean
+        default: false
+
+concurrency:
+  group: types-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+
+jobs:
+  build:
+    name: Build package
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      dist_tag: ${{ steps.version.outputs.dist_tag }}
+      sha: ${{ steps.version.outputs.sha }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Work out the version
+        id: version
+        run: |
+          sha=$(git rev-parse HEAD)
+          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
+            version="${GITHUB_REF_NAME#v}"
+            if [[ "$version" == *-* ]]; then
+              pre="${version#*-}"
+              dist_tag="${pre%%.*}"
+            else
+              dist_tag=latest
+            fi
+          else
+            # The commit time keeps a re-run of the same commit on the same
+            # version. The "g" prefix keeps an all-digit short sha with a
+            # leading zero from being an invalid semver identifier.
+            stamp=$(git show -s --format=%cd --date=format-local:%Y%m%d%H%M HEAD)
+            version="0.0.0-main.${stamp}.g${sha:0:7}"
+            dist_tag=main
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "dist_tag=$dist_tag" >> "$GITHUB_OUTPUT"
+          echo "sha=$sha" >> "$GITHUB_OUTPUT"
+        env:
+          TZ: UTC
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: "false"
+
+      - name: Cache Rust dependencies
+        uses: Swatinem/rust-cache@v2
+        with:
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+          shared-key: types-publish
+
+      # The runner's preinstalled libunwind blocks libgstreamer1.0-dev, which
+      # setup.sh installs.
+      - name: Install system dependencies
+        run: |
+          sudo apt-get remove libunwind-* || true
+          ./scripts/setup.sh
+
+      # The types must cover what the released daemon serves. release.yml
+      # builds the desktop daemon with sd-core's footage features, which
+      # register operations the default feature set leaves out.
+      - name: Generate TypeScript types
+        run: cargo run --locked -p sd-core --features footage --bin generate_typescript_types -- --out "$RUNNER_TEMP/types"
+
+      - name: Check feature-gated operations are present
+        run: |
+          for method in media.timeline.export media.footage.read; do
+            if ! grep -q "type: '$method'" "$RUNNER_TEMP/types/types.ts"; then
+              echo "::error::$method is missing from the generated types; the feature set no longer matches the released daemon."
+              exit 1
+            fi
+          done
+
+      - name: Capture normalized cache fixtures
+        run: cargo test --locked -p sd-core --test normalized_cache_fixtures_test -- --nocapture
+        env:
+          SD_FIXTURES_OUT: ${{ runner.temp }}/fixtures
+
+      - name: Build and type-check the package
+        env:
+          VERSION: ${{ steps.version.outputs.version }}
+          SHA: ${{ steps.version.outputs.sha }}
+        run: |
+          ./scripts/build-core-types.sh \
+            "$RUNNER_TEMP/types" "$RUNNER_TEMP/fixtures" "$RUNNER_TEMP/package" \
+            "$VERSION" "$SHA"
+
+      - name: Pack
+        working-directory: ${{ runner.temp }}/package
+        run: |
+          mkdir -p "$RUNNER_TEMP/tarball"
+          npm pack --pack-destination "$RUNNER_TEMP/tarball"
+          ls -l "$RUNNER_TEMP/tarball"
+
+      - name: Upload tarball
+        uses: actions/upload-artifact@v4
+        with:
+          name: core-types-package
+          path: ${{ runner.temp }}/tarball/*.tgz
+          if-no-files-found: error
+          retention-days: 30
+
+  publish:
+    name: Publish to npm
+    needs: build
+    if: >-
+      github.repository == 'spacedriveapp/spacedrive' &&
+      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && (
+        (github.event_name == 'workflow_dispatch' && inputs.publish) ||
+        (github.event_name == 'push' && vars.NPM_PUBLISH_ENABLED == 'true')
+      )
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - name: Setup Node
+        uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          registry-url: https://registry.npmjs.org
+
+      - name: Download tarball
+        uses: actions/download-artifact@v4
+        with:
+          name: core-types-package
+          path: tarball
+
+      # npm 11.5.1 or later is needed for trusted publishing.
+      - name: Check npm version
+        run: |
+          npm --version
+          node -e 'const [a,b,c]=process.argv[1].split(".").map(Number); if (a<11||(a===11&&(b<5||(b===5&&c<1)))) { console.error("npm 11.5.1 or later is required"); process.exit(1) }' "$(npm --version)"
+
+      # A re-run of a published version succeeds without publishing again.
+      - name: Publish
+        env:
+          VERSION: ${{ needs.build.outputs.version }}
+          DIST_TAG: ${{ needs.build.outputs.dist_tag }}
+        run: |
+          if npm view "@spacedrive/core-types@${VERSION}" version >/dev/null 2>&1; then
+            echo "@spacedrive/core-types@${VERSION} is already published"
+            exit 0
+          fi
+          npm publish tarball/*.tgz --access public --provenance --tag "$DIST_TAG"
+
+  notify:
+    name: Open types-bump PR
+    needs: [build, publish]
+    if: needs.publish.result == 'success'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions: {}
+    steps:
+      - name: Dispatch to spacedrive-interface
+        env:
+          GH_TOKEN: ${{ secrets.INTERFACE_DISPATCH_TOKEN }}
+          VERSION: ${{ needs.build.outputs.version }}
+          SHA: ${{ needs.build.outputs.sha }}
+          DIST_TAG: ${{ needs.build.outputs.dist_tag }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::notice::INTERFACE_DISPATCH_TOKEN is not set; skipping the types-bump dispatch."
+            exit 0
+          fi
+          # The receiving workflow bumps the pinned version, runs its checks
+          # and opens or updates a single bump PR.
+          gh api repos/spacedriveapp/spacedrive-interface/dispatches \
+            --method POST \
+            -f event_type=core-types-published \
+            -f "client_payload[version]=$VERSION" \
+            -f "client_payload[sha]=$SHA" \
+            -f "client_payload[dist_tag]=$DIST_TAG"
