@@ -219,6 +219,7 @@ impl JobHandler for FileCopyJob {
 			.collect();
 
 		let mut copied_count = 0;
+		let mut skipped_count = 0;
 		let mut total_bytes = 0u64;
 		let mut failed_copies = Vec::new();
 		let is_move = self.options.delete_after_copy;
@@ -573,29 +574,49 @@ impl JobHandler for FileCopyJob {
 					if is_move && tokio::fs::remove_dir(source_path).await.is_ok() {
 						ctx.record(vec![Effect::removed(source_path.clone())]).await;
 					}
+					let mut merge_errors = Vec::new();
 					for outcome in &run.outcomes {
 						match &outcome.result {
 							crate::ops::files::merge::MergeResult::Copied { .. }
 							| crate::ops::files::merge::MergeResult::Replaced { .. } => {
 								copied_count += 1;
 							}
+							crate::ops::files::merge::MergeResult::Skipped { .. } => {
+								skipped_count += 1;
+							}
+							crate::ops::files::merge::MergeResult::Conflict { kind } => {
+								let error = format!("Conflict during merge: {kind:?}");
+								merge_errors.push(error.clone());
+								failed_copies.push(CopyError {
+									source: source_path.join(&outcome.path),
+									destination: dest_path.join(&outcome.path),
+									error,
+								});
+							}
 							crate::ops::files::merge::MergeResult::Failed { error } => {
+								merge_errors.push(error.clone());
 								failed_copies.push(CopyError {
 									source: source_path.join(&outcome.path),
 									destination: dest_path.join(&outcome.path),
 									error: error.clone(),
 								});
 							}
-							_ => {}
+							crate::ops::files::merge::MergeResult::CreatedDirectory
+							| crate::ops::files::merge::MergeResult::MergedInto => {}
 						}
 					}
 					total_bytes += run.bytes;
 					progress_aggregator.complete_source();
-					self.completed_indices.push(index);
-					self.job_metadata.update_status(
-						&resolved_source,
-						super::metadata::CopyFileStatus::Completed,
-					);
+					if merge_errors.is_empty() {
+						self.completed_indices.push(index);
+						self.job_metadata.update_status(
+							&resolved_source,
+							super::metadata::CopyFileStatus::Completed,
+						);
+					} else {
+						self.job_metadata
+							.set_error(&resolved_source, merge_errors.join("; "));
+					}
 					self.persist_job_state_to_db(&ctx).await?;
 					continue;
 				}
@@ -630,7 +651,7 @@ impl JobHandler for FileCopyJob {
 					self.job_metadata
 						.update_status(&resolved_source, super::metadata::CopyFileStatus::Skipped);
 					progress_aggregator.complete_source();
-					copied_count += files_in_source;
+					skipped_count += files_in_source;
 					self.completed_indices.push(index);
 					self.persist_job_state_to_db(&ctx).await?;
 					continue;
@@ -686,19 +707,7 @@ impl JobHandler for FileCopyJob {
 				Ok(bytes) => {
 					// Mark source as complete (bytes/files already updated by callback)
 					progress_aggregator.complete_source();
-
-					// Update totals
-					copied_count += files_in_source;
 					total_bytes += bytes;
-
-					// Track successful completion for resume
-					self.completed_indices.push(index);
-
-					// Mark as completed in metadata
-					self.job_metadata.update_status(
-						&resolved_source,
-						super::metadata::CopyFileStatus::Completed,
-					);
 
 					// A move whose strategy copied rather than renamed still has
 					// its source. Whether the rename happened is read from the
@@ -706,6 +715,7 @@ impl JobHandler for FileCopyJob {
 					// index can know less than the router did (it did on Windows,
 					// where a same-volume guess here skipped the delete after a
 					// streaming copy and left the file in both places).
+					let mut source_delete_failed = false;
 					if is_move && resolved_source.device_slug() == final_destination.device_slug() {
 						if let (Some(source_path), Some(dest_path)) = (
 							resolved_source.as_local_path(),
@@ -715,25 +725,35 @@ impl JobHandler for FileCopyJob {
 								tokio::fs::symlink_metadata(source_path).await.is_ok();
 							if still_there && source_path != dest_path {
 								if let Err(e) = self.delete_source_file(source_path).await {
+									let msg =
+										format!("Copy succeeded but failed to delete source: {e}");
 									failed_copies.push(CopyError {
 										source: resolved_source.path().cloned().unwrap_or_default(),
 										destination: final_destination
 											.path()
 											.cloned()
 											.unwrap_or_default(),
-										error: format!(
-											"Copy succeeded but failed to delete source: {}",
-											e
-										),
+										error: msg.clone(),
 									});
 									ctx.add_non_critical_error(format!(
 										"Failed to delete source after move {}: {}",
 										resolved_source.display(),
 										e
 									));
+									self.job_metadata.set_error(&resolved_source, msg);
+									source_delete_failed = true;
 								}
 							}
 						}
+					}
+
+					if !source_delete_failed {
+						copied_count += files_in_source;
+						self.completed_indices.push(index);
+						self.job_metadata.update_status(
+							&resolved_source,
+							super::metadata::CopyFileStatus::Completed,
+						);
 					}
 
 					// The journal: what now sits at the destination, and
@@ -765,6 +785,25 @@ impl JobHandler for FileCopyJob {
 					}
 				}
 				Err(e) => {
+					let is_interrupt = e
+						.downcast_ref::<JobError>()
+						.is_some_and(JobError::is_interrupted)
+						|| ctx.check_interrupt().await.is_err();
+
+					// Restore the prior destination before propagating an interrupt or recording a failure.
+					if let (Some(previous), Some(dest_path)) = (previous.take(), &dest_path) {
+						if let Err(error) = trash::restore(&previous, dest_path).await {
+							ctx.add_non_critical_error(format!(
+								"Could not put {} back after the copy failed: {error}",
+								dest_path.display()
+							));
+						}
+					}
+
+					if is_interrupt {
+						return Err(JobError::Interrupted);
+					}
+
 					failed_copies.push(CopyError {
 						source: resolved_source.path().cloned().unwrap_or_default(),
 						destination: final_destination.path().cloned().unwrap_or_default(),
@@ -779,16 +818,6 @@ impl JobHandler for FileCopyJob {
 
 					// Mark as failed in metadata
 					self.job_metadata.set_error(&resolved_source, e.to_string());
-
-					// The previous file comes back where it was.
-					if let (Some(previous), Some(dest_path)) = (previous.take(), &dest_path) {
-						if let Err(error) = trash::restore(&previous, dest_path).await {
-							ctx.add_non_critical_error(format!(
-								"Could not put {} back after the copy failed: {error}",
-								dest_path.display()
-							));
-						}
-					}
 				}
 			}
 
@@ -801,7 +830,40 @@ impl JobHandler for FileCopyJob {
 			}
 		}
 
-		// Phase 4: Complete
+		ctx.check_interrupt().await?;
+
+		// Persist final job state with all file statuses
+		self.persist_job_state_to_db(&ctx).await?;
+
+		if !failed_copies.is_empty() {
+			ctx.log(format!(
+				"Copy operation failed: {} copied, {} skipped, {} failed",
+				copied_count,
+				skipped_count,
+				failed_copies.len()
+			));
+			let message = if failed_copies.len() == 1 && copied_count == 0 && skipped_count == 0 {
+				let failure = &failed_copies[0];
+				format!(
+					"Failed to copy {} to {}: {}",
+					failure.source.display(),
+					failure.destination.display(),
+					failure.error
+				)
+			} else {
+				format!(
+					"{} file {} operation(s) failed ({} copied, {} skipped): {}",
+					failed_copies.len(),
+					if is_move { "move" } else { "copy" },
+					copied_count,
+					skipped_count,
+					failed_copies[0].error
+				)
+			};
+			return Err(JobError::execution(message));
+		}
+
+		// Phase 4: Complete (only reached when no item failed)
 		let final_elapsed = progress_aggregator.speed_tracker.lock().unwrap().elapsed();
 		let final_strategy_metadata = progress_aggregator
 			.strategy_metadata
@@ -819,25 +881,21 @@ impl JobHandler for FileCopyJob {
 			current_operation: "Copy operation complete".to_string(),
 			estimated_remaining: Some(Duration::ZERO),
 			preparation_complete: true,
-			error_count: failed_copies.len(),
+			error_count: 0,
 			transfer_rate: 0.0,
 			elapsed: Some(final_elapsed),
 			strategy_metadata: final_strategy_metadata,
 		};
 		ctx.progress(Progress::generic(progress.to_generic_progress()));
 
-		// Persist final job state with all file statuses
-		self.persist_job_state_to_db(&ctx).await?;
-
 		ctx.log(format!(
-			"Copy operation completed: {} copied, {} failed",
-			copied_count,
-			failed_copies.len()
+			"Copy operation completed: {} copied, {} skipped, 0 failed",
+			copied_count, skipped_count
 		));
 
 		Ok(FileCopyOutput {
 			copied_count,
-			failed_count: failed_copies.len(),
+			failed_count: 0,
 			total_bytes,
 			duration: self.started_at.elapsed(),
 			failed_copies,
@@ -1052,8 +1110,11 @@ impl<'a> ProgressAggregator<'a> {
 
 impl ToGenericProgress for CopyProgress {
 	fn to_generic_progress(&self) -> GenericProgress {
-		// Calculate percentage based on bytes if available, otherwise use file count
-		let percentage = if self.total_bytes > 0 {
+		// Calculate percentage based on bytes if available, otherwise use file count.
+		// Completed operations with zero errors (such as intentional skips) finish at 1.0.
+		let percentage = if matches!(self.phase, CopyPhase::Complete) && self.error_count == 0 {
+			1.0
+		} else if self.total_bytes > 0 {
 			(self.bytes_copied as f32 / self.total_bytes as f32).clamp(0.0, 1.0)
 		} else if self.total_files > 0 {
 			(self.files_copied as f32 / self.total_files as f32).clamp(0.0, 1.0)
