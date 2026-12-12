@@ -11,7 +11,7 @@ use tokio::time::timeout;
 mod wait;
 use wait::{
 	wait_for_connected_device, wait_for_dir_entries, wait_for_file, wait_for_file_matching,
-	wait_for_paired_device, wait_for_peer, wait_for_transfer,
+	wait_for_paired_device, wait_for_peer, wait_for_transfer, wait_until,
 };
 
 /// Alice's scenario - pairs, restarts, then sends files
@@ -783,4 +783,431 @@ async fn test_file_transfer_kill_mid_receive() {
 	let (partials, others) = received_entries();
 	assert!(partials.is_empty(), "no partial may remain: {:?}", partials);
 	assert_eq!(others, vec![KILL_FILE_NAME.to_string()]);
+}
+
+const PULL_KILL_TEST_DIR: &str = "/tmp/spacedrive-kill-pull-test";
+const PULL_KILL_RECEIVED_DIR: &str = "/tmp/received_files_pull_kill";
+const PULL_KILL_FILE_NAME: &str = "big_pull.bin";
+const PULL_KILL_FILE_SIZE: usize = 256 * 1024 * 1024;
+
+fn pull_kill_marker(name: &str) -> PathBuf {
+	PathBuf::from(PULL_KILL_TEST_DIR).join(name)
+}
+
+fn pull_received_entries() -> (Vec<String>, Vec<String>) {
+	let names: Vec<String> = std::fs::read_dir(PULL_KILL_RECEIVED_DIR)
+		.unwrap()
+		.filter_map(|entry| entry.ok())
+		.map(|entry| entry.file_name().to_string_lossy().to_string())
+		.collect();
+	names
+		.into_iter()
+		.partition(|name| name.ends_with(".sdpart"))
+}
+
+async fn allow_pull_kill_dir(core: &Core, dir: &std::path::Path) {
+	let networking = core.networking().expect("networking initialized");
+	let protocol_registry = networking.protocol_registry();
+	let registry = protocol_registry.read().await;
+	let handler = registry
+		.get_handler("file_transfer")
+		.expect("file transfer handler registered");
+	handler
+		.as_any()
+		.downcast_ref::<sd_core::service::network::protocol::FileTransferProtocolHandler>()
+		.expect("file transfer handler type")
+		.add_allowed_path(dir.to_path_buf());
+}
+
+/// Alice hosts a 256 MiB file for Bob to pull.
+#[tokio::test]
+#[ignore]
+async fn alice_pull_kill_scenario() {
+	if env::var("TEST_ROLE").unwrap_or_default() != "alice" {
+		return;
+	}
+	env::set_var("SPACEDRIVE_TEST_DIR", PULL_KILL_TEST_DIR);
+	let data_dir = PathBuf::from(PULL_KILL_TEST_DIR).join("alice");
+
+	let mut core = timeout(Duration::from_secs(10), Core::new(data_dir.clone()))
+		.await
+		.unwrap()
+		.unwrap();
+	core.device
+		.set_name("Alice's Pull Test Device".to_string())
+		.unwrap();
+	let alice_slug = sd_core::device::get_current_device_slug();
+	timeout(Duration::from_secs(10), core.init_networking())
+		.await
+		.unwrap()
+		.unwrap();
+	let _library = core
+		.libraries
+		.create_library("Alice Pull Kill Library", None, core.context.clone())
+		.await
+		.unwrap();
+
+	let source_dir = data_dir.join("files_for_bob");
+	std::fs::create_dir_all(&source_dir).unwrap();
+	let source = source_dir.join(PULL_KILL_FILE_NAME);
+	let content: Vec<u8> = (0..PULL_KILL_FILE_SIZE / 4)
+		.flat_map(|i| (i as u32).wrapping_mul(2_654_435_761).to_le_bytes())
+		.collect();
+	std::fs::write(&source, &content).unwrap();
+	std::fs::write(
+		pull_kill_marker("expected_hash.txt"),
+		blake3::hash(&content).to_hex().as_str(),
+	)
+	.unwrap();
+	drop(content);
+	allow_pull_kill_dir(&core, &source_dir).await;
+
+	let (pairing_code, _) = timeout(
+		Duration::from_secs(15),
+		core.networking()
+			.expect("networking initialized")
+			.start_pairing_as_initiator(false),
+	)
+	.await
+	.unwrap()
+	.unwrap();
+	std::fs::write(pull_kill_marker("pairing_code.txt"), &pairing_code).unwrap();
+	let _bob_id = wait_for_paired_device(&core, Duration::from_secs(45))
+		.await
+		.expect("Alice: Bob never connected");
+	wait_for_file(pull_kill_marker("bob_paired.txt"), Duration::from_secs(60))
+		.await
+		.expect("Alice: Bob never confirmed pairing");
+
+	std::fs::write(pull_kill_marker("alice_slug.txt"), &alice_slug).unwrap();
+	std::fs::write(
+		pull_kill_marker("alice_source_path.txt"),
+		source.to_string_lossy().as_bytes(),
+	)
+	.unwrap();
+	std::fs::write(pull_kill_marker("alice_ready.txt"), "ready").unwrap();
+
+	let _ = wait_for_file(pull_kill_marker("done.txt"), Duration::from_secs(300)).await;
+}
+
+/// Bob initiates a remote pull, is killed mid-stream, and restarts to reconcile
+/// the interrupted job before running a fresh verified pull.
+#[tokio::test]
+#[ignore]
+async fn bob_pull_kill_scenario() {
+	let role = env::var("TEST_ROLE").unwrap_or_default();
+	if role != "bob" && role != "bob_restarted" {
+		return;
+	}
+	env::set_var("SPACEDRIVE_TEST_DIR", PULL_KILL_TEST_DIR);
+	let data_dir = PathBuf::from(PULL_KILL_TEST_DIR).join("bob");
+
+	let mut core = timeout(Duration::from_secs(10), Core::new(data_dir.clone()))
+		.await
+		.unwrap()
+		.unwrap();
+	core.device
+		.set_name("Bob's Pull Test Device".to_string())
+		.unwrap();
+	let bob_slug = sd_core::device::get_current_device_slug();
+	timeout(Duration::from_secs(10), core.init_networking())
+		.await
+		.unwrap()
+		.unwrap();
+	allow_pull_kill_dir(&core, std::path::Path::new(PULL_KILL_RECEIVED_DIR)).await;
+
+	if role == "bob" {
+		let library = core
+			.libraries
+			.create_library("Bob Pull Kill Library", None, core.context.clone())
+			.await
+			.unwrap();
+		std::fs::write(
+			pull_kill_marker("bob_library_id.txt"),
+			library.id().to_string(),
+		)
+		.unwrap();
+
+		let pairing_code = wait_for_file(
+			pull_kill_marker("pairing_code.txt"),
+			Duration::from_secs(60),
+		)
+		.await
+		.expect("Bob: Alice never wrote a pairing code");
+		timeout(
+			Duration::from_secs(15),
+			core.networking()
+				.expect("networking initialized")
+				.start_pairing_as_joiner(&pairing_code, false),
+		)
+		.await
+		.unwrap()
+		.unwrap();
+		wait_for_paired_device(&core, Duration::from_secs(30))
+			.await
+			.expect("Bob: pairing timeout");
+		std::fs::write(pull_kill_marker("bob_paired.txt"), "paired").unwrap();
+
+		wait_for_file(pull_kill_marker("alice_ready.txt"), Duration::from_secs(60))
+			.await
+			.expect("Bob: Alice never became ready");
+		let alice_slug =
+			std::fs::read_to_string(pull_kill_marker("alice_slug.txt")).expect("alice slug");
+		let alice_source =
+			std::fs::read_to_string(pull_kill_marker("alice_source_path.txt")).expect("src path");
+
+		let action_manager = core
+			.context
+			.get_action_manager()
+			.await
+			.expect("action manager initialized");
+		let dest_path = PathBuf::from(PULL_KILL_RECEIVED_DIR).join(PULL_KILL_FILE_NAME);
+		let copy_action = sd_core::ops::files::copy::action::FileCopyAction {
+			sources: sd_core::domain::addressing::SdPathBatch::new(vec![
+				sd_core::domain::addressing::SdPath::physical(
+					alice_slug.trim().to_string(),
+					PathBuf::from(alice_source.trim()),
+				),
+			]),
+			destination: sd_core::domain::addressing::SdPath::physical(bob_slug, &dest_path),
+			options: sd_core::ops::files::copy::CopyOptions {
+				overwrite: false,
+				verify_checksum: true,
+				preserve_timestamps: true,
+				..Default::default()
+			},
+			on_conflict: None,
+		};
+		let receipt = action_manager
+			.dispatch_library(Some(library.id()), copy_action)
+			.await
+			.expect("Bob: failed to dispatch pull action");
+		std::fs::write(
+			pull_kill_marker("pull_job_id.txt"),
+			receipt.id.0.to_string(),
+		)
+		.unwrap();
+
+		let _ = wait_for_file(pull_kill_marker("done.txt"), Duration::from_secs(300)).await;
+	} else {
+		let lib_id: uuid::Uuid = std::fs::read_to_string(pull_kill_marker("bob_library_id.txt"))
+			.expect("library id")
+			.trim()
+			.parse()
+			.expect("valid lib uuid");
+		let original_job_id: uuid::Uuid =
+			std::fs::read_to_string(pull_kill_marker("pull_job_id.txt"))
+				.expect("pull job id")
+				.trim()
+				.parse()
+				.expect("valid job uuid");
+
+		let library = core
+			.libraries
+			.get_library(lib_id)
+			.await
+			.expect("Bob library reloaded on restart");
+
+		// Startup must sweep the partial left behind by SIGKILL.
+		wait_until(
+			"abandoned pull partial sweep",
+			Duration::from_secs(30),
+			|| async { pull_received_entries().0.is_empty().then_some(()) },
+		)
+		.await
+		.expect("restarted Bob must sweep abandoned pull partial");
+
+		// Original interrupted job must reach a terminal state and never claim Completed.
+		let original_info = wait_until(
+			"restarted pull job terminal",
+			Duration::from_secs(30),
+			|| async {
+				let info = library.jobs().get_job_info(original_job_id).await.ok()??;
+				info.status.is_terminal().then_some(info)
+			},
+		)
+		.await
+		.expect("restarted pull job never reached a terminal state");
+
+		let dest_path = PathBuf::from(PULL_KILL_RECEIVED_DIR).join(PULL_KILL_FILE_NAME);
+		std::fs::write(
+			pull_kill_marker("restarted_check.txt"),
+			format!(
+				"{:?}|{}|{}|{}",
+				original_info.status,
+				original_info.progress,
+				original_info.error_message.is_some(),
+				dest_path.exists()
+			),
+		)
+		.unwrap();
+
+		assert!(
+			!dest_path.exists(),
+			"destination must not be published after killed pull recovery"
+		);
+		assert_ne!(
+			original_info.status,
+			sd_core::infra::job::types::JobStatus::Completed,
+			"interrupted pull job reported false completion (progress={}, error={:?})",
+			original_info.progress,
+			original_info.error_message
+		);
+		assert_eq!(
+			original_info.status,
+			sd_core::infra::job::types::JobStatus::Failed
+		);
+
+		// Verify a fresh retry pull after restart transfers the complete file cleanly.
+		let alice_id = wait_for_paired_device(&core, Duration::from_secs(30))
+			.await
+			.expect("Bob: Alice missing from paired registry after restart");
+		let _ = wait_for_peer(&core, alice_id, Duration::from_secs(30)).await;
+
+		let alice_slug =
+			std::fs::read_to_string(pull_kill_marker("alice_slug.txt")).expect("alice slug");
+		let alice_source =
+			std::fs::read_to_string(pull_kill_marker("alice_source_path.txt")).expect("src path");
+		let action_manager = core
+			.context
+			.get_action_manager()
+			.await
+			.expect("action manager initialized");
+		let retry_action = sd_core::ops::files::copy::action::FileCopyAction {
+			sources: sd_core::domain::addressing::SdPathBatch::new(vec![
+				sd_core::domain::addressing::SdPath::physical(
+					alice_slug.trim().to_string(),
+					PathBuf::from(alice_source.trim()),
+				),
+			]),
+			destination: sd_core::domain::addressing::SdPath::physical(bob_slug, &dest_path),
+			options: sd_core::ops::files::copy::CopyOptions {
+				overwrite: false,
+				verify_checksum: true,
+				preserve_timestamps: true,
+				..Default::default()
+			},
+			on_conflict: None,
+		};
+		let retry_receipt = action_manager
+			.dispatch_library(Some(library.id()), retry_action)
+			.await
+			.expect("Bob: retry pull failed to dispatch");
+
+		let retry_info = wait_until("retry pull terminal", Duration::from_secs(180), || async {
+			let info = library
+				.jobs()
+				.get_job_info(retry_receipt.id.0)
+				.await
+				.ok()??;
+			info.status.is_terminal().then_some(info)
+		})
+		.await
+		.expect("retry pull did not finish");
+		assert_eq!(
+			retry_info.status,
+			sd_core::infra::job::types::JobStatus::Completed,
+			"fresh retry pull failed: {:?}",
+			retry_info.error_message
+		);
+		std::fs::write(pull_kill_marker("bob_pull_success.txt"), "success").unwrap();
+		let _ = wait_for_file(pull_kill_marker("done.txt"), Duration::from_secs(60)).await;
+	}
+}
+
+/// Killing Bob mid-pull leaves no published destination and one partial, restart sweeps the
+/// partial and settles the interrupted pull job honestly rather than reporting false completion,
+/// and a fresh pull retry completes with verified bytes.
+#[tokio::test]
+async fn test_file_transfer_pull_kill_mid_receive() {
+	let _ = std::fs::remove_dir_all(PULL_KILL_TEST_DIR);
+	let _ = std::fs::remove_dir_all(PULL_KILL_RECEIVED_DIR);
+	std::fs::create_dir_all(PULL_KILL_TEST_DIR).unwrap();
+	std::fs::create_dir_all(PULL_KILL_RECEIVED_DIR).unwrap();
+	let destination = PathBuf::from(PULL_KILL_RECEIVED_DIR).join(PULL_KILL_FILE_NAME);
+
+	let mut runner = CargoTestRunner::for_test_file("file_transfer_with_restart_test")
+		.with_timeout(Duration::from_secs(300))
+		.add_subprocess("alice", "alice_pull_kill_scenario")
+		.add_subprocess("bob", "bob_pull_kill_scenario")
+		.add_subprocess("bob_restarted", "bob_pull_kill_scenario");
+	runner.spawn_single_process("alice").await.unwrap();
+	runner.spawn_single_process("bob").await.unwrap();
+
+	// Wait until Bob has recorded the copy job id and written bytes into a staging partial.
+	let started = std::time::Instant::now();
+	loop {
+		let (partials, _) = pull_received_entries();
+		let receiving = pull_kill_marker("pull_job_id.txt").exists()
+			&& partials.iter().any(|name| {
+				std::fs::metadata(PathBuf::from(PULL_KILL_RECEIVED_DIR).join(name))
+					.is_ok_and(|meta| meta.len() > 0)
+			});
+		if receiving {
+			break;
+		}
+		assert!(
+			!destination.exists(),
+			"incomplete destination must not be published before completion"
+		);
+		if started.elapsed() > Duration::from_secs(180) {
+			runner.kill_all().await;
+			panic!("no pull receive started within 180s");
+		}
+		tokio::time::sleep(Duration::from_millis(5)).await;
+	}
+	runner.kill_process("bob").await.unwrap();
+	tracing::info!("Orchestrator: killed Bob mid-pull");
+
+	assert!(
+		!destination.exists(),
+		"killed pull must never publish an incomplete destination"
+	);
+	let (partials, others) = pull_received_entries();
+	assert!(
+		others.is_empty(),
+		"unexpected published files: {:?}",
+		others
+	);
+	assert_eq!(
+		partials.len(),
+		1,
+		"killed pull should leave one partial for restart cleanup"
+	);
+
+	runner.spawn_single_process("bob_restarted").await.unwrap();
+	let check_line = wait_for_file(
+		pull_kill_marker("restarted_check.txt"),
+		Duration::from_secs(60),
+	)
+	.await
+	.expect("restarted Bob did not record original job settlement");
+
+	let parts: Vec<&str> = check_line.trim().split('|').collect();
+	assert_eq!(
+		parts.first().copied(),
+		Some("Failed"),
+		"interrupted pull job settled unexpectedly after restart: {}",
+		check_line
+	);
+	assert!(!destination.exists(), "destination appeared without retry");
+
+	let result = runner
+		.wait_for_success(|_| pull_kill_marker("bob_pull_success.txt").exists())
+		.await;
+	std::fs::write(pull_kill_marker("done.txt"), "done").unwrap();
+	if let Err(e) = result {
+		panic!("fresh pull retry after restart did not complete: {}", e);
+	}
+
+	let expected_hash = std::fs::read_to_string(pull_kill_marker("expected_hash.txt")).unwrap();
+	let received = std::fs::read(&destination).unwrap();
+	assert_eq!(received.len(), PULL_KILL_FILE_SIZE);
+	assert_eq!(
+		blake3::hash(&received).to_hex().as_str(),
+		expected_hash.trim()
+	);
+	let (partials, others) = pull_received_entries();
+	assert!(partials.is_empty(), "no partial may remain: {:?}", partials);
+	assert_eq!(others, vec![PULL_KILL_FILE_NAME.to_string()]);
 }
