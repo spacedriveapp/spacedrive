@@ -43,6 +43,10 @@ still needs native Windows Unicode and long-target shortcut checks. The
 fork installer workflow builds Windows x64 and both Mac architectures. Mac
 packages use ad-hoc signatures, as requested, without Apple notarization or
 updater publication. `issue-fix-progress.md` records the fixes and test limits.
+Windows x64 and Intel Mac packages passed their installer checks in run
+49077679783. ARM64 hit the 330-minute timeout before signing. Its recovery
+build prepares dependencies without building sidecars twice and disables fat
+LTO on the constrained runner, keeping the same application features.
 
 gpui client fresh start (Capy FAN-16758, December 4). The Photos prototype
 moved to `archive/native-photos` (reference only, never built). `apps/native`

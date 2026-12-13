@@ -439,3 +439,5 @@
 ## Fork 安装包构建
 
 修复范围已冻结。通过 `.github/workflows/fork-installers.yml` 构建 Windows x64、macOS Apple Silicon 和 Intel 安装包，产物保存在 GitHub Actions。macOS 按用户选择使用 ad-hoc 签名，不使用 Developer ID 证书、不进行 Apple 公证。此次打包不发布自动更新。提交前已运行 `cargo fmt --all`，修正第九轮记录中的格式差异。
+
+[首次构建](https://github.com/Niaddice/spacedrive/actions/runs/49077679783) 已生成 Windows x64 和 Intel Mac 安装包，两者均通过包内文件和版本检查，Intel Mac 也通过 ad-hoc 签名、架构和 DMG 校验。ARM64 在 330 分钟时超时取消，尚未开始签名，日志没有编译错误。恢复构建增加按平台选择，跳过依赖准备阶段的重复 sidecar 编译，并仅对 ARM64 关闭 fat LTO、使用 16 个 codegen units 和 2 个 Cargo 并行任务。应用源码与功能集保持不变。

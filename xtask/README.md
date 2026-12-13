@@ -81,6 +81,10 @@ Sets up your development environment:
 cargo xtask setup
 ```
 
+Installer workflows can use `cargo run -p xtask -- setup --native-deps --skip-sidecar-build`
+to prepare dependencies and Cargo configuration, then build the daemon and CLI
+once with their final features. Without this flag, setup still builds both sidecars.
+
 **First time setup:**
 
 ```bash

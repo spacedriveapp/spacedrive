@@ -68,6 +68,7 @@ fn main() -> Result<()> {
 			"               --native-deps  also download FFmpeg, libheif and Pdfium, and build"
 		);
 		eprintln!("                              the daemon with the ffmpeg and heif features");
+		eprintln!("               --skip-sidecar-build  prepare dependencies and config only");
 		eprintln!("  build-ios    Build sd-ios-core XCFramework for iOS devices and simulator");
 		eprintln!("  build-mobile Build sd-mobile-core for React Native iOS/Android");
 		eprintln!("  test-core    Run all core tests with progress tracking (--unit, --integration, --acceptance or --hosted to pick a group)");
@@ -87,7 +88,10 @@ fn main() -> Result<()> {
 	}
 
 	match args[1].as_str() {
-		"setup" => setup(args.iter().any(|arg| arg == "--native-deps"))?,
+		"setup" => setup(
+			args.iter().any(|arg| arg == "--native-deps"),
+			args.iter().any(|arg| arg == "--skip-sidecar-build"),
+		)?,
 		"build-ios" => build_ios()?,
 		"build-mobile" => build_mobile()?,
 		"test-core" => {
@@ -134,7 +138,7 @@ fn main() -> Result<()> {
 /// This replaces the old `pnpm prep` workflow with a pure Rust implementation.
 /// It generates the cargo config and, with `--native-deps`, downloads the
 /// prebuilt codec bundle.
-fn setup(with_native_deps: bool) -> Result<()> {
+fn setup(with_native_deps: bool, skip_sidecar_build: bool) -> Result<()> {
 	println!("Setting up Spacedrive development environment...");
 	println!();
 
@@ -301,6 +305,11 @@ fn setup(with_native_deps: bool) -> Result<()> {
 		has_native_deps.then_some(native_deps_dir.as_path()),
 		mobile_deps,
 	)?;
+
+	// Packaging builds the sidecars once with its final feature set.
+	if skip_sidecar_build {
+		return Ok(());
+	}
 
 	// Build the release daemon and CLI for Tauri bundler validation
 	// The Tauri config references both in externalBin, so we need to build them

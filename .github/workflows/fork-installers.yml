@@ -4,6 +4,16 @@ on:
   push:
     branches: [codex/issue-fixes-installers]
   workflow_dispatch:
+    inputs:
+      platform:
+        description: Platform to package
+        type: choice
+        default: all
+        options:
+          - all
+          - windows-x64
+          - macos-arm64
+          - macos-x86_64
 
 permissions:
   contents: read
@@ -19,32 +29,60 @@ env:
   SD_GIT_SHA: ${{ github.sha }}
 
 jobs:
+  plan:
+    if: github.ref == 'refs/heads/codex/issue-fixes-installers'
+    runs-on: ubuntu-latest
+    outputs:
+      include: ${{ steps.select.outputs.include }}
+    steps:
+      - name: Select installer platforms
+        id: select
+        shell: bash
+        env:
+          REQUESTED_PLATFORM: ${{ inputs.platform || 'all' }}
+        run: |
+          set -euo pipefail
+          include=$(jq -ce --arg platform "$REQUESTED_PLATFORM" \
+            'map(select($platform == "all" or .platform == $platform)) | select(length > 0)' <<'JSON'
+          [
+            {
+              "platform": "windows-x64",
+              "runner": "windows-latest",
+              "target": "x86_64-pc-windows-msvc",
+              "bundles": "nsis",
+              "daemon-features": ""
+            },
+            {
+              "platform": "macos-arm64",
+              "runner": "macos-26",
+              "target": "aarch64-apple-darwin",
+              "bundles": "app",
+              "daemon-features": "sd-core/footage,sd-cli/nfs",
+              "mac-arch": "arm64"
+            },
+            {
+              "platform": "macos-x86_64",
+              "runner": "macos-15-intel",
+              "target": "x86_64-apple-darwin",
+              "bundles": "app",
+              "daemon-features": "sd-core/footage-without-onnx,sd-cli/nfs",
+              "mac-arch": "x86_64"
+            }
+          ]
+          JSON
+          )
+          printf 'include=%s\n' "$include" >> "$GITHUB_OUTPUT"
+
   package:
     if: github.ref == 'refs/heads/codex/issue-fixes-installers'
+    needs: plan
     name: Package ${{ matrix.platform }}
     runs-on: ${{ matrix.runner }}
     timeout-minutes: 330
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - platform: windows-x64
-            runner: windows-latest
-            target: x86_64-pc-windows-msvc
-            bundles: nsis
-            daemon-features: ''
-          - platform: macos-arm64
-            runner: macos-26
-            target: aarch64-apple-darwin
-            bundles: app
-            daemon-features: sd-core/footage,sd-cli/nfs
-            mac-arch: arm64
-          - platform: macos-x86_64
-            runner: macos-15-intel
-            target: x86_64-apple-darwin
-            bundles: app
-            daemon-features: sd-core/footage-without-onnx,sd-cli/nfs
-            mac-arch: x86_64
+        include: ${{ fromJSON(needs.plan.outputs.include) }}
     env:
       BUILD_PLATFORM: ${{ matrix.platform }}
       BUILD_TARGET: ${{ matrix.target }}
@@ -56,12 +94,23 @@ jobs:
         with:
           persist-credentials: false
 
+      - name: Configure the ARM64 release build
+        if: matrix.platform == 'macos-arm64'
+        shell: bash
+        run: |
+          {
+            echo 'CARGO_PROFILE_RELEASE_LTO=off'
+            echo 'CARGO_PROFILE_RELEASE_CODEGEN_UNITS=16'
+            echo 'CARGO_BUILD_JOBS=2'
+          } >> "$GITHUB_ENV"
+
       - name: Prepare macOS build dependencies
         if: runner.os == 'macOS'
         uses: ./.github/actions/setup-system
         with:
           target: ${{ matrix.target }}
           native-deps: 'true'
+          build-sidecars: 'false'
           restore-cache: 'false'
           save-cache: 'false'
 

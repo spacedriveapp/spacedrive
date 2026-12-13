@@ -28,6 +28,10 @@ inputs:
     description: Download the FFmpeg, libheif and Pdfium bundle into apps/.deps
     required: false
     default: 'false'
+  build-sidecars:
+    description: Build the daemon and CLI during setup
+    required: false
+    default: 'true'
 runs:
   using: 'composite'
   steps:
@@ -121,4 +125,4 @@ runs:
       env:
         TARGET_TRIPLE: ${{ inputs.target }}
         GITHUB_TOKEN: ${{ inputs.token }}
-      run: cargo run -p xtask -- setup ${{ inputs.native-deps == 'true' && '--native-deps' || '' }}
+      run: cargo run -p xtask -- setup ${{ inputs.native-deps == 'true' && '--native-deps' || '' }} ${{ inputs.build-sidecars != 'true' && '--skip-sidecar-build' || '' }}
