@@ -1174,15 +1174,17 @@ impl VolumeManager {
 		let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
 			return match self.locate_path(path).await {
 				Some((_, spelled)) => spelled,
-				None => path.to_path_buf(),
+				None => crate::volume::spelling::index_spelling(path).into_owned(),
 			};
 		};
 		let parent = match self.locate_path(parent).await {
 			Some((_, spelled)) => spelled,
-			None => crate::common::utils::strip_windows_extended_prefix(
-				tokio::fs::canonicalize(parent)
-					.await
-					.unwrap_or_else(|_| parent.to_path_buf()),
+			None => crate::volume::spelling::index_spelling_owned(
+				crate::common::utils::strip_windows_extended_prefix(
+					tokio::fs::canonicalize(parent)
+						.await
+						.unwrap_or_else(|_| parent.to_path_buf()),
+				),
 			),
 		};
 		parent.join(name)

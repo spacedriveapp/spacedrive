@@ -130,21 +130,41 @@ impl Protection {
 	/// spaces nested inside it, whichever source holds them.
 	pub async fn of(context: &CoreContext, path: &Path, library: Uuid) -> Self {
 		let spaces = crate::ops::spaces::events::protected_spaces(context, library).await;
-		// Both spellings are kept for every space, since a path under one
-		// source can name a space of another through a firmlink. The volume
-		// lookup canonicalizes, so it runs off the async workers.
+		// Keep the volume spelling even for paths that do not exist yet, walking
+		// up to the deepest existing ancestor so new writes inside protected
+		// spaces are matched under either firmlink spelling.
 		let spelled = if spaces.is_empty() {
 			None
 		} else {
 			let manager = context.volume_manager.clone();
 			let runtime = tokio::runtime::Handle::current();
 			let owned = path.to_path_buf();
-			tokio::task::spawn_blocking(move || runtime.block_on(manager.locate_path(&owned)))
-				.await
-				.ok()
-				.flatten()
-				.map(|(_, spelled)| spelled)
-				.filter(|spelled| spelled != path)
+			tokio::task::spawn_blocking(move || {
+				let mut ancestor = owned.as_path();
+				while !ancestor.exists() {
+					match ancestor.parent() {
+						Some(parent) => ancestor = parent,
+						None => break,
+					}
+				}
+				let tail = owned.strip_prefix(ancestor).ok();
+				let located = runtime.block_on(manager.locate_path(ancestor));
+				match (located, tail) {
+					(Some((_, base)), Some(tail)) if !tail.as_os_str().is_empty() => {
+						Some(base.join(tail))
+					}
+					(Some((_, base)), _) => Some(base),
+					(None, _) => None,
+				}
+			})
+			.await
+			.ok()
+			.flatten()
+			.or_else(|| {
+				let fallback = crate::volume::spelling::index_spelling(path).into_owned();
+				(fallback != path).then_some(fallback)
+			})
+			.filter(|spelled| spelled != path)
 		};
 		Self {
 			path: path.to_path_buf(),
@@ -169,10 +189,13 @@ impl Protection {
 			return Some(name);
 		}
 		let spelled = self.spelled.as_ref().map(|spelled| spelled.join(below));
+		let indexed = crate::volume::spelling::index_spelling(&full);
 		self.spaces.iter().find_map(|(dir, set)| {
+			let dir_indexed = crate::volume::spelling::index_spelling(dir);
 			let inside = std::iter::once(&full)
 				.chain(spelled.as_ref())
-				.find_map(|path| path.strip_prefix(dir).ok())?;
+				.find_map(|path| path.strip_prefix(dir).ok())
+				.or_else(|| indexed.strip_prefix(dir_indexed.as_ref()).ok())?;
 			first_match(set, &names(inside))
 		})
 	}

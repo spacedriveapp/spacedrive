@@ -850,7 +850,7 @@ export function PathBar({path, devices, onNavigate}: PathBarProps) {
 				: breadcrumbsWidth;
 
 	return (
-		<div className="flex items-center gap-2">
+		<div className="flex min-w-0 max-w-full items-center gap-2">
 			<motion.div
 				animate={{width: currentWidth}}
 				transition={{duration: 0.2, ease: [0.25, 1, 0.5, 1]}}
@@ -858,7 +858,7 @@ export function PathBar({path, devices, onNavigate}: PathBarProps) {
 				onMouseLeave={() => !isEditing && setIsExpanded(false)}
 				onClick={handleContainerClick}
 				className={clsx(
-					'flex h-8 items-center gap-1.5 rounded-full px-3',
+					'flex h-8 min-w-0 max-w-full items-center gap-1.5 overflow-hidden rounded-full px-3',
 					'border-app-line/50 border backdrop-blur-xl',
 					'bg-app-overlay/80 transition-colors',
 					'focus-within:bg-sidebar-box/30 focus-within:border-sidebar-line/40',

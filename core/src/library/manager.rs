@@ -1230,108 +1230,122 @@ impl LibraryManager {
 	/// preventing duplicates during sync.
 	async fn create_default_layout(&self, library: &Arc<Library>) -> Result<()> {
 		use crate::domain::ItemType;
+		use crate::infra::db::entities::layout::{Column, Entity};
+		use crate::infra::db::entities::layout_item::{Column as ItemColumn, Entity as ItemEntity};
 		use crate::infra::sync::deterministic_library_default_uuid;
 		use chrono::Utc;
-		use sea_orm::{ActiveModelTrait, NotSet, Set};
+		use sea_orm::{ActiveModelTrait, NotSet, PaginatorTrait, Set};
 
 		let db = library.db().conn();
 		let library_id = library.id();
 
-		// Create default layout with deterministic UUID (same library = same UUID on all devices).
-		// The seeds keep the pre-rename "space" names so existing libraries keep their default rows.
-		let layout_id = deterministic_library_default_uuid(library_id, "space", "All Devices");
-		let now = Utc::now();
-
-		let layout_model = crate::infra::db::entities::layout::ActiveModel {
-			id: NotSet,
-			uuid: Set(layout_id),
-			name: Set("Default".to_string()),
-			icon: Set("Planet".to_string()),
-			color: Set("#3B82F6".to_string()),
-			order: Set(0),
-			created_at: Set(now.into()),
-			updated_at: Set(now.into()),
-		};
-
-		// Use atomic upsert to handle race conditions with sync
-		// If Alice's layout syncs to Bob before this runs, the upsert will update instead of failing
-		use crate::infra::db::entities::layout::{Column, Entity};
-		Entity::insert(layout_model)
-			.on_conflict(
-				sea_orm::sea_query::OnConflict::column(Column::Uuid)
-					.update_columns([
-						Column::Name,
-						Column::Icon,
-						Column::Color,
-						Column::Order,
-						Column::UpdatedAt,
-					])
-					.to_owned(),
-			)
-			.exec(db)
+		// Only seed the default layout and items when the library has no layouts yet so
+		// restarting does not resurrect layouts or default items the user deleted.
+		let existing_layouts = Entity::find()
+			.count(db)
 			.await
 			.map_err(LibraryError::DatabaseError)?;
 
-		// Query the layout back to get the id for creating items/groups
-		let layout_result = Entity::find()
-			.filter(Column::Uuid.eq(layout_id))
-			.one(db)
-			.await
-			.map_err(LibraryError::DatabaseError)?
-			.ok_or_else(|| LibraryError::Other("Layout not found after upsert".to_string()))?;
+		if existing_layouts == 0 {
+			// Create default layout with deterministic UUID (same library = same UUID on all devices).
+			// The seeds keep the pre-rename "space" names so existing libraries keep their default rows.
+			let layout_id = deterministic_library_default_uuid(library_id, "space", "All Devices");
+			let now = Utc::now();
 
-		info!("Created default layout for library {}", library.id());
-
-		// Keep stable item keys while the UI gives these destinations plain
-		// product names such as Home, Storage, and Protection.
-		let layout_items = vec![
-			(ItemType::Overview, "Overview", 0),
-			(ItemType::Recents, "Recents", 1),
-			(
-				ItemType::Collection {
-					slug: "screenshots".to_string(),
-				},
-				"Screenshots",
-				2,
-			),
-			(ItemType::Sources, "Sources", 3),
-			(ItemType::Redundancy, "Redundancy", 4),
-		];
-
-		use crate::infra::db::entities::layout_item::{Column as ItemColumn, Entity as ItemEntity};
-
-		for (item_type, item_name, order) in layout_items {
-			let item_type_json = serde_json::to_string(&item_type).map_err(|e| {
-				LibraryError::Other(format!("Failed to serialize item_type: {}", e))
-			})?;
-
-			let item_uuid = deterministic_library_default_uuid(library_id, "space_item", item_name);
-
-			let item_model = crate::infra::db::entities::layout_item::ActiveModel {
+			let layout_model = crate::infra::db::entities::layout::ActiveModel {
 				id: NotSet,
-				uuid: Set(item_uuid),
-				layout_id: Set(layout_result.id),
-				group_id: Set(None),   // Layout-level items have no group
-				entry_uuid: Set(None), // Default items don't have entries
-				item_type: Set(item_type_json),
-				order: Set(order),
+				uuid: Set(layout_id),
+				name: Set("Default".to_string()),
+				icon: Set("Planet".to_string()),
+				color: Set("#3B82F6".to_string()),
+				order: Set(0),
 				created_at: Set(now.into()),
+				updated_at: Set(now.into()),
 			};
 
 			// Use atomic upsert to handle race conditions with sync
-			ItemEntity::insert(item_model)
+			// If Alice's layout syncs to Bob before this runs, the upsert will update instead of failing
+			Entity::insert(layout_model)
 				.on_conflict(
-					sea_orm::sea_query::OnConflict::column(ItemColumn::Uuid)
+					sea_orm::sea_query::OnConflict::column(Column::Uuid)
 						.update_columns([
-							ItemColumn::GroupId,
-							ItemColumn::ItemType,
-							ItemColumn::Order,
+							Column::Name,
+							Column::Icon,
+							Column::Color,
+							Column::Order,
+							Column::UpdatedAt,
 						])
 						.to_owned(),
 				)
 				.exec(db)
 				.await
 				.map_err(LibraryError::DatabaseError)?;
+
+			// Query the layout back to get the id for creating items/groups
+			let layout_result = Entity::find()
+				.filter(Column::Uuid.eq(layout_id))
+				.one(db)
+				.await
+				.map_err(LibraryError::DatabaseError)?
+				.ok_or_else(|| LibraryError::Other("Layout not found after upsert".to_string()))?;
+
+			info!("Created default layout for library {}", library.id());
+
+			// Keep stable item keys while the UI gives these destinations plain
+			// product names such as Home, Storage, and Protection.
+			let layout_items = vec![
+				(ItemType::Overview, "Overview", 0),
+				(ItemType::Recents, "Recents", 1),
+				(
+					ItemType::Collection {
+						slug: "screenshots".to_string(),
+					},
+					"Screenshots",
+					2,
+				),
+				(ItemType::Sources, "Sources", 3),
+				(ItemType::Redundancy, "Redundancy", 4),
+			];
+
+			for (item_type, item_name, order) in layout_items {
+				let item_type_json = serde_json::to_string(&item_type).map_err(|e| {
+					LibraryError::Other(format!("Failed to serialize item_type: {}", e))
+				})?;
+
+				let item_uuid =
+					deterministic_library_default_uuid(library_id, "space_item", item_name);
+
+				let item_model = crate::infra::db::entities::layout_item::ActiveModel {
+					id: NotSet,
+					uuid: Set(item_uuid),
+					layout_id: Set(layout_result.id),
+					group_id: Set(None),   // Layout-level items have no group
+					entry_uuid: Set(None), // Default items don't have entries
+					item_type: Set(item_type_json),
+					order: Set(order),
+					created_at: Set(now.into()),
+				};
+
+				// Use atomic upsert to handle race conditions with sync
+				ItemEntity::insert(item_model)
+					.on_conflict(
+						sea_orm::sea_query::OnConflict::column(ItemColumn::Uuid)
+							.update_columns([
+								ItemColumn::GroupId,
+								ItemColumn::ItemType,
+								ItemColumn::Order,
+							])
+							.to_owned(),
+					)
+					.exec(db)
+					.await
+					.map_err(LibraryError::DatabaseError)?;
+			}
+
+			info!(
+				"Created default layout-level items for library {}",
+				library.id()
+			);
 		}
 
 		// Retired defaults are removed so existing libraries converge on the
@@ -1345,11 +1359,6 @@ impl LibraryManager {
 				.await
 				.map_err(LibraryError::DatabaseError)?;
 		}
-
-		info!(
-			"Created default layout-level items for library {}",
-			library.id()
-		);
 
 		use crate::infra::db::entities::layout_group::{
 			Column as GroupColumn, Entity as GroupEntity,

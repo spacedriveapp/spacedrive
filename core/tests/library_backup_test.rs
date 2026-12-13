@@ -157,8 +157,9 @@ async fn backup_restores_identically_and_detects_tampering() -> Result<(), Error
 		.create_library("Backup fixture", None, core.context.clone())
 		.await?;
 
-	let root_a = temp.path().join("source-a");
-	let root_b = temp.path().join("source-b");
+	let root_base = tokio::fs::canonicalize(temp.path()).await?;
+	let root_a = root_base.join("source-a");
+	let root_b = root_base.join("source-b");
 	let files_a = write_tree(&root_a, 4, 5, "a").await?;
 	let files_b = write_tree(&root_b, 3, 3, "b").await?;
 	let (source_a, store_a) = track(&core, &library, root_a.clone(), files_a).await?;

@@ -427,7 +427,7 @@ export function ExplorerView({
 				{mode.type !== 'search' && <AwaitingPermissionBanner />}
 				<div
 					className={clsx(
-						'flex-1',
+						'min-h-0 min-w-0 flex-1',
 						viewMode === 'size'
 							? 'overflow-visible'
 							: 'overflow-auto'

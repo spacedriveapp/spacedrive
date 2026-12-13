@@ -84,7 +84,7 @@ export function QuickPreviewFullscreen({
 
 		const handleKeyDown = (e: KeyboardEvent) => {
 			// Only handle close events - let Explorer handle navigation
-			if (e.code === "Escape" || e.code === "Space") {
+			if (e.key === "Escape" || e.key === " ") {
 				e.preventDefault();
 				e.stopImmediatePropagation();
 				onClose();

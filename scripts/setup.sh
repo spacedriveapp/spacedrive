@@ -109,9 +109,9 @@ case "$(uname)" in
     # crates/ffmpeg is a default workspace member and links the system libav
     # libraries, so FFmpeg's headers must be present before the first build.
     if [ "$(uname -m)" = 'x86_64' ] && ! [ "${CI:-}" = "true" ]; then
-      brew install nasm cmake ffmpeg pkg-config
+      brew install nasm cmake ffmpeg pkg-config just
     elif ! [ "${CI:-}" = "true" ]; then
-      brew install cmake ffmpeg pkg-config
+      brew install cmake ffmpeg pkg-config just
     fi
 
     # Install rust deps for iOS
@@ -278,6 +278,9 @@ if [ "${CI:-}" != "true" ]; then
   echo "Installing Rust tools..."
 
   _tools="cargo-watch"
+  if ! has just; then
+    _tools="$_tools just"
+  fi
   if [ $MOBILE -eq 1 ]; then
     _tools="$_tools cargo-ndk" # For building Android
   fi
@@ -286,3 +289,4 @@ if [ "${CI:-}" != "true" ]; then
 fi
 
 echo 'Your machine has been setup for Spacedrive development!'
+echo "Next step: run 'just setup' (or 'bun install && cargo run -p xtask -- setup') to generate .cargo/config.toml."

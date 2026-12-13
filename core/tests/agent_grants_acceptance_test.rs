@@ -179,13 +179,26 @@ async fn grants_scope_expire_revoke_and_protect() -> anyhow::Result<()> {
 		base.join("tracked/private/secret.txt"),
 		base.join("outside/secret.txt"),
 		base.join("tracked"),
-		// Another case of the name is another directory on this volume.
-		base.join("tracked/PROJECT/docs/readme.md"),
 	] {
 		assert!(
 			escapes(check(&harness, &read.token, &path, GrantCap::Read).await),
 			"{} escaped",
 			path.display()
+		);
+	}
+	// On a case-sensitive volume another case is another directory and escapes;
+	// on a case-insensitive volume it reaches the same directory and stays scoped.
+	let upper_project = base.join("tracked/PROJECT/docs/readme.md");
+	if !base.join("tracked/PROJECT").exists() {
+		assert!(
+			escapes(check(&harness, &read.token, &upper_project, GrantCap::Read).await),
+			"{} escaped",
+			upper_project.display()
+		);
+	} else {
+		assert_eq!(
+			check(&harness, &read.token, &upper_project, GrantCap::Read).await,
+			Ok(readme.clone())
 		);
 	}
 	// Another spelling of the granted directory is that directory, and the

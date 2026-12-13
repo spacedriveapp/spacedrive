@@ -114,7 +114,7 @@ function ShellLayoutContent() {
 				)}
 			>
 				<div className="flex min-h-0 flex-1 overflow-hidden">
-					<AnimatePresence initial={false} mode="popLayout">
+					<AnimatePresence initial={false}>
 						{sidebarVisible && (
 							<motion.div
 								initial={{x: -SHELL_SIDEBAR_WIDTH, width: 0}}

@@ -44,7 +44,14 @@ impl LibraryAction for ReorderGroupsAction {
 			let mut active_model: crate::infra::db::entities::layout_group::ActiveModel =
 				group_model.into();
 			active_model.order = Set(index as i32);
-			active_model.update(db).await.map_err(ActionError::SeaOrm)?;
+			let updated = active_model.update(db).await.map_err(ActionError::SeaOrm)?;
+
+			library
+				.sync_model_with_db(&updated, crate::infra::sync::ChangeType::Update, db)
+				.await
+				.map_err(|e| {
+					ActionError::Internal(format!("Failed to sync group reorder: {}", e))
+				})?;
 		}
 
 		Ok(ReorderOutput { success: true })
@@ -87,7 +94,14 @@ impl LibraryAction for ReorderItemsAction {
 			let mut active_model: crate::infra::db::entities::layout_item::ActiveModel =
 				item_model.into();
 			active_model.order = Set(index as i32);
-			active_model.update(db).await.map_err(ActionError::SeaOrm)?;
+			let updated = active_model.update(db).await.map_err(ActionError::SeaOrm)?;
+
+			library
+				.sync_model_with_db(&updated, crate::infra::sync::ChangeType::Update, db)
+				.await
+				.map_err(|e| {
+					ActionError::Internal(format!("Failed to sync item reorder: {}", e))
+				})?;
 		}
 
 		Ok(ReorderOutput { success: true })

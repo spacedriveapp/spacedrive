@@ -279,7 +279,7 @@ export function useExplorerKeyboard() {
 			}
 
 			// Escape: Clear selection
-			if (e.code === "Escape" && selectedFiles.length > 0) {
+			if (e.key === "Escape" && selectedFiles.length > 0) {
 				clearSelection();
 			}
 

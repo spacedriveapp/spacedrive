@@ -380,6 +380,8 @@ impl ContentTextIndex {
 			.map_err(|e| Error::Other(format!("invalid database path: {e}")))?
 			.create_if_missing(true)
 			.journal_mode(SqliteJournalMode::Wal)
+			.pragma("journal_size_limit", "67108864")
+			.pragma("wal_autocheckpoint", "1000")
 			.busy_timeout(Duration::from_secs(5));
 		let pool = SqlitePoolOptions::new()
 			.max_connections(4)
@@ -479,6 +481,11 @@ impl ContentTextIndex {
 	/// Close every connection. The file stays.
 	pub async fn close(&self) {
 		self.pool.close().await;
+	}
+
+	/// Checkpoint and truncate the WAL file if idle.
+	pub async fn checkpoint_wal(&self) -> Result<()> {
+		crate::checkpoint_wal_pool(&self.pool).await
 	}
 
 	/// File records past `after` with one of `extensions` whose row is

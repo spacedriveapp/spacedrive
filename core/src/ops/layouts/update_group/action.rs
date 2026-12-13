@@ -58,9 +58,9 @@ impl LibraryAction for UpdateGroupAction {
 
 		let result = active_model.update(db).await.map_err(ActionError::SeaOrm)?;
 
-		// Sync to peers (emits direct event)
+		// Use sync_model_with_db so integer layout_id FK resolves to UUID for peers.
 		library
-			.sync_model(&result, crate::infra::sync::ChangeType::Update)
+			.sync_model_with_db(&result, crate::infra::sync::ChangeType::Update, db)
 			.await
 			.map_err(|e| ActionError::Internal(format!("Failed to sync group: {}", e)))?;
 

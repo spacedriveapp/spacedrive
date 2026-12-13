@@ -132,7 +132,9 @@ impl State {
 		}
 		let options = SqliteConnectOptions::from_str(&format!("sqlite://{}", path.display()))?
 			.create_if_missing(true)
-			.journal_mode(SqliteJournalMode::Wal);
+			.journal_mode(SqliteJournalMode::Wal)
+			.pragma("journal_size_limit", "67108864")
+			.pragma("wal_autocheckpoint", "1000");
 		let pool = SqlitePoolOptions::new()
 			.max_connections(1)
 			.connect_with(options)

@@ -329,22 +329,13 @@ impl<J: JobHandler> JobExecutor<J> {
 		// Store the final result in the handle for the manager to retrieve
 		*self.state.output.lock().await = Some(result.clone());
 
-		match result {
+		let exec_status = match result {
 			Ok(ref output) => {
 				// Update metrics
 				self.state.metrics = metrics_ref.lock().await.clone();
 
-				// Update status with final progress
-				info!("Job {} sending Completed status", self.state.job_id);
-				if let Err(e) = self.state.status_tx.send(JobStatus::Completed) {
-					error!(
-						"Failed to send Completed status for job {}: {:?}",
-						self.state.job_id, e
-					);
-				}
-
-				// A row that cannot be removed is recorded as completed
-				// instead, so it never reads as running with no task behind it.
+				// Persist completion before notifying listeners so get_job_info never
+				// observes a stale "running" row after running_jobs drops the handle.
 				let forgotten =
 					self.state.should_persist
 						&& !keep_record && match self.state.job_db.forget(self.state.job_id).await {
@@ -387,6 +378,15 @@ impl<J: JobHandler> JobExecutor<J> {
 					self.prune_history().await;
 				}
 
+				// Update status with final progress after persistence settles
+				info!("Job {} sending Completed status", self.state.job_id);
+				if let Err(e) = self.state.status_tx.send(JobStatus::Completed) {
+					error!(
+						"Failed to send Completed status for job {}: {:?}",
+						self.state.job_id, e
+					);
+				}
+
 				info!(
 					"Job {} completed successfully - status sent{}",
 					self.state.job_id,
@@ -398,7 +398,7 @@ impl<J: JobHandler> JobExecutor<J> {
 				);
 				Ok(ExecStatus::Done(sd_task_system::TaskOutput::Empty))
 			}
-			Err(ref e) => {
+			Err(e) => {
 				if e.is_interrupted() {
 					debug!("Job {} interrupted", self.state.job_id);
 
@@ -452,10 +452,7 @@ impl<J: JobHandler> JobExecutor<J> {
 
 						Ok(ExecStatus::Paused)
 					} else {
-						// Job was cancelled
-						let _ = self.state.status_tx.send(JobStatus::Cancelled);
-
-						// Persist cancellation status with latest progress
+						// Persist cancellation before notifying listeners so DB state matches terminal status
 						if self.state.should_persist {
 							let latest_progress = self.state.latest_progress.lock().await.clone();
 							if let Err(e) = self
@@ -476,15 +473,14 @@ impl<J: JobHandler> JobExecutor<J> {
 							}
 						}
 
+						let _ = self.state.status_tx.send(JobStatus::Cancelled);
+
 						Ok(ExecStatus::Canceled)
 					}
 				} else {
 					error!("Job {} failed: {}", self.state.job_id, e);
 
-					// Update status with current progress
-					let _ = self.state.status_tx.send(JobStatus::Failed);
-
-					// Persist failure status with latest progress and error message
+					// Persist failure before notifying listeners so DB state matches terminal status
 					if self.state.should_persist {
 						let latest_progress = self.state.latest_progress.lock().await.clone();
 						if let Err(e_db) = self
@@ -503,14 +499,17 @@ impl<J: JobHandler> JobExecutor<J> {
 						self.prune_history().await;
 					}
 
+					// Update status with current progress after persistence settles
+					let _ = self.state.status_tx.send(JobStatus::Failed);
+
 					Err(e)
 				}
 			}
 		};
 
-		// Clean up checkpoint if job completed
-		match &result {
-			Ok(_) => {
+		// Clean up checkpoint only when the job actually completed.
+		match &exec_status {
+			Ok(ExecStatus::Done(_)) => {
 				let _ = self
 					.state
 					.checkpoint_handler
@@ -521,18 +520,16 @@ impl<J: JobHandler> JobExecutor<J> {
 				if let Some(tx) = self.state.persistence_complete_tx.take() {
 					let _ = tx.send(());
 				}
-
-				Ok(ExecStatus::Done(().into()))
 			}
-			Err(e) => {
-				// Consume persistence channel if it wasn't used (job failed)
+			Ok(ExecStatus::Paused | ExecStatus::Canceled) | Err(_) => {
+				// Consume persistence channel if it wasn't used (e.g. cancelled or failed)
 				if let Some(tx) = self.state.persistence_complete_tx.take() {
 					let _ = tx.send(());
 				}
-
-				Err(e.clone())
 			}
 		}
+
+		exec_status
 	}
 }
 

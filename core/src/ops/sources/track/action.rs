@@ -181,17 +181,22 @@ pub(crate) async fn track_and_index_as(
 	// point, so taking the caller's spelling would drop the anchor and start a
 	// second map of files the drive already holds.
 	let located = context.volume_manager.locate_path(&root).await;
-	let root = located
-		.as_ref()
-		.map(|(_, path)| path.clone())
-		.unwrap_or(root);
+	let root = match located.as_ref() {
+		Some((_, path)) => crate::volume::spelling::index_spelling_owned(path.clone()),
+		None => {
+			let canonical = tokio::fs::canonicalize(&root).await.unwrap_or(root);
+			crate::volume::spelling::index_spelling_owned(
+				crate::common::utils::strip_windows_extended_prefix(canonical),
+			)
+		}
+	};
 	let volume = located.map(|(volume, _)| volume);
-	let whole_volume = volume
-		.as_ref()
-		.is_some_and(|volume| volume.mount_point == root);
+	let whole_volume = volume.as_ref().is_some_and(|volume| {
+		crate::volume::spelling::index_spelling(&volume.mount_point).as_ref() == root.as_path()
+	});
 	let anchor = volume.as_ref().map(|volume| VolumeAnchor {
 		uuid: volume.id,
-		mount_point: volume.mount_point.clone(),
+		mount_point: crate::volume::spelling::index_spelling_owned(volume.mount_point.clone()),
 	});
 
 	// A path is kept by one library on this machine. The index resolves a

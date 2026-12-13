@@ -1,4 +1,4 @@
-use file_opening::{FileOpener, OpenResult, OpenWithApp};
+use file_opening::{FileOpener, OpenResult, OpenWithApp, ShortcutTarget};
 use std::path::PathBuf;
 use tauri::State;
 
@@ -64,4 +64,13 @@ pub async fn open_paths_with_app(
 	service: State<'_, FileOpeningService>,
 ) -> Result<Vec<OpenResult>, String> {
 	service.opener.open_files_with_app(&paths, &app_id)
+}
+
+/// Resolve a platform shortcut (such as a Windows `.lnk` file) to its target
+#[tauri::command]
+pub async fn resolve_shortcut(
+	path: PathBuf,
+	service: State<'_, FileOpeningService>,
+) -> Result<Option<ShortcutTarget>, String> {
+	service.opener.resolve_shortcut(&path)
 }

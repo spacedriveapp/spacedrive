@@ -40,11 +40,24 @@ use sd_core::{
 use tracing::warn;
 
 async fn skip_reason() -> Option<String> {
-	TestVolumeManager::new()
-		.check_privileges()
+	if !cfg!(target_os = "linux") {
+		return Some("requires Linux loop-backed ext4 mount/umount".into());
+	}
+	if let Err(e) = TestVolumeManager::new().check_privileges().await {
+		return Some(e.to_string());
+	}
+	match tokio::process::Command::new("sudo")
+		.args(["-n", "true"])
+		.output()
 		.await
-		.err()
-		.map(|e| e.to_string())
+	{
+		Ok(out) if out.status.success() => None,
+		Ok(out) => Some(format!(
+			"requires passwordless sudo: {}",
+			String::from_utf8_lossy(&out.stderr).trim()
+		)),
+		Err(e) => Some(format!("sudo unavailable: {e}")),
+	}
 }
 
 /// Detach the drive under the running daemon. The daemon holds the store
@@ -53,7 +66,7 @@ async fn skip_reason() -> Option<String> {
 /// as far as detection and the mount table can see.
 async fn unmount(volume: &TestVolume) {
 	let output = tokio::process::Command::new("sudo")
-		.args(["umount", "-l", volume.path().to_str().unwrap()])
+		.args(["-n", "umount", "-l", volume.path().to_str().unwrap()])
 		.output()
 		.await
 		.expect("umount");
@@ -68,6 +81,7 @@ async fn unmount(volume: &TestVolume) {
 async fn remount(volume: &TestVolume) {
 	let output = tokio::process::Command::new("sudo")
 		.args([
+			"-n",
 			"mount",
 			&volume.platform_id,
 			volume.path().to_str().unwrap(),

@@ -95,6 +95,8 @@ impl SpaceEventLog {
 			.filename(dir.join(SPACE_EVENTS_FILE))
 			.create_if_missing(true)
 			.journal_mode(SqliteJournalMode::Wal)
+			.pragma("journal_size_limit", "67108864")
+			.pragma("wal_autocheckpoint", "1000")
 			.busy_timeout(std::time::Duration::from_secs(5));
 		let pool = SqlitePoolOptions::new()
 			.max_connections(2)

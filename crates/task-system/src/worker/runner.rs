@@ -56,6 +56,8 @@ struct RunningTask {
 	id: TaskId,
 	kind: PendingTaskKind,
 	handle: JoinHandle<Result<(), Box<dyn Any + Send>>>,
+	worktable: Arc<TaskWorktable>,
+	entered_run: bool,
 }
 
 enum WaitingSuspendedTask {
@@ -76,6 +78,7 @@ pub(super) struct Runner<E: RunError> {
 	task_kinds: HashMap<TaskId, PendingTaskKind>,
 	tasks: VecDeque<TaskWorkState<E>>,
 	paused_tasks: HashMap<TaskId, TaskWorkState<E>>,
+	pending_resumes: HashMap<TaskId, oneshot::Sender<Result<(), SystemError>>>,
 	suspended_task: Option<TaskWorkState<E>>,
 	priority_tasks: VecDeque<TaskWorkState<E>>,
 	is_idle: bool,
@@ -114,6 +117,7 @@ impl<E: RunError> Runner<E> {
 				task_kinds: HashMap::with_capacity(TASK_QUEUE_INITIAL_SIZE),
 				tasks: VecDeque::with_capacity(TASK_QUEUE_INITIAL_SIZE),
 				paused_tasks: HashMap::new(),
+				pending_resumes: HashMap::new(),
 				suspended_task: None,
 				priority_tasks: VecDeque::with_capacity(PRIORITY_TASK_QUEUE_INITIAL_SIZE),
 				is_idle: true,
@@ -152,7 +156,11 @@ impl<E: RunError> Runner<E> {
 		&mut self,
 		task_id: TaskId,
 		task_work_state: TaskWorkState<E>,
-	) -> JoinHandle<Result<(), Box<dyn Any + Send>>> {
+	) -> (
+		JoinHandle<Result<(), Box<dyn Any + Send>>>,
+		Arc<TaskWorktable>,
+		bool,
+	) {
 		let (abort_tx, abort_rx) = oneshot::channel();
 		let (suspend_tx, suspend_rx) = oneshot::channel();
 
@@ -164,10 +172,29 @@ impl<E: RunError> Runner<E> {
 			},
 		);
 
+		let worktable = Arc::clone(&task_work_state.worktable);
+		// Evaluate early status and mark started synchronously so Worker command
+		// handlers see an authoritative entered_run bit without spawn races.
+		let early_result = if worktable.is_paused() {
+			trace!("Task was paused before running");
+			Some(Ok(Ok(ExecStatus::Paused)))
+		} else if worktable.has_canceled() {
+			trace!("Task was canceled before running");
+			Some(Ok(Ok(ExecStatus::Canceled)))
+		} else if worktable.has_aborted() {
+			trace!("Task was aborted before running");
+			Some(Err(SystemError::TaskAborted(task_id)))
+		} else {
+			worktable.set_started();
+			None
+		};
+		let entered_run = early_result.is_none();
+
 		let handle = spawn(
 			AssertUnwindSafe(
 				run_single_task(
 					task_work_state,
+					early_result,
 					self.task_output_tx.clone(),
 					suspend_rx,
 					abort_rx,
@@ -179,7 +206,7 @@ impl<E: RunError> Runner<E> {
 
 		trace!("Task runner spawned");
 
-		handle
+		(handle, worktable, entered_run)
 	}
 
 	#[allow(clippy::cognitive_complexity)]
@@ -206,8 +233,12 @@ impl<E: RunError> Runner<E> {
 	}
 
 	#[allow(clippy::cognitive_complexity)]
-	#[instrument(skip(self))]
-	pub(super) fn resume_task(&mut self, task_id: TaskId) -> Result<(), SystemError> {
+	#[instrument(skip(self, ack))]
+	pub(super) fn resume_task(
+		&mut self,
+		task_id: TaskId,
+		ack: oneshot::Sender<Result<(), SystemError>>,
+	) {
 		trace!("Resume task request");
 		if let Some(task_work_state) = self.paused_tasks.remove(&task_id) {
 			task_work_state.worktable.set_unpause();
@@ -224,34 +255,79 @@ impl<E: RunError> Runner<E> {
 				TaskAddStatus::Enqueued => trace!("Resumed task was enqueued"),
 			}
 
-			return Ok(());
+			if ack.send(Ok(())).is_err() {
+				warn!("Resume task channel closed before sending ack");
+			}
+			return;
+		}
+
+		// If the task is still winding down from a pause interrupt, defer acking
+		// until its Paused output arrives so rapid pause -> resume cannot race.
+		if self
+			.current_task_handle
+			.as_ref()
+			.is_some_and(|current| current.id == task_id)
+		{
+			if let Some(prev_ack) = self.pending_resumes.insert(task_id, ack) {
+				let _ = prev_ack.send(Err(SystemError::TaskNotFound(task_id)));
+			}
+			return;
 		}
 
 		trace!("Task not found");
-		Err(SystemError::TaskNotFound(task_id))
+		if ack.send(Err(SystemError::TaskNotFound(task_id))).is_err() {
+			warn!("Resume task channel closed before sending ack");
+		}
 	}
 
-	#[instrument(skip(self))]
-	pub(super) fn pause_not_running_task(&mut self, task_id: TaskId) -> Result<(), SystemError> {
+	#[instrument(skip(self, ack))]
+	pub(super) fn pause_not_running_task(
+		&mut self,
+		task_id: TaskId,
+		ack: oneshot::Sender<Result<(), SystemError>>,
+	) {
 		if self.paused_tasks.contains_key(&task_id) {
 			trace!("Task is already paused");
-			return Ok(());
+			if ack.send(Ok(())).is_err() {
+				warn!("Pause task channel closed before sending ack");
+			}
+			return;
 		}
 
 		if let Some(current_task) = &self.current_task_handle {
 			if current_task.id == task_id {
-				trace!(
-					"Task began to run before we managed to pause it, run function will pause it"
-				);
-				return Ok(()); // The task will pause itself
+				if current_task.entered_run {
+					// Task entered task.run before caller set is_paused; forward interrupt so run yields Paused.
+					let (tx, rx) = oneshot::channel();
+					current_task.worktable.pause(tx);
+					spawn(
+						async move {
+							let _ = rx.await;
+							if ack.send(Ok(())).is_err() {
+								warn!("Pause task channel closed before sending ack");
+							}
+						}
+						.in_current_span(),
+					);
+				} else {
+					trace!("Task was paused before entering run, run function will return Paused");
+					if ack.send(Ok(())).is_err() {
+						warn!("Pause task channel closed before sending ack");
+					}
+				}
+				return;
 			}
 		}
 
-		if self.pause_suspended_task(task_id) || self.pause_task_from_queues(task_id) {
-			return Ok(());
-		}
+		let result = if self.pause_suspended_task(task_id) || self.pause_task_from_queues(task_id) {
+			Ok(())
+		} else {
+			Err(SystemError::TaskNotFound(task_id))
+		};
 
-		Err(SystemError::TaskNotFound(task_id))
+		if ack.send(result).is_err() {
+			warn!("Pause task channel closed before sending ack");
+		}
 	}
 
 	#[instrument(skip(self))]
@@ -306,16 +382,35 @@ impl<E: RunError> Runner<E> {
 	}
 
 	#[allow(clippy::cognitive_complexity)]
-	#[instrument(skip(self))]
-	pub(super) fn cancel_not_running_task(&mut self, task_id: &TaskId) -> Result<(), SystemError> {
+	#[instrument(skip(self, ack))]
+	pub(super) fn cancel_not_running_task(
+		&mut self,
+		task_id: &TaskId,
+		ack: oneshot::Sender<Result<(), SystemError>>,
+	) {
 		trace!("Cancel not running task request");
 
 		if let Some(current_task) = &self.current_task_handle {
 			if current_task.id == *task_id {
-				trace!(
-					"Task began to run before we managed to cancel it, run function will cancel it"
-				);
-				return Ok(()); // The task will cancel itself
+				if current_task.entered_run && !current_task.worktable.is_paused() {
+					let (tx, rx) = oneshot::channel();
+					current_task.worktable.cancel(tx);
+					spawn(
+						async move {
+							let _ = rx.await;
+							if ack.send(Ok(())).is_err() {
+								warn!("Cancel task channel closed before sending ack");
+							}
+						}
+						.in_current_span(),
+					);
+				} else {
+					trace!("Task will exit run without needing an additional cancel interrupt");
+					if ack.send(Ok(())).is_err() {
+						warn!("Cancel task channel closed before sending ack");
+					}
+				}
+				return;
 			}
 		}
 
@@ -329,17 +424,22 @@ impl<E: RunError> Runner<E> {
 
 				send_cancel_task_response(self.suspended_task.take().expect("we just checked it"));
 
-				return Ok(());
+				if ack.send(Ok(())).is_err() {
+					warn!("Cancel task channel closed before sending ack");
+				}
+				return;
 			}
 		}
 
-		if self.cancel_task_from_queues(task_id) {
-			return Ok(());
+		let result = if self.cancel_task_from_queues(task_id) {
+			Ok(())
+		} else {
+			Err(SystemError::TaskNotFound(*task_id))
+		};
+
+		if ack.send(result).is_err() {
+			warn!("Cancel task channel closed before sending ack");
 		}
-
-		Err(SystemError::TaskNotFound(*task_id))
-
-		// If the task is not found, then it's possible that the user already canceled it but still have the handle
 	}
 
 	#[instrument(skip(self))]
@@ -387,12 +487,14 @@ impl<E: RunError> Runner<E> {
 		task_work_state: TaskWorkState<E>,
 	) {
 		trace!("Idle worker will process the new task");
-		let handle = self.spawn_task_runner(task_id, task_work_state);
+		let (handle, worktable, entered_run) = self.spawn_task_runner(task_id, task_work_state);
 
 		self.current_task_handle = Some(RunningTask {
 			id: task_id,
 			kind: task_kind,
 			handle,
+			worktable,
+			entered_run,
 		});
 
 		// Doesn't need to report working back to system as it already registered
@@ -580,6 +682,7 @@ impl<E: RunError> Runner<E> {
 			tasks,
 			suspended_task,
 			paused_tasks,
+			pending_resumes,
 			priority_tasks,
 			is_idle,
 			abort_and_suspend_map,
@@ -659,6 +762,10 @@ impl<E: RunError> Runner<E> {
 				.chain(paused_tasks.into_values())
 				.chain(tasks.into_iter())
 				.for_each(send_shutdown_task_response);
+		}
+
+		for (task_id, ack) in pending_resumes {
+			let _ = ack.send(Err(SystemError::TaskNotFound(task_id)));
 		}
 
 		trace!("Worker shutdown process completed");
@@ -836,12 +943,15 @@ impl<E: RunError> Runner<E> {
 
 			trace!(%next_task_id, ?next_task_kind, "Dispatching next task");
 
-			let handle = self.spawn_task_runner(next_task_id, task_work_state);
+			let (handle, worktable, entered_run) =
+				self.spawn_task_runner(next_task_id, task_work_state);
 
 			self.current_task_handle = Some(RunningTask {
 				id: next_task_id,
 				kind: next_task_kind,
 				handle,
+				worktable,
+				entered_run,
 			});
 		} else {
 			self.is_idle = true;
@@ -868,21 +978,55 @@ impl<E: RunError> Runner<E> {
 	) {
 		match status {
 			InternalTaskExecStatus::Done(out) => {
+				if let Some(ack) = self.pending_resumes.remove(task_id) {
+					let _ = ack.send(Err(SystemError::TaskNotFound(*task_id)));
+				}
 				self.task_kinds.remove(task_id);
 				send_complete_task_response(task_work_state, out);
 			}
 
 			InternalTaskExecStatus::Paused => {
-				self.paused_tasks.insert(*task_id, task_work_state);
-				trace!("Task paused");
+				if task_work_state.worktable.has_canceled() {
+					if let Some(ack) = self.pending_resumes.remove(task_id) {
+						let _ = ack.send(Err(SystemError::TaskNotFound(*task_id)));
+					}
+					self.task_kinds.remove(task_id);
+					send_cancel_task_response(task_work_state);
+				} else if let Some(ack) = self.pending_resumes.remove(task_id) {
+					task_work_state.worktable.set_unpause();
+					match self
+						.task_kinds
+						.get(task_id)
+						.copied()
+						.unwrap_or(PendingTaskKind::Normal)
+					{
+						PendingTaskKind::Priority => {
+							self.priority_tasks.push_front(task_work_state)
+						}
+						PendingTaskKind::Normal | PendingTaskKind::Suspended => {
+							self.tasks.push_back(task_work_state);
+						}
+					}
+					let _ = ack.send(Ok(()));
+					trace!("Task immediately resumed from pending resume request");
+				} else {
+					self.paused_tasks.insert(*task_id, task_work_state);
+					trace!("Task paused");
+				}
 			}
 
 			InternalTaskExecStatus::Canceled => {
+				if let Some(ack) = self.pending_resumes.remove(task_id) {
+					let _ = ack.send(Err(SystemError::TaskNotFound(*task_id)));
+				}
 				self.task_kinds.remove(task_id);
 				send_cancel_task_response(task_work_state);
 			}
 
 			InternalTaskExecStatus::Error(e) => {
+				if let Some(ack) = self.pending_resumes.remove(task_id) {
+					let _ = ack.send(Err(SystemError::TaskNotFound(*task_id)));
+				}
 				self.task_kinds.remove(task_id);
 				send_error_task_response(task_work_state, e);
 			}
@@ -1019,6 +1163,9 @@ impl<E: RunError> Runner<E> {
 
 	#[instrument(skip(self))]
 	pub(crate) async fn clear_errored_task(&mut self, task_id: TaskId) {
+		if let Some(ack) = self.pending_resumes.remove(&task_id) {
+			let _ = ack.send(Err(SystemError::TaskNotFound(task_id)));
+		}
 		self.task_kinds.remove(&task_id);
 
 		self.clean_suspended_task(&task_id);
@@ -1032,36 +1179,14 @@ impl<E: RunError> Runner<E> {
 type RunTaskOutput<E> = (Box<dyn Task<E>>, Result<Result<ExecStatus, E>, SystemError>);
 
 #[allow(clippy::cognitive_complexity)]
-#[instrument(skip(task, worktable, interrupter))]
+#[instrument(skip(task, early_result, interrupter))]
 fn handle_run_task_attempt<E: RunError>(
 	task_id: TaskId,
 	mut task: Box<dyn Task<E>>,
-	worktable: &TaskWorktable,
+	early_result: Option<Result<Result<ExecStatus, E>, SystemError>>,
 	interrupter: Arc<Interrupter>,
 ) -> JoinHandle<RunTaskOutput<E>> {
 	spawn({
-		let already_paused = worktable.is_paused();
-		let already_canceled = worktable.has_canceled();
-		let already_aborted = worktable.has_aborted();
-
-		let early_result = if already_paused {
-			trace!("Task was paused before running");
-
-			Some(Ok(Ok(ExecStatus::Paused)))
-		} else if already_canceled {
-			trace!("Task was canceled before running");
-
-			Some(Ok(Ok(ExecStatus::Canceled)))
-		} else if already_aborted {
-			trace!("Task was aborted before running");
-
-			Some(Err(SystemError::TaskAborted(task_id)))
-		} else {
-			// We can mark that the task has actually started now
-			worktable.set_started();
-			None
-		};
-
 		async move {
 			if let Some(res) = early_result {
 				(task, res)
@@ -1206,6 +1331,7 @@ async fn run_single_task<E: RunError>(
 		interrupter,
 		done_tx,
 	}: TaskWorkState<E>,
+	early_result: Option<Result<Result<ExecStatus, E>, SystemError>>,
 	task_output_tx: chan::Sender<TaskOutputMessage<E>>,
 	suspend_rx: oneshot::Receiver<()>,
 	abort_rx: oneshot::Receiver<oneshot::Sender<Result<(), SystemError>>>,
@@ -1219,7 +1345,7 @@ async fn run_single_task<E: RunError>(
 
 	trace!("Running task");
 
-	let handle = handle_run_task_attempt(task_id, task, &worktable, Arc::clone(&interrupter));
+	let handle = handle_run_task_attempt(task_id, task, early_result, Arc::clone(&interrupter));
 
 	let task_abort_handle = handle.abort_handle();
 

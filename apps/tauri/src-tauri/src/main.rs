@@ -2108,6 +2108,7 @@ fn main() {
 			file_opening::open_path_default,
 			file_opening::open_path_with_app,
 			file_opening::open_paths_with_app,
+			file_opening::resolve_shortcut,
 			keybinds::register_keybind,
 			keybinds::unregister_keybind,
 			keybinds::get_registered_keybinds

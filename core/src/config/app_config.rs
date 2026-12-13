@@ -309,6 +309,22 @@ pub struct LoggingConfig {
 	/// Additional log streams with custom filters
 	#[serde(default)]
 	pub streams: Vec<LogStreamConfig>,
+
+	/// Maximum size in bytes for a single log file before intraday rotation
+	#[serde(default = "default_max_log_file_bytes")]
+	pub max_file_bytes: u64,
+
+	/// Maximum number of log files retained per stream across days and rotations
+	#[serde(default = "default_max_log_files")]
+	pub max_files: usize,
+}
+
+fn default_max_log_file_bytes() -> u64 {
+	50 * 1024 * 1024
+}
+
+fn default_max_log_files() -> usize {
+	7
 }
 
 /// Proxy pairing configuration
@@ -351,6 +367,8 @@ impl Default for LoggingConfig {
 		Self {
 			main_filter: DEFAULT_MAIN_FILTER.to_string(),
 			streams: vec![],
+			max_file_bytes: default_max_log_file_bytes(),
+			max_files: default_max_log_files(),
 		}
 	}
 }

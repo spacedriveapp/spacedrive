@@ -82,28 +82,51 @@ impl CoreAction for DeviceRevokeAction {
 			for library in libraries.get_open_libraries().await {
 				let db = library.db().conn();
 
-				// Delete device from library database
+				// Find the device record first so its deletion can be synced to other peers.
 				use crate::infra::db::entities::device;
-				use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
+				use sea_orm::{ColumnTrait, EntityTrait, ModelTrait, QueryFilter};
 
-				match device::Entity::delete_many()
+				match device::Entity::find()
 					.filter(device::Column::Uuid.eq(self.device_id))
-					.exec(db)
+					.one(db)
 					.await
 				{
-					Ok(result) => {
-						if result.rows_affected > 0 {
-							tracing::info!(
-								"Device {} removed from library {} database",
+					Ok(Some(device_model)) => {
+						if let Err(e) = library
+							.sync_model(&device_model, crate::infra::sync::ChangeType::Delete)
+							.await
+						{
+							tracing::warn!(
+								"Failed to sync device {} deletion for library {}: {}",
 								self.device_id,
-								library.id()
+								library.id(),
+								e
 							);
-							removed_from_libraries += 1;
+						}
+
+						match device_model.delete(db).await {
+							Ok(result) if result.rows_affected > 0 => {
+								tracing::info!(
+									"Device {} removed from library {} database",
+									self.device_id,
+									library.id()
+								);
+								removed_from_libraries += 1;
+							}
+							Ok(_) => {}
+							Err(e) => {
+								tracing::warn!(
+									"Failed to remove device from library {} database: {}",
+									library.id(),
+									e
+								);
+							}
 						}
 					}
+					Ok(None) => {}
 					Err(e) => {
 						tracing::warn!(
-							"Failed to remove device from library {} database: {}",
+							"Failed to query device in library {} database: {}",
 							library.id(),
 							e
 						);

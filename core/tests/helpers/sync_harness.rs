@@ -54,6 +54,7 @@ impl TestConfigBuilder {
 				filter: self.sync_log_filter,
 				enabled: true,
 			}],
+			..Default::default()
 		};
 
 		let config = sd_core::config::AppConfig {

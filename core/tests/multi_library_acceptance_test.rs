@@ -12,7 +12,7 @@ mod helpers;
 
 use std::{
 	io::Write,
-	path::Path,
+	path::{Path, PathBuf},
 	sync::{Arc, Mutex},
 };
 
@@ -116,7 +116,7 @@ fn session(library: &Library) -> SessionContext {
 	session
 }
 
-async fn track(core: &Arc<Core>, library: &Arc<Library>, root: &Path) {
+async fn track(core: &Arc<Core>, library: &Arc<Library>, root: &Path) -> PathBuf {
 	let output = TrackSourceAction::from_input(TrackSourceInput {
 		path: root.to_path_buf(),
 		name: None,
@@ -135,6 +135,7 @@ async fn track(core: &Arc<Core>, library: &Arc<Library>, root: &Path) {
 			walk.wait().await.expect("walk");
 		}
 	}
+	output.root
 }
 
 /// The roots `sources.list` answers for a library, and the roots the volume
@@ -190,11 +191,11 @@ async fn two_libraries_list_their_own_sources_across_a_restart() {
 	let (first_id, second_id) = (first.id(), second.id());
 	assert_ne!(first_id, second_id);
 
-	track(&core, &first, first_root.path()).await;
-	track(&core, &second, second_root.path()).await;
+	let first_tracked = track(&core, &first, first_root.path()).await;
+	let second_tracked = track(&core, &second, second_root.path()).await;
 
-	let first_expected = first_root.path().to_string_lossy().into_owned();
-	let second_expected = second_root.path().to_string_lossy().into_owned();
+	let first_expected = first_tracked.to_string_lossy().into_owned();
+	let second_expected = second_tracked.to_string_lossy().into_owned();
 
 	let check =
 		|core: &Arc<Core>, first: Arc<Library>, second: Arc<Library>, when: &'static str| {
@@ -312,7 +313,7 @@ async fn two_libraries_list_their_own_sources_across_a_restart() {
 	let second_store = core
 		.context
 		.volume_index()
-		.store_for(second_root.path())
+		.store_for(&second_tracked)
 		.await
 		.expect("the second library's store");
 	let before = second_store.db().revision().await.expect("revision").value;

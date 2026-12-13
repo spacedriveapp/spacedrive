@@ -208,14 +208,11 @@ async fn add_to_library_resolves_defaults_tracks_the_volume_and_keeps_the_catalo
 	assert!(second.settings.keep_offline_copy, "untouched default");
 	assert_eq!(second.name, "Clips");
 	let video_store = second.store_path.clone().expect("a store on this machine");
-	assert_eq!(
-		video_store,
-		video
-			.path()
-			.join(".spacedrive")
-			.join("sources")
-			.join(second.id.simple().to_string())
-	);
+	let expected_video_store = sd_core::volume::spelling::index_spelling(video.path())
+		.join(".spacedrive")
+		.join("sources")
+		.join(second.id.simple().to_string());
+	assert_eq!(video_store, expected_video_store);
 	assert!(video_store.join("data.db").exists());
 	let records = {
 		let mut session = SessionContext::device_session(

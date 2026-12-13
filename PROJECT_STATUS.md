@@ -1,6 +1,6 @@
 # Project Status
 
-> Last updated: 2026-12-04
+> Last updated: 2026-12-13
 > Code baseline: `02d68eb`
 > Branch of record: `main` (fast-forwarded from `sources` on 2026-10-05)
 > Purpose: short-term working context across development sessions while
@@ -35,6 +35,14 @@ no longer in the checkout. See the register row before restarting that work.
 Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
+
+Fork issue fixes and installer builds (December 13, Niaddice fork). The
+current issue-fix batch is frozen for packaging. Nine queue items passed
+validation; #3008 still needs a real Windows WebView2 cursor check, and #3032
+still needs native Windows Unicode and long-target shortcut checks. The
+fork installer workflow builds Windows x64 and both Mac architectures. Mac
+packages use ad-hoc signatures, as requested, without Apple notarization or
+updater publication. `issue-fix-progress.md` records the fixes and test limits.
 
 gpui client fresh start (Capy FAN-16758, December 4). The Photos prototype
 moved to `archive/native-photos` (reference only, never built). `apps/native`

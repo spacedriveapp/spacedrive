@@ -739,7 +739,9 @@ async fn an_unreadable_moved_folder_keeps_its_records() {
 /// the walk's lossy spelling, so listings and search still serialize. The
 /// CLI and the clients read every listing as JSON, and serde refuses a path
 /// that is not UTF-8, which used to fail the whole directory.
-#[cfg(unix)]
+/// macOS APFS rejects non-UTF-8 filenames in the kernel (`EILSEQ`), so this
+/// test applies to platforms whose filesystems store raw byte names.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[tokio::test]
 async fn a_non_utf8_name_from_the_watcher_or_the_reconcile_keeps_its_directory_listable() {
 	use std::os::unix::ffi::OsStrExt;

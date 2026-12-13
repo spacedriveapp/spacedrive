@@ -40,6 +40,12 @@ impl LibraryAction for DeleteItemAction {
 
 		let item_id = item_model.uuid;
 
+		// Sync deletion before removing the row so FK-to-UUID conversion can resolve parent IDs.
+		library
+			.sync_model_with_db(&item_model, crate::infra::sync::ChangeType::Delete, db)
+			.await
+			.map_err(|e| ActionError::Internal(format!("Failed to sync item deletion: {}", e)))?;
+
 		item_model.delete(db).await.map_err(ActionError::SeaOrm)?;
 
 		// Emit ResourceDeleted event for the item using EventEmitter

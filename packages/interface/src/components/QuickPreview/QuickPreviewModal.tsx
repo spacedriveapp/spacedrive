@@ -38,15 +38,15 @@ export function QuickPreviewModal({
 		if (!isOpen) return;
 
 		const handleKeyDown = (e: KeyboardEvent) => {
-			if (e.code === 'Escape' || e.code === 'Space') {
+			if (e.key === 'Escape' || e.key === ' ') {
 				e.preventDefault();
 				onClose();
 			}
-			if (e.code === 'ArrowLeft' && hasPrevious && onPrevious) {
+			if (e.key === 'ArrowLeft' && hasPrevious && onPrevious) {
 				e.preventDefault();
 				onPrevious();
 			}
-			if (e.code === 'ArrowRight' && hasNext && onNext) {
+			if (e.key === 'ArrowRight' && hasNext && onNext) {
 				e.preventDefault();
 				onNext();
 			}

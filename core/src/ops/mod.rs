@@ -36,6 +36,7 @@ pub mod mounts;
 pub mod navigation;
 pub mod network;
 pub mod paths;
+pub mod plugins;
 pub mod processes;
 #[cfg(feature = "video-proxies")]
 pub mod proxies;

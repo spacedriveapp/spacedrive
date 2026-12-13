@@ -136,6 +136,7 @@ impl LibraryQuery for FileSidecarsQuery {
 		}
 
 		let mut sidecars = Vec::new();
+		context.volume_index().ensure_restored(path).await;
 		let made = context.thumbs.made_for(path).await;
 		if let Some(tile) = made.tile {
 			sidecars.push(FileSidecar {

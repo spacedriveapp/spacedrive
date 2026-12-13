@@ -34,7 +34,9 @@ fn sqlite_connect_options(url: &str) -> Result<SqliteConnectOptions, DbErr> {
 		.synchronous(sqlx::sqlite::SqliteSynchronous::Normal)
 		.pragma("temp_store", "MEMORY")
 		.pragma("cache_size", "-20000")
-		.pragma("mmap_size", "67108864");
+		.pragma("mmap_size", "67108864")
+		.pragma("journal_size_limit", "67108864")
+		.pragma("wal_autocheckpoint", "1000");
 	Ok(opts)
 }
 

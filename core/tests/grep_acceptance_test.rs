@@ -67,11 +67,15 @@ fn fixture() -> Fixture {
 	std::fs::create_dir_all(&outside).unwrap();
 	std::fs::write(outside.join("escape.txt"), b"needle outside the scope\n").unwrap();
 
-	#[cfg(unix)]
+	#[cfg(all(unix, not(target_os = "macos")))]
 	{
 		use std::os::unix::ffi::OsStrExt;
+		// macOS APFS rejects non-UTF-8 filenames at the kernel layer (EILSEQ).
 		let name = std::ffi::OsStr::from_bytes(b"caf\xe9.txt");
 		std::fs::write(root.join(name), b"a needle in a latin-1 name \xff\n").unwrap();
+	}
+	#[cfg(unix)]
+	{
 		std::os::unix::fs::symlink(&outside, root.join("link_dir")).unwrap();
 		std::os::unix::fs::symlink(outside.join("escape.txt"), root.join("link_file.txt")).unwrap();
 	}
@@ -109,7 +113,7 @@ fn default_search_honors_ignores_and_skips_binary_and_big_files() {
 	let out = grep(&f.root, &GrepOptions::new("needle"));
 
 	let mut expected = vec!["crlf.txt", "src/main.rs", "src/nested/deep/lib.rs"];
-	if cfg!(unix) {
+	if cfg!(all(unix, not(target_os = "macos"))) {
 		expected.insert(0, "caf\u{FFFD}.txt");
 	}
 	assert_eq!(paths(&out), expected);
@@ -141,7 +145,7 @@ fn default_search_honors_ignores_and_skips_binary_and_big_files() {
 
 	let crlf = out.matches.iter().find(|m| m.path == "crlf.txt").unwrap();
 	assert_eq!(crlf.line, "needle with crlf");
-	if cfg!(unix) {
+	if cfg!(all(unix, not(target_os = "macos"))) {
 		let latin = &out.matches[0];
 		assert_eq!(latin.line, "a needle in a latin-1 name \u{FFFD}");
 	}
@@ -278,7 +282,12 @@ fn pages_return_every_match_exactly_once() {
 	options.case_insensitive = true;
 	options.context_lines = 1;
 	let all = grep(&f.root, &options);
-	assert!(all.matches.len() >= 6);
+	let min_matches = if cfg!(all(unix, not(target_os = "macos"))) {
+		6
+	} else {
+		5
+	};
+	assert!(all.matches.len() >= min_matches);
 
 	for page_size in [1, 2, 3] {
 		let mut paged = Vec::new();

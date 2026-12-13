@@ -180,15 +180,16 @@ async fn a_workspace_space_is_an_empty_folder_tracked_as_its_own_source() -> any
 	let path = space.path.clone().expect("located here");
 	assert_eq!(space.kind, SpaceKind::Workspace);
 	assert_eq!(space.name, "research-agent");
-	assert_eq!(
-		path,
-		harness
+	let expected_workspace_dir = sd_core::volume::spelling::index_spelling(
+		&harness
 			.core
 			.context
 			.data_dir
 			.join("spaces")
-			.join(space.id.to_string())
-	);
+			.join(space.id.to_string()),
+	)
+	.into_owned();
+	assert_eq!(path, expected_workspace_dir);
 	assert!(path.is_dir());
 	assert_eq!(std::fs::read_dir(&path)?.count(), 0, "created empty");
 	assert!(
@@ -212,7 +213,11 @@ async fn a_workspace_space_is_an_empty_folder_tracked_as_its_own_source() -> any
 	);
 	std::fs::remove_file(chosen.join("x"))?;
 	let chosen_space = create(&harness, SpaceKind::Workspace, Some(chosen.clone()), None).await?;
-	assert_eq!(chosen_space.path.as_deref(), Some(chosen.as_path()));
+	let expected_chosen = sd_core::volume::spelling::index_spelling(&chosen).into_owned();
+	assert_eq!(
+		chosen_space.path.as_deref(),
+		Some(expected_chosen.as_path())
+	);
 	assert_eq!(chosen_space.name, "Workspace");
 	assert_ne!(chosen_space.id, Uuid::nil());
 

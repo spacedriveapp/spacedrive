@@ -40,6 +40,8 @@ async fn open_pool(db_path: &Path, create: bool) -> Result<SqlitePool> {
 		.create_if_missing(create)
 		.foreign_keys(true)
 		.journal_mode(SqliteJournalMode::Wal)
+		.pragma("journal_size_limit", "67108864")
+		.pragma("wal_autocheckpoint", "1000")
 		.busy_timeout(Duration::from_secs(5));
 
 	Ok(SqlitePoolOptions::new()

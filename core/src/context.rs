@@ -140,6 +140,11 @@ impl CoreContext {
 		self.library_manager.read().await.clone().unwrap()
 	}
 
+	/// Get the library manager if already initialized
+	pub async fn libraries_opt(&self) -> Option<Arc<LibraryManager>> {
+		self.library_manager.read().await.clone()
+	}
+
 	/// Get a library by ID
 	pub async fn get_library(&self, id: uuid::Uuid) -> Option<Arc<crate::library::Library>> {
 		self.libraries().await.get_library(id).await

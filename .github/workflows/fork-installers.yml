@@ -1,0 +1,263 @@
+name: Fork installers
+
+on:
+  push:
+    branches: [codex/issue-fixes-installers]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fork-installers-${{ github.ref }}
+  cancel-in-progress: false
+
+env:
+  CARGO_INCREMENTAL: '0'
+  CARGO_NET_RETRY: '10'
+  RUSTUP_MAX_RETRIES: '10'
+  SD_GIT_SHA: ${{ github.sha }}
+
+jobs:
+  package:
+    if: github.ref == 'refs/heads/codex/issue-fixes-installers'
+    name: Package ${{ matrix.platform }}
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 330
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-x64
+            runner: windows-latest
+            target: x86_64-pc-windows-msvc
+            bundles: nsis
+            daemon-features: ''
+          - platform: macos-arm64
+            runner: macos-26
+            target: aarch64-apple-darwin
+            bundles: app
+            daemon-features: sd-core/footage,sd-cli/nfs
+            mac-arch: arm64
+          - platform: macos-x86_64
+            runner: macos-15-intel
+            target: x86_64-apple-darwin
+            bundles: app
+            daemon-features: sd-core/footage-without-onnx,sd-cli/nfs
+            mac-arch: x86_64
+    env:
+      BUILD_PLATFORM: ${{ matrix.platform }}
+      BUILD_TARGET: ${{ matrix.target }}
+      SD_DAEMON_FEATURES: ${{ matrix.daemon-features }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Prepare macOS build dependencies
+        if: runner.os == 'macOS'
+        uses: ./.github/actions/setup-system
+        with:
+          target: ${{ matrix.target }}
+          native-deps: 'true'
+          restore-cache: 'false'
+          save-cache: 'false'
+
+      # xtask setup links FFmpeg and HEIF when a codec bundle is present.
+      # Fetch the DLLs for Tauri without pulling those features into the MSVC build.
+      - name: Prepare Windows Rust toolchain
+        if: runner.os == 'Windows'
+        uses: ./.github/actions/setup-rust
+        with:
+          target: ${{ matrix.target }}
+          restore-cache: 'false'
+          save-cache: 'false'
+
+      - name: Install NASM on Windows
+        if: runner.os == 'Windows'
+        uses: ilammy/setup-nasm@v1
+
+      - name: Fetch Windows bundle resources
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $archive = Join-Path $env:RUNNER_TEMP 'native-deps-x86_64-windows-gnu.tar.xz'
+          $url = "https://github.com/spacedriveapp/native-deps/releases/latest/download/$([IO.Path]::GetFileName($archive))"
+          curl.exe --fail --location --retry 3 --silent --show-error --output $archive $url
+          if ($LASTEXITCODE -ne 0) { throw 'Could not download the Windows native dependency archive' }
+          New-Item -ItemType Directory -Force 'apps/.deps' | Out-Null
+          tar.exe -xf $archive -C 'apps/.deps'
+          if ($LASTEXITCODE -ne 0) { throw 'Could not extract the Windows native dependency archive' }
+          if (!(Get-ChildItem 'apps/.deps/bin' -Filter '*.dll' -File)) {
+            throw 'The native dependency archive contains no DLLs in apps/.deps/bin'
+          }
+
+      - name: Prepare the frontend toolchain
+        uses: ./.github/actions/setup-bun
+
+      - name: Set desktop build environment
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "SOURCE_DATE_EPOCH=$(git log -1 --format=%ct)" >> "$GITHUB_ENV"
+          if [[ "$RUNNER_OS" == macOS ]]; then
+            test -d apps/.deps/Spacedrive.framework
+            echo "CPATH=$GITHUB_WORKSPACE/apps/.deps/include" >> "$GITHUB_ENV"
+            echo "C_INCLUDE_PATH=$GITHUB_WORKSPACE/apps/.deps/include" >> "$GITHUB_ENV"
+            if [[ "$BUILD_TARGET" == aarch64-apple-darwin ]]; then
+              echo 'CFLAGS=-march=armv8.2-a+crypto' >> "$GITHUB_ENV"
+              echo 'CXXFLAGS=-march=armv8.2-a+crypto' >> "$GITHUB_ENV"
+            fi
+          else
+            echo 'OPENSSL_STATIC=1' >> "$GITHUB_ENV"
+            echo 'OPENSSL_NO_VENDOR=0' >> "$GITHUB_ENV"
+            echo 'CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS=-C target-feature=+crt-static' >> "$GITHUB_ENV"
+          fi
+
+      - name: Build the Videos extension
+        if: runner.os == 'macOS'
+        working-directory: extensions/videos
+        shell: bash
+        run: |
+          set -euo pipefail
+          rustup target add wasm32-unknown-unknown
+          cargo build --release
+          cp target/wasm32-unknown-unknown/release/videos_extension.wasm videos.wasm
+
+      - name: Build the desktop app and sidecars
+        working-directory: apps/tauri
+        shell: bash
+        env:
+          BUNDLE_TYPES: ${{ matrix.bundles }}
+        run: |
+          set -euo pipefail
+          # Run the sidecar script with Bash explicitly on Windows.
+          CARGO_BUILD_TARGET="$BUILD_TARGET" bash ./scripts/ensure-daemon-sidecar.sh
+          cat > fork-tauri.conf.json <<'JSON'
+          {
+            "build": { "beforeBuildCommand": "bun run build" },
+            "bundle": { "createUpdaterArtifacts": false }
+          }
+          JSON
+          bun run tauri build --target "$BUILD_TARGET" --bundles "$BUNDLE_TYPES" \
+            --config fork-tauri.conf.json
+
+      - name: Verify Windows installer and calculate checksum
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $installers = @(Get-ChildItem "target/$env:BUILD_TARGET/release/bundle/nsis" -Filter '*.exe' -File)
+          if ($installers.Count -ne 1) { throw 'Expected one Windows NSIS installer' }
+          $installer = $installers[0]
+          $unpacked = Join-Path $env:RUNNER_TEMP 'spacedrive-installer'
+          7z x -y "-o$unpacked" $installer.FullName
+          if ($LASTEXITCODE -ne 0) { throw 'Could not inspect the Windows NSIS installer' }
+          $files = @(Get-ChildItem $unpacked -Recurse -File)
+          $required = @('Spacedrive.exe', 'sd-daemon.exe', 'sd-cli.exe')
+          $required += @(Get-ChildItem 'apps/.deps/bin' -Filter '*.dll' -File).Name
+          foreach ($name in $required) {
+            if ($name -notin $files.Name) { throw "$name is absent from the Windows installer" }
+          }
+          $versions = foreach ($name in @('sd-daemon.exe', 'sd-cli.exe')) {
+            $binary = @($files | Where-Object Name -EQ $name)
+            if ($binary.Count -ne 1) { throw "Expected one $name in the Windows installer" }
+            $output = (& $binary[0].FullName --version | Out-String).Trim()
+            if ($LASTEXITCODE -ne 0 -or !$output.EndsWith(" ($env:SD_GIT_SHA)")) {
+              throw "Unexpected $name version: $output"
+            }
+            Write-Host $output
+            $output -replace '^\S+\s+', ''
+          }
+          if ($versions[0] -ne $versions[1]) { throw 'The packaged Windows sidecar versions differ' }
+          New-Item -ItemType Directory -Force 'installers' | Out-Null
+          Copy-Item $installer.FullName 'installers'
+          $hash = (Get-FileHash -Algorithm SHA256 $installer.FullName).Hash.ToLowerInvariant()
+          "$hash  $($installer.Name)" | Set-Content -Encoding ascii 'installers/SHA256SUMS'
+
+      - name: Sign macOS app and create disk image
+        if: runner.os == 'macOS'
+        shell: bash
+        run: |
+          set -euo pipefail
+          app="target/$BUILD_TARGET/release/bundle/macos/Spacedrive.app"
+          entitlements=apps/tauri/src-tauri
+          stage="$(mktemp -d "$RUNNER_TEMP/dmg-root.XXXXXX")"
+          test -d "$app/Contents/Frameworks/Spacedrive.framework"
+          # Sign the helper executables before sealing the outer app.
+          codesign --force --sign - --options runtime --timestamp=none \
+            --identifier com.spacedrive.sd-daemon --entitlements "$entitlements/DaemonEntitlements.plist" \
+            "$app/Contents/MacOS/sd-daemon"
+          codesign --force --sign - --options runtime --timestamp=none \
+            --identifier com.spacedrive.sd-cli "$app/Contents/MacOS/sd-cli"
+          codesign --force --sign - --options runtime --timestamp=none \
+            --entitlements "$entitlements/Entitlements.plist" "$app"
+          codesign --verify --deep --strict --verbose=2 "$app"
+
+          mkdir -p installers
+          ditto "$app" "$stage/Spacedrive.app"
+          ln -s /Applications "$stage/Applications"
+          hdiutil create -volname Spacedrive -srcfolder "$stage" -format UDZO \
+            "installers/Spacedrive-$BUILD_PLATFORM.dmg"
+          ditto -c -k --sequesterRsrc --keepParent "$app" "installers/Spacedrive-$BUILD_PLATFORM.app.zip"
+
+      - name: Verify macOS installer and calculate checksums
+        if: runner.os == 'macOS'
+        shell: bash
+        env:
+          MAC_ARCH: ${{ matrix.mac-arch }}
+        run: |
+          set -euo pipefail
+          dmg="installers/Spacedrive-$BUILD_PLATFORM.dmg"
+          mount_dir="$(mktemp -d "$RUNNER_TEMP/dmg-check.XXXXXX")"
+          hdiutil verify "$dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$mount_dir" "$dmg"
+          trap 'hdiutil detach "$mount_dir"' EXIT
+          app="$mount_dir/Spacedrive.app"
+          test "$(readlink "$mount_dir/Applications")" = /Applications
+          codesign --verify --deep --strict --verbose=2 "$app"
+          for name in Spacedrive sd-daemon sd-cli; do
+            binary="$app/Contents/MacOS/$name"
+            lipo "$binary" -verify_arch "$MAC_ARCH"
+            codesign --verify --strict --verbose=2 "$binary"
+            info=$(codesign -dvv "$binary" 2>&1)
+            grep -q '^Signature=adhoc$' <<< "$info"
+            grep -q 'flags=.*(.*runtime.*)' <<< "$info"
+          done
+          for binary in "$app" "$app/Contents/MacOS/sd-daemon"; do
+            entitlements=$(codesign -d --entitlements - --xml "$binary" 2>/dev/null)
+            grep -q 'com.apple.security.personal-information.photos-library' <<< "$entitlements"
+          done
+          daemon=$("$app/Contents/MacOS/sd-daemon" --version)
+          cli=$("$app/Contents/MacOS/sd-cli" --version)
+          expected="$(jq -r .version apps/tauri/src-tauri/tauri.conf.json) ($SD_GIT_SHA)"
+          echo "$daemon"
+          echo "$cli"
+          test "${daemon#* }" = "$expected"
+          test "${cli#* }" = "$expected"
+          (cd installers && shasum -a 256 ./*.dmg ./*.app.zip > SHA256SUMS)
+
+      - name: Upload installer artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: spacedrive-${{ matrix.platform }}
+          path: installers/*
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Record package options
+        shell: bash
+        run: |
+          {
+            echo "### Spacedrive installer for $BUILD_PLATFORM"
+            echo
+            printf -- '- Commit `%s`\n' "$SD_GIT_SHA"
+            printf -- '- Daemon features `%s`\n' "${SD_DAEMON_FEATURES:-default}"
+            if [[ "$RUNNER_OS" == macOS ]]; then
+              echo '- Ad-hoc code signing for the app and its sidecars'
+            else
+              echo '- NSIS installer without Authenticode signing'
+            fi
+            echo '- SHA-256 checksums in the artifact'
+          } >> "$GITHUB_STEP_SUMMARY"

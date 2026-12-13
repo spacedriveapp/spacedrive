@@ -6,6 +6,7 @@ import { TranscriptPanel } from "./TranscriptPanel";
 import { useMediaSidecars, useProxyUrl } from "./useMediaSidecars";
 import { useZoomPan } from "./useZoomPan";
 import { useStartSeconds } from "./useStartSeconds";
+import { isInputFocused } from "../../util/keybinds/platform";
 import type {
 	VideoControlsState,
 	VideoControlsCallbacks,
@@ -251,52 +252,54 @@ export function VideoPlayer({
 	// Keyboard shortcuts
 	useEffect(() => {
 		const handleKeyDown = (e: KeyboardEvent) => {
-			if (!videoRef.current) return;
+			if (!videoRef.current || isInputFocused()) return;
+			if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-			switch (e.code) {
-				case "Space":
+			const key = e.key === " " ? "space" : e.key.toLowerCase();
+			switch (key) {
+				case "space":
 					e.preventDefault();
 					togglePlay();
 					break;
-				case "ArrowLeft":
+				case "arrowleft":
 					e.preventDefault();
 					videoRef.current.currentTime = Math.max(
 						0,
 						videoRef.current.currentTime - 5,
 					);
 					break;
-				case "ArrowRight":
+				case "arrowright":
 					e.preventDefault();
 					videoRef.current.currentTime = Math.min(
 						duration,
 						videoRef.current.currentTime + 5,
 					);
 					break;
-				case "ArrowUp":
+				case "arrowup":
 					e.preventDefault();
 					setVolume((v) => Math.min(1, v + 0.1));
 					break;
-				case "ArrowDown":
+				case "arrowdown":
 					e.preventDefault();
 					setVolume((v) => Math.max(0, v - 0.1));
 					break;
-				case "KeyM":
+				case "m":
 					e.preventDefault();
 					handleMuteToggle();
 					break;
-				case "KeyF":
+				case "f":
 					e.preventDefault();
 					toggleFullscreen();
 					break;
-				case "KeyC":
+				case "c":
 					e.preventDefault();
 					handleSubtitlesToggle();
 					break;
-				case "KeyL":
+				case "l":
 					e.preventDefault();
 					handleLoopToggle();
 					break;
-				case "KeyT":
+				case "t":
 					e.preventDefault();
 					handleTranscriptToggle();
 					break;

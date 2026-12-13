@@ -451,12 +451,17 @@ impl ThumbService {
 		path: &PathBuf,
 		mode: ThumbnailGenerationMode,
 	) -> GenerationOutcome {
-		let kind = self
-			.volume_index
-			.resolve_index(path)
-			.read()
-			.await
-			.get_content_kind(path);
+		let spelled = crate::volume::spelling::index_spelling(path);
+		let kind = {
+			let index = self.volume_index.resolve_index(path);
+			let index_read = index.read().await;
+			if index_read.has_entry(path) || spelled.as_ref() == path.as_path() {
+				index_read.get_content_kind(path)
+			} else {
+				let spelled_buf = spelled.into_owned();
+				index_read.get_content_kind(&spelled_buf)
+			}
+		};
 		if !thumbnailable(path, kind) {
 			return GenerationOutcome::Skipped;
 		}
@@ -1045,13 +1050,18 @@ impl ThumbService {
 			return None;
 		}
 		let version = source_version(metadata.len(), metadata.modified().ok()?);
+		let spelled = crate::volume::spelling::index_spelling(path);
 		let uuid = {
 			let index = slot.index();
 			let mut index = index.write().await;
-			if !index.has_entry(path) {
+			if index.has_entry(path) {
+				index.get_or_assign_uuid(path)
+			} else if spelled.as_ref() != path.as_path() && index.has_entry(&spelled) {
+				let spelled_buf = spelled.into_owned();
+				index.get_or_assign_uuid(&spelled_buf)
+			} else {
 				return None;
 			}
-			index.get_or_assign_uuid(path)
 		};
 		Some(TileIdentity {
 			source_id,

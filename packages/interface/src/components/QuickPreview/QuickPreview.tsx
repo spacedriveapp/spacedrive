@@ -105,7 +105,7 @@ export function QuickPreview() {
 	// Keyboard shortcuts
 	useEffect(() => {
 		const handleKeyDown = (e: KeyboardEvent) => {
-			if (e.code === "Escape") {
+			if (e.key === "Escape") {
 				handleClose();
 			}
 		};

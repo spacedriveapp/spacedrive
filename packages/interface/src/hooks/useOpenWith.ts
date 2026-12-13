@@ -1,5 +1,5 @@
 import { useQuery } from "@tanstack/react-query";
-import type { File, LocalPathInput, LocalPathOutput } from "@sd/ts-client";
+import type { File, LocalPathInput, LocalPathOutput, SdPath } from "@sd/ts-client";
 import { WIRE_METHODS } from "@sd/ts-client";
 import { toast } from "@spacedrive/primitives";
 import { usePlatform, type OpenResult } from "../contexts/PlatformContext";
@@ -52,7 +52,35 @@ export function useOpenWith(files: File[]) {
 		return output.path;
 	};
 
-	const openWithDefault = async (file: File) => {
+	const openWithDefault = async (
+		file: File,
+		navigateToPath?: (path: SdPath) => void,
+	) => {
+		if (
+			navigateToPath &&
+			platform.resolveShortcut &&
+			file.kind === "File" &&
+			file.is_local &&
+			"Physical" in file.sd_path &&
+			file.name.toLowerCase().endsWith(".lnk")
+		) {
+			try {
+				const target = await platform.resolveShortcut(file.sd_path.Physical.path);
+				if (target?.is_dir) {
+					navigateToPath({
+						Physical: {
+							device_slug: file.sd_path.Physical.device_slug,
+							path: target.path,
+						},
+					});
+					return;
+				}
+			} catch {
+				// Fall through: the shell still resolves the shortcut itself when the
+				// Tauri command or the shortcut target cannot be read.
+			}
+		}
+
 		if (!platform.openPathDefault) {
 			toast.error("Opening files is not supported on this platform");
 			return;

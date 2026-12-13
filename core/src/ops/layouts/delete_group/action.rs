@@ -40,11 +40,35 @@ impl LibraryAction for DeleteGroupAction {
 
 		let group_id = group_model.uuid;
 
+		// Sync child item deletions before cascading delete so FKs still resolve on peers.
+		let child_items = crate::infra::db::entities::layout_item::Entity::find()
+			.filter(crate::infra::db::entities::layout_item::Column::GroupId.eq(group_model.id))
+			.all(db)
+			.await
+			.map_err(ActionError::SeaOrm)?;
+
+		for child_item in &child_items {
+			library
+				.sync_model_with_db(child_item, crate::infra::sync::ChangeType::Delete, db)
+				.await
+				.map_err(|e| {
+					ActionError::Internal(format!("Failed to sync child item deletion: {}", e))
+				})?;
+		}
+
+		library
+			.sync_model_with_db(&group_model, crate::infra::sync::ChangeType::Delete, db)
+			.await
+			.map_err(|e| ActionError::Internal(format!("Failed to sync group deletion: {}", e)))?;
+
 		// Delete will cascade to items due to foreign key constraints
 		group_model.delete(db).await.map_err(ActionError::SeaOrm)?;
 
-		// Emit ResourceDeleted event for the group using EventEmitter
-		use crate::domain::{resource::EventEmitter, LayoutGroup};
+		// Emit ResourceDeleted event for the group and cascaded items
+		use crate::domain::{resource::EventEmitter, LayoutGroup, LayoutItem};
+		for child_item in &child_items {
+			LayoutItem::emit_deleted(child_item.uuid, library.event_bus());
+		}
 		LayoutGroup::emit_deleted(group_id, library.event_bus());
 
 		// Emit virtual resource events (sidebar_layout) via ResourceManager

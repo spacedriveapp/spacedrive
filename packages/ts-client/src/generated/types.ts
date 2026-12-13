@@ -5193,7 +5193,11 @@ supported: boolean; extensions: ExtensionInfo[];
  * File extensions two loaded extensions both claimed, resolved by load
  * order: the kind loaded first holds each one.
  */
-conflicts: KindConflict[] };
+conflicts: KindConflict[];
+/**
+ * Capability entry from `plugins` for the WASM extension runtime.
+ */
+runtime_capability?: PluginInfo | null };
 
 export type ListGrantsInput = { 
 /**
@@ -5252,6 +5256,14 @@ total: number;
  * Number of currently connected devices
  */
 connected: number };
+
+export type ListPluginsInput = {
+/**
+ * Whether disabled capabilities are included in `plugins` (defaults to true).
+ */
+include_disabled?: boolean | null };
+
+export type ListPluginsOutput = { plugins: PluginInfo[]; enabled_features: string[]; wasm_supported: boolean };
 
 export type ListPromptsInput = Record<string, never>;
 
@@ -6133,6 +6145,28 @@ consumes: boolean };
  * One path the plan touches, at its place in the destination.
  */
 export type PlannedChange = { path: SdPath; change: ChangeKind };
+
+/**
+ * Metadata and availability for a single compiled capability module.
+ */
+export type PluginInfo = { id: string; name: string; description: string; kind: PluginKind;
+/**
+ * Cargo feature flag controlling compilation of this capability.
+ */
+feature: string; enabled: boolean;
+/**
+ * Sub-capabilities supplied when `enabled` is true.
+ */
+capabilities: string[];
+/**
+ * Explanation shown when the capability is disabled in this build or runtime.
+ */
+reason: string | null };
+
+/**
+ * Whether a capability is governed by compile-time Cargo features or a host runtime.
+ */
+export type PluginKind = "builtin" | "runtime";
 
 export type PortLease = { port: number; holder: PortLeaseHolder; policy: PortPolicy; source: LeaseSource };
 
@@ -9627,6 +9661,7 @@ export type CoreQuery =
   |  { type: 'network.pair.vouching_session'; input: VouchingSessionInput; output: VouchingSessionOutput }
   |  { type: 'network.status'; input: NetworkStatusQueryInput; output: NetworkStatus }
   |  { type: 'network.sync_setup.discover'; input: DiscoverRemoteLibrariesInput; output: DiscoverRemoteLibrariesOutput }
+  |  { type: 'plugins.list'; input: ListPluginsInput; output: ListPluginsOutput }
   |  { type: 'processes.leases'; input: ProcessLeasesInput; output: ProcessLeasesOutput }
   |  { type: 'processes.list'; input: ProcessListInput; output: ProcessListOutput }
   |  { type: 'processes.logs'; input: ProcessLogsInput; output: ProcessLogsOutput }
@@ -9940,6 +9975,7 @@ export const WIRE_METHODS = {
     'network.pair.vouching_session': 'query:network.pair.vouching_session',
     'network.status': 'query:network.status',
     'network.sync_setup.discover': 'query:network.sync_setup.discover',
+    'plugins.list': 'query:plugins.list',
     'processes.leases': 'query:processes.leases',
     'processes.list': 'query:processes.list',
     'processes.logs': 'query:processes.logs',

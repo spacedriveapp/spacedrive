@@ -12,6 +12,7 @@ import type { File } from "@sd/ts-client";
 import { activeSegmentIndex } from "./TranscriptPanel";
 import { useMediaSidecars } from "./useMediaSidecars";
 import { useStartSeconds } from "./useStartSeconds";
+import { isInputFocused } from "../../util/keybinds/platform";
 
 interface AudioPlayerProps {
 	src: string;
@@ -61,36 +62,38 @@ export function AudioPlayer({ src, file, startSeconds }: AudioPlayerProps) {
 	// Keyboard shortcuts
 	useEffect(() => {
 		const handleKeyDown = (e: KeyboardEvent) => {
-			if (!audioRef.current) return;
+			if (!audioRef.current || isInputFocused()) return;
+			if (e.metaKey || e.ctrlKey || e.altKey) return;
 
-			switch (e.code) {
-				case "Space":
+			const key = e.key === " " ? "space" : e.key.toLowerCase();
+			switch (key) {
+				case "space":
 					e.preventDefault();
 					togglePlay();
 					break;
-				case "ArrowLeft":
+				case "arrowleft":
 					e.preventDefault();
 					audioRef.current.currentTime = Math.max(
 						0,
 						audioRef.current.currentTime - 10,
 					);
 					break;
-				case "ArrowRight":
+				case "arrowright":
 					e.preventDefault();
 					audioRef.current.currentTime = Math.min(
 						duration,
 						audioRef.current.currentTime + 10,
 					);
 					break;
-				case "ArrowUp":
+				case "arrowup":
 					e.preventDefault();
 					setVolume((v) => Math.min(1, v + 0.1));
 					break;
-				case "ArrowDown":
+				case "arrowdown":
 					e.preventDefault();
 					setVolume((v) => Math.max(0, v - 0.1));
 					break;
-				case "KeyM":
+				case "m":
 					e.preventDefault();
 					setMuted((m) => !m);
 					break;

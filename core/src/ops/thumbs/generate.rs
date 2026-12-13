@@ -169,7 +169,11 @@ impl JobHandler for ThumbnailGenerateJob {
 		let root = cache
 			.volume_index_root(self.volume_id)
 			.ok_or_else(|| JobError::execution("Thumbnail volume is unavailable"))?;
-		let scope = root.join(&self.relative);
+		let scope = if self.relative.as_os_str().is_empty() {
+			root.clone()
+		} else {
+			root.join(&self.relative)
+		};
 		cache.ensure_restored(&scope).await;
 		let slot = cache.resolve(&scope);
 		if slot.id() != Some(self.volume_id) || slot.is_detached() {
@@ -400,7 +404,8 @@ mod tests {
 	async fn thumbnail_job_resumes_after_completed_path_and_waits_for_cache() {
 		let data = tempfile::tempdir().unwrap();
 		let media = tempfile::tempdir().unwrap();
-		let root = media.path().canonicalize().unwrap();
+		let root =
+			crate::volume::spelling::index_spelling_owned(media.path().canonicalize().unwrap());
 		let first = root.join("a.png");
 		let second = root.join("b.png");
 		for path in [&first, &second] {

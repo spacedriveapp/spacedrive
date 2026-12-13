@@ -109,7 +109,9 @@ async fn capture_event_fixtures_for_typescript(
 		.try_init();
 
 	let temp_dir = TempDir::new()?;
-	let core = Core::new(temp_dir.path().to_path_buf()).await?;
+	let data_dir = temp_dir.path().join("core");
+	std::fs::create_dir_all(&data_dir)?;
+	let core = Core::new(data_dir).await?;
 
 	// Create test directory structure
 	let test_dir = temp_dir.path().join("test_source");
@@ -160,11 +162,6 @@ async fn capture_event_fixtures_for_typescript(
 	let device_name = device.name.clone();
 	let device_slug = device.slug.clone();
 
-	let source_path = sd_core::domain::SdPath::Physical {
-		device_slug: device_slug.clone(),
-		path: test_dir.clone().into(),
-	};
-
 	// The production action, so the events are the ones the frontend receives
 	let track_output = TrackSourceAction::from_input(TrackSourceInput {
 		path: test_dir.clone(),
@@ -175,6 +172,11 @@ async fn capture_event_fixtures_for_typescript(
 	.execute(library.clone(), core.context.clone())
 	.await
 	.map_err(|e| format!("Failed to execute action: {:?}", e))?;
+
+	let source_path = sd_core::domain::SdPath::Physical {
+		device_slug: device_slug.clone(),
+		path: track_output.root.clone(),
+	};
 
 	tracing::info!(
 		source_id = %track_output.id,

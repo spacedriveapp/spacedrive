@@ -7,6 +7,7 @@ import { ColumnItem } from "./ColumnItem";
 import { useExplorer } from "../../context";
 import { usePlanPreviewStore } from "../../hooks/usePlanPreview";
 import { useFileContextMenu } from "../../hooks/useFileContextMenu";
+import { useOpenWith } from "../../../../hooks/useOpenWith";
 import { useSelection } from "../../SelectionContext";
 
 /**
@@ -41,6 +42,7 @@ const ColumnItemWrapper = memo(
 			selectedFiles,
 			selected,
 		});
+		const { openWithDefault } = useOpenWith(file.kind === "File" ? [file] : []);
 
 		const handleClick = useCallback(
 			(multi: boolean, range: boolean) => {
@@ -49,11 +51,13 @@ const ColumnItemWrapper = memo(
 			[file, files, onSelectFile],
 		);
 
-		const handleDoubleClick = useCallback(() => {
+		const handleDoubleClick = useCallback(async () => {
 			if (file.kind === "Directory" && file.sd_path) {
 				onNavigate(file.sd_path);
+			} else if (file.kind === "File" && file.sd_path && "Physical" in file.sd_path) {
+				await openWithDefault(file, onNavigate);
 			}
-		}, [file, onNavigate]);
+		}, [file, onNavigate, openWithDefault]);
 
 		const handleContextMenu = useCallback(
 			async (e: React.MouseEvent) => {

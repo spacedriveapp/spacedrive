@@ -180,6 +180,12 @@ opt-level     = "s"      # Optimize for binary size
 panic         = "unwind" # Sadly we need unwind to avoid unexpected crashes on third party crates
 strip         = true     # Remove debug symbols
 
+# Stripping host build scripts and proc-macro dylibs (such as sqlx_macros) on
+# macOS triggers `mis-aligned LINKEDIT string pool` in `dlopen` during release
+# builds without shrinking any shipped target binary.
+[profile.release.build-override]
+strip = "none"
+
 # Fast mobile development profile - trades binary size for build speed
 # Use with: cargo build --profile mobile-dev
 # For production mobile releases, use --release instead

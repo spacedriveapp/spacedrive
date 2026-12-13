@@ -233,6 +233,8 @@ impl DecisionIndex {
 			.map_err(|e| Error::Other(format!("invalid database path: {e}")))?
 			.create_if_missing(true)
 			.journal_mode(SqliteJournalMode::Wal)
+			.pragma("journal_size_limit", "67108864")
+			.pragma("wal_autocheckpoint", "1000")
 			.busy_timeout(Duration::from_secs(5));
 		let pool = SqlitePoolOptions::new()
 			.max_connections(2)
@@ -259,6 +261,11 @@ impl DecisionIndex {
 	/// The sidecar's file.
 	pub fn path(&self) -> &Path {
 		&self.path
+	}
+
+	/// Checkpoint and truncate the WAL file if idle.
+	pub async fn checkpoint_wal(&self) -> Result<()> {
+		crate::checkpoint_wal_pool(&self.pool).await
 	}
 
 	/// `FROM` and `WHERE` for the files under the scope with no current

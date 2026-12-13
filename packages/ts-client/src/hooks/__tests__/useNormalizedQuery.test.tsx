@@ -53,21 +53,23 @@ describe("useNormalizedQuery - Event Replay Tests", () => {
 			testCase.query as UseNormalizedQueryOptions<any>,
 		);
 
-		// PROOF: Only 2 direct children should pass the filter
+		// PROOF: Only the 3 direct children (2 files + 1 direct subfolder) should pass the filter
 		console.log(
 			"[Test] Filtered",
 			resources.length,
 			"→",
 			filteredResources.length,
-			"files",
+			"direct children",
 		);
-		expect(filteredResources).toHaveLength(2);
+		expect(filteredResources).toHaveLength(3);
 
 		const filteredNames = filteredResources.map((r: any) => r.name);
 		expect(filteredNames).toContain("direct_child1");
 		expect(filteredNames).toContain("direct_child2");
+		expect(filteredNames).toContain("subfolder");
 		expect(filteredNames).not.toContain("grandchild1"); // ✓ Filtered out!
 		expect(filteredNames).not.toContain("grandchild2"); // ✓ Filtered out!
+		expect(filteredNames).not.toContain("nested"); // ✓ Filtered out!
 		expect(filteredNames).not.toContain("deep_file"); // ✓ Filtered out!
 
 		// Now apply the filtered resources to a cache using the ACTUAL production function
@@ -98,18 +100,24 @@ describe("useNormalizedQuery - Event Replay Tests", () => {
 			"files",
 		);
 
-		expect(finalCacheState.files).toHaveLength(2);
+		expect(finalCacheState.files).toHaveLength(3);
 		expect(finalCacheState.files.map((f: any) => f.name)).toContain(
 			"direct_child1",
 		);
 		expect(finalCacheState.files.map((f: any) => f.name)).toContain(
 			"direct_child2",
 		);
+		expect(finalCacheState.files.map((f: any) => f.name)).toContain(
+			"subfolder",
+		);
 		expect(finalCacheState.files.map((f: any) => f.name)).not.toContain(
 			"grandchild1",
 		);
 		expect(finalCacheState.files.map((f: any) => f.name)).not.toContain(
 			"grandchild2",
+		);
+		expect(finalCacheState.files.map((f: any) => f.name)).not.toContain(
+			"nested",
 		);
 		expect(finalCacheState.files.map((f: any) => f.name)).not.toContain(
 			"deep_file",

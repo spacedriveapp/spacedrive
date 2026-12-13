@@ -234,6 +234,10 @@ impl MacOsHandler {
 
 	/// Process remove events, buffering for rename detection
 	async fn process_remove(&self, path: PathBuf) -> Result<Vec<FsEvent>> {
+		// Removing a directory means a subsequent recreate or restore at the same
+		// path is a fresh creation rather than a duplicate FSEvents create.
+		self.recent_dirs.write().await.remove(&path);
+
 		// Try to get the inode from our pending creates (the file might already be gone)
 		// If we can't get the inode, emit immediately as a remove
 		let inode = {
@@ -513,12 +517,19 @@ impl EventHandler for MacOsHandler {
 				if event.paths.len() >= 2 {
 					let from = event.paths[0].clone();
 					let to = event.paths[1].clone();
+					self.recent_dirs.write().await.remove(&from);
 					debug!(
 						"Rename event received: {} -> {}",
 						from.display(),
 						to.display()
 					);
 					let is_dir = Self::is_directory(&to).await;
+					if is_dir {
+						self.recent_dirs
+							.write()
+							.await
+							.insert(to.clone(), Instant::now());
+					}
 					return Ok(vec![FsEvent::rename_with_dir_flag(from, to, is_dir)]);
 				} else if let Some(path) = event.primary_path() {
 					// Single path rename event - treat as create (file appeared) or remove (file gone)
@@ -689,5 +700,55 @@ mod tests {
 		// Second modify - should mark as reincident
 		handler.process_modify(path.clone()).await.unwrap();
 		assert!(handler.reincident_updates.read().await.contains_key(&path));
+	}
+
+	#[tokio::test]
+	async fn removed_directory_can_be_recreated_immediately() {
+		let dir = tempfile::tempdir().unwrap();
+		let sub = dir.path().join("folder");
+		std::fs::create_dir(&sub).unwrap();
+
+		let handler = MacOsHandler::new();
+		handler
+			.process(RawNotifyEvent {
+				kind: RawEventKind::Create,
+				paths: vec![sub.clone()],
+				timestamp: std::time::SystemTime::now(),
+			})
+			.await
+			.unwrap();
+		tokio::time::sleep(Duration::from_millis(RENAME_TIMEOUT_MS + 100)).await;
+		let first = handler.tick().await.unwrap();
+		assert_eq!(first.len(), 1);
+
+		std::fs::remove_dir(&sub).unwrap();
+		handler
+			.process(RawNotifyEvent {
+				kind: RawEventKind::Remove,
+				paths: vec![sub.clone()],
+				timestamp: std::time::SystemTime::now(),
+			})
+			.await
+			.unwrap();
+		tokio::time::sleep(Duration::from_millis(RENAME_TIMEOUT_MS + 100)).await;
+		let _ = handler.tick().await.unwrap();
+
+		std::fs::create_dir(&sub).unwrap();
+		handler
+			.process(RawNotifyEvent {
+				kind: RawEventKind::Create,
+				paths: vec![sub.clone()],
+				timestamp: std::time::SystemTime::now(),
+			})
+			.await
+			.unwrap();
+		tokio::time::sleep(Duration::from_millis(RENAME_TIMEOUT_MS + 100)).await;
+		let recreated = handler.tick().await.unwrap();
+		assert!(
+			recreated
+				.iter()
+				.any(|ev| ev.path == sub && matches!(ev.kind, crate::event::FsEventKind::Create)),
+			"expected Create event for recreated directory, got {recreated:?}"
+		);
 	}
 }

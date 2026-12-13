@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::infra::db::entities::source;
-use crate::volume::spelling::index_spelling;
+use crate::volume::spelling::{index_spelling, index_spelling_owned};
 
 /// A source's capture policy: what its walk and its watcher record.
 ///
@@ -339,7 +339,10 @@ impl SourceRegistry {
 		let sources = rows
 			.into_iter()
 			.map(|row| {
-				let mount = row.volume_uuid.and_then(&mount_point_of);
+				let mount = row
+					.volume_uuid
+					.and_then(&mount_point_of)
+					.map(index_spelling_owned);
 				SourceRecord::from_row(row, mount.as_deref())
 			})
 			.collect();
@@ -365,8 +368,9 @@ impl SourceRegistry {
 		root: &Path,
 		volume: Option<&'a VolumeAnchor>,
 	) -> (String, Option<&'a VolumeAnchor>) {
+		let root = index_spelling(root);
 		let relative_root = match volume {
-			Some(anchor) => relative_to(&anchor.mount_point, root),
+			Some(anchor) => relative_to(&index_spelling(&anchor.mount_point), &root),
 			None => None,
 		};
 		let anchor = relative_root.as_ref().and(volume);
@@ -490,11 +494,12 @@ impl SourceRegistry {
 	/// nothing has yet.
 	pub fn remount(&mut self, volume_uuid: Uuid, mount_point: &Path) -> Vec<SourceRecord> {
 		let now = Utc::now();
+		let mount_point = index_spelling(mount_point);
 		self.sources
 			.iter_mut()
 			.filter(|source| source.volume_uuid == Some(volume_uuid))
 			.map(|source| {
-				source.root = join_relative(mount_point, &source.relative_root);
+				source.root = join_relative(&mount_point, &source.relative_root);
 				source.last_seen_at = now;
 				source.clone()
 			})
@@ -826,7 +831,10 @@ mod tests {
 		);
 
 		assert!(record.volume_uuid.is_none());
-		assert_eq!(record.relative_root, "/Users/me/Notes");
+		assert_eq!(
+			Path::new(&record.relative_root),
+			index_spelling(Path::new("/Users/me/Notes")).as_ref()
+		);
 	}
 
 	#[test]

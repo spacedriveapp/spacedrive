@@ -25,6 +25,7 @@
         "center": true,
         "visible": false,
         "dragDropEnabled": true,
+        "additionalBrowserArgs": "--disable-features=MiddleClickAutoscroll,msWebOOUI,msPdfOOUI,msSmartScreenProtection --autoplay-policy=no-user-gesture-required",
         "decorations": true,
         "windowEffects": {
           "effects": ["sidebar"],

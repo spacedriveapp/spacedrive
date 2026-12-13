@@ -79,6 +79,11 @@ impl JobManager {
 		Ok(manager)
 	}
 
+	/// Access the underlying job database wrapper.
+	pub fn db(&self) -> &Arc<JobDb> {
+		&self.db
+	}
+
 	/// Initialize job manager (without resuming jobs)
 	pub async fn initialize(&self) -> JobResult<()> {
 		info!("Job manager initialized for library {}", self.library_id);
@@ -2008,11 +2013,23 @@ impl JobManager {
 
 	/// Resume a paused job
 	pub async fn resume_job(&self, job_id: JobId) -> JobResult<()> {
-		// First check if job exists in running jobs
-		let job_info = {
-			let running_jobs = self.running_jobs.read().await;
-			if let Some(running_job) = running_jobs.get(&job_id) {
-				// Check if job is paused
+		enum ResumeTarget {
+			InMemory {
+				task: sd_task_system::TaskRemoteController,
+				status_tx: watch::Sender<JobStatus>,
+				persistence_rx: Option<tokio::sync::oneshot::Receiver<()>>,
+			},
+			FromDatabase {
+				job_name: String,
+				job_state: Vec<u8>,
+				action_context: Option<crate::infra::action::context::ActionContext>,
+			},
+		}
+
+		// Check running_jobs first; drop the lock before awaiting task/DB operations.
+		let target = {
+			let mut running_jobs = self.running_jobs.write().await;
+			if let Some(running_job) = running_jobs.get_mut(&job_id) {
 				let current_status = running_job.handle.status();
 				if current_status != JobStatus::Paused {
 					return Err(JobError::invalid_state(&format!(
@@ -2020,18 +2037,19 @@ impl JobManager {
 						current_status
 					)));
 				}
-				None // Job is already in memory, just needs status update
+				ResumeTarget::InMemory {
+					task: running_job.task_handle.remote_controller(),
+					status_tx: running_job.status_tx.clone(),
+					persistence_rx: running_job.persistence_complete_rx.take(),
+				}
 			} else {
-				// Job might be in database but not in memory
 				drop(running_jobs);
 
-				// Load job from database
 				let job_record = database::jobs::Entity::find_by_id(job_id.to_string())
 					.one(self.db.conn())
 					.await?
 					.ok_or_else(|| JobError::NotFound(format!("Job {} not found", job_id)))?;
 
-				// Check if job is paused
 				if job_record.status != JobStatus::Paused.to_string() {
 					return Err(JobError::invalid_state(&format!(
 						"Cannot resume job in {} state",
@@ -2039,7 +2057,6 @@ impl JobManager {
 					)));
 				}
 
-				// Deserialize action context from database if available
 				let action_context = if let Some(context_data) = &job_record.action_context {
 					rmp_serde::from_slice::<crate::infra::action::context::ActionContext>(
 						context_data,
@@ -2049,16 +2066,21 @@ impl JobManager {
 					None
 				};
 
-				Some((
-					job_record.name.clone(),
-					job_record.state.clone(),
+				ResumeTarget::FromDatabase {
+					job_name: job_record.name.clone(),
+					job_state: job_record.state.clone(),
 					action_context,
-				))
+				}
 			}
 		};
 
 		// If job was not in memory, recreate and dispatch it
-		if let Some((job_name, job_state, action_context)) = job_info {
+		if let ResumeTarget::FromDatabase {
+			job_name,
+			job_state,
+			action_context,
+		} = target
+		{
 			// Deserialize job from binary data
 			info!(
 				"RESUME_STATE_LOAD: Job {} loading {} bytes of state from database (manual resume)",
@@ -2307,41 +2329,49 @@ impl JobManager {
 			});
 
 			info!("Job {} resumed from database", job_id);
-		} else {
-			// Job is already in memory, just update status
+		} else if let ResumeTarget::InMemory {
+			task,
+			status_tx,
+			persistence_rx,
+		} = target
+		{
+			// Wait for pause-state persistence to finish so DB writes and task exit do not race resume.
+			if let Some(rx) = persistence_rx {
+				let _ = tokio::time::timeout(std::time::Duration::from_secs(5), rx).await;
+			}
+
+			task.resume()
+				.await
+				.map_err(|e| JobError::Other(format!("Failed to resume task: {}", e).into()))?;
+
 			let device_id = self
 				.context
 				.device_manager
 				.device_id()
 				.unwrap_or_else(|_| uuid::Uuid::nil());
-			let mut running_jobs = self.running_jobs.write().await;
-			if let Some(running_job) = running_jobs.get_mut(&job_id) {
-				// Update status to Running
-				running_job
-					.status_tx
-					.send(JobStatus::Running)
-					.map_err(|e| {
-						JobError::Other(format!("Failed to update status: {}", e).into())
-					})?;
 
-				// Update database
-				use sea_orm::{ActiveModelTrait, ActiveValue::Set};
-				let mut job_model = database::jobs::ActiveModel {
-					id: Set(job_id.to_string()),
-					status: Set(JobStatus::Running.to_string()),
-					paused_at: Set(None),
-					..Default::default()
-				};
-				job_model.update(self.db.conn()).await?;
+			status_tx
+				.send(JobStatus::Running)
+				.map_err(|e| JobError::Other(format!("Failed to update status: {}", e).into()))?;
 
-				// Emit resume event
-				self.context.events.emit(Event::JobResumed {
-					job_id: job_id.to_string(),
-					device_id,
-				});
-
-				info!("Job {} resumed", job_id);
+			use sea_orm::{ActiveModelTrait, ActiveValue::Set};
+			let job_model = database::jobs::ActiveModel {
+				id: Set(job_id.to_string()),
+				status: Set(JobStatus::Running.to_string()),
+				paused_at: Set(None),
+				..Default::default()
+			};
+			match job_model.update(self.db.conn()).await {
+				Ok(_) | Err(sea_orm::DbErr::RecordNotFound(_)) => {}
+				Err(e) => return Err(e.into()),
 			}
+
+			self.context.events.emit(Event::JobResumed {
+				job_id: job_id.to_string(),
+				device_id,
+			});
+
+			info!("Job {} resumed", job_id);
 		}
 
 		Ok(())
@@ -2874,6 +2904,119 @@ mod tests {
 		DRAIN_RELEASE.notify_one();
 		first.wait().await.expect("pass");
 		assert!(!library.jobs().has_live(&pass()).await);
+
+		drop(library);
+		core.shutdown().await.expect("core shutdown");
+	}
+
+	static PAUSABLE_STEP_ENTERED: Notify = Notify::const_new();
+	static PAUSABLE_ALLOW_ADVANCE: std::sync::atomic::AtomicBool =
+		std::sync::atomic::AtomicBool::new(false);
+
+	#[derive(Debug, Serialize, Deserialize, Job)]
+	struct PausableSteps {
+		completed: u32,
+		target: u32,
+	}
+
+	impl Job for PausableSteps {
+		const NAME: &'static str = "test_pausable_steps";
+		const RESUMABLE: bool = false;
+	}
+
+	impl DynJob for PausableSteps {
+		fn job_name(&self) -> &'static str {
+			Self::NAME
+		}
+	}
+
+	#[async_trait]
+	impl JobHandler for PausableSteps {
+		type Output = JobOutput;
+
+		async fn run(&mut self, ctx: JobContext<'_>) -> JobResult<Self::Output> {
+			while self.completed < self.target {
+				ctx.check_interrupt().await?;
+				PAUSABLE_STEP_ENTERED.notify_one();
+				loop {
+					ctx.check_interrupt().await?;
+					if PAUSABLE_ALLOW_ADVANCE.swap(false, std::sync::atomic::Ordering::AcqRel) {
+						break;
+					}
+					tokio::time::sleep(Duration::from_millis(5)).await;
+				}
+				self.completed += 1;
+				ctx.progress(Progress::percentage(
+					self.completed as f32 / self.target as f32,
+				));
+			}
+			Ok(JobOutput::Success)
+		}
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn pausing_and_resuming_an_in_memory_job_runs_to_completion() {
+		PAUSABLE_ALLOW_ADVANCE.store(false, std::sync::atomic::Ordering::Release);
+
+		let data = tempfile::tempdir().expect("data dir");
+		let core = crate::Core::new(data.path().to_path_buf())
+			.await
+			.expect("core");
+		let library = core
+			.libraries
+			.create_library("Resume", None, core.context.clone())
+			.await
+			.expect("library");
+
+		let job = library
+			.jobs()
+			.dispatch(PausableSteps {
+				completed: 0,
+				target: 3,
+			})
+			.await
+			.expect("dispatch");
+
+		// Step 0 completes normally.
+		PAUSABLE_STEP_ENTERED.notified().await;
+		PAUSABLE_ALLOW_ADVANCE.store(true, std::sync::atomic::Ordering::Release);
+
+		// Wait until step 1 is polling inside the gate, then pause and resume twice.
+		PAUSABLE_STEP_ENTERED.notified().await;
+		tokio::time::timeout(Duration::from_secs(10), library.jobs().pause_job(job.id))
+			.await
+			.expect("first pause finished in time")
+			.expect("first pause_job succeeded");
+		assert_eq!(job.status(), JobStatus::Paused);
+
+		tokio::time::timeout(Duration::from_secs(10), library.jobs().resume_job(job.id))
+			.await
+			.expect("first resume finished in time")
+			.expect("first resume_job succeeded");
+
+		PAUSABLE_STEP_ENTERED.notified().await;
+		tokio::time::timeout(Duration::from_secs(10), library.jobs().pause_job(job.id))
+			.await
+			.expect("second pause finished in time")
+			.expect("second pause_job succeeded");
+		assert_eq!(job.status(), JobStatus::Paused);
+
+		tokio::time::timeout(Duration::from_secs(10), library.jobs().resume_job(job.id))
+			.await
+			.expect("second resume finished in time")
+			.expect("second resume_job succeeded");
+
+		// Allow remaining steps (1 -> 3) to finish.
+		for _ in 0..2 {
+			PAUSABLE_STEP_ENTERED.notified().await;
+			PAUSABLE_ALLOW_ADVANCE.store(true, std::sync::atomic::Ordering::Release);
+		}
+
+		tokio::time::timeout(Duration::from_secs(10), job.wait())
+			.await
+			.expect("resumed job finished in time")
+			.expect("resumed job succeeded");
+		assert_eq!(job.status(), JobStatus::Completed);
 
 		drop(library);
 		core.shutdown().await.expect("core shutdown");

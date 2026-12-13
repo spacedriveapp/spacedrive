@@ -87,9 +87,9 @@ export const TableRow = memo(
 				return;
 			}
 
-			// Open regular files with default application
+			// Open regular files with default application (and navigate folder shortcuts)
 			if (file.kind === "File" && "Physical" in file.sd_path) {
-				await openWithDefault(file);
+				await openWithDefault(file, navigateToPath);
 			}
 		}, [file, navigateToPath, openWithDefault]);
 

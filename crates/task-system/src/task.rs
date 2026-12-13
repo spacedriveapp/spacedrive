@@ -409,14 +409,14 @@ impl TaskRemoteController {
 			return Ok(());
 		}
 
-		let is_paused = self.worktable.is_paused.load(Ordering::Acquire);
-		let is_canceled = self.worktable.has_canceled.load(Ordering::Acquire);
-		let is_done = self.worktable.is_done.load(Ordering::Acquire);
+		let is_paused = self.worktable.is_paused.load(Ordering::SeqCst);
+		let is_canceled = self.worktable.has_canceled.load(Ordering::SeqCst);
+		let is_done = self.worktable.is_done.load(Ordering::SeqCst);
 
 		trace!(%is_canceled, %is_done, "Received pause command task");
 
 		if !is_paused && !is_canceled && !is_done {
-			if self.worktable.is_running.load(Ordering::Acquire) {
+			if self.worktable.is_running.load(Ordering::SeqCst) {
 				let (tx, rx) = oneshot::channel();
 
 				trace!("Task is running, sending pause request");
@@ -426,7 +426,7 @@ impl TaskRemoteController {
 				rx.await.expect("Worker failed to ack pause request");
 			} else {
 				trace!("Task is not running, setting is_paused flag and communicating with system");
-				self.worktable.is_paused.store(true, Ordering::Release);
+				self.worktable.is_paused.store(true, Ordering::SeqCst);
 
 				let (tx, rx) = oneshot::channel();
 
@@ -475,7 +475,7 @@ impl TaskRemoteController {
 				trace!(
 					"Task is not running, setting is_canceled flag and communicating with system"
 				);
-				self.worktable.has_canceled.store(true, Ordering::Release);
+				self.worktable.has_canceled.store(true, Ordering::SeqCst);
 
 				let (tx, rx) = oneshot::channel();
 
@@ -687,37 +687,37 @@ impl TaskWorktable {
 	}
 
 	pub fn set_started(&self) {
-		self.started.store(true, Ordering::Relaxed);
-		self.is_running.store(true, Ordering::Relaxed);
+		self.started.store(true, Ordering::SeqCst);
+		self.is_running.store(true, Ordering::SeqCst);
 	}
 
 	pub fn set_completed(&self) {
-		self.is_done.store(true, Ordering::Relaxed);
-		self.is_running.store(false, Ordering::Relaxed);
+		self.is_done.store(true, Ordering::SeqCst);
+		self.is_running.store(false, Ordering::SeqCst);
 	}
 
 	pub fn set_canceled(&self) {
-		self.has_canceled.store(true, Ordering::Relaxed);
-		self.is_running.store(false, Ordering::Relaxed);
+		self.has_canceled.store(true, Ordering::SeqCst);
+		self.is_running.store(false, Ordering::SeqCst);
 	}
 
 	pub fn set_unpause(&self) {
-		self.is_paused.store(false, Ordering::Relaxed);
+		self.is_paused.store(false, Ordering::SeqCst);
 	}
 
 	pub fn set_aborted(&self) {
-		self.has_aborted.store(true, Ordering::Relaxed);
-		self.is_running.store(false, Ordering::Relaxed);
+		self.has_aborted.store(true, Ordering::SeqCst);
+		self.is_running.store(false, Ordering::SeqCst);
 	}
 
 	pub fn set_failed(&self) {
-		self.has_failed.store(true, Ordering::Relaxed);
-		self.is_running.store(false, Ordering::Relaxed);
+		self.has_failed.store(true, Ordering::SeqCst);
+		self.is_running.store(false, Ordering::SeqCst);
 	}
 
 	pub fn set_shutdown(&self) {
-		self.has_shutdown.store(true, Ordering::Relaxed);
-		self.is_running.store(false, Ordering::Relaxed);
+		self.has_shutdown.store(true, Ordering::SeqCst);
+		self.is_running.store(false, Ordering::SeqCst);
 	}
 
 	pub fn set_finalized(&self) {
@@ -744,8 +744,8 @@ impl TaskWorktable {
 				{
 					rx.await.expect("Task failed to ack pause request");
 
-					this.is_paused.store(true, Ordering::Release);
-					this.is_running.store(false, Ordering::Release);
+					this.is_paused.store(true, Ordering::SeqCst);
+					this.is_running.store(false, Ordering::SeqCst);
 				}
 
 				trace!("Sent pause signal to Interrupter object on task");
@@ -781,8 +781,8 @@ impl TaskWorktable {
 				{
 					rx.await.expect("Task failed to ack suspend request");
 
-					this.is_paused.store(true, Ordering::Release);
-					this.is_running.store(false, Ordering::Release);
+					this.is_paused.store(true, Ordering::SeqCst);
+					this.is_running.store(false, Ordering::SeqCst);
 				}
 
 				if outer_tx.send(()).is_err() {
@@ -811,8 +811,8 @@ impl TaskWorktable {
 				{
 					rx.await.expect("Task failed to ack cancel request");
 
-					this.has_canceled.store(true, Ordering::Release);
-					this.is_running.store(false, Ordering::Release);
+					this.has_canceled.store(true, Ordering::SeqCst);
+					this.is_running.store(false, Ordering::SeqCst);
 				}
 
 				outer_tx
@@ -824,27 +824,27 @@ impl TaskWorktable {
 	}
 
 	pub fn is_done(&self) -> bool {
-		self.is_done.load(Ordering::Acquire)
+		self.is_done.load(Ordering::SeqCst)
 	}
 
 	pub fn is_running(&self) -> bool {
-		self.is_running.load(Ordering::Acquire)
+		self.is_running.load(Ordering::SeqCst)
 	}
 
 	pub fn is_paused(&self) -> bool {
-		self.is_paused.load(Ordering::Acquire)
+		self.is_paused.load(Ordering::SeqCst)
 	}
 
 	pub fn has_canceled(&self) -> bool {
-		self.has_canceled.load(Ordering::Acquire)
+		self.has_canceled.load(Ordering::SeqCst)
 	}
 
 	pub fn has_failed(&self) -> bool {
-		self.has_failed.load(Ordering::Acquire)
+		self.has_failed.load(Ordering::SeqCst)
 	}
 
 	pub fn has_aborted(&self) -> bool {
-		self.has_aborted.load(Ordering::Acquire)
+		self.has_aborted.load(Ordering::SeqCst)
 	}
 
 	pub fn has_shutdown(&self) -> bool {

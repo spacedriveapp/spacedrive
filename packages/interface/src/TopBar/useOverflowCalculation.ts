@@ -12,13 +12,13 @@ function sortByPriority(a: TopBarItem, b: TopBarItem): number {
 function calculateFitting(
 	items: TopBarItem[],
 	containerWidth: number
-): { visible: TopBarItem[]; overflow: TopBarItem[] } {
+): { visible: TopBarItem[]; overflow: TopBarItem[]; usedWidth: number } {
 	const visible: TopBarItem[] = [];
 	const overflow: TopBarItem[] = [];
 
 	let usedWidth = 0;
 	let willHaveOverflow = false;
-	const SAFETY_MARGIN = 60; // Extra buffer to prevent items from going off-screen
+	const SAFETY_MARGIN = 16; // Small buffer so adjacent sections never crowd overflow buttons
 
 	// First pass: add all high-priority items
 	for (const item of items) {
@@ -28,12 +28,18 @@ function calculateFitting(
 		}
 	}
 
+	const nonHighCount = items.filter((item) => item.priority !== "high").length;
+
 	// Second pass: add normal/low priority items until we run out of space
+	let seenNonHigh = 0;
 	for (const item of items) {
 		if (item.priority === "high") continue;
+		seenNonHigh += 1;
 
 		const itemWidth = item.width + GAP;
-		const reservedSpace = overflow.length > 0 || willHaveOverflow ? OVERFLOW_BUTTON_WIDTH : 0;
+		const hasMoreAfter = seenNonHigh < nonHighCount;
+		const reservedSpace =
+			willHaveOverflow || hasMoreAfter ? OVERFLOW_BUTTON_WIDTH : 0;
 
 		if (usedWidth + itemWidth + reservedSpace + SAFETY_MARGIN <= containerWidth) {
 			visible.push(item);
@@ -44,10 +50,12 @@ function calculateFitting(
 		}
 	}
 
-	return { visible, overflow };
+	const totalWidth =
+		usedWidth + (overflow.length > 0 ? OVERFLOW_BUTTON_WIDTH : 0);
+	return { visible, overflow, usedWidth: totalWidth };
 }
 
-export function useOverflowCalculation() {
+export function useOverflowCalculation(layoutKey?: number) {
 	const { items, leftContainerRef, rightContainerRef } = useTopBar();
 	const { setVisibleItems, setOverflowItems, recalculationTrigger } = useTopBarInternal();
 	const parentContainerRef = useRef<HTMLDivElement>(null);
@@ -58,14 +66,16 @@ export function useOverflowCalculation() {
 	const calculateOverflow = useCallback(() => {
 		if (!leftContainerRef?.current || !rightContainerRef?.current || !parentContainerRef.current) return;
 
-		const parentWidth = parentContainerRef.current.offsetWidth;
-		const PADDING = 24; // px-3 = 12px on each side
+		const parentEl = parentContainerRef.current;
+		const parentWidth = parentEl.offsetWidth;
+		const computedStyle = window.getComputedStyle(parentEl);
+		const horizontalPadding =
+			(parseFloat(computedStyle.paddingLeft) || 0) +
+			(parseFloat(computedStyle.paddingRight) || 0);
 		const SECTION_GAPS = 24; // gap-3 between 3 sections = 12px * 2
 
-		// Calculate how much space each side can use
-		// We split available width: left takes what it needs, right takes what it needs,
-		// center (flex-1) takes the rest
-		const totalAvailable = parentWidth - PADDING - SECTION_GAPS;
+		// Account for dynamic left padding (e.g. macOS traffic lights when sidebar collapses).
+		const totalAvailable = Math.max(0, parentWidth - horizontalPadding - SECTION_GAPS);
 
 		const leftItems = Array.from(items.values())
 			.filter(item => item.position === "left")
@@ -78,12 +88,24 @@ export function useOverflowCalculation() {
 		const centerItems = Array.from(items.values())
 			.filter(item => item.position === "center");
 
-		// Each side gets up to 45% of total space, but we need to account for the overflow button
-		// when items start overflowing
+		// Reserve space for high-priority items on the right before sizing the left side,
+		// so wide paths on the left never squeeze or collide with right-side controls.
+		const rightMinWidth = rightItems
+			.filter((item) => item.priority === "high")
+			.reduce((sum, item) => sum + item.width + GAP, 0);
 		const maxSideWidth = totalAvailable * 0.45;
+		const leftBudget =
+			centerItems.length === 0
+				? Math.max(0, Math.min(totalAvailable * 0.65, totalAvailable - rightMinWidth))
+				: maxSideWidth;
 
-		const leftResult = calculateFitting(leftItems, maxSideWidth);
-		const rightResult = calculateFitting(rightItems, maxSideWidth);
+		const leftResult = calculateFitting(leftItems, leftBudget);
+		const effectiveLeftWidth = Math.min(leftResult.usedWidth, leftBudget);
+		const rightBudget =
+			centerItems.length === 0
+				? Math.max(0, totalAvailable - effectiveLeftWidth)
+				: Math.min(maxSideWidth, Math.max(0, totalAvailable - effectiveLeftWidth));
+		const rightResult = calculateFitting(rightItems, rightBudget);
 
 		const newVisibleItems = new Set([
 			...leftResult.visible.map(item => item.id),
@@ -120,7 +142,7 @@ export function useOverflowCalculation() {
 
 	useLayoutEffect(() => {
 		calculateOverflow();
-	}, [calculateOverflow, recalculationTrigger]);
+	}, [calculateOverflow, recalculationTrigger, layoutKey]);
 
 	// Watch parent container size changes with ResizeObserver
 	useLayoutEffect(() => {

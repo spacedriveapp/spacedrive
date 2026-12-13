@@ -75,9 +75,9 @@ impl LibraryAction for AddGroupAction {
 
 		let result = active_model.insert(db).await.map_err(ActionError::SeaOrm)?;
 
-		// Sync to peers (emits direct event)
+		// Use sync_model_with_db so integer layout_id FK resolves to UUID for peers.
 		library
-			.sync_model(&result, crate::infra::sync::ChangeType::Insert)
+			.sync_model_with_db(&result, crate::infra::sync::ChangeType::Insert, db)
 			.await
 			.map_err(|e| ActionError::Internal(format!("Failed to sync group: {}", e)))?;
 

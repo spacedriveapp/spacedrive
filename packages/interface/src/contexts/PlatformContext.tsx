@@ -58,6 +58,9 @@ export type Platform = {
 	/** Open multiple files with specific application */
 	openPathsWithApp?(paths: string[], appId: string): Promise<OpenResult[]>;
 
+	/** Resolve a platform shortcut (such as a Windows `.lnk` file) to its target */
+	resolveShortcut?(path: string): Promise<ShortcutTarget | null>;
+
 	/** Update native menu item states (Tauri only) */
 	updateMenuItems?(items: MenuItemState[]): Promise<void>;
 
@@ -190,6 +193,12 @@ export interface OpenWithApp {
 	name: string;
 	/** Optional base64-encoded icon */
 	icon?: string;
+}
+
+/** Resolved target of a platform shortcut (e.g. a Windows `.lnk` file) */
+export interface ShortcutTarget {
+	path: string;
+	is_dir: boolean;
 }
 
 /** Result of opening a file */

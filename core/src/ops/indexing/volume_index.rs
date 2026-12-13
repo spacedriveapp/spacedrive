@@ -626,6 +626,7 @@ impl VolumeIndex {
 			let Some(mount_point) = mount_point else {
 				continue;
 			};
+			let mount_point = crate::volume::spelling::index_spelling_owned(mount_point);
 			mounts.insert(row.uuid, mount_point.clone());
 			// Detection lists filesystems; a cloud volume is restored from
 			// its row by the volume manager and is not away for being
@@ -1489,6 +1490,7 @@ impl VolumeIndex {
 	/// found goes through [`Self::track_detected_volume`] so the mount point
 	/// check applies to it.
 	pub fn track_volume(&self, uuid: Uuid, mount_point: PathBuf) {
+		let mount_point = crate::volume::spelling::index_spelling_owned(mount_point);
 		let mut volumes = self.volumes.lock();
 		match volumes.iter_mut().find(|tracked| tracked.uuid == uuid) {
 			Some(tracked) => {
@@ -1524,6 +1526,7 @@ impl VolumeIndex {
 		mount_point: PathBuf,
 		state: VolumeState,
 	) {
+		let mount_point = crate::volume::spelling::index_spelling_owned(mount_point);
 		let is_mount = !is_cloud_root(&mount_point);
 		let mut volumes = self.volumes.lock();
 		match volumes.iter_mut().find(|tracked| tracked.uuid == uuid) {
@@ -3426,6 +3429,17 @@ impl VolumeIndex {
 
 	pub fn get_age(&self, _path: &Path) -> Option<f64> {
 		Some(self.created_at.elapsed().as_secs_f64())
+	}
+
+	/// Checkpoint WAL files on every open durable source store.
+	pub async fn checkpoint_all_wals(&self) {
+		let stores: Vec<Arc<SourceStore>> = {
+			let guard = self.stores.read();
+			guard.values().cloned().collect()
+		};
+		for store in stores {
+			store.checkpoint_wal().await;
+		}
 	}
 }
 

@@ -179,3 +179,11 @@ impl std::fmt::Display for TrustTier {
 		f.write_str(self.as_str())
 	}
 }
+
+/// Checkpoint and truncate a WAL-mode SQLite pool to cap disk growth.
+pub(crate) async fn checkpoint_wal_pool(pool: &sqlx::SqlitePool) -> Result<()> {
+	sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+		.execute(pool)
+		.await?;
+	Ok(())
+}

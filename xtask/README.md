@@ -90,8 +90,8 @@ curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh
 # Add iOS targets (macOS only, optional)
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim x86_64-apple-ios
 
-# Run setup
-cargo xtask setup
+# Run first-time setup before using `cargo xtask` aliases
+cargo run -p xtask -- setup
 
 # Build the CLI
 cargo build

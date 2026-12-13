@@ -161,14 +161,35 @@ pub mod journal {
 
 /// Initialize job database
 pub async fn init_database(db_file_path: &Path) -> JobResult<DatabaseConnection> {
+	use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
+	use std::str::FromStr;
+	use std::time::Duration;
+
 	// Ensure the parent directory exists
 	if let Some(parent) = db_file_path.parent() {
 		tokio::fs::create_dir_all(parent).await?;
 	}
 
 	let db_url = format!("sqlite://{}?mode=rwc", db_file_path.display());
+	let opts = SqliteConnectOptions::from_str(&db_url)
+		.map_err(|e| DbErr::Custom(format!("Invalid job DB URL: {}", e)))?
+		.busy_timeout(Duration::from_millis(5000))
+		.journal_mode(SqliteJournalMode::Wal)
+		.synchronous(SqliteSynchronous::Normal)
+		.pragma("journal_size_limit", "67108864")
+		.pragma("wal_autocheckpoint", "1000");
 
-	let db = sea_orm::Database::connect(&db_url).await?;
+	let pool = sqlx::pool::PoolOptions::<sqlx::Sqlite>::new()
+		.max_connections(10)
+		.min_connections(1)
+		.acquire_timeout(Duration::from_secs(30))
+		.idle_timeout(Duration::from_secs(30))
+		.max_lifetime(Duration::from_secs(30))
+		.connect_with(opts)
+		.await
+		.map_err(|e| DbErr::Custom(format!("Failed to connect job database: {}", e)))?;
+
+	let db = sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
 
 	// Create tables
 	create_tables(&db).await?;

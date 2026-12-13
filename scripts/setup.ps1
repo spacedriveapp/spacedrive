@@ -259,11 +259,11 @@ if ($LASTEXITCODE -ne 0) {
 # Run xtask setup to download native dependencies and configure cargo
 if (-not $env:CI) {
     Write-Host
-    Write-Host 'Running cargo xtask setup to download native dependencies...' -ForegroundColor Yellow
+    Write-Host 'Running cargo run -p xtask -- setup to configure cargo and build desktop binaries...' -ForegroundColor Yellow
     Set-Location $projectRoot
-    cargo xtask setup
+    cargo run -p xtask -- setup
     if ($LASTEXITCODE -ne 0) {
-        Exit-WithError 'Failed to run cargo xtask setup'
+        Exit-WithError 'Failed to run cargo run -p xtask -- setup'
     }
 }
 

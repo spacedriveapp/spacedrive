@@ -309,8 +309,14 @@ pub(crate) async fn canonical_root(path: &Path) -> Result<String, ConsentError> 
 }
 
 /// Whether `path` is `root` or beneath it, by whole components.
+///
+/// Both sides normalize through `volume::spelling::index_spelling` so macOS
+/// firmlink spellings (for instance `/Users/...` and `/System/Volumes/Data/Users/...`)
+/// match under whichever spelling was approved or requested.
 pub(crate) fn within(path: &str, root: &str) -> bool {
-	Path::new(path).starts_with(Path::new(root))
+	let path = crate::volume::spelling::index_spelling(Path::new(path));
+	let root = crate::volume::spelling::index_spelling(Path::new(root));
+	path.starts_with(root.as_ref())
 }
 
 #[cfg(test)]
@@ -331,6 +337,23 @@ mod tests {
 		assert!(within("/a/b/c", "/a"));
 		assert!(!within("/ab", "/a"));
 		assert!(!within("/", "/a"));
+	}
+
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn firmlinked_mac_spellings_match_within() {
+		assert!(within(
+			"/System/Volumes/Data/Users/alice/Documents/repo",
+			"/Users/alice/Documents",
+		));
+		assert!(within(
+			"/Users/alice/Documents/repo",
+			"/System/Volumes/Data/Users/alice",
+		));
+		assert!(!within(
+			"/System/Volumes/Data/Users/alice2/Documents",
+			"/Users/alice",
+		));
 	}
 
 	#[test]

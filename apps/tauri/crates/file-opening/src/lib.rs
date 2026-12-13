@@ -19,6 +19,13 @@ pub struct OpenWithApp {
 	pub icon: Option<String>,
 }
 
+/// Target resolved from a platform shortcut (such as a Windows `.lnk` file).
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ShortcutTarget {
+	pub path: PathBuf,
+	pub is_dir: bool,
+}
+
 /// Result of attempting to open a file
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "status", rename_all = "snake_case")]
@@ -62,6 +69,11 @@ pub trait FileOpener: Send + Sync {
 		let mut result: Vec<_> = common_apps.into_values().collect();
 		result.sort_by(|a, b| a.name.cmp(&b.name));
 		Ok(result)
+	}
+
+	/// Resolve a platform shortcut (such as a Windows `.lnk` file) to its target.
+	fn resolve_shortcut(&self, _path: &Path) -> Result<Option<ShortcutTarget>, String> {
+		Ok(None)
 	}
 
 	/// Open file with system default application

@@ -120,6 +120,11 @@ impl SourceDb {
 		&self.pool
 	}
 
+	/// Checkpoint and truncate the WAL file if idle.
+	pub async fn checkpoint_wal(&self) -> Result<()> {
+		crate::checkpoint_wal_pool(&self.pool).await
+	}
+
 	/// Get the schema.
 	pub fn schema(&self) -> &DataTypeSchema {
 		&self.schema

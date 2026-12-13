@@ -20,6 +20,7 @@ pub struct PeerLog {
 	library_id: Uuid,
 	device_id: Uuid,
 	conn: DatabaseConnection,
+	append_lock: tokio::sync::Mutex<()>,
 }
 
 impl PeerLog {
@@ -29,12 +30,32 @@ impl PeerLog {
 		device_id: Uuid,
 		library_path: &Path,
 	) -> Result<Self, PeerLogError> {
+		use sqlx::sqlite::{SqliteConnectOptions, SqliteJournalMode, SqliteSynchronous};
+		use std::str::FromStr;
+		use std::time::Duration;
+
 		let sync_db_path = library_path.join("sync.db");
 
 		let database_url = format!("sqlite://{}?mode=rwc", sync_db_path.display());
-		let conn = Database::connect(&database_url)
+		let opts = SqliteConnectOptions::from_str(&database_url)
+			.map_err(|e| PeerLogError::ConnectionError(e.to_string()))?
+			.busy_timeout(Duration::from_millis(5000))
+			.journal_mode(SqliteJournalMode::Wal)
+			.synchronous(SqliteSynchronous::Normal)
+			.pragma("journal_size_limit", "67108864")
+			.pragma("wal_autocheckpoint", "1000");
+
+		let pool = sqlx::pool::PoolOptions::<sqlx::Sqlite>::new()
+			.max_connections(1)
+			.min_connections(1)
+			.acquire_timeout(Duration::from_secs(30))
+			.idle_timeout(Duration::from_secs(30))
+			.max_lifetime(Duration::from_secs(30))
+			.connect_with(opts)
 			.await
 			.map_err(|e| PeerLogError::ConnectionError(e.to_string()))?;
+
+		let conn = sea_orm::SqlxSqliteConnector::from_sqlx_sqlite_pool(pool);
 
 		// Create tables if they don't exist
 		Self::create_tables(&conn).await?;
@@ -43,6 +64,7 @@ impl PeerLog {
 			library_id,
 			device_id,
 			conn,
+			append_lock: tokio::sync::Mutex::new(()),
 		})
 	}
 
@@ -200,28 +222,79 @@ impl PeerLog {
 
 	/// Append a shared change entry to the log
 	pub async fn append(&self, entry: SharedChangeEntry) -> Result<(), PeerLogError> {
+		let _guard = self.append_lock.lock().await;
+
 		let hlc_str = entry.hlc.to_string();
 		let change_type_str = entry.change_type.to_string();
+		let record_uuid_str = entry.record_uuid.to_string();
 		let data_json = serde_json::to_string(&entry.data)
 			.map_err(|e| PeerLogError::SerializationError(e.to_string()))?;
 		let created_at = chrono::Utc::now().to_rfc3339();
 
-		self.conn
-			.execute(Statement::from_sql_and_values(
+		use sea_orm::TransactionTrait;
+
+		let txn = self
+			.conn
+			.begin()
+			.await
+			.map_err(|e| PeerLogError::QueryError(e.to_string()))?;
+
+		// Compare against any retained delete tombstones for this UUID by parsed HLC order so
+		// out-of-order stale updates or deletes never erase a newer deletion tombstone.
+		let delete_rows = txn
+			.query_all(Statement::from_sql_and_values(
 				DbBackend::Sqlite,
-				r#"
-				INSERT INTO shared_changes (hlc, model_type, record_uuid, change_type, data, created_at)
-				VALUES (?, ?, ?, ?, ?, ?)
-				"#,
-				vec![
-					hlc_str.into(),
-					entry.model_type.into(),
-					entry.record_uuid.to_string().into(),
-					change_type_str.into(),
-					data_json.into(),
-					created_at.into(),
-				],
+				"SELECT hlc FROM shared_changes WHERE record_uuid = ? AND change_type = 'delete'",
+				vec![record_uuid_str.clone().into()],
 			))
+			.await
+			.map_err(|e| PeerLogError::QueryError(e.to_string()))?;
+
+		for row in delete_rows {
+			let existing_hlc_str: String = row
+				.try_get("", "hlc")
+				.map_err(|e| PeerLogError::QueryError(e.to_string()))?;
+			if let Ok(existing_hlc) = HLC::from_string(&existing_hlc_str) {
+				if existing_hlc >= entry.hlc {
+					return Ok(());
+				}
+			}
+		}
+
+		// Delete + insert atomically inside txn so a failed INSERT never strips an older tombstone.
+		txn.execute(Statement::from_sql_and_values(
+			DbBackend::Sqlite,
+			"DELETE FROM shared_changes WHERE record_uuid = ? AND change_type = 'delete' AND hlc < ?",
+			vec![record_uuid_str.clone().into(), hlc_str.clone().into()],
+		))
+		.await
+		.map_err(|e| PeerLogError::QueryError(e.to_string()))?;
+
+		txn.execute(Statement::from_sql_and_values(
+			DbBackend::Sqlite,
+			r#"
+			INSERT INTO shared_changes (hlc, model_type, record_uuid, change_type, data, created_at)
+			SELECT ?, ?, ?, ?, ?, ?
+			WHERE NOT EXISTS (
+				SELECT 1 FROM shared_changes
+				WHERE record_uuid = ? AND change_type = 'delete' AND hlc >= ?
+			)
+			"#,
+			vec![
+				hlc_str.clone().into(),
+				entry.model_type.into(),
+				record_uuid_str.clone().into(),
+				change_type_str.into(),
+				data_json.into(),
+				created_at.into(),
+				record_uuid_str.into(),
+				hlc_str.into(),
+			],
+		))
+		.await
+		.map_err(|e| PeerLogError::QueryError(e.to_string()))?;
+
+		txn.commit()
 			.await
 			.map_err(|e| PeerLogError::QueryError(e.to_string()))?;
 
@@ -394,7 +467,10 @@ impl PeerLog {
 		}
 	}
 
-	/// Prune entries that all peers have acknowledged
+	/// Prune acknowledged non-delete entries from the shared log.
+	///
+	/// Delete tombstones stay retained so newly joining or long-offline peers
+	/// still learn that a shared record was deleted.
 	pub async fn prune_acked(&self) -> Result<usize, PeerLogError> {
 		let min_hlc = self.get_min_acked_hlc().await?;
 
@@ -405,7 +481,7 @@ impl PeerLog {
 					.conn
 					.execute(Statement::from_sql_and_values(
 						DbBackend::Sqlite,
-						"DELETE FROM shared_changes WHERE hlc <= ?",
+						"DELETE FROM shared_changes WHERE hlc <= ? AND change_type != 'delete'",
 						vec![hlc_str.into()],
 					))
 					.await
@@ -631,5 +707,103 @@ mod tests {
 
 		let remaining = peer_log.get_since(None, None).await.unwrap();
 		assert_eq!(remaining.len(), 1);
+	}
+
+	#[tokio::test]
+	async fn concurrent_delete_and_older_update_never_drop_tombstone() {
+		let (peer_log, _temp) = create_test_peer_log().await;
+		let peer_log = Arc::new(peer_log);
+
+		for i in 0..64u64 {
+			let record_uuid = Uuid::new_v4();
+			let older_hlc = HLC {
+				timestamp: 1000 + i,
+				counter: 0,
+				device_id: peer_log.device_id,
+			};
+			let newer_delete_hlc = HLC {
+				timestamp: 2000 + i,
+				counter: 0,
+				device_id: peer_log.device_id,
+			};
+
+			let update = SharedChangeEntry {
+				hlc: older_hlc,
+				model_type: "layout_item".to_string(),
+				record_uuid,
+				change_type: ChangeType::Update,
+				data: serde_json::json!({"uuid": record_uuid}),
+			};
+			let delete = SharedChangeEntry {
+				hlc: newer_delete_hlc,
+				model_type: "layout_item".to_string(),
+				record_uuid,
+				change_type: ChangeType::Delete,
+				data: serde_json::json!({"uuid": record_uuid}),
+			};
+
+			let log_a = Arc::clone(&peer_log);
+			let log_b = Arc::clone(&peer_log);
+			let (res_a, res_b) = tokio::join!(
+				tokio::spawn(async move { log_a.append(delete).await }),
+				tokio::spawn(async move { log_b.append(update).await })
+			);
+			res_a.unwrap().unwrap();
+			res_b.unwrap().unwrap();
+		}
+
+		let entries = peer_log.get_since(None, None).await.unwrap();
+		let delete_count = entries
+			.iter()
+			.filter(|entry| entry.change_type == ChangeType::Delete)
+			.count();
+		assert_eq!(delete_count, 64);
+	}
+
+	#[tokio::test]
+	async fn failed_newer_insert_preserves_existing_delete_tombstone() {
+		let (peer_log, _temp) = create_test_peer_log().await;
+		let record_uuid = Uuid::new_v4();
+
+		let delete_hlc = HLC {
+			timestamp: 1000,
+			counter: 0,
+			device_id: peer_log.device_id,
+		};
+		let delete = SharedChangeEntry {
+			hlc: delete_hlc,
+			model_type: "layout_item".to_string(),
+			record_uuid,
+			change_type: ChangeType::Delete,
+			data: serde_json::json!({"uuid": record_uuid}),
+		};
+		peer_log.append(delete).await.unwrap();
+
+		peer_log
+			.conn
+			.execute(Statement::from_string(
+				DbBackend::Sqlite,
+				"CREATE TRIGGER fail_insert_test BEFORE INSERT ON shared_changes BEGIN SELECT RAISE(ABORT, 'injected insert failure'); END;".to_string(),
+			))
+			.await
+			.unwrap();
+
+		let newer_insert = SharedChangeEntry {
+			hlc: HLC {
+				timestamp: 2000,
+				counter: 0,
+				device_id: peer_log.device_id,
+			},
+			model_type: "layout_item".to_string(),
+			record_uuid,
+			change_type: ChangeType::Insert,
+			data: serde_json::json!({"uuid": record_uuid}),
+		};
+		assert!(peer_log.append(newer_insert).await.is_err());
+
+		let entries = peer_log.get_since(None, None).await.unwrap();
+		assert_eq!(entries.len(), 1);
+		assert_eq!(entries[0].change_type, ChangeType::Delete);
+		assert_eq!(entries[0].hlc, delete_hlc);
 	}
 }

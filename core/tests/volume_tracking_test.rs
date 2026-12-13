@@ -19,59 +19,53 @@ use std::sync::Arc;
 use tempfile::tempdir;
 use tracing::{info, warn};
 
-/// Find a volume the track action accepts, creating one when the machine has none.
+/// Find an isolated volume the track action accepts, creating one when possible.
 ///
-/// `volumes.track` refuses volumes that are not user-visible, and a bare CI
-/// machine exposes only system mounts, which the platform visibility rules
-/// hide. When nothing user-visible is mounted this builds a small loop-backed
-/// volume under the temp dir and keeps it mounted for the test's lifetime by
-/// returning the handle. Returns `None` when creating one needs privileges the
-/// machine does not grant; callers skip the test in that case.
+/// Always prefers building a small loop-backed `TestVolume` over tracking a
+/// live host drive such as `/System/Volumes/Data` (which would walk the entire
+/// host disk during lifecycle tests) or read-only mounted images. Falls back to
+/// an existing non-system user-visible volume only when creating a test volume
+/// lacks privileges, returning `None` when none exists.
 async fn user_visible_volume(core: &Core, name: &str) -> Option<(Volume, Option<TestVolume>)> {
+	if TestVolumeManager::new().check_privileges().await.is_ok() {
+		let test_volume = TestVolumeBuilder::new(name)
+			.size_mb(50)
+			.build()
+			.await
+			.expect("Failed to create test volume");
+
+		core.volumes
+			.refresh_volumes()
+			.await
+			.expect("Failed to refresh volumes");
+
+		let volume = core
+			.volumes
+			.get_all_volumes()
+			.await
+			.into_iter()
+			.find(|v| v.mount_point == test_volume.mount_point && v.is_user_visible)
+			.expect("Test volume should be detected as user-visible");
+
+		return Some((volume, Some(test_volume)));
+	}
+
 	core.volumes
 		.refresh_volumes()
 		.await
 		.expect("Failed to refresh volumes");
 
-	// Never adopt a sibling test's loop volume: under parallel `cargo test`
-	// its owner unmounts it mid-test. Volumes this file builds live under the
-	// test-volume temp dir, so anything mounted there belongs to someone else.
 	let test_volume_root = std::env::temp_dir().join("spacedrive_test_volumes");
-	if let Some(volume) = core
-		.volumes
-		.get_all_volumes()
-		.await
-		.into_iter()
-		.find(|v| v.is_user_visible && !v.mount_point.starts_with(&test_volume_root))
-	{
+	if let Some(volume) = core.volumes.get_all_volumes().await.into_iter().find(|v| {
+		v.is_user_visible
+			&& !matches!(v.mount_type, MountType::System)
+			&& !v.mount_point.starts_with(&test_volume_root)
+	}) {
 		return Some((volume, None));
 	}
 
-	if let Err(e) = TestVolumeManager::new().check_privileges().await {
-		warn!("No user-visible volume and cannot create one ({e}), skipping test");
-		return None;
-	}
-
-	let test_volume = TestVolumeBuilder::new(name)
-		.size_mb(50)
-		.build()
-		.await
-		.expect("Failed to create test volume");
-
-	core.volumes
-		.refresh_volumes()
-		.await
-		.expect("Failed to refresh volumes");
-
-	let volume = core
-		.volumes
-		.get_all_volumes()
-		.await
-		.into_iter()
-		.find(|v| v.mount_point == test_volume.mount_point && v.is_user_visible)
-		.expect("Test volume should be detected as user-visible");
-
-	Some((volume, Some(test_volume)))
+	warn!("No isolated user-visible volume and cannot create one, skipping test");
+	None
 }
 
 #[tokio::test]
@@ -554,6 +548,11 @@ async fn test_automatic_system_volume_tracking() {
 
 	info!("Created library with auto-tracking enabled");
 
+	core.volumes
+		.auto_track_user_volumes(&library)
+		.await
+		.expect("Failed to auto-track eligible user volumes");
+
 	// Get tracked volumes
 	let tracked_volumes = core
 		.volumes
@@ -561,13 +560,13 @@ async fn test_automatic_system_volume_tracking() {
 		.await
 		.expect("Failed to get tracked volumes");
 
-	// Get system volumes that are user-visible (non-hidden system volumes)
+	// Only auto_track_eligible volumes (Primary user-visible system volumes, not mounted external images)
 	let system_volumes: Vec<_> = core
 		.volumes
 		.get_system_volumes()
 		.await
 		.into_iter()
-		.filter(|v| v.is_user_visible)
+		.filter(|v| v.auto_track_eligible)
 		.collect();
 
 	info!(

@@ -83,6 +83,9 @@ pub struct ListExtensionsOutput {
 	/// File extensions two loaded extensions both claimed, resolved by load
 	/// order: the kind loaded first holds each one.
 	pub conflicts: Vec<KindConflict>,
+	/// Capability entry from `plugins` for the WASM extension runtime.
+	#[serde(default)]
+	pub runtime_capability: Option<crate::plugins::PluginInfo>,
 }
 
 pub struct ListExtensionsQuery;
@@ -100,6 +103,11 @@ impl CoreQuery for ListExtensionsQuery {
 		context: Arc<CoreContext>,
 		_session: SessionContext,
 	) -> QueryResult<Self::Output> {
+		let runtime_capability = crate::plugins::collect_plugins(&context)
+			.await
+			.into_iter()
+			.find(|plugin| plugin.id == "wasm");
+
 		#[cfg(feature = "wasm")]
 		{
 			let Some(plugin_manager) = context.get_plugin_manager().await else {
@@ -107,6 +115,7 @@ impl CoreQuery for ListExtensionsQuery {
 					supported: true,
 					extensions: Vec::new(),
 					conflicts: Vec::new(),
+					runtime_capability,
 				});
 			};
 			let pm = plugin_manager.read().await;
@@ -183,6 +192,7 @@ impl CoreQuery for ListExtensionsQuery {
 				conflicts: crate::filetype::FileTypeRegistry::current()
 					.conflicts()
 					.to_vec(),
+				runtime_capability,
 			})
 		}
 		#[cfg(not(feature = "wasm"))]
@@ -192,6 +202,7 @@ impl CoreQuery for ListExtensionsQuery {
 				supported: false,
 				extensions: Vec::new(),
 				conflicts: Vec::new(),
+				runtime_capability,
 			})
 		}
 	}

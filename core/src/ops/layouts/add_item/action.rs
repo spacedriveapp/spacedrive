@@ -81,7 +81,86 @@ impl LibraryAction for AddItemAction {
 				.unwrap_or(-1)
 		};
 
-		let item_id = uuid::Uuid::new_v4();
+		let item_type_json = serde_json::to_string(&self.input.item_type)
+			.map_err(|e| ActionError::Internal(format!("Failed to serialize item_type: {}", e)))?;
+
+		let is_singleton = matches!(
+			&self.input.item_type,
+			ItemType::Overview
+				| ItemType::Recents
+				| ItemType::Favorites
+				| ItemType::FileKinds
+				| ItemType::Sources
+				| ItemType::Redundancy
+				| ItemType::Analyzer
+				| ItemType::Collection { .. }
+		);
+
+		if is_singleton {
+			if let Some(existing) = crate::infra::db::entities::layout_item::Entity::find()
+				.filter(
+					crate::infra::db::entities::layout_item::Column::LayoutId.eq(layout_model.id),
+				)
+				.filter(
+					crate::infra::db::entities::layout_item::Column::ItemType.eq(&item_type_json),
+				)
+				.one(db)
+				.await
+				.map_err(ActionError::SeaOrm)?
+			{
+				let existing_group_uuid = if let Some(gid) = existing.group_id {
+					crate::infra::db::entities::layout_group::Entity::find_by_id(gid)
+						.one(db)
+						.await
+						.map_err(ActionError::SeaOrm)?
+						.map(|g| g.uuid)
+				} else {
+					None
+				};
+
+				return Ok(AddItemOutput {
+					item: LayoutItem {
+						id: existing.uuid,
+						layout_id: self.input.layout_id,
+						group_id: existing_group_uuid,
+						item_type: self.input.item_type,
+						order: existing.order,
+						created_at: existing.created_at.into(),
+						resolved_file: None,
+					},
+				});
+			}
+		}
+
+		// Use deterministic UUIDs when re-adding default items to the default layout so
+		// peers stay converged; fall back to random UUIDs for other layouts/items to
+		// avoid global unique-UUID collisions.
+		let default_layout_uuid = crate::infra::sync::deterministic_library_default_uuid(
+			library.id(),
+			"space",
+			"All Devices",
+		);
+		let default_item_name = if layout_model.uuid == default_layout_uuid {
+			match &self.input.item_type {
+				ItemType::Overview => Some("Overview"),
+				ItemType::Recents => Some("Recents"),
+				ItemType::Collection { slug } if slug == "screenshots" => Some("Screenshots"),
+				ItemType::Sources => Some("Sources"),
+				ItemType::Redundancy => Some("Redundancy"),
+				_ => None,
+			}
+		} else {
+			None
+		};
+		let item_id = default_item_name
+			.map(|name| {
+				crate::infra::sync::deterministic_library_default_uuid(
+					library.id(),
+					"space_item",
+					name,
+				)
+			})
+			.unwrap_or_else(uuid::Uuid::new_v4);
 		let now = Utc::now();
 
 		let entry_uuid = match &self.input.item_type {
@@ -90,10 +169,6 @@ impl LibraryAction for AddItemAction {
 			}
 			_ => None,
 		};
-
-		// Serialize item_type to JSON
-		let item_type_json = serde_json::to_string(&self.input.item_type)
-			.map_err(|e| ActionError::Internal(format!("Failed to serialize item_type: {}", e)))?;
 
 		let active_model = crate::infra::db::entities::layout_item::ActiveModel {
 			id: NotSet,
@@ -108,9 +183,9 @@ impl LibraryAction for AddItemAction {
 
 		let result = active_model.insert(db).await.map_err(ActionError::SeaOrm)?;
 
-		// Sync to peers (emits direct event)
+		// Use sync_model_with_db so integer layout_id/group_id FKs resolve to UUIDs for peers.
 		library
-			.sync_model(&result, crate::infra::sync::ChangeType::Insert)
+			.sync_model_with_db(&result, crate::infra::sync::ChangeType::Insert, db)
 			.await
 			.map_err(|e| ActionError::Internal(format!("Failed to sync item: {}", e)))?;
 

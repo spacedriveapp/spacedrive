@@ -127,8 +127,10 @@ class WebKeybindListener {
 		// Normalize key names for comparison
 		const normalized = key.toLowerCase();
 
-		// Handle special cases
+		// Handle special cases and Shift-altered bracket symbols
 		if (normalized === ' ') return 'space';
+		if (normalized === '{') return '[';
+		if (normalized === '}') return ']';
 		if (normalized === 'arrowup') return 'arrowup';
 		if (normalized === 'arrowdown') return 'arrowdown';
 		if (normalized === 'arrowleft') return 'arrowleft';

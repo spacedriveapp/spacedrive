@@ -67,10 +67,14 @@ pub async fn run_speed_test_with_config(
 	debug!("Starting speed test with config: {:?}", config);
 
 	let test_location = TestLocation::new(&volume.mount_point, &volume.mount_type).await?;
-	let result = perform_speed_test(&test_location, &config).await?;
+	let result = perform_speed_test(&test_location, &config).await;
 
-	// Cleanup
-	test_location.cleanup().await?;
+	// Always remove the temporary test file/directory, even if the test failed.
+	if let Err(e) = test_location.cleanup().await {
+		warn!("Failed to clean up speed test artifacts: {}", e);
+	}
+
+	let result = result?;
 
 	debug!(
 		"Speed test completed: {:.2} MB/s write, {:.2} MB/s read",
@@ -93,7 +97,10 @@ impl TestLocation {
 	/// Create a new test location
 	async fn new(volume_path: &std::path::Path, mount_type: &MountType) -> VolumeResult<Self> {
 		let (dir, created_dir) = get_writable_directory(volume_path, mount_type).await?;
-		let test_file = dir.join("spacedrive_speed_test.tmp");
+		let test_file = dir.join(format!(
+			".spacedrive_speed_test_{}.tmp",
+			uuid::Uuid::new_v4()
+		));
 
 		Ok(Self {
 			test_file,
@@ -103,17 +110,18 @@ impl TestLocation {
 
 	/// Clean up test files and directories
 	async fn cleanup(&self) -> VolumeResult<()> {
-		// Remove test file
-		if self.test_file.exists() {
-			if let Err(e) = tokio::fs::remove_file(&self.test_file).await {
-				warn!("Failed to remove test file: {}", e);
-			}
+		match tokio::fs::remove_file(&self.test_file).await {
+			Ok(()) => {}
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+			Err(e) => warn!("Failed to remove test file: {}", e),
 		}
 
-		// Remove created directory if we created it
+		// Only remove an empty directory that this run created; never remove recursively.
 		if let Some(ref dir) = self.created_dir {
-			if let Err(e) = tokio::fs::remove_dir_all(dir).await {
-				warn!("Failed to remove test directory: {}", e);
+			match tokio::fs::remove_dir(dir).await {
+				Ok(()) => {}
+				Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+				Err(e) => warn!("Failed to remove test directory: {}", e),
 			}
 		}
 
@@ -197,8 +205,7 @@ async fn perform_write_test(file_path: &std::path::Path, data: &[u8]) -> VolumeR
 
 	let mut file = OpenOptions::new()
 		.write(true)
-		.create(true)
-		.truncate(true)
+		.create_new(true)
 		.open(file_path)
 		.await?;
 
@@ -237,33 +244,39 @@ async fn get_writable_directory(
 			Ok((temp_dir, None))
 		}
 		_ => {
-			// For external volumes, try to write in the root or create a temp directory
-			let candidates = [
-				volume_path.join("tmp"),
-				volume_path.join(".spacedrive_temp"),
-				volume_path.to_path_buf(),
-			];
+			// Never probe a generic "tmp" folder: users commonly store data in /tmp on volumes.
+			let temp_candidate = volume_path.join(".spacedrive_temp");
+			let candidates = [temp_candidate.as_path(), volume_path];
 
-			for candidate in &candidates {
-				// Try to create the directory
-				if let Ok(()) = tokio::fs::create_dir_all(candidate).await {
-					// Test if we can write to it
-					let test_file = candidate.join("test_write_permissions");
-					if tokio::fs::write(&test_file, b"test").await.is_ok() {
-						let _ = tokio::fs::remove_file(&test_file).await;
-
-						// If we created a directory specifically for this test, mark it for cleanup
-						let created_dir = if candidate
-							.file_name()
-							.map_or(false, |name| name == "tmp" || name == ".spacedrive_temp")
-						{
-							Some(candidate.clone())
-						} else {
-							None
-						};
-
-						return Ok((candidate.clone(), created_dir));
+			for candidate in candidates {
+				let created_dir = if candidate == temp_candidate.as_path() {
+					match tokio::fs::create_dir(candidate).await {
+						Ok(()) => Some(candidate.to_path_buf()),
+						Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => None,
+						Err(_) => continue,
 					}
+				} else {
+					None
+				};
+
+				// Verify write permissions with an exclusive probe file so existing files are untouched.
+				let probe_file = candidate.join(format!(
+					".spacedrive_write_probe_{}.tmp",
+					uuid::Uuid::new_v4()
+				));
+				let probe_ok = OpenOptions::new()
+					.write(true)
+					.create_new(true)
+					.open(&probe_file)
+					.await
+					.is_ok();
+				if probe_ok {
+					let _ = tokio::fs::remove_file(&probe_file).await;
+					return Ok((candidate.to_path_buf(), created_dir));
+				}
+
+				if let Some(dir) = created_dir {
+					let _ = tokio::fs::remove_dir(dir).await;
 				}
 			}
 
@@ -314,31 +327,64 @@ mod tests {
 
 		// Cleanup if we created a directory
 		if let Some(dir) = created_dir {
-			let _ = tokio::fs::remove_dir_all(dir).await;
+			let _ = tokio::fs::remove_dir(dir).await;
 		}
 	}
 
 	#[tokio::test]
-	async fn test_writable_directory_system() {
-		let (writable_dir, created_dir) =
-			get_writable_directory(&std::path::PathBuf::from("/"), &MountType::System)
-				.await
-				.unwrap();
+	async fn test_existing_tmp_directory_is_untouched() {
+		let temp_dir = TempDir::new().unwrap();
+		let user_tmp = temp_dir.path().join("tmp");
+		tokio::fs::create_dir(&user_tmp).await.unwrap();
+		let user_file = user_tmp.join("important.txt");
+		tokio::fs::write(&user_file, b"keep my data").await.unwrap();
 
-		assert!(writable_dir.exists());
-		assert!(created_dir.is_none()); // Should use system temp, not create new dir
+		let volume = test_volume(temp_dir.path().to_path_buf());
+		let config = SpeedTestConfig {
+			file_size_mb: 1,
+			timeout_secs: 10,
+			iterations: 2,
+		};
+
+		let result = run_speed_test_with_config(&volume, config).await;
+		assert!(result.is_ok());
+		assert_eq!(tokio::fs::read(&user_file).await.unwrap(), b"keep my data");
+		assert!(!temp_dir.path().join(".spacedrive_temp").exists());
 	}
 
 	#[tokio::test]
-	async fn test_full_speed_test() {
+	async fn test_existing_spacedrive_temp_directory_is_untouched() {
 		let temp_dir = TempDir::new().unwrap();
+		let existing_dir = temp_dir.path().join(".spacedrive_temp");
+		tokio::fs::create_dir(&existing_dir).await.unwrap();
+		let user_file = existing_dir.join("user_file.txt");
+		tokio::fs::write(&user_file, b"do not delete")
+			.await
+			.unwrap();
 
+		let volume = test_volume(temp_dir.path().to_path_buf());
+		let config = SpeedTestConfig {
+			file_size_mb: 1,
+			timeout_secs: 10,
+			iterations: 1,
+		};
+
+		let result = run_speed_test_with_config(&volume, config).await;
+		assert!(result.is_ok());
+		assert_eq!(tokio::fs::read(&user_file).await.unwrap(), b"do not delete");
+		let mut entries = tokio::fs::read_dir(&existing_dir).await.unwrap();
+		let mut names = Vec::new();
+		while let Some(entry) = entries.next_entry().await.unwrap() {
+			names.push(entry.file_name().to_string_lossy().into_owned());
+		}
+		assert_eq!(names, vec!["user_file.txt"]);
+	}
+
+	fn test_volume(mount_path: std::path::PathBuf) -> Volume {
 		let device_id = uuid::Uuid::new_v4();
-		let mount_path = temp_dir.path().to_path_buf();
 		let fingerprint = VolumeFingerprint::from_primary_volume(&mount_path, device_id);
 		let now = chrono::Utc::now();
-
-		let volume = Volume {
+		Volume {
 			id: uuid::Uuid::new_v4(),
 			fingerprint,
 			cloud_identifier: None,
@@ -381,7 +427,24 @@ mod tests {
 			icon: None,
 			error_message: None,
 			supports_block_cloning: false,
-		};
+		}
+	}
+
+	#[tokio::test]
+	async fn test_writable_directory_system() {
+		let (writable_dir, created_dir) =
+			get_writable_directory(&std::path::PathBuf::from("/"), &MountType::System)
+				.await
+				.unwrap();
+
+		assert!(writable_dir.exists());
+		assert!(created_dir.is_none()); // Should use system temp, not create new dir
+	}
+
+	#[tokio::test]
+	async fn test_full_speed_test() {
+		let temp_dir = TempDir::new().unwrap();
+		let volume = test_volume(temp_dir.path().to_path_buf());
 
 		let config = SpeedTestConfig {
 			file_size_mb: 1, // Small test file

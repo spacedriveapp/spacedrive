@@ -40,7 +40,7 @@ export function VirtualPathBar({ view, devices }: VirtualPathBarProps) {
 			animate={{ width: Math.min(label.length * 8.5 + 70, 400) }}
 			transition={{ duration: 0.2, ease: [0.25, 1, 0.5, 1] }}
 			className={clsx(
-				"flex items-center gap-1.5 h-8 px-3 rounded-full",
+				"flex h-8 min-w-0 max-w-full items-center gap-1.5 overflow-hidden rounded-full px-3",
 				"backdrop-blur-xl border border-sidebar-line/30",
 				"bg-sidebar-box/20 transition-colors",
 			)}
@@ -50,7 +50,7 @@ export function VirtualPathBar({ view, devices }: VirtualPathBarProps) {
 				alt=""
 				className="size-5 opacity-60 flex-shrink-0"
 			/>
-			<span className="text-xs font-medium text-sidebar-ink whitespace-nowrap">
+			<span className="min-w-0 truncate whitespace-nowrap text-xs font-medium text-sidebar-ink">
 				{label}
 			</span>
 		</motion.div>

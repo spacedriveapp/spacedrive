@@ -157,6 +157,13 @@ export const platform: Platform = {
 		>('open_paths_with_app', {paths, appId});
 	},
 
+	async resolveShortcut(path: string) {
+		return await invoke<{path: string; is_dir: boolean} | null>(
+			'resolve_shortcut',
+			{path}
+		);
+	},
+
 	async updateMenuItems(items) {
 		await invoke('update_menu_items', {items});
 	},

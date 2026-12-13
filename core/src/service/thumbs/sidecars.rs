@@ -103,6 +103,8 @@ impl SidecarStore {
 			.create_if_missing(true)
 			.journal_mode(SqliteJournalMode::Wal)
 			.synchronous(SqliteSynchronous::Normal)
+			.pragma("journal_size_limit", "67108864")
+			.pragma("wal_autocheckpoint", "1000")
 			.busy_timeout(Duration::from_secs(5));
 		let pool = SqlitePoolOptions::new()
 			.max_connections(4)

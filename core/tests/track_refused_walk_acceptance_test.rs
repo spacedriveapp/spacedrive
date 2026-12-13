@@ -78,9 +78,9 @@ async fn committed(store: &SourceStore) -> u64 {
 /// A drive the volume manager reports mounted at `mount_point`, which is a
 /// plain directory, the way detection reports a drive in the refresh
 /// interval after it went away.
-fn drive_at(mount_point: PathBuf) -> Volume {
+fn drive_at(device_id: uuid::Uuid, mount_point: PathBuf) -> Volume {
 	let mut drive = Volume::new(
-		sd_core::device::get_current_device_id(),
+		device_id,
 		VolumeFingerprint("refused-walk-drive".into()),
 		"Away".into(),
 		mount_point,
@@ -117,7 +117,13 @@ async fn a_refused_first_walk_fails_the_track_and_leaves_the_source_for_the_heal
 	let tree = drive.join("tree");
 	write_tree(&tree);
 	core.volumes
-		.register_cloud_volume(drive_at(drive.clone()))
+		.register_cloud_volume(drive_at(
+			core.context
+				.device_manager
+				.device_id()
+				.expect("core device id"),
+			drive.clone(),
+		))
 		.await;
 
 	// 1. The add says the walk did not start, why, and that it will retry.
@@ -135,15 +141,16 @@ async fn a_refused_first_walk_fails_the_track_and_leaves_the_source_for_the_heal
 
 	// 2. The source stays registered on its drive and marked unfinished,
 	// and nothing reads it as being indexed.
+	let spelled_tree = sd_core::volume::spelling::index_spelling(&tree).into_owned();
 	let source = cache
 		.sources_of(library.id())
 		.into_iter()
-		.find(|source| source.root == tree)
+		.find(|source| source.root == spelled_tree)
 		.expect("the source stays registered");
 	assert_eq!(source.entry_count, None);
-	assert!(!cache.is_indexing(&tree));
-	assert!(cache.dispatch_refusal(&tree).is_some());
-	let store = cache.store_for(&tree).await.expect("store");
+	assert!(!cache.is_indexing(&spelled_tree));
+	assert!(cache.dispatch_refusal(&spelled_tree).is_some());
+	let store = cache.store_for(&spelled_tree).await.expect("store");
 	assert_eq!(store.id(), source.id);
 	assert!(
 		store.walk_unfinished().await,

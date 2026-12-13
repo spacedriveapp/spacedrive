@@ -371,6 +371,28 @@ impl SourceStore {
 		&self.db
 	}
 
+	/// Checkpoint WAL files across the record store and any opened sidecar indexes.
+	pub async fn checkpoint_wal(&self) {
+		if let Err(error) = self.db.checkpoint_wal().await {
+			tracing::debug!(source = %self.id, %error, "source store WAL checkpoint deferred");
+		}
+		if let Some(text) = self.text.get() {
+			if let Err(error) = text.checkpoint_wal().await {
+				tracing::debug!(source = %self.id, %error, "text index WAL checkpoint deferred");
+			}
+		}
+		if let Some(vectors) = self.vectors.get() {
+			if let Err(error) = vectors.checkpoint_wal().await {
+				tracing::debug!(source = %self.id, %error, "vector index WAL checkpoint deferred");
+			}
+		}
+		if let Some(decisions) = self.decisions.get() {
+			if let Err(error) = decisions.checkpoint_wal().await {
+				tracing::debug!(source = %self.id, %error, "decision index WAL checkpoint deferred");
+			}
+		}
+	}
+
 	/// Whether this source has committed records for a path it owns.
 	///
 	/// The source root is the boundary rather than a record, so it is covered
@@ -379,7 +401,9 @@ impl SourceStore {
 	/// polling into write-path backpressure, and a queued record will appear on
 	/// the next read after its batch commits.
 	pub async fn contains_path(&self, path: &Path) -> bool {
-		if path == self.root {
+		if crate::volume::spelling::index_spelling(path).as_ref()
+			== crate::volume::spelling::index_spelling(&self.root).as_ref()
+		{
 			return true;
 		}
 		let Some(external_id) = self.external_id(path) else {
@@ -845,7 +869,9 @@ impl SourceStore {
 	/// remounts elsewhere does not invalidate every row, and separated by `/`
 	/// whatever wrote it, so a drive indexed on one platform reads on another.
 	pub(crate) fn external_id(&self, path: &Path) -> Option<String> {
-		let relative = path.strip_prefix(&self.root).ok()?;
+		let path = crate::volume::spelling::index_spelling(path);
+		let root = crate::volume::spelling::index_spelling(&self.root);
+		let relative = path.strip_prefix(root.as_ref()).ok()?;
 		let key = relative.to_string_lossy();
 		if key.is_empty() {
 			return None;

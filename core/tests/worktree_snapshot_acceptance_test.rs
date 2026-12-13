@@ -913,12 +913,15 @@ async fn index_lock_is_left_alone() {
 async fn odd_names_round_trip() {
 	use std::os::unix::ffi::OsStrExt;
 	let mut fx = Fixture::new();
-	let names: Vec<Vec<u8>> = vec![
+	let mut names: Vec<Vec<u8>> = vec![
 		b"with space.txt".to_vec(),
 		b"new\nline.txt".to_vec(),
 		b"-leading-dash.txt".to_vec(),
-		vec![b'b', b'a', b'd', 0xff, b'.', b't'],
 	];
+	// macOS APFS rejects raw non-UTF-8 byte filenames in the kernel (EILSEQ).
+	if cfg!(not(target_os = "macos")) {
+		names.push(vec![b'b', b'a', b'd', 0xff, b'.', b't']);
+	}
 	for name in &names {
 		std::fs::write(fx.work.join(std::ffi::OsStr::from_bytes(name)), name).unwrap();
 	}

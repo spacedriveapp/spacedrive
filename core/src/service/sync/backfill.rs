@@ -485,9 +485,23 @@ impl BackfillManager {
 					watermark = %max_ts,
 					"Updated resource watermark from received data"
 				);
+			} else if resource_watermark.is_none() {
+				// Anchor empty initial syncs at UNIX_EPOCH so subsequent rounds still match
+				// any created records while enabling incremental tombstone queries.
+				self.peer_sync
+					.update_resource_watermark(
+						primary_peer,
+						&model_type,
+						chrono::DateTime::UNIX_EPOCH,
+					)
+					.await?;
+
+				debug!(
+					model_type = %model_type,
+					"Initialized resource watermark at UNIX_EPOCH after empty sync"
+				);
 			} else {
-				// No data received - watermark MUST NOT advance!
-				// If we advanced it, we'd filter out unsynced data permanently
+				// No data received - watermark MUST NOT advance past existing timestamp!
 				debug!(
 					model_type = %model_type,
 					"No data received, watermark unchanged"

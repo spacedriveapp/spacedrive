@@ -58,22 +58,16 @@ pub(super) async fn run<E: RunError>(
 
 			StreamMessage::Commands(WorkerMessage::ResumeTask { task_id, ack }) => {
 				trace!(%task_id, "Resume task request received");
-				if ack.send(runner.resume_task(task_id)).is_err() {
-					warn!("Resume task channel closed before sending ack");
-				}
+				runner.resume_task(task_id, ack);
 				trace!(%task_id, "Resumed task");
 			}
 
 			StreamMessage::Commands(WorkerMessage::PauseNotRunningTask { task_id, ack }) => {
-				if ack.send(runner.pause_not_running_task(task_id)).is_err() {
-					warn!("Resume task channel closed before sending ack");
-				}
+				runner.pause_not_running_task(task_id, ack);
 			}
 
 			StreamMessage::Commands(WorkerMessage::CancelNotRunningTask { task_id, ack }) => {
-				if ack.send(runner.cancel_not_running_task(&task_id)).is_err() {
-					warn!("Resume task channel closed before sending ack");
-				}
+				runner.cancel_not_running_task(&task_id, ack);
 			}
 
 			StreamMessage::Commands(WorkerMessage::ForceAbortion { task_id, ack }) => {

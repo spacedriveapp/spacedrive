@@ -15,6 +15,7 @@ pub mod filetype;
 pub mod infra;
 pub mod library;
 pub mod ops;
+pub mod plugins;
 pub mod service;
 pub mod testing;
 pub mod volume;
@@ -455,6 +456,8 @@ impl Core {
 		// Set up log event emitter (no-op, actual setup happens in daemon bootstrap)
 		// The LogEventLayer is added as a tracing subscriber layer in bootstrap.rs
 
+		spawn_wal_maintenance(Arc::downgrade(&context));
+
 		events.emit(Event::CoreStarted);
 
 		Ok(Self {
@@ -878,6 +881,62 @@ async fn register_default_protocol_handlers(
 	tokio::time::sleep(tokio::time::Duration::from_millis(50)).await;
 
 	Ok(())
+}
+
+/// Periodically checkpoints open library, job, and source store WAL files so long-lived
+/// daemon connections cannot leave multi-gigabyte `-wal` files pinned on disk.
+fn spawn_wal_maintenance(context: std::sync::Weak<CoreContext>) {
+	tokio::spawn(async move {
+		let mut interval = tokio::time::interval(tokio::time::Duration::from_secs(300));
+		interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+		interval.tick().await;
+
+		loop {
+			interval.tick().await;
+			let Some(context) = context.upgrade() else {
+				break;
+			};
+
+			use sea_orm::{ConnectionTrait, Statement};
+			if let Some(libraries) = context.libraries_opt().await {
+				for library in libraries.list().await {
+					if let Err(e) = library
+						.db()
+						.conn()
+						.execute(Statement::from_string(
+							sea_orm::DatabaseBackend::Sqlite,
+							"PRAGMA wal_checkpoint(TRUNCATE)",
+						))
+						.await
+					{
+						tracing::debug!(
+							library_id = %library.id(),
+							error = %e,
+							"Library WAL checkpoint deferred"
+						);
+					}
+					if let Err(e) = library
+						.jobs()
+						.db()
+						.conn()
+						.execute(Statement::from_string(
+							sea_orm::DatabaseBackend::Sqlite,
+							"PRAGMA wal_checkpoint(TRUNCATE)",
+						))
+						.await
+					{
+						tracing::debug!(
+							library_id = %library.id(),
+							error = %e,
+							"Job DB WAL checkpoint deferred"
+						);
+					}
+				}
+			}
+
+			context.volume_index().checkpoint_all_wals().await;
+		}
+	});
 }
 
 /// Reload configuration for all protocol handlers

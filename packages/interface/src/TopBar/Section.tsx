@@ -6,7 +6,15 @@ interface TopBarSectionProps {
 	position: TopBarPosition;
 }
 
-function ItemWrapper({ id, children }: { id: string; children: React.ReactNode }) {
+function ItemWrapper({
+	id,
+	shrinkable,
+	children,
+}: {
+	id: string;
+	shrinkable?: boolean;
+	children: React.ReactNode;
+}) {
 	const ref = useRef<HTMLDivElement>(null);
 	const { updateItemWidth } = useTopBar();
 	const lastWidthRef = useRef<number>(0);
@@ -39,7 +47,14 @@ function ItemWrapper({ id, children }: { id: string; children: React.ReactNode }
 	}, [id, updateItemWidth]);
 
 	return (
-		<div ref={ref} className="inline-flex">
+		<div
+			ref={ref}
+			className={
+				shrinkable
+					? "inline-flex min-w-0 max-w-full shrink overflow-hidden"
+					: "inline-flex shrink-0"
+			}
+		>
 			{children}
 		</div>
 	);
@@ -63,17 +78,27 @@ export function TopBarSection({ position }: TopBarSectionProps) {
 	const overflow = overflowItems.get(position) || [];
 
 	const containerClass = position === "center"
-		? "flex-1 flex items-center justify-center gap-2"
-		: "flex items-center gap-2";
+		? "flex-1 min-w-0 flex items-center justify-center gap-2 overflow-hidden"
+		: position === "right"
+			? "flex min-w-0 shrink-0 items-center gap-2 overflow-hidden"
+			: "flex min-w-0 shrink items-center gap-2 overflow-hidden";
 
 	return (
 		<div ref={containerRef} className={containerClass}>
 			{visible.map((item) => (
-				<ItemWrapper key={item.id} id={item.id}>
+				<ItemWrapper
+					key={item.id}
+					id={item.id}
+					shrinkable={item.id === "path-bar" || item.id === "virtual-path-bar"}
+				>
 					{item.element}
 				</ItemWrapper>
 			))}
-			{overflow.length > 0 && position !== "center" && <OverflowButton items={overflow} />}
+			{overflow.length > 0 && position !== "center" && (
+				<div className="shrink-0">
+					<OverflowButton items={overflow} />
+				</div>
+			)}
 		</div>
 	);
 }

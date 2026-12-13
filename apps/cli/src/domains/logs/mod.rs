@@ -225,22 +225,24 @@ fn daemon_log_path(data_dir: &std::path::Path) -> std::path::PathBuf {
 /// Read the last N lines from a file efficiently
 fn read_last_lines(file_path: &std::path::Path, n: usize) -> Result<Vec<String>> {
 	use std::fs::File;
-	use std::io::{BufRead, BufReader, Seek, SeekFrom};
+	use std::io::{BufRead, BufReader};
 
 	let file = File::open(file_path)?;
 	let mut reader = BufReader::new(file);
+	let mut all_lines = Vec::new();
+	let mut raw_line = Vec::new();
+	while reader.read_until(b'\n', &mut raw_line)? > 0 {
+		if raw_line.ends_with(b"\n") {
+			raw_line.pop();
+			if raw_line.ends_with(b"\r") {
+				raw_line.pop();
+			}
+		}
+		all_lines.push(String::from_utf8_lossy(&raw_line).into_owned());
+		raw_line.clear();
+	}
 
-	// For simplicity, read all lines and take the last N
-	// TODO: Optimize for large files by reading from the end
-	let lines: Result<Vec<String>, _> = reader.lines().collect();
-	let all_lines = lines?;
-
-	let start_idx = if all_lines.len() > n {
-		all_lines.len() - n
-	} else {
-		0
-	};
-
+	let start_idx = all_lines.len().saturating_sub(n);
 	Ok(all_lines[start_idx..].to_vec())
 }
 
@@ -351,5 +353,17 @@ mod tests {
 		));
 		std::fs::write(&today, "line\n").unwrap();
 		assert_eq!(daemon_log_path(data_dir.path()), today);
+	}
+
+	#[test]
+	fn read_last_lines_handles_non_utf8_bytes_lossily() {
+		let dir = tempfile::tempdir().unwrap();
+		let log = dir.path().join("daemon.log.2026-12-12");
+		std::fs::write(&log, b"first line\n\xa9second line\r\n").unwrap();
+
+		let lines = read_last_lines(&log, 10).unwrap();
+		assert_eq!(lines.len(), 2);
+		assert_eq!(lines[0], "first line");
+		assert!(lines[1].ends_with("second line"));
 	}
 }

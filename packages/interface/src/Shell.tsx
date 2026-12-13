@@ -153,6 +153,69 @@ export function Shell({client}: ShellProps) {
 	const platform = usePlatform();
 	const isTauri = platform.platform === 'tauri';
 
+	useEffect(() => {
+		const preventMiddleClick = (e: MouseEvent) => {
+			if (e.button !== 1) return;
+			e.preventDefault();
+			if (e.type === 'click') {
+				e.stopPropagation();
+			}
+		};
+
+		const isEditableTarget = (target: EventTarget | null) =>
+			(target as Element | null)?.closest(
+				'input, textarea, [contenteditable="true"]'
+			) != null;
+
+		const preventMiddleMouseDown = (e: MouseEvent) => {
+			if (e.button !== 1) return;
+			// Preserve native middle-click paste inside editable inputs while blocking
+			// WebView autoscroll cursor mode across the rest of the app shell.
+			if (isEditableTarget(e.target)) {
+				return;
+			}
+			e.preventDefault();
+		};
+
+		// Cancel the press itself, not only the mousedown: WebView2 starts its
+		// autoscroll cursor on the first press event of the middle button.
+		const preventMiddlePointerDown = (e: PointerEvent) => {
+			if (e.button !== 1) return;
+			if (isEditableTarget(e.target)) {
+				return;
+			}
+			e.preventDefault();
+		};
+
+		document.addEventListener('pointerdown', preventMiddlePointerDown, {
+			capture: true
+		});
+		document.addEventListener('auxclick', preventMiddleClick, {
+			capture: true
+		});
+		document.addEventListener('click', preventMiddleClick, {
+			capture: true
+		});
+		document.addEventListener('mousedown', preventMiddleMouseDown, {
+			capture: true
+		});
+
+		return () => {
+			document.removeEventListener('pointerdown', preventMiddlePointerDown, {
+				capture: true
+			});
+			document.removeEventListener('auxclick', preventMiddleClick, {
+				capture: true
+			});
+			document.removeEventListener('click', preventMiddleClick, {
+				capture: true
+			});
+			document.removeEventListener('mousedown', preventMiddleMouseDown, {
+				capture: true
+			});
+		};
+	}, []);
+
 	return (
 		<SpacedriveProvider client={client}>
 			<ServerProvider>

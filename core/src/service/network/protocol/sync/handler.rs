@@ -236,18 +236,16 @@ impl SyncProtocolHandler {
 						NetworkingError::Protocol(format!("Failed to query device state: {}", e))
 					})?;
 
-				// Query tombstones if incremental sync
+				// Query deletion tombstones even on full sync so reconnecting or newly joined peers
+				// converge on prior device-owned deletions.
 				let model_type = model_types.first().cloned().unwrap_or_default();
-				let deleted_uuids = if let Some(since_time) = since {
-					peer_sync
-						.get_deletion_tombstones(&model_type, device_id, since_time)
-						.await
-						.map_err(|e| {
-							NetworkingError::Protocol(format!("Failed to query tombstones: {}", e))
-						})?
-				} else {
-					vec![] // Full sync doesn't need tombstones
-				};
+				let since_time = since.unwrap_or(chrono::DateTime::UNIX_EPOCH);
+				let deleted_uuids = peer_sync
+					.get_deletion_tombstones(&model_type, device_id, since_time)
+					.await
+					.map_err(|e| {
+						NetworkingError::Protocol(format!("Failed to query tombstones: {}", e))
+					})?;
 
 				let has_more = records.len() >= batch_size;
 

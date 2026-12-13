@@ -11,6 +11,52 @@ use std::path::Path;
 use tracing::{debug, info, warn};
 use uuid::Uuid;
 
+/// Split a single `df -P -T` line into its first six columns and the mount point.
+///
+/// Captures the remainder of the line as the mount point so spaces inside mount
+/// paths are preserved.
+pub fn split_df_columns(line: &str) -> Option<([&str; 6], &str)> {
+	let mut cols = [""; 6];
+	let mut idx = 0;
+	let bytes = line.as_bytes();
+	let mut pos = 0;
+
+	while idx < 6 {
+		while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+			pos += 1;
+		}
+		if pos >= bytes.len() {
+			return None;
+		}
+		let start = pos;
+		while pos < bytes.len() && !bytes[pos].is_ascii_whitespace() {
+			pos += 1;
+		}
+		cols[idx] = &line[start..pos];
+		idx += 1;
+	}
+
+	while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+		pos += 1;
+	}
+	if pos >= bytes.len() {
+		return None;
+	}
+
+	Some((cols, line[pos..].trim_end()))
+}
+
+/// Parse an integer block count from `df` output (e.g. `df -B1` or `df -k`) into bytes.
+pub fn parse_df_block_count(value: &str, block_size: u64) -> VolumeResult<u64> {
+	if value == "-" {
+		return Ok(0);
+	}
+	value
+		.parse::<u64>()
+		.map(|blocks| blocks.saturating_mul(block_size))
+		.map_err(|_| VolumeError::InvalidData(format!("Invalid df block count: {}", value)))
+}
+
 /// Parse size strings from df output (e.g., "1.5G", "931Gi", "1024K")
 pub fn parse_size_string(size_str: &str) -> VolumeResult<u64> {
 	if size_str == "-" {
@@ -413,6 +459,33 @@ mod tests {
 			(1.5 * 1024.0 * 1024.0 * 1024.0) as u64
 		);
 		assert_eq!(parse_size_string("-").unwrap(), 0);
+	}
+
+	#[test]
+	fn test_split_df_columns_preserves_spaces_in_mount_point() {
+		let line =
+			"/dev/sdb1      exfat   1048576  262144    786432      25% /mnt/My  External Drive  ";
+		let (cols, mount) = split_df_columns(line).unwrap();
+		assert_eq!(
+			cols,
+			["/dev/sdb1", "exfat", "1048576", "262144", "786432", "25%"]
+		);
+		assert_eq!(mount, "/mnt/My  External Drive");
+		assert!(split_df_columns("/dev/sdb1 ext4 1024 0 1024 0%").is_none());
+	}
+
+	#[test]
+	fn test_parse_df_block_count() {
+		assert_eq!(
+			parse_df_block_count("1000204886016", 1).unwrap(),
+			1_000_204_886_016
+		);
+		assert_eq!(
+			parse_df_block_count("1048576", 1024).unwrap(),
+			1_073_741_824
+		);
+		assert_eq!(parse_df_block_count("-", 1024).unwrap(), 0);
+		assert!(parse_df_block_count("1,5G", 1).is_err());
 	}
 
 	#[test]

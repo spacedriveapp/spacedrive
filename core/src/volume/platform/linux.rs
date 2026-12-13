@@ -31,50 +31,74 @@ pub async fn detect_volumes(
 ) -> VolumeResult<Vec<Volume>> {
 	let config = config.clone(); // Clone to move into async block
 	task::spawn_blocking(move || {
-		let mut volumes = Vec::new();
-
-		// Use df to get mounted filesystems
-		let output = Command::new("df")
-			.args(["-h", "-T"]) // -T shows filesystem type
-			.output()
-			.map_err(|e| VolumeError::platform(format!("Failed to run df: {}", e)))?;
-
-		if !output.status.success() {
-			return Err(VolumeError::platform("df command failed"));
-		}
-
-		let df_text = String::from_utf8_lossy(&output.stdout);
-
-		for line in df_text.lines().skip(1) {
-			// Skip header
-			if let Some(volume) = parse_df_line(line, device_id, &config)? {
-				volumes.push(volume);
-			}
-		}
-
-		Ok(volumes)
+		let (df_text, block_size) = run_df_command()?;
+		parse_df_output(&df_text, block_size, device_id, &config)
 	})
 	.await
 	.map_err(|e| VolumeError::platform(format!("Task join error: {}", e)))?
 }
 
+/// Run `df` in `C` locale without human-readable suffixes so numbers never depend on locale.
+fn run_df_command() -> VolumeResult<(String, u64)> {
+	// Prefer exact 1-byte blocks with POSIX single-line output (-P) and filesystem type (-T).
+	let exact_bytes = Command::new("df")
+		.env("LC_ALL", "C")
+		.args(["-B1", "-P", "-T"])
+		.output()
+		.map_err(|e| VolumeError::platform(format!("Failed to run df: {}", e)))?;
+
+	if exact_bytes.status.success() {
+		return Ok((String::from_utf8_lossy(&exact_bytes.stdout).into_owned(), 1));
+	}
+
+	// Fall back to POSIX 1024-byte blocks for minimal `df` implementations (e.g. BusyBox) without -B1.
+	let kilobytes = Command::new("df")
+		.env("LC_ALL", "C")
+		.args(["-k", "-P", "-T"])
+		.output()
+		.map_err(|e| VolumeError::platform(format!("Failed to run df: {}", e)))?;
+
+	if !kilobytes.status.success() {
+		return Err(VolumeError::platform("df command failed"));
+	}
+
+	Ok((
+		String::from_utf8_lossy(&kilobytes.stdout).into_owned(),
+		1024,
+	))
+}
+
+fn parse_df_output(
+	df_text: &str,
+	block_size: u64,
+	device_id: Uuid,
+	config: &VolumeDetectionConfig,
+) -> VolumeResult<Vec<Volume>> {
+	let mut volumes = Vec::new();
+
+	for line in df_text.lines().skip(1) {
+		if let Some(volume) = parse_df_line(line, block_size, device_id, config)? {
+			volumes.push(volume);
+		}
+	}
+
+	Ok(volumes)
+}
+
 /// Parse a single df output line into a Volume
 fn parse_df_line(
 	line: &str,
+	block_size: u64,
 	device_id: Uuid,
 	config: &VolumeDetectionConfig,
 ) -> VolumeResult<Option<Volume>> {
-	let parts: Vec<&str> = line.split_whitespace().collect();
-	if parts.len() < 7 {
+	let Some((
+		[filesystem_device, filesystem_type, size_str, _used_str, available_str, _capacity],
+		mount_point,
+	)) = utils::split_df_columns(line)
+	else {
 		return Ok(None);
-	}
-
-	let filesystem_device = parts[0];
-	let filesystem_type = parts[1];
-	let size_str = parts[2];
-	let _used_str = parts[3];
-	let available_str = parts[4];
-	let mount_point = parts[6];
+	};
 
 	// Skip system filesystems unless requested
 	if !config.include_system && utils::is_system_filesystem(filesystem_device) {
@@ -88,8 +112,8 @@ fn parse_df_line(
 
 	let mount_path = PathBuf::from(mount_point);
 
-	let total_bytes = utils::parse_size_string(size_str)?;
-	let available_bytes = utils::parse_size_string(available_str)?;
+	let total_bytes = utils::parse_df_block_count(size_str, block_size)?;
+	let available_bytes = utils::parse_df_block_count(available_str, block_size)?;
 
 	let name = if mount_point == "/" {
 		"Root".to_string()
@@ -521,5 +545,51 @@ mod tests {
 			determine_mount_type("/mnt/boot-pool", "boot-pool", "zfs"),
 			MountType::System
 		);
+	}
+
+	#[test]
+	fn parse_df_output_parses_exact_bytes_and_skips_virtual_filesystems() {
+		let df = "\
+Filesystem     Type     1B-blocks         Used    Available Capacity Mounted on
+tmpfs          tmpfs    838860800            0    838860800       0% /run
+/dev/nvme0n1p2 ext4  1000204886016 400000000000 550000000000      43% /
+/dev/sda1      xfs   2000000000000 100000000000 1900000000000      5% /data2
+";
+		let volumes =
+			parse_df_output(df, 1, Uuid::new_v4(), &VolumeDetectionConfig::default()).unwrap();
+		assert_eq!(volumes.len(), 2);
+
+		assert_eq!(volumes[0].mount_point, PathBuf::from("/"));
+		assert_eq!(volumes[0].total_capacity, 1_000_204_886_016);
+		assert_eq!(volumes[0].available_space, 550_000_000_000);
+
+		assert_eq!(volumes[1].mount_point, PathBuf::from("/data2"));
+		assert_eq!(volumes[1].total_capacity, 2_000_000_000_000);
+		assert_eq!(volumes[1].available_space, 1_900_000_000_000);
+	}
+
+	#[test]
+	fn parse_df_output_handles_1k_blocks_dash_and_spaces_in_mount_point() {
+		let temp = tempfile::tempdir().unwrap();
+		let spaced_mount = temp.path().join("My  External Drive");
+		std::fs::create_dir(&spaced_mount).unwrap();
+
+		let df = format!(
+			"Filesystem     Type 1024-blocks Used Available Capacity Mounted on\n\
+			 /dev/sdb1      exfat   1048576  262144    786432      25% {}\n\
+			 //nas/share    cifs          -       -         -       - /srv/share\n",
+			spaced_mount.display()
+		);
+		let volumes =
+			parse_df_output(&df, 1024, Uuid::new_v4(), &VolumeDetectionConfig::default()).unwrap();
+		assert_eq!(volumes.len(), 2);
+
+		assert_eq!(volumes[0].mount_point, spaced_mount);
+		assert_eq!(volumes[0].total_capacity, 1_048_576 * 1024);
+		assert_eq!(volumes[0].available_space, 786_432 * 1024);
+
+		assert_eq!(volumes[1].mount_point, PathBuf::from("/srv/share"));
+		assert_eq!(volumes[1].total_capacity, 0);
+		assert_eq!(volumes[1].available_space, 0);
 	}
 }

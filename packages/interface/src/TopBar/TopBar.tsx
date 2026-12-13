@@ -23,12 +23,12 @@ export const TopBar = memo(function TopBar({
 	inspectorWidth = 0,
 	reserveWindowControls = false
 }: TopBarProps) {
-	const containerRef = useOverflowCalculation();
 	const platform = usePlatform();
 	const leftPadding =
 		platform.platform === 'tauri' && isMacOS && reserveWindowControls
 			? MACOS_TRAFFIC_LIGHT_WIDTH
 			: 0;
+	const containerRef = useOverflowCalculation(leftPadding);
 
 	return (
 		<div

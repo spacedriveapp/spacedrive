@@ -754,8 +754,9 @@ async fn a_pin_is_a_layout_item_with_no_indexing_side_effect() -> anyhow::Result
 			_ => None,
 		})
 		.collect();
+	let expected_untracked = sd_core::volume::spelling::index_spelling(&untracked).into_owned();
 	assert_eq!(pinned.len(), 2, "{:?}", sidebar.layout_items);
-	assert!(pinned.contains(&untracked));
+	assert!(pinned.contains(&expected_untracked));
 
 	store.flush().await?;
 	assert_eq!(store.db().revision().await?, revision, "no store write");
@@ -921,7 +922,9 @@ async fn a_pin_survives_a_restart() -> anyhow::Result<()> {
 ///
 /// The warning is read from a child process, because the tracing subscriber
 /// is global to the test binary and whichever harness builds first owns it.
-#[cfg(unix)]
+/// macOS APFS rejects non-UTF-8 filenames in the kernel (`EILSEQ`), so this
+/// runs on Unix filesystems that allow raw byte names.
+#[cfg(all(unix, not(target_os = "macos")))]
 #[tokio::test]
 async fn a_non_utf8_name_is_retained_lossily_and_reported() -> anyhow::Result<()> {
 	let printed = in_child("non_utf8_child_walk").await?;
@@ -961,7 +964,7 @@ async fn in_child(test: &str) -> anyhow::Result<String> {
 }
 
 /// The walk behind `a_non_utf8_name_is_retained_lossily_and_reported`.
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[tokio::test]
 #[ignore = "run by a_non_utf8_name_is_retained_lossily_and_reported in a child process"]
 async fn non_utf8_child_walk() -> anyhow::Result<()> {

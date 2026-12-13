@@ -192,7 +192,7 @@ export function useFileContextMenu({
 					if (file.kind === 'Directory') {
 						navigateToPath(file.sd_path);
 					} else if ('Physical' in file.sd_path) {
-						await openWithDefault(file);
+						await openWithDefault(file, navigateToPath);
 					}
 				},
 				keybind: '⌘O',
