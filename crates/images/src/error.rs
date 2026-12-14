@@ -21,8 +21,8 @@ pub enum Error {
 	// these errors are either: reliant on external (C dependencies), or are extremely niche
 	// this means they rely on a lot of specific functionality, and therefore have specific errors
 	#[cfg(feature = "heif")]
-	#[error("error with libheif: {0}")]
-	LibHeif(#[from] libheif_rs::HeifError),
+	#[error("error decoding HEIF/AVIF image: {0}")]
+	Heif(#[from] heifer::ReadError),
 	#[error("there was an error while converting the image to an `RgbImage`")]
 	RgbImageConversion,
 	#[error("error with pdfium: {0}")]

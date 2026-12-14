@@ -8,7 +8,7 @@ license.workspace    = true
 repository.workspace = true
 
 [features]
-heif = ["dep:libheif-rs", "dep:libheif-sys"]
+heif = ["dep:heifer"]
 
 [dependencies]
 # Workspace dependencies
@@ -20,9 +20,8 @@ tracing   = { workspace = true }
 
 # Specific Images dependencies
 bincode = { version = "=2.0.0-rc.3", features = ["alloc", "derive"], optional = true }
-# Disable defaults for libheif* to avoid bindgen and use pre-compiled headers
-libheif-rs  = { version = "1.0", default-features = false, optional = true }
-libheif-sys = { version = "2.1", default-features = false, optional = true }
+# Pure-Rust HEIC/HEIF/HIF and AVIF decoder (no libheif C/C++ dependency)
+heifer = { version = "1.6.0", default-features = false, features = ["heic", "avif"], optional = true }
 resvg       = "0.44.0"
 
 [dependencies.pdfium-render]

@@ -22,8 +22,7 @@ RUN --mount=type=cache,target=/var/cache/apt --mount=type=cache,target=/var/lib/
 	libavcodec-dev \
 	libavformat-dev \
 	libavutil-dev \
-	libswscale-dev \
-	libheif-dev
+	libswscale-dev
 
 # Install Rust
 RUN curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal
@@ -66,7 +65,6 @@ RUN --mount=type=cache,target=/var/cache/apt --mount=type=cache,target=/var/lib/
 	libavformat59 \
 	libavutil57 \
 	libswscale6 \
-	libheif1 \
 	&& rm -rf /var/lib/apt/lists/*
 
 # Create non-root user
