@@ -157,6 +157,7 @@ async fn write_job_status(
 	match status {
 		super::types::JobStatus::Running => {
 			job.started_at = Set(Some(Utc::now()));
+			job.paused_at = Set(None);
 		}
 		super::types::JobStatus::Paused => {
 			job.paused_at = Set(Some(Utc::now()));
@@ -329,7 +330,7 @@ impl<J: JobHandler> JobExecutor<J> {
 		// Store the final result in the handle for the manager to retrieve
 		*self.state.output.lock().await = Some(result.clone());
 
-		match result {
+		let exec_status = match result {
 			Ok(ref output) => {
 				// Update metrics
 				self.state.metrics = metrics_ref.lock().await.clone();
@@ -503,36 +504,38 @@ impl<J: JobHandler> JobExecutor<J> {
 						self.prune_history().await;
 					}
 
-					Err(e)
+					Err(e.clone())
 				}
 			}
 		};
 
-		// Clean up checkpoint if job completed
-		match &result {
-			Ok(_) => {
+		match &exec_status {
+			Ok(ExecStatus::Done(_)) => {
 				let _ = self
 					.state
 					.checkpoint_handler
 					.delete_checkpoint(self.state.job_id)
 					.await;
-
-				// Consume persistence channel if it wasn't used (job completed normally)
-				if let Some(tx) = self.state.persistence_complete_tx.take() {
-					let _ = tx.send(());
-				}
-
-				Ok(ExecStatus::Done(().into()))
 			}
-			Err(e) => {
-				// Consume persistence channel if it wasn't used (job failed)
-				if let Some(tx) = self.state.persistence_complete_tx.take() {
-					let _ = tx.send(());
+			Ok(ExecStatus::Canceled) => {
+				let _ = self
+					.state
+					.checkpoint_handler
+					.delete_checkpoint(self.state.job_id)
+					.await;
+				if self.state.should_persist {
+					self.prune_history().await;
 				}
-
-				Err(e.clone())
 			}
+			Ok(ExecStatus::Paused) | Err(_) => {}
 		}
+
+		// Consume persistence channel if it wasn't used on non-pause exit paths.
+		if let Some(tx) = self.state.persistence_complete_tx.take() {
+			let _ = tx.send(());
+		}
+
+		exec_status
 	}
 }
 
