@@ -697,6 +697,44 @@ async fn the_server_speaks_nfs_and_mount_over_tcp() {
 		};
 		assert_eq!(getattr(&mut client, &readme), Ok((1, 15, readme_id)));
 
+		// ACCESS on a read-only export: a client that asks for every bit
+		// gets read, lookup and execute (search) on a directory and read on
+		// a file, never a write bit. macOS decides `ls` and reads from this
+		// reply alone and answers EPERM when a directory lacks EXECUTE.
+		let access = |client: &mut RpcClient, handle: &[u8], asked: u32| {
+			let mut args = Vec::new();
+			put_opaque(&mut args, handle);
+			put_u32(&mut args, asked);
+			let mut reply = client.call(NFS_PROGRAM, 4, &args);
+			match reply.u32() {
+				0 => {
+					assert!(reply.post_op_attr().is_some(), "ACCESS carries attributes");
+					Ok(reply.u32())
+				}
+				status => Err(status),
+			}
+		};
+		let (read, lookup_bit, modify, extend, delete, execute) =
+			(0x01, 0x02, 0x04, 0x08, 0x10, 0x20);
+		let all = read | lookup_bit | modify | extend | delete | execute;
+		for dir in [&root, &docs] {
+			assert_eq!(
+				access(&mut client, dir, all),
+				Ok(read | lookup_bit | execute),
+				"a directory is readable, searchable and not writable"
+			);
+		}
+		assert_eq!(access(&mut client, &readme, all), Ok(read));
+		assert_eq!(access(&mut client, &readme, execute), Ok(0));
+		assert_eq!(access(&mut client, &docs, read | modify), Ok(read));
+		let mut stale = readme.clone();
+		stale[0] ^= 0xff;
+		assert_ne!(
+			access(&mut client, &stale, all),
+			Ok(read),
+			"a forged handle"
+		);
+
 		// A handle the server did not hand out is refused, on the calls
 		// nfsserve answers and on the READDIR the front answers. The root is
 		// always file id 1, so the untagged handle nfsserve would make for it,
@@ -980,6 +1018,72 @@ mod kernel {
 
 	fn os_error<T: std::fmt::Debug>(result: std::io::Result<T>) -> Option<i32> {
 		result.expect_err("expected an error").raw_os_error()
+	}
+
+	/// The regression for the macOS client refusing `ls` and every read with
+	/// EPERM: it answers from the ACCESS reply, so a reply without the bits the
+	/// client asks for fails the call before any READDIRPLUS or READ is sent.
+	/// Mounts an in-memory tree through the OS's NFS client, no daemon.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_read_only_kernel_mount_lists_stats_and_reads() -> anyhow::Result<()> {
+		let _ = tracing_subscriber::fmt::try_init();
+		if let Some(reason) = skip_reason() {
+			warn!("Skipping: {reason}");
+			return Ok(());
+		}
+		let tree = super::tree();
+		let big = super::pattern(100_000);
+		let server = super::server::serve(tree).await?;
+		let dir = tempfile::tempdir()?;
+		let dir = std::fs::canonicalize(dir.path())?;
+		super::server::mount(&server, &dir).await?;
+		if cfg!(target_os = "macos")
+			&& std::fs::File::open(&dir).is_err_and(|err| err.raw_os_error() == Some(1))
+		{
+			// macOS System Policy refuses this process file reads on any
+			// network volume before the NFS client sends a call. It is
+			// the process's privacy setting, not the server's reply.
+			let _ = super::server::unmount(&dir).await;
+			server.shutdown();
+			let reason = "macOS denies this process access to network volumes (System Settings > Privacy & Security > Files & Folders > Network Volumes)";
+			if std::env::var_os("SD_REQUIRE_NFS").is_some() {
+				panic!("SD_REQUIRE_NFS is set but {reason}");
+			}
+			warn!("Skipping: {reason}");
+			return Ok(());
+		}
+
+		let checked = {
+			let dir = dir.clone();
+			tokio::task::spawn_blocking(move || -> std::io::Result<()> {
+				assert_eq!(names(&dir), ["docs", "many", "secret"]);
+				assert_eq!(names(&dir.join("docs")), ["big.bin", "readme.md"]);
+				assert_eq!(names(&dir.join("many")).len(), 1000);
+				let meta = std::fs::metadata(dir.join("docs/big.bin"))?;
+				assert_eq!(meta.len(), 100_000);
+				assert_eq!(
+					std::fs::read(dir.join("docs/readme.md"))?,
+					b"hello from nfs\n"
+				);
+				assert_eq!(std::fs::read(dir.join("docs/big.bin"))?, big.to_vec());
+				let mut file = std::fs::File::open(dir.join("docs/big.bin"))?;
+				file.seek(SeekFrom::Start(40_000))?;
+				let mut part = vec![0u8; 5_000];
+				file.read_exact(&mut part)?;
+				assert_eq!(part, big[40_000..45_000]);
+				// The mount stays read-only.
+				let denied = std::fs::write(dir.join("docs/new.txt"), b"x");
+				assert_eq!(os_error(denied), Some(EROFS));
+				let denied = std::fs::remove_file(dir.join("docs/readme.md"));
+				assert_eq!(os_error(denied), Some(EROFS));
+				Ok(())
+			})
+			.await
+		};
+		let _ = super::server::unmount(&dir).await;
+		server.shutdown();
+		checked??;
+		Ok(())
 	}
 
 	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]

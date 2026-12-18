@@ -99,6 +99,21 @@ The daemon runs this command as its own user:
 - `rdirplus` makes the client fetch attributes with each listing, so Finder
   and `ls -l` do not ask for every entry separately.
 
+### `ls` and `cat` fail with "Operation not permitted"
+
+macOS treats an NFS mount as a network volume. A process may open files on one
+only if it has **Network Volumes** (or Full Disk Access) under System Settings,
+Privacy & Security, Files & Folders. Without it every open of the mount fails
+with `EPERM`: `ls` and `cat` fail while `stat` and `ls -ld` work, and the
+server sees no listing or read, because the kernel's System Policy refuses the
+call before the NFS client sends one. `log show --predicate 'process == "ls"'`
+then has `System Policy: ls deny(1) file-read-data <mount point>`.
+
+The permission belongs to the app that started the program, not to
+Spacedrive's server: grant it to the terminal app you run `sd-cli mount` from,
+or to the app or launch agent that runs the daemon. The daemon and `sd-cli`
+log a warning when a new mount is refused this way.
+
 On Linux the daemon runs `mount -t nfs` with
 `vers=3,tcp,port=PORT,mountport=PORT,mountproto=tcp,nolock,ro,soft,timeo=50,retrans=2,actimeo=1`,
 through `sudo -n` when it is not root.

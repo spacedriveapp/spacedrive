@@ -84,6 +84,31 @@ const READ_MAX: u32 = 1024 * 1024;
 /// Bytes of keyed tag after the file id in every file handle.
 const HANDLE_TAG: usize = 16;
 
+/// The ACCESS bits of RFC 1813 section 3.3.4.
+pub const ACCESS3_READ: u32 = 0x01;
+pub const ACCESS3_LOOKUP: u32 = 0x02;
+pub const ACCESS3_MODIFY: u32 = 0x04;
+pub const ACCESS3_EXTEND: u32 = 0x08;
+pub const ACCESS3_DELETE: u32 = 0x10;
+pub const ACCESS3_EXECUTE: u32 = 0x20;
+
+/// The bits of an ACCESS call a read-only export grants for `attr`: read on
+/// everything, lookup and execute (search) on a directory, and execute on a
+/// file whose mode has an execute bit. Never modify, extend or delete.
+///
+/// nfsserve answers every ACCESS on a read-only filesystem with at most
+/// READ and LOOKUP. macOS asks for all six bits on a directory and decides
+/// `ls` and path traversal from the reply alone, so with EXECUTE missing it
+/// fails them with EPERM before it sends a single READDIRPLUS or READ.
+pub fn read_only_access(attr: &fattr3, asked: u32) -> u32 {
+	let allowed = match attr.ftype {
+		ftype3::NF3DIR => ACCESS3_READ | ACCESS3_LOOKUP | ACCESS3_EXECUTE,
+		_ if attr.mode & 0o111 != 0 => ACCESS3_READ | ACCESS3_EXECUTE,
+		_ => ACCESS3_READ,
+	};
+	asked & allowed
+}
+
 /// Random bytes from the OS, for the per-server secrets.
 fn secret<const N: usize>() -> [u8; N] {
 	let mut bytes = [0u8; N];
@@ -370,6 +395,19 @@ impl NfsAdapter {
 
 	pub(super) fn writable(&self) -> bool {
 		self.inner.writable
+	}
+
+	/// The reply to an ACCESS call: the attributes of `id` and the bits of
+	/// `asked` the export grants. A writable mount is nfsserve's to answer;
+	/// a read-only one grants what [`read_only_access`] says.
+	pub async fn access(&self, id: fileid3, asked: u32) -> Result<(fattr3, u32), nfsstat3> {
+		let attr = self.getattr(id).await?;
+		let granted = if self.inner.writable {
+			asked
+		} else {
+			read_only_access(&attr, asked)
+		};
+		Ok((attr, granted))
 	}
 
 	/// The verifier WRITE and COMMIT replies carry. A client resends every
@@ -1226,7 +1264,37 @@ pub async fn mount(server: &NfsServer, dir: &Path) -> std::io::Result<()> {
 	command.arg("-o").arg(&options).arg(&source).arg(dir);
 	run(program, command).await?;
 	info!(dir = %dir.display(), port = server.port(), "NFS mount up");
+	warn_if_network_volumes_denied(dir).await;
 	Ok(())
+}
+
+/// On macOS, say so when the system refuses this process the mount.
+///
+/// macOS treats an NFS mount as a network volume and gates it behind the
+/// Files & Folders privacy setting, "Network Volumes" (or Full Disk Access).
+/// A process without it, such as a daemon or a program started from a
+/// terminal app that was never granted it, is refused every open of the
+/// mount with EPERM, so `ls` and `cat` fail while `stat` works. The refusal
+/// is the kernel's System Policy and comes before the NFS client sends a
+/// READDIRPLUS or READ, so the server sees nothing. Opening the directory
+/// sends no listing.
+#[cfg(unix)]
+async fn warn_if_network_volumes_denied(dir: &Path) {
+	if !cfg!(target_os = "macos") {
+		return;
+	}
+	let target = dir.to_path_buf();
+	let opened = tokio::task::spawn_blocking(move || std::fs::File::open(target)).await;
+	if let Ok(Err(err)) = opened {
+		if err.raw_os_error() == Some(libc::EPERM) {
+			warn!(
+				dir = %dir.display(),
+				"macOS refuses this process the NFS mount (EPERM). Allow the app that runs it \
+				 under System Settings > Privacy & Security > Files & Folders > Network Volumes, \
+				 or Full Disk Access"
+			);
+		}
+	}
 }
 
 /// Detach the NFS mount at `dir`. A busy mount is forced off, so a program
@@ -1246,7 +1314,20 @@ pub async fn unmount(dir: &Path) -> std::io::Result<()> {
 		forced.arg("-f").arg("-l");
 	}
 	forced.arg(dir);
-	run("umount", forced).await
+	let Err(err) = run("umount", forced).await else {
+		return Ok(());
+	};
+	// umount(8) stats the mount point first, and a process that macOS
+	// refuses network volumes (see `warn_if_network_volumes_denied`) is
+	// refused with EPERM there. diskutil asks the system to do it.
+	if cfg!(target_os = "macos") {
+		let mut diskutil = tokio::process::Command::new("/usr/sbin/diskutil");
+		diskutil.arg("unmount").arg("force").arg(dir);
+		if run("diskutil", diskutil).await.is_ok() {
+			return Ok(());
+		}
+	}
+	Err(err)
 }
 
 #[cfg(test)]

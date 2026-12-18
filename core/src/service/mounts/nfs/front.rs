@@ -37,6 +37,7 @@ const WRITE: u32 = 7;
 const CREATE: u32 = 8;
 /// `createmode3` GUARDED: fail with EXIST when the name is taken.
 const GUARDED: u32 = 1;
+const ACCESS: u32 = 4;
 const READDIR: u32 = 16;
 const COMMIT: u32 = 21;
 /// `stable_how` UNSTABLE: the client must COMMIT before it counts on the bytes.
@@ -137,6 +138,14 @@ async fn connection(
 				continue;
 			}
 			if let Some(call) = DataCall::parse(call.clone(), &adapter) {
+				let adapter = adapter.clone();
+				let replies = replies.clone();
+				tokio::spawn(async move {
+					let _ = replies.send(call.answer(&adapter).await).await;
+				});
+				continue;
+			}
+			if let Some(call) = AccessCall::parse(call.clone(), &adapter) {
 				let adapter = adapter.clone();
 				let replies = replies.clone();
 				tokio::spawn(async move {
@@ -303,6 +312,57 @@ fn mount(mut call: Call<'_>, adapter: &NfsAdapter, export: &Export) -> Vec<u8> {
 			out
 		}
 		_ => reply_header(call.xid, PROC_UNAVAIL),
+	}
+}
+
+/// An ACCESS call to a read-only mount. nfsserve grants such a mount only
+/// READ and LOOKUP, and a macOS client that asks for EXECUTE on a directory
+/// to search it fails `ls` and every path through it with EPERM, before it
+/// sends a READDIRPLUS or READ. Answered here with what
+/// [`NfsAdapter::access`] grants; a writable mount's ACCESS is nfsserve's.
+struct AccessCall {
+	xid: u32,
+	fh: Vec<u8>,
+	asked: u32,
+}
+
+impl AccessCall {
+	/// `None` for anything but a well-formed NFSv3 ACCESS to a read-only
+	/// mount.
+	fn parse(call: Call<'_>, adapter: &NfsAdapter) -> Option<Self> {
+		if (call.program, call.version, call.procedure) != (NFS_PROGRAM, NFS_VERSION, ACCESS)
+			|| adapter.writable()
+		{
+			return None;
+		}
+		let xid = call.xid;
+		let mut reader = call.args;
+		let fh = reader.opaque()?.to_vec();
+		let asked = reader.u32()?;
+		Some(Self { xid, fh, asked })
+	}
+
+	/// The whole reply record: the status, the object's attributes when
+	/// there are any, and the granted bits on success.
+	async fn answer(self, adapter: &NfsAdapter) -> Vec<u8> {
+		let mut out = reply_header(self.xid, 0);
+		let result = async {
+			let id = adapter.fh_to_id(&nfs_fh3 { data: self.fh })?;
+			adapter.access(id, self.asked).await
+		};
+		match result.await {
+			Ok((attr, granted)) => {
+				debug!(asked = self.asked, granted, mode = attr.mode, "NFS ACCESS");
+				out.extend_from_slice(&0u32.to_be_bytes());
+				let _ = post_op_attr::attributes(attr).serialize(&mut out);
+				out.extend_from_slice(&granted.to_be_bytes());
+			}
+			Err(status) => {
+				out.extend_from_slice(&(status as u32).to_be_bytes());
+				let _ = post_op_attr::Void.serialize(&mut out);
+			}
+		}
+		out
 	}
 }
 
