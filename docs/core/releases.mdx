@@ -424,29 +424,57 @@ The same text is the body of the GitHub release.
 
 ## Types package
 
-The `Types` workflow (`.github/workflows/types.yml`) publishes the generated
-TypeScript types as `@spacedrive/core-types` on npm. It runs on every push to
-`main` and every `v*` tag. It builds `types.ts` with
+The `Types` workflow (`.github/workflows/types.yml`) builds the generated
+TypeScript types as `@spacedrive/core-types`. It runs on every push to `main`
+and on pull requests that touch the package inputs. It builds `types.ts` with
 `cargo run --bin generate_typescript_types -- --out <dir>`, captures the
 normalized cache fixtures, and type-checks the package with `tsc` before it
 uploads a tarball. The committed `packages/ts-client/src/generated/types.ts`
 stays in place and is still checked by CI.
 
-Pushes to `main` publish `0.0.0-main.<yyyymmddhhmm>.g<sha>` under the `main`
-dist-tag. A tag publishes its own version: `v2.0.0-beta.2` becomes
-`2.0.0-beta.2` under `beta`, and `v2.0.0` becomes `2.0.0` under `latest`. A
-client release pins the exact version published for the tag of the `sd-daemon`
-it bundles.
+Pushes, pull requests and tags never publish. A push to `main` or a pull request
+only builds and checks the package. The workflow has no tag trigger, so a `v*`
+tag does not start it.
+
+The publish job runs only for a manual `workflow_dispatch` on `main`, and only
+when all of these hold:
+
+- the `publish` input is ticked;
+- the repository variable `NPM_PUBLISH_ENABLED` is `true`. It is off by
+  default and acts as a second, global guard, not as a per-publish approval;
+- the job can start in the `npm-publish` environment.
+
+Pushes to `main` build version `0.0.0-main.<yyyymmddhhmm>.g<sha>` for the
+`main` dist-tag, and a publish dispatched from `main` would use that version and
+tag. Publishing a tag-named version (`2.0.0-beta.2` under `beta`, `2.0.0` under
+`latest`) is not possible through this workflow. It needs a separate, reviewed
+change.
 
 Publishing uses npm trusted publishing, so the repository holds no npm token.
-The publish job skips until the repository variable `NPM_PUBLISH_ENABLED` is
-`true`, or until you tick `publish` on a manual run. npm accepts a trusted
-publisher only for a package that already exists, so someone with publish
-rights on the `@spacedrive` scope publishes the first version by hand from the
-tarball artifact of a manual run. Then add the trusted publisher on npmjs.com:
-organization `spacedriveapp`, repository `spacedrive`, workflow `types.yml`,
-no environment. A new trusted publisher expires after two days unless a
-publish succeeds through it.
+The job's `id-token: write` permission is scoped to the publish job only.
+
+<Callout type="warn">
+Naming `environment: npm-publish` in the workflow is not an enforced human gate.
+GitHub creates a missing environment on first use with no protection rules. The
+items below are prerequisites that this repository does **not** verify. As of
+this change none of them is known to be in place. Check each one in the
+repository and npm settings before setting `NPM_PUBLISH_ENABLED` or dispatching
+a publish:
+
+- the `npm-publish` environment exists;
+- it has required reviewers who are humans other than the person dispatching;
+- administrators cannot bypass its protection rules;
+- deployments are limited to the `main` branch;
+- the npm trusted publisher for `@spacedrive/core-types` names the
+  `npm-publish` environment.
+</Callout>
+
+npm accepts a trusted publisher only for a package that already exists, so
+someone with publish rights on the `@spacedrive` scope publishes the first
+version by hand from the tarball artifact of a manual run. Then add the trusted
+publisher on npmjs.com: organization `spacedriveapp`, repository `spacedrive`,
+workflow `types.yml`, environment `npm-publish`. A new trusted publisher expires
+after two days unless a publish succeeds through it.
 
 After a publish, the `notify` job sends a `core-types-published` dispatch to
 `spacedriveapp/spacedrive-interface`, which opens a types-bump PR. It does
