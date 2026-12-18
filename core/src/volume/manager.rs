@@ -21,7 +21,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Weak};
 use std::time::Duration as StdDuration;
 use tokio::{fs, sync::RwLock, time::Duration};
-use tracing::{debug, error, info, instrument, warn};
+use tracing::{debug, error, info, instrument, trace, warn};
 use uuid::Uuid;
 
 /// Filename for Spacedrive volume identifier files
@@ -1078,7 +1078,7 @@ impl VolumeManager {
 		// IMPORTANT: Sort by mount point length (longest first) so more specific mounts
 		// are checked before generic ones (e.g., /System/Volumes/Data before /)
 		let volumes = self.volumes.read().await;
-		info!(
+		trace!(
 			"volume_for_path: Looking for path {} in {} volumes",
 			canonical_path.display(),
 			volumes.len()
@@ -1093,14 +1093,14 @@ impl VolumeManager {
 		});
 
 		for (fp, volume) in sorted_volumes {
-			info!(
+			trace!(
 				"volume_for_path: Checking volume '{}' at {} (fingerprint: {})",
 				volume.name,
 				volume.mount_point.display(),
 				fp.0
 			);
 			if volume.contains_path(&canonical_path) {
-				info!(
+				debug!(
 					"volume_for_path: MATCH! Path {} is on volume '{}'",
 					canonical_path.display(),
 					volume.name
@@ -1112,7 +1112,7 @@ impl VolumeManager {
 			}
 		}
 
-		info!(
+		debug!(
 			"No volume found for path: {} (searched {} volumes)",
 			canonical_path.display(),
 			volumes.len()
