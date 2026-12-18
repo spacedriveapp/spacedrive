@@ -316,10 +316,11 @@ fn mount(mut call: Call<'_>, adapter: &NfsAdapter, export: &Export) -> Vec<u8> {
 }
 
 /// An ACCESS call to a read-only mount. nfsserve grants such a mount only
-/// READ and LOOKUP, and a macOS client that asks for EXECUTE on a directory
-/// to search it fails `ls` and every path through it with EPERM, before it
-/// sends a READDIRPLUS or READ. Answered here with what
-/// [`NfsAdapter::access`] grants; a writable mount's ACCESS is nfsserve's.
+/// READ and LOOKUP, so a client asking for EXECUTE (search) on a directory
+/// is refused it. Answered here with what [`NfsAdapter::access`] grants,
+/// which adds EXECUTE on directories and never a write bit; a writable
+/// mount's ACCESS is nfsserve's. This does not address the macOS Network
+/// Volumes denial, which is separate.
 struct AccessCall {
 	xid: u32,
 	fh: Vec<u8>,

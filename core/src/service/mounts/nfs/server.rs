@@ -97,9 +97,12 @@ pub const ACCESS3_EXECUTE: u32 = 0x20;
 /// file whose mode has an execute bit. Never modify, extend or delete.
 ///
 /// nfsserve answers every ACCESS on a read-only filesystem with at most
-/// READ and LOOKUP. macOS asks for all six bits on a directory and decides
-/// `ls` and path traversal from the reply alone, so with EXECUTE missing it
-/// fails them with EPERM before it sends a single READDIRPLUS or READ.
+/// READ and LOOKUP. macOS asks for all six bits on a directory; measured
+/// against this server, an ask of 63 was granted 3 before this policy and
+/// 35 (read, lookup, execute) after. That makes the reply consistent with
+/// the directory's search permission. It is not shown to be the cause of
+/// any client-side EPERM: the denial seen on macOS comes from the Network
+/// Volumes privacy gate, see `warn_if_network_volumes_denied`.
 pub fn read_only_access(attr: &fattr3, asked: u32) -> u32 {
 	let allowed = match attr.ftype {
 		ftype3::NF3DIR => ACCESS3_READ | ACCESS3_LOOKUP | ACCESS3_EXECUTE,

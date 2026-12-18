@@ -699,8 +699,7 @@ async fn the_server_speaks_nfs_and_mount_over_tcp() {
 
 		// ACCESS on a read-only export: a client that asks for every bit
 		// gets read, lookup and execute (search) on a directory and read on
-		// a file, never a write bit. macOS decides `ls` and reads from this
-		// reply alone and answers EPERM when a directory lacks EXECUTE.
+		// a file, never a write bit.
 		let access = |client: &mut RpcClient, handle: &[u8], asked: u32| {
 			let mut args = Vec::new();
 			put_opaque(&mut args, handle);
@@ -1020,10 +1019,11 @@ mod kernel {
 		result.expect_err("expected an error").raw_os_error()
 	}
 
-	/// The regression for the macOS client refusing `ls` and every read with
-	/// EPERM: it answers from the ACCESS reply, so a reply without the bits the
-	/// client asks for fails the call before any READDIRPLUS or READ is sent.
-	/// Mounts an in-memory tree through the OS's NFS client, no daemon.
+	/// End-to-end check through the OS's NFS client: `ls`, `stat`, whole and
+	/// ranged reads work and writes get EROFS. On macOS this needs the process
+	/// to hold the Network Volumes permission, otherwise it skips (or fails with
+	/// `SD_REQUIRE_NFS`); it does not by itself show that ACCESS replies matter
+	/// to the client. Mounts an in-memory tree, no daemon.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 	async fn a_read_only_kernel_mount_lists_stats_and_reads() -> anyhow::Result<()> {
 		let _ = tracing_subscriber::fmt::try_init();
