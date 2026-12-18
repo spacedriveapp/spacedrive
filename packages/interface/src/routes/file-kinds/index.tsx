@@ -18,7 +18,7 @@ interface ContentKindStatsOutput {
 
 // Map content kind names to icon names and colors
 // Keys must match backend ContentKind variants (lowercase)
-// Icon names must match actual files in packages/assets/icons/
+// Icon names must match actual files in assets/icons/
 const CONTENT_KIND_CONFIG: Record<string, { iconName: string; color: string }> =
 	{
 		image: { iconName: "Image", color: "#3B82F6" },

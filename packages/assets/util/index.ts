@@ -1,4 +1,4 @@
-import * as icons from "../icons";
+import * as icons from "../src/icons";
 import { LayeredIcons } from "../svgs/ext";
 import beardedIconsMapping from "../svgs/ext/icons.json";
 
