@@ -15,11 +15,15 @@ import type { LibraryInfo } from "@spacedrive/core-types";
 - `@spacedrive/core-types/fixtures/backend_events.json` holds real event and
   query payloads captured from the daemon, for normalized cache tests.
 
-Pin an exact version. A release of the desktop app pins the version published
-for the same tag as the `sd-daemon` it bundles.
+Pin an exact version.
 
 | Source | Version | Dist-tag |
 | --- | --- | --- |
-| push to `main` | `0.0.0-main.<yyyymmddhhmm>.g<sha>` | `main` |
-| tag `v2.0.0-beta.2` | `2.0.0-beta.2` | `beta` |
-| tag `v2.0.0` | `2.0.0` | `latest` |
+| manual publish dispatched on `main` | `0.0.0-main.<yyyymmddhhmm>.g<sha>` | `main` |
+
+Pushes to `main` and pull requests build the package but do not publish. A
+publish needs a manual `workflow_dispatch` on `main`, the `NPM_PUBLISH_ENABLED`
+repository variable set to `true`, and the `npm-publish` environment. The
+environment's required reviewers, admin-bypass and branch restrictions, and the
+matching npm trusted-publisher setup, are prerequisites that the workflow file
+does not enforce or verify.

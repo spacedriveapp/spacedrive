@@ -1,19 +1,26 @@
-# Publishes the generated TypeScript types as @spacedrive/core-types.
+# Builds the generated TypeScript types as @spacedrive/core-types.
 #
-# Every push to main and every v* tag generates types.ts from the Rust source
-# into a temp directory, captures the normalized cache fixtures, builds the npm
-# package with scripts/build-core-types.sh (which type-checks the types with
-# tsc), and uploads the tarball as a workflow artifact. Publishing is a
-# separate job that stays skipped until it is switched on, so the build runs
-# from day one and nothing breaks before the npm side is ready:
+# Every push to main and every pull request that touches the package inputs
+# generates types.ts from the Rust source into a temp directory, captures the
+# normalized cache fixtures, builds the npm package with
+# scripts/build-core-types.sh (which type-checks the types with tsc), and
+# uploads the tarball as a workflow artifact. Those events only build and check.
+# They cannot reach the publish job.
 #
-#   - a push publishes only when the repository variable NPM_PUBLISH_ENABLED is
-#     "true";
-#   - a manual run publishes when its "publish" input is ticked.
+# The publish job runs only for a manual workflow_dispatch on main, and only
+# when all of these hold:
 #
-# Only runs on main and on v* tags can publish. A manual run on any other
-# branch builds the artifact and stops, so an unmerged schema never takes the
-# "main" dist-tag.
+#   - the "publish" input is ticked;
+#   - the repository variable NPM_PUBLISH_ENABLED is "true" (off by default);
+#   - the job is allowed to start in the "npm-publish" environment.
+#
+# Naming an environment in this file is NOT an enforced human gate. It is only
+# a gate if the npm-publish environment exists in the repository settings with
+# required human reviewers, admin bypass off, and deployments limited to main,
+# and the npm trusted publisher names that environment. None of that is
+# configured or verified by this file. Check it before setting
+# NPM_PUBLISH_ENABLED or dispatching a publish. If the environment does not
+# exist, GitHub creates it on first use with no protection rules.
 #
 # Publishing uses npm trusted publishing (OIDC), so no npm token is stored. npm
 # only lets you add a trusted publisher to a package that already exists, so
@@ -29,8 +36,6 @@ on:
   push:
     branches:
       - main
-    tags:
-      - "v*"
   pull_request:
     paths:
       - ".github/workflows/types.yml"
@@ -41,9 +46,12 @@ on:
   workflow_dispatch:
     inputs:
       publish:
-        description: "Publish to npm after building"
+        description: "Publish to npm after building (main only, needs NPM_PUBLISH_ENABLED and npm-publish environment approval)"
         type: boolean
         default: false
+
+# No job gets a token by default. Each job declares what it needs.
+permissions: {}
 
 concurrency:
   group: types-${{ github.ref }}
@@ -72,22 +80,12 @@ jobs:
         id: version
         run: |
           sha=$(git rev-parse HEAD)
-          if [[ "$GITHUB_REF" == refs/tags/v* ]]; then
-            version="${GITHUB_REF_NAME#v}"
-            if [[ "$version" == *-* ]]; then
-              pre="${version#*-}"
-              dist_tag="${pre%%.*}"
-            else
-              dist_tag=latest
-            fi
-          else
-            # The commit time keeps a re-run of the same commit on the same
-            # version. The "g" prefix keeps an all-digit short sha with a
-            # leading zero from being an invalid semver identifier.
-            stamp=$(git show -s --format=%cd --date=format-local:%Y%m%d%H%M HEAD)
-            version="0.0.0-main.${stamp}.g${sha:0:7}"
-            dist_tag=main
-          fi
+          # The commit time keeps a re-run of the same commit on the same
+          # version. The "g" prefix keeps an all-digit short sha with a
+          # leading zero from being an invalid semver identifier.
+          stamp=$(git show -s --format=%cd --date=format-local:%Y%m%d%H%M HEAD)
+          version="0.0.0-main.${stamp}.g${sha:0:7}"
+          dist_tag=main
           echo "version=$version" >> "$GITHUB_OUTPUT"
           echo "dist_tag=$dist_tag" >> "$GITHUB_OUTPUT"
           echo "sha=$sha" >> "$GITHUB_OUTPUT"
@@ -159,12 +157,17 @@ jobs:
   publish:
     name: Publish to npm
     needs: build
+    # Manual dispatch on main only. Push, pull_request and tag runs never match.
+    # NPM_PUBLISH_ENABLED is a second, global guard and is off unless set.
     if: >-
       github.repository == 'spacedriveapp/spacedrive' &&
-      (github.ref == 'refs/heads/main' || startsWith(github.ref, 'refs/tags/v')) && (
-        (github.event_name == 'workflow_dispatch' && inputs.publish) ||
-        (github.event_name == 'push' && vars.NPM_PUBLISH_ENABLED == 'true')
-      )
+      github.event_name == 'workflow_dispatch' &&
+      github.ref == 'refs/heads/main' &&
+      inputs.publish &&
+      vars.NPM_PUBLISH_ENABLED == 'true'
+    # Only protective if the environment is configured with required reviewers.
+    # See the header of this file.
+    environment: npm-publish
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     permissions:
