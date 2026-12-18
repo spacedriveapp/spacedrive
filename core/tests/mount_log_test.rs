@@ -38,12 +38,27 @@ impl<'a> MakeWriter<'a> for Capture {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn the_token_is_not_in_the_logs() -> anyhow::Result<()> {
 	let capture = Capture::default();
-	let _guard = tracing::subscriber::set_default(
+	// A global subscriber, not a thread-local one: the client runs its HTTP
+	// on the runtime's worker threads, which a `set_default` guard on this
+	// thread would not reach. This file is its own test process and holds
+	// one test, so nothing else installs a subscriber.
+	tracing::subscriber::set_global_default(
 		tracing_subscriber::fmt()
 			.with_max_level(tracing::Level::TRACE)
 			.with_ansi(false)
 			.with_writer(capture.clone())
 			.finish(),
+	)?;
+
+	// The capture must reach worker threads, or an empty log proves nothing.
+	tokio::spawn(async {
+		tracing::trace!("worker-thread marker");
+	})
+	.await?;
+	let marker_logs = String::from_utf8(capture.0.lock().unwrap().clone())?;
+	assert!(
+		marker_logs.contains("worker-thread marker"),
+		"an event from a spawned task was not captured: {marker_logs:?}"
 	);
 
 	let listener = TcpListener::bind("127.0.0.1:0").await?;

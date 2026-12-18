@@ -776,7 +776,6 @@ impl NFSFileSystem for NfsAdapter {
 			nfs_error(&err)
 		})?;
 		let eof = (bytes.len() as u64) < count as u64 || offset + bytes.len() as u64 >= size;
-		debug!(op = "read", id, path = %path.display(), offset, count, len = bytes.len(), eof, "nfs request");
 		Ok((bytes, eof))
 	}
 
@@ -1105,12 +1104,13 @@ pub async fn serve(fs: Arc<dyn MountFs>) -> std::io::Result<NfsServer> {
 	let fs = crate::service::mounts::traced::Traced::wrap(fs);
 	let changes = fs.changes();
 	let adapter = NfsAdapter::new(fs.clone());
+	let traced = TracedNfs(adapter.clone());
 	let export = Arc::new(Export::new());
 	// nfsserve answers on an internal port; the front owns the public one
 	// and answers MOUNT itself. The internal port is reachable by any local
 	// user, so the adapter refuses nfsserve's own MNT whatever path it names.
 	let backend =
-		NFSTcpListener::bind(&format!("{}:0", Ipv4Addr::LOCALHOST), adapter.clone()).await?;
+		NFSTcpListener::bind(&format!("{}:0", Ipv4Addr::LOCALHOST), traced.clone()).await?;
 	let backend_addr = SocketAddr::from((backend.get_listen_ip(), backend.get_listen_port()));
 	let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await?;
 	let addr = listener.local_addr()?;
@@ -1124,7 +1124,7 @@ pub async fn serve(fs: Arc<dyn MountFs>) -> std::io::Result<NfsServer> {
 		tokio::spawn(super::front::run(
 			listener,
 			backend_addr,
-			adapter.clone(),
+			traced.clone(),
 			export.clone(),
 			stopped,
 		)),
@@ -1157,6 +1157,267 @@ pub async fn serve(fs: Arc<dyn MountFs>) -> std::io::Result<NfsServer> {
 		stop,
 		tasks,
 	})
+}
+
+/// The adapter, with one `debug` event per call: the operation, the path or
+/// handle it names, and the result. nfsserve and the front both call it, so
+/// every request is logged here, including the ones refused before they
+/// reach the backend (a write to a read-only mount, a handle that is stale
+/// or forged). File bytes are never logged.
+#[derive(Clone)]
+pub(super) struct TracedNfs(NfsAdapter);
+
+impl std::ops::Deref for TracedNfs {
+	type Target = NfsAdapter;
+	fn deref(&self) -> &NfsAdapter {
+		&self.0
+	}
+}
+
+impl TracedNfs {
+	/// The path `id` (and `name` under it) stands for, or its handle if the
+	/// id is unknown.
+	fn target(&self, id: fileid3, name: Option<&filename3>) -> String {
+		let mut path = self
+			.0
+			.path(id)
+			.unwrap_or_else(|_| PathBuf::from(format!("<handle {id}>")));
+		if let Some(name) = name {
+			path.push(os_name(name));
+		}
+		path.display().to_string()
+	}
+
+	/// Log one call and its result.
+	pub(super) fn log<T, E: std::fmt::Debug>(
+		&self,
+		op: &'static str,
+		id: fileid3,
+		name: Option<&filename3>,
+		detail: std::fmt::Arguments<'_>,
+		result: &Result<T, E>,
+	) {
+		if !tracing::enabled!(tracing::Level::DEBUG) {
+			return;
+		}
+		let path = self.target(id, name);
+		match result {
+			Ok(_) => debug!(op, id, %path, %detail, result = "ok", "nfs request"),
+			Err(status) => {
+				debug!(op, id, %path, %detail, result = "error", ?status, "nfs request")
+			}
+		}
+	}
+}
+
+#[async_trait]
+impl NFSFileSystem for TracedNfs {
+	fn capabilities(&self) -> VFSCapabilities {
+		self.0.capabilities()
+	}
+
+	fn root_dir(&self) -> fileid3 {
+		self.0.root_dir()
+	}
+
+	async fn lookup(&self, dirid: fileid3, filename: &filename3) -> Result<fileid3, nfsstat3> {
+		let result = self.0.lookup(dirid, filename).await;
+		self.log("lookup", dirid, Some(filename), format_args!(""), &result);
+		result
+	}
+
+	async fn getattr(&self, id: fileid3) -> Result<fattr3, nfsstat3> {
+		let result = self.0.getattr(id).await;
+		self.log("getattr", id, None, format_args!(""), &result);
+		result
+	}
+
+	async fn setattr(&self, id: fileid3, setattr: sattr3) -> Result<fattr3, nfsstat3> {
+		let result = self.0.setattr(id, setattr).await;
+		self.log("setattr", id, None, format_args!(""), &result);
+		result
+	}
+
+	async fn read(
+		&self,
+		id: fileid3,
+		offset: u64,
+		count: u32,
+	) -> Result<(Vec<u8>, bool), nfsstat3> {
+		let result = self.0.read(id, offset, count).await;
+		match &result {
+			Ok((bytes, eof)) => self.log(
+				"read",
+				id,
+				None,
+				format_args!(
+					"offset={offset} count={count} len={} eof={eof}",
+					bytes.len()
+				),
+				&result,
+			),
+			Err(_) => self.log(
+				"read",
+				id,
+				None,
+				format_args!("offset={offset} count={count}"),
+				&result,
+			),
+		}
+		result
+	}
+
+	async fn write(&self, id: fileid3, offset: u64, data: &[u8]) -> Result<fattr3, nfsstat3> {
+		let result = self.0.write(id, offset, data).await;
+		self.log(
+			"write",
+			id,
+			None,
+			format_args!("offset={offset} len={}", data.len()),
+			&result,
+		);
+		result
+	}
+
+	async fn create(
+		&self,
+		dirid: fileid3,
+		filename: &filename3,
+		attr: sattr3,
+	) -> Result<(fileid3, fattr3), nfsstat3> {
+		let result = self.0.create(dirid, filename, attr).await;
+		self.log("create", dirid, Some(filename), format_args!(""), &result);
+		result
+	}
+
+	async fn create_exclusive(
+		&self,
+		dirid: fileid3,
+		filename: &filename3,
+	) -> Result<fileid3, nfsstat3> {
+		let result = self.0.create_exclusive(dirid, filename).await;
+		self.log(
+			"create_exclusive",
+			dirid,
+			Some(filename),
+			format_args!(""),
+			&result,
+		);
+		result
+	}
+
+	async fn mkdir(
+		&self,
+		dirid: fileid3,
+		dirname: &filename3,
+	) -> Result<(fileid3, fattr3), nfsstat3> {
+		let result = self.0.mkdir(dirid, dirname).await;
+		self.log("mkdir", dirid, Some(dirname), format_args!(""), &result);
+		result
+	}
+
+	async fn remove(&self, dirid: fileid3, filename: &filename3) -> Result<(), nfsstat3> {
+		let result = self.0.remove(dirid, filename).await;
+		self.log("remove", dirid, Some(filename), format_args!(""), &result);
+		result
+	}
+
+	async fn rename(
+		&self,
+		from_dirid: fileid3,
+		from_filename: &filename3,
+		to_dirid: fileid3,
+		to_filename: &filename3,
+	) -> Result<(), nfsstat3> {
+		let result = self
+			.0
+			.rename(from_dirid, from_filename, to_dirid, to_filename)
+			.await;
+		let to = if tracing::enabled!(tracing::Level::DEBUG) {
+			self.target(to_dirid, Some(to_filename))
+		} else {
+			String::new()
+		};
+		self.log(
+			"rename",
+			from_dirid,
+			Some(from_filename),
+			format_args!("to={to}"),
+			&result,
+		);
+		result
+	}
+
+	async fn readdir(
+		&self,
+		dirid: fileid3,
+		start_after: fileid3,
+		max_entries: usize,
+	) -> Result<ReadDirResult, nfsstat3> {
+		let result = self.0.readdir(dirid, start_after, max_entries).await;
+		self.log(
+			"readdir",
+			dirid,
+			None,
+			format_args!("start_after={start_after} max_entries={max_entries}"),
+			&result,
+		);
+		result
+	}
+
+	async fn symlink(
+		&self,
+		dirid: fileid3,
+		linkname: &filename3,
+		symlink: &nfspath3,
+		attr: &sattr3,
+	) -> Result<(fileid3, fattr3), nfsstat3> {
+		let result = self.0.symlink(dirid, linkname, symlink, attr).await;
+		self.log("symlink", dirid, Some(linkname), format_args!(""), &result);
+		result
+	}
+
+	async fn readlink(&self, id: fileid3) -> Result<nfspath3, nfsstat3> {
+		let result = self.0.readlink(id).await;
+		self.log("readlink", id, None, format_args!(""), &result);
+		result
+	}
+
+	async fn fsinfo(&self, root_fileid: fileid3) -> Result<fsinfo3, nfsstat3> {
+		self.0.fsinfo(root_fileid).await
+	}
+
+	async fn path_to_id(&self, path: &[u8]) -> Result<fileid3, nfsstat3> {
+		let result = self.0.path_to_id(path).await;
+		if let Err(status) = &result {
+			debug!(op = "path_to_id", result = "error", ?status, "nfs request");
+		}
+		result
+	}
+
+	fn id_to_fh(&self, id: fileid3) -> nfs_fh3 {
+		self.0.id_to_fh(id)
+	}
+
+	/// A handle that is malformed or stale is refused here, before any call
+	/// names a path, so the refusal is logged with the handle itself.
+	fn fh_to_id(&self, fh: &nfs_fh3) -> Result<fileid3, nfsstat3> {
+		let result = self.0.fh_to_id(fh);
+		if let Err(status) = &result {
+			debug!(
+				op = "fh_to_id",
+				handle_len = fh.data.len(),
+				result = "error",
+				?status,
+				"nfs request"
+			);
+		}
+		result
+	}
+
+	fn serverid(&self) -> cookieverf3 {
+		self.0.serverid()
+	}
 }
 
 /// Mount options for this OS's NFS client. Attributes are cached for one
@@ -1279,5 +1540,137 @@ mod tests {
 		assert_eq!(renamed.as_os_str(), "target/main.o", "no trailing slash");
 		assert_eq!(ids.path(inner).unwrap().as_os_str(), "final/a.md");
 		assert_eq!(ids.id(Path::new("target/main.o")), file);
+	}
+
+	use std::io;
+
+	use tracing_subscriber::fmt::MakeWriter;
+
+	#[derive(Clone, Default)]
+	struct Capture(Arc<Mutex<Vec<u8>>>);
+
+	impl io::Write for Capture {
+		fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+			self.0.lock().unwrap().extend_from_slice(buf);
+			Ok(buf.len())
+		}
+		fn flush(&mut self) -> io::Result<()> {
+			Ok(())
+		}
+	}
+
+	impl<'a> MakeWriter<'a> for Capture {
+		type Writer = Capture;
+		fn make_writer(&'a self) -> Capture {
+			self.clone()
+		}
+	}
+
+	/// A read-only backend with nothing in it.
+	struct Empty;
+
+	#[async_trait]
+	impl MountFs for Empty {
+		async fn stat(&self, path: &Path) -> Result<NodeAttr, MountError> {
+			if path.as_os_str().is_empty() {
+				Ok(NodeAttr::directory(Duration::ZERO))
+			} else {
+				Err(MountError::NotFound)
+			}
+		}
+		async fn list(
+			&self,
+			_path: &Path,
+		) -> Result<Vec<crate::service::mounts::vfs::DirEntry>, MountError> {
+			Ok(Vec::new())
+		}
+		async fn open(&self, _path: &Path) -> Result<OpenedFile, MountError> {
+			Err(MountError::NotFound)
+		}
+	}
+
+	/// Run `run` against the traced adapter of an empty read-only mount and
+	/// return what it logged at `debug`.
+	fn logged<F, Fut>(run: F) -> String
+	where
+		F: FnOnce(TracedNfs) -> Fut,
+		Fut: std::future::Future<Output = ()>,
+	{
+		let capture = Capture::default();
+		let subscriber = tracing_subscriber::fmt()
+			.with_max_level(tracing::Level::DEBUG)
+			.with_ansi(false)
+			.with_writer(capture.clone())
+			.finish();
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		tracing::subscriber::with_default(subscriber, || {
+			runtime.block_on(async {
+				let adapter = NfsAdapter::new(Arc::new(Empty));
+				run(TracedNfs(adapter)).await
+			})
+		});
+		let bytes = capture.0.lock().unwrap().clone();
+		String::from_utf8(bytes).unwrap()
+	}
+
+	#[test]
+	fn a_write_to_a_read_only_mount_is_logged_with_its_handle_and_result() {
+		let out = logged(|nfs| async move {
+			let result = nfs.write(ROOT, 4, b"secret bytes").await;
+			assert!(matches!(result, Err(nfsstat3::NFS3ERR_ROFS)));
+		});
+		assert!(
+			out.contains("op=\"write\"")
+				&& out.contains("id=1")
+				&& out.contains("offset=4 len=12")
+				&& out.contains("result=\"error\"")
+				&& out.contains("NFS3ERR_ROFS"),
+			"{out}"
+		);
+		assert!(!out.contains("secret bytes"), "{out}");
+	}
+
+	#[test]
+	fn a_failed_lookup_and_read_are_logged_with_their_paths_and_handles() {
+		let out = logged(|nfs| async move {
+			let missing: filename3 = b"gone.txt".to_vec().into();
+			assert!(nfs.lookup(ROOT, &missing).await.is_err());
+			assert!(nfs.read(987_654, 0, 10).await.is_err());
+		});
+		assert!(
+			out.contains("op=\"lookup\"")
+				&& out.contains("gone.txt")
+				&& out.contains("NFS3ERR_NOENT"),
+			"{out}"
+		);
+		assert!(
+			out.contains("op=\"read\"")
+				&& out.contains("<handle 987654>")
+				&& out.contains("NFS3ERR_STALE")
+				&& out.contains("offset=0 count=10"),
+			"{out}"
+		);
+	}
+
+	#[test]
+	fn a_forged_or_stale_handle_is_logged_when_it_is_refused() {
+		let out = logged(|nfs| async move {
+			let short = nfs_fh3 {
+				data: vec![1, 2, 3],
+			};
+			assert!(nfs.fh_to_id(&short).is_err());
+			let mut forged = nfs.id_to_fh(ROOT);
+			let last = forged.data.len() - 1;
+			forged.data[last] ^= 0xff;
+			assert!(nfs.fh_to_id(&forged).is_err());
+		});
+		assert!(
+			out.contains("op=\"fh_to_id\"") && out.contains("NFS3ERR_BADHANDLE"),
+			"{out}"
+		);
+		assert!(out.contains("NFS3ERR_STALE"), "{out}");
 	}
 }
