@@ -24,3 +24,4 @@ pnpm-lock.yaml -diff linguist-generated
 # Ignore TypeScript/JavaScript apps and extensions from language statistics
 apps/** linguist-detectable=false
 extensions/** linguist-detectable=false
+adapters/** linguist-detectable=false
