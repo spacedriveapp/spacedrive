@@ -317,7 +317,7 @@ fn mount(mut call: Call<'_>, adapter: &TracedNfs, export: &Export) -> Vec<u8> {
 
 /// An ACCESS call to a read-only mount. nfsserve grants such a mount only
 /// READ and LOOKUP, so a client asking for EXECUTE (search) on a directory
-/// is refused it. Answered here with what [`NfsAdapter::access`] grants,
+/// is refused it. Answered here with what [`TracedNfs::access`] grants,
 /// which adds EXECUTE on directories and never a write bit; a writable
 /// mount's ACCESS is nfsserve's. This does not address the macOS Network
 /// Volumes denial, which is separate.
@@ -330,7 +330,7 @@ struct AccessCall {
 impl AccessCall {
 	/// `None` for anything but a well-formed NFSv3 ACCESS to a read-only
 	/// mount.
-	fn parse(call: Call<'_>, adapter: &NfsAdapter) -> Option<Self> {
+	fn parse(call: Call<'_>, adapter: &TracedNfs) -> Option<Self> {
 		if (call.program, call.version, call.procedure) != (NFS_PROGRAM, NFS_VERSION, ACCESS)
 			|| adapter.writable()
 		{
@@ -345,7 +345,7 @@ impl AccessCall {
 
 	/// The whole reply record: the status, the object's attributes when
 	/// there are any, and the granted bits on success.
-	async fn answer(self, adapter: &NfsAdapter) -> Vec<u8> {
+	async fn answer(self, adapter: &TracedNfs) -> Vec<u8> {
 		let mut out = reply_header(self.xid, 0);
 		let result = async {
 			let id = adapter.fh_to_id(&nfs_fh3 { data: self.fh })?;
@@ -353,7 +353,6 @@ impl AccessCall {
 		};
 		match result.await {
 			Ok((attr, granted)) => {
-				debug!(asked = self.asked, granted, mode = attr.mode, "NFS ACCESS");
 				out.extend_from_slice(&0u32.to_be_bytes());
 				let _ = post_op_attr::attributes(attr).serialize(&mut out);
 				out.extend_from_slice(&granted.to_be_bytes());
