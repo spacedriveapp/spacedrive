@@ -75,6 +75,7 @@ impl Drop for Mounted {
 /// writes. The mount lasts until the returned
 /// session is unmounted or dropped.
 pub async fn mount(fs: Arc<dyn MountFs>, mountpoint: &Path) -> std::io::Result<Mounted> {
+	let fs = crate::service::mounts::traced::Traced::wrap(fs);
 	let changes = fs.changes();
 	let writable = fs.writable();
 	let inner = Arc::new(Inner {
@@ -641,7 +642,17 @@ impl Filesystem for SpacedriveFs {
 				OpenHandle::Write(path) => inner.fs.open(&path).await.map(Arc::new),
 			};
 			match async { file?.read(offset, size).await }.await {
-				Ok(bytes) => reply.data(&bytes),
+				Ok(bytes) => {
+					debug!(
+						op = "read",
+						fh = fh.0,
+						offset,
+						size,
+						len = bytes.len(),
+						"fuse request"
+					);
+					reply.data(&bytes)
+				}
 				Err(err) => {
 					debug!(%err, "fuse read failed");
 					reply.error(errno(&err));

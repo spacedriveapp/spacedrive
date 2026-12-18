@@ -26,6 +26,7 @@ pub mod provider;
 pub mod replication;
 pub mod smb;
 pub mod trace;
+pub mod traced;
 pub mod tree;
 pub mod vfs;
 mod webdav;

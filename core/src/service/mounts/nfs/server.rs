@@ -248,7 +248,7 @@ pub struct NfsAdapter {
 }
 
 fn nfs_error(err: &MountError) -> nfsstat3 {
-	match err {
+	let status = match err {
 		MountError::NotFound => nfsstat3::NFS3ERR_NOENT,
 		MountError::Denied(_) => nfsstat3::NFS3ERR_ACCES,
 		MountError::Unavailable(_) => nfsstat3::NFS3ERR_IO,
@@ -263,7 +263,9 @@ fn nfs_error(err: &MountError) -> nfsstat3 {
 		MountError::Fenced { .. } => nfsstat3::NFS3ERR_ROFS,
 		MountError::Exists => nfsstat3::NFS3ERR_EXIST,
 		MountError::CrossDevice => nfsstat3::NFS3ERR_XDEV,
-	}
+	};
+	debug!(%err, ?status, "nfs request failed");
+	status
 }
 
 fn nfs_time(time: SystemTime) -> nfstime3 {
@@ -774,6 +776,7 @@ impl NFSFileSystem for NfsAdapter {
 			nfs_error(&err)
 		})?;
 		let eof = (bytes.len() as u64) < count as u64 || offset + bytes.len() as u64 >= size;
+		debug!(op = "read", id, path = %path.display(), offset, count, len = bytes.len(), eof, "nfs request");
 		Ok((bytes, eof))
 	}
 
@@ -1099,6 +1102,7 @@ impl Drop for NfsServer {
 /// is a random path (see [`NfsServer::export_path`]), and the MOUNT program
 /// answers on the same port, so a client needs no portmapper.
 pub async fn serve(fs: Arc<dyn MountFs>) -> std::io::Result<NfsServer> {
+	let fs = crate::service::mounts::traced::Traced::wrap(fs);
 	let changes = fs.changes();
 	let adapter = NfsAdapter::new(fs.clone());
 	let export = Arc::new(Export::new());

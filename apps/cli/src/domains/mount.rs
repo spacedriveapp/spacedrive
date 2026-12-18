@@ -20,6 +20,14 @@
 //! `--scratch target` keeps a directory on this machine only, so a build
 //! writing thousands of files there never sends them to the node.
 //!
+//! ## Logging
+//!
+//! Logs go to standard error, filtered by `RUST_LOG` and defaulting to
+//! `warn`. `-v` shows what the mount is doing (`info`) and `-vv` every
+//! request the kernel makes of it (`debug`: the operation, the path and the
+//! result). `--log-file <path>` writes them to a file, readable only by you,
+//! instead of the terminal. The token is never logged at any level.
+//!
 //! ## Example
 //! ```bash
 //! sd mount http://127.0.0.1:7765 --token-file ~/.sd-token ~/site --scratch target
@@ -62,6 +70,13 @@ pub struct MountArgs {
 	/// build's target. Nothing in it reaches the node. Repeat for more.
 	#[arg(long = "scratch", value_name = "DIR")]
 	pub scratch: Vec<PathBuf>,
+	/// Log more: `-v` for what the mount does, `-vv` for every request.
+	/// `RUST_LOG` overrides this.
+	#[arg(short = 'v', long = "verbose", action = clap::ArgAction::Count)]
+	pub verbose: u8,
+	/// Write logs to this file instead of standard error
+	#[arg(long, value_name = "PATH")]
+	pub log_file: Option<PathBuf>,
 }
 
 #[cfg(any(
@@ -183,7 +198,66 @@ async fn mount(_args: MountArgs, _token: String) -> Result<()> {
 	anyhow::bail!("sd mount needs Linux with the fuse feature or macOS with the nfs feature")
 }
 
+/// The filter a run logs under: `RUST_LOG` when it parses, else `warn`, or
+/// the mount's own events at `info` for `-v` and `debug` for `-vv` and up.
+fn log_filter(verbose: u8, env: Option<&str>) -> tracing_subscriber::EnvFilter {
+	use tracing_subscriber::EnvFilter;
+
+	if let Some(filter) = env.and_then(|spec| EnvFilter::try_new(spec).ok()) {
+		return filter;
+	}
+	EnvFilter::new(match verbose {
+		0 => "warn",
+		1 => "warn,sd_core::service::mounts=info",
+		_ => "warn,sd_core::service::mounts=debug",
+	})
+}
+
+/// Install the subscriber for this command only, so every other command
+/// keeps the output it has. Logging that cannot be set up is reported and
+/// the mount goes on without it.
+fn init_logging(args: &MountArgs) {
+	use std::io::IsTerminal;
+
+	let env = std::env::var("RUST_LOG").ok();
+	let filter = log_filter(args.verbose, env.as_deref());
+	let builder = tracing_subscriber::fmt().with_env_filter(filter);
+	let result = match &args.log_file {
+		Some(path) => match open_log_file(path) {
+			Ok(file) => builder
+				.with_ansi(false)
+				.with_writer(std::sync::Mutex::new(file))
+				.try_init(),
+			Err(err) => {
+				eprintln!("Cannot write logs to {}: {err}", path.display());
+				return;
+			}
+		},
+		None => builder
+			.with_ansi(std::io::stderr().is_terminal())
+			.with_writer(std::io::stderr)
+			.try_init(),
+	};
+	if let Err(err) = result {
+		eprintln!("Logging is not set up: {err}");
+	}
+}
+
+/// Append to `path`, creating it readable only by its owner: the paths in a
+/// debug log are as private as the files.
+fn open_log_file(path: &Path) -> std::io::Result<std::fs::File> {
+	let mut options = std::fs::OpenOptions::new();
+	options.create(true).append(true);
+	#[cfg(unix)]
+	{
+		use std::os::unix::fs::OpenOptionsExt;
+		options.mode(0o600);
+	}
+	options.open(path)
+}
+
 pub async fn run(args: MountArgs) -> Result<()> {
+	init_logging(&args);
 	let token = match &args.token_file {
 		Some(path) => {
 			let path = path.clone();
@@ -309,6 +383,49 @@ mod tests {
 	fn an_empty_file_is_refused() {
 		let (_dir, path) = token_file(" \n", 0o600);
 		assert!(read_token_file(&path).is_err());
+	}
+
+	#[test]
+	fn logs_default_to_warn_and_rust_log_wins() {
+		assert_eq!(log_filter(0, None).to_string(), "warn");
+		assert_eq!(
+			log_filter(1, None).to_string(),
+			"sd_core::service::mounts=info,warn"
+		);
+		assert_eq!(
+			log_filter(2, None).to_string(),
+			"sd_core::service::mounts=debug,warn"
+		);
+		assert_eq!(log_filter(0, Some("debug")).to_string(), "debug");
+		// A RUST_LOG that does not parse falls back instead of failing.
+		assert_eq!(log_filter(0, Some("=[")).to_string(), "warn");
+	}
+
+	#[test]
+	fn verbosity_and_log_file_parse() {
+		let parsed = Cli::try_parse_from([
+			"sd",
+			"http://127.0.0.1:7765",
+			"dir",
+			"-vv",
+			"--log-file",
+			"mount.log",
+		])
+		.unwrap();
+		assert_eq!(parsed.mount.verbose, 2);
+		assert_eq!(parsed.mount.log_file, Some(PathBuf::from("mount.log")));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_log_file_is_private() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("mount.log");
+		open_log_file(&path).unwrap();
+		let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+		assert_eq!(mode & 0o077, 0, "{mode:o}");
 	}
 
 	#[test]
