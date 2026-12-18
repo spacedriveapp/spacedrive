@@ -23,7 +23,7 @@ jobs:
       matrix:
         server: [seaweedfs, minio]
     name: Backup soak (${{ matrix.server }})
-    runs-on: blacksmith-4vcpu-ubuntu-2404
+    runs-on: ubuntu-24.04
     timeout-minutes: 120
     permissions:
       contents: read
