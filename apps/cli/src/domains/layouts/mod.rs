@@ -24,17 +24,20 @@ pub async fn exec(cmd: LayoutsCmd, ctx: &Context) -> Result<()> {
 
 async fn list_layouts(ctx: &Context) -> Result<()> {
 	// Get current library ID
-	let library_id = ctx.library_id.ok_or_else(|| {
+	let library_id = ctx.request_library_id().map_err(|_| {
 		anyhow::anyhow!("No library selected. Run 'sd library list' to see available libraries")
 	})?;
 
-	println!("Library ID: {}", library_id);
+	match library_id {
+		Some(id) => println!("Library ID: {}", id),
+		None => println!("Library: resolved by the target device"),
+	}
 
 	// Create query input
 	let input = LayoutsListQueryInput;
 
 	// Execute query through the client
-	let response = ctx.core.query(&input, Some(library_id)).await?;
+	let response = ctx.core.query(&input, library_id).await?;
 
 	println!(
 		"\nRaw response: {}",
@@ -75,15 +78,15 @@ async fn get_sidebar(ctx: &Context, layout_id: String) -> Result<()> {
 	use uuid::Uuid;
 
 	let library_id = ctx
-		.library_id
-		.ok_or_else(|| anyhow::anyhow!("No library selected"))?;
+		.request_library_id()
+		.map_err(|_| anyhow::anyhow!("No library selected"))?;
 
 	let layout_uuid = Uuid::parse_str(&layout_id)?;
 
 	let input = SidebarLayoutQueryInput {
 		layout_id: layout_uuid,
 	};
-	let response: serde_json::Value = ctx.core.query(&input, Some(library_id)).await?;
+	let response: serde_json::Value = ctx.core.query(&input, library_id).await?;
 
 	println!("\nRaw layout response:");
 	println!("{}", serde_json::to_string_pretty(&response)?);

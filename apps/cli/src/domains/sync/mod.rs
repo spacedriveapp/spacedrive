@@ -65,7 +65,7 @@ async fn run_single_query(
 	args: &SyncMetricsArgs,
 ) -> Result<()> {
 	// Check if we have a library ID
-	let library_id = ctx.library_id.ok_or_else(|| {
+	let library_id = ctx.request_library_id().map_err(|_| {
 		anyhow::anyhow!("No library selected. Use 'sd library switch' to select a library first.")
 	})?;
 
@@ -79,7 +79,7 @@ async fn run_single_query(
 		errors_only: if args.errors { Some(true) } else { None },
 	};
 
-	let json_response = ctx.core.query(&input, Some(library_id)).await?;
+	let json_response = ctx.core.query(&input, library_id).await?;
 	let output: sd_core::ops::sync::get_metrics::GetSyncMetricsOutput =
 		serde_json::from_value(json_response)?;
 
@@ -99,13 +99,16 @@ async fn run_watch_mode(
 	args: &SyncMetricsArgs,
 ) -> Result<()> {
 	// Check if we have a library ID
-	let library_id = ctx.library_id.ok_or_else(|| {
+	let library_id = ctx.request_library_id().map_err(|_| {
 		anyhow::anyhow!("No library selected. Use 'sd library switch' to select a library first.")
 	})?;
+	let library_label = library_id
+		.map(|id| id.to_string())
+		.unwrap_or_else(|| "(resolved by the target device)".to_string());
 
 	println!(
 		"Watching sync metrics for library {} (Press Ctrl+C to stop)...",
-		library_id
+		library_label
 	);
 	println!();
 
@@ -114,7 +117,7 @@ async fn run_watch_mode(
 		print!("\x1B[2J\x1B[1;1H");
 		println!("Sync Metrics - Live View");
 		println!("========================");
-		println!("Library: {}", library_id);
+		println!("Library: {}", library_label);
 		println!("Updated: {}", Utc::now().format("%Y-%m-%d %H:%M:%S UTC"));
 		println!();
 
@@ -416,12 +419,13 @@ fn format_bytes(bytes: u64) -> String {
 }
 
 async fn export_events(ctx: &Context, args: SyncEventsArgs) -> Result<()> {
-	let library_id = ctx.library_id.ok_or_else(|| {
+	let library_id = ctx.request_library_id().map_err(|_| {
 		anyhow::anyhow!("No library selected. Use 'sd library switch' to select a library first.")
 	})?;
 
 	// Build query
-	let mut query = SyncEventQuery::new(library_id).with_limit(args.limit);
+	let mut query = // The query only carries filters; the library is chosen by the request.
+	SyncEventQuery::new(library_id.unwrap_or_default()).with_limit(args.limit);
 
 	// Parse time filter
 	if let Some(since_str) = &args.since {
@@ -468,7 +472,7 @@ async fn export_events(ctx: &Context, args: SyncEventsArgs) -> Result<()> {
 		include_remote_peers: if args.all_devices { Some(true) } else { None },
 	};
 
-	let json_response = ctx.core.query(&input, Some(library_id)).await?;
+	let json_response = ctx.core.query(&input, library_id).await?;
 	let output: sd_core::ops::sync::get_event_log::GetSyncEventLogOutput =
 		serde_json::from_value(json_response)?;
 
@@ -596,14 +600,14 @@ fn format_events_markdown(
 }
 
 async fn show_partners(ctx: &Context) -> Result<()> {
-	let library_id = ctx.library_id.ok_or_else(|| {
+	let library_id = ctx.request_library_id().map_err(|_| {
 		anyhow::anyhow!("No library selected. Use 'sd library switch' to select a library first.")
 	})?;
 
 	// Create input for the operation
 	let input = sd_core::ops::sync::get_sync_partners::GetSyncPartnersInput {};
 
-	let json_response = ctx.core.query(&input, Some(library_id)).await?;
+	let json_response = ctx.core.query(&input, library_id).await?;
 	let output: sd_core::ops::sync::get_sync_partners::GetSyncPartnersOutput =
 		serde_json::from_value(json_response)?;
 
