@@ -11,6 +11,18 @@ pub enum OutputFormat {
 	Json,
 }
 
+/// How a library-scoped request picks its library id: none when it is
+/// aimed at a paired device, else the caller's current library.
+pub fn resolve_request_library(
+	device: Option<&str>,
+	current: Option<Uuid>,
+) -> Result<Option<Uuid>, CliError> {
+	match device {
+		Some(_) => Ok(None),
+		None => current.map(Some).ok_or(CliError::NoActiveLibrary),
+	}
+}
+
 #[derive(Clone)]
 pub struct Context {
 	pub core: CoreClient,
@@ -53,6 +65,23 @@ impl Context {
 	}
 
 	/// Get the current library ID
+	/// The library id a library-scoped request carries.
+	///
+	/// A device-targeted request names a library on the target, whose ids
+	/// this client does not know, so it carries none and the target
+	/// resolves its own. Otherwise it is the caller's current library,
+	/// or `NoActiveLibrary` when none is selected.
+	pub fn request_library_id(&self) -> Result<Option<Uuid>, CliError> {
+		resolve_request_library(self.core.device(), self.library_id)
+	}
+
+	/// Like `request_library_id`, for requests that do not need a library
+	/// when none is selected: the caller's current library, if any, and
+	/// never one when the request is aimed at a paired device.
+	pub fn optional_request_library_id(&self) -> Option<Uuid> {
+		self.request_library_id().unwrap_or(None)
+	}
+
 	pub fn get_current_library_id(&self) -> Option<Uuid> {
 		self.library_id
 	}
@@ -217,5 +246,57 @@ impl Context {
 		}
 
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	fn context(device: Option<&str>, library_id: Option<Uuid>) -> Context {
+		let dir = tempfile::tempdir().unwrap().keep();
+		let core =
+			CoreClient::new("127.0.0.1:0".to_string(), &dir).with_device(device.map(String::from));
+		let mut ctx =
+			Context::new(core, OutputFormat::Json, dir, "127.0.0.1:0".to_string()).unwrap();
+		ctx.library_id = library_id;
+		ctx
+	}
+
+	/// A device-targeted request carried the caller's library id, which
+	/// the peer has never heard of ("Library not found").
+	#[test]
+	fn a_device_targeted_request_carries_no_library_id() {
+		let mine = Some(Uuid::new_v4());
+		assert_eq!(resolve_request_library(Some("titan"), mine).unwrap(), None);
+		assert_eq!(resolve_request_library(Some("titan"), None).unwrap(), None);
+
+		let ctx = context(Some("titan"), mine);
+		assert_eq!(ctx.request_library_id().unwrap(), None);
+		assert_eq!(ctx.optional_request_library_id(), None);
+	}
+
+	#[test]
+	fn a_local_request_carries_the_current_library_unchanged() {
+		let mine = Uuid::new_v4();
+		assert_eq!(
+			resolve_request_library(None, Some(mine)).unwrap(),
+			Some(mine)
+		);
+
+		let ctx = context(None, Some(mine));
+		assert_eq!(ctx.request_library_id().unwrap(), Some(mine));
+		assert_eq!(ctx.optional_request_library_id(), Some(mine));
+	}
+
+	#[test]
+	fn a_local_request_without_a_library_still_asks_for_one() {
+		assert!(matches!(
+			resolve_request_library(None, None),
+			Err(CliError::NoActiveLibrary)
+		));
+		let ctx = context(None, None);
+		assert!(ctx.request_library_id().is_err());
+		assert_eq!(ctx.optional_request_library_id(), None);
 	}
 }

@@ -256,7 +256,13 @@ pub async fn run(ctx: &Context, cmd: LibraryCmd) -> Result<()> {
 				}
 			}
 			None => {
-				let library_id = args.library_id.or(ctx.library_id).ok_or_else(|| {
+				// Aimed at a paired device, the caller's current library means
+				// nothing there: the library must be named explicitly.
+				let default_library = match ctx.core.device() {
+					Some(_) => None,
+					None => ctx.library_id,
+				};
+				let library_id = args.library_id.or(default_library).ok_or_else(|| {
 					anyhow::anyhow!("No library specified and no current library set")
 				})?;
 				let to = args.to.ok_or_else(|| anyhow::anyhow!("--to is required"))?;

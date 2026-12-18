@@ -5,12 +5,7 @@
 macro_rules! execute_action {
 	($ctx:expr, $input:expr) => {{
 		let input = $input;
-		// A device-targeted request names a library on the target, whose ids
-		// this client does not know; the target resolves its own.
-		let library_id = match $ctx.core.device() {
-			Some(_) => None,
-			None => Some(get_current_library!($ctx)),
-		};
+		let library_id = $ctx.request_library_id()?;
 		let json_response = $ctx
 			.core
 			.action(&input, library_id)
@@ -53,12 +48,7 @@ macro_rules! execute_core_action {
 macro_rules! execute_query {
 	($ctx:expr, $input:expr) => {{
 		let input = $input;
-		// A device-targeted request names a library on the target, whose ids
-		// this client does not know; the target resolves its own.
-		let library_id = match $ctx.core.device() {
-			Some(_) => None,
-			None => Some(get_current_library!($ctx)),
-		};
+		let library_id = $ctx.request_library_id()?;
 		let json_response = $ctx
 			.core
 			.query(&input, library_id)
@@ -80,10 +70,7 @@ macro_rules! execute_query {
 macro_rules! execute_validate {
 	($ctx:expr, $input:expr) => {{
 		let input = $input;
-		let library_id = match $ctx.core.device() {
-			Some(_) => None,
-			None => Some(get_current_library!($ctx)),
-		};
+		let library_id = $ctx.request_library_id()?;
 		$ctx.core
 			.validate(&input, library_id)
 			.await
@@ -97,10 +84,7 @@ macro_rules! execute_validate {
 macro_rules! execute_preview {
 	($ctx:expr, $input:expr) => {{
 		let input = $input;
-		let library_id = match $ctx.core.device() {
-			Some(_) => None,
-			None => Some(get_current_library!($ctx)),
-		};
+		let library_id = $ctx.request_library_id()?;
 		$ctx.core
 			.preview(&input, library_id)
 			.await

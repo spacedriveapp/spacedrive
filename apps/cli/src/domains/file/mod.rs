@@ -1030,7 +1030,10 @@ async fn get_file_info(
 	let query = FileByPathQuery::new(path.to_path_buf());
 
 	// Execute the query using the core client
-	let json_response = ctx.core.query(&query, ctx.library_id).await?;
+	let json_response = ctx
+		.core
+		.query(&query, ctx.optional_request_library_id())
+		.await?;
 	let result: Option<sd_core::domain::File> = serde_json::from_value(json_response)?;
 
 	Ok(result)
@@ -1061,7 +1064,10 @@ async fn list_directory(
 	};
 
 	// Execute the query using the core client
-	let json_response = ctx.core.query(&input, ctx.library_id).await?;
+	let json_response = ctx
+		.core
+		.query(&input, ctx.optional_request_library_id())
+		.await?;
 	let result: sd_core::ops::files::query::DirectoryListingOutput =
 		serde_json::from_value(json_response)?;
 
