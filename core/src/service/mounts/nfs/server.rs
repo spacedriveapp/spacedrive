@@ -1229,6 +1229,24 @@ impl TracedNfs {
 		path.display().to_string()
 	}
 
+	/// ACCESS, logged like the other calls. It is not part of nfsserve's
+	/// [`NFSFileSystem`], so the front calls it here; the policy is
+	/// [`NfsAdapter::access`]'s.
+	pub(super) async fn access(&self, id: fileid3, asked: u32) -> Result<(fattr3, u32), nfsstat3> {
+		let result = self.0.access(id, asked).await;
+		match &result {
+			Ok((attr, granted)) => self.log(
+				"access",
+				id,
+				None,
+				format_args!("asked={asked} granted={granted} mode={:o}", attr.mode),
+				&result,
+			),
+			Err(_) => self.log("access", id, None, format_args!("asked={asked}"), &result),
+		}
+		result
+	}
+
 	/// Log one call and its result.
 	pub(super) fn log<T, E: std::fmt::Debug>(
 		&self,
