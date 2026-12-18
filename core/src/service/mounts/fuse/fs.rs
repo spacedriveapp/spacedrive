@@ -75,6 +75,7 @@ impl Drop for Mounted {
 /// writes. The mount lasts until the returned
 /// session is unmounted or dropped.
 pub async fn mount(fs: Arc<dyn MountFs>, mountpoint: &Path) -> std::io::Result<Mounted> {
+	let fs = crate::service::mounts::traced::Traced::wrap(fs);
 	let changes = fs.changes();
 	let writable = fs.writable();
 	let inner = Arc::new(Inner {
@@ -288,6 +289,14 @@ enum OpenHandle {
 struct SpacedriveFs {
 	inner: Arc<Inner>,
 	runtime: Handle,
+}
+
+/// Log a request the frontend refuses itself, before the filesystem is
+/// asked, and hand back the error to reply with. `target` is the handle,
+/// inode, or parent and name the kernel sent.
+fn refused(op: &'static str, target: &dyn std::fmt::Debug, errno: Errno) -> Errno {
+	debug!(op, ?target, result = "refused", ?errno, "fuse request");
+	errno
 }
 
 fn errno(err: &MountError) -> Errno {
@@ -510,7 +519,7 @@ impl SpacedriveFs {
 	fn remove(&self, parent: INodeNo, name: &OsStr, kind: NodeKind, reply: ReplyEmpty) {
 		let path = match self.inner.child(parent.0, name) {
 			Ok(path) => path,
-			Err(err) => return reply.error(err),
+			Err(err) => return reply.error(refused("remove", &(parent.0, name), err)),
 		};
 		let inner = self.inner.clone();
 		self.spawn(async move {
@@ -543,7 +552,7 @@ impl Filesystem for SpacedriveFs {
 
 	fn lookup(&self, _req: &Request, parent: INodeNo, name: &OsStr, reply: ReplyEntry) {
 		let Some(parent) = self.inner.path(parent.0) else {
-			return reply.error(Errno::ENOENT);
+			return reply.error(refused("lookup", &(parent.0, name), Errno::ENOENT));
 		};
 		let inner = self.inner.clone();
 		let name = name.to_os_string();
@@ -565,7 +574,7 @@ impl Filesystem for SpacedriveFs {
 
 	fn getattr(&self, _req: &Request, ino: INodeNo, _fh: Option<FileHandle>, reply: ReplyAttr) {
 		let Some(path) = self.inner.path(ino.0) else {
-			return reply.error(Errno::ENOENT);
+			return reply.error(refused("getattr", &ino.0, Errno::ENOENT));
 		};
 		let inner = self.inner.clone();
 		self.spawn(async move {
@@ -586,10 +595,10 @@ impl Filesystem for SpacedriveFs {
 	) {
 		let writing = flags.acc_mode() != OpenAccMode::O_RDONLY;
 		if writing && !self.inner.writable {
-			return reply.error(Errno::EROFS);
+			return reply.error(refused("open", &ino.0, Errno::EROFS));
 		}
 		let Some(path) = self.inner.path(ino.0) else {
-			return reply.error(Errno::ENOENT);
+			return reply.error(refused("open", &ino.0, Errno::ENOENT));
 		};
 		let inner = self.inner.clone();
 		self.spawn(async move {
@@ -623,7 +632,7 @@ impl Filesystem for SpacedriveFs {
 	fn read(
 		&self,
 		_req: &Request,
-		_ino: INodeNo,
+		ino: INodeNo,
 		fh: FileHandle,
 		offset: u64,
 		size: u32,
@@ -632,8 +641,9 @@ impl Filesystem for SpacedriveFs {
 		reply: ReplyData,
 	) {
 		let Some(handle) = self.inner.handle(fh.0) else {
-			return reply.error(Errno::EBADF);
+			return reply.error(refused("read", &(ino.0, fh.0), Errno::EBADF));
 		};
+		let path = self.inner.path(ino.0);
 		let inner = self.inner.clone();
 		self.spawn(async move {
 			let file = match handle {
@@ -641,9 +651,32 @@ impl Filesystem for SpacedriveFs {
 				OpenHandle::Write(path) => inner.fs.open(&path).await.map(Arc::new),
 			};
 			match async { file?.read(offset, size).await }.await {
-				Ok(bytes) => reply.data(&bytes),
+				Ok(bytes) => {
+					debug!(
+						op = "read",
+						ino = ino.0,
+						fh = fh.0,
+						path = ?path,
+						offset,
+						size,
+						len = bytes.len(),
+						result = "ok",
+						"fuse request"
+					);
+					reply.data(&bytes)
+				}
 				Err(err) => {
-					debug!(%err, "fuse read failed");
+					debug!(
+						op = "read",
+						ino = ino.0,
+						fh = fh.0,
+						path = ?path,
+						offset,
+						size,
+						result = "error",
+						%err,
+						"fuse request"
+					);
 					reply.error(errno(&err));
 				}
 			}
@@ -715,7 +748,7 @@ impl Filesystem for SpacedriveFs {
 	) {
 		let path = match self.inner.child(parent.0, name) {
 			Ok(path) => path,
-			Err(err) => return reply.error(err),
+			Err(err) => return reply.error(refused("create", &(parent.0, name), err)),
 		};
 		let inner = self.inner.clone();
 		self.spawn(async move {
@@ -754,7 +787,7 @@ impl Filesystem for SpacedriveFs {
 		reply: ReplyWrite,
 	) {
 		let Some(OpenHandle::Write(path)) = self.inner.handle(fh.0) else {
-			return reply.error(Errno::EBADF);
+			return reply.error(refused("write", &fh.0, Errno::EBADF));
 		};
 		let inner = self.inner.clone();
 		let data = data.to_vec();
@@ -786,10 +819,10 @@ impl Filesystem for SpacedriveFs {
 		reply: ReplyAttr,
 	) {
 		let Some(path) = self.inner.path(ino.0) else {
-			return reply.error(Errno::ENOENT);
+			return reply.error(refused("setattr", &ino.0, Errno::ENOENT));
 		};
 		if size.is_some() && !self.inner.writable {
-			return reply.error(Errno::EROFS);
+			return reply.error(refused("setattr", &ino.0, Errno::EROFS));
 		}
 		let inner = self.inner.clone();
 		// The size and the permission bits are the node's to change. Owners
@@ -825,7 +858,7 @@ impl Filesystem for SpacedriveFs {
 	) {
 		let path = match self.inner.child(parent.0, name) {
 			Ok(path) => path,
-			Err(err) => return reply.error(err),
+			Err(err) => return reply.error(refused("mkdir", &(parent.0, name), err)),
 		};
 		let inner = self.inner.clone();
 		self.spawn(async move {
@@ -862,14 +895,24 @@ impl Filesystem for SpacedriveFs {
 		// Exchanging two names has no node call to land on.
 		let noreplace = flags == RenameFlags::RENAME_NOREPLACE;
 		if !flags.is_empty() && !noreplace {
-			return reply.error(Errno::EINVAL);
+			return reply.error(refused(
+				"rename",
+				&(parent.0, name, newparent.0, newname),
+				Errno::EINVAL,
+			));
 		}
 		let (from, to) = match (
 			self.inner.child(parent.0, name),
 			self.inner.child(newparent.0, newname),
 		) {
 			(Ok(from), Ok(to)) => (from, to),
-			(Err(err), _) | (_, Err(err)) => return reply.error(err),
+			(Err(err), _) | (_, Err(err)) => {
+				return reply.error(refused(
+					"rename",
+					&(parent.0, name, newparent.0, newname),
+					err,
+				))
+			}
 		};
 		let inner = self.inner.clone();
 		self.spawn(async move {
@@ -903,11 +946,11 @@ impl Filesystem for SpacedriveFs {
 		// nothing on the node to land on; mknod(2) answers EPERM for a type
 		// the filesystem cannot hold.
 		if mode & libc::S_IFMT != libc::S_IFREG {
-			return reply.error(Errno::EPERM);
+			return reply.error(refused("mknod", &(parent.0, name), Errno::EPERM));
 		}
 		let path = match self.inner.child(parent.0, name) {
 			Ok(path) => path,
-			Err(err) => return reply.error(err),
+			Err(err) => return reply.error(refused("mknod", &(parent.0, name), err)),
 		};
 		let inner = self.inner.clone();
 		self.spawn(async move {
@@ -933,17 +976,17 @@ impl Filesystem for SpacedriveFs {
 		reply: ReplyEmpty,
 	) {
 		let Some(OpenHandle::Write(path)) = self.inner.handle(fh.0) else {
-			return reply.error(Errno::EBADF);
+			return reply.error(refused("fallocate", &fh.0, Errno::EBADF));
 		};
 		// Staged bytes have no blocks to reserve, so plain allocation only
 		// has to make the size cover the range. Punching holes, zeroing and
 		// shifting ranges are refused, and callers fall back to writes.
 		let keep_size = mode == libc::FALLOC_FL_KEEP_SIZE;
 		if mode != 0 && !keep_size {
-			return reply.error(Errno::EOPNOTSUPP);
+			return reply.error(refused("fallocate", &fh.0, Errno::EOPNOTSUPP));
 		}
 		let Some(end) = offset.checked_add(length) else {
-			return reply.error(Errno::EFBIG);
+			return reply.error(refused("fallocate", &fh.0, Errno::EFBIG));
 		};
 		if keep_size {
 			return reply.ok();
@@ -979,7 +1022,7 @@ impl Filesystem for SpacedriveFs {
 		// Copies go through read and write, so every byte reaches the node
 		// through the same staging as any other write. ENOSYS tells the
 		// kernel to stop asking and copy that way itself.
-		reply.error(Errno::ENOSYS);
+		reply.error(refused("copy_file_range", &(), Errno::ENOSYS));
 	}
 
 	fn fsyncdir(
@@ -996,7 +1039,7 @@ impl Filesystem for SpacedriveFs {
 
 	fn opendir(&self, _req: &Request, ino: INodeNo, _flags: OpenFlags, reply: ReplyOpen) {
 		let Some(path) = self.inner.path(ino.0) else {
-			return reply.error(Errno::ENOENT);
+			return reply.error(refused("opendir", &ino.0, Errno::ENOENT));
 		};
 		let inner = self.inner.clone();
 		self.spawn(async move {
@@ -1031,7 +1074,7 @@ impl Filesystem for SpacedriveFs {
 			.ok()
 			.and_then(|dirs| dirs.get(&fh.0).cloned());
 		let Some(listed) = listed else {
-			return reply.error(Errno::EBADF);
+			return reply.error(refused("readdir", &fh.0, Errno::EBADF));
 		};
 		for (index, entry) in listed.iter().enumerate().skip(offset as usize) {
 			if reply.add(
@@ -1088,5 +1131,53 @@ mod tests {
 		inodes.forget(ROOT, 10);
 		assert!(inodes.get(ROOT).is_some(), "the root is never forgotten");
 		assert_eq!(inodes.number(Path::new("")), ROOT);
+	}
+
+	#[derive(Clone, Default)]
+	struct Capture(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+	impl std::io::Write for Capture {
+		fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+			self.0.lock().unwrap().extend_from_slice(buf);
+			Ok(buf.len())
+		}
+		fn flush(&mut self) -> std::io::Result<()> {
+			Ok(())
+		}
+	}
+
+	impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for Capture {
+		type Writer = Capture;
+		fn make_writer(&'a self) -> Capture {
+			self.clone()
+		}
+	}
+
+	#[test]
+	fn a_request_the_frontend_refuses_is_logged_with_its_target_and_errno() {
+		let capture = Capture::default();
+		let subscriber = tracing_subscriber::fmt()
+			.with_max_level(tracing::Level::DEBUG)
+			.with_ansi(false)
+			.with_writer(capture.clone())
+			.finish();
+		tracing::subscriber::with_default(subscriber, || {
+			assert_eq!(refused("read", &(7u64, 42u64), Errno::EBADF), Errno::EBADF);
+			assert_eq!(
+				refused("create", &(1u64, OsStr::new("new.txt")), Errno::EROFS),
+				Errno::EROFS
+			);
+		});
+		let out = String::from_utf8(capture.0.lock().unwrap().clone()).unwrap();
+		assert!(
+			out.contains("op=\"read\"") && out.contains("42") && out.contains("refused"),
+			"{out}"
+		);
+		assert!(
+			out.contains("op=\"create\"")
+				&& out.contains("new.txt")
+				&& out.contains(&format!("{:?}", Errno::EROFS)),
+			"{out}"
+		);
 	}
 }

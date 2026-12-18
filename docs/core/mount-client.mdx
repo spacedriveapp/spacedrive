@@ -240,6 +240,23 @@ the program wrote are not lost. The mount keeps them under the cache
 directory, outside the mount, for a day, logs where, and `sd mount` lists them
 when it exits.
 
+## Logs
+
+`sd mount` logs to standard error, filtered by `RUST_LOG` and defaulting to
+`warn`, so a normal run prints only warnings and errors. `-v` adds what the
+mount is doing (`info`), and `-vv` adds one `debug` line for every request the
+kernel makes of the mount: the operation, the path and the result. Reads show
+their offset and size. `--log-file <path>` writes the logs to a file only you
+can read, instead of the terminal.
+
+```bash
+sd mount http://127.0.0.1:7765 --token-file ~/.sd-token ~/site -vv --log-file mount.log
+RUST_LOG=sd_core::service::mounts=debug sd mount ...
+```
+
+The token is never logged at any level, and neither are file bytes. Other
+commands log as they did.
+
 ## Limits
 
 The node's per-grant limits apply to every request, block reads included: 10
