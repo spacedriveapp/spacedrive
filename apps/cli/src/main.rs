@@ -87,7 +87,7 @@ async fn start_daemon_and_confirm(
 	let logs_dir = data_dir.join("logs");
 	let stderr_log = logs_dir.join("daemon-stderr.log");
 	let where_to_look = format!(
-		"Its stderr is in {}, and its log is daemon.log.<date> in {}.",
+		"Its stderr is in {}, and its daemon logs are in {}.",
 		stderr_log.display(),
 		logs_dir.display()
 	);
