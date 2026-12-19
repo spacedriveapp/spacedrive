@@ -6134,6 +6134,24 @@ consumes: boolean };
  */
 export type PlannedChange = { path: SdPath; change: ChangeKind };
 
+export type PluginInfo = { 
+/**
+ * The plugin's name, which is also its Cargo feature name.
+ */
+name: string; 
+/**
+ * One sentence, written for an operator.
+ */
+description: string; 
+/**
+ * Other plugins this one needs, by name.
+ */
+requires: string[] };
+
+export type PluginsListInput = Record<string, never>;
+
+export type PluginsListOutput = { plugins: PluginInfo[] };
+
 export type PortLease = { port: number; holder: PortLeaseHolder; policy: PortPolicy; source: LeaseSource };
 
 export type PortLeaseHolder = { installationId: string; endpointId: string };
@@ -9627,6 +9645,7 @@ export type CoreQuery =
   |  { type: 'network.pair.vouching_session'; input: VouchingSessionInput; output: VouchingSessionOutput }
   |  { type: 'network.status'; input: NetworkStatusQueryInput; output: NetworkStatus }
   |  { type: 'network.sync_setup.discover'; input: DiscoverRemoteLibrariesInput; output: DiscoverRemoteLibrariesOutput }
+  |  { type: 'plugins.list'; input: PluginsListInput; output: PluginsListOutput }
   |  { type: 'processes.leases'; input: ProcessLeasesInput; output: ProcessLeasesOutput }
   |  { type: 'processes.list'; input: ProcessListInput; output: ProcessListOutput }
   |  { type: 'processes.logs'; input: ProcessLogsInput; output: ProcessLogsOutput }
@@ -9940,6 +9959,7 @@ export const WIRE_METHODS = {
     'network.pair.vouching_session': 'query:network.pair.vouching_session',
     'network.status': 'query:network.status',
     'network.sync_setup.discover': 'query:network.sync_setup.discover',
+    'plugins.list': 'query:plugins.list',
     'processes.leases': 'query:processes.leases',
     'processes.list': 'query:processes.list',
     'processes.logs': 'query:processes.logs',
