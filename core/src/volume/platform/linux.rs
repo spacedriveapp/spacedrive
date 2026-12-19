@@ -14,6 +14,10 @@ use tokio::task;
 use tracing::debug;
 use uuid::Uuid;
 
+// `-P` keeps each filesystem on one line; GNU `--block-size=1` makes capacity
+// columns exact bytes instead of locale-formatted human-readable sizes.
+const DF_ARGS: [&str; 3] = ["-P", "-T", "--block-size=1"];
+
 /// Mount information from /proc/mounts or df output
 #[derive(Debug, Clone)]
 pub struct MountInfo {
@@ -35,7 +39,7 @@ pub async fn detect_volumes(
 
 		// Use df to get mounted filesystems
 		let output = Command::new("df")
-			.args(["-h", "-T"]) // -T shows filesystem type
+			.args(DF_ARGS)
 			.output()
 			.map_err(|e| VolumeError::platform(format!("Failed to run df: {}", e)))?;
 
@@ -88,8 +92,12 @@ fn parse_df_line(
 
 	let mount_path = PathBuf::from(mount_point);
 
-	let total_bytes = utils::parse_size_string(size_str)?;
-	let available_bytes = utils::parse_size_string(available_str)?;
+	let total_bytes = size_str
+		.parse::<u64>()
+		.map_err(|_| VolumeError::InvalidData(format!("Invalid df byte count: {size_str}")))?;
+	let available_bytes = available_str
+		.parse::<u64>()
+		.map_err(|_| VolumeError::InvalidData(format!("Invalid df byte count: {available_str}")))?;
 
 	let name = if mount_point == "/" {
 		"Root".to_string()
@@ -439,6 +447,26 @@ pub fn create_volume_from_mount(mount: MountInfo, device_id: Uuid) -> VolumeResu
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn df_uses_posix_byte_blocks() {
+		assert_eq!(DF_ARGS, ["-P", "-T", "--block-size=1"]);
+	}
+
+	#[test]
+	fn parses_df_byte_counts_without_human_size_suffixes() {
+		let config = VolumeDetectionConfig::default();
+		let volume = parse_df_line(
+			"/dev/sda1 ext4 42190716928 26727747584 13298741248 67% /",
+			Uuid::nil(),
+			&config,
+		)
+		.unwrap()
+		.unwrap();
+
+		assert_eq!(volume.total_capacity, 42_190_716_928);
+		assert_eq!(volume.available_space, 13_298_741_248);
+	}
 
 	#[test]
 	fn udisks2_mounts_under_run_media_are_external() {
