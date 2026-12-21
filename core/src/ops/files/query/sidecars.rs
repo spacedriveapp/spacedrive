@@ -146,7 +146,14 @@ impl LibraryQuery for FileSidecarsQuery {
 		}
 
 		let mut sidecars = Vec::new();
-		let made = context.thumbs.made_for(path).await;
+		// The thumbnail service keys a tile by the record the volume map holds,
+		// and the map spells a path as its volume does: on macOS a file reached
+		// as `/Users/me/a.png` is held as `/System/Volumes/Data/Users/me/a.png`.
+		// Asked in the caller's spelling it finds no record, so a thumbnail that
+		// exists would be reported as absent. The file itself is still read as
+		// the caller named it.
+		let indexed = context.volume_manager.index_spelling(path).await;
+		let made = context.thumbs.made_for(&indexed).await;
 		if let Some(tile) = made.tile {
 			sidecars.push(FileSidecar {
 				kind: "thumb".into(),
