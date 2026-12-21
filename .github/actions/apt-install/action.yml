@@ -85,7 +85,7 @@ runs:
           n="$(find "$DIR" -maxdepth 1 -name '*.deb' | wc -l)"
           bytes="$(find "$DIR" -maxdepth 1 -name '*.deb' -printf '%s\n' | awk '{s+=$1} END {print s+0}')"
           echo "Restored $n .deb files, $bytes bytes, now present in /var/cache/apt/archives:"
-          ls -l /var/cache/apt/archives/*.deb | head -n 5
+          ls -l /var/cache/apt/archives/*.deb | sed -n '1,5p'
           echo "... ($(find /var/cache/apt/archives -maxdepth 1 -name '*.deb' | wc -l) total)"
           echo "restored_count=$n" >> "$GITHUB_ENV"
           echo "restored_bytes=$bytes" >> "$GITHUB_ENV"
@@ -130,7 +130,7 @@ runs:
         n="$(find "$DIR" -maxdepth 1 -name '*.deb' | wc -l)"
         bytes="$(find "$DIR" -maxdepth 1 -name '*.deb' -printf '%s\n' | awk '{s+=$1} END {print s+0}')"
         echo "== .deb archives available to cache: $n files, $bytes bytes =="
-        ls -l "$DIR" | head -n 8
+        ls -l "$DIR" | sed -n '1,8p'
         echo "deb_count=$n" >> "$GITHUB_ENV"
         echo "deb_bytes=$bytes" >> "$GITHUB_ENV"
 
