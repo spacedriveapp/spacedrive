@@ -22,7 +22,7 @@ use std::{
 	path::{Path, PathBuf},
 	sync::{
 		atomic::{AtomicBool, Ordering},
-		Arc,
+		Arc, Mutex,
 	},
 	time::SystemTime,
 };
@@ -1142,12 +1142,26 @@ pub fn target_path(tool: Tool, arguments: &Value) -> Result<String, String> {
 	}
 }
 
-async fn blocking(
-	work: impl FnOnce() -> Result<Output, String> + Send + 'static,
-) -> Result<Output, String> {
+/// The fixed message a tool answers with when its blocking worker fails:
+/// the worker panicked, or the runtime dropped it before it returned. It
+/// names nothing, so it cannot leak a path, and the panic payload goes
+/// away with the join error.
+const WORKER_FAILED: &str = "the call failed";
+
+/// Run a tool's filesystem work on the blocking pool.
+///
+/// The worker's failure is the tool's failure, not a crash. Tokio catches a
+/// panic inside the worker in the join handle; this discards the join
+/// error, payload included, and answers [`WORKER_FAILED`], which `call`
+/// scrubs like every other tool error. Nothing the worker collected before
+/// failing is returned, because the output only exists if the closure came
+/// back with `Ok`.
+pub(super) async fn blocking<T: Send + 'static>(
+	work: impl FnOnce() -> Result<T, String> + Send + 'static,
+) -> Result<T, String> {
 	tokio::task::spawn_blocking(work)
 		.await
-		.map_err(|_| "the call failed".to_string())?
+		.map_err(|_| WORKER_FAILED.to_string())?
 }
 
 pub(super) fn io_message(error: &std::io::Error) -> String {
@@ -1497,12 +1511,31 @@ fn yes() -> bool {
 	true
 }
 
+/// A test-only switch that makes the glob worker panic mid-call, so the
+/// sanitized worker-failure path of [`blocking`] can be exercised end to
+/// end. The payload deliberately spells the grant root, to assert that it
+/// never reaches the caller.
+#[cfg(test)]
+static PANIC_GLOB_WORKER: AtomicBool = AtomicBool::new(false);
+
+/// Serializes the tests that run [`glob`], so the injected failure above
+/// cannot fire under a test that expects the walk to succeed.
+#[cfg(test)]
+static GLOB_TEST_LOCK: Mutex<()> = Mutex::new(());
+
 fn glob(
 	scope: &GrantScope,
 	left_out: &LeftOut,
 	args: GlobArgs,
 	cancel: &AtomicBool,
 ) -> Result<Output, String> {
+	#[cfg(test)]
+	if PANIC_GLOB_WORKER.load(Ordering::Relaxed) {
+		panic!(
+			"injected worker failure for tests; the grant root is {}",
+			scope.root.display()
+		);
+	}
 	if args.pattern.is_empty() || args.pattern.len() > PATTERN_MAX_BYTES {
 		return Err(format!(
 			"the pattern must be between 1 and {PATTERN_MAX_BYTES} bytes"
@@ -1741,22 +1774,18 @@ async fn search(
 	// dropped, as is one the grant's hidden-space rule leaves out.
 	let root = scope.root.clone();
 	let left_out = left_out(context, scope).await;
-	let placed: Vec<Option<PathBuf>> = {
-		let paths: Vec<PathBuf> = hits.iter().map(|(path, _)| path.clone()).collect();
-		tokio::task::spawn_blocking(move || {
-			paths
-				.iter()
-				.map(|path| {
-					std::fs::symlink_metadata(path).ok()?;
-					let resolved = crate::ops::grants::scope::resolve(&root, path).ok()?;
-					(!left_out.excludes(&root.join(&resolved.relative)))
-						.then_some(resolved.relative)
-				})
-				.collect()
-		})
-		.await
-		.map_err(|_| "search failed".to_string())?
-	};
+	let paths: Vec<PathBuf> = hits.iter().map(|(path, _)| path.clone()).collect();
+	let placed: Vec<Option<PathBuf>> = blocking(move || {
+		Ok(paths
+			.iter()
+			.map(|path| {
+				std::fs::symlink_metadata(path).ok()?;
+				let resolved = crate::ops::grants::scope::resolve(&root, path).ok()?;
+				(!left_out.excludes(&root.join(&resolved.relative))).then_some(resolved.relative)
+			})
+			.collect::<Vec<_>>())
+	})
+	.await?;
 	let results: Vec<Value> = hits
 		.into_iter()
 		.zip(placed)
@@ -1788,7 +1817,7 @@ async fn stat_with_precondition(
 ) -> Result<Output, String> {
 	let (root, path) = (scope.root.clone(), scope.path.clone());
 	let hash_cancel = cancel.clone();
-	let (Output { mut structured, .. }, contained) = tokio::task::spawn_blocking(move || {
+	let (Output { mut structured, .. }, contained) = blocking(move || {
 		let stat = stat(&scope)?;
 		let contained = match stat.structured["type"].as_str() {
 			Some("file") => Some(file_hash(&scope, &hash_cancel)?),
@@ -1797,8 +1826,7 @@ async fn stat_with_precondition(
 		};
 		Ok::<_, String>((stat, contained))
 	})
-	.await
-	.map_err(|_| "the call failed".to_string())??;
+	.await?;
 	let Some(content_hash) = contained else {
 		// Only a link swapped in since the grant check, or a special file,
 		// lands here; agent_write's state is cheap for both and gives the
@@ -2169,10 +2197,9 @@ async fn search_semantic(
 #[cfg(feature = "video-shots")]
 async fn list_shots(context: &Arc<CoreContext>, scope: &GrantScope) -> Result<Output, String> {
 	let (root, relative) = (scope.root.clone(), scope.relative.clone());
-	let meta = tokio::task::spawn_blocking(move || contain::stat_beneath(&root, &relative))
-		.await
-		.map_err(|_| "the call failed".to_string())?
-		.map_err(|e| io_message(&e))?;
+	let meta =
+		blocking(move || contain::stat_beneath(&root, &relative).map_err(|e| io_message(&e)))
+			.await?;
 	if meta.kind != Kind::File {
 		return Err("list_shots takes a video file, not a directory".to_string());
 	}
@@ -2281,9 +2308,9 @@ pub(super) async fn place(
 	let root = scope.root.clone();
 	let base = scope.path.clone();
 	let left_out = left_out(context, scope).await;
-	tokio::task::spawn_blocking(move || {
+	blocking(move || {
 		let file_scope = std::fs::metadata(&base).is_ok_and(|meta| meta.is_file());
-		names
+		Ok(names
 			.iter()
 			.map(|name| {
 				let path = if file_scope {
@@ -2298,10 +2325,9 @@ pub(super) async fn place(
 				}
 				Some(resolved.relative)
 			})
-			.collect()
+			.collect::<Vec<_>>())
 	})
 	.await
-	.map_err(|_| "the search failed".to_string())
 }
 
 /// What the grant's searches and listings leave out below its requested
@@ -2469,5 +2495,147 @@ cd
 			scrub("cannot read /srv/grant/a.txt", Path::new("/srv/grant")),
 			"cannot read a.txt"
 		);
+	}
+
+	fn glob_args(pattern: &str, respect_gitignore: bool) -> GlobArgs {
+		GlobArgs {
+			pattern: pattern.to_string(),
+			include_hidden: true,
+			respect_gitignore,
+			limit: None,
+			cursor: None,
+		}
+	}
+
+	fn glob_scope(root: PathBuf, relative: &str) -> GrantScope {
+		GrantScope {
+			grant_id: uuid::Uuid::new_v4(),
+			actor_id: uuid::Uuid::new_v4(),
+			library_id: uuid::Uuid::new_v4(),
+			space_id: uuid::Uuid::new_v4(),
+			authority_epoch: 0,
+			cap: GrantCap::Read,
+			path: if relative.is_empty() {
+				root.clone()
+			} else {
+				root.join(relative)
+			},
+			relative: PathBuf::from(relative),
+			root,
+			expires_at: Utc::now(),
+		}
+	}
+
+	fn glob_paths(out: Output) -> Vec<String> {
+		out.structured["matches"]
+			.as_array()
+			.unwrap()
+			.iter()
+			.map(|entry| entry["path"].as_str().unwrap().to_string())
+			.collect()
+	}
+
+	/// A worker that dies mid-call answers the fixed sanitized error: the
+	/// join error and its panic payload are discarded, and since the output
+	/// only exists if the worker returned `Ok`, nothing collected before the
+	/// failure comes back either.
+	#[tokio::test]
+	async fn a_panicking_glob_worker_answers_the_sanitized_error() {
+		let _serialized = GLOB_TEST_LOCK.lock().unwrap();
+		let dir = tempfile::tempdir().unwrap();
+		let root = std::fs::canonicalize(dir.path()).unwrap();
+		std::fs::write(root.join("a.md"), "hello").unwrap();
+		std::fs::write(root.join("b.md"), "world").unwrap();
+		let scope = glob_scope(root.clone(), "");
+		PANIC_GLOB_WORKER.store(true, Ordering::Relaxed);
+		let result = blocking(move || {
+			glob(
+				&scope,
+				&LeftOut::default(),
+				glob_args("**/*.md", true),
+				&AtomicBool::new(false),
+			)
+		})
+		.await;
+		PANIC_GLOB_WORKER.store(false, Ordering::Relaxed);
+		let message = result.err().expect("a failed worker answers an error");
+		assert_eq!(message, WORKER_FAILED);
+		assert!(!message.contains("panicked"), "{message}");
+		assert!(!message.contains(root.to_str().unwrap()), "{message}");
+	}
+
+	#[test]
+	fn glob_matches_answer_in_grant_relative_paths() {
+		let _serialized = GLOB_TEST_LOCK.lock().unwrap();
+		let dir = tempfile::tempdir().unwrap();
+		let root = std::fs::canonicalize(dir.path()).unwrap();
+		std::fs::create_dir_all(root.join("docs")).unwrap();
+		std::fs::write(root.join("a.md"), "x").unwrap();
+		std::fs::write(root.join("b.txt"), "x").unwrap();
+		std::fs::write(root.join("docs").join("readme.md"), "x").unwrap();
+		let scope = glob_scope(root, "");
+		let out = glob(
+			&scope,
+			&LeftOut::default(),
+			glob_args("**/*.md", true),
+			&AtomicBool::new(false),
+		)
+		.unwrap();
+		assert_eq!(glob_paths(out), vec!["a.md", "docs/readme.md"]);
+	}
+
+	#[test]
+	fn glob_respects_gitignore_only_when_asked() {
+		let _serialized = GLOB_TEST_LOCK.lock().unwrap();
+		let dir = tempfile::tempdir().unwrap();
+		let root = std::fs::canonicalize(dir.path()).unwrap();
+		std::fs::write(root.join(".gitignore"), "*.log\n").unwrap();
+		std::fs::write(root.join("a.log"), "x").unwrap();
+		std::fs::write(root.join("keep.md"), "x").unwrap();
+		let scope = glob_scope(root, "");
+		let out = glob(
+			&scope,
+			&LeftOut::default(),
+			glob_args("*.log", true),
+			&AtomicBool::new(false),
+		)
+		.unwrap();
+		assert!(glob_paths(out).is_empty());
+		let out = glob(
+			&scope,
+			&LeftOut::default(),
+			glob_args("*.log", false),
+			&AtomicBool::new(false),
+		)
+		.unwrap();
+		assert_eq!(glob_paths(out), vec!["a.log"]);
+	}
+
+	#[test]
+	fn glob_stays_beneath_the_grant_root() {
+		let _serialized = GLOB_TEST_LOCK.lock().unwrap();
+		let dir = tempfile::tempdir().unwrap();
+		let root = std::fs::canonicalize(dir.path()).unwrap();
+		std::fs::write(root.join("secret.txt"), "x").unwrap();
+		std::fs::create_dir_all(root.join("sub")).unwrap();
+		std::fs::write(root.join("sub").join("inner.md"), "x").unwrap();
+		let scope = glob_scope(root, "sub");
+		let out = glob(
+			&scope,
+			&LeftOut::default(),
+			glob_args("**/*", true),
+			&AtomicBool::new(false),
+		)
+		.unwrap();
+		let paths = glob_paths(out);
+		assert!(
+			paths.iter().all(|path| path.starts_with("sub/")),
+			"{paths:?}"
+		);
+		assert!(
+			!paths.iter().any(|path| path.contains("secret")),
+			"{paths:?}"
+		);
+		assert_eq!(paths, vec!["sub/inner.md"]);
 	}
 }

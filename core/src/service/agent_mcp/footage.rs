@@ -18,7 +18,7 @@ use serde_json::{json, Value};
 use super::{
 	limits::PATTERN_MAX_BYTES,
 	paths,
-	tools::{content_error, io_message, place, session, text_index_path, Output},
+	tools::{blocking, content_error, io_message, place, session, text_index_path, Output},
 };
 use crate::{
 	context::CoreContext,
@@ -334,12 +334,11 @@ pub async fn export_timeline(
 /// to be read.
 async fn video_file(root: &Path, relative: &Path) -> Result<(), String> {
 	let (owned_root, owned_relative) = (root.to_path_buf(), relative.to_path_buf());
-	let meta = tokio::task::spawn_blocking(move || {
+	let meta = blocking(move || {
 		crate::common::contain::stat_beneath(&owned_root, &owned_relative)
+			.map_err(|e| io_message(&e))
 	})
-	.await
-	.map_err(|_| "the call failed".to_string())?
-	.map_err(|e| io_message(&e))?;
+	.await?;
 	if meta.kind != crate::common::contain::Kind::File {
 		return Err("this takes a video file, not a directory".to_string());
 	}
