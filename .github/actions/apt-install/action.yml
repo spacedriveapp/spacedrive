@@ -1,0 +1,172 @@
+name: Install system dependencies (apt, cached downloads)
+description: >
+  Runs scripts/setup.sh on a Linux runner with GitHub's actions/cache holding the
+  downloaded .deb archives, so a slow Ubuntu mirror cannot stall every run.
+  apt-get update still runs and apt still verifies every package against the
+  signed indexes; a stale or mismatched cached archive is simply refetched.
+  A warm cache reduces exposure to slow mirrors. It cannot guarantee that a cold
+  install will not time out.
+inputs:
+  setup-arg:
+    description: Extra arguments for scripts/setup.sh (also part of the cache key)
+    required: false
+    default: ''
+  remove-libunwind:
+    description: Remove the runner's preinstalled libunwind first (it blocks libgstreamer1.0-dev)
+    required: false
+    default: 'true'
+runs:
+  using: composite
+  steps:
+    - name: Configure apt retries and archive retention
+      shell: bash
+      run: |
+        set -eu
+        # CI-only apt conf snippet. Retries are bounded. Keep-Downloaded-Packages
+        # stops apt from auto-cleaning /var/cache/apt/archives (docker-clean style
+        # configs set it to false), so the .deb files survive for the cache save.
+        # Nothing here touches signature or hash verification.
+        sudo tee /etc/apt/apt.conf.d/99ci-apt-cache >/dev/null <<'CONF'
+        Acquire::Retries "3";
+        APT::Keep-Downloaded-Packages "true";
+        Binary::apt::APT::Keep-Downloaded-Packages "true";
+        CONF
+        echo "Effective apt retention/retry config:"
+        apt-config dump | grep -E 'Keep-Downloaded-Packages|Acquire::Retries' || true
+        echo "Cleanup hooks present in apt.conf.d:"
+        grep -lE 'docker-clean|Post-Invoke|APT::Clean-Installed' /etc/apt/apt.conf.d/* 2>/dev/null || echo "(none)"
+
+    - name: Compute apt cache key
+      id: key
+      shell: bash
+      env:
+        SETUP_SH_HASH: ${{ hashFiles('scripts/setup.sh') }}
+        ACTION_HASH: ${{ hashFiles('.github/actions/apt-install/action.yml') }}
+        SETUP_ARG: ${{ inputs.setup-arg }}
+      run: |
+        set -eu
+        # Image identity: the runner image sets ImageOS and ImageVersion. Fall back
+        # to the distro release so an unset variable can never widen the key.
+        . /etc/os-release
+        image="${ImageOS:-${ID}${VERSION_ID}}-${ImageVersion:-unversioned}"
+        arg_hash="$(printf '%s' "$SETUP_ARG" | sha256sum | cut -c1-16)"
+        key="apt-debs-${RUNNER_OS}-${RUNNER_ARCH}-${image}-${SETUP_SH_HASH:0:16}-${arg_hash}-${ACTION_HASH:0:8}"
+        echo "key=$key" >> "$GITHUB_OUTPUT"
+        echo "dir=${RUNNER_TEMP}/apt-debs" >> "$GITHUB_OUTPUT"
+        echo "apt cache key: $key"
+
+    # The cached directory is owned by the runner user, because actions/cache
+    # extracts as that user and cannot write to the root-owned apt archive dir.
+    # No restore-keys: any fallback would restore archives for a different image,
+    # architecture or package list.
+    - name: Restore apt .deb archives
+      id: restore
+      uses: actions/cache/restore@v4
+      with:
+        key: ${{ steps.key.outputs.key }}
+        path: ${{ steps.key.outputs.dir }}
+
+    - name: Stage restored archives for apt
+      shell: bash
+      env:
+        HIT: ${{ steps.restore.outputs.cache-hit }}
+        DIR: ${{ steps.key.outputs.dir }}
+        KEY: ${{ steps.key.outputs.key }}
+      run: |
+        set -eu
+        mkdir -p "$DIR"
+        pre_existing="$(find /var/cache/apt/archives -maxdepth 1 -name '*.deb' | wc -l)"
+        echo "apt .deb cache: $([ "$HIT" = true ] && echo HIT || echo MISS) (key $KEY)"
+        echo ".deb files already in /var/cache/apt/archives before restore: $pre_existing"
+        if [ "$HIT" = true ]; then
+          sudo cp -n "$DIR"/*.deb /var/cache/apt/archives/
+          n="$(find "$DIR" -maxdepth 1 -name '*.deb' | wc -l)"
+          bytes="$(find "$DIR" -maxdepth 1 -name '*.deb' -printf '%s\n' | awk '{s+=$1} END {print s+0}')"
+          echo "Restored $n .deb files, $bytes bytes, now present in /var/cache/apt/archives:"
+          ls -l /var/cache/apt/archives/*.deb | head -n 5
+          echo "... ($(find /var/cache/apt/archives -maxdepth 1 -name '*.deb' | wc -l) total)"
+          echo "restored_count=$n" >> "$GITHUB_ENV"
+          echo "restored_bytes=$bytes" >> "$GITHUB_ENV"
+        fi
+
+    - name: Remove incompatible preinstalled libunwind
+      if: ${{ inputs.remove-libunwind == 'true' }}
+      shell: bash
+      run: sudo apt-get remove libunwind-* || true
+
+    # setup.sh runs `apt-get -y update` and then `apt-get -y install`. The index
+    # update and apt's signature and SHA256 checks are unchanged; apt compares
+    # each archive in /var/cache/apt/archives with the freshly fetched signed
+    # index and downloads again if it does not match.
+    - name: Run setup.sh
+      shell: bash
+      env:
+        SETUP_ARG: ${{ inputs.setup-arg }}
+      run: |
+        # SETUP_ARG is deliberately unquoted so it splits into arguments.
+        # shellcheck disable=SC2086
+        ./scripts/setup.sh $SETUP_ARG 2>&1 | tee "$RUNNER_TEMP/apt-install.log"
+
+    - name: Report apt activity and collect archives for the cache
+      shell: bash
+      env:
+        HIT: ${{ steps.restore.outputs.cache-hit }}
+        DIR: ${{ steps.key.outputs.dir }}
+      run: |
+        set -eu
+        log="$RUNNER_TEMP/apt-install.log"
+        echo "== apt-get update ran: index fetch lines =="
+        grep -cE '^(Hit|Get|Ign):[0-9]+ .*(InRelease|Release)' "$log" || true
+        echo "== apt 'Fetched' lines (update first, install second) =="
+        grep -E '^Fetched ' "$log" || echo "(no Fetched line: nothing was downloaded)"
+
+        # Collect every .deb apt kept (never lock or partial/) into the runner-owned dir.
+        mkdir -p "$DIR"
+        sudo find /var/cache/apt/archives -maxdepth 1 -type f -name '*.deb' -exec cp -n {} "$DIR"/ \;
+        sudo chown -R "$(id -u):$(id -g)" "$DIR"
+        chmod -R u+rwX,go+rX "$DIR"
+        n="$(find "$DIR" -maxdepth 1 -name '*.deb' | wc -l)"
+        bytes="$(find "$DIR" -maxdepth 1 -name '*.deb' -printf '%s\n' | awk '{s+=$1} END {print s+0}')"
+        echo "== .deb archives available to cache: $n files, $bytes bytes =="
+        ls -l "$DIR" | head -n 8
+        echo "deb_count=$n" >> "$GITHUB_ENV"
+        echo "deb_bytes=$bytes" >> "$GITHUB_ENV"
+
+        if [ "$n" -eq 0 ]; then
+          echo "::warning::No .deb archives survived the install in /var/cache/apt/archives; nothing will be cached."
+        fi
+
+        if [ "$HIT" = true ]; then
+          # Of the restored archives, how many did apt use as-is (matching the signed
+          # index) and how many did it fetch again?
+          used=0; refetched=0
+          for deb in "$DIR"/*.deb; do
+            pkg="$(dpkg-deb -f "$deb" Package)"
+            ver="$(dpkg-deb -f "$deb" Version)"
+            arch="$(dpkg-deb -f "$deb" Architecture)"
+            if grep -qF -- " $pkg $arch $ver [" <(grep -E '^Get:' "$log"); then
+              refetched=$((refetched + 1))
+            elif [ "$(dpkg-query -W -f='${Version}' "$pkg" 2>/dev/null || true)" = "$ver" ]; then
+              used=$((used + 1))
+            fi
+          done
+          echo "== warm run: restored ${restored_count:-0} files / ${restored_bytes:-0} bytes; installed from restored archive without refetch: $used; refetched by apt (stale or mismatched): $refetched =="
+        else
+          echo "== cold run: archives above were downloaded by apt in this job =="
+        fi
+
+        {
+          echo "### apt .deb cache"
+          echo "- result: $([ "$HIT" = true ] && echo HIT || echo MISS)"
+          echo "- restored: ${restored_count:-0} files, ${restored_bytes:-0} bytes"
+          echo "- archives available to save: $n files, $bytes bytes"
+          echo "- apt Fetched lines:"
+          grep -E '^Fetched ' "$log" | sed 's/^/  - /' || true
+        } >> "$GITHUB_STEP_SUMMARY"
+
+    - name: Save apt .deb archives
+      if: ${{ steps.restore.outputs.cache-hit != 'true' && env.deb_count != '0' }}
+      uses: actions/cache/save@v4
+      with:
+        key: ${{ steps.key.outputs.key }}
+        path: ${{ steps.key.outputs.dir }}
