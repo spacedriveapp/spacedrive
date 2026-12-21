@@ -216,6 +216,57 @@ async fn listed_and_inspected_photos_carry_content_identity_and_thumbnails() -> 
 	harness.shutdown().await
 }
 
+/// A request aimed at a paired device reaches it with the path spelled
+/// `"local"`, which that device reads as itself. It answers what the
+/// device's own slug, or its uuid, answers. Another device's slug (what the
+/// caller's own `SdPath::local` is on the peer) is an explicit error, not
+/// `null`, and is not served from this disk even though the file is here.
+#[tokio::test(flavor = "multi_thread")]
+async fn sidecars_answer_to_every_spelling_of_this_device_and_refuse_another() -> anyhow::Result<()>
+{
+	let harness = IndexingHarnessBuilder::new("file_sidecars_spellings")
+		.disable_watcher()
+		.build()
+		.await?;
+	let (folder, _store) = identified_photos(&harness, "photos", &[("a.png", 10)]).await?;
+	let file = folder.join("a.png");
+
+	let ask = |device: String| {
+		let harness = &harness;
+		let file = file.clone();
+		async move {
+			FileSidecarsQuery::from_input(FileSidecarsInput {
+				path: SdPath::physical(device, file),
+			})?
+			.execute(harness.core.context.clone(), session(harness))
+			.await
+			.map_err(anyhow::Error::from)
+		}
+	};
+
+	let slug = sd_core::device::get_current_device_slug();
+	let by_slug = ask(slug.clone())
+		.await?
+		.expect("the file is on this device");
+	assert!(by_slug.content_uuid.is_some(), "the photo was identified");
+	let placeholder = ask("local".to_string()).await?;
+	let by_uuid = ask(sd_core::device::get_current_device_id().to_string()).await?;
+	for (spelling, answer) in [("local", placeholder), ("uuid", by_uuid)] {
+		let answer = answer.unwrap_or_else(|| panic!("{spelling} answered null"));
+		assert_eq!(answer.content_uuid, by_slug.content_uuid, "{spelling}");
+		assert_eq!(answer.sidecars, by_slug.sidecars, "{spelling}");
+	}
+
+	let other = format!("not-{slug}");
+	let refused = ask(other.clone()).await;
+	let message = refused
+		.expect_err("another device is an error, not null")
+		.to_string();
+	assert!(message.contains(&other), "{message}");
+
+	harness.shutdown().await
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn search_hits_carry_content_identity() -> anyhow::Result<()> {
 	let harness = IndexingHarnessBuilder::new("file_content_search")

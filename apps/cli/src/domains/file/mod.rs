@@ -88,14 +88,10 @@ pub async fn run(ctx: &Context, cmd: FileCmd) -> Result<()> {
 			});
 		}
 		FileCmd::Sidecars(args) => {
-			use sd_core::ops::files::query::{FileSidecarsInput, FileSidecarsOutput};
+			use sd_core::ops::files::query::FileSidecarsOutput;
 			let path = requested_path(ctx, &args.path)?;
-			let out: Option<FileSidecarsOutput> = execute_query!(
-				ctx,
-				FileSidecarsInput {
-					path: SdPath::local(path.clone()),
-				}
-			);
+			let out: Option<FileSidecarsOutput> =
+				execute_query!(ctx, sidecars_input(ctx.core.device(), &path));
 			let Some(out) = out else {
 				anyhow::bail!("{} is not on this device", path.display());
 			};
@@ -1039,7 +1035,7 @@ async fn get_file_info(
 	Ok(result)
 }
 
-/// The `SdPath` a directory listing is asked for.
+/// The `SdPath` a directory listing, or the sidecars of one file, is asked for.
 ///
 /// `SdPath::local` stamps the slug of the device running this code. A
 /// request aimed at a paired device (`--device`) is executed on that
@@ -1047,10 +1043,20 @@ async fn get_file_info(
 /// replica for it and (before it errored) listed nothing. The path is on
 /// the target, so it is spelled with the `"local"` placeholder, which
 /// every device resolves to itself. Without `--device` nothing changes.
-fn listing_sd_path(device: Option<&str>, path: &std::path::Path) -> SdPath {
+fn target_sd_path(device: Option<&str>, path: &std::path::Path) -> SdPath {
 	match device {
 		Some(_) => SdPath::physical("local".to_string(), path.to_path_buf()),
 		None => SdPath::local(path.to_path_buf()),
+	}
+}
+
+/// The sidecars query for one file, aimed at the device that holds it.
+fn sidecars_input(
+	device: Option<&str>,
+	path: &std::path::Path,
+) -> sd_core::ops::files::query::FileSidecarsInput {
+	sd_core::ops::files::query::FileSidecarsInput {
+		path: target_sd_path(device, path),
 	}
 }
 
@@ -1064,7 +1070,7 @@ async fn list_directory(
 ) -> Result<sd_core::ops::files::query::DirectoryListingOutput> {
 	use sd_core::ops::files::query::DirectoryListingQuery;
 
-	let sd_path = listing_sd_path(ctx.core.device(), path);
+	let sd_path = target_sd_path(ctx.core.device(), path);
 
 	// Create the query input
 	let input = sd_core::ops::files::query::DirectoryListingInput {
@@ -1100,13 +1106,30 @@ mod tests {
 		let path = std::path::Path::new("/data/photos");
 
 		assert_eq!(
-			listing_sd_path(Some("titan"), path),
+			target_sd_path(Some("titan"), path),
 			SdPath::physical("local".to_string(), "/data/photos")
 		);
 		assert_eq!(
-			listing_sd_path(None, path),
+			target_sd_path(None, path),
 			SdPath::local("/data/photos"),
 			"a local listing is unchanged"
+		);
+	}
+
+	/// Sidecars asked of a paired device name the file on that device, not
+	/// on the machine the CLI runs on; a local query is unchanged.
+	#[test]
+	fn device_targeted_sidecars_are_not_stamped_with_the_callers_device() {
+		let path = std::path::Path::new("/data/photos/a.png");
+
+		assert_eq!(
+			sidecars_input(Some("titan"), path).path,
+			SdPath::physical("local".to_string(), "/data/photos/a.png")
+		);
+		assert_eq!(
+			sidecars_input(None, path).path,
+			SdPath::local("/data/photos/a.png"),
+			"a local query is unchanged"
 		);
 	}
 
