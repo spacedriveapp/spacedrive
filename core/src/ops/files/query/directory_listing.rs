@@ -153,11 +153,21 @@ impl LibraryQuery for DirectoryListingQuery {
 	}
 
 	async fn execute(
-		self,
+		mut self,
 		context: Arc<CoreContext>,
 		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
 		tracing::debug!("DirectoryListingQuery path={:?}", self.input.path);
+
+		// A path that names this device by any of its spellings (the
+		// "local" placeholder, its slug, its uuid) is spelled with the
+		// canonical slug from here on, so the files it yields carry the
+		// slug every other local listing does.
+		if self.input.path.is_local() {
+			if let SdPath::Physical { device_slug, .. } = &mut self.input.path {
+				*device_slug = crate::device::get_current_device_slug();
+			}
+		}
 
 		let library_id = session
 			.current_library_id
@@ -198,25 +208,24 @@ impl DirectoryListingQuery {
 		// A path on another device is served from its replica, kept current
 		// by the peer-mount plane. Indexing happens on the owner, so there is
 		// no dispatch fall-through: what the replica holds is the answer.
+		//
+		// A replica that does not cover the path is an error, not an empty
+		// directory: an empty listing is what a directory with nothing in
+		// it looks like, and the two must not read alike. A request that
+		// names this device (by any spelling) never takes this branch.
 		if let SdPath::Physical { device_slug, path } = &self.input.path {
-			if *device_slug != crate::device::get_current_device_slug() {
+			if !self.input.path.is_local() {
 				if let Some(output) = self
 					.list_remote_replica(&context, library_id, device_slug, path)
 					.await
 				{
 					return Ok(output);
 				}
-				tracing::debug!(
-					"no replica covers {} on device '{device_slug}'",
+				return Err(QueryError::InvalidInput(format!(
+					"no replica of device '{device_slug}' covers {}; the device is unknown, \
+					 not paired, or does not share this path",
 					path.display()
-				);
-				return Ok(DirectoryListingOutput {
-					files: Vec::new(),
-					total_count: 0,
-					has_more: false,
-					overlay: Vec::new(),
-					awaiting_permission: false,
-				});
+				)));
 			}
 		}
 
@@ -526,8 +535,8 @@ impl DirectoryListingQuery {
 
 	/// Sort files according to the input options
 	/// Serve a listing from a paired device's replicated index. `None` when
-	/// no replica covers the path, which a caller reports as an empty
-	/// directory rather than an error: the owner may simply not share it.
+	/// no replica covers the path, which the caller reports as an error:
+	/// the owner may not share it, or the device may not be known here.
 	async fn list_remote_replica(
 		&self,
 		context: &Arc<CoreContext>,
@@ -899,6 +908,129 @@ mod tests {
 		})
 		.await
 		.expect("the folder lists once its open answers");
+	}
+
+	async fn run(fixture: &Fixture, path: SdPath) -> QueryResult<DirectoryListingOutput> {
+		DirectoryListingQuery::new(path)
+			.execute(fixture.core.context.clone(), fixture.session())
+			.await
+	}
+
+	fn names(listing: &DirectoryListingOutput) -> Vec<String> {
+		let mut names: Vec<String> = listing.files.iter().map(|file| file.name.clone()).collect();
+		names.sort();
+		names
+	}
+
+	/// A request aimed at a paired device reaches it with the path spelled
+	/// `"local"`, the placeholder each device reads as itself. It lists the
+	/// same items as the device's own slug does, and files come back
+	/// carrying the device's canonical slug rather than the placeholder.
+	#[tokio::test]
+	async fn a_listing_naming_this_device_by_placeholder_lists_its_directory() {
+		let fixture = Fixture::new().await;
+		let file = FileKind::File;
+		let entries = [
+			("a.txt", file, 1, T, Some("a"), None, None),
+			("b.txt", file, 2, T, Some("b"), None, None),
+		];
+		fixture.materialize(&fixture.source, &entries);
+
+		// A folder no index covers is walked on demand, and the walk
+		// answers shortly after the first look: poll until it has.
+		let listed = |path: SdPath| {
+			let fixture = &fixture;
+			async move {
+				tokio::time::timeout(std::time::Duration::from_secs(30), async {
+					loop {
+						let listing = run(fixture, path.clone()).await.expect("listed");
+						if listing.files.len() == 2 {
+							return listing;
+						}
+						tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+					}
+				})
+				.await
+				.expect("the directory listed its two files")
+			}
+		};
+		let by_slug = listed(SdPath::local(&fixture.source)).await;
+		let by_placeholder = listed(SdPath::physical(
+			"local".to_string(),
+			fixture.source.clone(),
+		))
+		.await;
+
+		assert_eq!(names(&by_slug), ["a", "b"]);
+		assert_eq!(names(&by_placeholder), names(&by_slug));
+		let slug = crate::device::get_current_device_slug();
+		for file in &by_placeholder.files {
+			assert!(
+				matches!(&file.sd_path, SdPath::Physical { device_slug, .. } if *device_slug == slug),
+				"{:?} is not spelled with the device's slug",
+				file.sd_path
+			);
+		}
+	}
+
+	/// A directory with nothing in it lists as empty, without an error,
+	/// however the request names the device it is on.
+	#[tokio::test]
+	async fn a_real_empty_directory_lists_empty_without_error() {
+		let fixture = Fixture::new().await;
+		let empty = fixture.source.join("empty");
+		std::fs::create_dir(&empty).expect("mkdir");
+
+		for path in [
+			SdPath::local(&empty),
+			SdPath::physical("local".to_string(), empty.clone()),
+		] {
+			let listing = run(&fixture, path)
+				.await
+				.expect("an empty directory is not an error");
+			assert!(listing.files.is_empty());
+			assert_eq!(listing.total_count, 0);
+		}
+	}
+
+	/// A device with no replica here, because it is not paired or does not
+	/// share the path, is an error that says so. It used to read as an
+	/// empty directory, which a real empty directory also does.
+	#[tokio::test]
+	async fn an_unknown_device_lists_as_an_error_not_an_empty_directory() {
+		let fixture = Fixture::new().await;
+		std::fs::write(fixture.source.join("a.txt"), "a").expect("write");
+
+		let listing = run(
+			&fixture,
+			SdPath::physical("no-such-device".to_string(), fixture.source.clone()),
+		)
+		.await;
+		let Err(QueryError::InvalidInput(message)) = listing else {
+			panic!("an unknown device must be an error, got {listing:?}");
+		};
+		assert!(message.contains("no-such-device"), "{message}");
+	}
+
+	/// The wrong-device request: a path stamped with another device's slug
+	/// (what a caller's own `SdPath::local` is on the peer) is not served
+	/// from this device's disk, and not answered with an empty listing. The
+	/// directory exists here, so a silent fall-back would list it.
+	#[tokio::test]
+	async fn a_path_stamped_with_another_devices_slug_is_not_served_from_this_disk() {
+		let fixture = Fixture::new().await;
+		std::fs::write(fixture.source.join("a.txt"), "a").expect("write");
+		let other = format!("not-{}", crate::device::get_current_device_slug());
+
+		let listing = run(
+			&fixture,
+			SdPath::physical(other.clone(), fixture.source.clone()),
+		)
+		.await;
+		assert!(
+			matches!(&listing, Err(QueryError::InvalidInput(m)) if m.contains(&other)),
+			"another device's path must be an explicit error, got {listing:?}"
+		);
 	}
 
 	fn row<'a>(listing: &'a DirectoryListingOutput, name: &str) -> Option<&'a ChangeKind> {
