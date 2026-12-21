@@ -9,8 +9,9 @@
 //!
 //! Content sidecars are keyed by the candidate content uuid, which comes from
 //! sampling the file, so a viewer asks for the one file it shows rather than
-//! a listing carrying it on every row. A file on another device answers
-//! `null`, since sidecars are made and kept where the bytes are.
+//! a listing carrying it on every row. A file on another device is an
+//! error, since sidecars are made and kept where the bytes are: ask that
+//! device. A path that is not a physical one answers `null`.
 //!
 //! ## Example
 //! ```json
@@ -122,8 +123,17 @@ impl LibraryQuery for FileSidecarsQuery {
 		let SdPath::Physical { device_slug, path } = &self.input.path else {
 			return Ok(None);
 		};
-		if *device_slug != crate::device::get_current_device_slug() {
-			return Ok(None);
+		// Every spelling of this device (the "local" placeholder a caller
+		// aiming at a paired device sends, its slug, its uuid) is this
+		// device. A different device is an error, not `null`: sidecars are
+		// kept where the bytes are, so this device cannot answer for it, and
+		// `null` would read as "the file has nothing derived".
+		if !self.input.path.is_local() {
+			return Err(QueryError::InvalidInput(format!(
+				"sidecars of {} are kept on device '{device_slug}', which is not this device; \
+				 ask that device (it is unknown, not paired, or was named by the caller's own slug)",
+				path.display()
+			)));
 		}
 		let metadata = tokio::fs::metadata(path).await.map_err(|error| {
 			QueryError::InvalidInput(format!("could not read the file: {error}"))
