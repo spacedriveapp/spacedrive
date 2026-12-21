@@ -26,14 +26,14 @@ runs:
         # stops apt from auto-cleaning /var/cache/apt/archives (docker-clean style
         # configs set it to false), so the .deb files survive for the cache save.
         # Nothing here touches signature or hash verification.
-        sudo tee /etc/apt/apt.conf.d/99zz-ci-apt-cache >/dev/null <<'CONF'
+        sudo tee /etc/apt/apt.conf.d/zzz-ci-apt-cache >/dev/null <<'CONF'
         Acquire::Retries "3";
         APT::Keep-Downloaded-Packages "true";
         Binary::apt::APT::Keep-Downloaded-Packages "true";
         CONF
         echo "Effective apt retention/retry config:"
         apt-config dump | grep -iE 'Keep-Downloaded-Packages|Acquire::Retries' || true
-        echo "Files that set retries or retention (mine sorts last, so it wins):"
+        echo "Files that set retries or retention (zzz- sorts after the runner image's zz-retries, so it wins):"
         grep -rlE 'Retries|Keep-Downloaded-Packages' /etc/apt/apt.conf.d/ || true
         echo "Cleanup hooks present in apt.conf.d:"
         grep -lE 'docker-clean|Post-Invoke|APT::Clean-Installed' /etc/apt/apt.conf.d/* 2>/dev/null || echo "(none)"
