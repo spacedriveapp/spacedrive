@@ -1039,6 +1039,21 @@ async fn get_file_info(
 	Ok(result)
 }
 
+/// The `SdPath` a directory listing is asked for.
+///
+/// `SdPath::local` stamps the slug of the device running this code. A
+/// request aimed at a paired device (`--device`) is executed on that
+/// device, which reads the caller's slug as a third device, finds no
+/// replica for it and (before it errored) listed nothing. The path is on
+/// the target, so it is spelled with the `"local"` placeholder, which
+/// every device resolves to itself. Without `--device` nothing changes.
+fn listing_sd_path(device: Option<&str>, path: &std::path::Path) -> SdPath {
+	match device {
+		Some(_) => SdPath::physical("local".to_string(), path.to_path_buf()),
+		None => SdPath::local(path.to_path_buf()),
+	}
+}
+
 /// List directory contents using the DirectoryListingQuery
 async fn list_directory(
 	ctx: &Context,
@@ -1047,11 +1062,9 @@ async fn list_directory(
 	include_hidden: bool,
 	sort_by: sd_core::ops::files::query::DirectorySortBy,
 ) -> Result<sd_core::ops::files::query::DirectoryListingOutput> {
-	use sd_core::domain::addressing::SdPath;
 	use sd_core::ops::files::query::DirectoryListingQuery;
 
-	// Create the SdPath for the directory
-	let sd_path = SdPath::local(path.to_path_buf());
+	let sd_path = listing_sd_path(ctx.core.device(), path);
 
 	// Create the query input
 	let input = sd_core::ops::files::query::DirectoryListingInput {
@@ -1079,6 +1092,23 @@ mod tests {
 	use super::*;
 
 	use sd_core::domain::File;
+
+	/// A listing aimed at a paired device names the path on that device,
+	/// not on the machine the CLI runs on; a local listing is unchanged.
+	#[test]
+	fn a_device_targeted_listing_is_not_stamped_with_the_callers_device() {
+		let path = std::path::Path::new("/data/photos");
+
+		assert_eq!(
+			listing_sd_path(Some("titan"), path),
+			SdPath::physical("local".to_string(), "/data/photos")
+		);
+		assert_eq!(
+			listing_sd_path(None, path),
+			SdPath::local("/data/photos"),
+			"a local listing is unchanged"
+		);
+	}
 
 	/// Directories carry a size of their own now, so a non-empty folder
 	/// printed as "File 2 B" when the listing guessed its type from size.
