@@ -26,13 +26,15 @@ runs:
         # stops apt from auto-cleaning /var/cache/apt/archives (docker-clean style
         # configs set it to false), so the .deb files survive for the cache save.
         # Nothing here touches signature or hash verification.
-        sudo tee /etc/apt/apt.conf.d/99ci-apt-cache >/dev/null <<'CONF'
+        sudo tee /etc/apt/apt.conf.d/99zz-ci-apt-cache >/dev/null <<'CONF'
         Acquire::Retries "3";
         APT::Keep-Downloaded-Packages "true";
         Binary::apt::APT::Keep-Downloaded-Packages "true";
         CONF
         echo "Effective apt retention/retry config:"
-        apt-config dump | grep -E 'Keep-Downloaded-Packages|Acquire::Retries' || true
+        apt-config dump | grep -iE 'Keep-Downloaded-Packages|Acquire::Retries' || true
+        echo "Files that set retries or retention (mine sorts last, so it wins):"
+        grep -rlE 'Retries|Keep-Downloaded-Packages' /etc/apt/apt.conf.d/ || true
         echo "Cleanup hooks present in apt.conf.d:"
         grep -lE 'docker-clean|Post-Invoke|APT::Clean-Installed' /etc/apt/apt.conf.d/* 2>/dev/null || echo "(none)"
 
@@ -79,7 +81,7 @@ runs:
         echo "apt .deb cache: $([ "$HIT" = true ] && echo HIT || echo MISS) (key $KEY)"
         echo ".deb files already in /var/cache/apt/archives before restore: $pre_existing"
         if [ "$HIT" = true ]; then
-          sudo cp -n "$DIR"/*.deb /var/cache/apt/archives/
+          sudo cp -f -t /var/cache/apt/archives/ "$DIR"/*.deb
           n="$(find "$DIR" -maxdepth 1 -name '*.deb' | wc -l)"
           bytes="$(find "$DIR" -maxdepth 1 -name '*.deb' -printf '%s\n' | awk '{s+=$1} END {print s+0}')"
           echo "Restored $n .deb files, $bytes bytes, now present in /var/cache/apt/archives:"
@@ -122,7 +124,7 @@ runs:
 
         # Collect every .deb apt kept (never lock or partial/) into the runner-owned dir.
         mkdir -p "$DIR"
-        sudo find /var/cache/apt/archives -maxdepth 1 -type f -name '*.deb' -exec cp -n {} "$DIR"/ \;
+        sudo find /var/cache/apt/archives -maxdepth 1 -type f -name '*.deb' -exec cp -f -t "$DIR" {} +
         sudo chown -R "$(id -u):$(id -g)" "$DIR"
         chmod -R u+rwX,go+rX "$DIR"
         n="$(find "$DIR" -maxdepth 1 -name '*.deb' | wc -l)"
