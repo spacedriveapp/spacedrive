@@ -1056,8 +1056,10 @@ async fn purge_history(context: &CoreContext, scope: &GrantScope) -> Result<Outp
 }
 
 /// Drop any spelling of the grant root from a message, so a lower layer's
-/// error never shows the agent an absolute host path.
-fn scrub(message: &str, root: &Path) -> String {
+/// error never shows the agent an absolute host path. Visible to the
+/// sibling footage module so its tests can assert the whole error path a
+/// caller sees.
+pub(super) fn scrub(message: &str, root: &Path) -> String {
 	let root = root.display().to_string();
 	if root.is_empty() {
 		return message.to_string();
@@ -1145,8 +1147,10 @@ pub fn target_path(tool: Tool, arguments: &Value) -> Result<String, String> {
 /// The fixed message a tool answers with when its blocking worker fails:
 /// the worker panicked, or the runtime dropped it before it returned. It
 /// names nothing, so it cannot leak a path, and the panic payload goes
-/// away with the join error.
-const WORKER_FAILED: &str = "the call failed";
+/// away with the join error. Visible to the sibling footage module, whose
+/// `export_timeline` must pass it on unwrapped rather than wrap it in a
+/// per-clip prefix (see `clip_error` in footage.rs).
+pub(super) const WORKER_FAILED: &str = "the call failed";
 
 /// Run a tool's filesystem work on the blocking pool.
 ///
