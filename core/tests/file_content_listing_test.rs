@@ -159,6 +159,8 @@ async fn listed_and_inspected_photos_carry_content_identity_and_thumbnails() -> 
 		sort_by: DirectorySortBy::Name,
 		folders_first: None,
 		overlay: None,
+		offset: None,
+		after: None,
 	})?
 	.execute(harness.core.context.clone(), session(&harness))
 	.await?;
@@ -438,6 +440,8 @@ async fn a_replica_listing_carries_the_owners_content_identity() -> anyhow::Resu
 		sort_by: DirectorySortBy::Name,
 		folders_first: None,
 		overlay: None,
+		offset: None,
+		after: None,
 	})?
 	.execute(harness.core.context.clone(), session(&harness))
 	.await?;

@@ -46,3 +46,45 @@ impl Op for LocalPathInput {
 pub struct LocalPathOutput {
 	pub path: PathBuf,
 }
+
+/// Mirrors `sd_core::ops::files::query::DirectorySortBy`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum DirectorySortBy {
+	Name,
+	Modified,
+	Size,
+	Type,
+	DateTaken,
+}
+
+/// Mirrors `sd_core::ops::files::query::DirectoryListingInput`. Pages by
+/// `after` (the previous page's `next`) or by `offset`; both absent is the
+/// first page.
+#[derive(Debug, Clone, Serialize)]
+pub struct DirectoryListingInput {
+	pub path: SdPath,
+	pub limit: Option<u32>,
+	pub include_hidden: Option<bool>,
+	pub sort_by: DirectorySortBy,
+	pub folders_first: Option<bool>,
+	pub overlay: Option<Uuid>,
+	pub offset: Option<u32>,
+	pub after: Option<String>,
+}
+
+impl Op for DirectoryListingInput {
+	const METHOD: &'static str = "query:files.directory_listing";
+}
+
+/// Mirrors `sd_core::ops::files::query::DirectoryListingOutput`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct DirectoryListingOutput {
+	pub files: Vec<File>,
+	pub total_count: u32,
+	pub has_more: bool,
+	#[serde(default)]
+	pub awaiting_permission: bool,
+	#[serde(default)]
+	pub next: Option<String>,
+}

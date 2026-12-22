@@ -85,6 +85,8 @@ async fn list_dir(core: &Arc<Core>, library: &Arc<Library>, path: PathBuf) -> Ve
 		sort_by: DirectorySortBy::Name,
 		folders_first: Some(false),
 		overlay: None,
+		offset: None,
+		after: None,
 	})
 	.expect("input")
 	.execute(core.context.clone(), session(library))

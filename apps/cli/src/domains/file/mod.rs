@@ -1080,6 +1080,8 @@ async fn list_directory(
 		sort_by,
 		folders_first: None,
 		overlay: None,
+		offset: None,
+		after: None,
 	};
 
 	// Execute the query using the core client

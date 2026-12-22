@@ -24,7 +24,10 @@ use sd_core::infra::wire::Wire;
 use sd_core::ops::core::status::output::{
 	CoreStatus, DeviceInfo, ServiceState, ServiceStatus, SystemInfo,
 };
-use sd_core::ops::files::query::{FileByIdQuery, LocalPathInput, LocalPathOutput};
+use sd_core::ops::files::query::{
+	DirectoryListingInput, DirectoryListingOutput, DirectorySortBy, FileByIdQuery, LocalPathInput,
+	LocalPathOutput,
+};
 use sd_core::ops::libraries::list::query::ListLibrariesInput;
 use sd_core::ops::libraries::list::LibraryInfo;
 use sd_core::ops::navigation::get::{NavigationFocusInput, NavigationFocusOutput};
@@ -267,6 +270,10 @@ fn methods_match() {
 		<native::ListSourcesInput as Op>::METHOD,
 		<ListSourcesInput as Wire>::METHOD
 	);
+	assert_eq!(
+		<native::DirectoryListingInput as Op>::METHOD,
+		<DirectoryListingInput as Wire>::METHOD
+	);
 }
 
 /// A path read from the daemon goes back to it unchanged, in every form.
@@ -377,6 +384,73 @@ fn local_paths_decode() {
 		path: PathBuf::from("/Volumes/laptop/photos/a.jpg"),
 	});
 	assert_eq!(output.path, PathBuf::from("/Volumes/laptop/photos/a.jpg"));
+}
+
+/// A paged listing request decodes as core's input, a request written
+/// before paging existed still decodes with both fields absent, and a
+/// page decodes with its cursor.
+#[test]
+fn directory_listings_decode() {
+	let input: DirectoryListingInput = decode(&native::DirectoryListingInput {
+		path: native_physical("/photos"),
+		limit: Some(200),
+		include_hidden: Some(false),
+		sort_by: native::DirectorySortBy::DateTaken,
+		folders_first: Some(true),
+		overlay: None,
+		offset: Some(400),
+		after: Some("cursor".to_string()),
+	});
+	assert_eq!(input.path, physical("/photos"));
+	assert_eq!(input.limit, Some(200));
+	assert_eq!(input.sort_by, DirectorySortBy::DateTaken);
+	assert_eq!(input.folders_first, Some(true));
+	assert_eq!(input.offset, Some(400));
+	assert_eq!(input.after.as_deref(), Some("cursor"));
+
+	for (native_sort, core_sort) in [
+		(native::DirectorySortBy::Name, DirectorySortBy::Name),
+		(native::DirectorySortBy::Modified, DirectorySortBy::Modified),
+		(native::DirectorySortBy::Size, DirectorySortBy::Size),
+		(native::DirectorySortBy::Type, DirectorySortBy::Type),
+		(
+			native::DirectorySortBy::DateTaken,
+			DirectorySortBy::DateTaken,
+		),
+	] {
+		let back: DirectorySortBy = decode(&native_sort);
+		assert_eq!(back, core_sort);
+	}
+
+	// What a caller from before paging sends: no offset, no after.
+	let legacy: DirectoryListingInput = serde_json::from_value(serde_json::json!({
+		"path": serde_json::to_value(physical("/photos")).unwrap(),
+		"limit": 50,
+		"include_hidden": false,
+		"sort_by": "name",
+		"folders_first": false,
+	}))
+	.expect("a request without paging fields decodes");
+	assert_eq!(legacy.offset, None);
+	assert_eq!(legacy.after, None);
+	assert_eq!(legacy.overlay, None);
+
+	let core = file(physical("/photos/a.jpg"), vec![tag("Beach")]);
+	let page = DirectoryListingOutput {
+		files: vec![core.clone()],
+		total_count: 1_000_000,
+		has_more: true,
+		overlay: Vec::new(),
+		awaiting_permission: false,
+		next: Some("next-cursor".to_string()),
+	};
+	let mirrored: native::DirectoryListingOutput = decode(&page);
+	assert_eq!(mirrored.files.len(), 1);
+	assert_eq!(mirrored.files[0].id, core.id);
+	assert_eq!(mirrored.total_count, 1_000_000);
+	assert!(mirrored.has_more);
+	assert!(!mirrored.awaiting_permission);
+	assert_eq!(mirrored.next.as_deref(), Some("next-cursor"));
 }
 
 #[test]
