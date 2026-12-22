@@ -43,6 +43,7 @@ To add to a shared list, add one line:
 ## Develop
 
 ```sh
+# apps/native is its own cargo workspace: run these from apps/native
 cargo run -p sd-native                       # waits for a daemon on the default port
 cargo test -p sd-native -p sd-native-ui -p sd-native-theme -p sd-native-services -p sd-native-platform
 apps/native/scripts/preview-linux.sh render --out /tmp/previews
