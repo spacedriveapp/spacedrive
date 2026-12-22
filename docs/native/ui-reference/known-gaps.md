@@ -4,6 +4,8 @@ Part of the [React UI reference](README.md). The React client has defects and mi
 
 ## Policy
 
+> Superseded 2026-12-22 (Jamie): parity means the React app's intended behaviour, never its defects. The [parity-intent register](../intent-register.md) gives every gap below a verdict (DEFECT, INTENDED, DEAD-CODE or ASK) and overrides the bullets that follow where they say to copy a gap. The open decisions list is answered or carried by the register's ASK list.
+
 - GPUI parity work reproduces what React renders and does today, gaps included. A gap entry that says "do not replicate" is the exception, and the entry says why.
 - A fix for a gap is its own pull request. It names the gap id, says what changes for the user, and updates the gap entry on its page.
 - Many gap entries say what GPUI "should" do. That is the recommended fix for the later pull request, not an instruction for parity work. Parity work copies React unless the entry says "do not replicate".
