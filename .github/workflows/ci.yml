@@ -561,6 +561,21 @@ jobs:
           grep -q "$relicense_date" NOTICE
           echo "NOTICE records the AGPL-3.0 history up to $relicense_date, matching README"
 
+  native-publish-tests:
+    name: Native publish diagnostics (mock tests)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          sparse-checkout: .github
+
+      - name: Run the mock tests against a stub gh
+        run: bash .github/scripts/native/test-publish-release.sh
+
   # One check with a fixed name for branch protection to require; see the same
   # job in core_tests.yml.
   core-ci:
