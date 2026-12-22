@@ -335,7 +335,12 @@ jobs:
           restore-core-linux: 'true'
           native-deps: 'true'
 
+      # The bundle's libav*.so are found through the generated rpath only
+      # next to a release binary, so point the loader at them for the
+      # debug test binary.
       - name: Run sd-core lib tests with footage-clips
+        env:
+          LD_LIBRARY_PATH: ${{ github.workspace }}/apps/.deps/lib
         run: cargo test --locked -p sd-core --lib --features footage-clips
 
   # The NFS mount is the macOS mount frontend, so its suite runs on macOS,
