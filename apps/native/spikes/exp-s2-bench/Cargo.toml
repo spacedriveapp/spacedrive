@@ -1,0 +1,21 @@
+[package]
+name = "exp-s2-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Standalone: not a member of the root or apps/native workspaces.
+[workspace]
+
+# Pristine crates.io gpui-pre 0.3.9. `bench-support` exposes the headless Metal
+# renderer; `runtime_shaders` compiles the .metal source at run time because the
+# box has no Xcode `metal` tool. Neither changes gpui source.
+[dependencies]
+gpui = { package = "gpui-pre", version = "=0.3.9", features = ["bench-support"] }
+gpui_apple = { package = "gpui-pre-apple", version = "=0.3.9", features = ["bench-support", "runtime_shaders"] }
+anyhow = "1"
+image = { version = "0.25", default-features = false, features = ["png"] }
+metal = "0.33"
+
+[profile.release]
+debug = 1

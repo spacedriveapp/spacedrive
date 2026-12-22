@@ -1,0 +1,5 @@
+baseline rss 15 MB; 1000 tiles of 256^2 = 250 MB
+A stock (RenderImage retained after upload): rss 519 MB (+504); live heap +250 MB
+B bytes freed after upload (key kept only): rss 519 MB; live heap +0 MB (RSS stays: shared-storage atlas pages are counted in RSS)
+re-lookup of 1000 keys after bytes dropped: build callback called 0 times (0 = atlas hit, no CPU bytes needed)
+after remove, lookup w/o bytes returns None (stock paint_image would `.expect()` and panic): 1

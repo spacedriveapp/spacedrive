@@ -1,0 +1,10 @@
+range_dev_px mode mean_frame_diff rmse_vs_ideal tier_switches
+64-128 src384-linear-nomip 16.556 31.693 0
+64-128 cpu-tier 3.261 8.031 1
+64-128 ideal-area 1.794 0.289 0
+128-256 src384-linear-nomip 3.762 17.223 0
+128-256 cpu-tier 1.456 9.437 1
+128-256 ideal-area 0.943 0.288 0
+192-384 src384-linear-nomip 1.592 7.337 0
+192-384 cpu-tier 1.011 6.403 1
+192-384 ideal-area 0.678 0.289 0

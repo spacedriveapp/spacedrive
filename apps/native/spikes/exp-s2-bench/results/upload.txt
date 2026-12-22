@@ -1,0 +1,68 @@
+== tier 64x64 (16 KB/tile, 256 tiles/page ideal)
+rep0 cold (page exists) ms/tile: n=199 mean=0.0028 p50=0.0025 p95=0.0032 p99=0.0053 max=0.0542
+rep0 cold (creates 1024^2 page) ms: n=1 mean=0.1000 p50=0.1000 p95=0.1000 p99=0.1000 max=0.1000
+rep0 warm ms/tile: n=7200 mean=0.0011 p50=0.0010 p95=0.0014 p99=0.0019 max=0.1145
+rep0 warm ms/24-tile batch: n=300 mean=0.0280 p50=0.0264 p95=0.0317 p99=0.0521 max=0.1440
+rep0 tiles per 2 ms: by mean 1782.6, by p95 1454.5
+draw+readback 200 sprites @tier64: 7.320 ms vs empty 3.038 ms (delta 4.282)
+rep1 cold (page exists) ms/tile: n=199 mean=0.0028 p50=0.0024 p95=0.0034 p99=0.0064 max=0.0615
+rep1 cold (creates 1024^2 page) ms: n=1 mean=0.0760 p50=0.0760 p95=0.0760 p99=0.0760 max=0.0760
+rep1 warm ms/tile: n=7200 mean=0.0010 p50=0.0010 p95=0.0013 p99=0.0017 max=0.0336
+rep1 warm ms/24-tile batch: n=300 mean=0.0254 p50=0.0243 p95=0.0286 p99=0.0369 max=0.0702
+rep1 tiles per 2 ms: by mean 1963.3, by p95 1548.0
+rep2 cold (page exists) ms/tile: n=199 mean=0.0026 p50=0.0024 p95=0.0035 p99=0.0067 max=0.0240
+rep2 cold (creates 1024^2 page) ms: n=1 mean=0.0911 p50=0.0911 p95=0.0911 p99=0.0911 max=0.0911
+rep2 warm ms/tile: n=7200 mean=0.0010 p50=0.0010 p95=0.0013 p99=0.0017 max=0.0171
+rep2 warm ms/24-tile batch: n=300 mean=0.0256 p50=0.0247 p95=0.0294 p99=0.0431 max=0.0526
+rep2 tiles per 2 ms: by mean 1940.4, by p95 1499.3
+== tier 128x128 (64 KB/tile, 64 tiles/page ideal)
+rep0 cold (page exists) ms/tile: n=196 mean=0.0109 p50=0.0100 p95=0.0133 p99=0.0280 max=0.0895
+rep0 cold (creates 1024^2 page) ms: n=4 mean=0.0852 p50=0.0979 p95=0.1305 p99=0.1305 max=0.1305
+rep0 warm ms/tile: n=7200 mean=0.0063 p50=0.0057 p95=0.0094 p99=0.0144 max=0.1015
+rep0 warm ms/24-tile batch: n=300 mean=0.1512 p50=0.1420 p95=0.2341 p99=0.2573 max=0.2774
+rep0 tiles per 2 ms: by mean 319.4, by p95 213.3
+draw+readback 200 sprites @tier128: 6.844 ms vs empty 2.881 ms (delta 3.963)
+rep1 cold (page exists) ms/tile: n=196 mean=0.0106 p50=0.0097 p95=0.0128 p99=0.0312 max=0.0710
+rep1 cold (creates 1024^2 page) ms: n=4 mean=0.0703 p50=0.0831 p95=0.1143 p99=0.1143 max=0.1143
+rep1 warm ms/tile: n=7200 mean=0.0059 p50=0.0054 p95=0.0095 p99=0.0133 max=0.0926
+rep1 warm ms/24-tile batch: n=300 mean=0.1434 p50=0.1321 p95=0.2344 p99=0.2828 max=0.3414
+rep1 tiles per 2 ms: by mean 337.1, by p95 211.4
+rep2 cold (page exists) ms/tile: n=196 mean=0.0102 p50=0.0096 p95=0.0132 p99=0.0295 max=0.0322
+rep2 cold (creates 1024^2 page) ms: n=4 mean=0.0553 p50=0.0725 p95=0.0878 p99=0.0878 max=0.0878
+rep2 warm ms/tile: n=7200 mean=0.0059 p50=0.0054 p95=0.0093 p99=0.0132 max=0.1188
+rep2 warm ms/24-tile batch: n=300 mean=0.1432 p50=0.1296 p95=0.2157 p99=0.2770 max=0.3648
+rep2 tiles per 2 ms: by mean 337.4, by p95 215.2
+== tier 256x256 (256 KB/tile, 16 tiles/page ideal)
+rep0 cold (page exists) ms/tile: n=187 mean=0.0352 p50=0.0335 p95=0.0453 p99=0.0647 max=0.1073
+rep0 cold (creates 1024^2 page) ms: n=13 mean=0.0823 p50=0.0748 p95=0.1196 p99=0.1287 max=0.1287
+rep0 warm ms/tile: n=7200 mean=0.0341 p50=0.0324 p95=0.0587 p99=0.0928 max=0.7539
+rep0 warm ms/24-tile batch: n=300 mean=0.8194 p50=0.8028 p95=0.9480 p99=1.0311 max=2.3520
+rep0 tiles per 2 ms: by mean 58.7, by p95 34.1
+draw+readback 200 sprites @tier256: 6.969 ms vs empty 2.841 ms (delta 4.129)
+rep1 cold (page exists) ms/tile: n=187 mean=0.0344 p50=0.0323 p95=0.0499 p99=0.0725 max=0.1284
+rep1 cold (creates 1024^2 page) ms: n=13 mean=0.0717 p50=0.0658 p95=0.1080 p99=0.1256 max=0.1256
+rep1 warm ms/tile: n=7200 mean=0.0372 p50=0.0335 p95=0.0705 p99=0.1214 max=0.5332
+rep1 warm ms/24-tile batch: n=300 mean=0.8946 p50=0.8146 p95=1.5380 p99=2.0932 max=2.3952
+rep1 tiles per 2 ms: by mean 53.7, by p95 28.4
+rep2 cold (page exists) ms/tile: n=187 mean=0.0406 p50=0.0345 p95=0.0735 p99=0.1092 max=0.1771
+rep2 cold (creates 1024^2 page) ms: n=13 mean=0.0781 p50=0.0581 p95=0.1234 p99=0.2210 max=0.2210
+rep2 warm ms/tile: n=7200 mean=0.0431 p50=0.0336 p95=0.0813 p99=0.1908 max=3.3536
+rep2 warm ms/24-tile batch: n=300 mean=1.0354 p50=0.8027 p95=1.9812 p99=2.7048 max=4.4241
+rep2 tiles per 2 ms: by mean 46.4, by p95 24.6
+== tier 384x384 (576 KB/tile, 4 tiles/page ideal)
+rep0 cold (page exists) ms/tile: n=150 mean=0.0903 p50=0.0845 p95=0.1117 p99=0.2270 max=0.2689
+rep0 cold (creates 1024^2 page) ms: n=50 mean=0.1188 p50=0.1034 p95=0.1732 p99=0.3894 max=0.3894
+rep0 warm ms/tile: n=7200 mean=0.1127 p50=0.1063 p95=0.1620 p99=0.2016 max=0.4608
+rep0 warm ms/24-tile batch: n=300 mean=2.7061 p50=2.6824 p95=3.1651 p99=3.3373 max=3.7504
+rep0 tiles per 2 ms: by mean 17.7, by p95 12.3
+draw+readback 200 sprites @tier384: 10.168 ms vs empty 3.172 ms (delta 6.996)
+rep1 cold (page exists) ms/tile: n=150 mean=0.1106 p50=0.0915 p95=0.1986 p99=0.2568 max=0.3533
+rep1 cold (creates 1024^2 page) ms: n=50 mean=0.1537 p50=0.1365 p95=0.2557 p99=0.2792 max=0.2792
+rep1 warm ms/tile: n=7200 mean=0.1043 p50=0.0977 p95=0.1515 p99=0.1881 max=2.1136
+rep1 warm ms/24-tile batch: n=300 mean=2.5050 p50=2.4191 p95=3.0669 p99=3.8294 max=6.1541
+rep1 tiles per 2 ms: by mean 19.2, by p95 13.2
+rep2 cold (page exists) ms/tile: n=150 mean=0.0766 p50=0.0750 p95=0.0929 p99=0.1026 max=0.1085
+rep2 cold (creates 1024^2 page) ms: n=50 mean=0.0987 p50=0.0915 p95=0.1414 p99=0.1578 max=0.1578
+rep2 warm ms/tile: n=7200 mean=0.0895 p50=0.0863 p95=0.1138 p99=0.1460 max=0.2660
+rep2 warm ms/24-tile batch: n=300 mean=2.1485 p50=2.1452 p95=2.3623 p99=2.4263 max=2.5196
+rep2 tiles per 2 ms: by mean 22.4, by p95 17.6
