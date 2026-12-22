@@ -22,7 +22,7 @@ Intent sources, in the order used: design docs and Jamie's decisions (`notes/int
 | Registered keybinds (C) | 14 | 14 | 1 | 0 | 29 |
 | **All** | 248 | 175 | 120 | 0 | 543 |
 
-Hand-check (12-22): every DEFECT row whose intent was inferred (from a name, token, sibling or "the name says") was checked against the React source: 62 dead-class rows and 53 G-* rows, plus a random sample of 20 other DEFECT and 10 INTENDED rows. Rows changed by that check say "Hand-checked 12-22" in their intent. Verdict changes: `bg-orange-500`, `bg-pink-500`, `bg-purple-500` → DEAD-CODE; G-QP-7, G-SHL-2 → INTENDED; G-DATA-7 → DEAD-CODE.
+Hand-check (12-22): every DEFECT row whose intent was inferred (from a name, token, sibling or "the name says") was checked against the React source: 62 dead-class rows and 52 G-* rows (114 in all), plus a random sample of 20 other DEFECT and 10 INTENDED rows. Rows changed by that check say "Hand-checked 12-22" in their intent. Verdict changes: `bg-orange-500`, `bg-pink-500`, `bg-purple-500` → DEAD-CODE; G-QP-7, G-SHL-2 → INTENDED; G-DATA-7 → DEAD-CODE.
 
 ## Resolved provisionally by Director 12-22
 
