@@ -38,7 +38,7 @@ native_publish_view() {
 
 native_publish_tag_patch() {
   local rc=0 out status=-
-  out=$(gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" -f sha="$SHA" -F force=true --include 2> /dev/null) || rc=$?
+  out=$(gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" -f sha="$SHA" -F force=true --include) || rc=$?
   if [[ ${out%%$'\n'*} =~ ^HTTP/[0-9.]+[[:space:]]+([0-9]{3}) ]]; then
     status=${BASH_REMATCH[1]}
   fi

@@ -14,7 +14,8 @@ touch "$work/repo/out/Spacedrive-Native-deadbeef.zip" "$work/repo/out/Spacedrive
 cat > "$work/bin/gh" <<'STUB'
 #!/usr/bin/env bash
 # Logs "arg|arg|..." per call. FAIL=<op[,op]> fails those ops; LEAK=api|all makes it
-# emit credential-like text in headers, body and stderr.
+# emit credential-like text in headers and body (tag-patch: stdout only) and
+# stderr (other ops). A failing tag-patch prints a gh-style error on stderr.
 (IFS='|'; echo "$*") >> "$STUB_LOG"
 all="$*"
 case "$1 $2" in
@@ -31,7 +32,7 @@ case "$1 $2" in
 esac
 leak=0
 [[ ${LEAK:-} == all || (${LEAK:-} == api && $op == tag-patch) ]] && leak=1
-if [[ $leak == 1 ]]; then
+if [[ $leak == 1 && $op != tag-patch ]]; then
   echo "github_pat_TESTVALUE https://x.example/a?X-Amz-Signature=SIGTESTVALUE" >&2
 fi
 if [[ $op == list ]]; then
@@ -47,7 +48,10 @@ if [[ $op == tag-patch ]]; then
     printf '\r\n'
   fi
   [[ $leak == 1 ]] && echo '{"token":"ghp_TESTVALUE"}'
-  [[ ${FAIL:-} == tag-patch ]] && exit 1
+  if [[ ${FAIL:-} == tag-patch ]]; then
+    echo 'gh: Resource not accessible by integration (HTTP 403)' >&2
+    exit 1
+  fi
   exit 0
 fi
 if [[ ",${FAIL:-}," == *",$op,"* ]]; then
@@ -124,6 +128,8 @@ scenario success-leak-all "" all "$existing_ok"
 
 # Specific assertions beyond the generic ones.
 grep -qx 'native-publish op=tag-patch exit=1 http=403' "$work/tag-patch-403/new.out" || fail "tag-patch 403 line missing"
+grep -qx 'gh: Resource not accessible by integration (HTTP 403)' "$work/tag-patch-403/new.out" || fail "tag-patch 403 gh stderr line missing"
+grep -qx 'gh: Resource not accessible by integration (HTTP 403)' "$work/tag-patch-403-leak/new.out" || fail "tag-patch 403 gh stderr line missing under leak"
 grep -qx 'native-publish op=tag-patch exit=0 http=200' "$work/success/new.out" || fail "tag-patch 200 line missing"
 grep -qx 'native-publish op=view exit=1 http=-' "$work/view-miss/new.out" || fail "view miss line missing"
 [[ $(cat "$work/view-miss/rc") == 0 ]] || fail "view miss failed the step"
