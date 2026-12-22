@@ -1,7 +1,8 @@
 name: Install system dependencies (apt, cached downloads)
 description: >
   Runs scripts/setup.sh on a Linux runner with GitHub's actions/cache holding the
-  downloaded .deb archives, so a slow Ubuntu mirror cannot stall every run.
+  downloaded .deb archives. A warm cache fetches fewer bytes from the mirror (no
+  measured speedup); a cold install can still time out.
   apt-get update still runs and apt still verifies every package against the
   signed indexes; a stale or mismatched cached archive is simply refetched.
   A warm cache reduces exposure to slow mirrors. It cannot guarantee that a cold
