@@ -3,6 +3,7 @@
 //! Native dependencies download and extraction
 
 use anyhow::{Context, Result};
+use sha2::Digest;
 use std::fs;
 use std::path::Path;
 use xz2::read::XzDecoder;
@@ -19,6 +20,20 @@ pub fn download_native_deps(filename: &str, dest_dir: &Path) -> Result<()> {
 
 	let client = reqwest::blocking::Client::builder()
 		.timeout(std::time::Duration::from_secs(300))
+		// Log each redirect hop (host and path only; the query holds signed
+		// tokens) so a CI log shows which release tag `latest` resolved to.
+		.redirect(reqwest::redirect::Policy::custom(|attempt| {
+			if attempt.previous().len() >= 10 {
+				return attempt.error("too many redirects");
+			}
+			let next = attempt.url();
+			println!(
+				"   redirect -> {}{}",
+				next.host_str().unwrap_or(""),
+				next.path()
+			);
+			attempt.follow()
+		}))
 		.build()
 		.context("Failed to create HTTP client")?;
 
@@ -29,10 +44,18 @@ pub fn download_native_deps(filename: &str, dest_dir: &Path) -> Result<()> {
 		.error_for_status()
 		.context("Server returned error")?;
 
+	let final_url = response.url().clone();
 	let total_size = response.content_length().unwrap_or(0);
 	let bytes = response.bytes().context("Failed to read response")?;
 
 	println!("Downloaded {} MB", total_size / 1_000_000);
+	println!(
+		"   final host: {}{}",
+		final_url.host_str().unwrap_or(""),
+		final_url.path()
+	);
+	println!("   bytes: {}", bytes.len());
+	println!("   sha256: {:x}", sha2::Sha256::digest(&bytes));
 
 	// Extract the archive
 	extract_tar_xz(&bytes, dest_dir)?;

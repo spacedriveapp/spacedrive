@@ -12,6 +12,7 @@ owo-colors = "4"
 reqwest    = { version = "0.12", features = ["blocking", "json", "rustls-tls"], default-features = false }
 serde      = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+sha2       = "0.10"
 tar        = "0.4"
 toml       = "0.8"
 which      = "6.0"
