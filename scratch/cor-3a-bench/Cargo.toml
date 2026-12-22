@@ -1,0 +1,19 @@
+# COR-3a spike: scratch bench over crates/pvcache. Not part of the main
+# workspace (own [workspace] table) so it never affects the root lockfile/CI.
+[package]
+name = "cor-3a-bench"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+[workspace]
+
+[dependencies]
+sd-pvcache = { path = "../../crates/pvcache" }
+uuid = { version = "1", features = ["v4"] }
+memmap2 = "0.9"
+image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
+lz4_flex = "0.11"
+zstd = "0.13"
+webp = "0.3"
+tempfile = "3"
