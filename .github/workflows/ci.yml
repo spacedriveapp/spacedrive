@@ -433,6 +433,7 @@ jobs:
               - 'Cargo.lock'
               - '.github/workflows/ci.yml'
               - '.github/actions/setup-rust/**'
+              - '.github/actions/apt-install/**'
 
       - name: Setup Rust
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
@@ -451,13 +452,12 @@ jobs:
           # The environment hash varies with each workflow's CARGO_* variables and would split the shared key, and it also drops rust-cache's lockfile hash, so the lockfile and toolchain hash is in the shared-key instead.
           add-rust-environment-hash-key: "false"
 
-      # The runner's preinstalled libunwind blocks libgstreamer1.0-dev, which
-      # setup.sh installs.
+      # Removes the runner's preinstalled libunwind (it blocks
+      # libgstreamer1.0-dev), then runs setup.sh with the apt .deb archives
+      # cached, so a slow Ubuntu mirror cannot time the job out.
       - name: Install system dependencies
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
-        run: |
-          sudo apt-get remove libunwind-* || true
-          ./scripts/setup.sh
+        uses: ./.github/actions/apt-install
 
       - name: Generate TypeScript types
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
