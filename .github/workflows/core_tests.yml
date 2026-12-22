@@ -92,7 +92,8 @@ jobs:
 
       # Removes the runner's preinstalled libunwind (it blocks
       # libgstreamer1.0-dev), then runs setup.sh with the apt .deb archives
-      # cached, so a slow Ubuntu mirror cannot time the job out.
+      # cached. A warm cache fetches fewer bytes from the mirror (no measured
+      # speedup); a cold install can still time out.
       - name: Install system dependencies
         uses: ./.github/actions/apt-install
 
