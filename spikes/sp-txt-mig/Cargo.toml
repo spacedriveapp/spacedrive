@@ -1,0 +1,9 @@
+[package]
+name = "sp-txt-mig"
+version = "0.0.0"
+edition = "2021"
+publish = false
+[workspace]
+[dependencies]
+gpui = { version = "=0.3.0" }
+gpui-base = { version = "=1.1.0", default-features = false, features = ["gpui-pre"] }

@@ -1,0 +1,13 @@
+[package]
+name = "sp-txt"
+version = "0.0.0"
+edition = "2021"
+publish = false
+
+# Independent of the repo workspaces.
+[workspace]
+
+[dependencies]
+gpui = { version = "=0.3.9", package = "gpui-pre", features = ["test-support"] }
+gpui-base = { version = "=0.7.3" }
+gpui-component = { version = "=0.8.0" }
