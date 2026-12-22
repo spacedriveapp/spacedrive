@@ -9,7 +9,7 @@ Native parity means the React app's *intended* behaviour, never its defects (Jam
 | **DEFECT** | React is wrong; it has a clear intended behaviour. | Build the intended behaviour. The cited intent is in the row. |
 | **INTENDED** | React behaves this way on purpose, or the gap is a missing feature outside parity. | Copy as is. Missing features are not added in parity. |
 | **DEAD-CODE** | Unreachable, unused, web-only or prototype. | Do not build. |
-| **ASK** | Intent is genuinely ambiguous. | Do not build either side until Jamie answers. Copy the rendered React behaviour only if a card is blocked, and say so in the PR. |
+| **ASK** | Intent is genuinely ambiguous. | Do not build either side until Jamie answers. Copy the rendered React behaviour only if a card is blocked, and say so in the PR. None remain: every ASK was resolved provisionally by the Director on 12-22 (see below). |
 
 Intent sources, in the order used: design docs and Jamie's decisions (`notes/intel/decisions.md`), the class or id name's obvious purpose, a code comment or TODO in the source, a sibling component that does the same job. Source paths are at `723724b` unless noted; see the page linked in each row for the full citation.
 
@@ -17,33 +17,53 @@ Intent sources, in the order used: design docs and Jamie's decisions (`notes/int
 
 | Section | DEFECT | INTENDED | DEAD-CODE | ASK | Total |
 |---|---|---|---|---|---|
-| G-* gaps (A) | 160 | 157 | 89 | 17 | 423 |
-| Dead Tailwind classes (B) | 62 | 0 | 26 | 3 | 91 |
-| Registered keybinds (C) | 13 | 14 | 1 | 1 | 29 |
-| **All** | 235 | 171 | 116 | 21 | 543 |
+| G-* gaps (A) | 172 | 161 | 90 | 0 | 423 |
+| Dead Tailwind classes (B) | 62 | 0 | 29 | 0 | 91 |
+| Registered keybinds (C) | 14 | 14 | 1 | 0 | 29 |
+| **All** | 248 | 175 | 120 | 0 | 543 |
 
-## ASK list for Jamie
+Hand-check (12-22): every DEFECT row whose intent was inferred (from a name, token, sibling or "the name says") was checked against the React source: 62 dead-class rows and 53 G-* rows, plus a random sample of 20 other DEFECT and 10 INTENDED rows. Rows changed by that check say "Hand-checked 12-22" in their intent. Verdict changes: `bg-orange-500`, `bg-pink-500`, `bg-purple-500` → DEAD-CODE; G-QP-7, G-SHL-2 → INTENDED; G-DATA-7 → DEAD-CODE.
 
-Answer these and the rows flip to DEFECT or INTENDED. Nothing here is built until then.
+## Resolved provisionally by Director 12-22
+
+These were the ASK rows. The Director answered them on 2026-12-22 with Jamie's authority on scope; every answer is provisional and Jamie's answer overrides it. The rows now carry DEFECT or INTENDED and the tag "Director 12-22, provisional (Jamie's answer overrides)". No ASK rows remain.
 
 1. **G-DATA-19**: Filtered search maps sort "Type" to Size: build a real Type sort, or keep Size?
+   **Answer:** Build a real Type sort.
 2. **G-EXP-4**: A folder with no saved view opens in grid even when the tab was in list: keep the tab's view (Finder) or reset to grid?
+   **Answer:** Keep the tab's view (Finder).
 3. **G-EXP-10**: Symlinks get no badge and do nothing on double-click: show the Alias art and follow the link?
+   **Answer:** Show the Alias art and follow the link on double-click.
 4. **G-EXP-12**: The Views menu shows ⌘1 to ⌘6 which switch tabs: remove the hints, or bind view keys and move tab-select?
+   **Answer:** Remove the wrong ⌘1 to ⌘6 hints; leave tab-select alone.
 5. **G-ICON-5**: About 201 badge names have no SVG so common extensions (ts, js, py, json) show no badge: ship the missing Bearded art, or keep no badge?
+   **Answer:** Ship the missing Bearded art if its license allows; if not, no badge and list the gap. Result: upstream is GPL-3.0 and has none of the 201 missing SVGs, so no badge; gap listed (row G-ICON-5).
 6. **G-INSP-1**: The Inspector Favorite star only flips local state: persist it (needs a daemon op), or drop the button?
+   **Answer:** Hide the button until a daemon op persists it: favorite-persist daemon op (separate card).
 7. **G-ITEM-8**: Rename field has no border or fill: draw a bordered field like Finder, or keep it bare?
+   **Answer:** Draw a bordered rename field (Finder).
 8. **G-ITEM-9**: Rename commits or cancels on blur? React cancels (comment claims Finder, which commits). Also decides FOP-6.
+   **Answer:** Commit on blur (Finder).
 9. **G-FOP-6**: Same decision as ITEM-9 (rename on blur: cancel or commit).
+   **Answer:** Commit on blur (Finder), as ITEM-9.
 10. **G-LIST-2**: List view name column does not fill the window: grow the name column like Finder?
+   **Answer:** The name column grows to fill the window.
 11. **G-QP-1**: Space in Quick Preview closes it, so media cannot be toggled with Space: keep Space = close, or Space = play/pause on media?
+   **Answer:** Space closes the preview (Finder); media plays and pauses through its own controls. Also resolves keybind `quickPreview.closeWithSpace`.
 12. **G-QP-2**: Left/Right in a video preview both seek and change the selection: seek only, change item only, or modifier for one?
+   **Answer:** Arrows change the item (Finder); seeking moves to the player controls.
 13. **G-SET-19**: The Encryption toggle claims at-rest encryption that does not exist: relabel, hide, or keep?
+   **Answer:** Hide the Encryption toggle; we never claim a capability that does not exist.
 14. **G-SET-27**: Telemetry toggle is on by default and does nothing: default off, hide, or keep as is?
+   **Answer:** Hide the Telemetry toggle; we collect nothing.
 15. **G-SRCH-4**: Recents has no view switcher or sort in the top bar: add them?
+   **Answer:** Add the view switcher and sort to Recents.
 16. **G-VIS-13**: Light ink-faint on app is 2.98:1: darken the light token, or keep the token value?
+   **Answer:** Darken light `ink-faint` to at least 4.5:1 on `app`: hsl(235, 5%, 48%) (#747581), 4.55:1.
 17. **G-VIS-18**: Button lg uses the non-existent text-md so it renders at inherited size: pick lg font size (14px like md, or 16px)?
+   **Answer:** Button `lg` is 16px. Also resolves dead class `text-md`.
 18. **Dead classes `text-gray-350`, `text-gray-450`**: text-gray-350 (Input icons) and text-gray-450 (TextViewer gutter) are not palette steps: map to ink-dull, ink-faint, or another token?
+   **Answer:** Map each to the nearest step: `text-gray-350` → `ink-dull`, `text-gray-450` → `ink-faint`.
 
 Already decided, so not ASK: light and dark icon sets by theme; every registered shortcut works; ⇧⌘P stays a documented no-op until a command palette is decided; no library switcher; FloatingControls and Spacedrop cut; drag-out and OS drag-in not built for now.
 
@@ -69,20 +89,20 @@ Rule for all DEFECT rows: render the intended colour. Status meaning uses the st
 | `bg-gray-900` | 4 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `windows/DemoWindow.tsx:113`, `windows/DemoWindow.tsx:122` |
 | `bg-gray-900/50` | 1 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `windows/DemoWindow.tsx:69` |
 | `bg-gray-950` | 1 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `windows/DemoWindow.tsx:67` |
-| `bg-green-500` | 11 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `components/overlays/DaemonDisconnectedOverlay.tsx:88`, `components/modals/SyncSetupModal.tsx:273` |
+| `bg-green-500` | 11 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `components/overlays/DaemonDisconnectedOverlay.tsx:88`, `routes/overview/DevicePanel.tsx:272` |
 | `bg-indigo-400` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Named hue is the intent: blue/indigo for info and connection-type dots (`status-info` for the Update chip). | `routes/overview/DevicePanel.tsx:282` |
-| `bg-orange-500` | 2 | Nothing / inherited colour (palette cleared) | **DEFECT** | Render the named colour. | `routes/explorer/ViewModeMenu.tsx:53`, `routes/explorer/views/SizeView/SizeCircle.tsx:53` |
-| `bg-pink-500` | 2 | Nothing / inherited colour (palette cleared) | **DEFECT** | Render the named colour. | `routes/explorer/ViewModeMenu.tsx:46`, `routes/explorer/views/SizeView/SizeCircle.tsx:48` |
-| `bg-purple-500` | 3 | Nothing / inherited colour (palette cleared) | **DEFECT** | Named hue is the intent. | `routes/explorer/ViewModeMenu.tsx:39`, `routes/explorer/ViewModeMenu.tsx:67` |
+| `bg-orange-500` | 2 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). Hand-checked 12-22: every use is the never-read `color` field in ViewModeMenu.tsx or the unimported SizeCircle.tsx. | `routes/explorer/ViewModeMenu.tsx:53`, `routes/explorer/views/SizeView/SizeCircle.tsx:53` |
+| `bg-pink-500` | 2 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). Hand-checked 12-22: every use is the never-read `color` field in ViewModeMenu.tsx or the unimported SizeCircle.tsx. | `routes/explorer/ViewModeMenu.tsx:46`, `routes/explorer/views/SizeView/SizeCircle.tsx:48` |
+| `bg-purple-500` | 3 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). Hand-checked 12-22: every use is the never-read `color` field in ViewModeMenu.tsx or the unimported SizeCircle.tsx. | `routes/explorer/ViewModeMenu.tsx:39`, `routes/explorer/ViewModeMenu.tsx:67` |
 | `bg-red-400` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `components/Sources/SourceStatusBadge.tsx:13` |
-| `bg-red-500` | 8 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `components/overlays/DaemonDisconnectedOverlay.tsx:89`, `windows/DemoWindow.tsx:87` |
+| `bg-red-500` | 8 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `routes/explorer/views/GridView/FileCard.tsx:208`, `routes/trash/index.tsx:85` |
 | `bg-red-500/10` | 11 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `components/JobManager/JobsScreen/JobRow.tsx:146`, `components/modals/UndoModal.tsx:157` |
 | `bg-red-500/15` | 2 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `components/modals/PreflightPanel.tsx:232`, `routes/explorer/components/PlanMark.tsx:36` |
 | `bg-red-900/20` | 1 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `windows/DemoWindow.tsx:221` |
-| `bg-sidebar-inkDull/40` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Typo for token `sidebar-ink-dull`; the name says dull text (G-EXP-13, G-VIS-14). | `components/Inspector/variants/FileInspector.tsx:1305` |
+| `bg-sidebar-inkDull/40` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Typo for token `sidebar-ink-dull`: the remote-instance dot fill at 40% (local is `bg-accent`). | `components/Inspector/variants/FileInspector.tsx:1305` |
 | `bg-sidebar-inkFaint` | 1 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `windows/Spacedrop.tsx:155` |
-| `bg-yellow-500` | 6 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `components/overlays/DaemonDisconnectedOverlay.tsx:86`, `components/SyncMonitor/SyncMonitorPopover.tsx:114` |
-| `bg-yellow-500/10` | 3 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `components/JobManager/JobsScreen/JobRow.tsx:148`, `components/modals/SyncSetupModal.tsx:459` |
+| `bg-yellow-500` | 6 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `components/overlays/DaemonDisconnectedOverlay.tsx:86`, `routes/overview/DevicePanel.tsx:287` |
+| `bg-yellow-500/10` | 3 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `components/JobManager/JobsScreen/JobRow.tsx:148` |
 | `border-amber-500/20` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `components/modals/PreflightPanel.tsx:101` |
 | `border-gray-800` | 5 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `windows/DemoWindow.tsx:69`, `windows/DemoWindow.tsx:113` |
 | `border-red-400/20` | 6 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `routes/sources/index.tsx:121`, `routes/sources/Adapters.tsx:272` |
@@ -95,10 +115,10 @@ Rule for all DEFECT rows: render the intended colour. Status meaning uses the st
 | `decoration-red-500/70` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Strike-through in `status-error` for removed or dropped items (sibling `line-through`). | `routes/explorer/components/PlanMark.tsx:18` |
 | `from-blue-500` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/HeroStats.tsx:196` |
 | `from-gray-500` | 1 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `routes/overview/ContentBreakdown.tsx:66` |
-| `from-green-500` | 2 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/ContentBreakdown.tsx:45`, `routes/overview/HeroStats.tsx:174` |
+| `from-green-500` | 2 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/HeroStats.tsx:174` |
 | `from-orange-500` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/HeroStats.tsx:218` |
 | `from-pink-500` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/HeroStats.tsx:248` |
-| `from-purple-500` | 2 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/ContentBreakdown.tsx:31`, `routes/overview/HeroStats.tsx:159` |
+| `from-purple-500` | 2 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/HeroStats.tsx:159` |
 | `from-red-500` | 1 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `routes/overview/ContentBreakdown.tsx:52` |
 | `from-teal-500` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/HeroStats.tsx:233` |
 | `from-yellow-500` | 1 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `routes/overview/ContentBreakdown.tsx:59` |
@@ -111,7 +131,7 @@ Rule for all DEFECT rows: render the intended colour. Status meaning uses the st
 | `hover:border-gray-700` | 1 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `windows/DemoWindow.tsx:122` |
 | `hover:text-red-500` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Error text is `status-error` (red); the class name says red (G-VIS-1). | `components/modals/RenameModal.tsx:316` |
 | `placeholder:text-sidebar-inkDull` | 2 | Nothing / inherited colour (palette cleared) | **DEFECT** | Typo for token `sidebar-ink-dull`; the name says dull text (G-EXP-13, G-VIS-14). | `components/Inspector/variants/FileInspector.tsx:1449`, `components/Inspector/variants/KnowledgeInspector.tsx:146` |
-| `placeholder:text-sidebar-inkFaint` | 3 | Nothing / inherited colour (palette cleared) | **DEFECT** | Typo for token `sidebar-ink-faint`; the name says faint text (G-VIS-14). | `routes/explorer/components/PathBar.tsx:904`, `routes/explorer/components/PathBar.tsx:922` |
+| `placeholder:text-sidebar-inkFaint` | 3 | Nothing / inherited colour (palette cleared) | **DEFECT** | Typo for token `sidebar-ink-faint`; the name says faint text (G-VIS-14). | `routes/explorer/components/PathBar.tsx:904`, `:922`, `:982` |
 | `ring-blue-500/30` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Named hue is the intent: blue/indigo for info and connection-type dots (`status-info` for the Update chip). | `routes/sources/Adapters.tsx:140` |
 | `ring-red-500` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `routes/explorer/views/GridView/FileCard.tsx:199` |
 | `text-amber-400` | 4 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `routes/explorer/components/PathBar.tsx:153`, `routes/explorer/components/PathBar.tsx:348` |
@@ -119,28 +139,28 @@ Rule for all DEFECT rows: render the intended colour. Status meaning uses the st
 | `text-blue-400` | 2 | Nothing / inherited colour (palette cleared) | **DEFECT** | Named hue is the intent: blue/indigo for info and connection-type dots (`status-info` for the Update chip). | `routes/sources/Adapters.tsx:140`, `routes/sources/SourceDetail.tsx:487` |
 | `text-gray-300` | 1 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `windows/DemoWindow.tsx:237` |
 | `text-gray-400` | 6 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `windows/DemoWindow.tsx:76`, `windows/DemoWindow.tsx:90` |
-| `text-gray-450` | 1 | Nothing / inherited colour (palette cleared) | **ASK** | Not a palette step; TextViewer gutter. See ASK list. | `components/QuickPreview/TextViewer.tsx:144` |
+| `text-gray-450` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Gutter line numbers use `ink-faint`. Nearest: gray-450 read as the OKLCH midpoint of Tailwind v4.1.11 gray-400/500 (#818998) is ΔE_ok 0.018 from dark `ink-faint` and 0.044 from light `ink-faint`; the Tailwind steps gray-400 and gray-500 tie at 0.078. Director 12-22, provisional (Jamie's answer overrides). | `components/QuickPreview/TextViewer.tsx:144` |
 | `text-gray-500` | 2 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `windows/DemoWindow.tsx:148`, `windows/DemoWindow.tsx:179` |
-| `text-green-500` | 5 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `components/modals/CreateLibraryModal.tsx:246`, `components/modals/SyncSetupModal.tsx:508` |
+| `text-green-500` | 5 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `components/modals/CreateLibraryModal.tsx:246`, `routes/explorer/components/AddToLibraryModal.tsx:860` |
 | `text-purple-500` | 1 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `components/SyncMonitor/components/ActivityFeed.tsx:76` |
 | `text-red-400` | 19 | Nothing / inherited colour (palette cleared) | **DEFECT** | Error text is `status-error` (red); the class name says red (G-VIS-1). | `components/JobManager/components/CopyJobDetails.tsx:156`, `components/modals/CreateLibraryModal.tsx:286` |
 | `text-red-500` | 28 | Nothing / inherited colour (palette cleared) | **DEFECT** | Error text is `status-error` (red); the class name says red (G-VIS-1). | `Settings/pages/ConnectedAppsSettings.tsx:327`, `Settings/pages/ConnectedAppsSettings.tsx:384` |
-| `text-sidebar-inkDull` | 72 | Nothing / inherited colour (palette cleared) | **DEFECT** | Typo for token `sidebar-ink-dull`; the name says dull text (G-EXP-13, G-VIS-14). | `components/JobManager/JobManagerPopover.tsx:36`, `components/Inspector/Inspector.tsx:116` |
+| `text-sidebar-inkDull` | 72 | Nothing / inherited colour (palette cleared) | **DEFECT** | Typo for token `sidebar-ink-dull`; the name says dull text (G-EXP-13, G-VIS-14). | `components/Inspector/Inspector.tsx:116` |
 | `text-sidebar-inkDull/70` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Typo for token `sidebar-ink-dull`; the name says dull text (G-EXP-13, G-VIS-14). | `components/Inspector/variants/FileInspector.tsx:1088` |
-| `text-sidebar-inkFaint` | 6 | Nothing / inherited colour (palette cleared) | **DEFECT** | Typo for token `sidebar-ink-faint`; the name says faint text (G-VIS-14). | `components/Inspector/primitives/Section.tsx:16`, `windows/Spacedrop.tsx:94` |
+| `text-sidebar-inkFaint` | 6 | Nothing / inherited colour (palette cleared) | **DEFECT** | Typo for token `sidebar-ink-faint`; the name says faint text (G-VIS-14). | `components/Inspector/primitives/Section.tsx:16` |
 | `text-yellow-200` | 1 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `components/modals/SyncSetupModal.tsx:460` |
-| `text-yellow-500` | 4 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `components/JobManager/JobsScreen/JobRow.tsx:148`, `components/SyncMonitor/components/PeerList.tsx:56` |
+| `text-yellow-500` | 4 | Nothing / inherited colour (palette cleared) | **DEFECT** | Status colour: error/warning/success map to `status-error`/`status-warning`/`status-success` at the stated opacity (G-VIS-17, G-ITEM-11). | `components/JobManager/JobsScreen/JobRow.tsx:148` |
 | `to-amber-500` | 1 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `routes/overview/ContentBreakdown.tsx:59` |
-| `to-cyan-500` | 3 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/ContentBreakdown.tsx:38`, `routes/overview/HeroStats.tsx:140` |
-| `to-emerald-500` | 2 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/ContentBreakdown.tsx:45`, `routes/overview/HeroStats.tsx:174` |
+| `to-cyan-500` | 3 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/HeroStats.tsx:140` |
+| `to-emerald-500` | 2 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/HeroStats.tsx:174` |
 | `to-green-500` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/HeroStats.tsx:233` |
 | `to-orange-500` | 1 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `routes/overview/ContentBreakdown.tsx:52` |
-| `to-pink-500` | 2 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/ContentBreakdown.tsx:31`, `routes/overview/HeroStats.tsx:159` |
+| `to-pink-500` | 2 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/HeroStats.tsx:159` |
 | `to-red-500` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/HeroStats.tsx:218` |
 | `to-rose-500` | 1 | Nothing / inherited colour (palette cleared) | **DEFECT** | Overview stat bars are gradients (`from-X to-Y` pairs); draw the gradient in the named hues (G-HOME-4). | `routes/overview/HeroStats.tsx:248` |
 | `to-slate-500` | 1 | Nothing / inherited colour (palette cleared) | **DEAD-CODE** | Only used by unreachable or prototype surfaces (demo windows, Spacedrop, SyncSetup, SizeCircle, ViewModeMenu swatches, /daemon route, ContentBreakdown). | `routes/overview/ContentBreakdown.tsx:66` |
-| `text-gray-350` | 1 | Inherits | **ASK** | Not a palette step; Input icons. See ASK list. | `@spacedrive/primitives` Input.tsx:109 |
-| `text-md` | 1 | Nothing (not a v4 utility) | **ASK** | Button `lg` font size. See ASK list (G-VIS-18). | `@spacedrive/primitives` Button.tsx:41 |
+| `text-gray-350` | 1 | Inherits | **DEFECT** | Input icons use `ink-dull`. Nearest: gray-350 read as the OKLCH midpoint of Tailwind v4.1.11 gray-300/400 (#b4bbc5) is ΔE_ok 0.042 from dark `ink-dull` (next: dark `ink`, 0.134); gray-300 and gray-400 tie at 0.083. Chosen on the default dark theme. Director 12-22, provisional (Jamie's answer overrides). | `@spacedrive/primitives` Input.tsx:109 |
+| `text-md` | 1 | Nothing (not a v4 utility) | **DEFECT** | Button `lg` is 16px (`text-base`) (G-VIS-18). Director 12-22, provisional (Jamie's answer overrides). | `@spacedrive/primitives` Button.tsx:41 |
 | `hover:bg-opacity-90` | 1 | Nothing | **DEFECT** | Hover feedback on `colored` Button; sibling variants use `hover:brightness-110`, so use that. | `@spacedrive/primitives` Button.tsx:69 |
 | `border-red-500 / focus-within:ring-red-400/30` | 2 | No red border or ring | **DEFECT** | Input `error` variant is named for a red error border and ring (G-VIS-1; HRN roadmap Input card). | `@spacedrive/primitives` Input.tsx:53-55 |
 | `text-green-500 / text-red-500 / text-yellow-500` | 3 | Toast icons inherit ink-faint | **DEFECT** | Toast icon colour by type: success, error, warning (G-VIS-16). | `@spacedrive/primitives` Toast.tsx:131-135 |
@@ -181,7 +201,7 @@ Rule: every registered shortcut works (decisions 19:57). Source: [keyboard.md](u
 | `global.focusSearchBar` | ⌘F | Works | **INTENDED** | Copied; works from inside a field. |
 | `mediaViewer.close / next / previous` | Esc, →, ← | Dead | **DEFECT** | Register and handle in the media viewer. |
 | `quickPreview.close` | Esc | Own handler | **DEFECT** | Register through the registry. |
-| `quickPreview.closeWithSpace` | Space | Own handler | **ASK** | Space closes today; see ASK QP-1. |
+| `quickPreview.closeWithSpace` | Space | Own handler | **DEFECT** | Register through the registry; Space closes the preview (Finder, G-QP-1). Director 12-22, provisional (Jamie's answer overrides). |
 
 ## C. Dark-only icons
 
@@ -198,7 +218,7 @@ Controls that look live and do nothing. Verdict is DEAD-CODE (do not build) unle
 
 - DEFECT, wire it: Quick Look menu item (G-MENU-1, same action as Space); File menu Duplicate / Rename / Move to Trash (G-KEY-6); Open and Reveal hints (G-MENU-3, G-KEY-1); Cmd+, (G-SET-1, G-TAB-7).
 - DEAD-CODE: daemon overlay Help button (G-DMN-2); Adapters Install (G-SHL-19, G-STOR-2); Storage search bar (G-SHL-18, G-STOR-1); File Kinds and device tile clicks (G-KINDS-1, G-ICON-11); sidebar drop handlers (G-DND-3, G-SB-2); `contextTags` prop (G-SB-14); `ContextMenuWindow` listener (G-MENU-11); Spacedrop and sync setup (G-DMN-8, G-DLG-8).
-- ASK: Inspector Favorite button (G-INSP-1).
+- DEFECT, hide it: Inspector Favorite button (G-INSP-1) until the favorite-persist daemon op (separate card) lands; Director 12-22, provisional (Jamie's answer overrides).
 
 ## E. G-* gap register
 
@@ -252,7 +272,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-DATA-4 | get_daemon_status returns socket_addr but the Platform type expects socket_path . Harmless; nothing reads it. | **DEAD-CODE** | Implementation or wire detail of the TS client only; nothing to build natively. |
 | G-DATA-5 | The Tauri error and loading screens use bg-gray-950 and text-white, not theme tokens . Visual area should decide. | **INTENDED** | Daemon error and loading screens stay dark (DMN-6). |
 | G-DATA-6 | Web drops Refresh for every normalized query: HttpTransport rejects any event whose body has no matching resource_type, and Refresh is a bare string with no body . | **DEFECT** | Honour Refresh events (gap entry: bug). |
-| G-DATA-7 | Web ignores library_id and path_scope , so every live list on web sees every file event in the daemon and depends on the client-side parent filter. | **DEFECT** | Filter by library_id and path_scope server-side, like Tauri. |
+| G-DATA-7 | Web ignores library_id and path_scope , so every live list on web sees every file event in the daemon and depends on the client-side parent filter. | **DEAD-CODE** | Hand-checked 12-22: web-only. `HttpTransport` shares one EventSource on purpose (browser 6-connection cap, transport.ts:274-279) and the daemon filters for the other transports (:308). Native note: native subscriptions pass library_id and path_scope in the daemon request, as Tauri does. |
 | G-DATA-8 | library_id never narrows resource events on the daemon either , so a volume or device event from another open library can merge into the current list. Known gap. | **INTENDED** | Core gap; client keeps filtering by parent. |
 | G-DATA-9 | No "tag" or "content_kind" resource emitter exists in core (searched every Identifiable impl and register_resource! call). | **DEAD-CODE** | No emitter exists; subscriptions never fire. Do not subscribe. |
 | G-DATA-10 | useSyncMonitor reads camelCase fields (newState, peerDeviceId, peerName, activityType) and tests 'BroadcastSent' in activityType, but the events carry snake_case fields… | **DEAD-CODE** | useSyncMonitor feeds the dead SyncMonitor (ACT-9). |
@@ -260,11 +280,11 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-DATA-12 | A Tauri event subscription that loses its TCP stream ends silently . It recovers only because a daemon loss also unmounts the Shell. | **DEFECT** | A lost subscription must resubscribe or surface the loss; silent end is a hole. |
 | G-DATA-13 | SubscriptionManager logs every subscribe and cleanup with console.log . Noise only. | **DEAD-CODE** | Implementation or wire detail of the TS client only; nothing to build natively. |
 | G-DATA-14 | None in the table itself. Gaps of individual call sites are listed in sections 1, 2, 4 and 5. | **DEAD-CODE** | No entry (empty by definition). |
-| G-DATA-15 | The keyboard hook keeps its own files.directory_listing query without folders_first and overlay, so typeahead and arrow navigation index into a list that can be ordered… | **DEFECT** | Typeahead and undo must read the on-screen listing; undo history must be capped like the jobs panel (200). |
-| G-DATA-16 | Undo fetches the entire job history with {status: null} and no limit while the jobs panel caps at 200. Performance gap. | **DEFECT** | Typeahead and undo must read the on-screen listing; undo history must be capped like the jobs panel (200). |
+| G-DATA-15 | The keyboard hook keeps its own files.directory_listing query without folders_first and overlay, so typeahead and arrow navigation index into a list that can be ordered… | **DEFECT** | Hand-checked 12-22: typeahead and arrow navigation must index the on-screen listing (with folders_first and overlay), not a second fetch (useExplorerKeyboard.ts:59). |
+| G-DATA-16 | Undo fetches the entire job history with {status: null} and no limit while the jobs panel caps at 200. Performance gap. | **DEFECT** | Hand-checked 12-22: undo reads job history capped at 200, like the jobs panel (`JOB_HISTORY_LIMIT`, ts-client useJobs.ts:50,94; undo passes `{status: null}` with no limit, useExplorerKeyboard.ts:220-221). |
 | G-DATA-17 | files.by_id is cached twice for one file when the popout inspector (LQ key) and FileInspector (NQ key) both mount . Duplicate fetch only. | **DEAD-CODE** | Implementation or wire detail of the TS client only; nothing to build natively. |
 | G-DATA-18 | The tag filter in the search toolbar uses an LQ key ("tags.search"), which useRefetchTagQueries ("query:tags.search") does not refresh . | **DEFECT** | The tag list must refresh with tag changes (intended by useRefetchTagQueries). |
-| G-DATA-19 | Filtered mode maps sort "type" to Size . Product decision or bug; keep visible behavior. | **ASK** | ASK: Filtered search maps sort "Type" to Size: build a real Type sort, or keep Size? |
+| G-DATA-19 | Filtered mode maps sort "type" to Size . Product decision or bug; keep visible behavior. | **DEFECT** | Build a real Type sort in filtered search; never map "Type" to Size. Director 12-22, provisional (Jamie's answer overrides). |
 | G-DATA-20 | The comment in useExplorerFiles lists a priority order (filtered > tag > recents > search > virtual > directory) that omits source and collection modes, which the code… | **DEAD-CODE** | Implementation or wire detail of the TS client only; nothing to build natively. |
 | G-DATA-21 | AddToLibraryModal validates paths with device_slug "local" and content search addresses sources the same way . Keep the literal. | **INTENDED** | Copied; platform or core decision, not a UI defect. |
 | G-DATA-22 | The React app never calls libraries.delete or libraries.rename; the Library settings page has only config.library.* (section 4.20). Missing feature, not a GPUI task. | **INTENDED** | Copied; platform or core decision, not a UI defect. |
@@ -285,7 +305,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-DLG-2 | Create library sets `dialog.state.open = false` directly instead of calling `dialogManager.setState`, so the dialog likely never closes after success and stays on… | **DEFECT** | Create library dialog must close on success (sets state directly instead of dialogManager.setState). |
 | G-DLG-3 | Rename "Add a rule" select is fixed to value `replace`, so it displays "Replace text" instead of the placeholder, and picking "Replace text" again does not fire a change… | **DEFECT** | The Select must show its placeholder and fire on first choice. |
 | G-DLG-4 | File Operation shows `⌘1/⌘2/⌘3` on every platform though Ctrl works off macOS; names shown without extension. | **DEFECT** | Platform shortcut labels, names with extension (same dialog already accepts Ctrl). |
-| G-DLG-5 | File Operation Enter submits even while validation loads; Organize, Flatten, Archive, Extract Enter ignores `validation.isLoading`. | **DEFECT** | Enter must wait for validation, as the sibling modals' Enter intends. |
+| G-DLG-5 | File Operation Enter submits even while validation loads; Organize, Flatten, Archive, Extract Enter ignores `validation.isLoading`. | **DEFECT** | Hand-checked 12-22: Enter is inert whenever the submit button is disabled. The siblings' Enter does not wait for validation either (`useSubmitOnEnter` omits `validation.isLoading`, RearrangeModal.tsx:104,240, ArchiveModal.tsx:102,234); the cited intent is each modal's own `submitDisabled`, which includes it (RearrangeModal.tsx:113, FileOperationModal.tsx:223). |
 | G-DLG-6 | File Operation calls `useLibraryQuery` inside `.map` (hook count follows the source count). | **DEAD-CODE** | Hook-order implementation detail. |
 | G-DLG-7 | Give to agent code blocks use `bg-app-darkBox`, a class with no CSS, so they have no background. Failure box uses `bg-status-error/10` (works). | **DEFECT** | bg-app-darkBox is the intended code-block fill (token app-dark-box). |
 | G-DLG-8 | SyncSetupModal is unreachable. Pairing modal uses `any` props and its own frame. | **DEAD-CODE** | SyncSetupModal unreachable; do not port. Pairing modal is a separate surface. |
@@ -326,15 +346,15 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-EXP-1 | None specific to the frame. The 50ms tab guard is a React render-timing workaround; | **INTENDED** | No gap; outcome copied. |
 | G-EXP-2 | Per-path sort preferences never apply. The load writes `uiState.sortBy` but the context exposes the tab's `sortBy` . The coercion effect also reads the unused field . | **DEFECT** | Per-path sort and live column width are visible controls whose wiring reads the wrong field (context.tsx:761-766,828,885-896). Make them work. |
 | G-EXP-3 | Column width slider does nothing live. `setViewSettings` only dispatches to UI state when one of `showFileSize`, the three video toggles, or `sizeViewItemLimit` is… | **DEFECT** | Per-path sort and live column width are visible controls whose wiring reads the wrong field (context.tsx:761-766,828,885-896). Make them work. |
-| G-EXP-4 | Folder view resets to grid. Because the load uses `prefs?.viewMode ?? defaultViewMode`, opening any folder that has never had its view changed shows grid even if the tab… | **ASK** | ASK: A folder with no saved view opens in grid even when the tab was in list: keep the tab's view (Finder) or reset to grid? |
+| G-EXP-4 | Folder view resets to grid. Because the load uses `prefs?.viewMode ?? defaultViewMode`, opening any folder that has never had its view changed shows grid even if the tab… | **DEFECT** | A folder with no saved view opens in the tab's current view (Finder); the default view applies only when the tab has none. Director 12-22, provisional (Jamie's answer overrides). |
 | G-EXP-5 | Scroll position is stored per tab but every view carries a "TODO: Preserve scroll position" comment and never reads it . | **DEFECT** | The per-tab scroll position is stored and every view has a TODO to restore it; restore it. |
 | G-EXP-6 | Two `foldersFirst` defaults disagree ; only the tab value is used. | **INTENDED** | Tab value true wins; copied. |
 | G-EXP-7 | Search by name sorts descending (Z to A) because direction is always `Desc` . Likely a bug; list it, do not copy blindly. Needs a decision. | **DEFECT** | Sort Name must run A to Z; only date and size default to descending (useExplorerFiles.ts:101-104 forces Desc for every field). |
 | G-EXP-8 | Switching media view to "Date Created" and then back to grid or list sends `sort_by: "created"` to `files.directory_listing`, which is not a `DirectorySortBy` value . | **DEFECT** | "created" is not a DirectorySortBy value; coerce on view switch (the coercion exists but reads the wrong field). |
 | G-EXP-9 | No hidden-files toggle in browse. Finder has Cmd+Shift+. for this. Missing feature; list only. | **INTENDED** | Missing feature; not built in parity. |
-| G-EXP-10 | Symlinks get no badge and no alias icon (an `Alias.webp` icon exists in `packages/assets/icons/`), and double-click does nothing for them in grid and list . | **ASK** | ASK: Symlinks get no badge and do nothing on double-click: show the Alias art and follow the link? |
+| G-EXP-10 | Symlinks get no badge and no alias icon (an `Alias.webp` icon exists in `packages/assets/icons/`), and double-click does nothing for them in grid and list . | **DEFECT** | Symlinks show the Alias art (`packages/assets/icons/Alias.webp`) and double-click follows the link to its target. Director 12-22, provisional (Jamie's answer overrides). |
 | G-EXP-11 | View option icons are `text-white`; in the light theme the panel background is white, so the icons vanish . Light-theme bug; | **DEFECT** | Use the menu ink color; text-white on a white light panel is invisible (ViewModeMenu.tsx:115-118). |
-| G-EXP-12 | ⌘1 to ⌘6 hints are wrong: those combos switch tabs. Either remove the hints or add view keybinds; needs a decision. Do not copy a wrong hint without flagging. | **ASK** | ASK: The Views menu shows ⌘1 to ⌘6 which switch tabs: remove the hints, or bind view keys and move tab-select? |
+| G-EXP-12 | ⌘1 to ⌘6 hints are wrong: those combos switch tabs. Either remove the hints or add view keybinds; needs a decision. Do not copy a wrong hint without flagging. | **DEFECT** | Remove the wrong ⌘1 to ⌘6 hints from the Views menu. Tab-select (`global.selectTab1..9`) is unchanged; no view keybinds are added. Director 12-22, provisional (Jamie's answer overrides). |
 | G-EXP-13 | Labels use `text-sidebar-inkDull` and `text-sidebar-inkFaint`, which generate no CSS, so the labels inherit the body color. | **DEFECT** | Intended tokens are sidebar-ink-dull / sidebar-ink-faint (dead-class table). |
 | G-EXP-14 | `color` fields in the view options (`bg-accent`, `bg-purple-500`, ...) are never rendered . | **DEAD-CODE** | Unused color field and commented-out Timeline view. |
 | G-EXP-15 | A commented-out "Timeline" view remains . | **DEAD-CODE** | Unused color field and commented-out Timeline view. |
@@ -350,7 +370,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-FOP-3 | Shortcut labels `⌘1/⌘2/⌘3` show on Windows/Linux though the handler accepts Ctrl. Gap. | **DEFECT** | Show Cmd on macOS, Ctrl elsewhere; handler already accepts both. |
 | G-FOP-4 | Cmd/Ctrl+1..3 in the dialog also trigger the global tab-select keybinds; S/K/O also feed the explorer typeahead behind the dialog; | **DEFECT** | Modal suppression: a dialog owns its keys; gap entry says do not replicate. |
 | G-FOP-5 | Keyboard copy/cut does not filter virtual items; the menu does. Minor gap. | **DEFECT** | Keyboard copy/cut must skip virtual items, as the menu does. |
-| G-FOP-6 | Blur cancels the rename; the code comment calls this Finder behavior, but Finder commits on click-away. Product decision; React behavior is cancel. | **ASK** | ASK: Same decision as ITEM-9 (rename on blur: cancel or commit). |
+| G-FOP-6 | Blur cancels the rename; the code comment calls this Finder behavior, but Finder commits on click-away. Product decision; React behavior is cancel. | **DEFECT** | Blur commits the rename (Finder). Same decision as ITEM-9. Director 12-22, provisional (Jamie's answer overrides). |
 | G-FOP-7 | No click-to-rename on a selected name and no F2 on Windows/Linux. Gap. | **INTENDED** | Missing feature or deliberate product behaviour (confirm dialogs); gap entry says keep. Not built in parity. |
 | G-FOP-8 | No inline rename in column, media or size views; Enter there leaves a hidden rename state (static). Gap. | **DEFECT** | Enter must not leave a hidden rename state in column, media, size views. |
 | G-FOP-9 | The extension is not editable inline; changing it needs batch rename. Gap (Finder allows it with a confirmation). | **INTENDED** | Missing feature or deliberate product behaviour (confirm dialogs); gap entry says keep. Not built in parity. |
@@ -369,7 +389,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | Gap | What | Verdict | Intent / decision |
 |---|---|---|---|
 | G-GRID-1 | Card content can be taller than the row pitch: about 144px at default against 140px; | **DEFECT** | Rows must size to content; overlapping labels are a defect (gap entry: treat as a bug). |
-| G-GRID-2 | Error and warning colors for drop validation have no CSS (`ring-red-500`, `bg-red-500`, `bg-amber-500`), so an error target shows no ring and a banner with white text on… | **DEFECT** | Drop-validation ring and badge intend red/amber status colors (FileCard.tsx:199-209). |
+| G-GRID-2 | Error and warning colors for drop validation have no CSS (`ring-red-500`, `bg-red-500`, `bg-amber-500`), so an error target shows no ring and a banner with white text on… | **DEFECT** | Drop-validation ring and badge use `status-error` and `status-warning` (FileCard.tsx:199-209), as ITEM-11. |
 | G-GRID-3 | No keyboard focus indicator, no hover state, no window-unfocused selection style. Finder dims selection when the window loses focus. Missing feature; list only. | **INTENDED** | Missing feature; not built in parity. |
 | G-GRID-4 | No loading or empty-folder state. | **INTENDED** | Missing feature; not built in parity. |
 | G-GRID-5 | `focused` prop is passed and ignored. | **DEAD-CODE** | Ignored prop and padding with no effect. |
@@ -399,7 +419,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-ICON-2 | `Code-20`, `Config-20`, `Font-20` and `Dotfile-20` exist only as outline glyphs, so code, config and font files have no 3D art. Known gap. | **INTENDED** | Known art gap; fallback copied (7: xls mapping gap is art, fallback kept). |
 | G-ICON-3 | The light theme never uses `_Light` file art (hard-coded `isDark = true`). Visible behavior; replicate, but list as a light-theme gap. | **DEFECT** | Choose _Light art by theme (decisions 19:57). |
 | G-ICON-4 | The file-name half of the badge lookup rarely works because `File.name` is the stem. Bug; do not try to "fix" it silently in GPUI, keep stem semantics and list it. | **DEFECT** | Look badges up by the full file name; the half that reads File.name is plainly meant to match full names (Dockerfile etc.). |
-| G-ICON-5 | About 201 of the 564 badge names referenced by `icons.json` have no SVG in `Extras/` (for example `access`, `arduino`, `circleci`, `config`), so `beardedIconUrls[name]`… | **ASK** | ASK: About 201 badge names have no SVG so common extensions (ts, js, py, json) show no badge: ship the missing Bearded art, or keep no badge? |
+| G-ICON-5 | About 201 of the 564 badge names referenced by `icons.json` have no SVG in `Extras/` (for example `access`, `arduino`, `circleci`, `config`), so `beardedIconUrls[name]`… | **INTENDED** | No badge for names without art; list the gap in PARITY.md. License: upstream BeardedBear/bearded-icons is GPL-3.0 (`LICENSE` on master; GitHub reports GPL-3.0), while this repo is Apache-2.0 and ships the vendored subset only under the author's permission (`packages/assets/svgs/ext/CREDITS.md`). No art is added without a new grant, and none of the 201 missing names has an SVG upstream anyway (0 of 201 in the master tree, 2026-12-22). Note: `typescript`, `python`, `json`, `markdown`, `yaml`, `shell` and `xml` art is in `Extras/`, but `ts`, `py`, `json`, `md`, `yml`, `sh` and `xml` reach it only through `languageIds`, which `getBeardedIcon` ignores. That is a lookup gap, not an art gap, and is not built here. Director 12-22, provisional (Jamie's answer overrides). |
 | G-ICON-6 | Unknown extensions that collide with icon names (`.lock`, `.node`, `.box`) draw unrelated art. Bug; list, do not replicate on purpose. | **DEFECT** | Unknown extensions must not draw unrelated art (.lock, .node, .box). |
 | G-ICON-7 | `Document_xls` cannot show for files the daemon classifies as `spreadsheet`. Known gap. | **INTENDED** | Known art gap; fallback copied (7: xls mapping gap is art, fallback kept). |
 | G-ICON-8 | `Thumb.tsx` exports an unused `Icon` component. Dead code. | **DEAD-CODE** | Dead code or dead data. |
@@ -429,13 +449,13 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-ICON-32 | Inspector Section for video and audio metadata uses the Image glyph . Looks like a copy-paste slip; replicate as is, list it. | **DEFECT** | Video and audio sections use video and audio glyphs, not Image (copy-paste slip, FileInspector.tsx:725,769). |
 | G-ICON-33 | Weight is set by consumers, not by a theme or context, so sizes drift (10, 12, 13, 14, 16, 18, 20, 22, 24, 28, 32, 48 px all occur). | **INTENDED** | Copied as is (art set, sizes, duplicates, order). |
 | G-ICON-34 | `apps/tauri/src/components/DragDemo.tsx@723724b` is a dev route (`/drag-demo`) using Copy, Eye, Share, Trash. Do not port. | **DEAD-CODE** | Dead code or dead data. |
-| G-ICON-35 | The two inline SVGs and the text check mark are not from Phosphor or `packages/assets`; | **DEFECT** | Platform-correct keybind labels. |
+| G-ICON-35 | The two inline SVGs and the text check mark are not from Phosphor or `packages/assets`; | **DEFECT** | Hand-checked 12-22: two parts. (a) Keybind labels: ⌘ on macOS, Ctrl elsewhere (ViewModeMenu.tsx, useFileContextMenu.ts, useVolumeContextMenu.ts, TabBar.tsx). Native is macOS-only for now, so ⌘ is correct there. (b) The two inline SVGs and the text check mark: draw them with Phosphor or `packages/assets` art. Their file location is not cited and was not found in ViewModeMenu.tsx. |
 
 ### inspector ([inspector.md](ui-reference/inspector.md))
 
 | Gap | What | Verdict | Intent / decision |
 |---|---|---|---|
-| G-INSP-1 | Favorite button only flips local state, has a TODO and never persists. | **ASK** | ASK: The Inspector Favorite star only flips local state: persist it (needs a daemon op), or drop the button? |
+| G-INSP-1 | Favorite button only flips local state, has a TODO and never persists. | **DEFECT** | Hide the Favorite button until a daemon op persists it; it returns with the favorite-persist daemon op (separate card). Director 12-22, provisional (Jamie's answer overrides). |
 | G-INSP-2 | The "AI Processing" section header shows with an empty body when no extracted text exists. | **DEFECT** | Hide the empty AI Processing section. |
 | G-INSP-3 | Video, Audio and Image Info sections all use the `Image` icon. | **DEFECT** | Video and audio sections use their own glyphs (see ICON-32). |
 | G-INSP-4 | Chat tab is a hard-coded mock in dev builds; its Phosphor icons are given `size={4}` and `size={3}`, so they render at 4 px and 3 px. | **DEAD-CODE** | Mock chat, unused primitive, prototype inspector, stale README. |
@@ -444,7 +464,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-INSP-7 | Map tile API key is embedded in client code and Google Maps opens in a browser tab. | **DEAD-CODE** | Maplibre key and Google link do not apply to the MapKit host. |
 | G-INSP-8 | Creating a tag from the picker applies it twice (once inside the picker, once in the inspector's `onSelect`). | **DEFECT** | Creating a tag applies it once. |
 | G-INSP-9 | Tag apply targets content but remove targets the file, so removing a tag added to content from one copy may leave it on other copies. Intended per the comment. | **INTENDED** | Intended per code comment. |
-| G-INSP-10 | Multi-select dates use the system locale while single-file dates use en-US. | **DEFECT** | Use one date locale. |
+| G-INSP-10 | Multi-select dates use the system locale while single-file dates use en-US. | **DEFECT** | Hand-checked 12-22: multi-select dates use the same formatter and locale as single-file dates (`en-US`, FileInspector.tsx:260-266,545); MultiFileInspector.tsx:196-218 calls `toLocaleDateString()` with the system locale. |
 | G-INSP-11 | "Show in Finder" label on all platforms. | **DEFECT** | Platform name for the reveal action. |
 | G-INSP-12 | Primitives `Thumbnail` is unused. | **DEAD-CODE** | Mock chat, unused primitive, prototype inspector, stale README. |
 | G-INSP-13 | KnowledgeInspector is a prototype: a canned reply "This is a prototype. AI responses will be implemented soon!" 500 ms after send; chips do nothing. | **DEAD-CODE** | Mock chat, unused primitive, prototype inspector, stale README. |
@@ -463,8 +483,8 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-ITEM-5 | `File.Title` and `File.Metadata` are exported but unused by any view . `Title` would also double the extension. Do not port them. | **DEAD-CODE** | Unused File.Title and File.Metadata. |
 | G-ITEM-6 | Display names lose the original extension case: `IMG_0001.JPG` shows as `IMG_0001.jpg` . Daemon behavior; GPUI shows what it receives. | **INTENDED** | Daemon behaviour, shown as received. |
 | G-ITEM-7 | No sync or cloud status badges exist; do not invent them. | **INTENDED** | Do not invent badges. |
-| G-ITEM-8 | The field has no visible border or background, so it is hard to tell rename mode apart from a label. Finder draws a bordered field. Inconsistent styling; list it. | **ASK** | ASK: Rename field has no border or fill: draw a bordered field like Finder, or keep it bare? |
-| G-ITEM-9 | Blur cancels. Finder commits on blur. The comment claims Finder parity but the behavior is the opposite. Needs a decision. | **ASK** | ASK: Rename commits or cancels on blur? React cancels (comment claims Finder, which commits). Also decides FOP-6. |
+| G-ITEM-8 | The field has no visible border or background, so it is hard to tell rename mode apart from a label. Finder draws a bordered field. Inconsistent styling; list it. | **DEFECT** | Draw a bordered rename field (Finder), with the text-input border and fill tokens. Director 12-22, provisional (Jamie's answer overrides). |
+| G-ITEM-9 | Blur cancels. Finder commits on blur. The comment claims Finder parity but the behavior is the opposite. Needs a decision. | **DEFECT** | Blur commits the rename (Finder). Same decision as FOP-6. Director 12-22, provisional (Jamie's answer overrides). |
 | G-ITEM-10 | Users cannot change the extension. | **INTENDED** | Missing feature; not built in parity. |
 | G-ITEM-11 | Red and amber tones have no CSS, so conflict, replace, and delete badges render as plain text with no fill, and the delete strikethrough has the default color. Bug; | **DEFECT** | Plan badges use status-error and status-warning (PlanMark.tsx:36-38). |
 | G-ITEM-12 | Column and media views show no plan marks. | **INTENDED** | Missing feature; not built in parity. |
@@ -505,7 +525,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | Gap | What | Verdict | Intent / decision |
 |---|---|---|---|
 | G-LIST-1 | Zebra stripes never render (`bg-app-darkBox/50` has no CSS). The intent is a 50% `app-dark-box` stripe on even rows. Needs a decision on whether GPUI shows stripes. | **DEFECT** | Zebra stripes are intended: source comment "Alternating background" on bg-app-darkBox/50 (TableRow.tsx:133). |
-| G-LIST-2 | The table does not fill the window width; the name column does not grow. Finder's name column fills. Likely unintended; flag for a decision. | **ASK** | ASK: List view name column does not fill the window: grow the name column like Finder? |
+| G-LIST-2 | The table does not fill the window width; the name column does not grow. Finder's name column fills. Likely unintended; flag for a decision. | **DEFECT** | The name column grows to fill the window width; the other columns keep their widths. Director 12-22, provisional (Jamie's answer overrides). |
 | G-LIST-3 | No hover highlight, no focus ring, no window-inactive selection color. | **INTENDED** | Missing feature; not built in parity. |
 | G-LIST-4 | Rows are not draggable and folder rows are not drop targets (grid cards are). Inconsistent; list it. | **INTENDED** | Missing feature; not built in parity. |
 | G-LIST-5 | Column widths reset when the list remounts. | **INTENDED** | Missing feature; not built in parity. |
@@ -571,16 +591,16 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 
 | Gap | What | Verdict | Intent / decision |
 |---|---|---|---|
-| G-QP-1 | Space never toggles play in video or audio, because the preview shell captures Space and closes. The players' Space handlers and the README-style hints are dead. | **ASK** | ASK: Space in Quick Preview closes it, so media cannot be toggled with Space: keep Space = close, or Space = play/pause on media? |
-| G-QP-2 | Left/Right in a video or audio preview both seek the media and move the explorer selection (grid and media views handle arrows at window level too), so the preview jumps… | **ASK** | ASK: Left/Right in a video preview both seek and change the selection: seek only, change item only, or modifier for one? |
+| G-QP-1 | Space never toggles play in video or audio, because the preview shell captures Space and closes. The players' Space handlers and the README-style hints are dead. | **INTENDED** | Space closes the preview (Finder), as React does. Media plays and pauses through its own on-screen controls; the players' Space handlers and Space hints are not built. Director 12-22, provisional (Jamie's answer overrides). |
+| G-QP-2 | Left/Right in a video or audio preview both seek the media and move the explorer selection (grid and media views handle arrows at window level too), so the preview jumps… | **DEFECT** | Left/Right change the item (Finder) and never seek; seeking moves to the player controls. Director 12-22, provisional (Jamie's answer overrides). |
 | G-QP-3 | Code highlighting effectively never applies: the text renderer derives the extension from `file.name.split('.').pop()`, but `name` has no extension, so it passes the… | **DEFECT** | Highlight by real extension. |
 | G-QP-4 | TextViewer replaces the line list with each streamed chunk instead of appending, so a file larger than one stream chunk shows only its last chunk. | **DEFECT** | Append streamed chunks. |
 | G-QP-5 | Prism theme follows the OS color scheme, not the app theme. | **DEFECT** | Prism follows the app theme. |
 | G-QP-6 | The top bar title shows the name without extension. | **DEFECT** | Title shows the extension. |
-| G-QP-7 | `useZoomPan` steps by 0.1 in floating point: 1 + 0.1 - 0.1 = 1.0000000000000002, so after one zoom in and one zoom out the image stays "zoomed" (reset button and "100%"… | **DEFECT** | Zoom steps without drift. |
+| G-QP-7 | `useZoomPan` steps by 0.1 in floating point: 1 + 0.1 - 0.1 = 1.0000000000000002, so after one zoom in and one zoom out the image stays "zoomed" (reset button and "100%"… | **INTENDED** | Hand-checked 12-22: the button steps do not drift. `zoomOut` clamps with `Math.max(minZoom, z - 0.1)` and returns exactly 1 after any run of in-then-out steps (checked 1 to 40 steps; useZoomPan.ts:27-40). Only wheel zoom (`-deltaY/500`, :60-66) lands on arbitrary values, which is input, not drift. Copy the zoom as is. |
 | G-QP-8 | Zoom level is not reset when moving to the next image; only the shell's padding flag resets. | **DEFECT** | Reset zoom on next file. |
 | G-QP-9 | Browser fullscreen (F) only fullscreens the video element's container; the controls live outside it and disappear. | **DEFECT** | Fullscreen must keep the controls. |
-| G-QP-10 | Audio gradient never pauses (the `.paused` class is defined but never applied). | **DEFECT** | Audio gradient pauses (.paused defined, never applied). |
+| G-QP-10 | Audio gradient never pauses (the `.paused` class is defined but never applied). | **DEFECT** | The audio gradient animation pauses while audio is paused (`.paused` is defined at styles.css but never applied). |
 | G-QP-11 | Audio volume does not persist, unlike video. | **DEFECT** | Audio volume persists, like video. |
 | G-QP-12 | Subtitle font size comment says 0.8 to 2.0, slider goes to 2.5. | **INTENDED** | Slider range copied as shipped (comment is stale). |
 | G-QP-13 | Documents (PDF, office) show only an icon card. | **INTENDED** | Copied. |
@@ -659,7 +679,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-SET-16 | "System" tile preview uses `bg-app` of whatever theme is active, so it shows the dark color in the Settings window even when the OS is light. Cosmetic. | **DEFECT** | System tile previews the OS scheme. |
 | G-SET-17 | No accent color, font size, density, sidebar icon size, or reduced-motion setting. See section 13. | **INTENDED** | Copied; missing or no-op setting kept as React ships. |
 | G-SET-18 | Generate Thumbnails, Thumbnail Quality, AI Tagging, Sync Enabled and Encryption persist but change nothing in core. | **INTENDED** | Control kept and marked not yet effective. |
-| G-SET-19 | "Encryption: Encrypt library data at rest" claims a capability that does not exist. Misleading copy; flag for product. | **ASK** | ASK: The Encryption toggle claims at-rest encryption that does not exist: relabel, hide, or keep? |
+| G-SET-19 | "Encryption: Encrypt library data at rest" claims a capability that does not exist. Misleading copy; flag for product. | **DEFECT** | Hide the Encryption toggle. We never claim a capability that does not exist. Director 12-22, provisional (Jamie's answer overrides). |
 | G-SET-20 | Library name, description and delete/export library are not on this page. See section 13. | **INTENDED** | Copied; missing or no-op setting kept as React ships. |
 | G-SET-21 | Every control on this page is a no-op today. GPUI should replicate the page visually and the parity doc should list it as a known gap; | **INTENDED** | Copied; missing or no-op setting kept as React ships. |
 | G-SET-22 | "Skip Hidden Files" here is about indexing, not about showing hidden files in the explorer. There is no "Show hidden files" display setting anywhere (section 13). | **INTENDED** | Copied; missing or no-op setting kept as React ships. |
@@ -667,7 +687,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-SET-24 | The restart note is page-local state and disappears on navigation even though the restart is still pending. Known gap. | **INTENDED** | Copied; missing or no-op setting kept as React ships. |
 | G-SET-25 | With no library selected, `ai.providers.list` is disabled , so the page shows the skeleton forever instead of an empty state. Bug; | **DEFECT** | Empty state when no library is selected. |
 | G-SET-26 | Model sizes use `formatBytes` imported from the Overview route's DevicePanel , a cross-route dependency. Implementation detail only. | **DEAD-CODE** | Web or implementation detail. |
-| G-SET-27 | Telemetry toggle is on by default and does nothing. Product direction says the interface "remains useful without a hosted service, account, or telemetry" . | **ASK** | ASK: Telemetry toggle is on by default and does nothing: default off, hide, or keep as is? |
+| G-SET-27 | Telemetry toggle is on by default and does nothing. Product direction says the interface "remains useful without a hosted service, account, or telemetry" . | **DEFECT** | Hide the Telemetry toggle. Spacedrive collects nothing; no telemetry. Director 12-22, provisional (Jamie's answer overrides). |
 | G-SET-28 | "No bindings yet." is a hardcoded line at the end of every client card regardless of state . Placeholder; | **DEAD-CODE** | Hard-coded placeholder line on every card. |
 | G-SET-29 | Failure text uses `text-red-500`, which has no color under the tokens package (stock colors are cleared), so errors render in the inherited text color, not red . Bug; | **DEFECT** | Failure text is red (status-error). |
 | G-SET-30 | Per-folder Revoke has no confirmation, unlike Revoke client. Keep as-is. | **INTENDED** | Copied; missing or no-op setting kept as React ships. |
@@ -684,7 +704,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | Gap | What | Verdict | Intent / decision |
 |---|---|---|---|
 | G-SHL-1 | Inspector drag strip is pointer-events-none, so it cannot drag the window . Treat as a gap; | **DEFECT** | Title strip drags the window. |
-| G-SHL-2 | The sidebar top 43px has no drag region in code. Whether the native title bar band still drags on macOS depends on runtime window setup I could not verify from code. | **DEFECT** | Title strip drags the window. |
+| G-SHL-2 | The sidebar top 43px has no drag region in code. Whether the native title bar band still drags on macOS depends on runtime window setup I could not verify from code. | **INTENDED** | Hand-checked 12-22: the gap is a runtime question the reference could not answer from code, not a known defect. Copy React's drag regions (Inspector.tsx:92, TopBar.tsx:36,45); verify on a Mac during the card, and if the sidebar band does not drag, fix it under SHL-1. |
 | G-SHL-3 | Linux gets no titlebar styling at all (native decorations over a transparent window). Gap, keep native. | **DEAD-CODE** | Linux, demo windows, web-only, unreachable route. |
 | G-SHL-4 | macOS theme is locked to dark at the window level even when the app theme is light . Light theme then renders inside a dark-appearance window (native controls, menus). | **DEFECT** | Window appearance follows the theme (see VIS-8). |
 | G-SHL-5 | View menu exposes demo windows (Drag Demo, Spacedrop) in shipping builds. Gap, do not replicate unless asked. | **DEAD-CODE** | Linux, demo windows, web-only, unreachable route. |
@@ -704,13 +724,13 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-SHL-19 | Adapters "Install" button does nothing . Gap. | **DEAD-CODE** | Install button does nothing; do not ship a dead control. |
 | G-SHL-20 | No sidebar toggle on non-explorer routes; once hidden on an explorer route, Home, Storage and Activity have no control to bring it back. Gap. | **DEFECT** | A panel toggle must exist wherever the panel can be hidden. |
 | G-SHL-21 | PathBar width uses character-count estimates, not measured text; long names can clip. Replicate the clamp values; | **INTENDED** | Clamp values copied. |
-| G-SHL-22 | The camelCase token classes above. List as gap; replicate the rendered result, not the intended dull color, unless a maintainer decides to fix it. | **DEFECT** | Intended tokens sidebar-ink-dull / sidebar-ink-faint. |
+| G-SHL-22 | The camelCase token classes above. List as gap; replicate the rendered result, not the intended dull color, unless a maintainer decides to fix it. | **DEFECT** | Intended tokens sidebar-ink-dull / sidebar-ink-faint. Hand-checked 12-22: umbrella row; same defect as EXP-13, SB-12, STOR-3, SET-37/VIS-15 and the dead-class table. Build it once. |
 
 ### explorer-size ([explorer-size.md](ui-reference/explorer-size.md))
 
 | Gap | What | Verdict | Intent / decision |
 |---|---|---|---|
-| G-SIZE-1 | Folder gradient is broken: the code wraps CSS variables in `hsl(...)` but the built CSS stores them as hex (`--color-accent:#2499ff`), so the stop colors are invalid . | **DEFECT** | Folder gradient intends the accent/tokens; render valid colors. |
+| G-SIZE-1 | Folder gradient is broken: the code wraps CSS variables in `hsl(...)` but the built CSS stores them as hex (`--color-accent:#2499ff`), so the stop colors are invalid . | **DEFECT** | Hand-checked 12-22: folder gradient stops are `accent-faint`, `accent`, `accent-deep` (hsl 208 at 64/57/47%, the code's own fallbacks); render valid colors (SizeView.tsx:49-63 wraps hsl tokens in `hsl(...)`). |
 | G-SIZE-2 | File colors never apply: the code reads the extension from `file.name`, which is the stem without extension, so every file uses `bg-app-box` . Bug. | **DEFECT** | File colors come from the real extension. |
 | G-SIZE-3 | Bubble labels show the stem without extension. | **DEFECT** | Labels show the extension. |
 | G-SIZE-4 | "Fit to View" and "Reset Zoom" do the same thing. | **INTENDED** | Copied. |
@@ -721,10 +741,10 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 
 | Gap | What | Verdict | Intent / decision |
 |---|---|---|---|
-| G-SRCH-1 | Date preset detection rounds elapsed days, so "Today" becomes "Custom" after the date rolls . Minor; replicate. | **DEFECT** | Date presets use calendar days. |
+| G-SRCH-1 | Date preset detection rounds elapsed days, so "Today" becomes "Custom" after the date rolls . Minor; replicate. | **DEFECT** | Hand-checked 12-22: the pill must keep showing the preset that set the range. `activeDays` is `Math.round(elapsed / 86_400_000)` from a start of now minus N days (SearchToolbar.tsx:360-366,396-402), so "Today" turns to "Custom" about 12 hours after it is picked, not at the date roll. Store the chosen preset rather than inferring it from elapsed time. |
 | G-SRCH-2 | Size presets use decimal MB while the rest of the app formats bytes in binary units (FileCopyRenderer formatBytes uses 1024). Gap, list only. | **INTENDED** | Copied. |
 | G-SRCH-3 | Archived and volume filters exist in the wire type but have no UI . | **INTENDED** | Copied. |
-| G-SRCH-4 | Recents lacks the top bar items (no view switcher, no sort), so the user cannot change its view from the Recents page. Likely unintended; list it. | **ASK** | ASK: Recents has no view switcher or sort in the top bar: add them? |
+| G-SRCH-4 | Recents lacks the top bar items (no view switcher, no sort), so the user cannot change its view from the Recents page. Likely unintended; list it. | **DEFECT** | Add the view switcher and sort to the Recents top bar, as in browse. Director 12-22, provisional (Jamie's answer overrides). |
 | G-SRCH-5 | `/search` and `/favorites` are "coming soon" placeholders (`packages/interface/src/router.tsx:38-45@723724b`, `:107-114`; | **DEAD-CODE** | Placeholders ("coming soon"). |
 
 ### storage ([storage.md](ui-reference/storage.md))
@@ -783,17 +803,17 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-VIS-5 | Light theme: explorer thumbnails always use dark-variant icons (`getIcon(kind, true, ...)` with the comment `// Dark theme`), so `_Light` variants are never shown in… | **DEFECT** | Light variants of icons by theme. |
 | G-VIS-6 | Settings window never mounts `useTheme`, so it opens dark for a light-theme user, and only changes when a tile is clicked inside it. | **DEFECT** | Apply the saved theme before first paint, in every window. |
 | G-VIS-7 | Every window paints dark until `config.app.get` returns (no cached theme). | **DEFECT** | Apply the saved theme before first paint, in every window. |
-| G-VIS-8 | macOS desktop locks the app appearance to dark at startup, so the webview most likely always reports `prefers-color-scheme: dark` and `system` resolves to dark there. | **DEFECT** | System follows the OS appearance. |
+| G-VIS-8 | macOS desktop locks the app appearance to dark at startup, so the webview most likely always reports `prefers-color-scheme: dark` and `system` resolves to dark there. | **DEFECT** | System follows the OS appearance. Hand-checked 12-22: the dark lock is in code (`lock_app_theme(1)`, apps/tauri main.rs); that the webview then reports dark is unverified until checked on a Mac. |
 | G-VIS-9 | Windows title bar and border are forced to `#1E1E1E` in every theme. | **DEAD-CODE** | Windows chrome, replaced vibrancy (glass), unused tokens, console logging. |
 | G-VIS-10 | Quick Preview code highlighting follows the OS appearance, not the app theme. | **DEFECT** | Prism and Quick Preview loading follow the app theme. |
 | G-VIS-11 | Quick Preview "Loading..." uses `text-ink` on a black backdrop, so it is dark gray on black in light. | **DEFECT** | Prism and Quick Preview loading follow the app theme. |
 | G-VIS-12 | Transparent-image checkerboard is hardcoded `#16161b`, same in every theme. | **INTENDED** | Copied as shipped. |
-| G-VIS-13 | Light `ink-faint` on `app` is 2.98:1 (dark is 4.5:1). | **ASK** | ASK: Light ink-faint on app is 2.98:1: darken the light token, or keep the token value? |
+| G-VIS-13 | Light `ink-faint` on `app` is 2.98:1 (dark is 4.5:1). | **DEFECT** | Darken light `ink-faint` from hsl(235, 5%, 60%) (#94959e, 2.99:1 on light `app` hsl(235, 5%, 100%) = #ffffff) to **hsl(235, 5%, 48%) (#747581, 4.55:1)**. 48% is the lightest whole-percent step that clears 4.5:1 (49% gives 4.39:1); it stays lighter than light `ink-dull` (40%, 6.07:1). Values from `@spacedrive/tokens@0.2.3` `themes/light.css`; WCAG 2 relative luminance. Director 12-22, provisional (Jamie's answer overrides). |
 | G-VIS-14 | Inspector labels are meant to be dull and section titles faint, but render at full `sidebar-ink`. | **DEFECT** | Labels dull, section titles faint (InfoRow.tsx:18, Section.tsx:16). |
 | G-VIS-15 | Circle-button icons never dim; hover text change is invisible. | **DEFECT** | Circle-button icons dim and hover changes. |
-| G-VIS-16 | Toast type icons are not colored. | **DEFECT** | Toast icons colored by type. |
-| G-VIS-17 | Status dots (sync peer state, daemon state, view-mode swatches) using palette colors are invisible. | **DEFECT** | Status dots visible. |
-| G-VIS-18 | Button size `lg` uses `text-md`, which does not exist. | **ASK** | ASK: Button lg uses the non-existent text-md so it renders at inherited size: pick lg font size (14px like md, or 16px)? |
+| G-VIS-16 | Toast type icons are not colored. | **DEFECT** | Hand-checked 12-22: toast icons use `status-success`, `status-error`, `status-warning` (primitives Toast uses dead `text-green-500`/`text-red-500`/`text-yellow-500`). |
+| G-VIS-17 | Status dots (sync peer state, daemon state, view-mode swatches) using palette colors are invisible. | **DEFECT** | Hand-checked 12-22: status dots (daemon overlay, device connection, sync) use the `status-*` tokens or the named hue (dead-class table). The view-mode swatches are not status dots: their `color` field is never read (ViewModeMenu.tsx:23-67), so they are DEAD-CODE (G-EXP-14). |
+| G-VIS-18 | Button size `lg` uses `text-md`, which does not exist. | **DEFECT** | Button `lg` is 16px (`text-base`); `md` stays 14px. Director 12-22, provisional (Jamie's answer overrides). |
 | G-VIS-19 | Select trigger chevron renders at 24px because it has no size class. | **INTENDED** | Copied as shipped. |
 | G-VIS-20 | Theme picker tiles paint each theme with a hardcoded fill. Five match that theme's `app` value; | **DEFECT** | Midnight tile uses its app value. |
 | G-VIS-21 | Native window vibrancy (`sidebar` effect) is configured but fully covered by the opaque shell root. | **DEAD-CODE** | Windows chrome, replaced vibrancy (glass), unused tokens, console logging. |
