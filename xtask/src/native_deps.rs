@@ -3,9 +3,9 @@
 //! Native dependencies download and extraction
 
 use anyhow::{Context, Result};
+use sha2::Digest;
 use std::fs;
 use std::path::Path;
-use sha2::Digest;
 use xz2::read::XzDecoder;
 
 const NATIVE_DEPS_URL: &str =
