@@ -3,7 +3,7 @@
 # PR gets its answer without waiting on the full workspace jobs in ci.yml. It
 # replaces the old native-macos job. Its paths are every workspace crate the
 # native crates link (apps/native/scripts/one-gpui.sh's cargo tree lists them)
-# and the root manifest and lockfile. archive/ is reference code that nothing
+# and the root manifest. archive/ is reference code that nothing
 # builds, so it is not a path here.
 #
 # Two caches work together. rust-cache restores third-party output, including

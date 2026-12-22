@@ -13,7 +13,12 @@ rm -rf "$out"
 mkdir -p "$out"
 
 (cd apps/native && cargo build -p sd-native-preview --locked)
-apps/native/target/debug/sd-native-preview render \
+# Ask cargo where it built. At a merge base from before apps/native became its
+# own workspace the binary lands in the root target/, and a stale head binary
+# left in the gitignored apps/native/target/ would otherwise render the
+# "before" set with head code.
+target_dir=$(cd apps/native && cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
+"$target_dir/debug/sd-native-preview" render \
 	--library "$PREVIEW_LIBRARY" \
 	--daemon "$PREVIEW_DAEMON" \
 	--theme both --viewport wide --viewport narrow \
