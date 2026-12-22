@@ -35,7 +35,8 @@ use sd_core::ops::search::media::{MediaCursor, MediaSearchInput, MediaSearchOutp
 use sd_core::ops::search::{FileSearchInput, SearchFilters, SearchScope, TagFilter};
 use sd_core::ops::sources::list::{ListSourcesInput, SourceInfo};
 use sd_core::ops::tags::{
-	ApplyTagsInput, SearchTagsInput, SearchTagsOutput, TagTargets, UnapplyTagsInput,
+	ApplyTagsInput, FavoriteState, FavoriteStateInput, FavoriteStateOutput, SearchTagsInput,
+	SearchTagsOutput, SetFavoriteInput, SetFavoriteOutput, TagTargets, UnapplyTagsInput,
 };
 use sd_core::ops::thumbs::request::{ThumbRequestInput, ThumbRequestOutput, ThumbSource};
 use sd_core::service::thumbs::{Thumbnail, TileIdentity};
@@ -266,6 +267,14 @@ fn methods_match() {
 	assert_eq!(
 		<native::ListSourcesInput as Op>::METHOD,
 		<ListSourcesInput as Wire>::METHOD
+	);
+	assert_eq!(
+		<native::SetFavoriteInput as Op>::METHOD,
+		<SetFavoriteInput as Wire>::METHOD
+	);
+	assert_eq!(
+		<native::FavoriteStateInput as Op>::METHOD,
+		<FavoriteStateInput as Wire>::METHOD
 	);
 }
 
@@ -593,6 +602,65 @@ fn tag_ops_decode() {
 	});
 	assert!(matches!(&unapply.targets, TagTargets::File(ids) if *ids == records));
 	assert_eq!(unapply.tag_ids, tag_ids);
+}
+
+#[test]
+fn favorite_ops_decode() {
+	let entries = vec![Uuid::new_v4(), Uuid::new_v4()];
+	let set: SetFavoriteInput = decode(&native::SetFavoriteInput {
+		entry_ids: entries.clone(),
+		favorite: true,
+	});
+	assert_eq!(
+		(set.entry_ids.clone(), set.favorite),
+		(entries.clone(), true)
+	);
+	set.validate().expect("a valid set");
+
+	let output: native::SetFavoriteOutput = decode(&SetFavoriteOutput {
+		favorite: true,
+		entries_updated: 1,
+		entries_pending: 1,
+		warnings: vec!["no tracked source holds file x".to_string()],
+	});
+	assert!(output.favorite);
+	assert_eq!((output.entries_updated, output.entries_pending), (1, 1));
+	assert_eq!(output.warnings.len(), 1);
+
+	let state: FavoriteStateInput = decode(&native::FavoriteStateInput {
+		entry_ids: entries.clone(),
+	});
+	assert_eq!(state.entry_ids, entries);
+
+	let output: native::FavoriteStateOutput = decode(&FavoriteStateOutput {
+		entries: vec![
+			FavoriteState {
+				entry_id: entries[0],
+				found: true,
+				favorite: true,
+			},
+			FavoriteState {
+				entry_id: entries[1],
+				found: false,
+				favorite: false,
+			},
+		],
+	});
+	assert_eq!(
+		output.entries,
+		vec![
+			native::FavoriteState {
+				entry_id: entries[0],
+				found: true,
+				favorite: true,
+			},
+			native::FavoriteState {
+				entry_id: entries[1],
+				found: false,
+				favorite: false,
+			},
+		]
+	);
 }
 
 #[test]

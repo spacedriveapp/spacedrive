@@ -2824,6 +2824,25 @@ export type ExternalToolId = "ffmpeg";
  */
 export type ExternalToolStatus = { id: ExternalToolId; name: string; available: boolean; path: string | null; companion_paths: string[]; version: string | null; source: ToolSource | null; capabilities: ToolCapability[]; install_options: ToolInstallOption[] };
 
+export type FavoriteState = { entry_id: string; 
+/**
+ * `false` when no tracked source holds the entry; `favorite` is then
+ * `false` too and means nothing.
+ */
+found: boolean; favorite: boolean };
+
+export type FavoriteStateInput = { 
+/**
+ * Entries by the uuid the volume index gave them.
+ */
+entry_ids: string[] };
+
+export type FavoriteStateOutput = { 
+/**
+ * One per requested entry, in request order.
+ */
+entries: FavoriteState[] };
+
 /**
  * Represents a file within the Spacedrive VDFS.
  * 
@@ -7061,6 +7080,35 @@ export type ServiceState = { running: boolean; details: string | null };
 
 export type ServiceStatus = { location_watcher: ServiceState; networking: ServiceState; volume_monitor: ServiceState; file_sharing: ServiceState };
 
+export type SetFavoriteInput = { 
+/**
+ * Entries by the uuid the volume index gave them.
+ */
+entry_ids: string[]; 
+/**
+ * `true` to favorite, `false` to clear.
+ */
+favorite: boolean };
+
+export type SetFavoriteOutput = { 
+/**
+ * The state the named entries now carry.
+ */
+favorite: boolean; 
+/**
+ * Entries whose stores now durably carry the change.
+ */
+entries_updated: number; 
+/**
+ * Entries on remote-owned sources: authored durably here, delivered to
+ * the owner when it next answers.
+ */
+entries_pending: number; 
+/**
+ * Entries that could not be found, one line each.
+ */
+warnings: string[] };
+
 export type SetNavigationFocusInput = { 
 /**
  * The focus group to publish into; the default group when omitted.
@@ -9580,6 +9628,7 @@ export type LibraryAction =
   |  { type: 'tags.apply'; input: ApplyTagsInput; output: ApplyTagsOutput }
   |  { type: 'tags.create'; input: CreateTagInput; output: CreateTagOutput }
   |  { type: 'tags.delete'; input: DeleteTagInput; output: DeleteTagOutput }
+  |  { type: 'tags.favorite.set'; input: SetFavoriteInput; output: SetFavoriteOutput }
   |  { type: 'tags.unapply'; input: UnapplyTagsInput; output: UnapplyTagsOutput }
   |  { type: 'thumbs.generate'; input: ThumbnailGenerateInput; output: JobReceipt }
   |  { type: 'volumes.add_cloud'; input: VolumeAddCloudInput; output: VolumeAddCloudOutput }
@@ -9712,6 +9761,7 @@ export type LibraryQuery =
   |  { type: 'tags.ancestors'; input: GetTagAncestorsInput; output: GetTagAncestorsOutput }
   |  { type: 'tags.by_id'; input: GetTagByIdInput; output: GetTagByIdOutput }
   |  { type: 'tags.children'; input: GetTagChildrenInput; output: GetTagChildrenOutput }
+  |  { type: 'tags.favorite.state'; input: FavoriteStateInput; output: FavoriteStateOutput }
   |  { type: 'tags.search'; input: SearchTagsInput; output: SearchTagsOutput }
   |  { type: 'test.ping'; input: PingInput; output: PingOutput }
   |  { type: 'volumes.list'; input: VolumeListQueryInput; output: VolumeListOutput }
@@ -9893,6 +9943,7 @@ export const WIRE_METHODS = {
     'tags.apply': 'action:tags.apply.input',
     'tags.create': 'action:tags.create.input',
     'tags.delete': 'action:tags.delete.input',
+    'tags.favorite.set': 'action:tags.favorite.set.input',
     'tags.unapply': 'action:tags.unapply.input',
     'thumbs.generate': 'action:thumbs.generate.input',
     'volumes.add_cloud': 'action:volumes.add_cloud.input',
@@ -10025,6 +10076,7 @@ export const WIRE_METHODS = {
     'tags.ancestors': 'query:tags.ancestors',
     'tags.by_id': 'query:tags.by_id',
     'tags.children': 'query:tags.children',
+    'tags.favorite.state': 'query:tags.favorite.state',
     'tags.search': 'query:tags.search',
     'test.ping': 'query:test.ping',
     'volumes.list': 'query:volumes.list',
