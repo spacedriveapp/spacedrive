@@ -159,6 +159,23 @@ jobs:
           path: dist/*
           if-no-files-found: error
 
+  # Exercises the tag verification the publish job runs, against a stubbed
+  # `gh`: no token, no network, nothing published.
+  verify-tag-script:
+    name: Test nightly tag verification
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Run the verification harness
+        run: bash scripts/ci/test_verify_nightly_tag.sh
+
   publish:
     name: Publish nightly prerelease
     needs: build
@@ -274,9 +291,7 @@ jobs:
           git push --force origin "$sha:refs/tags/$NIGHTLY_TAG"
 
           # A tag that did not move must fail the job rather than leave the
-          # binaries published under the wrong commit.
-          actual=$(gh api "repos/$GH_REPO/git/ref/tags/$NIGHTLY_TAG" --jq .object.sha)
-          if [ "$actual" != "$sha" ]; then
-            echo "nightly tag points at $actual, expected $sha"
-            exit 1
-          fi
+          # binaries published under the wrong commit. The ref API can lag
+          # behind a push for a moment, so the read is retried within a fixed
+          # deadline against the pinned full sha; see the script for the rules.
+          EXPECTED_SHA="$sha" bash scripts/ci/verify-nightly-tag.sh
