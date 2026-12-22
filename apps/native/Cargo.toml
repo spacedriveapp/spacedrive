@@ -1,3 +1,93 @@
+[workspace]
+resolver = "2"
+members  = ["crates/*", "preview"]
+
+[workspace.package]
+edition      = "2021"
+rust-version = "1.95"
+
+[workspace.dependencies]
+# GPUI, pinned to our fork of zed (branch `spacedrive`). The rev is the one
+# gpui-component's lockfile resolves, so both trees agree on the API surface.
+# Upgrades are a deliberate ritual: bump gpui-component, move this rev to its
+# lock, rebase any fork patches. Fork patches are changelogged here as they land.
+# gpui carries an explicit version because the zed tree also contains a 0.0.0
+# `gpui` lint-test fixture that would otherwise make resolution ambiguous.
+gpui           = { version = "0.2.2", git = "https://github.com/spacedriveapp/zed", rev = "e0931d5a9dbf4f781b336fdf448739e74a2ac0b5" }
+gpui_platform  = { git = "https://github.com/spacedriveapp/zed", rev = "e0931d5a9dbf4f781b336fdf448739e74a2ac0b5", features = ["font-kit"] }
+gpui_macros    = { git = "https://github.com/spacedriveapp/zed", rev = "e0931d5a9dbf4f781b336fdf448739e74a2ac0b5" }
+gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "7acfc184382d30864a688fdaa6c9ff719efc53ae" }
+
+# Third party dependencies, versions as in the repo root workspace.
+anyhow             = "1.0.94"
+async-trait        = "0.1.83"
+image              = "0.25.5"
+serde              = "1.0.216"
+serde_json         = "1.0.133"
+tempfile           = "3.14.0"
+tokio              = "1.42.0"
+tracing            = "0.1.41"
+tracing-subscriber = "0.3.19"
+uuid               = "1.10"
+
+# gpui-component depends on zed-industries/zed with no rev pin; reroute every
+# zed-tree crate it pulls onto our fork at the pinned rev so exactly one gpui
+# exists in the graph. `[patch]` matches by version, so the fork must not bump
+# the zed crates' version numbers.
+[patch."https://github.com/zed-industries/zed"]
+gpui          = { version = "=0.2.2", git = "https://github.com/spacedriveapp/zed", rev = "e0931d5a9dbf4f781b336fdf448739e74a2ac0b5" }
+gpui_platform = { git = "https://github.com/spacedriveapp/zed", rev = "e0931d5a9dbf4f781b336fdf448739e74a2ac0b5" }
+gpui_macros   = { git = "https://github.com/spacedriveapp/zed", rev = "e0931d5a9dbf4f781b336fdf448739e74a2ac0b5" }
+
+# The base table for the native crates. UI crates (theme, ui) also deny string
+# slicing, which panics on a multibyte boundary, so they keep their own table.
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+[workspace.lints.clippy]
+dbg_macro     = "deny"
+print_stderr  = "deny"
+print_stdout  = "deny"
+todo          = "deny"
+unimplemented = "deny"
+
+[profile.dev]
+codegen-units   = 256
+debug           = 0
+incremental     = true
+split-debuginfo = "unpacked"
+
+# Build scripts, proc-macros and dependencies run fast locally; workspace
+# members stay at opt-level 0.
+[profile.dev.build-override]
+opt-level = 3
+
+[profile.dev.package."*"]
+incremental = false
+opt-level   = 3
+
+# CI: cheap to compile and cache. No debuginfo, no incremental state.
+[profile.ci]
+inherits        = "dev"
+codegen-units   = 16
+debug           = 0
+incremental     = false
+split-debuginfo = "off"
+
+[profile.ci.build-override]
+opt-level = 1
+
+[profile.ci.package."*"]
+incremental = false
+opt-level   = 1
+
+[profile.release]
+codegen-units = 1
+lto           = true
+opt-level     = "s"
+panic         = "unwind"
+strip         = true
+
 [package]
 name    = "sd-native"
 version = "0.1.0"
@@ -31,15 +121,5 @@ tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
 [dev-dependencies]
 sd-native-services = { path = "crates/services", features = ["test-support"] }
 
-# The same table is in every native crate; keep them in step. UI crates also
-# deny string slicing, which panics on a multibyte boundary.
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-dbg_macro     = "deny"
-print_stderr  = "deny"
-print_stdout  = "deny"
-string_slice  = "deny"
-todo          = "deny"
-unimplemented = "deny"
+[lints]
+workspace = true

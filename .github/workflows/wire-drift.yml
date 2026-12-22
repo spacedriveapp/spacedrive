@@ -1,0 +1,54 @@
+# Runs the native wire drift test on its own. apps/native keeps hand-written
+# copies of core's wire types (apps/native/crates/services/src/wire), and
+# core/tests/native_wire_test.rs compares them against core. The detect-changes
+# filter treats apps/native as client-only, so a PR that touches only the
+# mirrors would skip the core suite and never run that test. This workflow
+# closes that gap without running the rest of core.
+
+name: Wire Drift
+
+on:
+  push:
+    branches:
+      - main
+    paths: &paths
+      - "apps/native/crates/services/src/wire/**"
+      - "core/src/ops/**"
+      - "core/src/domain/**"
+      - "core/tests/native_wire_test.rs"
+      - "crates/sd-core-types/**"
+      - ".github/workflows/wire-drift.yml"
+  pull_request:
+    paths: *paths
+  merge_group:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+  SD_AUTH: disabled
+
+jobs:
+  native-wire-test:
+    name: Native wire test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup System and Rust
+        uses: ./.github/actions/setup-system
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          # Restores the Linux core cache core_tests.yml saves; never saves.
+          restore-cache: 'false'
+          restore-core-linux: 'true'
+
+      - name: Run the wire drift test
+        run: cargo test -p sd-core --test native_wire_test --locked

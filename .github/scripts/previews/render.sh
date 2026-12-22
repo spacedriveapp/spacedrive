@@ -12,8 +12,8 @@ out="${1:?usage: render.sh <out-dir>}"
 rm -rf "$out"
 mkdir -p "$out"
 
-cargo build -p sd-native-preview --locked
-target/debug/sd-native-preview render \
+(cd apps/native && cargo build -p sd-native-preview --locked)
+apps/native/target/debug/sd-native-preview render \
 	--library "$PREVIEW_LIBRARY" \
 	--daemon "$PREVIEW_DAEMON" \
 	--theme both --viewport wide --viewport narrow \

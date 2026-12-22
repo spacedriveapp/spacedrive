@@ -5,7 +5,7 @@
 # rather than assumed. Run from anywhere; CI runs it in client-ci.yml.
 set -euo pipefail
 
-cd "$(dirname "$0")/../../.."
+cd "$(dirname "$0")/.."
 
 tree="$(cargo tree --color never --locked --target all -e normal,build,dev --prefix none --format '{p}' \
 	-p sd-native -p sd-native-preview)"

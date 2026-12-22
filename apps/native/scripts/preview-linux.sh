@@ -20,6 +20,7 @@ set -euo pipefail
 shopt -s inherit_errexit
 
 repo="$(cd "$(dirname "$0")/../../.." && pwd)"
+native="$repo/apps/native"
 cache="${SD_PREVIEW_CACHE:-$HOME/.cache/sd-preview}"
 mkdir -p "$cache"
 
@@ -119,7 +120,7 @@ if [ "${1:-}" = "render" ]; then
 	fi
 fi
 
-(cd "$repo" && cargo build -p sd-native-preview --locked >&2)
+(cd "$native" && cargo build -p sd-native-preview --locked >&2)
 
 icd="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)"
 if [ -z "$icd" ]; then
@@ -130,4 +131,4 @@ fi
 # The screen must hold the whole window at its scale: 2560x1600 at 2x fits.
 exec xvfb-run -a -s "-screen 0 5120x3200x24 -nolisten tcp" \
 	env VK_ICD_FILENAMES="$icd" WGPU_BACKEND=vulkan \
-	"$repo/target/debug/sd-native-preview" "${args[@]}"
+	"$native/target/debug/sd-native-preview" "${args[@]}"

@@ -11,12 +11,5 @@ gpui = { workspace = true }
 # The same table is in every native crate; keep them in step. This is the one
 # crate where AppKit code may need unsafe: relax unsafe_code here, and only
 # here, when that code lands.
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-dbg_macro     = "deny"
-print_stderr  = "deny"
-print_stdout  = "deny"
-todo          = "deny"
-unimplemented = "deny"
+[lints]
+workspace = true

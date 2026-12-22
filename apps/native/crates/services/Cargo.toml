@@ -26,12 +26,5 @@ uuid        = { workspace = true, features = ["serde"] }
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "test-util"] }
 
 # The same table is in every native crate; keep them in step.
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-dbg_macro     = "deny"
-print_stderr  = "deny"
-print_stdout  = "deny"
-todo          = "deny"
-unimplemented = "deny"
+[lints]
+workspace = true

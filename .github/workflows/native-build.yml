@@ -81,7 +81,10 @@ jobs:
       - name: Cache dependencies
         uses: Swatinem/rust-cache@v2
         with:
-          shared-key: native-build-${{ hashFiles('Cargo.lock', 'rust-toolchain.toml') }}
+          workspaces: |
+            .
+            apps/native
+          shared-key: native-build-${{ hashFiles('Cargo.lock', 'apps/native/Cargo.lock', 'rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           cache-on-failure: true
           # Only main saves: a labelled pull request restores main's cache, and
@@ -123,8 +126,10 @@ jobs:
           CARGO_PROFILE_RELEASE_OPT_LEVEL: "2"
         run: |
           started=$(date +%s)
-          cargo build --release --locked -p sd-native -p sd-core -p sd-cli \
-            --bin spacedrive-native --bin sd-daemon --bin sd-cli
+          cargo build --release --locked -p sd-core -p sd-cli \
+            --bin sd-daemon --bin sd-cli
+          (cd apps/native && cargo build --release --locked -p sd-native \
+            --bin spacedrive-native)
           echo "Cargo build took $(( $(date +%s) - started ))s"
 
       # Saved right after the build, so a later failure in signing or
@@ -142,7 +147,7 @@ jobs:
           set -euo pipefail
           app="dist/Spacedrive Native.app"
           mkdir -p "$app/Contents/MacOS" "$app/Contents/Resources"
-          cp target/release/spacedrive-native target/release/sd-daemon target/release/sd-cli "$app/Contents/MacOS/"
+          cp apps/native/target/release/spacedrive-native target/release/sd-daemon target/release/sd-cli "$app/Contents/MacOS/"
           cp apps/native/bundle/icon.icns "$app/Contents/Resources/icon.icns"
           cat > "$app/Contents/Info.plist" <<PLIST
           <?xml version="1.0" encoding="UTF-8"?>

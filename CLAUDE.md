@@ -27,7 +27,7 @@ cargo run --bin generate_typescript_types   # -> packages/ts-client/src/generate
 
 After rebuilding the daemon, restart it so clients use the new code: `just cli restart`.
 
-The Tauri app and `apps/native` (gpui) are excluded from default cargo builds. Run Tauri via `just dev-desktop`; run the native app with `cargo run --release -p sd-native`.
+The Tauri app and `apps/native` (gpui) are excluded from default cargo builds. Run Tauri via `just dev-desktop`; run the native app with `cd apps/native && cargo run --release -p sd-native`; it is its own cargo workspace with its own Cargo.lock.
 
 Never run `cargo clean` without asking.
 
