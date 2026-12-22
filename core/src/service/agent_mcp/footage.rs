@@ -12,13 +12,18 @@ use std::{
 	sync::Arc,
 };
 
+#[cfg(test)]
+use std::sync::atomic::{AtomicBool, Ordering};
+
 use serde::Deserialize;
 use serde_json::{json, Value};
 
 use super::{
 	limits::PATTERN_MAX_BYTES,
 	paths,
-	tools::{content_error, io_message, place, session, text_index_path, Output},
+	tools::{
+		blocking, content_error, io_message, place, session, text_index_path, Output, WORKER_FAILED,
+	},
 };
 use crate::{
 	context::CoreContext,
@@ -272,7 +277,7 @@ pub async fn export_timeline(
 		.map_err(|error| format!("clip {}: {error}", position + 1))?;
 		video_file(&resolved.root, &resolved.relative)
 			.await
-			.map_err(|reason| format!("clip {} ({}): {reason}", position + 1, clip.path))?;
+			.map_err(|reason| clip_error(position + 1, &clip.path, &reason))?;
 		clips.push(ExportClip {
 			path: SdPath::local(resolved.path),
 			in_point: clip.in_point,
@@ -334,12 +339,18 @@ pub async fn export_timeline(
 /// to be read.
 async fn video_file(root: &Path, relative: &Path) -> Result<(), String> {
 	let (owned_root, owned_relative) = (root.to_path_buf(), relative.to_path_buf());
-	let meta = tokio::task::spawn_blocking(move || {
+	let meta = blocking(move || {
+		#[cfg(test)]
+		if PANIC_VIDEO_WORKER.load(Ordering::Relaxed) {
+			panic!(
+				"injected worker failure for tests; the clip path is {}",
+				owned_relative.display()
+			);
+		}
 		crate::common::contain::stat_beneath(&owned_root, &owned_relative)
+			.map_err(|e| io_message(&e))
 	})
-	.await
-	.map_err(|_| "the call failed".to_string())?
-	.map_err(|e| io_message(&e))?;
+	.await?;
 	if meta.kind != crate::common::contain::Kind::File {
 		return Err("this takes a video file, not a directory".to_string());
 	}
@@ -349,4 +360,67 @@ async fn video_file(root: &Path, relative: &Path) -> Result<(), String> {
 		));
 	}
 	Ok(())
+}
+
+/// The error one failed clip reports to `export_timeline`'s caller. A
+/// worker failure keeps the fixed sanitized answer `WORKER_FAILED` exactly
+/// as `video_file` returned it: the clip's number and path would wrap the
+/// fixed contract string and name the clip to the agent, and the
+/// dispatcher's scrub has nothing to remove from it. An ordinary validation
+/// error (not a video, missing file) keeps its per-clip context.
+fn clip_error(position: usize, path: &str, reason: &str) -> String {
+	if reason == WORKER_FAILED {
+		reason.to_string()
+	} else {
+		format!("clip {position} ({path}): {reason}")
+	}
+}
+
+/// Makes the `video_file` worker panic on entry while a test runs, so the
+/// sanitized worker-failure path of `blocking` can be exercised through
+/// `video_file` and on into `export_timeline`'s final error. The payload
+/// deliberately spells the clip path, to assert that it never reaches the
+/// caller.
+#[cfg(test)]
+static PANIC_VIDEO_WORKER: AtomicBool = AtomicBool::new(false);
+
+#[cfg(test)]
+mod tests {
+	use super::super::tools::scrub;
+	use super::*;
+
+	/// A worker that dies mid-call answers the fixed sanitized error, and
+	/// that answer is what the ExportTimeline caller finally sees: the
+	/// per-clip mapping passes it through unwrapped and the dispatcher's
+	/// scrub has nothing to remove. The injected payload spells the clip
+	/// path, which must not appear. A full `tools::call` dispatch test would
+	/// need a built `CoreContext` (library, device and key managers), so the
+	/// dispatcher's own scrub step is asserted directly instead.
+	#[tokio::test]
+	async fn export_timeline_reports_a_failed_worker_as_the_fixed_answer() {
+		let dir = tempfile::tempdir().unwrap();
+		let root = std::fs::canonicalize(dir.path()).unwrap();
+		std::fs::write(root.join("clip.mov"), "x").unwrap();
+		PANIC_VIDEO_WORKER.store(true, Ordering::Relaxed);
+		let failure = video_file(&root, Path::new("clip.mov"))
+			.await
+			.err()
+			.expect("a failed worker answers an error");
+		PANIC_VIDEO_WORKER.store(false, Ordering::Relaxed);
+		assert_eq!(failure, WORKER_FAILED);
+
+		// What export_timeline finally reports for the clip, after the
+		// per-clip mapping and the dispatcher's scrub.
+		let error = scrub(&clip_error(1, "clip.mov", &failure), &root);
+		assert_eq!(error, WORKER_FAILED);
+		assert!(!error.contains("panicked"), "{error}");
+		assert!(!error.contains("clip.mov"), "{error}");
+		assert!(!error.contains(root.to_str().unwrap()), "{error}");
+
+		// An ordinary validation error keeps its per-clip context.
+		assert_eq!(
+			clip_error(2, "clip.mov", "this takes a video file, not a directory"),
+			"clip 2 (clip.mov): this takes a video file, not a directory"
+		);
+	}
 }
