@@ -687,29 +687,34 @@ impl DirectoryListingQuery {
 		}
 		let mut facts = Vec::with_capacity(ids.len());
 		for chunk in ids.chunks(READ_CHUNK) {
-			let guard = index.read().await;
-			if guard.layout() != layout {
-				return Err(Moved);
-			}
-			for &id in chunk {
-				let Some(child) = guard.child_facts(id) else {
-					continue;
-				};
-				// A slot freed and reused between pieces may now hold an
-				// entry from another directory.
-				if child.parent != Some(dir_id) || (!include_hidden && child.is_hidden) {
-					continue;
+			{
+				let guard = index.read().await;
+				if guard.layout() != layout {
+					return Err(Moved);
 				}
-				facts.push(Fact {
-					id,
-					kind: child.kind,
-					name: shown_name(child.name, child.kind == ArenaKind::File),
-					exact: child.name.to_string(),
-					size: child.size,
-					modified: child.modified_secs.map(i64::from),
-					uuid: child.uuid,
-				});
+				for &id in chunk {
+					let Some(child) = guard.child_facts(id) else {
+						continue;
+					};
+					// A slot freed and reused between pieces may now hold an
+					// entry from another directory.
+					if child.parent != Some(dir_id) || (!include_hidden && child.is_hidden) {
+						continue;
+					}
+					facts.push(Fact {
+						id,
+						kind: child.kind,
+						name: shown_name(child.name, child.kind == ArenaKind::File),
+						exact: child.name.to_string(),
+						size: child.size,
+						modified: child.modified_secs.map(i64::from),
+						uuid: child.uuid,
+					});
+				}
 			}
+			// Let a writer queued on the lock, and other requests on this
+			// worker, run between pieces.
+			tokio::task::yield_now().await;
 		}
 
 		// Only a record the store knows has a capture date, and a record's
@@ -743,8 +748,19 @@ impl DirectoryListingQuery {
 				(key, fact.id)
 			})
 			.collect();
-		// Keys are a total order, so an unstable sort is deterministic.
-		rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+		// Keys are a total order, so an unstable sort is deterministic. A
+		// million keys take a while, so the sort runs off the async workers.
+		let rows = if rows.len() > READ_CHUNK {
+			tokio::task::spawn_blocking(move || {
+				rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+				rows
+			})
+			.await
+			.expect("the listing sort does not panic")
+		} else {
+			rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+			rows
+		};
 		let rows = Arc::new(rows);
 		remember_order(shape, rows.clone(), sort == DirectorySortBy::DateTaken);
 		Ok(Some(Order { rows, layout }))
@@ -1300,6 +1316,7 @@ async fn hydrate(
 			}
 			files.push(file);
 		}
+		tokio::task::yield_now().await;
 	}
 	Some(files)
 }
