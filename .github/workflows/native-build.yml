@@ -310,22 +310,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           NOTARIZED: ${{ steps.notarize.outputs.notarized || 'false' }}
           SOURCE: "${{ github.event.pull_request && format('pull request #{0}', github.event.pull_request.number) || 'main' }}"
-        run: |
-          set -euo pipefail
-          title="Spacedrive Native test build (unsupported)"
-          notes="Unsupported test build of the gpui client from $SOURCE at ${SHA:0:8}. Developer ID signed; notarized: $NOTARIZED. It runs its own daemon against ~/Library/Application Support/Spacedrive Native Test and never touches a real library. Install: scripts/sdn"
-          if gh release view "$TAG" > /dev/null 2>&1; then
-            gh api -X PATCH "repos/$GITHUB_REPOSITORY/git/refs/tags/$TAG" -f sha="$SHA" -F force=true > /dev/null
-            gh release edit "$TAG" --title "$title" --notes "$notes" --prerelease --latest=false
-            for old in $(gh release view "$TAG" --json assets --jq '.assets[].name'); do
-              gh release delete-asset "$TAG" "$old" --yes
-            done
-            gh release upload "$TAG" out/* --clobber
-          else
-            gh release create "$TAG" out/* --target "$SHA" --title "$title" --notes "$notes" --prerelease --latest=false
-          fi
-          gh release view "$TAG" --json tagName,isPrerelease,name,assets \
-            --jq '{tag: .tagName, prerelease: .isPrerelease, name: .name, assets: [.assets[] | {name, size}]}'
+        run: bash .github/scripts/native/publish-release.sh
 
       # The published build, installed and opened the way a tester does it.
       - name: Install with sdn
