@@ -1,0 +1,822 @@
+diff -ruN vendor.orig/gpui/src/scene.rs vendor/gpui/src/scene.rs
+--- vendor.orig/gpui/src/scene.rs	2026-12-22 14:27:24
++++ vendor/gpui/src/scene.rs	2026-12-22 14:27:24
+@@ -17,6 +17,104 @@
+ #[expect(missing_docs)]
+ pub type DrawOrder = u32;
+ 
++// Orbit: frosted glass. A quad marked with this border colour (and no border
++// width) asks the Metal renderer to blur what is already drawn behind it before
++// painting, the way CSS `backdrop-filter: blur()` does. The marker rides in the
++// border colour because that is the only per-quad channel that reaches the
++// renderer without changing the scene layout or layout-affecting types.
++const BACKDROP_MARKER_HUE: f32 = 0.707_106_77;
++const BACKDROP_FADE_MARKER_HUE: f32 = 0.618_034;
++const BACKDROP_MARKER_SATURATION: f32 = 0.577_215_7;
++const BACKDROP_MAX_SIGMA: f32 = 4096.;
++
++/// The border colour that marks a quad as frosted glass: before drawing it, the
++/// renderer blurs the backdrop by `sigma` device pixels. Give the quad no border
++/// width; its background then tints the frost.
++pub fn backdrop_blur_marker(sigma: f32) -> Hsla {
++    Hsla {
++        h: BACKDROP_MARKER_HUE,
++        s: BACKDROP_MARKER_SATURATION,
++        l: (sigma / BACKDROP_MAX_SIGMA).clamp(0., 1.),
++        a: 0.,
++    }
++}
++
++/// Like [`backdrop_blur_marker`], but smoothly increases blur coverage from
++/// clear at the quad's top to fully frosted at its bottom. The Gaussian sigma
++/// stays constant; only the mix of sharp and blurred backdrop changes, using
++/// smoothstep over the original quad bounds even when clipped. Its background
++/// tint is still uniform. Give the quad no border width.
++pub fn backdrop_blur_fade_marker(sigma: f32) -> Hsla {
++    Hsla {
++        h: BACKDROP_FADE_MARKER_HUE,
++        ..backdrop_blur_marker(sigma)
++    }
++}
++
++/// Whether this build's renderer honours [`backdrop_blur_marker`] and
++/// [`backdrop_blur_fade_marker`]. Only the macOS Metal backend runs the backdrop
++/// pass; every other backend paints the marked quad as it always would.
++pub fn backdrop_blur_supported() -> bool {
++    cfg!(target_os = "macos")
++}
++
++/// Re-encode a marker from logical points to device pixels. `paint_quad` owns
++/// the scale factor, so call sites pass points and never a window.
++pub(crate) fn scale_backdrop_marker(color: Hsla, scale_factor: f32) -> Hsla {
++    match backdrop_blur_sigma_device(&color) {
++        Some(device) => Hsla {
++            l: (device * scale_factor / BACKDROP_MAX_SIGMA).clamp(0., 1.),
++            ..color
++        },
++        None => color,
++    }
++}
++
++/// The blur `quad` asks for in device pixels, if it carries
++/// [`backdrop_blur_marker`] or [`backdrop_blur_fade_marker`].
++pub fn backdrop_blur_sigma(quad: &Quad) -> Option<f32> {
++    backdrop_blur_sigma_device(&quad.border_color)
++}
++
++/// Whether a marked quad fades coverage from clear at the top to frost below.
++pub fn backdrop_blur_fades(quad: &Quad) -> bool {
++    is_backdrop_marker(&quad.border_color) && quad.border_color.h == BACKDROP_FADE_MARKER_HUE
++}
++
++/// The Gaussian snapshot includes its approximately three-sigma reach and a
++/// two-pixel safety margin, rounded out to whole device pixels.
++pub fn backdrop_blur_sample_bounds(
++    bounds: Bounds<ScaledPixels>,
++    sigma: f32,
++) -> Bounds<ScaledPixels> {
++    let bleed = (sigma * 3.).ceil() + 2.;
++    let left = (bounds.origin.x.0 - bleed).floor();
++    let top = (bounds.origin.y.0 - bleed).floor();
++    let right = (bounds.origin.x.0 + bounds.size.width.0 + bleed).ceil();
++    let bottom = (bounds.origin.y.0 + bounds.size.height.0 + bleed).ceil();
++    Bounds {
++        origin: crate::point(ScaledPixels(left), ScaledPixels(top)),
++        size: Size {
++            width: ScaledPixels(right - left),
++            height: ScaledPixels(bottom - top),
++        },
++    }
++}
++
++/// Whether `color` is either backdrop marker. A style carries the frost request
++/// in its border colour, and `Style::paint` copies it onto the quad's border
++/// field, which is where the renderer reads it back.
++pub(crate) fn is_backdrop_marker(color: &Hsla) -> bool {
++    (color.h == BACKDROP_MARKER_HUE || color.h == BACKDROP_FADE_MARKER_HUE)
++        && color.s == BACKDROP_MARKER_SATURATION
++        && color.a == 0.
++        && color.l > 0.
++}
++
++fn backdrop_blur_sigma_device(color: &Hsla) -> Option<f32> {
++    is_backdrop_marker(color).then_some(color.l * BACKDROP_MAX_SIGMA)
++}
++
+ /// A boolean stored as a `u32` so that GPU-facing structs contain no
+ /// compiler-inserted padding bytes, which would be undefined behavior to
+ /// reinterpret as `&[u8]` when writing instance buffers. Guaranteed to be
+@@ -186,7 +284,7 @@
+                 continue;
+             };
+             let primitive = primitive.clone();
+-            if primitive.kind() == PrimitiveKind::NativeView {
++            if primitive.kind() == PrimitiveKind::NativeView || primitive.is_glass() {
+                 self.insert_layer_part(std::mem::take(&mut part));
+                 self.insert_layer_part(vec![primitive]);
+             } else {
+@@ -205,7 +303,7 @@
+         let mut max_shared_kind = PrimitiveKind::NativeView;
+         for primitive in &primitives {
+             let kind = primitive.kind();
+-            bounds = bounds.join(&primitive.clipped_bounds());
++            bounds = bounds.join(&primitive.ordering_bounds());
+             max_kind = max_kind.max(kind);
+             max_shared_kind = max_shared_kind.min(kind.max_shared_kind());
+         }
+@@ -235,7 +333,7 @@
+             layer.bounds = layer.bounds.join(&clipped_bounds);
+             layer.max_kind = layer.max_kind.max(kind);
+             layer.max_shared_kind = layer.max_shared_kind.min(kind.max_shared_kind());
+-            layer.has_native_view |= kind == PrimitiveKind::NativeView;
++            layer.has_native_view |= kind == PrimitiveKind::NativeView || primitive.is_glass();
+             let index = self.paint_operations.len();
+             match layer.primitives.last_mut() {
+                 Some(range) if range.end == index => range.end += 1,
+@@ -244,7 +342,7 @@
+         } else {
+             let order = self
+                 .primitive_bounds
+-                .insert(clipped_bounds, kind, kind.max_shared_kind());
++                .insert(primitive.ordering_bounds(), kind, kind.max_shared_kind());
+             self.push_primitive(primitive.clone(), order);
+         }
+         self.paint_operations
+@@ -504,6 +602,20 @@
+ 
+ #[expect(missing_docs)]
+ impl Primitive {
++    fn is_glass(&self) -> bool {
++        matches!(self, Self::Quad(q) if backdrop_blur_sigma(q).is_some())
++    }
++
++    // A blur reads beyond its clip. Reserve the sampled area against both
++    // earlier and later batches, including inside a shared paint layer.
++    fn ordering_bounds(&self) -> Bounds<ScaledPixels> {
++        let bounds = self.clipped_bounds();
++        if let Self::Quad(q) = self && let Some(sigma) = backdrop_blur_sigma(q) {
++            return backdrop_blur_sample_bounds(bounds, sigma);
++        }
++        bounds
++    }
++
+     pub(crate) fn kind(&self) -> PrimitiveKind {
+         match self {
+             Primitive::Shadow(_) => PrimitiveKind::Shadow,
+diff -ruN vendor.orig/gpui/src/style.rs vendor/gpui/src/style.rs
+--- vendor.orig/gpui/src/style.rs	2026-12-22 14:27:24
++++ vendor/gpui/src/style.rs	2026-12-22 14:27:24
+@@ -711,7 +711,15 @@
+         window.paint_drop_shadows(bounds, corner_radii, &self.box_shadow);
+ 
+         let background_color = self.background.as_ref().and_then(Fill::color);
+-        if background_color.is_some_and(|color| !color.is_transparent()) {
++        // Orbit: a border colour carrying a backdrop-blur marker turns this
++        // element's fill quad into a frost request. The quad's own border field
++        // is the only per-quad channel the renderer reads, and a fill quad has
++        // no visible border to lose, so the marker rides there.
++        let frost = self.border_color.filter(crate::scene::is_backdrop_marker);
++        let border_visible = self.is_border_visible() && frost.is_none();
++        // A frost request still needs a quad when its fill is fully transparent
++        // or absent; ordinary transparent fills can continue to be culled.
++        if frost.is_some() || background_color.is_some_and(|color| !color.is_transparent()) {
+             let mut border_color = match background_color {
+                 Some(color) => match color.tag {
+                     BackgroundTag::Solid
+@@ -732,7 +740,7 @@
+                 corner_radii,
+                 background_color.unwrap_or_default(),
+                 Edges::default(),
+-                border_color,
++                frost.unwrap_or(border_color),
+                 self.border_style,
+             ));
+         }
+@@ -741,7 +749,7 @@
+ 
+         continuation(window, cx);
+ 
+-        if self.is_border_visible() {
++        if border_visible {
+             let border_widths = self.border_widths.to_pixels(rem_size);
+             let mut background = self.border_color.unwrap_or_default();
+             background.a = 0.;
+diff -ruN vendor.orig/gpui/src/window.rs vendor/gpui/src/window.rs
+--- vendor.orig/gpui/src/window.rs	2026-12-22 14:27:24
++++ vendor/gpui/src/window.rs	2026-12-22 14:41:47
+@@ -5501,7 +5501,7 @@
+             bounds: snapped_bounds,
+             content_mask: self.snapped_content_mask(),
+             background: quad.background.opacity(opacity),
+-            border_color: quad.border_color.opacity(opacity),
++            border_color: crate::scene::scale_backdrop_marker(quad.border_color, self.scale_factor()).opacity(opacity),
+             corner_radii: quad.corner_radii.scale(self.scale_factor()),
+             border_widths: snapped_border_widths,
+             border_style: quad.border_style,
+@@ -5510,6 +5510,12 @@
+     }
+ 
+     fn insert_quad(&mut self, quad: Quad) {
++        // Marked glass quads must stay one primitive: the five-piece border/interior
++        // split below would turn the marker into 5 quads, each triggering a blur pass.
++        if crate::scene::backdrop_blur_sigma(&quad).is_some() {
++            self.next_frame.scene.insert_primitive(quad);
++            return;
++        }
+         let has_background = !quad.background.is_transparent();
+         let has_border =
+             quad.border_widths != Edges::default() && !quad.border_color.is_transparent();
+diff -ruN vendor.orig/gpui_platform_apple/src/metal_renderer/backdrop.rs vendor/gpui_platform_apple/src/metal_renderer/backdrop.rs
+--- vendor.orig/gpui_platform_apple/src/metal_renderer/backdrop.rs	1969-12-31 16:00:00
++++ vendor/gpui_platform_apple/src/metal_renderer/backdrop.rs	2026-12-22 14:27:24
+@@ -0,0 +1,233 @@
++//! Capture the previous color pass, blur its clipped neighborhood, and replace
++//! just the rounded marker area before the scene draws the marker's tint.
++use super::*;
++use gpui::{Quad, backdrop_blur_fades, backdrop_blur_sample_bounds};
++use objc2::{
++    msg_send,
++    rc::Allocated,
++    runtime::{AnyClass, AnyObject},
++};
++use objc2_metal::{MTLBlitCommandEncoder, MTLOrigin, MTLSize};
++use std::time::{Duration, Instant};
++
++#[cfg(target_os = "macos")]
++#[link(name = "MetalPerformanceShaders", kind = "framework")]
++unsafe extern "C" {}
++
++type Texture = Retained<ProtocolObject<dyn MTLTexture>>;
++
++#[derive(Default)]
++pub(super) struct Cache {
++    kernels: Vec<(f32, Retained<AnyObject>)>,
++    scratch: Vec<(Texture, Texture)>,
++    last_used: Option<Instant>,
++}
++
++impl Cache {
++    pub(super) fn begin_frame(&mut self, active: bool) {
++        if !active
++            && self
++                .last_used
++                .is_some_and(|t| t.elapsed() > Duration::from_secs(2))
++        {
++            *self = Self::default();
++        }
++    }
++
++    fn kernel(
++        &mut self,
++        device: &ProtocolObject<dyn MTLDevice>,
++        sigma: f32,
++    ) -> Option<Retained<AnyObject>> {
++        if let Some(i) = self
++            .kernels
++            .iter()
++            .position(|(s, _)| (s - sigma).abs() < 0.01)
++        {
++            let entry = self.kernels.remove(i);
++            self.kernels.push(entry.clone());
++            return Some(entry.1);
++        }
++        let class = AnyClass::get(c"MPSImageGaussianBlur")?;
++        // SAFETY: MPSImageGaussianBlur takes a live MTLDevice and a positive
++        // float sigma. objc2 transfers the initialized object's +1 into Retained.
++        let kernel = unsafe {
++            let allocated: Allocated<AnyObject> = msg_send![class, alloc];
++            let initialized: Option<Retained<AnyObject>> =
++                msg_send![allocated, initWithDevice: device, sigma: sigma];
++            let kernel = initialized?;
++            // MPSImageEdgeModeClamp avoids transparent black at window edges.
++            let _: () = msg_send![&*kernel, setEdgeMode: 1usize];
++            kernel
++        };
++        if self.kernels.len() >= 4 {
++            self.kernels.remove(0);
++        }
++        self.kernels.push((sigma, kernel.clone()));
++        Some(kernel)
++    }
++
++    fn textures(
++        &mut self,
++        device: &ProtocolObject<dyn MTLDevice>,
++        format: MTLPixelFormat,
++        size: MTLSize,
++    ) -> Result<(Texture, Texture)> {
++        // MPS processes the whole texture, so reuse only exact matches.
++        if let Some(i) = self.scratch.iter().position(|(t, _)| {
++            t.pixelFormat() == format && t.width() == size.width && t.height() == size.height
++        }) {
++            let pair = self.scratch.remove(i);
++            self.scratch.push(pair.clone());
++            return Ok(pair);
++        }
++        let descriptor = MTLTextureDescriptor::new();
++        // SAFETY: capture clips the nonempty 2D region to the target texture.
++        unsafe {
++            descriptor.setWidth(size.width);
++            descriptor.setHeight(size.height);
++        }
++        descriptor.setPixelFormat(format);
++        descriptor.setStorageMode(MTLStorageMode::Private);
++        descriptor.setUsage(MTLTextureUsage::ShaderRead | MTLTextureUsage::ShaderWrite);
++        let allocate = || {
++            device
++                .newTextureWithDescriptor(&descriptor)
++                .context("allocating backdrop texture")
++        };
++        let pair = (allocate()?, allocate()?);
++        // Retain up to four BGRA8 pairs, totaling at most 64 MiB.
++        const MAX_PIXELS: usize = 64 * 1024 * 1024 / 8;
++        let pixels = size.width * size.height;
++        if pixels <= MAX_PIXELS {
++            while self.scratch.len() >= 4
++                || self
++                    .scratch
++                    .iter()
++                    .map(|(t, _)| t.width() * t.height())
++                    .sum::<usize>()
++                    > MAX_PIXELS - pixels
++            {
++                self.scratch.remove(0);
++            }
++            self.scratch.push(pair.clone());
++        }
++        Ok(pair)
++    }
++
++    pub(super) fn capture(
++        &mut self,
++        device: &ProtocolObject<dyn MTLDevice>,
++        buffer: &ProtocolObject<dyn MTLCommandBuffer>,
++        target: &ProtocolObject<dyn MTLTexture>,
++        quad: &Quad,
++        sigma: f32,
++    ) -> Result<Option<Composite>> {
++        let clipped = quad.bounds.intersect(&quad.content_mask.bounds);
++        if !cfg!(target_os = "macos")
++            || sigma <= 0.
++            || clipped.size.width.0 <= 0.
++            || clipped.size.height.0 <= 0.
++        {
++            return Ok(None);
++        }
++        let sample = backdrop_blur_sample_bounds(clipped, sigma);
++        let x = sample.origin.x.0.max(0.) as usize;
++        let y = sample.origin.y.0.max(0.) as usize;
++        let right = ((sample.origin.x.0 + sample.size.width.0) as usize).min(target.width());
++        let bottom = ((sample.origin.y.0 + sample.size.height.0) as usize).min(target.height());
++        if right <= x || bottom <= y {
++            return Ok(None);
++        }
++        let Some(kernel) = self.kernel(device, sigma) else {
++            return Ok(None);
++        };
++        let size = MTLSize {
++            width: right - x,
++            height: bottom - y,
++            depth: 1,
++        };
++        let (original, blurred) = self.textures(device, target.pixelFormat(), size)?;
++        self.last_used = Some(Instant::now());
++        let blit = buffer
++            .blitCommandEncoder()
++            .context("creating backdrop blit encoder")?;
++        // SAFETY: both textures have the same format and the source rectangle
++        // is inside the target and exactly fills the destination at level zero.
++        unsafe {
++            blit.copyFromTexture_sourceSlice_sourceLevel_sourceOrigin_sourceSize_toTexture_destinationSlice_destinationLevel_destinationOrigin(
++                target, 0, 0, MTLOrigin { x, y, z: 0 }, size, &original, 0, 0, MTLOrigin { x: 0, y: 0, z: 0 });
++        }
++        blit.endEncoding();
++        // SAFETY: MPSUnaryImageKernel encodes into the same live command buffer
++        // with distinct, equally sized shader-readable/writable textures.
++        unsafe {
++            let _: () = msg_send![&*kernel, encodeToCommandBuffer: buffer, sourceTexture: &*original, destinationTexture: &*blurred];
++        }
++        let params = Params {
++            origin: [quad.bounds.origin.x.0, quad.bounds.origin.y.0],
++            size: [quad.bounds.size.width.0, quad.bounds.size.height.0],
++            clip_origin: [clipped.origin.x.0, clipped.origin.y.0],
++            clip_size: [clipped.size.width.0, clipped.size.height.0],
++            region_origin: [x as f32, y as f32],
++            region_size: [size.width as f32, size.height as f32],
++            viewport_size: [target.width() as f32, target.height() as f32],
++            corner_radii: [
++                quad.corner_radii.top_left.0,
++                quad.corner_radii.top_right.0,
++                quad.corner_radii.bottom_left.0,
++                quad.corner_radii.bottom_right.0,
++            ],
++            fade: u32::from(backdrop_blur_fades(quad)),
++            padding: 0,
++        };
++        Ok(Some(Composite {
++            params,
++            original,
++            blurred,
++        }))
++    }
++}
++
++// Matches BackdropCompositeParams in shaders.metal.
++#[repr(C, align(8))]
++struct Params {
++    origin: [f32; 2],
++    size: [f32; 2],
++    clip_origin: [f32; 2],
++    clip_size: [f32; 2],
++    region_origin: [f32; 2],
++    region_size: [f32; 2],
++    viewport_size: [f32; 2],
++    corner_radii: [f32; 4],
++    fade: u32,
++    padding: u32,
++}
++const _: () = assert!(mem::size_of::<Params>() == 80 && mem::offset_of!(Params, fade) == 72);
++
++pub(super) struct Composite {
++    params: Params,
++    original: Texture,
++    blurred: Texture,
++}
++
++impl Composite {
++    pub(super) fn draw(
++        self,
++        encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
++        pipeline: &ProtocolObject<dyn MTLRenderPipelineState>,
++    ) {
++        encoder.setRenderPipelineState(pipeline);
++        let bytes = ptr::NonNull::from(&self.params).cast();
++        let length = mem::size_of::<Params>();
++        // SAFETY: Metal copies the uniforms and retains the textures. Both
++        // shader stages use slot zero; the vertex shader emits two triangles.
++        unsafe {
++            encoder.setVertexBytes_length_atIndex(bytes, length, 0);
++            encoder.setFragmentBytes_length_atIndex(bytes, length, 0);
++            encoder.setFragmentTexture_atIndex(Some(&self.blurred), 0);
++            encoder.setFragmentTexture_atIndex(Some(&self.original), 1);
++            encoder.drawPrimitives_vertexStart_vertexCount(MTLPrimitiveType::Triangle, 0, 6);
++        }
++    }
++}
+diff -ruN vendor.orig/gpui_platform_apple/src/metal_renderer.rs vendor/gpui_platform_apple/src/metal_renderer.rs
+--- vendor.orig/gpui_platform_apple/src/metal_renderer.rs	2026-12-22 14:27:24
++++ vendor/gpui_platform_apple/src/metal_renderer.rs	2026-12-22 14:36:07
+@@ -1,9 +1,11 @@
++mod backdrop;
++
+ use crate::metal_atlas::MetalAtlas;
+ use anyhow::{Context as _, Result};
+ use block2::RcBlock;
+ use gpui::{
+     AtlasTextureId, Bounds, ContentMask, DevicePixels, PaintSurface, PaintedPath, PrimitiveBatch,
+-    ScaledPixels, Scene, Size, quad_depth, quad_depth_scale, size,
++    ScaledPixels, Scene, Size, backdrop_blur_sigma, quad_depth, quad_depth_scale, size,
+ };
+ #[cfg(any(test, feature = "bench-support", feature = "test-support"))]
+ use image::RgbaImage;
+@@ -137,6 +139,8 @@
+     polychrome_sprites_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+     surfaces_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
+     native_views_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
++    backdrop_pipeline_state: Retained<ProtocolObject<dyn MTLRenderPipelineState>>,
++    backdrop_cache: backdrop::Cache,
+     depth_write_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+     depth_test_state: Retained<ProtocolObject<dyn MTLDepthStencilState>>,
+     depth_texture: Option<Retained<ProtocolObject<dyn MTLTexture>>>,
+@@ -197,10 +201,9 @@
+         // https://developer.apple.com/documentation/metal/managing-your-game-window-for-metal-in-macos
+         layer.setOpaque(!transparent);
+         layer.setMaximumDrawableCount(3);
+-        // Allow texture reading for visual tests and UI automation screenshots
+-        // (captures without ScreenCaptureKit). Only debug builds pay the
+-        // presentation cost, even when `test-support` is compiled in.
+-        #[cfg(all(feature = "test-support", debug_assertions))]
++        // Orbit's macOS glass pass blits from the drawable, including in release
++        // builds. Visual tests and UI automation also need readable textures.
++        #[cfg(any(target_os = "macos", all(feature = "test-support", debug_assertions)))]
+         layer.setFramebufferOnly(false);
+         layer.setNeedsDisplayOnBoundsChange(true);
+         // UIKit sizes a view's backing layer itself; only AppKit-hosted
+@@ -363,6 +366,16 @@
+             false,
+         )?;
+ 
++        // The composite replaces the backdrop. Only the quad's own tint blends.
++        let backdrop_pipeline_state = build_pipeline_state(
++            &device,
++            &library,
++            "backdrop_composite",
++            "backdrop_composite_vertex",
++            "backdrop_composite_fragment",
++            MTLPixelFormat::BGRA8Unorm,
++            false,
++        )?;
+         let depth_write_state = build_depth_stencil_state(&device, true)?;
+         let depth_test_state = build_depth_stencil_state(&device, false)?;
+ 
+@@ -404,6 +417,8 @@
+             polychrome_sprites_pipeline_state,
+             surfaces_pipeline_state,
+             native_views_pipeline_state,
++            backdrop_pipeline_state,
++            backdrop_cache: backdrop::Cache::default(),
+             depth_write_state,
+             depth_test_state,
+             depth_texture: None,
+@@ -718,37 +733,62 @@
+         let alpha = if self.opaque { 1. } else { 0. };
+         let depth_texture = self.depth_texture_matching(texture)?;
+ 
+-        let command_encoder = new_command_encoder_for_texture(
+-            &command_buffer,
+-            texture,
+-            &depth_texture,
+-            viewport_size,
+-            MTLClearColor {
++        // A backdrop samples only earlier primitives. Limit the reverse opaque
++        // prepass to the quads before the next marker, even across batch kinds.
++        let mut markers = scene
++            .quads
++            .iter()
++            .enumerate()
++            .filter_map(|(index, quad)| backdrop_blur_sigma(quad).map(|sigma| (index, sigma)))
++            .peekable();
++        self.backdrop_cache.begin_frame(markers.peek().is_some());
++        let depth_scale = quad_depth_scale(scene.quads.len());
++        let begin_pass = |renderer: &Self,
++                          clear_color,
++                          composite: Option<backdrop::Composite>,
++                          quads|
++         -> Result<_> {
++            let encoder = new_command_encoder_for_texture(
++                &command_buffer,
++                texture,
++                &depth_texture,
++                viewport_size,
++                clear_color,
++            )?;
++            // Depth is fresh (and may be memoryless). Composite with the default
++            // depth state before rebinding the scene globals and running the prepass.
++            if let Some(composite) = composite {
++                composite.draw(&encoder, &renderer.backdrop_pipeline_state);
++            }
++            // SAFETY: Metal copies both values into the scene shaders' global slots.
++            unsafe {
++                encoder.setVertexBytes_length_atIndex(
++                    ptr::NonNull::from(&viewport_size).cast(),
++                    mem::size_of_val(&viewport_size),
++                    GlobalInputIndex::ViewportSize as usize,
++                );
++                encoder.setVertexBytes_length_atIndex(
++                    ptr::NonNull::from(&depth_scale).cast(),
++                    mem::size_of_val(&depth_scale),
++                    GlobalInputIndex::DepthScale as usize,
++                );
++            }
++            renderer.draw_opaque_quads(quads, instance_bindings, &encoder);
++            encoder.setDepthStencilState(Some(&renderer.depth_test_state));
++            Ok(encoder)
++        };
++        let mut command_encoder = begin_pass(
++            self,
++            Some(MTLClearColor {
+                 red: 0.,
+                 green: 0.,
+                 blue: 0.,
+                 alpha,
+-            },
++            }),
++            None,
++            0..markers.peek().map_or(scene.quads.len(), |m| m.0),
+         )?;
+-        let depth_scale = quad_depth_scale(scene.quads.len());
+-        // SAFETY: Metal copies both values, which match every vertex shader's
+-        // `GlobalInputIndex_ViewportSize` and `GlobalInputIndex_DepthScale` arguments.
+-        unsafe {
+-            command_encoder.setVertexBytes_length_atIndex(
+-                ptr::NonNull::from(&viewport_size).cast(),
+-                mem::size_of_val(&viewport_size),
+-                GlobalInputIndex::ViewportSize as usize,
+-            );
+-            command_encoder.setVertexBytes_length_atIndex(
+-                ptr::NonNull::from(&depth_scale).cast(),
+-                mem::size_of_val(&depth_scale),
+-                GlobalInputIndex::DepthScale as usize,
+-            );
+-        }
+ 
+-        self.draw_opaque_quads(scene.quads.len(), instance_bindings, &command_encoder);
+-        command_encoder.setDepthStencilState(Some(&self.depth_test_state));
+-
+         let mut quad_cursor: u32 = 0;
+         let mut path_tile_cursor = 0;
+         for batch in scene.batches() {
+@@ -775,7 +815,28 @@
+                 }
+                 PrimitiveBatch::Quads(range) => {
+                     quad_cursor += range.len() as u32;
+-                    self.draw_quads(range, instance_bindings, &command_encoder)
++                    let mut start = range.start;
++                    while let Some((index, sigma)) = markers.next_if(|m| m.0 < range.end) {
++                        self.draw_quads(start..index, instance_bindings, &command_encoder);
++                        command_encoder.endEncoding();
++                        let composite = self.backdrop_cache.capture(
++                            &self.device,
++                            &command_buffer,
++                            texture,
++                            &scene.quads[index],
++                            sigma,
++                        )?;
++                        // Load the existing color and draw the marker's own tint
++                        // after the composite, not into its snapshot.
++                        start = index;
++                        command_encoder = begin_pass(
++                            self,
++                            None,
++                            composite,
++                            start..markers.peek().map_or(scene.quads.len(), |m| m.0),
++                        )?;
++                    }
++                    self.draw_quads(start..range.end, instance_bindings, &command_encoder)
+                 }
+                 PrimitiveBatch::Paths(range) => {
+                     let tiles_start = path_tile_cursor;
+@@ -850,7 +911,7 @@
+         descriptor.setUsage(MTLTextureUsage::RenderTarget);
+         // The depth buffer never leaves its render pass, so Apple GPUs can keep
+         // it in tile memory without allocating any backing store.
+-        descriptor.setStorageMode(if self.is_apple_gpu {
++        descriptor.setStorageMode(if self.is_apple_gpu && !persistent_depth() {
+             MTLStorageMode::Memoryless
+         } else {
+             MTLStorageMode::Private
+@@ -865,14 +926,16 @@
+ 
+     fn draw_opaque_quads(
+         &self,
+-        quad_count: usize,
++        quads: Range<usize>,
+         instance_bindings: &InstanceBindings,
+         command_encoder: &ProtocolObject<dyn MTLRenderCommandEncoder>,
+     ) {
+-        if quad_count == 0 {
++        if quads.is_empty() {
+             return;
+         }
+-        let quad_count_value = quad_count as u32;
++        // opaque_quad_vertex counts down from this exclusive end, preserving
++        // absolute quad IDs (and therefore depths) across pass boundaries.
++        let quad_count_value = quads.end as u32;
+ 
+         command_encoder.setRenderPipelineState(&self.opaque_quads_pipeline_state);
+         command_encoder.setDepthStencilState(Some(&self.depth_write_state));
+@@ -893,7 +956,7 @@
+                 MTLPrimitiveType::TriangleStrip,
+                 0,
+                 4,
+-                quad_count,
++                quads.len(),
+                 0,
+             );
+         }
+@@ -1285,13 +1348,22 @@
+     }
+ }
+ 
++/// Spike toggle: SD_DEPTH=persist keeps one Private depth texture across glass segments
++/// (Store/Load) instead of Orbit's fresh memoryless depth per segment.
++fn persistent_depth() -> bool {
++    static P: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
++    *P.get_or_init(|| std::env::var("SD_DEPTH").map(|v| v == "persist").unwrap_or(false))
++}
++
+ fn new_command_encoder_for_texture(
+     command_buffer: &ProtocolObject<dyn MTLCommandBuffer>,
+     texture: &ProtocolObject<dyn MTLTexture>,
+     depth_texture: &ProtocolObject<dyn MTLTexture>,
+     viewport_size: Size<DevicePixels>,
+-    clear_color: MTLClearColor,
++    clear_color: Option<MTLClearColor>,
+ ) -> Result<Retained<ProtocolObject<dyn MTLRenderCommandEncoder>>> {
++    let persist = persistent_depth();
++    let first_pass = clear_color.is_some();
+     let render_pass_descriptor = MTLRenderPassDescriptor::new();
+     // SAFETY: Index zero is within the render pass's color attachment array.
+     let color_attachment = unsafe {
+@@ -1301,15 +1373,23 @@
+     };
+     color_attachment.setTexture(Some(texture));
+     color_attachment.setStoreAction(MTLStoreAction::Store);
+-    color_attachment.setLoadAction(MTLLoadAction::Clear);
+-    color_attachment.setClearColor(clear_color);
++    if let Some(clear_color) = clear_color {
++        color_attachment.setLoadAction(MTLLoadAction::Clear);
++        color_attachment.setClearColor(clear_color);
++    } else {
++        color_attachment.setLoadAction(MTLLoadAction::Load);
++    }
+ 
+     let depth_attachment = render_pass_descriptor.depthAttachment();
+     depth_attachment.setTexture(Some(depth_texture));
+-    depth_attachment.setLoadAction(MTLLoadAction::Clear);
+-    depth_attachment.setClearDepth(0.0);
+-    // The depth buffer is only needed within this pass.
+-    depth_attachment.setStoreAction(MTLStoreAction::DontCare);
++    if persist && !first_pass {
++        depth_attachment.setLoadAction(MTLLoadAction::Load);
++    } else {
++        depth_attachment.setLoadAction(MTLLoadAction::Clear);
++        depth_attachment.setClearDepth(0.0);
++    }
++    // The depth buffer is only needed within this pass (unless persisting across glass segments).
++    depth_attachment.setStoreAction(if persist { MTLStoreAction::Store } else { MTLStoreAction::DontCare });
+ 
+     let command_encoder = command_buffer
+         .renderCommandEncoderWithDescriptor(&render_pass_descriptor)
+diff -ruN vendor.orig/gpui_platform_apple/src/shaders.metal vendor/gpui_platform_apple/src/shaders.metal
+--- vendor.orig/gpui_platform_apple/src/shaders.metal	2026-12-22 14:27:24
++++ vendor/gpui_platform_apple/src/shaders.metal	2026-12-22 14:27:24
+@@ -455,6 +455,8 @@
+     constant Size_DevicePixels *viewport_size
+     [[buffer(GlobalInputIndex_ViewportSize)]],
+     constant float *depth_scale [[buffer(GlobalInputIndex_DepthScale)]]) {
++  // The count is the exclusive end of this pass's range; instance_id
++  // runs from zero to the range length, even after a backdrop split.
+   uint quad_id = *quad_count - 1u - instance_id;
+   Quad quad = quads[quad_id];
+   if (!is_opaque_rectangle(quad)) {
+@@ -1351,4 +1353,69 @@
+ 
+ bool is_shaped(Quad quad) {
+   return has_rounded_corners(quad.corner_radii) || has_border(quad.border_widths);
++}
++
++// Orbit: frosted glass. A quad carrying `Quad::border_color` from
++// `backdrop_blur_marker()` or `backdrop_blur_fade_marker()` is not painted as
++// a border; the renderer first copies
++// what is already drawn behind it, blurs that copy, and composites the result
++// back through this shader, inside the quad's rounded bounds. The quad's own
++// translucent background then tints the frost.
++struct BackdropCompositeParams {
++  float2 origin;
++  float2 size;
++  float2 clip_origin;
++  float2 clip_size;
++  float2 region_origin;
++  float2 region_size;
++  float2 viewport_size;
++  float corner_radii[4]; // top-left, top-right, bottom-left, bottom-right
++  uint fade; // 0: uniform frost, 1: clear top -> frosted bottom
++  uint padding;
++};
++
++struct BackdropCompositeOutput {
++  float4 position [[position]];
++};
++
++vertex BackdropCompositeOutput backdrop_composite_vertex(
++    uint vertex_id [[vertex_id]],
++    constant BackdropCompositeParams *params [[buffer(0)]]) {
++  float2 unit = float2(float(vertex_id == 1 || vertex_id == 4 || vertex_id == 5),
++                       float(vertex_id == 2 || vertex_id == 3 || vertex_id == 5));
++  float2 position = params->clip_origin + unit * params->clip_size;
++  BackdropCompositeOutput output;
++  output.position =
++      float4(position / params->viewport_size * float2(2., -2.) + float2(-1., 1.),
++             0., 1.);
++  return output;
++}
++
++// Writes the blurred backdrop inside the rounded bounds and leaves the original
++// pixels outside them, so the frost has a clean edge instead of a square one.
++fragment float4 backdrop_composite_fragment(
++    BackdropCompositeOutput input [[stage_in]],
++    texture2d<float> blurred [[texture(0)]],
++    texture2d<float> original [[texture(1)]],
++    constant BackdropCompositeParams *params [[buffer(0)]]) {
++  constexpr sampler linear_sampler(filter::linear, address::clamp_to_edge);
++  float2 position = input.position.xy;
++  float2 local = position - params->region_origin;
++  float4 soft = blurred.sample(linear_sampler, local / params->region_size);
++  float4 sharp = original.read(
++      uint2(clamp(local, float2(0.), params->region_size - 1.)));
++  float2 half_size = params->size * 0.5;
++  float2 center_to_point = position - (params->origin + half_size);
++  uint corner_index = (center_to_point.y < 0. ? 0 : 2) +
++                      (center_to_point.x < 0. ? 0 : 1);
++  float radius = params->corner_radii[corner_index];
++  float2 corner = abs(center_to_point) - half_size + radius;
++  float distance = length(max(corner, float2(0.))) +
++                   min(max(corner.x, corner.y), 0.) - radius;
++  // Coverage changes, not sigma: both modes share the same single Gaussian
++  // pass. Normalize over the original bounds so clipping cannot restart the fade.
++  float coverage = params->fade != 0
++      ? smoothstep(0., 1., (position.y - params->origin.y) / params->size.y)
++      : 1.;
++  return mix(sharp, soft, saturate(0.5 - distance) * coverage);
+ }

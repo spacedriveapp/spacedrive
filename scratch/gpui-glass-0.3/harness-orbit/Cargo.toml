@@ -1,0 +1,18 @@
+[package]
+name = "glassdemo"
+version = "0.0.0"
+edition = "2024"
+
+[dependencies]
+gpui = { version = "=0.3.0", features = ["test-support"] }
+gpui_platform = { version = "=0.3.0", features = ["font-kit", "runtime_shaders"] }
+
+gpui_platform_apple = { version = "=0.3.0", features = ["test-support", "runtime_shaders"] }
+parking_lot = "0.12"
+image = { version = "0.25", default-features = false, features = ["png"] }
+
+[patch.crates-io]
+gpui = { path = "../vendor/gpui" }
+gpui_platform_apple = { path = "../vendor/gpui_platform_apple" }
+
+[workspace]

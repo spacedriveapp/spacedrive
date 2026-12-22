@@ -1,0 +1,16 @@
+gpui-glass-0.3 (scratch spike SP-OR, Spacedrive Native)
+
+The patch orbit-glass-gpui-0.3.0.patch applies backdrop-blur ("glass") hunks to
+stock gpui 0.3.0 and gpui_platform_apple 0.3.0 (Apache-2.0, Zed Industries).
+
+Derived from:
+- Orbit (https://github.com/imrj05/orbit), Copyright 2026 Orbit contributors,
+  Apache-2.0 (LICENSE-orbit-APACHE-2.0). Source of scene.rs marker helpers,
+  style.rs hook, metal_renderer.rs segmenting, metal_renderer/backdrop.rs and the
+  backdrop_composite shaders. Orbit's own NOTICE does not credit Monocode.
+- Monocode (https://github.com/hardbeat920/monocode), Copyright (c) 2026 Nick,
+  MIT (LICENSE-monocode-MIT). Orbit's INTENT.md says its glass is "modelled on
+  monocode's window glass"; the marker-in-border-colour design originates there.
+
+Spacedrive additions (the Window::insert_quad early return for marked quads and the
+SD_DEPTH=persist experiment toggle) are Apache-2.0.
