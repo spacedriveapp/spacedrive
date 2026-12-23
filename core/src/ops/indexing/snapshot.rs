@@ -563,7 +563,7 @@ pub(super) fn load_snapshot_impl(
 
 		// Reconstruct FileNode
 		let mut file_node = super::types::FileNode::new(name_ref, serializable_node.meta);
-		file_node.children = serializable_node.children;
+		file_node.children = serializable_node.children.into();
 
 		let actual_idx = arena.insert(file_node)?;
 		if actual_idx.as_usize() != expected_idx {
