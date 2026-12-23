@@ -115,6 +115,33 @@ cts "[$(ct_run 7 1 $CT push main $NEW)]"; jobsf 7__attempts__1 "$(J completed su
 ct "success passes" pass "concluded success"
 jobsf 7__attempts__1 "$(J completed failure)"; ct "failure halts" halt "concluded 'failure'" "7" "attempt 1"
 jobsf 7__attempts__1 "$(J completed cancelled)"; ct "cancelled halts, labelled superseded" halt "superseded/cancelled"
+# SD-75: five lanes cancelled → required shows failure only because its deps were
+# cancelled. Breakdown must name the cancelled lanes so triage can distinguish
+# supersession from a genuine test failure.
+cts "[$(ct_run 7 1 $CT push main $NEW)]"
+jobsf 7__attempts__1 "$(jq -n '{jobs:[
+  {name:"nfs mount macos",status:"completed",conclusion:"cancelled"},
+  {name:"windows unit",status:"completed",conclusion:"cancelled"},
+  {name:"acceptance",status:"completed",conclusion:"cancelled"},
+  {name:"footage-clips",status:"completed",conclusion:"cancelled"},
+  {name:"zfs acceptance",status:"completed",conclusion:"cancelled"},
+  {name:"Core Tests (required)",status:"completed",conclusion:"failure"}
+]}')"
+ct "cancelled lanes: halts, names cancelled lanes separately from failed" halt \
+  "concluded 'failure'" \
+  "cancelled: nfs mount macos.*windows unit.*acceptance.*footage-clips.*zfs acceptance" \
+  "failed: Core Tests .required."
+# Real test failure: some lanes actually failed; breakdown must list them under "failed".
+cts "[$(ct_run 7 1 $CT push main $NEW)]"
+jobsf 7__attempts__1 "$(jq -n '{jobs:[
+  {name:"unit tests linux",status:"completed",conclusion:"failure"},
+  {name:"unit tests macos",status:"completed",conclusion:"failure"},
+  {name:"unit tests windows",status:"completed",conclusion:"success"},
+  {name:"Core Tests (required)",status:"completed",conclusion:"failure"}
+]}')"
+ct "real failure: halts, names failed lanes" halt \
+  "concluded 'failure'" \
+  "failed: unit tests linux.*unit tests macos"
 jobsf 7__attempts__1 "$(J completed skipped)"; ct "skipped halts" halt "skipped"
 for c in timed_out action_required neutral stale; do jobsf 7__attempts__1 "$(J completed $c)"; ct "$c halts" halt "$c"; done
 cts "[$(ct_run 7 1 $CT push main $NEW)]"
