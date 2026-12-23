@@ -155,7 +155,25 @@ pub async fn wait_for_peer(core: &Core, peer: Uuid, deadline: Duration) -> anyho
 	.await
 }
 
+/// True for in-flight staged-receive partials (`.sd-<id>.sdpart`), which are
+/// renamed over the destination once complete and must never count as files.
+pub fn is_staging_name(name: &str) -> bool {
+	name.starts_with(".sd-") && name.ends_with(".sdpart")
+}
+
+fn list_dir_names(dir: &Path) -> Option<Vec<String>> {
+	Some(
+		std::fs::read_dir(dir)
+			.ok()?
+			.filter_map(|entry| entry.ok())
+			.map(|entry| entry.file_name().to_string_lossy().to_string())
+			.collect(),
+	)
+}
+
 /// Wait until a directory holds `expected` entries and return their names.
+///
+/// Staging partials are ignored, so only fully landed files are counted.
 pub async fn wait_for_dir_entries(
 	dir: impl AsRef<Path>,
 	expected: usize,
@@ -166,12 +184,36 @@ pub async fn wait_for_dir_entries(
 		&format!("{expected} entries in {}", dir.display()),
 		deadline,
 		|| async {
-			let names: Vec<String> = std::fs::read_dir(dir)
-				.ok()?
-				.filter_map(|entry| entry.ok())
-				.map(|entry| entry.file_name().to_string_lossy().to_string())
+			let names: Vec<String> = list_dir_names(dir)?
+				.into_iter()
+				.filter(|name| !is_staging_name(name))
 				.collect();
 			(names.len() >= expected).then_some(names)
+		},
+	)
+	.await
+}
+
+/// Wait until every name in `expected` is present in `dir` and return the
+/// names of all non-staging entries.
+pub async fn wait_for_dir_files<S: AsRef<str>>(
+	dir: impl AsRef<Path>,
+	expected: &[S],
+	deadline: Duration,
+) -> anyhow::Result<Vec<String>> {
+	let dir = dir.as_ref();
+	wait_until(
+		&format!("{} expected files in {}", expected.len(), dir.display()),
+		deadline,
+		|| async {
+			let names: Vec<String> = list_dir_names(dir)?
+				.into_iter()
+				.filter(|name| !is_staging_name(name))
+				.collect();
+			expected
+				.iter()
+				.all(|want| names.iter().any(|name| name == want.as_ref()))
+				.then_some(names)
 		},
 	)
 	.await
@@ -206,4 +248,41 @@ where
 	tokio::time::timeout(deadline, wait)
 		.await
 		.map_err(|_| anyhow::anyhow!("timed out after {deadline:?} waiting for an event"))?
+}
+
+#[cfg(test)]
+mod dir_wait_tests {
+	use super::*;
+
+	#[tokio::test]
+	async fn staging_partial_is_not_a_landed_file() {
+		let dir = tempfile::tempdir().unwrap();
+		std::fs::write(dir.path().join("a.txt"), b"a").unwrap();
+		std::fs::write(dir.path().join("b.txt"), b"b").unwrap();
+		std::fs::write(dir.path().join(".sd-x.sdpart"), b"partial").unwrap();
+
+		// Two real files plus a partial must not satisfy "3 entries".
+		assert!(
+			wait_for_dir_entries(dir.path(), 3, Duration::from_millis(400))
+				.await
+				.is_err()
+		);
+		assert!(wait_for_dir_files(
+			dir.path(),
+			&["a.txt", "b.txt", "c.txt"],
+			Duration::from_millis(400)
+		)
+		.await
+		.is_err());
+
+		std::fs::write(dir.path().join("c.txt"), b"c").unwrap();
+		let names = wait_for_dir_files(
+			dir.path(),
+			&["a.txt", "b.txt", "c.txt"],
+			Duration::from_secs(2),
+		)
+		.await
+		.unwrap();
+		assert_eq!(names.len(), 3);
+	}
 }

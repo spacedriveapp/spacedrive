@@ -15,9 +15,7 @@ use tokio::time::timeout;
 
 #[path = "helpers/wait.rs"]
 mod wait;
-use wait::{
-	wait_for_connected_device, wait_for_dir_entries, wait_for_file, wait_for_file_matching,
-};
+use wait::{wait_for_connected_device, wait_for_dir_files, wait_for_file, wait_for_file_matching};
 
 /// Alice's cross-device copy scenario - sender role
 #[tokio::test]
@@ -386,10 +384,16 @@ async fn bob_cross_device_copy_scenario() {
 
 	// Monitor for received files
 	println!("Bob: Waiting for files to arrive via action system...");
-	let received_files =
-		wait_for_dir_entries(received_dir, expected_files.len(), Duration::from_secs(60))
-			.await
-			.unwrap_or_default();
+	let received_files = wait_for_dir_files(
+		received_dir,
+		&expected_files
+			.iter()
+			.map(|(name, _)| name.as_str())
+			.collect::<Vec<_>>(),
+		Duration::from_secs(60),
+	)
+	.await
+	.unwrap_or_default();
 	for filename in &received_files {
 		let size = std::fs::metadata(received_dir.join(filename))
 			.map(|metadata| metadata.len())

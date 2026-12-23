@@ -10,7 +10,7 @@ use tokio::time::timeout;
 #[path = "helpers/wait.rs"]
 mod wait;
 use wait::{
-	wait_for_connected_device, wait_for_dir_entries, wait_for_file, wait_for_file_matching,
+	wait_for_connected_device, wait_for_dir_files, wait_for_file, wait_for_file_matching,
 	wait_for_paired_device, wait_for_peer, wait_for_transfer,
 };
 
@@ -362,10 +362,16 @@ async fn bob_restart_scenario() {
 	println!("Bob: Expecting {} files", expected_files.len());
 
 	// Monitor for received files
-	let received_files =
-		wait_for_dir_entries(received_dir, expected_files.len(), Duration::from_secs(60))
-			.await
-			.unwrap_or_default();
+	let received_files = wait_for_dir_files(
+		received_dir,
+		&expected_files
+			.iter()
+			.map(|(name, _)| name.as_str())
+			.collect::<Vec<_>>(),
+		Duration::from_secs(60),
+	)
+	.await
+	.unwrap_or_default();
 	for filename in &received_files {
 		let size = std::fs::metadata(received_dir.join(filename))
 			.map(|metadata| metadata.len())
