@@ -8,7 +8,9 @@
 
 mod button;
 mod glyph;
+mod menu;
 mod notice;
+mod popover;
 
 use gpui::{
 	div, px, AnyElement, App, Context, FontWeight, InteractiveElement as _, IntoElement,
@@ -24,7 +26,13 @@ pub struct Section {
 }
 
 /// Every section, one line each, sorted by file name.
-pub const SECTIONS: &[Section] = &[button::SECTION, glyph::SECTION, notice::SECTION];
+pub const SECTIONS: &[Section] = &[
+	button::SECTION,
+	glyph::SECTION,
+	menu::SECTION,
+	notice::SECTION,
+	popover::SECTION,
+];
 
 /// The gallery view. It fills its parent and scrolls when the sections are
 /// taller than it.
