@@ -23,10 +23,24 @@ dev-desktop-watch: build-apps
     cd apps/tauri && bun run tauri:dev
 
 # Build the apps the desktop Apps menu launches, beside the desktop binary.
-# sd-native is not a default member and can lag behind core, so a failed
-# build warns instead of stopping the desktop app.
+# apps/native is its own cargo workspace with its own target/, so the binary
+# is built there and copied to the root target/debug, where the desktop app's
+# bundled_binary (apps/tauri/src-tauri/src/apps.rs) looks for it. A failed
+# build fails the recipe, and with it dev-desktop and dev-desktop-watch.
 build-apps:
-    cargo build -p sd-native || echo "warning: sd-native did not build; Apps > Photos runs the previous build, if there is one"
+    #!/usr/bin/env bash
+    set -euo pipefail
+    command -v jq >/dev/null || { echo "error: build-apps needs jq (brew install jq)" >&2; exit 1; }
+    root_target=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
+    native_target=$(cd apps/native && cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
+    if ! (cd apps/native && cargo build --locked -p sd-native); then
+        echo "error: sd-native did not build; fix it or run the desktop app with 'cd apps/tauri && bun run tauri:dev'" >&2
+        exit 1
+    fi
+    if [ "$native_target" != "$root_target" ]; then
+        mkdir -p "$root_target/debug"
+        cp "$native_target/debug/spacedrive-native" "$root_target/debug/spacedrive-native"
+    fi
 
 # Run the docs site in dev mode (Fumadocs, standalone install in docs/)
 dev-docs:

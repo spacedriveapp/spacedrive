@@ -1,0 +1,98 @@
+# Runs the native wire drift test on its own. apps/native keeps hand-written
+# copies of core's wire types (apps/native/crates/services/src/wire), and
+# core/tests/native_wire_test.rs compares them against core. The detect-changes
+# filter treats apps/native as client-only, so a PR that touches only the
+# mirrors would skip the core suite and never run that test. This workflow
+# closes that gap without running the rest of core.
+
+name: Wire Drift
+
+on:
+  push:
+    branches:
+      - main
+    paths: &paths
+      - "apps/native/crates/services/src/wire/**"
+      - "core/src/**"
+      - "core/Cargo.toml"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "rust-toolchain.toml"
+      - "core/tests/native_wire_test.rs"
+      - "crates/sd-core-types/**"
+      - ".github/actions/setup-system/**"
+      - ".github/workflows/wire-drift.yml"
+  pull_request:
+    paths: *paths
+  merge_group:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.ref != 'refs/heads/main' }}
+
+env:
+  CARGO_INCREMENTAL: 0
+  CARGO_NET_RETRY: 10
+  RUST_BACKTRACE: short
+  SD_AUTH: disabled
+
+jobs:
+  # Path filters do not apply to merge_group, so a queued merge decides here
+  # whether the wire test has anything to check. Pushes and pull requests are
+  # already filtered by the paths above. Keep this list in step with them.
+  changes:
+    name: Wire drift changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      wire: ${{ github.event_name != 'merge_group' || steps.filter.outputs.wire == 'true' }}
+    steps:
+
+      - uses: actions/checkout@v4
+        if: github.event_name == 'merge_group'
+        with:
+          fetch-depth: 0
+
+      - name: Filter changed files
+        id: filter
+        if: github.event_name == 'merge_group'
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+        with:
+          base: ${{ github.event.merge_group.base_sha }}
+          ref: ${{ github.event.merge_group.head_sha }}
+          filters: |
+            wire:
+              - 'apps/native/crates/services/src/wire/**'
+              - 'core/src/**'
+              - 'core/Cargo.toml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'core/tests/native_wire_test.rs'
+              - 'crates/sd-core-types/**'
+              - '.github/actions/setup-system/**'
+              - '.github/workflows/wire-drift.yml'
+
+  native-wire-test:
+    needs: changes
+    if: needs.changes.outputs.wire == 'true'
+    name: Native wire test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup System and Rust
+        uses: ./.github/actions/setup-system
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+          # Restores the Linux core cache core_tests.yml saves; never saves.
+          restore-cache: 'false'
+          restore-core-linux: 'true'
+
+      - name: Run the wire drift test
+        run: cargo test -p sd-core --test native_wire_test --locked

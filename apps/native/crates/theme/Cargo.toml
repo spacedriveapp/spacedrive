@@ -9,8 +9,8 @@ description = "The native client's design tokens, theme and bundled icon assets.
 anyhow = { workspace = true }
 gpui   = { workspace = true }
 
-# The same table is in every native crate; keep them in step. UI crates also
-# deny string slicing, which panics on a multibyte boundary.
+# The workspace table plus `string_slice`, which panics on a multibyte
+# boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.
 [lints.rust]
 unsafe_code = "forbid"
 

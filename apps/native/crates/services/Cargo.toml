@@ -25,13 +25,6 @@ uuid        = { workspace = true, features = ["serde"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "test-util"] }
 
-# The same table is in every native crate; keep them in step.
-[lints.rust]
-unsafe_code = "forbid"
-
-[lints.clippy]
-dbg_macro     = "deny"
-print_stderr  = "deny"
-print_stdout  = "deny"
-todo          = "deny"
-unimplemented = "deny"
+# Inherits [workspace.lints].
+[lints]
+workspace = true
