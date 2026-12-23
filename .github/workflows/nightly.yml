@@ -179,8 +179,9 @@ jobs:
   # Publishes only over a green `Core Tests (required)` at the same sha.
   # core_tests.yml and this workflow both start on the push to main, and
   # nothing in `publish` otherwise reads the Core Tests result. It needs only
-  # read access to Actions and checks, so `publish` keeps `contents: write`
-  # alone. A cancelled Core Tests run (superseded by a newer push) halts here
+  # read access to contents, Actions and checks. `publish` has `contents: write`
+  # and `actions: read` (gate.sh and provenance.sh read the run, its artifacts
+  # and the release). A cancelled Core Tests run (superseded by a newer push) halts here
   # on purpose: the newest sha's nightly run is the one that publishes. There
   # is one read; a rerun that flips the result after this passes is not caught.
   core-tests-gate:
@@ -190,6 +191,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 125
     permissions:
+      contents: read
       checks: read
       actions: read
     steps:
@@ -214,6 +216,7 @@ jobs:
     timeout-minutes: 15
     permissions:
       contents: write
+      actions: read
     steps:
       # The tag is moved with git so the release itself is never deleted:
       # `gh release create` notifies everyone watching the repository for

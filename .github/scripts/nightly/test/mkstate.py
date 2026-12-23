@@ -55,7 +55,7 @@ if not o.get("no_record"):
     assets.append({"id": aid, "name": "nightly-provenance.json", "digest": "sha256:" + sh(rb)}); put(f"releases__assets__{aid}", rb, raw=True)
 if not o.get("no_release"):
     put("releases__tags__nightly", {"name": "Nightly " + NOTES[:12],
-        "body": f"Rolling nightly build of the CLI and daemon from `main` at {NOTES}.\n\nThis release is edited in place", "assets": assets})
+        "body": f"Rolling nightly build of the CLI and daemon from `main` at {NOTES}." + ("" if o.get("old_notes") else "\n\nThis release is edited in place"), "assets": assets})
 if o.get("annotated"):
     put("git__ref__tags__nightly", {"object": {"type": "tag", "sha": "c" * 40}})
     put(f"git__tags__{'c'*40}", {"object": {"type": "commit", "sha": TAG}})
