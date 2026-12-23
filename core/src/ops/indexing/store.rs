@@ -2953,10 +2953,9 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 		let id = Uuid::now_v7();
 
 		// --- initial walk ---
-		let store =
-			SourceStore::open(dirs.root(), id, root.path().to_path_buf())
-				.await
-				.expect("store opens");
+		let store = SourceStore::open(dirs.root(), id, root.path().to_path_buf())
+			.await
+			.expect("store opens");
 		std::fs::write(root.path().join("a.txt"), b"alpha").expect("write");
 		let meta_a = EntryMetadata::from(dir_entry(&root.path().join("a.txt")));
 		let old_a = store.identify_one(&meta_a, None).await.expect("identified");
@@ -3016,7 +3015,11 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 			"tag attached before sweep"
 		);
 		assert!(
-			db.get_overlay(old_a).await.expect("overlay").get("starred").is_some(),
+			db.get_overlay(old_a)
+				.await
+				.expect("overlay")
+				.get("starred")
+				.is_some(),
 			"overlay written before sweep"
 		);
 
@@ -3037,10 +3040,9 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 		// --- daemon restart: new SourceStore::open loads a fresh empty ledger ---
 		let store_id = store.id();
 		drop(store);
-		let store2 =
-			SourceStore::open(dirs.root(), store_id, root.path().to_path_buf())
-				.await
-				.expect("reopen");
+		let store2 = SourceStore::open(dirs.root(), store_id, root.path().to_path_buf())
+			.await
+			.expect("reopen");
 
 		// A full walk: begin_walk, begin_sweep, then observe files, then
 		// finish_sweep. The identify_one call after begin_sweep marks the
@@ -3058,7 +3060,11 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 		store2.finish_walk().await.expect("finish_walk");
 
 		let db2 = store2.db();
-		let stored_a = db2.resolve_path("a.txt").await.expect("query").expect("record");
+		let stored_a = db2
+			.resolve_path("a.txt")
+			.await
+			.expect("query")
+			.expect("record");
 		assert_eq!(stored_a, new_a, "new record landed");
 
 		let tagged = db2.records_with_tag(tag.uuid).await.expect("tagged");
@@ -3168,16 +3174,14 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 			assert_eq!(rebound_overlays, 0, "second overlay rebind is idempotent");
 
 			// Row counts must not have grown.
-			let assertion_count: i64 =
-				sqlx::query_scalar("SELECT COUNT(*) FROM tag_assertion")
-					.fetch_one(db.pool())
-					.await
-					.expect("count");
-			let overlay_count: i64 =
-				sqlx::query_scalar("SELECT COUNT(*) FROM record_overlay")
-					.fetch_one(db.pool())
-					.await
-					.expect("count");
+			let assertion_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tag_assertion")
+				.fetch_one(db.pool())
+				.await
+				.expect("count");
+			let overlay_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM record_overlay")
+				.fetch_one(db.pool())
+				.await
+				.expect("count");
 			assert_eq!(assertion_count, 1, "no duplicate tag_assertion rows");
 			assert_eq!(overlay_count, 1, "no duplicate record_overlay rows");
 		}
@@ -3197,9 +3201,7 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 	/// confirming the guard fires even when the same path reappears.
 	#[tokio::test]
 	async fn rebind_does_not_attach_tag_to_different_file_at_same_path() {
-		use sd_store::{
-			normalize_tag_path, slug_for_path, Stamp, TagAssertion, TagDefinition,
-		};
+		use sd_store::{normalize_tag_path, slug_for_path, Stamp, TagAssertion, TagDefinition};
 
 		let data = TempDir::new().expect("data dir");
 		let root = TempDir::new().expect("source root");
@@ -3258,7 +3260,12 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 		store.finish_sweep(&[]).await;
 		store.flush().await.expect("flush");
 		assert!(
-			store.db().resolve_path("c.txt").await.expect("query").is_none(),
+			store
+				.db()
+				.resolve_path("c.txt")
+				.await
+				.expect("query")
+				.is_none(),
 			"record gone after sweep"
 		);
 
@@ -3275,7 +3282,10 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 		let meta_c2 = EntryMetadata::from(dir_entry(&root.path().join("c.txt")));
 		store2.begin_walk().await.expect("begin_walk");
 		store2.begin_sweep().await;
-		let new_c = store2.identify_one(&meta_c2, None).await.expect("identified after restart");
+		let new_c = store2
+			.identify_one(&meta_c2, None)
+			.await
+			.expect("identified after restart");
 		assert_ne!(new_c, old_c, "restart mints a new uuid for c.txt");
 		store2.finish_sweep(&[]).await;
 		store2.flush().await.expect("flush after rewalk");
@@ -3284,7 +3294,11 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 		// The tag must NOT be attached: content_uuid disagreed (stale_content
 		// is not in any content row) and the guard prevents the path fallback
 		// when a non-null content_uuid was stored with the assertion.
-		let tagged = store2.db().records_with_tag(tag_uuid).await.expect("tagged");
+		let tagged = store2
+			.db()
+			.records_with_tag(tag_uuid)
+			.await
+			.expect("tagged");
 		assert!(
 			tagged.is_empty(),
 			"tag must not attach to a file whose content differs: \
