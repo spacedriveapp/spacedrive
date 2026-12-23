@@ -79,10 +79,20 @@ while :; do
           echo "Core Tests run $run_id attempt $attempt: '$JOB_NAME' concluded success"
           exit 0
         fi
+        bd=$(jq -r '
+          def mk(lbl; js): if (js | length) > 0 then [lbl + ": " + (js | map(.name) | join(", "))] else [] end;
+          [.jobs[]? | select(.status == "completed" and .conclusion != null and .conclusion != "success")]
+          | . as $js
+          | (mk("cancelled"; $js | map(select(.conclusion == "cancelled")))
+           + mk("failed";    $js | map(select(.conclusion == "failure")))
+           + mk("other";     $js | map(select(.conclusion != "cancelled" and .conclusion != "failure"))))
+          | join("; ")
+        ' <<<"$jobs" 2>/dev/null) || bd=""
+        [ -n "$bd" ] && suffix=" (non-success jobs: $bd)" || suffix=" (non-success job breakdown unavailable)"
         if [ "$conclusion" = cancelled ]; then
-          halt "superseded/cancelled: Core Tests run $run_id attempt $attempt was cancelled (a newer push to main cancels the run of an older sha); this is not a test failure, the newest sha's nightly run publishes"
+          halt "superseded/cancelled: Core Tests run $run_id attempt $attempt was cancelled (a newer push to main cancels the run of an older sha); this is not a test failure, the newest sha's nightly run publishes${suffix}"
         fi
-        halt "Core Tests run $run_id attempt $attempt: '$JOB_NAME' concluded '${conclusion:-none}'"
+        halt "Core Tests run $run_id attempt $attempt: '$JOB_NAME' concluded '${conclusion:-none}'${suffix}"
         ;;
       *)
         halt "Core Tests run $run_id attempt $attempt: '$JOB_NAME' has unrecognised status '$status'"
