@@ -2,10 +2,6 @@
 resolver = "2"
 members  = ["crates/*", "preview"]
 
-[workspace.package]
-edition      = "2021"
-rust-version = "1.95"
-
 [workspace.dependencies]
 # GPUI, pinned to our fork of zed (branch `spacedrive`). The rev is the one
 # gpui-component's lockfile resolves, so both trees agree on the API surface.
@@ -39,8 +35,9 @@ gpui          = { version = "=0.2.2", git = "https://github.com/spacedriveapp/ze
 gpui_platform = { git = "https://github.com/spacedriveapp/zed", rev = "e0931d5a9dbf4f781b336fdf448739e74a2ac0b5" }
 gpui_macros   = { git = "https://github.com/spacedriveapp/zed", rev = "e0931d5a9dbf4f781b336fdf448739e74a2ac0b5" }
 
-# The base table for the native crates. UI crates (theme, ui) also deny string
-# slicing, which panics on a multibyte boundary, so they keep their own table.
+# The base table for the native crates. sd-native and the UI crates (theme, ui)
+# also deny string slicing, which panics on a multibyte boundary, so they keep
+# their own table.
 [workspace.lints.rust]
 unsafe_code = "forbid"
 
@@ -121,5 +118,14 @@ tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
 [dev-dependencies]
 sd-native-services = { path = "crates/services", features = ["test-support"] }
 
-[lints]
-workspace = true
+# The base table plus string slicing, which panics on a multibyte boundary.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro     = "deny"
+print_stderr  = "deny"
+print_stdout  = "deny"
+string_slice  = "deny"
+todo          = "deny"
+unimplemented = "deny"

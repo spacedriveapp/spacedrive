@@ -84,7 +84,7 @@ jobs:
           workspaces: |
             .
             apps/native
-          shared-key: native-build-${{ hashFiles('Cargo.lock', 'apps/native/Cargo.lock', 'rust-toolchain.toml') }}
+          shared-key: native-build-${{ hashFiles('Cargo.lock', 'apps/native/Cargo.lock', 'rust-toolchain.toml', 'apps/native/rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           cache-on-failure: true
           # Only main saves: a labelled pull request restores main's cache, and

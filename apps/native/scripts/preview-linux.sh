@@ -25,7 +25,7 @@ cache="${SD_PREVIEW_CACHE:-$HOME/.cache/sd-preview}"
 mkdir -p "$cache"
 
 packages=(
-	xvfb xauth mesa-vulkan-drivers libvulkan1 fonts-dejavu-core zstd curl
+	xvfb xauth mesa-vulkan-drivers libvulkan1 fonts-dejavu-core zstd curl jq
 	build-essential clang cmake pkg-config libssl-dev
 	libasound2-dev libfontconfig-dev libglib2.0-dev
 	libwayland-dev libx11-xcb-dev libxcb1-dev
@@ -121,6 +121,7 @@ if [ "${1:-}" = "render" ]; then
 fi
 
 (cd "$native" && cargo build -p sd-native-preview --locked >&2)
+target_dir="$(cd "$native" && cargo metadata --no-deps --format-version 1 | jq -r .target_directory)"
 
 icd="$(ls /usr/share/vulkan/icd.d/lvp_icd*.json 2>/dev/null | head -n 1 || true)"
 if [ -z "$icd" ]; then
@@ -131,4 +132,4 @@ fi
 # The screen must hold the whole window at its scale: 2560x1600 at 2x fits.
 exec xvfb-run -a -s "-screen 0 5120x3200x24 -nolisten tcp" \
 	env VK_ICD_FILENAMES="$icd" WGPU_BACKEND=vulkan \
-	"$native/target/debug/sd-native-preview" "${args[@]}"
+	"$target_dir/debug/sd-native-preview" "${args[@]}"

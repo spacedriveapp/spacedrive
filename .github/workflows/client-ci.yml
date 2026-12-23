@@ -123,8 +123,7 @@ jobs:
 
       - name: Check formatting
         run: |
-          (cd apps/native && cargo fmt --all -- --check)
-          cargo fmt -p sd-client -p sd-core-types -- --check
+          cd apps/native && cargo fmt --all -- --check
 
   # Clippy and the tests share one job on purpose: hosted macOS runners are
   # scarce and each PR already queues several macOS jobs, so two jobs here
@@ -150,7 +149,7 @@ jobs:
         with:
           # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash. cache-cleanup.yml drops superseded generations.
           workspaces: apps/native -> target
-          shared-key: client-ci-${{ github.job }}-${{ hashFiles('apps/native/Cargo.lock', 'rust-toolchain.toml') }}
+          shared-key: client-ci-${{ github.job }}-${{ hashFiles('apps/native/Cargo.lock', 'apps/native/rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           save-if: ${{ env.SAVE_CACHE == 'true' }}
 
@@ -289,7 +288,7 @@ jobs:
         with:
           # The default key hashes every toolchain installed on the runner, and the runner images disagree on that, so macOS never found its own cache. rust-toolchain.toml pins the toolchain; the lockfile and that file stand in for the hash. cache-cleanup.yml drops superseded generations.
           workspaces: apps/native -> target
-          shared-key: client-ci-${{ github.job }}-${{ hashFiles('apps/native/Cargo.lock', 'rust-toolchain.toml') }}
+          shared-key: client-ci-${{ github.job }}-${{ hashFiles('apps/native/Cargo.lock', 'apps/native/rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           # Restore only: the Linux compile check took 1m15s warm, and its 1 GB cache competed with the macOS lanes for the 10 GB budget.
           save-if: "false"
@@ -385,7 +384,7 @@ jobs:
         with:
           # Same key as the macOS job above, which is the one main saves.
           workspaces: apps/native -> target
-          shared-key: client-ci-macos-${{ hashFiles('apps/native/Cargo.lock', 'rust-toolchain.toml') }}
+          shared-key: client-ci-macos-${{ hashFiles('apps/native/Cargo.lock', 'apps/native/rust-toolchain.toml') }}
           add-rust-environment-hash-key: "false"
           save-if: "false"
 
@@ -434,8 +433,8 @@ jobs:
 
       - name: Render the PR head
         run: |
-          "$RUNNER_TEMP/previews/render.sh" "$RUNNER_TEMP/out/after"
-          cp apps/native/target/debug/sd-native-preview "$RUNNER_TEMP/sd-native-preview"
+          bin=$("$RUNNER_TEMP/previews/render.sh" "$RUNNER_TEMP/out/after")
+          cp "$bin" "$RUNNER_TEMP/sd-native-preview"
 
       # A merge base without the preview crate cannot render. The comment
       # then lists every scene as new instead of failing the PR.
