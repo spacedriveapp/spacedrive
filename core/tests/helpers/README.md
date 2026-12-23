@@ -234,7 +234,7 @@ only as long as the thing it waits for. Use these instead of a fixed `sleep`:
 - `wait_for_connected_device(core, deadline)` / `wait_for_peer(core, id, deadline)`
 - `wait_for_paired_device(core, deadline)` - connected, or paired and not yet reconnected
 - `wait_for_transfer(core, &transfer_id, deadline)` - a file sharing transfer settling
-- `wait_for_dir_entries(dir, count, deadline)` - files landing in a directory
+- `wait_for_dir_files(dir, &[names], deadline)` - every expected file landed (preferred); `wait_for_dir_entries(dir, count, deadline)` counts files, ignoring `.sd-*.sdpart` staging partials
 - `wait_for_event(&mut subscriber, deadline, |event| bool)` - the next matching event on a subscriber taken before the trigger
 
 The subprocess suites (pairing, file transfer, library join) include it on its

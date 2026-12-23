@@ -15,9 +15,7 @@ use tokio::time::timeout;
 
 #[path = "helpers/wait.rs"]
 mod wait;
-use wait::{
-	wait_for_connected_device, wait_for_dir_entries, wait_for_file, wait_for_file_matching,
-};
+use wait::{wait_for_connected_device, wait_for_dir_files, wait_for_file, wait_for_file_matching};
 
 /// Alice's role in PULL test - file host (source device)
 #[tokio::test]
@@ -379,9 +377,12 @@ async fn bob_pull_receiver_scenario() {
 
 	// Wait for files to arrive
 	println!("Bob: Waiting for PULL transfers to complete...");
-	let received_files = wait_for_dir_entries(
+	let received_files = wait_for_dir_files(
 		&pull_dest_dir,
-		source_files_info.len(),
+		&source_files_info
+			.iter()
+			.map(|(name, _, _)| name.as_str())
+			.collect::<Vec<_>>(),
 		Duration::from_secs(60),
 	)
 	.await
