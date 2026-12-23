@@ -26,12 +26,19 @@ macro_rules! icons {
 }
 
 icons! {
+ArrowLeft => "icons/phosphor/regular/arrow-left.svg",
+ArrowRight => "icons/phosphor/regular/arrow-right.svg",
 	Books => "icons/phosphor/regular/books.svg",
-	CircleNotch => "icons/phosphor/regular/circle-notch.svg",
+	CaretRight => "icons/phosphor/regular/caret-right.svg",
+CircleNotch => "icons/phosphor/regular/circle-notch.svg",
 	GearSix => "icons/phosphor/regular/gear-six.svg",
 	HardDrives => "icons/phosphor/regular/hard-drives.svg",
 	Info => "icons/phosphor/regular/info.svg",
-	WarningCircle => "icons/phosphor/regular/warning-circle.svg",
+	MagnifyingGlass => "icons/phosphor/regular/magnifying-glass.svg",
+Rows => "icons/phosphor/regular/rows.svg",
+SortAscending => "icons/phosphor/regular/sort-ascending.svg",
+SquaresFour => "icons/phosphor/regular/squares-four.svg",
+WarningCircle => "icons/phosphor/regular/warning-circle.svg",
 }
 
 #[cfg(test)]
