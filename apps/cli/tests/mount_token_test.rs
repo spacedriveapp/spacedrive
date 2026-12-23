@@ -6,6 +6,8 @@
 use std::{path::Path, process::Stdio, time::Duration};
 
 use tempfile::TempDir;
+#[cfg(target_os = "linux")]
+use tokio::io::AsyncWriteExt;
 use tokio::process::Command;
 
 const URL: &str = "http://127.0.0.1:9/";
