@@ -13,10 +13,12 @@ mod button;
 pub mod clock;
 pub mod gallery;
 mod glyph;
+pub mod input;
 mod notice;
 #[cfg(feature = "preview")]
 pub mod scene;
 
 pub use button::{Button, ButtonRounding, ButtonSize, ButtonVariant};
 pub use glyph::Glyph;
+pub use input::{InputSize, InputVariant, TextInput, TextInputEvent};
 pub use notice::{Notice, NoticeTone};
