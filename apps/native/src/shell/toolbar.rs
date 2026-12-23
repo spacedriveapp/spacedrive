@@ -1,36 +1,38 @@
-//! The title bar: the app name, and the library or the daemon's state.
+//! The toolbar along the top of the workspace, React's `TopBar`: 48px tall,
+//! drawn over the content, which leaves the same room above itself. Until a
+//! surface fills its sections it names the library, or the daemon's state.
 
-use gpui::{div, px, App, FontWeight, IntoElement, ParentElement as _, Styled as _};
+use gpui::{
+	div, px, App, InteractiveElement as _, IntoElement, ParentElement as _, Styled as _,
+	WindowControlArea,
+};
 
 use sd_native_services::ConnectionState;
 use sd_native_theme::{ActiveTheme as _, Icon};
 use sd_native_ui::Glyph;
 
+use super::layout::{TOOLBAR_GAP, TOOLBAR_HEIGHT, TOOLBAR_PADDING_X};
+
 pub fn render(state: &ConnectionState, cx: &App) -> impl IntoElement {
 	let theme = cx.theme();
-	let chrome = sd_native_platform::chrome();
 	let (icon, label, color) = match label(state) {
 		Label::Library(name) => (Icon::Books, name, theme.ink),
 		Label::State(text) => (Icon::HardDrives, text.to_owned(), theme.ink_faint),
 		Label::Problem(text) => (Icon::WarningCircle, text.to_owned(), theme.status_error),
 	};
+	// `absolute top-0 h-12`, then `flex h-full items-center gap-3 px-3`
+	// (`TopBar/TopBar.tsx:35,44`). `data-tauri-drag-region` is the drag area.
 	div()
-		.flex_none()
-		.h(chrome.titlebar_height)
-		.pl(chrome.leading_inset)
-		.pr(px(12.0))
+		.absolute()
+		.top_0()
+		.left_0()
+		.right_0()
+		.h(TOOLBAR_HEIGHT)
+		.px(TOOLBAR_PADDING_X)
 		.flex()
 		.items_center()
-		.justify_between()
-		.border_b_1()
-		.border_color(theme.app_line)
-		.bg(theme.app_dark_box)
-		.child(
-			div()
-				.font_weight(FontWeight::SEMIBOLD)
-				.text_color(theme.ink)
-				.child("Spacedrive"),
-		)
+		.gap(TOOLBAR_GAP)
+		.window_control_area(WindowControlArea::Drag)
 		.child(
 			div()
 				.flex()
