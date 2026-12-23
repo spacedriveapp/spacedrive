@@ -429,11 +429,31 @@ impl RpcServer {
 										&client,
 									).await;
 
-									// Send response
-									let response_json = serde_json::to_string(&response)
-										.map_err(|e| DaemonError::SerializationError(e.to_string()).to_string())?;
+									// What to do with the connection once the answer is
+									// out, read before encoding takes the response.
+									let close_after = match &response {
+										DaemonResponse::Subscribed | DaemonResponse::LogsSubscribed => {
+											// Keep connection open for streaming
+											false
+										}
+										DaemonResponse::Unsubscribed | DaemonResponse::LogsUnsubscribed => {
+											// Close connection after unsubscribe
+											true
+										}
+										DaemonResponse::Event(_) | DaemonResponse::LogMessage(_) => {
+											// This shouldn't happen in request processing
+											false
+										}
+										_ => {
+											// Regular request-response, close connection
+											true
+										}
+									};
 
-									if let Err(_) = writer.write_all((response_json + "\n").as_bytes()).await {
+									// Send response
+									let response_line = encode_line(response).await?;
+
+									if let Err(_) = writer.write_all(&response_line).await {
 										break; // Connection closed
 									}
 									// Flush to ensure response is sent immediately
@@ -441,22 +461,8 @@ impl RpcServer {
 										break; // Connection closed
 									}
 
-									// For non-streaming requests, close connection after response
-									match response {
-										DaemonResponse::Subscribed | DaemonResponse::LogsSubscribed => {
-											// Keep connection open for streaming
-										}
-										DaemonResponse::Unsubscribed | DaemonResponse::LogsUnsubscribed => {
-											// Close connection after unsubscribe
-											break;
-										}
-										DaemonResponse::Event(_) | DaemonResponse::LogMessage(_) => {
-											// This shouldn't happen in request processing
-										}
-										_ => {
-											// Regular request-response, close connection
-											break;
-										}
+									if close_after {
+										break;
 									}
 								}
 								Err(e) => {
@@ -488,18 +494,18 @@ impl RpcServer {
 
 				// Handle outgoing responses (events/logs) to client
 				Some(response) = response_rx.recv() => {
-					let response_json = serde_json::to_string(&response)
-						.map_err(|e| DaemonError::SerializationError(e.to_string()).to_string())?;
+					// Streams carry events and logs; an error on one, such as a
+					// revoked client, ends it.
+					let ends_stream = matches!(response, DaemonResponse::Error(_));
+					let response_line = encode_line(response).await?;
 
-					if let Err(_) = writer.write_all((response_json + "\n").as_bytes()).await {
+					if let Err(_) = writer.write_all(&response_line).await {
 						break; // Connection closed
 					}
 					if let Err(_) = writer.flush().await {
 						break; // Connection closed
 					}
-					// Streams carry events and logs; an error on one, such as a
-					// revoked client, ends it.
-					if matches!(response, DaemonResponse::Error(_)) {
+					if ends_stream {
 						break;
 					}
 				}
@@ -696,6 +702,35 @@ impl RpcServer {
 		let current = self.connection_count.load(Ordering::Relaxed);
 		let max = self.max_connections;
 		(current, max)
+	}
+}
+
+/// One response as the bytes written to the socket: its JSON and the newline
+/// that ends the line.
+///
+/// Encoding is CPU work that grows with the response, and a listing of a
+/// million rows takes seconds. Run on a tokio worker it keeps that worker
+/// from polling anything else for the whole encode, including tasks that were
+/// just woken onto it, such as another client's connection after a lock
+/// release (SD-42). The responses that carry a payload are encoded on the
+/// blocking pool instead, and the response is dropped there too, because
+/// freeing a large JSON tree is also seconds of work. A reply that is a
+/// fixed few bytes stays inline: it costs less than the hand-off.
+async fn encode_line(response: DaemonResponse) -> Result<Vec<u8>, String> {
+	fn encode(response: &DaemonResponse) -> Result<Vec<u8>, String> {
+		let mut line = serde_json::to_vec(response)
+			.map_err(|e| DaemonError::SerializationError(e.to_string()).to_string())?;
+		line.push(b'\n');
+		Ok(line)
+	}
+
+	match response {
+		DaemonResponse::JsonOk(_) | DaemonResponse::Ok(_) | DaemonResponse::Event(_) => {
+			tokio::task::spawn_blocking(move || encode(&response))
+				.await
+				.map_err(|e| DaemonError::SerializationError(e.to_string()).to_string())?
+		}
+		_ => encode(&response),
 	}
 }
 
@@ -943,6 +978,108 @@ mod tests {
 		match rx.try_recv() {
 			Ok(DaemonResponse::Event(event)) => Some(event),
 			_ => None,
+		}
+	}
+
+	/// The longest pause in a 5 ms ticker that shares the runtime's only
+	/// worker with `work`, which is how long `work` kept the worker from
+	/// polling anything else.
+	async fn worst_stall<F>(work: F) -> (F::Output, std::time::Duration)
+	where
+		F: std::future::Future + Send + 'static,
+		F::Output: Send + 'static,
+	{
+		use std::time::{Duration, Instant};
+
+		let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+		let worst = Arc::new(AtomicUsize::new(0));
+		let ticker = {
+			let (stop, worst) = (stop.clone(), worst.clone());
+			tokio::spawn(async move {
+				let mut last = Instant::now();
+				while !stop.load(Ordering::Relaxed) {
+					tokio::time::sleep(Duration::from_millis(5)).await;
+					let now = Instant::now();
+					worst.fetch_max((now - last).as_micros() as usize, Ordering::Relaxed);
+					last = now;
+				}
+			})
+		};
+		tokio::time::sleep(Duration::from_millis(50)).await;
+		// Spawned, because the test body itself runs outside the worker.
+		let output = tokio::spawn(work).await.unwrap();
+		stop.store(true, Ordering::Relaxed);
+		ticker.await.unwrap();
+		(
+			output,
+			Duration::from_micros(worst.load(Ordering::Relaxed) as u64),
+		)
+	}
+
+	/// A response of 300k rows, the size where encoding takes seconds.
+	fn large_response() -> DaemonResponse {
+		let rows: Vec<serde_json::Value> = (0..300_000u64)
+			.map(|id| {
+				serde_json::json!({
+					"id": id,
+					"name": format!("file_{id:07}.txt"),
+					"path": format!("/Volumes/Data/bench/file_{id:07}.txt"),
+					"size": id * 7,
+					"tags": [format!("t{}", id % 17), format!("u{}", id % 5)],
+				})
+			})
+			.collect();
+		DaemonResponse::JsonOk(serde_json::Value::Array(rows))
+	}
+
+	#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+	async fn encoding_a_large_response_leaves_the_worker_free() {
+		// Encoding where the connection task used to do it keeps the only
+		// worker busy for the whole encode. That is the yardstick: how long
+		// the stall is on this machine.
+		let (response, offloaded) = (large_response(), large_response());
+		let (inline, inline_stall) = worst_stall(async move {
+			let mut line = serde_json::to_vec(&response).unwrap();
+			line.push(b'\n');
+			drop(response);
+			line
+		})
+		.await;
+		assert!(
+			inline_stall >= std::time::Duration::from_millis(300),
+			"the response encodes in {inline_stall:?}, too fast to show a stall; raise the row count"
+		);
+
+		let (line, stall) = worst_stall(async move { encode_line(offloaded).await.unwrap() }).await;
+		eprintln!("encode held the worker {inline_stall:?} inline, {stall:?} through encode_line");
+
+		assert_eq!(line, inline, "the bytes on the wire do not change");
+		assert_eq!(line.last(), Some(&b'\n'));
+		let allowed = (inline_stall / 4).max(std::time::Duration::from_millis(100));
+		assert!(
+			stall <= allowed,
+			"encode_line kept the worker for {stall:?}, inline encoding {inline_stall:?}; at most {allowed:?} is allowed"
+		);
+	}
+
+	#[tokio::test]
+	async fn small_responses_encode_to_one_line_each() {
+		for (response, expected) in [
+			(DaemonResponse::Pong, "\"Pong\"\n"),
+			(DaemonResponse::Subscribed, "\"Subscribed\"\n"),
+			(
+				DaemonResponse::JsonOk(serde_json::json!({"a": 1})),
+				"{\"JsonOk\":{\"a\":1}}\n",
+			),
+			(
+				DaemonResponse::Event(deleted(7)),
+				&format!(
+					"{{\"Event\":{}}}\n",
+					serde_json::to_string(&deleted(7)).unwrap()
+				),
+			),
+		] {
+			assert_eq!(encode_line(response).await.unwrap(), expected.as_bytes());
 		}
 	}
 
