@@ -7,8 +7,11 @@
 //! for the PR gallery, and `spacedrive-native --gallery` opens it live.
 
 mod button;
+mod dialog;
 mod glyph;
+mod input;
 mod notice;
+mod toast;
 
 use gpui::{
 	div, px, AnyElement, App, Context, FontWeight, InteractiveElement as _, IntoElement,
@@ -24,7 +27,14 @@ pub struct Section {
 }
 
 /// Every section, one line each, sorted by file name.
-pub const SECTIONS: &[Section] = &[button::SECTION, glyph::SECTION, notice::SECTION];
+pub const SECTIONS: &[Section] = &[
+	button::SECTION,
+	dialog::SECTION,
+	glyph::SECTION,
+	input::SECTION,
+	notice::SECTION,
+	toast::SECTION,
+];
 
 /// The gallery view. It fills its parent and scrolls when the sections are
 /// taller than it.

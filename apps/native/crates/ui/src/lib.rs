@@ -11,14 +11,18 @@ compile_error!("the preview feature is dev only; a release build never enables i
 
 mod button;
 pub mod clock;
+pub mod dialog;
 pub mod gallery;
 mod glyph;
 pub mod input;
 mod notice;
 #[cfg(feature = "preview")]
 pub mod scene;
+pub mod toast;
 
 pub use button::{Button, ButtonRounding, ButtonSize, ButtonVariant};
+pub use dialog::{Dialog, DialogHost, DialogId, DialogResult};
 pub use glyph::Glyph;
 pub use input::{InputSize, InputVariant, TextInput, TextInputEvent};
 pub use notice::{Notice, NoticeTone};
+pub use toast::{Toast, ToastCard, ToastHost, ToastId, ToastKind};
