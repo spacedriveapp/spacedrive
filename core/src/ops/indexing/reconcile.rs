@@ -291,6 +291,10 @@ pub async fn reconcile_attached_sources(context: Arc<CoreContext>) {
 			);
 			continue;
 		}
+		if let Some(reason) = cache.dispatch_refusal(&source.root) {
+			warn!(source = %source.id, root = %source.root.display(), %reason, "not reconciling: the source is refused");
+			continue;
+		}
 		run_reconcile(
 			&context,
 			source.library,
@@ -573,6 +577,12 @@ pub async fn reconcile_source_with(
 	pass: Pass,
 ) -> Option<ReconcileReport> {
 	let cache = context.volume_index();
+	// The directory an unmounted drive leaves behind lists empty without an
+	// error, so every record under it would read as deleted.
+	if let Some(reason) = cache.dispatch_refusal(root) {
+		warn!(root = %root.display(), %reason, "not reconciling: the source is not reachable");
+		return None;
+	}
 	cache.ensure_restored(root).await;
 
 	// A store rebuild fills the map in the background, and a restore can
@@ -1529,6 +1539,138 @@ mod tests {
 			.await
 			.expect("shutdown finished")
 			.expect("shutdown");
+	}
+
+	/// A walked source of six files, tracked under a fresh core.
+	async fn walked_small_source() -> (
+		tempfile::TempDir,
+		tempfile::TempDir,
+		crate::Core,
+		Arc<crate::library::Library>,
+		crate::ops::sources::track::action::TrackSourceOutput,
+	) {
+		let data = tempfile::tempdir().expect("data dir");
+		let files = tempfile::tempdir().expect("files dir");
+		let root = files.path().canonicalize().expect("root");
+		for n in 0..6 {
+			std::fs::write(root.join(format!("{n}.txt")), "held").expect("write");
+		}
+		let core = crate::Core::new(data.path().to_path_buf())
+			.await
+			.expect("core");
+		let library = core
+			.libraries
+			.create_library("Empty", None, core.context.clone())
+			.await
+			.expect("library");
+		let output = TrackSourceAction::from_input(TrackSourceInput {
+			path: root,
+			name: None,
+			overrides: Default::default(),
+		})
+		.expect("input")
+		.execute(library.clone(), core.context.clone())
+		.await
+		.expect("track");
+		library
+			.jobs()
+			.get_job(JobId(output.job_id.expect("tracking dispatched a walk")))
+			.await
+			.expect("walk job")
+			.wait()
+			.await
+			.expect("walk");
+		(data, files, core, library, output)
+	}
+
+	/// The listing of a mount point whose drive left: empty, no error. With
+	/// the drive's mount point check refusing the root, the pass must not
+	/// read the empty listing as six deletions, small map or not.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_refused_empty_root_removes_nothing() {
+		let (_data, _files, core, library, output) = walked_small_source().await;
+		let cache = core.context.volume_index();
+		let store = cache.store_for(&output.root).await.expect("store");
+		store.flush().await.expect("flush");
+		let before = store.counts().await.expect("counts").records;
+		assert!(before >= 6, "walked {before}");
+
+		// The drive goes away: its state flips to unmounted and the mount
+		// point is left behind as an empty directory.
+		let uuid = cache
+			.sources()
+			.into_iter()
+			.find_map(|source| source.volume_uuid)
+			.expect("the source is anchored to a volume");
+		cache
+			.volume_state_changed(
+				uuid,
+				&output.root,
+				crate::domain::volume::VolumeState::Unmounted,
+			)
+			.await;
+		for entry in std::fs::read_dir(&output.root).expect("dir") {
+			std::fs::remove_file(entry.expect("entry").path()).expect("remove");
+		}
+		assert!(
+			cache.dispatch_refusal(&output.root).is_some(),
+			"the root is refused: {:?}",
+			cache.sources()
+		);
+
+		reconcile_source_with(
+			&core.context,
+			Some(library.id()),
+			&output.root,
+			false,
+			Pass::default(),
+		)
+		.await;
+		store.flush().await.expect("flush");
+		assert_eq!(
+			store.counts().await.expect("counts").records,
+			before,
+			"nothing swept the store"
+		);
+
+		drop(store);
+		drop(library);
+		core.shutdown().await.expect("shutdown");
+	}
+
+	/// A folder the user really emptied is no mount point and not refused:
+	/// the pass removes what it held.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_emptied_folder_reconciles_to_empty() {
+		let (_data, _files, core, library, output) = walked_small_source().await;
+		let cache = core.context.volume_index();
+		let store = cache.store_for(&output.root).await.expect("store");
+		store.flush().await.expect("flush");
+		assert!(cache.dispatch_refusal(&output.root).is_none());
+		for entry in std::fs::read_dir(&output.root).expect("dir") {
+			std::fs::remove_file(entry.expect("entry").path()).expect("remove");
+		}
+
+		reconcile_source_with(
+			&core.context,
+			Some(library.id()),
+			&output.root,
+			false,
+			Pass::default(),
+		)
+		.await;
+		store.flush().await.expect("flush");
+		for n in 0..6 {
+			assert!(
+				!store
+					.contains_path(&output.root.join(format!("{n}.txt")))
+					.await
+			);
+		}
+
+		drop(store);
+		drop(library);
+		core.shutdown().await.expect("shutdown");
 	}
 
 	/// A directory a rule now excludes, such as `~/Library` held from a walk

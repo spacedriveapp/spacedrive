@@ -170,17 +170,10 @@ async fn describe(core: &Core, library: &Library) -> String {
 	)
 }
 
-/// Jobs other than the reconcile, which reads the disk without walking it
-/// and leaves no row once it finishes.
+/// Every job the library lists, the reconcile included: it removes records
+/// for what it finds missing, so it counts as a sweep of the store.
 async fn job_count(library: &Library) -> usize {
-	library
-		.jobs()
-		.list_jobs(None)
-		.await
-		.expect("jobs")
-		.into_iter()
-		.filter(|job| job.name != "reconcile")
-		.count()
+	library.jobs().list_jobs(None).await.expect("jobs").len()
 }
 
 /// Poll `check` until it holds or ten seconds pass, for state the daemon
@@ -467,6 +460,19 @@ async fn an_empty_mount_point_is_reported_unmounted_not_walked() {
 		"{}",
 		describe(&core, &library).await
 	);
+
+	// The boot reconcile runs as a job that leaves no row; let it finish so
+	// the count below starts from a settled library.
+	eventually("the boot reconcile finished", async || {
+		library
+			.jobs()
+			.list_jobs(None)
+			.await
+			.expect("jobs")
+			.iter()
+			.all(|job| job.name != "reconcile")
+	})
+	.await;
 
 	// The volume goes away between refreshes: detection and the row both
 	// still say mounted, and the directory is empty.
