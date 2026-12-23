@@ -234,7 +234,12 @@ impl SourceDb {
 				None => None,
 			};
 
-			if target.is_none() {
+			// The path fallback is skipped when the assertion already carries a
+			// content_uuid: if the content lookup found nothing, the bytes
+			// this tag was applied to are no longer in this store, and the path
+			// alone could lead to a completely different file. Attaching the tag
+			// to unrelated content would be worse than leaving it orphaned.
+			if target.is_none() && content_uuid.is_none() {
 				if let Some(external) = &external_id {
 					// An assertion carries no record type, so the raw key
 					// match is best effort; the path probe covers filesystem
