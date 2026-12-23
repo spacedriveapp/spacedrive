@@ -13,14 +13,14 @@ on:
       - main
     paths: &paths
       - "apps/native/crates/services/src/wire/**"
-      - "core/src/ops/**"
-      - "core/src/domain/**"
-      - "core/src/infra/wire/**"
+      - "core/src/**"
       - "core/Cargo.toml"
       - "Cargo.toml"
       - "Cargo.lock"
+      - "rust-toolchain.toml"
       - "core/tests/native_wire_test.rs"
       - "crates/sd-core-types/**"
+      - ".github/actions/setup-system/**"
       - ".github/workflows/wire-drift.yml"
   pull_request:
     paths: *paths
@@ -37,7 +37,47 @@ env:
   SD_AUTH: disabled
 
 jobs:
+  # Path filters do not apply to merge_group, so a queued merge decides here
+  # whether the wire test has anything to check. Pushes and pull requests are
+  # already filtered by the paths above. Keep this list in step with them.
+  changes:
+    name: Wire drift changes
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    outputs:
+      wire: ${{ github.event_name != 'merge_group' || steps.filter.outputs.wire == 'true' }}
+    steps:
+
+      - uses: actions/checkout@v4
+        if: github.event_name == 'merge_group'
+        with:
+          fetch-depth: 0
+
+      - name: Filter changed files
+        id: filter
+        if: github.event_name == 'merge_group'
+        uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
+        with:
+          base: ${{ github.event.merge_group.base_sha }}
+          ref: ${{ github.event.merge_group.head_sha }}
+          filters: |
+            wire:
+              - 'apps/native/crates/services/src/wire/**'
+              - 'core/src/**'
+              - 'core/Cargo.toml'
+              - 'Cargo.toml'
+              - 'Cargo.lock'
+              - 'rust-toolchain.toml'
+              - 'core/tests/native_wire_test.rs'
+              - 'crates/sd-core-types/**'
+              - '.github/actions/setup-system/**'
+              - '.github/workflows/wire-drift.yml'
+
   native-wire-test:
+    needs: changes
+    if: needs.changes.outputs.wire == 'true'
     name: Native wire test
     runs-on: ubuntu-24.04
     timeout-minutes: 60

@@ -30,9 +30,10 @@ dev-desktop-watch: build-apps
 build-apps:
     #!/usr/bin/env bash
     set -euo pipefail
+    command -v jq >/dev/null || { echo "error: build-apps needs jq (brew install jq)" >&2; exit 1; }
     root_target=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
     native_target=$(cd apps/native && cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
-    if ! (cd apps/native && cargo build -p sd-native); then
+    if ! (cd apps/native && cargo build --locked -p sd-native); then
         echo "error: sd-native did not build; fix it or run the desktop app with 'cd apps/tauri && bun run tauri:dev'" >&2
         exit 1
     fi

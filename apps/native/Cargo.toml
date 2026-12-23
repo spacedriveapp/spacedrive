@@ -63,21 +63,6 @@ opt-level = 3
 incremental = false
 opt-level   = 3
 
-# CI: cheap to compile and cache. No debuginfo, no incremental state.
-[profile.ci]
-inherits        = "dev"
-codegen-units   = 16
-debug           = 0
-incremental     = false
-split-debuginfo = "off"
-
-[profile.ci.build-override]
-opt-level = 1
-
-[profile.ci.package."*"]
-incremental = false
-opt-level   = 1
-
 [profile.release]
 codegen-units = 1
 lto           = true

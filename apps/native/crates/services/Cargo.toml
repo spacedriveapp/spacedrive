@@ -25,6 +25,6 @@ uuid        = { workspace = true, features = ["serde"] }
 [dev-dependencies]
 tokio = { workspace = true, features = ["rt", "sync", "time", "macros", "test-util"] }
 
-# The same table is in every native crate; keep them in step.
+# Inherits [workspace.lints].
 [lints]
 workspace = true
