@@ -278,7 +278,7 @@ pub async fn sync_source(
 	// Whatever reads the previous copy lets go before the file moves; a
 	// handle on the origin stays, since other readers share it.
 	cache.retire_offline_copy_reader(source_id).await;
-	tokio::fs::rename(&part, dirs.offline_copy_file(source_id)).await?;
+	rename_published(&part, &dirs.offline_copy_file(source_id)).await?;
 	let manifest = OfflineCopyManifest {
 		source_id,
 		store_id: revision.store_id,
@@ -317,6 +317,41 @@ pub async fn sync_source(
 		revision: revision.value,
 		record_count,
 	})
+}
+
+/// How many times a publish rename is attempted, and the pause after the
+/// first miss (doubling), when Windows reports a sharing violation.
+const RENAME_ATTEMPTS: u32 = 8;
+const RENAME_FIRST_PAUSE_MS: u64 = 25;
+
+/// Windows `ERROR_SHARING_VIOLATION`.
+fn is_sharing_violation(error: &std::io::Error) -> bool {
+	cfg!(windows) && error.raw_os_error() == Some(32)
+}
+
+/// Rename a validated export over the copy's name.
+///
+/// Every handle this process holds on `from` is closed before this runs
+/// (both pools are closed and awaited), so a sharing violation on a file
+/// written moments ago comes from outside: on Windows, antivirus and the
+/// search indexer open a fresh file briefly after it is closed. A looped
+/// run on Windows CI showed the rename failing about once in 300 to 600
+/// runs with no holder left in this process. Only that error is retried,
+/// a bounded number of times; any other error, and the last one, is
+/// returned as is.
+async fn rename_published(from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+	let mut pause = RENAME_FIRST_PAUSE_MS;
+	for attempt in 1..=RENAME_ATTEMPTS {
+		match tokio::fs::rename(from, to).await {
+			Err(e) if is_sharing_violation(&e) && attempt < RENAME_ATTEMPTS => {
+				tracing::warn!(attempt, path = %from.display(), "offline copy rename hit a sharing violation; retrying");
+				tokio::time::sleep(std::time::Duration::from_millis(pause)).await;
+				pause *= 2;
+			}
+			other => return other,
+		}
+	}
+	unreachable!("the last attempt returns")
 }
 
 async fn validate(part: &std::path::Path) -> anyhow::Result<(u64, u64)> {
@@ -658,5 +693,46 @@ mod tests {
 			.expect("the origin pool is still open");
 		assert_eq!(counted.0, 3);
 		assert_eq!(info(&cache, id).await.unwrap().behind_by, Some(0));
+	}
+
+	/// A holder outside this process that lets go within the retry window
+	/// does not fail the publish; one that never does still surfaces.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn the_publish_rename_outlasts_a_brief_outside_holder() {
+		use std::os::windows::fs::OpenOptionsExt;
+		let dir = tempfile::tempdir().unwrap();
+		let from = dir.path().join("offline-copy.db.part");
+		let to = dir.path().join("offline-copy.db");
+		std::fs::write(&from, "x").unwrap();
+		let holder = std::fs::OpenOptions::new()
+			.read(true)
+			.share_mode(0)
+			.open(&from)
+			.unwrap();
+		let release = tokio::task::spawn_blocking(move || {
+			std::thread::sleep(std::time::Duration::from_millis(100));
+			drop(holder);
+		});
+		rename_published(&from, &to).await.expect("holder released");
+		release.await.unwrap();
+		assert!(to.is_file() && !from.exists());
+
+		std::fs::write(&from, "x").unwrap();
+		let _held = std::fs::OpenOptions::new()
+			.read(true)
+			.share_mode(0)
+			.open(&from)
+			.unwrap();
+		let e = rename_published(&from, &dir.path().join("other"))
+			.await
+			.expect_err("held throughout");
+		assert!(is_sharing_violation(&e), "{e}");
+	}
+
+	#[test]
+	fn only_a_sharing_violation_is_retried() {
+		let other = std::io::Error::from(std::io::ErrorKind::NotFound);
+		assert!(!is_sharing_violation(&other));
 	}
 }
