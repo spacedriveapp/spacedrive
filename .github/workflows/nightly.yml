@@ -176,9 +176,39 @@ jobs:
       - name: Run the verification harness
         run: bash scripts/ci/test_verify_nightly_tag.sh
 
+  # Publishes only over a green `Core Tests (required)` at the same sha.
+  # core_tests.yml and this workflow both start on the push to main, and
+  # nothing in `publish` otherwise reads the Core Tests result. It needs only
+  # read access to Actions and checks, so `publish` keeps `contents: write`
+  # alone. A cancelled Core Tests run (superseded by a newer push) halts here
+  # on purpose: the newest sha's nightly run is the one that publishes. There
+  # is one read; a rerun that flips the result after this passes is not caught.
+  core-tests-gate:
+    name: Core Tests gate
+    needs: build
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 125
+    permissions:
+      checks: read
+      actions: read
+    steps:
+      - name: Checkout the gate script
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+          sparse-checkout: .github/scripts/nightly
+
+      - name: Wait for Core Tests (required) at this commit
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+        run: bash .github/scripts/nightly/core-tests-gate.sh
+
   publish:
     name: Publish nightly prerelease
-    needs: build
+    needs: [build, core-tests-gate]
     if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
@@ -204,12 +234,27 @@ jobs:
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
+          SHA: ${{ github.sha }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
         run: |
           set -eux
+          # Read-only and fail closed: halts red, before any mutation below,
+          # unless the tag, nightly.sha, the release metadata and a provenance
+          # record verified against GitHub all name one commit. It does not
+          # make the multi-object update below atomic and does not predict
+          # whether the tag push will be accepted; the post-push check at the
+          # end stays. The concurrency group does not exclude manual or API
+          # writers: a run that died midway leaves state the next gate halts on.
+          # No input, secret or branch here replaces a failed gate with a
+          # workflow-capable credential; that needs its own authorization.
+          bash .github/scripts/nightly/gate.sh
           sha=${{ github.sha }}
           short=$(echo "$sha" | cut -c1-12)
           # The updater reads this asset when the git ref API is rate limited.
           echo "$sha" > dist/nightly.sha
+          # Build-to-artifact record for the next run's gate (GET calls only).
+          OUT=dist/nightly-provenance.json DIST=dist bash .github/scripts/nightly/provenance.sh build
           ls -l dist
           # Also the probe below for a release the old scheme created.
           marker="This release is edited in place"
@@ -282,6 +327,7 @@ jobs:
           # tag it is written only after the binaries it names.
           gh release upload "$NIGHTLY_TAG" --clobber dist/sd-*
           gh release upload "$NIGHTLY_TAG" --clobber dist/nightly.sha
+          gh release upload "$NIGHTLY_TAG" --clobber dist/nightly-provenance.json
 
           # The tag moves last. The updater keys on it, so a tag that already
           # named this commit while the release still served the previous

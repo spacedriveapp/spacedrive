@@ -1,0 +1,48 @@
+#!/usr/bin/env bash
+# Mock gh. Records every call to $MOCK_LOG. State lives in $MOCK_S/api: a GET of
+# repos/o/r/<path> returns api/<path with / as __> (query ignored); a file named
+# <key>.<n> overrides the n-th call of that key; a body of __FAIL__ or a missing
+# file is an API error. Nothing ever reaches the network.
+echo "gh $*" >> "$MOCK_LOG"
+case ${1:-} in
+  api)
+    shift; jqf=""; method=GET; path=""
+    while [ $# -gt 0 ]; do
+      case $1 in
+        -H | --header) shift 2 ;;
+        --jq | -q) jqf=$2; shift 2 ;;
+        -X | --method) method=$2; shift 2 ;;
+        -f | -F | --field | --raw-field | --input) method=POST; shift 2 ;;
+        *) path=$1; shift ;;
+      esac
+    done
+    [ "$method" = GET ] || exit 0
+    key=${path#repos/o/r/}; key=${key%%\?*}; key=${key//\//__}
+    echo "$key" >> "$MOCK_S/readkeys"
+    mkdir -p "$MOCK_S/cnt"
+    n=$(($(cat "$MOCK_S/cnt/$key" 2>/dev/null || echo 0) + 1)); echo "$n" > "$MOCK_S/cnt/$key"
+    f=$MOCK_S/api/$key.$n; [ -e "$f" ] || f=$MOCK_S/api/$key
+    [ -e "$f" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+    if [ "$(head -c 8 "$f")" = __FAIL__ ]; then echo "gh: HTTP 500" >&2; exit 1; fi
+    if [ -n "$jqf" ]; then jq -r "$jqf" "$f"; else cat "$f"; fi
+    ;;
+  release)
+    sub=${2:-}
+    case $sub in
+      view)
+        f=$MOCK_S/api/releases__tags__nightly
+        [ -e "$f" ] || { echo "release not found" >&2; exit 1; }
+        jq '{body, assets: [.assets[] | {name}]}' "$f"
+        ;;
+      delete) rm -f "$MOCK_S/api/releases__tags__nightly" ;;
+      create)
+        left=$(cat "$MOCK_S/create_fail" 2>/dev/null || echo 0)
+        if [ "$left" -gt 0 ]; then
+          echo $((left - 1)) > "$MOCK_S/create_fail"
+          echo "HTTP 403" >&2; exit 1
+        fi
+        ;;
+    esac
+    ;;
+esac
+exit 0

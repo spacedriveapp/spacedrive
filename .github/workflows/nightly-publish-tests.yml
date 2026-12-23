@@ -1,0 +1,36 @@
+# Mock-only tests for the nightly publish gates (.github/scripts/nightly).
+# `gh`, `git` and `sleep` are shims on PATH that record every call; no secrets
+# are used and GH_TOKEN is unset, so a real API call fails.
+name: Nightly publish tests
+
+on:
+  pull_request:
+    paths:
+      - .github/workflows/nightly.yml
+      - .github/workflows/nightly-publish-tests.yml
+      - .github/scripts/nightly/**
+  push:
+    branches: [main]
+    paths:
+      - .github/workflows/nightly.yml
+      - .github/workflows/nightly-publish-tests.yml
+      - .github/scripts/nightly/**
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    name: Test nightly publish gates
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 1
+
+      - name: Run the mock tests
+        env:
+          GH_TOKEN: ''
+        run: bash .github/scripts/nightly/test/run.sh
