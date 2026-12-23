@@ -9,10 +9,16 @@ description = "The native client's shared gpui-side contracts: the window contex
 gpui               = { workspace = true }
 sd-native-services = { path = "../services" }
 sd-native-theme    = { path = "../theme" }
+# Decodes file resources out of daemon events (live.rs).
+serde_json         = { workspace = true }
 tokio              = { workspace = true, features = ["sync"] }
 uuid               = { workspace = true }
 
 [dev-dependencies]
+anyhow             = { workspace = true }
+async-trait        = { workspace = true }
+# TestAppContext, for the dir source and session tests.
+gpui               = { workspace = true, features = ["test-support"] }
 sd-native-services = { path = "../services", features = ["test-support"] }
 
 # The workspace table plus `string_slice`, which panics on a multibyte
