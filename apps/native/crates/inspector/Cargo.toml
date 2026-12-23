@@ -7,12 +7,24 @@ description = "The native client's inspector panel."
 
 # A feature crate: it may depend on model, ui, theme and services, never on
 # another feature crate. crates/model/tests/dependency_direction.rs checks it.
+[features]
+# Scene registration for sd-native-preview. Dev only: the UI kit refuses a
+# release build that enables it.
+preview = ["sd-native-ui/preview"]
+
 [dependencies]
 gpui               = { workspace = true }
 sd-native-model    = { path = "../model" }
 sd-native-services = { path = "../services" }
 sd-native-theme    = { path = "../theme" }
 sd-native-ui       = { path = "../ui" }
+# `files.by_id` runs on a runtime of its own (see fetch.rs); `sync` is the
+# oneshot its answer comes back on.
+tokio              = { workspace = true, features = ["rt", "sync"] }
+
+[dev-dependencies]
+sd-native-services = { path = "../services", features = ["test-support"] }
+uuid               = { workspace = true }
 
 # The workspace table plus `string_slice`, which panics on a multibyte
 # boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.

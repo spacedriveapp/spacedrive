@@ -13,6 +13,7 @@ pub fn all() -> Vec<Scene> {
 		sd_native_explorer::list::scenes::scenes(),
 		sd_native_explorer::search::scenes::scenes(),
 		sd_native_sidebar::scenes::scenes(),
+		sd_native_inspector::scenes::scenes(),
 		sd_native_ui::gallery::scenes(),
 	]
 	.into_iter()
