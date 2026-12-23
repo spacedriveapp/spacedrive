@@ -1280,7 +1280,7 @@ impl Arena {
 		// id whose slot has been vacated.
 		if let Some(parent_id) = parent {
 			if let Some(parent_node) = self.arena.get_mut(parent_id) {
-				parent_node.children.retain(|child_id| *child_id != id);
+				parent_node.remove_child(id);
 			}
 		}
 
@@ -1320,7 +1320,7 @@ impl Arena {
 			(Rollup::of(node), node.parent(), node.is_directory())
 		};
 		if let Some(parent_node) = old_parent.and_then(|parent| self.arena.get_mut(parent)) {
-			parent_node.children.retain(|child| *child != id);
+			parent_node.remove_child(id);
 		}
 		self.bump_ancestors(old_parent, rollup.removed());
 		if let Some(name) = from.file_name().and_then(|name| name.to_str()) {
@@ -1438,7 +1438,7 @@ impl Arena {
 			if let Some(parent_path) = path.parent() {
 				if let Some(&parent_id) = self.path_index.get(parent_path) {
 					if let Some(parent_node) = self.arena.get_mut(parent_id) {
-						parent_node.children.retain(|child_id| *child_id != id);
+						parent_node.remove_child(id);
 					}
 				}
 			}

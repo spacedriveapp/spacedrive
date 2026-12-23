@@ -252,7 +252,7 @@ impl NodeArena {
 			+ (self.capacity.get() * mem::size_of::<FileNode>())
 			+ (0..self.len)
 				.filter_map(|i| self.get(EntryId::from_usize(i)))
-				.map(|n| n.children.capacity() * mem::size_of::<EntryId>())
+				.map(|n| n.children.heap_bytes())
 				.sum::<usize>()
 	}
 }

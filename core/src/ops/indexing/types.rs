@@ -10,6 +10,7 @@
 
 use serde::{Deserialize, Serialize};
 use smallvec::SmallVec;
+use std::collections::HashSet;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// Identifies a node in the arena. Uses u32 to halve memory vs u64
@@ -429,19 +430,153 @@ impl RollupDelta {
 	}
 }
 
+/// Child lists at or below this length are checked for duplicates by a linear
+/// scan. A scan of a few `u32`s is faster than hashing and needs no allocation,
+/// and most directories are this small. Longer lists build a lookup set.
+const CHILD_SET_THRESHOLD: usize = 32;
+
+/// The child IDs of a directory: an ordered, duplicate-free list.
+///
+/// Order is insertion order. Uniqueness is enforced by [`ChildList::push_unique`]
+/// in O(1): once the list outgrows `CHILD_SET_THRESHOLD` a `HashSet` of the same
+/// IDs is kept beside it. The set is a private detail and exists only while the
+/// list is long, so a node with few children pays one null pointer for it.
+///
+/// The list is read through `Deref<Target = [EntryId]>`. There is no `DerefMut`
+/// and no way to reach the inner `SmallVec` mutably, so every mutation goes
+/// through a method here that updates the list and the set together. Invariant:
+/// when `seen` is `Some`, it holds exactly the IDs in `ids`.
+///
+/// Serializes as a plain sequence of IDs, identical to the `SmallVec` it
+/// replaced, so existing snapshots load unchanged.
+#[derive(Clone, Default)]
+pub struct ChildList {
+	ids: SmallVec<[EntryId; 0]>,
+	seen: Option<Box<HashSet<EntryId>>>,
+}
+
+impl ChildList {
+	pub fn new() -> Self {
+		Self::default()
+	}
+
+	/// Append `id` unless it is already present. Returns whether it was added.
+	pub fn push_unique(&mut self, id: EntryId) -> bool {
+		match &mut self.seen {
+			Some(seen) => {
+				if !seen.insert(id) {
+					return false;
+				}
+				self.ids.push(id);
+			}
+			None => {
+				if self.ids.contains(&id) {
+					return false;
+				}
+				self.ids.push(id);
+				if self.ids.len() > CHILD_SET_THRESHOLD {
+					self.seen = Some(Box::new(self.ids.iter().copied().collect()));
+				}
+			}
+		}
+		true
+	}
+
+	/// Remove `id`, keeping the order of the rest. Returns whether it was present.
+	pub fn remove(&mut self, id: EntryId) -> bool {
+		let Some(position) = self.ids.iter().position(|&existing| existing == id) else {
+			return false;
+		};
+		self.ids.remove(position);
+		// A list built by `From` keeps whatever duplicates it was given, so the
+		// set entry goes only when no other copy remains.
+		if let Some(seen) = &mut self.seen {
+			if !self.ids.contains(&id) {
+				seen.remove(&id);
+			}
+		}
+		true
+	}
+
+	/// Keep only the IDs for which `keep` returns true, preserving order.
+	pub fn retain(&mut self, mut keep: impl FnMut(&EntryId) -> bool) {
+		self.ids.retain(|id| keep(id));
+		if self.seen.is_some() {
+			self.seen = (self.ids.len() > CHILD_SET_THRESHOLD)
+				.then(|| Box::new(self.ids.iter().copied().collect()));
+		}
+	}
+
+	/// Heap bytes held by the list and its set, from their capacities.
+	pub fn heap_bytes(&self) -> usize {
+		// hashbrown keeps one control byte per bucket beside the 4-byte key.
+		let set_bytes = self.seen.as_ref().map_or(0, |seen| {
+			std::mem::size_of::<HashSet<EntryId>>()
+				+ seen.capacity() * (std::mem::size_of::<EntryId>() + 1)
+		});
+		self.ids.capacity() * std::mem::size_of::<EntryId>() + set_bytes
+	}
+}
+
+impl std::ops::Deref for ChildList {
+	type Target = [EntryId];
+
+	fn deref(&self) -> &[EntryId] {
+		&self.ids
+	}
+}
+
+impl<'a> IntoIterator for &'a ChildList {
+	type Item = &'a EntryId;
+	type IntoIter = std::slice::Iter<'a, EntryId>;
+
+	fn into_iter(self) -> Self::IntoIter {
+		self.ids.iter()
+	}
+}
+
+impl From<SmallVec<[EntryId; 0]>> for ChildList {
+	/// Takes the IDs as given, in order. Nothing is deduplicated here, so a
+	/// list loaded from a snapshot is exactly what was saved.
+	fn from(ids: SmallVec<[EntryId; 0]>) -> Self {
+		let seen =
+			(ids.len() > CHILD_SET_THRESHOLD).then(|| Box::new(ids.iter().copied().collect()));
+		Self { ids, seen }
+	}
+}
+
+impl FromIterator<EntryId> for ChildList {
+	fn from_iter<I: IntoIterator<Item = EntryId>>(iter: I) -> Self {
+		Self::from(iter.into_iter().collect::<SmallVec<[EntryId; 0]>>())
+	}
+}
+
+impl Serialize for ChildList {
+	fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+		self.ids.serialize(serializer)
+	}
+}
+
+impl<'de> Deserialize<'de> for ChildList {
+	fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+		SmallVec::<[EntryId; 0]>::deserialize(deserializer).map(Self::from)
+	}
+}
+
 /// Single node in the file tree
 ///
-/// Memory: ~48 bytes total
+/// Memory: 80 bytes total (72 before the duplicate-check set pointer was added)
 /// - name_ref: 16 bytes
-/// - children: 8-24 bytes (SmallVec with inline storage)
+/// - children: 32 bytes (SmallVec 24 + optional duplicate-check set pointer 8)
 /// - meta: 16 bytes
+/// - subtree_bytes + file_count: 12 bytes, padded to 16
 #[derive(Serialize, Deserialize)]
 pub struct FileNode {
 	/// Interned filename + parent reference
 	pub name_ref: NameRef,
-	/// Child node IDs (directories only)
-	/// SmallVec stores 0 elements inline (8 bytes), grows on heap when needed
-	pub children: SmallVec<[EntryId; 0]>,
+	/// Child node IDs (directories only), unique, in insertion order.
+	/// Grows on the heap when needed; see [`ChildList`].
+	pub children: ChildList,
 	/// Packed metadata
 	pub meta: PackedMetadata,
 	/// Sum of file sizes in this subtree (a file's own size for file nodes).
@@ -459,7 +594,7 @@ impl FileNode {
 	pub fn new(name_ref: NameRef, meta: PackedMetadata) -> Self {
 		Self {
 			name_ref,
-			children: SmallVec::new(),
+			children: ChildList::new(),
 			meta,
 			subtree_bytes: 0,
 			file_count: 0,
@@ -475,7 +610,7 @@ impl FileNode {
 	pub fn vacant() -> Self {
 		Self {
 			name_ref: NameRef::new("", MaybeEntryId::NONE),
-			children: SmallVec::new(),
+			children: ChildList::new(),
 			meta: PackedMetadata::new(NodeState::Inaccessible, FileType::File, 0),
 			subtree_bytes: 0,
 			file_count: 0,
@@ -497,12 +632,15 @@ impl FileNode {
 		self.meta.file_type() == FileType::Directory
 	}
 
-	/// Add a child (for directories) - checks for duplicates
+	/// Add a child (for directories). A child already listed is not added again.
+	/// O(1) however many children there are.
 	pub fn add_child(&mut self, child_id: EntryId) {
-		// Prevent duplicate children
-		if !self.children.contains(&child_id) {
-			self.children.push(child_id);
-		}
+		self.children.push_unique(child_id);
+	}
+
+	/// Remove a child, keeping the order of the others. Returns whether it was listed.
+	pub fn remove_child(&mut self, child_id: EntryId) -> bool {
+		self.children.remove(child_id)
 	}
 }
 
@@ -611,5 +749,182 @@ mod tests {
 		assert_eq!(EntryKind::from(FileType::File), EntryKind::File);
 		assert_eq!(EntryKind::from(FileType::Directory), EntryKind::Directory);
 		assert_eq!(EntryKind::from(FileType::Symlink), EntryKind::Symlink);
+	}
+
+	fn directory_node() -> FileNode {
+		FileNode::new(
+			NameRef::new("dir", MaybeEntryId::NONE),
+			PackedMetadata::new(NodeState::Accessible, FileType::Directory, 0),
+		)
+	}
+
+	fn ids(range: std::ops::Range<usize>) -> Vec<EntryId> {
+		range.map(EntryId::from_usize).collect()
+	}
+
+	/// Panics unless the set, when present, holds exactly the list's IDs.
+	fn assert_set_matches_list(children: &ChildList) {
+		match &children.seen {
+			Some(seen) => {
+				assert!(children.len() > CHILD_SET_THRESHOLD);
+				assert_eq!(seen.len(), children.len());
+				assert!(children.iter().all(|id| seen.contains(id)));
+			}
+			None => assert!(children.len() <= CHILD_SET_THRESHOLD),
+		}
+	}
+
+	#[test]
+	fn add_child_dedupes_and_keeps_order_below_the_set_threshold() {
+		let mut node = directory_node();
+		for n in [5, 3, 9, 3, 5, 1, 9] {
+			node.add_child(EntryId::from_usize(n));
+		}
+		let expected: Vec<_> = [5, 3, 9, 1].into_iter().map(EntryId::from_usize).collect();
+		assert_eq!(&node.children[..], &expected[..]);
+		assert!(node.children.seen.is_none());
+	}
+
+	#[test]
+	fn add_child_dedupes_and_keeps_order_above_the_set_threshold() {
+		let mut node = directory_node();
+		// Insert descending so insertion order differs from id order.
+		let mut expected = ids(0..500);
+		expected.reverse();
+		for &id in &expected {
+			node.add_child(id);
+		}
+		assert!(node.children.seen.is_some());
+
+		// Every id again, across the threshold boundary, in a different order.
+		for &id in expected.iter().rev() {
+			node.add_child(id);
+		}
+		assert_eq!(&node.children[..], &expected[..]);
+		assert_set_matches_list(&node.children);
+
+		// A new id still goes in, at the end.
+		node.add_child(EntryId::from_usize(10_000));
+		assert_eq!(node.children.len(), 501);
+		assert_eq!(node.children.last(), Some(&EntryId::from_usize(10_000)));
+	}
+
+	#[test]
+	fn add_child_dedupes_exactly_at_the_threshold_boundary() {
+		let mut node = directory_node();
+		for n in 0..=CHILD_SET_THRESHOLD + 1 {
+			node.add_child(EntryId::from_usize(n));
+			node.add_child(EntryId::from_usize(n));
+			assert_eq!(node.children.len(), n + 1);
+			assert_set_matches_list(&node.children);
+		}
+	}
+
+	#[test]
+	fn many_children_with_repeats_stay_unique() {
+		// With a linear scan this is minutes of work; with the set it is instant.
+		let mut node = directory_node();
+		for n in 0..200_000 {
+			node.add_child(EntryId::from_usize(n));
+			node.add_child(EntryId::from_usize(n / 2));
+		}
+		assert_eq!(node.children.len(), 200_000);
+		assert_eq!(&node.children[..], &ids(0..200_000)[..]);
+	}
+
+	#[test]
+	fn remove_child_keeps_order_and_lets_the_child_be_added_again() {
+		let mut node = directory_node();
+		for id in ids(0..100) {
+			node.add_child(id);
+		}
+		assert!(node.remove_child(EntryId::from_usize(40)));
+		assert!(!node.remove_child(EntryId::from_usize(40)));
+		assert!(!node.remove_child(EntryId::from_usize(1_000)));
+		assert_eq!(node.children.len(), 99);
+		assert!(!node.children.contains(&EntryId::from_usize(40)));
+		assert_set_matches_list(&node.children);
+
+		node.add_child(EntryId::from_usize(40));
+		node.add_child(EntryId::from_usize(40));
+		assert_eq!(node.children.len(), 100);
+		assert_eq!(node.children.last(), Some(&EntryId::from_usize(40)));
+		assert_set_matches_list(&node.children);
+	}
+
+	#[test]
+	fn retain_keeps_set_and_list_in_agreement() {
+		let mut node = directory_node();
+		for id in ids(0..200) {
+			node.add_child(id);
+		}
+		node.children.retain(|id| id.as_usize() % 2 == 0);
+		assert_eq!(
+			&node.children[..],
+			&(0..200)
+				.step_by(2)
+				.map(EntryId::from_usize)
+				.collect::<Vec<_>>()[..]
+		);
+		assert_set_matches_list(&node.children);
+		// A retained-away id can come back; a retained one cannot double up.
+		node.add_child(EntryId::from_usize(1));
+		node.add_child(EntryId::from_usize(2));
+		assert_eq!(node.children.len(), 101);
+		assert_set_matches_list(&node.children);
+
+		// Shrinking below the threshold drops the set.
+		node.children.retain(|id| id.as_usize() < 10);
+		assert!(node.children.seen.is_none());
+		node.add_child(EntryId::from_usize(1));
+		assert_eq!(
+			node.children.iter().filter(|id| id.as_usize() == 1).count(),
+			1
+		);
+	}
+
+	#[test]
+	fn children_serialize_as_a_plain_sequence_and_round_trip_with_the_set() {
+		let mut node = directory_node();
+		for id in ids(0..100) {
+			node.add_child(id);
+		}
+		let json = serde_json::to_string(&node.children).unwrap();
+		let plain: Vec<EntryId> = serde_json::from_str(&json).unwrap();
+		assert_eq!(&plain[..], &node.children[..]);
+
+		let restored: ChildList = serde_json::from_str(&json).unwrap();
+		assert_eq!(&restored[..], &node.children[..]);
+		assert_set_matches_list(&restored);
+
+		// The restored list still dedupes.
+		let mut restored = restored;
+		restored.push_unique(EntryId::from_usize(7));
+		assert_eq!(restored.len(), 100);
+	}
+
+	#[test]
+	fn clone_keeps_set_and_list_in_agreement() {
+		let mut original = directory_node();
+		for id in ids(0..100) {
+			original.add_child(id);
+		}
+		let mut copy = original.children.clone();
+		copy.push_unique(EntryId::from_usize(3));
+		copy.push_unique(EntryId::from_usize(100));
+		assert_eq!(copy.len(), 101);
+		assert_eq!(original.children.len(), 100);
+		assert_set_matches_list(&copy);
+		assert_set_matches_list(&original.children);
+	}
+
+	#[test]
+	fn a_node_without_many_children_pays_only_the_set_pointer() {
+		// One pointer more than the bare `SmallVec` it wraps, and that pointer is
+		// all a node pays for the set until its directory grows large.
+		let list = std::mem::size_of::<SmallVec<[EntryId; 0]>>();
+		assert_eq!(std::mem::size_of::<ChildList>(), list + 8);
+		assert_eq!(std::mem::size_of::<FileNode>(), 80);
+		assert_eq!(directory_node().children.heap_bytes(), 0);
 	}
 }
