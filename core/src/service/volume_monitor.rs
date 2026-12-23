@@ -371,6 +371,10 @@ async fn apply_volume(context: &Arc<CoreContext>, volume: &Volume) {
 			.into_iter()
 			.find(|source| source.root == root)
 			.is_some_and(|source| source.entry_count == Some(0));
+		if let Some(reason) = index.dispatch_refusal(&root) {
+			warn!(source = %source_id, %reason, "not reconciling the returned source");
+			continue;
+		}
 		let context = context.clone();
 		tokio::spawn(async move {
 			crate::ops::indexing::reconcile::run_reconcile(
