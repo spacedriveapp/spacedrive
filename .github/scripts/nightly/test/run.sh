@@ -41,6 +41,40 @@ gate "consistent release passes (workflow diff irrelevant)" pass '{}' "gate pass
 gate "annotated tag resolves to its commit" pass '{"annotated":true}' "gate passed"
 gate "record-less release halts, names recovery.md" halt '{"no_record":true}' "provenance unavailable" "recovery\.md"
 gate "second run in the same record-less state halts too" halt '{"no_record":true}' "provenance unavailable" "recovery\.md"
+
+# SD-88: a release that predates the provenance record (the live release last
+# published at a8f346ec, before nightly-provenance.json existed). The Director
+# ruled that the gate fails closed on it: no first-run exemption. Do not "fix"
+# this case in gate.sh; changing it means changing these tests on purpose.
+# Here the tag, nightly.sha and the release metadata all agree and only the
+# record is absent, so the missing record must be the one and only reason.
+predates_record() {  # <name> <expect pass|halt> <scenario-json>
+  local name=$1 expect=$2 sc=$3 out rc why="" m
+  export MOCK_S=$tmp/s MOCK_LOG=$tmp/log; rm -rf "$MOCK_S"; : > "$MOCK_LOG"
+  python3 -I "$here/mkstate.py" "$MOCK_S" "$sc" || { bad "$name: fixture"; return; }
+  out=$(PATH="$here/bin:$PATH" GH_REPO=o/r SHA=$NEW GITHUB_STEP_SUMMARY=$tmp/summary bash "$nd/gate.sh" 2>&1); rc=$?
+  m=$(mutating); [ "$m" = 0 ] || why="$why mutating=$m"
+  if [ "$expect" = halt ]; then
+    [ $rc != 0 ] || why="$why rc=0"
+    grep -qF -- "provenance unavailable: the release has no nightly-provenance.json" <<<"$out" || why="$why missing-reason"
+    grep -qF -- "::error::nightly publish gate halted" <<<"$out" || why="$why no-red-error"
+    grep -qF -- "- tag nightly target: $OLD" <<<"$out" || why="$why tag-line"
+    grep -qF -- "- nightly.sha: $OLD" <<<"$out" || why="$why nightly.sha-line"
+    grep -qF -- "- release title/notes commit: $OLD" <<<"$out" || why="$why notes-line"
+    # The only inconsistency is the derived one: three commits agree, the record is absent.
+    [ "$(grep -cF -- "- inconsistency:" <<<"$out")" = 1 ] || why="$why inconsistency-count"
+    grep -qF -- "- inconsistency: commits disagree: tag target '$OLD', nightly.sha '$OLD', release metadata '$OLD', provenance record 'unavailable'" <<<"$out" || why="$why inconsistency-line"
+    grep -qF -- "provenance record commit: unavailable" <<<"$out" || why="$why record-line"
+    grep -qF -- "gate passed" <<<"$out" && why="$why passed"
+  else
+    [ $rc = 0 ] || why="$why rc=$rc"
+    grep -qF -- "gate passed: tag, nightly.sha, release metadata and provenance record all name $OLD" <<<"$out" || why="$why missing-pass"
+    grep -qF -- "provenance unavailable" <<<"$out" && why="$why unexpected-unavailable"
+  fi
+  if [ -z "$why" ]; then ok "$name"; else bad "$name:$why"; echo "$out" | sed 's/^/     | /'; fi
+}
+predates_record "release predating the record (tag, nightly.sha, metadata agree) halts red, no mutation" halt '{"no_record":true}'
+predates_record "same release with a valid record for that commit passes the provenance step" pass '{}'
 gate "today's state: tag e6203afe, manifest+metadata 929b1e90" halt "{\"tag\":\"$STALE\",\"rel\":\"$NEW\"}" "commits disagree" "$STALE" "$NEW"
 gate "tag differs from nightly.sha" halt "{\"tag\":\"$STALE\"}" "commits disagree"
 gate "metadata commit differs" halt "{\"notes\":\"$NEW\"}" "commits disagree|title"
