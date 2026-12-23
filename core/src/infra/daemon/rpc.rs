@@ -451,7 +451,15 @@ impl RpcServer {
 									};
 
 									// Send response
-									let response_line = encode_line(response).await?;
+									let response_line = match encode_line(response).await {
+										Ok(line) => line,
+										Err(e) => {
+											// Leave through the cleanup below: the socket closes and
+											// the client sees EOF.
+											tracing::error!(error = %e, "Failed to encode a response");
+											break;
+										}
+									};
 
 									if let Err(_) = writer.write_all(&response_line).await {
 										break; // Connection closed
@@ -497,7 +505,15 @@ impl RpcServer {
 					// Streams carry events and logs; an error on one, such as a
 					// revoked client, ends it.
 					let ends_stream = matches!(response, DaemonResponse::Error(_));
-					let response_line = encode_line(response).await?;
+					let response_line = match encode_line(response).await {
+						Ok(line) => line,
+						Err(e) => {
+							// Leave through the cleanup below: the socket closes and
+							// the client sees EOF.
+							tracing::error!(error = %e, "Failed to encode a stream message");
+							break;
+						}
+					};
 
 					if let Err(_) = writer.write_all(&response_line).await {
 						break; // Connection closed
@@ -1060,6 +1076,87 @@ mod tests {
 			stall <= allowed,
 			"encode_line kept the worker for {stall:?}, inline encoding {inline_stall:?}; at most {allowed:?} is allowed"
 		);
+	}
+
+	/// A message that cannot be encoded must end the connection through the
+	/// normal cleanup, not leave its slot counted (SD-49).
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn an_encode_failure_still_releases_the_connection() {
+		use std::os::unix::ffi::OsStringExt;
+		use tokio::io::AsyncReadExt;
+
+		let temp = tempfile::TempDir::new().unwrap();
+		let data_dir = temp.path().join("core");
+		let core = Arc::new(Core::new(data_dir.clone()).await.unwrap());
+		let secret = auth::issue(&data_dir).unwrap();
+		let secret_text = auth::read(&data_dir).await.unwrap();
+
+		let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+		let mut client = tokio::net::TcpStream::connect(listener.local_addr().unwrap())
+			.await
+			.unwrap();
+		let (stream, _) = listener.accept().await.unwrap();
+
+		let connections = Arc::new(RwLock::new(HashMap::new()));
+		// The accept loop counts a connection before it hands it over.
+		let connection_count = Arc::new(AtomicUsize::new(1));
+		let (shutdown_tx, _shutdown_rx) = mpsc::channel(1);
+		let handler = tokio::spawn(RpcServer::handle_connection(
+			stream,
+			core,
+			shutdown_tx,
+			connections.clone(),
+			connection_count.clone(),
+			Arc::new(EventBuffer::new()),
+			Arc::new(secret),
+		));
+
+		let request = r#"{"Subscribe":{"event_types":[],"filter":null}}"#;
+		client
+			.write_all((auth::auth_line(&secret_text) + request + "\n").as_bytes())
+			.await
+			.unwrap();
+		let mut reader = BufReader::new(client);
+		let mut ack = String::new();
+		reader.read_line(&mut ack).await.unwrap();
+		assert_eq!(ack.trim(), "\"Subscribed\"");
+		assert_eq!(connections.read().await.len(), 1);
+
+		// A path that is not UTF-8 cannot be serialized.
+		let unencodable = Event::LibraryOpened {
+			id: Uuid::nil(),
+			name: "x".into(),
+			path: std::path::PathBuf::from(std::ffi::OsString::from_vec(vec![0x66, 0xff, 0x6f])),
+		};
+		assert!(serde_json::to_vec(&unencodable).is_err());
+		let tx = connections
+			.read()
+			.await
+			.values()
+			.next()
+			.unwrap()
+			.response_tx
+			.clone();
+		tx.send(DaemonResponse::Event(unencodable)).unwrap();
+
+		// The client sees EOF and the slot is released.
+		let mut rest = Vec::new();
+		tokio::time::timeout(
+			std::time::Duration::from_secs(5),
+			reader.read_to_end(&mut rest),
+		)
+		.await
+		.expect("the connection stayed open")
+		.unwrap();
+		assert!(rest.is_empty());
+		tokio::time::timeout(std::time::Duration::from_secs(5), handler)
+			.await
+			.expect("the handler did not return")
+			.unwrap()
+			.unwrap();
+		assert_eq!(connection_count.load(Ordering::Relaxed), 0);
+		assert!(connections.read().await.is_empty());
 	}
 
 	#[tokio::test]
