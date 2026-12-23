@@ -262,13 +262,20 @@ impl SourceStore {
 	}
 
 	/// Clear the mark [`Self::begin_walk`] set, once every write of the walk
-	/// has landed.
+	/// has landed. Also rebinds orphaned tag assertions and overlays that
+	/// survived a sweep and found new records during this walk.
 	pub async fn finish_walk(&self) -> Result<()> {
 		sqlx::query("DELETE FROM _sync_state WHERE key = ?")
 			.bind(WALK_UNFINISHED)
 			.execute(self.db.pool())
 			.await
 			.map_err(|error| self.write_failed(error.into(), "mark its walk finished"))?;
+		if let Err(error) = self.db.rebind_tag_assertions().await {
+			tracing::warn!(%error, "tag assertion rebind at walk end failed");
+		}
+		if let Err(error) = self.db.rebind_overlays().await {
+			tracing::warn!(%error, "overlay rebind at walk end failed");
+		}
 		Ok(())
 	}
 
@@ -1147,6 +1154,12 @@ async fn write_loop(
 						&mut failures,
 					)
 					.await;
+				if let Err(error) = db.rebind_tag_assertions().await {
+					tracing::warn!(%error, "tag assertion rebind after sweep failed");
+				}
+				if let Err(error) = db.rebind_overlays().await {
+					tracing::warn!(%error, "overlay rebind after sweep failed");
+				}
 			}
 			Ingest::Identified(identities) => {
 				// Ordered behind whatever is staged: a record has to exist
@@ -2917,5 +2930,365 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 			.await
 			.expect("scratch keeps working without anywhere durable to write");
 		assert!(adapter.find_by_path(&path).await.expect("lookup").is_some());
+	}
+
+	/// After a daemon restart the arena holds no known uuids (Ledger::load
+	/// reads from records table, which the sweep deleted). The rewalk mints
+	/// fresh uuids; the rebind that fires at FinishSweep/finish_walk must
+	/// reunite the tag assertion and overlay with those new records.
+	///
+	/// The restart path: `SourceStore::open` calls `Ledger::load(db.pool())`
+	/// which reads `facet_file JOIN record`. After a sweep cleared every record
+	/// the ledger comes up empty, so every path resolves `Fresh` and gets a
+	/// new uuid — exactly the bug this fix closes.
+	#[tokio::test]
+	async fn rebind_after_restart_restores_tags_and_overlays() {
+		use sd_store::{
+			normalize_tag_path, slug_for_path, OverlayEvidence, Stamp, TagAssertion, TagDefinition,
+		};
+
+		let data = TempDir::new().expect("data dir");
+		let root = TempDir::new().expect("source root");
+		let dirs = SourceDirs::new(data.path().join("sources")).expect("layout");
+		let id = Uuid::now_v7();
+
+		// --- initial walk ---
+		let store =
+			SourceStore::open(dirs.root(), id, root.path().to_path_buf())
+				.await
+				.expect("store opens");
+		std::fs::write(root.path().join("a.txt"), b"alpha").expect("write");
+		let meta_a = EntryMetadata::from(dir_entry(&root.path().join("a.txt")));
+		let old_a = store.identify_one(&meta_a, None).await.expect("identified");
+		store.flush().await.expect("flush");
+
+		let db = store.db().clone();
+		let device = Uuid::new_v4();
+
+		// Apply a tag assertion with no content_uuid (before hashing).
+		let tag_path = normalize_tag_path("Keep").expect("tag path");
+		let tag = TagDefinition {
+			uuid: Uuid::new_v4(),
+			slug_id: slug_for_path(&tag_path),
+			path: tag_path,
+			color: None,
+			icon: None,
+			updated_hlc: format!("{:016x}-{:016x}-{device}", 100u64, 0u64),
+			origin_device: device,
+		};
+		db.upsert_tag_definitions(std::slice::from_ref(&tag))
+			.await
+			.expect("definition");
+		db.append_tag_assertions(&[TagAssertion {
+			tag_uuid: tag.uuid,
+			record_uuid: old_a,
+			external_id: Some("a.txt".to_string()),
+			content_uuid: None,
+			asserted: true,
+			stamp: Stamp {
+				hlc: format!("{:016x}-{:016x}-{device}", 110u64, 0u64),
+				device_uuid: device,
+			},
+		}])
+		.await
+		.expect("assert tag");
+
+		// Apply an overlay with the external_id evidence for path fallback.
+		db.set_overlay(
+			old_a,
+			&OverlayEvidence {
+				type_: "file".to_string(),
+				external_id: "a.txt".to_string(),
+				content_uuid: None,
+			},
+			&Stamp {
+				hlc: format!("{:016x}-{:016x}-{device}", 110u64, 0u64),
+				device_uuid: device,
+			},
+			&serde_json::json!({ "starred": true }),
+		)
+		.await
+		.expect("overlay");
+
+		assert_eq!(
+			db.records_with_tag(tag.uuid).await.expect("tagged").len(),
+			1,
+			"tag attached before sweep"
+		);
+		assert!(
+			db.get_overlay(old_a).await.expect("overlay").get("starred").is_some(),
+			"overlay written before sweep"
+		);
+
+		// --- sweep wipes all records (simulates unmounted root) ---
+		store.begin_sweep().await;
+		store.finish_sweep(&[]).await;
+		store.flush().await.expect("post-sweep flush");
+		assert!(
+			db.resolve_path("a.txt").await.expect("query").is_none(),
+			"record gone after sweep"
+		);
+		assert_ne!(
+			db.records_with_tag(tag.uuid).await.expect("tagged").len(),
+			1,
+			"tag orphaned: old record is gone"
+		);
+
+		// --- daemon restart: new SourceStore::open loads a fresh empty ledger ---
+		let store_id = store.id();
+		drop(store);
+		let store2 =
+			SourceStore::open(dirs.root(), store_id, root.path().to_path_buf())
+				.await
+				.expect("reopen");
+
+		// A full walk: begin_walk, begin_sweep, then observe files, then
+		// finish_sweep. The identify_one call after begin_sweep marks the
+		// record as "seen" so the sweep does not delete it. Ledger::load read
+		// no records (they were all deleted), so known=None resolves Fresh.
+		store2.begin_walk().await.expect("begin_walk");
+		store2.begin_sweep().await;
+		let new_a = store2
+			.identify_one(&meta_a, None)
+			.await
+			.expect("identified after restart");
+		assert_ne!(new_a, old_a, "restart path mints a new uuid");
+		store2.finish_sweep(&[]).await;
+		store2.flush().await.expect("flush after rewalk");
+		store2.finish_walk().await.expect("finish_walk");
+
+		let db2 = store2.db();
+		let stored_a = db2.resolve_path("a.txt").await.expect("query").expect("record");
+		assert_eq!(stored_a, new_a, "new record landed");
+
+		let tagged = db2.records_with_tag(tag.uuid).await.expect("tagged");
+		assert_eq!(tagged, vec![new_a], "tag rebound to new uuid after restart");
+
+		let overlay = db2.get_overlay(new_a).await.expect("overlay");
+		assert!(
+			overlay.get("starred").is_some(),
+			"overlay rebound to new uuid after restart"
+		);
+	}
+
+	/// A second call to rebind returns 0 and creates no duplicate rows.
+	#[tokio::test]
+	async fn rebind_is_idempotent() {
+		use sd_store::{
+			normalize_tag_path, slug_for_path, OverlayEvidence, Stamp, TagAssertion, TagDefinition,
+		};
+
+		let mut fixture = Fixture::new().await;
+		fixture.create("b.txt", b"beta").await;
+		fixture.store.flush().await.expect("flush");
+
+		let old_b = fixture.uuid_at("b.txt").await.expect("record");
+		let device = Uuid::new_v4();
+		let tag_uuid;
+
+		// Setup tag and overlay, then drop the db borrow before the mutable
+		// fixture.create call below.
+		{
+			let db = fixture.store.db();
+			let tag_path = normalize_tag_path("Idempotent").expect("tag path");
+			let tag = TagDefinition {
+				uuid: Uuid::new_v4(),
+				slug_id: slug_for_path(&tag_path),
+				path: tag_path,
+				color: None,
+				icon: None,
+				updated_hlc: format!("{:016x}-{:016x}-{device}", 100u64, 0u64),
+				origin_device: device,
+			};
+			tag_uuid = tag.uuid;
+			db.upsert_tag_definitions(std::slice::from_ref(&tag))
+				.await
+				.expect("definition");
+			db.append_tag_assertions(&[TagAssertion {
+				tag_uuid: tag.uuid,
+				record_uuid: old_b,
+				external_id: Some("b.txt".to_string()),
+				content_uuid: None,
+				asserted: true,
+				stamp: Stamp {
+					hlc: format!("{:016x}-{:016x}-{device}", 110u64, 0u64),
+					device_uuid: device,
+				},
+			}])
+			.await
+			.expect("assert");
+			db.set_overlay(
+				old_b,
+				&OverlayEvidence {
+					type_: "file".to_string(),
+					external_id: "b.txt".to_string(),
+					content_uuid: None,
+				},
+				&Stamp {
+					hlc: format!("{:016x}-{:016x}-{device}", 110u64, 0u64),
+					device_uuid: device,
+				},
+				&serde_json::json!({ "pinned": true }),
+			)
+			.await
+			.expect("overlay");
+		}
+
+		// Sweep clears all records; assertion and overlay orphaned.
+		fixture.store.begin_sweep().await;
+		fixture.store.finish_sweep(&[]).await;
+		fixture.store.flush().await.expect("flush");
+
+		// Rewalk re-creates the file. begin_sweep first so the observe
+		// lands AFTER the sweep opens; then the record is marked seen and
+		// finish_sweep leaves it standing.
+		fixture.store.begin_sweep().await;
+		fixture.create("b.txt", b"beta").await;
+		fixture.store.finish_sweep(&[]).await;
+		fixture.store.flush().await.expect("flush after rewalk");
+
+		// At this point finish_sweep already ran rebind automatically.
+		let new_b = fixture.uuid_at("b.txt").await.expect("rewalked");
+
+		{
+			let db = fixture.store.db();
+			let tagged_first = db.records_with_tag(tag_uuid).await.expect("tagged");
+			assert_eq!(tagged_first, vec![new_b], "tag rebound after rewalk");
+
+			let overlay_first = db.get_overlay(new_b).await.expect("overlay");
+			assert!(
+				overlay_first.get("pinned").is_some(),
+				"overlay rebound after rewalk"
+			);
+
+			// Second rebind: must return 0, no duplicates.
+			let rebound_tags = db.rebind_tag_assertions().await.expect("rebind tags");
+			let rebound_overlays = db.rebind_overlays().await.expect("rebind overlays");
+			assert_eq!(rebound_tags, 0, "second tag rebind is idempotent");
+			assert_eq!(rebound_overlays, 0, "second overlay rebind is idempotent");
+
+			// Row counts must not have grown.
+			let assertion_count: i64 =
+				sqlx::query_scalar("SELECT COUNT(*) FROM tag_assertion")
+					.fetch_one(db.pool())
+					.await
+					.expect("count");
+			let overlay_count: i64 =
+				sqlx::query_scalar("SELECT COUNT(*) FROM record_overlay")
+					.fetch_one(db.pool())
+					.await
+					.expect("count");
+			assert_eq!(assertion_count, 1, "no duplicate tag_assertion rows");
+			assert_eq!(overlay_count, 1, "no duplicate record_overlay rows");
+		}
+	}
+
+	/// When an assertion carries a content_uuid that disagrees with the
+	/// content of the file now at the same path, the path fallback must NOT
+	/// attach the tag to that different file.
+	///
+	/// If `content_uuid` is set and the content lookup fails (the old bytes
+	/// are gone), falling back to path would silently tag a completely
+	/// different file. The guard: skip the path fallback when a non-null
+	/// `content_uuid` was stored with the assertion.
+	///
+	/// This test uses the real restart path so the rewalk mints a genuinely
+	/// fresh uuid (the arena starts empty after `SourceStore::open`),
+	/// confirming the guard fires even when the same path reappears.
+	#[tokio::test]
+	async fn rebind_does_not_attach_tag_to_different_file_at_same_path() {
+		use sd_store::{
+			normalize_tag_path, slug_for_path, Stamp, TagAssertion, TagDefinition,
+		};
+
+		let data = TempDir::new().expect("data dir");
+		let root = TempDir::new().expect("source root");
+		let dirs = SourceDirs::new(data.path().join("sources")).expect("layout");
+		let id = Uuid::now_v7();
+
+		// --- initial walk ---
+		let store = SourceStore::open(dirs.root(), id, root.path().to_path_buf())
+			.await
+			.expect("store opens");
+		std::fs::write(root.path().join("c.txt"), b"original").expect("write");
+		let meta_c = EntryMetadata::from(dir_entry(&root.path().join("c.txt")));
+		let old_c = store.identify_one(&meta_c, None).await.expect("identified");
+		store.flush().await.expect("flush");
+
+		let stale_content = Uuid::new_v4();
+		let device = Uuid::new_v4();
+		let tag_uuid;
+
+		{
+			let db = store.db();
+			let tag_path = normalize_tag_path("WrongFile").expect("tag path");
+			let tag = TagDefinition {
+				uuid: Uuid::new_v4(),
+				slug_id: slug_for_path(&tag_path),
+				path: tag_path,
+				color: None,
+				icon: None,
+				updated_hlc: format!("{:016x}-{:016x}-{device}", 100u64, 0u64),
+				origin_device: device,
+			};
+			tag_uuid = tag.uuid;
+			db.upsert_tag_definitions(std::slice::from_ref(&tag))
+				.await
+				.expect("definition");
+
+			// Assert with a content_uuid that does not match what will be at the
+			// path after the rewalk (we use a random uuid not present anywhere).
+			db.append_tag_assertions(&[TagAssertion {
+				tag_uuid: tag.uuid,
+				record_uuid: old_c,
+				external_id: Some("c.txt".to_string()),
+				content_uuid: Some(stale_content),
+				asserted: true,
+				stamp: Stamp {
+					hlc: format!("{:016x}-{:016x}-{device}", 110u64, 0u64),
+					device_uuid: device,
+				},
+			}])
+			.await
+			.expect("assert with stale content uuid");
+		}
+
+		// Sweep wipes the record.
+		store.begin_sweep().await;
+		store.finish_sweep(&[]).await;
+		store.flush().await.expect("flush");
+		assert!(
+			store.db().resolve_path("c.txt").await.expect("query").is_none(),
+			"record gone after sweep"
+		);
+
+		// --- daemon restart: new SourceStore::open loads a fresh empty ledger ---
+		let store_id = store.id();
+		drop(store);
+		let store2 = SourceStore::open(dirs.root(), store_id, root.path().to_path_buf())
+			.await
+			.expect("reopen");
+
+		// Rewalk: the file at c.txt now has completely different bytes.
+		// The fresh ledger resolves c.txt as Fresh → new uuid.
+		std::fs::write(root.path().join("c.txt"), b"totally different").expect("overwrite");
+		let meta_c2 = EntryMetadata::from(dir_entry(&root.path().join("c.txt")));
+		store2.begin_walk().await.expect("begin_walk");
+		store2.begin_sweep().await;
+		let new_c = store2.identify_one(&meta_c2, None).await.expect("identified after restart");
+		assert_ne!(new_c, old_c, "restart mints a new uuid for c.txt");
+		store2.finish_sweep(&[]).await;
+		store2.flush().await.expect("flush after rewalk");
+		store2.finish_walk().await.expect("finish_walk");
+
+		// The tag must NOT be attached: content_uuid disagreed (stale_content
+		// is not in any content row) and the guard prevents the path fallback
+		// when a non-null content_uuid was stored with the assertion.
+		let tagged = store2.db().records_with_tag(tag_uuid).await.expect("tagged");
+		assert!(
+			tagged.is_empty(),
+			"tag must not attach to a file whose content differs: \
+			 stale_content={stale_content}, old_c={old_c}, new_c={new_c}, tagged={tagged:?}"
+		);
 	}
 }
