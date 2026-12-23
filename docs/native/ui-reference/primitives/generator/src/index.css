@@ -1,0 +1,25 @@
+/* Mirrors apps/tauri/src/index.css (the host that renders SpaceUI in Spacedrive):
+   same token imports, same Tailwind plugins, same @source scan of the published package. */
+@import "tailwindcss";
+@import "@spacedrive/tokens/theme";
+@import "@spacedrive/tokens/css";
+@import "@spacedrive/tokens/css/themes/light";
+
+@source "../node_modules/@spacedrive/primitives/dist";
+@source "./";
+
+@plugin "@tailwindcss/forms";
+@plugin "tailwindcss-animate";
+@plugin "@headlessui/tailwindcss";
+@plugin "tailwindcss-radix";
+
+@custom-variant dark (&:where(.dark, .dark *));
+
+/* Harness-only: freeze time so renders are deterministic. Not part of SpaceUI. */
+*, *::before, *::after {
+  transition: none !important;
+  animation: none !important;
+  caret-color: transparent !important;
+  scroll-behavior: auto !important;
+}
+body { margin: 0; }

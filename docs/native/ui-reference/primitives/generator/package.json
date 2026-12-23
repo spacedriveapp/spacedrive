@@ -1,0 +1,30 @@
+{
+  "name": "sd-primitives-reference",
+  "private": true,
+  "type": "module",
+  "description": "HRN-1: renders every @spacedrive/primitives scene in headless Chromium (see ../README.md)",
+  "scripts": {
+    "render": "node render.mjs",
+    "verify": "node render.mjs --verify"
+  },
+  "dependencies": {
+    "@fontsource/inter": "5.2.5",
+    "@phosphor-icons/react": "2.1.10",
+    "@spacedrive/primitives": "0.2.3",
+    "@spacedrive/tokens": "0.2.3",
+    "react": "18.3.1",
+    "react-dom": "18.3.1",
+    "react-hook-form": "7.54.2"
+  },
+  "devDependencies": {
+    "@headlessui/tailwindcss": "0.2.2",
+    "@tailwindcss/forms": "0.5.10",
+    "@tailwindcss/vite": "4.1.11",
+    "@vitejs/plugin-react": "4.3.4",
+    "playwright-core": "1.57.0",
+    "tailwindcss": "4.1.11",
+    "tailwindcss-animate": "1.0.7",
+    "tailwindcss-radix": "4.0.2",
+    "vite": "5.4.19"
+  }
+}
