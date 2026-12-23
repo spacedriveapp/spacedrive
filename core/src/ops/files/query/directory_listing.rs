@@ -503,36 +503,25 @@ impl DirectoryListingQuery {
 		local_path: &std::path::Path,
 		after: Option<&RowKey>,
 	) -> QueryResult<Option<DirectoryListingOutput>> {
-		let Some((db, files)) = self.store_rows(context, local_path).await else {
+		let Some((db, root, children)) = self.store_rows(context, local_path).await else {
 			return Ok(None);
 		};
-		// A capture order sorts on dates only the facet rows hold, and the
-		// page is cut before the files are decorated, so the dates are read
-		// for every row ahead of the sort, as the arena path reads them.
-		let taken = if self.input.sort_by == DirectorySortBy::DateTaken {
-			let records: Vec<Uuid> = files
-				.iter()
-				.filter(|file| file.kind == crate::domain::file::EntryKind::File)
-				.map(|file| file.id)
-				.collect();
-			capture_dates(&db, &records).await
-		} else {
-			HashMap::new()
-		};
-		let mut listing = self.page_built(files, taken, after).await?;
+		// The store's rows carry their image facet, so a capture order keys
+		// on the dates the rows already hold.
+		let mut listing = self.page_store(local_path, root, children, after).await?;
 		crate::ops::tags::decorate::decorate_from_store(&db, &mut listing.files).await;
 		crate::ops::search::capture::decorate_store_files(&db, &mut listing.files).await;
 		crate::ops::indexing::kinds::decorate_content_from_store(&db, &mut listing.files).await;
 		Ok(Some(listing))
 	}
 
-	/// Every row the source's store holds for `local_path`, built as `File`s,
-	/// with the store they came from.
+	/// Every row the source's store holds for `local_path`, as the store
+	/// reads them, with the store they came from and the source's root.
 	async fn store_rows(
 		&self,
 		context: &Arc<CoreContext>,
 		local_path: &std::path::Path,
-	) -> Option<(Arc<sd_store::SourceDb>, Vec<File>)> {
+	) -> Option<(Arc<sd_store::SourceDb>, PathBuf, Vec<sd_store::FsEntry>)> {
 		let cache = context.volume_index();
 		let source = cache
 			.sources()
@@ -562,25 +551,7 @@ impl DirectoryListingQuery {
 		let children = sd_store::read::children_of(db.pool(), parent, include_hidden)
 			.await
 			.ok()?;
-
-		let device_slug = crate::device::get_current_device_slug();
-		let files = children
-			.into_iter()
-			.filter_map(|entry| {
-				let absolute = source.root.join(&entry.relative_path);
-				// Bundle internals are lensed out with hidden files, exactly
-				// as the arena path lenses them.
-				if !include_hidden && crate::ops::indexing::lens::is_bundle_internal(&absolute) {
-					return None;
-				}
-				let sd_path = SdPath::Physical {
-					device_slug: device_slug.clone(),
-					path: absolute,
-				};
-				Some(File::from_store_entry(&entry, sd_path))
-			})
-			.collect();
-		Some((db, files))
+		Some((db, source.root.clone(), children))
 	}
 
 	/// Serve a listing from a paired device's replicated index. `None` when
@@ -708,14 +679,18 @@ impl DirectoryListingQuery {
 		}
 
 		// Only the raw facts are copied out under the lock and on this
-		// worker; the keys are built from them where the sort runs.
+		// worker; the keys are built from them where the sort runs. The
+		// generation is read again under each piece's lock, so the last
+		// piece's value says whether the arena changed during the read.
 		let mut facts = Vec::with_capacity(ids.len());
+		let mut settled = generation;
 		for chunk in ids.chunks(READ_CHUNK) {
 			{
 				let guard = index.read().await;
 				if guard.layout() != layout {
 					return Err(OrderMiss::Moved);
 				}
+				settled = guard.generation();
 				for &id in chunk {
 					let Some(child) = guard.child_facts(id) else {
 						continue;
@@ -773,66 +748,102 @@ impl DirectoryListingQuery {
 			build()
 		};
 		let rows = Arc::new(rows);
-		remember_order(
-			shape,
-			rows.clone(),
-			bytes,
-			sort == DirectorySortBy::DateTaken,
-		);
+		// An order read across a change mixes the arena's states, so it is
+		// not cached under the generation it started from. Paging is keyed
+		// on rows, not positions, so it still serves this request.
+		if settled == generation {
+			remember_order(
+				shape,
+				rows.clone(),
+				bytes,
+				sort == DirectorySortBy::DateTaken,
+			);
+		} else {
+			#[cfg(test)]
+			probe::bump(dir, |counts| counts.unsettled_orders += 1);
+		}
 		Ok(Some(Order { rows, layout }))
 	}
 
-	/// Sort, then cut the page out of, rows a store already built. `taken`
-	/// holds the capture dates of the records that have one.
-	async fn page_built(
+	/// Key, sort and cut the page out of the rows a store read, and build
+	/// only the page's rows as `File`s. A large directory does all of it
+	/// off the async workers.
+	async fn page_store(
 		&self,
-		files: Vec<File>,
-		taken: HashMap<Uuid, i64>,
+		#[cfg_attr(not(test), allow(unused_variables))] dir: &Path,
+		root: PathBuf,
+		children: Vec<sd_store::FsEntry>,
 		after: Option<&RowKey>,
 	) -> QueryResult<DirectoryListingOutput> {
 		let sort = self.input.sort_by;
 		let folders_first = self.input.folders_first.unwrap_or(false);
-		let len = files.len();
+		let include_hidden = self.input.include_hidden.unwrap_or(false);
+		let (offset, limit) = (self.input.offset, self.input.limit);
+		let after = after.cloned();
+		let device_slug = crate::device::get_current_device_slug();
+		let large = children.len() > READ_CHUNK;
+		#[cfg(test)]
+		let probed = dir.to_path_buf();
 		let build = move || {
-			let mut rows: Vec<(RowKey, File)> = files
+			let mut rows: Vec<(RowKey, PathBuf, sd_store::FsEntry)> = children
 				.into_iter()
-				.map(|file| (key_of_file(sort, folders_first, &file, &taken), file))
+				.filter_map(|entry| {
+					let absolute = root.join(&entry.relative_path);
+					// Bundle internals are lensed out with hidden files,
+					// exactly as the arena path lenses them.
+					if !include_hidden && crate::ops::indexing::lens::is_bundle_internal(&absolute)
+					{
+						return None;
+					}
+					let key = key_of_entry(sort, folders_first, &entry, &absolute);
+					Some((key, absolute, entry))
+				})
 				.collect();
 			rows.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-			rows
-		};
-		// As on the arena path, a large directory is keyed and sorted off
-		// the async workers.
-		let mut rows = if len > READ_CHUNK {
+			let total = rows.len();
+			let resume = after.map_or(0, |after| rows.partition_point(|row| row.0 <= after));
+			let (start, end) = page_bounds(total, resume, offset, limit);
+			let last = (end > start).then(|| rows[end - 1].0.clone());
+			let files: Vec<File> = rows
+				.drain(start..end)
+				.map(|(_, path, entry)| {
+					let sd_path = SdPath::Physical {
+						device_slug: device_slug.clone(),
+						path,
+					};
+					File::from_store_entry(&entry, sd_path)
+				})
+				.collect();
 			#[cfg(test)]
-			if let Some(dir) = self.input.path.as_local_path() {
-				probe::bump(dir, |counts| counts.blocking_builds += 1);
-			}
-			tokio::task::spawn_blocking(build)
-				.await
-				.map_err(join_failed)?
+			probe::bump(&probed, |counts| {
+				if probe::in_blocking() {
+					counts.files_built_blocking += files.len();
+				} else {
+					counts.files_built_inline += files.len();
+				}
+			});
+			(files, total, end, last)
+		};
+		let (files, total, end, last) = if large {
+			#[cfg(test)]
+			probe::bump(dir, |counts| counts.blocking_builds += 1);
+			tokio::task::spawn_blocking(move || {
+				#[cfg(test)]
+				let _blocking = probe::Blocking::enter();
+				build()
+			})
+			.await
+			.map_err(join_failed)?
 		} else {
 			build()
 		};
-		let resume = after.map_or(0, |after| rows.partition_point(|row| row.0 <= *after));
-		let (start, end) = self.page_bounds(rows.len(), resume);
-		let total = rows.len();
-		let last = (end > start).then(|| rows[end - 1].0.clone());
-		let files = rows.drain(start..end).map(|(_, file)| file).collect();
 		Ok(self.page_output(files, total, end, last.as_ref()))
 	}
 
 	/// Where a page starts and ends among `len` rows: from `resume` (the
 	/// first row after the cursor), past `offset`, for at most `limit` rows.
 	fn page_bounds(&self, len: usize, resume: usize) -> (usize, usize) {
-		let start = resume
-			.saturating_add(self.input.offset.unwrap_or(0) as usize)
-			.min(len);
-		let end = match self.input.limit {
-			Some(limit) => start.saturating_add(limit as usize).min(len),
-			None => len,
-		};
-		(start, end)
+		page_bounds(len, resume, self.input.offset, self.input.limit)
 	}
 
 	fn page_output(
@@ -1111,14 +1122,10 @@ fn row_key(
 	}
 }
 
-/// The order key of a row a store built, the same key an arena row with
-/// those facts gets. `taken` holds the capture dates the facet rows give.
-fn key_of_file(
-	sort: DirectorySortBy,
-	folders_first: bool,
-	file: &File,
-	taken: &HashMap<Uuid, i64>,
-) -> RowKey {
+/// The order key of a built row, the same key an arena row with those
+/// facts gets. Tests check a listing's order against it.
+#[cfg(test)]
+fn key_of_file(sort: DirectorySortBy, folders_first: bool, file: &File) -> RowKey {
 	use crate::domain::file::EntryKind;
 	let exact = file
 		.sd_path
@@ -1126,10 +1133,6 @@ fn key_of_file(
 		.and_then(|path| path.file_name())
 		.map(|name| name.to_string_lossy().into_owned())
 		.unwrap_or_else(|| file.name.clone());
-	let taken = taken
-		.get(&file.id)
-		.copied()
-		.or_else(|| file.captured_at().map(|taken| taken.timestamp_millis()));
 	row_key(
 		sort,
 		folders_first,
@@ -1137,9 +1140,63 @@ fn key_of_file(
 		&file.name,
 		file.size,
 		Some(file.modified_at.timestamp()),
+		file.captured_at().map(|taken| taken.timestamp_millis()),
+		exact,
+	)
+}
+
+/// The order key of a row a store read, before it is built as a `File`:
+/// the key [`key_of_file`] gives the `File` it builds, read from the
+/// store's own columns. The capture date is the one the row's image facet
+/// holds, as `File::from_store_entry` reads it. A row without a
+/// modification time sorts as the arena sorts one, newest.
+fn key_of_entry(
+	sort: DirectorySortBy,
+	folders_first: bool,
+	entry: &sd_store::FsEntry,
+	absolute: &Path,
+) -> RowKey {
+	let is_file = entry.kind == sd_store::FileKind::File;
+	let exact = absolute
+		.file_name()
+		.map(|name| name.to_string_lossy().into_owned())
+		.unwrap_or_else(|| entry.name.clone());
+	let modified = entry
+		.mtime_ms
+		.and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
+		.map(|modified| modified.timestamp());
+	let taken = entry
+		.image
+		.as_ref()
+		.and_then(|facet| ImageMediaData::from_facet(entry.uuid, facet))
+		.and_then(|image| image.date_taken)
+		.map(|taken| taken.timestamp_millis());
+	row_key(
+		sort,
+		folders_first,
+		entry.kind == sd_store::FileKind::Directory,
+		&shown_name(&entry.name, is_file),
+		entry.size.unwrap_or(0).max(0) as u64,
+		modified,
 		taken,
 		exact,
 	)
+}
+
+/// Where a page starts and ends among `len` rows: from `resume` (the first
+/// row after the cursor), past `offset`, for at most `limit` rows.
+fn page_bounds(
+	len: usize,
+	resume: usize,
+	offset: Option<u32>,
+	limit: Option<u32>,
+) -> (usize, usize) {
+	let start = resume.saturating_add(offset.unwrap_or(0) as usize).min(len);
+	let end = match limit {
+		Some(limit) => start.saturating_add(limit as usize).min(len),
+		None => len,
+	};
+	(start, end)
 }
 
 /// What a listing reads of one child under the partition's lock.
@@ -1201,7 +1258,7 @@ fn join_failed(error: tokio::task::JoinError) -> QueryError {
 	QueryError::Internal(format!("the listing order could not be built: {error}"))
 }
 
-/// The name a row shows: a file's stem/// The name a row shows: a file's stem, anything else's whole name, as
+/// The name a row shows: a file's stem, anything else's whole name, as
 /// `File::from_arena` splits it.
 fn shown_name(name: &str, is_file: bool) -> String {
 	if is_file {
@@ -1447,6 +1504,9 @@ fn remember_order(
 		return;
 	};
 	orders.sweeping = true;
+	// The guard's drop takes this lock, and a runtime shutting down drops
+	// the spawned future inside `spawn`, so the lock is let go first.
+	drop(orders);
 	/// Clears the flag when the sweep is dropped unfinished, as by its
 	/// runtime shutting down, so a later order schedules another.
 	struct Sweep {
@@ -1459,8 +1519,10 @@ fn remember_order(
 			}
 		}
 	}
-	runtime.spawn(async {
-		let mut sweep = Sweep { armed: true };
+	// Built here and moved in, so a future dropped before its first poll
+	// still clears the flag.
+	let mut sweep = Sweep { armed: true };
+	runtime.spawn(async move {
 		loop {
 			tokio::time::sleep(ORDER_IDLE_FOR).await;
 			let mut orders = ORDERS.lock();
@@ -1588,6 +1650,12 @@ mod probe {
 		pub blocking_builds: usize,
 		/// Reads started over because the arena renumbered its slots.
 		pub moved: usize,
+		/// Store rows built as `File`s inside the blocking closure.
+		pub files_built_blocking: usize,
+		/// Store rows built as `File`s on the calling worker.
+		pub files_built_inline: usize,
+		/// Orders built while the arena changed, served but not cached.
+		pub unsettled_orders: usize,
 	}
 
 	#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -1600,6 +1668,34 @@ mod probe {
 		LazyLock::new(Default::default);
 	static COMPACT: LazyLock<parking_lot::Mutex<HashSet<(PathBuf, Stage)>>> =
 		LazyLock::new(Default::default);
+	static REMOVE: LazyLock<parking_lot::Mutex<HashMap<(PathBuf, Stage), PathBuf>>> =
+		LazyLock::new(Default::default);
+
+	thread_local! {
+		static IN_BLOCKING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+	}
+
+	/// Marks the current thread as running a listing's `spawn_blocking`
+	/// closure until dropped.
+	pub(super) struct Blocking;
+
+	impl Blocking {
+		pub(super) fn enter() -> Self {
+			IN_BLOCKING.with(|flag| flag.set(true));
+			Blocking
+		}
+	}
+
+	impl Drop for Blocking {
+		fn drop(&mut self) {
+			IN_BLOCKING.with(|flag| flag.set(false));
+		}
+	}
+
+	/// Whether this thread is inside a listing's `spawn_blocking` closure.
+	pub(super) fn in_blocking() -> bool {
+		IN_BLOCKING.with(|flag| flag.get())
+	}
 
 	pub(super) fn bump(dir: &Path, f: impl FnOnce(&mut Counts)) {
 		f(COUNTS.lock().entry(dir.to_path_buf()).or_default());
@@ -1614,10 +1710,23 @@ mod probe {
 		COMPACT.lock().insert((dir.to_path_buf(), stage));
 	}
 
+	/// Remove `entry` from the arena once, after the next piece `stage`
+	/// reads of `dir`: a change that moves the generation, not the layout.
+	pub(super) fn remove_after_next_piece(dir: &Path, stage: Stage, entry: PathBuf) {
+		REMOVE.lock().insert((dir.to_path_buf(), stage), entry);
+	}
+
 	pub(super) async fn between_pieces(index: &Arc<RwLock<Arena>>, dir: &Path, stage: Stage) {
 		let armed = COMPACT.lock().remove(&(dir.to_path_buf(), stage));
 		if armed {
 			index.write().await.compact().expect("compacted");
+		}
+		let removed = REMOVE.lock().remove(&(dir.to_path_buf(), stage));
+		if let Some(entry) = removed {
+			assert!(
+				index.write().await.remove_entry(&entry),
+				"{entry:?} was in the arena"
+			);
 		}
 	}
 }
@@ -2432,7 +2541,7 @@ mod tests {
 				.files
 				.iter()
 				.filter(|file| file.kind == crate::domain::file::EntryKind::File)
-				.map(|file| key_of_file(sort, true, file, &HashMap::new()))
+				.map(|file| key_of_file(sort, true, file))
 				.collect();
 			let listed = keys.clone();
 			keys.sort();
@@ -2505,6 +2614,66 @@ mod tests {
 			.await
 			.expect("offset");
 		assert_eq!(ids(&by_offset), expected[40..70]);
+	}
+
+	/// An entry removed between two pieces of an order's read moves the
+	/// arena's generation mid-read: the listing is served without the
+	/// removed row, but its order is not cached under the generation the
+	/// read started from, and the next listing builds the order again and
+	/// caches that one.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn an_order_read_across_a_change_is_served_but_not_cached() {
+		let fixture = Fixture::new().await;
+		let dir = walked_folder(&fixture, 120).await;
+		let sizes = page(
+			&fixture,
+			&dir,
+			DirectorySortBy::Size,
+			false,
+			None,
+			None,
+			None,
+		)
+		.await
+		.expect("by size");
+		let gone = path_of(&sizes.files[0]);
+		// The walk above polls by name, so another sort starts uncached.
+		let sort = DirectorySortBy::Modified;
+		let cached = || {
+			ORDERS
+				.lock()
+				.orders
+				.iter()
+				.any(|cached| cached.shape.dir == dir && cached.shape.sort == sort)
+		};
+		assert!(!cached(), "no modified order of this directory yet");
+
+		let before = probe::counts(&dir);
+		probe::remove_after_next_piece(&dir, probe::Stage::Order, gone.clone());
+		let first = page(&fixture, &dir, sort, false, None, None, None)
+			.await
+			.expect("listed across the change");
+		let after = probe::counts(&dir);
+		assert!(
+			after.order_pieces - before.order_pieces >= 2,
+			"the read took several pieces, so the removal landed mid-read"
+		);
+		assert_eq!(after.unsettled_orders - before.unsettled_orders, 1);
+		assert!(!cached(), "an order read across a change was cached");
+		assert!(first.files.iter().all(|file| path_of(file) != gone));
+		assert_eq!(first.files.len(), sizes.files.len() - 1);
+
+		let second = page(&fixture, &dir, sort, false, None, None, None)
+			.await
+			.expect("listed again");
+		let again = probe::counts(&dir);
+		assert!(
+			again.order_pieces > after.order_pieces,
+			"the order was rebuilt"
+		);
+		assert_eq!(again.unsettled_orders, after.unsettled_orders);
+		assert!(cached(), "a settled order is cached");
+		assert_eq!(ids(&second), ids(&first));
 	}
 
 	/// A compaction in the middle of a read, after one piece of the order
@@ -2668,7 +2837,15 @@ mod tests {
 			for folders_first in [false, true] {
 				let before = probe::counts(&dir);
 				let full = store_page(&fixture, &dir, sort, folders_first, None, None, None).await;
-				assert!(probe::counts(&dir).blocking_builds > before.blocking_builds);
+				let built = probe::counts(&dir);
+				assert!(built.blocking_builds > before.blocking_builds);
+				// Keying, sorting and building the rows all ran inside the
+				// blocking closure; nothing was built on the worker.
+				assert_eq!(
+					built.files_built_blocking - before.files_built_blocking,
+					total as usize
+				);
+				assert_eq!(built.files_built_inline, before.files_built_inline);
 				assert_eq!(full.total_count, total);
 				assert_eq!(full.files.len(), total as usize);
 				let full = ids(&full);
@@ -2678,9 +2855,17 @@ mod tests {
 				let mut by_cursor = Vec::new();
 				let mut after = None;
 				loop {
+					let before = probe::counts(&dir);
 					let listing =
 						store_page(&fixture, &dir, sort, folders_first, Some(17), None, after)
 							.await;
+					// Only the page's rows are built as `File`s.
+					let built = probe::counts(&dir);
+					assert_eq!(
+						built.files_built_blocking - before.files_built_blocking,
+						listing.files.len()
+					);
+					assert_eq!(built.files_built_inline, before.files_built_inline);
 					assert_eq!(listing.total_count, total);
 					assert_eq!(listing.has_more, listing.next.is_some());
 					by_cursor.extend(ids(&listing));
@@ -2867,8 +3052,8 @@ mod tests {
 	}
 
 	/// A capture order of a store-served directory sorts on the dates the
-	/// facet rows hold, the same order the arena path gives, though the
-	/// page is cut before its rows are decorated.
+	/// rows' image facets carry, the order the arena path gives. A guard:
+	/// the store's rows hold their facet, so nothing but the rows is read.
 	#[tokio::test(flavor = "multi_thread")]
 	async fn a_store_served_capture_order_sorts_on_its_dates() {
 		let fixture = Fixture::new().await;
@@ -2877,10 +3062,30 @@ mod tests {
 		date_photos(&fixture, &rows, &dates).await;
 		let dir = fixture.source.join("shots");
 		let sort = DirectorySortBy::DateTaken;
+		// No arena holds the directory: the listing below is the store's.
+		assert!(fixture
+			.core
+			.context
+			.volume_index()
+			.get_for_search(&dir)
+			.is_none());
 
+		let before = probe::counts(&dir);
 		let full = store_page(&fixture, &dir, sort, false, None, None, None).await;
+		let built = probe::counts(&dir);
+		assert_eq!(
+			built.files_built_blocking - before.files_built_blocking,
+			rows.len(),
+			"the store path built every row"
+		);
 		assert_eq!(shown(&full), capture_order(&rows, &dates));
 		assert!(full.files[0].captured_at().is_some());
+		let dated = full
+			.files
+			.iter()
+			.filter(|file| file.captured_at().is_some())
+			.count();
+		assert_eq!(dated, dates.iter().flatten().count());
 
 		let mut paged = Vec::new();
 		let mut after = None;
