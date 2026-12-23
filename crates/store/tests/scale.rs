@@ -71,6 +71,19 @@ async fn build_stores(manager: &SourceManager, stores: usize, records: usize) {
 			.await
 			.expect("apply");
 		db.pool().close().await;
+		// `close()` can return while a connection is still being returned
+		// to the pool. That straggler checkpoints its WAL into data.db when
+		// it closes, which would land after the cold-read test's "before"
+		// snapshot. Wait for the pool to drain, but fail loudly if it sticks.
+		let deadline = Instant::now() + std::time::Duration::from_secs(10);
+		while db.pool().size() > 0 {
+			assert!(
+				Instant::now() < deadline,
+				"{id}: pool still has {} open connection(s) 10s after close()",
+				db.pool().size()
+			);
+			tokio::task::yield_now().await;
+		}
 	}
 }
 
