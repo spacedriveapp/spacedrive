@@ -344,9 +344,14 @@ rt_install() {  # <record file>: serve it as the release's nightly-provenance.js
   jq --arg d "sha256:$d" '.assets |= (map(select(.name != "nightly-provenance.json")) + [{id: 9001, name: "nightly-provenance.json", digest: $d}])' \
     "$MOCK_S/api/releases__tags__nightly" > "$tmp/rel.json" && mv "$tmp/rel.json" "$MOCK_S/api/releases__tags__nightly"
 }
-rt_gate() {  # <name> <expect pass|halt> <record file> [pattern]
+rt_gate() {  # <name> <expect pass|halt> <record file | NORECORD> [pattern]
   local name=$1 expect=$2 rec=$3 pat=${4:-}
-  : > "$MOCK_LOG"; rt_install "$rec"
+  : > "$MOCK_LOG"
+  if [ "$rec" = NORECORD ]; then  # the release has no nightly-provenance.json asset at all
+    rt_install /dev/null
+    jq '.assets |= map(select(.name != "nightly-provenance.json"))' "$MOCK_S/api/releases__tags__nightly" > "$tmp/rel.json" \
+      && mv "$tmp/rel.json" "$MOCK_S/api/releases__tags__nightly"
+  else rt_install "$rec"; fi
   local out rc why=""
   out=$(PATH="$here/bin:$PATH" GH_REPO=o/r SHA=$NEW GITHUB_STEP_SUMMARY=$tmp/summary bash "$nd/gate.sh" 2>&1); rc=$?
   [ "$(mutating)" = 0 ] || why="$why mutating=$(mutating)"
@@ -362,7 +367,8 @@ printf '%s\n' "$OLD" > "$tmp/rd/nightly.sha"
 if PATH="$here/bin:$PATH" GH_REPO=o/r RUN_ID=4242 RUN_ATTEMPT=1 SHA=$OLD DIST=$tmp/rd OUT=$tmp/rec/built.json \
      bash "$nd/provenance.sh" build >/dev/null 2>&1 && [ "$(mutating)" = 0 ]; then ok "provenance.sh build writes a record from the fixtures (GET only)"
 else bad "provenance.sh build failed"; fi
-rt_gate "release without a record halts (so the built record is what passes below)" halt /dev/null "provenance unavailable"
+rt_gate "release with an empty record halts (unreadable)" halt /dev/null 'nightly-provenance\.json is unreadable'
+rt_gate "release with no record asset halts (missing)" halt NORECORD 'the release has no nightly-provenance\.json'
 rt_gate "gate passes on the record provenance.sh build wrote" pass "$tmp/rec/built.json" "gate passed"
 jq '.artifacts[0].files[0].sha256 = ("1" * 64)' "$tmp/rec/built.json" > "$tmp/rec/t1.json"
 rt_gate "tampered copy (a file digest) halts" halt "$tmp/rec/t1.json" "differ from the record"
