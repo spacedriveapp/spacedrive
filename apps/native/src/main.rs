@@ -1,5 +1,9 @@
 //! The `spacedrive-native` binary: one window over the shell.
 
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+
 use gpui::{px, size, App, Bounds, Focusable as _, Menu, MenuItem, WindowBounds, WindowOptions};
 use gpui_platform::application;
 use tracing_subscriber::EnvFilter;
@@ -8,7 +12,8 @@ use sd_native::actions::{self, CloseWindow, Quit};
 use sd_native::root::WindowRoot;
 use sd_native::shell::{self, Shell};
 use sd_native::{appearance, state};
-use sd_native_services::{Connection, Target};
+use sd_native_model::WindowCx;
+use sd_native_services::{Client as _, Clients, Connection, ConnectionState, LiveClient, Target};
 use sd_native_theme::Assets;
 
 mod gallery_window;
@@ -30,7 +35,9 @@ fn main() {
 	// The launcher runs on its own thread from here, so a packaged build
 	// starts its daemon even when no window can open, and the window opens
 	// without waiting on it.
-	let connection = Connection::launch(Target::resolve());
+	let target = Target::resolve();
+	let client = Arc::new(LiveClient::new(target.socket_addr(), target.data_dir()));
+	let connection = Connection::launch(target);
 
 	application().with_assets(Assets).run(move |cx: &mut App| {
 		gpui_component::init(cx);
@@ -69,6 +76,7 @@ fn main() {
 			..Default::default()
 		};
 		let opened = cx.open_window(options, |window, cx| {
+			install_window_cx(window, client.clone(), state.clone(), cx);
 			let shell = Shell::build(state, cx);
 			let focus = shell.read(cx).focus_handle(cx);
 			window.focus(&focus, cx);
@@ -86,4 +94,59 @@ fn main() {
 		}
 		cx.activate(true);
 	});
+}
+
+/// Give `window` the clients it reads through. The library is unknown until
+/// the connection reports one, so the window starts with none and gains the
+/// first library the daemon lists. W1-1 (SD-111) replaces this with the
+/// process-wide daemon handle.
+fn install_window_cx(
+	window: &mut gpui::Window,
+	client: Arc<LiveClient>,
+	state: gpui::Entity<ConnectionState>,
+	cx: &mut App,
+) {
+	let events = tokio::sync::broadcast::channel(64).0;
+	let lookup = client.clone();
+	let context = Rc::new(move |library_id| WindowCx {
+		clients: Clients::from_one(client.clone()),
+		library_id,
+		events: events.clone(),
+	});
+	context(None).install(window, cx);
+	let handle = window.window_handle();
+	let looking = Rc::new(Cell::new(false));
+	cx.observe(&state, {
+		let client = lookup;
+		move |state, cx| {
+			let ready = matches!(state.read(cx), ConnectionState::Ready { library: Some(_) });
+			if !ready || looking.replace(true) {
+				return;
+			}
+			let (client, looking, context) = (client.clone(), looking.clone(), context.clone());
+			cx.spawn(async move |cx| {
+				let libraries = sd_native_sidebar::spawn_on_runtime({
+					let client = client.clone();
+					async move { client.libraries().await }
+				})
+				.await;
+				match libraries
+					.ok()
+					.and_then(Result::ok)
+					.and_then(|libraries| libraries.into_iter().next())
+				{
+					Some(library) => {
+						let _ = handle.update(cx, |_, window, cx| {
+							context(Some(library.id)).install(window, cx);
+							window.refresh();
+						});
+					}
+					// Look again on the next state change.
+					None => looking.set(false),
+				}
+			})
+			.detach();
+		}
+	})
+	.detach();
 }
