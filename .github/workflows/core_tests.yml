@@ -179,8 +179,10 @@ jobs:
           # The environment hash varies with each workflow's CARGO_* variables and would split the shared key, and it also drops rust-cache's lockfile hash, so the lockfile and toolchain hash is in the shared-key instead.
           add-rust-environment-hash-key: "false"
 
+      # Same cached apt install as the Core Tests lanes above; a cold install
+      # on a slow mirror used to consume the whole job timeout.
       - name: Install system dependencies
-        run: ./scripts/setup.sh
+        uses: ./.github/actions/apt-install
 
       - name: Start ${{ matrix.server }}
         run: ./scripts/dev-s3.sh ${{ matrix.server }} --github-env
