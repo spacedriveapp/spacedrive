@@ -65,12 +65,34 @@ def rss_mb(pid):
     return int(out.strip() or 0) / 1024
 
 
+def footprint_mb(pid):
+    """phys_footprint (dirty memory the kernel charges the process). Unlike
+    RSS it drops when the allocator's freed pages are not counted."""
+    out = subprocess.run(["footprint", "-p", str(pid), "-f", "bytes"],
+                         capture_output=True, text=True).stdout
+    for line in out.splitlines():
+        if "Footprint:" in line:
+            try:
+                return int(line.split("Footprint:")[1].split()[0]) / 2**20
+            except (IndexError, ValueError):
+                return 0.0
+    return 0.0
+
+
 class PeakRss(threading.Thread):
     def __init__(self, pid):
         super().__init__(daemon=True)
-        self.pid, self.peak, self.stop = pid, 0.0, False
+        self.pid, self.peak, self.peak_fp, self.stop = pid, 0.0, 0.0, False
+        self.fp = threading.Thread(target=self._footprint, daemon=True)
+
+    def _footprint(self):
+        # footprint is slower than ps, so it samples on its own cadence
+        while not self.stop:
+            self.peak_fp = max(self.peak_fp, footprint_mb(self.pid))
+            time.sleep(0.2)
 
     def run(self):
+        self.fp.start()
         while not self.stop:
             self.peak = max(self.peak, rss_mb(self.pid))
             time.sleep(0.02)
@@ -218,16 +240,21 @@ def run(args):
                 res[f"warm_limit{lim}_p50_ms"] = statistics.median(ts) * 1000
                 res[f"warm_limit{lim}_p95_ms"] = p95(ts) * 1000
             # COR-2 paging (skipped against a daemon without it)
+            peak.peak = peak.peak_fp = 0
             res["paged"] = paged(rpc, lib, path, n)
+            res["paged_peak_rss_mb"], res["paged_peak_footprint_mb"] = peak.peak, peak.peak_fp
+            res["footprint_after_paging_mb"] = footprint_mb(daemon.pid)
             # Full listing (limit null), what EXP-6a will do
             fulls = []
             for _ in range(3):
                 peak.peak = 0
+                peak.peak_fp = 0
                 resp, nbytes, wall, parse, first = rpc.call(listing_req(lib, path, None), timeout=900)
                 out = resp["JsonOk"]
                 fulls.append({"wall_s": wall, "bytes": nbytes, "parse_s": parse,
                               "first_byte_s": first, "rows": len(out["files"]),
-                              "total_count": out["total_count"], "peak_rss_mb": peak.peak})
+                              "total_count": out["total_count"], "peak_rss_mb": peak.peak,
+                              "peak_footprint_mb": peak.peak_fp})
             res["full"] = fulls
             res["full_median_wall_s"] = statistics.median(f["wall_s"] for f in fulls)
             report["sizes"][n] = res
