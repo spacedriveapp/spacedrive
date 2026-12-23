@@ -16,7 +16,7 @@ Coverage: all 32 used exports (257 scenes) first, then the other exports (117 ex
     node render.mjs            # renders to a temp dir, then replaces ../png and ../manifest.json
     node render.mjs --verify   # re-renders to a temp dir, compares sha256 to the manifest
 
-Both modes rebuild `dist/` with Vite first (about 5 s), so a stale build is never rendered or verified.
+Both modes rebuild `dist/` with Vite first (about 5 s), so a stale build is never rendered or verified. Vite's output is shown only if the build fails.
 
 A full render is atomic too: it renders into a temp dir under `primitives/` and swaps it in as `png/`, and writes `manifest.json`, only if every capture succeeded. Any failure leaves `png/` and `manifest.json` as they were. If the swap's second rename (new dir to `png/`) fails, the previous `png/` is put back before the error is reported: renamed back, or copied back if that rename fails, then the rename is tried once more. Temp dirs (`.hrn1-render-*`, and `manifest.json.tmp-*`) are always removed, and are gitignored in case a run is killed with SIGKILL.
 

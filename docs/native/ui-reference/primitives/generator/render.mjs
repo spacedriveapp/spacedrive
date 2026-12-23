@@ -98,8 +98,10 @@ const chromePath = (() => {
   return undefined; // Playwright default: chromium.executablePath() / its bundled headless shell.
 })();
 
-// Always rebuild: a stale dist/ would verify an old page against the current sources. Vite errors go to stderr.
-execSync("npx vite build", { cwd: here, stdio: ["ignore", "ignore", "inherit"], timeout: 300000 });
+// Always rebuild: a stale dist/ would verify an old page against the current sources. Vite's stderr is captured and
+// printed only if the build fails, so a run's own messages (above all the png/ MISSING banner) come first.
+try { execSync("npx vite build", { cwd: here, stdio: ["ignore", "ignore", "pipe"], timeout: 300000 }); }
+catch (e) { if (e.stderr?.length) process.stderr.write(e.stderr); console.error(`vite build failed: ${String(e.message).split("\n")[0]}`); process.exit(1); }
 
 const dist = path.join(here, "dist");
 const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".woff": "font/woff" };
