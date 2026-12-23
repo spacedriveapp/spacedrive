@@ -6,9 +6,12 @@
 // Non-verify runs render into a temp dir and touch ../png and ../manifest.json only if every capture succeeded.
 // HRN1_TEST_FAIL_SCENE=<scene id> is a test-only hook: the first capture of that scene throws and the queue stops,
 // to prove a failed run leaves ../png and ../manifest.json untouched. HRN1_TEST_FAIL_SCENE=@swap (no scene id starts
-// with "@") instead makes a full run's second swap rename (temp png -> ../png) throw, to prove the old ../png is put back.
+// with "@") instead makes a full run's second swap rename (temp png -> ../png) throw, to prove the old ../png is put back;
+// it only applies to a full non-verify run, and with SCENES or --verify the run exits 1 at startup.
 // Never set it for a real render.
 // SIGINT/SIGTERM only clean up: remove this run's temp dir and manifest temp file, close the browser, exit 130/143.
+// A signal that arrives during the (synchronous) commit is handled once the commit has finished: the commit is
+// kept and the run still exits 130/143.
 import { chromium } from "playwright-core";
 import http from "node:http";
 import fs from "node:fs";
@@ -21,11 +24,38 @@ import { fileURLToPath } from "node:url";
 const here = path.dirname(fileURLToPath(import.meta.url));
 const OUT = path.resolve(here, "..");
 const PNG = path.join(OUT, "png");
+const q = (p) => `'${p.replace(/'/g, `'\\''`)}'`;
+// The recovery banner for a previous png/ left at `old` (png.old in a temp dir) that was not put back.
+// Its first line alone carries the state, the png.old path and both recovery commands.
+function recoveryBanner(old, dir) {
+  const missing = !fs.existsSync(PNG);
+  const mv = `${missing ? "" : `rm -rf ${q(PNG)} && `}mv ${q(old)} ${q(PNG)}`;
+  const git = `git -C ${q(OUT)} restore -- png manifest.json && git -C ${q(OUT)} clean -fd -- png`;
+  const bar = "!".repeat(100);
+  return [
+    missing ? `!!! HRN-1: png/ is MISSING. The previous png/ is at ${old} -- restore it with: ${mv} -- or from git: ${git}`
+      : `!!! HRN-1: an orphaned previous png/ is at ${old} and png/ exists -- to put it back: ${mv} -- or from git: ${git}`,
+    bar,
+    `!!! previous png/ (kept, not deleted): ${old}`,
+    `!!! restore it:          ${mv} && rm -rf ${q(dir)}`,
+    `!!! or take it from git: ${git} && rm -rf ${q(dir)}`,
+    `!!!   (git drops any uncommitted png/ changes; prefer the mv)`,
+    `!!! Until ${dir} is resolved, render.mjs refuses to start.`,
+    bar,
+  ].join("\n");
+}
 const verify = process.argv.includes("--verify");
 const DPR = 2, THEMES = ["dark", "light"], WORKERS = Number(process.env.WORKERS ?? 1);
 const FILTER = process.env.SCENES ? new RegExp(process.env.SCENES) : null;
 const TEST_FAIL_SCENE = process.env.HRN1_TEST_FAIL_SCENE || null; // test-only, see header
 const TEST_FAIL_SWAP = TEST_FAIL_SCENE === "@swap"; // test-only, see header
+// A temp dir that still holds png.old is a previous png/ that a run could not put back. Refuse every mode
+// before any rendering or deletion, and never touch it.
+for (const d of fs.existsSync(OUT) ? fs.readdirSync(OUT) : []) {
+  const old = path.join(OUT, d, "png.old");
+  if (d.startsWith(".hrn1-render-") && fs.existsSync(old)) { console.error(recoveryBanner(old, path.join(OUT, d))); process.exit(1); }
+}
+if (TEST_FAIL_SWAP && (FILTER || verify)) { console.error("HRN1_TEST_FAIL_SCENE=@swap only applies to a full non-verify run (no SCENES, no --verify)"); process.exit(1); }
 
 // The 32 @spacedrive/primitives exports packages/interface imports (research 11, App. B section 9).
 const USED = ["Button", "CircleButton", "Popover", "Input", "Dialog", "SelectOption", "Switch", "DropdownMenu", "Label", "Select", "Tooltip", "SelectPill", "OptionListItem", "OptionList", "ShinyButton", "Dialogs", "CircleButtonGroup", "SearchBar", "Toaster", "TooltipProvider", "PasswordInput", "ProgressBar", "RadixCheckbox", "Slider", "TabBarItem", "ToggleGroup", "toast", "dialogManager", "useDialog", "UseDialogProps", "usePopover", "TabBar"];
@@ -85,7 +115,7 @@ function* walk(dir) {
     if (e.isDirectory()) yield* walk(p); else if (e.isFile()) yield p;
   }
 }
-let server, browser, tmpDir = null, manifestTmp = null, stopping = false;
+let server, browser, tmpDir = null, manifestTmp = null, stopping = false, stopCode = 1;
 // Set only while png/ has been moved aside and the new png/ is not yet in place: { old } is where png/ went.
 let swap = null;
 
@@ -98,34 +128,85 @@ function stageManifest(json) {
 }
 function commitManifest() { fs.renameSync(manifestTmp, MANIFEST); manifestTmp = null; }
 
-// Put the previous png/ back if a swap stopped halfway. Only ever restores the old dir; never moves anything new in.
+// Put the previous png/ back if a swap stopped halfway. Only ever restores the old dir; never moves anything new in,
+// and never deletes the old dir unless png/ was put back from it. Tries a rename, then a copy, then the rename
+// again. Failed steps are printed after the outcome, so on total failure the recovery banner is the run's first
+// line. On total failure the temp dir holding png.old becomes `orphan`: tmpDir is cleared so no cleanup (finally,
+// signal handler) deletes it, and every later run refuses to start until it is resolved (startup check above).
+// Returns true once png/ holds the previous tree; false if png/ already existed (old tree kept as an orphan);
+// throws if png/ is still missing (swap stays set, so cleanup() retries).
+let orphan = null;
+function keepOrphan(old) { if (!orphan) orphan = { old, dir: tmpDir ?? path.dirname(old) }; tmpDir = null; }
 function rollbackSwap() {
-  if (!swap) return;
+  if (!swap) return true;
   const { old } = swap;
-  if (!fs.existsSync(PNG) && fs.existsSync(old)) fs.renameSync(old, PNG);
+  if (!fs.existsSync(old)) {
+    swap = null;
+    if (fs.existsSync(PNG)) return true;
+    console.error(`!!! HRN-1: png/ is MISSING and ${old} is gone. Recover from git: git -C ${q(OUT)} restore -- png manifest.json && git -C ${q(OUT)} clean -fd -- png`);
+    throw new Error("png/ is missing");
+  }
+  if (fs.existsSync(PNG)) {
+    // Something is at png/ already: never overwrite it and never delete the old tree.
+    keepOrphan(old); swap = null;
+    console.error(recoveryBanner(old, orphan.dir));
+    return false;
+  }
+  const notes = [];
+  const steps = [
+    ["rename", () => fs.renameSync(old, PNG)],
+    ["copy", () => {
+      try { fs.cpSync(old, PNG, { recursive: true }); }
+      // png/ did not exist before this step, so anything there is our partial copy; old is still complete.
+      catch (e) { try { fs.rmSync(PNG, { recursive: true, force: true }); } catch {} throw e; }
+      try { fs.rmSync(old, { recursive: true, force: true }); } catch (e) { notes.push(`removing ${old} after the copy failed: ${e.message}`); }
+    }],
+    ["rename retry", () => fs.renameSync(old, PNG)],
+  ];
+  let ok = false;
+  for (const [name, step] of steps) {
+    try { step(); ok = true; break; } catch (e) { notes.push(`${name} of ${old} to png/ failed: ${e.message}`); }
+  }
+  if (!ok) {
+    if (!orphan) { keepOrphan(old); console.error(recoveryBanner(old, orphan.dir)); }
+    else { tmpDir = null; console.error("!!! HRN-1: png/ is still MISSING; see the recovery banner above"); }
+    for (const n of notes) console.error("  " + n);
+    throw new Error("png/ could not be restored");
+  }
   swap = null;
+  for (const n of notes) console.error(n);
+  if (orphan) {
+    console.error(`png/ restored on retry; the MISSING banner above no longer applies`);
+    // The orphan dir is this run's own temp dir; remove it only once png.old has been consumed.
+    if (!fs.existsSync(orphan.old)) fs.rmSync(orphan.dir, { recursive: true, force: true });
+    orphan = null;
+  } else if (notes.length) console.error("png/ restored");
+  return true;
 }
-// Remove only this run's temp dir and manifest temp file. If png/ could not be restored, keep the temp dir:
-// it holds the previous png/.
+// Remove only this run's temp dir and manifest temp file. If png/ could not be restored, rollbackSwap has
+// printed the banner and cleared tmpDir, so the temp dir holding the previous png/ is kept.
 function cleanup() {
-  try { rollbackSwap(); }
-  catch (e) { console.error(`could not restore png/ (${e.message}); the previous png/ is kept at ${swap.old}`); tmpDir = null; }
+  try { rollbackSwap(); } catch {}
   if (manifestTmp) { fs.rmSync(manifestTmp, { force: true }); manifestTmp = null; }
   if (tmpDir) { fs.rmSync(tmpDir, { recursive: true, force: true }); tmpDir = null; }
 }
 
 // Signals: clean up and exit 130/143, never commit anything. The commit (both swap renames, or the filtered
 // per-file moves, plus the manifest rename) is synchronous, so a signal is only handled before it starts or
-// after it finished; rollbackSwap in cleanup() is a second guard that png/ is never left missing.
-for (const [sig, exitCode] of [["SIGINT", 130], ["SIGTERM", 143]]) process.once(sig, async () => {
-  stopping = true;
-  console.error(`${sig}: stopping, removing this run's temp files`);
-  const b = browser, s = server; browser = null; server = null;
-  // Close the browser first, so no in-flight capture can write into the temp dir after it is removed.
-  if (b) await Promise.race([b.close().catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
-  if (s) s.close();
-  cleanup();
-  process.exit(exitCode);
+// after it finished (the end of the script yields to the event loop so a signal queued during the commit is
+// handled, and the finished commit is kept); rollbackSwap in cleanup() is a second guard that png/ is never left
+// missing. process.on, not once: a second Ctrl-C must hit this no-op, not Node's default exit that skips cleanup.
+for (const [sig, exitCode] of [["SIGINT", 130], ["SIGTERM", 143]]) process.on(sig, async () => {
+  if (stopping) return;
+  stopping = true; stopCode = exitCode;
+  try {
+    console.error(`${sig}: stopping, removing this run's temp files`);
+    const b = browser, s = server; browser = null; server = null;
+    // Close the browser first, so no in-flight capture can write into the temp dir after it is removed.
+    if (b) await Promise.race([b.close().catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
+    if (s) s.close();
+    cleanup();
+  } finally { process.exit(exitCode); }
 });
 
 async function main() {
@@ -322,8 +403,10 @@ async function main() {
       if (TEST_FAIL_SWAP) throw new Error("HRN1_TEST_FAIL_SCENE=@swap (test-only forced failure of the png/ swap rename)");
       fs.renameSync(outDir, PNG);
     } catch (e) {
-      try { rollbackSwap(); console.error("png/ swap failed; the previous png/ was restored"); }
-      catch (re) { console.error(`png/ swap failed and the previous png/ could not be restored (${re.message}); it is kept at ${old}`); tmpDir = null; }
+      // rollbackSwap tries rename, copy, rename. If all fail it has already printed the MISSING banner and
+      // kept the temp dir holding png.old; swap stays set, so cleanup() in the finally retries once more.
+      try { if (rollbackSwap()) console.error("png/ swap failed; the previous png/ was restored"); }
+      catch (re) { console.error(`png/ swap failed; restoring the previous png/ failed (${re.message}), retrying restore`); }
       throw e;
     }
     swap = null;
@@ -342,6 +425,9 @@ finally {
   // Only this run's temp dir and manifest temp file; other hrn1-* dirs in $TMPDIR are left alone.
   cleanup();
 }
-// After a signal the handler exits 130/143; this is only a fallback, and never exits 0.
-if (stopping) { await new Promise((r) => setTimeout(r, 30000)); code = 1; }
+// Yield once, so a signal that arrived during the synchronous commit runs its handler (exit 130/143) now
+// instead of being lost behind process.exit(0). The finished commit is consistent and is kept.
+await new Promise((r) => setTimeout(r, 0));
+// After a signal the handler exits 130/143; this is only a fallback, and never exits 0 or overrides a stop.
+if (stopping) { await new Promise((r) => setTimeout(r, 30000)); code = stopCode; }
 process.exit(code);
