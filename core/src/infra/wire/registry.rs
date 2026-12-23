@@ -11,6 +11,23 @@ use serde::de::DeserializeOwned;
 use std::{collections::HashMap, sync::Arc};
 use uuid::Uuid;
 
+/// An operation's output as JSON, built on the blocking pool.
+///
+/// Turning a large output into a `serde_json::Value` is CPU work that grows
+/// with it, about 2.6 s for a million-row listing. On a tokio worker that
+/// keeps the worker from polling any other task for the whole conversion,
+/// including tasks a lock release just woke onto it, so a second client
+/// waits far longer than the lock was held (SD-42). The output is dropped on
+/// the blocking thread too.
+async fn output_to_json<T>(output: T) -> Result<serde_json::Value, String>
+where
+	T: serde::Serialize + Send + 'static,
+{
+	tokio::task::spawn_blocking(move || serde_json::to_value(&output).map_err(|e| e.to_string()))
+		.await
+		.map_err(|e| format!("serializing the output failed: {e}"))?
+}
+
 /// Registry handler for library queries - thin wrapper calling business logic
 pub fn handle_library_query<Q>(
 	context: Arc<crate::context::CoreContext>,
@@ -38,7 +55,7 @@ where
 			.map_err(|e| e.to_string())?;
 
 		// Serialize output
-		serde_json::to_value(output).map_err(|e| e.to_string())
+		output_to_json(output).await
 	})
 }
 
@@ -69,7 +86,7 @@ where
 			.map_err(|e| e.to_string())?;
 
 		// Serialize output
-		serde_json::to_value(output).map_err(|e| e.to_string())
+		output_to_json(output).await
 	})
 }
 
@@ -115,7 +132,7 @@ where
 		.map_err(|e| e.to_string())?;
 
 		// Serialize output
-		serde_json::to_value(output).map_err(|e| e.to_string())
+		output_to_json(output).await
 	})
 }
 
@@ -146,7 +163,7 @@ where
 			.map_err(|e| e.to_string())?;
 
 		// Serialize output
-		serde_json::to_value(output).map_err(|e| e.to_string())
+		output_to_json(output).await
 	})
 }
 
@@ -170,7 +187,7 @@ where
 			.validate_library_action::<A>(&input, session)
 			.await
 			.map_err(|e| e.to_string())?;
-		serde_json::to_value(validation).map_err(|e| e.to_string())
+		output_to_json(validation).await
 	})
 }
 
@@ -194,7 +211,7 @@ where
 			.preview_library_action::<A>(input, session)
 			.await
 			.map_err(|e| e.to_string())?;
-		serde_json::to_value(plan).map_err(|e| e.to_string())
+		output_to_json(plan).await
 	})
 }
 
