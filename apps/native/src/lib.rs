@@ -16,6 +16,7 @@ compile_error!("the preview feature is dev only; a release build never enables i
 
 pub mod actions;
 pub mod appearance;
+pub mod root;
 #[cfg(feature = "preview")]
 pub mod scenes;
 pub mod settings;

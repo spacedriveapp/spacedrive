@@ -1,0 +1,28 @@
+[package]
+name        = "sd-native-inspector"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "The native client's inspector panel."
+
+# A feature crate: it may depend on model, ui, theme and services, never on
+# another feature crate. crates/model/tests/dependency_direction.rs checks it.
+[dependencies]
+gpui               = { workspace = true }
+sd-native-model    = { path = "../model" }
+sd-native-services = { path = "../services" }
+sd-native-theme    = { path = "../theme" }
+sd-native-ui       = { path = "../ui" }
+
+# The workspace table plus `string_slice`, which panics on a multibyte
+# boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro     = "deny"
+print_stderr  = "deny"
+print_stdout  = "deny"
+string_slice  = "deny"
+todo          = "deny"
+unimplemented = "deny"
