@@ -14,6 +14,19 @@ use crate::state;
 pub fn scenes() -> Vec<Scene> {
 	vec![
 		Scene {
+			name: "shell-skeleton",
+			description: "The inset shell and its static sidebar skeleton (pinned state)",
+			needs_daemon: false,
+			build: |_, _, cx| {
+				pinned(
+					ConnectionState::Ready {
+						library: Some("Demo".into()),
+					},
+					cx,
+				)
+			},
+		},
+		Scene {
 			name: "shell-ready",
 			description: "The shell connected to the demo library",
 			needs_daemon: true,
