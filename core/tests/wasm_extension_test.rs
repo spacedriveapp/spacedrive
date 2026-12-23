@@ -159,6 +159,8 @@ async fn list_directory(
 		include_hidden: Some(false),
 		sort_by: DirectorySortBy::Name,
 		overlay: None,
+		offset: None,
+		after: None,
 	})
 	.unwrap()
 	.execute(core.context.clone(), session)

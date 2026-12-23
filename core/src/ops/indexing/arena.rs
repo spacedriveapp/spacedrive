@@ -53,9 +53,46 @@ use super::{EntryId, NameCache, NameRegistry, NodeArena};
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
+
+/// Source of arena generations. One counter for every arena in the process,
+/// so a generation names one arena in one state and a value taken from a
+/// replaced arena never matches its successor.
+static GENERATIONS: AtomicU64 = AtomicU64::new(1);
+
+fn next_generation() -> u64 {
+	GENERATIONS.fetch_add(1, Ordering::Relaxed)
+}
+
+/// What a listing sorts a child by, read straight from its node.
+#[derive(Debug, Clone, Copy)]
+pub struct ChildFacts<'a> {
+	/// The entry's own name, as the walk read it.
+	pub name: &'a str,
+	/// The directory the entry sits in. A slot freed and reused while a
+	/// listing reads in pieces can hold an entry from elsewhere.
+	pub parent: Option<EntryId>,
+	pub kind: EntryKind,
+	pub is_hidden: bool,
+	/// A directory's subtree rollup, a file's own size.
+	pub size: u64,
+	/// Whole seconds; `None` when the walk had no time.
+	pub modified_secs: Option<u32>,
+	pub uuid: Option<Uuid>,
+}
+
+/// One entry by slot, with what a listing row is built from.
+#[derive(Debug, Clone)]
+pub struct HeldEntry {
+	pub path: PathBuf,
+	pub metadata: EntryMetadata,
+	pub content_kind: ContentKind,
+	pub uuid: Option<Uuid>,
+	pub subtree_bytes: u64,
+}
 
 /// Compaction runs once vacant slots outnumber live entries and there are at
 /// least this many of them. The first half bounds allocation at twice the live
@@ -103,6 +140,14 @@ pub struct Arena {
 	/// Entry count cannot stand in for this: a rename, or a delete balanced by
 	/// an add, leaves the count identical while changing what must persist.
 	dirty: bool,
+	/// Changes with every mutation that can change what a directory holds,
+	/// how its children sort, or which slot an entry sits in. Listings key
+	/// the order they computed on it.
+	generation: u64,
+	/// Changes only when slots are renumbered (compaction) or the arena is
+	/// built. Slot numbers read under one value name the same entries, or a
+	/// vacant slot, under the same value later.
+	layout: u64,
 	pub stats: IndexerStats,
 }
 
@@ -186,12 +231,29 @@ impl Arena {
 			created_at: now,
 			last_accessed: now,
 			dirty: false,
+			generation: next_generation(),
+			layout: next_generation(),
 			stats: IndexerStats::default(),
 		})
 	}
 
 	fn mark_dirty(&mut self) {
 		self.dirty = true;
+		self.generation = next_generation();
+	}
+
+	/// The arena's state, as listings key a computed order on it. Equal
+	/// values mean no entry was added, removed, renamed, restatted or moved
+	/// to another slot in between.
+	pub fn generation(&self) -> u64 {
+		self.generation
+	}
+
+	/// The arena's slot numbering, as a listing reading in pieces checks
+	/// it: equal values mean a slot read earlier still names the same entry
+	/// or none.
+	pub fn layout(&self) -> u64 {
+		self.layout
 	}
 
 	/// Whether anything has changed since the last snapshot.
@@ -624,6 +686,75 @@ impl Arena {
 		)
 	}
 
+	/// The directory's slot and the slots directly under it, without
+	/// building their paths. `None` when the directory is not in the arena.
+	pub fn child_ids(&self, path: &Path) -> Option<(EntryId, Vec<EntryId>)> {
+		let id = *self.path_index.get(path)?;
+		let node = self.arena.get(id)?;
+		Some((id, node.children.to_vec()))
+	}
+
+	/// How many entries sit directly under a directory. `None` when the
+	/// directory is not in the arena.
+	pub fn child_count(&self, path: &Path) -> Option<usize> {
+		let id = *self.path_index.get(path)?;
+		Some(self.arena.get(id)?.children.len())
+	}
+
+	/// What a listing sorts the entry in `id` by. `None` for a vacant slot.
+	pub fn child_facts(&self, id: EntryId) -> Option<ChildFacts<'_>> {
+		let node = self.arena.get(id)?;
+		let is_directory = node.is_directory();
+		Some(ChildFacts {
+			name: node.name(),
+			parent: node.parent(),
+			kind: EntryKind::from(node.meta.file_type()),
+			is_hidden: node.meta.is_hidden(),
+			size: if is_directory {
+				node.subtree_bytes
+			} else {
+				node.meta.size()
+			},
+			modified_secs: node
+				.meta
+				.mtime_as_system_time()
+				.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+				.map(|since| since.as_secs() as u32),
+			uuid: self.entry_uuids.get(&id).copied(),
+		})
+	}
+
+	/// Give every live entry in `ids` the uuid `get_or_assign_uuid` would,
+	/// leaving the ones that have one alone, and answer each one's uuid
+	/// (`None` for a vacant slot). Not a mutation in the generation's
+	/// sense: no order or slot changes.
+	pub fn assign_uuids(&mut self, ids: &[EntryId]) -> Vec<Option<Uuid>> {
+		ids.iter()
+			.map(|&id| {
+				self.arena.get(id)?;
+				Some(*self.entry_uuids.entry(id).or_insert_with(Uuid::now_v7))
+			})
+			.collect()
+	}
+
+	/// The entry in `id`, for building a listing row. `None` for a vacant slot.
+	pub fn entry_at(&self, id: EntryId) -> Option<HeldEntry> {
+		let node = self.arena.get(id)?;
+		let path = self.id_to_path.get(&id)?.clone();
+		let metadata = self.get_entry_ref(&path)?;
+		Some(HeldEntry {
+			metadata,
+			content_kind: self
+				.content_kinds
+				.get(&id)
+				.copied()
+				.unwrap_or(ContentKind::Unknown),
+			uuid: self.entry_uuids.get(&id).copied(),
+			subtree_bytes: node.subtree_bytes,
+			path,
+		})
+	}
+
 	/// What the arena holds directly under a directory, for comparing with a
 	/// fresh read of it. `None` when the directory is not in the arena.
 	pub fn known_children(&self, dir: &Path) -> Option<Vec<KnownChild>> {
@@ -929,6 +1060,9 @@ impl Arena {
 		remap_keys(&mut self.collection_flags, renumber);
 		remap_keys(&mut self.stubs, renumber);
 		self.registry.remap(renumber);
+		// Slots moved, so an order held as slot numbers names other entries.
+		self.generation = next_generation();
+		self.layout = next_generation();
 		Ok(())
 	}
 
@@ -1563,6 +1697,8 @@ impl Arena {
 			created_at: now,
 			last_accessed: now,
 			dirty: false,
+			generation: next_generation(),
+			layout: next_generation(),
 			stats,
 		};
 		index.recompute_rollups();

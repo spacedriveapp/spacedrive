@@ -263,6 +263,8 @@ async fn capture_event_fixtures_for_typescript(
 		include_hidden: Some(false),
 		sort_by: DirectorySortBy::Name,
 		overlay: None,
+		offset: None,
+		after: None,
 	};
 
 	let query = DirectoryListingQuery::from_input(query_input)?;
