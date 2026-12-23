@@ -1,0 +1,27 @@
+[package]
+name        = "spaceui-tokens"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "SpaceUI design tokens as Rust constants, generated from the React theme CSS."
+
+# No dependencies: the token values are plain data, generated ahead of time by
+# tests/generate.rs from the CSS vendored under upstream/.
+[dependencies]
+
+[dev-dependencies]
+# tests/parity.rs checks every color against the hand-vendored tokens.
+sd-native-theme = { path = "../theme" }
+
+# The workspace table plus `string_slice`, which panics on a multibyte
+# boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro     = "deny"
+print_stderr  = "deny"
+print_stdout  = "deny"
+string_slice  = "deny"
+todo          = "deny"
+unimplemented = "deny"
