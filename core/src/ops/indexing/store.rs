@@ -2932,10 +2932,15 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 		assert!(adapter.find_by_path(&path).await.expect("lookup").is_some());
 	}
 
-	/// After a daemon restart the arena holds no known uuids (Ledger::load
-	/// reads from records table, which the sweep deleted). The rewalk mints
-	/// fresh uuids; the rebind that fires at FinishSweep/finish_walk must
-	/// reunite the tag assertion and overlay with those new records.
+	/// After a daemon restart with no arena snapshot the arena holds no known
+	/// uuids (and Ledger::load reads the records table, which the sweep
+	/// deleted). The rewalk mints fresh uuids; the rebind that fires at
+	/// FinishSweep/finish_walk must reunite the tag assertion and overlay
+	/// with those new records.
+	///
+	/// The rewalk goes through `ArenaWriter::apply`, so `known` comes from the
+	/// writer's own `get_entry_uuid` lookup on a fresh, empty arena, as in
+	/// production, rather than from `identify_one(.., None)`.
 	///
 	/// The restart path: `SourceStore::open` calls `Ledger::load(db.pool())`
 	/// which reads `facet_file JOIN record`. After a sweep cleared every record
@@ -3044,16 +3049,33 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 			.await
 			.expect("reopen");
 
-		// A full walk: begin_walk, begin_sweep, then observe files, then
-		// finish_sweep. The identify_one call after begin_sweep marks the
-		// record as "seen" so the sweep does not delete it. Ledger::load read
-		// no records (they were all deleted), so known=None resolves Fresh.
+		// A full walk: begin_walk, begin_sweep, then observe files through the
+		// writer, then finish_sweep. The observation after begin_sweep marks
+		// the record as "seen" so the sweep does not delete it. The arena is
+		// fresh and empty (a restart with no snapshot), so the writer's
+		// `get_entry_uuid` lookup yields no known uuid and the ledger mints.
+		let index = Arc::new(RwLock::new(Arena::new().expect("arena")));
+		assert!(
+			index.read().await.get_entry_uuid(&meta_a.path).is_none(),
+			"fresh arena knows nothing of a.txt"
+		);
+		let writer = ArenaWriter::new(
+			index.clone(),
+			Arc::new(EventBus::new(1024)),
+			Some(store2.clone()),
+		);
 		store2.begin_walk().await.expect("begin_walk");
 		store2.begin_sweep().await;
-		let new_a = store2
-			.identify_one(&meta_a, None)
+		writer
+			.apply(crate::ops::indexing::writer::Seen::Entries(vec![
+				meta_a.clone()
+			]))
+			.await;
+		let new_a = index
+			.read()
 			.await
-			.expect("identified after restart");
+			.get_entry_uuid(&meta_a.path)
+			.expect("writer assigned a uuid after restart");
 		assert_ne!(new_a, old_a, "restart path mints a new uuid");
 		store2.finish_sweep(&[]).await;
 		store2.flush().await.expect("flush after rewalk");
@@ -3196,9 +3218,11 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 	/// different file. The guard: skip the path fallback when a non-null
 	/// `content_uuid` was stored with the assertion.
 	///
-	/// This test uses the real restart path so the rewalk mints a genuinely
-	/// fresh uuid (the arena starts empty after `SourceStore::open`),
-	/// confirming the guard fires even when the same path reappears.
+	/// This test uses the restart path so the rewalk mints a genuinely fresh
+	/// uuid, confirming the guard fires even when the same path reappears. It
+	/// covers a restart with no arena snapshot. A snapshot-restored arena
+	/// (`attempt_restore`) keeps the old uuids, so tags re-attach without a
+	/// rebind and that case is out of scope here.
 	#[tokio::test]
 	async fn rebind_does_not_attach_tag_to_different_file_at_same_path() {
 		use sd_store::{normalize_tag_path, slug_for_path, Stamp, TagAssertion, TagDefinition};
