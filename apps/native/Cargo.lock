@@ -5864,9 +5864,12 @@ dependencies = [
 name = "sd-native-model"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "gpui",
  "sd-native-services",
  "sd-native-theme",
+ "serde_json",
  "tokio",
  "uuid",
 ]

@@ -21,13 +21,17 @@ pub enum RowChange {
 }
 
 pub trait RowSource: 'static {
-	/// How many rows the source holds now.
+	/// How many rows the source has, loaded or not.
 	fn len(&self) -> usize;
 	fn is_empty(&self) -> bool {
 		self.len() == 0
 	}
-	/// The row at `index`, if the source has it.
+	/// The row at `index`, if the source has it loaded.
 	fn row(&self, index: usize) -> Option<&Row>;
+	/// The rows a view shows now, so a paged source loads them. Views call
+	/// it every frame with their visible range; a source that holds every
+	/// row ignores it.
+	fn request(&self, _range: Range<usize>) {}
 	/// Where the row with `id` is now.
 	fn locate(&self, id: RowId) -> Option<usize>;
 	/// Call `callback` on every change until the subscription drops. A
