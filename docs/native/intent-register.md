@@ -17,9 +17,9 @@ Intent sources, in the order used: design docs and Jamie's decisions (`notes/int
 
 | Section | DEFECT | INTENDED | DEAD-CODE | ASK | Total |
 |---|---|---|---|---|---|
-| G-* gaps (A) | 172 | 161 | 90 | 0 | 423 |
-| Dead Tailwind classes (B) | 62 | 0 | 29 | 0 | 91 |
-| Registered keybinds (C) | 14 | 14 | 1 | 0 | 29 |
+| G-* gaps (E) | 172 | 161 | 90 | 0 | 423 |
+| Dead Tailwind classes (A) | 62 | 0 | 29 | 0 | 91 |
+| Registered keybinds (B) | 14 | 14 | 1 | 0 | 29 |
 | **All** | 248 | 175 | 120 | 0 | 543 |
 
 Hand-check (12-22): every DEFECT row whose intent was inferred (from a name, token, sibling or "the name says") was checked against the React source: 62 dead-class rows and 52 G-* rows (114 in all), plus a random sample of 20 other DEFECT and 10 INTENDED rows. Rows changed by that check say "Hand-checked 12-22" in their intent. Verdict changes: `bg-orange-500`, `bg-pink-500`, `bg-purple-500` → DEAD-CODE; G-QP-7, G-SHL-2 → INTENDED; G-DATA-7 → DEAD-CODE.
@@ -370,7 +370,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-FOP-3 | Shortcut labels `⌘1/⌘2/⌘3` show on Windows/Linux though the handler accepts Ctrl. Gap. | **DEFECT** | Show Cmd on macOS, Ctrl elsewhere; handler already accepts both. |
 | G-FOP-4 | Cmd/Ctrl+1..3 in the dialog also trigger the global tab-select keybinds; S/K/O also feed the explorer typeahead behind the dialog; | **DEFECT** | Modal suppression: a dialog owns its keys; gap entry says do not replicate. |
 | G-FOP-5 | Keyboard copy/cut does not filter virtual items; the menu does. Minor gap. | **DEFECT** | Keyboard copy/cut must skip virtual items, as the menu does. |
-| G-FOP-6 | Blur cancels the rename; the code comment calls this Finder behavior, but Finder commits on click-away. Product decision; React behavior is cancel. | **DEFECT** | Blur commits the rename (Finder). Same decision as ITEM-9. Director 12-22, provisional (Jamie's answer overrides). |
+| G-FOP-6 | Blur cancels the rename; the code comment calls this Finder behavior, but Finder commits on click-away. Product decision; React behavior is cancel. | **DEFECT** | Blur commits the rename (Finder). Same decision as ITEM-9. `routes/explorer/File/Title.tsx:24-29` already commits on blur, unlike `InlineNameEdit.tsx`. Director 12-22, provisional (Jamie's answer overrides). |
 | G-FOP-7 | No click-to-rename on a selected name and no F2 on Windows/Linux. Gap. | **INTENDED** | Missing feature or deliberate product behaviour (confirm dialogs); gap entry says keep. Not built in parity. |
 | G-FOP-8 | No inline rename in column, media or size views; Enter there leaves a hidden rename state (static). Gap. | **DEFECT** | Enter must not leave a hidden rename state in column, media, size views. |
 | G-FOP-9 | The extension is not editable inline; changing it needs batch rename. Gap (Finder allows it with a confirmation). | **INTENDED** | Missing feature or deliberate product behaviour (confirm dialogs); gap entry says keep. Not built in parity. |
@@ -403,9 +403,9 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-HOME-1 | The device card fill `bg-app-darkBox` is a dead class. The intended token is `--color-app-dark-box`. The rendered card body has no fill and shows the page background. | **DEFECT** | Device card fill is the intended token app-dark-box (DevicePanel.tsx:367). |
 | G-HOME-2 | No error state for `libraries.info`; a failure shows "Loading library statistics..." forever. | **DEFECT** | Add an error state for libraries.info instead of loading forever. |
 | G-HOME-3 | Icon choices do not match labels: Total Storage uses Devices.webp, Connected Devices uses Mobile.webp, and both Library Size and Sources use Database.webp. | **INTENDED** | Copied (icon choices, counts, library-device count, HDD icon). |
-| G-HOME-4 | StatCard `progress` (usage percent) and `color` gradients are computed and passed but never drawn. | **DEFECT** | Stat gradients and progress are computed and passed to be drawn (HeroStats.tsx:52-53,280-289); draw them. |
+| G-HOME-4 | StatCard `progress` (usage percent) and `color` gradients are computed and passed but never drawn. | **DEFECT** | Stat gradients and progress are computed and passed to be drawn (HeroStats.tsx:280-296, where StatCard drops `progress` and `color` as `_progress`/`_color`); draw them. |
 | G-HOME-5 | Hard-coded "Apple A16 Bionic" for any Apple phone without a CPU model. | **DEFECT** | No hard-coded hardware for unknown Apple phones. |
-| G-HOME-6 | Remote jobs are fetched once and are not reactive (code TODO). Remote progress shows `progress \\|\\| 0`. | **DEFECT** | Remote jobs should react (code TODO at DevicePanel.tsx:101-106). |
+| G-HOME-6 | Remote jobs are fetched once and are not reactive (code TODO). Remote progress shows `progress` or 0. | **DEFECT** | Remote jobs should react (code TODO at DevicePanel.tsx:101-106). |
 | G-HOME-7 | "Connected Devices" counts library devices, not online ones ("registered in library"). | **INTENDED** | Copied (icon choices, counts, library-device count, HDD icon). |
 | G-HOME-8 | OverviewTopBar ignores `libraryName`, so "Loading..." is never seen. | **INTENDED** | Copied (icon choices, counts, library-device count, HDD icon). |
 | G-HOME-9 | SourceRow uses the HDD icon for every source and shows `toLocaleTimeString` without a date. | **INTENDED** | Copied (icon choices, counts, library-device count, HDD icon). |
@@ -484,7 +484,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-ITEM-6 | Display names lose the original extension case: `IMG_0001.JPG` shows as `IMG_0001.jpg` . Daemon behavior; GPUI shows what it receives. | **INTENDED** | Daemon behaviour, shown as received. |
 | G-ITEM-7 | No sync or cloud status badges exist; do not invent them. | **INTENDED** | Do not invent badges. |
 | G-ITEM-8 | The field has no visible border or background, so it is hard to tell rename mode apart from a label. Finder draws a bordered field. Inconsistent styling; list it. | **DEFECT** | Draw a bordered rename field (Finder), with the text-input border and fill tokens. Director 12-22, provisional (Jamie's answer overrides). |
-| G-ITEM-9 | Blur cancels. Finder commits on blur. The comment claims Finder parity but the behavior is the opposite. Needs a decision. | **DEFECT** | Blur commits the rename (Finder). Same decision as FOP-6. Director 12-22, provisional (Jamie's answer overrides). |
+| G-ITEM-9 | Blur cancels. Finder commits on blur. The comment claims Finder parity but the behavior is the opposite. Needs a decision. | **DEFECT** | Blur commits the rename (Finder). Same decision as FOP-6. `routes/explorer/File/Title.tsx:24-29` already commits on blur, unlike `InlineNameEdit.tsx`. Director 12-22, provisional (Jamie's answer overrides). |
 | G-ITEM-10 | Users cannot change the extension. | **INTENDED** | Missing feature; not built in parity. |
 | G-ITEM-11 | Red and amber tones have no CSS, so conflict, replace, and delete badges render as plain text with no fill, and the delete strikethrough has the default color. Bug; | **DEFECT** | Plan badges use status-error and status-warning (PlanMark.tsx:36-38). |
 | G-ITEM-12 | Column and media views show no plan marks. | **INTENDED** | Missing feature; not built in parity. |
@@ -687,7 +687,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-SET-24 | The restart note is page-local state and disappears on navigation even though the restart is still pending. Known gap. | **INTENDED** | Copied; missing or no-op setting kept as React ships. |
 | G-SET-25 | With no library selected, `ai.providers.list` is disabled , so the page shows the skeleton forever instead of an empty state. Bug; | **DEFECT** | Empty state when no library is selected. |
 | G-SET-26 | Model sizes use `formatBytes` imported from the Overview route's DevicePanel , a cross-route dependency. Implementation detail only. | **DEAD-CODE** | Web or implementation detail. |
-| G-SET-27 | Telemetry toggle is on by default and does nothing. Product direction says the interface "remains useful without a hosted service, account, or telemetry" . | **DEFECT** | Hide the Telemetry toggle. Spacedrive collects nothing; no telemetry. Director 12-22, provisional (Jamie's answer overrides). |
+| G-SET-27 | Telemetry toggle is on by default and does nothing. Product direction says the interface "remains useful without a hosted service, account, or telemetry" . | **DEFECT** | Hide the Telemetry toggle. Spacedrive collects nothing; no telemetry. Director 12-22, provisional (Jamie's answer overrides). Core still defaults `telemetry_enabled: true` (`core/src/config/app_config.rs:420`); hiding the toggle needs a matching default change as a follow-up. |
 | G-SET-28 | "No bindings yet." is a hardcoded line at the end of every client card regardless of state . Placeholder; | **DEAD-CODE** | Hard-coded placeholder line on every card. |
 | G-SET-29 | Failure text uses `text-red-500`, which has no color under the tokens package (stock colors are cleared), so errors render in the inherited text color, not red . Bug; | **DEFECT** | Failure text is red (status-error). |
 | G-SET-30 | Per-folder Revoke has no confirmation, unlike Revoke client. Keep as-is. | **INTENDED** | Copied; missing or no-op setting kept as React ships. |
