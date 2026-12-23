@@ -7,10 +7,7 @@ mod helpers;
 
 use helpers::{MockTransport, TestDataDir};
 use sd_core::{
-	infra::{
-		db::entities,
-		sync::{EventCategory, EventSeverity, NetworkTransport, SyncEventQuery, SyncEventType},
-	},
+	infra::sync::{EventCategory, EventSeverity, NetworkTransport, SyncEventQuery, SyncEventType},
 	library::Library,
 	service::{sync::state::DeviceSyncState, Service},
 	Core,
@@ -23,6 +20,7 @@ use uuid::Uuid;
 /// Test harness for event log testing
 struct EventLogTestHarness {
 	_test_data_alice: TestDataDir,
+	#[allow(dead_code)] // held so the Core outlives the test; never read directly
 	core_alice: Core,
 	library_alice: Arc<Library>,
 	device_alice_id: Uuid,

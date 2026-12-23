@@ -721,6 +721,7 @@ impl TestHarness {
 	}
 
 	/// Verify children count using list_directory (catches the orphan bug)
+	#[allow(dead_code)] // kept for orphan-bug checks; currently unused
 	async fn verify_children_count(
 		&self,
 		expected: usize,
