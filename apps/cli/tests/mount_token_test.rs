@@ -6,7 +6,9 @@
 use std::{path::Path, process::Stdio, time::Duration};
 
 use tempfile::TempDir;
-use tokio::{io::AsyncWriteExt, process::Command};
+#[cfg(target_os = "linux")]
+use tokio::io::AsyncWriteExt;
+use tokio::process::Command;
 
 const URL: &str = "http://127.0.0.1:9/";
 const TOKEN: &str = "sdg_mount_token_test_secret";

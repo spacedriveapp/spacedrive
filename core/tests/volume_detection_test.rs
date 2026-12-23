@@ -295,7 +295,7 @@ async fn test_copy_strategy_selection() {
 			let dest_sdpath = SdPath::new(device_slug, dest_path.clone());
 
 			// Test strategy selection
-			let strategy = CopyStrategyRouter::select_strategy(
+			let _strategy = CopyStrategyRouter::select_strategy(
 				&source_sdpath,
 				&dest_sdpath,
 				false, // is_move = false
