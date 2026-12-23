@@ -16,9 +16,17 @@ Coverage: all 32 used exports (257 scenes) first, then the other exports (117 ex
     node render.mjs            # rewrites ../png and ../manifest.json
     node render.mjs --verify   # re-renders to a temp dir, compares sha256 to the manifest
 
-Needs a chrome-headless-shell (Playwright cache, or set `CHROME_PATH`). Filter with `SCENES=<regex>`.
+Both modes rebuild `dist/` with Vite first (about 5 s), so a stale build is never rendered or verified.
+
+`SCENES=<regex>` limits either mode to the scene ids it matches:
+
+- `SCENES=... node render.mjs` deletes and re-renders only the matching scenes' own PNGs (never a scene directory recursively, since scene dirs nest), and merges their entries into the existing `manifest.json` in place. Entries and PNGs outside the filter stay untouched, so re-rendering an unchanged scene leaves `git status` clean. If any capture fails, the manifest is left as it was.
+- `SCENES=... node render.mjs --verify` compares only the matching baseline entries and exits 0 when all of them are identical. Use it to shard a full verify, for example `SCENES='^button/'` and `SCENES='^(?!button/)'`.
+
+Browser: `CHROME_PATH` if set; otherwise the Playwright-cache `chromium_headless_shell-*` build (`PLAYWRIGHT_BROWSERS_PATH`, or the platform default cache) whose version matches the manifest's `render.browser`; otherwise Playwright's default. After launch the version is checked against `render.browser`, and a mismatch stops the run. Only a full, unfiltered, non-verify run may rebaseline to another browser, with `ALLOW_BROWSER_MISMATCH=1`.
+
 Run with one worker (default). Parallel workers (`WORKERS=4`) gave a few 1-5/255 hover-pixel differences between runs.
-A full single-worker run exceeds an hour; shard with `SCENES` to verify.
+A full single-worker run takes about an hour (about 3 s per image), so shard with `SCENES` to verify.
 
 ### Determinism baseline
 
