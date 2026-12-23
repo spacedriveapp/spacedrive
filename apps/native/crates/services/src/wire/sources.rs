@@ -18,9 +18,15 @@ impl Op for ListSourcesInput {
 }
 
 /// Mirrors `sd_core::ops::sources::list::SourceInfo`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SourceInfo {
 	pub id: Uuid,
 	pub name: String,
+	pub data_type: String,
+	pub adapter_id: Option<String>,
+	pub item_count: i64,
+	pub status: String,
 	pub root: Option<String>,
+	pub volume_uuid: Option<Uuid>,
+	pub attached: bool,
 }

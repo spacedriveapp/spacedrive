@@ -9,8 +9,14 @@ use super::Op;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Tag {
 	pub id: Uuid,
+	/// The full ancestor chain, `Work/Clients/Acme`.
+	#[serde(default)]
+	pub path: String,
+	/// The leaf segment, for display.
 	pub name: String,
 	pub color: Option<String>,
+	#[serde(default)]
+	pub icon: Option<String>,
 }
 
 /// Mirrors `sd_core::ops::tags::SearchTagsInput`.
@@ -25,7 +31,7 @@ impl Op for SearchTagsInput {
 }
 
 /// Mirrors `sd_core::ops::tags::SearchTagsOutput`.
-#[derive(Debug, Clone, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SearchTagsOutput {
 	pub tags: Vec<Tag>,
 }
@@ -58,4 +64,42 @@ pub struct UnapplyTagsInput {
 
 impl Op for UnapplyTagsInput {
 	const METHOD: &'static str = "action:tags.unapply.input";
+}
+
+/// Mirrors `sd_core::ops::tags::ApplyTagsOutput`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ApplyTagsOutput {
+	pub targets_tagged: u32,
+	pub targets_pending: u32,
+	pub warnings: Vec<String>,
+}
+
+/// Mirrors `sd_core::ops::tags::UnapplyTagsOutput`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UnapplyTagsOutput {
+	pub targets_untagged: u32,
+	pub targets_pending: u32,
+	pub warnings: Vec<String>,
+}
+
+/// Mirrors `sd_core::ops::tags::CreateTagInput`. Answers
+/// [`CreateTagOutput`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTagInput {
+	/// The full path, `Work/Clients/Acme`; one segment is a root tag.
+	pub path: String,
+	pub color: Option<String>,
+	pub icon: Option<String>,
+}
+
+impl Op for CreateTagInput {
+	const METHOD: &'static str = "action:tags.create.input";
+}
+
+/// Mirrors `sd_core::ops::tags::CreateTagOutput`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateTagOutput {
+	pub tag: Tag,
+	/// False when a tag at that path already existed.
+	pub created: bool,
 }

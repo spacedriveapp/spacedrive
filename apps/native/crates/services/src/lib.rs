@@ -14,6 +14,9 @@ pub mod memory;
 pub mod rpc;
 pub mod wire;
 
-pub use client::{Client, LiveClient};
+pub use client::{
+	Client, Clients, ExplorerClient, FileOpsClient, LiveClient, SearchClient, SidebarClient,
+	TagsClient, ThumbsClient,
+};
 pub use connection::{Connection, ConnectionState};
 pub use launcher::{Failure, Target};
