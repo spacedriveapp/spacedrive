@@ -76,11 +76,57 @@ class PeakRss(threading.Thread):
             time.sleep(0.02)
 
 
-def listing_req(lib, path, limit, sort="name"):
+def listing_req(lib, path, limit, sort="name", offset=None, after=None):
+    payload = {"path": {"Physical": {"device_slug": "local", "path": path}},
+               "limit": limit, "include_hidden": False, "sort_by": sort,
+               "folders_first": False}
+    # COR-2 paging fields, sent only when used so the request stays the
+    # COR-1 shape against a daemon that predates them.
+    if offset is not None:
+        payload["offset"] = offset
+    if after is not None:
+        payload["after"] = after
     return {"Query": {"method": "query:files.directory_listing", "library_id": lib,
-            "payload": {"path": {"Physical": {"device_slug": "local", "path": path}},
-                        "limit": limit, "include_hidden": False, "sort_by": sort,
-                        "folders_first": False}}}
+            "payload": payload}}
+
+
+def paged(rpc, lib, path, n, page=200, pages=50, sort="name"):
+    """COR-2: first page, then pages 2..n by cursor and by offset (spread
+    through the directory). None against a daemon without paging."""
+    first = rpc.call(listing_req(lib, path, page, sort))
+    out = listing_files(first[0])
+    if not out or "next" not in out or out.get("next") is None:
+        return None
+    res = {"page_size": page, "sort": sort}
+    firsts = [rpc.call(listing_req(lib, path, page, sort))[2] for _ in range(30)]
+    res["first_page_p50_ms"] = statistics.median(firsts) * 1000
+    res["first_page_p95_ms"] = p95(firsts) * 1000
+    walls, after, rows, ids = [], out["next"], len(out["files"]), set(f["id"] for f in out["files"])
+    for _ in range(pages):
+        resp, nbytes, wall, parse, fb = rpc.call(listing_req(lib, path, page, sort, after=after))
+        o = listing_files(resp)
+        walls.append(wall)
+        rows += len(o["files"])
+        ids.update(f["id"] for f in o["files"])
+        if o["total_count"] != out["total_count"]:
+            raise RuntimeError("total_count moved between pages")
+        after = o.get("next")
+        if not after:
+            break
+    res["cursor_pages"] = len(walls)
+    res["cursor_page_p50_ms"] = statistics.median(walls) * 1000
+    res["cursor_page_p95_ms"] = p95(walls) * 1000
+    res["cursor_page_max_ms"] = max(walls) * 1000
+    res["cursor_rows_unique"] = rows == len(ids)
+    step = max(page, (n // pages) // page * page)
+    offs = []
+    for k in range(1, pages + 1):
+        off = min(k * step, max(0, n - page))
+        offs.append(rpc.call(listing_req(lib, path, page, sort, offset=off))[2])
+    res["offset_page_p50_ms"] = statistics.median(offs) * 1000
+    res["offset_page_p95_ms"] = p95(offs) * 1000
+    res["offset_page_max_ms"] = max(offs) * 1000
+    return res
 
 
 def listing_files(resp):
@@ -171,6 +217,8 @@ def run(args):
                 ts = [rpc.call(listing_req(lib, path, lim))[2] for _ in range(30)]
                 res[f"warm_limit{lim}_p50_ms"] = statistics.median(ts) * 1000
                 res[f"warm_limit{lim}_p95_ms"] = p95(ts) * 1000
+            # COR-2 paging (skipped against a daemon without it)
+            res["paged"] = paged(rpc, lib, path, n)
             # Full listing (limit null), what EXP-6a will do
             fulls = []
             for _ in range(3):
