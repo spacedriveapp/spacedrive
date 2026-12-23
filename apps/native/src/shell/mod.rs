@@ -13,7 +13,6 @@
 pub mod layout;
 mod sidebar;
 mod status;
-mod toolbar;
 
 #[cfg(feature = "preview")]
 pub mod scenes;
@@ -25,10 +24,12 @@ use gpui::{
 
 use sd_native_explorer::ExplorerPane;
 use sd_native_inspector::InspectorPanel;
+use sd_native_model::{ExplorerMode, ExplorerSession};
 use sd_native_quickpreview::QuickPreviewLayer;
 use sd_native_sidebar::Sidebar;
 use sd_native_topbar::TopBar;
 
+use sd_native_services::wire::SdPath;
 use sd_native_services::ConnectionState;
 use sd_native_theme::ActiveTheme as _;
 
@@ -44,6 +45,15 @@ pub fn register(cx: &mut App) {
 	sd_native_explorer::register(cx);
 	sd_native_inspector::register(cx);
 	sd_native_quickpreview::register(cx);
+}
+
+/// The folder a window opens on until the sidebar and the listing (W1-2)
+/// choose it: the user's home folder on this device.
+fn start_path() -> SdPath {
+	SdPath::Physical {
+		device_slug: "local".into(),
+		path: std::env::var_os("HOME").map_or_else(|| "/".into(), Into::into),
+	}
 }
 
 /// The surfaces the shell mounts, one view each.
@@ -64,9 +74,12 @@ pub struct Shell {
 impl Shell {
 	pub fn new(connection: Entity<ConnectionState>, cx: &mut Context<Self>) -> Self {
 		cx.observe(&connection, |_, _, cx| cx.notify()).detach();
+		// The place the pane starts on, until the sidebar and the listing (W1-2)
+		// choose it: the user's home folder on this device.
+		let session = cx.new(|_| ExplorerSession::new(ExplorerMode::Browse(start_path())));
 		let mounts = Mounts {
 			sidebar: Sidebar::build(cx),
-			top_bar: TopBar::build(cx),
+			top_bar: TopBar::build(session, cx),
 			explorer: ExplorerPane::build(cx),
 			inspector: InspectorPanel::build(cx),
 			quick_preview: QuickPreviewLayer::build(cx),
@@ -145,7 +158,6 @@ fn workspace(state: &ConnectionState, mounts: &Mounts, cx: &App) -> impl IntoEle
 		.border_color(theme.app_line)
 		.bg(theme.app)
 		.text_color(theme.ink)
-		.child(toolbar::render(state, cx))
 		.child(mounts.top_bar.clone())
 		.child(
 			// `relative flex min-w-0 flex-1 flex-col overflow-hidden pt-12`

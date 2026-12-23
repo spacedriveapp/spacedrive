@@ -7,6 +7,10 @@ description = "The native client's top bar and path bar."
 
 # A feature crate: it may depend on model, ui, theme and services, never on
 # another feature crate. crates/model/tests/dependency_direction.rs checks it.
+[features]
+# Scene registration for sd-native-preview. Dev only.
+preview = ["sd-native-ui/preview"]
+
 [dependencies]
 gpui               = { workspace = true }
 sd-native-model    = { path = "../model" }
