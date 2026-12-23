@@ -323,6 +323,125 @@ def run(args):
             print(f"kept {root}", file=sys.stderr)
 
 
+def start_daemon(args, root):
+    """Start an isolated daemon, create a library. Returns (daemon, rpc, lib)."""
+    data = os.path.join(root, "data")
+    inst_dir = os.path.join(data, "instances", INSTANCE)
+    log = open(os.path.join(root, "daemon.out"), "w")
+    daemon = subprocess.Popen([args.daemon, "--data-dir", data, "--instance", INSTANCE,
+                               "--no-default-sources"], stdout=log, stderr=log)
+    rpc = Rpc(port_for(INSTANCE), os.path.join(inst_dir, "rpc.secret"))
+    for _ in range(300):
+        try:
+            rpc.call("Ping", timeout=5)
+            break
+        except Exception:
+            time.sleep(0.2)
+    else:
+        raise RuntimeError("daemon did not come up")
+    r = rpc.call({"Action": {"method": "action:libraries.create.input", "library_id": None,
+                             "payload": {"name": "cor1", "path": None}}})[0]
+    return daemon, rpc, r["JsonOk"]["library_id"]
+
+
+def stats(xs):
+    return {"n": len(xs), "p50_ms": statistics.median(xs) * 1000,
+            "p95_ms": p95(xs) * 1000, "max_ms": max(xs) * 1000}
+
+
+def rebuild(args):
+    """COR-2 gate: the first page after the folder changes, when the cached
+    order must be rebuilt. Warm the order, change the folder on disk so the
+    watcher invalidates it, then time the first page that reflects the change
+    (its total_count moved). A second client lists a small folder on the same
+    volume throughout the rebuild."""
+    root = tempfile.mkdtemp(prefix="cor2-")
+    report = {"sizes": {}}
+    daemon = None
+    try:
+        sizes = [int(x) for x in args.sizes.split(",")]
+        for n in sizes:
+            gen_dir(os.path.join(root, f"dir{n}"), n)
+        other = os.path.join(root, "small")
+        os.makedirs(other)
+        for i in range(512):
+            open(os.path.join(other, f"s_{i:04d}.txt"), "wb").close()
+        daemon, rpc, lib = start_daemon(args, root)
+        def track(folder, name):
+            # a tracked source is watched, so a change on disk reaches the arena
+            tk = rpc.call({"Action": {"method": "action:sources.track.input", "library_id": lib,
+                                      "payload": {"path": folder, "name": name}}})[0]
+            return tk["JsonOk"]["root"]  # the volume's own spelling of the path
+        other = track(other, "small")
+        first_names(rpc, lib, other, 50)
+        for n in sizes:
+            path = track(os.path.join(root, f"dir{n}"), f"dir{n}")
+            first_names(rpc, lib, path, 50)
+            while listing_files(rpc.call(listing_req(lib, path, 1))[0])["total_count"] < n:
+                time.sleep(0.25)
+            time.sleep(args.settle)  # let the tracking job finish so the watcher is not queued behind it
+            res = {}
+            for limit in (200, 50):
+                rebuilds, stale, secondary, ops = [], [], [], []
+                count, made = listing_files(rpc.call(listing_req(lib, path, 1))[0])["total_count"], []
+                for k in range(args.iters):
+                    # warm the order, and confirm it is warm
+                    rpc.call(listing_req(lib, path, limit))
+                    warm = rpc.call(listing_req(lib, path, limit))[2]
+                    # change the folder: two creates for each delete
+                    if k % 3 == 2 and made:
+                        os.remove(made.pop()); count -= 1; ops.append("delete")
+                    else:
+                        f = os.path.join(path, f"zz_new_{limit}_{k}.txt")
+                        open(f, "wb").close(); made.append(f); count += 1; ops.append("create")
+                    # second client, throughout the rebuild
+                    stop, lat = threading.Event(), []
+
+                    def second():
+                        while not stop.is_set():
+                            lat.append(rpc.call(listing_req(lib, other, 50))[2])
+                    th = threading.Thread(target=second); th.start()
+                    misses = 0
+                    t0 = time.perf_counter()
+                    while True:
+                        resp, nbytes, wall, parse, fb = rpc.call(listing_req(lib, path, limit))
+                        if listing_files(resp)["total_count"] == count:
+                            break
+                        misses += 1  # served from the order the change should have invalidated
+                        if time.perf_counter() - t0 > 120:
+                            raise RuntimeError(f"the folder change never reached the listing: op={ops[-1]} k={k} limit={limit} expected={count} saw={listing_files(resp)['total_count']}")
+                        time.sleep(0.01)
+                    stop.set(); th.join()
+                    rebuilds.append(wall)
+                    stale.append(misses)
+                    secondary.extend(lat)
+                    # the order is now rebuilt: the next page is warm again
+                    after = rpc.call(listing_req(lib, path, limit))[2]
+                    time.sleep(0.3)
+                res[f"limit{limit}"] = {
+                    "first_page_after_change": stats(rebuilds),
+                    "stale_polls_before_invalidation": stale,
+                    "ops": ops,
+                    "second_client_small_during_rebuild": stats(secondary) if secondary else None,
+                }
+            base = [rpc.call(listing_req(lib, other, 50))[2] for _ in range(20)]
+            res["second_client_small_alone"] = stats(base)
+            report["sizes"][n] = res
+        print(json.dumps(report, indent=2))
+    finally:
+        if daemon:
+            daemon.terminate()
+            try:
+                daemon.wait(20)
+            except Exception:
+                daemon.kill()
+        try:
+            print(open(os.path.join(root, "daemon.out")).read()[-3000:], file=sys.stderr)
+        except OSError:
+            pass
+        shutil.rmtree(root, ignore_errors=True)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -330,5 +449,10 @@ if __name__ == "__main__":
     r.add_argument("--daemon", required=True)
     r.add_argument("--sizes", default="100000,1000000")
     r.add_argument("--keep", action="store_true")
+    rb = sub.add_parser("rebuild", help="first page after a folder change")
+    rb.add_argument("--daemon", required=True)
+    rb.add_argument("--sizes", default="100000,1000000")
+    rb.add_argument("--iters", type=int, default=20)
+    rb.add_argument("--settle", type=float, default=30)
     a = ap.parse_args()
-    run(a)
+    rebuild(a) if a.cmd == "rebuild" else run(a)
