@@ -5,7 +5,10 @@
 // scenes' PNGs and manifest entries; everything else in ../png and ../manifest.json is left as is.
 // Non-verify runs render into a temp dir and touch ../png and ../manifest.json only if every capture succeeded.
 // HRN1_TEST_FAIL_SCENE=<scene id> is a test-only hook: the first capture of that scene throws and the queue stops,
-// to prove a failed run leaves ../png and ../manifest.json untouched. Never set it for a real render.
+// to prove a failed run leaves ../png and ../manifest.json untouched. HRN1_TEST_FAIL_SCENE=@swap (no scene id starts
+// with "@") instead makes a full run's second swap rename (temp png -> ../png) throw, to prove the old ../png is put back.
+// Never set it for a real render.
+// SIGINT/SIGTERM only clean up: remove this run's temp dir and manifest temp file, close the browser, exit 130/143.
 import { chromium } from "playwright-core";
 import http from "node:http";
 import fs from "node:fs";
@@ -22,6 +25,7 @@ const verify = process.argv.includes("--verify");
 const DPR = 2, THEMES = ["dark", "light"], WORKERS = Number(process.env.WORKERS ?? 1);
 const FILTER = process.env.SCENES ? new RegExp(process.env.SCENES) : null;
 const TEST_FAIL_SCENE = process.env.HRN1_TEST_FAIL_SCENE || null; // test-only, see header
+const TEST_FAIL_SWAP = TEST_FAIL_SCENE === "@swap"; // test-only, see header
 
 // The 32 @spacedrive/primitives exports packages/interface imports (research 11, App. B section 9).
 const USED = ["Button", "CircleButton", "Popover", "Input", "Dialog", "SelectOption", "Switch", "DropdownMenu", "Label", "Select", "Tooltip", "SelectPill", "OptionListItem", "OptionList", "ShinyButton", "Dialogs", "CircleButtonGroup", "SearchBar", "Toaster", "TooltipProvider", "PasswordInput", "ProgressBar", "RadixCheckbox", "Slider", "TabBarItem", "ToggleGroup", "toast", "dialogManager", "useDialog", "UseDialogProps", "usePopover", "TabBar"];
@@ -81,14 +85,49 @@ function* walk(dir) {
     if (e.isDirectory()) yield* walk(p); else if (e.isFile()) yield p;
   }
 }
-// Write via a sibling temp file and rename, so the manifest is never half-written.
-function writeManifest(json) {
-  const t = MANIFEST + ".tmp-" + process.pid;
-  fs.writeFileSync(t, json);
-  fs.renameSync(t, MANIFEST);
+let server, browser, tmpDir = null, manifestTmp = null, stopping = false;
+// Set only while png/ has been moved aside and the new png/ is not yet in place: { old } is where png/ went.
+let swap = null;
+
+// The manifest is written via a sibling temp file (staged before the PNG commit) and renamed after it,
+// so it is never half-written. A failed write removes the temp file.
+function stageManifest(json) {
+  manifestTmp = MANIFEST + ".tmp-" + process.pid;
+  try { fs.writeFileSync(manifestTmp, json); }
+  catch (e) { fs.rmSync(manifestTmp, { force: true }); manifestTmp = null; throw e; }
+}
+function commitManifest() { fs.renameSync(manifestTmp, MANIFEST); manifestTmp = null; }
+
+// Put the previous png/ back if a swap stopped halfway. Only ever restores the old dir; never moves anything new in.
+function rollbackSwap() {
+  if (!swap) return;
+  const { old } = swap;
+  if (!fs.existsSync(PNG) && fs.existsSync(old)) fs.renameSync(old, PNG);
+  swap = null;
+}
+// Remove only this run's temp dir and manifest temp file. If png/ could not be restored, keep the temp dir:
+// it holds the previous png/.
+function cleanup() {
+  try { rollbackSwap(); }
+  catch (e) { console.error(`could not restore png/ (${e.message}); the previous png/ is kept at ${swap.old}`); tmpDir = null; }
+  if (manifestTmp) { fs.rmSync(manifestTmp, { force: true }); manifestTmp = null; }
+  if (tmpDir) { fs.rmSync(tmpDir, { recursive: true, force: true }); tmpDir = null; }
 }
 
-let server, browser, tmpDir = null;
+// Signals: clean up and exit 130/143, never commit anything. The commit (both swap renames, or the filtered
+// per-file moves, plus the manifest rename) is synchronous, so a signal is only handled before it starts or
+// after it finished; rollbackSwap in cleanup() is a second guard that png/ is never left missing.
+for (const [sig, exitCode] of [["SIGINT", 130], ["SIGTERM", 143]]) process.once(sig, async () => {
+  stopping = true;
+  console.error(`${sig}: stopping, removing this run's temp files`);
+  const b = browser, s = server; browser = null; server = null;
+  // Close the browser first, so no in-flight capture can write into the temp dir after it is removed.
+  if (b) await Promise.race([b.close().catch(() => {}), new Promise((r) => setTimeout(r, 5000))]);
+  if (s) s.close();
+  cleanup();
+  process.exit(exitCode);
+});
+
 async function main() {
   server = http.createServer((req, res) => {
     let rel;
@@ -105,6 +144,8 @@ async function main() {
 
   browser = await chromium.launch({
     executablePath: chromePath,
+    // Our SIGINT/SIGTERM handlers close the browser and clean up; Playwright's own would exit before that.
+    handleSIGINT: false, handleSIGTERM: false,
     args: ["--font-render-hinting=none", "--disable-lcd-text", "--force-color-profile=srgb", "--disable-gpu", "--hide-scrollbars", "--disable-features=PaintHolding", "--force-device-scale-factor=" + DPR],
   });
   if (wantBrowser && browser.version() !== wantBrowser) {
@@ -123,7 +164,9 @@ async function main() {
   if (!selected.length) { console.error(`SCENES=${process.env.SCENES} matches no scene`); return 1; }
 
   // Every mode renders into a fresh temp dir. --verify compares and discards it; a render swaps it into ../png
-  // only after every capture succeeded. Non-verify temp dirs sit in OUT so the final moves are same-filesystem renames.
+  // only after every capture succeeded. Non-verify temp dirs sit in OUT (gitignored) so the final moves are
+  // same-filesystem renames.
+  if (stopping) return 1;
   tmpDir = fs.mkdtempSync(verify ? path.join(os.tmpdir(), "hrn1-") : path.join(OUT, ".hrn1-render-"));
   const outDir = path.join(tmpDir, "png");
   fs.mkdirSync(outDir);
@@ -164,11 +207,11 @@ async function main() {
     fs.writeFileSync(file, buf);
     if (state === "active") await page.mouse.up();
     const dead = state === "default" && theme === "dark" ? await page.evaluate(() => window.__deadClasses()) : undefined;
-    results.set(`${s.id}|${state}|${theme}`, { file: path.relative(outDir, file), sha256: crypto.createHash("sha256").update(buf).digest("hex"), bytes: buf.length, dead });
+    results.set(`${s.id}|${state}|${theme}`, { file: path.relative(outDir, file).split(path.sep).join("/"), sha256: crypto.createHash("sha256").update(buf).digest("hex"), bytes: buf.length, dead });
   }
   let next = 0;
   await Promise.all(Array.from({ length: WORKERS }, async () => {
-    while (next < jobs.length) {
+    while (next < jobs.length && !stopping) {
       const j = jobs[next++];
       const key = `${j.s.id}|${j.state}|${j.theme}`;
       try {
@@ -186,12 +229,14 @@ async function main() {
       } catch (e) {
         // A failed or unstable job must not leave an earlier attempt's result behind.
         results.delete(key);
+        if (stopping) break; // the signal handler closed the browser; not a capture failure
         console.error(`FAIL ${j.s.id} ${j.state} ${j.theme}: ${String(e).split("\n")[0]}`); process.exitCode = 1;
         // Test-only: the forced failure also stops the queue, so a failed full run can be proven in seconds.
         if (TEST_FAIL_SCENE && j.s.id === TEST_FAIL_SCENE) next = jobs.length;
       }
     }
   }));
+  if (stopping) return 1; // the signal handler owns the browser, the server and the exit
   const browserVersion = browser.version();
   await browser.close(); browser = null;
   server.close(); server = null;
@@ -255,6 +300,9 @@ async function main() {
   };
   const json = JSON.stringify(manifest, null, 1) + "\n";
 
+  // Commit. Everything from here to the manifest rename is synchronous, so a signal handler cannot run in between.
+  if (stopping) return 1;
+  stageManifest(json);
   if (FILTER) {
     // Clear only the matching scenes' own PNGs. Scene dirs nest (button/x/size-icon holds
     // button/x/size-icon/rounding-*), so never remove a scene dir recursively.
@@ -266,22 +314,34 @@ async function main() {
     }
     for (const f of walk(outDir)) moveFile(f, path.join(PNG, path.relative(outDir, f)));
   } else {
-    // Full run: swap the whole png/ dir. The old one moves into tmpDir and is removed with it.
-    if (fs.existsSync(PNG)) fs.renameSync(PNG, path.join(tmpDir, "png.old"));
-    fs.renameSync(outDir, PNG);
+    // Full run: swap the whole png/ dir. The old one moves into tmpDir and is removed with it once the new
+    // one is in place; if the second rename fails, the old one is renamed back before the error propagates.
+    const old = path.join(tmpDir, "png.old");
+    if (fs.existsSync(PNG)) { fs.renameSync(PNG, old); swap = { old }; }
+    try {
+      if (TEST_FAIL_SWAP) throw new Error("HRN1_TEST_FAIL_SCENE=@swap (test-only forced failure of the png/ swap rename)");
+      fs.renameSync(outDir, PNG);
+    } catch (e) {
+      try { rollbackSwap(); console.error("png/ swap failed; the previous png/ was restored"); }
+      catch (re) { console.error(`png/ swap failed and the previous png/ could not be restored (${re.message}); it is kept at ${old}`); tmpDir = null; }
+      throw e;
+    }
+    swap = null;
   }
-  writeManifest(json);
+  commitManifest();
   console.log(JSON.stringify({ ...(FILTER ? { rendered_scenes: rendered.length, rendered_images: results.size } : {}), scenes: scenes.length, images, png_mb: (pngs / 1e6).toFixed(1), used_uncovered: manifest.coverage.used_exports.uncovered, other_uncovered: manifest.coverage.other_exports.uncovered, flagged: scenes.filter((s) => s.hrn3_flag).length }));
   return 0;
 }
 
 let code = 1;
 try { code = await main(); }
-catch (e) { console.error(e); code = 1; }
+catch (e) { if (!stopping) console.error(e); code = 1; }
 finally {
   if (browser) await browser.close().catch(() => {});
   if (server) server.close();
-  // Only the temp dir this run created; other hrn1-* dirs in $TMPDIR are left alone.
-  if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
+  // Only this run's temp dir and manifest temp file; other hrn1-* dirs in $TMPDIR are left alone.
+  cleanup();
 }
+// After a signal the handler exits 130/143; this is only a fallback, and never exits 0.
+if (stopping) { await new Promise((r) => setTimeout(r, 30000)); code = 1; }
 process.exit(code);

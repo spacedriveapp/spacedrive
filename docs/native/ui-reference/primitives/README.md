@@ -18,7 +18,11 @@ Coverage: all 32 used exports (257 scenes) first, then the other exports (117 ex
 
 Both modes rebuild `dist/` with Vite first (about 5 s), so a stale build is never rendered or verified.
 
-A full render is atomic too: it renders into a temp dir under `primitives/` and swaps it in as `png/`, and writes `manifest.json`, only if every capture succeeded. Any failure leaves `png/` and `manifest.json` as they were. Temp dirs are always removed.
+A full render is atomic too: it renders into a temp dir under `primitives/` and swaps it in as `png/`, and writes `manifest.json`, only if every capture succeeded. Any failure leaves `png/` and `manifest.json` as they were. If the swap's second rename (new dir to `png/`) fails, the previous `png/` is renamed back before the error is reported. Temp dirs (`.hrn1-render-*`, and `manifest.json.tmp-*`) are always removed, and are gitignored in case a run is killed with SIGKILL.
+
+SIGINT and SIGTERM only clean up: they close the browser, remove this run's temp dir and manifest temp file, and exit 130 or 143. They never write `png/` or `manifest.json`. The commit itself (the `png/` swap or the filtered per-file moves, then the manifest rename) is synchronous, so a signal is handled either before it starts or after it has finished.
+
+The commit is a sequence of renames, not one atomic step across files: the per-file moves of a filtered run, the two renames of a full-run swap, and the manifest rename take a few milliseconds together. A crash or power loss inside that window can leave `png/` and `manifest.json` out of step; `git restore docs/native/ui-reference/primitives/png docs/native/ui-reference/primitives/manifest.json` (plus `git clean` for new files under `png/`) recovers them.
 
 `SCENES=<regex>` limits either mode to the scene ids it matches:
 
@@ -41,6 +45,6 @@ A full single-worker run takes about an hour (about 3 s per image), so shard wit
 
 The sha256 baseline in `manifest.json` is valid only for macOS arm64, chrome-headless-shell 160.0.8195.19, and single-worker rendering (`WORKERS=1`). A different platform (for example Linux CI), browser build or worker count can change pixels and needs its own baseline.
 
-`HRN1_TEST_FAIL_SCENE=<scene id>` is a test-only hook: the first capture of that scene throws and the run stops, to prove a failed run leaves `png/` and `manifest.json` untouched. Never set it for a real render.
+`HRN1_TEST_FAIL_SCENE=<scene id>` is a test-only hook: the first capture of that scene throws and the run stops, to prove a failed run leaves `png/` and `manifest.json` untouched. `HRN1_TEST_FAIL_SCENE=@swap` (no scene id starts with `@`) instead makes a full run's second swap rename throw, to prove the previous `png/` is restored. Both only ever force a failure; unset or empty, the hook does nothing. Never set it for a real render.
 
 Flagged scenes are listed in `hrn3-defect-candidates.md`.

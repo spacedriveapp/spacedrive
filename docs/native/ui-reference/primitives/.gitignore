@@ -1,2 +1,5 @@
 # The root .gitignore "Icon" rule (macOS Icon\r file) matches png/dialog/icon/ case-insensitively.
 !png/dialog/icon/
+# render.mjs temp files (render dir and staged manifest), in case a run is killed before it removes them.
+/.hrn1-render-*/
+/manifest.json.tmp-*
