@@ -1890,6 +1890,42 @@ mod tests {
 		}
 	}
 
+	/// Names that differ only in case order by lowercased name, then exact name,
+	/// in every sort where the name breaks a tie. The order is fixed, never the
+	/// arena's.
+	#[test]
+	fn names_differing_only_in_case_sort_lowercased_then_exact() {
+		let exact = ["b.txt", "a.txt", "B.txt", "A.txt"];
+		for sort in [
+			DirectorySortBy::Name,
+			DirectorySortBy::Type,
+			DirectorySortBy::Modified,
+			DirectorySortBy::Size,
+			DirectorySortBy::DateTaken,
+		] {
+			// Equal size, time and capture date, so only the name decides.
+			let mut keys: Vec<RowKey> = exact
+				.iter()
+				.map(|name| {
+					let shown = shown_name(name, true);
+					row_key(
+						sort,
+						false,
+						false,
+						&shown,
+						7,
+						Some(100),
+						None,
+						name.to_string(),
+					)
+				})
+				.collect();
+			keys.sort();
+			let order: Vec<&str> = keys.iter().map(|key| key.exact.as_str()).collect();
+			assert_eq!(order, ["A.txt", "a.txt", "B.txt", "b.txt"], "sort {sort:?}");
+		}
+	}
+
 	/// Through a plan's handle a listing is the directory after the
 	/// operation: the destination grows what the plan creates, a folder the
 	/// plan continues into is marked, and a consumed source shows what
