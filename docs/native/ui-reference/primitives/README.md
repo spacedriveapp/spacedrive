@@ -19,4 +19,9 @@ Coverage: all 32 used exports (257 scenes) first, then the other exports (117 ex
 Needs a chrome-headless-shell (Playwright cache, or set `CHROME_PATH`). Filter with `SCENES=<regex>`.
 Run with one worker (default). Parallel workers (`WORKERS=4`) gave a few 1-5/255 hover-pixel differences between runs.
 A full single-worker run exceeds an hour; shard with `SCENES` to verify.
-Hashes are tied to the same Chromium build and machine class (macOS arm64).
+
+### Determinism baseline
+
+The sha256 baseline in `manifest.json` is valid only for macOS arm64, chrome-headless-shell 160.0.8195.19, and single-worker rendering (`WORKERS=1`). A different platform (for example Linux CI), browser build or worker count can change pixels and needs its own baseline.
+
+Flagged scenes are listed in `hrn3-defect-candidates.md`.

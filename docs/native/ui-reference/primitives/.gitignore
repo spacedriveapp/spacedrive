@@ -1,0 +1,2 @@
+# The root .gitignore "Icon" rule (macOS Icon\r file) matches png/dialog/icon/ case-insensitively.
+!png/dialog/icon/
