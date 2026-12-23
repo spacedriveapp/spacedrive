@@ -683,6 +683,7 @@ impl JobManager {
 			.device_id()
 			.unwrap_or_else(|_| uuid::Uuid::nil());
 
+		let status_rx_for_progress = status_tx.subscribe();
 		tokio::spawn(async move {
 			let mut progress_rx: mpsc::UnboundedReceiver<Progress> = progress_rx;
 			let mut last_db_update = std::time::Instant::now();
@@ -698,15 +699,15 @@ impl JobManager {
 				// Ignore errors if no one is listening
 				let _ = broadcast_tx_clone.send(progress.clone());
 
-				// Database persistence (only for non-ephemeral jobs)
-				if should_persist {
-					if last_db_update.elapsed() >= DB_UPDATE_INTERVAL {
-						if let Err(e) = job_db_clone.update_progress(job_id_clone, &progress).await
-						{
-							debug!("Failed to persist job progress to database: {}", e);
-						}
-						last_db_update = std::time::Instant::now();
+				// Database persistence (only for non-ephemeral, non-terminal jobs)
+				if should_persist
+					&& !status_rx_for_progress.borrow().is_terminal()
+					&& last_db_update.elapsed() >= DB_UPDATE_INTERVAL
+				{
+					if let Err(e) = job_db_clone.update_progress(job_id_clone, &progress).await {
+						debug!("Failed to persist job progress to database: {}", e);
 					}
+					last_db_update = std::time::Instant::now();
 				}
 
 				// Event emission (for both persistent and volume indexing jobs)
@@ -751,8 +752,9 @@ impl JobManager {
 				});
 			}
 
-			// Final progress update when channel closes
-			if should_persist {
+			// Skip closing progress write once terminal state has been persisted to avoid
+			// overwriting final completion or failure metadata.
+			if should_persist && !status_rx_for_progress.borrow().is_terminal() {
 				if let Some(final_progress) = &*latest_progress_clone.lock().await {
 					if let Err(e) = job_db_clone
 						.update_progress(job_id_clone, final_progress)
@@ -1488,8 +1490,10 @@ impl JobManager {
 							job_id,
 							job_record.state.len()
 						);
-						// Create channels for the resumed job
-						let (status_tx, status_rx) = watch::channel(JobStatus::Paused);
+						// Create channels for the resumed job before spawning monitors so
+						// fast-settling tasks cannot miss terminal status updates.
+						let (status_tx, mut status_rx) = watch::channel(JobStatus::Queued);
+						let status_rx_for_progress = status_tx.subscribe();
 						let (progress_tx, progress_rx) = mpsc::unbounded_channel::<Progress>();
 						let (broadcast_tx, broadcast_rx) = broadcast::channel::<Progress>(100);
 
@@ -1523,8 +1527,10 @@ impl JobManager {
 								// Forward progress from mpsc to broadcast
 								let _ = broadcast_tx_clone.send(progress.clone());
 
-								// Persist progress to database with throttling
-								if last_db_update.elapsed() >= DB_UPDATE_INTERVAL {
+								// Persist progress to database while the job remains non-terminal.
+								if !status_rx_for_progress.borrow().is_terminal()
+									&& last_db_update.elapsed() >= DB_UPDATE_INTERVAL
+								{
 									if let Err(e) =
 										job_db_clone.update_progress(job_id_clone, &progress).await
 									{
@@ -1570,16 +1576,18 @@ impl JobManager {
 								});
 							}
 
-							// Final progress update when channel closes
-							if let Some(final_progress) = &*latest_progress_clone.lock().await {
-								if let Err(e) = job_db_clone
-									.update_progress(job_id_clone, final_progress)
-									.await
-								{
-									debug!(
-										"Failed to persist final job progress to database: {}",
-										e
-									);
+							// Skip closing progress write once terminal state has been persisted.
+							if !status_rx_for_progress.borrow().is_terminal() {
+								if let Some(final_progress) = &*latest_progress_clone.lock().await {
+									if let Err(e) = job_db_clone
+										.update_progress(job_id_clone, final_progress)
+										.await
+									{
+										debug!(
+											"Failed to persist final job progress to database: {}",
+											e
+										);
+									}
 								}
 							}
 						});
@@ -1608,7 +1616,7 @@ impl JobManager {
 							id: job_id,
 							job_name: job_name.clone(),
 							task_handle: Arc::new(Mutex::new(None)),
-							status_rx,
+							status_rx: status_rx.clone(),
 							progress_rx: broadcast_rx,
 							output: Arc::new(Mutex::new(None)),
 						};
@@ -1690,7 +1698,6 @@ impl JobManager {
 									.device_id()
 									.unwrap_or_else(|_| uuid::Uuid::nil());
 								tokio::spawn(async move {
-									let mut status_rx = status_tx.subscribe();
 									while status_rx.changed().await.is_ok() {
 										let status = *status_rx.borrow();
 										match status {
@@ -1793,41 +1800,6 @@ impl JobManager {
 										}
 									}
 								});
-
-								// Update status to Running after successful dispatch
-								warn!(
-									"DEBUG: Attempting to update resumed job {} status to Running",
-									job_id
-								);
-								if let Some(running_job) =
-									self.running_jobs.read().await.get(&job_id)
-								{
-									if let Err(e) = running_job.status_tx.send(JobStatus::Running) {
-										warn!("Failed to update resumed job status: {}", e);
-									} else {
-										warn!(
-											"DEBUG: Successfully sent Running status to job {}",
-											job_id
-										);
-									}
-								} else {
-									warn!("DEBUG: Job {} not found in running_jobs when trying to update status", job_id);
-								}
-
-								// Update database status
-								warn!("DEBUG: Attempting to update database status for job {} to Running", job_id);
-								use sea_orm::{ActiveModelTrait, ActiveValue::Set};
-								let mut job_model = database::jobs::ActiveModel {
-									id: Set(job_id.to_string()),
-									status: Set(JobStatus::Running.to_string()),
-									paused_at: Set(None),
-									..Default::default()
-								};
-								if let Err(e) = job_model.update(self.db.conn()).await {
-									warn!("Failed to update resumed job status in database: {}", e);
-								} else {
-									warn!("DEBUG: Successfully updated database status for job {} to Running", job_id);
-								}
 
 								info!("Successfully resumed job {}: {}", job_id, job_record.name);
 							}

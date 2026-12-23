@@ -348,17 +348,29 @@ impl JobDb {
 		Ok(())
 	}
 
-	/// Update job progress in database
+	/// Update job progress unless the job has already settled into a terminal status.
 	pub async fn update_progress(&self, job_id: JobId, progress: &Progress) -> JobResult<()> {
+		// Keep deferred terminal outcomes (such as disk-full failures) intact if the row
+		// has not been updated on disk yet.
+		if self.unsettled(&job_id.to_string()).is_some() {
+			return Ok(());
+		}
+
 		let progress_data = rmp_serde::to_vec(progress).map_err(|e| JobError::serialization(e))?;
+		let terminal = [
+			JobStatus::Completed,
+			JobStatus::Failed,
+			JobStatus::Cancelled,
+		]
+		.map(|status| status.to_string());
 
-		let mut job = jobs::ActiveModel {
-			id: Set(job_id.to_string()),
-			progress_data: Set(Some(progress_data)),
-			..Default::default()
-		};
+		jobs::Entity::update_many()
+			.filter(jobs::Column::Id.eq(job_id.to_string()))
+			.filter(jobs::Column::Status.is_not_in(terminal))
+			.col_expr(jobs::Column::ProgressData, Expr::value(progress_data))
+			.exec(&self.conn)
+			.await?;
 
-		job.update(&self.conn).await?;
 		Ok(())
 	}
 
