@@ -17,6 +17,6 @@ mod notice;
 #[cfg(feature = "preview")]
 pub mod scene;
 
-pub use button::{Button, ButtonVariant};
+pub use button::{Button, ButtonRounding, ButtonSize, ButtonVariant};
 pub use glyph::Glyph;
 pub use notice::{Notice, NoticeTone};
