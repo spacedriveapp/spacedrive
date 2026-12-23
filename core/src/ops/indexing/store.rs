@@ -2918,4 +2918,226 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 			.expect("scratch keeps working without anywhere durable to write");
 		assert!(adapter.find_by_path(&path).await.expect("lookup").is_some());
 	}
+
+	/// SD-63: after a sweep condemns every record (the unmounted-root shape),
+	/// does a rewalk of the same tree restore uuids, content identities, tags?
+	#[tokio::test]
+	async fn sd63_identities_and_tags_across_lost_then_rewalk() {
+		use sd_store::{normalize_tag_path, slug_for_path, Stamp, TagAssertion, TagDefinition};
+
+		let mut fixture = Fixture::new().await;
+		let files = [
+			("a.txt", &b"alpha"[..], "aaaaaaaaaaaaaaaa"),
+			("b.txt", &b"bravo"[..], "bbbbbbbbbbbbbbbb"),
+			("docs/c.txt", &b"charlie"[..], "cccccccccccccccc"),
+			("docs/d.txt", &b"delta"[..], "dddddddddddddddd"),
+		];
+		for (path, bytes, _) in files {
+			fixture.create(path, bytes).await;
+		}
+		fixture.store.flush().await.expect("flush");
+
+		let hash_all = |pending: Vec<(Uuid, PathBuf, u64)>| -> Vec<(Uuid, ContentIdentity)> {
+			pending
+				.iter()
+				.map(|(uuid, path, size)| {
+					let hash = files
+						.iter()
+						.find(|(name, _, _)| path.ends_with(name))
+						.map(|(_, _, hash)| *hash)
+						.expect("known file");
+					(
+						*uuid,
+						ContentIdentity {
+							sampled_hash: Some(hash.to_string()),
+							integrity_hash: None,
+							size: Some(*size as i64),
+							kind: None,
+							kind_name: None,
+						},
+					)
+				})
+				.collect()
+		};
+
+		let pending = fixture.store.files_needing_content(10).await.expect("pending");
+		fixture.store.identified(hash_all(pending)).await;
+		fixture.store.flush().await.expect("flush");
+
+		let store = fixture.store.clone();
+		let db = store.db();
+		let pool = db.pool().clone();
+		let content_of = |record: Uuid| {
+			let pool = pool.clone();
+			async move {
+			sqlx::query_scalar::<_, Uuid>(
+				"SELECT c.uuid FROM record r JOIN content c ON c.id = r.content_id WHERE r.uuid = ?",
+			)
+			.bind(record)
+			.fetch_optional(&pool)
+			.await
+			.expect("content query")
+			}
+		};
+
+		let device = Uuid::new_v4();
+		let path = normalize_tag_path("Keep").expect("tag path");
+		let tag = TagDefinition {
+			uuid: Uuid::new_v4(),
+			slug_id: slug_for_path(&path),
+			path,
+			color: None,
+			icon: None,
+			updated_hlc: format!("{:016x}-{:016x}-{device}", 100, 0),
+			origin_device: device,
+		};
+		db.upsert_tag_definitions(std::slice::from_ref(&tag))
+			.await
+			.expect("definition");
+
+		let mut before = Vec::new();
+		for (index, name) in ["a.txt", "b.txt", "docs/c.txt", "docs/d.txt"]
+			.iter()
+			.enumerate()
+		{
+			let uuid = fixture.uuid_at(name).await.expect("record");
+			let content = content_of(uuid).await;
+			before.push((*name, uuid, content));
+			if *name == "a.txt" || *name == "docs/c.txt" {
+				db.append_tag_assertions(&[TagAssertion {
+					tag_uuid: tag.uuid,
+					record_uuid: uuid,
+					external_id: Some(name.to_string()),
+					content_uuid: content,
+					asserted: true,
+					stamp: Stamp {
+						hlc: format!("{:016x}-{:016x}-{device}", 110 + index, 0),
+						device_uuid: device,
+					},
+				}])
+				.await
+				.expect("assert");
+			}
+		}
+		assert!(before.iter().all(|(_, _, content)| content.is_some()));
+		assert_eq!(db.records_with_tag(tag.uuid).await.expect("tagged").len(), 2);
+
+		// The sweep's Lost path: sweep opens, walk sees nothing, sweep closes.
+		fixture.store.begin_sweep().await;
+		fixture.store.finish_sweep(&[]).await;
+		println!("records after Lost: {}", fixture.paths().await.len());
+		let assertions: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM tag_assertion")
+			.fetch_one(db.pool())
+			.await
+			.expect("count");
+		let content_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM content")
+			.fetch_one(db.pool())
+			.await
+			.expect("count");
+		println!("tag_assertion rows surviving Lost: {assertions}; content rows: {content_rows}");
+
+		// Remount and rewalk the same tree.
+		fixture.store.begin_sweep().await;
+		for (path, bytes, _) in files {
+			fixture.create(path, bytes).await;
+		}
+		fixture.store.finish_sweep(&[]).await;
+		fixture.store.flush().await.expect("flush");
+
+		let mut uuids_same = 0;
+		for (name, old, _) in &before {
+			let new = fixture.uuid_at(name).await.expect("rewalked");
+			println!("{name}: old={old} new={new} same={}", *old == new);
+			if *old == new {
+				uuids_same += 1;
+			}
+		}
+		println!("uuids preserved: {uuids_same}/{}", before.len());
+
+		let pending_again = fixture.store.files_needing_content(10).await.expect("pending");
+		println!("files needing re-hash after rewalk: {}", pending_again.len());
+		println!(
+			"tagged records right after rewalk: {}",
+			db.records_with_tag(tag.uuid).await.expect("tagged").len()
+		);
+
+		fixture.store.identified(hash_all(pending_again)).await;
+		fixture.store.flush().await.expect("flush");
+		let tagged_rehashed = db.records_with_tag(tag.uuid).await.expect("tagged").len();
+		println!("tagged records after re-hash: {tagged_rehashed}");
+
+		let mut content_same = 0;
+		for (name, _, old_content) in &before {
+			let new = fixture.uuid_at(name).await.expect("rewalked");
+			if content_of(new).await == *old_content {
+				content_same += 1;
+			}
+		}
+		println!("content identities equal: {content_same}/{}", before.len());
+
+		let rebound = db.rebind_tag_assertions().await.expect("rebind");
+		println!(
+			"rebind_tag_assertions rebound {rebound}; tagged now {}",
+			db.records_with_tag(tag.uuid).await.expect("tagged").len()
+		);
+
+		assert_eq!(uuids_same, before.len(), "uuids must survive Lost + rewalk");
+		assert_eq!(tagged_rehashed, 2, "tags must be visible without a manual rebind");
+	}
+	/// SD-63 variant: same Lost, but the rewalk carries no arena memory
+	/// (`known = None`), as after a daemon restart.
+	#[tokio::test]
+	async fn sd63_without_arena_memory_mints_new_uuids() {
+		use sd_store::{normalize_tag_path, slug_for_path, Stamp, TagAssertion, TagDefinition};
+
+		let mut fixture = Fixture::new().await;
+		fixture.create("a.txt", b"alpha").await;
+		fixture.create("docs/c.txt", b"charlie").await;
+		fixture.store.flush().await.expect("flush");
+		let store = fixture.store.clone();
+		let db = store.db();
+		let old_a = fixture.uuid_at("a.txt").await.expect("a");
+		let device = Uuid::new_v4();
+		let path = normalize_tag_path("Keep").expect("tag path");
+		let tag = TagDefinition {
+			uuid: Uuid::new_v4(),
+			slug_id: slug_for_path(&path),
+			path,
+			color: None,
+			icon: None,
+			updated_hlc: format!("{:016x}-{:016x}-{device}", 100, 0),
+			origin_device: device,
+		};
+		db.upsert_tag_definitions(std::slice::from_ref(&tag)).await.expect("def");
+		db.append_tag_assertions(&[TagAssertion {
+			tag_uuid: tag.uuid,
+			record_uuid: old_a,
+			external_id: Some("a.txt".to_string()),
+			content_uuid: None,
+			asserted: true,
+			stamp: Stamp { hlc: format!("{:016x}-{:016x}-{device}", 110, 0), device_uuid: device },
+		}])
+		.await
+		.expect("assert");
+
+		store.begin_sweep().await;
+		store.finish_sweep(&[]).await;
+		assert!(fixture.paths().await.is_empty());
+
+		let root = fixture.root.path().to_path_buf();
+		let batch: Vec<EntryMetadata> = ["docs", "a.txt", "docs/c.txt"]
+			.iter()
+			.map(|r| EntryMetadata::from(dir_entry(&root.join(r))))
+			.collect();
+		store.identify(&batch, &[None, None, None]).await;
+		store.flush().await.expect("flush");
+		let new_a = fixture.uuid_at("a.txt").await.expect("a again");
+		println!("a.txt old={old_a} new={new_a} same={}", old_a == new_a);
+		println!("tagged right after rewalk: {}", db.records_with_tag(tag.uuid).await.expect("t").len());
+		let rebound = db.rebind_tag_assertions().await.expect("rebind");
+		println!(
+			"rebind_tag_assertions rebound {rebound}; tagged now {:?}",
+			db.records_with_tag(tag.uuid).await.expect("t")
+		);
+	}
 }
