@@ -33,10 +33,16 @@ mod volumes;
 
 use serde::Serialize;
 
+// No case in core's drift test reads these yet.
+#[allow(unused_imports)]
 pub use devices::*;
 pub use events::*;
 pub use files::*;
+// No case in core's drift test reads these yet.
+#[allow(unused_imports)]
 pub use files_ops::*;
+// No case in core's drift test reads these yet.
+#[allow(unused_imports)]
 pub use layouts::*;
 pub use libraries::*;
 pub use navigation::*;
@@ -46,6 +52,8 @@ pub use sources::*;
 pub use status::*;
 pub use tags::*;
 pub use thumbs::*;
+// No case in core's drift test reads these yet.
+#[allow(unused_imports)]
 pub use volumes::*;
 
 /// An op input, and the daemon method it is sent under.
