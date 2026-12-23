@@ -19,7 +19,7 @@ use std::{
 	io::{BufRead, BufReader, Write},
 	net::TcpStream,
 	path::PathBuf,
-	sync::{Arc, OnceLock},
+	sync::{Arc, Mutex},
 	time::{Duration, Instant},
 };
 
@@ -35,8 +35,9 @@ use serde::{Deserialize, Serialize};
 use tempfile::TempDir;
 use tokio::net::TcpListener;
 
-/// Rows in the response. Sized so the encode takes seconds, not milliseconds.
-const ROWS: usize = 400_000;
+/// Row counts to try, smallest first. Sized so the encode takes seconds, not
+/// milliseconds; a faster machine moves on to the next size.
+const ROW_STEPS: [usize; 3] = [400_000, 800_000, 1_600_000];
 
 #[derive(Serialize)]
 struct Row {
@@ -63,22 +64,29 @@ impl std::fmt::Debug for Rows {
 	}
 }
 
-fn rows() -> &'static Arc<Vec<Row>> {
-	static ROWS_CELL: OnceLock<Arc<Vec<Row>>> = OnceLock::new();
-	ROWS_CELL.get_or_init(|| {
-		Arc::new(
-			(0..ROWS as u64)
-				.map(|id| Row {
-					id,
-					name: format!("file_{id:07}.txt"),
-					path: format!("/Volumes/Data/bench/folder/file_{id:07}.txt"),
-					size: id * 7,
-					kind: "file",
-					tags: vec![format!("t{}", id % 17), format!("u{}", id % 5)],
-				})
-				.collect(),
-		)
-	})
+/// The row set the query answers with, replaced for each size tried.
+static CURRENT: Mutex<Option<Arc<Vec<Row>>>> = Mutex::new(None);
+
+fn rows() -> Arc<Vec<Row>> {
+	CURRENT
+		.lock()
+		.unwrap()
+		.clone()
+		.expect("rows are set before a query runs")
+}
+
+fn use_rows(count: usize) {
+	let built = (0..count as u64)
+		.map(|id| Row {
+			id,
+			name: format!("file_{id:07}.txt"),
+			path: format!("/Volumes/Data/bench/folder/file_{id:07}.txt"),
+			size: id * 7,
+			kind: "file",
+			tags: vec![format!("t{}", id % 17), format!("u{}", id % 5)],
+		})
+		.collect();
+	*CURRENT.lock().unwrap() = Some(Arc::new(built));
 }
 
 #[derive(Debug, Deserialize)]
@@ -101,7 +109,7 @@ impl CoreQuery for BigQuery {
 		_context: Arc<sd_core::context::CoreContext>,
 		_session: sd_core::infra::api::SessionContext,
 	) -> QueryResult<Rows> {
-		Ok(Rows(rows().clone()))
+		Ok(Rows(rows()))
 	}
 }
 
@@ -216,7 +224,7 @@ fn scenario(addr: String, secret: String) -> Outcome {
 /// depend on this machine's speed.
 fn encode_cost() -> Duration {
 	let started = Instant::now();
-	let value = serde_json::to_value(Rows(rows().clone())).unwrap();
+	let value = serde_json::to_value(Rows(rows())).unwrap();
 	let text = serde_json::to_string(&value).unwrap();
 	drop((value, text));
 	started.elapsed()
@@ -224,36 +232,53 @@ fn encode_cost() -> Duration {
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 1)]
 async fn a_large_response_does_not_stall_a_second_client() {
-	let cost = encode_cost();
 	let daemon = start_daemon().await;
 	let secret = auth::read(&daemon.data_dir).await.unwrap();
-	let addr = daemon.addr.clone();
 
-	let outcome = tokio::task::spawn_blocking(move || scenario(addr, secret))
-		.await
-		.unwrap();
+	// A machine fast enough to answer before the first ping, or to encode in
+	// under the yardstick, is not a failure: the payload grows and the run
+	// repeats. Only when the largest size is still too fast does the test
+	// skip, because it then has nothing to measure.
+	for rows in ROW_STEPS {
+		use_rows(rows);
+		let cost = encode_cost();
+		if cost < Duration::from_millis(400) {
+			eprintln!("{rows} rows encode in {cost:?}, too fast to show a stall; trying more");
+			continue;
+		}
 
-	let worst = outcome.worst_ping();
+		let (addr, secret) = (daemon.addr.clone(), secret.clone());
+		let outcome = tokio::task::spawn_blocking(move || scenario(addr, secret))
+			.await
+			.unwrap();
+		let worst = outcome.worst_ping();
+		eprintln!(
+			"{rows} rows: encode alone {:?}; first client got {} bytes after {:?}; {} pings, worst {:?}, all {:?}",
+			cost,
+			outcome.big_bytes,
+			outcome.big_response,
+			outcome.pings.len(),
+			worst,
+			outcome.pings
+		);
+		if outcome.pings.is_empty() {
+			eprintln!("the response arrived before any ping was sent; trying more rows");
+			continue;
+		}
+
+		// A ping must not wait on the other client's encode. A quarter of the
+		// encode is generous for a ping and still far below a stalled worker.
+		let allowed = (cost / 4).max(Duration::from_millis(300));
+		assert!(
+			worst <= allowed,
+			"a second client's ping waited {worst:?} while another client's {cost:?} response \
+			 was encoded; at most {allowed:?} is allowed"
+		);
+		return;
+	}
 	eprintln!(
-		"encode alone {:?}; first client got {} bytes after {:?}; {} pings, worst {:?}, all {:?}",
-		cost,
-		outcome.big_bytes,
-		outcome.big_response,
-		outcome.pings.len(),
-		worst,
-		outcome.pings
-	);
-
-	assert!(
-		cost >= Duration::from_millis(400),
-		"the row set encodes in {cost:?}, too fast for this test to show a stall; raise ROWS"
-	);
-	// A ping must not wait on the other client's encode. A quarter of the
-	// encode is generous for a ping and still far below a stalled worker.
-	let allowed = (cost / 4).max(Duration::from_millis(300));
-	assert!(
-		worst <= allowed,
-		"a second client's ping waited {worst:?} while another client's {cost:?} response \
-		 was encoded; at most {allowed:?} is allowed"
+		"SKIPPED: this machine encodes and answers {} rows faster than a ping can be \
+		 measured against, so there is no stall to observe",
+		ROW_STEPS[ROW_STEPS.len() - 1]
 	);
 }
