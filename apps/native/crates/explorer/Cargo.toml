@@ -5,6 +5,11 @@ edition     = "2021"
 publish     = false
 description = "The native client's explorer pane: list and grid views, selection, keyboard, file actions and search."
 
+[features]
+# The explorer's preview scenes, for sd-native-preview. Dev only: `sd-native`'s
+# `preview` feature turns it on, and a release build refuses it.
+preview = ["sd-native-ui/preview"]
+
 # A feature crate: it may depend on model, ui, theme and services, never on
 # another feature crate. crates/model/tests/dependency_direction.rs checks it.
 [dependencies]
