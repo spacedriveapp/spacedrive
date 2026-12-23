@@ -1,16 +1,13 @@
-# Deletes a pull request's Actions caches when it closes. Caches saved on a PR
-# ref can only be read by that PR, so once it closes they only take quota from
-# the main caches every other PR restores.
+# Prunes the Actions caches saved on main, on a schedule and on dispatch. A new
+# Cargo.lock hash or run id adds a cache entry and the old one only leaves by
+# LRU eviction, which also takes macOS client caches, so this deletes retired
+# cache families and keeps the newest entry of each live one.
 #
-# pull_request_target so fork PRs get cleaned too: their pull_request token
-# cannot delete caches. It runs from the base branch and never checks out PR code.
+# CI saves caches on main only, so pull request refs hold none to clean up.
 
 name: Cache cleanup
 
 on:
-  pull_request_target:
-    types:
-      - closed
   schedule:
     - cron: "17 */6 * * *"
   workflow_dispatch:
@@ -20,26 +17,8 @@ permissions:
   contents: read
 
 jobs:
-  cleanup:
-    name: Delete pull request caches
-    if: github.event_name == 'pull_request_target'
-    runs-on: ubuntu-24.04
-    timeout-minutes: 10
-    steps:
-      - name: Delete caches saved on the pull request ref
-        env:
-          GH_TOKEN: ${{ github.token }}
-          GH_REPO: ${{ github.repository }}
-          CACHE_REF: refs/pull/${{ github.event.pull_request.number }}/merge
-        run: |
-          ids=$(gh cache list --ref "$CACHE_REF" --limit 100 --json id --jq '.[].id')
-          for id in $ids; do
-            gh cache delete "$id"
-          done
-
   prune-main:
     name: Prune superseded main caches
-    if: github.event_name != 'pull_request_target'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
