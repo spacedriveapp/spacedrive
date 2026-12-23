@@ -8,6 +8,8 @@
 
 pub mod client;
 pub mod connection;
+pub mod events_bus;
+pub mod handle;
 pub mod launcher;
 #[cfg(any(test, feature = "test-support"))]
 pub mod memory;
@@ -19,4 +21,8 @@ pub use client::{
 	TagsClient, ThumbsClient,
 };
 pub use connection::{Connection, ConnectionState};
+pub use events_bus::{EventsBus, Signal, WindowEvents};
+pub use handle::DaemonHandle;
 pub use launcher::{Failure, Target};
+/// Library ids, so the app names them without its own uuid dependency.
+pub use uuid::Uuid;
