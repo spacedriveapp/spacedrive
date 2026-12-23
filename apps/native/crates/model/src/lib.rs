@@ -30,7 +30,7 @@ pub use row::{Row, RowId};
 pub use row_source::{RowChange, RowSource, VecRowSource};
 pub use selection::Selection;
 pub use session::{ExplorerMode, ExplorerSession, ViewMode};
-pub use thumbs::{ThemeMode, ThumbProvider, Thumbs};
+pub use thumbs::{ThemeMode, ThumbEpoch, ThumbProvider, Thumbs};
 pub use window::WindowCx;
 
 /// Install the model's globals. Call once at startup, before any window.

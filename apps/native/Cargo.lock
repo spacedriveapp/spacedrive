@@ -5948,11 +5948,20 @@ dependencies = [
 name = "sd-native-thumbs"
 version = "0.1.0"
 dependencies = [
+ "anyhow",
+ "async-trait",
  "gpui",
+ "image",
  "sd-native-model",
  "sd-native-services",
  "sd-native-theme",
  "sd-native-ui",
+ "sd-pvcache",
+ "serde_json",
+ "tempfile",
+ "tokio",
+ "tracing",
+ "uuid",
 ]
 
 [[package]]
@@ -5973,6 +5982,15 @@ dependencies = [
  "gpui",
  "sd-native-theme",
  "smallvec",
+]
+
+[[package]]
+name = "sd-pvcache"
+version = "0.1.0"
+dependencies = [
+ "memmap2",
+ "thiserror 2.0.16",
+ "uuid",
 ]
 
 [[package]]

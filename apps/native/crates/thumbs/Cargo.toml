@@ -9,10 +9,25 @@ description = "The native client's thumbnails and kind icons."
 # another feature crate. crates/model/tests/dependency_direction.rs checks it.
 [dependencies]
 gpui               = { workspace = true }
+# Only to build gpui's `RenderImage` frames; already in the lock through gpui.
+image              = { workspace = true }
 sd-native-model    = { path = "../model" }
 sd-native-services = { path = "../services" }
 sd-native-theme    = { path = "../theme" }
 sd-native-ui       = { path = "../ui" }
+# The daemon's hot-tier tile cache, read-only. Brings memmap2 and thiserror,
+# both already in this workspace's lock at the root lock's versions.
+sd-pvcache         = { path = "../../../../crates/pvcache" }
+serde_json         = { workspace = true }
+tokio              = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tracing            = { workspace = true }
+uuid               = { workspace = true }
+
+[dev-dependencies]
+anyhow             = { workspace = true }
+async-trait        = { workspace = true }
+sd-native-services = { path = "../services", features = ["test-support"] }
+tempfile           = { workspace = true }
 
 # The workspace table plus `string_slice`, which panics on a multibyte
 # boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.

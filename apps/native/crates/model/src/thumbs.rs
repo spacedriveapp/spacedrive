@@ -6,10 +6,10 @@
 
 use std::sync::Arc;
 
-use gpui::{App, Global, RenderImage, SharedString};
+use gpui::{App, Entity, Global, RenderImage, SharedString};
 
 use sd_native_services::wire::ContentKind;
-use sd_native_theme::ThemeName;
+use sd_native_theme::{Assets, ThemeName};
 
 use crate::Row;
 
@@ -29,12 +29,31 @@ impl From<ThemeName> for ThemeMode {
 	}
 }
 
+/// Bumped by the provider whenever thumbnails land or leave its cache. A view
+/// that draws thumbnails observes it (`cx.observe`) and redraws.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ThumbEpoch(pub u64);
+
 pub trait ThumbProvider: 'static {
 	/// The asset path of the kind icon for `kind` and `ext`.
 	fn icon(&self, kind: ContentKind, ext: Option<&str>, mode: ThemeMode) -> SharedString;
 	/// The row's thumbnail for an edge of `px` device pixels, once loaded.
 	/// `None` means draw the icon; the provider notifies when it arrives.
 	fn thumb(&self, row: &Row, px: u32) -> Option<Arc<RenderImage>>;
+	/// The kind icon for a row: `Folder` for a directory, else [`Self::icon`].
+	fn row_icon(&self, row: &Row, mode: ThemeMode) -> SharedString {
+		if row.is_dir {
+			return Assets::kind("Folder").into();
+		}
+		self.icon(row.kind, row.ext.as_deref(), mode)
+	}
+	/// Rows just outside the viewport, the prefetch margin. Asked for after
+	/// every row drawn this frame through [`Self::thumb`].
+	fn prefetch(&self, _rows: &[Row]) {}
+	/// The counter the provider notifies through when a thumbnail arrives.
+	fn changes(&self) -> Option<Entity<ThumbEpoch>> {
+		None
+	}
 }
 
 /// The app's thumbnail provider.
