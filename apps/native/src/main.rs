@@ -14,6 +14,8 @@ use sd_native::{appearance, state};
 use sd_native_services::{Connection, Target};
 use sd_native_theme::Assets;
 
+mod gallery_window;
+
 fn main() {
 	tracing_subscriber::fmt()
 		.with_env_filter(
@@ -21,6 +23,12 @@ fn main() {
 		)
 		.with_writer(std::io::stderr)
 		.init();
+
+	// The gallery needs no daemon, so it returns before the launcher starts.
+	if gallery_window::Mode::from_args(std::env::args().skip(1)) == gallery_window::Mode::Gallery {
+		application().with_assets(Assets).run(gallery_window::open);
+		return;
+	}
 
 	// The launcher runs on its own thread from here, so a packaged build
 	// starts its daemon even when no window can open, and the window opens
