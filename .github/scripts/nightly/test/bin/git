@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Mock git. Records the call. A push of <sha>:refs/tags/nightly moves the mock tag.
+echo "git $*" >> "$MOCK_LOG"
+if [ "${1:-}" = push ]; then
+  spec=${!#}
+  sha=${spec%%:*}
+  jq -n --arg s "$sha" '{object: {type: "commit", sha: $s}}' > "$MOCK_S/api/git__ref__tags__nightly"
+fi
+exit 0
