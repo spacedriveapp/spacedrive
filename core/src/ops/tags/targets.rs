@@ -215,7 +215,7 @@ pub async fn resolve(
 /// A snapshot-delivered replica answers from its loaded arena; a nested
 /// source delivered as a database answers from the file. The content key may
 /// be unknown here; the owner's merge binds it from its own store.
-async fn locate_replica(
+pub(crate) async fn locate_replica(
 	context: &Arc<CoreContext>,
 	record: Uuid,
 ) -> Option<(Uuid, Uuid, Option<String>, Option<Uuid>)> {
@@ -272,7 +272,7 @@ async fn locate_replica(
 /// The store owning a record, with the evidence an assertion carries. The
 /// arena answers fast when loaded; the stores are the floor when it is not,
 /// so tagging works on a cold daemon and on a detached source.
-async fn locate(
+pub(crate) async fn locate(
 	cache: &VolumeIndex,
 	record: Uuid,
 ) -> Option<(Arc<SourceStore>, Option<String>, Option<Uuid>)> {

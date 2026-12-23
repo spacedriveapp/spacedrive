@@ -59,3 +59,47 @@ pub struct UnapplyTagsInput {
 impl Op for UnapplyTagsInput {
 	const METHOD: &'static str = "action:tags.unapply.input";
 }
+
+/// Mirrors `sd_core::ops::tags::SetFavoriteInput`.
+#[derive(Debug, Clone, Serialize)]
+pub struct SetFavoriteInput {
+	pub entry_ids: Vec<Uuid>,
+	pub favorite: bool,
+}
+
+impl Op for SetFavoriteInput {
+	const METHOD: &'static str = "action:tags.favorite.set.input";
+}
+
+/// Mirrors `sd_core::ops::tags::SetFavoriteOutput`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct SetFavoriteOutput {
+	pub favorite: bool,
+	pub entries_updated: u32,
+	pub entries_pending: u32,
+	pub warnings: Vec<String>,
+}
+
+/// Mirrors `sd_core::ops::tags::FavoriteStateInput`.
+#[derive(Debug, Clone, Serialize)]
+pub struct FavoriteStateInput {
+	pub entry_ids: Vec<Uuid>,
+}
+
+impl Op for FavoriteStateInput {
+	const METHOD: &'static str = "query:tags.favorite.state";
+}
+
+/// Mirrors `sd_core::ops::tags::FavoriteState`.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct FavoriteState {
+	pub entry_id: Uuid,
+	pub found: bool,
+	pub favorite: bool,
+}
+
+/// Mirrors `sd_core::ops::tags::FavoriteStateOutput`.
+#[derive(Debug, Clone, Deserialize)]
+pub struct FavoriteStateOutput {
+	pub entries: Vec<FavoriteState>,
+}

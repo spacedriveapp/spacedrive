@@ -125,6 +125,8 @@ pub const CORE_TESTS: &[TestSuite] = &[
 	core("Client consent test", &["--test", "client_consent_test"]),
 	// The native app's copies of the wire types it uses, against core's.
 	core("Native wire test", &["--test", "native_wire_test"]),
+	// The persistent Favorite op: set, unset, state, and persistence across restart.
+	core("Favorite op test", &["--test", "favorite_op_test"]),
 	core("Bindings test", &["--test", "bindings_test"]),
 	// The published binding protocol: schemas, examples and the example client.
 	core(

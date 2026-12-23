@@ -15,6 +15,7 @@ pub mod create;
 pub mod decorate;
 pub mod definitions;
 pub mod delete;
+pub mod favorite;
 pub mod files_by_tag;
 pub mod merge;
 pub mod outbox;
@@ -26,5 +27,9 @@ pub mod unapply;
 pub use apply::{ApplyTagsAction, ApplyTagsInput, ApplyTagsOutput, TagTargets};
 pub use create::{CreateTagAction, CreateTagInput, CreateTagOutput};
 pub use delete::{DeleteTagAction, DeleteTagInput, DeleteTagOutput};
+pub use favorite::{
+	FavoriteState, FavoriteStateInput, FavoriteStateOutput, FavoriteStateQuery, SetFavoriteAction,
+	SetFavoriteInput, SetFavoriteOutput,
+};
 pub use search::{SearchTagsInput, SearchTagsOutput, SearchTagsQuery};
 pub use unapply::{UnapplyTagsAction, UnapplyTagsInput, UnapplyTagsOutput};
