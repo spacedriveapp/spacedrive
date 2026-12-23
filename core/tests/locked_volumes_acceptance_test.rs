@@ -170,10 +170,32 @@ async fn describe(core: &Core, library: &Library) -> String {
 	)
 }
 
-/// Every job the library lists, the reconcile included: it removes records
-/// for what it finds missing, so it counts as a sweep of the store.
-async fn job_count(library: &Library) -> usize {
-	library.jobs().list_jobs(None).await.expect("jobs").len()
+/// The id and name of every job the library lists, the reconcile included:
+/// it removes records for what it finds missing, so it counts as a sweep of
+/// the store. Ids rather than a count, because a transient job that finishes
+/// and leaves no row moves a count down and can hide a new dispatch.
+async fn job_ids(library: &Library) -> std::collections::HashMap<uuid::Uuid, String> {
+	library
+		.jobs()
+		.list_jobs(None)
+		.await
+		.expect("jobs")
+		.into_iter()
+		.map(|job| (job.id, job.name))
+		.collect()
+}
+
+/// Names of the jobs listed now that were not in `before`.
+async fn jobs_dispatched_since(
+	library: &Library,
+	before: &std::collections::HashMap<uuid::Uuid, String>,
+) -> Vec<String> {
+	job_ids(library)
+		.await
+		.into_iter()
+		.filter(|(id, _)| !before.contains_key(id))
+		.map(|(_, name)| name)
+		.collect()
 }
 
 /// Poll `check` until it holds or ten seconds pass, for state the daemon
@@ -304,7 +326,7 @@ async fn a_source_whose_volume_is_gone_at_startup_comes_up_detached() {
 		.into_iter()
 		.find(|library| library.path() == walked.library_path)
 		.expect("the library reloads");
-	let jobs_before = job_count(&library).await;
+	let jobs_before = job_ids(&library).await;
 
 	let cache = core.context.volume_index();
 	let Some(source) = cache
@@ -352,10 +374,10 @@ async fn a_source_whose_volume_is_gone_at_startup_comes_up_detached() {
 		"no watch is armed on the directory left behind"
 	);
 	assert!(!cache.is_watched(&root));
-	assert_eq!(
-		job_count(&library).await,
-		jobs_before,
-		"nothing dispatched a walk at the empty mount point"
+	let dispatched = jobs_dispatched_since(&library, &jobs_before).await;
+	assert!(
+		dispatched.is_empty(),
+		"nothing dispatched a walk at the empty mount point: {dispatched:?}"
 	);
 
 	remount(&walked.volume).await;
@@ -461,16 +483,17 @@ async fn an_empty_mount_point_is_reported_unmounted_not_walked() {
 		describe(&core, &library).await
 	);
 
-	// The boot reconcile runs as a job that leaves no row; let it finish so
-	// the count below starts from a settled library.
-	eventually("the boot reconcile finished", async || {
+	// Let the boot work settle so nothing legitimate is still starting when
+	// the baseline below is taken. Dispatches are judged by job id, so a
+	// job that finishes and vanishes cannot move the result either way.
+	eventually("the boot jobs settled", async || {
 		library
 			.jobs()
 			.list_jobs(None)
 			.await
 			.expect("jobs")
 			.iter()
-			.all(|job| job.name != "reconcile")
+			.all(|job| !job.status.is_active())
 	})
 	.await;
 
@@ -489,14 +512,27 @@ async fn an_empty_mount_point_is_reported_unmounted_not_walked() {
 		.source_snapshot_path(cache.sources()[0].id)
 		.expect("snapshot path");
 	std::fs::remove_file(&snapshot).expect("drop the snapshot");
-	let jobs_before = job_count(&library).await;
+	let jobs_before = job_ids(&library).await;
 	sd_core::ops::volumes::index::map_attached_volumes(&library, &core.context, false).await;
 	identify_every_source(&library, &core.context).await;
+	// A reconcile of the empty directory would read every record as deleted;
+	// it must refuse rather than report a pass.
+	let reconciled = sd_core::ops::indexing::reconcile::reconcile_source(
+		&core.context,
+		Some(library.id()),
+		&root,
+		false,
+	)
+	.await;
+	assert!(
+		reconciled.is_none(),
+		"the reconcile refuses the empty mount point"
+	);
 	tokio::time::sleep(std::time::Duration::from_secs(1)).await;
-	assert_eq!(
-		job_count(&library).await,
-		jobs_before,
-		"no walk or hash job was dispatched at the empty mount point"
+	let dispatched = jobs_dispatched_since(&library, &jobs_before).await;
+	assert!(
+		dispatched.is_empty(),
+		"no walk or hash job was dispatched at the empty mount point: {dispatched:?}"
 	);
 	let records = cache
 		.store_for(&root)
