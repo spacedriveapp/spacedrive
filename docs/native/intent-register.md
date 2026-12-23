@@ -61,7 +61,7 @@ These were the ASK rows. The Director answered them on 2026-12-22 with Jamie's a
 15. **G-SRCH-4**: Recents has no view switcher or sort in the top bar: add them?
    **Answer:** Add the view switcher and sort to Recents.
 16. **G-VIS-13**: Light ink-faint on app is 2.98:1: darken the light token, or keep the token value?
-   **Answer:** Darken light `ink-faint` to at least 4.5:1 on `app`: hsl(235, 5%, 48%) (#747581), 4.55:1.
+   **Answer:** Darken light `ink-faint` to at least 4.5:1 on `app`: hsl(235, 5%, 48%) (#747581), 4.56:1.
 17. **G-VIS-18**: Button lg uses the non-existent text-md so it renders at inherited size: pick lg font size (14px like md, or 16px)?
    **Answer:** Button `lg` is 16px. Also resolves dead class `text-md`.
 18. **Dead classes `text-gray-350`, `text-gray-450`**: text-gray-350 (Input icons) and text-gray-450 (TextViewer gutter) are not palette steps: map to ink-dull, ink-faint, or another token?
@@ -241,7 +241,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-ACT-7 | JobProgressBar colors are hard-coded RGB values, not tokens . Light theme gets the same colors. List. | **INTENDED** | Hard-coded job colors copied; light theme gets the same colors. |
 | G-ACT-8 | No live updates for the counters (no subscription). Gap; a GPUI client may subscribe, but list it as an improvement. | **INTENDED** | Missing feature, not a React defect; not built in parity. |
 | G-ACT-9 | SyncMonitorPopover is dead and links to /sync, which does not exist. Do not replicate. | **DEAD-CODE** | Dead code: exported, mounted nowhere (gap entry says do not replicate). |
-| G-ACT-10 | The toast background token is bg-app-dark-box at 90%; [visual-system.md](visual-system.md) should confirm it reads on the light theme. | **INTENDED** | Copied as React renders it. |
+| G-ACT-10 | The toast background token is bg-app-dark-box at 90%; [visual-system.md](ui-reference/visual-system.md) should confirm it reads on the light theme. | **INTENDED** | Copied as React renders it. |
 | G-ACT-11 | Toaster placement and timing are sonner defaults rather than explicit; replicate the defaults (bottom-right, 4s). | **INTENDED** | Copied as React renders it. |
 
 <a id="analyzer"></a>
@@ -278,7 +278,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-DATA-4 | get_daemon_status returns socket_addr but the Platform type expects socket_path . Harmless; nothing reads it. | **DEAD-CODE** | Implementation or wire detail of the TS client only; nothing to build natively. |
 | G-DATA-5 | The Tauri error and loading screens use bg-gray-950 and text-white, not theme tokens . Visual area should decide. | **INTENDED** | Daemon error and loading screens stay dark (DMN-6). |
 | G-DATA-6 | Web drops Refresh for every normalized query: HttpTransport rejects any event whose body has no matching resource_type, and Refresh is a bare string with no body . | **DEFECT** | Honour Refresh events (gap entry: bug). |
-| G-DATA-7 | Web ignores library_id and path_scope , so every live list on web sees every file event in the daemon and depends on the client-side parent filter. | **DEAD-CODE** | Hand-checked 12-22: web-only. `HttpTransport` shares one EventSource on purpose (browser 6-connection cap, packages/ts-client/src/transport.ts:274-279) and the daemon filters for the other transports (:308). Native note: native subscriptions pass library_id and path_scope in the daemon request, as Tauri does. |
+| G-DATA-7 | Web ignores library_id and path_scope , so every live list on web sees every file event in the daemon and depends on the client-side parent filter. | **DEAD-CODE** | Hand-checked 12-22: web-only. `HttpTransport` shares one EventSource on purpose (browser 6-connection cap, packages/ts-client/src/transport.ts:274-279) and the daemon filters by variant and resource type for the other transports (:308). Native note: native subscriptions pass library_id and path_scope in the daemon request, as Tauri does. |
 | G-DATA-8 | library_id never narrows resource events on the daemon either , so a volume or device event from another open library can merge into the current list. Known gap. | **INTENDED** | Core gap; client keeps filtering by parent. |
 | G-DATA-9 | No "tag" or "content_kind" resource emitter exists in core (searched every Identifiable impl and register_resource! call). | **DEAD-CODE** | No emitter exists; subscriptions never fire. Do not subscribe. |
 | G-DATA-10 | useSyncMonitor reads camelCase fields (newState, peerDeviceId, peerName, activityType) and tests 'BroadcastSent' in activityType, but the events carry snake_case fields… | **DEAD-CODE** | useSyncMonitor feeds the dead SyncMonitor (ACT-9). |
@@ -391,7 +391,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-FOP-13 | Finder moves to Trash immediately on ⌘⌫ with undo; Spacedrive always confirms. Product decision; keep the dialog. | **INTENDED** | Missing feature or deliberate product behaviour (confirm dialogs); gap entry says keep. Not built in parity. |
 | G-FOP-14 | No ⌘⇧N / Ctrl+Shift+N for New Folder. Gap. | **INTENDED** | Missing feature or deliberate product behaviour (confirm dialogs); gap entry says keep. Not built in parity. |
 | G-FOP-15 | New folders are not selected or renamed after creation. Gap. | **INTENDED** | Missing feature or deliberate product behaviour (confirm dialogs); gap entry says keep. Not built in parity. |
-| G-FOP-16 | The code comment says "on this device" but the query is not filtered by device. Verify with [data.md](data.md) whether `jobs.list` is already device-local. | **INTENDED** | Copied; verify jobs.list device-locality against data.md during the card. |
+| G-FOP-16 | The code comment says "on this device" but the query is not filtered by device. Verify with [data.md](ui-reference/data.md) whether `jobs.list` is already device-local. | **INTENDED** | Copied; verify jobs.list device-locality against data.md during the card. |
 | G-FOP-17 | Undo always confirms through a dialog; Finder undoes immediately. Product decision; keep the dialog. | **INTENDED** | Missing feature or deliberate product behaviour (confirm dialogs); gap entry says keep. Not built in parity. |
 | G-FOP-18 | No redo. Gap. | **INTENDED** | Missing feature or deliberate product behaviour (confirm dialogs); gap entry says keep. Not built in parity. |
 
@@ -406,7 +406,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-GRID-4 | No loading or empty-folder state. | **INTENDED** | Missing feature; not built in parity. |
 | G-GRID-5 | `focused` prop is passed and ignored. | **DEAD-CODE** | Ignored prop and padding with no effect. |
 | G-GRID-6 | The 12px top and bottom padding on the sizer have no effect. | **DEAD-CODE** | Ignored prop and padding with no effect. |
-| G-GRID-7 | The drag preview card (the behavior pages ([keyboard.md](keyboard.md) and the pages it links)) labels the item with `file.name` only, so a dragged `photo.jpg` reads… | **DEFECT** | Drag preview shows the full file name with extension. |
+| G-GRID-7 | The drag preview card labels the item with `file.name` only, so a dragged `photo.jpg` reads `photo`. | **DEFECT** | Drag preview shows the full file name with extension. |
 
 <a id="overview"></a>
 ### overview ([overview.md](ui-reference/overview.md))
@@ -749,7 +749,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-SHL-14 | The inspector column shows on non-explorer routes (Storage, Activity, Trash, Protection) because only "/" and Knowledge view hide it, and those routes have no toggle. | **INTENDED** | Copied as React renders it. |
 | G-SHL-15 | In floating mode the 128px fade covers the full window width, including under the floating sidebar (it is positioned against the root). Minor. | **INTENDED** | Copied as React renders it. |
 | G-SHL-16 | Inverted active state on the panel toggles (active means hidden). It is user-visible and consistent; replicate, and list for review. | **INTENDED** | Copied as React renders it. |
-| G-SHL-17 | The overflow submenu arrow is a text "▶" character rather than an icon. Replace with the official caret icon only if the icon study ([icons.md](icons.md)) approves; | **INTENDED** | Copied as React renders it. |
+| G-SHL-17 | The overflow submenu arrow is a text "▶" character rather than an icon. Replace with the official caret icon only if the icon study ([icons.md](ui-reference/icons.md)) approves; | **INTENDED** | Copied as React renders it. |
 | G-SHL-18 | Storage page SearchBar is dead: value "" and no-op handlers . Do not replicate typing into it as functional; keep it visually and mark as gap. | **INTENDED** | Copied as React renders it. |
 | G-SHL-19 | Adapters "Install" button does nothing . Gap. | **DEAD-CODE** | Install button does nothing; do not ship a dead control. |
 | G-SHL-20 | No sidebar toggle on non-explorer routes; once hidden on an explorer route, Home, Storage and Activity have no control to bring it back. Gap. | **DEFECT** | A panel toggle must exist wherever the panel can be hidden. |
