@@ -13,17 +13,26 @@ Coverage: all 32 used exports (257 scenes) first, then the other exports (117 ex
 
     cd docs/native/ui-reference/primitives/generator
     npm ci
-    node render.mjs            # rewrites ../png and ../manifest.json
+    node render.mjs            # renders to a temp dir, then replaces ../png and ../manifest.json
     node render.mjs --verify   # re-renders to a temp dir, compares sha256 to the manifest
 
 Both modes rebuild `dist/` with Vite first (about 5 s), so a stale build is never rendered or verified.
 
+A full render is atomic too: it renders into a temp dir under `primitives/` and swaps it in as `png/`, and writes `manifest.json`, only if every capture succeeded. Any failure leaves `png/` and `manifest.json` as they were. Temp dirs are always removed.
+
 `SCENES=<regex>` limits either mode to the scene ids it matches:
 
-- `SCENES=... node render.mjs` deletes and re-renders only the matching scenes' own PNGs (never a scene directory recursively, since scene dirs nest), and merges their entries into the existing `manifest.json` in place. Entries and PNGs outside the filter stay untouched, so re-rendering an unchanged scene leaves `git status` clean. If any capture fails, the manifest is left as it was.
+- `SCENES=... node render.mjs` renders the matching scenes into a temp dir first. Only if every capture succeeded does it delete the matching scenes' own PNGs (never a scene directory recursively, since scene dirs nest), move the new PNGs in, and merge their entries into the existing `manifest.json` in place. If any capture fails, `png/` and `manifest.json` are left untouched and the temp dir is removed. Entries and PNGs outside the filter stay untouched, so re-rendering an unchanged scene leaves `git status` clean. A scene that is new to the manifest is appended at the end of `scenes`, so a later full run may move it to its place in gallery order.
 - `SCENES=... node render.mjs --verify` compares only the matching baseline entries and exits 0 when all of them are identical. Use it to shard a full verify, for example `SCENES='^button/'` and `SCENES='^(?!button/)'`.
 
-Browser: `CHROME_PATH` if set; otherwise the Playwright-cache `chromium_headless_shell-*` build (`PLAYWRIGHT_BROWSERS_PATH`, or the platform default cache) whose version matches the manifest's `render.browser`; otherwise Playwright's default. After launch the version is checked against `render.browser`, and a mismatch stops the run. Only a full, unfiltered, non-verify run may rebaseline to another browser, with `ALLOW_BROWSER_MISMATCH=1`.
+Browser: `CHROME_PATH` if set; otherwise the Playwright-cache `chromium_headless_shell-*` build (`PLAYWRIGHT_BROWSERS_PATH`, or the platform default cache) whose version matches the manifest's `render.browser`; otherwise Playwright's default. After launch the version is checked against `render.browser`, and any mismatch exits 1 in every mode; there is no override. A manifest without `render.browser` also exits 1.
+
+To rebaseline to another browser build:
+
+1. Delete `manifest.json`.
+2. Run a full, unfiltered render (`node render.mjs`, no `SCENES`) with the new browser (`CHROME_PATH` if needed).
+3. Get a fresh review of the whole PNG diff, not a sample.
+4. Update the "Determinism baseline" section below with the new browser version.
 
 Run with one worker (default). Parallel workers (`WORKERS=4`) gave a few 1-5/255 hover-pixel differences between runs.
 A full single-worker run takes about an hour (about 3 s per image), so shard with `SCENES` to verify.
@@ -31,5 +40,7 @@ A full single-worker run takes about an hour (about 3 s per image), so shard wit
 ### Determinism baseline
 
 The sha256 baseline in `manifest.json` is valid only for macOS arm64, chrome-headless-shell 160.0.8195.19, and single-worker rendering (`WORKERS=1`). A different platform (for example Linux CI), browser build or worker count can change pixels and needs its own baseline.
+
+`HRN1_TEST_FAIL_SCENE=<scene id>` is a test-only hook: the first capture of that scene throws and the run stops, to prove a failed run leaves `png/` and `manifest.json` untouched. Never set it for a real render.
 
 Flagged scenes are listed in `hrn3-defect-candidates.md`.

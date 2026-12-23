@@ -3,6 +3,9 @@
 //   node render.mjs --verify   re-render into a temp dir and compare sha256 against ../manifest.json
 // SCENES=<regex> limits either mode to matching scene ids. A filtered render replaces only the matching
 // scenes' PNGs and manifest entries; everything else in ../png and ../manifest.json is left as is.
+// Non-verify runs render into a temp dir and touch ../png and ../manifest.json only if every capture succeeded.
+// HRN1_TEST_FAIL_SCENE=<scene id> is a test-only hook: the first capture of that scene throws and the queue stops,
+// to prove a failed run leaves ../png and ../manifest.json untouched. Never set it for a real render.
 import { chromium } from "playwright-core";
 import http from "node:http";
 import fs from "node:fs";
@@ -14,9 +17,11 @@ import { fileURLToPath } from "node:url";
 
 const here = path.dirname(fileURLToPath(import.meta.url));
 const OUT = path.resolve(here, "..");
+const PNG = path.join(OUT, "png");
 const verify = process.argv.includes("--verify");
 const DPR = 2, THEMES = ["dark", "light"], WORKERS = Number(process.env.WORKERS ?? 1);
 const FILTER = process.env.SCENES ? new RegExp(process.env.SCENES) : null;
+const TEST_FAIL_SCENE = process.env.HRN1_TEST_FAIL_SCENE || null; // test-only, see header
 
 // The 32 @spacedrive/primitives exports packages/interface imports (research 11, App. B section 9).
 const USED = ["Button", "CircleButton", "Popover", "Input", "Dialog", "SelectOption", "Switch", "DropdownMenu", "Label", "Select", "Tooltip", "SelectPill", "OptionListItem", "OptionList", "ShinyButton", "Dialogs", "CircleButtonGroup", "SearchBar", "Toaster", "TooltipProvider", "PasswordInput", "ProgressBar", "RadixCheckbox", "Slider", "TabBarItem", "ToggleGroup", "toast", "dialogManager", "useDialog", "UseDialogProps", "usePopover", "TabBar"];
@@ -27,9 +32,8 @@ const MANIFEST = path.join(OUT, "manifest.json");
 const oldManifest = fs.existsSync(MANIFEST) ? JSON.parse(fs.readFileSync(MANIFEST, "utf8")) : null;
 if ((verify || FILTER) && !oldManifest) { console.error(`${MANIFEST} is missing; --verify and SCENES need an existing manifest`); process.exit(1); }
 // The baseline browser, e.g. "160.0.8195.19" from "chrome-headless-shell 160.0.8195.19".
-const wantBrowser = oldManifest?.render?.browser?.split(" ").pop() ?? null;
-// A full non-verify run may move the baseline to another browser build; everything else must match it.
-const allowMismatch = !verify && !FILTER && process.env.ALLOW_BROWSER_MISMATCH === "1";
+const wantBrowser = oldManifest?.render?.browser?.split(" ").pop() || null;
+if (oldManifest && !wantBrowser) { console.error(`${MANIFEST} has no render.browser, so the browser build cannot be checked; to rebaseline, delete it and run a full render (see README)`); process.exit(1); }
 
 // Find the chrome-headless-shell to launch: CHROME_PATH, else the Playwright-cache build whose version matches
 // the manifest's render.browser, else Playwright's own default for this playwright-core version.
@@ -53,171 +57,231 @@ const chromePath = (() => {
       builds.push({ bin, version });
     }
   }
-  const match = builds.find((b) => b.version === wantBrowser);
+  // Without a baseline there is nothing to match; never pick a build whose version probe failed (null).
+  const match = wantBrowser && builds.find((b) => b.version === wantBrowser);
   if (match) return match.bin;
   if (builds.length && wantBrowser) console.error(`no cached chrome-headless-shell is ${wantBrowser}; found ${builds.map((b) => `${b.version ?? "?"} (${b.bin})`).join(", ")}`);
   return undefined; // Playwright default: chromium.executablePath() / its bundled headless shell.
 })();
 
-// Always rebuild: a stale dist/ would verify an old page against the current sources.
-execSync("npx vite build", { cwd: here, stdio: "ignore", timeout: 300000 });
+// Always rebuild: a stale dist/ would verify an old page against the current sources. Vite errors go to stderr.
+execSync("npx vite build", { cwd: here, stdio: ["ignore", "ignore", "inherit"], timeout: 300000 });
 
 const dist = path.join(here, "dist");
-const server = http.createServer((req, res) => {
-  const p = path.join(dist, decodeURIComponent(new URL(req.url, "http://x").pathname));
-  const f = fs.existsSync(p) && fs.statSync(p).isFile() ? p : path.join(dist, "index.html");
-  const ext = path.extname(f);
-  res.setHeader("content-type", { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".woff": "font/woff" }[ext] ?? "application/octet-stream");
-  fs.createReadStream(f).pipe(res);
-});
-await new Promise((r) => server.listen(0, "127.0.0.1", r));
-const base = `http://127.0.0.1:${server.address().port}/index.html`;
+const types = { ".html": "text/html", ".js": "text/javascript", ".css": "text/css", ".woff2": "font/woff2", ".woff": "font/woff" };
 
-const browser = await chromium.launch({
-  executablePath: chromePath,
-  args: ["--font-render-hinting=none", "--disable-lcd-text", "--force-color-profile=srgb", "--disable-gpu", "--hide-scrollbars", "--disable-features=PaintHolding", "--force-device-scale-factor=" + DPR],
-});
-if (wantBrowser && browser.version() !== wantBrowser) {
-  const msg = `browser ${browser.version()} does not match the manifest baseline ${wantBrowser} (${chromePath ?? "playwright default"}); set CHROME_PATH to a ${wantBrowser} chrome-headless-shell`;
-  if (!allowMismatch) { console.error(msg + (verify || FILTER ? "" : ", or set ALLOW_BROWSER_MISMATCH=1 for a full rebaseline")); await browser.close(); server.close(); process.exit(1); }
-  console.error("warning: " + msg + "; ALLOW_BROWSER_MISMATCH=1, rebaselining");
+// Move a file, falling back to copy + delete across filesystems.
+function moveFile(from, to) {
+  fs.mkdirSync(path.dirname(to), { recursive: true });
+  try { fs.renameSync(from, to); } catch (e) { if (e.code !== "EXDEV") throw e; fs.copyFileSync(from, to); fs.rmSync(from); }
 }
-const newPage = async (vp) => {
-  const ctx = await browser.newContext({ viewport: vp, deviceScaleFactor: DPR, reducedMotion: "reduce", colorScheme: "dark", locale: "en-US", timezoneId: "UTC" });
-  return ctx.newPage();
-};
-const meta = await (async () => { const p = await newPage({ width: 800, height: 600 }); await p.goto(base); await p.waitForFunction(() => window.__ready); const m = await p.evaluate(() => window.__meta); await p.context().close(); return m; })();
-
-const matches = (id) => !FILTER || FILTER.test(id);
-const selected = meta.scenes.filter((x) => matches(x.id));
-if (!selected.length) { console.error(`SCENES=${process.env.SCENES} matches no scene`); await browser.close(); server.close(); process.exit(1); }
-
-const outDir = verify ? fs.mkdtempSync(path.join(os.tmpdir(), "hrn1-")) : path.join(OUT, "png");
-if (!verify && !FILTER) fs.rmSync(outDir, { recursive: true, force: true });
-else if (!verify) {
-  // Partial run: clear only the matching scenes' own PNGs. Scene dirs nest (button/x/size-icon holds
-  // button/x/size-icon/rounding-*), so never remove a scene dir recursively.
-  const ids = new Set([...selected.map((x) => x.id), ...oldManifest.scenes.map((x) => x.id).filter(matches)]);
-  for (const id of ids) {
-    const dir = path.join(outDir, id);
-    if (!fs.existsSync(dir)) continue;
-    for (const f of fs.readdirSync(dir)) if (f.endsWith(".png") && fs.statSync(path.join(dir, f)).isFile()) fs.rmSync(path.join(dir, f));
+function* walk(dir) {
+  for (const e of fs.readdirSync(dir, { withFileTypes: true })) {
+    const p = path.join(dir, e.name);
+    if (e.isDirectory()) yield* walk(p); else if (e.isFile()) yield p;
   }
 }
-
-const jobs = [];
-for (const s of selected) for (const theme of THEMES) for (const state of s.states ?? ["default"]) jobs.push({ s, theme, state });
-
-const results = new Map();
-async function runJob(page, { s, theme, state }) {
-  await page.setViewportSize(s.kind === "overlay" ? { width: s.viewport.w, height: s.viewport.h } : { width: 800, height: 600 });
-  await page.goto(`${base}?scene=${encodeURIComponent(s.id)}&theme=${theme}`);
-  await page.waitForFunction(() => window.__ready);
-  await page.mouse.move(0, 0);
-  for (const a of s.actions ?? []) {
-    const loc = page.locator(a.selector).first();
-    if (a.type === "click") await loc.click();
-    else if (a.type === "hover") await loc.hover();
-    else if (a.type === "contextmenu") await loc.click({ button: "right" });
-  }
-  const tsel = s.target ?? "#stage button, #stage a, #stage input, #stage textarea, #stage [role=switch], #stage [role=checkbox], #stage [role=slider], #stage [role=radio], #stage [role=tab]";
-  const target = page.locator(tsel).first();
-  if (state === "hover") await target.hover();
-  else if (state === "focus") { await page.keyboard.press("Shift"); await target.focus(); }
-  else if (state === "active") { await target.hover(); await page.mouse.down(); }
-  const want = { hover: ":hover", active: ":hover", focus: ":focus" }[state];
-  if (want) {
-    const applied = await target.evaluate((el, q) => el.matches(q), want);
-    if (!applied) throw new Error(`${state} not applied`);
-  }
-  await page.waitForTimeout(s.wait ?? 150);
-  // Freeze SMIL (react-loading-icons Loader) at t=0; CSS freeze does not cover it.
-  await page.evaluate(() => { document.querySelectorAll("svg").forEach((v) => { try { v.pauseAnimations(); v.setCurrentTime(0); } catch {} }); });
-  await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
-  const file = path.join(outDir, s.id, `${state}.${theme}.png`);
-  fs.mkdirSync(path.dirname(file), { recursive: true });
-  const buf = s.kind === "overlay" ? await page.screenshot({ animations: "disabled", caret: "hide" }) : await page.locator("#stage").screenshot({ animations: "disabled", caret: "hide" });
-  fs.writeFileSync(file, buf);
-  if (state === "active") await page.mouse.up();
-  const dead = state === "default" && theme === "dark" ? await page.evaluate(() => window.__deadClasses()) : undefined;
-  results.set(`${s.id}|${state}|${theme}`, { file: path.relative(outDir, file), sha256: crypto.createHash("sha256").update(buf).digest("hex"), bytes: buf.length, dead });
+// Write via a sibling temp file and rename, so the manifest is never half-written.
+function writeManifest(json) {
+  const t = MANIFEST + ".tmp-" + process.pid;
+  fs.writeFileSync(t, json);
+  fs.renameSync(t, MANIFEST);
 }
-let next = 0;
-await Promise.all(Array.from({ length: WORKERS }, async () => {
-  while (next < jobs.length) {
-    const j = jobs[next++];
-    try {
-      // Under load a hover/focus paint can lag; accept an image only once two consecutive captures agree.
+
+let server, browser, tmpDir = null;
+async function main() {
+  server = http.createServer((req, res) => {
+    let rel;
+    try { rel = decodeURIComponent(new URL(req.url, "http://x").pathname); } catch { res.statusCode = 400; return res.end(); }
+    // Resolve after decoding: %2e%2e/ survives URL normalisation, so confine the result to dist/.
+    const p = path.resolve(dist, "." + path.sep + rel);
+    const inside = p === dist || p.startsWith(dist + path.sep);
+    const f = inside && fs.existsSync(p) && fs.statSync(p).isFile() ? p : path.join(dist, "index.html");
+    res.setHeader("content-type", types[path.extname(f)] ?? "application/octet-stream");
+    fs.createReadStream(f).pipe(res);
+  });
+  await new Promise((r) => server.listen(0, "127.0.0.1", r));
+  const base = `http://127.0.0.1:${server.address().port}/index.html`;
+
+  browser = await chromium.launch({
+    executablePath: chromePath,
+    args: ["--font-render-hinting=none", "--disable-lcd-text", "--force-color-profile=srgb", "--disable-gpu", "--hide-scrollbars", "--disable-features=PaintHolding", "--force-device-scale-factor=" + DPR],
+  });
+  if (wantBrowser && browser.version() !== wantBrowser) {
+    // No override: a different browser needs a deliberate rebaseline (README, "Browser").
+    console.error(`browser ${browser.version()} does not match the manifest baseline ${wantBrowser} (${chromePath ?? "playwright default"}); set CHROME_PATH to a ${wantBrowser} chrome-headless-shell, or rebaseline as the README describes`);
+    return 1;
+  }
+  const newPage = async (vp) => {
+    const ctx = await browser.newContext({ viewport: vp, deviceScaleFactor: DPR, reducedMotion: "reduce", colorScheme: "dark", locale: "en-US", timezoneId: "UTC" });
+    return ctx.newPage();
+  };
+  const meta = await (async () => { const p = await newPage({ width: 800, height: 600 }); await p.goto(base); await p.waitForFunction(() => window.__ready); const m = await p.evaluate(() => window.__meta); await p.context().close(); return m; })();
+
+  const matches = (id) => !FILTER || FILTER.test(id);
+  const selected = meta.scenes.filter((x) => matches(x.id));
+  if (!selected.length) { console.error(`SCENES=${process.env.SCENES} matches no scene`); return 1; }
+
+  // Every mode renders into a fresh temp dir. --verify compares and discards it; a render swaps it into ../png
+  // only after every capture succeeded. Non-verify temp dirs sit in OUT so the final moves are same-filesystem renames.
+  tmpDir = fs.mkdtempSync(verify ? path.join(os.tmpdir(), "hrn1-") : path.join(OUT, ".hrn1-render-"));
+  const outDir = path.join(tmpDir, "png");
+  fs.mkdirSync(outDir);
+
+  const jobs = [];
+  for (const s of selected) for (const theme of THEMES) for (const state of s.states ?? ["default"]) jobs.push({ s, theme, state });
+
+  const results = new Map();
+  async function runJob(page, { s, theme, state }) {
+    if (TEST_FAIL_SCENE && s.id === TEST_FAIL_SCENE) throw new Error(`HRN1_TEST_FAIL_SCENE=${TEST_FAIL_SCENE} (test-only forced failure)`);
+    await page.setViewportSize(s.kind === "overlay" ? { width: s.viewport.w, height: s.viewport.h } : { width: 800, height: 600 });
+    await page.goto(`${base}?scene=${encodeURIComponent(s.id)}&theme=${theme}`);
+    await page.waitForFunction(() => window.__ready);
+    await page.mouse.move(0, 0);
+    for (const a of s.actions ?? []) {
+      const loc = page.locator(a.selector).first();
+      if (a.type === "click") await loc.click();
+      else if (a.type === "hover") await loc.hover();
+      else if (a.type === "contextmenu") await loc.click({ button: "right" });
+    }
+    const tsel = s.target ?? "#stage button, #stage a, #stage input, #stage textarea, #stage [role=switch], #stage [role=checkbox], #stage [role=slider], #stage [role=radio], #stage [role=tab]";
+    const target = page.locator(tsel).first();
+    if (state === "hover") await target.hover();
+    else if (state === "focus") { await page.keyboard.press("Shift"); await target.focus(); }
+    else if (state === "active") { await target.hover(); await page.mouse.down(); }
+    const want = { hover: ":hover", active: ":hover", focus: ":focus" }[state];
+    if (want) {
+      const applied = await target.evaluate((el, q) => el.matches(q), want);
+      if (!applied) throw new Error(`${state} not applied`);
+    }
+    await page.waitForTimeout(s.wait ?? 150);
+    // Freeze SMIL (react-loading-icons Loader) at t=0; CSS freeze does not cover it.
+    await page.evaluate(() => { document.querySelectorAll("svg").forEach((v) => { try { v.pauseAnimations(); v.setCurrentTime(0); } catch {} }); });
+    await page.evaluate(() => new Promise((r) => requestAnimationFrame(() => requestAnimationFrame(r))));
+    const file = path.join(outDir, s.id, `${state}.${theme}.png`);
+    fs.mkdirSync(path.dirname(file), { recursive: true });
+    const buf = s.kind === "overlay" ? await page.screenshot({ animations: "disabled", caret: "hide" }) : await page.locator("#stage").screenshot({ animations: "disabled", caret: "hide" });
+    fs.writeFileSync(file, buf);
+    if (state === "active") await page.mouse.up();
+    const dead = state === "default" && theme === "dark" ? await page.evaluate(() => window.__deadClasses()) : undefined;
+    results.set(`${s.id}|${state}|${theme}`, { file: path.relative(outDir, file), sha256: crypto.createHash("sha256").update(buf).digest("hex"), bytes: buf.length, dead });
+  }
+  let next = 0;
+  await Promise.all(Array.from({ length: WORKERS }, async () => {
+    while (next < jobs.length) {
+      const j = jobs[next++];
       const key = `${j.s.id}|${j.state}|${j.theme}`;
-      let prev = null;
-      for (let attempt = 0; attempt < 8; attempt++) {
-        // Fresh context per capture: page reuse leaks compositor/raster state between scenes.
-        const page = await newPage({ width: 800, height: 600 });
-        try { await runJob(page, j); } finally { await page.context().close(); }
-        const h = results.get(key).sha256;
-        if (h === prev) break;
-        prev = h;
-        if (attempt === 7) throw new Error("unstable capture");
+      try {
+        // Under load a hover/focus paint can lag; accept an image only once two consecutive captures agree.
+        let prev = null;
+        for (let attempt = 0; attempt < 8; attempt++) {
+          // Fresh context per capture: page reuse leaks compositor/raster state between scenes.
+          const page = await newPage({ width: 800, height: 600 });
+          try { await runJob(page, j); } finally { await page.context().close(); }
+          const h = results.get(key).sha256;
+          if (h === prev) break;
+          prev = h;
+          if (attempt === 7) throw new Error("unstable capture");
+        }
+      } catch (e) {
+        // A failed or unstable job must not leave an earlier attempt's result behind.
+        results.delete(key);
+        console.error(`FAIL ${j.s.id} ${j.state} ${j.theme}: ${String(e).split("\n")[0]}`); process.exitCode = 1;
+        // Test-only: the forced failure also stops the queue, so a failed full run can be proven in seconds.
+        if (TEST_FAIL_SCENE && j.s.id === TEST_FAIL_SCENE) next = jobs.length;
       }
-    } catch (e) { console.error(`FAIL ${j.s.id} ${j.state} ${j.theme}: ${String(e).split("\n")[0]}`); process.exitCode = 1; }
-  }
-}));
-await browser.close(); server.close();
+    }
+  }));
+  const browserVersion = browser.version();
+  await browser.close(); browser = null;
+  server.close(); server = null;
 
-const rendered = selected.map((s) => {
-  const files = {};
-  let dead = [];
-  for (const theme of THEMES) for (const state of s.states ?? ["default"]) {
-    const r = results.get(`${s.id}|${state}|${theme}`);
-    if (!r) continue;
-    files[`${state}.${theme}`] = { path: `png/${r.file}`, sha256: r.sha256, bytes: r.bytes };
-    if (r.dead) dead = r.dead;
-  }
-  const { states, width, pad, viewport, target, actions, wait, ...keep } = s;
-  return { ...keep, kind: s.kind ?? "element", states: s.states ?? ["default"], themes: THEMES, dead_classes: dead.filter((c) => !MARKERS.has(c)), marker_classes: dead.filter((c) => MARKERS.has(c)), hrn3_flag: dead.some((c) => !MARKERS.has(c)), files };
-});
+  const rendered = selected.map((s) => {
+    const files = {};
+    let dead = [];
+    for (const theme of THEMES) for (const state of s.states ?? ["default"]) {
+      const r = results.get(`${s.id}|${state}|${theme}`);
+      if (!r) continue;
+      files[`${state}.${theme}`] = { path: `png/${r.file}`, sha256: r.sha256, bytes: r.bytes };
+      if (r.dead) dead = r.dead;
+    }
+    const { states, width, pad, viewport, target, actions, wait, ...keep } = s;
+    return { ...keep, kind: s.kind ?? "element", states: s.states ?? ["default"], themes: THEMES, dead_classes: dead.filter((c) => !MARKERS.has(c)), marker_classes: dead.filter((c) => MARKERS.has(c)), hrn3_flag: dead.some((c) => !MARKERS.has(c)), files };
+  });
 
-if (verify) {
-  // Expect only the baseline entries this run was asked to render (all of them without SCENES).
-  const want = new Map(); for (const s of oldManifest.scenes) if (matches(s.id)) for (const [k, f] of Object.entries(s.files)) want.set(`${s.id}|${k}`, f.sha256);
-  let ok = 0, bad = 0;
-  for (const s of rendered) for (const [k, f] of Object.entries(s.files)) { if (want.get(`${s.id}|${k}`) === f.sha256) ok++; else { bad++; console.log("MISMATCH", s.id, k); } }
-  const seen = new Set(rendered.flatMap((s) => Object.keys(s.files).map((k) => `${s.id}|${k}`)));
-  const missing = [...want.keys()].filter((k) => !seen.has(k));
-  for (const k of missing) console.log("MISSING", ...k.split("|"));
-  console.log(`verify: ${ok} identical, ${bad} different, ${missing.length} missing of ${want.size}${FILTER ? ` (SCENES=${process.env.SCENES}, ${selected.length} scenes)` : ""}`);
-  if (process.env.KEEP) console.log("kept", outDir); else fs.rmSync(outDir, { recursive: true, force: true });
-  process.exit(bad || missing.length || process.exitCode ? 1 : 0);
+  if (verify) {
+    // Expect only the baseline entries this run was asked to render (all of them without SCENES).
+    const want = new Map(); for (const s of oldManifest.scenes) if (matches(s.id)) for (const [k, f] of Object.entries(s.files)) want.set(`${s.id}|${k}`, f.sha256);
+    let ok = 0, bad = 0;
+    for (const s of rendered) for (const [k, f] of Object.entries(s.files)) { if (want.get(`${s.id}|${k}`) === f.sha256) ok++; else { bad++; console.log("MISMATCH", s.id, k); } }
+    const seen = new Set(rendered.flatMap((s) => Object.keys(s.files).map((k) => `${s.id}|${k}`)));
+    const missing = [...want.keys()].filter((k) => !seen.has(k));
+    for (const k of missing) console.log("MISSING", ...k.split("|"));
+    console.log(`verify: ${ok} identical, ${bad} different, ${missing.length} missing of ${want.size}${FILTER ? ` (SCENES=${process.env.SCENES}, ${selected.length} scenes)` : ""}`);
+    if (process.env.KEEP) { console.log("kept", tmpDir); tmpDir = null; }
+    return bad || missing.length || process.exitCode ? 1 : 0;
+  }
+
+  // Any failed capture, full or filtered: ../png and ../manifest.json stay exactly as they were.
+  if (process.exitCode) { console.error("render had failures; ../png and ../manifest.json left unchanged"); return 1; }
+
+  // Partial run: merge into the existing manifest in its own order; entries outside SCENES are kept verbatim.
+  // A scene new to the manifest is appended at the end.
+  let scenes = rendered;
+  if (FILTER) {
+    const byId = new Map(rendered.map((s) => [s.id, s]));
+    const oldIds = new Set(oldManifest.scenes.map((s) => s.id));
+    scenes = oldManifest.scenes.flatMap((s) => (!matches(s.id) ? [s] : byId.has(s.id) ? [byId.get(s.id)] : []));
+    for (const s of rendered) if (!oldIds.has(s.id)) scenes.push(s);
+  }
+
+  const covered = new Set(scenes.flatMap((s) => s.exports));
+  const runtime = new Set(meta.exports);
+  const rest = meta.exports.filter((e) => !USED.includes(e));
+  const images = scenes.reduce((n, s) => n + Object.keys(s.files).length, 0);
+  const pngs = scenes.reduce((n, s) => n + Object.values(s.files).reduce((m, f) => m + f.bytes, 0), 0);
+  const manifest = {
+    schema: 1,
+    generated_by: "docs/native/ui-reference/primitives/generator/render.mjs",
+    package: { "@spacedrive/primitives": "0.2.3", "@spacedrive/tokens": "0.2.3" },
+    render: { dpr: DPR, themes: THEMES, browser: "chrome-headless-shell " + browserVersion, font: "Inter 400/500/600/700 (@fontsource/inter, bundled)", animations: "disabled (transition/animation none)", host_css: "mirrors apps/tauri/src/index.css (tailwindcss-radix, tailwindcss-animate, @headlessui/tailwindcss, @tailwindcss/forms)" },
+    coverage: {
+      used_exports: { total: USED.length, covered: USED.filter((e) => covered.has(e)), uncovered: USED.filter((e) => !covered.has(e)) },
+      other_exports: { total: rest.length, covered: rest.filter((e) => covered.has(e)).length, non_visual: Object.keys(meta.nonVisual).filter((e) => !covered.has(e)), uncovered: rest.filter((e) => !covered.has(e) && !(e in meta.nonVisual)) },
+      runtime_exports: runtime.size, scenes: scenes.length, images, png_bytes: pngs,
+    },
+    non_visual_exports: meta.nonVisual,
+    scenes,
+  };
+  const json = JSON.stringify(manifest, null, 1) + "\n";
+
+  if (FILTER) {
+    // Clear only the matching scenes' own PNGs. Scene dirs nest (button/x/size-icon holds
+    // button/x/size-icon/rounding-*), so never remove a scene dir recursively.
+    const ids = new Set([...selected.map((x) => x.id), ...oldManifest.scenes.map((x) => x.id).filter(matches)]);
+    for (const id of ids) {
+      const dir = path.join(PNG, id);
+      if (!fs.existsSync(dir)) continue;
+      for (const f of fs.readdirSync(dir)) if (f.endsWith(".png") && fs.statSync(path.join(dir, f)).isFile()) fs.rmSync(path.join(dir, f));
+    }
+    for (const f of walk(outDir)) moveFile(f, path.join(PNG, path.relative(outDir, f)));
+  } else {
+    // Full run: swap the whole png/ dir. The old one moves into tmpDir and is removed with it.
+    if (fs.existsSync(PNG)) fs.renameSync(PNG, path.join(tmpDir, "png.old"));
+    fs.renameSync(outDir, PNG);
+  }
+  writeManifest(json);
+  console.log(JSON.stringify({ ...(FILTER ? { rendered_scenes: rendered.length, rendered_images: results.size } : {}), scenes: scenes.length, images, png_mb: (pngs / 1e6).toFixed(1), used_uncovered: manifest.coverage.used_exports.uncovered, other_uncovered: manifest.coverage.other_exports.uncovered, flagged: scenes.filter((s) => s.hrn3_flag).length }));
+  return 0;
 }
 
-// Partial run: merge into the existing manifest in its own order; entries outside SCENES are kept verbatim.
-// A failed capture would leave a matching entry short of files, so a failed partial run keeps the old manifest.
-if (FILTER && process.exitCode) { console.error("partial run had failures; ../manifest.json left unchanged"); process.exit(1); }
-let scenes = rendered;
-if (FILTER) {
-  const byId = new Map(rendered.map((s) => [s.id, s]));
-  const oldIds = new Set(oldManifest.scenes.map((s) => s.id));
-  scenes = oldManifest.scenes.flatMap((s) => (!matches(s.id) ? [s] : byId.has(s.id) ? [byId.get(s.id)] : []));
-  for (const s of rendered) if (!oldIds.has(s.id)) scenes.push(s);
+let code = 1;
+try { code = await main(); }
+catch (e) { console.error(e); code = 1; }
+finally {
+  if (browser) await browser.close().catch(() => {});
+  if (server) server.close();
+  // Only the temp dir this run created; other hrn1-* dirs in $TMPDIR are left alone.
+  if (tmpDir) fs.rmSync(tmpDir, { recursive: true, force: true });
 }
-
-const covered = new Set(scenes.flatMap((s) => s.exports));
-const runtime = new Set(meta.exports);
-const rest = meta.exports.filter((e) => !USED.includes(e));
-const images = scenes.reduce((n, s) => n + Object.keys(s.files).length, 0);
-const pngs = scenes.reduce((n, s) => n + Object.values(s.files).reduce((m, f) => m + f.bytes, 0), 0);
-const manifest = {
-  schema: 1,
-  generated_by: "docs/native/ui-reference/primitives/generator/render.mjs",
-  package: { "@spacedrive/primitives": "0.2.3", "@spacedrive/tokens": "0.2.3" },
-  render: { dpr: DPR, themes: THEMES, browser: "chrome-headless-shell " + browser.version(), font: "Inter 400/500/600/700 (@fontsource/inter, bundled)", animations: "disabled (transition/animation none)", host_css: "mirrors apps/tauri/src/index.css (tailwindcss-radix, tailwindcss-animate, @headlessui/tailwindcss, @tailwindcss/forms)" },
-  coverage: {
-    used_exports: { total: USED.length, covered: USED.filter((e) => covered.has(e)), uncovered: USED.filter((e) => !covered.has(e)) },
-    other_exports: { total: rest.length, covered: rest.filter((e) => covered.has(e)).length, non_visual: Object.keys(meta.nonVisual).filter((e) => !covered.has(e)), uncovered: rest.filter((e) => !covered.has(e) && !(e in meta.nonVisual)) },
-    runtime_exports: runtime.size, scenes: scenes.length, images, png_bytes: pngs,
-  },
-  non_visual_exports: meta.nonVisual,
-  scenes,
-};
-fs.writeFileSync(MANIFEST, JSON.stringify(manifest, null, 1) + "\n");
-console.log(JSON.stringify({ ...(FILTER ? { rendered_scenes: rendered.length, rendered_images: results.size } : {}), scenes: scenes.length, images, png_mb: (pngs / 1e6).toFixed(1), used_uncovered: manifest.coverage.used_exports.uncovered, other_uncovered: manifest.coverage.other_exports.uncovered, flagged: scenes.filter((s) => s.hrn3_flag).length }));
+process.exit(code);
