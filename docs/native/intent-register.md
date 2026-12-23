@@ -22,6 +22,8 @@ Intent sources, in the order used: design docs and Jamie's decisions (`notes/int
 | Registered keybinds (B) | 14 | 14 | 1 | 0 | 29 |
 | **All** | 248 | 175 | 120 | 0 | 543 |
 
+423 = 422 rows across PARITY surfaces + G-KNOW-1 (explorer-knowledge has no PARITY row).
+
 Hand-check (12-22): every DEFECT row whose intent was inferred (from a name, token, sibling or "the name says") was checked against the React source: 62 dead-class rows and 52 G-* rows (114 in all), plus a random sample of 20 other DEFECT and 10 INTENDED rows. Rows changed by that check say "Hand-checked 12-22" in their intent. Verdict changes: `bg-orange-500`, `bg-pink-500`, `bg-purple-500` → DEAD-CODE; G-QP-7, G-SHL-2 → INTENDED; G-DATA-7 → DEAD-CODE.
 
 ## Resolved provisionally by Director 12-22
@@ -225,6 +227,7 @@ Controls that look live and do nothing. Verdict is DEAD-CODE (do not build) unle
 Grouped by page; the gap text is the first sentence of the entry on the linked page. `intent` is the cited reason for the verdict.
 
 
+<a id="activity-and-toasts"></a>
 ### activity-and-toasts ([activity-and-toasts.md](ui-reference/activity-and-toasts.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -241,6 +244,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-ACT-10 | The toast background token is bg-app-dark-box at 90%; [visual-system.md](visual-system.md) should confirm it reads on the light theme. | **INTENDED** | Copied as React renders it. |
 | G-ACT-11 | Toaster placement and timing are sonner defaults rather than explicit; replicate the defaults (bottom-right, 4s). | **INTENDED** | Copied as React renders it. |
 
+<a id="analyzer"></a>
 ### analyzer ([analyzer.md](ui-reference/analyzer.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -251,6 +255,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-ANLZ-4 | No loading or error state in the detail view; the page is blank until the tree arrives. | **DEFECT** | Add a loading/error state; blank page is a missing branch, siblings (File Kinds, Trash) have loading text. |
 | G-ANLZ-5 | Not attached sources are dimmed to 70% but still open. | **INTENDED** | Copied (dimmed, still opens). |
 
+<a id="explorer-column"></a>
 ### explorer-column ([explorer-column.md](ui-reference/explorer-column.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -262,6 +267,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-COL-5 | Column width slider does not update live (section 2). | **DEFECT** | The Column Width slider is a visible control and must apply live (same as EXP-3). |
 | G-COL-6 | No preview column for a selected file (Finder shows one). Missing feature. | **INTENDED** | Missing Finder behaviour, not an intended React behaviour. Copy React; revisit after parity. |
 
+<a id="data"></a>
 ### data ([data.md](ui-reference/data.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -272,7 +278,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-DATA-4 | get_daemon_status returns socket_addr but the Platform type expects socket_path . Harmless; nothing reads it. | **DEAD-CODE** | Implementation or wire detail of the TS client only; nothing to build natively. |
 | G-DATA-5 | The Tauri error and loading screens use bg-gray-950 and text-white, not theme tokens . Visual area should decide. | **INTENDED** | Daemon error and loading screens stay dark (DMN-6). |
 | G-DATA-6 | Web drops Refresh for every normalized query: HttpTransport rejects any event whose body has no matching resource_type, and Refresh is a bare string with no body . | **DEFECT** | Honour Refresh events (gap entry: bug). |
-| G-DATA-7 | Web ignores library_id and path_scope , so every live list on web sees every file event in the daemon and depends on the client-side parent filter. | **DEAD-CODE** | Hand-checked 12-22: web-only. `HttpTransport` shares one EventSource on purpose (browser 6-connection cap, transport.ts:274-279) and the daemon filters for the other transports (:308). Native note: native subscriptions pass library_id and path_scope in the daemon request, as Tauri does. |
+| G-DATA-7 | Web ignores library_id and path_scope , so every live list on web sees every file event in the daemon and depends on the client-side parent filter. | **DEAD-CODE** | Hand-checked 12-22: web-only. `HttpTransport` shares one EventSource on purpose (browser 6-connection cap, packages/ts-client/src/transport.ts:274-279) and the daemon filters for the other transports (:308). Native note: native subscriptions pass library_id and path_scope in the daemon request, as Tauri does. |
 | G-DATA-8 | library_id never narrows resource events on the daemon either , so a volume or device event from another open library can merge into the current list. Known gap. | **INTENDED** | Core gap; client keeps filtering by parent. |
 | G-DATA-9 | No "tag" or "content_kind" resource emitter exists in core (searched every Identifiable impl and register_resource! call). | **DEAD-CODE** | No emitter exists; subscriptions never fire. Do not subscribe. |
 | G-DATA-10 | useSyncMonitor reads camelCase fields (newState, peerDeviceId, peerName, activityType) and tests 'BroadcastSent' in activityType, but the events carry snake_case fields… | **DEAD-CODE** | useSyncMonitor feeds the dead SyncMonitor (ACT-9). |
@@ -297,6 +303,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-DATA-29 | openFilePickerDialog, saveFilePickerDialog and onDragEvent have no call sites in packages/interface/src. Do not build for them. | **DEAD-CODE** | No call sites. |
 | G-DATA-30 | The core.status payload problem described above. Not verified against a running daemon. | **DEAD-CODE** | Implementation or wire detail of the TS client only; nothing to build natively. |
 
+<a id="dialogs"></a>
 ### dialogs ([dialogs.md](ui-reference/dialogs.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -311,6 +318,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-DLG-8 | SyncSetupModal is unreachable. Pairing modal uses `any` props and its own frame. | **DEAD-CODE** | SyncSetupModal unreachable; do not port. Pairing modal is a separate surface. |
 | G-DLG-9 | Pairing copy buttons give no feedback; QR is drawn by a canvas library. | **INTENDED** | Copied; no feedback added. |
 
+<a id="daemon-states"></a>
 ### daemon-states ([daemon-states.md](ui-reference/daemon-states.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -328,6 +336,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-DMN-11 | The macOS notice shows on every platform. | **INTENDED** | Native is macOS-only for now, so the macOS notice is correct as shown. |
 | G-DMN-12 | Uses `bg-sidebar-box`/`border-sidebar-line` inside a content page. | **DEFECT** | A content page uses content tokens (app-box, app-line), not sidebar-box/sidebar-line. |
 
+<a id="drag-and-drop"></a>
 ### drag-and-drop ([drag-and-drop.md](ui-reference/drag-and-drop.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -339,6 +348,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-DND-5 | A drop always asks through a dialog preset to Copy, even within one volume. Finder moves by default on the same volume. Gap to decide with product; | **INTENDED** | Dialog-first copy kept (gap entry). |
 | G-DND-6 | No spring-loaded folders. Gap. | **INTENDED** | Missing feature, not in React; not built in parity. |
 
+<a id="explorer"></a>
 ### explorer ([explorer.md](ui-reference/explorer.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -361,6 +371,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-EXP-16 | Column Width slider does not update live (section 2). | **DEFECT** | Per-path sort and live column width are visible controls whose wiring reads the wrong field (context.tsx:761-766,828,885-896). Make them work. |
 | G-EXP-17 | "Fit to View" and "Reset Zoom" in size view do the same thing (section 9). | **INTENDED** | Fit to View and Reset Zoom stay as two entries doing the same thing (copied). |
 
+<a id="file-operations"></a>
 ### file-operations ([file-operations.md](ui-reference/file-operations.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -384,6 +395,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-FOP-17 | Undo always confirms through a dialog; Finder undoes immediately. Product decision; keep the dialog. | **INTENDED** | Missing feature or deliberate product behaviour (confirm dialogs); gap entry says keep. Not built in parity. |
 | G-FOP-18 | No redo. Gap. | **INTENDED** | Missing feature or deliberate product behaviour (confirm dialogs); gap entry says keep. Not built in parity. |
 
+<a id="explorer-grid"></a>
 ### explorer-grid ([explorer-grid.md](ui-reference/explorer-grid.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -396,6 +408,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-GRID-6 | The 12px top and bottom padding on the sizer have no effect. | **DEAD-CODE** | Ignored prop and padding with no effect. |
 | G-GRID-7 | The drag preview card (the behavior pages ([keyboard.md](keyboard.md) and the pages it links)) labels the item with `file.name` only, so a dragged `photo.jpg` reads… | **DEFECT** | Drag preview shows the full file name with extension. |
 
+<a id="overview"></a>
 ### overview ([overview.md](ui-reference/overview.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -411,6 +424,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-HOME-9 | SourceRow uses the HDD icon for every source and shows `toLocaleTimeString` without a date. | **INTENDED** | Copied (icon choices, counts, library-device count, HDD icon). |
 | G-HOME-10 | ContentBreakdown, DeviceJobActivity and mockData are dead code. | **DEAD-CODE** | ContentBreakdown, DeviceJobActivity, mockData are dead. |
 
+<a id="icons"></a>
 ### icons ([icons.md](ui-reference/icons.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -451,6 +465,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-ICON-34 | `apps/tauri/src/components/DragDemo.tsx@723724b` is a dev route (`/drag-demo`) using Copy, Eye, Share, Trash. Do not port. | **DEAD-CODE** | Dead code or dead data. |
 | G-ICON-35 | The two inline SVGs and the text check mark are not from Phosphor or `packages/assets`; | **DEFECT** | Hand-checked 12-22: two parts. (a) Keybind labels: ⌘ on macOS, Ctrl elsewhere (ViewModeMenu.tsx, useFileContextMenu.ts, useVolumeContextMenu.ts, TabBar.tsx). Native is macOS-only for now, so ⌘ is correct there. (b) The two inline SVGs and the text check mark: draw them with Phosphor or `packages/assets` art. Their file location is not cited and was not found in ViewModeMenu.tsx. |
 
+<a id="inspector"></a>
 ### inspector ([inspector.md](ui-reference/inspector.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -472,6 +487,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-INSP-15 | Export timeline is disabled on web because there is no folder picker. | **INTENDED** | Copied; export enabled because native has a folder picker. |
 | G-INSP-16 | Only jobs started from this app instance show progress here. | **INTENDED** | Copied; export enabled because native has a folder picker. |
 
+<a id="file-items"></a>
 ### file-items ([file-items.md](ui-reference/file-items.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -489,6 +505,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-ITEM-11 | Red and amber tones have no CSS, so conflict, replace, and delete badges render as plain text with no fill, and the delete strikethrough has the default color. Bug; | **DEFECT** | Plan badges use status-error and status-warning (PlanMark.tsx:36-38). |
 | G-ITEM-12 | Column and media views show no plan marks. | **INTENDED** | Missing feature; not built in parity. |
 
+<a id="keyboard"></a>
 ### keyboard ([keyboard.md](ui-reference/keyboard.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -503,6 +520,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-KEY-8 | No context menu at all in text fields in the desktop app (copy/paste by right-click is impossible). Gap. | **INTENDED** | Native text-field behaviour; verify on a Mac during the card. |
 | G-KEY-9 | Possible key swallowing by enabled menu items (behavior 4). Verify on a Mac. | **INTENDED** | Native text-field behaviour; verify on a Mac during the card. |
 
+<a id="file-kinds"></a>
 ### file-kinds ([file-kinds.md](ui-reference/file-kinds.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -514,12 +532,14 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-KINDS-5 | There is no sidebar entry by default. It is reachable only as a configurable sidebar item or by URL. | **INTENDED** | Copied. |
 | G-KINDS-6 | No error state. | **DEFECT** | Add an error state. |
 
+<a id="explorer-knowledge"></a>
 ### explorer-knowledge ([explorer-knowledge.md](ui-reference/explorer-knowledge.md))
 
 | Gap | What | Verdict | Intent / decision |
 |---|---|---|---|
 | G-KNOW-1 | Prototype with fake data (Conversations, Intelligence). Not a product surface. Do not replicate unless a maintainer asks. | **DEAD-CODE** | Prototype with fake data. |
 
+<a id="explorer-list"></a>
 ### explorer-list ([explorer-list.md](ui-reference/explorer-list.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -532,6 +552,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-LIST-6 | Header cells for the video columns look clickable (pointer and hover) but do nothing. | **DEFECT** | Non-sortable headers must not look clickable. |
 | G-LIST-7 | `TABLE_PADDING_Y` top padding is cancelled by the translate math , so there is no gap under the header. | **DEAD-CODE** | Top padding has no effect; not built. |
 
+<a id="explorer-media"></a>
 ### explorer-media ([explorer-media.md](ui-reference/explorer-media.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -544,6 +565,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-MEDIA-6 | The view is `absolute inset-0` against the explorer frame, so in browse mode it can cover the plan preview and permission banners . Verify with a screenshot. | **DEFECT** | The media view must not cover the plan preview and permission banners. |
 | G-MEDIA-7 | The sticky date header takes 75px of layout height above the first row. | **INTENDED** | Copied. |
 
+<a id="context-menus"></a>
 ### context-menus ([context-menus.md](ui-reference/context-menus.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -560,6 +582,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-MENU-10 | Tauri native menus receive display strings such as `⌘C` as accelerators; whether Tauri parses these is unverified, and on failure the web menu appears instead. | **DEAD-CODE** | Tauri native-menu detail and dead listener. NSMenu is a native bridge (decisions Q1). |
 | G-MENU-11 | `apps/tauri/src/routes/ContextMenuWindow.tsx@723724b` listens for `context-menu-data-<id>` events that nothing emits. Dead code. | **DEAD-CODE** | Tauri native-menu detail and dead listener. NSMenu is a native bridge (decisions Q1). |
 
+<a id="navigation"></a>
 ### navigation ([navigation.md](ui-reference/navigation.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -574,6 +597,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-NAV-8 | Path bar widths come from character counts, not measured text. | **INTENDED** | Copied as React ships. |
 | G-NAV-9 | No drop targets on breadcrumbs. Gap. | **INTENDED** | Copied as React ships. |
 
+<a id="protection"></a>
 ### protection ([protection.md](ui-reference/protection.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -587,6 +611,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-PROT-7 | "unindexed" is drawn but has no legend entry. | **INTENDED** | Copied. |
 | G-PROT-8 | `files.duplicates` is a core query and ignores the current library. | **INTENDED** | Copied. |
 
+<a id="quick-preview"></a>
 ### quick-preview ([quick-preview.md](ui-reference/quick-preview.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -610,6 +635,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-QP-17 | QuickPreviewModal and QuickPreviewOverlay are dead code; the window preview is never opened from the UI. | **DEAD-CODE** | Unused or dead code, JS bundles. |
 | G-QP-18 | Extension viewer bundles are JS modules. | **DEAD-CODE** | Unused or dead code, JS bundles. |
 
+<a id="routes"></a>
 ### routes ([routes.md](ui-reference/routes.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -621,6 +647,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-RTE-5 | After an error, the host `div` is not rendered. The effect then exits early (`!el`) before `setError(null)`, so moving to another view in the same mounted route keeps… | **DEAD-CODE** | Extension UIs out of scope (decisions 13:25). |
 | G-RTE-6 | While `extensions.list` loads, or with no server URL, the page is an empty host with no loading text. | **DEAD-CODE** | Extension UIs out of scope (decisions 13:25). |
 
+<a id="sidebar"></a>
 ### sidebar ([sidebar.md](ui-reference/sidebar.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -640,13 +667,14 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-SB-13 | New tags get a random color . Replicate. | **INTENDED** | Copied. |
 | G-SB-14 | contextTags prop is accepted and ignored . Dead prop. | **DEAD-CODE** | Orphaned drag code and dead prop. |
 
+<a id="selection"></a>
 ### selection ([selection.md](ui-reference/selection.md))
 
 | Gap | What | Verdict | Intent / decision |
 |---|---|---|---|
 | G-SEL-1 | Grid, list, media and column arrow handlers ignore focused text fields, inline rename and open dialogs; they also call `preventDefault`. | **DEFECT** | Gap entry says do not replicate; one handler, arrows respect focused fields, first arrow selects first item. |
 | G-SEL-2 | List view has two Up/Down handlers on the same key; Shift+Up/Down likely collapses to one row, and with "folders first" the explorer handler reads a differently ordered… | **DEFECT** | Gap entry says do not replicate; one handler, arrows respect focused fields, first arrow selects first item. |
-| G-SEL-3 | Typeahead and ⌘A read a listing fetched without `folders_first` and only for a current path, so they select by a different order than the screen and do nothing in… | **DEFECT** | Gap entry says do not replicate; one handler, arrows respect focused fields, first arrow selects first item. |
+| G-SEL-3 | Typeahead and ⌘A read a listing fetched without `folders_first` and only for a current path, so they select by a different order than the screen and do nothing in… | **DEFECT** | Bind through the registry; select the on-screen listing order (per keybind row `explorer.selectAll`). |
 | G-SEL-4 | First arrow press with nothing focused skips the first item in grid (Right/Down) and list (Down). Do not replicate; Finder selects the first item. | **DEFECT** | Gap entry says do not replicate; one handler, arrows respect focused fields, first arrow selects first item. |
 | G-SEL-5 | No visible keyboard focus in grid, list or column view. Gap for later. | **INTENDED** | Missing feature or library defaults; copied. |
 | G-SEL-6 | Blank-space click does not clear the selection in grid (target check) or list (no handler) (static). | **DEFECT** | Blank-space click clears the selection (intended rule). |
@@ -657,6 +685,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-SEL-11 | On Linux, additive marquee needs Shift or Meta (Super), not Ctrl, because the check is `isWindows ? ctrl : meta` . Gap. | **DEAD-CODE** | Linux only. |
 | G-SEL-12 | No marquee in column, media or size views. Gap (Finder has it in column view). | **INTENDED** | Missing feature or library defaults; copied. |
 
+<a id="settings"></a>
 ### settings ([settings.md](ui-reference/settings.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -699,6 +728,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-SET-36 | The file uses spaces for indentation, unlike the rest of the interface. No user impact. | **DEAD-CODE** | Web or implementation detail. |
 | G-SET-37 | `CircleButton` default variant uses class `text-sidebar-inkDull`, which does not match the token name `sidebar-ink-dull`, so the label color falls back to the inherited… | **DEFECT** | Intended token sidebar-ink-dull. |
 
+<a id="shell"></a>
 ### shell ([shell.md](ui-reference/shell.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -726,6 +756,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-SHL-21 | PathBar width uses character-count estimates, not measured text; long names can clip. Replicate the clamp values; | **INTENDED** | Clamp values copied. |
 | G-SHL-22 | The camelCase token classes above. List as gap; replicate the rendered result, not the intended dull color, unless a maintainer decides to fix it. | **DEFECT** | Intended tokens sidebar-ink-dull / sidebar-ink-faint. Hand-checked 12-22: umbrella row; same defect as EXP-13, SB-12, STOR-3, SET-37/VIS-15 and the dead-class table. Build it once. |
 
+<a id="explorer-size"></a>
 ### explorer-size ([explorer-size.md](ui-reference/explorer-size.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -737,6 +768,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-SIZE-5 | `SizeCircle.tsx` (221 lines) is unused . | **DEAD-CODE** | Unused SizeCircle. |
 | G-SIZE-6 | No keyboard navigation. | **INTENDED** | Missing feature; copied. |
 
+<a id="search"></a>
 ### search ([search.md](ui-reference/search.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -747,6 +779,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-SRCH-4 | Recents lacks the top bar items (no view switcher, no sort), so the user cannot change its view from the Recents page. Likely unintended; list it. | **DEFECT** | Add the view switcher and sort to the Recents top bar, as in browse. Director 12-22, provisional (Jamie's answer overrides). |
 | G-SRCH-5 | `/search` and `/favorites` are "coming soon" placeholders (`packages/interface/src/router.tsx:38-45@723724b`, `:107-114`; | **DEAD-CODE** | Placeholders ("coming soon"). |
 
+<a id="storage"></a>
 ### storage ([storage.md](ui-reference/storage.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -762,6 +795,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-STOR-9 | A sync or create failure after `sources.create` succeeds leaves the dialog open with an error, though the source exists. | **INTENDED** | Copied. |
 | G-STOR-10 | The page title is "Storage", the sidebar label is "Storage", and the add tab is titled "Adapters" while the screen says "Data Adapters". | **INTENDED** | Copied. |
 
+<a id="tabs"></a>
 ### tabs ([tabs.md](ui-reference/tabs.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -774,6 +808,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-TAB-6 | isPinned and icon fields exist but are never set or shown; TabView is an unused placeholder. | **DEAD-CODE** | Browser limitation; unused fields. |
 | G-TAB-7 | Cmd+, and Cmd+Shift+P are registered ids with no handler. | **DEFECT** | Cmd+, opens Settings; Cmd+Shift+P stays a documented no-op (decisions). |
 
+<a id="tag-mode"></a>
 ### tag-mode ([tag-mode.md](ui-reference/tag-mode.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -783,6 +818,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-TAGM-3 | The exit animation never plays (the component returns `null` before `AnimatePresence` when inactive). Cosmetic gap. | **DEFECT** | Exit animation plays. |
 | G-TAGM-4 | The palette is simply the first 10 tags of `tags.search`; no user palette. Gap. | **INTENDED** | Copied. |
 
+<a id="trash"></a>
 ### trash ([trash.md](ui-reference/trash.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -792,6 +828,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-TRASH-3 | Paths split on "/", so Windows paths show whole. | **INTENDED** | Copied. |
 | G-TRASH-4 | "Remove for good" has no undo and no second confirm. | **INTENDED** | Copied. |
 
+<a id="visual-system"></a>
 ### visual-system ([visual-system.md](ui-reference/visual-system.md))
 
 | Gap | What | Verdict | Intent / decision |
@@ -808,7 +845,7 @@ Grouped by page; the gap text is the first sentence of the entry on the linked p
 | G-VIS-10 | Quick Preview code highlighting follows the OS appearance, not the app theme. | **DEFECT** | Prism and Quick Preview loading follow the app theme. |
 | G-VIS-11 | Quick Preview "Loading..." uses `text-ink` on a black backdrop, so it is dark gray on black in light. | **DEFECT** | Prism and Quick Preview loading follow the app theme. |
 | G-VIS-12 | Transparent-image checkerboard is hardcoded `#16161b`, same in every theme. | **INTENDED** | Copied as shipped. |
-| G-VIS-13 | Light `ink-faint` on `app` is 2.98:1 (dark is 4.5:1). | **DEFECT** | Darken light `ink-faint` from hsl(235, 5%, 60%) (#94959e, 2.99:1 on light `app` hsl(235, 5%, 100%) = #ffffff) to **hsl(235, 5%, 48%) (#747581, 4.55:1)**. 48% is the lightest whole-percent step that clears 4.5:1 (49% gives 4.39:1); it stays lighter than light `ink-dull` (40%, 6.07:1). Values from `@spacedrive/tokens@0.2.3` `themes/light.css`; WCAG 2 relative luminance. Director 12-22, provisional (Jamie's answer overrides). |
+| G-VIS-13 | Light `ink-faint` on `app` is 2.98:1 (dark is 4.50:1). | **DEFECT** | Darken light `ink-faint` from hsl(235, 5%, 60%) (#94959e, 2.98:1 on light `app` hsl(235, 5%, 100%) = #ffffff) to **hsl(235, 5%, 48%) (#747581, 4.56:1)**. 48% is the lightest whole-percent step that clears 4.5:1 (49% gives 4.38:1); it stays lighter than light `ink-dull` (40%, 6.06:1). Values from `@spacedrive/tokens@0.2.3` `themes/light.css`; WCAG 2 relative luminance. Director 12-22, provisional (Jamie's answer overrides). |
 | G-VIS-14 | Inspector labels are meant to be dull and section titles faint, but render at full `sidebar-ink`. | **DEFECT** | Labels dull, section titles faint (InfoRow.tsx:18, Section.tsx:16). |
 | G-VIS-15 | Circle-button icons never dim; hover text change is invisible. | **DEFECT** | Circle-button icons dim and hover changes. |
 | G-VIS-16 | Toast type icons are not colored. | **DEFECT** | Hand-checked 12-22: toast icons use `status-success`, `status-error`, `status-warning` (primitives Toast uses dead `text-green-500`/`text-red-500`/`text-yellow-500`). |
