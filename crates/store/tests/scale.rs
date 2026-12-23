@@ -70,6 +70,13 @@ async fn build_stores(manager: &SourceManager, stores: usize, records: usize) {
 		db.apply_files(&writes, &[], &[], None)
 			.await
 			.expect("apply");
+		// Fold the WAL into data.db and truncate it, so the cold-read
+		// test's "before" state has no WAL content for a later write to
+		// hide in.
+		sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+			.execute(db.pool())
+			.await
+			.expect("checkpoint");
 		db.pool().close().await;
 		// `close()` can return while a connection is still being returned
 		// to the pool. That straggler checkpoints its WAL into data.db when
@@ -184,6 +191,44 @@ async fn a_hundred_cold_stores_answer_without_writers() {
 	};
 	let before: Vec<Vec<(String, u64)>> = (0..stores).map(layout).collect();
 
+	// Name and size alone miss an in-place page rewrite that keeps the
+	// length, so also hash every file's content except the WAL and its
+	// shared-memory index (the WAL is asserted empty below; the index is
+	// SQLite's own scratch space).
+	let digests = |store: usize| -> Vec<(String, String)> {
+		let mut files: Vec<(String, String)> =
+			std::fs::read_dir(dir.path().join(format!("store-{store}")))
+				.expect("store dir")
+				.filter_map(|entry| entry.ok())
+				.map(|entry| entry.file_name().to_string_lossy().into_owned())
+				.filter(|name| !name.ends_with("-wal") && !name.ends_with("-shm"))
+				.map(|name| {
+					let bytes =
+						std::fs::read(dir.path().join(format!("store-{store}")).join(&name))
+							.expect("read store file");
+					(name, blake3::hash(&bytes).to_hex().to_string())
+				})
+				.collect();
+		files.sort();
+		files
+	};
+	// A WAL that is absent or zero-length holds no writes. build_stores
+	// checkpoints with TRUNCATE, so this must hold before the fan-out too.
+	let wal_is_empty = |store: usize| -> bool {
+		std::fs::read_dir(dir.path().join(format!("store-{store}")))
+			.expect("store dir")
+			.filter_map(|entry| entry.ok())
+			.filter(|entry| entry.file_name().to_string_lossy().ends_with("-wal"))
+			.all(|entry| entry.metadata().map(|m| m.len() == 0).unwrap_or(false))
+	};
+	for store in 0..stores {
+		assert!(
+			wal_is_empty(store),
+			"store-{store} has a non-empty WAL before the fan-out"
+		);
+	}
+	let before_digests: Vec<Vec<(String, String)>> = (0..stores).map(digests).collect();
+
 	let fan_out = fan_out(&manager, stores, records).await;
 	assert_eq!(
 		fan_out.total_matches,
@@ -210,6 +255,15 @@ async fn a_hundred_cold_stores_answer_without_writers() {
 			ours(&layout(store)),
 			ours(&before[store]),
 			"store-{store} changed on disk under read-only reads"
+		);
+		assert_eq!(
+			digests(store),
+			before_digests[store],
+			"store-{store} content changed on disk under read-only reads"
+		);
+		assert!(
+			wal_is_empty(store),
+			"store-{store} has a non-empty WAL after read-only reads"
 		);
 	}
 }
