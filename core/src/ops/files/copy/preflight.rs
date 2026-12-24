@@ -15,6 +15,7 @@ use super::{
 	action::{FileConflictResolution, FileCopyAction},
 	database::CopyDatabaseQuery,
 	input::FileCopyInput,
+	paths,
 	routing::CopyStrategyRouter,
 };
 use crate::{
@@ -62,6 +63,85 @@ impl PreviewableAction for FileCopyAction {
 crate::register_validate!(FileCopyAction, "files.copy");
 crate::register_preview!(FileCopyAction, "files.copy");
 
+/// The sources that are folders and hold the destination, so that writing
+/// into the destination would write into the folder being read.
+///
+/// This is the one cycle check: the preflight reports it as a finding and
+/// `files.copy` refuses it when the action is built, so no client can start a
+/// copy that recurses. A move shares it, because a streaming move copies
+/// before it deletes.
+///
+/// Both sides are normalized and canonicalized, so `..`, symlinks, a trailing
+/// separator or `/` in a Windows path cannot hide a cycle, then compared by
+/// path component, so `/a/foo` into `/a/foobar` is not one. On Windows the
+/// comparison ignores case and matches a verbatim `\\?\` path to its plain
+/// form. A destination that does not exist yet is resolved
+/// through its nearest existing parent. Only paths on this device are checked:
+/// a source or destination on another device or in the cloud is copied
+/// through a transfer rather than read from this filesystem, and cannot hold
+/// the destination here. A source that is missing is left to the callers'
+/// own missing-source errors.
+pub(super) fn cyclic_sources(sources: &[SdPath], destination: &SdPath) -> Vec<SdPath> {
+	let Some(destination) = destination.as_local_path() else {
+		return Vec::new();
+	};
+	let destination = resolve(&paths::normalize(destination));
+	sources
+		.iter()
+		.filter(|source| {
+			let Some(path) = source.as_local_path() else {
+				return false;
+			};
+			let path = paths::normalize(path);
+			// The copy follows a link to a folder, so a link counts as one.
+			let is_folder = std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir());
+			is_folder
+				&& std::fs::canonicalize(&path)
+					.is_ok_and(|canonical| paths::is_within(&destination, &canonical))
+		})
+		.cloned()
+		.collect()
+}
+
+/// A path as the filesystem spells it: canonical where it exists, and the
+/// canonical nearest parent plus the missing names where it does not.
+fn resolve(path: &Path) -> PathBuf {
+	let mut missing = Vec::new();
+	let mut existing = path.to_path_buf();
+	loop {
+		if let Ok(canonical) = std::fs::canonicalize(&existing) {
+			return missing
+				.iter()
+				.rev()
+				.fold(canonical, |resolved, name| resolved.join(name));
+		}
+		match existing.file_name() {
+			Some(name) => {
+				missing.push(name.to_os_string());
+				existing.pop();
+			}
+			// Ends in `..` or has no parent left to try: nothing on disk
+			// anchors it, so fold the dots away by name.
+			None => return lexical(path),
+		}
+	}
+}
+
+fn lexical(path: &Path) -> PathBuf {
+	use std::path::Component;
+	let mut out = PathBuf::new();
+	for component in path.components() {
+		match component {
+			Component::ParentDir => {
+				out.pop();
+			}
+			Component::CurDir => {}
+			other => out.push(other),
+		}
+	}
+	out
+}
+
 /// Where each source is written: at its own name in the destination, or at the
 /// destination itself for one source given a new name.
 async fn targets(input: &FileCopyInput, destination: &Path) -> Vec<(SdPath, PathBuf)> {
@@ -86,6 +166,9 @@ async fn targets(input: &FileCopyInput, destination: &Path) -> Vec<(SdPath, Path
 }
 
 async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validation, ActionError> {
+	let mut input = input.clone();
+	paths::normalize_sources(&mut input);
+	let input = &input;
 	let mut findings = Vec::new();
 	let mut facts = ExecutionFacts {
 		executes_on: ctx.executes_on(),
@@ -131,6 +214,7 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 		}
 	}
 
+	let cyclic = cyclic_sources(&input.sources.paths, &input.destination);
 	let mut local = Vec::new();
 	for source in &input.sources.paths {
 		let Some(path) = source.as_local_path() else {
@@ -138,7 +222,7 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 		};
 		match tokio::fs::symlink_metadata(path).await {
 			Ok(meta) => {
-				if meta.is_dir() && destination.starts_with(path) {
+				if cyclic.contains(source) {
 					findings.push(
 						Finding::error(CYCLE, "a folder cannot be copied into itself")
 							.at(source.clone()),
@@ -239,6 +323,9 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 }
 
 async fn preview(input: &FileCopyInput, ctx: &PreviewContext) -> Result<FsPlan, ActionError> {
+	let mut input = input.clone();
+	paths::normalize_sources(&mut input);
+	let input = &input;
 	let destination = input
 		.destination
 		.as_local_path()
