@@ -4,13 +4,18 @@
 //!
 //! The provider adds with [`Lru::put`] and evicts with [`Lru::trim`], which
 //! skips the rows on screen: those stay even when they alone pass the
-//! budget, since evicting one only brings it back on the next frame.
+//! budget, since evicting one only brings it back on the next frame. Past
+//! [`CEILING`] times the budget the provider evicts rows on screen too, as a
+//! bound that holds even if it misjudges which rows are on screen.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
 
 /// The CPU budget for decoded tiles: 128 MiB, about 220 full 384 px tiles.
 pub const BUDGET: usize = 128 * 1024 * 1024;
+/// The rows on screen may hold this many budgets, 512 MiB or about 900 full
+/// tiles, before the ones drawn longest ago go anyway.
+pub const CEILING: usize = 4;
 
 pub struct Lru<K, V> {
 	budget: usize,

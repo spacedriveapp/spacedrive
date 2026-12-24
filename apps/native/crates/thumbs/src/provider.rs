@@ -20,6 +20,12 @@
 //! again, lands it, redraws and evicts the next, forever. Eviction takes the
 //! least recently used rows off screen, when a tile lands and again after
 //! each frame, so rows that scrolled away go once they are two frames gone.
+//!
+//! Past a ceiling, [`CEILING`] budgets, the rows on screen drawn longest ago
+//! go too, which bounds memory even if the rows on screen are misjudged.
+//! Such a row is capped: it shows its icon and is not asked about again
+//! until it leaves the screen, so the ceiling cannot restart the loop. Its
+//! image is dropped only once a later frame has drawn the row without it.
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -34,7 +40,7 @@ use sd_native_services::wire::{ContentKind, SdPath, TileIdentity};
 use sd_native_services::ThumbsClient;
 
 use crate::batch::{Batcher, Screen};
-use crate::cache::{Lru, BUDGET};
+use crate::cache::{Lru, BUDGET, CEILING};
 use crate::icons::KindIcons;
 use crate::tiles::{Read, Tiles};
 
@@ -53,25 +59,35 @@ const LOG_EVERY: u64 = 64;
 /// What the worker sends the main thread.
 #[derive(Default)]
 pub struct Landing {
-	/// Images evicted from the cache, none of them on screen, to drop from
-	/// gpui's atlas.
+	/// Images evicted from the cache, none of them drawn in the frame being
+	/// drawn, to drop from gpui's atlas.
 	pub dropped: Vec<Arc<RenderImage>>,
 	/// A row on screen got its tile, so the windows redraw.
 	pub redraw: bool,
 }
 
+/// Where the provider reads the time a row is drawn, to tell frames apart.
+pub type Clock = Box<dyn Fn() -> Instant + Send + Sync>;
+
 /// What the view side and the worker share.
 pub struct Shared {
 	state: Mutex<State>,
 	wake: Notify,
+	clock: Clock,
 }
 
 struct State {
 	batch: Batcher<RowId, SdPath, TileIdentity>,
 	lru: Lru<RowId, Arc<RenderImage>>,
 	screen: Screen<RowId>,
-	/// Images replaced while their row was on screen, dropped once it leaves.
-	retired: Vec<(RowId, Arc<RenderImage>)>,
+	/// Bytes the rows on screen may hold before the ones drawn longest ago
+	/// are evicted anyway.
+	ceiling: usize,
+	/// Images taken from the cache while their row was on screen, replaced
+	/// or capped, and the frame that happened in. Each is dropped once its
+	/// row is drawn in a later frame, with its new tile or its icon, or has
+	/// left the screen; never in a frame that may still draw it.
+	retired: Vec<(RowId, Arc<RenderImage>, u64)>,
 	/// Whether the rows on screen passing the budget has been logged.
 	over_logged: bool,
 	landed: u64,
@@ -79,12 +95,14 @@ struct State {
 
 impl State {
 	/// Evict the least recently used rows off screen until the budget is
-	/// met. Returns the images to drop from the atlas.
+	/// met, then rows on screen down to the ceiling. Returns the images to
+	/// drop from the atlas.
 	fn trim(&mut self) -> Vec<Arc<RenderImage>> {
 		let State {
 			batch,
 			lru,
 			screen,
+			ceiling,
 			retired,
 			over_logged,
 			..
@@ -94,11 +112,36 @@ impl State {
 			batch.forget(&key);
 			dropped.push(image);
 		}
+		if lru.bytes() > *ceiling {
+			// The rows drawn longest ago go first; the ones drawn in this
+			// frame go last. Each is capped, not forgotten, so drawing it
+			// again asks for nothing, and its image is retired, not dropped,
+			// since the frame being drawn may still show it.
+			let frame = screen.frame();
+			let mut capped = 0;
+			for key in screen.oldest_first() {
+				if lru.bytes() <= *ceiling {
+					break;
+				}
+				if let Some(image) = lru.remove(&key) {
+					batch.cap(key);
+					retired.push((key, image, frame));
+					capped += 1;
+				}
+			}
+			tracing::debug!(
+				capped,
+				tiles = lru.len(),
+				ceiling_mib = *ceiling / (1024 * 1024),
+				"the rows on screen pass the thumbnail ceiling; capping the oldest"
+			);
+		}
+		batch.release(|key| screen.is_drawn(key));
 		let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(retired)
 			.into_iter()
-			.partition(|(key, _)| screen.is_drawn(key));
+			.partition(|(key, _, at)| screen.drawn_in(key).is_some_and(|frame| frame <= *at));
 		*retired = kept;
-		dropped.extend(gone.into_iter().map(|(_, image)| image));
+		dropped.extend(gone.into_iter().map(|(_, image, _)| image));
 		if !lru.over_budget() {
 			*over_logged = false;
 		} else if !*over_logged {
@@ -116,16 +159,28 @@ impl State {
 
 impl Shared {
 	pub fn new(budget: usize) -> Arc<Self> {
+		Self::with_clock(
+			budget,
+			budget.saturating_mul(CEILING),
+			Box::new(Instant::now),
+		)
+	}
+
+	/// A provider over `clock`, whose rows on screen may hold `ceiling`
+	/// bytes.
+	pub fn with_clock(budget: usize, ceiling: usize, clock: Clock) -> Arc<Self> {
 		Arc::new(Shared {
 			state: Mutex::new(State {
 				batch: Batcher::default(),
 				lru: Lru::new(budget),
 				screen: Screen::default(),
+				ceiling: ceiling.max(budget),
 				retired: Vec::new(),
 				over_logged: false,
 				landed: 0,
 			}),
 			wake: Notify::new(),
+			clock,
 		})
 	}
 
@@ -140,10 +195,12 @@ impl Shared {
 		if !wants_tile(row) {
 			return None;
 		}
+		let now = visible.then(|| (self.clock)());
 		let mut state = self.lock();
-		// A new frame over the budget may have rows off screen to evict.
-		let started = visible && state.screen.draw(row.id);
-		let trim = started && state.lru.over_budget();
+		// A new frame over the budget may have rows off screen to evict, and
+		// images retired in the last frame may be free to drop.
+		let started = now.is_some_and(|now| state.screen.draw(row.id, now));
+		let trim = started && (state.lru.over_budget() || !state.retired.is_empty());
 		if let Some(image) = state.lru.get(&row.id) {
 			if visible {
 				state.batch.want(row.id, row.sd_path.clone(), true);
@@ -337,7 +394,8 @@ pub async fn run(shared: Arc<Shared>, client: Arc<dyn ThumbsClient>, tx: Unbound
 						continue;
 					}
 					if let Some(old) = state.lru.put(key, image, bytes) {
-						state.retired.push((key, old));
+						let frame = state.screen.frame();
+						state.retired.push((key, old, frame));
 					}
 					let dropped = state.trim();
 					landing.dropped.extend(dropped);
@@ -380,6 +438,7 @@ pub async fn run(shared: Arc<Shared>, client: Arc<dyn ThumbsClient>, tx: Unbound
 #[cfg(test)]
 mod tests {
 	use std::path::PathBuf;
+	use std::sync::atomic::{AtomicU64, Ordering};
 
 	use async_trait::async_trait;
 	use sd_native_services::wire::{EntryKind, ThumbRequestOutput, ThumbSource};
@@ -485,17 +544,57 @@ mod tests {
 
 	const TILE: usize = 16 * 16 * 4;
 
-	/// Draw `rows` as one frame: every row asks for its tile, in order.
-	fn draw(shared: &Shared, rows: &[Row]) -> Vec<Option<Arc<RenderImage>>> {
-		rows.iter().map(|row| shared.thumb(row, true)).collect()
+	/// A frame's length on the test clock, 60 fps.
+	const FRAME_MICROS: u64 = 16_000;
+
+	/// A provider on a clock only the test moves, so frames are told apart
+	/// the same way however fast the machine runs. A frame's draws share one
+	/// instant; the next frame starts a frame's length later. The tests still
+	/// sleep, but only to let the worker run, never to mark a frame.
+	struct Rig {
+		shared: Arc<Shared>,
+		micros: Arc<AtomicU64>,
 	}
 
-	/// Draw `rows` as one frame until every tile is cached.
-	async fn draw_until_loaded(shared: &Shared, rows: &[Row]) {
+	impl Rig {
+		fn new(budget: usize) -> Self {
+			Self::with_ceiling(budget, budget * CEILING)
+		}
+
+		fn with_ceiling(budget: usize, ceiling: usize) -> Self {
+			let base = Instant::now();
+			let micros = Arc::new(AtomicU64::new(0));
+			let read = micros.clone();
+			let clock: Clock =
+				Box::new(move || base + Duration::from_micros(read.load(Ordering::Relaxed)));
+			Rig {
+				shared: Shared::with_clock(budget, ceiling, clock),
+				micros,
+			}
+		}
+
+		/// Move the clock to the next frame.
+		fn next_frame(&self) {
+			self.micros.fetch_add(FRAME_MICROS, Ordering::Relaxed);
+		}
+
+		/// Draw `rows` as the next frame: every row asks for its tile, in
+		/// order.
+		fn draw(&self, rows: &[Row]) -> Vec<Option<Arc<RenderImage>>> {
+			self.next_frame();
+			rows.iter()
+				.map(|row| self.shared.thumb(row, true))
+				.collect()
+		}
+	}
+
+	/// Draw `rows` a frame at a time until every tile is cached.
+	async fn draw_until_loaded(rig: &Rig, rows: &[Row]) {
 		for _ in 0..400 {
-			let loaded = rows
+			let loaded = rig
+				.draw(rows)
 				.iter()
-				.filter(|row| shared.thumb(row, true).is_some())
+				.filter(|image| image.is_some())
 				.count();
 			if loaded == rows.len() {
 				return;
@@ -509,15 +608,16 @@ mod tests {
 	async fn a_frame_is_one_request_and_its_tiles_land() {
 		let dir = tempfile::tempdir().unwrap();
 		let fake = daemon(20, dir.path());
-		let shared = Shared::new(BUDGET);
+		let rig = Rig::new(BUDGET);
+		let shared = rig.shared.clone();
 		let (tx, mut rx) = unbounded_channel();
 		tokio::spawn(run(shared.clone(), fake.clone(), tx));
 
 		let rows: Vec<Row> = (0..20).map(|i| row(i, ContentKind::Image)).collect();
-		for row in &rows {
-			assert!(shared.thumb(row, true).is_none(), "the icon shows first");
+		for image in rig.draw(&rows) {
+			assert!(image.is_none(), "the icon shows first");
 		}
-		draw_until_loaded(&shared, &rows).await;
+		draw_until_loaded(&rig, &rows).await;
 		assert_eq!(fake.requests.lock().unwrap().first(), Some(&20));
 		assert!(rx.recv().await.is_some(), "the main thread hears of it");
 		let image = shared.thumb(&rows[0], true).unwrap();
@@ -556,7 +656,8 @@ mod tests {
 		let fake = daemon(10_000, dir.path());
 		let tile = 16 * 16 * 4;
 		let budget = 150 * tile;
-		let shared = Shared::new(budget);
+		let rig = Rig::new(budget);
+		let shared = rig.shared.clone();
 		let (tx, mut rx) = unbounded_channel();
 		tokio::spawn(run(shared.clone(), fake.clone(), tx));
 		tokio::spawn(async move { while rx.recv().await.is_some() {} });
@@ -569,12 +670,12 @@ mod tests {
 			for row in margin {
 				shared.thumb(row, false);
 			}
-			draw_until_loaded(&shared, &rows[start..end]).await;
+			draw_until_loaded(&rig, &rows[start..end]).await;
 			peak = peak.max(shared.held().0);
 			// Keep drawing this screen until the rows that left are evicted.
 			let mut frames = 0;
 			while shared.held().0 > budget {
-				draw(&shared, &rows[start..end]);
+				rig.draw(&rows[start..end]);
 				peak = peak.max(shared.held().0);
 				frames += 1;
 				assert!(frames < 400, "never settled: {:?}", shared.held());
@@ -601,13 +702,14 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let fake = daemon(40, dir.path());
 		let budget = 30 * TILE;
-		let shared = Shared::new(budget);
+		let rig = Rig::new(budget);
+		let shared = rig.shared.clone();
 		let (tx, mut rx) = unbounded_channel::<Landing>();
 		tokio::spawn(run(shared.clone(), fake.clone(), tx));
 		let rows: Vec<Row> = (0..40).map(|i| row(i, ContentKind::Image)).collect();
 
 		// Draw a frame only when a landing asks for one, as the app does.
-		draw(&shared, &rows);
+		rig.draw(&rows);
 		let mut frames = 1;
 		let mut dropped = 0;
 		loop {
@@ -617,7 +719,7 @@ mod tests {
 			};
 			dropped += landing.dropped.len();
 			if landing.redraw {
-				draw(&shared, &rows);
+				rig.draw(&rows);
 				frames += 1;
 				assert!(frames < 50, "redraws never settle");
 			}
@@ -626,7 +728,7 @@ mod tests {
 		// Then many more frames, as scrolling in place or hovering draws.
 		let settled = fake.requests.lock().unwrap().iter().sum::<usize>();
 		for _ in 0..100 {
-			let drawn = draw(&shared, &rows);
+			let drawn = rig.draw(&rows);
 			for (index, image) in drawn.iter().enumerate() {
 				let image = image.as_ref().expect("every row on screen keeps its tile");
 				assert_eq!(
@@ -663,19 +765,20 @@ mod tests {
 		let dir = tempfile::tempdir().unwrap();
 		let fake = daemon(50, dir.path());
 		let budget = 30 * TILE;
-		let shared = Shared::new(budget);
+		let rig = Rig::new(budget);
+		let shared = rig.shared.clone();
 		let (tx, mut rx) = unbounded_channel::<Landing>();
 		tokio::spawn(run(shared.clone(), fake.clone(), tx));
 		let rows: Vec<Row> = (0..50).map(|i| row(i, ContentKind::Image)).collect();
 
-		draw_until_loaded(&shared, &rows[..40]).await;
+		draw_until_loaded(&rig, &rows[..40]).await;
 		assert_eq!(shared.held(), (40 * TILE, 40));
 
 		// Scroll to rows 40..50.
 		let screen = &rows[40..];
 		let mut frames = 0;
 		loop {
-			let drawn = draw(&shared, screen);
+			let drawn = rig.draw(screen);
 			frames += 1;
 			if drawn.iter().all(Option::is_some) && shared.held().0 <= budget {
 				break;
@@ -689,7 +792,7 @@ mod tests {
 		}
 		// A few more frames: nothing else goes.
 		for _ in 0..20 {
-			for (row, image) in screen.iter().zip(draw(&shared, screen)) {
+			for (row, image) in screen.iter().zip(rig.draw(screen)) {
 				let image = image.expect("rows on screen keep their tiles");
 				assert_eq!(shows(&image), index_of(&row.sd_path).unwrap());
 			}
@@ -709,5 +812,185 @@ mod tests {
 		let asked = fake.asked.lock().unwrap().clone();
 		assert!(asked.values().all(|times| *times == 1), "{asked:?}");
 		tracing::info!(frames, dropped, "scrolled away");
+	}
+
+	/// Drives `rows` the way the app does: a frame now, then another each
+	/// time a landing asks for one, until the worker goes quiet. Returns the
+	/// frames drawn, the images dropped and the most bytes held after a
+	/// frame.
+	async fn settle(
+		rig: &Rig,
+		rx: &mut tokio::sync::mpsc::UnboundedReceiver<Landing>,
+		rows: &[Row],
+	) -> (usize, usize, usize) {
+		rig.draw(rows);
+		let mut frames = 1;
+		let mut dropped = 0;
+		let mut peak = rig.shared.held().0;
+		loop {
+			let next = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
+			let Ok(Some(landing)) = next else {
+				break;
+			};
+			dropped += landing.dropped.len();
+			if landing.redraw {
+				rig.draw(rows);
+				peak = peak.max(rig.shared.held().0);
+				frames += 1;
+				assert!(frames < 50, "redraws never settle");
+			}
+		}
+		(frames, dropped, peak)
+	}
+
+	/// B1: the selected file drawn by the grid cell, the inspector and Quick
+	/// Preview in one frame. Row 39 is drawn three extra times each frame,
+	/// among 40 rows past a 30-tile budget. A repeat starts no frame, so no
+	/// row on screen loses its pin: each is asked for once, keeps its own
+	/// tile and is never dropped, and the redraws stop.
+	#[tokio::test]
+	async fn a_row_drawn_four_times_a_frame_keeps_the_screen_pinned() {
+		let dir = tempfile::tempdir().unwrap();
+		let fake = daemon(40, dir.path());
+		let budget = 30 * TILE;
+		let rig = Rig::new(budget);
+		let (tx, mut rx) = unbounded_channel::<Landing>();
+		tokio::spawn(run(rig.shared.clone(), fake.clone(), tx));
+		let rows: Vec<Row> = (0..40).map(|i| row(i, ContentKind::Image)).collect();
+		let mut drawn = rows.clone();
+		for at in [30, 20, 10] {
+			drawn.insert(at, rows[39].clone());
+		}
+		assert_eq!(drawn.len(), 43);
+
+		let (frames, mut dropped, _) = settle(&rig, &mut rx, &drawn).await;
+		let settled: usize = fake.requests.lock().unwrap().iter().sum();
+		for _ in 0..200 {
+			for (row, image) in drawn.iter().zip(rig.draw(&drawn)) {
+				let image = image.expect("every row on screen keeps its tile");
+				assert_eq!(shows(&image), index_of(&row.sd_path).unwrap());
+			}
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
+		while let Ok(landing) = rx.try_recv() {
+			dropped += landing.dropped.len();
+			assert!(!landing.redraw, "nothing new landed, so nothing redraws");
+		}
+
+		let asked = fake.asked.lock().unwrap().clone();
+		let requests: usize = fake.requests.lock().unwrap().iter().sum();
+		tracing::info!(frames, requests, dropped, "row 39 drawn four times a frame");
+		assert_eq!(requests, settled, "requests stop once every row landed");
+		assert_eq!(requests, 40);
+		assert!(
+			(0..40).all(|index| asked.get(&index) == Some(&1)),
+			"{asked:?}"
+		);
+		assert_eq!(dropped, 0, "no row on screen was dropped");
+		assert_eq!(rig.shared.held(), (40 * TILE, 40));
+	}
+
+	/// B2: a scrollbar drag. 100 screens of 40 rows that share no row, one a
+	/// frame, through a 60-tile budget and a 100-tile ceiling. Frames still
+	/// turn over, so the rows that left are let go: the cache never passes
+	/// the ceiling, and once the drag stops it comes back under budget.
+	#[tokio::test]
+	async fn disjoint_screens_stay_under_the_ceiling() {
+		let dir = tempfile::tempdir().unwrap();
+		let fake = daemon(4_000, dir.path());
+		let budget = 60 * TILE;
+		let ceiling = 100 * TILE;
+		let rig = Rig::with_ceiling(budget, ceiling);
+		let (tx, mut rx) = unbounded_channel::<Landing>();
+		tokio::spawn(run(rig.shared.clone(), fake.clone(), tx));
+		tokio::spawn(async move { while rx.recv().await.is_some() {} });
+		let rows: Vec<Row> = (0..4_000).map(|i| row(i, ContentKind::Image)).collect();
+
+		let mut peak = 0;
+		for screen in rows.chunks(40) {
+			rig.draw(screen);
+			peak = peak.max(rig.shared.held().0);
+			// A frame's worth of time for the worker to land the screen.
+			tokio::time::sleep(Duration::from_millis(16)).await;
+			peak = peak.max(rig.shared.held().0);
+			assert!(
+				peak <= ceiling,
+				"{} tiles held past a {}-tile ceiling",
+				peak / TILE,
+				ceiling / TILE
+			);
+		}
+		assert!(peak > budget, "the drag passed the budget: {}", peak / TILE);
+
+		// The drag stops on the last screen.
+		let screen = &rows[3_960..];
+		let mut frames = 0;
+		loop {
+			let drawn = rig.draw(screen);
+			peak = peak.max(rig.shared.held().0);
+			frames += 1;
+			if drawn.iter().all(Option::is_some) && rig.shared.held().0 <= budget {
+				break;
+			}
+			assert!(
+				frames < 400,
+				"never came back under budget: {:?}",
+				rig.shared.held()
+			);
+			tokio::time::sleep(Duration::from_millis(5)).await;
+		}
+		assert!(peak <= ceiling);
+		let asked: usize = fake.requests.lock().unwrap().iter().sum();
+		tracing::info!(peak_tiles = peak / TILE, asked, frames, "scrollbar drag");
+	}
+
+	/// 60 rows on screen through a 10-tile budget, so a 40-tile ceiling:
+	/// more rows on screen than fit under it. The 20 drawn longest ago are
+	/// capped and keep their icons. None is asked for again while it stays
+	/// on screen, so the cache sits at the ceiling frame after frame with
+	/// one request per row and no redraws, not the loop B1 brought back.
+	#[tokio::test]
+	async fn rows_on_screen_past_the_ceiling_are_capped_without_a_loop() {
+		let dir = tempfile::tempdir().unwrap();
+		let fake = daemon(60, dir.path());
+		let budget = 10 * TILE;
+		let ceiling = budget * CEILING;
+		let rig = Rig::new(budget);
+		let (tx, mut rx) = unbounded_channel::<Landing>();
+		tokio::spawn(run(rig.shared.clone(), fake.clone(), tx));
+		let rows: Vec<Row> = (0..60).map(|i| row(i, ContentKind::Image)).collect();
+
+		let (frames, mut dropped, mut peak) = settle(&rig, &mut rx, &rows).await;
+		let settled: usize = fake.requests.lock().unwrap().iter().sum();
+		for _ in 0..200 {
+			let drawn = rig.draw(&rows);
+			peak = peak.max(rig.shared.held().0);
+			let mut shown = 0;
+			for (row, image) in rows.iter().zip(drawn) {
+				if let Some(image) = image {
+					assert_eq!(shows(&image), index_of(&row.sd_path).unwrap());
+					shown += 1;
+				}
+			}
+			assert_eq!(shown, 40, "the rows under the ceiling keep their tiles");
+			tokio::time::sleep(Duration::from_millis(1)).await;
+		}
+		while let Ok(landing) = rx.try_recv() {
+			dropped += landing.dropped.len();
+			assert!(!landing.redraw, "nothing new landed, so nothing redraws");
+		}
+
+		let asked = fake.asked.lock().unwrap().clone();
+		let requests: usize = fake.requests.lock().unwrap().iter().sum();
+		tracing::info!(frames, requests, dropped, "60 rows past a 40-tile ceiling");
+		assert!(peak <= ceiling, "{} tiles held", peak / TILE);
+		assert_eq!(rig.shared.held(), (ceiling, 40), "held at the ceiling");
+		assert_eq!(requests, settled, "no request after the screen settled");
+		assert_eq!(requests, 60);
+		assert!(
+			(0..60).all(|index| asked.get(&index) == Some(&1)),
+			"each row asked for once: {asked:?}"
+		);
+		assert_eq!(dropped, 20, "each capped row's image dropped once");
 	}
 }

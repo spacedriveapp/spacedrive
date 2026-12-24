@@ -15,6 +15,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::hash::Hash;
+use std::time::{Duration, Instant};
 
 /// Where a row stands.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -27,6 +28,10 @@ pub enum Phase<T> {
 	Done,
 	/// No tile: the daemon has none for this path, or it never baked.
 	Missing,
+	/// Evicted while on screen to keep the cache under its ceiling. The row
+	/// keeps its icon and is not asked about again until it leaves the
+	/// screen: asking would only land it and evict the next.
+	Capped,
 }
 
 impl<T> Phase<T> {
@@ -89,7 +94,7 @@ where
 			}
 		}
 		match self.phases.get(&key) {
-			Some(Phase::Done | Phase::Missing) => self.has_pending(),
+			Some(Phase::Done | Phase::Missing | Phase::Capped) => self.has_pending(),
 			_ => true,
 		}
 	}
@@ -184,6 +189,19 @@ where
 		self.phases.remove(key);
 	}
 
+	/// The view's cache let `key` go while it was on screen, to stay under
+	/// its ceiling: hold it as [`Phase::Capped`].
+	pub fn cap(&mut self, key: K) {
+		self.phases.insert(key, Phase::Capped);
+	}
+
+	/// Forget the capped rows `on_screen` no longer holds, so the next draw
+	/// asks again.
+	pub fn release(&mut self, on_screen: impl Fn(&K) -> bool) {
+		self.phases
+			.retain(|key, phase| !matches!(phase, Phase::Capped) || on_screen(key));
+	}
+
 	pub fn phase(&self, key: &K) -> Option<&Phase<T>> {
 		self.phases.get(key)
 	}
@@ -202,45 +220,94 @@ where
 
 /// How many frames after the one it was last drawn in a row stays pinned.
 const FRAMES_HELD: u64 = 2;
+/// A draw this long after the one before starts a frame. One frame's rows are
+/// drawn in one burst on the main thread, microseconds apart, while frames
+/// are at least 8 ms apart at 120 Hz and mostly idle.
+pub const FRAME_GAP: Duration = Duration::from_millis(4);
+/// A frame also ends once it has lasted this long, so draws that never
+/// pause, as when heavy frames run into each other, still turn frames over.
+/// A real frame would have to take twice this to lose its first rows' pins.
+pub const FRAME_LIMIT: Duration = Duration::from_millis(100);
 
 /// Which rows are on screen. A view draws every visible row each frame but
-/// never says when a frame starts, so a frame is taken to start when a row
-/// is drawn a second time. A row stays pinned in the frame it was drawn in
-/// and the two after. One covers a frame whose first rows are new, which
-/// join the frame before. The other covers a row drawn twice in one frame,
-/// which starts the next frame early.
+/// never says when a frame starts, so frames are told apart by time: a draw
+/// [`FRAME_GAP`] after the last one, or [`FRAME_LIMIT`] into the frame,
+/// starts the next. How often a row is drawn plays no part. A row drawn
+/// several times in one frame, as the grid, the inspector and Quick Preview
+/// all draw the selected file, starts nothing, and screens that share no row,
+/// as a scrollbar drag draws, still turn frames over.
+///
+/// A row stays pinned in the frame it was drawn in and the two after: one so
+/// the rows a new frame has not reached yet stay, and one more for a heavy
+/// frame split by a pause or the limit.
 pub struct Screen<K> {
 	frame: u64,
-	/// Every pinned row and the frame it was last drawn in.
-	drawn: HashMap<K, u64>,
+	/// When the frame started, and when the last row was drawn.
+	times: Option<(Instant, Instant)>,
+	/// Draws so far, to order rows by when they were last drawn.
+	draws: u64,
+	/// Every pinned row, and the frame and draw it was last drawn in.
+	drawn: HashMap<K, (u64, u64)>,
 }
 
 impl<K> Default for Screen<K> {
 	fn default() -> Self {
 		Screen {
 			frame: 0,
+			times: None,
+			draws: 0,
 			drawn: HashMap::new(),
 		}
 	}
 }
 
 impl<K: Clone + Eq + Hash> Screen<K> {
-	/// A view drew `key`. True when that started a frame, which lets go of
-	/// the rows not drawn for [`FRAMES_HELD`] frames.
-	pub fn draw(&mut self, key: K) -> bool {
-		let started = self.drawn.get(&key) == Some(&self.frame);
+	/// A view drew `key` at `now`. True when that started a frame, which lets
+	/// go of the rows not drawn for [`FRAMES_HELD`] frames.
+	pub fn draw(&mut self, key: K, now: Instant) -> bool {
+		let started = self.times.is_some_and(|(began, last)| {
+			now.saturating_duration_since(last) >= FRAME_GAP
+				|| now.saturating_duration_since(began) >= FRAME_LIMIT
+		});
 		if started {
 			self.frame += 1;
 			let frame = self.frame;
-			self.drawn.retain(|_, at| *at + FRAMES_HELD >= frame);
+			self.drawn.retain(|_, (at, _)| *at + FRAMES_HELD >= frame);
 		}
-		self.drawn.insert(key, self.frame);
+		let began = match self.times {
+			Some((began, _)) if !started => began,
+			_ => now,
+		};
+		self.times = Some((began, now));
+		self.draws += 1;
+		self.drawn.insert(key, (self.frame, self.draws));
 		started
 	}
 
 	/// Whether `key` is pinned: drawn in this frame or one of the last two.
 	pub fn is_drawn(&self, key: &K) -> bool {
 		self.drawn.contains_key(key)
+	}
+
+	/// The frame being drawn, counting from 0.
+	pub fn frame(&self) -> u64 {
+		self.frame
+	}
+
+	/// The frame `key` was last drawn in, while it is pinned.
+	pub fn drawn_in(&self, key: &K) -> Option<u64> {
+		self.drawn.get(key).map(|(frame, _)| *frame)
+	}
+
+	/// Every pinned row, the one drawn longest ago first.
+	pub fn oldest_first(&self) -> Vec<K> {
+		let mut rows: Vec<(u64, K)> = self
+			.drawn
+			.iter()
+			.map(|(key, (_, draw))| (*draw, key.clone()))
+			.collect();
+		rows.sort_unstable_by_key(|(draw, _)| *draw);
+		rows.into_iter().map(|(_, key)| key).collect()
 	}
 }
 
@@ -362,18 +429,52 @@ mod tests {
 	}
 
 	#[test]
+	fn a_capped_row_is_not_asked_again_until_it_leaves() {
+		let mut batcher = B::default();
+		batcher.want(1, "a", true);
+		batcher.want(2, "b", true);
+		batcher.flush();
+		batcher.settle(&1, Some(1));
+		assert!(batcher.loaded(&1));
+		batcher.cap(1);
+		// Drawn again with nothing pending: no work, no request.
+		batcher.settle(&2, None);
+		assert!(!batcher.want(1, "a", true));
+		assert!(batcher.flush().request.is_empty());
+		// Still on screen: held.
+		batcher.release(|_| true);
+		assert_eq!(batcher.phase(&1), Some(&Phase::Capped));
+		// Gone from the screen: the next draw asks again.
+		batcher.release(|_| false);
+		assert_eq!(batcher.phase(&1), None);
+		assert_eq!(batcher.phase(&2), Some(&Phase::Missing));
+		batcher.want(1, "a", true);
+		assert_eq!(keys(&batcher.flush().request), [1]);
+	}
+
+	/// Draws within one frame, this far apart.
+	const BURST: Duration = Duration::from_micros(20);
+	const FRAME: Duration = Duration::from_millis(16);
+
+	#[test]
 	fn a_row_stays_pinned_two_frames_after_it_was_last_drawn() {
 		let mut screen = Screen::default();
+		let mut now = Instant::now();
 		for key in [1, 2, 3] {
-			assert!(!screen.draw(key));
+			assert!(!screen.draw(key, now));
+			now += BURST;
 		}
 		// Rows 1 and 2 scroll away; row 3 and a new row 4 stay.
-		assert!(screen.draw(3), "a repeat starts a frame");
-		screen.draw(4);
+		now += FRAME;
+		assert!(screen.draw(3, now), "a pause starts a frame");
+		assert!(!screen.draw(4, now + BURST));
 		assert!(screen.is_drawn(&1));
-		assert!(screen.draw(3));
+		now += FRAME;
+		assert!(screen.draw(3, now));
+		screen.draw(4, now + BURST);
 		assert!(screen.is_drawn(&1), "held two frames");
-		assert!(screen.draw(3));
+		now += FRAME;
+		assert!(screen.draw(3, now));
 		assert!(!screen.is_drawn(&1) && !screen.is_drawn(&2));
 		assert!(screen.is_drawn(&3) && screen.is_drawn(&4));
 	}
@@ -381,10 +482,15 @@ mod tests {
 	#[test]
 	fn a_row_drawn_twice_in_a_frame_does_not_unpin_its_neighbors() {
 		let mut screen = Screen::default();
-		// Each frame draws 1, 2, then 1 again, then 3.
-		for frame in 0..5 {
-			for key in [1, 2, 1, 3] {
-				screen.draw(key);
+		let mut now = Instant::now();
+		// Each frame draws 1, 2, then 1 three more times, then 3: the grid,
+		// the inspector and Quick Preview all drawing the selected row.
+		for frame in 0..10 {
+			now += FRAME;
+			let mut started = 0;
+			for key in [1, 2, 1, 1, 1, 3] {
+				started += usize::from(screen.draw(key, now));
+				now += BURST;
 				if frame > 0 {
 					assert!(
 						[1, 2, 3].iter().all(|key| screen.is_drawn(key)),
@@ -392,7 +498,57 @@ mod tests {
 					);
 				}
 			}
+			assert_eq!(started, usize::from(frame > 0), "one frame starts once");
 		}
+	}
+
+	#[test]
+	fn screens_that_share_no_row_still_turn_frames_over() {
+		let mut screen = Screen::default();
+		let mut now = Instant::now();
+		for page in 0..10u32 {
+			now += FRAME;
+			for key in page * 10..page * 10 + 10 {
+				screen.draw(key, now);
+				now += BURST;
+			}
+		}
+		// Pages 7, 8 and 9 are pinned; the rest let go.
+		assert!((70..100).all(|key| screen.is_drawn(&key)));
+		assert!((0..70).all(|key| !screen.is_drawn(&key)));
+	}
+
+	#[test]
+	fn draws_that_never_pause_turn_over_at_the_limit() {
+		let mut screen = Screen::default();
+		let mut now = Instant::now();
+		let mut started = 0;
+		// A new row every millisecond for 400 ms, never pausing long enough.
+		for key in 0..400u32 {
+			started += usize::from(screen.draw(key, now));
+			now += Duration::from_millis(1);
+		}
+		assert_eq!(started, 3, "a frame every {FRAME_LIMIT:?}");
+		assert!(!screen.is_drawn(&0));
+		assert!(screen.is_drawn(&399));
+	}
+
+	#[test]
+	fn pinned_rows_oldest_first_and_their_frames() {
+		let mut screen = Screen::default();
+		let mut now = Instant::now();
+		for key in [1, 2, 3] {
+			screen.draw(key, now);
+			now += BURST;
+		}
+		now += FRAME;
+		screen.draw(2, now);
+		screen.draw(1, now + BURST);
+		assert_eq!(screen.frame(), 1);
+		assert_eq!(screen.oldest_first(), [3, 2, 1]);
+		assert_eq!(screen.drawn_in(&3), Some(0));
+		assert_eq!(screen.drawn_in(&1), Some(1));
+		assert_eq!(screen.drawn_in(&4), None);
 	}
 
 	#[test]
