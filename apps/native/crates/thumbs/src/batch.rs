@@ -9,6 +9,8 @@
 //! not drawn again: it scrolled away. The daemon has no cancel op, so a
 //! cancelled row's answer and tile are dropped when they arrive.
 //!
+//! [`Screen`] keeps the rows on screen, which the cache must not evict.
+//!
 //! No gpui and no I/O here, so the rules are tested on their own.
 
 use std::collections::{HashMap, HashSet};
@@ -198,6 +200,50 @@ where
 	}
 }
 
+/// How many frames after the one it was last drawn in a row stays pinned.
+const FRAMES_HELD: u64 = 2;
+
+/// Which rows are on screen. A view draws every visible row each frame but
+/// never says when a frame starts, so a frame is taken to start when a row
+/// is drawn a second time. A row stays pinned in the frame it was drawn in
+/// and the two after. One covers a frame whose first rows are new, which
+/// join the frame before. The other covers a row drawn twice in one frame,
+/// which starts the next frame early.
+pub struct Screen<K> {
+	frame: u64,
+	/// Every pinned row and the frame it was last drawn in.
+	drawn: HashMap<K, u64>,
+}
+
+impl<K> Default for Screen<K> {
+	fn default() -> Self {
+		Screen {
+			frame: 0,
+			drawn: HashMap::new(),
+		}
+	}
+}
+
+impl<K: Clone + Eq + Hash> Screen<K> {
+	/// A view drew `key`. True when that started a frame, which lets go of
+	/// the rows not drawn for [`FRAMES_HELD`] frames.
+	pub fn draw(&mut self, key: K) -> bool {
+		let started = self.drawn.get(&key) == Some(&self.frame);
+		if started {
+			self.frame += 1;
+			let frame = self.frame;
+			self.drawn.retain(|_, at| *at + FRAMES_HELD >= frame);
+		}
+		self.drawn.insert(key, self.frame);
+		started
+	}
+
+	/// Whether `key` is pinned: drawn in this frame or one of the last two.
+	pub fn is_drawn(&self, key: &K) -> bool {
+		self.drawn.contains_key(key)
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -313,6 +359,40 @@ mod tests {
 		assert!(batcher.want(1, "a", true), "row 2 is pending");
 		batcher.settle(&2, None);
 		assert!(!batcher.want(1, "a", true));
+	}
+
+	#[test]
+	fn a_row_stays_pinned_two_frames_after_it_was_last_drawn() {
+		let mut screen = Screen::default();
+		for key in [1, 2, 3] {
+			assert!(!screen.draw(key));
+		}
+		// Rows 1 and 2 scroll away; row 3 and a new row 4 stay.
+		assert!(screen.draw(3), "a repeat starts a frame");
+		screen.draw(4);
+		assert!(screen.is_drawn(&1));
+		assert!(screen.draw(3));
+		assert!(screen.is_drawn(&1), "held two frames");
+		assert!(screen.draw(3));
+		assert!(!screen.is_drawn(&1) && !screen.is_drawn(&2));
+		assert!(screen.is_drawn(&3) && screen.is_drawn(&4));
+	}
+
+	#[test]
+	fn a_row_drawn_twice_in_a_frame_does_not_unpin_its_neighbors() {
+		let mut screen = Screen::default();
+		// Each frame draws 1, 2, then 1 again, then 3.
+		for frame in 0..5 {
+			for key in [1, 2, 1, 3] {
+				screen.draw(key);
+				if frame > 0 {
+					assert!(
+						[1, 2, 3].iter().all(|key| screen.is_drawn(key)),
+						"every row on screen stays pinned"
+					);
+				}
+			}
+		}
 	}
 
 	#[test]

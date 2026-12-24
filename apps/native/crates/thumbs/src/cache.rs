@@ -1,6 +1,10 @@
 //! The decoded tiles a view can draw, bounded by bytes. Each entry is a
 //! `RenderImage` in CPU memory; the oldest entries go first once the budget
 //! is passed, and the caller drops them from gpui's sprite atlas too.
+//!
+//! The provider adds with [`Lru::put`] and evicts with [`Lru::trim`], which
+//! skips the rows on screen: those stay even when they alone pass the
+//! budget, since evicting one only brings it back on the next frame.
 
 use std::collections::{BTreeMap, HashMap};
 use std::hash::Hash;
@@ -43,23 +47,52 @@ impl<K: Clone + Eq + Hash, V: Clone> Lru<K, V> {
 	/// the replaced value included.
 	pub fn insert(&mut self, key: K, value: V, bytes: usize) -> Vec<(K, V)> {
 		let mut evicted = Vec::new();
-		if let Some(old) = self.remove(&key) {
+		if let Some(old) = self.put(key.clone(), value, bytes) {
 			evicted.push((key.clone(), old));
 		}
+		evicted.extend(self.trim(|kept| *kept == key));
+		evicted
+	}
+
+	/// Keep `value` as `bytes` large without evicting anything. Returns the
+	/// value it replaced.
+	pub fn put(&mut self, key: K, value: V, bytes: usize) -> Option<V> {
+		let old = self.remove(&key);
 		self.tick += 1;
 		self.order.insert(self.tick, key.clone());
 		self.entries.insert(key, (value, bytes, self.tick));
 		self.bytes += bytes;
-		while self.bytes > self.budget && self.entries.len() > 1 {
-			let Some((_, oldest)) = self.order.pop_first() else {
+		old
+	}
+
+	/// Evict the least recently used entries `keep` does not hold until the
+	/// budget is met, or nothing else can go.
+	pub fn trim(&mut self, keep: impl Fn(&K) -> bool) -> Vec<(K, V)> {
+		let mut evicted = Vec::new();
+		if self.bytes <= self.budget {
+			return evicted;
+		}
+		let candidates: Vec<K> = self
+			.order
+			.values()
+			.filter(|key| !keep(key))
+			.cloned()
+			.collect();
+		for key in candidates {
+			if self.bytes <= self.budget {
 				break;
-			};
-			if let Some((value, size, _)) = self.entries.remove(&oldest) {
-				self.bytes -= size;
-				evicted.push((oldest, value));
+			}
+			if let Some(value) = self.remove(&key) {
+				evicted.push((key, value));
 			}
 		}
 		evicted
+	}
+
+	/// Whether the entries held pass the budget, as they may when every one
+	/// is kept.
+	pub fn over_budget(&self) -> bool {
+		self.bytes > self.budget
 	}
 
 	pub fn remove(&mut self, key: &K) -> Option<V> {
@@ -71,6 +104,14 @@ impl<K: Clone + Eq + Hash, V: Clone> Lru<K, V> {
 
 	pub fn bytes(&self) -> usize {
 		self.bytes
+	}
+
+	pub fn budget(&self) -> usize {
+		self.budget
+	}
+
+	pub fn contains(&self, key: &K) -> bool {
+		self.entries.contains_key(key)
 	}
 
 	pub fn len(&self) -> usize {
@@ -106,6 +147,22 @@ mod tests {
 		assert_eq!(lru.insert(1, "b", 20), [(1, "a")]);
 		assert_eq!(lru.bytes(), 20);
 		assert_eq!(lru.len(), 1);
+	}
+
+	#[test]
+	fn trimming_skips_kept_entries_even_past_the_budget() {
+		let mut lru = Lru::new(30);
+		for key in 1..=4 {
+			assert_eq!(lru.put(key, key, 10), None);
+		}
+		assert!(lru.over_budget());
+		// Every entry is kept: nothing goes, however far over.
+		assert!(lru.trim(|_| true).is_empty());
+		assert_eq!(lru.bytes(), 40);
+		// Only 1 and 2 may go; the older one does, which is enough.
+		assert_eq!(lru.trim(|key| *key > 2), [(1, 1)]);
+		assert!(!lru.over_budget());
+		assert_eq!(lru.len(), 3);
 	}
 
 	/// Scrolling 10,000 photos through the budget at the largest tile size.
