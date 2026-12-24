@@ -161,17 +161,19 @@ pub struct FileCopyJob {
 	// Internal state for resumption
 	#[serde(default)]
 	pub completed_indices: Vec<usize>,
-	/// The completed sources that were left alone because something was
-	/// already at their destination, so a resumed job still reports them
-	/// as skipped rather than copied.
-	#[serde(default)]
-	pub skipped_indices: Vec<usize>,
 	#[serde(skip, default = "Instant::now")]
 	started_at: Instant,
 
 	/// Queryable metadata about this copy operation (collected during preparation)
 	#[serde(default)]
 	pub job_metadata: super::metadata::CopyJobMetadata,
+
+	/// The completed sources that were left alone because something was
+	/// already at their destination, so a resumed job still reports them
+	/// as skipped rather than copied. Last, because saved state is encoded
+	/// by position and a job saved before this field must still decode.
+	#[serde(default)]
+	pub skipped_indices: Vec<usize>,
 }
 
 impl Job for FileCopyJob {
@@ -1977,6 +1979,45 @@ mod tests {
 			std::fs::read(real.join("from-link.txt")).expect("target untouched"),
 			b"link"
 		);
+	}
+
+	/// Job state is saved with `rmp_serde::to_vec`, which encodes fields by
+	/// position. A copy saved before `skipped_indices` existed must still
+	/// decode, so the field has to stay after every field that was there.
+	#[test]
+	fn a_job_saved_before_skipped_indices_existed_still_decodes() {
+		/// `FileCopyJob` as it was saved before `skipped_indices`.
+		#[derive(Serialize)]
+		struct SavedFileCopyJob {
+			sources: SdPathBatch,
+			destination: SdPath,
+			options: CopyOptions,
+			completed_indices: Vec<usize>,
+			job_metadata: super::super::metadata::CopyJobMetadata,
+		}
+
+		let saved = SavedFileCopyJob {
+			sources: SdPathBatch::new(vec![
+				SdPath::local("/from/a.txt"),
+				SdPath::local("/from/b.txt"),
+			]),
+			destination: SdPath::local("/to"),
+			options: CopyOptions::default(),
+			completed_indices: vec![0],
+			job_metadata: super::super::metadata::CopyJobMetadata {
+				total_bytes: 42,
+				total_file_count: 2,
+				..Default::default()
+			},
+		};
+		let bytes = rmp_serde::to_vec(&saved).expect("encoded");
+
+		let job: FileCopyJob = rmp_serde::from_slice(&bytes).expect("old state decodes");
+		assert_eq!(job.sources.paths.len(), 2);
+		assert_eq!(job.completed_indices, vec![0]);
+		assert!(job.skipped_indices.is_empty());
+		assert_eq!(job.job_metadata.total_bytes, 42);
+		assert_eq!(job.job_metadata.total_file_count, 2);
 	}
 
 	#[test]
