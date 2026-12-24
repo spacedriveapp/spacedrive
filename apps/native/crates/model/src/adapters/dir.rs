@@ -909,13 +909,13 @@ mod tests {
 					listing.receive(&request, answer);
 					requests.extend(listing.wants(0..listing.store().len()));
 				}
-				if listing.store().len() > 0 || listing.error().is_some() {
+				if !listing.store().is_empty() || listing.error().is_some() {
 					break;
 				}
 				tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 			}
 			assert!(listing.error().is_none(), "{:?}", listing.error());
-			assert!(listing.store().len() > 0, "the home folder lists nothing");
+			assert!(!listing.store().is_empty(), "the home folder lists nothing");
 			assert!(listing.store().is_complete());
 			let names: Vec<String> = (0..listing.store().len())
 				.map(|i| listing.store().get(i).unwrap().name.to_string())
