@@ -286,3 +286,157 @@ impl LibraryAction for FileCopyAction {
 
 // Register with the action-centric registry
 crate::register_library_action!(FileCopyAction, "files.copy");
+
+
+#[cfg(test)]
+mod cycle_tests {
+	//! `files.copy` must refuse a destination inside a source folder on the
+	//! path every caller uses (`LibraryAction::from_input`), not only in the
+	//! `validate:files.copy` preflight. Every case here only builds the action,
+	//! which does no copying, so a regression fails an assertion instead of
+	//! starting a recursive copy; the fixture is a few empty files.
+
+	use super::*;
+	use crate::ops::files::copy::preflight::CYCLE;
+	use std::path::Path;
+
+	/// A source folder with a file and a subfolder, plus a sibling folder
+	/// whose name starts with the source's name.
+	struct Tree {
+		_root: tempfile::TempDir,
+		root: PathBuf,
+	}
+
+	impl Tree {
+		fn new() -> Self {
+			let dir = tempfile::tempdir().expect("tempdir");
+			// Canonical, so the cases do not depend on how the OS spells
+			// the temp root (/var vs /private/var on macOS).
+			let root = dir.path().canonicalize().expect("canonical root");
+			std::fs::create_dir_all(root.join("foo/sub")).expect("foo/sub");
+			std::fs::write(root.join("foo/a.txt"), b"a").expect("a.txt");
+			std::fs::create_dir_all(root.join("foobar")).expect("foobar");
+			Self { _root: dir, root }
+		}
+
+		fn path(&self, relative: &str) -> PathBuf {
+			self.root.join(relative)
+		}
+	}
+
+	fn build(
+		sources: &[&Path],
+		destination: &Path,
+		move_files: bool,
+	) -> Result<FileCopyAction, String> {
+		let mut input = FileCopyInput::new(
+			sources.iter().map(|path| path.to_path_buf()).collect(),
+			destination,
+		);
+		input.move_files = move_files;
+		<FileCopyAction as LibraryAction>::from_input(input)
+	}
+
+	fn assert_cycle(result: Result<FileCopyAction, String>) {
+		match result {
+			Ok(action) => panic!("a cycle was accepted: {action:?}"),
+			Err(message) => assert!(message.contains(CYCLE), "not a cycle error: {message}"),
+		}
+	}
+
+	#[test]
+	fn a_destination_inside_the_source_is_refused() {
+		let tree = Tree::new();
+		let foo = tree.path("foo");
+		// An existing subfolder, and a new name beneath the source.
+		assert_cycle(build(&[&foo], &tree.path("foo/sub"), false));
+		assert_cycle(build(&[&foo], &tree.path("foo/sub/deeper/new"), false));
+		assert_cycle(build(&[&foo], &tree.path("foo/new-name"), false));
+	}
+
+	#[test]
+	fn a_folder_copied_into_itself_is_refused() {
+		let tree = Tree::new();
+		let foo = tree.path("foo");
+		assert_cycle(build(&[&foo], &foo, false));
+	}
+
+	#[test]
+	fn a_trailing_slash_does_not_hide_the_cycle() {
+		let tree = Tree::new();
+		let foo = tree.path("foo");
+		let foo_slash = PathBuf::from(format!("{}/", foo.display()));
+		let sub_slash = PathBuf::from(format!("{}/", tree.path("foo/sub").display()));
+		assert_cycle(build(&[&foo_slash], &sub_slash, false));
+		assert_cycle(build(&[&foo], &sub_slash, false));
+		assert_cycle(build(&[&foo_slash], &tree.path("foo/sub"), false));
+	}
+
+	#[test]
+	fn dot_dot_segments_do_not_hide_the_cycle() {
+		let tree = Tree::new();
+		let foo = tree.path("foo");
+		assert_cycle(build(&[&foo], &tree.path("foobar/../foo/sub"), false));
+		assert_cycle(build(&[&foo], &tree.path("foo/../foo/missing/new"), false));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_symlink_into_the_source_does_not_hide_the_cycle() {
+		let tree = Tree::new();
+		let foo = tree.path("foo");
+		let link = tree.path("foobar/link");
+		std::os::unix::fs::symlink(tree.path("foo/sub"), &link).expect("symlink");
+		assert_cycle(build(&[&foo], &link, false));
+	}
+
+	#[test]
+	fn a_sibling_that_shares_a_name_prefix_is_allowed() {
+		let tree = Tree::new();
+		let foo = tree.path("foo");
+		// /a/foo into /a/foobar is not inside /a/foo.
+		build(&[&foo], &tree.path("foobar"), false).expect("sibling folder");
+		build(&[&foo], &tree.path("foobar/new-name"), false).expect("new name in sibling");
+		build(&[&foo], &tree.path("foo-copy"), false).expect("new name beside the source");
+		// The same, with a trailing slash on both.
+		let foo_slash = PathBuf::from(format!("{}/", foo.display()));
+		let foobar_slash = PathBuf::from(format!("{}/", tree.path("foobar").display()));
+		build(&[&foo_slash], &foobar_slash, false).expect("sibling with trailing slashes");
+	}
+
+	#[test]
+	fn a_file_into_its_own_folder_is_allowed() {
+		let tree = Tree::new();
+		let file = tree.path("foo/a.txt");
+		build(&[&file], &tree.path("foo/sub"), false).expect("file into a folder");
+		build(&[&file], &tree.path("foobar"), false).expect("file into a sibling folder");
+	}
+
+	#[test]
+	fn one_cyclic_source_among_several_refuses_the_batch() {
+		let tree = Tree::new();
+		let foo = tree.path("foo");
+		let foobar = tree.path("foobar");
+		assert_cycle(build(&[&foobar, &foo], &tree.path("foo/sub"), false));
+		// Without the cyclic source, the same batch is fine.
+		build(&[&foobar], &tree.path("foo/sub"), false).expect("foobar into foo/sub");
+	}
+
+	#[test]
+	fn a_move_into_its_own_descendant_is_refused() {
+		let tree = Tree::new();
+		let foo = tree.path("foo");
+		assert_cycle(build(&[&foo], &tree.path("foo/sub"), true));
+		assert_cycle(build(&[&foo], &foo, true));
+		build(&[&foo], &tree.path("foobar"), true).expect("move to a sibling");
+	}
+
+	#[test]
+	fn the_cycle_error_names_the_source() {
+		let tree = Tree::new();
+		let foo = tree.path("foo");
+		let message = build(&[&foo], &tree.path("foo/sub"), false).expect_err("refused");
+		assert!(message.contains("a folder cannot be copied into itself"), "{message}");
+		assert!(message.contains(&foo.display().to_string()), "{message}");
+	}
+}
