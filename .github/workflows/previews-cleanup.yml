@@ -1,15 +1,12 @@
-# Removes a pull request's images from the orphan previews branch when it
-# closes, and sweeps the branch weekly for any a missed event left behind.
+# Sweeps the orphan previews branch weekly, and on dispatch, removing the
+# images of closed pull requests.
 #
-# pull_request_target so it runs from the base branch with a token that can
-# write. It never checks out pull request code.
+# It runs from the base branch with a token that can write and never checks out
+# pull request code.
 
 name: Previews cleanup
 
 on:
-  pull_request_target:
-    types:
-      - closed
   schedule:
     - cron: "17 5 * * 0"
   workflow_dispatch:
@@ -35,10 +32,5 @@ jobs:
           ref: ${{ github.event.repository.default_branch }}
           sparse-checkout: .github/scripts/previews
 
-      - name: Remove the pull request's images
-        if: github.event_name == 'pull_request_target'
-        run: .github/scripts/previews/branch.sh prune "${{ github.event.pull_request.number }}"
-
       - name: Remove images of closed pull requests
-        if: github.event_name != 'pull_request_target'
         run: .github/scripts/previews/branch.sh prune-closed
