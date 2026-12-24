@@ -2000,39 +2000,218 @@ mod tests {
 		dir
 	}
 
+	/// What `walk`'s polls saw of the walks they dispatched, kept so a
+	/// timeout can say why nothing arrived. The same `(0, 0, false)` listing
+	/// is what a walk that never settles, a walk that fails and is dispatched
+	/// again on every poll, and a browse path no source owns all look like.
+	#[derive(Default)]
+	struct WalkTrace {
+		polls: u32,
+		/// Polls that found the directory's walk in progress, after the look.
+		indexing_polls: u32,
+		/// Looks that dispatched a walk, and looks whose dispatch joined a
+		/// walk already live.
+		dispatched: u32,
+		deduplicated: u32,
+		/// The error of every dispatch the job manager refused.
+		refused: Vec<String>,
+		/// Each dispatched job, with the handle when it could be taken before
+		/// the job finished and left the manager.
+		jobs: Vec<(
+			crate::infra::job::types::JobId,
+			Option<crate::infra::job::handle::JobHandle>,
+		)>,
+	}
+
+	/// A tracing layer that keeps the messages of the events a dispatch
+	/// logs, so the walk helper can count what a look dispatched.
+	struct DispatchLog(Arc<std::sync::Mutex<Vec<String>>>);
+
+	impl<S: tracing::Subscriber> tracing_subscriber::Layer<S> for DispatchLog {
+		fn on_event(
+			&self,
+			event: &tracing::Event<'_>,
+			_: tracing_subscriber::layer::Context<'_, S>,
+		) {
+			struct Message(String);
+			impl tracing::field::Visit for Message {
+				fn record_debug(
+					&mut self,
+					field: &tracing::field::Field,
+					value: &dyn std::fmt::Debug,
+				) {
+					if field.name() == "message" {
+						self.0 = format!("{value:?}");
+					}
+				}
+			}
+			if *event.metadata().level() > tracing::Level::INFO {
+				return;
+			}
+			let mut message = Message(String::new());
+			event.record(&mut message);
+			let message = message.0;
+			if [
+				"Dispatching job ",
+				"Dispatched a browse walk",
+				"Failed to dispatch a browse walk",
+				"dispatch deduplicated",
+			]
+			.iter()
+			.any(|prefix| message.starts_with(prefix))
+			{
+				self.0.lock().unwrap().push(message);
+			}
+		}
+	}
+
+	impl WalkTrace {
+		/// Fold in what the dispatches of the look just made logged, and
+		/// hold the handle of each job they started while it is still live.
+		async fn record(&mut self, fixture: &Fixture, log: &std::sync::Mutex<Vec<String>>) {
+			let messages = std::mem::take(&mut *log.lock().unwrap());
+			for message in messages {
+				if let Some(rest) = message.strip_prefix("Dispatching job ") {
+					let id = rest.split(':').next().unwrap_or_default();
+					if let Ok(id) = id.parse::<Uuid>() {
+						let id = crate::infra::job::types::JobId(id);
+						let handle = fixture.library.jobs().get_job(id).await;
+						self.jobs.push((id, handle));
+					}
+				} else if message.starts_with("Dispatched a browse walk") {
+					self.dispatched += 1;
+				} else if message.starts_with("dispatch deduplicated") {
+					self.deduplicated += 1;
+				} else {
+					self.refused.push(message);
+				}
+			}
+		}
+
+		/// The dispatched jobs grouped by how they ended, with an example id
+		/// of each. A job whose handle was not taken finished and left the
+		/// manager before the poll could look.
+		async fn describe_jobs(&self) -> String {
+			let mut outcomes: std::collections::BTreeMap<String, (u32, String)> =
+				std::collections::BTreeMap::new();
+			for (id, handle) in &self.jobs {
+				let outcome = match handle {
+					Some(handle) => {
+						let status = handle.status();
+						match handle.output.lock().await.clone() {
+							Some(Err(error)) => format!("{status:?}, error: {error}"),
+							Some(Ok(_)) => format!("{status:?}, returned an output"),
+							None => format!("{status:?}, no result yet"),
+						}
+					}
+					None => "finished before it could be observed".to_string(),
+				};
+				outcomes.entry(outcome).or_insert((0, id.to_string())).0 += 1;
+			}
+			if outcomes.is_empty() {
+				return "none".to_string();
+			}
+			outcomes
+				.into_iter()
+				.map(|(outcome, (count, example))| format!("{count} x {outcome} (e.g. {example})"))
+				.collect::<Vec<_>>()
+				.join("; ")
+		}
+	}
+
 	/// List `dir` until the walk its first look dispatches has placed
 	/// `expected` rows in the arena.
+	///
+	/// A timeout names its cause: the directory's flags, the walks the looks
+	/// dispatched and how each ended, and the browse path next to the path
+	/// the volume and the registered source spell for it.
 	async fn walk(fixture: &Fixture, dir: &std::path::Path, expected: u32) {
+		use tracing::instrument::WithSubscriber;
+		use tracing_subscriber::layer::SubscriberExt;
+
+		const BUDGET: std::time::Duration = std::time::Duration::from_secs(60);
+
 		let seen = std::sync::Mutex::new((0u32, 0usize, false));
-		let walked = tokio::time::timeout(std::time::Duration::from_secs(60), async {
-			loop {
-				let listing = page(
-					fixture,
-					dir,
-					DirectorySortBy::Name,
-					false,
-					Some(1),
-					None,
-					None,
-				)
-				.await
-				.expect("listed");
-				*seen.lock().unwrap() = (
-					listing.total_count,
-					listing.files.len(),
-					listing.awaiting_permission,
-				);
-				if listing.total_count == expected {
-					return;
+		let mut trace = WalkTrace::default();
+		let log = Arc::new(std::sync::Mutex::new(Vec::new()));
+		let dispatch =
+			tracing::Dispatch::new(tracing_subscriber::registry().with(DispatchLog(log.clone())));
+		let index = fixture.core.context.volume_index();
+		// The path the query looks the directory up under is the volume's
+		// spelling of the browse path, so the flags are read there.
+		let spelled = match fixture.core.context.volume_manager.locate_path(dir).await {
+			Some((_, spelled)) => spelled,
+			None => dir.to_path_buf(),
+		};
+		let walked = tokio::time::timeout(
+			BUDGET,
+			async {
+				loop {
+					let listing = page(
+						fixture,
+						dir,
+						DirectorySortBy::Name,
+						false,
+						Some(1),
+						None,
+						None,
+					)
+					.await
+					.expect("listed");
+					*seen.lock().unwrap() = (
+						listing.total_count,
+						listing.files.len(),
+						listing.awaiting_permission,
+					);
+					trace.polls += 1;
+					trace.record(fixture, &log).await;
+					if index.is_indexing(&spelled) {
+						trace.indexing_polls += 1;
+					}
+					if listing.total_count == expected {
+						return;
+					}
+					tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 				}
-				tokio::time::sleep(std::time::Duration::from_millis(100)).await;
 			}
-		})
+			.with_subscriber(dispatch),
+		)
 		.await;
-		assert!(
-			walked.is_ok(),
-			"the folder was not walked; last (total, rows, awaiting) = {:?}, expected {expected}",
-			seen.lock().unwrap()
+		if walked.is_ok() {
+			return;
+		}
+
+		let source_root = |path: &std::path::Path| {
+			index
+				.source_root_for(path)
+				.map_or("no registered source".to_string(), |root| {
+					root.display().to_string()
+				})
+		};
+		panic!(
+			"the folder was not walked in {BUDGET:?}; expected {expected} rows\n\
+			 polls: {polls}, last (total, rows, awaiting) = {last:?}\n\
+			 flags of {spelled:?} now: in progress = {indexing}, indexed = {indexed}; \
+			 in progress right after the look on {indexing_polls} of {polls} polls\n\
+			 paths: browse = {dir:?}, spelled by its volume = {spelled:?}, \
+			 source of the browse path = {browse_source}, source of the spelled path = {spelled_source}, \
+			 fixture source = {fixture_source:?}\n\
+			 dispatches: {dispatched} walks dispatched, {deduplicated} joined a live walk, \
+			 {refused_count} refused {refused:?}\n\
+			 jobs: {jobs}",
+			polls = trace.polls,
+			last = seen.lock().unwrap(),
+			indexing = index.is_indexing(&spelled),
+			indexed = index.is_indexed(&spelled),
+			indexing_polls = trace.indexing_polls,
+			browse_source = source_root(dir),
+			spelled_source = source_root(&spelled),
+			fixture_source = fixture.source,
+			dispatched = trace.dispatched,
+			deduplicated = trace.deduplicated,
+			refused_count = trace.refused.len(),
+			refused = trace.refused,
+			jobs = trace.describe_jobs().await,
 		);
 	}
 
