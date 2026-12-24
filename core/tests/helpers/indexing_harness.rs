@@ -210,7 +210,7 @@ impl IndexingHarness {
 	}
 
 	/// Create a test directory to write files into
-	pub async fn create_test_dir(&self, name: &str) -> anyhow::Result<TestDir> {
+	pub async fn create_test_dir(&self, name: &str) -> anyhow::Result<TestDir<'_>> {
 		let dir = self.temp_path().join(name);
 		tokio::fs::create_dir_all(&dir).await?;
 
