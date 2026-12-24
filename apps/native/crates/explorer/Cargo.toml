@@ -19,6 +19,10 @@ sd-native-services = { path = "../services" }
 sd-native-theme    = { path = "../theme" }
 sd-native-ui       = { path = "../ui" }
 
+[dev-dependencies]
+# The in-memory daemon, for the file-op tests (SD-123).
+sd-native-services = { path = "../services", features = ["test-support"] }
+
 # The workspace table plus `string_slice`, which panics on a multibyte
 # boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.
 [lints.rust]

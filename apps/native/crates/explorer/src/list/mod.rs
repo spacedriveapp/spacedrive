@@ -19,9 +19,9 @@ pub mod select;
 
 use gpui::prelude::*;
 use gpui::{
-	div, img, px, transparent_black, uniform_list, App, ClickEvent, Context, Entity, EventEmitter,
-	Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point, SharedString,
-	UniformListScrollHandle, Window,
+	div, img, px, transparent_black, uniform_list, AnyView, App, ClickEvent, Context, Entity,
+	EventEmitter, Hsla, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Pixels, Point,
+	SharedString, UniformListScrollHandle, Window,
 };
 use std::ops::Range;
 
@@ -65,6 +65,8 @@ pub struct ListView<S: RowSource> {
 	sort: DirectorySortBy,
 	scroll: UniformListScrollHandle,
 	drag: Option<ColumnDrag>,
+	/// The inline rename field and the row it edits (W1-12, SD-123).
+	name_editor: Option<(RowId, AnyView)>,
 }
 
 impl<S: RowSource> EventEmitter<ListEvent> for ListView<S> {}
@@ -83,7 +85,14 @@ impl<S: RowSource> ListView<S> {
 			sort: DirectorySortBy::Name,
 			scroll: UniformListScrollHandle::new(),
 			drag: None,
+			name_editor: None,
 		}
+	}
+
+	/// Draw `editor` in place of row `row`'s name, or no editor.
+	pub fn set_name_editor(&mut self, editor: Option<(RowId, AnyView)>, cx: &mut Context<Self>) {
+		self.name_editor = editor;
+		cx.notify();
 	}
 
 	/// Scroll back to the first row, as a folder change does.
@@ -215,6 +224,10 @@ impl<S: RowSource> ListView<S> {
 					icon,
 					cells,
 					&self.columns,
+					self.name_editor
+						.as_ref()
+						.filter(|(id, _)| *id == row.id)
+						.map(|(_, editor)| editor.clone()),
 					theme,
 					cx,
 				)
@@ -428,6 +441,7 @@ fn render_row<S: RowSource>(
 	icon: SharedString,
 	cells: Cells,
 	columns: &Columns,
+	editor: Option<AnyView>,
 	theme: &Theme,
 	cx: &Context<ListView<S>>,
 ) -> impl IntoElement {
@@ -507,7 +521,7 @@ fn render_row<S: RowSource>(
 				.items_center()
 				.size_full()
 				.px(TABLE_PADDING_X)
-				.child(name_cell(row, icon, theme))
+				.child(name_cell(row, icon, editor, theme))
 				.child(cell(cells.size, columns.width(Column::Size)))
 				.child(cell(cells.modified, columns.width(Column::Modified)))
 				.child(cell(cells.kind, columns.width(Column::Type))),
@@ -516,7 +530,15 @@ fn render_row<S: RowSource>(
 
 /// `flex min-w-0 flex-1 items-center gap-2`: a 20px icon, the name, then up to
 /// two tag pills and `+N` (`TableRow.tsx:235-287@723724b`).
-fn name_cell(row: &Row, icon: SharedString, theme: &Theme) -> impl IntoElement {
+fn name_cell(
+	row: &Row,
+	icon: SharedString,
+	editor: Option<AnyView>,
+	theme: &Theme,
+) -> impl IntoElement {
+	// While renaming, the field replaces the name and the tags hide
+	// (`TableRow.tsx:253-267@723724b`).
+	let renaming = editor.is_some();
 	div()
 		.flex()
 		.flex_1()
@@ -527,14 +549,17 @@ fn name_cell(row: &Row, icon: SharedString, theme: &Theme) -> impl IntoElement {
 		.px_2()
 		.overflow_hidden()
 		.child(img(icon).flex_none().size(px(20.0)).rounded(px(2.0)))
-		.child(
-			div()
-				.min_w_0()
-				.truncate()
-				.text_color(theme.ink)
-				.child(row.name.clone()),
-		)
-		.when(!row.tags.is_empty(), |cell| {
+		.map(|cell| match editor {
+			Some(editor) => cell.child(div().min_w_0().flex_1().child(editor)),
+			None => cell.child(
+				div()
+					.min_w_0()
+					.truncate()
+					.text_color(theme.ink)
+					.child(row.name.clone()),
+			),
+		})
+		.when(!renaming && !row.tags.is_empty(), |cell| {
 			cell.child(
 				div()
 					.flex()

@@ -1,39 +1,66 @@
 //! The explorer pane the shell mounts over its content area, and the focus
 //! target the explorer's key bindings apply in. It shows the list view (W1-3,
-//! SD-112) over the user's home folder, read from disk, until the session and
-//! the live row source (W1-2, SD-120) feed it from the daemon, and the grid
-//! (W1-4) joins it.
+//! SD-112) or the grid (W1-4, SD-113) over a folder read from disk, starting
+//! at the user's home folder, until the session and the live row source
+//! (W1-2, SD-120) feed it from the daemon.
 //!
 //! The pane takes focus when it first renders and on every press inside it,
-//! so its `Explorer` key context is on the dispatch path (W1-10, SD-114).
+//! so its `Explorer` key context is on the dispatch path (W1-10, SD-114). The
+//! rename field stops its own presses, so a press in it keeps its focus and
+//! a press anywhere else takes focus back, which commits the rename.
+//!
+//! File actions (W1-12, SD-123) run from here: the keys and both views'
+//! right-click menus go to the flows in [`crate::ops::flows`], which open the
+//! pane's dialogs and toasts.
 
 use std::path::PathBuf;
 
 use gpui::{
-	div, App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-	IntoElement, MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
+	div, AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
+	InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, Styled as _,
+	Subscription, Window,
 };
 
-use sd_native_model::{Row, Selection, VecRowSource};
+use sd_native_model::{ExplorerMode, ExplorerSession, Row, Selection, VecRowSource, ViewMode};
 use sd_native_services::wire::{DirectorySortBy, SdPath};
+use sd_native_ui::{DialogHost, ToastHost};
 
+use crate::actions::{Copy, Cut, Open, Paste, Rename, Trash, ViewGrid, ViewList};
+use crate::context_menu::MenuCommand;
+use crate::grid::{GridEvent, GridView};
 use crate::list::{local, ListEvent, ListView};
+use crate::ops::flows::{self, DeletePermanently, PasteMove};
+use crate::rename::RenameField;
 use crate::KEY_CONTEXT;
 
 pub struct ExplorerPane {
-	focus: FocusHandle,
-	list: Entity<ListView<VecRowSource>>,
-	source: Entity<VecRowSource>,
-	selection: Entity<Selection>,
-	dir: Option<PathBuf>,
-	rows: Vec<Row>,
+	pub(crate) focus: FocusHandle,
+	pub(crate) list: Entity<ListView<VecRowSource>>,
+	pub(crate) grid: Entity<GridView<VecRowSource>>,
+	pub(crate) source: Entity<VecRowSource>,
+	pub(crate) selection: Entity<Selection>,
+	pub(crate) session: Entity<ExplorerSession>,
+	pub(crate) dialogs: Entity<DialogHost>,
+	pub(crate) toasts: Entity<ToastHost>,
+	pub(crate) dir: Option<PathBuf>,
+	pub(crate) rows: Vec<Row>,
 	sort: DirectorySortBy,
-	_list_events: Subscription,
+	pub(crate) renaming: Option<(Entity<RenameField>, Subscription)>,
+	/// Made on the first render, which has the window they need.
+	subscriptions: Vec<Subscription>,
 	focused_once: bool,
+}
+
+fn physical(path: PathBuf) -> SdPath {
+	SdPath::Physical {
+		device_slug: "local".into(),
+		path,
+	}
 }
 
 impl ExplorerPane {
 	pub fn build(cx: &mut App) -> Entity<ExplorerPane> {
+		flows::bind_keys(cx);
 		cx.new(|cx| {
 			let dir = local::home();
 			let rows = dir
@@ -42,44 +69,93 @@ impl ExplorerPane {
 				.unwrap_or_default();
 			let selection = cx.new(|_| Selection::default());
 			let source = cx.new(|_| VecRowSource::new(rows.clone()));
+			let start = physical(dir.clone().unwrap_or_default());
+			let session = cx.new(|_| {
+				let mut session = ExplorerSession::new(ExplorerMode::Browse(start));
+				// The list stays the pane's first view until the top bar's
+				// switch lands; ViewGrid shows the grid.
+				session.view_mode = ViewMode::List;
+				session
+			});
 			let list = cx.new(|cx| ListView::new(source.clone(), selection.clone(), cx));
-			let _list_events = cx.subscribe(
-				&list,
-				|pane: &mut ExplorerPane, _, event: &ListEvent, cx| pane.list_event(event, cx),
-			);
+			let grid =
+				cx.new(|cx| GridView::new(source.clone(), session.clone(), selection.clone(), cx));
 			ExplorerPane {
 				focus: cx.focus_handle(),
 				list,
+				grid,
 				source,
 				selection,
+				session,
+				dialogs: cx.new(DialogHost::new),
+				toasts: cx.new(ToastHost::new),
 				dir,
 				rows,
 				sort: DirectorySortBy::Name,
-				_list_events,
+				renaming: None,
+				subscriptions: Vec::new(),
 				focused_once: false,
 			}
 		})
 	}
 
-	fn list_event(&mut self, event: &ListEvent, cx: &mut Context<Self>) {
+	fn subscribe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		self.subscriptions = vec![
+			cx.subscribe_in(
+				&self.list,
+				window,
+				|pane, _, event: &ListEvent, window, cx| pane.list_event(event, window, cx),
+			),
+			cx.subscribe_in(
+				&self.grid,
+				window,
+				|pane, _, event: &GridEvent, window, cx| {
+					let GridEvent::ContextMenu { row, position } = event;
+					pane.show_menu(*row, *position, window, cx);
+				},
+			),
+			cx.observe_in(&self.selection, window, |pane, _, window, cx| {
+				pane.selection_changed(window, cx)
+			}),
+			// The grid opens folders through the session; follow it.
+			cx.observe(&self.session, |pane, session, cx| {
+				let target = match session.read(cx).path() {
+					Some(SdPath::Physical { path, .. }) => Some(path.clone()),
+					_ => None,
+				};
+				if let Some(path) = target.filter(|path| pane.dir.as_ref() != Some(path)) {
+					pane.navigate(path, cx);
+				}
+				cx.notify();
+			}),
+		];
+	}
+
+	fn list_event(&mut self, event: &ListEvent, window: &mut Window, cx: &mut Context<Self>) {
 		match event {
 			ListEvent::Sort(sort) => {
 				self.sort = *sort;
 				local::sort_rows(&mut self.rows, *sort);
-				self.show_rows(cx);
+				self.show_rows(true, cx);
 			}
 			ListEvent::Open(id) => {
-				let folder = self.rows.iter().find(|row| row.id == *id && row.is_dir);
-				if let Some(SdPath::Physical { path, .. }) = folder.map(|row| &row.sd_path) {
-					self.navigate(path.clone(), cx);
+				let Some(row) = self.rows.iter().find(|row| row.id == *id) else {
+					return;
+				};
+				if row.is_dir {
+					let mode = ExplorerMode::Browse(row.sd_path.clone());
+					self.session
+						.update(cx, |session, cx| session.navigate(mode, cx));
+				} else if let SdPath::Physical { path, .. } = &row.sd_path {
+					cx.open_with_system(path);
 				}
 			}
-			ListEvent::ContextMenu { .. } => {}
+			ListEvent::ContextMenu { row, position } => self.show_menu(*row, *position, window, cx),
 		}
 	}
 
-	/// Open a folder, as a double-click on one does. A folder that cannot be
-	/// read leaves the pane where it is.
+	/// Open a folder. A folder that cannot be read leaves the pane where it
+	/// is.
 	fn navigate(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
 		let Ok(mut rows) = local::read_dir(&dir) else {
 			return;
@@ -91,10 +167,26 @@ impl ExplorerPane {
 			selection.clear();
 			cx.notify();
 		});
-		self.show_rows(cx);
+		self.show_rows(true, cx);
 	}
 
-	fn show_rows(&mut self, cx: &mut Context<Self>) {
+	/// Read the folder again after a file op, keeping the scroll position
+	/// and what is still selected.
+	pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
+		let Some(Ok(mut rows)) = self.dir.as_deref().map(local::read_dir) else {
+			return;
+		};
+		local::sort_rows(&mut rows, self.sort);
+		self.rows = rows;
+		self.show_rows(false, cx);
+		let source = self.source.clone();
+		self.selection.update(cx, |selection, cx| {
+			selection.retain_present(source.read(cx));
+			cx.notify();
+		});
+	}
+
+	fn show_rows(&mut self, to_top: bool, cx: &mut Context<Self>) {
 		let rows = self.rows.clone();
 		self.source.update(cx, |source, cx| {
 			source.set_rows(rows);
@@ -102,8 +194,17 @@ impl ExplorerPane {
 		});
 		let sort = self.sort;
 		self.list.update(cx, |list, cx| {
-			list.scroll_to_top();
+			if to_top {
+				list.scroll_to_top();
+			}
 			list.set_sort(sort, cx);
+		});
+	}
+
+	fn set_view(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
+		self.session.update(cx, |session, cx| {
+			session.view_mode = mode;
+			cx.notify();
 		});
 	}
 }
@@ -119,17 +220,52 @@ impl Render for ExplorerPane {
 		if !self.focused_once {
 			self.focused_once = true;
 			window.focus(&self.focus, cx);
+			self.subscribe(window, cx);
 		}
 		let focus = self.focus.clone();
+		let view: AnyElement = match self.session.read(cx).view_mode {
+			ViewMode::List => self.list.clone().into_any_element(),
+			ViewMode::Grid => self.grid.clone().into_any_element(),
+		};
 		div()
 			.key_context(KEY_CONTEXT)
 			.track_focus(&self.focus)
+			.on_action(cx.listener(|pane, _: &Open, window, cx| {
+				pane.run_command(MenuCommand::Open, window, cx)
+			}))
+			.on_action(cx.listener(|pane, _: &Rename, window, cx| {
+				pane.run_command(MenuCommand::Rename, window, cx)
+			}))
+			.on_action(cx.listener(|pane, _: &Trash, window, cx| {
+				pane.run_command(MenuCommand::Trash, window, cx)
+			}))
+			.on_action(cx.listener(|pane, _: &Copy, window, cx| {
+				pane.run_command(MenuCommand::Copy, window, cx)
+			}))
+			.on_action(cx.listener(|pane, _: &Cut, window, cx| {
+				pane.run_command(MenuCommand::Cut, window, cx)
+			}))
+			.on_action(cx.listener(|pane, _: &Paste, window, cx| {
+				pane.run_command(MenuCommand::Paste, window, cx)
+			}))
+			.on_action(cx.listener(|pane, _: &PasteMove, window, cx| pane.paste(true, window, cx)))
+			.on_action(cx.listener(|pane, _: &DeletePermanently, window, cx| {
+				pane.delete_permanently(window, cx)
+			}))
+			.on_action(cx.listener(|pane, _: &ViewList, _, cx| pane.set_view(ViewMode::List, cx)))
+			.on_action(cx.listener(|pane, _: &ViewGrid, _, cx| pane.set_view(ViewMode::Grid, cx)))
 			.on_mouse_down(MouseButton::Left, move |_, window, cx| {
 				window.focus(&focus, cx);
 			})
 			.size_full()
 			.flex()
 			.flex_col()
-			.child(self.list.clone())
+			.child(view)
+			.child(self.dialogs.clone())
+			.child(self.toasts.clone())
+			// The window's overlay slot for menus. `src/root.rs` hosts it once
+			// W1-0b and W1-8 meet there; until then the pane does, since only
+			// its menus open in the window.
+			.child(sd_native_ui::layer::slot(window, cx))
 	}
 }
