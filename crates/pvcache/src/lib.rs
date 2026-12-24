@@ -62,6 +62,20 @@
 //! Existing slots never move, so a reader's older mapping stays valid for the
 //! slots it covers; on a generation change the reader remaps to see the rest.
 //!
+//! # Reinitialization
+//!
+//! A file the writer cannot adopt (corrupt, an older format version, a
+//! different envelope) is never truncated or rewritten in place: another
+//! process may still map it, and shrinking a mapped file is a SIGBUS on the
+//! reader's next touch. The writer instead builds the replacement under a
+//! unique temporary name in the same directory, syncs it, and renames it over
+//! the cache path. Existing mappings keep the old inode and stay valid (and
+//! stale); new opens see the new file. A reader detects the swap by comparing
+//! [`FileIdentity`] — see [`PvcacheReader::is_replaced`] — and reopens.
+//! Temporary files left by a crashed reinitialization are removed the next
+//! time a writer opens the path. Adopted files are never replaced; they only
+//! grow.
+//!
 //! # Durability
 //!
 //! The cache is disposable by design — every tile can be rebaked from its
@@ -71,11 +85,13 @@
 //! writer's next open. No checksums, no journaling.
 
 mod error;
+mod identity;
 mod layout;
 mod reader;
 mod writer;
 
 pub use error::{Error, Result};
+pub use identity::FileIdentity;
 pub use reader::PvcacheReader;
 pub use writer::{Pvcache, DEFAULT_INITIAL_CAPACITY};
 

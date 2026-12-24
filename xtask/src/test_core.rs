@@ -111,6 +111,15 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		features: None,
 		group: Group::Unit,
 	},
+	// The thumbnail tile cache: layout, seqlock reads, and a live reader
+	// surviving the writer's reinitialization (no SIGBUS, SD-140).
+	TestSuite {
+		name: "Pvcache crate tests",
+		package: "sd-pvcache",
+		test_args: &[],
+		features: None,
+		group: Group::Unit,
+	},
 	core(
 		"Database migration test",
 		&["--test", "database_migration_test"],
