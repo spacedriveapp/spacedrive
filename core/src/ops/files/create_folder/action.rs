@@ -7,7 +7,10 @@ use crate::{
 	domain::addressing::{SdPath, SdPathBatch},
 	infra::action::{error::ActionError, LibraryAction},
 	ops::files::{
-		copy::job::{FileCopyJob, MoveMode},
+		copy::{
+			job::{FileCopyJob, MoveMode},
+			preflight::refuse_cycle,
+		},
 		rename::naming::check_portable,
 	},
 	volume::{LocalBackend, VolumeBackend},
@@ -76,6 +79,13 @@ impl LibraryAction for CreateFolderAction {
 	) -> Result<Self::Output, ActionError> {
 		// Construct the destination folder path
 		let folder_path = self.parent.join(&self.name);
+
+		// The items are moved by a job built here, which `files.copy`'s
+		// builder never sees, so the cycle check runs here. It runs before
+		// the folder exists: a refused request must leave nothing behind.
+		if !self.items.is_empty() {
+			refuse_cycle(&self.items, &folder_path).await?;
+		}
 
 		debug!(
 			"Creating folder: {} in parent: {}",

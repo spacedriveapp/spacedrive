@@ -526,7 +526,9 @@ impl JobHandler for FileCopyJob {
 				None => None,
 			};
 			let source_is_dir = match &source_path {
-				Some(source_path) => tokio::fs::symlink_metadata(source_path)
+				// Follows a link, as the cycle guard does: a link to a
+				// folder is a folder source.
+				Some(source_path) => tokio::fs::metadata(source_path)
 					.await
 					.is_ok_and(|meta| meta.is_dir()),
 				None => false,
@@ -1657,6 +1659,50 @@ fn format_bytes(bytes: u64) -> String {
 mod tests {
 	use super::*;
 	use std::thread;
+
+	/// A link to a folder is a folder source to the job as it is to the cycle
+	/// guard: onto a folder already there it merges, instead of failing
+	/// with "a folder is in the way of the file".
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_symlinked_folder_source_merges_into_the_folder_already_there() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let real = fixture.other.join("real");
+		std::fs::create_dir_all(&real).expect("real");
+		std::fs::write(real.join("from-link.txt"), b"link").expect("file");
+		let link = fixture.source.join("shared");
+		std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+		let there = fixture.destination.join("shared");
+		std::fs::create_dir_all(&there).expect("existing folder");
+		std::fs::write(there.join("kept.txt"), b"kept").expect("kept");
+
+		let job = FileCopyJob::new(
+			SdPathBatch::new(vec![SdPath::local(&link)]),
+			SdPath::local(&fixture.destination),
+		);
+		let handle = fixture
+			.library
+			.jobs()
+			.dispatch(job)
+			.await
+			.expect("dispatched");
+		tokio::time::timeout(std::time::Duration::from_secs(60), handle.wait())
+			.await
+			.expect("in time")
+			.expect("completed");
+
+		assert_eq!(
+			std::fs::read(there.join("from-link.txt")).expect("merged in"),
+			b"link"
+		);
+		assert_eq!(
+			std::fs::read(there.join("kept.txt")).expect("kept"),
+			b"kept"
+		);
+	}
 
 	#[test]
 	fn test_speed_tracker_creation() {

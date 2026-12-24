@@ -4,7 +4,7 @@ use super::{
 	input::FileCopyInput,
 	job::{CopyOptions, FileCopyJob},
 	paths,
-	preflight::{cyclic_sources, CYCLE},
+	preflight::{cyclic_sources, refuse_cycle, CYCLE},
 };
 use crate::{
 	context::CoreContext,
@@ -20,7 +20,7 @@ use specta::Type;
 use std::{path::PathBuf, sync::Arc};
 
 /// The `copy.cycle` refusal, spelled the same on every path that raises it.
-fn cycle_message(source: &SdPath) -> String {
+pub(super) fn cycle_message(source: &SdPath) -> String {
 	format!("{CYCLE}: a folder cannot be copied into itself: {source}")
 }
 
@@ -284,9 +284,7 @@ impl LibraryAction for FileCopyAction {
 		_context: Arc<CoreContext>,
 	) -> Result<Self::Output, ActionError> {
 		// An action built by hand skips the builder, so check again here.
-		if let Some(source) = cyclic_sources(&self.sources.paths, &self.destination).first() {
-			return Err(ActionError::InvalidInput(cycle_message(source)));
-		}
+		refuse_cycle(&self.sources.paths, &self.destination).await?;
 
 		let mut options = self.options.clone();
 		options.conflict_resolution = self.on_conflict;
@@ -488,6 +486,15 @@ mod cycle_tests {
 		let file = tree.path("foo/a.txt");
 		build(&[&file], &tree.path("foo/sub"), false).expect("file into a folder");
 		build(&[&file], &tree.path("foobar"), false).expect("file into a sibling folder");
+	}
+
+	#[test]
+	fn a_folder_copied_into_its_own_parent_is_allowed() {
+		let tree = Tree::new();
+		let foo = tree.path("foo");
+		// /a/foo into /a is not a cycle: the destination is above the source.
+		build(&[&foo], &tree.root, false).expect("copy into the parent");
+		build(&[&foo], &tree.root, true).expect("move into the parent");
 	}
 
 	#[test]
