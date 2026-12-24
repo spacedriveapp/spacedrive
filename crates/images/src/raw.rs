@@ -226,8 +226,8 @@ mod tests {
 		out.into_inner()
 	}
 
-	/// A little-endian TIFF whose IFD0 points at a small JPEG and whose
-	/// SubIFD holds a larger one as a single JPEG strip, the NEF layout.
+	/// A little-endian TIFF whose `IFD0` points at a small JPEG and whose
+	/// `SubIFD` holds a larger one as a single JPEG strip, the NEF layout.
 	fn tiff(small: &[u8], large: &[u8]) -> Vec<u8> {
 		let ifd0 = 8usize;
 		let ifd0_len = 2 + 3 * 12 + 4;

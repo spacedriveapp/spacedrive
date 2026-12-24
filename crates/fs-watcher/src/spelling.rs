@@ -310,6 +310,7 @@ mod tests {
 
 	/// A volume that answers a stat for any case of a name and lists each
 	/// entry under the one spelling it stores.
+	#[allow(clippy::type_complexity)] // returns an `impl Fn` pair; a type alias cannot name opaque types
 	fn folding(
 		stored: &'static [&'static str],
 	) -> (
@@ -329,6 +330,7 @@ mod tests {
 	}
 
 	/// The same volume, case-sensitive.
+	#[allow(clippy::type_complexity)] // returns an `impl Fn` pair; a type alias cannot name opaque types
 	fn exact(
 		stored: &'static [&'static str],
 	) -> (

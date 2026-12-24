@@ -512,8 +512,8 @@ impl TwoDeviceHarness {
 				icon: Set("Folder".to_string()),
 				color: Set("#3B82F6".to_string()),
 				order: Set(index as i32),
-				created_at: Set(now.into()),
-				updated_at: Set(now.into()),
+				created_at: Set(now),
+				updated_at: Set(now),
 			}
 			.insert(self.library_alice.db().conn())
 			.await?;

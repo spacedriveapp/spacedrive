@@ -37,14 +37,9 @@ impl SampleJob {
 			})
 			.collect::<Vec<_>>();
 
-		let mut group = FutureGroup::from_iter(
-			task_dispatcher
-				.dispatch_many(initial_steps)
-				.await
-				.unwrap()
-				.into_iter(),
-		)
-		.lend_mut();
+		let mut group =
+			FutureGroup::from_iter(task_dispatcher.dispatch_many(initial_steps).await.unwrap())
+				.lend_mut();
 
 		while let Some((group, res)) = group.next().await {
 			match res.unwrap() {

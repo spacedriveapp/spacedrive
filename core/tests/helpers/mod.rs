@@ -16,7 +16,6 @@ pub mod sync_transport;
 pub mod test_data;
 #[allow(dead_code)] // shared helper: each test binary uses only a subset
 pub mod test_volumes;
-#[allow(dead_code)] // shared helper: each test binary uses only a subset
 pub mod wait;
 
 #[allow(unused_imports)] // shared helper: each test binary uses only a subset
