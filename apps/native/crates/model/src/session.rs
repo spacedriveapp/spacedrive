@@ -513,6 +513,7 @@ mod tests {
 
 	#[gpui::test]
 	fn searching_keeps_one_history_entry_and_close_returns(cx: &mut TestAppContext) {
+		crate::adapters::dir::install_test_runtime(cx);
 		let memory = MemoryClient::online(vec![LibraryInfo {
 			id: LIBRARY,
 			name: "Demo".into(),

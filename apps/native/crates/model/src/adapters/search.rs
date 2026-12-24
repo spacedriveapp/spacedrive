@@ -338,6 +338,7 @@ mod tests {
 
 	#[gpui::test]
 	fn pages_by_offset_as_the_view_scrolls(cx: &mut TestAppContext) {
+		crate::adapters::dir::install_test_runtime(cx);
 		let source = cx.update(|cx| {
 			SearchSource::open(
 				"photo".into(),
@@ -370,6 +371,7 @@ mod tests {
 
 	#[gpui::test]
 	fn scope_narrows_to_a_folder(cx: &mut TestAppContext) {
+		crate::adapters::dir::install_test_runtime(cx);
 		let scope = SearchScope::Path {
 			path: local("/Users/me/Documents"),
 		};
@@ -382,6 +384,7 @@ mod tests {
 
 	#[gpui::test]
 	fn no_match_is_an_empty_list_not_an_error(cx: &mut TestAppContext) {
+		crate::adapters::dir::install_test_runtime(cx);
 		let source = cx.update(|cx| {
 			SearchSource::open("zzz".into(), SearchScope::Library, LIBRARY, client(3), cx)
 		});
@@ -395,6 +398,7 @@ mod tests {
 
 	#[gpui::test]
 	fn keeps_a_bounded_number_of_pages(cx: &mut TestAppContext) {
+		crate::adapters::dir::install_test_runtime(cx);
 		let rows = PAGE_SIZE * (MAX_PAGES + 4);
 		let source = cx.update(|cx| {
 			SearchSource::open(
