@@ -1539,31 +1539,21 @@ impl FileCopyJob {
 /// target at the destination, then remove the source link. The target is
 /// never read or touched.
 async fn move_link(source: &Path, destination: &Path) -> Result<(), std::io::Error> {
-	let target = tokio::fs::read_link(source).await?;
 	if let Some(parent) = destination.parent() {
 		tokio::fs::create_dir_all(parent).await?;
 	}
 	#[cfg(unix)]
-	tokio::fs::symlink(&target, destination).await?;
+	tokio::fs::symlink(tokio::fs::read_link(source).await?, destination).await?;
 	#[cfg(windows)]
-	{
-		// Windows links say whether they name a folder. A relative target
-		// is read against the source's folder, where the link was.
-		let resolved = source
-			.parent()
-			.map_or(target.clone(), |at| at.join(&target));
-		if tokio::fs::metadata(&resolved)
-			.await
-			.is_ok_and(|meta| meta.is_dir())
-		{
-			tokio::fs::symlink_dir(&target, destination).await?;
-		} else {
-			tokio::fs::symlink_file(&target, destination).await?;
-		}
-	}
+	// The same kind of link: a junction stays a junction and a directory
+	// symlink a directory symlink. Any other reparse type is refused before
+	// anything is written.
+	super::link::Link::read(source.to_path_buf())
+		.await?
+		.create(destination.to_path_buf())
+		.await?;
 	#[cfg(not(any(unix, windows)))]
 	{
-		let _ = target;
 		return Err(std::io::Error::new(
 			std::io::ErrorKind::Unsupported,
 			"links cannot be moved across volumes on this platform",
