@@ -4,6 +4,7 @@ pub mod action;
 pub mod database;
 pub mod input;
 pub mod job;
+mod link;
 pub mod metadata;
 pub mod output;
 mod paths;
