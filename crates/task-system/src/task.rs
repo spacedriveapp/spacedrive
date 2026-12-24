@@ -920,6 +920,18 @@ impl<E: RunError> PanicOnSenderDrop<E> {
 	}
 }
 
+impl<E: RunError> PanicOnSenderDrop<E> {
+	pub(crate) const fn task_id(&self) -> TaskId {
+		self.task_id
+	}
+
+	/// Closes the channel without a result, for a caller that knows nothing
+	/// more can be sent and has said so. The receiver sees it closed.
+	pub(crate) fn abandon(mut self) {
+		self.maybe_done_tx = None;
+	}
+}
+
 impl<E: RunError> Drop for PanicOnSenderDrop<E> {
 	#[track_caller]
 	fn drop(&mut self) {
