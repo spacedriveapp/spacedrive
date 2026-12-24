@@ -18,8 +18,8 @@ use sd_native_services::wire::SdPath;
 use sd_native_ui::{DialogResult, Toast, ToastId};
 
 use super::dialogs::{conflict_body, conflict_dialog, permanent_delete_dialog, trash_dialog};
-use super::{collisions, copy_input, delete_if_confirmed, delete_input, is_physical, parent};
-use super::{delete_title, rename_input, OpTarget};
+use super::{delete_if_confirmed, delete_input, is_physical, plan_paste, send_all};
+use super::{delete_title, rename_input, OpTarget, PastePlan};
 use crate::actions::{QuickPreview, ToggleInspector};
 use crate::clipboard::{Clip, ClipOp, Clipboard};
 use crate::context_menu::{empty_space_menu, file_menu, FileMenuState, MenuCommand};
@@ -236,19 +236,22 @@ impl ExplorerPane {
 			return;
 		};
 		let move_files = move_files || clip.op == ClipOp::Cut;
-		if move_files
-			&& clip
-				.paths
-				.iter()
-				.all(|path| parent(path).as_ref() == Some(&dest))
-		{
-			self.toast(Toast::info("Already in this folder"), cx);
-			return;
-		}
+		let existing = self.rows.iter().map(|row| row.name.as_ref());
+		let batches = match plan_paste(&clip.paths, &clip.names, existing, &dest, move_files) {
+			PastePlan::Refused(why) => {
+				self.toast(Toast::error(why), cx);
+				return;
+			}
+			PastePlan::AlreadyHere => {
+				self.toast(Toast::info("Already in this folder"), cx);
+				return;
+			}
+			PastePlan::Send(batches) => batches,
+		};
 		let Some(target) = self.target(window, cx) else {
 			return;
 		};
-		let clashes = collisions(self.rows.iter().map(|row| row.name.as_ref()), &clip.names);
+		let clashes = batches.clashes.clone();
 		let runtime = cx.try_global::<DaemonRuntime>().cloned();
 		let names: Vec<&str> = clip.names.iter().map(String::as_str).collect();
 		let what = super::items_label(&names);
@@ -279,16 +282,10 @@ impl ExplorerPane {
 					_ => return,
 				},
 			};
-			let input = copy_input(clip.paths.clone(), dest, move_files, choice);
-			let client = target.client.clone();
-			let sent = on_daemon(runtime, async move {
-				client
-					.copy(target.library, input)
-					.await
-					.map_err(|e| e.to_string())
-			})
-			.await
-			.unwrap_or_else(|| Err("the daemon runtime dropped the call".into()));
+			let inputs = batches.inputs(move_files, choice);
+			let sent = on_daemon(runtime, send_all(target.client, target.library, inputs))
+				.await
+				.unwrap_or_else(|| Err("the daemon runtime dropped the call".into()));
 			let _ = this.update(cx, |pane, cx| match sent {
 				Ok(_) => {
 					Clipboard::pasted(clip.op, cx);

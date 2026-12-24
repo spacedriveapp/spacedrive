@@ -11,6 +11,11 @@
 //!   conflict dialog: every [`copy_input`] names its conflict policy, and the
 //!   policy without a choice is Skip, so a file that appears after the check
 //!   is skipped, never replaced.
+//! - Replace never applies to an item whose name in the folder is a pasted
+//!   item itself (pasting into the folder it is in): [`plan_paste`] gives
+//!   those Keep both, apart from the dialog.
+//! - A folder is never copied or moved into itself or a folder inside it;
+//!   [`plan_paste`] refuses before anything is sent.
 //!
 //! The pane runs the flows: it opens the dialogs, sends the op on the daemon
 //! runtime, shows the job toast and refetches.
@@ -20,6 +25,7 @@ pub mod flows;
 
 use std::collections::HashSet;
 use std::future::Future;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use gpui::{App, Window};
@@ -114,6 +120,180 @@ pub fn parent(path: &SdPath) -> Option<SdPath> {
 		}),
 		_ => None,
 	}
+}
+
+/// `path` with its symlinks resolved and any trailing slash or `.` gone, so
+/// two spellings of one folder compare equal. A part that does not exist is
+/// kept as written, under its nearest ancestor that does.
+pub fn canonical(path: &Path) -> PathBuf {
+	let path: PathBuf = path.components().collect();
+	let mut rest = Vec::new();
+	let mut base = path.as_path();
+	loop {
+		if let Ok(real) = std::fs::canonicalize(base) {
+			return rest.iter().rev().fold(real, |real, part| real.join(part));
+		}
+		match (base.parent(), base.file_name()) {
+			(Some(up), Some(name)) => {
+				rest.push(name.to_owned());
+				base = up;
+			}
+			_ => return path,
+		}
+	}
+}
+
+fn physical_path(path: &SdPath) -> Option<&Path> {
+	match path {
+		SdPath::Physical { path, .. } => Some(path),
+		_ => None,
+	}
+}
+
+/// Whether `dest` is `source` or inside it, by whole components of their
+/// canonical paths: `/a/foo` holds `/a/foo/sub` but not `/a/foobar`.
+pub fn is_within(dest: &Path, source: &Path) -> bool {
+	canonical(dest).starts_with(canonical(source))
+}
+
+/// Whether `path` sits directly in `folder`. Paths only: the pane names its
+/// folder by the local device, its rows by the daemon's device slug.
+pub fn is_in_folder(path: &SdPath, folder: &SdPath) -> bool {
+	match (
+		physical_path(path).and_then(Path::parent),
+		physical_path(folder),
+	) {
+		(Some(up), Some(folder)) => canonical(up) == canonical(folder),
+		_ => false,
+	}
+}
+
+/// What a paste does, decided before anything is sent.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PastePlan {
+	/// Into a pasted folder itself or one inside it: nothing is sent.
+	Refused(&'static str),
+	/// A move of items that are all in the folder already: nothing to do.
+	AlreadyHere,
+	Send(PasteBatches),
+}
+
+/// A paste split by what the conflict dialog may decide.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PasteBatches {
+	pub destination: SdPath,
+	/// Items the user's conflict choice applies to.
+	pub chosen: Vec<SdPath>,
+	/// The names in `chosen` already in the folder. The dialog asks about
+	/// these alone; none means no dialog.
+	pub clashes: Vec<String>,
+	/// Items whose name in the folder is one of the pasted items itself: a
+	/// copy into the folder it is in, or anything sharing a name with one.
+	/// Replace there would trash a source, so these are always Keep both,
+	/// whatever the dialog answered (as Finder duplicates).
+	pub keep_both: Vec<SdPath>,
+}
+
+impl PasteBatches {
+	/// The `files.copy` requests for `choice`: one per batch that has items.
+	/// `choice` never reaches `keep_both`.
+	pub fn inputs(&self, move_files: bool, choice: Option<ConflictChoice>) -> Vec<FileCopyInput> {
+		let mut inputs = Vec::new();
+		if !self.chosen.is_empty() {
+			inputs.push(copy_input(
+				self.chosen.clone(),
+				self.destination.clone(),
+				move_files,
+				choice,
+			));
+		}
+		if !self.keep_both.is_empty() {
+			inputs.push(copy_input(
+				self.keep_both.clone(),
+				self.destination.clone(),
+				move_files,
+				Some(ConflictChoice::KeepBoth),
+			));
+		}
+		inputs
+	}
+}
+
+/// Plan pasting `paths` (named `names`, in the same order) into
+/// `destination`, whose rows are named `existing`.
+///
+/// - A folder never goes into itself or a folder inside it.
+/// - An item already in `destination` collides with itself: a copy keeps
+///   both, a move leaves it where it is. Neither is ever offered Replace,
+///   nor is any other item whose name is one of theirs.
+pub fn plan_paste<'a>(
+	paths: &[SdPath],
+	names: &[String],
+	existing: impl IntoIterator<Item = &'a str>,
+	destination: &SdPath,
+	move_files: bool,
+) -> PastePlan {
+	if let Some(dest) = physical_path(destination) {
+		if paths
+			.iter()
+			.filter_map(physical_path)
+			.any(|source| is_within(dest, source))
+		{
+			return PastePlan::Refused(if move_files {
+				"Can't move a folder into itself"
+			} else {
+				"Can't copy a folder into itself"
+			});
+		}
+	}
+	let here: Vec<bool> = paths
+		.iter()
+		.map(|path| is_in_folder(path, destination))
+		.collect();
+	if move_files && here.iter().all(|here| *here) {
+		return PastePlan::AlreadyHere;
+	}
+	let here_names: HashSet<String> = names
+		.iter()
+		.zip(&here)
+		.filter(|(_, here)| **here)
+		.map(|(name, _)| name.to_lowercase())
+		.collect();
+	let (mut chosen, mut chosen_names, mut keep_both) = (Vec::new(), Vec::new(), Vec::new());
+	for ((path, name), here) in paths.iter().zip(names).zip(&here) {
+		if *here {
+			// Moving an item into the folder it is in does nothing.
+			if !move_files {
+				keep_both.push(path.clone());
+			}
+		} else if here_names.contains(&name.to_lowercase()) {
+			keep_both.push(path.clone());
+		} else {
+			chosen.push(path.clone());
+			chosen_names.push(name.clone());
+		}
+	}
+	PastePlan::Send(PasteBatches {
+		destination: destination.clone(),
+		clashes: collisions(existing, &chosen_names),
+		chosen,
+		keep_both,
+	})
+}
+
+/// Send `inputs` in order, stopping at the first the daemon refuses.
+pub async fn send_all(
+	client: Arc<dyn FileOpsClient>,
+	library: RowId,
+	inputs: Vec<FileCopyInput>,
+) -> Result<(), String> {
+	for input in inputs {
+		client
+			.copy(library, input)
+			.await
+			.map_err(|error| error.to_string())?;
+	}
+	Ok(())
 }
 
 pub fn is_physical(row: &Row) -> bool {
@@ -233,7 +413,8 @@ impl OpTarget {
 
 #[cfg(test)]
 pub(crate) mod tests {
-	use std::pin::pin;
+	use std::pin::{pin, Pin};
+	use std::sync::Mutex;
 	use std::task::{Context, Poll, Waker};
 
 	use sd_native_services::memory::{file, local, MemoryClient};
@@ -441,5 +622,350 @@ pub(crate) mod tests {
 	#[test]
 	fn a_physical_path_has_a_parent() {
 		assert_eq!(parent(&local("/tmp/a/b.txt")), Some(local("/tmp/a")));
+	}
+
+	type Reply<'a> = Pin<Box<dyn Future<Output = gpui::Result<JobReceipt>> + Send + 'a>>;
+
+	/// The in-memory daemon, recording every `files.copy` and playing core's
+	/// Overwrite: whatever is in the way goes to the trash first, sources
+	/// included, as the self-collision bug did.
+	struct Recorder {
+		memory: Arc<MemoryClient>,
+		copies: Mutex<Vec<FileCopyInput>>,
+	}
+
+	impl Recorder {
+		fn new(memory: Arc<MemoryClient>) -> Arc<Recorder> {
+			Arc::new(Recorder {
+				memory,
+				copies: Mutex::new(Vec::new()),
+			})
+		}
+
+		fn copies(&self) -> Vec<FileCopyInput> {
+			self.copies.lock().unwrap().clone()
+		}
+	}
+
+	impl FileOpsClient for Recorder {
+		fn rename<'life0, 'async_trait>(
+			&'life0 self,
+			library: RowId,
+			input: FileRenameInput,
+		) -> Reply<'async_trait>
+		where
+			'life0: 'async_trait,
+			Self: 'async_trait,
+		{
+			self.memory.rename(library, input)
+		}
+
+		fn delete<'life0, 'async_trait>(
+			&'life0 self,
+			library: RowId,
+			input: FileDeleteInput,
+		) -> Reply<'async_trait>
+		where
+			'life0: 'async_trait,
+			Self: 'async_trait,
+		{
+			self.memory.delete(library, input)
+		}
+
+		fn copy<'life0, 'async_trait>(
+			&'life0 self,
+			library: RowId,
+			input: FileCopyInput,
+		) -> Reply<'async_trait>
+		where
+			'life0: 'async_trait,
+			Self: 'async_trait,
+		{
+			self.copies.lock().unwrap().push(input.clone());
+			let memory = self.memory.clone();
+			Box::pin(async move {
+				if input.overwrite || input.on_conflict == Some(FileConflictResolution::Overwrite) {
+					let (Some(dest), SdPath::Physical { device_slug, .. }) =
+						(physical_path(&input.destination), &input.destination)
+					else {
+						unreachable!("physical destinations only");
+					};
+					for source in &input.sources.paths {
+						let Some(name) = physical_path(source).and_then(Path::file_name) else {
+							continue;
+						};
+						let in_the_way = SdPath::Physical {
+							device_slug: device_slug.clone(),
+							path: dest.join(name),
+						};
+						// Nothing there is fine: the delete just fails.
+						let _ = memory
+							.delete(library, FileDeleteInput::trash(vec![in_the_way]))
+							.await;
+					}
+				}
+				memory.copy(library, input).await
+			})
+		}
+	}
+
+	/// What the pane does with a plan: send its batches, or nothing.
+	fn run(
+		recorder: &Arc<Recorder>,
+		plan: &PastePlan,
+		move_files: bool,
+		choice: Option<ConflictChoice>,
+	) -> Option<Result<(), String>> {
+		match plan {
+			PastePlan::Send(batches) => Some(block_on(send_all(
+				recorder.clone(),
+				LIBRARY,
+				batches.inputs(move_files, choice),
+			))),
+			PastePlan::Refused(_) | PastePlan::AlreadyHere => None,
+		}
+	}
+
+	fn names(list: &[&str]) -> Vec<String> {
+		list.iter().map(|name| name.to_string()).collect()
+	}
+
+	#[test]
+	fn copying_into_its_own_folder_never_offers_or_sends_replace() {
+		let (memory, clients, dir) = scratch();
+		let recorder = Recorder::new(memory.clone());
+		let paths = vec![
+			file(&dir, "a.txt", EntryKind::File).sd_path,
+			file(&dir, "Docs", EntryKind::Directory).sd_path,
+		];
+		let pasted = names(&["a.txt", "Docs"]);
+		let existing = names_in(&clients, &dir);
+		let plan = plan_paste(
+			&paths,
+			&pasted,
+			existing.iter().map(String::as_str),
+			&dir,
+			false,
+		);
+		let PastePlan::Send(batches) = &plan else {
+			panic!("a copy into its own folder goes through: {plan:?}");
+		};
+		// Every name collides with itself, and no dialog asks about any.
+		assert!(batches.clashes.is_empty(), "no dialog, so no Replace");
+		assert!(batches.chosen.is_empty());
+		assert_eq!(batches.keep_both, paths);
+
+		// Even a Replace from somewhere never reaches them.
+		for choice in [None, Some(ConflictChoice::Replace)] {
+			for input in batches.inputs(false, choice) {
+				assert!(!input.overwrite, "{choice:?}");
+				assert_eq!(
+					input.on_conflict,
+					Some(FileConflictResolution::AutoModifyName)
+				);
+			}
+		}
+		assert_eq!(run(&recorder, &plan, false, None), Some(Ok(())));
+		let sent = recorder.copies();
+		assert_eq!(sent.len(), 1);
+		assert!(!sent[0].overwrite);
+		assert_eq!(sent[0].sources.paths, paths);
+		// The originals survive beside their copies; nothing was trashed.
+		assert_eq!(names_in(&clients, &dir), ["Docs", "Docs", "a.txt", "a.txt"]);
+		assert!(memory.trash().is_empty());
+
+		// The one request the bug sent, on a fresh folder: it trashes the
+		// originals and then fails, with nothing left to copy.
+		let (memory, clients, dir) = scratch();
+		let recorder = Recorder::new(memory.clone());
+		let old = copy_input(paths, dir.clone(), false, Some(ConflictChoice::Replace));
+		assert!(block_on(recorder.copy(LIBRARY, old)).is_err());
+		assert_eq!(memory.trash().len(), 2);
+		assert!(names_in(&clients, &dir).is_empty());
+	}
+
+	#[test]
+	fn replace_in_a_mixed_paste_never_reaches_an_item_already_there() {
+		let (memory, clients, dir) = scratch();
+		let other = local("/tmp/sd123-other");
+		memory.set_folder(
+			other.clone(),
+			vec![
+				file(&other, "a.txt", EntryKind::File),
+				file(&other, "b.txt", EntryKind::File),
+			],
+		);
+		memory.set_folder(
+			dir.clone(),
+			vec![
+				file(&dir, "a.txt", EntryKind::File),
+				file(&dir, "Docs", EntryKind::Directory),
+				file(&dir, "b.txt", EntryKind::File),
+			],
+		);
+		let here = file(&dir, "a.txt", EntryKind::File).sd_path;
+		let other_a = file(&other, "a.txt", EntryKind::File).sd_path;
+		let other_b = file(&other, "b.txt", EntryKind::File).sd_path;
+		let existing = names_in(&clients, &dir);
+
+		// Copy: the item already here, one sharing its name, and a genuine
+		// clash with b.txt.
+		let paths = vec![here.clone(), other_a.clone(), other_b.clone()];
+		let plan = plan_paste(
+			&paths,
+			&names(&["a.txt", "a.txt", "b.txt"]),
+			existing.iter().map(String::as_str),
+			&dir,
+			false,
+		);
+		let PastePlan::Send(batches) = &plan else {
+			panic!("{plan:?}");
+		};
+		assert_eq!(
+			batches.clashes,
+			["b.txt"],
+			"the dialog asks about b.txt alone"
+		);
+		assert_eq!(batches.chosen, std::slice::from_ref(&other_b));
+		assert_eq!(batches.keep_both, [here.clone(), other_a.clone()]);
+
+		let recorder = Recorder::new(memory.clone());
+		assert_eq!(
+			run(&recorder, &plan, false, Some(ConflictChoice::Replace)),
+			Some(Ok(()))
+		);
+		for input in recorder.copies() {
+			if input.overwrite {
+				assert_eq!(input.sources.paths, std::slice::from_ref(&other_b));
+			} else {
+				assert_eq!(
+					input.on_conflict,
+					Some(FileConflictResolution::AutoModifyName)
+				);
+			}
+		}
+		// Only the b.txt that was really in the way was replaced.
+		let trashed: Vec<SdPath> = memory.trash().into_iter().map(|f| f.sd_path).collect();
+		assert_eq!(trashed, [file(&dir, "b.txt", EntryKind::File).sd_path]);
+
+		// Cut: the item already here stays put and is in no request at all.
+		let recorder = Recorder::new(memory.clone());
+		let plan = plan_paste(
+			&[here.clone(), other_b.clone()],
+			&names(&["a.txt", "b.txt"]),
+			existing.iter().map(String::as_str),
+			&dir,
+			true,
+		);
+		let PastePlan::Send(batches) = &plan else {
+			panic!("{plan:?}");
+		};
+		assert!(batches.keep_both.is_empty());
+		assert_eq!(batches.chosen, [other_b]);
+		run(&recorder, &plan, true, Some(ConflictChoice::Replace));
+		assert!(recorder
+			.copies()
+			.iter()
+			.all(|input| !input.sources.paths.contains(&here)));
+	}
+
+	#[test]
+	fn a_move_of_items_all_here_is_a_no_op() {
+		let dir = local("/tmp/sd123-scratch");
+		let plan = plan_paste(
+			&[file(&dir, "a.txt", EntryKind::File).sd_path],
+			&names(&["a.txt"]),
+			["a.txt"],
+			&dir,
+			true,
+		);
+		assert_eq!(plan, PastePlan::AlreadyHere);
+	}
+
+	/// Plan a paste of `source` into `dest` both ways, through the recorder.
+	fn into(source: &str, dest: &str) -> (PastePlan, PastePlan, Vec<FileCopyInput>) {
+		let (memory, _, _) = scratch();
+		let recorder = Recorder::new(memory);
+		let source = local(source);
+		let name = physical_path(&source)
+			.and_then(Path::file_name)
+			.map(|name| name.to_string_lossy().into_owned())
+			.unwrap_or_default();
+		let plans = [false, true].map(|move_files| {
+			let plan = plan_paste(
+				std::slice::from_ref(&source),
+				std::slice::from_ref(&name),
+				[],
+				&local(dest),
+				move_files,
+			);
+			run(&recorder, &plan, move_files, None);
+			plan
+		});
+		let [copy, cut] = plans;
+		(copy, cut, recorder.copies())
+	}
+
+	#[test]
+	fn a_folder_never_goes_into_itself_or_inside_itself() {
+		for dest in [
+			"/sd123-none/a/foo/sub",
+			"/sd123-none/a/foo/sub/deeper",
+			"/sd123-none/a/foo",
+			"/sd123-none/a/foo/",
+			"/sd123-none/a/foo/./sub/",
+		] {
+			let (copy, cut, sent) = into("/sd123-none/a/foo", dest);
+			assert_eq!(
+				copy,
+				PastePlan::Refused("Can't copy a folder into itself"),
+				"{dest}"
+			);
+			assert_eq!(
+				cut,
+				PastePlan::Refused("Can't move a folder into itself"),
+				"{dest}"
+			);
+			assert!(sent.is_empty(), "nothing reaches the daemon for {dest}");
+		}
+		// A trailing slash on the source is the same folder.
+		let (copy, _, sent) = into("/sd123-none/a/foo/", "/sd123-none/a/foo/sub");
+		assert!(matches!(copy, PastePlan::Refused(_)));
+		assert!(sent.is_empty());
+	}
+
+	#[test]
+	fn a_sibling_sharing_a_name_prefix_goes_through() {
+		let (copy, cut, sent) = into("/sd123-none/a/foo", "/sd123-none/a/foobar");
+		assert!(matches!(copy, PastePlan::Send(_)), "{copy:?}");
+		assert!(matches!(cut, PastePlan::Send(_)), "{cut:?}");
+		assert_eq!(sent.len(), 2);
+		assert!(sent.iter().all(|input| !input.overwrite));
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_symlink_into_the_folder_counts_as_inside_it() {
+		let root = std::env::temp_dir().join(format!("sd123-link-{}", std::process::id()));
+		let _ = std::fs::remove_dir_all(&root);
+		std::fs::create_dir_all(root.join("foo/sub")).unwrap();
+		std::fs::create_dir_all(root.join("foobar")).unwrap();
+		std::os::unix::fs::symlink(root.join("foo/sub"), root.join("link")).unwrap();
+		let at = |part: &str| root.join(part).to_string_lossy().into_owned();
+
+		let (copy, cut, sent) = into(&at("foo"), &at("link"));
+		assert!(matches!(copy, PastePlan::Refused(_)), "{copy:?}");
+		assert!(matches!(cut, PastePlan::Refused(_)), "{cut:?}");
+		assert!(sent.is_empty());
+		// Into the link's own target folder, through the link.
+		let (copy, _, sent) = into(&at("foo"), &at("link/.."));
+		assert!(matches!(copy, PastePlan::Refused(_)), "{copy:?}");
+		assert!(sent.is_empty());
+		// The real sibling still goes through.
+		let (copy, _, sent) = into(&at("foo"), &at("foobar"));
+		assert!(matches!(copy, PastePlan::Send(_)), "{copy:?}");
+		assert_eq!(sent.len(), 2);
+
+		std::fs::remove_dir_all(&root).unwrap();
 	}
 }
