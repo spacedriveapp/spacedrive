@@ -1764,6 +1764,103 @@ mod tests {
 		);
 	}
 
+	async fn run_job(fixture: &crate::ops::files::fixture::Fixture, job: FileCopyJob) -> JobOutput {
+		let handle = fixture
+			.library
+			.jobs()
+			.dispatch(job)
+			.await
+			.expect("dispatched");
+		tokio::time::timeout(std::time::Duration::from_secs(60), handle.wait())
+			.await
+			.expect("in time")
+			.expect("completed")
+	}
+
+	/// A file left alone because one is already at the destination is not
+	/// reported as copied or moved.
+	#[tokio::test]
+	async fn a_skipped_file_is_not_counted_as_copied_or_moved() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let from = fixture.source.join("a.txt");
+		std::fs::write(&from, b"new").expect("source");
+		let there = fixture.destination.join("a.txt");
+		std::fs::write(&there, b"old").expect("existing");
+
+		let copy = FileCopyJob::new(
+			SdPathBatch::new(vec![SdPath::local(&from)]),
+			SdPath::local(&fixture.destination),
+		);
+		let output = run_job(&fixture, copy).await;
+		assert!(
+			matches!(
+				output,
+				JobOutput::FileCopy {
+					copied_count: 0,
+					..
+				}
+			),
+			"a skip was counted: {output:?}"
+		);
+
+		let moving = FileCopyJob::new_move(
+			SdPathBatch::new(vec![SdPath::local(&from)]),
+			SdPath::local(&fixture.destination),
+			MoveMode::Move,
+		);
+		let output = run_job(&fixture, moving).await;
+		assert!(
+			matches!(output, JobOutput::FileMove { moved_count: 0, .. }),
+			"a skip was counted: {output:?}"
+		);
+		assert_eq!(std::fs::read(&there).expect("kept"), b"old");
+		assert_eq!(std::fs::read(&from).expect("source stays"), b"new");
+	}
+
+	/// A move that copies and deletes, as one across volumes does, takes a
+	/// link as a link, the way a rename on one volume does: the link lands
+	/// at the destination and its target is untouched. Streaming forces the
+	/// copy-and-delete path on a single test volume.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_streamed_move_of_a_link_to_a_folder_moves_the_link() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let real = fixture.other.join("real");
+		std::fs::create_dir_all(&real).expect("real");
+		std::fs::write(real.join("from-link.txt"), b"link").expect("file");
+		let link = fixture.source.join("shared");
+		std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+		let mut job = FileCopyJob::new_move(
+			SdPathBatch::new(vec![SdPath::local(&link)]),
+			SdPath::local(&fixture.destination),
+			MoveMode::Move,
+		);
+		job.options.copy_method = CopyMethod::Streaming;
+		run_job(&fixture, job).await;
+
+		let landed = fixture.destination.join("shared");
+		assert!(
+			std::fs::symlink_metadata(&landed)
+				.expect("something landed")
+				.is_symlink(),
+			"the link's target was copied instead of the link"
+		);
+		assert_eq!(std::fs::read_link(&landed).expect("link"), real);
+		assert!(
+			std::fs::symlink_metadata(&link).is_err(),
+			"the source link stays"
+		);
+		assert_eq!(
+			std::fs::read(real.join("from-link.txt")).expect("target untouched"),
+			b"link"
+		);
+	}
+
 	#[test]
 	fn test_speed_tracker_creation() {
 		let tracker = SpeedTracker::new();

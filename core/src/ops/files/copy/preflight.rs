@@ -802,6 +802,60 @@ mod tests {
 		assert_eq!(plan.summary.directories_created, 1);
 	}
 
+	/// A copy follows a link, so a link to a folder copied onto a folder of
+	/// its name plans the merge the job runs, not a file-vs-folder conflict.
+	/// A move takes the link itself, which the job refuses onto a folder, so
+	/// its plan keeps the conflict.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_copied_link_to_a_folder_plans_the_merge_the_job_runs() {
+		let fixture = Fixture::new().await;
+		let file = FileKind::File;
+		let real = [("real/from-link.txt", file, 4, T, Some("l"), None, None)];
+		fixture.materialize(&fixture.other, &real);
+		fixture.index(&fixture.other, &real).await;
+		let link = fixture.source.join("shared");
+		std::os::unix::fs::symlink(fixture.other.join("real"), &link).expect("symlink");
+		let there = [("shared/kept.txt", file, 2, T, Some("k"), None, None)];
+		fixture.materialize(&fixture.destination, &there);
+		fixture.index(&fixture.destination, &there).await;
+		let shared = fixture.destination.join("shared");
+
+		let copy = input(&[&link], &fixture.destination);
+		let validation = validate(&copy, &fixture.preview())
+			.await
+			.expect("validated");
+		assert!(!validation.refuses(), "{:?}", validation.findings);
+		assert!(
+			validation
+				.findings
+				.iter()
+				.any(|finding| finding.code == FOLDER_COLLISION),
+			"the collision is named: {:?}",
+			validation.findings
+		);
+		let plan = preview(&copy, &fixture.preview()).await.expect("planned");
+		assert!(
+			!matches!(change_at(&plan, &shared), Some(ChangeKind::Conflict { .. })),
+			"{:?}",
+			plan.changes
+		);
+		assert_eq!(
+			change_at(&plan, &shared.join("from-link.txt")),
+			Some(&ChangeKind::Create { size: 4 })
+		);
+
+		let mut moving = copy.clone();
+		moving.move_files = true;
+		let plan = preview(&moving, &fixture.preview()).await.expect("planned");
+		assert_eq!(
+			change_at(&plan, &shared),
+			Some(&ChangeKind::Conflict {
+				kind: crate::ops::files::plan::ConflictKind::FileVsDirectory
+			})
+		);
+	}
+
 	/// A single file moved to a new name is one move in the plan, and a
 	/// source that is not there is an error at its path.
 	#[tokio::test]
