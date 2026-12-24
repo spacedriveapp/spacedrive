@@ -116,9 +116,9 @@ fn install_window_cx(
 	context(None).install(window, cx);
 	let handle = window.window_handle();
 	let looking = Rc::new(Cell::new(false));
-	cx.observe(&state, {
+	let bind = {
 		let client = lookup;
-		move |state, cx| {
+		move |state: &gpui::Entity<ConnectionState>, cx: &mut App| {
 			let ready = matches!(state.read(cx), ConnectionState::Ready { library: Some(_) });
 			if !ready || looking.replace(true) {
 				return;
@@ -130,11 +130,11 @@ fn install_window_cx(
 					async move { client.libraries().await }
 				})
 				.await;
-				match libraries
-					.ok()
-					.and_then(Result::ok)
-					.and_then(|libraries| libraries.into_iter().next())
-				{
+				match libraries.ok().and_then(Result::ok).and_then(|libraries| {
+					libraries
+						.into_iter()
+						.min_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)))
+				}) {
 					Some(library) => {
 						let _ = handle.update(cx, |_, window, cx| {
 							context(Some(library.id)).install(window, cx);
@@ -147,6 +147,10 @@ fn install_window_cx(
 			})
 			.detach();
 		}
-	})
-	.detach();
+	};
+	// Observers fire on changes only, so a daemon already ready when the
+	// window opens is bound here.
+	bind(&state, cx);
+	cx.observe(&state, move |state, cx| bind(&state, cx))
+		.detach();
 }
