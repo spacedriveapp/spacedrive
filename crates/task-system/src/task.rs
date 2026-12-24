@@ -562,9 +562,14 @@ impl<E: RunError> Future for TaskHandle<E> {
 	type Output = Result<TaskStatus<E>, SystemError>;
 
 	fn poll(mut self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-		Pin::new(&mut self.done_rx)
-			.poll(cx)
-			.map(|res| res.expect("TaskHandle done channel unexpectedly closed"))
+		let task_id = self.controller.task_id;
+		Pin::new(&mut self.done_rx).poll(cx).map(|res| {
+			res.unwrap_or_else(|_| {
+				// The sender went away without a result; the caller can't be given one.
+				warn!(%task_id, "TaskHandle done channel closed without a result");
+				Err(SystemError::TaskDoneChannelClosed(task_id))
+			})
+		})
 	}
 }
 
@@ -957,5 +962,43 @@ impl<E: RunError> Drop for PanicOnSenderDrop<E> {
 		trace!(task_id = %self.task_id,
 			"TaskWorkState successfully dropped"
 		);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[derive(Debug, thiserror::Error)]
+	#[error("test error")]
+	struct TestError;
+
+	fn handle_with_done_channel() -> (PanicOnSenderDrop<TestError>, TaskHandle<TestError>) {
+		let (done_tx, done_rx) = oneshot::channel();
+		let task_id = TaskId::new_v4();
+		let (interrupt_tx, _interrupt_rx) = chan::bounded(1);
+		let handle = TaskHandle {
+			done_rx,
+			controller: TaskRemoteController {
+				worktable: Arc::new(TaskWorktable::new(0, interrupt_tx)),
+				system_comm: SystemComm::detached(),
+				task_id,
+			},
+		};
+		(PanicOnSenderDrop::new(task_id, done_tx), handle)
+	}
+
+	/// The channel closes without a result (the runner was dropped at runtime
+	/// shutdown): awaiting the handle is an error, not a panic.
+	#[tokio::test]
+	async fn awaiting_a_handle_whose_channel_closed_without_a_result_is_an_error() {
+		let (done_tx, handle) = handle_with_done_channel();
+		let task_id = handle.task_id();
+		done_tx.abandon();
+
+		assert!(matches!(
+		handle.await,
+		Err(SystemError::TaskDoneChannelClosed(id)) if id == task_id
+		));
 	}
 }

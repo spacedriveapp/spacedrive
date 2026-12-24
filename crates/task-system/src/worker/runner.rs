@@ -1473,7 +1473,10 @@ mod tests {
 	fn a_dropped_runner_closes_the_done_channel_quietly() {
 		let (done_tx, mut done_rx) = done_channel();
 		drop(RunnerDoneTx::new(done_tx));
-		assert!(done_rx.try_recv().is_err());
+		assert!(matches!(
+			done_rx.try_recv(),
+			Err(oneshot::error::TryRecvError::Closed)
+		));
 	}
 
 	/// Once the runner hands the channel on, its result still arrives.

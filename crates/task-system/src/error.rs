@@ -15,6 +15,11 @@ pub enum SystemError {
 	TaskTimeout(TaskId),
 	#[error("forced abortion for task <task_id='{0}'> timed out")]
 	TaskForcedAbortTimeout(TaskId),
+	/// The task's done channel closed without a result, so its outcome is unknown.
+	///
+	/// This is the ordinary shape of the runtime shutting down with the task in flight.
+	#[error("task done channel closed without a result <task_id='{0}'>")]
+	TaskDoneChannelClosed(TaskId),
 }
 
 /// Trait for errors that can be returned by tasks, we use this trait as a bound for the task system generic
