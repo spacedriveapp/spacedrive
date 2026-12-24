@@ -31,10 +31,12 @@ use sd_native_theme::{ActiveTheme as _, Icon};
 
 use crate::{Button, ButtonSize, ButtonVariant, Glyph};
 
-actions!(dialog, [Dismiss]);
+actions!(dialog, [Dismiss, Confirm, PressClose]);
 
 /// The key context of an open dialog's panel.
 pub const KEY_CONTEXT: &str = "Dialog";
+/// The key context of the focused Close button.
+pub const CLOSE_KEY_CONTEXT: &str = "DialogClose";
 
 /// `rounded-xl` (Dialog.tsx:328, 347).
 const RADIUS_XL: Pixels = px(12.0);
@@ -50,7 +52,15 @@ impl Global for KeysBound {}
 
 /// The keys a dialog answers to, scoped to [`KEY_CONTEXT`].
 pub fn key_bindings() -> Vec<KeyBinding> {
-	vec![KeyBinding::new("escape", Dismiss, Some(KEY_CONTEXT))]
+	vec![
+		KeyBinding::new("escape", Dismiss, Some(KEY_CONTEXT)),
+		// Enter confirms a dialog whose CTA is enabled and not a danger CTA;
+		// a field inside binds Enter itself, deeper, and wins.
+		KeyBinding::new("enter", Confirm, Some(KEY_CONTEXT)),
+		// On the focused Close button, Enter and Space press it.
+		KeyBinding::new("enter", PressClose, Some(CLOSE_KEY_CONTEXT)),
+		KeyBinding::new("space", PressClose, Some(CLOSE_KEY_CONTEXT)),
+	]
 }
 
 fn bind_keys(cx: &mut App) {
@@ -155,7 +165,8 @@ impl Dialog {
 	}
 
 	/// What to focus when the dialog opens, such as a field in the body.
-	/// The panel itself otherwise.
+	/// A danger dialog focuses its Close button otherwise, any other the
+	/// panel. Focus that strays while the dialog is on top comes back here.
 	pub fn initial_focus(mut self, focus: FocusHandle) -> Self {
 		self.initial_focus = Some(focus);
 		self
@@ -169,6 +180,8 @@ pub struct DialogId(u64);
 struct Open {
 	dialog: Dialog,
 	focus: FocusHandle,
+	/// The Close button's handle; a danger dialog opens with it focused.
+	close_focus: FocusHandle,
 	previous_focus: Option<FocusHandle>,
 	_trap: Subscription,
 }
@@ -196,23 +209,33 @@ impl DialogHost {
 		cx: &mut Context<Self>,
 	) -> (DialogId, oneshot::Receiver<DialogResult>) {
 		let focus = cx.focus_handle();
+		let close_focus = cx.focus_handle();
 		let previous_focus = window.focused(cx);
+		let initial = match &dialog.initial_focus {
+			Some(initial) => initial.clone(),
+			// Cancel first: a danger CTA is only ever a deliberate click.
+			None if dialog.cta_danger => close_focus.clone(),
+			None => focus.clone(),
+		};
 		let trap_focus = focus.clone();
-		// Focus that leaves the top dialog comes back to it.
+		let restore = initial.clone();
+		// Focus that leaves the top dialog comes back to what it opened on,
+		// such as its field.
 		let trap = cx.on_focus_out(&focus, window, move |host, _, window, cx| {
 			if host
 				.stack
 				.top()
 				.is_some_and(|open| open.focus == trap_focus)
 			{
-				let trap_focus = trap_focus.clone();
-				cx.defer_in(window, move |_, window, cx| window.focus(&trap_focus, cx));
+				let restore = restore.clone();
+				cx.defer_in(window, move |_, window, cx| window.focus(&restore, cx));
 			}
 		});
-		window.focus(dialog.initial_focus.as_ref().unwrap_or(&focus), cx);
+		window.focus(&initial, cx);
 		let opened = self.stack.push(Open {
 			dialog,
 			focus,
+			close_focus,
 			previous_focus,
 			_trap: trap,
 		});
@@ -236,6 +259,26 @@ impl DialogHost {
 		}
 	}
 
+	/// Enable or disable dialog `id`'s CTA while it is open, as a field's
+	/// validity changes.
+	pub fn set_cta_disabled(&mut self, id: DialogId, disabled: bool, cx: &mut Context<Self>) {
+		if let Some(open) = self.stack.get_mut(id) {
+			if open.dialog.cta_disabled != disabled {
+				open.dialog.cta_disabled = disabled;
+				cx.notify();
+			}
+		}
+	}
+
+	/// Whether Enter may confirm dialog `id`: it has an enabled CTA that is
+	/// not a danger CTA. A danger dialog confirms by mouse only.
+	fn keyboard_confirms(&self, id: DialogId) -> bool {
+		self.stack.get(id).is_some_and(|open| {
+			let dialog = &open.dialog;
+			dialog.cta_label.is_some() && !dialog.cta_danger && !dialog.cta_disabled
+		})
+	}
+
 	pub fn is_open(&self, id: DialogId) -> bool {
 		self.stack.contains(id)
 	}
@@ -244,7 +287,13 @@ impl DialogHost {
 		!self.stack.is_empty()
 	}
 
-	fn render_layer(&self, id: DialogId, open: &Open, cx: &mut Context<Self>) -> impl IntoElement {
+	fn render_layer(
+		&self,
+		id: DialogId,
+		open: &Open,
+		window: &Window,
+		cx: &mut Context<Self>,
+	) -> impl IntoElement {
 		let theme = cx.theme();
 		let dialog = &open.dialog;
 		let ignore_click_outside = dialog.ignore_click_outside;
@@ -279,7 +328,7 @@ impl DialogHost {
 			})
 			.when_some(dialog.body.clone(), |body, view| body.child(view));
 
-		let close = Button::new(("dialog-close", id.0), dialog.close_label.clone())
+		let close_button = Button::new(("dialog-close", id.0), dialog.close_label.clone())
 			.variant(ButtonVariant::Gray)
 			.size(ButtonSize::Sm)
 			.on_click({
@@ -290,6 +339,23 @@ impl DialogHost {
 					});
 				}
 			});
+		// Close takes focus, so a danger dialog can open on it; a ring shows
+		// it, and Enter or Space presses it.
+		let close_focused = open.close_focus.is_focused(window);
+		let close = div()
+			.key_context(CLOSE_KEY_CONTEXT)
+			.track_focus(&open.close_focus)
+			.on_action(cx.listener(move |host, _: &PressClose, window, cx| {
+				host.resolve(id, DialogResult::Dismissed, window, cx)
+			}))
+			.rounded(px(8.0))
+			.border_2()
+			.border_color(if close_focused {
+				theme.accent
+			} else {
+				gpui::transparent_black()
+			})
+			.child(close_button);
 		let cta = dialog.cta_label.clone().map(|label| {
 			Button::new(("dialog-cta", id.0), label)
 				.variant(if dialog.cta_danger {
@@ -326,6 +392,11 @@ impl DialogHost {
 			.track_focus(&open.focus)
 			.on_action(cx.listener(move |host, _: &Dismiss, window, cx| {
 				host.resolve(id, DialogResult::Dismissed, window, cx)
+			}))
+			.on_action(cx.listener(move |host, _: &Confirm, window, cx| {
+				if host.keyboard_confirms(id) {
+					host.resolve(id, DialogResult::Confirmed, window, cx)
+				}
 			}))
 			// A click in the panel is not a click outside.
 			.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -392,7 +463,7 @@ impl Render for DialogHost {
 		let layers: Vec<_> = self
 			.stack
 			.iter()
-			.map(|(id, open)| self.render_layer(id, open, cx).into_any_element())
+			.map(|(id, open)| self.render_layer(id, open, window, cx).into_any_element())
 			.collect();
 		div().child(
 			deferred(
@@ -437,6 +508,20 @@ impl<T> Stack<T> {
 		let (_, item, sender) = self.entries.remove(index);
 		sender.send(result);
 		Some(item)
+	}
+
+	fn get(&self, id: DialogId) -> Option<&T> {
+		self.entries
+			.iter()
+			.find(|(entry, ..)| *entry == id)
+			.map(|(_, item, _)| item)
+	}
+
+	fn get_mut(&mut self, id: DialogId) -> Option<&mut T> {
+		self.entries
+			.iter_mut()
+			.find(|(entry, ..)| *entry == id)
+			.map(|(_, item, _)| item)
 	}
 
 	fn top(&self) -> Option<&T> {
