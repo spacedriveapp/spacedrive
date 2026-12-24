@@ -18,10 +18,14 @@ use gpui::{px, App, Context, Entity, Global, Pixels, SharedString};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
-use sd_native_services::wire::{DirectorySortBy, Event, SdPath, SetNavigationFocusInput};
-use sd_native_services::ExplorerClient;
+use sd_native_services::wire::{
+	DirectorySortBy, Event, FileSearchInput, SdPath, SearchFilters, SearchScope,
+	SetNavigationFocusInput,
+};
+use sd_native_services::{ExplorerClient, SearchClient};
 
 use crate::adapters::dir::{DirSource, Paging};
+use crate::adapters::search::SearchSource;
 use crate::history::History;
 use crate::live::ListingShape;
 use crate::WindowCx;
@@ -40,8 +44,12 @@ pub enum ViewMode {
 pub enum ExplorerMode {
 	/// A folder.
 	Browse(SdPath),
-	/// A search, by its query text.
-	Search(SharedString),
+	/// A search, by its query text. `scope` is the folder it looks in, or
+	/// the whole library when none.
+	Search {
+		query: SharedString,
+		scope: Option<SdPath>,
+	},
 }
 
 /// React's `gridSize` default.
@@ -63,6 +71,8 @@ impl Global for FocusPublisher {}
 pub struct SessionLink {
 	pub library: Uuid,
 	pub explorer: Arc<dyn ExplorerClient>,
+	/// What searches go through; without it a search lists nothing.
+	pub search: Option<Arc<dyn SearchClient>>,
 	/// A new receiver of the window's daemon events, from its shared
 	/// subscription (`WindowCx::subscribe`, the #3496 events bus once it
 	/// lands). Each listing takes its own receiver.
@@ -82,6 +92,7 @@ impl SessionLink {
 		Some(SessionLink {
 			library: window.library_id?,
 			explorer: window.clients.explorer.clone(),
+			search: Some(window.clients.search.clone()),
 			events: Some(Arc::new(move || events.subscribe())),
 			group,
 			paging: Paging::Paged,
@@ -99,6 +110,9 @@ pub struct ExplorerSession {
 	pub grid_size: Pixels,
 	link: Option<SessionLink>,
 	source: Option<Entity<DirSource>>,
+	search: Option<Entity<SearchSource>>,
+	/// The folder the current search started from.
+	search_origin: Option<SdPath>,
 }
 
 impl ExplorerSession {
@@ -113,6 +127,8 @@ impl ExplorerSession {
 			grid_size: DEFAULT_GRID_SIZE,
 			link: None,
 			source: None,
+			search: None,
+			search_origin: None,
 		}
 	}
 
@@ -124,7 +140,77 @@ impl ExplorerSession {
 	pub fn path(&self) -> Option<&SdPath> {
 		match &self.mode {
 			ExplorerMode::Browse(path) => Some(path),
-			ExplorerMode::Search(_) => None,
+			ExplorerMode::Search { .. } => None,
+		}
+	}
+
+	/// The query being searched, while searching.
+	pub fn search_query(&self) -> Option<&SharedString> {
+		match &self.mode {
+			ExplorerMode::Search { query, .. } => Some(query),
+			ExplorerMode::Browse(_) => None,
+		}
+	}
+
+	/// The folder a search is scoped to; none for the library, or when not
+	/// searching.
+	pub fn search_scope(&self) -> Option<&SdPath> {
+		match &self.mode {
+			ExplorerMode::Search { scope, .. } => scope.as_ref(),
+			ExplorerMode::Browse(_) => None,
+		}
+	}
+
+	pub fn is_searching(&self) -> bool {
+		matches!(self.mode, ExplorerMode::Search { .. })
+	}
+
+	/// The folder the search in progress started from, which "This Folder"
+	/// searches.
+	pub fn search_origin(&self) -> Option<&SdPath> {
+		self.search_origin.as_ref().filter(|_| self.is_searching())
+	}
+
+	/// The results of the search in progress, once connected.
+	pub fn search_source(&self) -> Option<&Entity<SearchSource>> {
+		self.search.as_ref()
+	}
+
+	/// Search for `query`. From a folder this is a navigation, so back
+	/// returns to it, and the search looks in that folder when `in_folder`
+	/// and in the whole library otherwise. While searching it only changes
+	/// the query, keeping the scope and the history.
+	pub fn search(&mut self, query: SharedString, in_folder: bool, cx: &mut Context<Self>) {
+		match &mut self.mode {
+			ExplorerMode::Search { query: current, .. } => {
+				if *current != query {
+					*current = query;
+					self.moved(cx);
+				}
+			}
+			ExplorerMode::Browse(path) => {
+				let scope = in_folder.then(|| path.clone());
+				self.search_origin = Some(path.clone());
+				self.navigate(ExplorerMode::Search { query, scope }, cx);
+			}
+		}
+	}
+
+	/// Search the folder or the whole library, keeping the query.
+	pub fn set_search_scope(&mut self, scope: Option<SdPath>, cx: &mut Context<Self>) {
+		if let ExplorerMode::Search { scope: current, .. } = &mut self.mode {
+			if *current != scope {
+				*current = scope;
+				self.moved(cx);
+			}
+		}
+	}
+
+	/// Leave a search for the place it started from. Nothing when not
+	/// searching.
+	pub fn close_search(&mut self, cx: &mut Context<Self>) {
+		if self.is_searching() {
+			self.go_back(cx);
 		}
 	}
 
@@ -216,6 +302,26 @@ impl ExplorerSession {
 
 	/// Open the listing again for the current place and settings.
 	fn reopen(&mut self, cx: &mut Context<Self>) {
+		self.search = match (&self.link, &self.mode) {
+			(
+				Some(SessionLink {
+					search: Some(client),
+					library,
+					..
+				}),
+				ExplorerMode::Search { query, scope },
+			) => Some(SearchSource::open(
+				query.clone(),
+				match scope {
+					Some(path) => SearchScope::Path { path: path.clone() },
+					None => SearchScope::Library,
+				},
+				*library,
+				client.clone(),
+				cx,
+			)),
+			_ => None,
+		};
 		self.source = match (&self.link, self.shape()) {
 			(Some(link), Some(shape)) => Some(DirSource::open(
 				shape,
@@ -236,11 +342,22 @@ impl ExplorerSession {
 		else {
 			return;
 		};
-		// A search publishes no folder. W1-11 (SD-122) adds its search input.
+		// A search publishes its input and no folder.
+		let search = match &self.mode {
+			ExplorerMode::Search { query, scope } => Some(FileSearchInput {
+				query: query.to_string(),
+				scope: match scope {
+					Some(path) => SearchScope::Path { path: path.clone() },
+					None => SearchScope::Library,
+				},
+				filters: SearchFilters::default(),
+			}),
+			ExplorerMode::Browse(_) => None,
+		};
 		publish(SetNavigationFocusInput {
 			group: link.group.clone(),
 			path: self.path().cloned(),
-			search: None,
+			search,
 			library_id: Some(link.library),
 			origin: Some(FOCUS_ORIGIN.into()),
 		});
@@ -316,9 +433,11 @@ mod tests {
 				record.lock().unwrap().push(input);
 			})))
 		});
+		let memory = Arc::new(memory);
 		let link = SessionLink {
 			library: LIBRARY,
-			explorer: Arc::new(memory),
+			explorer: memory.clone(),
+			search: Some(memory),
 			events: None,
 			group: Some("window-1".into()),
 			paging: Paging::Paged,
@@ -366,10 +485,9 @@ mod tests {
 		assert!(session.read_with(cx, |s, _| s.can_go_back()));
 
 		// A search serves no folder rows and publishes a null path.
-		session.update(cx, |s, cx| {
-			s.navigate(ExplorerMode::Search("cat".into()), cx)
-		});
+		session.update(cx, |s, cx| s.search("cat".into(), true, cx));
 		assert!(session.read_with(cx, |s, _| s.source().is_none()));
+		assert!(session.read_with(cx, |s, _| s.search_source().is_some()));
 
 		let published = published.lock().unwrap();
 		let paths: Vec<Option<SdPath>> = published.iter().map(|p| p.path.clone()).collect();
@@ -390,5 +508,51 @@ mod tests {
 			.all(|p| p.group.as_deref() == Some("window-1")
 				&& p.library_id == Some(LIBRARY)
 				&& p.origin.as_deref() == Some(FOCUS_ORIGIN)));
+	}
+
+	#[gpui::test]
+	fn searching_keeps_one_history_entry_and_close_returns(cx: &mut TestAppContext) {
+		let memory = MemoryClient::online(vec![LibraryInfo {
+			id: LIBRARY,
+			name: "Demo".into(),
+		}]);
+		let home = local("/Users/me");
+		memory.set_folder(home.clone(), vec![file(&home, "cat.jpg", EntryKind::File)]);
+		let memory = Arc::new(memory);
+		let link = SessionLink {
+			library: LIBRARY,
+			explorer: memory.clone(),
+			search: Some(memory),
+			events: None,
+			group: None,
+			paging: Paging::Paged,
+		};
+		let session = cx.new(|_| ExplorerSession::new(ExplorerMode::Browse(home.clone())));
+		session.update(cx, |s, cx| s.connect(link, cx));
+		cx.run_until_parked();
+
+		session.update(cx, |s, cx| s.search("ca".into(), true, cx));
+		session.update(cx, |s, cx| s.search("cat".into(), true, cx));
+		cx.run_until_parked();
+		session.read_with(cx, |s, cx| {
+			assert_eq!(s.search_query().map(|q| q.as_ref()), Some("cat"));
+			assert_eq!(s.search_scope(), Some(&home));
+			assert!(s.source().is_none());
+			assert_eq!(s.search_source().unwrap().read(cx).len(), 1);
+		});
+
+		session.update(cx, |s, cx| s.set_search_scope(None, cx));
+		cx.run_until_parked();
+		session.read_with(cx, |s, _| assert_eq!(s.search_scope(), None));
+
+		// One entry was pushed, so closing returns to the folder.
+		session.update(cx, |s, cx| s.close_search(cx));
+		cx.run_until_parked();
+		session.read_with(cx, |s, _| {
+			assert_eq!(s.path(), Some(&home));
+			assert!(s.search_source().is_none());
+			assert!(s.source().is_some());
+			assert!(!s.can_go_back());
+		});
 	}
 }

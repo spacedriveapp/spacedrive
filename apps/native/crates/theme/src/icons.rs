@@ -40,6 +40,7 @@ Rows => "icons/phosphor/regular/rows.svg",
 SortAscending => "icons/phosphor/regular/sort-ascending.svg",
 SquaresFour => "icons/phosphor/regular/squares-four.svg",
 WarningCircle => "icons/phosphor/regular/warning-circle.svg",
+X => "icons/phosphor/regular/x.svg",
 }
 
 #[cfg(test)]

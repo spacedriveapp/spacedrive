@@ -21,7 +21,7 @@ async-trait        = { workspace = true }
 gpui               = { workspace = true, features = ["test-support"] }
 sd-native-services = { path = "../services", features = ["test-support"] }
 # A runtime for the ignored live listing test.
-tokio              = { workspace = true, features = ["rt", "sync", "time"] }
+tokio              = { workspace = true, features = ["rt", "rt-multi-thread", "sync", "time"] }
 
 # The workspace table plus `string_slice`, which panics on a multibyte
 # boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.

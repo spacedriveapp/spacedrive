@@ -5847,6 +5847,8 @@ dependencies = [
  "sd-native-services",
  "sd-native-theme",
  "sd-native-ui",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]

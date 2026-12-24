@@ -5,7 +5,7 @@
 //! toggle. It works on the pane's [`ExplorerSession`].
 
 use gpui::{
-	div, px, AnyElement, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter,
+	div, px, AnyElement, AnyView, App, AppContext as _, ClickEvent, Context, Entity, EventEmitter,
 	FontWeight, InteractiveElement as _, IntoElement, ParentElement as _, Pixels, Render,
 	SharedString, StatefulInteractiveElement as _, Styled as _, Window, WindowControlArea,
 };
@@ -54,6 +54,9 @@ pub struct TopBar {
 	path_hovered: bool,
 	/// Room beside the bar inside the window.
 	reserved: Pixels,
+	/// What stands where the search button does, once the window has a
+	/// search field to put there (W1-11).
+	search_slot: Option<AnyView>,
 }
 
 impl EventEmitter<TopBarEvent> for TopBar {}
@@ -72,7 +75,14 @@ impl TopBar {
 			inspector_visible: true,
 			path_hovered: false,
 			reserved,
+			search_slot: None,
 		}
+	}
+
+	/// Put `view`, the search field, in the search button's place.
+	pub fn set_search_slot(&mut self, view: impl Into<AnyView>, cx: &mut Context<Self>) {
+		self.search_slot = Some(view.into());
+		cx.notify();
 	}
 
 	pub fn inspector_visible(&self) -> bool {
@@ -348,6 +358,9 @@ impl TopBar {
 
 	/// The slot W1-11 fills with the search field.
 	fn search_button(&self, cx: &mut Context<Self>) -> AnyElement {
+		if let Some(slot) = &self.search_slot {
+			return slot.clone().into_any_element();
+		}
 		Button::icon_only("search", Icon::MagnifyingGlass)
 			.size(ButtonSize::Icon)
 			.rounding(ButtonRounding::Full)
