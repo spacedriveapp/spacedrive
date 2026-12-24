@@ -436,6 +436,13 @@ unsafe impl<E: RunError> Sync for System<E> {}
 pub struct SystemComm(chan::Sender<SystemMessage>);
 
 impl SystemComm {
+	/// A comm whose receiving end is gone, for tests that only need a handle's shape.
+	#[cfg(test)]
+	pub(crate) fn detached() -> Self {
+		let (tx, _rx) = chan::bounded(1);
+		Self(tx)
+	}
+
 	pub fn idle_report(&self, worker_id: usize) {
 		let system_tx = self.0.clone();
 		spawn(
