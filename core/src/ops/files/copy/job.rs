@@ -1981,6 +1981,273 @@ mod tests {
 		);
 	}
 
+	// The reparse tags `FindFirstFileW` reports, named here rather than taken
+	// from the code under test.
+	#[cfg(windows)]
+	const TAG_JUNCTION: u32 = 0xA000_0003;
+	#[cfg(windows)]
+	const TAG_SYMLINK: u32 = 0xA000_000C;
+
+	/// What kind of link is at a path. `FindFirstFileW` reports the reparse
+	/// tag without opening the link or anything it points at.
+	#[cfg(windows)]
+	fn reparse_tag(path: &Path) -> u32 {
+		use std::os::windows::ffi::OsStrExt;
+		use windows_sys::Win32::{
+			Foundation::INVALID_HANDLE_VALUE,
+			Storage::FileSystem::{
+				FindClose, FindFirstFileW, FILE_ATTRIBUTE_REPARSE_POINT, WIN32_FIND_DATAW,
+			},
+		};
+
+		let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+		let mut found: WIN32_FIND_DATAW = unsafe { std::mem::zeroed() };
+		let handle = unsafe { FindFirstFileW(wide.as_ptr(), &mut found) };
+		assert_ne!(
+			handle,
+			INVALID_HANDLE_VALUE,
+			"nothing at {}: {}",
+			path.display(),
+			std::io::Error::last_os_error()
+		);
+		unsafe { FindClose(handle) };
+		assert!(
+			found.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT != 0,
+			"{} is not a link",
+			path.display()
+		);
+		found.dwReserved0
+	}
+
+	/// A junction made by `mklink /J`, which needs no privilege, so a
+	/// junction test never has a reason to skip.
+	#[cfg(windows)]
+	fn junction(target: &Path, at: &Path) {
+		use std::os::windows::process::CommandExt;
+
+		let plain = |path: &Path| {
+			let path = path.to_string_lossy();
+			path.strip_prefix(r"\\?\").unwrap_or(&path).to_string()
+		};
+		let output = std::process::Command::new("cmd")
+			.arg("/C")
+			.raw_arg(format!("mklink /J \"{}\" \"{}\"", plain(at), plain(target)))
+			.output()
+			.expect("cmd runs");
+		assert!(
+			output.status.success(),
+			"mklink /J failed: {}{}",
+			String::from_utf8_lossy(&output.stdout),
+			String::from_utf8_lossy(&output.stderr)
+		);
+		assert_eq!(reparse_tag(at), TAG_JUNCTION, "mklink /J made no junction");
+	}
+
+	/// A directory symlink, or `false` with the reason written to the log
+	/// when this runner lacks the symlink privilege. The reason goes
+	/// straight to stderr: the harness swallows `eprintln!` from a test that
+	/// passes, and a skip must not pass silently.
+	#[cfg(windows)]
+	fn directory_symlink_or_skip(target: &Path, at: &Path, test: &str) -> bool {
+		use std::io::Write;
+
+		match std::os::windows::fs::symlink_dir(target, at) {
+			Ok(()) => true,
+			// ERROR_PRIVILEGE_NOT_HELD
+			Err(error) if error.raw_os_error() == Some(1314) => {
+				let _ = writeln!(
+					std::io::stderr(),
+					"SKIPPED {test}: this runner lacks the privilege to create symbolic links ({error})"
+				);
+				false
+			}
+			Err(error) => panic!("symlink_dir: {error}"),
+		}
+	}
+
+	/// The source link, opened as itself and without delete sharing, so
+	/// nothing can remove it while the handle is held.
+	#[cfg(windows)]
+	fn hold_link(link: &Path) -> std::fs::File {
+		use std::os::windows::fs::OpenOptionsExt;
+		use windows_sys::Win32::Storage::FileSystem::{
+			FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ,
+			FILE_SHARE_WRITE,
+		};
+
+		std::fs::OpenOptions::new()
+			.read(true)
+			.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+			.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+			.open(link)
+			.expect("link held")
+	}
+
+	/// A folder with one file in it, for a link to point at.
+	#[cfg(windows)]
+	fn link_target(fixture: &crate::ops::files::fixture::Fixture) -> PathBuf {
+		let real = fixture.other.join("real");
+		std::fs::create_dir_all(&real).expect("real");
+		std::fs::write(real.join("from-link.txt"), b"link").expect("file");
+		real
+	}
+
+	/// The link's target still holds exactly what it held.
+	#[cfg(windows)]
+	fn assert_target_untouched(real: &Path) {
+		let names: Vec<_> = std::fs::read_dir(real)
+			.expect("target stays")
+			.map(|entry| entry.expect("entry").file_name())
+			.collect();
+		assert_eq!(names, ["from-link.txt"], "the target's contents changed");
+		assert_eq!(
+			std::fs::read(real.join("from-link.txt")).expect("target file stays"),
+			b"link"
+		);
+	}
+
+	/// Moves `link` with the copy-and-delete path a move across volumes
+	/// takes: streaming forces it on a single test volume.
+	#[cfg(windows)]
+	async fn streamed_move(fixture: &crate::ops::files::fixture::Fixture, link: &Path) {
+		let mut job = FileCopyJob::new_move(
+			SdPathBatch::new(vec![SdPath::local(link)]),
+			SdPath::local(&fixture.destination),
+			MoveMode::Move,
+		);
+		job.options.copy_method = CopyMethod::Streaming;
+		run_job(fixture, job).await;
+	}
+
+	/// A junction moved across volumes lands as a junction, not as a
+	/// directory symlink, which would need a privilege a junction does not.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn a_streamed_move_of_a_junction_keeps_it_a_junction() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let real = link_target(&fixture);
+		let link = fixture.source.join("shared");
+		junction(&real, &link);
+		let target = std::fs::read_link(&link).expect("junction target");
+
+		streamed_move(&fixture, &link).await;
+
+		let landed = fixture.destination.join("shared");
+		assert_eq!(
+			reparse_tag(&landed),
+			TAG_JUNCTION,
+			"the junction landed as another kind of link"
+		);
+		assert_eq!(std::fs::read_link(&landed).expect("link"), target);
+		assert!(
+			std::fs::symlink_metadata(&link).is_err(),
+			"the source junction stays"
+		);
+		assert_target_untouched(&real);
+	}
+
+	/// A directory symlink moved across volumes lands as a directory symlink.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn a_streamed_move_of_a_directory_symlink_keeps_it_a_directory_symlink() {
+		use crate::ops::files::fixture::Fixture;
+		use std::os::windows::fs::FileTypeExt;
+
+		let fixture = Fixture::new().await;
+		let real = link_target(&fixture);
+		let link = fixture.source.join("shared");
+		if !directory_symlink_or_skip(
+			&real,
+			&link,
+			"a_streamed_move_of_a_directory_symlink_keeps_it_a_directory_symlink",
+		) {
+			return;
+		}
+		let target = std::fs::read_link(&link).expect("symlink target");
+
+		streamed_move(&fixture, &link).await;
+
+		let landed = fixture.destination.join("shared");
+		assert_eq!(
+			reparse_tag(&landed),
+			TAG_SYMLINK,
+			"the directory symlink landed as another kind of link"
+		);
+		assert!(
+			std::fs::symlink_metadata(&landed)
+				.expect("landed")
+				.file_type()
+				.is_symlink_dir(),
+			"the symlink landed as a file symlink"
+		);
+		assert_eq!(std::fs::read_link(&landed).expect("link"), target);
+		assert!(
+			std::fs::symlink_metadata(&link).is_err(),
+			"the source symlink stays"
+		);
+		assert_target_untouched(&real);
+	}
+
+	/// When the source junction cannot be removed, the junction made at the
+	/// destination is removed again: one link, never two, and the target
+	/// keeps every file.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn a_junction_whose_source_cannot_be_removed_leaves_one_link() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let real = link_target(&fixture);
+		let link = fixture.source.join("shared");
+		junction(&real, &link);
+		let landed = fixture.destination.join("shared");
+
+		let held = hold_link(&link);
+		let moved = move_link(&link, &landed).await;
+		drop(held);
+
+		assert!(moved.is_err(), "the source was removed while held");
+		assert!(
+			std::fs::symlink_metadata(&landed).is_err(),
+			"the new link was left beside the source"
+		);
+		assert_eq!(reparse_tag(&link), TAG_JUNCTION, "the source changed");
+		assert_target_untouched(&real);
+	}
+
+	/// The same for a directory symlink.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn a_directory_symlink_whose_source_cannot_be_removed_leaves_one_link() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let real = link_target(&fixture);
+		let link = fixture.source.join("shared");
+		if !directory_symlink_or_skip(
+			&real,
+			&link,
+			"a_directory_symlink_whose_source_cannot_be_removed_leaves_one_link",
+		) {
+			return;
+		}
+		let landed = fixture.destination.join("shared");
+
+		let held = hold_link(&link);
+		let moved = move_link(&link, &landed).await;
+		drop(held);
+
+		assert!(moved.is_err(), "the source was removed while held");
+		assert!(
+			std::fs::symlink_metadata(&landed).is_err(),
+			"the new link was left beside the source"
+		);
+		assert_eq!(reparse_tag(&link), TAG_SYMLINK, "the source changed");
+		assert_target_untouched(&real);
+	}
+
 	/// Job state is saved with `rmp_serde::to_vec`, which encodes fields by
 	/// position. A copy saved before `skipped_indices` existed must still
 	/// decode, so the field has to stay after every field that was there.
