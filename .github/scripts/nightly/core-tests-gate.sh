@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Wait for the `Core Tests (required)` job of the commit nightly is about to
-# publish, and succeed only when it concluded `success`. Read-only: it makes
-# `gh api` GET calls and nothing else.
+# publish. Exits 0 when it concluded `success` (publish=true) or when the head
+# is classified superseded by a newer main (publish=false); halts (exit 1) on
+# anything else. Read-only: it makes `gh api` GET calls and nothing else.
 #
 # The check is identified by the run, not by a name alone: the run of workflow
 # .github/workflows/core_tests.yml with event == push, head_branch == main and
@@ -26,7 +27,7 @@
 #                   with one exception: `Core Tests (required)` concluding
 #                   `failure`; at least one job was cancelled, and the job list
 #                   is complete (total_count equals the jobs read);
-#                 - `refs/heads/main` no longer points at $SHA (a read error
+#                 - the head of main (`commits/main`) is no longer $SHA (a read error
 #                   is a halt, and main still at $SHA is never superseded).
 #   anything else  halts (exit 1, nothing mutated): any real job failure (even
 #               alongside cancellations), timed_out, action_required,
