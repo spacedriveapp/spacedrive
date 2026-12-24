@@ -1520,7 +1520,11 @@ impl FileCopyJob {
 		let metadata = tokio::fs::symlink_metadata(source).await?;
 
 		if metadata.is_file() || metadata.is_symlink() {
-			tokio::fs::remove_file(source).await
+			if metadata.is_symlink() {
+				remove_link(source).await
+			} else {
+				tokio::fs::remove_file(source).await
+			}
 		} else if metadata.is_dir() {
 			tokio::fs::remove_dir_all(source).await
 		} else {
@@ -1563,12 +1567,25 @@ async fn move_link(source: &Path, destination: &Path) -> Result<(), std::io::Err
 			"links cannot be moved across volumes on this platform",
 		));
 	}
-	if let Err(error) = tokio::fs::remove_file(source).await {
+	if let Err(error) = remove_link(source).await {
 		// Leave one link, not two.
-		let _ = tokio::fs::remove_file(destination).await;
+		let _ = remove_link(destination).await;
 		return Err(error);
 	}
 	Ok(())
+}
+
+/// Remove a link and never what it points at. Windows removes a link to a
+/// folder as a directory, so a failed file removal is retried as one there;
+/// `remove_dir` on a link removes only the link.
+async fn remove_link(link: &Path) -> Result<(), std::io::Error> {
+	match tokio::fs::remove_file(link).await {
+		Ok(()) => Ok(()),
+		#[cfg(windows)]
+		Err(_) => tokio::fs::remove_dir(link).await,
+		#[cfg(not(windows))]
+		Err(error) => Err(error),
+	}
 }
 
 /// Output from file copy job
