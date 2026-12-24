@@ -1198,6 +1198,38 @@ async fn emit_task_completed_message<E: RunError>(
 	}
 }
 
+/// A task's done channel while its runner awaits the task.
+///
+/// The runner future is only dropped before it hands the outcome on when the
+/// runtime is torn down with the task in flight, the ordinary shape of
+/// shutdown. The result can no longer be sent then, so the channel is closed
+/// with a log instead of tripping [`PanicOnSenderDrop`], which stays armed for
+/// every other way of losing a result.
+struct RunnerDoneTx<E: RunError>(Option<PanicOnSenderDrop<E>>);
+
+impl<E: RunError> RunnerDoneTx<E> {
+	const fn new(done_tx: PanicOnSenderDrop<E>) -> Self {
+		Self(Some(done_tx))
+	}
+
+	/// Hands the channel on: its own drop checks apply from here.
+	fn release(mut self) -> PanicOnSenderDrop<E> {
+		self.0.take().expect("done channel released twice")
+	}
+}
+
+impl<E: RunError> Drop for RunnerDoneTx<E> {
+	fn drop(&mut self) {
+		if let Some(done_tx) = self.0.take() {
+			warn!(
+				task_id = %done_tx.task_id(),
+				"task runner dropped with its task in flight; no result will be sent (runtime shutdown)"
+			);
+			done_tx.abandon();
+		}
+	}
+}
+
 #[instrument(skip_all, fields(task_id = %task.id()))]
 async fn run_single_task<E: RunError>(
 	TaskWorkState {
@@ -1216,6 +1248,10 @@ async fn run_single_task<E: RunError>(
 	}
 
 	let task_id = task.id();
+
+	// Until the task's outcome is handed on, a drop of this future means the
+	// runtime was torn down with the task in flight.
+	let done_tx = RunnerDoneTx::new(done_tx);
 
 	trace!("Running task");
 
@@ -1249,7 +1285,7 @@ async fn run_single_task<E: RunError>(
 			emit_task_completed_message(
 				run_task_output,
 				has_suspended,
-				(task_id, worktable, done_tx, interrupter),
+				(task_id, worktable, done_tx.release(), interrupter),
 				task_output_tx,
 			)
 			.await;
@@ -1258,7 +1294,11 @@ async fn run_single_task<E: RunError>(
 		RaceOutput::Completed(Err(join_error)) => {
 			interrupter.close();
 			error!(?join_error, "Task failed to join");
-			if done_tx.send(Err(SystemError::TaskJoin(task_id))).is_err() {
+			if done_tx
+				.release()
+				.send(Err(SystemError::TaskJoin(task_id)))
+				.is_err()
+			{
 				error!("Task done channel closed while sending join error response");
 			}
 
@@ -1278,7 +1318,11 @@ async fn run_single_task<E: RunError>(
 
 			trace!("Task aborted");
 
-			if done_tx.send(Ok(TaskStatus::ForcedAbortion)).is_err() {
+			if done_tx
+				.release()
+				.send(Ok(TaskStatus::ForcedAbortion))
+				.is_err()
+			{
 				error!("Task done channel closed while sending abort error response");
 			}
 
@@ -1405,4 +1449,50 @@ fn dispatch_steal_request<E: RunError>(
 	stole_task_tx: chan::Sender<Option<StoleTaskMessage<E>>>,
 ) -> JoinHandle<()> {
 	spawn(async move { work_stealer.steal(worker_id, &stole_task_tx).await }.in_current_span())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[derive(Debug, thiserror::Error)]
+	#[error("test error")]
+	struct TestError;
+
+	fn done_channel() -> (
+		PanicOnSenderDrop<TestError>,
+		oneshot::Receiver<Result<TaskStatus<TestError>, SystemError>>,
+	) {
+		let (tx, rx) = oneshot::channel();
+		(PanicOnSenderDrop::new(TaskId::new_v4(), tx), rx)
+	}
+
+	/// A runner future dropped with its task in flight (the runtime shut down
+	/// under it) closes the channel and does not trip the lost-result check.
+	#[test]
+	fn a_dropped_runner_closes_the_done_channel_quietly() {
+		let (done_tx, mut done_rx) = done_channel();
+		drop(RunnerDoneTx::new(done_tx));
+		assert!(done_rx.try_recv().is_err());
+	}
+
+	/// Once the runner hands the channel on, its result still arrives.
+	#[test]
+	fn a_released_channel_still_delivers_its_result() {
+		let (done_tx, mut done_rx) = done_channel();
+		RunnerDoneTx::new(done_tx)
+			.release()
+			.send(Ok(TaskStatus::Canceled))
+			.expect("receiver is alive");
+		assert!(matches!(done_rx.try_recv(), Ok(Ok(TaskStatus::Canceled))));
+	}
+
+	/// A channel lost any other way is still loud in debug builds.
+	#[cfg(debug_assertions)]
+	#[test]
+	#[should_panic(expected = "done channel dropped before sending a result")]
+	fn a_channel_lost_outside_the_runner_still_panics() {
+		let (done_tx, _done_rx) = done_channel();
+		drop(done_tx);
+	}
 }
