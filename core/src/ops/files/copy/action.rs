@@ -167,7 +167,11 @@ impl FileCopyActionBuilder {
 	/// runs on build, which every caller of `files.copy` goes through, and
 	/// shares its check with the `validate:files.copy` preflight.
 	fn validate_cycle(&mut self) {
-		for source in cyclic_sources(&self.input.sources.paths, &self.input.destination) {
+		for source in cyclic_sources(
+			&self.input.sources.paths,
+			&self.input.destination,
+			self.input.move_files,
+		) {
 			self.errors.push(cycle_message(&source));
 		}
 	}
@@ -284,7 +288,12 @@ impl LibraryAction for FileCopyAction {
 		_context: Arc<CoreContext>,
 	) -> Result<Self::Output, ActionError> {
 		// An action built by hand skips the builder, so check again here.
-		refuse_cycle(&self.sources.paths, &self.destination).await?;
+		refuse_cycle(
+			&self.sources.paths,
+			&self.destination,
+			self.options.delete_after_copy,
+		)
+		.await?;
 
 		let mut options = self.options.clone();
 		options.conflict_resolution = self.on_conflict;
@@ -514,6 +523,35 @@ mod cycle_tests {
 		assert_cycle(build(&[&foo], &tree.path("foo/sub"), true));
 		assert_cycle(build(&[&foo], &foo, true));
 		build(&[&foo], &tree.path("foobar"), true).expect("move to a sibling");
+	}
+
+	/// A move takes a link itself, never the folder it points at, so moving
+	/// a link into its own target is safe. A copy follows the link, reads
+	/// the target while writing into it, and is refused.
+	#[cfg(unix)]
+	#[test]
+	fn a_link_moved_into_its_own_target_is_allowed() {
+		let tree = Tree::new();
+		let linked = tree.path("foobar/linked");
+		std::os::unix::fs::symlink(tree.path("foo"), &linked).expect("symlink");
+		build(&[&linked], &tree.path("foo/sub"), true).expect("move of the link");
+		build(&[&linked], &tree.path("foo"), true).expect("move of the link into its target");
+		assert_cycle(build(&[&linked], &tree.path("foo/sub"), false));
+	}
+
+	/// Not following a moved source link must never hide a real cycle: a
+	/// folder moved into itself through a link at the destination is still
+	/// refused, on a move as on a copy.
+	#[cfg(unix)]
+	#[test]
+	fn a_genuine_cycle_through_a_link_is_refused_on_a_move() {
+		let tree = Tree::new();
+		let foo = tree.path("foo");
+		let link = tree.path("foobar/link");
+		std::os::unix::fs::symlink(tree.path("foo/sub"), &link).expect("symlink");
+		assert_cycle(build(&[&foo], &link, true));
+		assert_cycle(build(&[&foo], &link.join("new"), true));
+		assert_cycle(build(&[&foo], &link, false));
 	}
 
 	#[test]

@@ -167,6 +167,13 @@ pub struct FileCopyJob {
 	/// Queryable metadata about this copy operation (collected during preparation)
 	#[serde(default)]
 	pub job_metadata: super::metadata::CopyJobMetadata,
+
+	/// The completed sources that were left alone because something was
+	/// already at their destination, so a resumed job still reports them
+	/// as skipped rather than copied. Last, because saved state is encoded
+	/// by position and a job saved before this field must still decode.
+	#[serde(default)]
+	pub skipped_indices: Vec<usize>,
 }
 
 impl Job for FileCopyJob {
@@ -219,6 +226,7 @@ impl JobHandler for FileCopyJob {
 			.collect();
 
 		let mut copied_count = 0;
+		let mut skipped_count = 0;
 		let mut total_bytes = 0u64;
 		let mut failed_copies = Vec::new();
 		let is_move = self.options.delete_after_copy;
@@ -380,7 +388,13 @@ impl JobHandler for FileCopyJob {
 					1
 				};
 
-				copied_count += files_in_source; // Count actual files as copied for progress tracking
+				// Count actual files for progress tracking, as they were
+				// counted when they were done.
+				if self.skipped_indices.contains(&index) {
+					skipped_count += files_in_source;
+				} else {
+					copied_count += files_in_source;
+				}
 
 				// Mark as completed in metadata (already done during previous run)
 				self.job_metadata
@@ -423,11 +437,19 @@ impl JobHandler for FileCopyJob {
 				final_destination.display()
 			));
 
+			// A move takes a link itself, never what it points at.
+			let moving_link = match resolved_source.as_local_path() {
+				Some(source_path) if is_move => tokio::fs::symlink_metadata(source_path)
+					.await
+					.is_ok_and(|meta| meta.is_symlink()),
+				_ => false,
+			};
+
 			// Count files in this source path for accurate progress tracking
-			let files_in_source = if let Some(local_path) = resolved_source.as_local_path() {
-				self.count_files_in_path(local_path).await.unwrap_or(1)
-			} else {
-				1
+			let files_in_source = match resolved_source.as_local_path() {
+				Some(_) if moving_link => 1,
+				Some(local_path) => self.count_files_in_path(local_path).await.unwrap_or(1),
+				None => 1,
 			};
 
 			// Mark file as currently copying in metadata
@@ -498,6 +520,7 @@ impl JobHandler for FileCopyJob {
 			.await;
 
 			// Store strategy metadata for progress updates
+			let renames = strategy_metadata.strategy_name == "LocalMove";
 			progress_aggregator.set_strategy_metadata(strategy_metadata);
 
 			info!(
@@ -586,6 +609,9 @@ impl JobHandler for FileCopyJob {
 							| crate::ops::files::merge::MergeResult::Replaced { .. } => {
 								copied_count += 1;
 							}
+							crate::ops::files::merge::MergeResult::Skipped { .. } => {
+								skipped_count += 1;
+							}
 							crate::ops::files::merge::MergeResult::Failed { error } => {
 								failed_copies.push(CopyError {
 									source: source_path.join(&outcome.path),
@@ -637,8 +663,9 @@ impl JobHandler for FileCopyJob {
 					self.job_metadata
 						.update_status(&resolved_source, super::metadata::CopyFileStatus::Skipped);
 					progress_aggregator.complete_source();
-					copied_count += files_in_source;
+					skipped_count += files_in_source;
 					self.completed_indices.push(index);
+					self.skipped_indices.push(index);
 					self.persist_job_state_to_db(&ctx).await?;
 					continue;
 				}
@@ -679,17 +706,37 @@ impl JobHandler for FileCopyJob {
 				.as_local_path()
 				.map(|landing| crate::ops::spaces::events::hold(&[landing]));
 
-			// 2. Execute the strategy with progress callback
-			match strategy
-				.execute(
-					&ctx,
-					&resolved_source,
-					&final_destination,
-					self.options.verify_checksum,
-					Some(&progress_aggregator.create_callback()),
-				)
-				.await
-			{
+			// 2. Execute the strategy with progress callback. A move that
+			// copies rather than renames would copy what a link points at
+			// and then delete the link, so a link is recreated at the
+			// destination instead: the same end state as a rename.
+			let link_move = match (
+				resolved_source.as_local_path(),
+				final_destination.as_local_path(),
+			) {
+				(Some(source_path), Some(dest_path)) if moving_link && !renames => {
+					Some((source_path.to_path_buf(), dest_path.to_path_buf()))
+				}
+				_ => None,
+			};
+			let result = match link_move {
+				Some((source_path, dest_path)) => move_link(&source_path, &dest_path)
+					.await
+					.map(|()| 0)
+					.map_err(anyhow::Error::from),
+				None => {
+					strategy
+						.execute(
+							&ctx,
+							&resolved_source,
+							&final_destination,
+							self.options.verify_checksum,
+							Some(&progress_aggregator.create_callback()),
+						)
+						.await
+				}
+			};
+			match result {
 				Ok(bytes) => {
 					// Mark source as complete (bytes/files already updated by callback)
 					progress_aggregator.complete_source();
@@ -837,13 +884,15 @@ impl JobHandler for FileCopyJob {
 		self.persist_job_state_to_db(&ctx).await?;
 
 		ctx.log(format!(
-			"Copy operation completed: {} copied, {} failed",
+			"Copy operation completed: {} copied, {} skipped, {} failed",
 			copied_count,
+			skipped_count,
 			failed_copies.len()
 		));
 
 		Ok(FileCopyOutput {
 			copied_count,
+			skipped_count,
 			failed_count: failed_copies.len(),
 			total_bytes,
 			duration: self.started_at.elapsed(),
@@ -1150,6 +1199,7 @@ impl FileCopyJob {
 			destination,
 			options: Default::default(),
 			completed_indices: Vec::new(),
+			skipped_indices: Vec::new(),
 			started_at: Instant::now(),
 			job_metadata: super::metadata::CopyJobMetadata::default(),
 		}
@@ -1162,6 +1212,7 @@ impl FileCopyJob {
 			destination: SdPath::local(PathBuf::new()),
 			options: Default::default(),
 			completed_indices: Vec::new(),
+			skipped_indices: Vec::new(),
 			started_at: Instant::now(),
 			job_metadata: super::metadata::CopyJobMetadata::default(),
 		}
@@ -1188,6 +1239,7 @@ impl FileCopyJob {
 			destination,
 			options,
 			completed_indices: Vec::new(),
+			skipped_indices: Vec::new(),
 			started_at: Instant::now(),
 			job_metadata: super::metadata::CopyJobMetadata::new(true),
 		}
@@ -1466,10 +1518,15 @@ impl FileCopyJob {
 
 	/// Delete source file after successful cross-volume move
 	async fn delete_source_file(&self, source: &std::path::Path) -> Result<(), std::io::Error> {
-		let metadata = tokio::fs::metadata(source).await?;
+		// A link is removed, never what it points at.
+		let metadata = tokio::fs::symlink_metadata(source).await?;
 
-		if metadata.is_file() {
-			tokio::fs::remove_file(source).await
+		if metadata.is_file() || metadata.is_symlink() {
+			if metadata.is_symlink() {
+				remove_link(source).await
+			} else {
+				tokio::fs::remove_file(source).await
+			}
 		} else if metadata.is_dir() {
 			tokio::fs::remove_dir_all(source).await
 		} else {
@@ -1478,10 +1535,68 @@ impl FileCopyJob {
 	}
 }
 
+/// Move a link as a link where a rename cannot: write a link with the same
+/// target at the destination, then remove the source link. The target is
+/// never read or touched.
+async fn move_link(source: &Path, destination: &Path) -> Result<(), std::io::Error> {
+	let target = tokio::fs::read_link(source).await?;
+	if let Some(parent) = destination.parent() {
+		tokio::fs::create_dir_all(parent).await?;
+	}
+	#[cfg(unix)]
+	tokio::fs::symlink(&target, destination).await?;
+	#[cfg(windows)]
+	{
+		// Windows links say whether they name a folder. A relative target
+		// is read against the source's folder, where the link was.
+		let resolved = source
+			.parent()
+			.map_or(target.clone(), |at| at.join(&target));
+		if tokio::fs::metadata(&resolved)
+			.await
+			.is_ok_and(|meta| meta.is_dir())
+		{
+			tokio::fs::symlink_dir(&target, destination).await?;
+		} else {
+			tokio::fs::symlink_file(&target, destination).await?;
+		}
+	}
+	#[cfg(not(any(unix, windows)))]
+	{
+		let _ = target;
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::Unsupported,
+			"links cannot be moved across volumes on this platform",
+		));
+	}
+	if let Err(error) = remove_link(source).await {
+		// Leave one link, not two.
+		let _ = remove_link(destination).await;
+		return Err(error);
+	}
+	Ok(())
+}
+
+/// Remove a link and never what it points at. Windows removes a link to a
+/// folder as a directory, so a failed file removal is retried as one there;
+/// `remove_dir` on a link removes only the link.
+async fn remove_link(link: &Path) -> Result<(), std::io::Error> {
+	match tokio::fs::remove_file(link).await {
+		Ok(()) => Ok(()),
+		#[cfg(windows)]
+		Err(_) => tokio::fs::remove_dir(link).await,
+		#[cfg(not(windows))]
+		Err(error) => Err(error),
+	}
+}
+
 /// Output from file copy job
 #[derive(Debug, Serialize, Deserialize)]
 pub struct FileCopyOutput {
 	pub copied_count: usize,
+	/// Items left alone because something was already at the destination.
+	#[serde(default)]
+	pub skipped_count: usize,
 	pub failed_count: usize,
 	pub total_bytes: u64,
 	pub duration: Duration,
@@ -1545,6 +1660,7 @@ impl JobHandler for MoveJob {
 			destination: self.destination.clone(),
 			options: copy_options,
 			completed_indices: Vec::new(),
+			skipped_indices: Vec::new(),
 			started_at: Instant::now(),
 			job_metadata: super::metadata::CopyJobMetadata::new(true),
 		};
@@ -1555,6 +1671,7 @@ impl JobHandler for MoveJob {
 		// Convert output to move format
 		Ok(MoveOutput {
 			moved_count: copy_output.copied_count,
+			skipped_count: copy_output.skipped_count,
 			failed_count: copy_output.failed_count,
 			total_bytes: copy_output.total_bytes,
 			duration: copy_output.duration,
@@ -1626,6 +1743,9 @@ pub struct MoveError {
 #[derive(Debug, Serialize, Deserialize)]
 pub struct MoveOutput {
 	pub moved_count: usize,
+	/// Items left alone because something was already at the destination.
+	#[serde(default)]
+	pub skipped_count: usize,
 	pub failed_count: usize,
 	pub total_bytes: u64,
 	pub duration: Duration,
@@ -1762,6 +1882,142 @@ mod tests {
 			std::fs::read(there.join("kept.txt")).expect("kept"),
 			b"kept"
 		);
+	}
+
+	async fn run_job(fixture: &crate::ops::files::fixture::Fixture, job: FileCopyJob) -> JobOutput {
+		let handle = fixture
+			.library
+			.jobs()
+			.dispatch(job)
+			.await
+			.expect("dispatched");
+		tokio::time::timeout(std::time::Duration::from_secs(60), handle.wait())
+			.await
+			.expect("in time")
+			.expect("completed")
+	}
+
+	/// A file left alone because one is already at the destination is not
+	/// reported as copied or moved.
+	#[tokio::test]
+	async fn a_skipped_file_is_not_counted_as_copied_or_moved() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let from = fixture.source.join("a.txt");
+		std::fs::write(&from, b"new").expect("source");
+		let there = fixture.destination.join("a.txt");
+		std::fs::write(&there, b"old").expect("existing");
+
+		let copy = FileCopyJob::new(
+			SdPathBatch::new(vec![SdPath::local(&from)]),
+			SdPath::local(&fixture.destination),
+		);
+		let output = run_job(&fixture, copy).await;
+		assert!(
+			matches!(
+				output,
+				JobOutput::FileCopy {
+					copied_count: 0,
+					..
+				}
+			),
+			"a skip was counted: {output:?}"
+		);
+
+		let moving = FileCopyJob::new_move(
+			SdPathBatch::new(vec![SdPath::local(&from)]),
+			SdPath::local(&fixture.destination),
+			MoveMode::Move,
+		);
+		let output = run_job(&fixture, moving).await;
+		assert!(
+			matches!(output, JobOutput::FileMove { moved_count: 0, .. }),
+			"a skip was counted: {output:?}"
+		);
+		assert_eq!(std::fs::read(&there).expect("kept"), b"old");
+		assert_eq!(std::fs::read(&from).expect("source stays"), b"new");
+	}
+
+	/// A move that copies and deletes, as one across volumes does, takes a
+	/// link as a link, the way a rename on one volume does: the link lands
+	/// at the destination and its target is untouched. Streaming forces the
+	/// copy-and-delete path on a single test volume.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_streamed_move_of_a_link_to_a_folder_moves_the_link() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let real = fixture.other.join("real");
+		std::fs::create_dir_all(&real).expect("real");
+		std::fs::write(real.join("from-link.txt"), b"link").expect("file");
+		let link = fixture.source.join("shared");
+		std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+		let mut job = FileCopyJob::new_move(
+			SdPathBatch::new(vec![SdPath::local(&link)]),
+			SdPath::local(&fixture.destination),
+			MoveMode::Move,
+		);
+		job.options.copy_method = CopyMethod::Streaming;
+		run_job(&fixture, job).await;
+
+		let landed = fixture.destination.join("shared");
+		assert!(
+			std::fs::symlink_metadata(&landed)
+				.expect("something landed")
+				.is_symlink(),
+			"the link's target was copied instead of the link"
+		);
+		assert_eq!(std::fs::read_link(&landed).expect("link"), real);
+		assert!(
+			std::fs::symlink_metadata(&link).is_err(),
+			"the source link stays"
+		);
+		assert_eq!(
+			std::fs::read(real.join("from-link.txt")).expect("target untouched"),
+			b"link"
+		);
+	}
+
+	/// Job state is saved with `rmp_serde::to_vec`, which encodes fields by
+	/// position. A copy saved before `skipped_indices` existed must still
+	/// decode, so the field has to stay after every field that was there.
+	#[test]
+	fn a_job_saved_before_skipped_indices_existed_still_decodes() {
+		/// `FileCopyJob` as it was saved before `skipped_indices`.
+		#[derive(Serialize)]
+		struct SavedFileCopyJob {
+			sources: SdPathBatch,
+			destination: SdPath,
+			options: CopyOptions,
+			completed_indices: Vec<usize>,
+			job_metadata: super::super::metadata::CopyJobMetadata,
+		}
+
+		let saved = SavedFileCopyJob {
+			sources: SdPathBatch::new(vec![
+				SdPath::local("/from/a.txt"),
+				SdPath::local("/from/b.txt"),
+			]),
+			destination: SdPath::local("/to"),
+			options: CopyOptions::default(),
+			completed_indices: vec![0],
+			job_metadata: super::super::metadata::CopyJobMetadata {
+				total_bytes: 42,
+				total_file_count: 2,
+				..Default::default()
+			},
+		};
+		let bytes = rmp_serde::to_vec(&saved).expect("encoded");
+
+		let job: FileCopyJob = rmp_serde::from_slice(&bytes).expect("old state decodes");
+		assert_eq!(job.sources.paths.len(), 2);
+		assert_eq!(job.completed_indices, vec![0]);
+		assert!(job.skipped_indices.is_empty());
+		assert_eq!(job.job_metadata.total_bytes, 42);
+		assert_eq!(job.job_metadata.total_file_count, 2);
 	}
 
 	#[test]
