@@ -368,6 +368,7 @@ mod tests {
 	}
 
 	fn fixture(cx: &mut TestAppContext) -> Fixture {
+		crate::search::install_test_runtime(cx);
 		let memory = MemoryClient::online(vec![LibraryInfo {
 			id: LIBRARY,
 			name: "Demo".into(),

@@ -272,6 +272,7 @@ mod tests {
 		use sd_native_services::memory::{file, local, MemoryClient};
 		use sd_native_services::wire::{EntryKind, LibraryInfo};
 
+		crate::search::install_test_runtime(cx);
 		let library = uuid::Uuid::from_u128(0xa);
 		let memory = MemoryClient::online(vec![LibraryInfo {
 			id: library,

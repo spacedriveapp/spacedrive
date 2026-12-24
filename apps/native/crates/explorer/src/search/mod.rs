@@ -37,3 +37,17 @@ pub fn register(cx: &mut App) {
 	cx.bind_keys([KeyBinding::new("escape", CloseSearch, Some(KEY_CONTEXT))]);
 	field::register(cx);
 }
+
+/// Runs daemon calls on the test executor, so the in-memory client stays
+/// deterministic under gpui's test scheduler. Mirrors the model crate's own
+/// test helper, which this crate cannot see.
+#[cfg(test)]
+pub(crate) fn install_test_runtime(cx: &mut gpui::TestAppContext) {
+	use sd_native_model::adapters::dir::DaemonRuntime;
+	cx.update(|cx| {
+		let executor = cx.background_executor().clone();
+		cx.set_global(DaemonRuntime(std::sync::Arc::new(move |call| {
+			executor.spawn(call).detach()
+		})));
+	});
+}
