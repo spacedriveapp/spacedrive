@@ -3,6 +3,7 @@
 use super::{
 	input::FileCopyInput,
 	job::{CopyOptions, FileCopyJob},
+	preflight::{cyclic_sources, CYCLE},
 };
 use crate::{
 	context::CoreContext,
@@ -16,6 +17,11 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::{path::PathBuf, sync::Arc};
+
+/// The `copy.cycle` refusal, spelled the same on every path that raises it.
+fn cycle_message(source: &SdPath) -> String {
+	format!("{CYCLE}: a folder cannot be copied into itself: {source}")
+}
 
 /// Internal enum for file conflict resolution strategies
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -155,6 +161,15 @@ impl FileCopyActionBuilder {
 		}
 	}
 
+	/// Refuse a destination that is a source folder or sits inside one. This
+	/// runs on build, which every caller of `files.copy` goes through, and
+	/// shares its check with the `validate:files.copy` preflight.
+	fn validate_cycle(&mut self) {
+		for source in cyclic_sources(&self.input.sources.paths, &self.input.destination) {
+			self.errors.push(cycle_message(&source));
+		}
+	}
+
 	/// Replace nil device IDs on Physical paths with the daemon's current device ID
 	fn normalize_local_device_ids(&mut self) {
 		let current_slug = crate::device::get_current_device_slug();
@@ -186,6 +201,7 @@ impl ActionBuilder for FileCopyActionBuilder {
 		builder.normalize_local_device_ids();
 		builder.validate_sources();
 		builder.validate_destination();
+		builder.validate_cycle();
 
 		if !builder.errors.is_empty() {
 			return Err(ActionBuildError::validations(builder.errors));
@@ -257,6 +273,11 @@ impl LibraryAction for FileCopyAction {
 		library: std::sync::Arc<crate::library::Library>,
 		_context: Arc<CoreContext>,
 	) -> Result<Self::Output, ActionError> {
+		// An action built by hand skips the builder, so check again here.
+		if let Some(source) = cyclic_sources(&self.sources.paths, &self.destination).first() {
+			return Err(ActionError::InvalidInput(cycle_message(source)));
+		}
+
 		let mut options = self.options.clone();
 		options.conflict_resolution = self.on_conflict;
 		match self.on_conflict {
@@ -287,7 +308,6 @@ impl LibraryAction for FileCopyAction {
 // Register with the action-centric registry
 crate::register_library_action!(FileCopyAction, "files.copy");
 
-
 #[cfg(test)]
 mod cycle_tests {
 	//! `files.copy` must refuse a destination inside a source folder on the
@@ -297,7 +317,6 @@ mod cycle_tests {
 	//! starting a recursive copy; the fixture is a few empty files.
 
 	use super::*;
-	use crate::ops::files::copy::preflight::CYCLE;
 	use std::path::Path;
 
 	/// A source folder with a file and a subfolder, plus a sibling folder
@@ -436,7 +455,10 @@ mod cycle_tests {
 		let tree = Tree::new();
 		let foo = tree.path("foo");
 		let message = build(&[&foo], &tree.path("foo/sub"), false).expect_err("refused");
-		assert!(message.contains("a folder cannot be copied into itself"), "{message}");
+		assert!(
+			message.contains("a folder cannot be copied into itself"),
+			"{message}"
+		);
 		assert!(message.contains(&foo.display().to_string()), "{message}");
 	}
 }
