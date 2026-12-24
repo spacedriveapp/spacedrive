@@ -15,6 +15,7 @@ use super::{
 	action::{FileConflictResolution, FileCopyAction},
 	database::CopyDatabaseQuery,
 	input::FileCopyInput,
+	paths,
 	routing::CopyStrategyRouter,
 };
 use crate::{
@@ -70,9 +71,11 @@ crate::register_preview!(FileCopyAction, "files.copy");
 /// copy that recurses. A move shares it, because a streaming move copies
 /// before it deletes.
 ///
-/// Both sides are canonicalized, so `..`, symlinks and a trailing slash cannot
-/// hide a cycle, then compared by path component, so `/a/foo` into
-/// `/a/foobar` is not one. A destination that does not exist yet is resolved
+/// Both sides are normalized and canonicalized, so `..`, symlinks, a trailing
+/// separator or `/` in a Windows path cannot hide a cycle, then compared by
+/// path component, so `/a/foo` into `/a/foobar` is not one. On Windows the
+/// comparison ignores case and matches a verbatim `\\?\` path to its plain
+/// form. A destination that does not exist yet is resolved
 /// through its nearest existing parent. Only paths on this device are checked:
 /// a source or destination on another device or in the cloud is copied
 /// through a transfer rather than read from this filesystem, and cannot hold
@@ -82,18 +85,19 @@ pub(super) fn cyclic_sources(sources: &[SdPath], destination: &SdPath) -> Vec<Sd
 	let Some(destination) = destination.as_local_path() else {
 		return Vec::new();
 	};
-	let destination = resolve(destination);
+	let destination = resolve(&paths::normalize(destination));
 	sources
 		.iter()
 		.filter(|source| {
 			let Some(path) = source.as_local_path() else {
 				return false;
 			};
+			let path = paths::normalize(path);
 			// The copy follows a link to a folder, so a link counts as one.
-			let is_folder = std::fs::metadata(path).is_ok_and(|meta| meta.is_dir());
+			let is_folder = std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir());
 			is_folder
-				&& std::fs::canonicalize(path)
-					.is_ok_and(|canonical| destination.starts_with(canonical))
+				&& std::fs::canonicalize(&path)
+					.is_ok_and(|canonical| paths::is_within(&destination, &canonical))
 		})
 		.cloned()
 		.collect()
@@ -162,6 +166,9 @@ async fn targets(input: &FileCopyInput, destination: &Path) -> Vec<(SdPath, Path
 }
 
 async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validation, ActionError> {
+	let mut input = input.clone();
+	paths::normalize_sources(&mut input);
+	let input = &input;
 	let mut findings = Vec::new();
 	let mut facts = ExecutionFacts {
 		executes_on: ctx.executes_on(),
@@ -316,6 +323,9 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 }
 
 async fn preview(input: &FileCopyInput, ctx: &PreviewContext) -> Result<FsPlan, ActionError> {
+	let mut input = input.clone();
+	paths::normalize_sources(&mut input);
+	let input = &input;
 	let destination = input
 		.destination
 		.as_local_path()
