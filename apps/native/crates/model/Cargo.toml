@@ -11,7 +11,8 @@ sd-native-services = { path = "../services" }
 sd-native-theme    = { path = "../theme" }
 # Decodes file resources out of daemon events (live.rs).
 serde_json         = { workspace = true }
-tokio              = { workspace = true, features = ["sync"] }
+# `rt` for the fallback daemon runtime (adapters/dir.rs).
+tokio              = { workspace = true, features = ["rt", "sync"] }
 uuid               = { workspace = true }
 
 [dev-dependencies]

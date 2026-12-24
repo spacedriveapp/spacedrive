@@ -291,6 +291,7 @@ mod tests {
 
 	#[gpui::test]
 	fn browses_back_forward_and_up_publishing_focus(cx: &mut TestAppContext) {
+		crate::adapters::dir::install_test_runtime(cx);
 		let memory = MemoryClient::online(vec![LibraryInfo {
 			id: LIBRARY,
 			name: "Demo".into(),
