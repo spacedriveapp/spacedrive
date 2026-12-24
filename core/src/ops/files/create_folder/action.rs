@@ -7,7 +7,10 @@ use crate::{
 	domain::addressing::{SdPath, SdPathBatch},
 	infra::action::{error::ActionError, LibraryAction},
 	ops::files::{
-		copy::job::{FileCopyJob, MoveMode},
+		copy::{
+			job::{FileCopyJob, MoveMode},
+			preflight::refuse_cycle,
+		},
 		rename::naming::check_portable,
 	},
 	volume::{LocalBackend, VolumeBackend},
@@ -76,6 +79,15 @@ impl LibraryAction for CreateFolderAction {
 	) -> Result<Self::Output, ActionError> {
 		// Construct the destination folder path
 		let folder_path = self.parent.join(&self.name);
+
+		// The items are moved by a job built here, which `files.copy`'s
+		// builder never sees, so the cycle check runs here. It runs before
+		// the folder exists: a refused request must leave nothing behind.
+		// Time-of-check vs time-of-use, as in `files.copy`: the tree can
+		// change before the job runs.
+		if !self.items.is_empty() {
+			refuse_cycle(&self.items, &folder_path).await?;
+		}
 
 		debug!(
 			"Creating folder: {} in parent: {}",
@@ -166,5 +178,114 @@ mod tests {
 		let action = CreateFolderAction::with_items(parent, "new_folder", items);
 		assert_eq!(action.name, "new_folder");
 		assert_eq!(action.items.len(), 2);
+	}
+
+	/// `files.createFolder` with items builds its own move job, so it must
+	/// refuse a cycle itself rather than lean on `files.copy`'s builder.
+	mod items {
+		use super::*;
+		use crate::ops::files::fixture::Fixture;
+		use std::time::Duration;
+
+		fn folder_with_items(
+			parent: &std::path::Path,
+			name: &str,
+			items: &[&std::path::Path],
+		) -> CreateFolderAction {
+			CreateFolderAction::with_items(
+				SdPath::local(parent),
+				name,
+				items.iter().map(|path| SdPath::local(path)).collect(),
+			)
+		}
+
+		async fn run(
+			fixture: &Fixture,
+			action: CreateFolderAction,
+		) -> Result<CreateFolderOutput, ActionError> {
+			action
+				.execute(fixture.library.clone(), fixture.core.context.clone())
+				.await
+		}
+
+		#[tokio::test]
+		async fn a_new_folder_inside_an_item_is_refused() {
+			let fixture = Fixture::new().await;
+			let foo = fixture.source.join("foo");
+			std::fs::create_dir_all(foo.join("sub")).expect("foo/sub");
+			std::fs::write(foo.join("a.txt"), b"a").expect("a.txt");
+
+			// /a/foo/new with items [/a/foo] would move foo into itself.
+			let refused = run(&fixture, folder_with_items(&foo, "new", &[&foo])).await;
+			match refused {
+				Err(ActionError::InvalidInput(message)) => {
+					assert!(
+						message.contains("copy.cycle"),
+						"not a cycle error: {message}"
+					)
+				}
+				other => panic!("a cyclic move was not refused: {other:?}"),
+			}
+			assert!(
+				!foo.join("new").exists(),
+				"the refused request made a folder"
+			);
+			assert!(foo.join("a.txt").exists(), "the source was touched");
+
+			// The same through a deeper existing parent, with a sibling item
+			// alongside: one cyclic item refuses the batch.
+			let other = fixture.source.join("other-folder");
+			std::fs::create_dir_all(&other).expect("other");
+			let sub = foo.join("sub");
+			let refused = run(&fixture, folder_with_items(&sub, "new", &[&other, &foo])).await;
+			assert!(
+				matches!(refused, Err(ActionError::InvalidInput(_))),
+				"{refused:?}"
+			);
+			assert!(!sub.join("new").exists());
+			assert!(other.exists(), "the sibling was moved");
+		}
+
+		#[tokio::test]
+		async fn items_move_into_a_new_folder_that_is_not_inside_them() {
+			let fixture = Fixture::new().await;
+			let foo = fixture.source.join("foo");
+			let foobar = fixture.source.join("foobar");
+			std::fs::create_dir_all(foo.join("sub")).expect("foo/sub");
+			std::fs::write(foo.join("a.txt"), b"a").expect("a.txt");
+			std::fs::create_dir_all(&foobar).expect("foobar");
+
+			// A new folder beside the item (a sibling whose name starts with
+			// the item's name), and one in an unrelated folder.
+			let output = run(
+				&fixture,
+				folder_with_items(&fixture.source, "boxed", &[&foo]),
+			)
+			.await
+			.expect("a sibling folder is allowed");
+			assert!(output.job_receipt.is_some());
+			let output = run(
+				&fixture,
+				folder_with_items(&fixture.destination, "kept", &[&foobar]),
+			)
+			.await
+			.expect("an unrelated folder is allowed");
+			assert!(output.job_receipt.is_some());
+
+			let moved = [
+				fixture.source.join("boxed/foo/a.txt"),
+				fixture.destination.join("kept/foobar"),
+			];
+			for _ in 0..200 {
+				if moved.iter().all(|path| path.exists()) {
+					break;
+				}
+				tokio::time::sleep(Duration::from_millis(50)).await;
+			}
+			for path in &moved {
+				assert!(path.exists(), "not moved: {}", path.display());
+			}
+			assert!(!foo.exists(), "the item stayed behind");
+		}
 	}
 }

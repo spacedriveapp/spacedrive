@@ -103,43 +103,88 @@ pub(super) fn cyclic_sources(sources: &[SdPath], destination: &SdPath) -> Vec<Sd
 		.collect()
 }
 
+/// [`cyclic_sources`] on the blocking pool. Its filesystem calls block, so an
+/// async caller must not make them on an executor thread.
+async fn cyclic_sources_off_thread(
+	sources: &[SdPath],
+	destination: &SdPath,
+) -> Result<Vec<SdPath>, ActionError> {
+	let (sources, destination) = (sources.to_vec(), destination.clone());
+	tokio::task::spawn_blocking(move || cyclic_sources(&sources, &destination))
+		.await
+		.map_err(|error| ActionError::Internal(format!("cycle check did not finish: {error}")))
+}
+
+/// Refuse a request whose destination is, or sits inside, one of its folder
+/// sources. This is the shared check for every async caller that starts a
+/// copy or move: `files.copy`'s execute, and `files.createFolder` with items,
+/// which builds its own move job and never passes `files.copy`'s builder.
+pub(in crate::ops::files) async fn refuse_cycle(
+	sources: &[SdPath],
+	destination: &SdPath,
+) -> Result<(), ActionError> {
+	match cyclic_sources_off_thread(sources, destination)
+		.await?
+		.first()
+	{
+		Some(source) => Err(ActionError::InvalidInput(super::action::cycle_message(
+			source,
+		))),
+		None => Ok(()),
+	}
+}
+
 /// A path as the filesystem spells it: canonical where it exists, and the
-/// canonical nearest parent plus the missing names where it does not.
+/// canonical nearest existing ancestor plus the names beneath it where it
+/// does not.
+///
+/// A `..` is resolved against the name before it, as the OS would, rather
+/// than dropped: the ancestor search pops a trailing `..` and cancels the
+/// next missing name against it, so what is left to try is a real path. A
+/// symlink in the part that exists is therefore still followed, which a
+/// purely lexical fold of the whole path would skip.
 fn resolve(path: &Path) -> PathBuf {
+	use std::path::Component;
 	let mut missing = Vec::new();
+	let mut cancelled = 0usize;
 	let mut existing = path.to_path_buf();
 	loop {
-		if let Ok(canonical) = std::fs::canonicalize(&existing) {
+		if let Ok(mut canonical) = std::fs::canonicalize(&existing) {
+			// Dots the missing names did not absorb climb out of the part
+			// that exists.
+			for _ in 0..cancelled {
+				canonical.pop();
+			}
 			return missing
 				.iter()
 				.rev()
 				.fold(canonical, |resolved, name| resolved.join(name));
 		}
-		match existing.file_name() {
-			Some(name) => {
-				missing.push(name.to_os_string());
-				existing.pop();
+		match existing.components().next_back() {
+			Some(Component::Normal(name)) => {
+				if cancelled > 0 {
+					cancelled -= 1;
+				} else {
+					missing.push(name.to_os_string());
+				}
 			}
-			// Ends in `..` or has no parent left to try: nothing on disk
-			// anchors it, so fold the dots away by name.
-			None => return lexical(path),
-		}
-	}
-}
-
-fn lexical(path: &Path) -> PathBuf {
-	use std::path::Component;
-	let mut out = PathBuf::new();
-	for component in path.components() {
-		match component {
-			Component::ParentDir => {
-				out.pop();
+			Some(Component::ParentDir) => cancelled += 1,
+			Some(Component::CurDir) => {}
+			// A root or prefix that cannot be canonicalized, or nothing
+			// left: nothing on disk anchors the rest, so keep it as spelled.
+			_ => {
+				let mut resolved = existing;
+				for _ in 0..cancelled {
+					resolved.push("..");
+				}
+				return missing
+					.iter()
+					.rev()
+					.fold(resolved, |resolved, name| resolved.join(name));
 			}
-			Component::CurDir => {}
-			other => out.push(other),
 		}
+		existing.pop();
 	}
-	out
 }
 
 /// Where each source is written: at its own name in the destination, or at the
@@ -214,7 +259,7 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 		}
 	}
 
-	let cyclic = cyclic_sources(&input.sources.paths, &input.destination);
+	let cyclic = cyclic_sources_off_thread(&input.sources.paths, &input.destination).await?;
 	let mut local = Vec::new();
 	for source in &input.sources.paths {
 		let Some(path) = source.as_local_path() else {
@@ -452,6 +497,100 @@ async fn assertions_beneath(ctx: &PreviewContext, source: &SdPath) -> i64 {
 
 #[cfg(test)]
 mod tests {
+
+	/// `..` in a path that does not exist is resolved against the name
+	/// before it, and a link in the part that exists is still followed.
+	mod resolving {
+		use super::super::{cyclic_sources, resolve};
+		use crate::domain::SdPath;
+
+		fn root() -> (tempfile::TempDir, std::path::PathBuf) {
+			let dir = tempfile::tempdir().expect("tempdir");
+			let root = dir.path().canonicalize().expect("canonical root");
+			std::fs::create_dir_all(root.join("foo/sub")).expect("foo/sub");
+			std::fs::create_dir_all(root.join("foobar")).expect("foobar");
+			(dir, root)
+		}
+
+		#[test]
+		fn a_dot_dot_after_a_missing_name_cancels_that_name() {
+			let (_dir, root) = root();
+			assert_eq!(
+				resolve(&root.join("foo/missing/../new")),
+				root.join("foo/new")
+			);
+			assert_eq!(
+				resolve(&root.join("foo/a/b/../../c/../d")),
+				root.join("foo/d")
+			);
+			// Several `..` climb out of the existing part too.
+			assert_eq!(
+				resolve(&root.join("foo/missing/../../foobar/new")),
+				root.join("foobar/new")
+			);
+		}
+
+		#[test]
+		fn a_dot_dot_that_ends_the_path_is_resolved() {
+			let (_dir, root) = root();
+			assert_eq!(resolve(&root.join("foo/missing/..")), root.join("foo"));
+		}
+
+		#[test]
+		fn a_missing_destination_with_dot_dot_is_checked_against_the_source() {
+			let (_dir, root) = root();
+			let foo = SdPath::local(root.join("foo"));
+			// Lands in foo/new once the `..` is folded.
+			let cyclic = cyclic_sources(
+				std::slice::from_ref(&foo),
+				&SdPath::local(root.join("foo/missing/../new")),
+			);
+			assert_eq!(cyclic, vec![foo.clone()]);
+			// Lands in foobar/new: not inside foo.
+			let cyclic = cyclic_sources(
+				std::slice::from_ref(&foo),
+				&SdPath::local(root.join("foo/missing/../../foobar/new")),
+			);
+			assert!(cyclic.is_empty(), "{cyclic:?}");
+		}
+
+		#[cfg(unix)]
+		#[test]
+		fn a_link_before_a_missing_dot_dot_is_still_followed() {
+			let (_dir, root) = root();
+			// foobar/link -> foo/sub, so foobar/link/missing/../new is
+			// foo/sub/new. Folding the whole path by name would give
+			// foobar/link/new and miss the cycle.
+			std::os::unix::fs::symlink(root.join("foo/sub"), root.join("foobar/link"))
+				.expect("symlink");
+			let foo = SdPath::local(root.join("foo"));
+			let destination = SdPath::local(root.join("foobar/link/missing/../new"));
+			assert_eq!(
+				resolve(&root.join("foobar/link/missing/../new")),
+				root.join("foo/sub/new")
+			);
+			assert_eq!(
+				cyclic_sources(std::slice::from_ref(&foo), &destination),
+				vec![foo]
+			);
+		}
+
+		#[cfg(unix)]
+		#[test]
+		fn a_symlinked_folder_source_is_a_folder_source() {
+			let (_dir, root) = root();
+			// foobar/linked -> foo, copied into foo/sub: the copy follows
+			// the link, so it reads foo while writing into it.
+			std::os::unix::fs::symlink(root.join("foo"), root.join("foobar/linked"))
+				.expect("symlink");
+			let linked = SdPath::local(root.join("foobar/linked"));
+			let cyclic = cyclic_sources(
+				std::slice::from_ref(&linked),
+				&SdPath::local(root.join("foo/sub")),
+			);
+			assert_eq!(cyclic, vec![linked]);
+		}
+	}
 	use sd_store::file::FileKind;
 
 	use super::*;
