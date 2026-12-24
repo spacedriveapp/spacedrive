@@ -5951,6 +5951,7 @@ dependencies = [
  "anyhow",
  "async-trait",
  "gpui",
+ "gpui_platform",
  "image",
  "sd-native-model",
  "sd-native-services",
@@ -5961,6 +5962,7 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
+ "tracing-subscriber",
  "uuid",
 ]
 

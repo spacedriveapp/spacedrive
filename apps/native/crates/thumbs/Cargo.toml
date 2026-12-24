@@ -28,6 +28,11 @@ anyhow             = { workspace = true }
 async-trait        = { workspace = true }
 sd-native-services = { path = "../services", features = ["test-support"] }
 tempfile           = { workspace = true }
+# The demo example only; test-support carries the headless renderer it
+# captures with, as in the preview crate.
+gpui               = { workspace = true, features = ["test-support"] }
+gpui_platform      = { workspace = true, features = ["test-support"] }
+tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
 
 # The workspace table plus `string_slice`, which panics on a multibyte
 # boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.
