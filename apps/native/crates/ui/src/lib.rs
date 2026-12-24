@@ -13,10 +13,14 @@ mod button;
 pub mod clock;
 pub mod gallery;
 mod glyph;
+pub mod layer;
+pub mod menu;
 mod notice;
+mod popover;
 #[cfg(feature = "preview")]
 pub mod scene;
 
 pub use button::{Button, ButtonRounding, ButtonSize, ButtonVariant};
 pub use glyph::Glyph;
 pub use notice::{Notice, NoticeTone};
+pub use popover::{open_popover, Popover, PopoverPanel};
