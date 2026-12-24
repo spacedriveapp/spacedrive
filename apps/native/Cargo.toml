@@ -92,10 +92,17 @@ preview = ["sd-native-ui/preview"]
 gpui               = { workspace = true }
 gpui-component     = { workspace = true }
 gpui_platform      = { workspace = true }
-sd-native-platform = { path = "crates/platform" }
-sd-native-services = { path = "crates/services" }
-sd-native-theme    = { path = "crates/theme" }
-sd-native-ui       = { path = "crates/ui" }
+sd-native-explorer     = { path = "crates/explorer" }
+sd-native-inspector    = { path = "crates/inspector" }
+sd-native-model        = { path = "crates/model" }
+sd-native-platform     = { path = "crates/platform" }
+sd-native-quickpreview = { path = "crates/quickpreview" }
+sd-native-services     = { path = "crates/services" }
+sd-native-sidebar      = { path = "crates/sidebar" }
+sd-native-theme        = { path = "crates/theme" }
+sd-native-thumbs       = { path = "crates/thumbs" }
+sd-native-topbar       = { path = "crates/topbar" }
+sd-native-ui           = { path = "crates/ui" }
 tokio              = { workspace = true, features = ["sync"] }
 tracing            = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }

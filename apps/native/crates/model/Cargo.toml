@@ -1,0 +1,29 @@
+[package]
+name        = "sd-native-model"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "The native client's shared gpui-side contracts: the window context, the explorer session, rows, row sources, selection and the thumbnail provider."
+
+[dependencies]
+gpui               = { workspace = true }
+sd-native-services = { path = "../services" }
+sd-native-theme    = { path = "../theme" }
+tokio              = { workspace = true, features = ["sync"] }
+uuid               = { workspace = true }
+
+[dev-dependencies]
+sd-native-services = { path = "../services", features = ["test-support"] }
+
+# The workspace table plus `string_slice`, which panics on a multibyte
+# boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro     = "deny"
+print_stderr  = "deny"
+print_stdout  = "deny"
+string_slice  = "deny"
+todo          = "deny"
+unimplemented = "deny"

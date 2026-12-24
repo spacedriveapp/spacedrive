@@ -1,0 +1,48 @@
+[package]
+name        = "sd-native-thumbs"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "The native client's thumbnails and kind icons."
+
+# A feature crate: it may depend on model, ui, theme and services, never on
+# another feature crate. crates/model/tests/dependency_direction.rs checks it.
+[dependencies]
+gpui               = { workspace = true }
+# Only to build gpui's `RenderImage` frames; already in the lock through gpui.
+image              = { workspace = true }
+sd-native-model    = { path = "../model" }
+sd-native-services = { path = "../services" }
+sd-native-theme    = { path = "../theme" }
+sd-native-ui       = { path = "../ui" }
+# The daemon's hot-tier tile cache, read-only. Brings memmap2 and thiserror,
+# both already in this workspace's lock at the root lock's versions.
+sd-pvcache         = { path = "../../../../crates/pvcache" }
+serde_json         = { workspace = true }
+tokio              = { workspace = true, features = ["rt", "sync", "time", "macros"] }
+tracing            = { workspace = true }
+uuid               = { workspace = true }
+
+[dev-dependencies]
+anyhow             = { workspace = true }
+async-trait        = { workspace = true }
+sd-native-services = { path = "../services", features = ["test-support"] }
+tempfile           = { workspace = true }
+# The demo example only; test-support carries the headless renderer it
+# captures with, as in the preview crate.
+gpui               = { workspace = true, features = ["test-support"] }
+gpui_platform      = { workspace = true, features = ["test-support"] }
+tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
+
+# The workspace table plus `string_slice`, which panics on a multibyte
+# boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro     = "deny"
+print_stderr  = "deny"
+print_stdout  = "deny"
+string_slice  = "deny"
+todo          = "deny"
+unimplemented = "deny"
