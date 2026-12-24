@@ -417,6 +417,17 @@ impl<K: Clone + Eq + Hash> Screen<K> {
 		win.drawn.get(key).map(|(frame, _)| *frame)
 	}
 
+	/// The frame each window that announces its paints is in, by window.
+	pub fn frames(&self) -> Vec<(WindowKey, u64)> {
+		let mut frames: Vec<(WindowKey, u64)> = self
+			.windows
+			.iter()
+			.filter_map(|(window, win)| Some(((*window)?, win.frame)))
+			.collect();
+		frames.sort_unstable();
+		frames
+	}
+
 	/// Every window's frame now.
 	pub fn stamp(&self) -> Stamp {
 		Stamp(

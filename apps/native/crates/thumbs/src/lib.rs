@@ -74,3 +74,8 @@ pub fn begin_paint(window: &Window, cx: &App) {
 		.collect();
 	shared.retain_windows(|window| window == id || open.contains(&window));
 }
+
+/// The provider's shared state, for diagnostics; `None` before [`install`].
+pub fn shared(cx: &App) -> Option<Arc<Shared>> {
+	cx.try_global::<Paints>().map(|paints| paints.0.clone())
+}

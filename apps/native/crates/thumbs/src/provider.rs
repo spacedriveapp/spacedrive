@@ -246,6 +246,11 @@ impl Shared {
 		state.screen.begin(window);
 	}
 
+	/// The frame each window that announced its paints is in.
+	pub fn frames(&self) -> Vec<(WindowKey, u64)> {
+		self.lock().screen.frames()
+	}
+
 	/// Windows that announced a paint and are not `open` have closed: the
 	/// rows only they drew are no longer on screen.
 	pub fn retain_windows(&self, open: impl Fn(WindowKey) -> bool) {
@@ -1221,10 +1226,12 @@ mod tests {
 		tokio::spawn(run(rig.shared.clone(), fake.clone(), tx));
 		let rows: Vec<Row> = (0..240).map(|i| row(i, ContentKind::Image)).collect();
 		let windows: Vec<&[Row]> = rows.chunks(60).collect();
-		assert!(
-			240 * FULL_TILE > BUDGET,
-			"together the windows pass the budget"
-		);
+		const {
+			assert!(
+				240 * FULL_TILE > BUDGET,
+				"together the windows pass the budget"
+			)
+		};
 		assert!(windows.iter().all(|rows| rows.len() * FULL_TILE < BUDGET));
 
 		let outcome = paint_windows(&rig, &fake, &mut rx, &windows, 200, Rig::paint).await;
