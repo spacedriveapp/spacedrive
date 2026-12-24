@@ -862,4 +862,69 @@ mod tests {
 		let name = source.read_with(cx, |source, _| source.row(5000).map(|r| r.name.clone()));
 		assert_eq!(name.as_deref(), Some("f004900.txt"));
 	}
+
+	/// Pages the real home folder through the daemon this build would
+	/// reach. Run with `cargo test -p sd-native-model -- --ignored --nocapture`
+	/// beside a daemon.
+	#[test]
+	#[ignore = "needs a running daemon"]
+	fn pages_home_against_a_running_daemon() {
+		use sd_native_services::{Client as _, LiveClient, SidebarClient as _, Target};
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.unwrap();
+		runtime.block_on(async {
+			let target = Target::resolve();
+			let client = LiveClient::new(target.socket_addr(), target.data_dir());
+			assert!(client.ping().await, "no daemon answers");
+			let library = client.libraries().await.unwrap().remove(0).id;
+			let device = client
+				.devices(library)
+				.await
+				.unwrap()
+				.into_iter()
+				.find(|device| device.is_current)
+				.expect("the daemon knows this device");
+			let home = std::env::var_os("HOME").expect("HOME is set");
+			let shape = ListingShape {
+				path: SdPath::Physical {
+					device_slug: device.slug,
+					path: home.into(),
+				},
+				sort: DirectorySortBy::Name,
+				folders_first: true,
+				include_hidden: false,
+			};
+			let mut listing = DirListing::new(shape, Paging::Paged);
+			// A folder no index covers is walked on demand and answers
+			// shortly after the first look, as core's own test polls.
+			for _ in 0..300 {
+				let mut requests = vec![listing.reload()];
+				while let Some(request) = requests.pop() {
+					let answer = client
+						.directory_listing(library, request.input.clone())
+						.await
+						.map_err(|error| error.to_string());
+					listing.receive(&request, answer);
+					requests.extend(listing.wants(0..listing.store().len()));
+				}
+				if listing.store().len() > 0 || listing.error().is_some() {
+					break;
+				}
+				tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+			}
+			assert!(listing.error().is_none(), "{:?}", listing.error());
+			assert!(listing.store().len() > 0, "the home folder lists nothing");
+			assert!(listing.store().is_complete());
+			let names: Vec<String> = (0..listing.store().len())
+				.map(|i| listing.store().get(i).unwrap().name.to_string())
+				.collect();
+			// Visible proof for the PR: the listing as the explorer reads it.
+			#[allow(clippy::print_stdout)]
+			{
+				println!("~ lists {} rows: {names:?}", names.len());
+			}
+		});
+	}
 }
