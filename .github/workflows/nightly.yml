@@ -176,20 +176,28 @@ jobs:
       - name: Run the verification harness
         run: bash scripts/ci/test_verify_nightly_tag.sh
 
+      - name: Run the Core Tests gate harness
+        run: bash scripts/ci/test_core_tests_gate.sh
+
   # Publishes only over a green `Core Tests (required)` at the same sha.
   # core_tests.yml and this workflow both start on the push to main, and
   # nothing in `publish` otherwise reads the Core Tests result. It needs only
   # read access to contents, Actions and checks. `publish` has `contents: write`
   # and `actions: read` (gate.sh and provenance.sh read the run, its artifacts
-  # and the release). A cancelled Core Tests run (superseded by a newer push) halts here
-  # on purpose: the newest sha's nightly run is the one that publishes. There
-  # is one read; a rerun that flips the result after this passes is not caught.
+  # and the release). A Core Tests run cancelled because a newer push moved
+  # main (only cancellations plus the summary job's `failure`, main no longer
+  # at this sha) makes the gate succeed with `publish=false`, so `publish` is
+  # skipped and the newest sha's nightly run publishes. Every other non-green
+  # result halts red. There is one read; a rerun that flips the result after
+  # this passes is not caught.
   core-tests-gate:
     name: Core Tests gate
     needs: build
     if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 125
+    outputs:
+      publish: ${{ steps.gate.outputs.publish }}
     permissions:
       contents: read
       checks: read
@@ -202,6 +210,7 @@ jobs:
           sparse-checkout: .github/scripts/nightly
 
       - name: Wait for Core Tests (required) at this commit
+        id: gate
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GH_REPO: ${{ github.repository }}
@@ -211,7 +220,7 @@ jobs:
   publish:
     name: Publish nightly prerelease
     needs: [build, core-tests-gate]
-    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' }}
+    if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.core-tests-gate.outputs.publish == 'true' }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     permissions:

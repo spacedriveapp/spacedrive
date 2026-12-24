@@ -119,22 +119,31 @@ if grep -nE 'gh (release|api .*(-X|--method|-f |-F ))|git (push|tag)|--clobber' 
 
 echo "== core-tests-gate.sh =="
 # ct <name> <expect> <runs.json|-> <jobs spec> ... ; builds runs list and jobs per attempt
-ct_run() {  # id attempt path event branch sha
-  jq -n --argjson id "$1" --argjson a "$2" --arg p "$3" --arg e "$4" --arg b "$5" --arg s "$6" \
-    '{id:$id, run_attempt:$a, path:($p+"@refs/heads/main"), event:$e, head_branch:$b, head_sha:$s}'
+ct_run() {  # id attempt path event branch sha [run conclusion]
+  jq -n --argjson id "$1" --argjson a "$2" --arg p "$3" --arg e "$4" --arg b "$5" --arg s "$6" --arg c "${7:-}" \
+    '{id:$id, run_attempt:$a, path:($p+"@refs/heads/main"), event:$e, head_branch:$b, head_sha:$s}
+     + (if $c == "" then {} else {conclusion:$c} end)'
 }
 ct_jobs() {  # name status conclusion
   jq -n --arg n "$1" --arg s "$2" --arg c "$3" '{jobs:[{name:"Core Tests (unrelated)",status:"completed",conclusion:"failure"},{name:$n,status:$s,conclusion:(if $c=="" then null else $c end)}]}'
 }
 CT=.github/workflows/core_tests.yml
 RN="Core Tests (required)"
+# CT_OUT, when set, is what the case must leave in $GITHUB_OUTPUT: `true` or
+# `false` (exactly one `publish=` line with that value), or `none` (nothing).
 ct() {
   local name=$1 expect=$2; shift 2
   export MOCK_S=$tmp/c MOCK_LOG=$tmp/log; : > "$MOCK_LOG"
-  local out rc why=""
-  out=$(PATH="$here/bin:$PATH" GH_REPO=o/r SHA=$NEW GITHUB_STEP_SUMMARY=$tmp/summary bash "$nd/core-tests-gate.sh" 2>&1); rc=$?
+  local out rc why="" gout=$tmp/ghout
+  : > "$gout"
+  out=$(PATH="$here/bin:$PATH" GH_REPO=o/r SHA=$NEW GITHUB_STEP_SUMMARY=$tmp/summary GITHUB_OUTPUT=$gout bash "$nd/core-tests-gate.sh" 2>&1); rc=$?
   [ "$(mutating)" = 0 ] || why="$why mutating=$(mutating)"
   if [ "$expect" = pass ]; then [ $rc = 0 ] || why="$why rc=$rc"; else [ $rc != 0 ] || why="$why rc=0"; fi
+  case ${CT_OUT:-} in
+    "") ;;
+    none) [ ! -s "$gout" ] || why="$why output[$(tr '\n' ' ' < "$gout")]" ;;
+    *) [ "$(cat "$gout")" = "publish=$CT_OUT" ] || why="$why output[$(tr '\n' ' ' < "$gout")]" ;;
+  esac
   local p; for p in "$@"; do grep -qiE -- "$p" <<<"$out" || why="$why missing[$p]"; done
   [ -z "$why" ] && ok "$name" || { bad "$name:$why"; echo "$out" | sed 's/^/     | /'; }
 }
@@ -146,9 +155,16 @@ jobsf() { jq -c . <<<"$2" > "$tmp/c/api/actions__runs__$1__jobs"; }
 J() { ct_jobs "$RN" "$1" "$2"; }
 
 cts "[$(ct_run 7 1 $CT push main $NEW)]"; jobsf 7__attempts__1 "$(J completed success)"
-ct "success passes" pass "concluded success"
+CT_OUT=true ct "success passes, writes publish=true" pass "concluded success"
 jobsf 7__attempts__1 "$(J completed failure)"; ct "failure halts" halt "concluded 'failure'" "7" "attempt 1"
-jobsf 7__attempts__1 "$(J completed cancelled)"; ct "cancelled halts, labelled superseded" halt "superseded/cancelled"
+# The run object here carries no conclusion, so this is not the superseded path.
+# `Core Tests (required)` itself concluded cancelled next to a failed unrelated
+# job: the gate fails closed, and the halt must name the cancelled job and the
+# failed job separately and write no publish output.
+jobsf 7__attempts__1 "$(J completed cancelled)"; CT_OUT=none ct "cancelled required job halts, names cancelled and failed jobs" halt \
+  "concluded 'cancelled'" \
+  "cancelled: Core Tests .required." \
+  "failed: Core Tests .unrelated."
 # SD-75: five lanes cancelled → required shows failure only because its deps were
 # cancelled. Breakdown must name the cancelled lanes so triage can distinguish
 # supersession from a genuine test failure.
@@ -176,6 +192,50 @@ jobsf 7__attempts__1 "$(jq -n '{jobs:[
 ct "real failure: halts, names failed lanes" halt \
   "concluded 'failure'" \
   "failed: unit tests linux.*unit tests macos"
+# SD-133: superseded path. The run object concluded cancelled, every non-success
+# job is cancelled or skipped (the summary job may be `failure`), at least one
+# job was cancelled, the job list is complete, and main no longer points at
+# $NEW: exit 0 and `publish=false`. The mock serves `commits/main` from
+# api/commits__main (gh api --jq .sha), so no mock change is needed.
+NEWER=cafe0000000000000000000000000000000cafe0
+sup_jobs='{total_count:6,jobs:[
+  {name:"nfs mount macos",status:"completed",conclusion:"cancelled"},
+  {name:"windows unit",status:"completed",conclusion:"cancelled"},
+  {name:"acceptance",status:"completed",conclusion:"skipped"},
+  {name:"unit tests linux",status:"completed",conclusion:"success"},
+  {name:"zfs acceptance",status:"completed",conclusion:"cancelled"},
+  {name:"Core Tests (required)",status:"completed",conclusion:"failure"}
+]}'
+sup() {  # sup <run conclusion> <jobs jq filter applied to sup_jobs> <commits/main body|-> ; leaves state ready
+  cts "[$(ct_run 7 1 $CT push main $NEW "$1")]"
+  jobsf 7__attempts__1 "$(jq -n "$sup_jobs | $2")"
+  case $3 in
+    -) ;;
+    FAIL) echo __FAIL__ > "$tmp/c/api/commits__main" ;;
+    *) jq -n --arg s "$3" '{sha:$s}' > "$tmp/c/api/commits__main" ;;
+  esac
+}
+sup cancelled . "$NEWER"
+CT_OUT=false ct "superseded: cancelled run, only cancellations plus summary failure, main moved: exit 0, publish=false" pass \
+  "$NEW is superseded, publish skipped" "cancelled jobs: nfs mount macos, windows unit, zfs acceptance" "main moved to $NEWER"
+sup cancelled . "$NEW"
+CT_OUT=none ct "cancelled run but main still at the sha halts, not superseded" halt "still at $NEW" "not superseded"
+sup success . "$NEWER"
+CT_OUT=none ct "run not cancelled (even with main moved) halts, not superseded" halt "concluded 'failure'"
+sup cancelled . -
+CT_OUT=none ct "cancelled run, commits/main unreadable halts" halt "reading the head of main failed"
+sup cancelled . FAIL
+CT_OUT=none ct "cancelled run, commits/main API error halts" halt "reading the head of main failed"
+sup cancelled . "not-a-sha"
+CT_OUT=none ct "cancelled run, commits/main not a sha halts" halt "head of main is unreadable"
+sup cancelled '.jobs[0].conclusion = "failure"' "$NEWER"
+CT_OUT=none ct "real job failure alongside cancellations halts even if main moved" halt "failed: nfs mount macos"
+sup cancelled '.jobs[0].conclusion = "timed_out"' "$NEWER"
+CT_OUT=none ct "timed_out job alongside cancellations halts even if main moved" halt "other: nfs mount macos"
+sup cancelled '.jobs |= map(select(.conclusion != "cancelled")) | .total_count = 3' "$NEWER"
+CT_OUT=none ct "no cancelled job halts even if the run is cancelled and main moved" halt "concluded 'failure'"
+sup cancelled '.total_count = 7' "$NEWER"
+CT_OUT=none ct "incomplete job list halts even if the run is cancelled and main moved" halt "concluded 'failure'"
 jobsf 7__attempts__1 "$(J completed skipped)"; ct "skipped halts" halt "skipped"
 for c in timed_out action_required neutral stale; do jobsf 7__attempts__1 "$(J completed $c)"; ct "$c halts" halt "$c"; done
 cts "[$(ct_run 7 1 $CT push main $NEW)]"
@@ -222,7 +282,16 @@ chk() {  # chk <name> <command...>
 t_needs_build() { [ "$(grep -E '^    needs:' <<<"$g")" = "    needs: build" ]; }
 t_perms() { [ "$(perms "$g")" = "actions:read,checks:read,contents:read,permissions:," ]; }
 t_runs() { grep -q 'runs-on: ubuntu-24.04' <<<"$g" && grep -q 'timeout-minutes: 125' <<<"$g"; }
-t_if() { [ -n "$(grep -E '^    if:' <<<"$pb")" ] && [ "$(grep -E '^    if:' <<<"$g")" = "$(grep -E '^    if:' <<<"$pb")" ]; }
+# publish's `if:` is exactly the two main-only conditions, byte for byte, plus
+# the SD-133 `&& needs.core-tests-gate.outputs.publish == 'true'` appended last.
+# core-tests-gate keeps the two conditions only (no publish output term), so
+# dropping or changing either condition in either job fails this check.
+t_if() {
+  local base="\${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main'"
+  local want_g="    if: $base }}"
+  local want_p="    if: $base && needs.core-tests-gate.outputs.publish == 'true' }}"
+  [ "$(grep -E '^    if:' <<<"$g")" = "$want_g" ] && [ "$(grep -E '^    if:' <<<"$pb")" = "$want_p" ]
+}
 t_pneeds() { grep -qF 'needs: [build, core-tests-gate]' <<<"$pb"; }
 t_pperms() { [ "$(perms "$pb")" = "actions:read,contents:write,permissions:," ]; }
 t_bnogate() { ! grep -q 'core-tests-gate' <<<"$b"; }
@@ -244,7 +313,7 @@ t_noclaim() { ! grep -iE 'is atomic|are atomic|predicts' "$nd"/gate.sh "$nd"/cor
 chk "core-tests-gate needs build only" t_needs_build
 chk "core-tests-gate permissions are exactly contents+checks+actions read" t_perms
 chk "core-tests-gate runs on ubuntu-24.04, 125 min" t_runs
-chk "core-tests-gate has publish's main-only if" t_if
+chk "core-tests-gate has the main-only if; publish has it plus the gate's publish=true output" t_if
 chk "publish needs build and core-tests-gate" t_pneeds
 chk "publish permissions are exactly contents write + actions read" t_pperms
 chk "builders do not need the gate" t_bnogate
