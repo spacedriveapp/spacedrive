@@ -4,7 +4,7 @@
 //! progress tracking and transfer speed calculation. Supports resume on interruption.
 
 use super::{
-	action::FileConflictResolution, database::CopyDatabaseQuery, input::CopyMethod,
+	action::FileConflictResolution, database::CopyDatabaseQuery, input::CopyMethod, paths,
 	routing::CopyStrategyRouter,
 };
 use crate::{
@@ -403,33 +403,12 @@ impl JobHandler for FileCopyJob {
 			}
 
 			// Determine the final destination path for this source
-			let final_destination = if let Some(dest_path) = self.destination.as_local_path() {
-				// Check if destination exists and is a file (common mistake when dragging onto files)
-				if dest_path.exists() && dest_path.is_file() {
-					// User dropped onto a file - use its parent directory
-					if let Some(parent) = dest_path.parent() {
-						SdPath::local(parent.join(resolved_source.file_name().unwrap_or_default()))
-					} else {
-						// No parent directory (root?), fallback to destination
-						self.destination.clone()
-					}
-				} else if dest_path.is_dir() || self.sources.paths.len() > 1 {
-					// Destination is a directory, OR we have multiple sources
-					// In both cases, join with source filename
-					self.destination
-						.join(resolved_source.file_name().unwrap_or_default())
-				} else {
-					// Single source, destination doesn't exist or is not a file/dir
-					// Use destination as-is (allows renaming: copy file.txt -> newname.txt)
-					self.destination.clone()
-				}
-			} else {
-				// Non-local destination (remote device, Cloud, Content, Sidecar)
-				// For remote destinations, we can't check if path is a directory,
-				// so always join filename to be safe
-				self.destination
-					.join(resolved_source.file_name().unwrap_or_default())
-			};
+			let final_destination = landing(
+				&self.destination,
+				resolved_source.file_name().unwrap_or_default(),
+				self.sources.paths.len(),
+			)
+			.await;
 
 			ctx.log(format!(
 				"Final destination calculated: {} -> {}",
@@ -1357,17 +1336,12 @@ impl FileCopyJob {
 			};
 
 			// Calculate destination path
-			let dest_path = if let Some(dest_local) = self.destination.as_local_path() {
-				if dest_local.is_dir() || self.sources.paths.len() > 1 {
-					self.destination
-						.join(resolved_source.file_name().unwrap_or_default())
-				} else {
-					self.destination.clone()
-				}
-			} else {
-				self.destination
-					.join(resolved_source.file_name().unwrap_or_default())
-			};
+			let dest_path = landing(
+				&self.destination,
+				resolved_source.file_name().unwrap_or_default(),
+				self.sources.paths.len(),
+			)
+			.await;
 
 			let entry = CopyFileEntry {
 				source_path: resolved_source.clone(),
@@ -1618,6 +1592,44 @@ impl From<FileCopyOutput> for JobOutput {
 				total_bytes: output.total_bytes,
 			}
 		}
+	}
+}
+
+/// Where one source lands. A local destination is normalized before the
+/// filesystem sees it, so on Windows `\\?\C:\dst/` names the folder `dst`
+/// rather than an entry called `dst/`. The separator as written still says
+/// the client means a folder, so the source takes its own name inside it even
+/// when the folder does not exist yet; the pull strategy relied on that
+/// separator before the path was normalized. Any other destination keeps its
+/// spelling and always takes the source's name, because only its own device
+/// knows what is there.
+pub(super) async fn landing(
+	destination: &SdPath,
+	name: impl AsRef<Path>,
+	sources: usize,
+) -> SdPath {
+	let name = name.as_ref();
+	let Some(written) = destination.as_local_path() else {
+		return destination.join(name);
+	};
+	let into_folder = paths::names_a_folder(written);
+	let local = paths::local_destination(destination);
+	let Some(path) = local.as_local_path() else {
+		return local.join(name);
+	};
+	let meta = tokio::fs::metadata(path).await.ok();
+	if meta.as_ref().is_some_and(|meta| meta.is_file()) {
+		// Dropped onto a file: the source lands beside it.
+		return match path.parent() {
+			Some(parent) => SdPath::local(parent.join(name)),
+			None => local,
+		};
+	}
+	if into_folder || sources > 1 || meta.is_some_and(|meta| meta.is_dir()) {
+		local.join(name)
+	} else {
+		// One source and no folder there: the destination is its new name.
+		local
 	}
 }
 
@@ -2018,6 +2030,80 @@ mod tests {
 		assert!(job.skipped_indices.is_empty());
 		assert_eq!(job.job_metadata.total_bytes, 42);
 		assert_eq!(job.job_metadata.total_file_count, 2);
+	}
+
+	fn spelled(path: &SdPath) -> String {
+		path.as_local_path()
+			.or_else(|| path.path().map(PathBuf::as_path))
+			.map(|path| path.to_string_lossy().into_owned())
+			.unwrap_or_default()
+	}
+
+	/// A destination written with a trailing separator is a folder, so one
+	/// source lands inside it under its own name even before the folder
+	/// exists. Without the separator it is the source's new name.
+	#[tokio::test]
+	async fn a_trailing_separator_means_a_folder_for_a_local_destination() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let root = dir.path().canonicalize().expect("root");
+		let new = root.join("new");
+		let written = SdPath::local(format!("{}/", new.display()));
+		let landed = landing(&written, "a.txt", 1).await;
+		assert_eq!(landed.as_local_path(), Some(new.join("a.txt").as_path()));
+
+		let renamed = landing(&SdPath::local(&new), "a.txt", 1).await;
+		assert_eq!(renamed.as_local_path(), Some(new.as_path()));
+
+		// An existing file: the source lands beside it.
+		let file = root.join("file.txt");
+		std::fs::write(&file, b"x").expect("file");
+		let beside = landing(&SdPath::local(&file), "a.txt", 1).await;
+		assert_eq!(beside.as_local_path(), Some(root.join("a.txt").as_path()));
+	}
+
+	/// A destination on another device keeps its spelling, trailing `/`
+	/// included, and always takes the source's name, as before.
+	#[tokio::test]
+	async fn a_remote_destination_with_a_trailing_slash_is_a_folder() {
+		let remote = SdPath::physical("another-device".into(), "/remote/dst/");
+		let landed = landing(&remote, "a.txt", 1).await;
+		assert_eq!(landed.device_slug(), Some("another-device"));
+		assert_eq!(spelled(&landed), "/remote/dst/a.txt");
+		let landed = landing(&remote, "a.txt", 3).await;
+		assert_eq!(spelled(&landed), "/remote/dst/a.txt");
+	}
+
+	/// On Windows `canonicalize` returns the verbatim form, where `/` is not
+	/// a separator. Both suffixes must land in the folder `dst`, not in an
+	/// entry called `dst/`.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn a_verbatim_destination_with_a_suffix_lands_in_the_folder() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let root = dir.path().canonicalize().expect("root");
+		assert!(
+			root.to_string_lossy().starts_with(r"\\?\"),
+			"{}",
+			root.display()
+		);
+		let dst = root.join("dst");
+		std::fs::create_dir_all(&dst).expect("dst");
+		let expected = format!(r"{}\a.txt", dst.display());
+		for suffix in ["/", r"\"] {
+			let written = SdPath::local(format!("{}{suffix}", dst.display()));
+			for sources in [1, 2] {
+				let landed = landing(&written, "a.txt", sources).await;
+				assert_eq!(spelled(&landed), expected, "suffix {suffix:?}");
+			}
+			// Before the folder exists the suffix still names it.
+			let missing = SdPath::local(format!(r"{}\new{suffix}", root.display()));
+			let landed = landing(&missing, "a.txt", 1).await;
+			assert_eq!(
+				spelled(&landed),
+				format!(r"{}\new\a.txt", root.display()),
+				"suffix {suffix:?}"
+			);
+		}
 	}
 
 	#[test]

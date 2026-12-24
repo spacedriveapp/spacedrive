@@ -42,6 +42,37 @@ pub(super) fn normalize_sources(input: &mut FileCopyInput) {
 	}
 }
 
+/// Whether the path as written ends in a separator, which says the client
+/// means a folder even when none exists there yet. Read this before
+/// normalizing, which drops the separator. On Windows `\` counts as well as
+/// `/`, including after a verbatim prefix.
+pub(super) fn names_a_folder(path: &Path) -> bool {
+	ends_in_separator(path.as_os_str().as_encoded_bytes(), cfg!(windows))
+}
+
+fn ends_in_separator(bytes: &[u8], windows: bool) -> bool {
+	match bytes.last() {
+		Some(b'/') => true,
+		Some(b'\\') => windows,
+		_ => false,
+	}
+}
+
+/// The destination as this device's filesystem should see it: a local path
+/// normalized, anything else as written, since another device or a cloud
+/// service follows its own rules.
+pub(super) fn local_destination(destination: &SdPath) -> SdPath {
+	match destination {
+		SdPath::Physical { device_slug, path } if destination.as_local_path().is_some() => {
+			SdPath::Physical {
+				device_slug: device_slug.clone(),
+				path: normalize(path),
+			}
+		}
+		other => other.clone(),
+	}
+}
+
 /// A Windows path with every `/` read as `\`, runs of separators collapsed
 /// and trailing separators dropped, keeping a root such as `C:\` or the
 /// `\\?\` and `\\` prefixes intact. Pure string work, so it is tested on
@@ -179,6 +210,44 @@ mod tests {
 		assert_eq!(
 			windows_spelling(r"\\?\UNC\server\share\dir/"),
 			r"\\?\UNC\server\share\dir"
+		);
+	}
+
+	#[test]
+	fn a_verbatim_destination_with_either_suffix_normalizes_to_the_folder() {
+		for written in [
+			r"\\?\C:\Users\runner\Temp\.tmp\dst/",
+			r"\\?\C:\Users\runner\Temp\.tmp\dst\",
+		] {
+			assert_eq!(
+				windows_spelling(written),
+				r"\\?\C:\Users\runner\Temp\.tmp\dst",
+				"{written}"
+			);
+		}
+	}
+
+	#[test]
+	fn a_trailing_separator_names_a_folder() {
+		assert!(ends_in_separator(br"\\?\C:\a\dst/", true));
+		assert!(ends_in_separator(br"\\?\C:\a\dst\", true));
+		assert!(!ends_in_separator(br"\\?\C:\a\dst", true));
+		assert!(ends_in_separator(b"/a/dst/", false));
+		// Off Windows `\` is an ordinary character in a name.
+		assert!(!ends_in_separator(br"/a/dst\", false));
+		assert!(!ends_in_separator(b"", false));
+		assert!(names_a_folder(&root().join("a").join("")));
+		assert!(!names_a_folder(&root().join("a")));
+	}
+
+	#[test]
+	fn a_remote_destination_keeps_its_spelling() {
+		let remote = SdPath::physical("another-device".into(), "/remote/dst/");
+		assert_eq!(local_destination(&remote), remote);
+		let local = SdPath::local(root().join("a").join("dst").join(""));
+		assert_eq!(
+			local_destination(&local).as_local_path(),
+			Some(root().join("a").join("dst").as_path())
 		);
 	}
 

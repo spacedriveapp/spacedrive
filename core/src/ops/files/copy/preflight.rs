@@ -15,6 +15,7 @@ use super::{
 	action::{FileConflictResolution, FileCopyAction},
 	database::CopyDatabaseQuery,
 	input::FileCopyInput,
+	job::landing,
 	paths,
 	routing::CopyStrategyRouter,
 };
@@ -204,26 +205,22 @@ fn resolve(path: &Path) -> PathBuf {
 }
 
 /// Where each source is written: at its own name in the destination, or at the
-/// destination itself for one source given a new name.
-async fn targets(input: &FileCopyInput, destination: &Path) -> Vec<(SdPath, PathBuf)> {
-	let destination_is_dir = tokio::fs::metadata(destination)
-		.await
-		.is_ok_and(|meta| meta.is_dir());
-	let as_new_name = input.sources.paths.len() == 1 && !destination_is_dir;
-	input
-		.sources
-		.paths
-		.iter()
-		.filter_map(|source| {
-			let path = source.as_local_path()?;
-			let target = if as_new_name {
-				destination.to_path_buf()
-			} else {
-				destination.join(path.file_name()?)
-			};
-			Some((source.clone(), target))
-		})
-		.collect()
+/// destination itself for one source given a new name. This is the job's own
+/// rule, so the preview and the copy land each source at the same path.
+async fn targets(input: &FileCopyInput) -> Vec<(SdPath, PathBuf)> {
+	let count = input.sources.paths.len();
+	let mut out = Vec::with_capacity(count);
+	for source in &input.sources.paths {
+		let Some(path) = source.as_local_path() else {
+			continue;
+		};
+		let name = path.file_name().unwrap_or_default();
+		let target = landing(&input.destination, name, count).await;
+		if let Some(target) = target.as_local_path() {
+			out.push((source.clone(), target.to_path_buf()));
+		}
+	}
+	out
 }
 
 async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validation, ActionError> {
@@ -261,6 +258,7 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 	let Some(destination) = input.destination.as_local_path() else {
 		return Ok(Validation { findings, facts });
 	};
+	let destination = &paths::normalize(destination);
 	let destination_exists = tokio::fs::metadata(destination).await.is_ok();
 	if !destination_exists {
 		let parent_exists = destination.parent().is_some_and(|parent| parent.exists());
@@ -310,7 +308,7 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 	}
 
 	let keeps_both = input.on_conflict == Some(FileConflictResolution::AutoModifyName);
-	for (source, target) in targets(input, destination).await {
+	for (source, target) in targets(input).await {
 		let is_dir = local
 			.iter()
 			.any(|(known, _, is_dir)| *known == source && *is_dir);
@@ -398,11 +396,11 @@ async fn preview(input: &FileCopyInput, ctx: &PreviewContext) -> Result<FsPlan, 
 	let mut input = input.clone();
 	paths::normalize_sources(&mut input);
 	let input = &input;
-	let destination = input
-		.destination
-		.as_local_path()
-		.ok_or_else(|| ActionError::InvalidInput("the destination is not on this device".into()))?
-		.to_path_buf();
+	if input.destination.as_local_path().is_none() {
+		return Err(ActionError::InvalidInput(
+			"the destination is not on this device".into(),
+		));
+	}
 	let policy = match input.on_conflict {
 		Some(FileConflictResolution::Overwrite) => MergeConflictPolicy::Overwrite,
 		Some(FileConflictResolution::AutoModifyName) => MergeConflictPolicy::KeepBoth,
@@ -411,7 +409,7 @@ async fn preview(input: &FileCopyInput, ctx: &PreviewContext) -> Result<FsPlan, 
 	};
 	let mut planner = Planner::new(ctx, policy, false);
 
-	for (source, target) in targets(input, &destination).await {
+	for (source, target) in targets(input).await {
 		let Some(path) = source.as_local_path() else {
 			return Err(ActionError::InvalidInput(format!(
 				"{source} is not on this device; its plan cannot be read from this index"
@@ -910,6 +908,62 @@ mod tests {
 				kind: crate::ops::files::plan::ConflictKind::FileVsDirectory
 			})
 		);
+	}
+
+	/// A destination written with a trailing separator plans the same
+	/// landing as the bare folder. On Windows it is also written in the
+	/// verbatim `\\?\` form that `canonicalize` returns, where `/` is not a
+	/// separator, so the `\\?\C:\...\dst/` and `\\?\C:\...\dst\` cases run
+	/// end to end through validation and preview there.
+	#[tokio::test]
+	async fn a_destination_with_a_separator_suffix_plans_inside_the_folder() {
+		let fixture = Fixture::new().await;
+		let file = FileKind::File;
+		let source = [("a.txt", file, 4, T, Some("a"), None, None)];
+		fixture.materialize(&fixture.source, &source);
+		fixture.index(&fixture.source, &source).await;
+		fixture.index(&fixture.destination, &[]).await;
+
+		let from = fixture.source.join("a.txt");
+		let mut written = vec![format!("{}/", fixture.destination.display())];
+		if cfg!(windows) {
+			let verbatim = fixture.destination.canonicalize().expect("canonical");
+			assert!(
+				verbatim.to_string_lossy().starts_with(r"\\?\"),
+				"{}",
+				verbatim.display()
+			);
+			written.push(format!(r"{}\", fixture.destination.display()));
+			written.push(format!("{}/", verbatim.display()));
+			written.push(format!(r"{}\", verbatim.display()));
+		}
+		for written in written {
+			let copy = input(&[&from], std::path::Path::new(&written));
+			let validation = validate(&copy, &fixture.preview())
+				.await
+				.expect("validated");
+			assert!(
+				!validation.refuses(),
+				"{written}: {:?}",
+				validation.findings
+			);
+			let plan = preview(&copy, &fixture.preview()).await.expect("planned");
+			// The landing is `dst\a.txt` in whichever spelling was written,
+			// never an entry called `dst/`.
+			let landed = paths::normalize(std::path::Path::new(&written)).join("a.txt");
+			assert!(
+				paths::is_within(&landed, &fixture.destination.join("a.txt")),
+				"{written}: {}",
+				landed.display()
+			);
+			assert_eq!(
+				change_at(&plan, &landed),
+				Some(&ChangeKind::Create { size: 4 }),
+				"{written}: {:?}",
+				plan.changes
+			);
+			assert_eq!(plan.summary.creates.files, 1, "{written}");
+		}
 	}
 
 	/// A single file moved to a new name is one move in the plan, and a
