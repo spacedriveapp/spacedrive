@@ -74,6 +74,10 @@ pub struct Shared {
 	state: Mutex<State>,
 	wake: Notify,
 	clock: Clock,
+	/// Woken passes the worker has started and finished, so tests wait on
+	/// the worker instead of sleeping.
+	#[cfg(test)]
+	passes: tokio::sync::watch::Sender<(u64, u64)>,
 }
 
 struct State {
@@ -181,7 +185,23 @@ impl Shared {
 			}),
 			wake: Notify::new(),
 			clock,
+			#[cfg(test)]
+			passes: tokio::sync::watch::channel((0, 0)).0,
 		})
+	}
+
+	/// A woken pass begins; it reads every draw made before this.
+	#[cfg(test)]
+	fn pass_started(&self) {
+		self.passes.send_modify(|(started, _)| *started += 1);
+	}
+
+	/// The pass is done: its request answered, its tiles read, its landing
+	/// sent.
+	#[cfg(test)]
+	fn pass_finished(&self) {
+		self.passes
+			.send_modify(|(started, finished)| *finished = *started);
 	}
 
 	fn lock(&self) -> MutexGuard<'_, State> {
@@ -337,6 +357,8 @@ pub async fn run(shared: Arc<Shared>, client: Arc<dyn ThumbsClient>, tx: Unbound
 		}
 
 		if woken {
+			#[cfg(test)]
+			shared.pass_started();
 			tokio::time::sleep(COALESCE).await;
 			let flush = shared.lock().batch.flush();
 			for key in &flush.cancelled {
@@ -374,6 +396,8 @@ pub async fn run(shared: Arc<Shared>, client: Arc<dyn ThumbsClient>, tx: Unbound
 				};
 				if failed {
 					tokio::time::sleep(RETRY).await;
+					#[cfg(test)]
+					shared.pass_finished();
 					continue;
 				}
 			}
@@ -432,6 +456,8 @@ pub async fn run(shared: Arc<Shared>, client: Arc<dyn ThumbsClient>, tx: Unbound
 		if (landing.redraw || !landing.dropped.is_empty()) && tx.send(landing).is_err() {
 			return;
 		}
+		#[cfg(test)]
+		shared.pass_finished();
 	}
 }
 
@@ -549,8 +575,8 @@ mod tests {
 
 	/// A provider on a clock only the test moves, so frames are told apart
 	/// the same way however fast the machine runs. A frame's draws share one
-	/// instant; the next frame starts a frame's length later. The tests still
-	/// sleep, but only to let the worker run, never to mark a frame.
+	/// instant; the next frame starts a frame's length later. The tests never
+	/// sleep: they wait for the worker's passes with [`pass`].
 	struct Rig {
 		shared: Arc<Shared>,
 		micros: Arc<AtomicU64>,
@@ -588,6 +614,24 @@ mod tests {
 		}
 	}
 
+	/// How long a test waits on the worker before it fails. Only a guard
+	/// against a hang; no test relies on it to pass.
+	const STUCK: Duration = Duration::from_secs(10);
+
+	/// Wake the worker and wait until a pass that began after every draw so
+	/// far has finished: its request answered, its tiles read and its
+	/// landing sent.
+	async fn pass(shared: &Shared) {
+		let mut passes = shared.passes.subscribe();
+		let after = passes.borrow().0;
+		shared.wake.notify_one();
+		let finished = passes.wait_for(|(_, finished)| *finished > after);
+		tokio::time::timeout(STUCK, finished)
+			.await
+			.expect("the worker never finished a pass")
+			.expect("the provider is gone");
+	}
+
 	/// Draw `rows` a frame at a time until every tile is cached.
 	async fn draw_until_loaded(rig: &Rig, rows: &[Row]) {
 		for _ in 0..400 {
@@ -599,7 +643,7 @@ mod tests {
 			if loaded == rows.len() {
 				return;
 			}
-			tokio::time::sleep(Duration::from_millis(5)).await;
+			pass(&rig.shared).await;
 		}
 		panic!("tiles never loaded");
 	}
@@ -641,7 +685,7 @@ mod tests {
 		] {
 			assert!(shared.thumb(&row, true).is_none());
 		}
-		tokio::time::sleep(Duration::from_millis(50)).await;
+		pass(&shared).await;
 		assert!(fake.requests.lock().unwrap().is_empty());
 	}
 
@@ -679,7 +723,7 @@ mod tests {
 				peak = peak.max(shared.held().0);
 				frames += 1;
 				assert!(frames < 400, "never settled: {:?}", shared.held());
-				tokio::time::sleep(Duration::from_millis(2)).await;
+				pass(&shared).await;
 			}
 			let (bytes, held) = shared.held();
 			assert!(bytes <= budget, "{bytes} > {budget}");
@@ -709,21 +753,7 @@ mod tests {
 		let rows: Vec<Row> = (0..40).map(|i| row(i, ContentKind::Image)).collect();
 
 		// Draw a frame only when a landing asks for one, as the app does.
-		rig.draw(&rows);
-		let mut frames = 1;
-		let mut dropped = 0;
-		loop {
-			let next = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
-			let Ok(Some(landing)) = next else {
-				break;
-			};
-			dropped += landing.dropped.len();
-			if landing.redraw {
-				rig.draw(&rows);
-				frames += 1;
-				assert!(frames < 50, "redraws never settle");
-			}
-		}
+		let (frames, mut dropped, _) = settle(&rig, &mut rx, &rows).await;
 
 		// Then many more frames, as scrolling in place or hovering draws.
 		let settled = fake.requests.lock().unwrap().iter().sum::<usize>();
@@ -737,7 +767,7 @@ mod tests {
 					"row {index} shows its own tile"
 				);
 			}
-			tokio::time::sleep(Duration::from_millis(2)).await;
+			pass(&shared).await;
 		}
 		while let Ok(landing) = rx.try_recv() {
 			dropped += landing.dropped.len();
@@ -788,7 +818,7 @@ mod tests {
 				"never came back under budget: {:?}",
 				shared.held()
 			);
-			tokio::time::sleep(Duration::from_millis(5)).await;
+			pass(&shared).await;
 		}
 		// A few more frames: nothing else goes.
 		for _ in 0..20 {
@@ -796,7 +826,7 @@ mod tests {
 				let image = image.expect("rows on screen keep their tiles");
 				assert_eq!(shows(&image), index_of(&row.sd_path).unwrap());
 			}
-			tokio::time::sleep(Duration::from_millis(5)).await;
+			pass(&shared).await;
 		}
 
 		let mut dropped = 0;
@@ -815,9 +845,9 @@ mod tests {
 	}
 
 	/// Drives `rows` the way the app does: a frame now, then another each
-	/// time a landing asks for one, until the worker goes quiet. Returns the
-	/// frames drawn, the images dropped and the most bytes held after a
-	/// frame.
+	/// time the worker's landings ask for one, until a pass after the last
+	/// frame asks for none. Returns the frames drawn, the images dropped and
+	/// the most bytes held after a frame.
 	async fn settle(
 		rig: &Rig,
 		rx: &mut tokio::sync::mpsc::UnboundedReceiver<Landing>,
@@ -828,17 +858,19 @@ mod tests {
 		let mut dropped = 0;
 		let mut peak = rig.shared.held().0;
 		loop {
-			let next = tokio::time::timeout(Duration::from_millis(500), rx.recv()).await;
-			let Ok(Some(landing)) = next else {
-				break;
-			};
-			dropped += landing.dropped.len();
-			if landing.redraw {
-				rig.draw(rows);
-				peak = peak.max(rig.shared.held().0);
-				frames += 1;
-				assert!(frames < 50, "redraws never settle");
+			pass(&rig.shared).await;
+			let mut redraw = false;
+			while let Ok(landing) = rx.try_recv() {
+				dropped += landing.dropped.len();
+				redraw |= landing.redraw;
 			}
+			if !redraw {
+				break;
+			}
+			rig.draw(rows);
+			peak = peak.max(rig.shared.held().0);
+			frames += 1;
+			assert!(frames < 50, "redraws never settle");
 		}
 		(frames, dropped, peak)
 	}
@@ -870,7 +902,7 @@ mod tests {
 				let image = image.expect("every row on screen keeps its tile");
 				assert_eq!(shows(&image), index_of(&row.sd_path).unwrap());
 			}
-			tokio::time::sleep(Duration::from_millis(1)).await;
+			pass(&rig.shared).await;
 		}
 		while let Ok(landing) = rx.try_recv() {
 			dropped += landing.dropped.len();
@@ -910,8 +942,8 @@ mod tests {
 		for screen in rows.chunks(40) {
 			rig.draw(screen);
 			peak = peak.max(rig.shared.held().0);
-			// A frame's worth of time for the worker to land the screen.
-			tokio::time::sleep(Duration::from_millis(16)).await;
+			// The worker lands the screen before the next frame.
+			pass(&rig.shared).await;
 			peak = peak.max(rig.shared.held().0);
 			assert!(
 				peak <= ceiling,
@@ -937,7 +969,7 @@ mod tests {
 				"never came back under budget: {:?}",
 				rig.shared.held()
 			);
-			tokio::time::sleep(Duration::from_millis(5)).await;
+			pass(&rig.shared).await;
 		}
 		assert!(peak <= ceiling);
 		let asked: usize = fake.requests.lock().unwrap().iter().sum();
@@ -973,7 +1005,7 @@ mod tests {
 				}
 			}
 			assert_eq!(shown, 40, "the rows under the ceiling keep their tiles");
-			tokio::time::sleep(Duration::from_millis(1)).await;
+			pass(&rig.shared).await;
 		}
 		while let Ok(landing) = rx.try_recv() {
 			dropped += landing.dropped.len();
