@@ -526,8 +526,13 @@ impl JobHandler for FileCopyJob {
 				None => None,
 			};
 			let source_is_dir = match &source_path {
-				// Follows a link, as the cycle guard does: a link to a
-				// folder is a folder source.
+				// A copy follows a link, as the cycle guard does: a link to
+				// a folder is a folder source. A move takes the link itself,
+				// so a link is never a folder and never merges its target's
+				// files into the destination.
+				Some(source_path) if is_move => tokio::fs::symlink_metadata(source_path)
+					.await
+					.is_ok_and(|meta| meta.is_dir()),
 				Some(source_path) => tokio::fs::metadata(source_path)
 					.await
 					.is_ok_and(|meta| meta.is_dir()),
@@ -1697,6 +1702,61 @@ mod tests {
 		assert_eq!(
 			std::fs::read(there.join("from-link.txt")).expect("merged in"),
 			b"link"
+		);
+		assert_eq!(
+			std::fs::read(there.join("kept.txt")).expect("kept"),
+			b"kept"
+		);
+	}
+
+	/// A move takes the link itself, never the folder it points at. Onto a
+	/// folder already there it is refused, as it was before links followed
+	/// through, and the link's target keeps every file.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_moved_link_to_a_folder_does_not_merge_its_target() {
+		use crate::ops::files::fixture::Fixture;
+
+		let fixture = Fixture::new().await;
+		let real = fixture.other.join("real");
+		std::fs::create_dir_all(&real).expect("real");
+		std::fs::write(real.join("from-link.txt"), b"link").expect("file");
+		let link = fixture.source.join("shared");
+		std::os::unix::fs::symlink(&real, &link).expect("symlink");
+
+		let there = fixture.destination.join("shared");
+		std::fs::create_dir_all(&there).expect("existing folder");
+		std::fs::write(there.join("kept.txt"), b"kept").expect("kept");
+
+		let job = FileCopyJob::new_move(
+			SdPathBatch::new(vec![SdPath::local(&link)]),
+			SdPath::local(&fixture.destination),
+			MoveMode::Move,
+		);
+		let handle = fixture
+			.library
+			.jobs()
+			.dispatch(job)
+			.await
+			.expect("dispatched");
+		let _ = tokio::time::timeout(std::time::Duration::from_secs(60), handle.wait())
+			.await
+			.expect("in time");
+
+		assert_eq!(
+			std::fs::read(real.join("from-link.txt")).expect("target file stays"),
+			b"link",
+			"the link's target was emptied"
+		);
+		assert!(
+			std::fs::symlink_metadata(&link)
+				.expect("link stays")
+				.is_symlink(),
+			"the link was not left in place"
+		);
+		assert!(
+			!there.join("from-link.txt").exists(),
+			"the target's contents were merged"
 		);
 		assert_eq!(
 			std::fs::read(there.join("kept.txt")).expect("kept"),

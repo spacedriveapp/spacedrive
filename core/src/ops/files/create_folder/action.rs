@@ -83,6 +83,8 @@ impl LibraryAction for CreateFolderAction {
 		// The items are moved by a job built here, which `files.copy`'s
 		// builder never sees, so the cycle check runs here. It runs before
 		// the folder exists: a refused request must leave nothing behind.
+		// Time-of-check vs time-of-use, as in `files.copy`: the tree can
+		// change before the job runs.
 		if !self.items.is_empty() {
 			refuse_cycle(&self.items, &folder_path).await?;
 		}
