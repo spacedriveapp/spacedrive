@@ -12,8 +12,9 @@
 //!   policy without a choice is Skip, so a file that appears after the check
 //!   is skipped, never replaced.
 //! - Replace never applies to an item whose name in the folder is a pasted
-//!   item itself (pasting into the folder it is in): [`plan_paste`] gives
-//!   those Keep both, apart from the dialog.
+//!   item itself (pasting into the folder it is in) or a folder holding one
+//!   (`/d/Docs/Docs` into `/d`): [`plan_paste`] gives those Keep both, apart
+//!   from the dialog.
 //! - A folder is never copied or moved into itself or a folder inside it;
 //!   [`plan_paste`] refuses before anything is sent.
 //!
@@ -187,10 +188,11 @@ pub struct PasteBatches {
 	/// The names in `chosen` already in the folder. The dialog asks about
 	/// these alone; none means no dialog.
 	pub clashes: Vec<String>,
-	/// Items whose name in the folder is one of the pasted items itself: a
-	/// copy into the folder it is in, or anything sharing a name with one.
-	/// Replace there would trash a source, so these are always Keep both,
-	/// whatever the dialog answered (as Finder duplicates).
+	/// Items whose name in the folder is one of the pasted items itself (a
+	/// copy into the folder it is in, or anything sharing a name with one)
+	/// or a folder holding one (`/d/Docs/Docs` into `/d`). Replace there
+	/// would trash a source, so these are always Keep both, whatever the
+	/// dialog answered (as Finder duplicates), and the dialog never asks.
 	pub keep_both: Vec<SdPath>,
 }
 
@@ -226,6 +228,9 @@ impl PasteBatches {
 /// - An item already in `destination` collides with itself: a copy keeps
 ///   both, a move leaves it where it is. Neither is ever offered Replace,
 ///   nor is any other item whose name is one of theirs.
+/// - An item whose name in `destination` is a folder holding a pasted item
+///   is never offered Replace either: copied or moved, it keeps both, under
+///   a new name.
 pub fn plan_paste<'a>(
 	paths: &[SdPath],
 	names: &[String],
@@ -259,6 +264,18 @@ pub fn plan_paste<'a>(
 		.filter(|(_, here)| **here)
 		.map(|(name, _)| name.to_lowercase())
 		.collect();
+	// Whether `destination/<name>` is a pasted item or a folder holding one,
+	// as `is_within` compares: Replace would trash it, and the source with
+	// it, before the copy.
+	let holds_a_source = |name: &str| {
+		physical_path(destination).is_some_and(|dest| {
+			let target = dest.join(name);
+			paths
+				.iter()
+				.filter_map(physical_path)
+				.any(|source| is_within(source, &target))
+		})
+	};
 	let (mut chosen, mut chosen_names, mut keep_both) = (Vec::new(), Vec::new(), Vec::new());
 	for ((path, name), here) in paths.iter().zip(names).zip(&here) {
 		if *here {
@@ -266,7 +283,7 @@ pub fn plan_paste<'a>(
 			if !move_files {
 				keep_both.push(path.clone());
 			}
-		} else if here_names.contains(&name.to_lowercase()) {
+		} else if here_names.contains(&name.to_lowercase()) || holds_a_source(name) {
 			keep_both.push(path.clone());
 		} else {
 			chosen.push(path.clone());
@@ -941,6 +958,161 @@ pub(crate) mod tests {
 		assert!(matches!(cut, PastePlan::Send(_)), "{cut:?}");
 		assert_eq!(sent.len(), 2);
 		assert!(sent.iter().all(|input| !input.overwrite));
+	}
+
+	/// `/d` holding `Docs`, which holds another `Docs` with `f.txt` in it, and
+	/// `/x` holding an unrelated `Docs` and a `b.txt` that clashes in `/d`.
+	fn nested_docs() -> (Arc<MemoryClient>, Clients, SdPath, SdPath) {
+		let (memory, clients, _) = scratch();
+		let d = local("/sd123-none/d");
+		let outer = file(&d, "Docs", EntryKind::Directory).sd_path;
+		let inner = file(&outer, "Docs", EntryKind::Directory).sd_path;
+		let x = local("/sd123-none/x");
+		memory.set_folder(
+			d.clone(),
+			vec![
+				file(&d, "Docs", EntryKind::Directory),
+				file(&d, "b.txt", EntryKind::File),
+			],
+		);
+		memory.set_folder(
+			outer.clone(),
+			vec![file(&outer, "Docs", EntryKind::Directory)],
+		);
+		memory.set_folder(inner.clone(), vec![file(&inner, "f.txt", EntryKind::File)]);
+		memory.set_folder(
+			x.clone(),
+			vec![
+				file(&x, "Docs", EntryKind::Directory),
+				file(&x, "b.txt", EntryKind::File),
+			],
+		);
+		(memory, clients, d, inner)
+	}
+
+	/// `/d/Docs` and what is inside it are all still there, none trashed.
+	fn assert_outer_docs_survive(memory: &MemoryClient, clients: &Clients, d: &SdPath) {
+		let outer = file(d, "Docs", EntryKind::Directory).sd_path;
+		let inner = file(&outer, "Docs", EntryKind::Directory).sd_path;
+		assert!(names_in(clients, d).contains(&"Docs".to_string()));
+		assert_eq!(names_in(clients, &inner), ["f.txt"]);
+		let trashed: Vec<SdPath> = memory.trash().into_iter().map(|f| f.sd_path).collect();
+		assert!(
+			!trashed.contains(&outer),
+			"the source's own folder was trashed"
+		);
+		assert!(
+			trashed.iter().all(|path| !physical_path(path)
+				.zip(physical_path(&outer))
+				.is_some_and(|(path, outer)| path.starts_with(outer))),
+			"something inside the source's folder was trashed: {trashed:?}"
+		);
+	}
+
+	/// Paste `/d/Docs/Docs` into `/d`, the clash being its own parent, for
+	/// `move_files` with every answer the dialog could give.
+	fn paste_into_the_sources_grandparent(move_files: bool) {
+		for choice in [
+			None,
+			Some(ConflictChoice::Skip),
+			Some(ConflictChoice::Replace),
+		] {
+			let (memory, clients, d, inner) = nested_docs();
+			let recorder = Recorder::new(memory.clone());
+			let existing = names_in(&clients, &d);
+			let plan = plan_paste(
+				std::slice::from_ref(&inner),
+				&names(&["Docs"]),
+				existing.iter().map(String::as_str),
+				&d,
+				move_files,
+			);
+			let PastePlan::Send(batches) = &plan else {
+				panic!("the paste goes through: {plan:?}");
+			};
+			assert!(
+				batches.clashes.is_empty(),
+				"the dialog never offers Replace"
+			);
+			assert!(batches.chosen.is_empty());
+			assert_eq!(batches.keep_both, std::slice::from_ref(&inner));
+
+			assert_eq!(run(&recorder, &plan, move_files, choice), Some(Ok(())));
+			let sent = recorder.copies();
+			assert_eq!(sent.len(), 1);
+			for input in &sent {
+				assert!(!input.overwrite, "{choice:?}");
+				assert_eq!(
+					input.on_conflict,
+					Some(FileConflictResolution::AutoModifyName),
+					"{choice:?}"
+				);
+			}
+			assert_outer_docs_survive(&memory, &clients, &d);
+			assert!(memory.trash().is_empty(), "{choice:?}");
+			let outer = file(&d, "Docs", EntryKind::Directory).sd_path;
+			if move_files {
+				// The inner Docs moved out beside its old parent, renamed.
+				assert_eq!(names_in(&clients, &outer), Vec::<String>::new());
+			} else {
+				assert_eq!(names_in(&clients, &outer), ["Docs"]);
+			}
+		}
+	}
+
+	#[test]
+	fn copying_onto_a_sources_parent_never_offers_or_sends_replace() {
+		paste_into_the_sources_grandparent(false);
+	}
+
+	#[test]
+	fn moving_onto_a_sources_parent_never_offers_or_sends_replace() {
+		paste_into_the_sources_grandparent(true);
+	}
+
+	#[test]
+	fn a_clash_with_any_sources_ancestor_keeps_both_and_others_still_ask() {
+		for move_files in [false, true] {
+			let (memory, clients, d, inner) = nested_docs();
+			let x = local("/sd123-none/x");
+			let x_docs = file(&x, "Docs", EntryKind::Directory).sd_path;
+			let x_b = file(&x, "b.txt", EntryKind::File).sd_path;
+			let deep = file(&inner, "f.txt", EntryKind::File).sd_path;
+			// `/x/Docs` is unrelated, but its name in `/d` holds `f.txt`.
+			let paths = vec![x_docs.clone(), x_b.clone(), deep.clone()];
+			let existing = names_in(&clients, &d);
+			let plan = plan_paste(
+				&paths,
+				&names(&["Docs", "b.txt", "f.txt"]),
+				existing.iter().map(String::as_str),
+				&d,
+				move_files,
+			);
+			let PastePlan::Send(batches) = &plan else {
+				panic!("{plan:?}");
+			};
+			assert_eq!(batches.clashes, ["b.txt"], "Docs is never asked about");
+			assert_eq!(batches.chosen, [x_b.clone(), deep]);
+			assert_eq!(batches.keep_both, [x_docs]);
+
+			let recorder = Recorder::new(memory.clone());
+			assert_eq!(
+				run(&recorder, &plan, move_files, Some(ConflictChoice::Replace)),
+				Some(Ok(()))
+			);
+			for input in recorder.copies() {
+				if input.overwrite {
+					assert_eq!(input.sources.paths, [x_b.clone(), paths[2].clone()]);
+				}
+			}
+			// `/d/Docs` is still in `/d`, still holding the inner `Docs`, and
+			// only the b.txt really in the way went to the trash.
+			let outer = file(&d, "Docs", EntryKind::Directory).sd_path;
+			assert!(names_in(&clients, &d).contains(&"Docs".to_string()));
+			assert_eq!(names_in(&clients, &outer), ["Docs"]);
+			let trashed: Vec<SdPath> = memory.trash().into_iter().map(|f| f.sd_path).collect();
+			assert_eq!(trashed, [file(&d, "b.txt", EntryKind::File).sd_path]);
+		}
 	}
 
 	#[cfg(unix)]
