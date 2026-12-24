@@ -21,6 +21,13 @@
 //! least recently used rows off screen, when a tile lands and again after
 //! each frame, so rows that scrolled away go once they are two frames gone.
 //!
+//! Frames are counted per window. Each window root announces its paints
+//! ([`crate::begin_paint`]), and a window's rows stay pinned for the two
+//! paints of that window after the one that drew them, however many other
+//! windows paint meanwhile and however long a paint stalls. A draw from no
+//! announced window falls back to telling frames apart by the time between
+//! draws, which is only sound for one window.
+//!
 //! Past a ceiling, [`CEILING`] budgets, the rows on screen drawn longest ago
 //! go too, which bounds memory even if the rows on screen are misjudged.
 //! Such a row is capped: it shows its icon and is not asked about again
@@ -39,7 +46,7 @@ use sd_native_model::{Row, RowId, ThemeMode, ThumbEpoch, ThumbProvider};
 use sd_native_services::wire::{ContentKind, SdPath, TileIdentity};
 use sd_native_services::ThumbsClient;
 
-use crate::batch::{Batcher, Screen};
+use crate::batch::{Batcher, Screen, Stamp, WindowKey};
 use crate::cache::{Lru, BUDGET, CEILING};
 use crate::icons::KindIcons;
 use crate::tiles::{Read, Tiles};
@@ -87,17 +94,35 @@ struct State {
 	/// Bytes the rows on screen may hold before the ones drawn longest ago
 	/// are evicted anyway.
 	ceiling: usize,
+	/// The window whose paint is being drawn, once one has announced it.
+	window: Option<WindowKey>,
 	/// Images taken from the cache while their row was on screen, replaced
-	/// or capped, and the frame that happened in. Each is dropped once its
-	/// row is drawn in a later frame, with its new tile or its icon, or has
-	/// left the screen; never in a frame that may still draw it.
-	retired: Vec<(RowId, Arc<RenderImage>, u64)>,
+	/// or capped, and every window's frame when that happened. Each is
+	/// dropped once its row is drawn in a later frame in each window that
+	/// showed it, with its new tile or its icon, or has left the screen;
+	/// never in a frame that may still draw it.
+	retired: Vec<(RowId, Arc<RenderImage>, Stamp)>,
 	/// Whether the rows on screen passing the budget has been logged.
 	over_logged: bool,
 	landed: u64,
 }
 
 impl State {
+	/// A view drew `id`. True when that started a frame in its window. Rows
+	/// the frame let go of stop being capped, so drawing one again asks for
+	/// it, with no `trim` needed to notice.
+	fn draw(&mut self, id: RowId, now: Instant) -> bool {
+		let started = self.screen.draw_in(self.window, id, now);
+		self.release_unpinned();
+		started
+	}
+
+	fn release_unpinned(&mut self) {
+		for key in self.screen.take_unpinned() {
+			self.batch.release_capped(&key);
+		}
+	}
+
 	/// Evict the least recently used rows off screen until the budget is
 	/// met, then rows on screen down to the ceiling. Returns the images to
 	/// drop from the atlas.
@@ -121,7 +146,7 @@ impl State {
 			// frame go last. Each is capped, not forgotten, so drawing it
 			// again asks for nothing, and its image is retired, not dropped,
 			// since the frame being drawn may still show it.
-			let frame = screen.frame();
+			let stamp = screen.stamp();
 			let mut capped = 0;
 			for key in screen.oldest_first() {
 				if lru.bytes() <= *ceiling {
@@ -129,7 +154,7 @@ impl State {
 				}
 				if let Some(image) = lru.remove(&key) {
 					batch.cap(key);
-					retired.push((key, image, frame));
+					retired.push((key, image, stamp.clone()));
 					capped += 1;
 				}
 			}
@@ -143,7 +168,7 @@ impl State {
 		batch.release(|key| screen.is_drawn(key));
 		let (kept, gone): (Vec<_>, Vec<_>) = std::mem::take(retired)
 			.into_iter()
-			.partition(|(key, _, at)| screen.drawn_in(key).is_some_and(|frame| frame <= *at));
+			.partition(|(key, _, at)| screen.shown_since(key, at));
 		*retired = kept;
 		dropped.extend(gone.into_iter().map(|(_, image, _)| image));
 		if !lru.over_budget() {
@@ -179,6 +204,7 @@ impl Shared {
 				lru: Lru::new(budget),
 				screen: Screen::default(),
 				ceiling: ceiling.max(budget),
+				window: None,
 				retired: Vec::new(),
 				over_logged: false,
 				landed: 0,
@@ -210,6 +236,24 @@ impl Shared {
 			.unwrap_or_else(|poisoned| poisoned.into_inner())
 	}
 
+	/// `window` is about to paint, so the rows drawn from now on are its
+	/// frame. Call it once per paint, before any view draws, as
+	/// [`crate::begin_paint`] does for the window root. Frames are then
+	/// counted per window, not by the time between draws.
+	pub fn begin_paint(&self, window: WindowKey) {
+		let mut state = self.lock();
+		state.window = Some(window);
+		state.screen.begin(window);
+	}
+
+	/// Windows that announced a paint and are not `open` have closed: the
+	/// rows only they drew are no longer on screen.
+	pub fn retain_windows(&self, open: impl Fn(WindowKey) -> bool) {
+		let mut state = self.lock();
+		state.screen.retain_windows(open);
+		state.release_unpinned();
+	}
+
 	/// The row's tile if it is cached; else record that it is wanted.
 	pub fn thumb(&self, row: &Row, visible: bool) -> Option<Arc<RenderImage>> {
 		if !wants_tile(row) {
@@ -219,7 +263,7 @@ impl Shared {
 		let mut state = self.lock();
 		// A new frame over the budget may have rows off screen to evict, and
 		// images retired in the last frame may be free to drop.
-		let started = now.is_some_and(|now| state.screen.draw(row.id, now));
+		let started = now.is_some_and(|now| state.draw(row.id, now));
 		let trim = started && (state.lru.over_budget() || !state.retired.is_empty());
 		if let Some(image) = state.lru.get(&row.id) {
 			if visible {
@@ -260,6 +304,11 @@ pub struct HotThumbs {
 }
 
 impl HotThumbs {
+	/// What the views and the worker share, for [`crate::begin_paint`].
+	pub fn shared(&self) -> Arc<Shared> {
+		self.shared.clone()
+	}
+
 	/// Start the worker over `client` and the main-thread task that hands
 	/// its tiles to the views.
 	pub fn start(client: Arc<dyn ThumbsClient>, cx: &mut App) -> Self {
@@ -418,8 +467,8 @@ pub async fn run(shared: Arc<Shared>, client: Arc<dyn ThumbsClient>, tx: Unbound
 						continue;
 					}
 					if let Some(old) = state.lru.put(key, image, bytes) {
-						let frame = state.screen.frame();
-						state.retired.push((key, old, frame));
+						let stamp = state.screen.stamp();
+						state.retired.push((key, old, stamp));
 					}
 					let dropped = state.trim();
 					landing.dropped.extend(dropped);
@@ -471,6 +520,7 @@ mod tests {
 	use uuid::Uuid;
 
 	use super::*;
+	use crate::batch::Phase;
 
 	/// A daemon whose every `/photos/<n>` has a tile baked in one cache.
 	struct FakeDaemon {
@@ -534,13 +584,18 @@ mod tests {
 	}
 
 	fn daemon(count: u128, dir: &std::path::Path) -> Arc<FakeDaemon> {
+		daemon_of(count, dir, 16)
+	}
+
+	/// A daemon whose tiles are `edge` px square.
+	fn daemon_of(count: u128, dir: &std::path::Path, edge: u32) -> Arc<FakeDaemon> {
 		let cache = dir.join("thumbs.pvcache");
-		let mut writer = sd_pvcache::Pvcache::open_or_create(&cache, 16, 16).expect("cache");
+		let mut writer = sd_pvcache::Pvcache::open_or_create(&cache, edge, edge).expect("cache");
 		for index in 0..count {
-			let pixels = pixel(index).repeat(16 * 16);
+			let pixels = pixel(index).repeat((edge * edge) as usize);
 			let frame = sd_pvcache::Frame {
-				content_width: 16,
-				content_height: 16,
+				content_width: edge,
+				content_height: edge,
 				source_width: 1600,
 				source_height: 1600,
 			};
@@ -573,6 +628,10 @@ mod tests {
 	/// A frame's length on the test clock, 60 fps.
 	const FRAME_MICROS: u64 = 16_000;
 
+	/// The time between two windows' paints, or between two stalls in one
+	/// paint, in the tests that need more than `FRAME_GAP` (4 ms).
+	const WINDOW_GAP_MICROS: u64 = 5_000;
+
 	/// A provider on a clock only the test moves, so frames are told apart
 	/// the same way however fast the machine runs. A frame's draws share one
 	/// instant; the next frame starts a frame's length later. The tests never
@@ -602,6 +661,42 @@ mod tests {
 		/// Move the clock to the next frame.
 		fn next_frame(&self) {
 			self.micros.fetch_add(FRAME_MICROS, Ordering::Relaxed);
+		}
+
+		fn advance(&self, micros: u64) {
+			self.micros.fetch_add(micros, Ordering::Relaxed);
+		}
+
+		/// `window` paints `rows`, announced as the window root does: one
+		/// [`WINDOW_GAP_MICROS`] after whatever painted before it, with
+		/// every draw of the paint at one instant.
+		fn paint(&self, window: WindowKey, rows: &[Row]) -> Vec<Option<Arc<RenderImage>>> {
+			self.advance(WINDOW_GAP_MICROS);
+			self.shared.begin_paint(window);
+			rows.iter()
+				.map(|row| self.shared.thumb(row, true))
+				.collect()
+		}
+
+		/// One paint of `window` whose draws stall `stalls` times for
+		/// [`WINDOW_GAP_MICROS`], as a heavy frame's draws can: rows drawn
+		/// either side of a stall are further apart than `FRAME_GAP`.
+		fn paint_stalling(
+			&self,
+			window: WindowKey,
+			rows: &[Row],
+			stalls: usize,
+		) -> Vec<Option<Arc<RenderImage>>> {
+			self.advance(FRAME_MICROS);
+			self.shared.begin_paint(window);
+			let mut drawn = Vec::new();
+			for (index, part) in rows.chunks(rows.len().div_ceil(stalls + 1)).enumerate() {
+				if index > 0 {
+					self.advance(WINDOW_GAP_MICROS);
+				}
+				drawn.extend(part.iter().map(|row| self.shared.thumb(row, true)));
+			}
+			drawn
 		}
 
 		/// Draw `rows` as the next frame: every row asks for its tile, in
@@ -1024,5 +1119,243 @@ mod tests {
 			"each row asked for once: {asked:?}"
 		);
 		assert_eq!(dropped, 20, "each capped row's image dropped once");
+	}
+
+	/// What one of the big tests below sees of its windows.
+	struct Outcome {
+		/// Frames drawn before the redraws stopped.
+		settle_frames: usize,
+		requests: usize,
+		asked_once: bool,
+		dropped: usize,
+		held: (usize, usize),
+		/// Rows missing their tile, and redraws asked for, over the frames
+		/// drawn after that.
+		missing: usize,
+		redraws: usize,
+		frames: usize,
+	}
+
+	/// Paint `windows`, one slice of `rows` each, as the app does: every
+	/// window in turn each frame, a frame now and another each time a
+	/// landing asks for one, until a pass after the last frame asks for
+	/// none; then `after` more frames, as hovering or an animation paints,
+	/// checking every row shows its own tile.
+	async fn paint_windows(
+		rig: &Rig,
+		fake: &FakeDaemon,
+		rx: &mut tokio::sync::mpsc::UnboundedReceiver<Landing>,
+		windows: &[&[Row]],
+		after: usize,
+		paint: impl Fn(&Rig, WindowKey, &[Row]) -> Vec<Option<Arc<RenderImage>>>,
+	) -> Outcome {
+		let mut dropped = 0;
+		let mut settle_frames = 0;
+		loop {
+			for (window, rows) in windows.iter().enumerate() {
+				paint(rig, window as WindowKey + 1, rows);
+			}
+			settle_frames += 1;
+			pass(&rig.shared).await;
+			let mut redraw = false;
+			while let Ok(landing) = rx.try_recv() {
+				dropped += landing.dropped.len();
+				redraw |= landing.redraw;
+			}
+			if !redraw {
+				break;
+			}
+			assert!(settle_frames < 50, "redraws never settle");
+		}
+		let settled: usize = fake.requests.lock().unwrap().iter().sum();
+
+		let mut missing = 0;
+		let mut redraws = 0;
+		for _ in 0..after {
+			for (window, rows) in windows.iter().enumerate() {
+				for (row, image) in rows.iter().zip(paint(rig, window as WindowKey + 1, rows)) {
+					match image {
+						Some(image) => assert_eq!(shows(&image), index_of(&row.sd_path).unwrap()),
+						None => missing += 1,
+					}
+				}
+			}
+			pass(&rig.shared).await;
+			while let Ok(landing) = rx.try_recv() {
+				dropped += landing.dropped.len();
+				redraws += usize::from(landing.redraw);
+			}
+		}
+		let asked = fake.asked.lock().unwrap().clone();
+		let requests: usize = fake.requests.lock().unwrap().iter().sum();
+		assert_eq!(requests, settled, "no request after the screen settled");
+		Outcome {
+			settle_frames,
+			requests,
+			asked_once: asked.len() == windows.iter().map(|rows| rows.len()).sum::<usize>()
+				&& asked.values().all(|times| *times == 1),
+			dropped,
+			held: rig.shared.held(),
+			missing,
+			redraws,
+			frames: settle_frames + after,
+		}
+	}
+
+	/// The full 384 px tile the daemon bakes, decoded.
+	const FULL_TILE: usize = 384 * 384 * 4;
+
+	/// N1: four windows, each showing its own 60 rows of a listing whose
+	/// tiles pass the 128 MiB budget together, painted 5 ms apart, as gpui
+	/// paints windows. Each window paints once every four of the old
+	/// logic's frames, so its rows lost their pins before it painted
+	/// again, were evicted, asked for again, landed, redrew every window,
+	/// and so on forever. Counted per window, every row is asked for once,
+	/// keeps its tile, and the redraws stop.
+	#[tokio::test]
+	async fn four_windows_painted_apart_keep_their_rows() {
+		let dir = tempfile::tempdir().unwrap();
+		let fake = daemon_of(240, dir.path(), 384);
+		let rig = Rig::new(BUDGET);
+		let (tx, mut rx) = unbounded_channel::<Landing>();
+		tokio::spawn(run(rig.shared.clone(), fake.clone(), tx));
+		let rows: Vec<Row> = (0..240).map(|i| row(i, ContentKind::Image)).collect();
+		let windows: Vec<&[Row]> = rows.chunks(60).collect();
+		assert!(
+			240 * FULL_TILE > BUDGET,
+			"together the windows pass the budget"
+		);
+		assert!(windows.iter().all(|rows| rows.len() * FULL_TILE < BUDGET));
+
+		let outcome = paint_windows(&rig, &fake, &mut rx, &windows, 200, Rig::paint).await;
+		tracing::info!(
+			frames = outcome.frames,
+			requests = outcome.requests,
+			"four windows"
+		);
+		assert_eq!(outcome.requests, 240, "each row is requested once");
+		assert!(outcome.asked_once);
+		assert_eq!(outcome.missing, 0, "no row on screen is missing its tile");
+		assert_eq!(outcome.redraws, 0, "no redraw loop");
+		assert_eq!(outcome.dropped, 0);
+		assert_eq!(outcome.held, (240 * FULL_TILE, 240));
+		assert!(outcome.frames >= 200 && outcome.settle_frames < 50);
+	}
+
+	/// N1: one window whose paint stalls three times for 5 ms, each stall
+	/// the old logic's frame boundary, so one real frame was four of its
+	/// frames and the rows drawn first lost their pins before the frame was
+	/// over. A paint is one frame however long it stalls.
+	#[tokio::test]
+	async fn three_stalls_in_one_paint_keep_the_screen_pinned() {
+		let dir = tempfile::tempdir().unwrap();
+		let fake = daemon_of(240, dir.path(), 384);
+		let rig = Rig::new(BUDGET);
+		let (tx, mut rx) = unbounded_channel::<Landing>();
+		tokio::spawn(run(rig.shared.clone(), fake.clone(), tx));
+		let rows: Vec<Row> = (0..240).map(|i| row(i, ContentKind::Image)).collect();
+
+		let outcome = paint_windows(&rig, &fake, &mut rx, &[&rows], 200, |rig, window, rows| {
+			rig.paint_stalling(window, rows, 3)
+		})
+		.await;
+		tracing::info!(
+			frames = outcome.frames,
+			requests = outcome.requests,
+			"three stalls"
+		);
+		assert_eq!(outcome.requests, 240, "each row is requested once");
+		assert!(outcome.asked_once);
+		assert_eq!(outcome.missing, 0, "no row on screen is missing its tile");
+		assert_eq!(outcome.redraws, 0, "no redraw loop");
+		assert_eq!(outcome.dropped, 0);
+		assert_eq!(outcome.held, (240 * FULL_TILE, 240));
+		assert!(outcome.frames >= 200 && outcome.settle_frames < 50);
+	}
+
+	/// N3: a paint that takes longer than a frame's gap is still one
+	/// frame, however many times it stalls. Small tiles, a 60-tile
+	/// budget, nine stalls.
+	#[tokio::test]
+	async fn a_slow_paint_is_still_one_frame() {
+		let dir = tempfile::tempdir().unwrap();
+		let fake = daemon(100, dir.path());
+		let rig = Rig::new(60 * TILE);
+		let (tx, mut rx) = unbounded_channel::<Landing>();
+		tokio::spawn(run(rig.shared.clone(), fake.clone(), tx));
+		let rows: Vec<Row> = (0..100).map(|i| row(i, ContentKind::Image)).collect();
+
+		let outcome = paint_windows(&rig, &fake, &mut rx, &[&rows], 100, |rig, window, rows| {
+			rig.paint_stalling(window, rows, 9)
+		})
+		.await;
+		assert_eq!(outcome.requests, 100);
+		assert!(outcome.asked_once);
+		assert_eq!(
+			(outcome.missing, outcome.redraws, outcome.dropped),
+			(0, 0, 0)
+		);
+		assert_eq!(outcome.held, (100 * TILE, 100));
+	}
+
+	/// N4: a window that does not paint keeps its rows pinned however
+	/// often another paints, and lets go once it has painted without them.
+	#[tokio::test]
+	async fn a_window_that_does_not_paint_keeps_its_rows() {
+		let dir = tempfile::tempdir().unwrap();
+		let fake = daemon(80, dir.path());
+		let rig = Rig::new(30 * TILE);
+		let (tx, mut rx) = unbounded_channel::<Landing>();
+		tokio::spawn(run(rig.shared.clone(), fake.clone(), tx));
+		let rows: Vec<Row> = (0..80).map(|i| row(i, ContentKind::Image)).collect();
+		let (idle, busy) = (&rows[..40], &rows[40..]);
+
+		let outcome = paint_windows(&rig, &fake, &mut rx, &[idle, busy], 0, Rig::paint).await;
+		assert_eq!(outcome.held, (80 * TILE, 80), "pinned past the budget");
+		// Window 2 paints on its own 50 times; window 1 never does.
+		for _ in 0..50 {
+			rig.paint(2, busy);
+			pass(&rig.shared).await;
+		}
+		assert_eq!(rig.shared.held(), (80 * TILE, 80), "window 1's rows stay");
+		// Window 2 paints only 10 of its rows: the other 30 are let go, and
+		// window 1's 40, still never repainted, stay.
+		for _ in 0..4 {
+			rig.paint(2, &busy[..10]);
+			pass(&rig.shared).await;
+		}
+		assert_eq!(rig.shared.held().1, 50);
+	}
+
+	/// N2: a capped row keeps its icon only while it is on screen. Once it
+	/// has been off screen for the frames a pin lasts, drawing it again
+	/// asks for it, with no pass of the worker, and so no `trim`, between.
+	#[tokio::test]
+	async fn a_capped_row_that_comes_back_asks_again_without_a_trim() {
+		let dir = tempfile::tempdir().unwrap();
+		let fake = daemon(60, dir.path());
+		let budget = 10 * TILE;
+		let rig = Rig::new(budget);
+		let (tx, mut rx) = unbounded_channel::<Landing>();
+		tokio::spawn(run(rig.shared.clone(), fake.clone(), tx));
+		let rows: Vec<Row> = (0..60).map(|i| row(i, ContentKind::Image)).collect();
+
+		let (frames, _, _) = settle(&rig, &mut rx, &rows).await;
+		assert!(frames < 50);
+		let capped =
+			|row: &Row| matches!(rig.shared.lock().batch.phase(&row.id), Some(Phase::Capped));
+		let first = rows.iter().filter(|row| capped(row)).count();
+		assert_eq!(first, 20, "the 20 drawn longest ago were capped");
+		// Scroll away for the frames a pin lasts, then straight back.
+		let elsewhere: Vec<Row> = (100..110).map(|i| row(i, ContentKind::Image)).collect();
+		for _ in 0..4 {
+			rig.draw(&elsewhere);
+		}
+		rig.draw(&rows);
+		assert_eq!(
+			rows.iter().filter(|row| capped(row)).count(),
+			0,
+			"the rows that came back are asked for again"
+		);
 	}
 }

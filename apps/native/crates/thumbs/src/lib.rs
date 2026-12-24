@@ -22,12 +22,13 @@ pub mod tiles;
 
 use std::sync::Arc;
 
-use gpui::App;
+use gpui::{App, Global, Window};
 
 use sd_native_services::{LiveClient, Target, ThumbsClient};
 
+pub use batch::WindowKey;
 pub use icons::KindIcons;
-pub use provider::HotThumbs;
+pub use provider::{HotThumbs, Shared};
 pub use sd_native_model::{ThemeMode, ThumbEpoch, ThumbProvider, Thumbs};
 
 /// Install the provider and bind this crate's keys. Call once at startup.
@@ -42,5 +43,34 @@ pub fn register(cx: &mut App) {
 /// Install a provider over `client`.
 pub fn install(client: Arc<dyn ThumbsClient>, cx: &mut App) {
 	let provider = HotThumbs::start(client, cx);
+	cx.set_global(Paints(provider.shared()));
 	cx.set_global(Thumbs(Arc::new(provider)));
+}
+
+/// What [`begin_paint`] tells, kept beside the [`Thumbs`] global because
+/// that one is a trait object.
+struct Paints(Arc<Shared>);
+
+impl Global for Paints {}
+
+/// `window` is about to paint: every row drawn until the next window's call
+/// is a frame of this window, however long it takes. The provider counts
+/// frames per window from these calls, so views drawn in several windows
+/// cannot unpin each other's rows. Call it from the window root's `render`,
+/// once per paint, before any child draws; it does nothing before
+/// [`install`]. A window that never calls it is told apart by the time
+/// between draws instead, which is only sound while it is the one window.
+pub fn begin_paint(window: &Window, cx: &App) {
+	let Some(Paints(shared)) = cx.try_global::<Paints>() else {
+		return;
+	};
+	let id = window.window_handle().window_id().as_u64();
+	shared.begin_paint(id);
+	// The window being drawn is not in `windows` while gpui holds it.
+	let open: Vec<WindowKey> = cx
+		.windows()
+		.iter()
+		.map(|handle| handle.window_id().as_u64())
+		.collect();
+	shared.retain_windows(|window| window == id || open.contains(&window));
 }

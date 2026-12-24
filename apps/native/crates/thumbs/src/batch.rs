@@ -9,7 +9,8 @@
 //! not drawn again: it scrolled away. The daemon has no cancel op, so a
 //! cancelled row's answer and tile are dropped when they arrive.
 //!
-//! [`Screen`] keeps the rows on screen, which the cache must not evict.
+//! [`Screen`] keeps the rows on screen, which the cache must not evict,
+//! counting frames per window.
 //!
 //! No gpui and no I/O here, so the rules are tested on their own.
 
@@ -202,6 +203,14 @@ where
 			.retain(|key, phase| !matches!(phase, Phase::Capped) || on_screen(key));
 	}
 
+	/// `key` left the screen: if it was capped, forget it so the next draw
+	/// asks again, with no `trim` needed to notice.
+	pub fn release_capped(&mut self, key: &K) {
+		if matches!(self.phases.get(key), Some(Phase::Capped)) {
+			self.phases.remove(key);
+		}
+	}
+
 	pub fn phase(&self, key: &K) -> Option<&Phase<T>> {
 		self.phases.get(key)
 	}
@@ -220,91 +229,226 @@ where
 
 /// How many frames after the one it was last drawn in a row stays pinned.
 const FRAMES_HELD: u64 = 2;
-/// A draw this long after the one before starts a frame. One frame's rows are
-/// drawn in one burst on the main thread, microseconds apart, while frames
-/// are at least 8 ms apart at 120 Hz and mostly idle.
+/// A draw this long after the one before starts a frame, in a window that
+/// does not announce its paints. One frame's rows are drawn in one burst on
+/// the main thread, microseconds apart, while frames are at least 8 ms apart
+/// at 120 Hz and mostly idle.
 pub const FRAME_GAP: Duration = Duration::from_millis(4);
 /// A frame also ends once it has lasted this long, so draws that never
 /// pause, as when heavy frames run into each other, still turn frames over.
 /// A real frame would have to take twice this to lose its first rows' pins.
 pub const FRAME_LIMIT: Duration = Duration::from_millis(100);
 
-/// Which rows are on screen. A view draws every visible row each frame but
-/// never says when a frame starts, so frames are told apart by time: a draw
-/// [`FRAME_GAP`] after the last one, or [`FRAME_LIMIT`] into the frame,
-/// starts the next. How often a row is drawn plays no part. A row drawn
-/// several times in one frame, as the grid, the inspector and Quick Preview
-/// all draw the selected file, starts nothing, and screens that share no row,
-/// as a scrollbar drag draws, still turn frames over.
-///
-/// A row stays pinned in the frame it was drawn in and the two after: one so
-/// the rows a new frame has not reached yet stay, and one more for a heavy
-/// frame split by a pause or the limit.
-pub struct Screen<K> {
+/// A window, by gpui's `WindowId::as_u64`.
+pub type WindowKey = u64;
+
+/// One window's frames and the rows it drew in them.
+struct Win<K> {
+	/// The frame being drawn, counting from 0.
 	frame: u64,
-	/// When the frame started, and when the last row was drawn.
+	/// Whether any row has been drawn here yet.
+	drawn_any: bool,
+	/// The window announced a paint that has not drawn a row yet.
+	paint_began: bool,
+	/// For a window that does not announce its paints: when the frame
+	/// started, and when the last row was drawn.
 	times: Option<(Instant, Instant)>,
-	/// Draws so far, to order rows by when they were last drawn.
-	draws: u64,
 	/// Every pinned row, and the frame and draw it was last drawn in.
 	drawn: HashMap<K, (u64, u64)>,
 }
 
-impl<K> Default for Screen<K> {
+impl<K> Default for Win<K> {
 	fn default() -> Self {
-		Screen {
+		Win {
 			frame: 0,
+			drawn_any: false,
+			paint_began: false,
 			times: None,
-			draws: 0,
 			drawn: HashMap::new(),
 		}
 	}
 }
 
-impl<K: Clone + Eq + Hash> Screen<K> {
-	/// A view drew `key` at `now`. True when that started a frame, which lets
-	/// go of the rows not drawn for [`FRAMES_HELD`] frames.
-	pub fn draw(&mut self, key: K, now: Instant) -> bool {
-		let started = self.times.is_some_and(|(began, last)| {
-			now.saturating_duration_since(last) >= FRAME_GAP
-				|| now.saturating_duration_since(began) >= FRAME_LIMIT
-		});
-		if started {
-			self.frame += 1;
-			let frame = self.frame;
-			self.drawn.retain(|_, (at, _)| *at + FRAMES_HELD >= frame);
+/// Every window's frame, taken when an image was retired. See
+/// [`Screen::shown_since`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Stamp(Vec<(Option<WindowKey>, u64)>);
+
+/// Which rows are on screen, counted in frames per window.
+///
+/// A window that announces its paints with [`Screen::begin`] has one frame
+/// per paint, however long the paint takes or however many windows paint
+/// between its own paints: the first row drawn after the announcement starts
+/// the next frame, and a paint that draws no row starts none, so a window
+/// that nothing repaints keeps its rows pinned. Draws that name no window
+/// fall back to telling frames apart by time: a draw [`FRAME_GAP`] after the
+/// last one, or [`FRAME_LIMIT`] into the frame, starts the next, which is
+/// only sound while one window draws. How often a row is drawn plays no
+/// part. A row drawn several times in one frame, as the grid, the inspector
+/// and Quick Preview all draw the selected file, starts nothing, and screens
+/// that share no row, as a scrollbar drag draws, still turn frames over.
+///
+/// A row stays pinned in the frame it was drawn in and the two after, in
+/// each window that drew it: one so the rows a new frame has not reached yet
+/// stay, and one more for a heavy frame split by a pause or the limit. A row
+/// is on screen while any window pins it.
+pub struct Screen<K> {
+	/// Windows that announce their paints are `Some`; the one `None` is the
+	/// timed fallback for draws that name no window.
+	windows: HashMap<Option<WindowKey>, Win<K>>,
+	/// Draws so far, to order rows by when they were last drawn.
+	draws: u64,
+	/// Rows no window pins any more since the last [`Screen::take_unpinned`].
+	unpinned: Vec<K>,
+}
+
+impl<K> Default for Screen<K> {
+	fn default() -> Self {
+		Screen {
+			windows: HashMap::new(),
+			draws: 0,
+			unpinned: Vec::new(),
 		}
-		let began = match self.times {
+	}
+}
+
+impl<K: Clone + Eq + Hash> Screen<K> {
+	/// `window` is about to paint: the next row drawn in it starts a frame.
+	pub fn begin(&mut self, window: WindowKey) {
+		self.windows.entry(Some(window)).or_default().paint_began = true;
+	}
+
+	/// A view drew `key` at `now`, in no window that announces its paints.
+	/// True when that started a frame, which lets go of the rows not drawn
+	/// for [`FRAMES_HELD`] frames.
+	pub fn draw(&mut self, key: K, now: Instant) -> bool {
+		self.draw_in(None, key, now)
+	}
+
+	/// A view drew `key` at `now` in `window`; `None` names no window. True
+	/// when that started a frame in that window.
+	pub fn draw_in(&mut self, window: Option<WindowKey>, key: K, now: Instant) -> bool {
+		self.draws += 1;
+		let draw = self.draws;
+		let win = self.windows.entry(window).or_default();
+		let started = match window {
+			Some(_) => std::mem::take(&mut win.paint_began) && win.drawn_any,
+			None => win.times.is_some_and(|(began, last)| {
+				now.saturating_duration_since(last) >= FRAME_GAP
+					|| now.saturating_duration_since(began) >= FRAME_LIMIT
+			}),
+		};
+		let mut gone = Vec::new();
+		if started {
+			win.frame += 1;
+			let frame = win.frame;
+			win.drawn.retain(|key, (at, _)| {
+				let keep = *at + FRAMES_HELD >= frame;
+				if !keep {
+					gone.push(key.clone());
+				}
+				keep
+			});
+		}
+		let began = match win.times {
 			Some((began, _)) if !started => began,
 			_ => now,
 		};
-		self.times = Some((began, now));
-		self.draws += 1;
-		self.drawn.insert(key, (self.frame, self.draws));
+		win.times = Some((began, now));
+		win.drawn_any = true;
+		let frame = win.frame;
+		self.unpin(gone);
+		if let Some(win) = self.windows.get_mut(&window) {
+			win.drawn.insert(key, (frame, draw));
+		}
 		started
 	}
 
-	/// Whether `key` is pinned: drawn in this frame or one of the last two.
+	/// Remember the rows `gone` from one window that no other window pins.
+	fn unpin(&mut self, gone: Vec<K>) {
+		for key in gone {
+			if !self.is_drawn(&key) {
+				self.unpinned.push(key);
+			}
+		}
+	}
+
+	/// `window` closed: it pins nothing any more.
+	pub fn close(&mut self, window: WindowKey) {
+		if let Some(win) = self.windows.remove(&Some(window)) {
+			self.unpin(win.drawn.into_keys().collect());
+		}
+	}
+
+	/// Close every window that announced its paints and is not `open`.
+	pub fn retain_windows(&mut self, open: impl Fn(WindowKey) -> bool) {
+		let closed: Vec<WindowKey> = self
+			.windows
+			.keys()
+			.filter_map(|window| *window)
+			.filter(|window| !open(*window))
+			.collect();
+		for window in closed {
+			self.close(window);
+		}
+	}
+
+	/// The rows that stopped being pinned, in any window, since the last
+	/// call.
+	pub fn take_unpinned(&mut self) -> Vec<K> {
+		std::mem::take(&mut self.unpinned)
+	}
+
+	/// Whether `key` is pinned: drawn in this frame or one of the last two,
+	/// in some window.
 	pub fn is_drawn(&self, key: &K) -> bool {
-		self.drawn.contains_key(key)
+		self.windows.values().any(|win| win.drawn.contains_key(key))
 	}
 
-	/// The frame being drawn, counting from 0.
-	pub fn frame(&self) -> u64 {
-		self.frame
+	/// The frame being drawn in `window`, counting from 0; `None` is the
+	/// timed fallback.
+	pub fn frame(&self, window: Option<WindowKey>) -> u64 {
+		self.windows.get(&window).map_or(0, |win| win.frame)
 	}
 
-	/// The frame `key` was last drawn in, while it is pinned.
-	pub fn drawn_in(&self, key: &K) -> Option<u64> {
-		self.drawn.get(key).map(|(frame, _)| *frame)
+	/// The frame `key` was last drawn in `window`, while it is pinned there.
+	pub fn drawn_in(&self, window: Option<WindowKey>, key: &K) -> Option<u64> {
+		let win = self.windows.get(&window)?;
+		win.drawn.get(key).map(|(frame, _)| *frame)
+	}
+
+	/// Every window's frame now.
+	pub fn stamp(&self) -> Stamp {
+		Stamp(
+			self.windows
+				.iter()
+				.map(|(window, win)| (*window, win.frame))
+				.collect(),
+		)
+	}
+
+	/// Whether some window may still show what it drew of `key` before
+	/// `stamp`: it has not drawn the row in a frame after the one it was in
+	/// then, and still pins it.
+	pub fn shown_since(&self, key: &K, stamp: &Stamp) -> bool {
+		stamp.0.iter().any(|(window, at)| {
+			self.drawn_in(*window, key)
+				.is_some_and(|frame| frame <= *at)
+		})
 	}
 
 	/// Every pinned row, the one drawn longest ago first.
 	pub fn oldest_first(&self) -> Vec<K> {
-		let mut rows: Vec<(u64, K)> = self
-			.drawn
-			.iter()
-			.map(|(key, (_, draw))| (*draw, key.clone()))
+		let mut last: HashMap<&K, u64> = HashMap::new();
+		for win in self.windows.values() {
+			for (key, (_, draw)) in &win.drawn {
+				let seen = last.entry(key).or_insert(*draw);
+				*seen = (*seen).max(*draw);
+			}
+		}
+		let mut rows: Vec<(u64, K)> = last
+			.into_iter()
+			.map(|(key, draw)| (draw, key.clone()))
 			.collect();
 		rows.sort_unstable_by_key(|(draw, _)| *draw);
 		rows.into_iter().map(|(_, key)| key).collect()
@@ -544,11 +688,11 @@ mod tests {
 		now += FRAME;
 		screen.draw(2, now);
 		screen.draw(1, now + BURST);
-		assert_eq!(screen.frame(), 1);
+		assert_eq!(screen.frame(None), 1);
 		assert_eq!(screen.oldest_first(), [3, 2, 1]);
-		assert_eq!(screen.drawn_in(&3), Some(0));
-		assert_eq!(screen.drawn_in(&1), Some(1));
-		assert_eq!(screen.drawn_in(&4), None);
+		assert_eq!(screen.drawn_in(None, &3), Some(0));
+		assert_eq!(screen.drawn_in(None, &1), Some(1));
+		assert_eq!(screen.drawn_in(None, &4), None);
 	}
 
 	#[test]
@@ -562,5 +706,158 @@ mod tests {
 		batcher.forget(&1);
 		batcher.want(1, "a", true);
 		assert_eq!(keys(&batcher.flush().request), [1]);
+	}
+
+	/// Window `window` paints `rows` at `now`, announced.
+	fn paint(screen: &mut Screen<u32>, window: WindowKey, rows: &[u32], now: Instant) {
+		screen.begin(window);
+		for row in rows {
+			screen.draw_in(Some(window), *row, now);
+		}
+	}
+
+	#[test]
+	fn each_window_counts_its_own_frames() {
+		let mut screen = Screen::default();
+		let mut now = Instant::now();
+		// Four windows, each painting its own rows, 5 ms apart, so the old
+		// global clock saw 40 frames while each window painted ten times.
+		for _ in 0..10 {
+			for window in 1..=4u64 {
+				now += Duration::from_millis(5);
+				let rows: Vec<u32> = (0..10).map(|row| window as u32 * 100 + row).collect();
+				paint(&mut screen, window, &rows, now);
+			}
+		}
+		for window in 1..=4u32 {
+			assert!((0..10).all(|row| screen.is_drawn(&(window * 100 + row))));
+			assert_eq!(screen.frame(Some(window.into())), 9, "one frame per paint");
+		}
+	}
+
+	#[test]
+	fn a_window_nothing_repaints_keeps_its_rows_pinned() {
+		let mut screen = Screen::default();
+		let now = Instant::now();
+		paint(&mut screen, 1, &[1, 2, 3], now);
+		for frame in 0..50u32 {
+			paint(&mut screen, 2, &[100 + frame], now + FRAME * frame);
+		}
+		assert!([1, 2, 3].iter().all(|row| screen.is_drawn(row)));
+		// It repaints without row 3 and lets go of it two frames later.
+		for _ in 0..3 {
+			paint(&mut screen, 1, &[1, 2], now);
+		}
+		assert!(screen.is_drawn(&2) && !screen.is_drawn(&3));
+		assert!(screen.take_unpinned().contains(&3));
+	}
+
+	#[test]
+	fn a_paint_is_one_frame_however_long_it_stalls() {
+		let mut screen = Screen::default();
+		let mut now = Instant::now();
+		screen.begin(1);
+		for row in 0..40u32 {
+			// 30 ms stalls, past FRAME_GAP and a quarter of FRAME_LIMIT.
+			now += Duration::from_millis(30);
+			assert!(!screen.draw_in(Some(1), row, now));
+		}
+		assert_eq!(screen.frame(Some(1)), 0);
+		assert!((0..40).all(|row| screen.is_drawn(&row)));
+	}
+
+	/// N3: at 120 Hz a frame is 8.3 ms; a paint of 4.5 ms leaves 3.8 ms
+	/// before the next, under FRAME_GAP, which merged the two.
+	#[test]
+	fn paints_closer_than_the_gap_are_still_frames() {
+		let mut screen = Screen::default();
+		let mut now = Instant::now();
+		for frame in 0..5u64 {
+			screen.begin(1);
+			assert_eq!(
+				screen.draw_in(Some(1), 7, now),
+				frame > 0,
+				"a paint starts a frame"
+			);
+			now += Duration::from_micros(4_500);
+			screen.draw_in(Some(1), 8, now);
+			now += Duration::from_micros(3_800);
+		}
+		assert_eq!(screen.frame(Some(1)), 4);
+	}
+
+	#[test]
+	fn a_paint_that_draws_no_row_starts_no_frame() {
+		let mut screen = Screen::default();
+		let now = Instant::now();
+		paint(&mut screen, 1, &[1], now);
+		for _ in 0..10 {
+			screen.begin(1);
+		}
+		assert_eq!(screen.frame(Some(1)), 0);
+		paint(&mut screen, 1, &[1], now);
+		assert_eq!(screen.frame(Some(1)), 1);
+	}
+
+	#[test]
+	fn a_row_stays_pinned_while_any_window_draws_it() {
+		let mut screen = Screen::default();
+		let now = Instant::now();
+		paint(&mut screen, 1, &[1, 2], now);
+		paint(&mut screen, 2, &[2, 3], now);
+		// Window 1 drops rows 1 and 2; window 2 still draws 2.
+		for _ in 0..3 {
+			paint(&mut screen, 1, &[9], now);
+		}
+		assert!(!screen.is_drawn(&1));
+		assert!(screen.is_drawn(&2), "window 2 still draws it");
+		assert_eq!(screen.take_unpinned(), [1]);
+	}
+
+	#[test]
+	fn a_closed_window_pins_nothing() {
+		let mut screen = Screen::default();
+		let now = Instant::now();
+		paint(&mut screen, 1, &[1, 2], now);
+		paint(&mut screen, 2, &[2, 3], now);
+		screen.retain_windows(|window| window == 2);
+		assert!(!screen.is_drawn(&1) && screen.is_drawn(&2) && screen.is_drawn(&3));
+		assert_eq!(screen.take_unpinned(), [1]);
+		screen.close(2);
+		assert!(!screen.is_drawn(&3));
+	}
+
+	#[test]
+	fn an_image_may_still_show_until_every_window_that_drew_it_draws_again() {
+		let mut screen = Screen::default();
+		let now = Instant::now();
+		paint(&mut screen, 1, &[1], now);
+		paint(&mut screen, 2, &[1], now);
+		let stamp = screen.stamp();
+		assert!(screen.shown_since(&1, &stamp));
+		paint(&mut screen, 1, &[1], now);
+		assert!(screen.shown_since(&1, &stamp), "window 2 has not drawn it");
+		paint(&mut screen, 2, &[1], now);
+		assert!(!screen.shown_since(&1, &stamp), "both drew it again");
+		assert!(!screen.shown_since(&2, &stamp), "never drawn");
+	}
+
+	#[test]
+	fn a_row_scrolled_back_is_released_from_capped() {
+		let mut batcher = B::default();
+		batcher.want(1, "a", true);
+		batcher.flush();
+		batcher.settle(&1, Some(1));
+		batcher.loaded(&1);
+		batcher.cap(1);
+		batcher.release_capped(&2);
+		assert_eq!(batcher.phase(&1), Some(&Phase::Capped));
+		batcher.release_capped(&1);
+		assert_eq!(batcher.phase(&1), None);
+		// Only capped rows are let go.
+		batcher.want(3, "c", true);
+		batcher.flush();
+		batcher.release_capped(&3);
+		assert_eq!(batcher.phase(&3), Some(&Phase::Requested));
 	}
 }

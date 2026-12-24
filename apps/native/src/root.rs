@@ -29,6 +29,9 @@ impl WindowRoot {
 impl Render for WindowRoot {
 	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 		window.set_rem_size(REM);
+		// Tell the thumbnail provider which window is painting, so it counts
+		// frames per window and a second window cannot unpin this one's rows.
+		sd_native_thumbs::begin_paint(window, cx);
 		let theme = cx.theme();
 		div()
 			.relative()
