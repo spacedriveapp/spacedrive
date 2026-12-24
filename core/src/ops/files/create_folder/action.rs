@@ -86,7 +86,7 @@ impl LibraryAction for CreateFolderAction {
 		// Time-of-check vs time-of-use, as in `files.copy`: the tree can
 		// change before the job runs.
 		if !self.items.is_empty() {
-			refuse_cycle(&self.items, &folder_path).await?;
+			refuse_cycle(&self.items, &folder_path, true).await?;
 		}
 
 		debug!(

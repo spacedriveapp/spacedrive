@@ -81,7 +81,17 @@ crate::register_preview!(FileCopyAction, "files.copy");
 /// through a transfer rather than read from this filesystem, and cannot hold
 /// the destination here. A source that is missing is left to the callers'
 /// own missing-source errors.
-pub(super) fn cyclic_sources(sources: &[SdPath], destination: &SdPath) -> Vec<SdPath> {
+///
+/// A copy follows a link, so a link to a folder is a folder source. A move
+/// takes the link itself, as the job does, so a link is never a folder
+/// source there: moving a link into the folder it points at reads nothing
+/// beneath the destination. The destination is resolved through links
+/// either way, so a link at the destination cannot hide a cycle.
+pub(super) fn cyclic_sources(
+	sources: &[SdPath],
+	destination: &SdPath,
+	moving: bool,
+) -> Vec<SdPath> {
 	let Some(destination) = destination.as_local_path() else {
 		return Vec::new();
 	};
@@ -93,8 +103,12 @@ pub(super) fn cyclic_sources(sources: &[SdPath], destination: &SdPath) -> Vec<Sd
 				return false;
 			};
 			let path = paths::normalize(path);
-			// The copy follows a link to a folder, so a link counts as one.
-			let is_folder = std::fs::metadata(&path).is_ok_and(|meta| meta.is_dir());
+			let meta = if moving {
+				std::fs::symlink_metadata(&path)
+			} else {
+				std::fs::metadata(&path)
+			};
+			let is_folder = meta.is_ok_and(|meta| meta.is_dir());
 			is_folder
 				&& std::fs::canonicalize(&path)
 					.is_ok_and(|canonical| paths::is_within(&destination, &canonical))
@@ -108,9 +122,10 @@ pub(super) fn cyclic_sources(sources: &[SdPath], destination: &SdPath) -> Vec<Sd
 async fn cyclic_sources_off_thread(
 	sources: &[SdPath],
 	destination: &SdPath,
+	moving: bool,
 ) -> Result<Vec<SdPath>, ActionError> {
 	let (sources, destination) = (sources.to_vec(), destination.clone());
-	tokio::task::spawn_blocking(move || cyclic_sources(&sources, &destination))
+	tokio::task::spawn_blocking(move || cyclic_sources(&sources, &destination, moving))
 		.await
 		.map_err(|error| ActionError::Internal(format!("cycle check did not finish: {error}")))
 }
@@ -122,8 +137,9 @@ async fn cyclic_sources_off_thread(
 pub(in crate::ops::files) async fn refuse_cycle(
 	sources: &[SdPath],
 	destination: &SdPath,
+	moving: bool,
 ) -> Result<(), ActionError> {
-	match cyclic_sources_off_thread(sources, destination)
+	match cyclic_sources_off_thread(sources, destination, moving)
 		.await?
 		.first()
 	{
@@ -259,7 +275,9 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 		}
 	}
 
-	let cyclic = cyclic_sources_off_thread(&input.sources.paths, &input.destination).await?;
+	let cyclic =
+		cyclic_sources_off_thread(&input.sources.paths, &input.destination, input.move_files)
+			.await?;
 	let mut local = Vec::new();
 	for source in &input.sources.paths {
 		let Some(path) = source.as_local_path() else {
@@ -273,7 +291,16 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 							.at(source.clone()),
 					);
 				}
-				local.push((source.clone(), path.to_path_buf(), meta));
+				// A copy follows a link to a folder and merges it as one,
+				// as the job does; a move takes the link itself.
+				let is_dir = if input.move_files || !meta.is_symlink() {
+					meta.is_dir()
+				} else {
+					tokio::fs::metadata(path)
+						.await
+						.is_ok_and(|meta| meta.is_dir())
+				};
+				local.push((source.clone(), path.to_path_buf(), is_dir));
 			}
 			Err(_) => findings.push(
 				Finding::error(SOURCE_MISSING, "a source is not on this device right now")
@@ -286,7 +313,7 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 	for (source, target) in targets(input, destination).await {
 		let is_dir = local
 			.iter()
-			.any(|(known, _, meta)| *known == source && meta.is_dir());
+			.any(|(known, _, is_dir)| *known == source && *is_dir);
 		if is_dir
 			&& tokio::fs::metadata(&target)
 				.await
@@ -393,6 +420,20 @@ async fn preview(input: &FileCopyInput, ctx: &PreviewContext) -> Result<FsPlan, 
 		let meta = tokio::fs::symlink_metadata(path).await.map_err(|_| {
 			ActionError::InvalidInput(format!("{source} is not on this device right now"))
 		})?;
+		// A copy follows a link, as the job does: a link to a folder plans
+		// as its target's files and a link to a file as that file. A move
+		// takes the link itself.
+		let (source, meta) = if meta.is_symlink() && !input.move_files {
+			match (
+				tokio::fs::metadata(path).await,
+				tokio::fs::canonicalize(path).await,
+			) {
+				(Ok(followed), Ok(target)) => (SdPath::local(target), followed),
+				_ => (source, meta),
+			}
+		} else {
+			(source, meta)
+		};
 		let existing = tokio::fs::symlink_metadata(&target).await.ok();
 		// Keeping both writes the source beside whatever holds its name, so
 		// the plan is a create at the numbered name, as the job writes it.
@@ -544,12 +585,14 @@ mod tests {
 			let cyclic = cyclic_sources(
 				std::slice::from_ref(&foo),
 				&SdPath::local(root.join("foo/missing/../new")),
+				false,
 			);
 			assert_eq!(cyclic, vec![foo.clone()]);
 			// Lands in foobar/new: not inside foo.
 			let cyclic = cyclic_sources(
 				std::slice::from_ref(&foo),
 				&SdPath::local(root.join("foo/missing/../../foobar/new")),
+				false,
 			);
 			assert!(cyclic.is_empty(), "{cyclic:?}");
 		}
@@ -570,7 +613,12 @@ mod tests {
 				root.join("foo/sub/new")
 			);
 			assert_eq!(
-				cyclic_sources(std::slice::from_ref(&foo), &destination),
+				cyclic_sources(std::slice::from_ref(&foo), &destination, false),
+				vec![foo.clone()]
+			);
+			// A move of a real folder resolves the destination the same way.
+			assert_eq!(
+				cyclic_sources(std::slice::from_ref(&foo), &destination, true),
 				vec![foo]
 			);
 		}
@@ -587,8 +635,16 @@ mod tests {
 			let cyclic = cyclic_sources(
 				std::slice::from_ref(&linked),
 				&SdPath::local(root.join("foo/sub")),
+				false,
 			);
-			assert_eq!(cyclic, vec![linked]);
+			assert_eq!(cyclic, vec![linked.clone()]);
+			// A move takes the link itself, which holds nothing beneath it.
+			let cyclic = cyclic_sources(
+				std::slice::from_ref(&linked),
+				&SdPath::local(root.join("foo/sub")),
+				true,
+			);
+			assert!(cyclic.is_empty(), "{cyclic:?}");
 		}
 	}
 	use sd_store::file::FileKind;

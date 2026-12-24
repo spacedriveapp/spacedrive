@@ -167,7 +167,11 @@ impl FileCopyActionBuilder {
 	/// runs on build, which every caller of `files.copy` goes through, and
 	/// shares its check with the `validate:files.copy` preflight.
 	fn validate_cycle(&mut self) {
-		for source in cyclic_sources(&self.input.sources.paths, &self.input.destination) {
+		for source in cyclic_sources(
+			&self.input.sources.paths,
+			&self.input.destination,
+			self.input.move_files,
+		) {
 			self.errors.push(cycle_message(&source));
 		}
 	}
@@ -284,7 +288,12 @@ impl LibraryAction for FileCopyAction {
 		_context: Arc<CoreContext>,
 	) -> Result<Self::Output, ActionError> {
 		// An action built by hand skips the builder, so check again here.
-		refuse_cycle(&self.sources.paths, &self.destination).await?;
+		refuse_cycle(
+			&self.sources.paths,
+			&self.destination,
+			self.options.delete_after_copy,
+		)
+		.await?;
 
 		let mut options = self.options.clone();
 		options.conflict_resolution = self.on_conflict;
