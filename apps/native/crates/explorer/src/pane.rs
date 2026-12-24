@@ -3,12 +3,15 @@
 //! SD-112) over the user's home folder, read from disk, until the session and
 //! the live row source (W1-2, SD-120) feed it from the daemon, and the grid
 //! (W1-4) joins it.
+//!
+//! The pane takes focus when it first renders and on every press inside it,
+//! so its `Explorer` key context is on the dispatch path (W1-10, SD-114).
 
 use std::path::PathBuf;
 
 use gpui::{
 	div, App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-	IntoElement, ParentElement as _, Render, Styled as _, Subscription, Window,
+	IntoElement, MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
 };
 
 use sd_native_model::{Row, Selection, VecRowSource};
@@ -26,6 +29,7 @@ pub struct ExplorerPane {
 	rows: Vec<Row>,
 	sort: DirectorySortBy,
 	_list_events: Subscription,
+	focused_once: bool,
 }
 
 impl ExplorerPane {
@@ -52,6 +56,7 @@ impl ExplorerPane {
 				rows,
 				sort: DirectorySortBy::Name,
 				_list_events,
+				focused_once: false,
 			}
 		})
 	}
@@ -110,10 +115,18 @@ impl Focusable for ExplorerPane {
 }
 
 impl Render for ExplorerPane {
-	fn render(&mut self, _window: &mut Window, _cx: &mut Context<Self>) -> impl IntoElement {
+	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+		if !self.focused_once {
+			self.focused_once = true;
+			window.focus(&self.focus, cx);
+		}
+		let focus = self.focus.clone();
 		div()
 			.key_context(KEY_CONTEXT)
 			.track_focus(&self.focus)
+			.on_mouse_down(MouseButton::Left, move |_, window, cx| {
+				window.focus(&focus, cx);
+			})
 			.size_full()
 			.flex()
 			.flex_col()
