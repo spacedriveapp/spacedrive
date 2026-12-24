@@ -5822,13 +5822,56 @@ dependencies = [
  "gpui",
  "gpui-component",
  "gpui_platform",
+ "sd-native-explorer",
+ "sd-native-inspector",
+ "sd-native-model",
  "sd-native-platform",
+ "sd-native-quickpreview",
  "sd-native-services",
+ "sd-native-sidebar",
  "sd-native-theme",
+ "sd-native-thumbs",
+ "sd-native-topbar",
  "sd-native-ui",
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "sd-native-explorer"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "sd-native-model",
+ "sd-native-services",
+ "sd-native-theme",
+ "sd-native-ui",
+]
+
+[[package]]
+name = "sd-native-inspector"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "sd-native-model",
+ "sd-native-services",
+ "sd-native-theme",
+ "sd-native-ui",
+]
+
+[[package]]
+name = "sd-native-model"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-trait",
+ "gpui",
+ "sd-native-services",
+ "sd-native-theme",
+ "serde_json",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
@@ -5860,6 +5903,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "sd-native-quickpreview"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "sd-native-model",
+ "sd-native-services",
+ "sd-native-theme",
+ "sd-native-ui",
+]
+
+[[package]]
 name = "sd-native-services"
 version = "0.1.0"
 dependencies = [
@@ -5875,11 +5929,44 @@ dependencies = [
 ]
 
 [[package]]
+name = "sd-native-sidebar"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "sd-native-model",
+ "sd-native-services",
+ "sd-native-theme",
+ "sd-native-ui",
+]
+
+[[package]]
 name = "sd-native-theme"
 version = "0.1.0"
 dependencies = [
  "anyhow",
  "gpui",
+]
+
+[[package]]
+name = "sd-native-thumbs"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "sd-native-model",
+ "sd-native-services",
+ "sd-native-theme",
+ "sd-native-ui",
+]
+
+[[package]]
+name = "sd-native-topbar"
+version = "0.1.0"
+dependencies = [
+ "gpui",
+ "sd-native-model",
+ "sd-native-services",
+ "sd-native-theme",
+ "sd-native-ui",
 ]
 
 [[package]]

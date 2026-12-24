@@ -1,0 +1,37 @@
+[package]
+name        = "sd-native-model"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "The native client's shared gpui-side contracts: the window context, the explorer session, rows, row sources, selection and the thumbnail provider."
+
+[dependencies]
+gpui               = { workspace = true }
+sd-native-services = { path = "../services" }
+sd-native-theme    = { path = "../theme" }
+# Decodes file resources out of daemon events (live.rs).
+serde_json         = { workspace = true }
+tokio              = { workspace = true, features = ["sync"] }
+uuid               = { workspace = true }
+
+[dev-dependencies]
+anyhow             = { workspace = true }
+async-trait        = { workspace = true }
+# TestAppContext, for the dir source and session tests.
+gpui               = { workspace = true, features = ["test-support"] }
+sd-native-services = { path = "../services", features = ["test-support"] }
+# A runtime for the ignored live listing test.
+tokio              = { workspace = true, features = ["rt", "sync", "time"] }
+
+# The workspace table plus `string_slice`, which panics on a multibyte
+# boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro     = "deny"
+print_stderr  = "deny"
+print_stdout  = "deny"
+string_slice  = "deny"
+todo          = "deny"
+unimplemented = "deny"

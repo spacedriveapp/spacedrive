@@ -4,8 +4,11 @@
 //! inset mode with glass off: the sidebar on the left, and the workspace, an
 //! inset rounded panel holding the toolbar and the content pane. Until a
 //! surface exists the pane shows the daemon's state, and once connected, the
-//! library the app is on. The shell only composes; a surface gets its own
-//! folder beside this one and renders into the pane.
+//! library the app is on. The shell only composes: each wave-1 surface is a
+//! crate with its own view, mounted here at a fixed point (the sidebar
+//! column, the top bar, the explorer pane, the inspector beside it, and the
+//! Quick Preview layer over everything). Until a surface lands its view is
+//! empty, and the static skeleton and status beside it stay in place.
 
 pub mod layout;
 mod sidebar;
@@ -20,21 +23,57 @@ use gpui::{
 	IntoElement, ParentElement as _, Render, Styled as _, Window,
 };
 
+use sd_native_explorer::ExplorerPane;
+use sd_native_inspector::InspectorPanel;
+use sd_native_quickpreview::QuickPreviewLayer;
+use sd_native_sidebar::Sidebar;
+use sd_native_topbar::TopBar;
+
 use sd_native_services::ConnectionState;
 use sd_native_theme::ActiveTheme as _;
 
 use layout::{TOOLBAR_HEIGHT, WORKSPACE_BORDER, WORKSPACE_INSET, WORKSPACE_RADIUS};
 
+/// Install every surface's globals and key bindings. Call once at startup,
+/// before any window opens.
+pub fn register(cx: &mut App) {
+	sd_native_model::register(cx);
+	sd_native_thumbs::register(cx);
+	sd_native_sidebar::register(cx);
+	sd_native_topbar::register(cx);
+	sd_native_explorer::register(cx);
+	sd_native_inspector::register(cx);
+	sd_native_quickpreview::register(cx);
+}
+
+/// The surfaces the shell mounts, one view each.
+struct Mounts {
+	sidebar: Entity<Sidebar>,
+	top_bar: Entity<TopBar>,
+	explorer: Entity<ExplorerPane>,
+	inspector: Entity<InspectorPanel>,
+	quick_preview: Entity<QuickPreviewLayer>,
+}
+
 pub struct Shell {
 	connection: Entity<ConnectionState>,
+	mounts: Mounts,
 	focus: FocusHandle,
 }
 
 impl Shell {
 	pub fn new(connection: Entity<ConnectionState>, cx: &mut Context<Self>) -> Self {
 		cx.observe(&connection, |_, _, cx| cx.notify()).detach();
+		let mounts = Mounts {
+			sidebar: Sidebar::build(cx),
+			top_bar: TopBar::build(cx),
+			explorer: ExplorerPane::build(cx),
+			inspector: InspectorPanel::build(cx),
+			quick_preview: QuickPreviewLayer::build(cx),
+		};
 		Shell {
 			connection,
+			mounts,
 			focus: cx.focus_handle(),
 		}
 	}
@@ -79,8 +118,10 @@ impl Render for Shell {
 					.flex()
 					.overflow_hidden()
 					.child(sidebar::render(cx))
-					.child(workspace(&state, cx)),
+					.child(self.mounts.sidebar.clone())
+					.child(workspace(&state, &self.mounts, cx)),
 			)
+			.child(self.mounts.quick_preview.clone())
 	}
 }
 
@@ -88,7 +129,7 @@ impl Render for Shell {
 /// relative my-[10px] mr-[10px] overflow-hidden rounded-2xl border`
 /// (`ShellLayout.tsx:143-145`). The sidebar is always shown here, so
 /// `ml-[10px]` (`ShellLayout.tsx:146`) never applies.
-fn workspace(state: &ConnectionState, cx: &App) -> impl IntoElement {
+fn workspace(state: &ConnectionState, mounts: &Mounts, cx: &App) -> impl IntoElement {
 	let theme = cx.theme();
 	div()
 		.relative()
@@ -105,6 +146,7 @@ fn workspace(state: &ConnectionState, cx: &App) -> impl IntoElement {
 		.bg(theme.app)
 		.text_color(theme.ink)
 		.child(toolbar::render(state, cx))
+		.child(mounts.top_bar.clone())
 		.child(
 			// `relative flex min-w-0 flex-1 flex-col overflow-hidden pt-12`
 			// (`ShellLayout.tsx:187`).
@@ -118,11 +160,23 @@ fn workspace(state: &ConnectionState, cx: &App) -> impl IntoElement {
 				.pt(TOOLBAR_HEIGHT)
 				.child(
 					div()
+						.relative()
 						.flex_1()
+						.min_h_0()
 						.flex()
-						.items_center()
-						.justify_center()
-						.child(status::render(state)),
+						.child(
+							div()
+								.relative()
+								.flex_1()
+								.min_w_0()
+								.flex()
+								.items_center()
+								.justify_center()
+								.child(status::render(state))
+								// The explorer pane, over the status until its views land.
+								.child(div().absolute().inset_0().child(mounts.explorer.clone())),
+						)
+						.child(mounts.inspector.clone()),
 				),
 		)
 }

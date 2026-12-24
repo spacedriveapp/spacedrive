@@ -1,15 +1,12 @@
 //! The `spacedrive-native` binary: one window over the shell.
 
-use gpui::{
-	px, size, App, AppContext as _, Bounds, Focusable as _, Menu, MenuItem, WindowBounds,
-	WindowOptions,
-};
-use gpui_component::Root;
+use gpui::{px, size, App, Bounds, Focusable as _, Menu, MenuItem, WindowBounds, WindowOptions};
 use gpui_platform::application;
 use tracing_subscriber::EnvFilter;
 
 use sd_native::actions::{self, CloseWindow, Quit};
-use sd_native::shell::Shell;
+use sd_native::root::WindowRoot;
+use sd_native::shell::{self, Shell};
 use sd_native::{appearance, state};
 use sd_native_services::{Connection, Target};
 use sd_native_theme::Assets;
@@ -39,6 +36,7 @@ fn main() {
 		gpui_component::init(cx);
 		appearance::install(appearance::theme_for(cx.window_appearance()), cx);
 		cx.bind_keys(actions::key_bindings());
+		shell::register(cx);
 		cx.on_action(|_: &Quit, cx| cx.quit());
 		cx.on_action(|_: &CloseWindow, cx| {
 			if let Some(window) = cx.active_window() {
@@ -79,7 +77,7 @@ fn main() {
 					appearance::install(appearance::theme_for(window.appearance()), cx);
 				})
 				.detach();
-			cx.new(|cx| Root::new(shell, window, cx))
+			WindowRoot::build(shell, cx)
 		});
 		if let Err(error) = opened {
 			tracing::error!(%error, "could not open the window");

@@ -27,6 +27,7 @@ macro_rules! icons {
 
 icons! {
 	Books => "icons/phosphor/regular/books.svg",
+CaretDown => "icons/phosphor/regular/caret-down.svg",
 	CircleNotch => "icons/phosphor/regular/circle-notch.svg",
 	GearSix => "icons/phosphor/regular/gear-six.svg",
 	HardDrives => "icons/phosphor/regular/hard-drives.svg",

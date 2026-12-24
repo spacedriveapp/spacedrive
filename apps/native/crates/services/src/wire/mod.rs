@@ -16,8 +16,11 @@
 //! To read a new core type, add the mirror to its domain file (or a new file
 //! declared below) and a case to the core test.
 
+mod devices;
 mod events;
 mod files;
+mod files_ops;
+mod layouts;
 mod libraries;
 mod navigation;
 mod paths;
@@ -26,11 +29,21 @@ mod sources;
 mod status;
 mod tags;
 mod thumbs;
+mod volumes;
 
 use serde::Serialize;
 
+// No case in core's drift test reads these yet.
+#[allow(unused_imports)]
+pub use devices::*;
 pub use events::*;
 pub use files::*;
+// No case in core's drift test reads these yet.
+#[allow(unused_imports)]
+pub use files_ops::*;
+// No case in core's drift test reads these yet.
+#[allow(unused_imports)]
+pub use layouts::*;
 pub use libraries::*;
 pub use navigation::*;
 pub use paths::*;
@@ -39,6 +52,9 @@ pub use sources::*;
 pub use status::*;
 pub use tags::*;
 pub use thumbs::*;
+// No case in core's drift test reads these yet.
+#[allow(unused_imports)]
+pub use volumes::*;
 
 /// An op input, and the daemon method it is sent under.
 ///

@@ -1,0 +1,37 @@
+[package]
+name        = "sd-native-explorer"
+version     = "0.1.0"
+edition     = "2021"
+publish     = false
+description = "The native client's explorer pane: list and grid views, selection, keyboard, file actions and search."
+
+[features]
+# The explorer's preview scenes, for sd-native-preview. Dev only: `sd-native`'s
+# `preview` feature turns it on, and a release build refuses it.
+preview = ["sd-native-ui/preview"]
+
+# A feature crate: it may depend on model, ui, theme and services, never on
+# another feature crate. crates/model/tests/dependency_direction.rs checks it.
+[dependencies]
+gpui               = { workspace = true }
+sd-native-model    = { path = "../model" }
+sd-native-services = { path = "../services" }
+sd-native-theme    = { path = "../theme" }
+sd-native-ui       = { path = "../ui" }
+
+[dev-dependencies]
+# The in-memory daemon, for the file-op tests (SD-123).
+sd-native-services = { path = "../services", features = ["test-support"] }
+
+# The workspace table plus `string_slice`, which panics on a multibyte
+# boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.
+[lints.rust]
+unsafe_code = "forbid"
+
+[lints.clippy]
+dbg_macro     = "deny"
+print_stderr  = "deny"
+print_stdout  = "deny"
+string_slice  = "deny"
+todo          = "deny"
+unimplemented = "deny"
