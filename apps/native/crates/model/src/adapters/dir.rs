@@ -26,7 +26,7 @@ use std::future::Future;
 use std::ops::Range;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use gpui::{App, AppContext as _, Context, Entity, Global, Subscription, Task};
 use tokio::sync::broadcast::error::RecvError;
@@ -287,13 +287,33 @@ impl DirListing {
 pub type DaemonFuture = Pin<Box<dyn Future<Output = ()> + Send>>;
 
 /// Where daemon calls run. The live client talks over tokio sockets, so its
-/// calls must run on the services runtime, not gpui's executor; the app
-/// installs this with a spawner onto that runtime. Without it, calls run
-/// inline, which is right for the in-memory client.
+/// calls must run on a tokio runtime, not gpui's executor; the app installs
+/// this with a spawner onto the services runtime. Without it, calls run on
+/// [`fallback_runtime`].
 #[derive(Clone)]
 pub struct DaemonRuntime(pub Arc<dyn Fn(DaemonFuture) + Send + Sync>);
 
 impl Global for DaemonRuntime {}
+
+/// One tokio runtime for the whole process, started on first use, for daemon
+/// calls made before the app installs a [`DaemonRuntime`]. It is a
+/// current-thread runtime driven by one named thread for the life of the
+/// process.
+fn fallback_runtime() -> &'static tokio::runtime::Handle {
+	static FALLBACK: OnceLock<tokio::runtime::Handle> = OnceLock::new();
+	FALLBACK.get_or_init(|| {
+		let runtime = tokio::runtime::Builder::new_current_thread()
+			.enable_all()
+			.build()
+			.expect("the fallback daemon runtime starts");
+		let handle = runtime.handle().clone();
+		std::thread::Builder::new()
+			.name("sd-native-daemon-fallback".into())
+			.spawn(move || runtime.block_on(std::future::pending::<()>()))
+			.expect("the fallback daemon runtime thread starts");
+		handle
+	})
+}
 
 /// Run `call` where daemon calls run, and wait for its answer. `None` when
 /// the runtime dropped it.
@@ -301,16 +321,27 @@ pub async fn on_daemon<T: Send + 'static>(
 	runtime: Option<DaemonRuntime>,
 	call: impl Future<Output = T> + Send + 'static,
 ) -> Option<T> {
+	let (tx, rx) = oneshot::channel();
+	let call = async move {
+		let _ = tx.send(call.await);
+	};
 	match runtime {
-		None => Some(call.await),
-		Some(DaemonRuntime(spawn)) => {
-			let (tx, rx) = oneshot::channel();
-			spawn(Box::pin(async move {
-				let _ = tx.send(call.await);
-			}));
-			rx.await.ok()
-		}
+		Some(DaemonRuntime(spawn)) => spawn(Box::pin(call)),
+		None => drop(fallback_runtime().spawn(call)),
 	}
+	rx.await.ok()
+}
+
+/// Runs daemon calls on the test executor, so the in-memory client stays
+/// deterministic under gpui's test scheduler.
+#[cfg(test)]
+pub(crate) fn install_test_runtime(cx: &mut gpui::TestAppContext) {
+	cx.update(|cx| {
+		let executor = cx.background_executor().clone();
+		cx.set_global(DaemonRuntime(Arc::new(move |call| {
+			executor.spawn(call).detach()
+		})));
+	});
 }
 
 type Callbacks = Rc<RefCell<Vec<Option<Box<dyn FnMut(&RowChange)>>>>>;
@@ -798,6 +829,7 @@ mod tests {
 
 	#[gpui::test]
 	fn a_refresh_storm_costs_one_refetch(cx: &mut TestAppContext) {
+		install_test_runtime(cx);
 		let client = small();
 		let (events, rx) = broadcast::channel(16);
 		let source = cx.update(|cx| {
@@ -852,6 +884,7 @@ mod tests {
 
 	#[gpui::test]
 	fn views_request_pages_by_range(cx: &mut TestAppContext) {
+		install_test_runtime(cx);
 		let memory = client();
 		let source =
 			cx.update(|cx| DirSource::open(shape(), Paging::Paged, LIBRARY, memory, None, cx));
@@ -861,6 +894,35 @@ mod tests {
 		cx.run_until_parked();
 		let name = source.read_with(cx, |source, _| source.row(5000).map(|r| r.name.clone()));
 		assert_eq!(name.as_deref(), Some("f004900.txt"));
+	}
+
+	/// With no hook installed, the live client's calls run on the fallback
+	/// runtime: a daemon that is not there is an error, not a panic for
+	/// want of a tokio reactor.
+	#[gpui::test]
+	fn a_live_client_without_a_hook_fails_without_panicking(cx: &mut TestAppContext) {
+		use sd_native_services::LiveClient;
+		// The answer arrives from the fallback runtime's thread.
+		cx.executor().allow_parking();
+		let client = Arc::new(LiveClient::new("127.0.0.1:1".into(), std::env::temp_dir()));
+		let source =
+			cx.update(|cx| DirSource::open(shape(), Paging::Paged, LIBRARY, client, None, cx));
+		let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+		let error = loop {
+			cx.run_until_parked();
+			let error =
+				source.read_with(cx, |source, _| source.listing().error().map(str::to_owned));
+			if let Some(error) = error {
+				break error;
+			}
+			assert!(
+				std::time::Instant::now() < deadline,
+				"no answer from the fallback runtime"
+			);
+			std::thread::sleep(std::time::Duration::from_millis(10));
+		};
+		assert!(!error.is_empty());
+		assert!(!source.read_with(cx, |source, _| source.listing().is_loading()));
 	}
 
 	/// Pages the real home folder through the daemon this build would
