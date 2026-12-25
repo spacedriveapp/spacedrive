@@ -7,7 +7,7 @@ use anyhow::{anyhow, Context, Result};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
-use tracing::{debug, info};
+use tracing::info;
 
 /// Supported filesystems for test volumes
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -201,7 +201,7 @@ impl MacOSTestVolumeManager {
 
 		let disk_path = String::from_utf8_lossy(&output.stdout).trim().to_string();
 
-		debug!("Created RAM disk at {}", disk_path);
+		tracing::debug!("Created RAM disk at {}", disk_path);
 
 		// Format the disk
 		let fs_type = match config.filesystem {
