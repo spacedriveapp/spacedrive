@@ -458,7 +458,13 @@ mod tests {
 		memory.set_libraries(vec![library("Alpha", ALPHA)]);
 		send.send(json!({"LibraryClosed": {"id": BETA.to_string(), "name": "Beta"}}))
 			.expect("the bus");
-		settle(cx, |cx| installed(&window, cx).is_none());
+		// Wait on the close signal itself: the list alone can empty the
+		// context before the signal is handled.
+		settle(cx, |cx| {
+			window
+				.update(cx, |this, _, _| this.closed)
+				.expect("the window is open")
+		});
 
 		// It stays library-less: it does not take Alpha's place, and the
 		// Libraries menu no longer finds it on Beta.
