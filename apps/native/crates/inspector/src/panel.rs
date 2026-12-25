@@ -115,8 +115,8 @@ impl InspectorPanel {
 		rows
 	}
 
-	/// The client and library this panel reads through. A panel finds its
-	/// window's context itself when it first draws, so this is for a host
+	/// The client and library this panel reads through. A panel follows its
+	/// window's installed context itself when it draws, so this is for a host
 	/// that has one in hand.
 	pub fn set_context(&mut self, context: WindowCx, cx: &mut Context<Self>) {
 		self.context = Some(context);
