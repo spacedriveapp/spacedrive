@@ -13,6 +13,17 @@ sd-native-model    = { path = "../model" }
 sd-native-services = { path = "../services" }
 sd-native-theme    = { path = "../theme" }
 sd-native-ui       = { path = "../ui" }
+# Resolves `files.local_path` on a thread of its own, off gpui's executor.
+tokio              = { workspace = true, features = ["rt", "sync"] }
+
+[dev-dependencies]
+# The demo's `--shots` mode renders headless, through gpui's test platform.
+gpui               = { workspace = true, features = ["test-support"] }
+gpui_platform      = { workspace = true, features = ["test-support"] }
+image              = { workspace = true }
+sd-native-services = { path = "../services", features = ["test-support"] }
+tempfile           = { workspace = true }
+uuid               = { workspace = true }
 
 # The workspace table plus `string_slice`, which panics on a multibyte
 # boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.

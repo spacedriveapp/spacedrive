@@ -5909,10 +5909,15 @@ name = "sd-native-quickpreview"
 version = "0.1.0"
 dependencies = [
  "gpui",
+ "gpui_platform",
+ "image",
  "sd-native-model",
  "sd-native-services",
  "sd-native-theme",
  "sd-native-ui",
+ "tempfile",
+ "tokio",
+ "uuid",
 ]
 
 [[package]]
