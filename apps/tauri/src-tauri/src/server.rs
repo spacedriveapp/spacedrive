@@ -404,8 +404,7 @@ mod tests {
 			source_height: 8,
 		};
 		// Opaque red, written the way a baker writes it: B, G, R, A.
-		let pixels: Vec<u8> = std::iter::repeat([0x00, 0x00, 0xFF, 0xFF])
-			.take(8 * 8)
+		let pixels: Vec<u8> = std::iter::repeat_n([0x00, 0x00, 0xFF, 0xFF], 8 * 8)
 			.flatten()
 			.collect();
 		writer.write(uuid, 3, frame, &pixels).expect("tile writes");
@@ -458,8 +457,7 @@ mod tests {
 			source_width: 4032,
 			source_height: 1512,
 		};
-		let pixels: Vec<u8> = std::iter::repeat([0x00, 0xFF, 0x00, 0xFF])
-			.take(16 * 6)
+		let pixels: Vec<u8> = std::iter::repeat_n([0x00, 0xFF, 0x00, 0xFF], 16 * 6)
 			.flatten()
 			.collect();
 		writer.write(uuid, 1, frame, &pixels).expect("tile writes");
