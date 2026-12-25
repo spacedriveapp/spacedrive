@@ -9,6 +9,7 @@ use sd_native_ui::scene::Scene;
 pub fn all() -> Vec<Scene> {
 	[
 		crate::shell::scenes::scenes(),
+		sd_native_explorer::list::scenes::scenes(),
 		sd_native_ui::gallery::scenes(),
 	]
 	.into_iter()
