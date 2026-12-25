@@ -211,6 +211,7 @@ async fn test_rule_toggles_basic() {
 		only_images: false,
 		no_dev_dirs: false,
 	};
+	#[cfg(any(target_os = "macos", target_os = "windows"))]
 	let ruler = build_default_ruler(toggles, root, root).await;
 	#[cfg(target_os = "macos")]
 	{
