@@ -35,4 +35,5 @@ pub const KEY_CONTEXT: &str = "Explorer";
 /// Bind the explorer's keys. Call once at startup.
 pub fn register(cx: &mut App) {
 	cx.bind_keys(actions::key_bindings());
+	search::register(cx);
 }

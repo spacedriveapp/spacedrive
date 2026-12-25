@@ -184,6 +184,8 @@ impl<S: RowSource> ListView<S> {
 		let now = clock::now();
 		let selection = self.selection.read(cx);
 		let source = self.source.read(cx);
+		// A paged source loads what the view shows.
+		source.request(range.clone());
 		let mut rows = Vec::with_capacity(range.len());
 		for index in range {
 			// A row the source has not loaded yet draws as a placeholder.

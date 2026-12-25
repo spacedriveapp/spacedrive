@@ -8,7 +8,7 @@ description = "The native client's explorer pane: list and grid views, selection
 [features]
 # The explorer's preview scenes, for sd-native-preview. Dev only: `sd-native`'s
 # `preview` feature turns it on, and a release build refuses it.
-preview = ["sd-native-ui/preview"]
+preview = ["sd-native-ui/preview", "sd-native-services/test-support", "dep:tokio"]
 
 # A feature crate: it may depend on model, ui, theme and services, never on
 # another feature crate. crates/model/tests/dependency_direction.rs checks it.
@@ -18,6 +18,14 @@ sd-native-model    = { path = "../model" }
 sd-native-services = { path = "../services" }
 sd-native-theme    = { path = "../theme" }
 sd-native-ui       = { path = "../ui" }
+# Runs the live search scene's daemon calls. Only the preview feature uses it.
+tokio              = { workspace = true, features = ["rt", "rt-multi-thread", "time"], optional = true }
+
+[dev-dependencies]
+# TestAppContext and the in-memory client, for the search field tests.
+gpui               = { workspace = true, features = ["test-support"] }
+sd-native-services = { path = "../services", features = ["test-support"] }
+uuid               = { workspace = true }
 
 # The workspace table plus `string_slice`, which panics on a multibyte
 # boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.

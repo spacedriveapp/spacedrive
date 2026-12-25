@@ -14,13 +14,17 @@ use gpui::{
 	IntoElement, MouseButton, ParentElement as _, Render, Styled as _, Subscription, Window,
 };
 
-use sd_native_model::{Row, Selection, VecRowSource};
+use sd_native_model::{ExplorerSession, Row, Selection, VecRowSource};
 use sd_native_services::wire::{DirectorySortBy, SdPath};
 
 use crate::list::{local, ListEvent, ListView};
+use crate::search::{CloseSearch, SearchResults};
 use crate::KEY_CONTEXT;
 
 pub struct ExplorerPane {
+	session: Entity<ExplorerSession>,
+	/// What shows while the session searches.
+	search: Entity<SearchResults>,
 	focus: FocusHandle,
 	focused_once: bool,
 	list: Entity<ListView<VecRowSource>>,
@@ -30,10 +34,12 @@ pub struct ExplorerPane {
 	rows: Vec<Row>,
 	sort: DirectorySortBy,
 	_list_events: Subscription,
+	_session: Subscription,
 }
 
 impl ExplorerPane {
-	pub fn build(cx: &mut App) -> Entity<ExplorerPane> {
+	pub fn build(session: Entity<ExplorerSession>, cx: &mut App) -> Entity<ExplorerPane> {
+		let search = SearchResults::build(session.clone(), cx);
 		cx.new(|cx| {
 			let dir = local::home();
 			let rows = dir
@@ -47,7 +53,10 @@ impl ExplorerPane {
 				&list,
 				|pane: &mut ExplorerPane, _, event: &ListEvent, cx| pane.list_event(event, cx),
 			);
+			let _session = cx.observe(&session, |_, _, cx| cx.notify());
 			ExplorerPane {
+				session,
+				search,
 				focus: cx.focus_handle(),
 				focused_once: false,
 				list,
@@ -57,6 +66,7 @@ impl ExplorerPane {
 				rows,
 				sort: DirectorySortBy::Name,
 				_list_events,
+				_session,
 			}
 		})
 	}
@@ -120,16 +130,31 @@ impl Render for ExplorerPane {
 			self.focused_once = true;
 			window.focus(&self.focus, cx);
 		}
-		let focus = self.focus.clone();
+		let searching = self.session.read(cx).is_searching();
 		div()
 			.key_context(KEY_CONTEXT)
 			.track_focus(&self.focus)
-			.on_mouse_down(MouseButton::Left, move |_, window, cx| {
-				window.focus(&focus, cx);
-			})
+			// Escape returns from a search to the folder.
+			.on_action(cx.listener(|this, _: &CloseSearch, _, cx| {
+				this.session
+					.update(cx, |session, cx| session.close_search(cx));
+			}))
+			// A click in the pane takes focus from the search field.
+			.on_mouse_down(
+				MouseButton::Left,
+				cx.listener(|this, _, window, cx| {
+					if !this.focus.contains_focused(window, cx) {
+						window.focus(&this.focus, cx);
+					}
+				}),
+			)
 			.size_full()
 			.flex()
 			.flex_col()
-			.child(self.list.clone())
+			.child(if searching {
+				self.search.clone().into_any_element()
+			} else {
+				self.list.clone().into_any_element()
+			})
 	}
 }
