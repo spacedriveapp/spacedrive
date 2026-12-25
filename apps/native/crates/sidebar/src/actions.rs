@@ -1,5 +1,6 @@
-//! The sidebar's actions and their default keys. None yet; the card that builds
-//! the sidebar adds them here, from React's keybind registry.
+//! The sidebar's actions and their default keys. React's sidebar registers
+//! none (`util/keybinds/registry.ts@723724b` has no `sidebar.*` id), so there
+//! are none here.
 
 use gpui::KeyBinding;
 

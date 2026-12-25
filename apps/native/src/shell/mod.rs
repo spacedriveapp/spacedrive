@@ -8,10 +8,9 @@
 //! crate with its own view, mounted here at a fixed point (the sidebar
 //! column, the top bar, the explorer pane, the inspector beside it, and the
 //! Quick Preview layer over everything). Until a surface lands its view is
-//! empty, and the static skeleton and status beside it stay in place.
+//! empty, and the status beside it stays in place.
 
 pub mod layout;
-mod sidebar;
 mod status;
 
 #[cfg(feature = "preview")]
@@ -85,10 +84,16 @@ impl Shell {
 		let mounts = Mounts {
 			sidebar: Sidebar::build(cx),
 			top_bar,
-			explorer: ExplorerPane::build(session, cx),
+			explorer: ExplorerPane::build(session.clone(), cx),
 			inspector: InspectorPanel::build(cx),
 			quick_preview: QuickPreviewLayer::build(cx),
 		};
+		mounts.sidebar.update(cx, |sidebar, cx| {
+			sidebar.set_session(session, cx);
+			if sd_native_platform::chrome().transparent_titlebar {
+				sidebar.set_top_inset(layout::NAV_PADDING_TOP_UNDER_CHROME, cx);
+			}
+		});
 		Shell {
 			connection,
 			mounts,
@@ -135,7 +140,6 @@ impl Render for Shell {
 					.min_h_0()
 					.flex()
 					.overflow_hidden()
-					.child(sidebar::render(cx))
 					.child(self.mounts.sidebar.clone())
 					.child(workspace(&state, &self.mounts, cx)),
 			)

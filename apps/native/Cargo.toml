@@ -86,7 +86,7 @@ path = "src/main.rs"
 [features]
 # Scene registration for sd-native-preview. Dev only: a release build that
 # enables it fails to compile.
-preview = ["sd-native-ui/preview", "sd-native-explorer/preview", "sd-native-topbar/preview"]
+preview = ["sd-native-ui/preview", "sd-native-explorer/preview", "sd-native-topbar/preview", "sd-native-sidebar/preview"]
 
 [dependencies]
 gpui               = { workspace = true }

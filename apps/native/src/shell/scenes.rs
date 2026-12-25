@@ -15,7 +15,7 @@ pub fn scenes() -> Vec<Scene> {
 	vec![
 		Scene {
 			name: "shell-skeleton",
-			description: "The inset shell and its static sidebar skeleton (pinned state)",
+			description: "The inset shell, connected, with the sidebar empty (pinned state)",
 			needs_daemon: false,
 			build: |_, _, cx| {
 				pinned(
