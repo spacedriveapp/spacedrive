@@ -10,7 +10,9 @@ mod button;
 mod dialog;
 mod glyph;
 mod input;
+mod menu;
 mod notice;
+mod popover;
 mod toast;
 
 use gpui::{
@@ -32,7 +34,9 @@ pub const SECTIONS: &[Section] = &[
 	dialog::SECTION,
 	glyph::SECTION,
 	input::SECTION,
+	menu::SECTION,
 	notice::SECTION,
+	popover::SECTION,
 	toast::SECTION,
 ];
 
