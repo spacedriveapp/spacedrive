@@ -162,8 +162,10 @@ impl LibraryWindow {
 		self.closed = true;
 		self._listener = None;
 		cx.default_global::<Registry>().0.remove(&self.id);
-		self.install_context(None, window, cx);
-		window.refresh();
+		// Sync installs the library-less context and shows the window empty
+		// even while the list still has the library. `closed` keeps it from
+		// binding again.
+		self.sync(window, cx);
 	}
 
 	/// Give the window's readers (sidebar, inspector, Quick Look) the
@@ -462,7 +464,9 @@ mod tests {
 		// context before the signal is handled.
 		settle(cx, |cx| {
 			window
-				.update(cx, |this, _, _| this.closed)
+				.update(cx, |this, _, cx| {
+					this.closed && *this.shown.read(cx) == ConnectionState::Ready { library: None }
+				})
 				.expect("the window is open")
 		});
 
@@ -498,11 +502,18 @@ mod tests {
 		// The daemon says Beta closed while the list still has it.
 		send.send(json!({"LibraryClosed": {"id": BETA.to_string(), "name": "Beta"}}))
 			.expect("the bus");
+		let mut shown = None;
 		settle(cx, |cx| {
 			window
-				.update(cx, |this, _, _| this.closed)
+				.update(cx, |this, _, cx| {
+					shown = Some(this.shown.read(cx).clone());
+					this.closed
+				})
 				.expect("the window is open")
 		});
+		// Read in the same update that saw the close: the window shows no
+		// library, not Beta, though the list still has Beta.
+		assert_eq!(shown, Some(ConnectionState::Ready { library: None }));
 
 		// The list changes, Beta back in it among others: the window takes
 		// none of them.
