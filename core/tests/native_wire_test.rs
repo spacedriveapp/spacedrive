@@ -14,33 +14,53 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 use uuid::Uuid;
 
-use sd_core::domain::addressing::SdPath;
-use sd_core::domain::content_identity::ContentKind;
+use sd_core::domain::addressing::{SdPath, SdPathBatch};
+use sd_core::domain::content_identity::{ContentIdentity, ContentKind};
+use sd_core::domain::device::OperatingSystem;
 use sd_core::domain::file::{EntryKind, File};
+use sd_core::domain::layout::{
+	GroupType, ItemType, Layout, LayoutGroup, LayoutGroupWithItems, LayoutItem, SidebarLayout,
+};
+use sd_core::domain::media_data::{AudioMediaData, ImageMediaData, VideoMediaData};
 use sd_core::domain::resource::Identifiable;
 use sd_core::domain::sidecar::{SidecarFormat, SidecarKind, SidecarVariant};
-use sd_core::domain::Tag;
+use sd_core::domain::volume::{DiskType, MountType, Volume, VolumeFingerprint, VolumeType};
+use sd_core::domain::{Device, Tag};
+use sd_core::infra::job::handle::JobReceipt;
+use sd_core::infra::job::types::JobId;
 use sd_core::infra::wire::Wire;
 use sd_core::ops::core::status::output::{
 	CoreStatus, DeviceInfo, ServiceState, ServiceStatus, SystemInfo,
 };
+use sd_core::ops::devices::list::query::ListLibraryDevicesInput;
+use sd_core::ops::files::copy::action::FileConflictResolution;
+use sd_core::ops::files::copy::input::{CopyMethod, FileCopyInput};
+use sd_core::ops::files::delete::input::{DeleteTargets, FileDeleteInput};
 use sd_core::ops::files::query::{
 	DirectoryListingInput, DirectoryListingOutput, DirectorySortBy, FileByIdQuery, LocalPathInput,
 	LocalPathOutput,
 };
+use sd_core::ops::files::rename::input::FileRenameInput;
+use sd_core::ops::layouts::{LayoutsListOutput, LayoutsListQueryInput, SidebarLayoutQueryInput};
 use sd_core::ops::libraries::list::query::ListLibrariesInput;
 use sd_core::ops::libraries::list::LibraryInfo;
 use sd_core::ops::navigation::get::{NavigationFocusInput, NavigationFocusOutput};
 use sd_core::ops::navigation::set::SetNavigationFocusInput;
 use sd_core::ops::navigation::NavigationFocus;
 use sd_core::ops::network::status::output::NetworkStatus;
+use sd_core::ops::paths::{SystemFolder, SystemFoldersInput, SystemFoldersOutput};
 use sd_core::ops::search::media::{MediaCursor, MediaSearchInput, MediaSearchOutput};
-use sd_core::ops::search::{FileSearchInput, SearchFilters, SearchScope, TagFilter};
+use sd_core::ops::search::{
+	FileSearchInput, FileSearchOutput, PaginationInfo, PaginationOptions, SearchFacets,
+	SearchFilters, SearchMode, SearchScope, SortDirection, SortField, SortOptions, TagFilter,
+};
 use sd_core::ops::sources::list::{ListSourcesInput, SourceInfo};
 use sd_core::ops::tags::{
-	ApplyTagsInput, SearchTagsInput, SearchTagsOutput, TagTargets, UnapplyTagsInput,
+	ApplyTagsInput, ApplyTagsOutput, CreateTagInput, CreateTagOutput, SearchTagsInput,
+	SearchTagsOutput, TagTargets, UnapplyTagsInput, UnapplyTagsOutput,
 };
 use sd_core::ops::thumbs::request::{ThumbRequestInput, ThumbRequestOutput, ThumbSource};
+use sd_core::ops::volumes::{VolumeFilter, VolumeListOutput, VolumeListQueryInput};
 use sd_core::service::thumbs::{Thumbnail, TileIdentity};
 use sd_core::volume::backend::CloudServiceType;
 
@@ -153,6 +173,48 @@ fn filters() -> SearchFilters {
 		has_location: Some(true),
 		..SearchFilters::default()
 	}
+}
+
+/// A field the daemon writes as null and the app leaves out read the same.
+fn without_nulls(value: serde_json::Value) -> serde_json::Value {
+	use serde_json::Value;
+	match value {
+		Value::Object(map) => Value::Object(
+			map.into_iter()
+				.filter(|(_, value)| !value.is_null())
+				.map(|(key, value)| (key, without_nulls(value)))
+				.collect(),
+		),
+		Value::Array(items) => Value::Array(items.into_iter().map(without_nulls).collect()),
+		other => other,
+	}
+}
+
+/// Encode `native` as the app does, decode it as the core type `C`, and
+/// encode that again: the daemon must read it as the app wrote it.
+fn agree<N: Serialize, C: DeserializeOwned + Serialize>(native: &N) -> C {
+	let core: C = decode(native);
+	assert_eq!(
+		without_nulls(serde_json::to_value(&core).unwrap()),
+		without_nulls(serde_json::to_value(native).unwrap()),
+		"{} reads {} differently",
+		std::any::type_name::<C>(),
+		std::any::type_name::<N>()
+	);
+	core
+}
+
+/// Encode `core`, decode it as the mirror `N` and encode that again: the
+/// app must write back what the daemon wrote.
+fn same<N: DeserializeOwned + Serialize>(core: &impl Serialize) -> N {
+	let native: N = decode(core);
+	assert_eq!(
+		serde_json::to_value(&native).unwrap(),
+		serde_json::to_value(core).unwrap(),
+		"{} drops or changes a field",
+		std::any::type_name::<N>()
+	);
+	native
 }
 
 fn assert_tag(native: &native::Tag, core: &Tag) {
@@ -273,6 +335,46 @@ fn methods_match() {
 	assert_eq!(
 		<native::DirectoryListingInput as Op>::METHOD,
 		<DirectoryListingInput as Wire>::METHOD
+	);
+	assert_eq!(
+		<native::ListLibraryDevicesInput as Op>::METHOD,
+		<ListLibraryDevicesInput as Wire>::METHOD
+	);
+	assert_eq!(
+		<native::VolumeListQueryInput as Op>::METHOD,
+		<VolumeListQueryInput as Wire>::METHOD
+	);
+	assert_eq!(
+		<native::SearchFilesInput as Op>::METHOD,
+		<FileSearchInput as Wire>::METHOD
+	);
+	assert_eq!(
+		<native::SystemFoldersInput as Op>::METHOD,
+		<SystemFoldersInput as Wire>::METHOD
+	);
+	assert_eq!(
+		<native::LayoutsListQueryInput as Op>::METHOD,
+		<LayoutsListQueryInput as Wire>::METHOD
+	);
+	assert_eq!(
+		<native::SidebarLayoutQueryInput as Op>::METHOD,
+		<SidebarLayoutQueryInput as Wire>::METHOD
+	);
+	assert_eq!(
+		<native::FileRenameInput as Op>::METHOD,
+		<FileRenameInput as Wire>::METHOD
+	);
+	assert_eq!(
+		<native::FileDeleteInput as Op>::METHOD,
+		<FileDeleteInput as Wire>::METHOD
+	);
+	assert_eq!(
+		<native::FileCopyInput as Op>::METHOD,
+		<FileCopyInput as Wire>::METHOD
+	);
+	assert_eq!(
+		<native::CreateTagInput as Op>::METHOD,
+		<CreateTagInput as Wire>::METHOD
 	);
 }
 
@@ -762,4 +864,796 @@ fn resource_events_decode() {
 		}
 		other => panic!("decoded as {other:?}"),
 	}
+}
+
+fn device() -> Device {
+	let mut device = Device::new("Laptop".to_string());
+	device.is_online = true;
+	device.is_current = true;
+	device.is_paired = true;
+	device.is_connected = true;
+	device
+}
+
+fn volume(name: &str) -> Volume {
+	let mut volume = Volume::new(
+		Uuid::new_v4(),
+		VolumeFingerprint(format!("fingerprint-{name}")),
+		name.to_string(),
+		PathBuf::from(format!("/Volumes/{name}")),
+	);
+	volume.is_tracked = true;
+	volume.volume_type = VolumeType::External;
+	volume.mount_type = MountType::External;
+	volume.disk_type = DiskType::SSD;
+	volume.total_capacity = 1_000_000_000_000;
+	volume.available_space = 250_000_000_000;
+	volume
+}
+
+#[test]
+fn device_lists_decode() {
+	let input: ListLibraryDevicesInput = agree(&native::ListLibraryDevicesInput::sidebar());
+	assert!(input.include_offline && input.show_paired && !input.include_details);
+
+	// A list from before the ephemeral fields existed still decodes.
+	let core = device();
+	let mirrored: Vec<native::Device> = decode(&vec![core.clone()]);
+	assert_eq!(mirrored[0].id, core.id);
+	assert_eq!(mirrored[0].name, "Laptop");
+	assert_eq!(mirrored[0].slug, core.slug);
+	assert_eq!(mirrored[0].hardware_model, core.hardware_model);
+	assert!(mirrored[0].is_online);
+	assert!(mirrored[0].is_current && mirrored[0].is_paired && mirrored[0].is_connected);
+
+	let mut legacy = serde_json::to_value(&core).unwrap();
+	for field in ["is_current", "is_paired", "is_connected"] {
+		legacy.as_object_mut().unwrap().remove(field);
+	}
+	let legacy: native::Device = serde_json::from_value(legacy).expect("decodes without flags");
+	assert!(!legacy.is_current && !legacy.is_paired && !legacy.is_connected);
+
+	assert_eq!(native::Device::RESOURCE_TYPE, Device::resource_type());
+
+	for os in [
+		OperatingSystem::MacOS,
+		OperatingSystem::Windows,
+		OperatingSystem::Linux,
+		OperatingSystem::IOs,
+		OperatingSystem::Android,
+		OperatingSystem::Other,
+	] {
+		// A variant added to core stops this match compiling.
+		match os {
+			OperatingSystem::MacOS
+			| OperatingSystem::Windows
+			| OperatingSystem::Linux
+			| OperatingSystem::IOs
+			| OperatingSystem::Android
+			| OperatingSystem::Other => {}
+		}
+		let _: native::OperatingSystem = same(&os);
+	}
+}
+
+#[test]
+fn volume_lists_decode() {
+	for (native_filter, core_filter) in [
+		(native::VolumeFilter::TrackedOnly, VolumeFilter::TrackedOnly),
+		(
+			native::VolumeFilter::UntrackedOnly,
+			VolumeFilter::UntrackedOnly,
+		),
+		(native::VolumeFilter::All, VolumeFilter::All),
+	] {
+		match core_filter {
+			VolumeFilter::TrackedOnly | VolumeFilter::UntrackedOnly | VolumeFilter::All => {}
+		}
+		let input: VolumeListQueryInput = agree(&native::VolumeListQueryInput {
+			filter: native_filter,
+		});
+		assert_eq!(
+			serde_json::to_value(input.filter).unwrap(),
+			serde_json::to_value(core_filter).unwrap()
+		);
+	}
+
+	let unknown = Volume::new(
+		Uuid::new_v4(),
+		VolumeFingerprint("fingerprint-unknown".to_string()),
+		"Mystery".to_string(),
+		PathBuf::from("/Volumes/Mystery"),
+	);
+	let tracked = volume("Photos");
+	let output: native::VolumeListOutput = decode(&VolumeListOutput {
+		volumes: vec![tracked.clone(), unknown.clone()],
+	});
+	assert_eq!(output.volumes.len(), 2);
+	let photos = &output.volumes[0];
+	assert_eq!(photos.id, tracked.id);
+	assert_eq!(photos.device_id, tracked.device_id);
+	assert_eq!(photos.name, "Photos");
+	assert!(photos.is_tracked && photos.is_mounted && !photos.is_read_only && !photos.locked);
+	assert_eq!(photos.mount_point, PathBuf::from("/Volumes/Photos"));
+	assert_eq!(photos.volume_type, native::VolumeType::External);
+	assert_eq!(photos.mount_type, native::MountType::External);
+	assert_eq!(photos.disk_type, native::DiskType::SSD);
+	assert_eq!(photos.total_capacity, 1_000_000_000_000);
+	assert_eq!(photos.available_space, 250_000_000_000);
+
+	// The daemon leaves an unknown type and disk out of the row.
+	let json = serde_json::to_value(&unknown).unwrap();
+	assert!(json.get("volume_type").is_none() && json.get("disk_type").is_none());
+	let mystery = &output.volumes[1];
+	assert_eq!(mystery.volume_type, native::VolumeType::Unknown);
+	assert_eq!(mystery.disk_type, native::DiskType::Unknown);
+
+	// An older daemon wrote `is_online` for `is_mounted`.
+	let mut renamed = serde_json::to_value(&tracked).unwrap();
+	let mounted = renamed
+		.as_object_mut()
+		.unwrap()
+		.remove("is_mounted")
+		.unwrap();
+	renamed["is_online"] = mounted;
+	let renamed: native::Volume = serde_json::from_value(renamed).expect("decodes is_online");
+	assert!(renamed.is_mounted);
+
+	assert_eq!(native::Volume::RESOURCE_TYPE, Volume::resource_type());
+
+	for volume_type in [
+		VolumeType::Primary,
+		VolumeType::UserData,
+		VolumeType::External,
+		VolumeType::Secondary,
+		VolumeType::System,
+		VolumeType::Network,
+		VolumeType::Cloud,
+		VolumeType::Virtual,
+		VolumeType::Unknown,
+	] {
+		match volume_type {
+			VolumeType::Primary
+			| VolumeType::UserData
+			| VolumeType::External
+			| VolumeType::Secondary
+			| VolumeType::System
+			| VolumeType::Network
+			| VolumeType::Cloud
+			| VolumeType::Virtual
+			| VolumeType::Unknown => {}
+		}
+		let _: native::VolumeType = same(&volume_type);
+	}
+	for mount_type in [
+		MountType::System,
+		MountType::External,
+		MountType::Network,
+		MountType::User,
+	] {
+		match mount_type {
+			MountType::System | MountType::External | MountType::Network | MountType::User => {}
+		}
+		let _: native::MountType = same(&mount_type);
+	}
+	for disk_type in [
+		DiskType::SSD,
+		DiskType::HDD,
+		DiskType::Network,
+		DiskType::Virtual,
+		DiskType::Unknown,
+	] {
+		match disk_type {
+			DiskType::SSD
+			| DiskType::HDD
+			| DiskType::Network
+			| DiskType::Virtual
+			| DiskType::Unknown => {}
+		}
+		let _: native::DiskType = same(&disk_type);
+	}
+}
+
+#[test]
+fn search_files_decode() {
+	let core = FileSearchInput {
+		scope: SearchScope::Path {
+			path: physical("/photos"),
+		},
+		filters: filters(),
+		mode: SearchMode::Full,
+		sort: SortOptions {
+			field: SortField::ModifiedAt,
+			direction: SortDirection::Asc,
+		},
+		pagination: PaginationOptions {
+			limit: 50,
+			offset: 100,
+		},
+		..FileSearchInput::simple("beach".to_string())
+	};
+	// A search from the core decodes as the mirror and goes back unchanged.
+	let mirrored: native::SearchFilesInput = same(&core);
+	assert_eq!(mirrored.query, "beach");
+	assert_eq!(mirrored.mode, native::SearchMode::Full);
+	assert_eq!(mirrored.sort.field, native::SortField::ModifiedAt);
+	assert_eq!(mirrored.sort.direction, native::SortDirection::Asc);
+	assert_eq!(mirrored.pagination.limit, 50);
+	assert_eq!(mirrored.pagination.offset, 100);
+
+	// What the explorer sends, and every enum value the core can read.
+	let sent = native::SearchFilesInput::new(
+		"beach",
+		native::SearchScope::Path {
+			path: native_physical("/photos"),
+		},
+	);
+	let input: FileSearchInput = agree(&sent);
+	assert_eq!(input.query, "beach");
+	assert_eq!(input.mode, SearchMode::Normal);
+	assert_eq!(input.sort.field, SortField::Relevance);
+	assert_eq!(input.sort.direction, SortDirection::Desc);
+	assert_eq!(input.pagination.limit, 1000);
+	assert_eq!(input.pagination.offset, 0);
+	let library: FileSearchInput = agree(&native::SearchFilesInput::new(
+		"beach",
+		native::SearchScope::Library,
+	));
+	assert_eq!(library.scope, SearchScope::Library);
+
+	for (native_mode, core_mode) in [
+		(native::SearchMode::Fast, SearchMode::Fast),
+		(native::SearchMode::Normal, SearchMode::Normal),
+		(native::SearchMode::Full, SearchMode::Full),
+	] {
+		match core_mode {
+			SearchMode::Fast | SearchMode::Normal | SearchMode::Full => {}
+		}
+		let back: SearchMode = decode(&native_mode);
+		assert_eq!(back, core_mode);
+	}
+	for (native_field, core_field) in [
+		(native::SortField::Relevance, SortField::Relevance),
+		(native::SortField::Name, SortField::Name),
+		(native::SortField::Size, SortField::Size),
+		(native::SortField::ModifiedAt, SortField::ModifiedAt),
+		(native::SortField::CreatedAt, SortField::CreatedAt),
+		(native::SortField::IndexedAt, SortField::IndexedAt),
+		(native::SortField::CapturedAt, SortField::CapturedAt),
+	] {
+		match core_field {
+			SortField::Relevance
+			| SortField::Name
+			| SortField::Size
+			| SortField::ModifiedAt
+			| SortField::CreatedAt
+			| SortField::IndexedAt
+			| SortField::CapturedAt => {}
+		}
+		let back: SortField = decode(&native_field);
+		assert_eq!(back, core_field);
+	}
+	for (native_direction, core_direction) in [
+		(native::SortDirection::Asc, SortDirection::Asc),
+		(native::SortDirection::Desc, SortDirection::Desc),
+	] {
+		match core_direction {
+			SortDirection::Asc | SortDirection::Desc => {}
+		}
+		let back: SortDirection = decode(&native_direction);
+		assert_eq!(back, core_direction);
+	}
+
+	let file = file(physical("/photos/a.jpg"), vec![tag("Beach")]);
+	let search_id = Uuid::new_v4();
+	let output = FileSearchOutput {
+		files: vec![file.clone()],
+		results: Vec::new(),
+		total_found: 5_000,
+		total_is_exact: false,
+		search_id,
+		facets: SearchFacets::default(),
+		suggestions: Vec::new(),
+		pagination: PaginationInfo {
+			current_page: 2,
+			total_pages: 5,
+			has_next: true,
+			has_previous: true,
+			limit: 1000,
+			offset: 1000,
+		},
+		execution_time_ms: 12,
+		available_filters: Default::default(),
+	};
+	let mirrored: native::FileSearchOutput = decode(&output);
+	assert_eq!(mirrored.files.len(), 1);
+	assert_eq!(mirrored.files[0].id, file.id);
+	assert_eq!(mirrored.total_found, 5_000);
+	assert!(!mirrored.total_is_exact);
+	assert_eq!(mirrored.search_id, search_id);
+	let page = mirrored.pagination;
+	assert_eq!((page.current_page, page.total_pages), (2, 5));
+	assert!(page.has_next && page.has_previous);
+	assert_eq!((page.limit, page.offset), (1000, 1000));
+}
+
+#[test]
+fn file_details_decode() {
+	let now = Utc::now();
+	let content_id = Uuid::new_v4();
+	let mut core = file(physical("/photos/a.jpg"), vec![tag("Beach")]);
+	core.kind = EntryKind::Directory;
+	core.thumbnail_path = Some(PathBuf::from("/cache/a.jpg"));
+	core.duration_seconds = Some(12.5);
+	core.accessed_at = Some(now);
+	core.content_identity = Some(ContentIdentity {
+		uuid: content_id,
+		kind: ContentKind::Image,
+		content_hash: "abc123".to_string(),
+		integrity_hash: Some("def456".to_string()),
+		mime_type_id: Some(3),
+		text_content: None,
+		total_size: 42,
+		entry_count: 2,
+		first_seen_at: now,
+		last_verified_at: now,
+	});
+	core.image_media_data = Some(ImageMediaData {
+		uuid: Uuid::new_v4(),
+		width: Some(4000),
+		height: Some(3000),
+		blurhash: None,
+		date_taken: Some(now),
+		latitude: Some(48.85),
+		longitude: Some(2.35),
+		camera_make: Some("Fuji".to_string()),
+		camera_model: Some("X-T5".to_string()),
+		lens_model: Some("23mm".to_string()),
+		focal_length: None,
+		aperture: None,
+		shutter_speed: None,
+		iso: Some(200),
+		orientation: Some(1),
+		color_space: None,
+		color_profile: None,
+		bit_depth: None,
+		artist: None,
+		copyright: None,
+		description: None,
+	});
+	core.video_media_data = Some(VideoMediaData {
+		uuid: Uuid::new_v4(),
+		width: Some(1920),
+		height: Some(1080),
+		blurhash: None,
+		duration_seconds: Some(12.5),
+		bit_rate: None,
+		codec: Some("h264".to_string()),
+		pixel_format: None,
+		color_space: None,
+		color_range: None,
+		color_primaries: None,
+		color_transfer: None,
+		fps_num: None,
+		fps_den: None,
+		audio_codec: None,
+		audio_channels: None,
+		audio_sample_rate: None,
+		audio_bit_rate: None,
+		title: None,
+		artist: None,
+		album: None,
+		creation_time: None,
+		date_captured: None,
+	});
+	core.audio_media_data = Some(AudioMediaData {
+		uuid: Uuid::new_v4(),
+		duration_seconds: Some(180.0),
+		bit_rate: None,
+		sample_rate: None,
+		channels: None,
+		codec: None,
+		title: Some("Song".to_string()),
+		artist: Some("Band".to_string()),
+		album: Some("Record".to_string()),
+		album_artist: None,
+		genre: None,
+		year: None,
+		track_number: None,
+		disc_number: None,
+		composer: None,
+		publisher: None,
+		copyright: None,
+	});
+
+	let mirrored: native::File = decode(&core);
+	assert_eq!(mirrored.kind, native::EntryKind::Directory);
+	assert!(mirrored.is_dir());
+	assert_eq!(mirrored.name, core.name);
+	assert_eq!(mirrored.extension, core.extension);
+	assert_eq!(mirrored.size, 42);
+	assert!(mirrored.is_local);
+	assert_eq!(mirrored.duration_seconds, Some(12.5));
+	assert_eq!(mirrored.thumbnail_path, Some(PathBuf::from("/cache/a.jpg")));
+	assert_eq!(mirrored.content_kind, native::ContentKind::Image);
+	for (mirror, core) in [
+		(&mirrored.created_at, core.created_at),
+		(&mirrored.modified_at, core.modified_at),
+	] {
+		assert_eq!(
+			chrono::DateTime::parse_from_rfc3339(mirror).expect("RFC 3339"),
+			core
+		);
+	}
+	assert!(mirrored.accessed_at.is_some());
+	let identity = mirrored.content_identity.expect("identity survives");
+	assert_eq!(identity.uuid, content_id);
+	assert_eq!(identity.kind, native::ContentKind::Image);
+	assert_eq!(identity.content_hash, "abc123");
+	let image = mirrored.image_media_data.expect("image data survives");
+	assert_eq!((image.width, image.height), (Some(4000), Some(3000)));
+	assert_eq!(image.latitude, Some(48.85));
+	assert_eq!(image.camera_make.as_deref(), Some("Fuji"));
+	assert_eq!(image.camera_model.as_deref(), Some("X-T5"));
+	assert_eq!(image.lens_model.as_deref(), Some("23mm"));
+	assert_eq!(image.orientation, Some(1));
+	assert!(image.date_taken.is_some());
+	let video = mirrored.video_media_data.expect("video data survives");
+	assert_eq!((video.width, video.height), (Some(1920), Some(1080)));
+	assert_eq!(video.duration_seconds, Some(12.5));
+	assert_eq!(video.codec.as_deref(), Some("h264"));
+	let audio = mirrored.audio_media_data.expect("audio data survives");
+	assert_eq!(audio.duration_seconds, Some(180.0));
+	assert_eq!(audio.title.as_deref(), Some("Song"));
+	assert_eq!(audio.artist.as_deref(), Some("Band"));
+	assert_eq!(audio.album.as_deref(), Some("Record"));
+
+	// Both of the other entry kinds, and a file the daemon has no preview
+	// path for.
+	for kind in [EntryKind::File, EntryKind::Directory, EntryKind::Symlink] {
+		match kind {
+			EntryKind::File | EntryKind::Directory | EntryKind::Symlink => {}
+		}
+		let _: native::EntryKind = same(&kind);
+	}
+	let mut bare = file(physical("/photos/b.jpg"), Vec::new());
+	bare.thumbnail_path = None;
+	let bare: native::File = decode(&bare);
+	assert_eq!(bare.thumbnail_path, None);
+	assert!(!bare.is_dir());
+
+	// Every kind of content the daemon names.
+	let kinds: Vec<ContentKind> = (0..256)
+		.filter_map(|id| ContentKind::try_from(id).ok())
+		.collect();
+	assert!(kinds.len() >= 27, "core lost a content kind");
+	for kind in kinds {
+		let _: native::ContentKind = same(&kind);
+	}
+}
+
+#[test]
+fn file_commands_decode() {
+	let target = physical("/photos/a.jpg");
+	let rename: FileRenameInput = agree(&native::FileRenameInput {
+		target: native_physical("/photos/a.jpg"),
+		new_name: "b.jpg".to_string(),
+	});
+	assert_eq!(rename, FileRenameInput::new(target.clone(), "b.jpg"));
+
+	// Moving to the trash and deleting for good differ in `permanent` alone.
+	let trash: FileDeleteInput = agree(&native::FileDeleteInput::trash(vec![native_physical(
+		"/photos/a.jpg",
+	)]));
+	assert!(!trash.permanent && trash.recursive);
+	assert!(matches!(&trash.targets, DeleteTargets::Paths { paths } if *paths == [target.clone()]));
+	let permanent: FileDeleteInput = agree(&native::FileDeleteInput {
+		targets: native::DeleteTargets::Paths {
+			paths: vec![native_physical("/photos/a.jpg")],
+		},
+		permanent: true,
+		recursive: false,
+	});
+	assert!(permanent.permanent && !permanent.recursive);
+
+	for (native_method, core_method) in [
+		(native::CopyMethod::Auto, CopyMethod::Auto),
+		(native::CopyMethod::Atomic, CopyMethod::Atomic),
+		(native::CopyMethod::Streaming, CopyMethod::Streaming),
+	] {
+		match core_method {
+			CopyMethod::Auto | CopyMethod::Atomic | CopyMethod::Streaming => {}
+		}
+		let back: CopyMethod = decode(&native_method);
+		assert_eq!(back, core_method);
+	}
+	for (native_resolution, core_resolution) in [
+		(
+			native::FileConflictResolution::Overwrite,
+			FileConflictResolution::Overwrite,
+		),
+		(
+			native::FileConflictResolution::AutoModifyName,
+			FileConflictResolution::AutoModifyName,
+		),
+		(
+			native::FileConflictResolution::Skip,
+			FileConflictResolution::Skip,
+		),
+		(
+			native::FileConflictResolution::Abort,
+			FileConflictResolution::Abort,
+		),
+	] {
+		match core_resolution {
+			FileConflictResolution::Overwrite
+			| FileConflictResolution::AutoModifyName
+			| FileConflictResolution::Skip
+			| FileConflictResolution::Abort => {}
+		}
+		let back: FileConflictResolution = decode(&native_resolution);
+		assert_eq!(back, core_resolution);
+	}
+
+	for move_files in [false, true] {
+		let copy: FileCopyInput = agree(&native::FileCopyInput::new(
+			vec![native_physical("/photos/a.jpg")],
+			native_physical("/backup"),
+			move_files,
+		));
+		assert_eq!(
+			copy.sources,
+			SdPathBatch {
+				paths: vec![target.clone()]
+			}
+		);
+		assert_eq!(copy.destination, physical("/backup"));
+		assert_eq!(copy.move_files, move_files);
+		assert!(!copy.overwrite && !copy.verify_checksum && copy.preserve_timestamps);
+		assert_eq!(copy.copy_method, CopyMethod::Auto);
+		assert_eq!(copy.on_conflict, None);
+	}
+	let resolved: FileCopyInput = agree(&native::FileCopyInput {
+		on_conflict: Some(native::FileConflictResolution::Skip),
+		overwrite: true,
+		..native::FileCopyInput::new(
+			vec![native_physical("/photos/a.jpg")],
+			native_physical("/backup"),
+			false,
+		)
+	});
+	assert_eq!(resolved.on_conflict, Some(FileConflictResolution::Skip));
+	assert!(resolved.overwrite);
+
+	let job = Uuid::new_v4();
+	let receipt: native::JobReceipt = same(&JobReceipt {
+		id: JobId(job),
+		job_name: "file_copy".to_string(),
+	});
+	assert_eq!(receipt.id, job);
+	assert_eq!(receipt.job_name, "file_copy");
+}
+
+#[test]
+fn sidebar_layouts_decode() {
+	let _: () = decode(&SystemFoldersInput);
+	let _: () = decode(&native::SystemFoldersInput);
+	let _: () = decode(&LayoutsListQueryInput);
+	let _: () = decode(&native::LayoutsListQueryInput);
+
+	let folders: native::SystemFoldersOutput = decode(&SystemFoldersOutput {
+		folders: vec![SystemFolder {
+			name: "Pictures".to_string(),
+			path: PathBuf::from("/Users/me/Pictures"),
+			sd_path: physical("/System/Volumes/Data/Users/me/Pictures"),
+		}],
+	});
+	assert_eq!(folders.folders[0].name, "Pictures");
+	assert_eq!(folders.folders[0].path, PathBuf::from("/Users/me/Pictures"));
+	assert_eq!(
+		folders.folders[0].sd_path,
+		native_physical("/System/Volumes/Data/Users/me/Pictures")
+	);
+
+	let layout = Layout::new(
+		"Default".to_string(),
+		"Folder".to_string(),
+		"#FF0000".to_string(),
+	);
+	let listing: native::LayoutsListOutput = decode(&LayoutsListOutput {
+		layouts: vec![layout.clone()],
+	});
+	assert_eq!(listing.layouts[0].id, layout.id);
+	assert_eq!(listing.layouts[0].name, "Default");
+	assert_eq!(listing.layouts[0].icon, "Folder");
+	assert_eq!(listing.layouts[0].color, "#FF0000");
+	assert_eq!(listing.layouts[0].order, layout.order);
+
+	let query: SidebarLayoutQueryInput = decode(&native::SidebarLayoutQueryInput {
+		layout_id: layout.id,
+	});
+	assert_eq!(query.layout_id, layout.id);
+
+	// A layout with a group of every type, and an item of every type.
+	let device_id = Uuid::new_v4();
+	let group_types = vec![
+		GroupType::QuickAccess,
+		GroupType::Device { device_id },
+		GroupType::Devices,
+		GroupType::Volumes,
+		GroupType::Tags,
+		GroupType::Sources,
+		GroupType::Cloud,
+		GroupType::Custom,
+	];
+	let item_types = vec![
+		ItemType::Overview,
+		ItemType::Recents,
+		ItemType::Favorites,
+		ItemType::FileKinds,
+		ItemType::Volume {
+			volume_id: Uuid::new_v4(),
+		},
+		ItemType::Tag {
+			tag_id: Uuid::new_v4(),
+		},
+		ItemType::Path {
+			sd_path: physical("/photos"),
+		},
+		ItemType::Sources,
+		ItemType::Source {
+			source_id: "mail".to_string(),
+		},
+		ItemType::Redundancy,
+		ItemType::Collection {
+			slug: "screenshots".to_string(),
+		},
+		ItemType::Analyzer,
+	];
+	for group_type in &group_types {
+		match group_type {
+			GroupType::QuickAccess
+			| GroupType::Device { .. }
+			| GroupType::Devices
+			| GroupType::Volumes
+			| GroupType::Tags
+			| GroupType::Sources
+			| GroupType::Cloud
+			| GroupType::Custom => {}
+		}
+	}
+	for item_type in &item_types {
+		match item_type {
+			ItemType::Overview
+			| ItemType::Recents
+			| ItemType::Favorites
+			| ItemType::FileKinds
+			| ItemType::Volume { .. }
+			| ItemType::Tag { .. }
+			| ItemType::Path { .. }
+			| ItemType::Sources
+			| ItemType::Source { .. }
+			| ItemType::Redundancy
+			| ItemType::Collection { .. }
+			| ItemType::Analyzer => {}
+		}
+	}
+
+	let mut groups = Vec::new();
+	for (order, group_type) in group_types.into_iter().enumerate() {
+		let mut group = LayoutGroup::new(layout.id, format!("Group {order}"), group_type);
+		group.order = order as i32;
+		group.is_collapsed = order % 2 == 0;
+		groups.push(LayoutGroupWithItems {
+			items: item_types
+				.iter()
+				.cloned()
+				.map(|item_type| LayoutItem::new(layout.id, group.id, item_type))
+				.collect(),
+			group,
+		});
+	}
+	let mut pinned = LayoutItem::new_layout_level(
+		layout.id,
+		ItemType::Path {
+			sd_path: physical("/photos"),
+		},
+	);
+	pinned.resolved_file = Some(Box::new(file(physical("/photos"), Vec::new())));
+	let sidebar = SidebarLayout {
+		id: layout.id,
+		layout: layout.clone(),
+		layout_items: vec![pinned],
+		groups,
+	};
+
+	let mirrored: native::SidebarLayout = decode(&sidebar);
+	assert_eq!(mirrored.id, layout.id);
+	assert_eq!(mirrored.layout.id, layout.id);
+	assert_eq!(mirrored.groups.len(), sidebar.groups.len());
+	assert_eq!(mirrored.layout_items.len(), 1);
+	let pinned = &mirrored.layout_items[0];
+	assert_eq!(pinned.group_id, None);
+	assert_eq!(
+		pinned.item_type,
+		native::ItemType::Path {
+			sd_path: native_physical("/photos")
+		}
+	);
+	assert!(pinned.resolved_file.is_some());
+	for (native_group, core_group) in mirrored.groups.iter().zip(&sidebar.groups) {
+		assert_eq!(native_group.group.id, core_group.group.id);
+		assert_eq!(native_group.group.name, core_group.group.name);
+		assert_eq!(
+			native_group.group.is_collapsed,
+			core_group.group.is_collapsed
+		);
+		assert_eq!(native_group.group.order, core_group.group.order);
+		assert_eq!(
+			serde_json::to_value(&native_group.group.group_type).unwrap(),
+			serde_json::to_value(&core_group.group.group_type).unwrap()
+		);
+		assert_eq!(native_group.items.len(), core_group.items.len());
+		for (native_item, core_item) in native_group.items.iter().zip(&core_group.items) {
+			assert_eq!(native_item.id, core_item.id);
+			assert_eq!(native_item.group_id, core_item.group_id);
+			assert_eq!(native_item.order, core_item.order);
+			assert_eq!(
+				serde_json::to_value(&native_item.item_type).unwrap(),
+				serde_json::to_value(&core_item.item_type).unwrap()
+			);
+			assert!(native_item.resolved_file.is_none());
+		}
+	}
+	assert_eq!(
+		mirrored.groups[1].group.group_type,
+		native::GroupType::Device { device_id }
+	);
+}
+
+#[test]
+fn tag_commands_decode() {
+	let input: CreateTagInput = agree(&native::CreateTagInput {
+		path: "Work/Clients/Acme".to_string(),
+		color: Some("#3b82f6".to_string()),
+		icon: None,
+	});
+	assert_eq!(input.path, "Work/Clients/Acme");
+	assert_eq!(input.color.as_deref(), Some("#3b82f6"));
+	assert_eq!(input.icon, None);
+	input.validate().expect("a valid tag");
+
+	let created = tag("Acme");
+	let output: native::CreateTagOutput = decode(&CreateTagOutput {
+		tag: created.clone(),
+		created: false,
+	});
+	assert_tag(&output.tag, &created);
+	assert_eq!(output.tag.path, created.path);
+	assert_eq!(output.tag.icon, created.icon);
+	assert!(!output.created);
+
+	let applied: native::ApplyTagsOutput = same(&ApplyTagsOutput {
+		targets_tagged: 3,
+		targets_pending: 1,
+		warnings: vec!["one skipped".to_string()],
+	});
+	assert_eq!((applied.targets_tagged, applied.targets_pending), (3, 1));
+	assert_eq!(applied.warnings, vec!["one skipped".to_string()]);
+	let removed: native::UnapplyTagsOutput = same(&UnapplyTagsOutput {
+		targets_untagged: 2,
+		targets_pending: 0,
+		warnings: Vec::new(),
+	});
+	assert_eq!((removed.targets_untagged, removed.targets_pending), (2, 0));
+
+	// A tag from before paths existed still decodes.
+	let mut legacy = serde_json::to_value(tag("Old")).unwrap();
+	for field in ["path", "icon"] {
+		legacy.as_object_mut().unwrap().remove(field);
+	}
+	let legacy: native::Tag = serde_json::from_value(legacy).expect("decodes without path");
+	assert_eq!(legacy.name, "Old");
+	assert_eq!(legacy.path, "");
+	assert_eq!(legacy.icon, None);
 }
