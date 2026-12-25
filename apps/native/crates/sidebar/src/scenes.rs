@@ -222,7 +222,13 @@ fn mount(
 		events: broadcast::channel(16).0,
 	}
 	.install(window, cx);
-	let mode = at.map_or_else(|| ExplorerMode::Search { query: "".into(), scope: None }, ExplorerMode::Browse);
+	let mode = at.map_or_else(
+		|| ExplorerMode::Search {
+			query: "".into(),
+			scope: None,
+		},
+		ExplorerMode::Browse,
+	);
 	let session = cx.new(|_| ExplorerSession::new(mode));
 	let sidebar = Sidebar::build(cx);
 	sidebar.update(cx, |sidebar, cx| sidebar.set_session(session, cx));
