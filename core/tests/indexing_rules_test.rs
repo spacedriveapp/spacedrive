@@ -203,6 +203,7 @@ async fn test_rule_toggles_basic() {
 	assert!(matches!(decision_txt, RulerDecision::Reject));
 
 	// 4) no_system_files = true should reject platform-specific system files
+	#[cfg(any(target_os = "macos", target_os = "windows"))]
 	let toggles = RuleToggles {
 		no_system_files: true,
 		no_hidden: false,
