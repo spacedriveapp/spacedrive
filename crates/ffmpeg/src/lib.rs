@@ -108,7 +108,7 @@ mod tests {
 	use tokio::fs;
 
 	#[tokio::test]
-	#[ignore]
+	#[ignore = "requires sample media files in ./samples"]
 	async fn test_all_files() {
 		let video_file_path = [
 			Path::new("./samples/video_01.mp4"),
