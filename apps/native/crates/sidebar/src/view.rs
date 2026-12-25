@@ -4,7 +4,8 @@
 //!
 //! The view reads its window's [`WindowCx`] on first render and loads the
 //! library's places, sources, devices, volumes and tags. It reloads when a
-//! resource of one of those kinds changes. Rows navigate the bound session.
+//! resource of one of those kinds changes, or the window is told to refetch.
+//! Rows navigate the bound session.
 //! There is no library switcher: each window is bound to one library, and the
 //! libraries are listed in the macOS menu bar (owner decision, 2026-12-22).
 
@@ -53,7 +54,11 @@ pub struct Sidebar {
 
 impl Sidebar {
 	pub fn build(cx: &mut App) -> Entity<Sidebar> {
-		cx.new(|_| Sidebar {
+		cx.new(|_| Sidebar::new())
+	}
+
+	fn new() -> Sidebar {
+		Sidebar {
 			session: None,
 			data: SidebarData::default(),
 			collapsed: HashSet::new(),
@@ -61,7 +66,7 @@ impl Sidebar {
 			serving: None,
 			tasks: Vec::new(),
 			_session_subscription: None,
-		})
+		}
 	}
 
 	/// Follow `session` for the active row, and navigate it on a click.
@@ -89,6 +94,11 @@ impl Sidebar {
 			return;
 		};
 		let Some(library) = wcx.library_id else {
+			// The window left its library: stop reading it.
+			if self.serving.take().is_some() {
+				self.tasks.clear();
+				self.data = SidebarData::default();
+			}
 			return;
 		};
 		if self.serving == Some(library) {
@@ -202,9 +212,13 @@ fn kept<T, E: std::fmt::Display>(op: &str, result: Result<Vec<T>, E>) -> Vec<T> 
 
 /// Whether an event is about something the sidebar lists.
 fn watched(event: &Event) -> bool {
-	let (Event::ResourceChanged { resource_type, .. }
-	| Event::ResourceChangedBatch { resource_type, .. }) = event;
-	WATCHED.contains(&resource_type.as_str())
+	match event {
+		Event::ResourceChanged { resource_type, .. }
+		| Event::ResourceChangedBatch { resource_type, .. }
+		| Event::ResourceDeleted { resource_type, .. } => WATCHED.contains(&resource_type.as_str()),
+		// Everything may have changed.
+		Event::Refresh => true,
+	}
 }
 
 /// Run `future` on the runtime live clients need: gpui's executor has no
@@ -571,6 +585,127 @@ mod tests {
 		assert_eq!(data.tags, [tag]);
 	}
 
+	/// Run the app until `done`, letting the sidebar's own runtime answer.
+	fn settle(
+		cx: &mut gpui::VisualTestContext,
+		mut done: impl FnMut(&mut gpui::VisualTestContext) -> bool,
+	) {
+		for _ in 0..200 {
+			cx.executor().advance_clock(REFETCH_AFTER * 2);
+			cx.run_until_parked();
+			if done(cx) {
+				return;
+			}
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		panic!("the sidebar did not settle");
+	}
+
+	fn tag(id: u128, name: &str) -> Tag {
+		Tag {
+			id: Uuid::from_u128(id),
+			path: name.to_lowercase(),
+			name: name.into(),
+			color: None,
+			icon: None,
+		}
+	}
+
+	/// A sidebar in a window whose context carries `events`, loaded once.
+	fn mounted(
+		client: &Arc<MemoryClient>,
+		events: &tokio::sync::broadcast::Sender<Event>,
+		cx: &mut gpui::TestAppContext,
+	) -> (Entity<Sidebar>, gpui::VisualTestContext) {
+		// The sidebar's loads answer from its own runtime's thread.
+		cx.executor().allow_parking();
+		cx.update(sd_native_theme::Theme::init);
+		let (clients, events) = (Clients::from_one(client.clone()), events.clone());
+		let (sidebar, cx) = cx.add_window_view(move |window, cx| {
+			WindowCx {
+				clients,
+				library_id: Some(Uuid::from_u128(1)),
+				events,
+			}
+			.install(window, cx);
+			Sidebar::new()
+		});
+		let mut cx = cx.clone();
+		cx.update(|window, cx| {
+			sidebar.update(cx, |sidebar, cx| sidebar.ensure_serving(window, cx))
+		});
+		(sidebar, cx)
+	}
+
+	#[gpui::test]
+	fn a_resource_change_or_a_resync_reloads_the_sidebar(cx: &mut gpui::TestAppContext) {
+		let client = Arc::new(MemoryClient::online(Vec::new()));
+		client.set_tags(vec![tag(1, "Red")]);
+		let (events, _keep) = tokio::sync::broadcast::channel(16);
+		let (sidebar, mut cx) = mounted(&client, &events, cx);
+		settle(&mut cx, |cx| {
+			sidebar.read_with(cx, |s, _| s.data.tags.len() == 1)
+		});
+
+		// A tag change on the bus reloads the tags.
+		client.set_tags(vec![tag(1, "Red"), tag(2, "Blue")]);
+		events
+			.send(Event::ResourceChanged {
+				resource_type: "tag".into(),
+				resource: Default::default(),
+				metadata: None,
+			})
+			.unwrap();
+		settle(&mut cx, |cx| {
+			sidebar.read_with(cx, |s, _| s.data.tags.len() == 2)
+		});
+
+		// A change to something the sidebar does not list does not.
+		client.set_tags(vec![tag(3, "Green")]);
+		events
+			.send(Event::ResourceChanged {
+				resource_type: "file".into(),
+				resource: Default::default(),
+				metadata: None,
+			})
+			.unwrap();
+		for _ in 0..20 {
+			cx.executor().advance_clock(REFETCH_AFTER * 2);
+			cx.run_until_parked();
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		assert_eq!(sidebar.read_with(&cx, |s, _| s.data.tags.len()), 2);
+
+		// A resync, which the window sends as `Refresh`, reloads everything.
+		events.send(Event::Refresh).unwrap();
+		settle(&mut cx, |cx| {
+			sidebar.read_with(cx, |s, _| s.data.tags == [tag(3, "Green")])
+		});
+	}
+
+	#[gpui::test]
+	fn a_window_without_a_library_stops_serving(cx: &mut gpui::TestAppContext) {
+		let client = Arc::new(MemoryClient::online(Vec::new()));
+		client.set_tags(vec![tag(1, "Red")]);
+		let (events, _keep) = tokio::sync::broadcast::channel(16);
+		let (sidebar, mut cx) = mounted(&client, &events, cx);
+		settle(&mut cx, |cx| {
+			sidebar.read_with(cx, |s, _| s.data.tags.len() == 1)
+		});
+
+		cx.update(|window, cx| {
+			let mut window_cx = WindowCx::get(window, cx).cloned().unwrap();
+			window_cx.library_id = None;
+			window_cx.install(window, cx);
+			sidebar.update(cx, |sidebar, cx| sidebar.ensure_serving(window, cx));
+		});
+		assert_eq!(sidebar.read_with(&cx, |s, _| s.serving), None);
+		assert_eq!(
+			sidebar.read_with(&cx, |s, _| s.data.clone()),
+			SidebarData::default()
+		);
+	}
+
 	#[test]
 	fn only_the_sidebar_resources_trigger_a_reload() {
 		let event = |resource_type: &str| Event::ResourceChanged {
@@ -581,5 +716,10 @@ mod tests {
 		assert!(watched(&event("tag")));
 		assert!(watched(&event("volume")));
 		assert!(!watched(&event("file")));
+		assert!(watched(&Event::ResourceDeleted {
+			resource_type: "tag".into(),
+			resource_id: Uuid::from_u128(1),
+		}));
+		assert!(watched(&Event::Refresh));
 	}
 }

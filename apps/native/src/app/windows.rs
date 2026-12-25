@@ -1,8 +1,10 @@
 //! Windows. Every window shares the app's one daemon handle and is bound to
 //! one library for its life: the library it was opened on, or, when the
 //! daemon had none yet, the first one it reports. A window hears the events
-//! for its library through the handle's bus, shows Reconnecting while the
-//! daemon is lost, and refetches everything on a resync.
+//! for its library through the handle's bus and passes them on to its
+//! [`WindowCx`] readers, shows Reconnecting while the daemon is lost, and
+//! refetches everything on a resync. When its library closes, the window lets
+//! go of it and stays empty.
 //!
 //! Closing the last window leaves the app running, as Finder does; clicking
 //! the Dock icon then opens a new one.
@@ -84,6 +86,9 @@ pub fn open(library: Option<Uuid>, cx: &mut App) {
 pub struct LibraryWindow {
 	id: WindowId,
 	library: Option<Uuid>,
+	/// The library this window was bound to has been closed. The window stays
+	/// library-less rather than taking another library's place.
+	closed: bool,
 	shell: Entity<Shell>,
 	/// The app's connection state as this window shows it.
 	shown: Entity<ConnectionState>,
@@ -112,6 +117,7 @@ impl LibraryWindow {
 		let mut this = LibraryWindow {
 			id: window.window_handle().window_id(),
 			library: None,
+			closed: false,
 			shell,
 			shown,
 			recent: Vec::new(),
@@ -140,6 +146,18 @@ impl LibraryWindow {
 		window.refresh();
 	}
 
+	/// The window's library was closed: stop hearing its events and hand the
+	/// readers a context without it, so they stop querying it.
+	fn unbind(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		info!(library = ?self.library, "the window's library closed");
+		self.library = None;
+		self.closed = true;
+		self._listener = None;
+		cx.default_global::<Registry>().0.remove(&self.id);
+		self.install_context(window, cx);
+		window.refresh();
+	}
+
 	/// Give the window's readers (sidebar, inspector, Quick Look) the
 	/// handle's clients and this window's library.
 	fn install_context(&self, window: &Window, cx: &mut App) {
@@ -154,22 +172,27 @@ impl LibraryWindow {
 	/// Follow the app's connection and library list.
 	fn sync(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		let app = AppState::get(cx).clone();
-		if self.library.is_none() {
+		if self.library.is_none() && !self.closed {
 			if let Some(library) = app.handle.default_library() {
 				self.bind(library.id, window, cx);
 			}
 		}
+		let connection = app.connection.read(cx).clone();
 		let name = self
 			.library
 			.and_then(|id| app.handle.library(id))
 			.map(|library| library.name);
-		let connection = app.connection.read(cx).clone();
-		let next = match (&connection, self.library, &name) {
-			// Bound to a library the daemon no longer has open.
-			(ConnectionState::Ready { .. }, Some(_), None) => {
-				ConnectionState::Ready { library: None }
-			}
-			_ => state::bound(&connection, name.as_deref()),
+		// Bound to a library the daemon no longer has open.
+		if matches!(connection, ConnectionState::Ready { .. })
+			&& self.library.is_some()
+			&& name.is_none()
+		{
+			self.unbind(window, cx);
+		}
+		let next = if self.closed && matches!(connection, ConnectionState::Ready { .. }) {
+			ConnectionState::Ready { library: None }
+		} else {
+			state::bound(&connection, name.as_deref())
 		};
 		self.shown.update(cx, |shown, cx| {
 			if *shown != next {
@@ -183,6 +206,11 @@ impl LibraryWindow {
 
 	fn on_signal(&mut self, signal: Signal, cx: &mut Context<Self>) {
 		let handle = AppState::get(cx).handle.clone();
+		// Hand it to the readers of this window's context, the sidebar among
+		// them. Nobody listening is fine.
+		if let Some(event) = signal.wire_event() {
+			let _ = self.events.send(event);
+		}
 		let line = match &signal {
 			Signal::Resource { resource_type, .. } => match signal.resource_name() {
 				Some(name) => format!("{resource_type} changed: {name}"),
@@ -259,5 +287,162 @@ impl Render for LibraryWindow {
 						.children(self.recent.iter().cloned()),
 				)
 			})
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+	use std::time::{Duration, Instant};
+
+	use gpui::{TestAppContext, WindowHandle};
+	use sd_native_services::memory::MemoryClient;
+	use sd_native_services::wire::LibraryInfo;
+	use sd_native_services::{Connection, DaemonHandle};
+	use serde_json::{json, Value};
+	use tokio::sync::mpsc;
+
+	use super::*;
+
+	const ALPHA: Uuid = Uuid::from_u128(1);
+	const BETA: Uuid = Uuid::from_u128(2);
+
+	fn library(name: &str, id: Uuid) -> LibraryInfo {
+		LibraryInfo {
+			id,
+			name: name.into(),
+		}
+	}
+
+	/// A window bound to `bound` over a daemon that has Alpha and Beta open.
+	/// `send` plays the daemon's event stream.
+	struct Fixture {
+		memory: Arc<MemoryClient>,
+		send: mpsc::UnboundedSender<Value>,
+		window: WindowHandle<LibraryWindow>,
+	}
+
+	fn fixture(bound: Uuid, cx: &mut TestAppContext) -> Fixture {
+		let memory = Arc::new(MemoryClient::online(vec![
+			library("Alpha", ALPHA),
+			library("Beta", BETA),
+		]));
+		let (send, source) = mpsc::unbounded_channel();
+		let handle = DaemonHandle::new(Connection::with_client(
+			memory.clone(),
+			source,
+			Duration::from_millis(20),
+		));
+		// The daemon answers on its own thread; the window needs its libraries.
+		let limit = Instant::now() + Duration::from_secs(5);
+		while handle.libraries().borrow().len() < 2 || handle.default_library().is_none() {
+			assert!(Instant::now() < limit, "the daemon did not answer");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+		cx.executor().allow_parking();
+		cx.update(|cx| {
+			gpui_component::init(cx);
+			appearance::install(sd_native_theme::ThemeName::Dark, cx);
+			AppState::install(handle, cx);
+		});
+		let window = cx.add_window(|window, cx| LibraryWindow::new(Some(bound), window, cx));
+		Fixture {
+			memory,
+			send,
+			window,
+		}
+	}
+
+	/// The library the window's installed context is on.
+	fn installed(window: &WindowHandle<LibraryWindow>, cx: &mut TestAppContext) -> Option<Uuid> {
+		window
+			.update(cx, |_, window, cx| {
+				WindowCx::get(window, cx).expect("a context").library_id
+			})
+			.expect("the window is open")
+	}
+
+	/// Let the app and the daemon's thread run until `done`.
+	fn settle(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
+		let limit = Instant::now() + Duration::from_secs(5);
+		while !done(cx) {
+			assert!(Instant::now() < limit, "the window did not settle");
+			std::thread::sleep(Duration::from_millis(5));
+			cx.run_until_parked();
+		}
+	}
+
+	#[gpui::test]
+	fn bus_signals_reach_the_windows_context_events(cx: &mut TestAppContext) {
+		let Fixture { send, window, .. } = fixture(ALPHA, cx);
+		let mut events = window
+			.update(cx, |_, window, cx| {
+				WindowCx::get(window, cx).expect("a context").subscribe()
+			})
+			.expect("the window is open");
+
+		// A resource change reaches the readers as the daemon's event.
+		send.send(
+			json!({"ResourceChanged": {"resource_type": "tag", "resource": {"name": "Red"}}}),
+		)
+		.expect("the bus");
+		let mut heard = Vec::new();
+		settle(cx, |_| {
+			heard.extend(events.try_recv());
+			!heard.is_empty()
+		});
+		assert!(matches!(
+			&heard[0],
+			Event::ResourceChanged { resource_type, .. } if resource_type == "tag"
+		));
+
+		// A resync, which the connection sends when the daemon comes back,
+		// reaches them as a refresh.
+		send.send(json!("Refresh")).expect("the bus");
+		let mut heard = Vec::new();
+		settle(cx, |_| {
+			heard.extend(events.try_recv());
+			!heard.is_empty()
+		});
+		assert!(matches!(heard[0], Event::Refresh));
+	}
+
+	#[gpui::test]
+	fn a_closed_library_leaves_the_windows_context(cx: &mut TestAppContext) {
+		let Fixture {
+			memory,
+			send,
+			window,
+		} = fixture(BETA, cx);
+		assert_eq!(installed(&window, cx), Some(BETA));
+		assert_eq!(
+			window
+				.update(cx, |this, _, _| this.library)
+				.expect("the window is open"),
+			Some(BETA)
+		);
+
+		// The daemon closes Beta.
+		memory.set_libraries(vec![library("Alpha", ALPHA)]);
+		send.send(json!({"LibraryClosed": {"id": BETA.to_string(), "name": "Beta"}}))
+			.expect("the bus");
+		settle(cx, |cx| installed(&window, cx).is_none());
+
+		// It stays library-less: it does not take Alpha's place, and the
+		// Libraries menu no longer finds it on Beta.
+		cx.run_until_parked();
+		assert_eq!(installed(&window, cx), None);
+		let (library, shown, registered) = window
+			.update(cx, |this, _, cx| {
+				(
+					this.library,
+					this.shown.read(cx).clone(),
+					cx.default_global::<Registry>().0.contains_key(&this.id),
+				)
+			})
+			.expect("the window is open");
+		assert_eq!(library, None);
+		assert_eq!(shown, ConnectionState::Ready { library: None });
+		assert!(!registered);
 	}
 }

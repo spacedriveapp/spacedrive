@@ -33,9 +33,9 @@ pub enum LiveEvent {
 	Refresh,
 }
 
-/// The file events in `event`. The wire mirror decodes only the two
-/// `ResourceChanged` variants today; `ResourceDeleted` and `Refresh` reach a
-/// source through [`LiveEvent`] directly once services decodes them.
+/// The file events in `event`. The wire mirror now carries `ResourceDeleted`
+/// and `Refresh` too, but only the two `ResourceChanged` variants decode to a
+/// [`LiveEvent`] here until a source acts on the others.
 pub fn decode(event: &Event) -> Option<LiveEvent> {
 	match event {
 		Event::ResourceChanged {

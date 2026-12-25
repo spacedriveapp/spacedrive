@@ -5833,6 +5833,7 @@ dependencies = [
  "sd-native-thumbs",
  "sd-native-topbar",
  "sd-native-ui",
+ "serde_json",
  "tokio",
  "tracing",
  "tracing-subscriber",
