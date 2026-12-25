@@ -90,6 +90,7 @@ fn drive_at(mount_point: PathBuf) -> Volume {
 	drive
 }
 
+#[cfg(target_os = "macos")]
 async fn wait_for_records(store: &SourceStore, expected: u64) -> u64 {
 	let mut records = 0;
 	for _ in 0..600 {
