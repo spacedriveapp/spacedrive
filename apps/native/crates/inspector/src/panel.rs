@@ -115,8 +115,8 @@ impl InspectorPanel {
 		rows
 	}
 
-	/// The client and library this panel reads through. A panel finds its
-	/// window's context itself when it first draws, so this is for a host
+	/// The client and library this panel reads through. A panel follows its
+	/// window's installed context itself when it draws, so this is for a host
 	/// that has one in hand.
 	pub fn set_context(&mut self, context: WindowCx, cx: &mut Context<Self>) {
 		self.context = Some(context);
@@ -176,8 +176,23 @@ pub(crate) fn toggle_active(cx: &mut App) {
 impl Render for InspectorPanel {
 	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
 		self.window = Some(window.window_handle().window_id());
-		if self.context.is_none() {
-			self.context = WindowCx::get(window, cx).cloned();
+		// The window's context changes under the panel: a cold launch opens
+		// the window before the daemon is ready (no library), then binds one.
+		// Take the installed context whenever its library differs, and read.
+		let installed = WindowCx::get(window, cx)
+			.filter(|installed| {
+				self.context
+					.as_ref()
+					.is_none_or(|known| known.library_id != installed.library_id)
+			})
+			.cloned();
+		if let Some(installed) = installed {
+			if self.context.is_some() {
+				// Another library: the last answer and read are not for it.
+				self.detail = None;
+				self.requested = None;
+			}
+			self.context = Some(installed);
 			self.read(cx);
 		}
 		if !self.open {
@@ -190,5 +205,94 @@ impl Render for InspectorPanel {
 			rows => view::multi(rows, cx),
 		};
 		view::frame(theme, content).into_any_element()
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+	use std::time::Duration;
+
+	use gpui::{TestAppContext, VisualTestContext};
+	use sd_native_model::{Row, WindowCx};
+	use sd_native_services::memory::{file, local, MemoryClient};
+	use sd_native_services::wire::EntryKind;
+	use sd_native_services::Clients;
+	use tokio::sync::broadcast;
+	use uuid::Uuid;
+
+	use super::*;
+
+	const LIBRARY: Uuid = Uuid::from_u128(0xa);
+
+	fn install(clients: &Clients, library: Option<Uuid>, vcx: &mut VisualTestContext) {
+		let clients = clients.clone();
+		vcx.update(|window, cx| {
+			WindowCx {
+				clients,
+				library_id: library,
+				events: broadcast::channel(16).0,
+			}
+			.install(window, cx);
+			window.refresh();
+		});
+		vcx.run_until_parked();
+	}
+
+	/// The window opens before the daemon is ready, so its context has no
+	/// library. When the library binds and the context is installed again,
+	/// the panel reads the selected file.
+	#[gpui::test]
+	fn reads_once_the_library_binds_after_open(cx: &mut TestAppContext) {
+		let dir = local("/Users/me");
+		let photo = file(&dir, "beach.jpg", EntryKind::File);
+		let memory = Arc::new(MemoryClient::online(Vec::new()));
+		memory.set_folder(dir, vec![photo.clone()]);
+		let clients = Clients::from_one(memory);
+
+		cx.update(|cx| cx.set_global(sd_native_theme::Theme::dark()));
+		let (panel, vcx) = cx.add_window_view(|_, _| InspectorPanel {
+			open: true,
+			rows: Vec::new(),
+			detail: None,
+			requested: None,
+			context: None,
+			window: None,
+			_read: None,
+		});
+		install(&clients, None, vcx);
+		panel.update(vcx, |panel, cx| {
+			panel.set_selection(vec![Row::from(&photo)], cx)
+		});
+		vcx.run_until_parked();
+		panel.read_with(vcx, |panel, _| {
+			assert_eq!(panel.requested, None, "no library, no read");
+			assert!(panel.detail.is_none());
+		});
+
+		install(&clients, Some(LIBRARY), vcx);
+		panel.read_with(vcx, |panel, _| {
+			assert_eq!(
+				panel
+					.context
+					.as_ref()
+					.and_then(|context| context.library_id),
+				Some(LIBRARY)
+			);
+			assert_eq!(panel.requested, Some(photo.id), "the read was issued");
+		});
+
+		// The read runs on a thread of its own; wait for its answer.
+		vcx.executor().allow_parking();
+		for _ in 0..200 {
+			vcx.run_until_parked();
+			if panel.read_with(vcx, |panel, _| panel.detail.is_some()) {
+				break;
+			}
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		panel.read_with(vcx, |panel, _| {
+			assert_eq!(panel.detail.as_ref(), Some(&photo));
+		});
 	}
 }

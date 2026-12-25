@@ -23,6 +23,7 @@ sd-native-ui       = { path = "../ui" }
 tokio              = { workspace = true, features = ["rt", "sync"] }
 
 [dev-dependencies]
+gpui               = { workspace = true, features = ["test-support"] }
 sd-native-services = { path = "../services", features = ["test-support"] }
 uuid               = { workspace = true }
 
