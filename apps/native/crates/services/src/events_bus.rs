@@ -26,6 +26,8 @@ use uuid::Uuid;
 
 use sd_client::BrokerSubscription;
 
+use crate::wire::Event;
+
 /// The daemon event variants the app subscribes to.
 pub const EVENT_TYPES: &[&str] = &[
 	"LibraryClosed",
@@ -208,6 +210,28 @@ impl EventSource for mpsc::UnboundedReceiver<Value> {
 }
 
 impl Signal {
+	/// This signal as the daemon event a window's readers hear on
+	/// `WindowCx::events`. Resource signals carry the daemon's event as it was
+	/// sent; a resync is [`Event::Refresh`]. A library signal is the window's
+	/// own business and has no event.
+	pub fn wire_event(&self) -> Option<Event> {
+		match self {
+			Signal::Resource { event, .. } => match serde_json::from_value(event.clone()) {
+				Ok(event) => Some(event),
+				Err(error) => {
+					let kind = event
+						.as_object()
+						.and_then(|object| object.keys().next())
+						.map_or("unknown", String::as_str);
+					tracing::warn!(%error, kind, "a daemon event did not decode");
+					None
+				}
+			},
+			Signal::Resync => Some(Event::Refresh),
+			Signal::Library { .. } => None,
+		}
+	}
+
 	/// The name of the changed resource, for a single change whose resource
 	/// has one; the first name and a count for a batch.
 	pub fn resource_name(&self) -> Option<String> {
@@ -289,6 +313,45 @@ mod tests {
 			bus.publish(&file_changed(&format!("{at}.txt")));
 		}
 		assert_eq!(window.recv().await, Some(Signal::Resync));
+	}
+
+	#[test]
+	fn signals_become_the_events_readers_hear() {
+		let changed = Signal::Resource {
+			resource_type: "tag".into(),
+			event: json!({"ResourceChanged": {"resource_type": "tag", "resource": {"name": "Red"}}}),
+		};
+		assert!(matches!(
+			changed.wire_event(),
+			Some(Event::ResourceChanged { resource_type, .. }) if resource_type == "tag"
+		));
+
+		let batch = Signal::Resource {
+			resource_type: "volume".into(),
+			event: json!({"ResourceChangedBatch": {"resource_type": "volume", "resources": []}}),
+		};
+		assert!(matches!(
+			batch.wire_event(),
+			Some(Event::ResourceChangedBatch { resource_type, .. }) if resource_type == "volume"
+		));
+
+		let id = Uuid::from_u128(7);
+		let deleted = Signal::Resource {
+			resource_type: "tag".into(),
+			event: json!({"ResourceDeleted": {"resource_type": "tag", "resource_id": id.to_string()}}),
+		};
+		assert!(matches!(
+			deleted.wire_event(),
+			Some(Event::ResourceDeleted { resource_type, resource_id })
+				if resource_type == "tag" && resource_id == id
+		));
+
+		assert!(matches!(Signal::Resync.wire_event(), Some(Event::Refresh)));
+		assert!(Signal::Library {
+			kind: "LibraryClosed".into()
+		}
+		.wire_event()
+		.is_none());
 	}
 
 	#[test]

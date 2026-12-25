@@ -108,7 +108,9 @@ tracing            = { workspace = true }
 tracing-subscriber = { workspace = true, features = ["fmt", "env-filter"] }
 
 [dev-dependencies]
+gpui               = { workspace = true, features = ["test-support"] }
 sd-native-services = { path = "crates/services", features = ["test-support"] }
+serde_json         = { workspace = true }
 
 # The base table plus string slicing, which panics on a multibyte boundary.
 [lints.rust]
