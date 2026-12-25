@@ -34,10 +34,10 @@ impl DiskAccess {
 	/// This function is a no-op on non-MacOS systems.
 	///
 	/// Once ran, it will open the "Full Disk Access" prompt.
-#[allow(clippy::missing_const_for_fn)]
-// Kept: clippy::must_use_candidate fires on non-macOS builds without it.
-#[allow(clippy::double_must_use)]
-#[must_use]
+	#[allow(clippy::missing_const_for_fn)]
+	// Kept: clippy::must_use_candidate fires on non-macOS builds without it.
+	#[allow(clippy::double_must_use)]
+	#[must_use]
 	pub fn request_fda() -> Result<()> {
 		#[cfg(target_os = "macos")]
 		{
