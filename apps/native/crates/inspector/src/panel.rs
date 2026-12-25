@@ -191,6 +191,9 @@ impl Render for InspectorPanel {
 				// Another library: the last answer and read are not for it.
 				self.detail = None;
 				self.requested = None;
+				// Dropping the task cancels a read still out for the old
+				// library; a read for no library would not replace it.
+				self._read = None;
 			}
 			self.context = Some(installed);
 			self.read(cx);
@@ -293,6 +296,69 @@ mod tests {
 		}
 		panel.read_with(vcx, |panel, _| {
 			assert_eq!(panel.detail.as_ref(), Some(&photo));
+		});
+	}
+
+	/// A read still out for a library that closes must not land after the
+	/// window's context has no library.
+	#[gpui::test]
+	fn a_read_for_a_closed_library_does_not_land(cx: &mut TestAppContext) {
+		let dir = local("/Users/me");
+		let photo = file(&dir, "beach.jpg", EntryKind::File);
+		let memory = Arc::new(MemoryClient::online(Vec::new()));
+		memory.set_folder(dir, vec![photo.clone()]);
+		let clients = Clients::from_one(memory);
+
+		cx.update(|cx| cx.set_global(sd_native_theme::Theme::dark()));
+		let (panel, vcx) = cx.add_window_view(|_, _| InspectorPanel {
+			open: true,
+			rows: Vec::new(),
+			detail: None,
+			requested: None,
+			context: None,
+			window: None,
+			_read: None,
+		});
+		install(&clients, None, vcx);
+		panel.update(vcx, |panel, cx| {
+			panel.set_selection(vec![Row::from(&photo)], cx)
+		});
+		vcx.run_until_parked();
+
+		// Bind the library and draw, which issues the read, without running
+		// the foreground executor: the read's task cannot take its answer yet.
+		let bound = clients.clone();
+		vcx.update(|window, cx| {
+			WindowCx {
+				clients: bound,
+				library_id: Some(LIBRARY),
+				events: broadcast::channel(16).0,
+			}
+			.install(window, cx);
+			window.refresh();
+		});
+		panel.read_with(vcx, |panel, _| {
+			assert_eq!(panel.requested, Some(photo.id), "the read was issued");
+		});
+		// Its thread answers in the meantime.
+		std::thread::sleep(Duration::from_millis(200));
+
+		// The library closes before the answer is taken.
+		install(&clients, None, vcx);
+		vcx.executor().allow_parking();
+		for _ in 0..20 {
+			vcx.run_until_parked();
+			std::thread::sleep(Duration::from_millis(10));
+		}
+		panel.read_with(vcx, |panel, _| {
+			assert_eq!(
+				panel
+					.context
+					.as_ref()
+					.and_then(|context| context.library_id),
+				None
+			);
+			assert!(panel.detail.is_none(), "the old library's read landed");
 		});
 	}
 }

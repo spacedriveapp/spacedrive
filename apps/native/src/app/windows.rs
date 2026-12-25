@@ -3,8 +3,10 @@
 //! daemon had none yet, the first one it reports. A window hears the events
 //! for its library through the handle's bus and passes them on to its
 //! [`WindowCx`] readers, shows Reconnecting while the daemon is lost, and
-//! refetches everything on a resync. When its library closes, the window lets
-//! go of it and stays empty.
+//! refetches everything on a resync. When the daemon says its library closed
+//! or was deleted, the window lets go of it and stays empty. A library that
+//! is only missing from the list (a restarted daemon answering none yet)
+//! leaves the window empty until it comes back.
 //!
 //! Closing the last window leaves the app running, as Finder does; clicking
 //! the Dock icon then opens a new one.
@@ -13,9 +15,9 @@ use std::collections::HashMap;
 
 use gpui::prelude::FluentBuilder as _;
 use gpui::{
-	div, point, px, size, App, AppContext as _, Bounds, Context, Entity, Focusable as _, Global,
-	IntoElement, ParentElement as _, Render, Styled as _, Task, Window, WindowBounds, WindowId,
-	WindowOptions,
+	div, point, px, size, AnyWindowHandle, App, AppContext as _, Bounds, Context, Entity,
+	Focusable as _, Global, IntoElement, ParentElement as _, Render, Styled as _, Task, Window,
+	WindowBounds, WindowId, WindowOptions,
 };
 use tracing::info;
 
@@ -85,9 +87,13 @@ pub fn open(library: Option<Uuid>, cx: &mut App) {
 
 pub struct LibraryWindow {
 	id: WindowId,
+	handle: AnyWindowHandle,
 	library: Option<Uuid>,
-	/// The library this window was bound to has been closed. The window stays
-	/// library-less rather than taking another library's place.
+	/// The library the installed [`WindowCx`] carries: the bound one, or none
+	/// while the daemon is ready without it.
+	installed: Option<Uuid>,
+	/// The daemon said this window's library closed or was deleted. The
+	/// window stays library-less rather than taking another library's place.
 	closed: bool,
 	shell: Entity<Shell>,
 	/// The app's connection state as this window shows it.
@@ -116,7 +122,9 @@ impl LibraryWindow {
 			.detach();
 		let mut this = LibraryWindow {
 			id: window.window_handle().window_id(),
+			handle: window.window_handle(),
 			library: None,
+			installed: None,
 			closed: false,
 			shell,
 			shown,
@@ -124,7 +132,7 @@ impl LibraryWindow {
 			_listener: None,
 			events: tokio::sync::broadcast::channel(64).0,
 		};
-		this.install_context(window, cx);
+		this.install_context(None, window, cx);
 		if let Some(library) = library {
 			this.bind(library, window, cx);
 		}
@@ -142,7 +150,7 @@ impl LibraryWindow {
 			cx,
 			|this, signal, cx| this.on_signal(signal, cx),
 		));
-		self.install_context(window, cx);
+		self.install_context(Some(library), window, cx);
 		window.refresh();
 	}
 
@@ -154,16 +162,17 @@ impl LibraryWindow {
 		self.closed = true;
 		self._listener = None;
 		cx.default_global::<Registry>().0.remove(&self.id);
-		self.install_context(window, cx);
+		self.install_context(None, window, cx);
 		window.refresh();
 	}
 
 	/// Give the window's readers (sidebar, inspector, Quick Look) the
-	/// handle's clients and this window's library.
-	fn install_context(&self, window: &Window, cx: &mut App) {
+	/// handle's clients and `library`.
+	fn install_context(&mut self, library: Option<Uuid>, window: &Window, cx: &mut App) {
+		self.installed = library;
 		WindowCx {
 			clients: AppState::get(cx).handle.clients(),
-			library_id: self.library,
+			library_id: library,
 			events: self.events.clone(),
 		}
 		.install(window, cx);
@@ -182,14 +191,17 @@ impl LibraryWindow {
 			.library
 			.and_then(|id| app.handle.library(id))
 			.map(|library| library.name);
-		// Bound to a library the daemon no longer has open.
-		if matches!(connection, ConnectionState::Ready { .. })
-			&& self.library.is_some()
-			&& name.is_none()
-		{
-			self.unbind(window, cx);
+		// Bound to a library the daemon does not list. Without word that it
+		// closed, the window shows no library and keeps its binding, so it
+		// takes the library back when the list has it again.
+		let ready = matches!(connection, ConnectionState::Ready { .. });
+		let missing = ready && self.library.is_some() && name.is_none();
+		let context = if missing { None } else { self.library };
+		if context != self.installed {
+			self.install_context(context, window, cx);
+			window.refresh();
 		}
-		let next = if self.closed && matches!(connection, ConnectionState::Ready { .. }) {
+		let next = if (self.closed || missing) && ready {
 			ConnectionState::Ready { library: None }
 		} else {
 			state::bound(&connection, name.as_deref())
@@ -217,6 +229,10 @@ impl LibraryWindow {
 				None => format!("{resource_type} changed"),
 			},
 			Signal::Library { kind } => {
+				// The bus hands a window only its own library's events.
+				if kind == "LibraryClosed" || kind == "LibraryDeleted" {
+					self.release(cx);
+				}
 				handle.connection().refetch();
 				kind.clone()
 			}
@@ -233,6 +249,22 @@ impl LibraryWindow {
 		let excess = self.recent.len().saturating_sub(RECENT);
 		self.recent.drain(..excess);
 		cx.notify();
+	}
+
+	/// Unbind once this update is done: the listener calling in is the task
+	/// `unbind` drops, and unbinding needs the window.
+	fn release(&self, cx: &mut Context<Self>) {
+		let this = cx.entity().downgrade();
+		let handle = self.handle;
+		cx.defer(move |cx| {
+			let _ = handle.update(cx, |_, window, cx| {
+				this.update(cx, |this, cx| {
+					if !this.closed {
+						this.unbind(window, cx);
+					}
+				})
+			});
+		});
 	}
 }
 
@@ -444,5 +476,80 @@ mod tests {
 		assert_eq!(library, None);
 		assert_eq!(shown, ConnectionState::Ready { library: None });
 		assert!(!registered);
+	}
+
+	/// The daemon's word that the library closed is final: the window stays
+	/// empty whatever the list does next.
+	#[gpui::test]
+	fn a_close_signal_leaves_the_window_closed(cx: &mut TestAppContext) {
+		let Fixture {
+			memory,
+			send,
+			window,
+		} = fixture(BETA, cx);
+		assert_eq!(installed(&window, cx), Some(BETA));
+
+		// The daemon says Beta closed while the list still has it.
+		send.send(json!({"LibraryClosed": {"id": BETA.to_string(), "name": "Beta"}}))
+			.expect("the bus");
+		settle(cx, |cx| {
+			window
+				.update(cx, |this, _, _| this.closed)
+				.expect("the window is open")
+		});
+
+		// The list changes, Beta back in it among others: the window takes
+		// none of them.
+		memory.set_libraries(vec![
+			library("Alpha", ALPHA),
+			library("Beta", BETA),
+			library("Gamma", Uuid::from_u128(3)),
+		]);
+		settle(cx, |cx| {
+			window
+				.update(cx, |_, _, cx| {
+					AppState::get(cx).handle.libraries().borrow().len() == 3
+				})
+				.expect("the window is open")
+		});
+		cx.run_until_parked();
+		let (library, closed) = window
+			.update(cx, |this, _, _| (this.library, this.closed))
+			.expect("the window is open");
+		assert_eq!(library, None);
+		assert!(closed);
+		assert_eq!(installed(&window, cx), None);
+	}
+
+	/// A library only missing from the list, as when a restarted daemon
+	/// answers none yet, empties the window until it is listed again.
+	#[gpui::test]
+	fn a_missing_library_comes_back_to_its_window(cx: &mut TestAppContext) {
+		let Fixture { memory, window, .. } = fixture(BETA, cx);
+		assert_eq!(installed(&window, cx), Some(BETA));
+
+		memory.set_libraries(Vec::new());
+		settle(cx, |cx| installed(&window, cx).is_none());
+		let (bound, closed, shown) = window
+			.update(cx, |this, _, cx| {
+				(this.library, this.closed, this.shown.read(cx).clone())
+			})
+			.expect("the window is open");
+		assert_eq!(bound, Some(BETA), "the window keeps its binding");
+		assert!(!closed);
+		assert_eq!(shown, ConnectionState::Ready { library: None });
+
+		// Alpha lists first, but the window waits for its own library.
+		memory.set_libraries(vec![library("Alpha", ALPHA), library("Beta", BETA)]);
+		settle(cx, |cx| installed(&window, cx) == Some(BETA));
+		let shown = window
+			.update(cx, |this, _, cx| this.shown.read(cx).clone())
+			.expect("the window is open");
+		assert_eq!(
+			shown,
+			ConnectionState::Ready {
+				library: Some("Beta".into())
+			}
+		);
 	}
 }

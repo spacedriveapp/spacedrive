@@ -216,7 +216,17 @@ impl Signal {
 	/// own business and has no event.
 	pub fn wire_event(&self) -> Option<Event> {
 		match self {
-			Signal::Resource { event, .. } => serde_json::from_value(event.clone()).ok(),
+			Signal::Resource { event, .. } => match serde_json::from_value(event.clone()) {
+				Ok(event) => Some(event),
+				Err(error) => {
+					let kind = event
+						.as_object()
+						.and_then(|object| object.keys().next())
+						.map_or("unknown", String::as_str);
+					tracing::warn!(%error, kind, "a daemon event did not decode");
+					None
+				}
+			},
 			Signal::Resync => Some(Event::Refresh),
 			Signal::Library { .. } => None,
 		}

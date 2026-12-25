@@ -864,6 +864,28 @@ fn resource_events_decode() {
 		}
 		other => panic!("decoded as {other:?}"),
 	}
+
+	let deleted_id = Uuid::new_v4();
+	let deleted: native::Event = decode(&Event::ResourceDeleted {
+		resource_type: "tag".to_string(),
+		resource_id: deleted_id,
+	});
+	match deleted {
+		native::Event::ResourceDeleted {
+			resource_type,
+			resource_id,
+		} => {
+			assert_eq!(resource_type, "tag");
+			assert_eq!(resource_id, deleted_id);
+		}
+		other => panic!("decoded as {other:?}"),
+	}
+
+	let refresh: native::Event = decode(&Event::Refresh);
+	assert!(
+		matches!(refresh, native::Event::Refresh),
+		"decoded as {refresh:?}"
+	);
 }
 
 fn device() -> Device {
