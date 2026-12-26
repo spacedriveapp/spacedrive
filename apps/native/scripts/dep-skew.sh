@@ -12,14 +12,17 @@
 set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../../.." && pwd)
+ROOT1=${DEP_SKEW_ROOT1:-sd-client}
+ROOT2=${DEP_SKEW_ROOT2:-sd-core-types}
 WIRE='serde serde_core serde_derive serde_json uuid chrono rmp-serde bincode base64 hex url'
 
 # "name version" lines for the closure of the two crates, dev-only edges
 # excluded, one workspace at a time.
 closure() {
-	(cd "$1" && cargo metadata --locked --format-version 1) | jq -r '
+	(cd "$1" && cargo metadata --locked --format-version 1) | jq -r --arg r1 "$ROOT1" --arg r2 "$ROOT2" '
 		. as $m
-		| ([$m.packages[] | select(.name == "sd-client" or .name == "sd-core-types") | .id]) as $roots
+		| ([$m.packages[] | select(.name == $r1 or .name == $r2) | .id]) as $roots
+| if ($roots | length) != 2 then error("expected \($r1) and \($r2) in this workspace, found \($roots | length) of 2") else . end
 		| ($m.resolve.nodes | map({key: .id, value: [.deps[] | select(any(.dep_kinds[]; .kind != "dev")) | .pkg]}) | from_entries) as $edges
 		| {seen: {}, todo: $roots}
 		| until(.todo | length == 0;

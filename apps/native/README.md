@@ -61,7 +61,7 @@ release build that enables it does not compile.
 
 ## CI
 
-`.github/workflows/client-ci.yml` runs the client lane: format, clippy and tests on macOS, a Linux build, and the preview gallery.
+`.github/workflows/client-ci.yml` runs the client lane: format and the dependency skew check on Linux, clippy and tests on macOS, a Linux build, and the preview gallery.
 
 `sd-client` and `sd-core-types` build in both the root workspace and `apps/native`, each from its own `Cargo.lock`, while `core/tests/native_wire_test.rs` runs only against the root versions. `scripts/dep-skew.sh` runs `cargo metadata --locked` in both and lists every package in those two crates' dependency closure that resolves to a different version in each. It needs no build. The policy:
 

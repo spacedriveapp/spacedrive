@@ -32,6 +32,7 @@ on:
       - "crates/sd-client/**"
       - "crates/sd-core-types/**"
       - "Cargo.toml"
+      - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".rustfmt.toml"
       - ".clippy.toml"
@@ -44,6 +45,7 @@ on:
       - "crates/sd-client/**"
       - "crates/sd-core-types/**"
       - "Cargo.toml"
+      - "Cargo.lock"
       - "rust-toolchain.toml"
       - ".rustfmt.toml"
       - ".clippy.toml"
@@ -67,9 +69,11 @@ env:
   SAVE_CACHE: ${{ github.ref == 'refs/heads/main' && 'true' || 'false' }}
 
 jobs:
-  # Path filters do not apply to merge_group, so a queued merge decides here
-  # whether the client lane has anything to check. Pull requests and pushes are
-  # already filtered by the paths above.
+  # Path filters do not apply to merge_group, and the workflow-level paths
+  # above include Cargo.lock only so the dep-skew job can see a root-only
+  # lockfile change. So every event decides here which jobs have work:
+  # `client` gates the build jobs and ignores the root Cargo.lock, `depskew`
+  # gates the cheap Linux dep-skew job and covers it.
   changes:
     name: Client changes
     runs-on: ubuntu-24.04
@@ -77,21 +81,20 @@ jobs:
     permissions:
       contents: read
     outputs:
-      client: ${{ github.event_name != 'merge_group' || steps.filter.outputs.client == 'true' }}
+      client: ${{ steps.filter.outputs.client }}
+      depskew: ${{ steps.filter.outputs.depskew }}
     steps:
 
       - uses: actions/checkout@v4
-        if: github.event_name == 'merge_group'
         with:
           fetch-depth: 0
 
       - name: Filter changed files
         id: filter
-        if: github.event_name == 'merge_group'
         uses: dorny/paths-filter@0e4a8c6effa4802afeda77dc8d303f8176d7dfad # v3.0.4
         with:
-          base: ${{ github.event.merge_group.base_sha }}
-          ref: ${{ github.event.merge_group.head_sha }}
+          base: ${{ github.event.merge_group.base_sha || github.event.pull_request.base.sha || github.event.before }}
+          ref: ${{ github.event.merge_group.head_sha || github.event.pull_request.head.sha || github.sha }}
           filters: |
             client:
               - 'apps/native/**'
@@ -103,6 +106,15 @@ jobs:
               - '.clippy.toml'
               - '.cargo/**'
               - '.github/actions/setup-rust/**'
+              - '.github/workflows/client-ci.yml'
+            depskew:
+              - 'Cargo.lock'
+              - 'Cargo.toml'
+              - 'apps/native/Cargo.lock'
+              - 'apps/native/Cargo.toml'
+              - 'crates/sd-client/**'
+              - 'crates/sd-core-types/**'
+              - 'apps/native/scripts/dep-skew.sh'
               - '.github/workflows/client-ci.yml'
 
   fmt:
@@ -130,7 +142,7 @@ jobs:
   # cargo metadata alone, so nothing compiles. Wire-encoding crates must match.
   dep-skew:
     needs: changes
-    if: needs.changes.outputs.client == 'true'
+    if: needs.changes.outputs.depskew == 'true' || needs.changes.outputs.client == 'true'
     name: Shared crate dependency skew
     runs-on: ubuntu-24.04
     timeout-minutes: 10
