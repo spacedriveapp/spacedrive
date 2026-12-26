@@ -1376,7 +1376,8 @@ impl Arena {
 	}
 
 	/// Most recently modified files, newest first, capped at `limit`.
-	/// Directories and entries without a stored mtime are skipped.
+	/// Directories and entries without a time to show (no stored mtime, or
+	/// one before 1970) are skipped.
 	pub fn recent_files(&self, limit: usize) -> Vec<(PathBuf, EntryMetadata)> {
 		let mut candidates: Vec<(std::time::SystemTime, &PathBuf)> = self
 			.path_index
@@ -2049,6 +2050,91 @@ mod rollup_tests {
 		assert_eq!(index.subtree_size(&file), Some(400));
 		assert_eq!(index.subtree_size(&root), Some(400));
 		assert_eq!(index.total_file_bytes(), 400);
+	}
+
+	/// A file dated before 1970 ranks oldest among dated files, but every
+	/// path that shows a time reads it as no time, never as 1970-01-01.
+	#[test]
+	fn a_file_before_1970_ranks_oldest_and_shows_no_time() {
+		use std::time::{Duration, UNIX_EPOCH};
+
+		let mut index = Arena::new().unwrap();
+		let root = PathBuf::from("/vol");
+		let old = root.join("old.txt");
+		let early = root.join("early.txt");
+		let newer = root.join("newer.txt");
+		let undated = root.join("undated.txt");
+
+		// One year before the epoch: every platform's `SystemTime` holds it
+		// (Windows' starts in 1601).
+		let before = UNIX_EPOCH - Duration::from_secs(86_400 * 365);
+		let at = |secs: u64| Some(UNIX_EPOCH + Duration::from_secs(secs));
+		for (path, time) in [
+			(&old, Some(before)),
+			(&early, at(2)),
+			(&newer, at(1_700_000_000)),
+			(&undated, None),
+		] {
+			let metadata = EntryMetadata {
+				modified: time,
+				created: time,
+				..meta(path, EntryKind::File, 10)
+			};
+			index
+				.add_entry(path.clone(), Uuid::now_v7(), metadata)
+				.unwrap();
+		}
+
+		// Shown: no time, as for an undated file.
+		for metadata in [
+			index.get_entry_ref(&old).unwrap(),
+			index.get_entry(&old).unwrap(),
+			index.entries().remove(&old).unwrap(),
+		] {
+			assert_eq!(metadata.modified, None);
+			assert_eq!(metadata.created, None);
+		}
+		let early_shown = index.get_entry_ref(&early).unwrap();
+		assert_eq!(early_shown.modified, at(2));
+		assert_eq!(early_shown.created, at(2));
+		let (_, ids) = index.child_ids(&root).unwrap();
+		let entry = ids
+			.iter()
+			.filter_map(|&id| index.entry_at(id))
+			.find(|held| held.path == old)
+			.unwrap();
+		assert_eq!(entry.metadata.modified, None);
+		let known = index.known_children(&root).unwrap();
+		let known_old = known.iter().find(|child| child.path == old).unwrap();
+		assert_eq!(known_old.modified, None);
+
+		// Ranked: oldest of the dated files, apart from the undated one.
+		let rank = |path: &PathBuf| {
+			ids.iter()
+				.filter_map(|&id| index.child_facts(id))
+				.find(|facts| root.join(facts.name) == *path)
+				.unwrap()
+				.modified_secs
+		};
+		assert_eq!(rank(&undated), None);
+		assert!(rank(&old).is_some());
+		assert!(rank(&old) < rank(&early));
+		assert!(rank(&early) < rank(&newer));
+
+		// Recents: dated files newest first; the pre-1970 file has no time
+		// to show, so it is left out like the undated one.
+		let recent = index.recent_files(10);
+		let paths: Vec<&PathBuf> = recent.iter().map(|(path, _)| path).collect();
+		assert_eq!(paths, [&newer, &early]);
+		for (_, metadata) in &recent {
+			let secs = metadata
+				.modified
+				.unwrap()
+				.duration_since(UNIX_EPOCH)
+				.unwrap()
+				.as_secs();
+			assert!(secs > 1, "a recent file shows a made-up 1970 time");
+		}
 	}
 
 	#[test]
