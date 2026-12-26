@@ -154,7 +154,9 @@ jobs:
           restore-cache: "false"
 
       - name: Compare the two workspaces
-        run: apps/native/scripts/dep-skew.sh
+        run: |
+          apps/native/scripts/dep-skew-test.sh
+          apps/native/scripts/dep-skew.sh
 
   # Clippy and the tests share one job on purpose: hosted macOS runners are
   # scarce and each PR already queues several macOS jobs, so two jobs here
