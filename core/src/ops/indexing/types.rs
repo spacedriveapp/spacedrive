@@ -182,10 +182,23 @@ impl From<FileType> for super::state::EntryKind {
 pub struct PackedMetadata {
 	/// Bits 62-63: state, 60-61: type, 59: hidden, 0-58: size
 	state_type_size: u64,
-	/// Modified time (seconds since epoch, 0 = None)
+	/// Modified time, as [`pack_secs`] holds it (0 = None)
 	mtime: u32,
-	/// Created time (seconds since epoch, 0 = None)
+	/// Created time, as [`pack_secs`] holds it (0 = None)
 	ctime: u32,
+}
+
+/// A time as the packed fields hold it: whole seconds since the epoch, 0
+/// for no time. A time before the epoch, which the unsigned field cannot
+/// hold, is the first second after it, so it still ranks oldest rather
+/// than reading as no time; one past what 32 bits hold is the last second
+/// they do. The epoch's own second is the field's "no time".
+pub fn pack_secs(time: Option<SystemTime>) -> u32 {
+	match time.map(|time| time.duration_since(UNIX_EPOCH)) {
+		None => 0,
+		Some(Err(_)) => 1,
+		Some(Ok(since)) => u32::try_from(since.as_secs()).unwrap_or(u32::MAX),
+	}
 }
 
 impl PackedMetadata {
@@ -239,15 +252,15 @@ impl PackedMetadata {
 
 	/// Set timestamps
 	pub fn with_times(mut self, mtime: Option<SystemTime>, ctime: Option<SystemTime>) -> Self {
-		self.mtime = mtime
-			.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-			.map(|d| d.as_secs() as u32)
-			.unwrap_or(0);
-		self.ctime = ctime
-			.and_then(|t| t.duration_since(UNIX_EPOCH).ok())
-			.map(|d| d.as_secs() as u32)
-			.unwrap_or(0);
+		self.mtime = pack_secs(mtime);
+		self.ctime = pack_secs(ctime);
 		self
+	}
+
+	/// Modified time in whole seconds since the epoch; `None` when the
+	/// entry has none.
+	pub fn modified_secs(&self) -> Option<u32> {
+		(self.mtime != 0).then_some(self.mtime)
 	}
 
 	/// Get modified time as SystemTime
@@ -741,6 +754,29 @@ mod tests {
 		assert_eq!(meta.ctime_secs(), 1600000000);
 		assert!(meta.mtime_as_system_time().is_some());
 		assert!(meta.ctime_as_system_time().is_some());
+	}
+
+	/// A time before the epoch packs as the oldest real time, not as no
+	/// time; no time stays no time.
+	#[test]
+	fn a_time_before_the_epoch_packs_as_the_oldest() {
+		use std::time::Duration;
+
+		let before = UNIX_EPOCH - Duration::from_secs(86_400 * 365);
+		let meta = PackedMetadata::new(NodeState::Accessible, FileType::File, 1)
+			.with_times(Some(before), Some(before));
+		assert_eq!(meta.modified_secs(), Some(1));
+		assert_eq!(meta.ctime_secs(), 1);
+
+		let none =
+			PackedMetadata::new(NodeState::Accessible, FileType::File, 1).with_times(None, None);
+		assert_eq!(none.modified_secs(), None);
+		assert!(none.mtime_as_system_time().is_none());
+
+		assert_eq!(
+			pack_secs(Some(UNIX_EPOCH + Duration::from_secs(u64::MAX / 2))),
+			u32::MAX
+		);
 	}
 
 	#[test]

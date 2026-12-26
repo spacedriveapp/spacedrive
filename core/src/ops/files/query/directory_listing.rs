@@ -82,6 +82,10 @@ pub struct DirectoryListingOutput {
 	/// Direct children of the directory as File objects
 	pub files: Vec<File>,
 	/// Total count of direct children
+	// A row that leaves the directory while its page is built sends the
+	// listing back once for a fresh order; if the directory changes again
+	// in that window the count is the order's less the rows the page lost,
+	// and the page may hold fewer than `limit` rows.
 	pub total_count: u32,
 	/// Whether this directory has more children than returned
 	pub has_more: bool,
@@ -603,6 +607,9 @@ impl DirectoryListingQuery {
 	) -> QueryResult<Option<DirectoryListingOutput>> {
 		// Slots are renumbered only by compaction; a listing that sees one
 		// mid-read starts over rather than reading other entries' slots.
+		// A page that lost rows to a change after its order was read asks
+		// once more, so its count and its rows agree.
+		let mut recounted = false;
 		for _ in 0..4 {
 			let order = match self.order_of(index, dir, store.clone()).await {
 				Ok(Some(order)) => order,
@@ -629,8 +636,17 @@ impl DirectoryListingQuery {
 				probe::bump(dir, |counts| counts.moved += 1);
 				continue;
 			};
+			let lost = (end - start) - files.len();
+			if lost > 0 && !recounted {
+				recounted = true;
+				#[cfg(test)]
+				probe::bump(dir, |counts| counts.recounts += 1);
+				continue;
+			}
 			let last = (end > start).then(|| &order.rows[end - 1].0);
-			return Ok(Some(self.page_output(files, order.rows.len(), end, last)));
+			let mut listing = self.page_output(files, order.rows.len(), end, last);
+			listing.total_count -= lost as u32;
+			return Ok(Some(listing));
 		}
 		Err(QueryError::Internal(
 			"the directory's index was compacted under every attempt to list it".to_string(),
@@ -1152,8 +1168,9 @@ fn key_of_file(sort: DirectorySortBy, folders_first: bool, file: &File) -> RowKe
 /// The order key of a row a store read, before it is built as a `File`:
 /// the key [`key_of_file`] gives the `File` it builds, read from the
 /// store's own columns. The capture date is the one the row's image facet
-/// holds, as `File::from_store_entry` reads it. A row without a
-/// modification time sorts as the arena sorts one, newest.
+/// holds, as `File::from_store_entry` reads it. The modification time is
+/// the one an arena filled from this row would rank it by, so a row
+/// without one sorts as the arena sorts it, newest.
 fn key_of_entry(
 	sort: DirectorySortBy,
 	folders_first: bool,
@@ -1165,10 +1182,7 @@ fn key_of_entry(
 		.file_name()
 		.map(|name| name.to_string_lossy().into_owned())
 		.unwrap_or_else(|| entry.name.clone());
-	let modified = entry
-		.mtime_ms
-		.and_then(chrono::DateTime::<chrono::Utc>::from_timestamp_millis)
-		.map(|modified| modified.timestamp());
+	let modified = store_modified_secs(entry.mtime_ms);
 	let taken = entry
 		.image
 		.as_ref()
@@ -1185,6 +1199,21 @@ fn key_of_entry(
 		taken,
 		exact,
 	)
+}
+
+/// The seconds an arena ranks a stored modification time by: the time
+/// `fill_arena_from_store` reads from the store's milliseconds, packed as
+/// the arena packs it. The store writes 0 for an entry without a time (and
+/// for one before 1970, which it cannot hold), and the arena reads both as
+/// no time, so both are `None` here.
+fn store_modified_secs(mtime_ms: Option<i64>) -> Option<i64> {
+	let time = mtime_ms
+		.and_then(|ms| u64::try_from(ms).ok())
+		.map(|ms| std::time::UNIX_EPOCH + Duration::from_millis(ms));
+	match crate::ops::indexing::types::pack_secs(time) {
+		0 => None,
+		secs => Some(i64::from(secs)),
+	}
 }
 
 /// Where a page starts and ends among `len` rows: from `resume` (the first
@@ -1286,13 +1315,35 @@ fn sort_tag(sort: DirectorySortBy) -> u8 {
 	}
 }
 
-/// A cursor: the last row's key, with the order it belongs to. Opaque to
-/// clients.
+/// Which listing a cursor belongs to beyond its sort: the directory, as
+/// the request names it, and whether hidden rows are in it. A short hash,
+/// so the cursor carries no path.
+fn cursor_scope(input: &DirectoryListingInput) -> String {
+	let mut hasher = blake3::Hasher::new();
+	match &input.path {
+		SdPath::Physical { device_slug, path } => {
+			hasher.update(b"physical\0");
+			hasher.update(device_slug.as_bytes());
+			hasher.update(b"\0");
+			hasher.update(path.as_os_str().as_encoded_bytes());
+		}
+		other => {
+			hasher.update(b"other\0");
+			hasher.update(serde_json::to_string(other).unwrap_or_default().as_bytes());
+		}
+	}
+	hasher.update(&[0, u8::from(input.include_hidden.unwrap_or(false))]);
+	hasher.finalize().to_hex()[..16].to_string()
+}
+
+/// A cursor: the last row's key, with the listing and order it belongs
+/// to. Opaque to clients.
 fn encode_cursor(key: &RowKey, input: &DirectoryListingInput) -> String {
 	// Both names may hold the separator, so the first is length-prefixed
 	// and the second runs to the end.
 	let raw = format!(
-		"2|{}|{}|{}|{}|{}|{}|{}{}",
+		"3|{}|{}|{}|{}|{}|{}|{}|{}{}",
+		cursor_scope(input),
 		sort_tag(input.sort_by),
 		u8::from(input.folders_first.unwrap_or(false)),
 		key.folder,
@@ -1310,11 +1361,14 @@ fn decode_cursor(cursor: &str, input: &DirectoryListingInput) -> QueryResult<Row
 		|| QueryError::InvalidInput("the after cursor is not one this listing gave".to_string());
 	let raw = URL_SAFE_NO_PAD.decode(cursor).map_err(|_| invalid())?;
 	let raw = String::from_utf8(raw).map_err(|_| invalid())?;
-	let parts: Vec<&str> = raw.splitn(8, '|').collect();
-	let [version, sort, folders_first, folder, tier, rank, name_len, names] = parts[..] else {
+	let parts: Vec<&str> = raw.splitn(9, '|').collect();
+	let [version, scope, sort, folders_first, folder, tier, rank, name_len, names] = parts[..]
+	else {
 		return Err(invalid());
 	};
-	if version != "2" {
+	// A cursor from another directory, or from the same one with hidden
+	// rows shown differently, names a row of another order.
+	if version != "3" || scope != cursor_scope(input) {
 		return Err(invalid());
 	}
 	if sort != sort_tag(input.sort_by).to_string()
@@ -1665,6 +1719,8 @@ mod probe {
 		pub files_built_inline: usize,
 		/// Orders built while the arena changed, served but not cached.
 		pub unsettled_orders: usize,
+		/// Pages that lost rows while built and asked for a fresh order.
+		pub recounts: usize,
 	}
 
 	#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -2491,6 +2547,158 @@ mod tests {
 			);
 			let back = decode_cursor(&encode_cursor(&key, &input), &input).expect("decodes");
 			assert_eq!(back, key);
+		}
+	}
+
+	/// A cursor belongs to its directory and to whether hidden rows are
+	/// shown: read against another directory, or the same one with hidden
+	/// rows shown otherwise, it is refused with the cursor error.
+	#[test]
+	fn a_cursor_from_another_directory_is_refused() {
+		let a = DirectoryListingQuery::new(SdPath::local("/tmp/a")).input;
+		let key = row_key(a.sort_by, false, false, "x", 0, None, None, "x.txt".into());
+		let cursor = encode_cursor(&key, &a);
+		assert_eq!(decode_cursor(&cursor, &a).expect("its own"), key);
+
+		let b = DirectoryListingQuery::new(SdPath::local("/tmp/b")).input;
+		let mut hidden = a.clone();
+		hidden.include_hidden = Some(true);
+		let mut elsewhere = a.clone();
+		elsewhere.path = SdPath::Physical {
+			device_slug: "another-device".into(),
+			path: "/tmp/a".into(),
+		};
+		for other in [b, hidden, elsewhere] {
+			let refused = decode_cursor(&cursor, &other);
+			assert!(
+				matches!(&refused, Err(QueryError::InvalidInput(message)) if message.contains("not one this listing gave")),
+				"{:?}: {refused:?}",
+				other.path
+			);
+		}
+	}
+
+	/// Rows that leave the directory after the order is read and before
+	/// the page is built send the listing back once: the page still holds
+	/// `limit` rows and its count is the directory's.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn rows_lost_while_a_page_is_built_are_recounted() {
+		let fixture = Fixture::new().await;
+		let dir = walked_folder(&fixture, 120).await;
+		let sort = DirectorySortBy::Name;
+		let full = page(&fixture, &dir, sort, false, None, None, None)
+			.await
+			.expect("full");
+		assert_eq!(full.total_count, 123);
+
+		// Past the first piece of the page, so it goes after that piece is
+		// built and before its own piece is read.
+		let gone = path_of(&full.files[READ_CHUNK * 2]);
+		let before = probe::counts(&dir);
+		probe::remove_after_next_piece(&dir, probe::Stage::Hydrate, gone.clone());
+		let listing = page(&fixture, &dir, sort, false, Some(100), None, None)
+			.await
+			.expect("listed across the removal");
+		let after = probe::counts(&dir);
+		assert_eq!(
+			after.recounts - before.recounts,
+			1,
+			"{before:?} -> {after:?}"
+		);
+
+		let expected: Vec<Uuid> = full
+			.files
+			.iter()
+			.filter(|file| path_of(file) != gone)
+			.map(|file| file.id)
+			.collect();
+		assert_eq!(listing.files.len(), 100, "the page is full");
+		assert_eq!(listing.total_count, 122, "the count is the directory's");
+		assert!(listing.has_more && listing.next.is_some());
+		assert_eq!(ids(&listing), expected[..100]);
+
+		let rest = rest_by_cursor(&fixture, &dir, sort, 100, listing.next.clone()).await;
+		assert_eq!(rest, expected[100..]);
+	}
+
+	/// The same directory served from the store and from an arena filled
+	/// from it gives the same order, rows without a modification time and
+	/// rows from before 1970 included, so a cursor carried from one to
+	/// the other skips and repeats nothing.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn store_and_arena_serve_one_order() {
+		let fixture = Fixture::new().await;
+		let rows: Vec<Row> = (0..READ_CHUNK * 2)
+			.map(|i| {
+				let mtime = match i % 4 {
+					// No time: the store holds 0.
+					0 => 0,
+					// Before 1970.
+					1 => -86_400_000 * (1 + (i % 3) as i64),
+					// Within one second of each other, so names break ties.
+					2 => T + (i % 3) as i64 * 300,
+					_ => T + (i % 5) as i64 * 1_000,
+				};
+				(
+					format!("mixed/f_{i:03}.bin"),
+					FileKind::File,
+					(i % 7) as i64,
+					mtime,
+					format!("m{i}"),
+				)
+			})
+			.collect();
+		fixture.index(&fixture.source, &store_entries(&rows)).await;
+		let dir = fixture.source.join("mixed");
+
+		let store = fixture
+			.core
+			.context
+			.volume_index()
+			.store_for(&fixture.source)
+			.await
+			.expect("store");
+		let arena = Arc::new(RwLock::new(Arena::new().expect("arena")));
+		crate::ops::indexing::volume_index::fill_arena_from_store(
+			&arena,
+			store.db(),
+			&fixture.source,
+		)
+		.await
+		.expect("filled");
+
+		for sort in [DirectorySortBy::Modified, DirectorySortBy::Name] {
+			let from_store = store_page(&fixture, &dir, sort, false, None, None, None).await;
+			let mut query = DirectoryListingQuery::new(SdPath::local(&dir));
+			query.input.sort_by = sort;
+			query.input.limit = None;
+			let from_arena = query
+				.list_arena(&arena, &dir, "here", None, None)
+				.await
+				.expect("listed")
+				.expect("the arena holds the directory");
+			assert_eq!(from_store.files.len(), rows.len());
+			assert_eq!(ids(&from_arena), ids(&from_store), "{sort:?}");
+
+			// A cursor from a store-served page resumes on the arena.
+			let first = store_page(&fixture, &dir, sort, false, Some(13), None, None).await;
+			let mut paged = ids(&first);
+			let mut after = first.next.clone();
+			while let Some(cursor) = after {
+				let mut query = DirectoryListingQuery::new(SdPath::local(&dir));
+				query.input.sort_by = sort;
+				query.input.limit = Some(13);
+				let key = decode_cursor(&cursor, &query.input).expect("cursor");
+				query.input.after = Some(cursor);
+				let listing = query
+					.list_arena(&arena, &dir, "here", None, Some(&key))
+					.await
+					.expect("listed")
+					.expect("held");
+				paged.extend(ids(&listing));
+				after = listing.next;
+			}
+			assert_eq!(paged, ids(&from_store), "{sort:?}: across the switch");
 		}
 	}
 

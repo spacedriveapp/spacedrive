@@ -764,11 +764,7 @@ impl Arena {
 			} else {
 				node.meta.size()
 			},
-			modified_secs: node
-				.meta
-				.mtime_as_system_time()
-				.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-				.map(|since| since.as_secs() as u32),
+			modified_secs: node.meta.modified_secs(),
 			uuid: self.entry_uuids.get(&id).copied(),
 		})
 	}
