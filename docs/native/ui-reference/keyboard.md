@@ -50,7 +50,7 @@ Many other handlers listen to raw `window` `keydown` events outside the registry
 | Open file | `explorer.openFile` | ⌘O | Ctrl+O | explorer | No. Only a hard-coded `⌘O` hint in the file menu (`packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:198@723724b`) | `packages/interface/src/util/keybinds/registry.ts:7-12@723724b` |
 | Reveal in OS file manager | `explorer.revealInNativeExplorer` | ⌘⇧R | Ctrl+Shift+R | explorer | No. Hard-coded `⌘⇧R` hint (`packages/interface/src/routes/explorer/hooks/useFileContextMenu.ts:260@723724b`) | `packages/interface/src/util/keybinds/registry.ts:14-19@723724b` |
 | Rename | `explorer.renameFile` | Enter | Enter | explorer | Yes, `packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:155-169@723724b` | `packages/interface/src/util/keybinds/registry.ts:21-26@723724b` |
-| Select all | `explorer.selectAll` | ⌘A | Ctrl+A | explorer | Registry entry unused. A raw handler accepts `metaKey || ctrlKey` + `a` on every platform: `packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:275-279@723724b` | `packages/interface/src/util/keybinds/registry.ts:29-35@723724b` |
+| Select all | `explorer.selectAll` | ⌘A | Ctrl+A | explorer | Registry entry unused. A raw handler accepts `metaKey \|\| ctrlKey` + `a` on every platform: `packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:275-279@723724b` | `packages/interface/src/util/keybinds/registry.ts:29-35@723724b` |
 | Cut | `explorer.cut` | ⌘X | Ctrl+X | explorer | Yes, when selection > 0: `packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:101-113@723724b` | `packages/interface/src/util/keybinds/registry.ts:38-43@723724b` |
 | Copy | `explorer.copy` | ⌘C | Ctrl+C | explorer | Yes, when selection > 0: `packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:86-98@723724b` | `packages/interface/src/util/keybinds/registry.ts:45-50@723724b` |
 | Paste | `explorer.paste` | ⌘V | Ctrl+V | explorer | Yes, when clipboard holds files and a current path exists: `packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:116-152@723724b` | `packages/interface/src/util/keybinds/registry.ts:52-57@723724b` |
@@ -158,7 +158,7 @@ Whenever the current path, the active search input or the library changes, the e
 
 | Wire method | Input | Call site |
 |---|---|---|
-| `action:navigation.set_focus.input` (core action) | `SetNavigationFocusInput { group: null, path: SdPath | null, search: FileSearchInput | null, library_id, origin: "spacedrive-explorer" }` | `useCoreMutation` at `packages/interface/src/routes/explorer/hooks/useNavigationFocus.ts:31-55@723724b` |
+| `action:navigation.set_focus.input` (core action) | `SetNavigationFocusInput { group: null, path: SdPath \| null, search: FileSearchInput \| null, library_id, origin: "spacedrive-explorer" }` | `useCoreMutation` at `packages/interface/src/routes/explorer/hooks/useNavigationFocus.ts:31-55@723724b` |
 
 ### Replicate
 

@@ -199,11 +199,11 @@ Opened automatically by `ClientConsentWatcher` (mounted in the Shell, packages/i
 |---|---|---|---|
 | File Operation | `validate:files.copy`, `preview:files.copy`, `action:files.copy.input`; `query:files.by_path` for thumbs | `FileCopyInput {sources:{paths}, destination, overwrite, verify_checksum, preserve_timestamps, move_files, copy_method, on_conflict}`; `{path}` | `Validation.findings[], facts`; `FsPlan.summary, changes, basis, truncated`; `JobReceipt {id, job_name}` |
 | Merge | `validate:/preview:files.merge`, `action:files.merge.input` | `FileMergeInput {sources:{paths}, destination, on_conflict, consume_sources, remove_extras}` | same |
-| Delete | `validate:/preview:files.delete`, `action:files.delete.input` | `FileDeleteInput {targets: paths|comparison|duplicates, permanent, recursive: true}` | same |
+| Delete | `validate:/preview:files.delete`, `action:files.delete.input` | `FileDeleteInput {targets: paths\|comparison\|duplicates, permanent, recursive: true}` | same |
 | Rename | `validate:/preview:files.rename_batch`, `action:files.rename_batch.input` | `{targets, rules[]}` | changes for the old to new list |
-| Organize | `validate:/preview:files.organize`, `action:files.organize.input` | `{scope, rule: by_date{field, granularity}|by_kind|by_extension, recursive}` | |
-| Flatten | `validate:/preview:files.flatten`, `action:files.flatten.input` | `{scope, on_conflict: keep_both|skip}` | |
-| Compress | `validate:/preview:files.archive`, `action:files.archive.input` | `{sources, destination, format: zip|tar_zstd, remove_sources}` | |
+| Organize | `validate:/preview:files.organize`, `action:files.organize.input` | `{scope, rule: by_date{field, granularity}\|by_kind\|by_extension, recursive}` | |
+| Flatten | `validate:/preview:files.flatten`, `action:files.flatten.input` | `{scope, on_conflict: keep_both\|skip}` | |
+| Compress | `validate:/preview:files.archive`, `action:files.archive.input` | `{sources, destination, format: zip\|tar_zstd, remove_sources}` | |
 | Extract | `validate:/preview:files.extract`, `action:files.extract.input` | `{archive, destination, on_conflict, strip_components}` | |
 | Attributes | `validate:/preview:files.set_attributes`, `action:files.set_attributes.input` | `{paths, attributes:{mode, modified_ms, hidden}}` | |
 | Undo | `validate:/preview:files.undo`, `action:files.undo.input` | `{job, effects}` | changes for the steps list |

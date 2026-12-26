@@ -119,7 +119,7 @@ States:
 - **G-GRID-4** No loading or empty-folder state.
 - **G-GRID-5** `focused` prop is passed and ignored.
 - **G-GRID-6** The 12px top and bottom padding on the sizer have no effect.
-- **G-GRID-7** The drag preview card (the behavior pages ([keyboard.md](keyboard.md) and the pages it links)) labels the item with `file.name` only, so a dragged `photo.jpg` reads `photo` (`packages/interface/src/components/DndProvider.tsx:455-471@723724b`, name passed at `packages/interface/src/routes/explorer/hooks/useDraggableFile.ts:29@723724b`). Bug.
+- **G-GRID-7** The drag preview card labels the item with `file.name` only, so a dragged `photo.jpg` reads `photo` (`packages/interface/src/components/DndProvider.tsx:455-471@723724b`, name passed at `packages/interface/src/routes/explorer/hooks/useDraggableFile.ts:29@723724b`). Bug.
 
 ### States to compare in the React app
 
