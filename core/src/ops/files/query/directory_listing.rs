@@ -638,8 +638,9 @@ impl DirectoryListingQuery {
 	}
 
 	/// The directory's rows in listing order, as keys and slots. Reused
-	/// while the arena has not changed, so pages after the first cost the
-	/// page rather than the directory.
+	/// while the directory's own children have not changed, so pages after
+	/// the first cost the page rather than the directory, even while the
+	/// rest of the partition is being written.
 	async fn order_of(
 		&self,
 		index: &Arc<RwLock<Arena>>,
@@ -650,15 +651,17 @@ impl DirectoryListingQuery {
 		let folders_first = self.input.folders_first.unwrap_or(false);
 		let include_hidden = self.input.include_hidden.unwrap_or(false);
 
-		let (dir_id, ids, generation, layout) = {
+		let (dir_id, ids, stamp, layout) = {
 			let guard = index.read().await;
 			let Some((dir_id, ids)) = guard.child_ids(dir) else {
 				return Ok(None);
 			};
-			(dir_id, ids, guard.generation(), guard.layout())
+			let stamp = guard.children_stamp(dir_id).unwrap_or_default();
+			(dir_id, ids, stamp, guard.layout())
 		};
 		let shape = OrderShape {
-			generation,
+			stamp,
+			layout,
 			dir: dir.to_path_buf(),
 			sort,
 			folders_first,
@@ -680,17 +683,18 @@ impl DirectoryListingQuery {
 
 		// Only the raw facts are copied out under the lock and on this
 		// worker; the keys are built from them where the sort runs. The
-		// generation is read again under each piece's lock, so the last
-		// piece's value says whether the arena changed during the read.
+		// directory's stamp is read again under each piece's lock, so the
+		// last piece's value says whether its children changed during the
+		// read.
 		let mut facts = Vec::with_capacity(ids.len());
-		let mut settled = generation;
+		let mut settled = Some(stamp);
 		for chunk in ids.chunks(READ_CHUNK) {
 			{
 				let guard = index.read().await;
 				if guard.layout() != layout {
 					return Err(OrderMiss::Moved);
 				}
-				settled = guard.generation();
+				settled = guard.children_stamp(dir_id);
 				for &id in chunk {
 					let Some(child) = guard.child_facts(id) else {
 						continue;
@@ -749,9 +753,9 @@ impl DirectoryListingQuery {
 		};
 		let rows = Arc::new(rows);
 		// An order read across a change mixes the arena's states, so it is
-		// not cached under the generation it started from. Paging is keyed
+		// not cached under the stamp it started from. Paging is keyed
 		// on rows, not positions, so it still serves this request.
-		if settled == generation {
+		if settled == Some(stamp) {
 			remember_order(
 				shape,
 				rows.clone(),
@@ -1350,11 +1354,15 @@ enum OrderMiss {
 	Failed(QueryError),
 }
 
-/// What a computed order depends on. The generation is process-unique, so
-/// it also names the arena.
+/// What a computed order depends on. The directory's stamp moves when a
+/// direct child is added, removed, renamed or restatted, or its byte rollup
+/// moves; nothing elsewhere in the partition touches it. The layout is
+/// process-unique, so it names the arena and its slot numbering, which the
+/// cached slots are read under.
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct OrderShape {
-	generation: u64,
+	stamp: u32,
+	layout: u64,
 	dir: PathBuf,
 	sort: DirectorySortBy,
 	folders_first: bool,
@@ -1379,7 +1387,7 @@ struct CachedOrder {
 	built: Instant,
 	/// When a listing last read it.
 	used: Instant,
-	/// Built from data the arena's generation does not cover.
+	/// Built from data the directory's stamp does not cover.
 	volatile: bool,
 }
 
@@ -1449,7 +1457,8 @@ impl OrderCache {
 		now: Instant,
 	) {
 		self.expire(now);
-		// An order of the same listing under an older generation is stale.
+		// An order of the same listing under an older stamp or layout is
+		// stale.
 		let mut freed = 0;
 		self.orders.retain(|cached| {
 			let stale = cached.shape.same_listing(&shape);
@@ -1711,7 +1720,8 @@ mod probe {
 	}
 
 	/// Remove `entry` from the arena once, after the next piece `stage`
-	/// reads of `dir`: a change that moves the generation, not the layout.
+	/// reads of `dir`: a change that moves the directory's stamp, not the
+	/// layout.
 	pub(super) fn remove_after_next_piece(dir: &Path, stage: Stage, entry: PathBuf) {
 		REMOVE.lock().insert((dir.to_path_buf(), stage), entry);
 	}
@@ -2526,9 +2536,10 @@ mod tests {
 	/// A record to index: `(relative path, kind, size, mtime, sampled hash)`.
 	type Row = (String, FileKind, i64, i64, String);
 
-	fn shape_of(dir: &str, generation: u64) -> OrderShape {
+	fn shape_of(dir: &str, stamp: u32) -> OrderShape {
 		OrderShape {
-			generation,
+			stamp,
+			layout: 1,
 			dir: PathBuf::from(dir),
 			sort: DirectorySortBy::Name,
 			folders_first: false,
@@ -2602,9 +2613,9 @@ mod tests {
 		let (rows, bytes) = cached_rows(50, 8);
 		let cap = bytes * 3 + bytes / 2;
 		let mut cache = OrderCache::new(cap, ORDER_IDLE_FOR);
-		for generation in 0..10 {
-			let dir = format!("/d{generation}");
-			cache.put(shape_of(&dir, generation), rows.clone(), bytes, false, now);
+		for stamp in 0..10 {
+			let dir = format!("/d{stamp}");
+			cache.put(shape_of(&dir, stamp), rows.clone(), bytes, false, now);
 			assert!(cache.bytes <= cap, "{} over {cap}", cache.bytes);
 			let kept: usize = cache.orders.iter().map(|cached| cached.bytes).sum();
 			assert_eq!(cache.bytes, kept);
@@ -2853,6 +2864,151 @@ mod tests {
 		assert_eq!(again.unsettled_orders, after.unsettled_orders);
 		assert!(cached(), "a settled order is cached");
 		assert_eq!(ids(&second), ids(&first));
+	}
+
+	fn file_meta(
+		path: &std::path::Path,
+		size: u64,
+		modified: Option<std::time::SystemTime>,
+	) -> crate::ops::indexing::metadata::EntryMetadata {
+		crate::ops::indexing::metadata::EntryMetadata {
+			path: path.to_path_buf(),
+			kind: ArenaKind::File,
+			size,
+			modified,
+			accessed: None,
+			created: None,
+			inode: None,
+			permissions: None,
+			uid: None,
+			gid: None,
+			link_target: None,
+			is_hidden: false,
+		}
+	}
+
+	/// Whether listing `dir` by name builds its order again, after `change`
+	/// is made to the arena it lives in.
+	async fn rebuilt_after(
+		fixture: &Fixture,
+		dir: &std::path::Path,
+		change: impl FnOnce(&mut Arena),
+	) -> bool {
+		let sort = DirectorySortBy::Name;
+		page(fixture, dir, sort, false, Some(10), None, None)
+			.await
+			.expect("cached");
+		{
+			let index = arena_of(fixture, dir);
+			let mut index = index.write().await;
+			change(&mut index);
+		}
+		let before = probe::counts(dir);
+		page(fixture, dir, sort, false, Some(10), None, None)
+			.await
+			.expect("listed");
+		probe::counts(dir).order_pieces > before.order_pieces
+	}
+
+	/// Writes anywhere else in the partition, as an indexing walk of a
+	/// sibling tree makes them, leave a folder's cached order in place,
+	/// though each moves the arena's generation.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_sibling_directorys_changes_keep_a_folders_order() {
+		let fixture = Fixture::new().await;
+		let dir = walked_folder(&fixture, 120).await;
+		let sibling = fixture.source.join("sibling");
+		let generation = arena_of(&fixture, &dir).read().await.generation();
+
+		let rebuilt = rebuilt_after(&fixture, &dir, |index| {
+			for i in 0..50u64 {
+				let path = sibling.join(format!("deep/{}/f{i}.bin", i % 5));
+				index
+					.add_entry(path.clone(), Uuid::now_v7(), file_meta(&path, i, None))
+					.expect("added");
+			}
+			let moved = sibling.join("deep/0/f0.bin");
+			index.rename(
+				&moved,
+				file_meta(&sibling.join("renamed.bin"), 0, None),
+				Uuid::now_v7(),
+			);
+			assert!(index.remove_entry(&sibling.join("deep/1/f1.bin")));
+			let restat = sibling.join("deep/2/f2.bin");
+			index
+				.add_entry(restat.clone(), Uuid::now_v7(), file_meta(&restat, 99, None))
+				.expect("restatted");
+		})
+		.await;
+
+		assert_ne!(
+			arena_of(&fixture, &dir).read().await.generation(),
+			generation,
+			"the generation still moves"
+		);
+		assert!(!rebuilt, "a sibling's change rebuilt the folder's order");
+	}
+
+	/// A direct child's add, remove, rename and restat each send the next
+	/// listing back to build the folder's order.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_direct_childs_change_rebuilds_a_folders_order() {
+		let fixture = Fixture::new().await;
+		let dir = walked_folder(&fixture, 120).await;
+		let full = page(
+			&fixture,
+			&dir,
+			DirectorySortBy::Name,
+			false,
+			None,
+			None,
+			None,
+		)
+		.await
+		.expect("full");
+		let files: Vec<PathBuf> = full
+			.files
+			.iter()
+			.filter(|file| file.kind == crate::domain::file::EntryKind::File)
+			.map(path_of)
+			.collect();
+		let added = dir.join("aaa_added.txt");
+		let renamed = dir.join("zzz_renamed.txt");
+
+		let add = rebuilt_after(&fixture, &dir, |index| {
+			index
+				.add_entry(added.clone(), Uuid::now_v7(), file_meta(&added, 1, None))
+				.expect("added");
+		})
+		.await;
+		assert!(add, "add");
+
+		let restat = rebuilt_after(&fixture, &dir, |index| {
+			let later = std::time::SystemTime::UNIX_EPOCH + Duration::from_secs(4_000_000_000);
+			index
+				.add_entry(
+					files[0].clone(),
+					Uuid::now_v7(),
+					file_meta(&files[0], 3, Some(later)),
+				)
+				.expect("restatted");
+		})
+		.await;
+		assert!(restat, "restat");
+
+		let rename = rebuilt_after(&fixture, &dir, |index| {
+			index
+				.rename(&added, file_meta(&renamed, 1, None), Uuid::now_v7())
+				.expect("renamed");
+		})
+		.await;
+		assert!(rename, "rename");
+
+		let remove = rebuilt_after(&fixture, &dir, |index| {
+			assert!(index.remove_entry(&renamed));
+		})
+		.await;
+		assert!(remove, "remove");
 	}
 
 	/// A compaction in the middle of a read, after one piece of the order

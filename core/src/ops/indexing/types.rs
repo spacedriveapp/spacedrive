@@ -178,7 +178,7 @@ impl From<FileType> for super::state::EntryKind {
 /// read. Snapshots written before the bit existed carry sizes under 2^59, so
 /// the bit reads as clear and the restore recomputes it where a name decides.
 #[repr(C)]
-#[derive(Copy, Clone, Debug, Serialize, Deserialize)]
+#[derive(Copy, Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PackedMetadata {
 	/// Bits 62-63: state, 60-61: type, 59: hidden, 0-58: size
 	state_type_size: u64,
@@ -569,7 +569,8 @@ impl<'de> Deserialize<'de> for ChildList {
 /// - name_ref: 16 bytes
 /// - children: 32 bytes (SmallVec 24 + optional duplicate-check set pointer 8)
 /// - meta: 16 bytes
-/// - subtree_bytes + file_count: 12 bytes, padded to 16
+/// - subtree_bytes + file_count + children_stamp: 16 bytes (the stamp sits in
+///   what was padding)
 #[derive(Serialize, Deserialize)]
 pub struct FileNode {
 	/// Interned filename + parent reference
@@ -577,6 +578,14 @@ pub struct FileNode {
 	/// Child node IDs (directories only), unique, in insertion order.
 	/// Grows on the heap when needed; see [`ChildList`].
 	pub children: ChildList,
+	/// Moves whenever something a listing of this directory sorts on
+	/// changes: a direct child added, removed or renamed, or a direct
+	/// child's stat or byte rollup changed. A change deeper down moves it
+	/// only through the byte rollup of the direct child above it. The arena
+	/// sets it; it is never persisted, and a node built from a snapshot or
+	/// by compaction lives under a new arena layout anyway.
+	#[serde(skip, default)]
+	pub children_stamp: u32,
 	/// Packed metadata
 	pub meta: PackedMetadata,
 	/// Sum of file sizes in this subtree (a file's own size for file nodes).
@@ -595,6 +604,7 @@ impl FileNode {
 		Self {
 			name_ref,
 			children: ChildList::new(),
+			children_stamp: 0,
 			meta,
 			subtree_bytes: 0,
 			file_count: 0,
@@ -611,6 +621,7 @@ impl FileNode {
 		Self {
 			name_ref: NameRef::new("", MaybeEntryId::NONE),
 			children: ChildList::new(),
+			children_stamp: 0,
 			meta: PackedMetadata::new(NodeState::Inaccessible, FileType::File, 0),
 			subtree_bytes: 0,
 			file_count: 0,
