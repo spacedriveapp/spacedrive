@@ -271,10 +271,18 @@ pub(crate) fn read_slot(
 
 /// Write a slot record and its pixels under the seqlock.
 ///
-/// The sequence word goes odd before any field is touched (the acquire RMW
-/// keeps the writes below from being reordered ahead of it) and returns to
+/// The sequence word goes odd before any field is touched and returns to
 /// even with release ordering once the record is complete, so a reader that
 /// observes an even, unchanged word has seen a consistent record.
+///
+/// The release fence after the odd bump is what keeps the field and pixel
+/// stores from becoming visible ahead of the odd word. An acquire RMW alone
+/// does not: it orders later accesses after its load half only, and on
+/// AArch64 it compiles to `ldadda`, which places no barrier before later
+/// stores. The fence pairs with the acquire fence a reader issues after its
+/// copy, so a reader whose copy saw any byte of this write re-reads the odd
+/// word or a later one, and retries. Miri's weak-memory model accepted a torn
+/// read in 149 of 2,000 seeds without the fence and in none with it (SD-174).
 pub(crate) fn write_slot(
 	base: *mut u8,
 	geometry: &Geometry,
@@ -286,7 +294,8 @@ pub(crate) fn write_slot(
 ) {
 	let record = geometry.slot_offset(slot) as usize;
 	let seq = unsafe { atomic_u32(base as *const u8, record + SLOT_OFF_SEQ) };
-	let opened = seq.fetch_add(1, Ordering::Acquire);
+	let opened = seq.fetch_add(1, Ordering::Relaxed);
+	fence(Ordering::Release);
 	debug_assert_eq!(opened & 1, 0, "slot record already mid-write");
 	unsafe {
 		(base.add(record + SLOT_OFF_FLAGS) as *mut u32).write_volatile(FLAG_OCCUPIED);
