@@ -35,13 +35,14 @@
 //!   whole file, so every word starts again from 0. A read can take its pixels
 //!   from the zeroed file and its two records from either side of the
 //!   reinitialization and find them equal: same uuid, version, extent and
-//!   word. The size-and-times check is a best-effort catch for this. `set_len(0)`
+//!   word. The size-and-times check is a path-following hint, not an identity
+//!   or ABA guarantee. `set_len(0)`
 //!   then `set_len(n)` usually ends at the same length, so the size does not
 //!   move; only the change time does, and only if it moves at the
 //!   filesystem's timestamp granularity. A filesystem whose clock tick is
 //!   coarser than the gap between the file's last change and the
-//!   reinitialization shows no change. Timestamps, ctime and creation time
-//!   are best-effort signals here. They do not eliminate this ABA, and
+//!   reinitialization shows no change. Size, timestamps, ctime and creation
+//!   time are path-following hints only. They do not eliminate this ABA, and
 //!   reinit ABA remains possible until SD-174 fixes the format. The format
 //!   has no field that a reinitialization changes and that survives it. The
 //!   fix belongs to `crates/pvcache`: a random per-initialization nonce in
@@ -56,9 +57,10 @@
 //! the file stale, so that the caller drops the handle and reopens the path
 //! with a fresh index, when any of the following is true:
 //!
-//! - The path now names another file. On Unix that is device and inode. On
-//!   Windows it is the creation time, since the file index is not stable in
-//!   std; that is best-effort and weak, because NTFS creation-time tunneling
+//! - The path now names another file, as a path-following hint. On Unix that
+//!   is device and inode. On Windows it is the creation time, since the file
+//!   index is not stable in std; that is not an identity guarantee and is
+//!   weak, because NTFS creation-time tunneling
 //!   may carry a creation time over to a file created under the same name.
 //! - The header no longer decodes, or its geometry, generation or capacity
 //!   changed, or its slot count went down. Over a file's life only the slot
@@ -70,7 +72,7 @@
 //!   generation whose header matches the old one.
 //! - A freshly opened handle on the path reads other bytes than this handle
 //!   for the header and the sampled records. This compares content, not
-//!   identity, and is best-effort: two distinct files with a matching header
+//!   identity, and is a path-following hint only: two distinct files with a matching header
 //!   and matching sampled records pass it, and tunneling can defeat the
 //!   Windows creation-time key above.
 //! - A tile read found the index wrong: a moved uuid, a short file or a
@@ -137,7 +139,8 @@ pub enum TileRead {
 	Miss(Miss),
 }
 
-/// Which file a handle or path names.
+/// Which file a handle or path names: a path-following hint, not an identity
+/// guarantee (on Windows the creation time can be tunneled).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct FileKey(u64, u64);
 
@@ -155,7 +158,8 @@ impl FileKey {
 	}
 }
 
-/// A file's size and change times, taken either side of a tile read.
+/// A file's size and change times, taken either side of a tile read. A
+/// path-following hint, not an ABA guarantee: timestamps are coarse.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct Stamp {
 	len: u64,
