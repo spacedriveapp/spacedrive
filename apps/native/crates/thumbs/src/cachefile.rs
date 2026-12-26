@@ -10,7 +10,7 @@
 //! an I/O error or bytes that do not decode are a miss, which keeps the kind
 //! icon. The format itself is decoded in [`crate::pvformat`].
 //!
-//! # Why a tile served here is not torn
+//! # What the reader checks before serving a tile
 //!
 //! The writer publishes each slot under a seqlock (layout.rs:272-308): it adds
 //! 1 to the slot's sequence word, so the word is odd, writes the flags,
@@ -24,10 +24,14 @@
 //! and keeps the tile only if all 64 bytes, the word included, are unchanged,
 //! then takes the size and times again and keeps the tile only if they are
 //! unchanged too. An acquire fence sits between the record reads and the pixel
-//! read, so this CPU's loads for one read are not moved past the next. A write
-//! that began after the first record read and stored any byte the pixel read
-//! saw has moved the word by the re-read: odd while in flight, 2 higher once
-//! done. Two things defeat the word:
+//! read, so this CPU's loads for one read are not moved past the next. These
+//! checks reject a tile when the writer's odd increment is visible before its
+//! pixel stores: a write that began after the first record read and stored any
+//! byte the pixel read saw would then have moved the word by the re-read, odd
+//! while in flight and 2 higher once done. That assumes the writer orders its
+//! odd increment before its pixel stores, and the ordering is unverified:
+//! layout.rs:289 uses `fetch_add(Acquire)` with no release fence, so this
+//! module does not claim a tile is never torn. Two things defeat the word:
 //!
 //! - It wrapping back to the same value, which takes 2^31 writes of one slot
 //!   during one read.
