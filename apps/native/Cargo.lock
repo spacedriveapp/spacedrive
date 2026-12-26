@@ -6009,6 +6009,7 @@ dependencies = [
  "memmap2",
  "thiserror 2.0.16",
  "uuid",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]

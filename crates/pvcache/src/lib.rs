@@ -76,7 +76,9 @@
 //! `<path>.reinit-<random>`, syncs it, and renames it over the path, so every
 //! file is initialized exactly once: a reader that still holds the old file
 //! reads only that file's tiles, or misses, and a reader opened afterwards
-//! sees the new one. The writer holds an exclusive lock on `<path>.lock` for
+//! sees the new one. A [`PvcacheReader`] checks the file's identity at most
+//! once a second of lookups and moves to a replacement once it validates
+//! (see `reader.rs`). The writer holds an exclusive lock on `<path>.lock` for
 //! the life of its handle; only a lock holder creates or removes temp files.
 //! Readers must open the file with delete sharing on Windows (std does), or
 //! the rename fails.

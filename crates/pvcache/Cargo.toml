@@ -10,3 +10,8 @@ uuid = { workspace = true, features = ["v7"] }
 
 [dev-dependencies]
 tempfile = { workspace = true }
+
+# The reader's file identity on Windows: std's `MetadataExt::file_index` is
+# unstable on the pinned toolchain. Already locked for sd-core.
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.52", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
