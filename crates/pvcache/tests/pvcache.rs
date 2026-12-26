@@ -540,6 +540,71 @@ fn format_v1_is_rejected() {
 }
 
 /// Packed writing is what keeps an aspect-fit envelope affordable: the slot is
+/// A file written by the writer before reinit-by-replacement (main at
+/// 0f01b6006, 8x8 envelope, capacity 4): three entries, the first rebaked.
+/// The format is unchanged, so the reader and the writer both take it as is.
+#[test]
+fn a_file_from_the_pre_replacement_writer_reads_and_adopts() {
+	let dir = tempfile::tempdir().expect("tempdir");
+	let path = dir.path().join("thumbs.pvcache");
+	std::fs::copy(
+		concat!(
+			env!("CARGO_MANIFEST_DIR"),
+			"/tests/fixtures/v2-pre-replacement.pvcache"
+		),
+		&path,
+	)
+	.expect("copy fixture");
+	let full = Frame {
+		content_width: 8,
+		content_height: 8,
+		source_width: 8,
+		source_height: 8,
+	};
+	let aspect = Frame {
+		content_width: 8,
+		content_height: 2,
+		source_width: 800,
+		source_height: 200,
+	};
+	let expected = [
+		(Uuid::from_u128(1), 4, full, 0x44u8),
+		(Uuid::from_u128(2), 2, full, 0x22),
+		(Uuid::from_u128(3), 3, aspect, 0x33),
+	];
+
+	let mut reader = PvcacheReader::open(&path).expect("reader opens the old file");
+	let mut buf = vec![0u8; 8 * 8 * 4];
+	for (uuid, version, frame, byte) in expected {
+		assert_eq!(
+			reader.get(uuid, version, &mut buf).expect("read"),
+			TileState::Fresh { frame }
+		);
+		assert_uniform(&buf[..frame.len()], byte, "pre-change file, reader");
+	}
+
+	let mut cache = Pvcache::open_or_create(&path, 8, 8).expect("writer adopts the old file");
+	assert_eq!(cache.len(), 3);
+	assert_eq!(cache.capacity(), 4);
+	for (uuid, version, frame, byte) in expected {
+		assert_eq!(
+			cache.get(uuid, version, &mut buf).expect("read"),
+			TileState::Fresh { frame }
+		);
+		assert_uniform(&buf[..frame.len()], byte, "pre-change file, writer");
+	}
+	// The adopted file keeps taking writes, and the reader still on it sees them.
+	cache
+		.write(Uuid::from_u128(4), 5, full, &[0x55; 256])
+		.expect("write after adopt");
+	assert_eq!(
+		reader.get(Uuid::from_u128(4), 5, &mut buf).expect("read"),
+		TileState::Fresh { frame: full }
+	);
+	assert_uniform(&buf, 0x55, "write after adopt");
+}
+
+/// Packed writing is what keeps an aspect-fit envelope affordable: the slot is
 /// allocated at full size but only the frame's pages are ever dirtied, so the
 /// tail costs no disk.
 ///

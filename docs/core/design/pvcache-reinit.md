@@ -1,71 +1,96 @@
-# pvcache: making a reinitialization detectable by readers
+# pvcache: reinitialization by replacement, and the seqlock writer's ordering
 
-> **Status:** Comparison for SD-174. The approach is not chosen yet: it needs Spacedrive's agreement, because the daemon is the only writer of `crates/pvcache`. Nothing in the format or in the writer's reinit path changes until then.
+> **Status:** Built for SD-174 on PR #3534. Spacedrive agreed to option (b), reinit by replacement, at 03:20Z on 2026-12-26 (relayed by sd-native). The format is unchanged: `FORMAT_VERSION` stays 2. Whether Windows can rename over a file a reader holds open and mapped is settled by `reinit_replaces_a_file_held_open_and_mapped` in the Windows unit job of Core Tests.
 
 ## The gap
 
-`Pvcache::open_or_create_with_capacity` (`crates/pvcache/src/writer.rs`, the `None` arm of the `adopted` match) reinitializes a file it cannot adopt **in place**. That covers a file that is truncated, has bad magic, is an older format, or has another envelope. The writer calls `set_len(0)` and then `set_len(len)`, maps the file and stamps a fresh header. Every sequence word and the header's generation start again from 0.
+Before this change, `Pvcache::open_or_create_with_capacity` (`crates/pvcache/src/writer.rs`) reinitialized a file it could not adopt **in place**: one that was truncated, had bad magic, was an older format, or had another envelope. It called `set_len(0)` then `set_len(len)` on the same file, and stamped a fresh header. Every sequence word and the header's generation started again from 0.
 
-A reader keeps a handle on the same inode across the reinit, and a slot read is accepted when its 64-byte record is byte-identical before and after the pixel read. So a read can take its first record from the old initialization, its pixels from the zeroed file or the new one, and its second record from the new one, and still find the two records equal: same uuid, version, extent and sequence word. Nothing in the format changes across a reinit and survives it.
+A reader keeps its handle on the same file across a reinit. A slot read is accepted when the 64-byte record is byte-identical before and after the pixel read. So a read could take its first record from the old initialization and its second from the new one, find them equal (same uuid, version, extent and sequence word), and accept pixels from either. Nothing in the format distinguished the two initializations.
 
-Readers that hit this today:
+For the in-crate mmap reader, an in-place reinit was worse than an ABA. On Unix, `set_len(0)` under a live mapping raises SIGBUS when the reader touches a page past the new end. On Windows, `SetEndOfFile` fails with `ERROR_USER_MAPPED_FILE` while any process maps the file, so the reinit fails.
 
-- **The native client reader** on #3533 (`apps/native/crates/thumbs/src/cachefile.rs`). It reads by position and guards the gap with best-effort checks only: file size and change time, last-write time on Windows, and a creation-time identity on Windows.
-- **The in-crate reader** `PvcacheReader` (`crates/pvcache/src/reader.rs`). The native app on main still uses it, and so do the daemon's tests. It maps the file. For this reader a reinit is worse than an ABA: `set_len(0)` on a file another process maps raises SIGBUS on Unix if that process touches a mapped page past the current end: between the two `set_len` calls that is every page, and afterwards it is every page past the new length when the old file had grown larger than the fresh one. On Windows, `SetEndOfFile` fails with `ERROR_USER_MAPPED_FILE` while any process maps the file, so the reinit fails and the daemon gets no writer for that volume.
+## Options considered
 
-When reinit happens: only at open, so in practice at daemon start, or when a volume's writer is first created, against a file left by an earlier run. A client that still holds that file from the previous run is exactly the case at risk.
+- **(a) A per-init nonce in the header.** Readers re-read it around each slot read. This is a format change (v3), so old readers would see every file as a miss until they shipped in lockstep. It catches the ABA probabilistically, and it leaves the SIGBUS and the Windows truncation failure in place.
+- **(b) Reinit by replacement.** Build a new file and rename it over the path. No format change. Every file is initialized exactly once, so the ABA cannot happen.
 
-## Options
+Spacedrive chose (b), with no in-place fallback and no nonce+rename fallback.
 
-### (a) A per-init nonce in the header
+## What was built: (b)
 
-At each initialization the writer stores a random 64-bit value in a new header field. A reader reads the nonce before its first record read and again after its second, and refuses the tile if the two differ.
+`crates/pvcache/src/reinit.rs`, called from the writer's open when a file cannot be adopted, or when there is no file at all:
 
-- **A read that spans a reinit.** Native reader: it is caught, as long as the nonce re-read comes after the second record read and the new header is stamped before any slot of the new init is published. That holds today, because the header is written before the first slot-count store. Two inits share a nonce with probability 2^-64. The cost is one extra 8-byte `pread` per tile, unless the header and record reads are combined. The in-crate mmap reader: the nonce catches the ABA but not the SIGBUS. The file is still truncated under a live mapping, so this reader still crashes on Unix, and on Windows the reinit still fails against any mapped reader.
-- **Windows with open handles.** No rename is involved. The truncation is the problem, as described above: it fails with `ERROR_USER_MAPPED_FILE` while a mapping exists. The native reader on #3533 does not map, so its handles do not block the truncation.
-- **Compatibility and versioning.** This is a format change, so `FORMAT_VERSION` goes to 3. The nonce fits in the reserved header space at offset 56, inside the 4096 reserved bytes, so the layout does not move. Old readers pin version 2 and reject v3 files as incompatible, which shows as a miss. So the native reader has to ship with the new check, or every thumbnail disappears until it does. New readers reject v2 files, and the writer reinitializes v2 files on the next open (the existing "older format" path). No migration is needed: the cache is disposable.
-- **Crash consistency.** A crash between `set_len(0)` and the stamped header leaves a short or zeroed file. Readers miss: a short read, or bad magic. The next open reinitializes again. The file is never valid in a mixed state, but it does pass through a state that is neither old nor new. That state is invalid, so readers miss.
-- **Cost.** No extra disk. A reinit takes the same time as today. One extra header read per tile, or a wider combined read.
+1. Create `<path>.reinit-<uuid v7>` in the same directory with `create_new`.
+2. Write the header page, `set_len` to the full length (sparse past the header), then **`sync_all` the temp file**.
+3. `std::fs::rename` the temp file over the path.
+4. On Unix, **`sync_all` the parent directory**. Windows has no std path for this; NTFS journals the rename as metadata.
 
-### (b) Reinit by replacement
+The writer then maps the new file through the handle it created. The adopt path and growth are unchanged: growth only extends a file and never resets a word.
 
-The writer never reinitializes a file in place. It creates a temporary file in the same directory (`thumbs.pvcache.reinit-<random>`), sizes it with `set_len` and stamps the header, then calls `rename` to move it over the path. The adopt path and growth are unchanged: growth only extends the file and never resets a word.
+**Invariant:** every file is initialized exactly once. A reader holding the old file reads only that file's one initialization: its tiles, or misses. No byte from the new initialization ever appears through an old handle, because the writer never writes the old file again. A reader opened after the rename sees the new file.
 
-This gives the invariant **every inode is initialized exactly once**. Every byte any handle reads therefore belongs to that inode's single initialization, and the reinit ABA cannot happen. The guarantee does not depend on timestamps, nonces or reader checks.
+### Failure semantics
 
-- **A read that spans a reinit.** Native reader: its handle keeps the old inode, which nobody writes again because the writer has moved to the new file. Reads stay consistent with the old init: old tiles, or misses. To move to the new file, the reader has to notice the path now names another file. On Unix that is device and inode. On Windows it is the existing check that a freshly opened handle reads the same bytes, because std's stable API offers only creation time. Missing the switch costs liveness (staying on the old file), not correctness. The in-crate mmap reader gets the same guarantee, and the SIGBUS is gone too, because no mapped file is ever truncated. It does not notice the replacement today: the generation it polls belongs to the old inode, which never changes again. Following the path (comparing device and inode on a generation-check miss, or re-opening on a timer) is a liveness follow-up, not a safety one.
-- **Windows with open handles.** std opens files with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE` (library/std/src/sys/fs/windows.rs, 1.97.1). Both readers open through std, so their handles permit the target to be replaced. `std::fs::rename` first calls `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`. If that fails with `ERROR_ACCESS_DENIED` it retries with `SetFileInformationByHandle(FileRenameInfoEx, REPLACE_IF_EXISTS | POSIX_SEMANTICS)`, which replaces a target that is still open or mapped on NTFS from Windows 10 1709. Readers keep the old file until they close it, as on Unix. Two open questions need the Windows CI test: whether classic `MoveFileExW` replaces a target with a live mapped section, and whether the fallback covers a mapped target. A reader that opens without `FILE_SHARE_DELETE` would block the rename. No current reader does, and the module docs would require it. If the rename fails, the writer deletes the temporary file and reports the error, and the old file stays at the path.
-- **Compatibility and versioning.** No format change and no version bump. Old readers (the main mmap reader, the #3533 reader pinned to v2) gain the guarantee without any change. Old files are adopted or replaced exactly as today. A reader built before the change behaves the same against a writer built after it.
-- **Crash consistency.** `rename` is atomic on POSIX filesystems and NTFS. A crash before the rename leaves the old file at the path, untouched, plus a stray temp file. The next open removes stray `*.reinit-*` files for that path before it creates its own. A crash after the rename leaves the new file at the path. The path therefore always names either the old file or the new one, never a half-reinitialized file. Power loss after the rename can leave the new file unflushed. It then fails validation at the next open and is replaced again, and readers miss in the meantime. An `fsync` of the temp file's header page before the rename narrows this window cheaply.
-- **Cost.** The new file is as sparse as today's: a header page, with the rest unwritten. The old file's blocks stay allocated until the last reader closes it. That file was unusable anyway, but it may be large if it had grown. On a filesystem without sparse files (FAT and exFAT), the old and the new file both occupy their full length for that window. That is about 604 MB per file at the default 1024 slots of 384 px. A reinit takes the same time as today, plus a file create, a rename and a directory scan.
+These are distinct cases and the caller can tell them apart:
 
-## Comparison
+- **Failure before or at the rename** (temp create, header write, `set_len`, temp `fsync`, or the rename itself) returns `Error::Replace`. The temp file is deleted, and the old file at the path is unchanged and still valid. There is no in-place fallback.
+- **The rename succeeds, then the directory `fsync` fails (Unix)** returns `Error::ReplacedNotDurable`. The new file is already published at the path, so there is nothing to roll back. It stays in service, and the old file is not restored. The error means the rename may not survive a power loss. If it doesn't, the next open finds the old file, which still does not validate, and replaces it again.
+- **Another writer holds the lock** returns `Error::NotExclusive`, and nothing is created or removed.
 
-| | (a) nonce | (b) replacement |
-| --- | --- | --- |
-| Reinit ABA, native reader | caught, probabilistically (2^-64) | impossible by construction |
-| Reinit ABA, in-crate mmap reader | caught | impossible by construction |
-| SIGBUS for mmap readers on reinit | still present | gone |
-| Windows, mapped reader during reinit | truncation fails (`ERROR_USER_MAPPED_FILE`) | rename-over expected to work (POSIX semantics fallback); to be proven in Windows CI |
-| Format change | v3, lockstep reader update | none |
-| Old readers | see every v3 file as a miss | protected unchanged |
-| Crash mid-reinit | invalid file at the path; readers miss | path names the old file or the new one |
-| Extra disk | none | old inode until readers close it |
-| Per-read cost | one extra header read per tile | none |
-| Following the new file | automatic (same inode) | the reader must notice the path changed |
+### Writer lock and stray-file cleanup
 
-## Recommendation (pending Spacedrive)
+- **Which lock, held by whom.** `Pvcache` takes a non-blocking exclusive lock (`File::try_lock`, which is `flock` on Unix and `LockFileEx` on Windows) on the sibling `<path>.lock` at open, and holds it for the life of the handle. The OS releases it when the process exits or crashes. The lock file itself is never replaced or removed.
+- **Cleanup runs only under that lock.** At open, before any replacement, a writer that holds the lock deletes the files in the cache's directory whose names start with `<file name>.reinit-`. Nothing broader is matched: `thumbs.pvcache.reinitx`, `other.pvcache.reinit-1` and `thumbs.reinit-1` are all left alone. Temp files are created only by a lock holder, and the lock holder is the only live writer, so any temp file it finds was left by a writer that no longer exists.
+- **Without the lock, no cleanup.** If the lock is held by another handle, cleanup is skipped and a reinit is refused with `Error::NotExclusive`. Adopting a valid file needs no temp files, so it still proceeds. The adopt path's exclusivity remains the caller's contract (the daemon owns the file), as before. If the lock file cannot be opened or locked at all (a filesystem without locking), cleanup is skipped and replacement proceeds under the caller's existing single-writer contract.
 
-**(b), replacement.** It closes the gap for every reader as it exists today, without a format bump or a lockstep client release. It also removes the SIGBUS that (a) leaves in place for mapped readers, and it turns crash consistency into "old or new". Its open risk is Windows rename-over against a mapped reader. The Windows CI test this card requires would settle that before merge. If Windows rename-over proves unreliable, the fallback is (a) plus (b): (b) where rename succeeds, and a nonce so that an in-place fallback stays detectable.
+### Windows
 
-Once the chosen guarantee exists, the size and change-time stamp and the Windows creation-time identity in the native reader become best-effort hints for following the path only. Their comments must say so, and must not claim to close the ABA.
+std opens every file with `FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE`, and both readers open through std. `std::fs::rename` tries `MoveFileExW(MOVEFILE_REPLACE_EXISTING)` first. If that fails with `ERROR_ACCESS_DENIED`, it retries with `FileRenameInfoEx` and `REPLACE_IF_EXISTS | POSIX_SEMANTICS`. A reader that opened without delete sharing would block the rename. `reinit_replaces_a_file_held_open_and_mapped` runs in the Windows unit job; if it fails there, that is reported back to Spacedrive and sd-native, with no fallback added.
 
-## Related: the seqlock writer's release fence
+### Compatibility
 
-The #3533 review flagged a separate concern: `write_slot` made the sequence word odd with `fetch_add(1, Acquire)` and issued no release fence after it. This was checked against the real code before any fix was chosen:
+The format is unchanged. Old readers (the main mmap reader, and the #3533 positional reader pinned to v2) get the guarantee without any change. `a_file_from_the_pre_replacement_writer_reads_and_adopts` opens `crates/pvcache/tests/fixtures/v2-pre-replacement.pvcache`, which the writer at main `0f01b6006` wrote. The reader reads it, and the new writer adopts it and keeps writing to it.
 
-- **Model.** An acquire RMW orders later accesses after its load half only. Nothing stops the later field and pixel stores from becoming visible before the odd value. The reader's `fence(Acquire)` after its copy needs a release on the writer side to synchronize with, and the only release was the final even store. So a reader could copy new bytes and still see the old even word on both samples.
-- **Codegen.** On AArch64 (Apple M2 Ultra, rustc 1.97.1, `-O`) the odd bump compiles to `ldadda`, which has acquire semantics and no release.
-- **Miri weak-memory litmus.** The test pairs the writer and reader exactly as `write_slot` and `read_slot` do, over 2,000 seeds. As written, 149 seeds accepted a torn snapshot: the read was accepted at sequence 0 and held new data. With `fetch_add(1, Relaxed)` and then `fence(Release)`, 0 seeds did. A 20-second hardware stress run on the same M2 saw no torn read either way, so the hardware run proves nothing on its own.
+### Following the new file
 
-The fix is the standard seqlock writer: a relaxed odd bump, `fence(Release)`, the data, then the even store with release. It is local to `write_slot`, involves no format or protocol change, and covers both the in-crate reader and the native reader.
+A reader still on the old file does not move to the new one by itself. That costs liveness (stale or missing tiles until it reopens), not correctness. The in-crate mmap reader following the path is SD-175. The native reader's size, change-time and creation-time checks become hints for following the path only; they no longer have to close the ABA.
+
+### Cost
+
+The new file is as sparse as before. The old file's blocks stay allocated until its last reader closes it. On filesystems without sparse files (FAT, exFAT), both files occupy their full length for that window. A reinit adds a file create, two `fsync`s, a rename and a directory scan.
+
+## Tests (`cargo test -p sd-pvcache`)
+
+The hooks are deterministic. A test-only, thread-local step hook in `reinit.rs` fires at `TempCreated`, `TempSynced`, `Rename` (before the rename) and `DirSync` (after the rename, before the directory sync). There are no sleeps.
+
+- `a_read_spanning_a_reinit_stays_on_the_old_init`: a positional seqlock read whose record reads straddle a full reinit, and a rewrite of the same key at the same slot, version and sequence. The test asserts that the new record is byte-identical to the old one, which reproduces the ABA. The old handle's two record reads still match and its pixels are old. A mapped reader also stays on the old init, and a fresh open reads the new tile.
+- `reinit_replaces_a_file_held_open_and_mapped`: a mapped `PvcacheReader` and a positional `File` are open across the rename. The rename succeeds, both handles read the old init, and a fresh open reads the new one.
+- `a_reinit_interrupted_at_each_step_leaves_the_old_or_the_new_file`: a panic at each step, for an old file that is either valid-but-other-envelope or corrupt. At every step the path names the old or the new file, and a held reader keeps the old init. The next open removes the stray temp file.
+- `a_failed_rename_leaves_the_old_file`: `Error::Replace` is surfaced, the temp file is removed, the old file is valid at the path, and a retry succeeds.
+- `a_failed_directory_sync_keeps_the_new_file`: `Error::ReplacedNotDurable` is surfaced, the new file is in service with no rollback, and the next open adopts it.
+- `abandoned_temps_are_removed_only_under_the_writer_lock`: while another handle holds `<path>.lock`, no cleanup runs and the reinit is refused. Once the lock is released, only `<path>.reinit-*` is removed.
+- `a_file_from_the_pre_replacement_writer_reads_and_adopts`: the compatibility test described above.
+
+## The seqlock writer's ordering (Part A)
+
+Before the change, `write_slot` (`crates/pvcache/src/layout.rs`) made the sequence word odd with `fetch_add(1, Acquire)`, with no release fence before the field and pixel stores. In the C++/Rust model, an acquire RMW orders later accesses only after its *load*. Nothing kept the later stores from becoming visible before the odd value, and the reader's `fence(Acquire)` after its copy had no release on the writer side to synchronize with before the final even store. A reader could copy new bytes while seeing the old even word on both samples.
+
+**Repair:** `fetch_add(1, Relaxed)`, then `fence(Release)`, then the fields and pixels, then `store(even, Release)`. This is the standard seqlock writer, and it pairs with the acquire fences in `read_slot`. The repair is local to `write_slot`. `rebuild_index`'s odd→even store runs under exclusive access at open and is unchanged.
+
+### Evidence, and what it does not show
+
+- **Model source:** `crates/pvcache/tests/seqlock_model.rs` (`#![cfg(miri)]`, so normal runs compile nothing). It mirrors the atomic accesses and fences of `write_slot` and `read_slot` in order. Because Miri reports the deliberate plain-byte race as a data race before any weak-memory effect appears, the plain record and pixel accesses are modeled as relaxed atomics. That is a modeling choice the reviewer should check. One writer thread does 3 writes; the main thread does 6 reads. A read is torn when it is accepted with pixels that disagree with its record's version.
+- **Toolchain:** `rustc 1.103.0-nightly (6f5af70d5 2026-12-25)`, `miri 0.1.0 (6f5af70d54 2026-12-25)`, aarch64-apple-darwin. The repo's pinned 1.97.1 is unchanged; nightly is used only for this command.
+- **Command:**
+  ```text
+  MIRIFLAGS="-Zmiri-many-seeds=0..2000 -Zmiri-many-seeds-keep-going" \
+    cargo +nightly miri test -p sd-pvcache --test seqlock_model -- --ignored the_original
+  MIRIFLAGS="-Zmiri-many-seeds=0..2000 -Zmiri-many-seeds-keep-going" \
+    cargo +nightly miri test -p sd-pvcache --test seqlock_model -- the_fixed_writer
+  ```
+- **Seeds 0..2000, outcomes:**
+  - The original ordering, as modeled, accepted a torn read on **98 of 2000** seeds (`98/2000 SEEDS FAILED`).
+  - The repaired ordering failed on **0 of 2000** seeds.
+- Attempt 1's ad hoc model (149 of 2000 before, 0 after) was not kept. The checked-in model above replaces it, and its numbers are the reproducible ones.
+- **Limits:** Miri's weak-memory emulation is incomplete. It does not produce every behavior the model allows, so 0 of 2000 is not a proof of correctness. A 20-second hardware stress run on an M2 Ultra reproduced no torn read with either ordering. The AArch64 instruction the original compiled to does not establish the fix either way; the argument rests on the language memory model.

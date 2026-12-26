@@ -66,13 +66,25 @@
 //!
 //! The cache is disposable by design — every tile can be rebaked from its
 //! source. A file that fails validation at open (truncated, bad magic,
-//! unsupported format version) is reinitialized by the writer and reported
-//! absent by the reader; a record left mid-write by a crash is retired at the
+//! unsupported format version) is reported absent by the reader and replaced
+//! by the writer; a record left mid-write by a crash is retired at the
 //! writer's next open. No checksums, no journaling.
+//!
+//! # Reinitialization
+//!
+//! The writer never resets a file in place. It builds a fresh file at
+//! `<path>.reinit-<random>`, syncs it, and renames it over the path, so every
+//! file is initialized exactly once: a reader that still holds the old file
+//! reads only that file's tiles, or misses, and a reader opened afterwards
+//! sees the new one. The writer holds an exclusive lock on `<path>.lock` for
+//! the life of its handle; only a lock holder creates or removes temp files.
+//! Readers must open the file with delete sharing on Windows (std does), or
+//! the rename fails.
 
 mod error;
 mod layout;
 mod reader;
+mod reinit;
 mod writer;
 
 pub use error::{Error, Result};
