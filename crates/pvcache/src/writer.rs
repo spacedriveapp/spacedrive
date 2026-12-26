@@ -29,8 +29,9 @@ pub const DEFAULT_INITIAL_CAPACITY: u64 = 1024;
 /// same file concurrently. Exclusivity among writers is the caller's contract
 /// (the daemon owns the file). The handle also takes a non-blocking exclusive
 /// lock on `<path>.lock` and holds it until it drops; only a handle holding
-/// that lock may remove abandoned `<path>.reinit-*` files, and a handle that
-/// finds the lock held by another refuses to reinitialize the file.
+/// that lock may remove abandoned `<path>.reinit-*` files, and an open that
+/// finds the lock held by another fails, whether it would adopt, create or
+/// reinitialize the file.
 pub struct Pvcache {
 	file: File,
 	map: MmapMut,
@@ -74,7 +75,15 @@ impl Pvcache {
 		if let Some(parent) = path.parent() {
 			std::fs::create_dir_all(parent)?;
 		}
+		// A lock held by another handle means a live writer: refuse before
+		// opening, cleaning up or replacing anything, whether the file would
+		// be adopted, reinitialized or created. A lock that could not be
+		// taken at all (a filesystem without locking) leaves exclusion to the
+		// caller's contract, as before.
 		let lock = WriterLock::acquire(path);
+		if matches!(lock, WriterLock::Contended) {
+			return Err(Error::NotExclusive);
+		}
 		lock.remove_abandoned_temps(path);
 
 		let adopted = match OpenOptions::new().read(true).write(true).open(path) {
@@ -108,12 +117,6 @@ impl Pvcache {
 				Ok(cache)
 			}
 			None => {
-				// A lock that could not be taken at all (a filesystem without
-				// locking) leaves exclusion to the caller's contract, as before;
-				// a lock held by another handle means a live writer.
-				if matches!(lock, WriterLock::Contended) {
-					return Err(Error::NotExclusive);
-				}
 				let file = reinit::replace(path, &geometry, initial_capacity)?;
 				let map = unsafe { MmapMut::map_mut(&file)? };
 				Ok(Self {

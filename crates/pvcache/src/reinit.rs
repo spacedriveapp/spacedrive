@@ -630,7 +630,11 @@ mod tests {
 			.try_lock()
 			.expect("take the lock as another writer");
 
-		drop(Pvcache::open_or_create(&path, OLD, OLD).expect("adopt without the lock"));
+		match Pvcache::open_or_create(&path, OLD, OLD) {
+			Err(Error::NotExclusive) => {}
+			Err(error) => panic!("expected Error::NotExclusive, got {error}"),
+			Ok(_) => panic!("adopted the file while another writer held the lock"),
+		}
 		assert!(stray.exists(), "cleanup ran without the lock");
 		match Pvcache::open_or_create(&path, NEW, NEW) {
 			Err(Error::NotExclusive) => {}
@@ -657,10 +661,14 @@ mod tests {
 	}
 
 	/// The lock file's identity, so a test can show it is never replaced.
-	/// Windows std exposes no stable file id, so there it is the length,
-	/// and the tests show only that the file stays.
 	fn lock_identity(path: &Path) -> (u64, u64) {
-		let meta = fs::metadata(sibling(path, LOCK_SUFFIX)).expect("lock file exists");
+		file_identity(&sibling(path, LOCK_SUFFIX))
+	}
+
+	/// A file's identity. Windows std exposes no stable file id, so there it
+	/// is the length, and the tests show only that the file stays.
+	fn file_identity(path: &Path) -> (u64, u64) {
+		let meta = fs::metadata(path).expect("file exists");
 		#[cfg(unix)]
 		{
 			use std::os::unix::fs::MetadataExt;
@@ -701,6 +709,56 @@ mod tests {
 		let mut buf = vec![0u8; reader.tile_len()];
 		assert_eq!(
 			reader.get(KEY, VERSION, &mut buf).expect("read"),
+			TileState::Fresh { frame: FRAME }
+		);
+		assert!(buf[..FRAME_LEN].iter().all(|b| *b == NEW_BYTE));
+	}
+
+	/// A second writer of a valid file the first writer owns: it would adopt
+	/// the file, but the lock is held, so it gets `Error::NotExclusive`
+	/// before it opens a writable handle or cleans up. No file is removed,
+	/// and the file's bytes and identity are unchanged. Once the first
+	/// writer drops, the next writer adopts the file and writes to it.
+	#[test]
+	fn a_competing_writer_cannot_adopt_under_a_live_writer() {
+		let (_dir, path) = setup(OldFile::OtherEnvelope);
+		let mut first = Pvcache::open_or_create(&path, OLD, OLD).expect("first writer adopts");
+		first
+			.write(KEY, VERSION, FRAME, &[OLD_BYTE; FRAME_LEN])
+			.expect("first writer writes");
+		first.flush().expect("flush");
+		let stray = sibling(&path, ".reinit-of-the-first-writer");
+		fs::write(&stray, b"x").expect("create");
+		let identity = file_identity(&path);
+		let lock = lock_identity(&path);
+		let bytes = fs::read(&path).expect("read the file");
+
+		match Pvcache::open_or_create(&path, OLD, OLD) {
+			Err(Error::NotExclusive) => {}
+			Err(error) => panic!("expected Error::NotExclusive, got {error}"),
+			Ok(_) => panic!("a second writer adopted a live writer's file"),
+		}
+		assert!(stray.exists(), "a competing writer removed a temp file");
+		assert_eq!(temps(&path), vec![stray.clone()]);
+		assert_eq!(file_identity(&path), identity, "the file was replaced");
+		assert_eq!(lock_identity(&path), lock, "the lock file was replaced");
+		assert_eq!(
+			fs::read(&path).expect("read the file"),
+			bytes,
+			"a refused writer changed the file"
+		);
+
+		drop(first);
+		let mut next = Pvcache::open_or_create(&path, OLD, OLD).expect("adopt after the drop");
+		assert_eq!(file_identity(&path), identity, "adopted, not replaced");
+		assert_eq!(next.tile_width(), OLD);
+		assert!(next.contains(KEY));
+		next.write(KEY, VERSION + 1, FRAME, &[NEW_BYTE; FRAME_LEN])
+			.expect("the next writer writes");
+		let mut reader = PvcacheReader::open(&path).expect("open");
+		let mut buf = vec![0u8; reader.tile_len()];
+		assert_eq!(
+			reader.get(KEY, VERSION + 1, &mut buf).expect("read"),
 			TileState::Fresh { frame: FRAME }
 		);
 		assert!(buf[..FRAME_LEN].iter().all(|b| *b == NEW_BYTE));

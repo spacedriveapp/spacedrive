@@ -19,8 +19,8 @@ pub enum Error {
 	#[error("cache file replaced, but the directory sync failed, so the replacement may not survive a power loss: {0}")]
 	ReplacedNotDurable(#[source] std::io::Error),
 
-	/// The file needs reinitializing, but another writer holds its lock.
-	#[error("another writer holds the cache file's lock, so it cannot be reinitialized")]
+	/// Another writer holds the cache file's lock, so this one cannot open it.
+	#[error("another writer holds the cache file's lock")]
 	NotExclusive,
 
 	/// The file at the given path is not a usable cache: missing header,
