@@ -9,7 +9,7 @@ use std::{
 	thread,
 };
 
-use sd_pvcache::{Error, Frame, Pvcache, PvcacheReader, TileState};
+use sd_pvcache::{Error, FileIdentity, Frame, Pvcache, PvcacheReader, TileState};
 use tempfile::TempDir;
 use uuid::Uuid;
 
@@ -582,5 +582,206 @@ fn the_tail_of_an_aspect_slot_stays_sparse() {
 	assert!(
 		allocated < apparent / 4,
 		"expected a sparse tail: {allocated} bytes allocated of {apparent} apparent"
+	);
+}
+
+/// Slot capacity the live-reader tests create their files with, so a
+/// reinitialization at capacity 1 shrinks the file well below the pages the
+/// reader still touches.
+const LIVE_SLOTS: u64 = 8;
+
+/// Every file in `path`'s directory, by name, so tests can assert that
+/// reinitialization leaves no temp files behind.
+fn dir_listing(path: &std::path::Path) -> Vec<String> {
+	let mut names: Vec<String> = std::fs::read_dir(path.parent().expect("parent"))
+		.expect("read dir")
+		.map(|entry| {
+			entry
+				.expect("entry")
+				.file_name()
+				.to_string_lossy()
+				.into_owned()
+		})
+		.collect();
+	names.sort();
+	names
+}
+
+/// Write `count` tiles, tile `i` filled with `0xA0 + i`, and return their keys.
+fn fill(cache: &mut Pvcache, count: u8) -> Vec<(Uuid, u8)> {
+	(0..count)
+		.map(|i| {
+			let uuid = Uuid::now_v7();
+			let byte = 0xA0 + i;
+			cache.write(uuid, 1, FULL, &tile(byte)).expect("write");
+			(uuid, byte)
+		})
+		.collect()
+}
+
+/// The #3506 restart case. A reader maps a file left by a previous daemon run;
+/// the new daemon cannot adopt it and reinitializes. Truncating that file in
+/// place would SIGBUS the reader on its next touch of a page past the new end,
+/// so the old file must stay intact under the reader's mapping.
+#[cfg(unix)]
+#[test]
+fn live_reader_survives_reinitialize_after_header_corruption() {
+	let (_dir, path) = cache_path();
+	let entries = {
+		let mut cache =
+			Pvcache::open_or_create_with_capacity(&path, TILE_W, TILE_H, LIVE_SLOTS).expect("open");
+		let entries = fill(&mut cache, 6);
+		cache.flush().expect("flush");
+		entries
+	};
+
+	let mut reader = PvcacheReader::open(&path).expect("reader");
+	let old_identity = reader.identity();
+	assert!(!reader.is_replaced(&path).expect("stat"));
+
+	// Corrupt the magic the way a bad write or an unreadable file would.
+	let mut file = OpenOptions::new()
+		.write(true)
+		.open(&path)
+		.expect("open raw");
+	file.seek(SeekFrom::Start(0)).expect("seek");
+	file.write_all(b"NOTCACHE").expect("clobber magic");
+	drop(file);
+
+	// Capacity 1 makes the replacement a single slot long: an in-place
+	// `set_len` would cut the file far below the last slot the reader reads.
+	let fresh = Pvcache::open_or_create_with_capacity(&path, TILE_W, TILE_H, 1).expect("reinit");
+	assert!(fresh.is_empty());
+
+	// The reader's mapping still covers the old file, tile for tile.
+	let mut buf = vec![0u8; TILE_LEN];
+	for (uuid, byte) in &entries {
+		let state = reader.get(*uuid, 1, &mut buf).expect("read old mapping");
+		assert!(
+			matches!(state, TileState::Fresh { .. }),
+			"old tile must stay readable"
+		);
+		assert_uniform(&buf, *byte, "old mapping after reinitialize");
+	}
+
+	// The swap is detectable, and a fresh open sees the new, empty file.
+	assert!(reader.is_replaced(&path).expect("stat"));
+	assert_ne!(
+		FileIdentity::of_path(&path).expect("identity"),
+		old_identity
+	);
+	let reopened = PvcacheReader::open(&path).expect("fresh reader");
+	assert!(reopened.is_empty());
+	assert!(!reopened.is_replaced(&path).expect("stat"));
+	assert_eq!(
+		reopened.identity(),
+		fresh.identity().expect("writer identity")
+	);
+}
+
+/// An upgrade that changes the envelope is the other reinitialization trigger.
+#[cfg(unix)]
+#[test]
+fn live_reader_survives_reinitialize_after_geometry_change() {
+	let (_dir, path) = cache_path();
+	let entries = {
+		let mut cache =
+			Pvcache::open_or_create_with_capacity(&path, TILE_W, TILE_H, LIVE_SLOTS).expect("open");
+		fill(&mut cache, 6)
+	};
+	let mut reader = PvcacheReader::open(&path).expect("reader");
+
+	let mut replacement =
+		Pvcache::open_or_create_with_capacity(&path, 32, 32, 1).expect("reinit with new dims");
+	assert!(replacement.is_empty());
+	assert_eq!(replacement.tile_len(), 32 * 32 * 4);
+	assert!(reader.is_replaced(&path).expect("stat"));
+
+	let mut buf = vec![0u8; TILE_LEN];
+	for (uuid, byte) in &entries {
+		reader.get(*uuid, 1, &mut buf).expect("read old mapping");
+		assert_uniform(&buf, *byte, "old mapping after geometry change");
+	}
+	assert_eq!(reader.tile_width(), TILE_W);
+
+	// The new file works end to end for a fresh reader.
+	let uuid = Uuid::now_v7();
+	let small = Frame {
+		content_width: 32,
+		content_height: 32,
+		source_width: 32,
+		source_height: 32,
+	};
+	replacement
+		.write(uuid, 7, small, &vec![0x3C; small.len()])
+		.expect("write new");
+	let mut fresh_reader = PvcacheReader::open(&path).expect("fresh reader");
+	assert_eq!(fresh_reader.tile_width(), 32);
+	let mut small_buf = vec![0u8; 32 * 32 * 4];
+	let state = fresh_reader.get(uuid, 7, &mut small_buf).expect("read new");
+	assert!(matches!(state, TileState::Fresh { .. }));
+	assert_uniform(&small_buf, 0x3C, "new file");
+}
+
+/// A file that adopts cleanly is reopened in place: same inode, nothing for a
+/// reader to chase.
+#[test]
+fn adopted_file_keeps_its_identity() {
+	let (_dir, path) = cache_path();
+	let first = Pvcache::open_or_create(&path, TILE_W, TILE_H).expect("create");
+	let identity = first.identity().expect("identity");
+	drop(first);
+	let reader = PvcacheReader::open(&path).expect("reader");
+	assert_eq!(reader.identity(), identity);
+
+	let second = Pvcache::open_or_create(&path, TILE_W, TILE_H).expect("adopt");
+	assert_eq!(second.identity().expect("identity"), identity);
+	assert!(!reader.is_replaced(&path).expect("stat"));
+}
+
+#[test]
+fn reader_reports_a_missing_path_as_an_error() {
+	let (_dir, path) = cache_path();
+	drop(Pvcache::open_or_create(&path, TILE_W, TILE_H).expect("create"));
+	let reader = PvcacheReader::open(&path).expect("reader");
+	std::fs::remove_file(&path).expect("remove");
+	assert!(matches!(reader.is_replaced(&path), Err(Error::Io(_))));
+}
+
+#[test]
+fn reinitialize_leaves_no_temp_files_and_clears_stale_ones() {
+	let (_dir, path) = cache_path();
+	let dir = path.parent().expect("parent");
+	drop(Pvcache::open_or_create(&path, TILE_W, TILE_H).expect("create"));
+	assert_eq!(dir_listing(&path), vec!["thumbs.pvcache".to_string()]);
+
+	// Leftovers from a run that died mid-reinitialize, plus bystanders that
+	// must survive.
+	std::fs::write(dir.join("thumbs.pvcache.deadbeef.pvtmp"), b"half a header").expect("stale");
+	std::fs::write(dir.join("thumbs.pvcache.cafe.pvtmp"), b"").expect("stale");
+	std::fs::write(dir.join("other.pvcache.1234.pvtmp"), b"keep").expect("other");
+	std::fs::write(dir.join("thumbs.pvcache.bak"), b"keep").expect("bak");
+
+	// Adopting the file still sweeps the stale temp files.
+	drop(Pvcache::open_or_create(&path, TILE_W, TILE_H).expect("adopt"));
+	assert_eq!(
+		dir_listing(&path),
+		vec![
+			"other.pvcache.1234.pvtmp".to_string(),
+			"thumbs.pvcache".to_string(),
+			"thumbs.pvcache.bak".to_string(),
+		]
+	);
+
+	// So does a reinitialization, which leaves only the installed file.
+	std::fs::write(dir.join("thumbs.pvcache.0000.pvtmp"), b"stale").expect("stale");
+	drop(Pvcache::open_or_create(&path, 32, 32).expect("reinit"));
+	assert_eq!(
+		dir_listing(&path),
+		vec![
+			"other.pvcache.1234.pvtmp".to_string(),
+			"thumbs.pvcache".to_string(),
+			"thumbs.pvcache.bak".to_string(),
+		]
 	);
 }

@@ -1,7 +1,8 @@
 use std::{
 	collections::HashMap,
 	fs::{File, OpenOptions},
-	path::Path,
+	io::ErrorKind,
+	path::{Path, PathBuf},
 	sync::atomic::Ordering,
 };
 
@@ -14,7 +15,7 @@ use crate::{
 		self, Geometry, SlotRead, FLAG_OCCUPIED, OFF_CAPACITY, OFF_GENERATION, OFF_SLOT_COUNT,
 		SLOT_OFF_FLAGS, SLOT_OFF_SEQ, SLOT_OFF_UUID,
 	},
-	Frame, TileState,
+	FileIdentity, Frame, TileState,
 };
 
 /// Slot capacity a fresh cache file is created with.
@@ -44,9 +45,12 @@ impl Pvcache {
 	/// dimensions — is reinitialized empty. The cache holds nothing that
 	/// cannot be rebaked, so recovery is never attempted.
 	///
-	/// Reinitialization happens only at open, on the assumption that readers
-	/// attach after the writer is up; a reader still mapping a file from a
-	/// previous run must reopen it.
+	/// Reinitialization never touches the old file's contents or length: the
+	/// replacement is built under a temporary name in the same directory,
+	/// synced, and renamed over `path`. A reader still mapping a file from a
+	/// previous run keeps a valid mapping of the old inode (stale, but safe
+	/// to read) and can detect the swap with [`crate::PvcacheReader::is_replaced`];
+	/// new opens see the new file.
 	pub fn open_or_create(path: &Path, tile_width: u32, tile_height: u32) -> Result<Self> {
 		Self::open_or_create_with_capacity(path, tile_width, tile_height, DEFAULT_INITIAL_CAPACITY)
 	}
@@ -65,23 +69,26 @@ impl Pvcache {
 		if let Some(parent) = path.parent() {
 			std::fs::create_dir_all(parent)?;
 		}
-		let file = OpenOptions::new()
-			.read(true)
-			.write(true)
-			.create(true)
-			.truncate(false)
-			.open(path)?;
+		remove_stale_temp_files(path);
 
-		let len = file.metadata()?.len();
-		let adopted = if len >= geometry.file_len(1) {
-			let probe = unsafe { Mmap::map(&file)? };
-			layout::parse_header(&probe).filter(|header| header.geometry == geometry)
-		} else {
-			None
+		let existing = match OpenOptions::new().read(true).write(true).open(path) {
+			Ok(file) => Some(file),
+			Err(error) if error.kind() == ErrorKind::NotFound => None,
+			Err(error) => return Err(error.into()),
+		};
+
+		let adopted = match existing {
+			Some(file) if file.metadata()?.len() >= geometry.file_len(1) => {
+				let probe = unsafe { Mmap::map(&file)? };
+				layout::parse_header(&probe)
+					.filter(|header| header.geometry == geometry)
+					.map(|header| (file, header))
+			}
+			_ => None,
 		};
 
 		match adopted {
-			Some(header) => {
+			Some((file, header)) => {
 				let map = unsafe { MmapMut::map_mut(&file)? };
 				let mut cache = Self {
 					file,
@@ -95,10 +102,10 @@ impl Pvcache {
 				Ok(cache)
 			}
 			None => {
-				file.set_len(0)?;
-				file.set_len(geometry.file_len(initial_capacity))?;
-				let mut map = unsafe { MmapMut::map_mut(&file)? };
-				layout::write_header(&mut map, &geometry, initial_capacity);
+				// Never truncate the old file: a reader in another process may
+				// still map it, and shrinking a mapped file is a SIGBUS on its
+				// next touch. Build the replacement beside it and swap it in.
+				let (file, map) = create_replacement(path, &geometry, initial_capacity)?;
 				Ok(Self {
 					file,
 					map,
@@ -109,6 +116,13 @@ impl Pvcache {
 				})
 			}
 		}
+	}
+
+	/// Identity of the file this writer has mapped. A reader holding an older
+	/// identity for the same path is looking at a file that has since been
+	/// replaced; see [`crate::PvcacheReader::is_replaced`].
+	pub fn identity(&self) -> Result<FileIdentity> {
+		Ok(FileIdentity::of_file(&self.file)?)
 	}
 
 	/// Store `pixels` for `uuid`, stamped with `version`. The buffer is tight
@@ -295,6 +309,102 @@ impl Pvcache {
 impl Drop for Pvcache {
 	fn drop(&mut self) {
 		let _ = self.map.flush();
+	}
+}
+
+/// Suffix that marks a reinitialization temp file.
+const TEMP_SUFFIX: &str = ".pvtmp";
+
+/// Temp-file name for `path`: same directory, the cache's own file name as a
+/// prefix, then a unique token. Unique per call so a leftover from a crashed
+/// run can never collide with a live one.
+fn temp_path(path: &Path) -> PathBuf {
+	let name = path
+		.file_name()
+		.map(|name| name.to_string_lossy().into_owned())
+		.unwrap_or_default();
+	path.with_file_name(format!("{name}.{}{TEMP_SUFFIX}", Uuid::now_v7().simple()))
+}
+
+/// Best-effort removal of temp files a crashed reinitialization left next to
+/// `path`. The writer owns the file exclusively, so none of these can belong
+/// to a live writer.
+fn remove_stale_temp_files(path: &Path) {
+	let Some(name) = path
+		.file_name()
+		.map(|name| name.to_string_lossy().into_owned())
+	else {
+		return;
+	};
+	let prefix = format!("{name}.");
+	let dir = match path.parent() {
+		Some(parent) if !parent.as_os_str().is_empty() => parent,
+		_ => Path::new("."),
+	};
+	let Ok(entries) = std::fs::read_dir(dir) else {
+		return;
+	};
+	for entry in entries.flatten() {
+		let entry_name = entry.file_name();
+		let entry_name = entry_name.to_string_lossy();
+		if entry_name.starts_with(&prefix) && entry_name.ends_with(TEMP_SUFFIX) {
+			let _ = std::fs::remove_file(entry.path());
+		}
+	}
+}
+
+/// Build a fresh, empty cache file and atomically install it at `path`,
+/// returning the handle and mapping of the installed file. The old file, if
+/// any, is unlinked from the path but not modified, so existing mappings of it
+/// stay valid.
+fn create_replacement(path: &Path, geometry: &Geometry, capacity: u64) -> Result<(File, MmapMut)> {
+	let temp = temp_path(path);
+	match build_and_install(&temp, path, geometry, capacity) {
+		Ok(installed) => Ok(installed),
+		Err(error) => {
+			let _ = std::fs::remove_file(&temp);
+			Err(error)
+		}
+	}
+}
+
+fn build_and_install(
+	temp: &Path,
+	path: &Path,
+	geometry: &Geometry,
+	capacity: u64,
+) -> Result<(File, MmapMut)> {
+	let file = OpenOptions::new()
+		.read(true)
+		.write(true)
+		.create_new(true)
+		.open(temp)?;
+	file.set_len(geometry.file_len(capacity))?;
+	let mut map = unsafe { MmapMut::map_mut(&file)? };
+	layout::write_header(&mut map, geometry, capacity);
+	map.flush()?;
+	file.sync_all()?;
+	std::fs::rename(temp, path)?;
+	sync_parent_dir(path);
+	Ok((file, map))
+}
+
+/// Make the rename durable. Best effort: the cache is disposable, so a failure
+/// here costs at worst a reinitialization on the next open.
+fn sync_parent_dir(path: &Path) {
+	#[cfg(unix)]
+	{
+		let dir = match path.parent() {
+			Some(parent) if !parent.as_os_str().is_empty() => parent,
+			_ => Path::new("."),
+		};
+		if let Ok(dir) = File::open(dir) {
+			let _ = dir.sync_all();
+		}
+	}
+	#[cfg(not(unix))]
+	{
+		let _ = path;
 	}
 }
 
