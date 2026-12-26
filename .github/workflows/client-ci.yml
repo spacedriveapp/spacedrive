@@ -33,6 +33,7 @@ on:
       - "crates/sd-core-types/**"
       - "crates/pvcache/**"
       - "Cargo.toml"
+      - "rust-toolchain.toml"
       - "Cargo.lock"
       - ".rustfmt.toml"
       - ".clippy.toml"
@@ -46,6 +47,7 @@ on:
       - "crates/sd-core-types/**"
       - "crates/pvcache/**"
       - "Cargo.toml"
+      - "rust-toolchain.toml"
       - "Cargo.lock"
       - ".rustfmt.toml"
       - ".clippy.toml"
@@ -119,10 +121,19 @@ jobs:
               - '.github/workflows/client-ci.yml'
             thumbs:
               - 'apps/native/crates/thumbs/**'
+              - 'apps/native/crates/model/**'
+              - 'apps/native/crates/services/**'
+              - 'apps/native/crates/theme/**'
+              - 'apps/native/crates/ui/**'
               - 'apps/native/Cargo.toml'
               - 'apps/native/Cargo.lock'
+              - 'apps/native/rust-toolchain.toml'
               - 'Cargo.toml'
+              - 'rust-toolchain.toml'
               - 'crates/pvcache/**'
+              - 'crates/sd-client/**'
+              - 'crates/sd-core-types/**'
+              - '.github/actions/setup-rust/**'
               - '.github/workflows/client-ci.yml'
 
   fmt:
