@@ -791,11 +791,15 @@ mod tests {
 	/// the lock, and the next writer takes it, removes the dead writer's
 	/// stray temp file and reinitializes the file. The lock file is never
 	/// removed or recreated. Then a writer dropped normally also releases it.
-	/// No sleeps: the parent blocks on the child's output and on its exit.
+	/// The parent blocks on the child's output and on its exit. Windows may
+	/// release the lock slightly after the exit, so the reacquisition retries
+	/// while the lock is contended, up to a deadline; success is always the
+	/// lock being taken, never a sleep.
 	#[test]
 	fn the_lock_is_released_when_its_writer_process_dies() {
 		use std::io::BufRead;
 		use std::process::{Command, Stdio};
+		use std::time::{Duration, Instant};
 
 		let (_dir, path) = setup(OldFile::OtherEnvelope);
 		let mut child = Command::new(std::env::current_exe().expect("test binary"))
@@ -833,8 +837,27 @@ mod tests {
 		let status = child.wait().expect("wait for the lock holder");
 		assert!(!status.success(), "the child was killed, not finished");
 
-		let restarted = Pvcache::open_or_create(&path, NEW, NEW)
-			.unwrap_or_else(|error| panic!("the dead writer's lock was not released: {error}"));
+		// Windows may release a dead process's lock shortly after `wait`
+		// returns, so retry while the lock is still contended, up to a
+		// deadline. A refused open touches nothing, so a retry is safe. Any
+		// other error fails at once.
+		let started = Instant::now();
+		let deadline = started + Duration::from_secs(10);
+		let mut attempts = 0u32;
+		let restarted = loop {
+			attempts += 1;
+			match Pvcache::open_or_create(&path, NEW, NEW) {
+				Ok(cache) => break cache,
+				Err(Error::NotExclusive) if Instant::now() < deadline => {
+					std::thread::sleep(Duration::from_millis(10));
+				}
+				Err(error @ Error::NotExclusive) => panic!(
+					"the dead writer's lock was not released after {attempts} attempts in {:?}: last result {error}",
+					started.elapsed()
+				),
+				Err(error) => panic!("reopening after the writer died failed: {error}"),
+			}
+		};
 		assert!(!stray.exists(), "the dead writer's temp was not removed");
 		assert!(temps(&path).is_empty());
 		assert_eq!(seen_at(&path), Seen::New);
