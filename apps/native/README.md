@@ -58,3 +58,12 @@ Every native crate carries the same `[lints]` table: no `unsafe`, `todo!`,
 `unimplemented!`, `dbg!` or printing (use `tracing`), and the UI crates deny
 string slicing. The `preview` feature exists for the preview crate alone; a
 release build that enables it does not compile.
+
+## CI
+
+`.github/workflows/client-ci.yml` runs the client lane: format and the dependency skew check on Linux, clippy and tests on macOS, a Linux build, and the preview gallery.
+
+`sd-client` and `sd-core-types` build in both the root workspace and `apps/native`, each from its own `Cargo.lock`, while `core/tests/native_wire_test.rs` runs only against the root versions. `scripts/dep-skew.sh` runs `cargo metadata --locked` in both and lists every package in those two crates' dependency closure that resolves to a different version in each. It needs no build. The policy:
+
+- Crates that affect wire encoding (`serde`, `serde_core`, `serde_derive`, `serde_json`, `uuid`, `chrono`, `rmp-serde`, `bincode`, `base64`, `hex`, `url`) must resolve to the same version. The CI step fails if they differ. To fix it, run `cargo update -p <crate> --precise <version>` in the workspace that is behind. To cover another crate, add it to `WIRE` in the script.
+- Every other package is reported and never fails the check.
