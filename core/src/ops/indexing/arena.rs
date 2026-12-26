@@ -1658,6 +1658,68 @@ impl Arena {
 		count
 	}
 
+	/// Copy `root` and everything beneath it out of another arena into this
+	/// one, and answer how many entries were copied. Nothing in `from`
+	/// changes.
+	///
+	/// This is how a partition created after a folder was browsed takes the
+	/// folder over from the scratch arena. Each entry keeps its identity,
+	/// stat, content kind and, for a directory the walk summarised, the
+	/// totals it stood for. Everything else is built by this arena the way a
+	/// walk would build it: a node takes a fresh directory stamp from the
+	/// process-wide counter and this arena has its own layout, so an order a
+	/// listing cached against the old arena can never match the copy.
+	/// Ancestors of `root` are created as placeholders, as `add_entry` does.
+	///
+	/// A `root` that `from` does not hold copies nothing.
+	pub fn adopt_subtree(&mut self, from: &Arena, root: &Path) -> usize {
+		let Some(&root_id) = from.path_index.get(root) else {
+			return 0;
+		};
+		let registry = FileTypeRegistry::current();
+		let mut pending = vec![root_id];
+		let mut copied = 0usize;
+		while let Some(id) = pending.pop() {
+			let Some(node) = from.arena.get(id) else {
+				continue;
+			};
+			let Some(path) = from.id_to_path.get(&id) else {
+				continue;
+			};
+			let Some(metadata) = from.get_entry_ref(path) else {
+				continue;
+			};
+			pending.extend(node.children.iter().copied());
+
+			let uuid = from.entry_uuids.get(&id).copied();
+			if self
+				.add_entry_with_registry(path.clone(), uuid, metadata, &registry)
+				.is_err()
+			{
+				continue;
+			}
+			let Some(&adopted) = self.path_index.get(path) else {
+				continue;
+			};
+			// What the walk learned beyond the stat: the node's own packed
+			// metadata, the content kind it was given, and its collections.
+			if let Some(copy) = self.arena.get_mut(adopted) {
+				copy.meta = node.meta;
+			}
+			if let Some(&kind) = from.content_kinds.get(&id) {
+				self.content_kinds.insert(adopted, kind);
+			}
+			if let Some(&flags) = from.collection_flags.get(&id) {
+				self.collection_flags.insert(adopted, flags);
+			}
+			if let Some(&totals) = from.stubs.get(&id) {
+				self.summarise(path, totals);
+			}
+			copied += 1;
+		}
+		copied
+	}
+
 	/// Reconstructs paths for all entries and returns them as a HashMap.
 	///
 	/// For large indexes, this can be expensive since it walks the tree to rebuild

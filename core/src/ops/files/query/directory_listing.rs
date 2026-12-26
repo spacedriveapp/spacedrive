@@ -3741,4 +3741,73 @@ mod tests {
 			.await;
 		assert!(matches!(lapsed, Err(QueryError::InvalidInput(_))));
 	}
+
+	/// With no source on a drive, opening a folder walks it into scratch. The
+	/// first source on the drive creates the drive's partition, and the folder
+	/// resolves to it from then on. A listing straight after must still hold
+	/// the folder (it read as `total_count` 0 until a fresh walk landed, about
+	/// 47s at a million entries), and must not dispatch that walk at all.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_listing_right_after_the_first_source_on_a_drive_is_not_empty() {
+		use crate::ops::indexing::{volume_index::tests::tracked_volume, VolumeAnchor};
+
+		const FILES: usize = 40;
+		let fixture = Fixture::new().await;
+		let drive = fixture.source.parent().expect("a root").to_path_buf();
+		let browsed = drive.join("browsed");
+		let sibling = drive.join("sibling");
+		std::fs::create_dir(&browsed).expect("mkdir");
+		std::fs::create_dir(&sibling).expect("mkdir");
+		for i in 0..FILES {
+			std::fs::write(browsed.join(format!("file-{i}.txt")), "x").expect("write");
+		}
+
+		// Browsed with nothing tracked over its drive: the walk lands in scratch.
+		walk(&fixture, &browsed, FILES as u32).await;
+		let index = fixture.core.context.volume_index();
+		assert_eq!(
+			index.resolve(&browsed).volume,
+			crate::ops::indexing::sources::VolumeKey::Scratch
+		);
+
+		// The first source on the drive, as `sources.track` makes it: the drive
+		// is mapped, then the source registered over it.
+		let anchor = tracked_volume(fixture.library.db(), &drive).await;
+		index.track_volume(anchor.uuid, drive.clone());
+		index
+			.register_source_in(
+				Some(fixture.library.id()),
+				&sibling,
+				Some(VolumeAnchor {
+					uuid: anchor.uuid,
+					mount_point: drive.clone(),
+				}),
+			)
+			.await
+			.expect("registered");
+		assert_ne!(
+			index.resolve(&browsed).volume,
+			crate::ops::indexing::sources::VolumeKey::Scratch,
+			"the drive has a partition of its own now"
+		);
+
+		// Straight away, on the first look, with nothing waited for.
+		let listing = page(
+			&fixture,
+			&browsed,
+			DirectorySortBy::Name,
+			false,
+			Some(10),
+			None,
+			None,
+		)
+		.await
+		.expect("listed");
+		assert_eq!(listing.total_count, FILES as u32);
+		assert_eq!(listing.files.len(), 10);
+		assert!(
+			!index.is_indexing(&browsed),
+			"the folder was served, not walked over again"
+		);
+	}
 }
