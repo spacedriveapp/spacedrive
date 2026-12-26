@@ -2,6 +2,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use tracing::{info, warn};
 
+use crate::infra::daemon::logs::DaemonLog;
 use crate::infra::daemon::rpc::RpcServer;
 use crate::Core;
 
@@ -120,7 +121,7 @@ fn raise_fd_limit() {
 	}
 }
 
-/// Initialize tracing with file logging to {data_dir}/logs/daemon.log
+/// Initialize tracing with file logging under the data directory's `logs` folder.
 /// Supports multi-stream logging with per-stream filters
 fn initialize_tracing_with_file_logging(
 	data_dir: &PathBuf,
@@ -161,8 +162,7 @@ fn initialize_tracing_with_file_logging(
 		let main_filter =
 			std::env::var("RUST_LOG").unwrap_or_else(|_| config.logging.main_filter.clone());
 
-		// Create main daemon.log file appender
-		let main_file_appender = RollingFileAppender::new(Rotation::DAILY, &logs_dir, "daemon.log");
+		let main_file_appender = DaemonLog::new(logs_dir.clone());
 
 		// Start building the subscriber with stdout and main file layers
 		let mut layers = Vec::new();
@@ -234,7 +234,7 @@ fn initialize_tracing_with_file_logging(
 		{
 			eprintln!(
 				"Note: daemon tracing setup skipped — a global subscriber is already \
-				 installed by the host process. File logging to {}/daemon.log is disabled. \
+				 installed by the host process. Daemon file logging in {} is disabled. \
 				 Underlying error: {}",
 				logs_dir.display(),
 				e
@@ -266,7 +266,8 @@ where
 
 #[cfg(test)]
 mod tests {
-	use super::RedactingMakeWriter;
+	use super::{DaemonLog, RedactingMakeWriter};
+	use std::fs;
 	use std::io::Write;
 	use std::sync::{Arc, Mutex};
 
@@ -315,5 +316,43 @@ mod tests {
 		assert!(!output.contains("hunter2"), "{output}");
 		assert!(!output.contains("alice"), "{output}");
 		assert!(!output.contains("ssword"), "{output}");
+	}
+
+	#[test]
+	fn daemon_log_retains_bounded_files_during_repeated_writes() {
+		const MAX_BYTES: usize = 512;
+		const MAX_FILES: usize = 5;
+		let data_dir = tempfile::tempdir().unwrap();
+		let logs_dir = data_dir.path().join("logs");
+		fs::create_dir(&logs_dir).unwrap();
+		let appender = DaemonLog::with_limits(logs_dir.clone(), MAX_BYTES, MAX_FILES);
+		let subscriber = tracing_subscriber::fmt()
+			.with_ansi(false)
+			.with_writer(RedactingMakeWriter(appender))
+			.finish();
+
+		let paths = || crate::infra::daemon::logs::daemon_log_paths(&logs_dir).unwrap();
+		tracing::subscriber::with_default(subscriber, || {
+			for record in 0..200 {
+				tracing::info!(record, "indexed smb://alice:hunter2@nas.example/media");
+				let files = paths();
+				assert!(!files.is_empty());
+				assert!(files.len() <= MAX_FILES);
+				assert!(files
+					.iter()
+					.all(|file| { fs::metadata(file).unwrap().len() <= MAX_BYTES as u64 }));
+			}
+		});
+		let files = paths();
+		assert_eq!(files.len(), MAX_FILES);
+		let contents: Vec<_> = files
+			.iter()
+			.map(|file| fs::read_to_string(file).unwrap())
+			.collect();
+		assert!(contents[0].contains("record=199"));
+		let contents = contents.concat();
+		assert!(contents.contains("smb://***@nas.example/media"));
+		assert!(!contents.contains("hunter2"));
+		assert!(!contents.contains("record=0\n"));
 	}
 }
