@@ -31,6 +31,7 @@ on:
       - "apps/native/**"
       - "crates/sd-client/**"
       - "crates/sd-core-types/**"
+      - "crates/pvcache/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -44,6 +45,7 @@ on:
       - "apps/native/**"
       - "crates/sd-client/**"
       - "crates/sd-core-types/**"
+      - "crates/pvcache/**"
       - "Cargo.toml"
       - "Cargo.lock"
       - "rust-toolchain.toml"
@@ -83,6 +85,7 @@ jobs:
     outputs:
       client: ${{ steps.filter.outputs.client }}
       depskew: ${{ steps.filter.outputs.depskew }}
+      thumbs: ${{ steps.filter.outputs.thumbs }}
     steps:
 
       - uses: actions/checkout@v4
@@ -115,6 +118,13 @@ jobs:
               - 'crates/sd-client/**'
               - 'crates/sd-core-types/**'
               - 'apps/native/scripts/dep-skew.sh'
+              - '.github/workflows/client-ci.yml'
+            thumbs:
+              - 'apps/native/crates/thumbs/**'
+              - 'apps/native/Cargo.toml'
+              - 'apps/native/Cargo.lock'
+              - 'Cargo.toml'
+              - 'crates/pvcache/**'
               - '.github/workflows/client-ci.yml'
 
   fmt:
@@ -158,6 +168,29 @@ jobs:
 
       - name: Compare the two workspaces
         run: apps/native/scripts/dep-skew.sh
+
+  # The thumbs reader has Windows-only code (seek_read, creation time), and
+  # nothing else in this workflow builds Windows. This runs just that crate's
+  # tests, on a standard GitHub-hosted runner. Not a required check.
+  thumbs-windows:
+    needs: changes
+    if: needs.changes.outputs.thumbs == 'true'
+    name: Native thumbs (windows)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: "false"
+
+      - name: Test the thumbs crate
+        working-directory: apps/native
+        run: cargo test -p sd-native-thumbs --locked
 
   # Clippy and the tests share one job on purpose: hosted macOS runners are
   # scarce and each PR already queues several macOS jobs, so two jobs here

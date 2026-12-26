@@ -15,9 +15,6 @@ sd-native-model    = { path = "../model" }
 sd-native-services = { path = "../services" }
 sd-native-theme    = { path = "../theme" }
 sd-native-ui       = { path = "../ui" }
-# The daemon's hot-tier tile cache, read-only. Brings memmap2 and thiserror,
-# both already in this workspace's lock at the root lock's versions.
-sd-pvcache         = { path = "../../../../crates/pvcache" }
 serde_json         = { workspace = true }
 tokio              = { workspace = true, features = ["rt", "sync", "time", "macros"] }
 tracing            = { workspace = true }
@@ -25,6 +22,9 @@ uuid               = { workspace = true }
 
 [dev-dependencies]
 anyhow             = { workspace = true }
+# The daemon's hot-tier writer, so tests bake tiles the way the daemon does.
+# Only tests: the app reads the files by position (src/cachefile.rs).
+sd-pvcache         = { path = "../../../../crates/pvcache" }
 async-trait        = { workspace = true }
 sd-native-services = { path = "../services", features = ["test-support"] }
 tempfile           = { workspace = true }
