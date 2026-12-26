@@ -491,6 +491,10 @@ pub struct VolumeIndex {
 	/// the new one, so two moves of a source never clean up after a root
 	/// the other already replaced.
 	relocating: tokio::sync::Mutex<()>,
+	/// One partition is created at a time, so two first looks at a drive do
+	/// not each copy what scratch holds. Held only on the slow path; a drive
+	/// that has its partition never touches it.
+	creating: Mutex<()>,
 	/// Fallback partition for paths on no tracked drive.
 	scratch: Arc<Partition>,
 	/// Drives this machine maps, whether or not anything is kept off them.
@@ -568,6 +572,7 @@ impl VolumeIndex {
 			read_stores: RwLock::new(HashMap::new()),
 			store_open_gates: Mutex::new(HashMap::new()),
 			relocating: tokio::sync::Mutex::new(()),
+			creating: Mutex::new(()),
 			restored_roots: RwLock::new(None),
 			dirty_stubs: Mutex::new(HashSet::new()),
 			refused_watches: Mutex::new(HashMap::new()),
@@ -1646,19 +1651,28 @@ impl VolumeIndex {
 		if let Some(slot) = self.slots.read().get(&resolved.volume) {
 			return slot.clone();
 		}
-		let mut slots = self.slots.write();
-		if let Some(slot) = slots.get(&resolved.volume) {
-			return slot.clone();
-		}
+		let _creating = self.creating.lock();
+		let others = {
+			let slots = self.slots.read();
+			if let Some(slot) = slots.get(&resolved.volume) {
+				return slot.clone();
+			}
+			slots.clone()
+		};
 		let slot = Partition::new(resolved.volume.clone(), Some(resolved.volume_root.clone()))
 			.expect("create arena for drive");
 		slot.set_detached(!self.root_attached(&resolved.volume, &resolved.volume_root));
-		// The slot map stays write-locked across the copy, so a reader that
-		// asks for this drive waits and then finds it whole; it never sees
-		// the partition between being created and holding what scratch had.
-		self.adopt_from_scratch(&slot, &slots);
-		slots.insert(resolved.volume.clone(), slot.clone());
-		slot
+		// Built before it is published, and without the slot map locked, so
+		// the copy (seconds at a million entries) holds up only the callers
+		// that want this drive and not every other drive's lookups. Those
+		// wait on `creating` and then find the partition whole; none sees
+		// it between being created and holding what scratch had.
+		self.adopt_from_scratch(&slot, &others);
+		self.slots
+			.write()
+			.entry(resolved.volume.clone())
+			.or_insert(slot)
+			.clone()
 	}
 
 	/// Move what scratch holds under a drive into the drive's new partition.
