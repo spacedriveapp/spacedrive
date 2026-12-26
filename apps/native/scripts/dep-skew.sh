@@ -5,6 +5,8 @@
 # Cargo.lock, so the app can ship versions that core/tests/native_wire_test.rs
 # never ran against.
 #
+# It also compares the two [workspace.dependencies] tables (see sync_check).
+#
 # Crates that affect wire encoding (WIRE below) must match: the script exits 1
 # if any differ. Everything else is reported only. Needs cargo and jq, and no
 # build. Run from anywhere.
@@ -33,6 +35,48 @@ closure() {
 		| $m.packages[] | select(.id == $id) | "\(.name) \(.version)"' | sort -u
 }
 
+# apps/native/Cargo.toml copies shared entries from the root Cargo.toml by
+# hand. Every name in both [workspace.dependencies] tables must agree on the
+# version requirement, features and default-features, unless apps/native/Cargo.toml
+# carries a line `# dep-sync-allow: <name> <reason>`.
+sync_check() {
+python3 -I - "$root/Cargo.toml" "$root/apps/native/Cargo.toml" <<'PY'
+import re, sys, tomllib
+
+def load(path):
+    with open(path, "rb") as f:
+        deps = tomllib.load(f).get("workspace", {}).get("dependencies", {})
+    out = {}
+    for name, spec in deps.items():
+        if isinstance(spec, str):
+            spec = {"version": spec}
+        out[name] = (
+            spec.get("version"),
+            tuple(sorted(spec.get("features", []))),
+            spec.get("default-features", spec.get("default_features", True)),
+        )
+    return out
+
+root, native = load(sys.argv[1]), load(sys.argv[2])
+allow = set(re.findall(r"^#\s*dep-sync-allow:\s*(\S+)", open(sys.argv[2]).read(), re.M))
+bad = 0
+for name in sorted(set(root) & set(native)):
+    if root[name] != native[name] and name not in allow:
+        bad += 1
+        print(f"sync   {name}: root {root[name]} native {native[name]}")
+for name in sorted(allow - (set(root) & set(native))):
+    print(f"note: dep-sync-allow {name} matches no shared dependency")
+print(f"workspace.dependencies compared: {len(set(root) & set(native))} shared, {bad} differ")
+if bad:
+    print("error: workspace.dependencies differ; align apps/native/Cargo.toml with the root, or add '# dep-sync-allow: <name> <reason>' there", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+fail=0
+sync_check || fail=1
+echo
+
 a=$(closure "$root")
 b=$(closure "$root/apps/native")
 
@@ -56,5 +100,6 @@ echo
 echo "wire-encoding skew: $wire, other skew: $other"
 if [ "$wire" -gt 0 ]; then
 	echo "error: wire-encoding crates must resolve to the same version in both workspaces" >&2
-	exit 1
+	fail=1
 fi
+exit $fail

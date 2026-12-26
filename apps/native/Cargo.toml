@@ -14,7 +14,11 @@ gpui_platform  = { git = "https://github.com/spacedriveapp/zed", rev = "e0931d5a
 gpui_macros    = { git = "https://github.com/spacedriveapp/zed", rev = "e0931d5a9dbf4f781b336fdf448739e74a2ac0b5" }
 gpui-component = { git = "https://github.com/longbridge/gpui-component", rev = "7acfc184382d30864a688fdaa6c9ff719efc53ae" }
 
-# Third party dependencies, versions as in the repo root workspace.
+# Third party dependencies, versions as in the repo root workspace. These are
+# copied by hand, so scripts/dep-skew.sh (a CI step) compares every name that
+# both [workspace.dependencies] tables declare: version requirement, features
+# and default-features. A deliberate difference needs an allowlist line here:
+#   # dep-sync-allow: <name> <reason>
 anyhow             = "1.0.94"
 async-trait        = "0.1.83"
 image              = "0.25.5"
@@ -37,7 +41,8 @@ gpui_macros   = { git = "https://github.com/spacedriveapp/zed", rev = "e0931d5a9
 
 # The base table for the native crates. sd-native and the UI crates (theme, ui)
 # also deny string slicing, which panics on a multibyte boundary, so they keep
-# their own table.
+# their own table. preview keeps its own looser table too (unsafe_code = "deny",
+# no print lints).
 [workspace.lints.rust]
 unsafe_code = "forbid"
 

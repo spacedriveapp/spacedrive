@@ -33,7 +33,6 @@ on:
       - "crates/sd-core-types/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "rust-toolchain.toml"
       - ".rustfmt.toml"
       - ".clippy.toml"
       - ".cargo/**"
@@ -46,7 +45,6 @@ on:
       - "crates/sd-core-types/**"
       - "Cargo.toml"
       - "Cargo.lock"
-      - "rust-toolchain.toml"
       - ".rustfmt.toml"
       - ".clippy.toml"
       - ".cargo/**"
@@ -101,7 +99,6 @@ jobs:
               - 'crates/sd-client/**'
               - 'crates/sd-core-types/**'
               - 'Cargo.toml'
-              - 'rust-toolchain.toml'
               - '.rustfmt.toml'
               - '.clippy.toml'
               - '.cargo/**'
