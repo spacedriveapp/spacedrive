@@ -22,7 +22,7 @@
 .LSOverride
 
 # Icon must end with two \r
-Icon
+Icon
 
 
 # Thumbnails
@@ -483,10 +483,6 @@ whitepaper/*.log
 
 test_data
 :memory:
-
-# The macOS `Icon` rule above matches case-insensitively on APFS, which would
-# swallow every catalog icon composition directory.
-!catalog/*/icon/
 
 # machine-local ops notes (credentials, hosts), never committed
 docs/local/
