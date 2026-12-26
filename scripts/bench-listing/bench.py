@@ -1,19 +1,42 @@
 #!/usr/bin/env python3
-"""COR-1 bench client: measures files.directory_listing and thumbs.request
-against an isolated sd-daemon over the RPC TCP port. Not shipped.
+"""COR-2 paging bench client: measures files.directory_listing (first page,
+cursor and offset paging, full listing, first page after a folder change) and
+thumbs.request against an isolated sd-daemon over the RPC TCP port. Not shipped.
+
+macOS only: it samples memory with `footprint` and reads the CPU and memory
+size with `sysctl machdep`/`hw.memsize`. On any other OS it exits at startup.
 
 Usage: bench.py run --daemon target/release/sd-daemon [--sizes 100000,1000000]
+       bench.py rebuild --daemon target/release/sd-daemon
 The script generates the folders, starts a daemon on a private instance and
-data dir, runs every measurement, prints a JSON report, then deletes it all.
+data dir (a fresh temp dir, never the default data dir), runs every
+measurement, prints a JSON report, then deletes it all. It refuses to start if
+the instance's RPC port is already taken, so it cannot reach a running daemon.
 """
 import argparse, json, os, resource, shutil, socket, statistics, subprocess
 import sys, tempfile, threading, time, uuid
+
+CONNECT_TIMEOUT = 10
 
 INSTANCE = "cor1bench"
 
 
 def port_for(instance):
     return 6970 + (sum(instance.encode()) % 1000)
+
+
+def preflight(args):
+    """Fail early off macOS, or if something already listens on our port."""
+    if sys.platform != "darwin":
+        sys.exit(f"bench.py is macOS-only (needs `footprint` and `sysctl machdep`); "
+                 f"this is {sys.platform}.")
+    port = port_for(INSTANCE)
+    try:
+        socket.create_connection(("127.0.0.1", port), timeout=1).close()
+    except OSError:
+        return
+    sys.exit(f"port {port} (instance {INSTANCE}) is already in use; refusing to "
+             f"start so the bench cannot touch another daemon.")
 
 
 class Rpc:
@@ -24,7 +47,7 @@ class Rpc:
         """One request on a fresh connection. Returns (response, raw_bytes,
         t_send_to_last_byte, t_parse)."""
         secret = open(self.secret_path).read().strip()
-        s = socket.create_connection(("127.0.0.1", self.port))
+        s = socket.create_connection(("127.0.0.1", self.port), timeout=CONNECT_TIMEOUT)
         s.settimeout(timeout)
         s.sendall((json.dumps({"auth": secret}) + "\n").encode())
         t0 = time.perf_counter()
@@ -455,4 +478,5 @@ if __name__ == "__main__":
     rb.add_argument("--iters", type=int, default=20)
     rb.add_argument("--settle", type=float, default=30)
     a = ap.parse_args()
+    preflight(a)
     rebuild(a) if a.cmd == "rebuild" else run(a)
