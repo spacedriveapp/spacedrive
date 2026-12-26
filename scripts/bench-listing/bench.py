@@ -465,6 +465,91 @@ def rebuild(args):
         shutil.rmtree(root, ignore_errors=True)
 
 
+def gen_tree(path, dirs, per_dir):
+    """A sibling tree of `dirs` folders holding `per_dir` files each."""
+    for d in range(dirs):
+        sub = os.path.join(path, f"d{d // 100:03d}", f"d{d:05d}")
+        os.makedirs(sub)
+        for i in range(per_dir):
+            open(os.path.join(sub, f"f_{i:05d}.bin"), "wb").close()
+
+
+def sibling(args):
+    """SD-80: cursor pages of a large folder while an indexing walk writes a
+    sibling tree on the same volume. Before per-directory invalidation every
+    write in the partition dropped the folder's cached order, so each page
+    rebuilt it; after, the pages stay page-sized. Also records the folder's
+    cold open, measured as `run` measures it."""
+    root = tempfile.mkdtemp(prefix="sd80-")
+    report = {"sizes": {}}
+    daemon = None
+    try:
+        sizes = [int(x) for x in args.sizes.split(",")]
+        for n in sizes:
+            gen_dir(os.path.join(root, f"dir{n}"), n)
+        tree = os.path.join(root, "tree")
+        t = time.perf_counter()
+        gen_tree(tree, args.tree_dirs, args.tree_files)
+        print(f"generated sibling tree in {time.perf_counter()-t:.1f}s", file=sys.stderr)
+        tree_total = args.tree_dirs * args.tree_files
+        daemon, rpc, lib = start_daemon(args, root)
+        for n in sizes:
+            path = os.path.join(root, f"dir{n}")
+            res = {}
+            t_first, polls, _ = first_names(rpc, lib, path, 50)
+            res["cold_first_names_s"] = t_first
+            res["cold_polls"] = polls
+            while listing_files(rpc.call(listing_req(lib, path, 1))[0])["total_count"] < n:
+                time.sleep(0.25)
+            time.sleep(args.settle)
+            # Warm the order and time quiet pages, for comparison.
+            first = listing_files(rpc.call(listing_req(lib, path, args.page))[0])
+            quiet, after = [], first["next"]
+            for _ in range(args.pages):
+                resp, _, wall, _, _ = rpc.call(listing_req(lib, path, args.page, after=after))
+                quiet.append(wall)
+                after = listing_files(resp)["next"]
+            res["quiet_cursor_pages"] = stats(quiet)
+            # Start the sibling walk, then page the folder by cursor while it runs.
+            tk = rpc.call({"Action": {"method": "action:sources.track.input", "library_id": lib,
+                                      "payload": {"path": tree, "name": "tree"}}})[0]
+            res["track"] = str(tk)[:200]
+            tree_root = tk["JsonOk"]["root"]
+            during, walking, t0 = [], [], time.perf_counter()
+            after = first["next"]
+            indexed = 0
+            while time.perf_counter() - t0 < args.window:
+                resp, _, wall, _, _ = rpc.call(listing_req(lib, path, args.page, after=after))
+                out = listing_files(resp)
+                if out is None:
+                    raise RuntimeError(f"listing error: {str(resp)[:300]}")
+                during.append(wall)
+                after = out.get("next") or first["next"]
+                if len(during) % 10 == 0:
+                    # How far the walk has got: files under the tree's first folders.
+                    o = listing_files(rpc.call(listing_req(lib, os.path.join(tree_root, "d000"), 1))[0])
+                    indexed = o["total_count"] if o else 0
+                    walking.append((round(time.perf_counter() - t0, 2), indexed))
+            res["pages_during_sibling_walk"] = stats(during)
+            res["pages_during_sibling_walk_samples_ms"] = [round(w * 1000, 1) for w in during[:400]]
+            res["sibling_walk_progress"] = walking[-20:]
+            res["sibling_tree_files"] = tree_total
+            report["sizes"][n] = res
+        print(json.dumps(report, indent=2))
+    finally:
+        if daemon:
+            daemon.terminate()
+            try:
+                daemon.wait(20)
+            except Exception:
+                daemon.kill()
+        try:
+            print(open(os.path.join(root, "daemon.out")).read()[-2000:], file=sys.stderr)
+        except OSError:
+            pass
+        shutil.rmtree(root, ignore_errors=True)
+
+
 if __name__ == "__main__":
     ap = argparse.ArgumentParser()
     sub = ap.add_subparsers(dest="cmd", required=True)
@@ -477,6 +562,15 @@ if __name__ == "__main__":
     rb.add_argument("--sizes", default="100000,1000000")
     rb.add_argument("--iters", type=int, default=20)
     rb.add_argument("--settle", type=float, default=30)
+    sb = sub.add_parser("sibling", help="cursor pages while a sibling tree is indexed")
+    sb.add_argument("--daemon", required=True)
+    sb.add_argument("--sizes", default="1000000")
+    sb.add_argument("--tree-dirs", type=int, default=2000)
+    sb.add_argument("--tree-files", type=int, default=200)
+    sb.add_argument("--page", type=int, default=200)
+    sb.add_argument("--pages", type=int, default=50)
+    sb.add_argument("--window", type=float, default=60, help="seconds of paging during the walk")
+    sb.add_argument("--settle", type=float, default=10)
     a = ap.parse_args()
     preflight(a)
-    rebuild(a) if a.cmd == "rebuild" else run(a)
+    {"rebuild": rebuild, "sibling": sibling, "run": run}[a.cmd](a)
