@@ -137,7 +137,7 @@ pub(crate) mod tests {
 	use sd_pvcache::Pvcache;
 
 	use super::*;
-	use crate::cachefile::tests::{bake_all, pixels, reinit, writer, EDGE};
+	use crate::cachefile::tests::{bake_all, pixels, reinit_in_place, replacement, writer, EDGE};
 
 	/// Bake one `w` by `h` tile of a flat BGRA color into a cache at `path`.
 	pub fn bake(path: &Path, uuid: Uuid, version: u64, w: u32, h: u32) {
@@ -252,9 +252,10 @@ pub(crate) mod tests {
 		);
 	}
 
-	/// nit 6: a file reinitialized in place at the same generation, holding
-	/// other tiles in its low slots, is indexed again rather than kept on the
-	/// old index, whether it holds fewer slots, as many, or more.
+	/// nit 6: a file reinitialized in place at the same generation, by a
+	/// daemon from before SD-174, holding other tiles in its low slots, is
+	/// indexed again rather than kept on the old index, whether it holds
+	/// fewer slots, as many, or more.
 	#[test]
 	fn a_same_generation_reinit_in_place_is_indexed_again() {
 		for (old, new) in [(2u128, 1u128), (1, 1), (2, 3)] {
@@ -266,7 +267,7 @@ pub(crate) mod tests {
 			assert!(served(tiles.read(&tile(source, 0))).is_some());
 
 			let second: Vec<(Uuid, u8)> = (0..new).map(|i| (uuid(10 + i), 40 + i as u8)).collect();
-			bake_all(&mut reinit(&path, 4), &second);
+			bake_all(&mut reinit_in_place(&path, 4), &second);
 			assert!(tiles.refresh(), "{old} then {new} slots");
 			for index in 0..new {
 				assert_eq!(
@@ -279,12 +280,13 @@ pub(crate) mod tests {
 		}
 	}
 
-	/// A reinit, `set_len(0)` then `set_len` back, lands while a batch of
-	/// reads is in flight: the read it lands in and the ones after it miss,
-	/// and once the daemon bakes the new tiles the next pass reopens and
-	/// serves them.
+	/// SD-174: a reinit by replacement lands while a batch of reads is in
+	/// flight, and the daemon rebakes the same uuids at the same slots into
+	/// the new file. Every read through the old handle serves the old tile
+	/// whole or misses, never a new tile or a mix, and once the pass notices
+	/// the new file it reopens and serves the new tiles.
 	#[test]
-	fn a_reinit_during_a_batch_misses_then_serves_the_new_tiles() {
+	fn a_replacement_during_a_batch_keeps_the_old_tiles_then_serves_the_new() {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("thumbs.pvcache");
 		let old: Vec<(Uuid, u8)> = (0..4).map(|i| (uuid(i), i as u8)).collect();
@@ -292,21 +294,29 @@ pub(crate) mod tests {
 		let (mut tiles, source) = tiles_over(&path);
 		assert!(!tiles.refresh());
 
+		let new: Vec<(Uuid, u8)> = (0..4).map(|i| (uuid(i), 60 + i as u8)).collect();
 		let mut daemon: Option<Pvcache> = None;
 		let mut results = Vec::new();
 		for index in 0..4 {
 			let read = tiles.read_with(&tile(source, index), &mut |step| {
 				if index == 1 && step == Step::Record {
-					daemon = Some(reinit(&path, 4));
+					bake_all(daemon.insert(replacement(&path, 4)), &new);
 				}
 			});
 			results.push(served(read));
 		}
+		assert!(daemon.is_some(), "the replacement landed mid batch");
 		assert_eq!(results[0], Some(pixels(0, EDGE, EDGE)));
-		assert!(results[1..].iter().all(Option::is_none), "misses, no crash");
+		for (index, result) in results.iter().enumerate() {
+			if let Some(served) = result {
+				assert_eq!(
+					served,
+					&pixels(index as u8, EDGE, EDGE),
+					"tile {index}: the old init whole, or a miss"
+				);
+			}
+		}
 
-		let new: Vec<(Uuid, u8)> = (0..4).map(|i| (uuid(i), 60 + i as u8)).collect();
-		bake_all(daemon.as_mut().unwrap(), &new);
 		assert!(tiles.refresh(), "the pass after the batch reopens");
 		for index in 0..4 {
 			assert_eq!(

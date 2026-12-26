@@ -1,8 +1,10 @@
 //! One of the daemon's pvcache files, read by position only.
 //!
-//! The daemon writes its hot tier through a shared mapping of the file, and
-//! grows, shrinks and reinitializes the file with `set_len`
-//! (crates/pvcache/src/writer.rs:98-99, 257 on main 26c171d9). A mapping of a
+//! The daemon writes its hot tier through a shared mapping of the file and
+//! grows it with `set_len`. Since SD-174 it reinitializes a file by renaming
+//! a freshly built one over the path (crates/pvcache/src/reinit.rs), but a
+//! daemon from before SD-174 reinitializes in place with `set_len(0)` then
+//! `set_len(n)`, and anything else may cut the file short. A mapping of a
 //! file that shrinks faults when it touches a page past the new end, and no
 //! check made before the touch closes that window. So this process never maps
 //! the file: every byte is copied by `read_at` (`seek_read` on Windows) into a
@@ -12,48 +14,46 @@
 //!
 //! # What the reader checks before serving a tile
 //!
-//! The writer publishes each slot under a seqlock (layout.rs:272-308): it adds
-//! 1 to the slot's sequence word, so the word is odd, writes the flags,
-//! version, uuid, extent and pixels, then stores the word it started from
-//! plus 2 with release ordering. Every write of a slot therefore leaves the
-//! word 2 higher, even a write of the same uuid, version, extent and pixels.
-//! The uuid, version and extent alone do not show a rewrite; the word does.
+//! The writer publishes each slot under a seqlock (crates/pvcache/src/layout.rs,
+//! `write_slot`): it adds 1 to the slot's sequence word, so the word is odd,
+//! issues a release fence, writes the flags, version, uuid, extent and
+//! pixels, then stores the word it started from plus 2 with release
+//! ordering. Every write of a slot therefore leaves the word 2 higher, even a
+//! write of the same uuid, version, extent and pixels. The uuid, version and
+//! extent alone do not show a rewrite; the word does.
 //!
 //! A read here takes the file's size and change times, reads the 64-byte
 //! record and refuses an odd word, reads the pixels, re-reads the whole record
 //! and keeps the tile only if all 64 bytes, the word included, are unchanged,
 //! then takes the size and times again and keeps the tile only if they are
 //! unchanged too. An acquire fence sits between the record reads and the pixel
-//! read, so this CPU's loads for one read are not moved past the next. These
-//! checks reject a tile when the writer's odd increment is visible before its
-//! pixel stores: a write that began after the first record read and stored any
-//! byte the pixel read saw would then have moved the word by the re-read, odd
-//! while in flight and 2 higher once done. That assumes the writer orders its
-//! odd increment before its pixel stores, and the ordering is unverified:
-//! layout.rs:289 uses `fetch_add(Acquire)` with no release fence, so this
-//! module does not claim a tile is never torn. Two things defeat the word:
+//! read; it pairs with the writer's release fence after its odd increment, so
+//! a write that began after the first record read and stored any byte the
+//! pixel read saw has moved the word by the re-read. That ordering argument
+//! rests on the language memory model, with a Miri model as supporting
+//! evidence, not proof (docs/core/design/pvcache-reinit.md). Two things
+//! defeat the word:
 //!
 //! - It wrapping back to the same value, which takes 2^31 writes of one slot
 //!   during one read.
-//! - It being reset. A reinitialization in place (writer.rs:97-110) zeroes the
-//!   whole file, so every word starts again from 0. A read can take its pixels
-//!   from the zeroed file and its two records from either side of the
-//!   reinitialization and find them equal: same uuid, version, extent and
-//!   word. The size-and-times check is a path-following hint, not an identity
-//!   or ABA guarantee. `set_len(0)`
-//!   then `set_len(n)` usually ends at the same length, so the size does not
-//!   move; only the change time does, and only if it moves at the
-//!   filesystem's timestamp granularity. A filesystem whose clock tick is
-//!   coarser than the gap between the file's last change and the
-//!   reinitialization shows no change. Size, timestamps, ctime and creation
-//!   time are path-following hints only. They do not eliminate this ABA, and
-//!   reinit ABA remains possible until SD-174 fixes the format. The format
-//!   has no field that a reinitialization changes and that survives it. The
-//!   fix belongs to `crates/pvcache`: a random per-initialization nonce in
-//!   the header, or reinitializing through a new file renamed into place, so
-//!   a file that a reader holds open is never truncated. The worst case of a
-//!   false accept is one wrong or torn thumbnail held in memory: no panic, no
-//!   out-of-bounds read or allocation, nothing persisted, no file mutated.
+//! - It being reset, which only a reinitialization does. The daemon's writer
+//!   never reinitializes a file in place any more: it builds a new file and
+//!   renames it over the path, so each file, and so each handle this module
+//!   holds, carries exactly one initialization. A read through a handle
+//!   opened before a reinitialization reads the old file's tile whole or
+//!   misses; it cannot take a record or a pixel from the new one, because
+//!   nothing writes the old file again. That guarantee comes from the
+//!   writer, not from anything checked here.
+//!
+//! The size-and-times check stays, as a path-following hint and as the only
+//! defense against a daemon from before SD-174, which still reinitializes in
+//! place. Against that daemon a read can take its pixels from the zeroed file
+//! and its two records from either side of the reinitialization and find
+//! them equal, and only the change time can show it, at the filesystem's
+//! timestamp granularity. Size, timestamps, ctime and creation time are hints
+//! only; they close that older daemon's ABA on no platform. Its worst case is
+//! one wrong or torn thumbnail held in memory: no panic, no out-of-bounds read
+//! or allocation, nothing persisted, no file mutated.
 //!
 //! # Following the file
 //!
@@ -68,7 +68,7 @@
 //!   may carry a creation time over to a file created under the same name.
 //! - The header no longer decodes, or its geometry, generation or capacity
 //!   changed, or its slot count went down. Over a file's life only the slot
-//!   count changes without a generation bump (writer.rs:166-168, 250-265).
+//!   count changes without a generation bump (crates/pvcache/src/writer.rs).
 //! - The file is shorter than its capacity, and so shorter than the index.
 //! - A sampled indexed slot no longer holds the uuid it was indexed with. The
 //!   last indexed slot and one more are sampled per pass, with the second
@@ -572,11 +572,29 @@ pub(crate) mod tests {
 		cache.flush().expect("flush");
 	}
 
-	/// Spoil the magic and open a writer, which reinitializes the file in
-	/// place: `set_len(0)`, then `set_len` back, then a fresh header at
-	/// generation 0 (writer.rs:97-110).
-	pub fn reinit(path: &Path, capacity: u64) -> Pvcache {
-		poke(path, 0, b"NOTCACHE");
+	/// Reinitialize the file the way the daemon does since SD-174: open a
+	/// writer with another envelope, so it cannot adopt the file and renames
+	/// a fresh one over the path. The old file is never written again, so a
+	/// handle on it keeps its one initialization. The new envelope is twice
+	/// [`EDGE`], which still holds every frame the tests bake.
+	pub fn replacement(path: &Path, capacity: u64) -> Pvcache {
+		Pvcache::open_or_create_with_capacity(path, EDGE * 2, EDGE * 2, capacity)
+			.expect("replacement")
+	}
+
+	/// Reinitialize the file in place, as a daemon from before SD-174 does:
+	/// `set_len(0)`, then the bytes of a fresh file at generation 0 written
+	/// into the same inode. Then open a writer, which adopts it. The current
+	/// writer never does this; it stands in for the older daemon only.
+	pub fn reinit_in_place(path: &Path, capacity: u64) -> Pvcache {
+		let fresh = {
+			let dir = tempfile::tempdir().expect("tempdir");
+			let blank = dir.path().join("blank.pvcache");
+			drop(writer(&blank, capacity));
+			std::fs::read(&blank).expect("read blank")
+		};
+		truncate(path, 0);
+		poke(path, 0, &fresh);
 		writer(path, capacity)
 	}
 
@@ -817,15 +835,73 @@ pub(crate) mod tests {
 		);
 	}
 
-	/// The ABA case the sequence word cannot catch: a reinitialization in
-	/// place restarts every word, so pixels read from the zeroed file sit
-	/// between two records that are byte for byte equal, and the header is
-	/// equal too. Only the file's change time shows it. macOS only, because
-	/// it rests on the filesystem's timestamps, which are fine-grained there
-	/// and need not be elsewhere. See the module docs.
+	/// SD-174: a read whose record and pixel reads straddle a reinit by
+	/// replacement, and a rewrite of the same uuid at the same slot, version
+	/// and sequence word in the new file. The new file's record is byte for
+	/// byte the old one's, so nothing in the record tells them apart; the
+	/// handle still serves the old tile whole or misses, never a byte of the
+	/// new one, because the writer never touches the old file again. Once
+	/// the pass notices, the reopened handle serves the new tile. No
+	/// timestamp decides the outcome, so this runs on every platform.
+	#[test]
+	fn a_read_spanning_a_replacement_reinit_keeps_the_old_init_or_misses() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("thumbs.pvcache");
+		bake_all(&mut writer(&path, 4), &[(uuid(0), 1)]);
+		let mut file = CacheFile::open(&path).unwrap();
+		file.set_chunk(256);
+		let record = file.record(0).unwrap();
+		let old = pixels(1, EDGE, EDGE);
+
+		let mut chunks = 0;
+		let mut daemon: Option<Pvcache> = None;
+		let read = file.read(uuid(0), 1, &mut |step| {
+			if step == Step::Chunk {
+				chunks += 1;
+				if chunks == 1 {
+					let cache = daemon.insert(replacement(&path, 4));
+					bake_all(cache, &[(uuid(0), 2)]);
+				}
+			}
+		});
+		assert!(chunks > 1, "the replacement landed mid pixel read");
+		let fresh_record = CacheFile::open(&path).unwrap().record(0).unwrap();
+		assert_eq!(
+			fresh_record, record,
+			"the new file's record matches the old one byte for byte"
+		);
+		// The rename may move the old inode's change time (its link count
+		// drops), which is a miss; otherwise the old tile, whole.
+		match read {
+			TileRead::Fresh { pixels, .. } => assert_eq!(pixels, old, "old init only"),
+			TileRead::Miss(miss) => assert_eq!(miss, Miss::FileChanged),
+			other => panic!("neither the old tile nor a miss: {other:?}"),
+		}
+		assert_eq!(
+			fresh(file.read(uuid(0), 1, &mut none)).2,
+			old,
+			"the old handle keeps serving the old file whole"
+		);
+
+		assert!(!file.current(), "the path names the new file");
+		let mut file = CacheFile::open(&path).unwrap();
+		assert_eq!(file.geometry().tile_width, EDGE * 2);
+		assert_eq!(
+			fresh(file.read(uuid(0), 1, &mut none)).2,
+			pixels(2, EDGE, EDGE)
+		);
+	}
+
+	/// The ABA case the sequence word cannot catch, against a daemon from
+	/// before SD-174 that still reinitializes in place: every word restarts,
+	/// so pixels read from the zeroed file sit between two records that are
+	/// byte for byte equal, and the header is equal too. Only the file's
+	/// change time shows it. macOS only, because it rests on the
+	/// filesystem's timestamps, which are fine-grained there and need not be
+	/// elsewhere. See the module docs.
 	#[cfg(target_os = "macos")]
 	#[test]
-	fn a_reinit_in_place_mid_read_is_caught_by_the_change_time() {
+	fn an_older_daemons_reinit_in_place_mid_read_is_caught_by_the_change_time() {
 		let dir = tempfile::tempdir().unwrap();
 		let path = dir.path().join("thumbs.pvcache");
 		bake_all(&mut writer(&path, 4), &[(uuid(0), 1)]);
@@ -840,7 +916,7 @@ pub(crate) mod tests {
 			Step::Chunk => {
 				chunks += 1;
 				if chunks == 1 {
-					again = Some(reinit(&path, 4));
+					again = Some(reinit_in_place(&path, 4));
 				}
 			}
 			Step::Bytes => {
@@ -944,8 +1020,9 @@ pub(crate) mod tests {
 		);
 	}
 
-	/// A same-generation reinit in place is caught by the record check, and
-	/// the reopened index serves the new tiles.
+	/// A same-generation reinit in place, by a daemon from before SD-174, is
+	/// caught by the record check, and the reopened index serves the new
+	/// tiles.
 	#[cfg(windows)]
 	#[test]
 	fn windows_a_same_generation_reinit_in_place_is_reindexed() {
@@ -955,7 +1032,10 @@ pub(crate) mod tests {
 		let mut file = CacheFile::open(&path).unwrap();
 		assert!(file.current());
 
-		bake_all(&mut reinit(&path, 4), &[(uuid(20), 5), (uuid(21), 6)]);
+		bake_all(
+			&mut reinit_in_place(&path, 4),
+			&[(uuid(20), 5), (uuid(21), 6)],
+		);
 
 		assert!(!file.current());
 		let mut file = CacheFile::open(&path).unwrap();

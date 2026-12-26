@@ -281,8 +281,10 @@ pub(crate) fn read_slot(
 /// AArch64 it compiles to `ldadda`, which places no barrier before later
 /// stores. The fence pairs with the acquire fence a reader issues after its
 /// copy, so a reader whose copy saw any byte of this write re-reads the odd
-/// word or a later one, and retries. Miri's weak-memory model accepted a torn
-/// read in 149 of 2,000 seeds without the fence and in none with it (SD-174).
+/// word or a later one, and retries. The Miri model in tests/seqlock_model.rs
+/// accepted a torn read on 98 of seeds 0..2000 with the original ordering and
+/// on none with this one; that is supporting evidence, not proof (SD-174,
+/// docs/core/design/pvcache-reinit.md).
 pub(crate) fn write_slot(
 	base: *mut u8,
 	geometry: &Geometry,

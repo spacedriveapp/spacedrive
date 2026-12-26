@@ -655,4 +655,144 @@ mod tests {
 			);
 		}
 	}
+
+	/// The lock file's identity, so a test can show it is never replaced.
+	/// Windows std exposes no stable file id, so there it is the length,
+	/// and the tests show only that the file stays.
+	fn lock_identity(path: &Path) -> (u64, u64) {
+		let meta = fs::metadata(sibling(path, LOCK_SUFFIX)).expect("lock file exists");
+		#[cfg(unix)]
+		{
+			use std::os::unix::fs::MetadataExt;
+			(meta.dev(), meta.ino())
+		}
+		#[cfg(not(unix))]
+		{
+			(meta.len(), 0)
+		}
+	}
+
+	/// A second writer of the same path, while the first is live: it cannot
+	/// reinitialize the file, it creates and removes nothing, and the first
+	/// writer's file stays in service and writable. The lock file is the
+	/// same file throughout.
+	#[test]
+	fn a_competing_writer_cannot_reinitialize_under_a_live_writer() {
+		let (_dir, path) = setup(OldFile::OtherEnvelope);
+		let mut first = Pvcache::open_or_create(&path, NEW, NEW).expect("first writer");
+		let lock = lock_identity(&path);
+		let stray = sibling(&path, ".reinit-of-the-first-writer");
+		fs::write(&stray, b"x").expect("create");
+
+		match Pvcache::open_or_create(&path, OLD, OLD) {
+			Err(Error::NotExclusive) => {}
+			Err(error) => panic!("expected Error::NotExclusive, got {error}"),
+			Ok(_) => panic!("a second writer replaced a live writer's file"),
+		}
+		assert!(stray.exists(), "a competing writer removed a temp file");
+		assert_eq!(temps(&path), vec![stray.clone()]);
+		assert_eq!(lock_identity(&path), lock, "the lock file was replaced");
+
+		first
+			.write(KEY, VERSION, FRAME, &[NEW_BYTE; FRAME_LEN])
+			.expect("the first writer still writes");
+		let mut reader = PvcacheReader::open(&path).expect("open");
+		assert_eq!(reader.tile_width(), NEW);
+		let mut buf = vec![0u8; reader.tile_len()];
+		assert_eq!(
+			reader.get(KEY, VERSION, &mut buf).expect("read"),
+			TileState::Fresh { frame: FRAME }
+		);
+		assert!(buf[..FRAME_LEN].iter().all(|b| *b == NEW_BYTE));
+	}
+
+	/// What the child prints once it holds the lock. libtest prints the test
+	/// name on the same line first, so the parent matches it anywhere.
+	const LOCKED_MARKER: &str = "SD_PVCACHE_CHILD_HOLDS_THE_LOCK";
+
+	/// The test binary runs this in a child process: open a writer, which
+	/// takes the lock, say so on stdout, and block on stdin until the parent
+	/// kills the process. Ignored, and a no-op without its variable.
+	#[test]
+	#[ignore = "run only as the child of the_lock_is_released_when_its_writer_process_dies"]
+	fn lock_holder_child() {
+		let Some(path) = std::env::var_os("SD_PVCACHE_LOCK_CHILD") else {
+			return;
+		};
+		let _writer = Pvcache::open_or_create(Path::new(&path), OLD, OLD).expect("child writer");
+		println!("{LOCKED_MARKER}");
+		io::Write::flush(&mut io::stdout()).expect("flush");
+		let mut line = String::new();
+		let _ = io::stdin().read_line(&mut line);
+		std::process::abort();
+	}
+
+	/// Restart and reacquisition. A writer process takes the lock and is
+	/// killed while holding it, with no chance to drop its handle. While it
+	/// lives, another writer is refused; once it is dead, the OS has released
+	/// the lock, and the next writer takes it, removes the dead writer's
+	/// stray temp file and reinitializes the file. The lock file is never
+	/// removed or recreated. Then a writer dropped normally also releases it.
+	/// No sleeps: the parent blocks on the child's output and on its exit.
+	#[test]
+	fn the_lock_is_released_when_its_writer_process_dies() {
+		use std::io::BufRead;
+		use std::process::{Command, Stdio};
+
+		let (_dir, path) = setup(OldFile::OtherEnvelope);
+		let mut child = Command::new(std::env::current_exe().expect("test binary"))
+			.args([
+				"--ignored",
+				"--exact",
+				"reinit::tests::lock_holder_child",
+				"--nocapture",
+				"--test-threads=1",
+			])
+			.env("SD_PVCACHE_LOCK_CHILD", &path)
+			.stdin(Stdio::piped())
+			.stdout(Stdio::piped())
+			.stderr(Stdio::null())
+			.spawn()
+			.expect("spawn the lock holder");
+		let stdout = child.stdout.take().expect("child stdout");
+		let locked = io::BufReader::new(stdout)
+			.lines()
+			.map_while(std::result::Result::ok)
+			.any(|line| line.contains(LOCKED_MARKER));
+		assert!(locked, "the child exited before it took the lock");
+		let lock = lock_identity(&path);
+
+		let stray = sibling(&path, ".reinit-left-by-a-crash");
+		fs::write(&stray, b"x").expect("create");
+		match Pvcache::open_or_create(&path, NEW, NEW) {
+			Err(Error::NotExclusive) => {}
+			Err(error) => panic!("expected Error::NotExclusive, got {error}"),
+			Ok(_) => panic!("replaced the file while a live process held the lock"),
+		}
+		assert!(stray.exists());
+
+		child.kill().expect("kill the lock holder");
+		let status = child.wait().expect("wait for the lock holder");
+		assert!(!status.success(), "the child was killed, not finished");
+
+		let restarted = Pvcache::open_or_create(&path, NEW, NEW)
+			.unwrap_or_else(|error| panic!("the dead writer's lock was not released: {error}"));
+		assert!(!stray.exists(), "the dead writer's temp was not removed");
+		assert!(temps(&path).is_empty());
+		assert_eq!(seen_at(&path), Seen::New);
+		assert_eq!(lock_identity(&path), lock, "the lock file was replaced");
+
+		drop(restarted);
+		// A drop releases the lock too: the next writer takes it and
+		// replaces the file with a fresh one at the other envelope.
+		let reacquired = Pvcache::open_or_create(&path, OLD, OLD).expect("reacquired after a drop");
+		assert_eq!(reacquired.tile_width(), OLD);
+		assert!(reacquired.is_empty());
+		assert_eq!(
+			PvcacheReader::open(&path).expect("open").tile_width(),
+			OLD,
+			"the path names the reacquiring writer's file"
+		);
+		assert_eq!(lock_identity(&path), lock, "the lock file was replaced");
+	}
 }

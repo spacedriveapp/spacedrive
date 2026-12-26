@@ -114,8 +114,10 @@ impl Header {
 	/// Whether `now`, read later from the same handle, can still be the file
 	/// this header was read from. Over a file's life the geometry is fixed and
 	/// generation, capacity and slot count only grow
-	/// (crates/pvcache/src/writer.rs:166-168, 250-265); only a reinitialization
-	/// (writer.rs:97-110) resets them.
+	/// (crates/pvcache/src/writer.rs, `write` and `grow`). Only a
+	/// reinitialization resets them: since SD-174 the writer does that in a
+	/// new file renamed over the path, so a handle never sees it; a daemon
+	/// from before SD-174 does it in place.
 	pub fn followed_by(&self, now: &Header) -> bool {
 		now.geometry == self.geometry
 			&& now.generation >= self.generation
@@ -161,7 +163,7 @@ pub fn parse_header(bytes: &[u8]) -> Option<Header> {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Record {
 	/// The seqlock word: odd while a write is in flight, and 2 more after
-	/// each write of the slot (layout.rs:289, 307).
+	/// each write of the slot (crates/pvcache/src/layout.rs, `write_slot`).
 	pub seq: u32,
 	pub flags: u32,
 	pub version: u64,
@@ -172,7 +174,7 @@ pub struct Record {
 
 impl Record {
 	/// layout.rs:220-243 reads the same fields. The extent is a `u16` on disk
-	/// (layout.rs:295-298).
+	/// (crates/pvcache/src/layout.rs, `write_slot`).
 	pub fn parse(bytes: &[u8]) -> Option<Self> {
 		let uuid: [u8; 16] = bytes
 			.get(SLOT_OFF_UUID..SLOT_OFF_UUID + 16)?
