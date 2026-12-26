@@ -125,6 +125,28 @@ jobs:
         run: |
           cd apps/native && cargo fmt --all -- --check
 
+  # sd-client and sd-core-types build in the root workspace and in apps/native,
+  # each from its own Cargo.lock. This compares what the two resolve, from
+  # cargo metadata alone, so nothing compiles. Wire-encoding crates must match.
+  dep-skew:
+    needs: changes
+    if: needs.changes.outputs.client == 'true'
+    name: Shared crate dependency skew
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
+        with:
+          restore-cache: "false"
+
+      - name: Compare the two workspaces
+        run: apps/native/scripts/dep-skew.sh
+
   # Clippy and the tests share one job on purpose: hosted macOS runners are
   # scarce and each PR already queues several macOS jobs, so two jobs here
   # meant waiting for two slots. One job also shares one build cache.
