@@ -5,9 +5,11 @@
 # Cargo.lock, so the app can ship versions that core/tests/native_wire_test.rs
 # never ran against.
 #
+# It also compares the two [workspace.dependencies] tables (see sync_check).
+#
 # Crates that affect wire encoding (WIRE below) must match: the script exits 1
 # if any differ. Everything else is reported only. Needs cargo and jq, and no
-# build. Run from anywhere.
+# build. Run from anywhere. Also needs python3 >= 3.11 (tomllib).
 
 set -euo pipefail
 
@@ -33,6 +35,91 @@ closure() {
 		| $m.packages[] | select(.id == $id) | "\(.name) \(.version)"' | sort -u
 }
 
+# apps/native/Cargo.toml copies shared entries from the root Cargo.toml by
+# hand. Every name in both [workspace.dependencies] tables must agree on the
+# version requirement, features, default-features and source identity (package,
+# git, rev, branch, tag, registry, and the resolved target of path), unless
+# apps/native/Cargo.toml carries a line `# dep-sync-allow: <name> <reason>`.
+# Anything it cannot interpret, including any dependency key outside
+# KNOWN_KEYS, is reported as a difference (fail closed).
+# DEP_SKEW_ROOT_MANIFEST, DEP_SKEW_NATIVE_MANIFEST and DEP_SKEW_SYNC_ONLY=1 let
+# dep-skew-test.sh run this check against scratch manifests.
+sync_check() {
+python3 -I - "${DEP_SKEW_ROOT_MANIFEST:-$root/Cargo.toml}" "${DEP_SKEW_NATIVE_MANIFEST:-$root/apps/native/Cargo.toml}" <<'PY'
+import os, re, sys, tomllib
+
+SOURCE_KEYS = ("git", "rev", "branch", "tag", "registry")
+# Every dependency key this check understands. Any other key (registry-index,
+# base, artifact, a typo) is reported instead of silently ignored.
+KNOWN_KEYS = {
+    "version", "features", "default-features", "default_features", "optional",
+    "package", "path", "git", "rev", "branch", "tag", "registry", "workspace",
+}
+UNSUPPORTED = []
+
+def load(path):
+    with open(path, "rb") as f:
+        ws = tomllib.load(f).get("workspace", {})
+    if not isinstance(ws, dict) or not isinstance(ws.get("dependencies", {}), dict):
+        UNSUPPORTED.append(f"workspace: unsupported [workspace] or dependencies form in {path}")
+        return {}
+    deps = ws.get("dependencies", {})
+    base = os.path.dirname(os.path.abspath(path))
+    out = {}
+    for name, spec in deps.items():
+        if isinstance(spec, str):
+            spec = {"version": spec}
+        if not isinstance(spec, dict):
+            UNSUPPORTED.append(f"{name}: unsupported dependency form in {path}")
+            continue
+        for key in sorted(set(spec) - KNOWN_KEYS):
+            UNSUPPORTED.append(f"{name}: unsupported dependency key '{key}' in {path}")
+        if not isinstance(spec.get("package", ""), str):
+            UNSUPPORTED.append(f"{name}: non-string package in {path}")
+        src = []
+        for key in SOURCE_KEYS:
+            if key in spec:
+                if not isinstance(spec[key], str):
+                    UNSUPPORTED.append(f"{name}: non-string {key} in {path}")
+                src.append((key, str(spec[key])))
+        if "path" in spec:
+            if isinstance(spec["path"], str):
+                src.append(("path", os.path.normpath(os.path.join(base, spec["path"]))))
+            else:
+                UNSUPPORTED.append(f"{name}: non-string path in {path}")
+        out[name] = (
+            spec.get("version"),
+            tuple(sorted(spec.get("features", []))),
+            spec.get("default-features", spec.get("default_features", True)),
+            str(spec.get("package", name)),
+            tuple(src),
+        )
+    return out
+
+root, native = load(sys.argv[1]), load(sys.argv[2])
+allow = set(re.findall(r"^[ \t]*#[ \t]*dep-sync-allow:\s*(\S+)", open(sys.argv[2]).read(), re.M))
+bad = 0
+for msg in UNSUPPORTED:
+    bad += 1
+    print(f"sync   {msg}")
+for name in sorted(set(root) & set(native)):
+    if root[name] != native[name] and name not in allow:
+        bad += 1
+        print(f"sync   {name}: root {root[name]} native {native[name]}")
+for name in sorted(allow - (set(root) & set(native))):
+    print(f"note: dep-sync-allow {name} matches no shared dependency")
+print(f"workspace.dependencies compared: {len(set(root) & set(native))} shared, {bad} differ")
+if bad:
+    print("error: workspace.dependencies differ; align apps/native/Cargo.toml with the root, or add '# dep-sync-allow: <name> <reason>' there", file=sys.stderr)
+    sys.exit(1)
+PY
+}
+
+fail=0
+sync_check || fail=1
+echo
+if [ "${DEP_SKEW_SYNC_ONLY:-}" = 1 ]; then exit $fail; fi
+
 a=$(closure "$root")
 b=$(closure "$root/apps/native")
 
@@ -56,5 +143,6 @@ echo
 echo "wire-encoding skew: $wire, other skew: $other"
 if [ "$wire" -gt 0 ]; then
 	echo "error: wire-encoding crates must resolve to the same version in both workspaces" >&2
-	exit 1
+	fail=1
 fi
+exit $fail

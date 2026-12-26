@@ -30,7 +30,7 @@ dev-desktop-watch: build-apps
 build-apps:
     #!/usr/bin/env bash
     set -euo pipefail
-    command -v jq >/dev/null || { echo "error: build-apps needs jq (brew install jq)" >&2; exit 1; }
+    command -v jq >/dev/null || { echo "error: build-apps needs jq (brew install jq / apt install jq)" >&2; exit 1; }
     root_target=$(cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
     native_target=$(cd apps/native && cargo metadata --no-deps --format-version 1 | jq -r .target_directory)
     if ! (cd apps/native && cargo build --locked -p sd-native); then
