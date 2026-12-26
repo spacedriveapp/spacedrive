@@ -368,8 +368,12 @@ def start_daemon(args, root):
 
 
 def stats(xs):
-    return {"n": len(xs), "p50_ms": statistics.median(xs) * 1000,
-            "p95_ms": p95(xs) * 1000, "max_ms": max(xs) * 1000}
+    xs_sorted = sorted(xs)
+    return {"n": len(xs), "mean_ms": statistics.fmean(xs) * 1000,
+            "p50_ms": statistics.median(xs) * 1000, "p95_ms": p95(xs) * 1000,
+            "p99_ms": xs_sorted[min(len(xs) - 1, int(round(0.99 * (len(xs) - 1))))] * 1000,
+            "max_ms": max(xs) * 1000, "over_100ms": sum(1 for x in xs if x > 0.1),
+            "sum_s": sum(xs)}
 
 
 def rebuild(args):
@@ -465,21 +469,19 @@ def rebuild(args):
         shutil.rmtree(root, ignore_errors=True)
 
 
-def gen_tree(path, dirs, per_dir):
-    """A sibling tree of `dirs` folders holding `per_dir` files each."""
-    for d in range(dirs):
-        sub = os.path.join(path, f"d{d // 100:03d}", f"d{d:05d}")
-        os.makedirs(sub)
-        for i in range(per_dir):
-            open(os.path.join(sub, f"f_{i:05d}.bin"), "wb").close()
-
-
 def sibling(args):
+    return _sibling(args)
+
+
+def _sibling(args):
     """SD-80: cursor pages of a large folder while an indexing walk writes a
-    sibling tree on the same volume. Before per-directory invalidation every
-    write in the partition dropped the folder's cached order, so each page
-    rebuilt it; after, the pages stay page-sized. Also records the folder's
-    cold open, measured as `run` measures it."""
+    sibling folder into the same partition: the browse walk opening the
+    sibling makes. Before per-directory invalidation every write in the
+    partition dropped the folder's cached order, so a page rebuilt it; after,
+    the pages stay page-sized. Only full pages of the settled folder are
+    timed. Also records the folder's cold open, measured as `run` measures
+    it. (Tracking the sibling as a source is not used: it rebinds the browse
+    partition and the folder lists empty meanwhile, on main as well.)"""
     root = tempfile.mkdtemp(prefix="sd80-")
     report = {"sizes": {}}
     daemon = None
@@ -487,11 +489,10 @@ def sibling(args):
         sizes = [int(x) for x in args.sizes.split(",")]
         for n in sizes:
             gen_dir(os.path.join(root, f"dir{n}"), n)
-        tree = os.path.join(root, "tree")
         t = time.perf_counter()
-        gen_tree(tree, args.tree_dirs, args.tree_files)
-        print(f"generated sibling tree in {time.perf_counter()-t:.1f}s", file=sys.stderr)
-        tree_total = args.tree_dirs * args.tree_files
+        sib = os.path.join(root, "sibling")
+        gen_dir(sib, args.sibling_files)
+        print(f"generated sibling in {time.perf_counter()-t:.1f}s", file=sys.stderr)
         daemon, rpc, lib = start_daemon(args, root)
         for n in sizes:
             path = os.path.join(root, f"dir{n}")
@@ -510,30 +511,71 @@ def sibling(args):
                 quiet.append(wall)
                 after = listing_files(resp)["next"]
             res["quiet_cursor_pages"] = stats(quiet)
-            # Start the sibling walk, then page the folder by cursor while it runs.
-            tk = rpc.call({"Action": {"method": "action:sources.track.input", "library_id": lib,
-                                      "payload": {"path": tree, "name": "tree"}}})[0]
-            res["track"] = str(tk)[:200]
-            tree_root = tk["JsonOk"]["root"]
+            # Open the sibling once, which dispatches its browse walk, then
+            # page the folder by cursor while the walk writes the partition.
+            opened = listing_files(rpc.call(listing_req(lib, sib, 1))[0])
+            res["sibling_count_at_open"] = opened["total_count"] if opened else None
             during, walking, t0 = [], [], time.perf_counter()
             after = first["next"]
-            indexed = 0
+            short, done_at = 0, None
             while time.perf_counter() - t0 < args.window:
                 resp, _, wall, _, _ = rpc.call(listing_req(lib, path, args.page, after=after))
                 out = listing_files(resp)
                 if out is None:
                     raise RuntimeError(f"listing error: {str(resp)[:300]}")
+                # Only a full page of the settled folder counts as a page.
+                if out["total_count"] != first["total_count"] or len(out["files"]) != args.page:
+                    short += 1
+                    after = first["next"]
+                    if short > 1000:
+                        raise RuntimeError(f"pages came back short: {str(out)[:300]}")
+                    continue
                 during.append(wall)
                 after = out.get("next") or first["next"]
-                if len(during) % 10 == 0:
-                    # How far the walk has got: files under the tree's first folders.
-                    o = listing_files(rpc.call(listing_req(lib, os.path.join(tree_root, "d000"), 1))[0])
-                    indexed = o["total_count"] if o else 0
-                    walking.append((round(time.perf_counter() - t0, 2), indexed))
+                if len(during) % 50 == 0:
+                    # The walk is done once the sibling lists every file.
+                    o = listing_files(rpc.call(listing_req(lib, sib, 1))[0])
+                    seen = o["total_count"] if o else 0
+                    walking.append((round(time.perf_counter() - t0, 2), seen))
+                    if seen >= args.sibling_files:
+                        done_at = time.perf_counter() - t0
+                        break
             res["pages_during_sibling_walk"] = stats(during)
             res["pages_during_sibling_walk_samples_ms"] = [round(w * 1000, 1) for w in during[:400]]
-            res["sibling_walk_progress"] = walking[-20:]
-            res["sibling_tree_files"] = tree_total
+            res["short_pages_skipped"] = short
+            res["sibling_walk_done_s"] = done_at
+            res["sibling_walk_progress"] = walking[:: max(1, len(walking) // 20)]
+            res["sibling_files"] = args.sibling_files
+            # Watcher churn: files created and removed in the sibling folder,
+            # each one an arena write in the folder's partition.
+            stop, made = threading.Event(), []
+
+            def churn():
+                k = 0
+                while not stop.is_set():
+                    f = os.path.join(sib, f"zz_churn_{k}.txt")
+                    open(f, "wb").close(); made.append(f); k += 1
+                    if k % 3 == 0:
+                        os.remove(made.pop(0))
+                    time.sleep(args.churn_every)
+            th = threading.Thread(target=churn); th.start()
+            time.sleep(2)  # let the watcher start delivering
+            churned, after, t1 = [], first["next"], time.perf_counter()
+            try:
+                while time.perf_counter() - t1 < args.churn_window:
+                    resp, _, wall, _, _ = rpc.call(listing_req(lib, path, args.page, after=after))
+                    out = listing_files(resp)
+                    if out is None or out["total_count"] != first["total_count"] or len(out["files"]) != args.page:
+                        after = first["next"]
+                        continue
+                    churned.append(wall)
+                    after = out.get("next") or first["next"]
+            finally:
+                stop.set(); th.join()
+            res["pages_during_sibling_churn"] = stats(churned) if churned else None
+            res["churn_files_made"] = len(made)
+            o = listing_files(rpc.call(listing_req(lib, sib, 1))[0])
+            res["sibling_count_after_churn"] = o["total_count"] if o else None
             report["sizes"][n] = res
         print(json.dumps(report, indent=2))
     finally:
@@ -565,12 +607,13 @@ if __name__ == "__main__":
     sb = sub.add_parser("sibling", help="cursor pages while a sibling tree is indexed")
     sb.add_argument("--daemon", required=True)
     sb.add_argument("--sizes", default="1000000")
-    sb.add_argument("--tree-dirs", type=int, default=2000)
-    sb.add_argument("--tree-files", type=int, default=200)
+    sb.add_argument("--sibling-files", type=int, default=500000)
     sb.add_argument("--page", type=int, default=200)
     sb.add_argument("--pages", type=int, default=50)
-    sb.add_argument("--window", type=float, default=60, help="seconds of paging during the walk")
+    sb.add_argument("--window", type=float, default=180, help="most seconds of paging during the walk")
     sb.add_argument("--settle", type=float, default=10)
+    sb.add_argument("--churn-window", type=float, default=30, help="seconds of paging during watcher churn")
+    sb.add_argument("--churn-every", type=float, default=0.05, help="seconds between churn writes")
     a = ap.parse_args()
     preflight(a)
     {"rebuild": rebuild, "sibling": sibling, "run": run}[a.cmd](a)
