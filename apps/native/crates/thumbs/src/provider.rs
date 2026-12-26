@@ -1417,7 +1417,11 @@ mod tests {
 			source_width: 1600,
 			source_height: 1600,
 		};
-		for index in 0..4 {
+		// Baked in reverse, so the sampled slots hold other uuids than the old
+		// file's. Identical content would rely on the file's creation time to
+		// tell the files apart, and NTFS tunneling can carry that over a
+		// rename onto the same name.
+		for index in (0..4).rev() {
 			let pixels = pixel(index).repeat(16 * 16);
 			writer
 				.write(tile_uuid(index), 1, frame, &pixels)
