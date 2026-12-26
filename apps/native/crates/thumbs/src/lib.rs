@@ -10,14 +10,18 @@
 //! - [`batch`]: which rows to ask `thumbs.request` about, per frame, and
 //!   which to cancel when they scroll away.
 //! - [`tiles`]: copying tiles out of the daemon's pvcache hot tier.
+//! - [`cachefile`]: one pvcache file, read by position, never mapped.
+//! - [`pvformat`]: the pvcache on-disk format, decoded.
 //! - [`cache`]: the byte-bounded LRU of decoded tiles.
 //! - [`provider`]: the provider and its off-main-thread worker.
 
 pub mod actions;
 pub mod batch;
 pub mod cache;
+pub mod cachefile;
 pub mod icons;
 pub mod provider;
+pub mod pvformat;
 pub mod tiles;
 
 use std::sync::Arc;

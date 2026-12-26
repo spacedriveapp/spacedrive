@@ -1,73 +1,128 @@
 //! Reading tiles out of the daemon's hot tier. `thumbs.request` names each
 //! tile's source and the cache file it lives in; the file is a pvcache the
-//! daemon writes and this process maps read-only. Tiles are stored as BGRA8,
-//! the layout gpui's `RenderImage` holds, so a read is one copy and no decode.
+//! daemon writes and this process reads by position, never maps
+//! ([`crate::cachefile`]). Tiles are stored as BGRA8, the layout gpui's
+//! `RenderImage` holds, so a read is one copy and no decode.
+//!
+//! [`Tiles::refresh`] runs once per worker pass. It checks each open file
+//! still is the one at its path and still matches its index, reopens the ones
+//! that are not, and says whether any was, so the rows that found no tile in
+//! the old file can be asked about again.
 
-use std::collections::hash_map::Entry;
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use gpui::RenderImage;
 use image::{Frame, RgbaImage};
-use sd_pvcache::{PvcacheReader, TileState};
 use uuid::Uuid;
 
 use sd_native_services::wire::TileIdentity;
+
+use crate::cachefile::{CacheFile, Step, TileRead};
 
 /// What a read found.
 pub enum Read {
 	/// The tile at the version asked for, and its size in bytes.
 	Fresh(Arc<RenderImage>, usize),
-	/// Not baked yet, or baked at another version: ask again later.
+	/// Not baked yet, baked at another version, or not readable right now:
+	/// ask again later.
 	NotYet,
 	/// No cache file is known for the tile's source.
 	NoSource,
 }
 
+struct Source {
+	path: PathBuf,
+	file: Option<CacheFile>,
+	/// An open was tried this pass, so a missing file is not opened again
+	/// for every tile.
+	tried: bool,
+	/// An open was tried before, so the next one that succeeds is a reopen.
+	opened_before: bool,
+}
+
 #[derive(Default)]
 pub struct Tiles {
-	paths: HashMap<Uuid, PathBuf>,
-	readers: HashMap<Uuid, PvcacheReader>,
+	sources: HashMap<Uuid, Source>,
+	/// A file was let go or opened anew since the last [`Self::refresh`].
+	reopened: bool,
 }
 
 impl Tiles {
 	/// Where `source`'s tiles live, as `thumbs.request` answered.
 	pub fn add_source(&mut self, source: Uuid, cache_path: PathBuf) {
-		if self.paths.get(&source) != Some(&cache_path) {
-			self.readers.remove(&source);
-			self.paths.insert(source, cache_path);
+		if self.sources.get(&source).map(|known| &known.path) != Some(&cache_path) {
+			self.sources.insert(
+				source,
+				Source {
+					path: cache_path,
+					file: None,
+					tried: false,
+					opened_before: false,
+				},
+			);
 		}
+	}
+
+	/// Once per pass: let go of every file that was replaced, reinitialized
+	/// or cut short, and open its path again with a fresh index. True when a
+	/// file was reopened, or let go, since the last call.
+	pub fn refresh(&mut self) -> bool {
+		let mut reopened = std::mem::take(&mut self.reopened);
+		for source in self.sources.values_mut() {
+			source.tried = false;
+			let Some(file) = source.file.as_mut() else {
+				continue;
+			};
+			if file.current() {
+				continue;
+			}
+			tracing::debug!(path = %source.path.display(), "thumbnail cache changed; reopening");
+			source.file = CacheFile::open(&source.path);
+			source.tried = true;
+			reopened = true;
+		}
+		reopened
 	}
 
 	/// Copy `tile` out of its cache into a drawable image.
 	pub fn read(&mut self, tile: &TileIdentity) -> Read {
-		let Some(path) = self.paths.get(&tile.source_id) else {
+		self.read_with(tile, &mut |_| {})
+	}
+
+	/// [`Self::read`], calling `hook` at each step of the read, so a test
+	/// can act as the daemon between them.
+	pub fn read_with(&mut self, tile: &TileIdentity, hook: &mut dyn FnMut(Step)) -> Read {
+		let Some(source) = self.sources.get_mut(&tile.source_id) else {
 			return Read::NoSource;
 		};
-		let reader = match self.readers.entry(tile.source_id) {
-			Entry::Occupied(entry) => entry.into_mut(),
+		if source.file.is_none() && !source.tried {
 			// The file appears with the source's first bake.
-			Entry::Vacant(entry) => match PvcacheReader::open(path) {
-				Ok(reader) => entry.insert(reader),
-				Err(_) => return Read::NotYet,
-			},
+			source.tried = true;
+			source.file = CacheFile::open(&source.path);
+			if source.file.is_some() && source.opened_before {
+				self.reopened = true;
+			}
+			source.opened_before = true;
+		}
+		let Some(file) = source.file.as_mut() else {
+			return Read::NotYet;
 		};
-		let mut bgra = vec![0u8; reader.tile_len()];
-		let frame = match reader.get(tile.uuid, tile.version, &mut bgra) {
-			Ok(TileState::Fresh { frame }) if !frame.is_empty() => frame,
-			Ok(_) => return Read::NotYet,
-			Err(error) => {
-				tracing::debug!(%error, "thumbnail cache read");
-				self.readers.remove(&tile.source_id);
+		let (width, height, bgra) = match file.read(tile.uuid, tile.version, hook) {
+			TileRead::Fresh {
+				width,
+				height,
+				pixels,
+			} => (width, height, pixels),
+			TileRead::Miss(miss) => {
+				tracing::trace!(?miss, "thumbnail cache read missed");
 				return Read::NotYet;
 			}
+			TileRead::Stale | TileRead::Absent => return Read::NotYet,
 		};
-		bgra.truncate(frame.len());
-		bgra.shrink_to_fit();
 		let bytes = bgra.len();
-		let Some(buffer) = RgbaImage::from_raw(frame.content_width, frame.content_height, bgra)
-		else {
+		let Some(buffer) = RgbaImage::from_raw(width, height, bgra) else {
 			return Read::NotYet;
 		};
 		let image = RenderImage::new(vec![Frame::new(buffer)]);
@@ -82,6 +137,7 @@ pub(crate) mod tests {
 	use sd_pvcache::Pvcache;
 
 	use super::*;
+	use crate::cachefile::tests::{bake_all, pixels, reinit, writer, EDGE};
 
 	/// Bake one `w` by `h` tile of a flat BGRA color into a cache at `path`.
 	pub fn bake(path: &Path, uuid: Uuid, version: u64, w: u32, h: u32) {
@@ -95,6 +151,33 @@ pub(crate) mod tests {
 		let pixels: Vec<u8> = [10u8, 20, 30, 255].repeat((w * h) as usize);
 		cache.write(uuid, version, frame, &pixels).expect("write");
 		cache.flush().expect("flush");
+	}
+
+	fn uuid(index: u128) -> Uuid {
+		Uuid::from_u128(index + 1)
+	}
+
+	fn tile(source: Uuid, index: u128) -> TileIdentity {
+		TileIdentity {
+			source_id: source,
+			uuid: uuid(index),
+			version: 1,
+		}
+	}
+
+	/// The pixels a read served, or `None` for anything but a fresh tile.
+	fn served(read: Read) -> Option<Vec<u8>> {
+		match read {
+			Read::Fresh(image, _) => Some(image.as_bytes(0).expect("frame").to_vec()),
+			_ => None,
+		}
+	}
+
+	fn tiles_over(path: &Path) -> (Tiles, Uuid) {
+		let mut tiles = Tiles::default();
+		let source = Uuid::new_v4();
+		tiles.add_source(source, path.to_path_buf());
+		(tiles, source)
 	}
 
 	#[test]
@@ -136,5 +219,115 @@ pub(crate) mod tests {
 			version: 1,
 		};
 		assert!(matches!(tiles.read(&tile), Read::NotYet));
+	}
+
+	/// The file replaced by a rename, as a reinit through a temporary file
+	/// does: the new inode is noticed, the path reopened, and the tiles
+	/// written to the new file served.
+	#[test]
+	fn a_file_replaced_by_rename_is_reopened() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("thumbs.pvcache");
+		bake_all(&mut writer(&path, 4), &[(uuid(0), 1)]);
+		let (mut tiles, source) = tiles_over(&path);
+		assert!(served(tiles.read(&tile(source, 0))).is_some());
+		assert!(!tiles.refresh(), "nothing changed");
+
+		let next = dir.path().join("thumbs.pvcache.tmp");
+		bake_all(&mut writer(&next, 4), &[(uuid(0), 9), (uuid(1), 2)]);
+		std::fs::rename(&next, &path).unwrap();
+		// The old handle still reads the old file, which is whole.
+		assert_eq!(
+			served(tiles.read(&tile(source, 0))),
+			Some(pixels(1, EDGE, EDGE))
+		);
+		assert!(tiles.refresh(), "a new file at the path");
+		assert_eq!(
+			served(tiles.read(&tile(source, 0))),
+			Some(pixels(9, EDGE, EDGE))
+		);
+		assert_eq!(
+			served(tiles.read(&tile(source, 1))),
+			Some(pixels(2, EDGE, EDGE))
+		);
+	}
+
+	/// nit 6: a file reinitialized in place at the same generation, holding
+	/// other tiles in its low slots, is indexed again rather than kept on the
+	/// old index, whether it holds fewer slots, as many, or more.
+	#[test]
+	fn a_same_generation_reinit_in_place_is_indexed_again() {
+		for (old, new) in [(2u128, 1u128), (1, 1), (2, 3)] {
+			let dir = tempfile::tempdir().unwrap();
+			let path = dir.path().join("thumbs.pvcache");
+			let first: Vec<(Uuid, u8)> = (0..old).map(|i| (uuid(i), i as u8)).collect();
+			bake_all(&mut writer(&path, 4), &first);
+			let (mut tiles, source) = tiles_over(&path);
+			assert!(served(tiles.read(&tile(source, 0))).is_some());
+
+			let second: Vec<(Uuid, u8)> = (0..new).map(|i| (uuid(10 + i), 40 + i as u8)).collect();
+			bake_all(&mut reinit(&path, 4), &second);
+			assert!(tiles.refresh(), "{old} then {new} slots");
+			for index in 0..new {
+				assert_eq!(
+					served(tiles.read(&tile(source, 10 + index))),
+					Some(pixels(40 + index as u8, EDGE, EDGE)),
+					"{old} then {new} slots: tile {index}"
+				);
+			}
+			assert!(served(tiles.read(&tile(source, 0))).is_none());
+		}
+	}
+
+	/// A reinit, `set_len(0)` then `set_len` back, lands while a batch of
+	/// reads is in flight: the read it lands in and the ones after it miss,
+	/// and once the daemon bakes the new tiles the next pass reopens and
+	/// serves them.
+	#[test]
+	fn a_reinit_during_a_batch_misses_then_serves_the_new_tiles() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("thumbs.pvcache");
+		let old: Vec<(Uuid, u8)> = (0..4).map(|i| (uuid(i), i as u8)).collect();
+		bake_all(&mut writer(&path, 4), &old);
+		let (mut tiles, source) = tiles_over(&path);
+		assert!(!tiles.refresh());
+
+		let mut daemon: Option<Pvcache> = None;
+		let mut results = Vec::new();
+		for index in 0..4 {
+			let read = tiles.read_with(&tile(source, index), &mut |step| {
+				if index == 1 && step == Step::Record {
+					daemon = Some(reinit(&path, 4));
+				}
+			});
+			results.push(served(read));
+		}
+		assert_eq!(results[0], Some(pixels(0, EDGE, EDGE)));
+		assert!(results[1..].iter().all(Option::is_none), "misses, no crash");
+
+		let new: Vec<(Uuid, u8)> = (0..4).map(|i| (uuid(i), 60 + i as u8)).collect();
+		bake_all(daemon.as_mut().unwrap(), &new);
+		assert!(tiles.refresh(), "the pass after the batch reopens");
+		for index in 0..4 {
+			assert_eq!(
+				served(tiles.read(&tile(source, index))),
+				Some(pixels(60 + index as u8, EDGE, EDGE))
+			);
+		}
+	}
+
+	/// A file that was missing and then appears counts as a reopen once a
+	/// read had tried it, so rows given up on under no file are asked again.
+	#[test]
+	fn a_file_that_appears_after_a_failed_open_is_a_reopen() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("thumbs.pvcache");
+		let (mut tiles, source) = tiles_over(&path);
+		assert!(served(tiles.read(&tile(source, 0))).is_none());
+		assert!(!tiles.refresh());
+		bake_all(&mut writer(&path, 4), &[(uuid(0), 5)]);
+		assert!(served(tiles.read(&tile(source, 0))).is_some());
+		assert!(tiles.refresh());
+		assert!(!tiles.refresh());
 	}
 }

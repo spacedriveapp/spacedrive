@@ -462,6 +462,18 @@ pub async fn run(shared: Arc<Shared>, client: Arc<dyn ThumbsClient>, tx: Unbound
 			dropped: shared.lock().trim(),
 			redraw: false,
 		};
+		// Once a pass, not once a tile: follow cache files the daemon
+		// replaced or reinitialized. Rows that found no tile in the old file
+		// are asked about again, and the windows redraw so the ones on
+		// screen are.
+		if tiles.refresh() {
+			let mut state = shared.lock();
+			let retried = state.batch.retry_missing();
+			for key in &retried {
+				deadlines.remove(key);
+			}
+			landing.redraw |= retried.iter().any(|key| state.screen.is_drawn(key));
+		}
 		let waiting = shared.lock().batch.all_waiting();
 		for (key, tile) in waiting {
 			match tiles.read(&tile) {
@@ -534,6 +546,8 @@ mod tests {
 		requests: Mutex<Vec<usize>>,
 		/// How many times each `/photos/<n>` was asked for.
 		asked: Mutex<HashMap<u128, usize>>,
+		/// The `/photos/<n>` the daemon answers with no tile.
+		withheld: Mutex<Vec<u128>>,
 	}
 
 	fn tile_uuid(index: u128) -> Uuid {
@@ -559,11 +573,14 @@ mod tests {
 			let tiles = paths
 				.iter()
 				.map(|path| {
-					index_of(path).map(|index| TileIdentity {
-						source_id: self.source,
-						uuid: tile_uuid(index),
-						version: 1,
-					})
+					let withheld = self.withheld.lock().unwrap();
+					index_of(path)
+						.filter(|index| !withheld.contains(index))
+						.map(|index| TileIdentity {
+							source_id: self.source,
+							uuid: tile_uuid(index),
+							version: 1,
+						})
 				})
 				.collect();
 			Ok(ThumbRequestOutput {
@@ -614,6 +631,7 @@ mod tests {
 			cache,
 			requests: Mutex::new(Vec::new()),
 			asked: Mutex::new(HashMap::new()),
+			withheld: Mutex::new(Vec::new()),
 		})
 	}
 
@@ -1364,5 +1382,53 @@ mod tests {
 			0,
 			"the rows that came back are asked for again"
 		);
+	}
+
+	/// A row the daemon had no tile for stays `Missing` while the cache file
+	/// stays the same, and is asked about again once the file is replaced, as
+	/// a daemon restart does, and then served from the new file.
+	#[tokio::test]
+	async fn missing_rows_are_retried_after_a_reopen() {
+		let dir = tempfile::tempdir().unwrap();
+		let fake = daemon(4, dir.path());
+		fake.withheld.lock().unwrap().push(3);
+		let rig = Rig::new(BUDGET);
+		let (tx, mut rx) = unbounded_channel::<Landing>();
+		tokio::spawn(run(rig.shared.clone(), fake.clone(), tx));
+		tokio::spawn(async move { while rx.recv().await.is_some() {} });
+		let rows: Vec<Row> = (0..4).map(|i| row(i, ContentKind::Image)).collect();
+
+		draw_until_loaded(&rig, &rows[..3]).await;
+		for _ in 0..3 {
+			rig.draw(&rows);
+			pass(&rig.shared).await;
+		}
+		let phase = |row: &Row| rig.shared.lock().batch.phase(&row.id).cloned();
+		assert_eq!(phase(&rows[3]), Some(Phase::Missing));
+		assert_eq!(fake.asked.lock().unwrap().get(&3), Some(&1), "asked once");
+
+		// The daemon restarts on a new file, which has the tile.
+		fake.withheld.lock().unwrap().clear();
+		let next = dir.path().join("thumbs.pvcache.tmp");
+		let mut writer = sd_pvcache::Pvcache::open_or_create(&next, 16, 16).expect("cache");
+		let frame = sd_pvcache::Frame {
+			content_width: 16,
+			content_height: 16,
+			source_width: 1600,
+			source_height: 1600,
+		};
+		for index in 0..4 {
+			let pixels = pixel(index).repeat(16 * 16);
+			writer
+				.write(tile_uuid(index), 1, frame, &pixels)
+				.expect("write");
+		}
+		writer.flush().expect("flush");
+		std::fs::rename(&next, &fake.cache).unwrap();
+
+		draw_until_loaded(&rig, &rows).await;
+		assert_eq!(fake.asked.lock().unwrap().get(&3), Some(&2), "asked again");
+		let image = rig.shared.thumb(&rows[3], true).expect("served");
+		assert_eq!(shows(&image), 3);
 	}
 }

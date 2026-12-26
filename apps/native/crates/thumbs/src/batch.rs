@@ -185,6 +185,21 @@ where
 		}
 	}
 
+	/// A cache file was reopened, so a row that found no tile in the old one
+	/// may find one now: forget every [`Phase::Missing`] row, so the next
+	/// draw asks again. Returns the rows forgotten.
+	pub fn retry_missing(&mut self) -> Vec<K> {
+		let mut retried = Vec::new();
+		self.phases.retain(|key, phase| {
+			let missing = matches!(phase, Phase::Missing);
+			if missing {
+				retried.push(key.clone());
+			}
+			!missing
+		});
+		retried
+	}
+
 	/// The view's cache dropped `key`; the next draw asks again.
 	pub fn forget(&mut self, key: &K) {
 		self.phases.remove(key);
