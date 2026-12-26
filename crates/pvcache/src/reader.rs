@@ -15,7 +15,7 @@ use crate::{
 		SLOT_OFF_FLAGS, SLOT_OFF_UUID,
 	},
 	writer::resolve,
-	TileState,
+	FileIdentity, TileState,
 };
 
 /// A read-only mapping of a cache file owned by a writer elsewhere — typically
@@ -27,6 +27,7 @@ use crate::{
 /// older mapping remain valid.
 pub struct PvcacheReader {
 	file: File,
+	identity: FileIdentity,
 	map: Mmap,
 	geometry: Geometry,
 	generation: u64,
@@ -45,10 +46,12 @@ impl PvcacheReader {
 		if file.metadata()?.len() < HEADER_RESERVED {
 			return Err(Error::Incompatible);
 		}
+		let identity = FileIdentity::of_file(&file)?;
 		let map = unsafe { Mmap::map(&file)? };
 		let header = layout::parse_header(&map).ok_or(Error::Incompatible)?;
 		let mut reader = Self {
 			file,
+			identity,
 			map,
 			geometry: header.geometry,
 			generation: header.generation,
@@ -57,6 +60,22 @@ impl PvcacheReader {
 		};
 		reader.scan();
 		Ok(reader)
+	}
+
+	/// Identity of the file this handle mapped at open.
+	pub fn identity(&self) -> FileIdentity {
+		self.identity
+	}
+
+	/// Whether `path` now names a different file than the one this handle
+	/// mapped. A writer replaces a cache it cannot adopt (see the crate docs)
+	/// rather than rewriting it, so a `true` answer means this handle still
+	/// reads the old, no-longer-updated file: valid to read, but stale. Drop
+	/// the handle and call [`Self::open`] again.
+	///
+	/// A path that no longer exists surfaces as [`Error::Io`].
+	pub fn is_replaced(&self, path: &Path) -> Result<bool> {
+		Ok(FileIdentity::of_path(path)? != self.identity)
 	}
 
 	/// Copy the tile for `uuid` into `buf` (sized for the envelope, exactly
