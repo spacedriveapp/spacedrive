@@ -74,11 +74,11 @@ Where the dialogs open from: paste (keyboard, file menu, empty-space menu), a dr
 
 | Wire method | Input | UI reads | Call site |
 |---|---|---|---|
-| `validate:files.copy` | `FileCopyInput { sources: {paths}, destination, overwrite: (policy === Overwrite), verify_checksum: false, preserve_timestamps: true, move_files: (operation === move), copy_method: "Auto", on_conflict: Skip | AutoModifyName | Overwrite }` | `findings[]` (code, severity, message, path); `copy.folder_collision` finding's `path` drives Merge | `useLibraryValidate` at `packages/interface/src/components/modals/FileOperationModal.tsx:85@723724b` |
+| `validate:files.copy` | `FileCopyInput { sources: {paths}, destination, overwrite: (policy === Overwrite), verify_checksum: false, preserve_timestamps: true, move_files: (operation === move), copy_method: "Auto", on_conflict: Skip \| AutoModifyName \| Overwrite }` | `findings[]` (code, severity, message, path); `copy.folder_collision` finding's `path` drives Merge | `useLibraryValidate` at `packages/interface/src/components/modals/FileOperationModal.tsx:85@723724b` |
 | `preview:files.copy` | same | `FsPlan.summary` (`creates.files`, `replaces.files`, `moves.files`), plan for the panel and Browse | `useLibraryPreview` at `packages/interface/src/components/modals/FileOperationModal.tsx:86@723724b` |
 | `action:files.copy.input` | same | `JobReceipt` (not read) | `useLibraryMutation` at `packages/interface/src/components/modals/FileOperationModal.tsx:87,125@723724b` |
 | `query:files.by_path` | `FileByPathQuery { path: string }` for up to 3 sources and the destination | `File` for thumbnails and names | `packages/interface/src/components/modals/FileOperationModal.tsx:97-111@723724b` |
-| `validate:files.merge`, `preview:files.merge`, `action:files.merge.input` | `FileMergeInput { sources: {paths}, destination, on_conflict: skip | overwrite | keep_both | keep_newer, consume_sources, remove_extras? }` | findings, `summary.creates/replaces/deletes.files` | `packages/interface/src/components/modals/MergeFoldersModal.tsx:74-76@723724b` |
+| `validate:files.merge`, `preview:files.merge`, `action:files.merge.input` | `FileMergeInput { sources: {paths}, destination, on_conflict: skip \| overwrite \| keep_both \| keep_newer, consume_sources, remove_extras? }` | findings, `summary.creates/replaces/deletes.files` | `packages/interface/src/components/modals/MergeFoldersModal.tsx:74-76@723724b` |
 
 ### Replicate
 
@@ -324,7 +324,7 @@ Job list rows show a 16px undo button (`ArrowCounterClockwise` 10px) for jobs th
 | Wire method | Input | UI reads | Call site |
 |---|---|---|---|
 | `query:jobs.list` | `JobListInput { status: null }` | `jobs[]`: `id`, `name`, `status`, `completed_at`, `journal.reversible`, `action_context` (for the label) | `client.execute(WIRE_METHODS.libraryQueries["jobs.list"])` at `packages/interface/src/routes/explorer/hooks/useExplorerKeyboard.ts:219-222@723724b` |
-| `validate:files.undo`, `preview:files.undo`, `action:files.undo.input` | `FileUndoInput { job: string, effects?: number[] | null }` | findings; `FsPlan.changes[].change.type` (`move`, `delete`, `replace`, `set_attributes`) rendered as sentences | `packages/interface/src/components/modals/UndoModal.tsx:55-57@723724b` |
+| `validate:files.undo`, `preview:files.undo`, `action:files.undo.input` | `FileUndoInput { job: string, effects?: number[] \| null }` | findings; `FsPlan.changes[].change.type` (`move`, `delete`, `replace`, `set_attributes`) rendered as sentences | `packages/interface/src/components/modals/UndoModal.tsx:55-57@723724b` |
 
 ### Replicate
 

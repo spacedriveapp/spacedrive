@@ -539,7 +539,7 @@ Types: packages/ts-client/src/generated/types.ts:1877@723724b (`Device`), 2016 (
 ### Known gaps
 
 - **G-ICON-12** Two live device rules disagree (a Linux desktop with `form_factor: Desktop` named "server" draws Server in one and PC in the other; iOS without a model draws Tablet in one). Known gap; replicate per surface.
-- **G-ICON-13** `PC.webp`, `Mobile-Android.webp`, `MiniSilverBox.webp` are 192x192, half the resolution of the rest; at 32 to 40 px on a 2x screen they are sharp enough, but they are the only device art with no `_Light` variant.
+- **G-ICON-13** `PC.webp`, `Mobile-Android.webp`, `MiniSilverBox.webp` are 192x192, half the resolution of the rest; at 32 to 40 px on a 2x screen they are sharp enough, but they have no `_Light` variant, and neither does the 384x384 `SilverBox.webp`, which `getDeviceIcon` uses for Mac Studio and Mac Pro (`packages/ts-client/src/deviceIcons.ts:7,30@d8b5e477`).
 - **G-ICON-14** "Connected Devices" stat always shows a phone. Cosmetic; replicate.
 - **G-ICON-15** Dead `getDeviceIcon` in `packages/interface/src/routes/explorer/utils.ts@723724b`. Do not port.
 

@@ -226,7 +226,7 @@ CreateLayoutModal (packages/interface/src/components/Sidebar/CreateLayoutModal.t
 | Op | Wire string | Input | Reads | Call site |
 |---|---|---|---|---|
 | List | query:spaces.list | `{source_id: null}` | spaces[].id, name, path, kind, used_by, content_indexing, versioning, retention_days, root | packages/interface/src/components/Spaces/useSpaces.ts:5-7@723724b |
-| Create | action:spaces.create.input | `{kind, name|null, path|null, content_indexing, protected: null}` | space | packages/interface/src/components/Spaces/SpaceDialogs.tsx:78-92@723724b |
+| Create | action:spaces.create.input | `{kind, name\|null, path\|null, content_indexing, protected: null}` | space | packages/interface/src/components/Spaces/SpaceDialogs.tsx:78-92@723724b |
 | Update | action:spaces.update.input | `{id, name, content_indexing, versioning, protected: null, retention_days}` (unchanged fields null) | | packages/interface/src/components/Spaces/SpaceDialogs.tsx:168-196@723724b |
 | Delete | action:spaces.delete.input | `{id}` | | packages/interface/src/components/Spaces/SpaceDialogs.tsx:171-206@723724b |
 | History presence | query:spaces.history | `{id, path: null, limit: 1}` | versions.length | packages/interface/src/components/Spaces/SpaceVersioning.tsx:32-35@723724b |
@@ -311,7 +311,7 @@ As cited above.
 |---|---|---|---|
 | List | query:tags.search | `{query: "", limit: null}` | useNormalizedQuery, packages/interface/src/components/Tags/TagSelector.tsx:49-56@723724b |
 | Create | action:tags.create.input | `{path, color, icon: null}` | packages/interface/src/components/Tags/TagSelector.tsx:42-44, 115-119@723724b |
-| Apply | action:tags.apply.input | `{targets: {type: "Content"|"File", ids}, tag_ids}` | packages/interface/src/components/Tags/TagSelector.tsx:45-47, 129-132@723724b |
+| Apply | action:tags.apply.input | `{targets: {type: "Content"\|"File", ids}, tag_ids}` | packages/interface/src/components/Tags/TagSelector.tsx:45-47, 129-132@723724b |
 
 ### Replicate
 
