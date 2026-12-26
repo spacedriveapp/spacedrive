@@ -40,7 +40,8 @@ closure() {
 # version requirement, features, default-features and source identity (package,
 # git, rev, branch, tag, registry, and the resolved target of path), unless
 # apps/native/Cargo.toml carries a line `# dep-sync-allow: <name> <reason>`.
-# Anything it cannot interpret is reported as a difference (fail closed).
+# Anything it cannot interpret, including any dependency key outside
+# KNOWN_KEYS, is reported as a difference (fail closed).
 # DEP_SKEW_ROOT_MANIFEST, DEP_SKEW_NATIVE_MANIFEST and DEP_SKEW_SYNC_ONLY=1 let
 # dep-skew-test.sh run this check against scratch manifests.
 sync_check() {
@@ -48,11 +49,21 @@ python3 -I - "${DEP_SKEW_ROOT_MANIFEST:-$root/Cargo.toml}" "${DEP_SKEW_NATIVE_MA
 import os, re, sys, tomllib
 
 SOURCE_KEYS = ("git", "rev", "branch", "tag", "registry")
+# Every dependency key this check understands. Any other key (registry-index,
+# base, artifact, a typo) is reported instead of silently ignored.
+KNOWN_KEYS = {
+    "version", "features", "default-features", "default_features", "optional",
+    "package", "path", "git", "rev", "branch", "tag", "registry", "workspace",
+}
 UNSUPPORTED = []
 
 def load(path):
     with open(path, "rb") as f:
-        deps = tomllib.load(f).get("workspace", {}).get("dependencies", {})
+        ws = tomllib.load(f).get("workspace", {})
+    if not isinstance(ws, dict) or not isinstance(ws.get("dependencies", {}), dict):
+        UNSUPPORTED.append(f"workspace: unsupported [workspace] or dependencies form in {path}")
+        return {}
+    deps = ws.get("dependencies", {})
     base = os.path.dirname(os.path.abspath(path))
     out = {}
     for name, spec in deps.items():
@@ -61,6 +72,10 @@ def load(path):
         if not isinstance(spec, dict):
             UNSUPPORTED.append(f"{name}: unsupported dependency form in {path}")
             continue
+        for key in sorted(set(spec) - KNOWN_KEYS):
+            UNSUPPORTED.append(f"{name}: unsupported dependency key '{key}' in {path}")
+        if not isinstance(spec.get("package", ""), str):
+            UNSUPPORTED.append(f"{name}: non-string package in {path}")
         src = []
         for key in SOURCE_KEYS:
             if key in spec:

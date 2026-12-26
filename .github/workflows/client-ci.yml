@@ -112,6 +112,7 @@ jobs:
               - 'crates/sd-client/**'
               - 'crates/sd-core-types/**'
               - 'apps/native/scripts/dep-skew.sh'
+              - 'apps/native/scripts/dep-skew-test.sh'
               - '.github/workflows/client-ci.yml'
 
   fmt:

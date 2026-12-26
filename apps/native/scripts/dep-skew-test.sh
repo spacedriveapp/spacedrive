@@ -52,6 +52,19 @@ run 'uuid = "1.10"' 'uuid = "1.11"' '  # dep-sync-allow: uuid indented'; expect 
 run 'uuid = "1.10"' 'uuid = "1.11"' '#   # dep-sync-allow: uuid doc example'; expect "doc example is not an allow" 1
 run 'x = { path = 5 }' 'x = { path = 5 }'; expect "unsupported path form fails closed" 1
 run 'x = { git = 7 }' 'x = { git = 7 }'; expect "non-string git fails closed" 1
+run 'x = { version = "1", registry-index = "https://a.example/index" }' 'x = { version = "1", registry-index = "https://b.example/index" }'; expect "registry-index mismatch" 1
+run 'x = { version = "1", registry-index = "https://a.example/index" }' 'x = { version = "1", registry-index = "https://a.example/index" }'; expect "registry-index match is unsupported" 1
+run 'x = { path = "crates/shim", base = "a" }' 'x = { path = "crates/shim", base = "b" }'; expect "base mismatch" 1
+run 'x = { path = "crates/shim", base = "a" }' 'x = { path = "crates/shim", base = "a" }'; expect "base match is unsupported" 1
+run 'x = { version = "1", frobnicate = 1 }' 'x = { version = "1", frobnicate = 2 }'; expect "unknown key mismatch" 1
+run 'x = { version = "1", frobnicate = 1 }' 'x = { version = "1", frobnicate = 1 }'; expect "unknown key match is unsupported" 1
+run 'x = { version = "1" }' 'x = { version = "1", frobnicate = 1 }'; expect "unknown key on one side only" 1
+run 'x = { version = "1", package = 5 }' 'x = { version = "1", package = 5 }'; expect "non-string package fails closed" 1
+run 'x = { version = "1", optional = true, default_features = false }' 'x = { version = "1", optional = true, default_features = false }'; expect "recognized optional and default_features" 0
+printf '[workspace]\ndependencies = 5\n' > "$tmp/Cargo.toml"; printf '[workspace.dependencies]\nx = "1"\n' > "$tmp/apps/native/Cargo.toml"
+out=$(DEP_SKEW_SYNC_ONLY=1 DEP_SKEW_ROOT_MANIFEST="$tmp/Cargo.toml" DEP_SKEW_NATIVE_MANIFEST="$tmp/apps/native/Cargo.toml" bash "$script" 2>&1); code=$?
+expect "non-table dependencies fails closed" 1
+if printf '%s\n' "$out" | grep -q Traceback; then failed=$((failed + 1)); echo "FAIL traceback in output"; else pass=$((pass + 1)); echo "ok   no traceback"; fi
 
 # Missing interpreter / tomllib: fail closed.
 mkdir -p "$tmp/nopy"
