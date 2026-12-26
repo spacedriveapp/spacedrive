@@ -35,15 +35,20 @@
 //!   whole file, so every word starts again from 0. A read can take its pixels
 //!   from the zeroed file and its two records from either side of the
 //!   reinitialization and find them equal: same uuid, version, extent and
-//!   word. The size-and-times check is what catches this, since `set_len`
-//!   changes the size and so the change time. That rests on the filesystem's
-//!   timestamps, not on the format: a filesystem whose clock tick is coarser
-//!   than the gap between the file's last change and the reinitialization
-//!   shows no change. The format has no field that a reinitialization changes
-//!   and that survives it, so this is a limitation of the format. The fix
-//!   belongs to `crates/pvcache`: a random per-initialization nonce in the
-//!   header, or reinitializing through a new file renamed into place, so a
-//!   file that a reader holds open is never truncated.
+//!   word. The size-and-times check is a best-effort catch for this. `set_len(0)`
+//!   then `set_len(n)` usually ends at the same length, so the size does not
+//!   move; only the change time does, and only if it moves at the
+//!   filesystem's timestamp granularity. A filesystem whose clock tick is
+//!   coarser than the gap between the file's last change and the
+//!   reinitialization shows no change. Timestamps, ctime and creation time
+//!   are best-effort signals here. They do not eliminate this ABA, and
+//!   reinit ABA remains possible until SD-174 fixes the format. The format
+//!   has no field that a reinitialization changes and that survives it. The
+//!   fix belongs to `crates/pvcache`: a random per-initialization nonce in
+//!   the header, or reinitializing through a new file renamed into place, so
+//!   a file that a reader holds open is never truncated. The worst case of a
+//!   false accept is one wrong or torn thumbnail held in memory: no panic, no
+//!   out-of-bounds read or allocation, nothing persisted, no file mutated.
 //!
 //! # Following the file
 //!
@@ -53,8 +58,8 @@
 //!
 //! - The path now names another file. On Unix that is device and inode. On
 //!   Windows it is the creation time, since the file index is not stable in
-//!   std; that is weak, because Windows may carry a creation time over to a
-//!   file created under the same name.
+//!   std; that is best-effort and weak, because NTFS creation-time tunneling
+//!   may carry a creation time over to a file created under the same name.
 //! - The header no longer decodes, or its geometry, generation or capacity
 //!   changed, or its slot count went down. Over a file's life only the slot
 //!   count changes without a generation bump (writer.rs:166-168, 250-265).
@@ -64,8 +69,10 @@
 //!   moving round the index. This catches a reinitialization at the same
 //!   generation whose header matches the old one.
 //! - A freshly opened handle on the path reads other bytes than this handle
-//!   for the header and the sampled records. This is the identity check that
-//!   holds on every platform.
+//!   for the header and the sampled records. This compares content, not
+//!   identity, and is best-effort: two distinct files with a matching header
+//!   and matching sampled records pass it, and tunneling can defeat the
+//!   Windows creation-time key above.
 //! - A tile read found the index wrong: a moved uuid, a short file or a
 //!   malformed record.
 //!
@@ -874,5 +881,100 @@ pub(crate) mod tests {
 				let _ = file.current();
 			}
 		}
+	}
+
+	// Windows tests. They assert only what the platform guarantees. Windows
+	// timestamps are coarse and may be tunneled, so no test here uses a
+	// timestamp, or the creation time key, to prove an outcome; each reaches
+	// its result through the record, index or length checks, and none claims
+	// that reinit ABA or tunneling is closed. Step hooks only, no sleeps.
+
+	/// The key and stamp of one file agree between a handle and its path, and
+	/// the stamp moves with the length, which is the part of it Windows
+	/// guarantees.
+	#[cfg(windows)]
+	#[test]
+	fn windows_key_agrees_for_handle_and_path_and_stamp_follows_length() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("thumbs.pvcache");
+		bake_all(&mut writer(&path, 4), &[(uuid(0), 1)]);
+		let file = File::open(&path).unwrap();
+		let held = FileKey::of(&file.metadata().unwrap());
+		let named = FileKey::of(&std::fs::metadata(&path).unwrap());
+		assert_eq!(held, named);
+
+		let before = stamp(&file).unwrap();
+		let len = file.metadata().unwrap().len();
+		truncate(&path, len + 4096);
+		let after = stamp(&file).unwrap();
+		assert_ne!(before, after);
+		assert_eq!(after.len, len + 4096);
+	}
+
+	/// A file replaced by rename is caught and reopened. The new file holds
+	/// other uuids, so the sampled-record check fires whatever the creation
+	/// times say.
+	#[cfg(windows)]
+	#[test]
+	fn windows_a_file_replaced_by_rename_is_reopened() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("thumbs.pvcache");
+		bake_all(&mut writer(&path, 4), &[(uuid(0), 1), (uuid(1), 2)]);
+		let mut file = CacheFile::open(&path).unwrap();
+		assert!(file.current());
+
+		let next = dir.path().join("next.pvcache");
+		bake_all(&mut writer(&next, 4), &[(uuid(10), 3), (uuid(11), 4)]);
+		std::fs::rename(&next, &path).unwrap();
+
+		assert!(!file.current());
+		let mut file = CacheFile::open(&path).unwrap();
+		assert!(matches!(file.read(uuid(0), 1, &mut none), TileRead::Absent));
+		assert_eq!(
+			fresh(file.read(uuid(11), 1, &mut none)).2,
+			pixels(4, EDGE, EDGE)
+		);
+	}
+
+	/// A same-generation reinit in place is caught by the record check, and
+	/// the reopened index serves the new tiles.
+	#[cfg(windows)]
+	#[test]
+	fn windows_a_same_generation_reinit_in_place_is_reindexed() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("thumbs.pvcache");
+		bake_all(&mut writer(&path, 4), &[(uuid(0), 1), (uuid(1), 2)]);
+		let mut file = CacheFile::open(&path).unwrap();
+		assert!(file.current());
+
+		bake_all(&mut reinit(&path, 4), &[(uuid(20), 5), (uuid(21), 6)]);
+
+		assert!(!file.current());
+		let mut file = CacheFile::open(&path).unwrap();
+		assert_eq!(
+			fresh(file.read(uuid(20), 1, &mut none)).2,
+			pixels(5, EDGE, EDGE)
+		);
+		assert!(matches!(file.read(uuid(1), 1, &mut none), TileRead::Absent));
+	}
+
+	/// A read that sees a changed stamp is a miss. The length grows after the
+	/// pixels are read, with every record unchanged, so only the stamp shows
+	/// it.
+	#[cfg(windows)]
+	#[test]
+	fn windows_a_read_that_sees_a_changed_stamp_is_a_miss() {
+		let dir = tempfile::tempdir().unwrap();
+		let path = dir.path().join("thumbs.pvcache");
+		bake_all(&mut writer(&path, 4), &[(uuid(0), 1)]);
+		let mut file = CacheFile::open(&path).unwrap();
+		let len = std::fs::metadata(&path).unwrap().len();
+
+		let read = file.read(uuid(0), 1, &mut |step| {
+			if step == Step::Bytes {
+				truncate(&path, len + 4096);
+			}
+		});
+		assert_eq!(miss(read), Miss::FileChanged);
 	}
 }
