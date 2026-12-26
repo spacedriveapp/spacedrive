@@ -1207,10 +1207,11 @@ fn key_of_entry(
 /// for one before 1970, which it cannot hold), and the arena reads both as
 /// no time, so both are `None` here.
 fn store_modified_secs(mtime_ms: Option<i64>) -> Option<i64> {
-	let time = mtime_ms
-		.and_then(|ms| u64::try_from(ms).ok())
-		.map(|ms| std::time::UNIX_EPOCH + Duration::from_millis(ms));
-	match crate::ops::indexing::types::pack_secs(time) {
+	// What `pack_secs` gives the time, worked on the integer: a
+	// `SystemTime` cannot hold every stored value on every platform
+	// (Windows' ends in 30828), and a listing must not panic on one row.
+	let ms = u64::try_from(mtime_ms?).ok()?;
+	match u32::try_from(ms / 1_000).unwrap_or(u32::MAX) {
 		0 => None,
 		secs => Some(i64::from(secs)),
 	}
@@ -3034,7 +3035,24 @@ mod tests {
 		)
 		.await
 		.expect("by size");
-		let gone = path_of(&sizes.files[0]);
+		// A file from the last piece the order reads, so removing it after
+		// the first piece leaves it out of the read altogether. One the
+		// read already took would be dropped by the page instead, and the
+		// listing would recount on a settled order and cache that. Which
+		// file that is follows the walk's order, which is the platform's.
+		let gone = {
+			let index = arena_of(&fixture, &dir);
+			let index = index.read().await;
+			let (_, children) = index.child_ids(&dir).expect("held");
+			assert!(children.len() > READ_CHUNK * 2, "several pieces");
+			children
+				.iter()
+				.rev()
+				.filter_map(|id| index.entry_at(*id))
+				.find(|entry| entry.metadata.kind == ArenaKind::File)
+				.expect("a file in the last piece")
+				.path
+		};
 		// The walk above polls by name, so another sort starts uncached.
 		let sort = DirectorySortBy::Modified;
 		let cached = || {
@@ -3057,6 +3075,7 @@ mod tests {
 			"the read took several pieces, so the removal landed mid-read"
 		);
 		assert_eq!(after.unsettled_orders - before.unsettled_orders, 1);
+		assert_eq!(after.recounts, before.recounts, "the page lost nothing");
 		assert!(!cached(), "an order read across a change was cached");
 		assert!(first.files.iter().all(|file| path_of(file) != gone));
 		assert_eq!(first.files.len(), sizes.files.len() - 1);

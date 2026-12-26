@@ -773,10 +773,10 @@ mod tests {
 		assert_eq!(none.modified_secs(), None);
 		assert!(none.mtime_as_system_time().is_none());
 
-		assert_eq!(
-			pack_secs(Some(UNIX_EPOCH + Duration::from_secs(u64::MAX / 2))),
-			u32::MAX
-		);
+		// Past 2106, which every platform's `SystemTime` holds; Windows'
+		// ends in 30828, so a larger probe overflows building it.
+		let past = UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX) + 1);
+		assert_eq!(pack_secs(Some(past)), u32::MAX);
 	}
 
 	#[test]
