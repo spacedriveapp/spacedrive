@@ -425,6 +425,11 @@ jobs:
       - name: Run sd-core unit tests
         run: cargo test --locked -p sd-core --lib
 
+      # Reinit renames a new cache file over one a reader holds open and
+      # mapped; whether Windows allows that is what these tests establish.
+      - name: Run the sd-pvcache tests
+        run: cargo test --locked -p sd-pvcache
+
       - name: Run sd-cli tests
         run: cargo test --locked -p sd-cli
 

@@ -1,6 +1,7 @@
 use std::{
 	collections::HashMap,
 	fs::{File, OpenOptions},
+	io::ErrorKind,
 	path::Path,
 	sync::atomic::Ordering,
 };
@@ -14,6 +15,7 @@ use crate::{
 		self, Geometry, SlotRead, FLAG_OCCUPIED, OFF_CAPACITY, OFF_GENERATION, OFF_SLOT_COUNT,
 		SLOT_OFF_FLAGS, SLOT_OFF_SEQ, SLOT_OFF_UUID,
 	},
+	reinit::{self, WriterLock},
 	Frame, TileState,
 };
 
@@ -25,7 +27,10 @@ pub const DEFAULT_INITIAL_CAPACITY: u64 = 1024;
 /// One process holds one `Pvcache` per cache file and performs every write;
 /// any number of [`crate::PvcacheReader`] handles in other processes map the
 /// same file concurrently. Exclusivity among writers is the caller's contract
-/// (the daemon owns the file) — it is not enforced with a lock.
+/// (the daemon owns the file). The handle also takes a non-blocking exclusive
+/// lock on `<path>.lock` and holds it until it drops; only a handle holding
+/// that lock may remove abandoned `<path>.reinit-*` files, and a handle that
+/// finds the lock held by another refuses to reinitialize the file.
 pub struct Pvcache {
 	file: File,
 	map: MmapMut,
@@ -33,6 +38,7 @@ pub struct Pvcache {
 	capacity: u64,
 	slot_count: u64,
 	slots: HashMap<Uuid, u64>,
+	_lock: WriterLock,
 }
 
 impl Pvcache {
@@ -41,12 +47,15 @@ impl Pvcache {
 	/// An existing file is adopted only when its header validates and
 	/// describes the same envelope geometry; anything else — empty, truncated,
 	/// foreign contents, an older format version, or different envelope
-	/// dimensions — is reinitialized empty. The cache holds nothing that
-	/// cannot be rebaked, so recovery is never attempted.
+	/// dimensions, or no file at all — is replaced by a fresh empty file. The
+	/// cache holds nothing that cannot be rebaked, so recovery is never
+	/// attempted.
 	///
-	/// Reinitialization happens only at open, on the assumption that readers
-	/// attach after the writer is up; a reader still mapping a file from a
-	/// previous run must reopen it.
+	/// Replacement renames a new file over the path, so a reader still
+	/// holding the old file keeps reading it, consistently, until it reopens
+	/// the path. It fails with [`Error::Replace`] (old file untouched),
+	/// [`Error::ReplacedNotDurable`] (new file in service, rename not yet
+	/// durable), or [`Error::NotExclusive`] (another writer holds the lock).
 	pub fn open_or_create(path: &Path, tile_width: u32, tile_height: u32) -> Result<Self> {
 		Self::open_or_create_with_capacity(path, tile_width, tile_height, DEFAULT_INITIAL_CAPACITY)
 	}
@@ -65,23 +74,26 @@ impl Pvcache {
 		if let Some(parent) = path.parent() {
 			std::fs::create_dir_all(parent)?;
 		}
-		let file = OpenOptions::new()
-			.read(true)
-			.write(true)
-			.create(true)
-			.truncate(false)
-			.open(path)?;
+		let lock = WriterLock::acquire(path);
+		lock.remove_abandoned_temps(path);
 
-		let len = file.metadata()?.len();
-		let adopted = if len >= geometry.file_len(1) {
-			let probe = unsafe { Mmap::map(&file)? };
-			layout::parse_header(&probe).filter(|header| header.geometry == geometry)
-		} else {
-			None
+		let adopted = match OpenOptions::new().read(true).write(true).open(path) {
+			Ok(file) => {
+				let len = file.metadata()?.len();
+				let header = if len >= geometry.file_len(1) {
+					let probe = unsafe { Mmap::map(&file)? };
+					layout::parse_header(&probe).filter(|header| header.geometry == geometry)
+				} else {
+					None
+				};
+				header.map(|header| (file, header))
+			}
+			Err(error) if error.kind() == ErrorKind::NotFound => None,
+			Err(error) => return Err(error.into()),
 		};
 
 		match adopted {
-			Some(header) => {
+			Some((file, header)) => {
 				let map = unsafe { MmapMut::map_mut(&file)? };
 				let mut cache = Self {
 					file,
@@ -90,15 +102,20 @@ impl Pvcache {
 					capacity: header.capacity,
 					slot_count: header.slot_count,
 					slots: HashMap::new(),
+					_lock: lock,
 				};
 				cache.rebuild_index();
 				Ok(cache)
 			}
 			None => {
-				file.set_len(0)?;
-				file.set_len(geometry.file_len(initial_capacity))?;
-				let mut map = unsafe { MmapMut::map_mut(&file)? };
-				layout::write_header(&mut map, &geometry, initial_capacity);
+				// A lock that could not be taken at all (a filesystem without
+				// locking) leaves exclusion to the caller's contract, as before;
+				// a lock held by another handle means a live writer.
+				if matches!(lock, WriterLock::Contended) {
+					return Err(Error::NotExclusive);
+				}
+				let file = reinit::replace(path, &geometry, initial_capacity)?;
+				let map = unsafe { MmapMut::map_mut(&file)? };
 				Ok(Self {
 					file,
 					map,
@@ -106,6 +123,7 @@ impl Pvcache {
 					capacity: initial_capacity,
 					slot_count: 0,
 					slots: HashMap::new(),
+					_lock: lock,
 				})
 			}
 		}
