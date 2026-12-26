@@ -55,7 +55,14 @@ The format is unchanged. Old readers (the main mmap reader, and the #3533 positi
 
 ### Following the new file
 
-A reader still on the old file does not move to the new one by itself. That costs liveness (stale or missing tiles until it reopens), not correctness. The in-crate mmap reader following the path is SD-175. The native reader's size, change-time and creation-time checks become hints for following the path only; they no longer have to close the ABA.
+A reader still on the old file reads it consistently, but stale or missing tiles cost liveness until it moves to the new one. The native reader's size, change-time and creation-time checks become hints for following the path only; they no longer have to close the ABA.
+
+**The in-crate mmap reader follows the path (SD-175).** The design is in the module docs of `crates/pvcache/src/reader.rs`. In short:
+
+- **Bounded periodic check.** At most once per `FOLLOW_INTERVAL` (1 s of the reader's clock, which tests inject), the first `get` or `lookup` after the interval compares the identity of the file at the path with the identity of the mapped file. It runs on hits and misses alike, so a reader whose lookups keep hitting at an unchanged generation still follows. A miss triggers no earlier check. Between checks a lookup reads the clock (`Instant::now`) and makes no file system call.
+- **Identity.** On Unix, `dev` + `ino`. On Windows, the volume serial number and 128-bit file id from `GetFileInformationByHandleEx(FileIdInfo)`, falling back to `GetFileInformationByHandle`'s 64-bit index on file systems without `FileIdInfo`. The path is opened with `FILE_READ_ATTRIBUTES` and std's full sharing, so it never blocks the writer's rename. std's `MetadataExt::file_index` / `volume_serial_number` are unstable on the pinned 1.97.1, so these are Win32 calls through `windows-sys` 0.52, which both lockfiles already carried for sd-core. That adds a dependency edge but no new crate or version. No timestamp is used.
+- **Validate, then swap.** A changed identity opens the path, maps the file, validates its header and length, and indexes every published slot, all off to the side. Only then is the new mapping and index assigned in one move under `&mut self`. Every read copies into a caller-owned buffer, and lookups take `&mut self`, so no reference into the old mapping survives the swap.
+- **Bad replacement.** If the path is missing, the file is unreadable (open, stat or map fails), or it is malformed (bad magic, stride/geometry mismatch, shorter than its header or capacity, empty or half written), the reader keeps serving the old mapping, stale but consistent, never swaps, never panics, and retries only at the next interval.
 
 ### Cost
 

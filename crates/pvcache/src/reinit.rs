@@ -222,7 +222,9 @@ mod tests {
 	};
 
 	use super::*;
-	use crate::{layout::SLOT_HEADER_LEN, Frame, Pvcache, PvcacheReader, TileState};
+	use crate::{
+		layout::SLOT_HEADER_LEN, reader::TestClock, Frame, Pvcache, PvcacheReader, TileState,
+	};
 
 	/// Envelope of the file being replaced, and of its replacement. They
 	/// differ so a reader can tell which initialization it has open.
@@ -396,7 +398,8 @@ mod tests {
 	fn a_read_spanning_a_reinit_stays_on_the_old_init() {
 		let (_dir, path) = setup(OldFile::OtherEnvelope);
 		let positional = File::open(&path).expect("open positional");
-		let mut mapped = PvcacheReader::open(&path).expect("open mapped");
+		let mut mapped =
+			PvcacheReader::open_with_clock(&path, &TestClock::default()).expect("open mapped");
 
 		let before = record(&positional);
 
@@ -437,7 +440,8 @@ mod tests {
 	#[test]
 	fn reinit_replaces_a_file_held_open_and_mapped() {
 		let (_dir, path) = setup(OldFile::OtherEnvelope);
-		let mut mapped = PvcacheReader::open(&path).expect("open mapped");
+		let mut mapped =
+			PvcacheReader::open_with_clock(&path, &TestClock::default()).expect("open mapped");
 		let positional = File::open(&path).expect("open positional");
 		let before = record(&positional);
 
@@ -470,8 +474,9 @@ mod tests {
 		for old in [OldFile::OtherEnvelope, OldFile::Corrupt] {
 			for crash_at in steps {
 				let (_dir, path) = setup(old);
-				let mut held = (old == OldFile::OtherEnvelope)
-					.then(|| PvcacheReader::open(&path).expect("open held"));
+				let mut held = (old == OldFile::OtherEnvelope).then(|| {
+					PvcacheReader::open_with_clock(&path, &TestClock::default()).expect("open held")
+				});
 
 				let observed = Rc::new(RefCell::new(Vec::new()));
 				let hook = {
@@ -544,7 +549,8 @@ mod tests {
 	#[test]
 	fn a_failed_rename_leaves_the_old_file() {
 		let (_dir, path) = setup(OldFile::OtherEnvelope);
-		let mut held = PvcacheReader::open(&path).expect("open held");
+		let mut held =
+			PvcacheReader::open_with_clock(&path, &TestClock::default()).expect("open held");
 
 		let result = with_hook(
 			|step| match step {
@@ -575,7 +581,8 @@ mod tests {
 	#[test]
 	fn a_failed_directory_sync_keeps_the_new_file() {
 		let (_dir, path) = setup(OldFile::OtherEnvelope);
-		let mut held = PvcacheReader::open(&path).expect("open held");
+		let mut held =
+			PvcacheReader::open_with_clock(&path, &TestClock::default()).expect("open held");
 
 		let result = with_hook(
 			|step| match step {
