@@ -71,6 +71,16 @@ pub struct Partition {
 	/// When this drive's snapshot was last written or found on disk, and its
 	/// size then, which paces the watcher's flush.
 	last_save: Mutex<Option<(Instant, u64)>>,
+	/// Per source, whether the merges still owed to this map were tried
+	/// once this session. A filled cell means every `hold_reassign` key that
+	/// existed when the attempt started was tried once: attempted, never
+	/// resolved. Keys that came back stale, conflicting, not indexed or
+	/// corrupt stay pending and visible, and the reconcile after a walk
+	/// still retries them. A merge, the only thing that writes keys, and a
+	/// forget remove the cell from every partition, even while the drive is
+	/// detached; a detach and reattach keeps a filled cell, since nothing
+	/// writes keys without a merge.
+	holds_settled: Mutex<HashMap<Uuid, Arc<tokio::sync::OnceCell<()>>>>,
 }
 
 /// How a partition's session restore ended.
@@ -105,6 +115,7 @@ impl Partition {
 			save_lock: tokio::sync::Mutex::new(()),
 			last_saved_entries: std::sync::atomic::AtomicU64::new(u64::MAX),
 			last_save: Mutex::new(None),
+			holds_settled: Mutex::new(HashMap::new()),
 		}))
 	}
 
@@ -1265,6 +1276,9 @@ impl VolumeIndex {
 	/// registration, would keep writing into a file nothing reads.
 	pub async fn forget_source(&self, id: Uuid) -> Option<(SourceRecord, Option<PathBuf>)> {
 		let record = self.update_registry(id, |registry| registry.remove(id))?;
+		// After the record is gone, so no settle can fill a cell again for
+		// a source being forgotten; one added again starts fresh.
+		self.forget_hold_settlement(id);
 		let dir = self.store_dir_of(&record);
 		self.release_store(id).await;
 		Some((record, dir))
@@ -1955,25 +1969,33 @@ impl VolumeIndex {
 	/// arena the read path and the store an addition to it.
 	pub async fn store_for(&self, path: &Path) -> Option<Arc<SourceStore>> {
 		let id = self.resolve_source(path)?.record.id;
+		let (store, opened) = self.open_store(id).await?;
+		// The open gate is released by now. A store opened here never
+		// passed through a settle, so its owed merges are tried once, on
+		// this caller, through the one reconcile that checks the store.
+		if opened {
+			self.reconcile_logged(&store).await;
+		}
+		Some(store)
+	}
+
+	/// A source's writer store, opened if it is not yet, and whether this
+	/// call opened it. The open path of [`Self::store_for`], without its
+	/// reconcile, so a settle can open a store without re-entering it.
+	async fn open_store(&self, id: Uuid) -> Option<(Arc<SourceStore>, bool)> {
 		if let Some(store) = self.stores.read().get(&id) {
-			return Some(store.clone());
+			return Some((store.clone(), false));
 		}
 
 		// One open per source, even for concurrent first callers. Without the
 		// gate, simultaneous callers each open the pool, load the ledger, and
 		// spawn a writer task before one wins the map insertion; the losers'
 		// writers run until their queues drop.
-		let gate = {
-			let mut gates = self.store_open_gates.lock();
-			gates
-				.entry(id)
-				.or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-				.clone()
-		};
+		let gate = self.open_gate(id);
 		let _open = gate.lock().await;
 
 		if let Some(store) = self.stores.read().get(&id) {
-			return Some(store.clone());
+			return Some((store.clone(), false));
 		}
 
 		// Read the registration under the gate: a relocation holds it while
@@ -1992,7 +2014,16 @@ impl VolumeIndex {
 		};
 
 		self.stores.write().insert(record.id, store.clone());
-		Some(store)
+		Some((store, true))
+	}
+
+	/// The gate every open of `id`'s store files takes.
+	fn open_gate(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+		self.store_open_gates
+			.lock()
+			.entry(id)
+			.or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+			.clone()
 	}
 
 	/// Persist what a source's store now holds on its registry row.
@@ -2518,61 +2549,168 @@ impl VolumeIndex {
 	/// Run the reconcile for the source under `path`, logging rather than
 	/// failing: the merge is durable in the store, only the arena lags.
 	pub async fn reconcile_hold_reassigns_at(&self, path: &Path) {
-		let Some(store) = self.store_for(path).await else {
+		let Some(id) = self.resolve_source(path).map(|located| located.record.id) else {
 			return;
 		};
-		match self.reconcile_hold_reassigns(&store).await {
-			Ok(report) if report.pending > 0 => tracing::warn!(
-				source = %store.id(),
-				pending = report.pending,
-				"identity hold merges still owe an arena step"
-			),
-			Ok(_) => {}
-			Err(error) => tracing::warn!(
-				source = %store.id(),
-				%error,
-				"identity hold reconcile failed; the keys stay pending"
-			),
+		// The open helper, not `store_for`: a store opened here would
+		// otherwise be reconciled twice in a row.
+		if let Some((store, _)) = self.open_store(id).await {
+			self.reconcile_logged(&store).await;
 		}
 	}
 
-	/// Reconcile the sources on a partition that was just restored or
-	/// filled, before its first walk. A snapshot may still carry a
-	/// merged-away record where the store now binds the held one.
-	///
-	/// Only stores already open are reconciled. Every reader funnels
-	/// through the restore gate, so it never opens a writer store (DDL,
-	/// ledger load, writer task) itself. A store not yet open keeps its keys
-	/// pending, and the post-walk reconcile settles them, as it does for a
-	/// fill still running, whose keys read `NotIndexed`. A detached drive is
-	/// skipped: nothing on it can be written.
-	async fn reconcile_restored(&self, slot: &Arc<Partition>) {
-		if slot.is_detached() {
-			return;
-		}
-		let ids: Vec<Uuid> = self
-			.all_sources()
-			.into_iter()
-			.filter(|(_, located)| {
-				located.volume == slot.volume
-					&& self.root_attached(&located.volume, &located.record.root)
-			})
-			.map(|(_, located)| located.record.id)
-			.collect();
-		let open: Vec<Arc<SourceStore>> = {
-			let stores = self.stores.read();
-			ids.iter()
-				.filter_map(|id| stores.get(id).cloned())
-				.collect()
-		};
-		for store in open {
-			if let Err(error) = self.reconcile_hold_reassigns(&store).await {
+	/// Reconcile `store`'s source, logging rather than failing, and say
+	/// whether the reconcile ran to the end.
+	async fn reconcile_logged(&self, store: &SourceStore) -> bool {
+		match self.reconcile_hold_reassigns(store).await {
+			Ok(report) => {
+				if report.pending > 0 {
+					tracing::warn!(
+						source = %store.id(),
+						pending = report.pending,
+						"identity hold merges still owe an arena step"
+					);
+				}
+				true
+			}
+			Err(error) => {
 				tracing::warn!(
 					source = %store.id(),
 					%error,
 					"identity hold reconcile failed; the keys stay pending"
 				);
+				false
 			}
+		}
+	}
+
+	/// Try once the merges still owed to every source on a partition, so
+	/// a map restored from a snapshot that predates a merge never serves
+	/// the merged-away record where the store binds the held one.
+	///
+	/// Runs after the restore gate, never inside it, on every
+	/// `ensure_restored`. A source whose cell is filled costs a map lookup
+	/// and nothing else. Otherwise concurrent callers share one attempt
+	/// and each waits for it, so none reads the map half reconciled. A
+	/// failed, canceled or deferred attempt leaves the cell empty for the
+	/// next call to retry, and never fails the caller.
+	///
+	/// A store not yet open is opened as a writer only when a read-only
+	/// look finds keys in it, so a restore opens no writer for a source
+	/// with nothing owed. A detached drive, whose keys cannot be written
+	/// off, keeps them pending until it is attached again.
+	async fn settle_holds(&self, slot: &Arc<Partition>) {
+		let sources: Vec<Located> = self
+			.all_sources()
+			.into_iter()
+			.filter(|(_, located)| located.volume == slot.volume)
+			.map(|(_, located)| located)
+			.collect();
+		for located in sources {
+			let id = located.record.id;
+			let cell = slot.holds_settled.lock().entry(id).or_default().clone();
+			if cell.initialized() {
+				continue;
+			}
+			if let Err(error) = cell
+				.get_or_try_init(|| self.settle_source(slot, &located))
+				.await
+			{
+				tracing::debug!(source = %id, error = %format!("{error:#}"), "identity hold merges not settled yet; the next restore check retries");
+				continue;
+			}
+			// A forget that ran during the attempt has already removed
+			// the cell; one inserted after it must not outlive the source.
+			if self.find_source(id).is_none() {
+				let mut cells = slot.holds_settled.lock();
+				if cells.get(&id).is_some_and(|held| Arc::ptr_eq(held, &cell)) {
+					cells.remove(&id);
+				}
+			}
+		}
+	}
+
+	/// One settle attempt for one source. `Ok` fills its cell: every key
+	/// was tried, whatever each came back as. An error leaves it empty.
+	///
+	/// Never calls `store_for` or `ensure_restored`, and holds no map,
+	/// stores or gate guard across the reconcile.
+	async fn settle_source(&self, slot: &Arc<Partition>, located: &Located) -> anyhow::Result<()> {
+		let id = located.record.id;
+		if self.find_source(id).is_none() {
+			anyhow::bail!("source is no longer registered");
+		}
+		if slot.is_detached() || !self.root_attached(&located.volume, &located.record.root) {
+			anyhow::bail!("drive detached");
+		}
+		if slot
+			.filling_from_store
+			.read()
+			.contains(&located.record.root)
+		{
+			anyhow::bail!("map still filling from the store");
+		}
+		#[cfg(test)]
+		hold_reconcile::settle_hooks::attempt(id).await?;
+
+		let open = self.stores.read().get(&id).cloned();
+		let store = match open {
+			Some(store) => store,
+			None => {
+				if !self.holds_pending_unopened(&located.record).await? {
+					return Ok(());
+				}
+				let (store, _) = self
+					.open_store(id)
+					.await
+					.ok_or_else(|| anyhow::anyhow!("source store unavailable"))?;
+				store
+			}
+		};
+		let report = self.reconcile_hold_reassigns(&store).await?;
+		if report.pending > 0 {
+			tracing::warn!(
+				source = %id,
+				pending = report.pending,
+				"identity hold merges still owe an arena step"
+			);
+		}
+		Ok(())
+	}
+
+	/// Whether a source's store, not open as a writer, holds merges whose
+	/// arena step is owed. Read without migrating: a store below schema 9
+	/// cannot hold any, and one that does not exist holds none. `true` when
+	/// a writer opened in the meantime, so the caller reconciles it.
+	async fn holds_pending_unopened(&self, record: &SourceRecord) -> anyhow::Result<bool> {
+		let Some(dir) = self.store_dir_of(record) else {
+			return Ok(false);
+		};
+		let file = dir.join("data.db");
+		let gate = self.open_gate(record.id);
+		let _open = gate.lock().await;
+		if self.stores.read().contains_key(&record.id) {
+			return Ok(true);
+		}
+		if !tokio::fs::try_exists(&file).await.unwrap_or(false) {
+			return Ok(false);
+		}
+		let db = sd_store::SourceManager::open_file_read_only(&file).await?;
+		let pending = if db.schema_version() < 9 {
+			Ok(false)
+		} else {
+			db.hold_reassigns().await.map(|keys| !keys.is_empty())
+		};
+		db.pool().close().await;
+		Ok(pending?)
+	}
+
+	/// Forget whether `source`'s owed merges were tried, on every
+	/// partition, so the next `ensure_restored` tries again. For a merge,
+	/// which writes a new key, and for a forgotten source.
+	pub(crate) fn forget_hold_settlement(&self, source: Uuid) {
+		for slot in self.slots.read().values() {
+			slot.holds_settled.lock().remove(&source);
 		}
 	}
 
@@ -2828,9 +2966,10 @@ impl VolumeIndex {
 		if outcome == RestoreOutcome::Snapshot && !already_restored {
 			self.announce_restored(&root);
 		}
-		if outcome != RestoreOutcome::Nothing && !already_restored {
-			self.reconcile_restored(&slot).await;
-		}
+		// Outside the restore gate and whatever `restored` said on entry: a
+		// caller arriving while another settles waits for that attempt, and
+		// one that failed or was cut short is tried again here.
+		self.settle_holds(&slot).await;
 
 		outcome != RestoreOutcome::Nothing || !slot.indexed_paths.read().is_empty()
 	}
@@ -6716,6 +6855,68 @@ mod hold_reconcile {
 	use super::*;
 	use crate::ops::indexing::metadata::EntryMetadata;
 	use crate::ops::indexing::state::EntryKind;
+
+	/// Test-only seam at the start of a settle attempt, past its detach and
+	/// fill checks. Process-wide, keyed by source, so it reaches attempts
+	/// on any task; a source with no hook installed passes straight through.
+	pub(super) mod settle_hooks {
+		use super::*;
+		use std::sync::OnceLock;
+		use tokio::sync::Notify;
+
+		#[derive(Default)]
+		pub(crate) struct Hook {
+			/// Attempts that reached the seam.
+			pub attempts: u32,
+			/// How many of the next attempts fail.
+			pub fail: u32,
+			/// Signaled when an attempt reaches the seam; the attempt then
+			/// waits for `release`.
+			pub pause: Option<(Arc<Notify>, Arc<Notify>)>,
+		}
+
+		fn hooks() -> &'static Mutex<HashMap<Uuid, Hook>> {
+			static HOOKS: OnceLock<Mutex<HashMap<Uuid, Hook>>> = OnceLock::new();
+			HOOKS.get_or_init(Default::default)
+		}
+
+		pub(crate) fn install(source: Uuid, hook: Hook) {
+			hooks().lock().insert(source, hook);
+		}
+
+		pub(crate) fn attempts(source: Uuid) -> u32 {
+			hooks().lock().get(&source).map_or(0, |hook| hook.attempts)
+		}
+
+		pub(crate) fn update(source: Uuid, change: impl FnOnce(&mut Hook)) {
+			if let Some(hook) = hooks().lock().get_mut(&source) {
+				change(hook);
+			}
+		}
+
+		pub(crate) async fn attempt(source: Uuid) -> anyhow::Result<()> {
+			let (pause, fail) = {
+				let mut all = hooks().lock();
+				let Some(hook) = all.get_mut(&source) else {
+					return Ok(());
+				};
+				hook.attempts += 1;
+				let fail = hook.fail > 0;
+				if fail {
+					hook.fail -= 1;
+				}
+				(hook.pause.clone(), fail)
+			};
+			if let Some((entered, release)) = pause {
+				entered.notify_one();
+				release.notified().await;
+			}
+			if fail {
+				anyhow::bail!("injected settle failure");
+			}
+			Ok(())
+		}
+	}
 
 	const LIBRARY: Uuid = Uuid::from_u128(0x5D186);
 	const HELD_AT: i64 = 1_800_000_000_000;
