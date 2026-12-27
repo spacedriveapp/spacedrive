@@ -711,6 +711,35 @@ impl Arena {
 			.map(|(path, _)| path.clone())
 	}
 
+	/// Rebind the entry at `path` from record `from` to record `to`, as a
+	/// resolved identity hold merges two store records. Slot, path, stat,
+	/// rollups and order are untouched; repeating the call is a no-op.
+	pub fn reassign_uuid(
+		&mut self,
+		path: &Path,
+		from: Uuid,
+		to: Uuid,
+	) -> Result<(), ReassignError> {
+		let id = *self.path_index.get(path).ok_or(ReassignError::NotIndexed)?;
+		match self.entry_uuids.get(&id).copied() {
+			Some(held) if held == to => return Ok(()),
+			Some(held) if held == from => {}
+			held => return Err(ReassignError::Mismatch { held }),
+		}
+		if let Some((other, _)) = self
+			.entry_uuids
+			.iter()
+			.find(|(other, uuid)| **other != id && **uuid == to)
+		{
+			return Err(ReassignError::InUse(
+				self.reconstruct_path(*other).unwrap_or_default(),
+			));
+		}
+		self.entry_uuids.insert(id, to);
+		self.mark_dirty();
+		Ok(())
+	}
+
 	pub fn get_content_kind(&self, path: &PathBuf) -> ContentKind {
 		let entry_id = match self.path_index.get(path) {
 			Some(&id) => id,
@@ -1781,6 +1810,14 @@ impl Arena {
 		index.recompute_collections();
 		index
 	}
+}
+
+/// Why [`Arena::reassign_uuid`] refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReassignError {
+	NotIndexed,
+	Mismatch { held: Option<Uuid> },
+	InUse(PathBuf),
 }
 
 impl Default for Arena {

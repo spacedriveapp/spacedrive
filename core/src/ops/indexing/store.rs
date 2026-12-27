@@ -77,6 +77,37 @@ enum Ingest {
 	/// Commit what is pending and answer with what has failed to land since
 	/// the previous flush barrier. Nothing is the only success.
 	Flush(oneshot::Sender<Failures>),
+	/// Merge or discard an identity hold, behind everything staged, so a
+	/// resolution serializes with walks and the watcher.
+	ResolveHold {
+		op: HoldOp,
+		reply: oneshot::Sender<sd_store::Result<HoldResolution>>,
+	},
+}
+
+/// One resolution of an identity hold, as the writer runs it.
+#[derive(Debug, Clone)]
+pub enum HoldOp {
+	Merge {
+		record: Uuid,
+		candidate: Uuid,
+		overlay: Option<sd_store::hold::OverlayChoice>,
+		stamp: sd_store::Stamp,
+		at: i64,
+	},
+	Discard {
+		record: Uuid,
+		confirm: String,
+		stamp: sd_store::Stamp,
+		at: i64,
+	},
+}
+
+/// What a resolution did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldResolution {
+	Merged(sd_store::hold::MergeOutcome),
+	Discarded(sd_store::hold::DiscardOutcome),
 }
 
 /// Writes that failed to land since the last flush barrier, and why the last
@@ -127,6 +158,11 @@ pub struct SourceCounts {
 	/// copy: each distinct content counted once, plus every file that has no
 	/// content identity yet, which is unique until proven otherwise.
 	pub unique_bytes: u64,
+	/// Records held after a legacy pre-1970 move, waiting for a merge or a
+	/// discard. They are counted here and nowhere else.
+	pub identity_holds: u64,
+	/// Merges whose arena step has not landed yet.
+	pub arena_reassign_pending: u64,
 }
 
 /// One copy of some bytes inside a source.
@@ -810,7 +846,16 @@ impl SourceStore {
 		.fetch_one(self.db.pool())
 		.await
 		.ok()?;
+		let identity_holds = self.db.identity_hold_count().await.unwrap_or(0);
+		let arena_reassign_pending = self
+			.db
+			.hold_reassigns()
+			.await
+			.map(|keys| keys.len() as u64)
+			.unwrap_or(0);
 		Some(SourceCounts {
+			identity_holds,
+			arena_reassign_pending,
 			records: row.0.max(0) as u64,
 			directories: row.1.max(0) as u64,
 			bytes: row.2.unwrap_or(0).max(0) as u64,
@@ -840,6 +885,23 @@ impl SourceStore {
 				self.id
 			),
 		}
+	}
+
+	/// Merge or discard an identity hold through the writer, so it lands
+	/// behind every staged write and the ledger moves only after it commits.
+	pub async fn resolve_hold(&self, op: HoldOp) -> Result<HoldResolution> {
+		let (reply, wait) = oneshot::channel();
+		if self
+			.tx
+			.send(Ingest::ResolveHold { op, reply })
+			.await
+			.is_err()
+		{
+			anyhow::bail!("source store writer is gone");
+		}
+		Ok(wait
+			.await
+			.context("source store writer dropped the resolution")??)
 	}
 
 	async fn send(&self, ingest: Ingest) {
@@ -1267,6 +1329,21 @@ async fn write_loop(
 					.await;
 				let _ = done.send(std::mem::take(&mut failures));
 			}
+			Ingest::ResolveHold { op, reply } => {
+				// Behind whatever is staged, as `Identified` is: the
+				// candidate's latest facet must be in the store first.
+				store
+					.commit(
+						&mut ledger,
+						&mut writes,
+						&mut removals,
+						&mut holds,
+						&mut renames,
+						&mut failures,
+					)
+					.await;
+				let _ = reply.send(resolve_hold(db, &mut ledger, op).await);
+			}
 		}
 
 		if writes.len() >= BATCH_SIZE {
@@ -1280,6 +1357,45 @@ async fn write_loop(
 					&mut failures,
 				)
 				.await;
+		}
+	}
+}
+
+/// Run one hold resolution against the store, then move the ledger. The
+/// ledger changes only after the store transaction committed, so a failed
+/// merge or discard leaves bindings and the retired set exactly as they were.
+async fn resolve_hold(
+	db: &SourceDb,
+	ledger: &mut Ledger,
+	op: HoldOp,
+) -> sd_store::Result<HoldResolution> {
+	match op {
+		HoldOp::Merge {
+			record,
+			candidate,
+			overlay,
+			stamp,
+			at,
+		} => {
+			let outcome = db
+				.merge_hold(record, candidate, overlay, &stamp, at)
+				.await?;
+			if let sd_store::hold::MergeOutcome::Merged { from, .. } = &outcome {
+				ledger.replace_identity(*from, record);
+				ledger.unretire(record);
+				ledger.retire([*from]);
+			}
+			Ok(HoldResolution::Merged(outcome))
+		}
+		HoldOp::Discard {
+			record,
+			confirm,
+			stamp,
+			at,
+		} => {
+			// The held uuid is already retired; a discard keeps it so.
+			let outcome = db.discard_hold(record, &confirm, &stamp, at).await?;
+			Ok(HoldResolution::Discarded(outcome))
 		}
 	}
 }
