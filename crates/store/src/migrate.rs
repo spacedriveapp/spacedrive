@@ -81,6 +81,8 @@ pub(crate) async fn run(pool: &SqlitePool, db_path: &Path) -> Result<()> {
 	if current == SCHEMA_VERSION {
 		return add_space_columns(&mut *pool.acquire().await?).await;
 	}
+	#[cfg(test)]
+	tests::before_lock(db_path).await;
 	upgrade(db_path).await
 }
 
@@ -554,4 +556,139 @@ async fn rebuild_content(tx: &mut SqliteConnection) -> Result<()> {
 		"rebuilt content rows to carry their own integrity hash"
 	);
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	//! Two opens that both read the old version before either takes the write
+	//! lock. The hook that stops them there is compiled only for this crate's
+	//! own unit tests, which is why this is not in `tests/backup.rs`.
+	use std::collections::HashMap;
+	use std::future::Future;
+	use std::path::PathBuf;
+	use std::sync::{Mutex, OnceLock};
+
+	use tokio::sync::{mpsc, oneshot};
+	use tokio::task::JoinHandle;
+
+	use super::*;
+	use crate::{filesystem_schema, pre_upgrade, SourceManager};
+
+	const SOURCE: &str = "source-1";
+
+	/// An open stopped before the write lock; sending lets it go on.
+	type Stopped = oneshot::Sender<()>;
+
+	fn gates() -> &'static Mutex<HashMap<PathBuf, mpsc::UnboundedSender<Stopped>>> {
+		static GATES: OnceLock<Mutex<HashMap<PathBuf, mpsc::UnboundedSender<Stopped>>>> =
+			OnceLock::new();
+		GATES.get_or_init(Default::default)
+	}
+
+	/// Stop here if a test gates this store, until the test lets go.
+	pub(super) async fn before_lock(db_path: &Path) {
+		let gate = gates().lock().unwrap().get(db_path).cloned();
+		if let Some(gate) = gate {
+			let (release, released) = oneshot::channel();
+			if gate.send(release).is_ok() {
+				let _ = released.await;
+			}
+		}
+	}
+
+	/// Start an open and wait until it has read the old version and stopped.
+	async fn start(
+		stopped: &mut mpsc::UnboundedReceiver<Stopped>,
+		open: impl Future<Output = Result<i64>> + Send + 'static,
+	) -> (JoinHandle<Result<i64>>, Stopped) {
+		let mut task = tokio::spawn(open);
+		tokio::select! {
+			release = stopped.recv() => (task, release.expect("gate")),
+			ended = &mut task => panic!("the open ended before the write lock: {ended:?}"),
+		}
+	}
+
+	async fn writer(sources: PathBuf) -> Result<i64> {
+		let db = SourceManager::new(sources).open(SOURCE).await?;
+		let version = db.schema_version();
+		db.pool().close().await;
+		Ok(version)
+	}
+
+	async fn reader(sources: PathBuf) -> Result<i64> {
+		let db = SourceManager::new(sources).open_read_only(SOURCE).await?;
+		let version = db.schema_version();
+		db.pool().close().await;
+		Ok(version)
+	}
+
+	/// T-BACKUP-CONCURRENT: a writer and a reader both find the store at 8.
+	/// Whichever takes the lock first migrates it behind one backup; the other
+	/// reads the version again under the lock, migrates nothing, and neither
+	/// sees an error.
+	#[tokio::test]
+	async fn racing_opens_migrate_once() {
+		for writer_first in [true, false] {
+			let dir = tempfile::tempdir().expect("tempdir");
+			let sources = dir.path().join("sources");
+			let source_dir = sources.join(SOURCE);
+			let db_path = source_dir.join("data.db");
+			SourceManager::new(sources.clone())
+				.create(SOURCE, &filesystem_schema())
+				.await
+				.expect("source created");
+			let mut conn = SqliteConnectOptions::new()
+				.filename(&db_path)
+				.connect()
+				.await
+				.expect("raw connection");
+			for sql in [
+				"INSERT INTO record (uuid, type, title) VALUES (x'C0', 'file', 'a.bin')",
+				"DROP TABLE identity_hold",
+				"DROP TABLE identity_alias",
+				"DROP TABLE identity_forward_pending",
+				"PRAGMA user_version = 8",
+			] {
+				sqlx::query(sql).execute(&mut conn).await.expect(sql);
+			}
+			conn.close().await.expect("close");
+
+			let (gate, mut stopped) = mpsc::unbounded_channel();
+			gates().lock().unwrap().insert(db_path.clone(), gate);
+			let (writing, release_writer) = start(&mut stopped, writer(sources.clone())).await;
+			let (reading, release_reader) = start(&mut stopped, reader(sources.clone())).await;
+			let ((first, release_first), (second, release_second)) = if writer_first {
+				((writing, release_writer), (reading, release_reader))
+			} else {
+				((reading, release_reader), (writing, release_writer))
+			};
+
+			let manifest = pre_upgrade::manifest_path(&source_dir, SCHEMA_VERSION);
+			assert!(!manifest.exists(), "neither open has taken the lock");
+			release_first.send(()).expect("first is waiting");
+			assert_eq!(first.await.unwrap().expect("first"), SCHEMA_VERSION);
+			let backed_up = std::fs::read(&manifest).expect("the first open backed up");
+
+			release_second.send(()).expect("second is waiting");
+			assert_eq!(second.await.unwrap().expect("second"), SCHEMA_VERSION);
+			gates().lock().unwrap().remove(&db_path);
+
+			assert_eq!(
+				std::fs::read(&manifest).expect("manifest"),
+				backed_up,
+				"the second open made no backup of its own"
+			);
+			let mut backups: Vec<String> = std::fs::read_dir(&source_dir)
+				.expect("read dir")
+				.flatten()
+				.map(|entry| entry.file_name().to_string_lossy().to_string())
+				.filter(|name| name.contains("pre-schema-") && !name.ends_with(".json"))
+				.collect();
+			backups.sort();
+			assert_eq!(
+				backups,
+				vec![format!("data.pre-schema-{SCHEMA_VERSION}.db")]
+			);
+		}
+	}
 }

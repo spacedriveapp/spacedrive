@@ -626,38 +626,6 @@ async fn a_corrupt_backup_is_never_trusted() {
 	assert_eq!(fresh.user_version, 8);
 }
 
-/// T-BACKUP-CONCURRENT: two opens race, one of them a reader. Exactly one
-/// migrates, there is one backup, and the only error either sees is none.
-#[tokio::test]
-async fn racing_opens_migrate_once() {
-	let fixture = Fixture::at(8).await;
-	let sources = fixture.dir.path().join("sources");
-	let (a, b) = (
-		SourceManager::new(sources.clone()),
-		SourceManager::new(sources),
-	);
-	let (writer, reader) = tokio::join!(
-		async move { a.open(SOURCE).await.map(|db| db.schema_version()) },
-		async move { b.open_read_only(SOURCE).await.map(|db| db.schema_version()) },
-	);
-	assert_eq!(writer.expect("writer"), SCHEMA_VERSION);
-	let reader = reader.expect("reader");
-	assert!(
-		reader == SCHEMA_VERSION || reader == 8,
-		"reader saw {reader}"
-	);
-	assert_eq!(user_version(&fixture.db_path()).await, SCHEMA_VERSION);
-	let backups: Vec<String> = fixture
-		.files()
-		.into_iter()
-		.filter(|name| name.starts_with("data.pre-schema-") && name.ends_with(".db"))
-		.collect();
-	assert_eq!(
-		backups,
-		vec![format!("data.pre-schema-{SCHEMA_VERSION}.db")]
-	);
-}
-
 /// T-ROLLBACK, following the documented steps: the upgraded store is
 /// renamed aside and stays readable, and the restored store reads as it did
 /// before the upgrade.
