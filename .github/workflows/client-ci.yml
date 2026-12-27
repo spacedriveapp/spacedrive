@@ -29,6 +29,7 @@ on:
       - main
     paths:
       - "apps/native/**"
+      - "scripts/demo-corpus/expectation-schema8.json"
       - "crates/sd-client/**"
       - "crates/sd-core-types/**"
       - "crates/pvcache/**"
@@ -43,6 +44,7 @@ on:
   pull_request:
     paths:
       - "apps/native/**"
+      - "scripts/demo-corpus/expectation-schema8.json"
       - "crates/sd-client/**"
       - "crates/sd-core-types/**"
       - "crates/pvcache/**"
@@ -101,6 +103,7 @@ jobs:
           filters: |
             client:
               - 'apps/native/**'
+              - 'scripts/demo-corpus/expectation-schema8.json'
               - 'crates/sd-client/**'
               - 'crates/sd-core-types/**'
               - 'Cargo.toml'
@@ -257,7 +260,9 @@ jobs:
       # Previews (apps/native/PREVIEWS.md): the registered scenes rendered by
       # the dev-only sd-native-preview crate, the live ones against the nightly
       # sd-daemon on the published demo library, so this lane still never
-      # compiles sd-core.
+      # compiles sd-core. The harness first checks the library's fixed content
+      # (scripts/demo-corpus/expectation-schema8.json) and fails on any
+      # difference; never pass it --unchecked-library here.
       - name: Fetch the nightly daemon
         env:
           GH_TOKEN: ${{ github.token }}

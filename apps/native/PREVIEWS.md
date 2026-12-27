@@ -31,6 +31,7 @@ sd-native-preview list
 sd-native-preview render [--library <dir>] --out <dir> [--scene <name>]...
     [--theme <name>|both]... [--viewport wide|medium|narrow|WxH]...
     [--scale 2] [--inspect] [--daemon <path>] [--timeout <secs>]
+    [--unchecked-library]
 sd-native-preview compare <before.png> <after.png> --out <file.png>
     [--label-before <text>] [--label-after <text>]
 ```
@@ -59,6 +60,7 @@ needs no daemon.
 | `--inspect` | Outline every element, using gpui's `debug_below`, and add `__inspect` to the file name. Needs a debug build. Use it to review layout. |
 | `--daemon <path>` | The `sd-daemon` to run. Default: the one beside the binary (a cargo `target/` directory), then the first on `PATH`. Release asset names such as `sd-daemon-macos-aarch64` count. |
 | `--timeout <secs>` | How long one scene may take to settle. Default 60. A scene that does not settle fails the run and prints the state it stopped in. |
+| `--unchecked-library` | Skip the [content check](#the-content-check), for a `--library` that is not the frozen demo library. The run says on stderr that it skipped it. CI never passes it. |
 
 A render with no `--scene`, `--theme` or `--viewport` renders every scene in
 dark and light at `wide`.
@@ -90,8 +92,10 @@ frame until `frames` exists to step it.
 
 `--library` takes the published demo library, unpacked. It is a GitHub
 release asset, `demo-library.tar.gz` (or the smaller `demo-library.tar.zst`)
-under the `demo-library` tag, with a `.sha256` beside it. Check the hash, then
-unpack it:
+under the `demo-library` tag, with a `.sha256` beside it. The release is
+frozen at store schema 8 and is not rebuilt, because builds already in use
+cannot read a newer store; a newer daemon upgrades the copy it is given (see
+`scripts/demo-corpus/README.md`). Check the hash, then unpack it:
 
 ```bash
 base=https://github.com/spacedriveapp/spacedrive/releases/download/demo-library
@@ -115,6 +119,21 @@ scene the harness:
 A daemon older than `sources.relocate` answers that it has no such method.
 The harness then stops it, runs the archive's `repoint.py` with
 `python3 -I` when the archive ships one, and starts it again.
+
+### The content check
+
+Before a live scene renders, the harness checks that the daemon shows the
+frozen library's fixed content
+(`scripts/demo-corpus/expectation-schema8.json`): 12 folders with their names,
+types, sizes and record ids, 69 search results for `sqlite` and one photo's
+thumbnail. It waits for the source to be attached and idle without reading a
+folder, then judges the first answer to each request and retries nothing. A
+daemon that cannot read a library still answers, so a scene alone can look
+right and be wrong. Any difference fails the run and names it. This holds for
+`cargo test -p sd-native-preview` too.
+
+To render from another library, such as a data directory of your own or a
+freshly built snapshot, pass `--unchecked-library`.
 
 The download itself is never opened by a daemon and never written, apart
 from `corpus/` losing its write bits. A daemon data directory with no
@@ -182,9 +201,8 @@ corpus is read-only, so clear the cache with
 
 CI renders every scene in both themes at `wide` and `narrow` on macOS, in
 the `macOS (clippy and tests)` job of `.github/workflows/client-ci.yml`, and
-uploads the PNGs as the `previews-macos` artifact. The job caches the demo
-library archive under its sha256, so it downloads each published version
-once.
+uploads the PNGs as the `previews-macos` artifact. The job downloads the demo
+library on each run.
 
 ## Adding a scene
 

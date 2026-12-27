@@ -22,6 +22,7 @@ sd-native-services = { path = "../crates/services" }
 sd-native-theme    = { path = "../crates/theme" }
 sd-native-ui       = { path = "../crates/ui", features = ["preview"] }
 serde              = { workspace = true, features = ["derive"] }
+serde_json         = { workspace = true }
 tempfile           = { workspace = true }
 tokio              = { workspace = true, features = ["rt", "rt-multi-thread", "time"] }
 

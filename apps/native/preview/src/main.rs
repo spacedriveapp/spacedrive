@@ -24,6 +24,7 @@
 
 mod compare;
 mod daemon;
+mod expect;
 mod headless;
 #[cfg(target_os = "linux")]
 mod x11;
@@ -59,6 +60,7 @@ Usage:
   sd-native-preview render [--library <dir>] --out <dir> [--scene <name>]...
       [--theme <name>|both]... [--viewport wide|medium|narrow|WxH]...
       [--scale 2] [--inspect] [--daemon <path>] [--timeout <secs>]
+      [--unchecked-library]
   sd-native-preview compare <before.png> <after.png> --out <file.png>
       [--label-before <text>] [--label-after <text>]
 
@@ -75,6 +77,9 @@ Render options:
   --inspect           Outline every element (gpui's debug_below); adds __inspect.
   --daemon <path>     The sd-daemon to run. Default: beside this binary, then PATH.
   --timeout <secs>    How long one scene may take to settle. Default: 60.
+  --unchecked-library Render from a --library that is not the frozen demo
+                      library. Without it the library must show that
+                      library's fixed content before a live scene renders.
 
 Stdout carries one absolute path per PNG written, and nothing else.
 ";
@@ -152,6 +157,7 @@ struct RenderArgs {
 	scale: f32,
 	inspect: bool,
 	timeout: Duration,
+	unchecked_library: bool,
 }
 
 fn parse_render(args: Vec<String>) -> anyhow::Result<RenderArgs> {
@@ -164,6 +170,7 @@ fn parse_render(args: Vec<String>) -> anyhow::Result<RenderArgs> {
 	let mut scale = DEFAULT_SCALE;
 	let mut inspect = false;
 	let mut timeout = DEFAULT_TIMEOUT;
+	let mut unchecked_library = false;
 
 	let mut args = args.into_iter();
 	while let Some(flag) = args.next() {
@@ -210,6 +217,7 @@ fn parse_render(args: Vec<String>) -> anyhow::Result<RenderArgs> {
 					.with_context(|| format!("--scale {raw}: expected a number from 1 to 4"))?;
 			}
 			"--inspect" => inspect = true,
+			"--unchecked-library" => unchecked_library = true,
 			"--timeout" => {
 				let raw = value()?;
 				let secs: u64 = raw
@@ -245,6 +253,7 @@ fn parse_render(args: Vec<String>) -> anyhow::Result<RenderArgs> {
 		scale,
 		inspect,
 		timeout,
+		unchecked_library,
 	})
 }
 
@@ -354,7 +363,7 @@ fn render(args: RenderArgs) -> anyhow::Result<()> {
 		let (started, ready) = loop {
 			attempt += 1;
 			let mut started = daemon::Daemon::start(library, &binary)?;
-			match runtime.block_on(prepare(&mut started)) {
+			match runtime.block_on(prepare(&mut started, args.unchecked_library)) {
 				Ok(ready) => break (started, ready),
 				Err(error) if attempt < 3 && started.port_was_taken() => {
 					eprintln!(
@@ -392,12 +401,18 @@ fn render(args: RenderArgs) -> anyhow::Result<()> {
 	}
 }
 
-/// Wait until the daemon has opened the snapshot's library, and point its
-/// source at this machine's copy of the corpus.
-async fn prepare(daemon: &mut daemon::Daemon) -> anyhow::Result<DaemonEnv> {
+/// Wait until the daemon has opened the snapshot's library, point its source
+/// at this machine's copy of the corpus, and unless `unchecked` make sure it
+/// shows the frozen demo library's content.
+async fn prepare(daemon: &mut daemon::Daemon, unchecked: bool) -> anyhow::Result<DaemonEnv> {
 	let client = CoreClient::new(daemon.socket_addr.clone(), &daemon.data_dir);
 	daemon.wait_ready(&client).await?;
 	daemon.relocate(&client).await?;
+	if unchecked {
+		eprintln!("sd-native-preview: content check skipped (--unchecked-library)");
+	} else {
+		daemon.check_content(&client).await?;
+	}
 	Ok(DaemonEnv {
 		socket_addr: daemon.socket_addr.clone(),
 		data_dir: daemon.data_dir.clone(),

@@ -15,6 +15,8 @@ use sd_client::{daemon_beside, daemon_socket_addr, is_daemon_running, CoreClient
 
 use sd_native_services::{rpc, wire};
 
+use crate::expect;
+
 /// The instance the published demo library's data is saved under.
 const SNAPSHOT_INSTANCE: &str = "demo";
 
@@ -65,6 +67,8 @@ pub struct Daemon {
 	/// The instance's own data directory, where the snapshot was copied.
 	pub data_dir: PathBuf,
 	relocation: Option<Relocation>,
+	/// The corpus the source was relocated to, when the snapshot has one.
+	corpus: Option<PathBuf>,
 }
 
 /// Start `binary` as `instance` on the data directory `base`, appending its
@@ -165,6 +169,10 @@ impl Daemon {
 			log,
 			socket_addr: socket_addr.to_string(),
 			data_dir,
+			corpus: snapshot
+				.relocation
+				.as_ref()
+				.map(|relocation| relocation.corpus.clone()),
 			relocation: snapshot.relocation,
 		})
 	}
@@ -213,6 +221,17 @@ impl Daemon {
 				)
 			}),
 		}
+	}
+
+	/// Fail unless the relocated library shows the frozen demo library's
+	/// fixed content. Call it after [`Daemon::relocate`] and before anything
+	/// else reads a folder.
+	pub async fn check_content(&self, client: &CoreClient) -> anyhow::Result<()> {
+		let Some(corpus) = &self.corpus else {
+			bail!("--library is not an unpacked demo library, so its content cannot be checked; pass --unchecked-library to render from it anyway");
+		};
+		let (library, _) = first_source(client).await?;
+		expect::check(client, &library, corpus).await
 	}
 
 	/// Wait until the daemon answers and has opened the snapshot's libraries.

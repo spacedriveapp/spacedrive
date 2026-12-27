@@ -5,9 +5,8 @@ test builds. A real core indexed the files, hashed their content, read EXIF and
 made thumbnails, so what a client shows is what the core produces. Nothing here
 is a fixture. Everything in it is test data.
 
-CI builds it into `demo-library.tar.zst` and `demo-library.tar.gz` and
-publishes both on the rolling `demo-library` prerelease ("Demo library for
-previews (test data)"):
+It is published as `demo-library.tar.zst` and `demo-library.tar.gz` on the
+`demo-library` prerelease ("Demo library for previews (test data)"):
 
     https://github.com/spacedriveapp/spacedrive/releases/download/demo-library/demo-library.tar.zst
     https://github.com/spacedriveapp/spacedrive/releases/download/demo-library/demo-library.tar.zst.sha256
@@ -15,9 +14,27 @@ previews (test data)"):
     https://github.com/spacedriveapp/spacedrive/releases/download/demo-library/demo-library.tar.gz.sha256
     https://github.com/spacedriveapp/spacedrive/releases/download/demo-library/manifest.json
 
-The assets are replaced in place, so the URL never changes. The archive is
-about 875 MB and unpacks to about 1.1 GB on disk (the thumbnail cache is a sparse
-file where the filesystem supports it).
+## The release is frozen
+
+The assets are the build of December 5, 2026 (core `7075e19b`, store schema 8)
+and are not replaced again. Nothing in CI writes to the release.
+
+`sdn demo` in builds people already have downloads these URLs, and a build
+cannot read a store newer than its own schema. It does not say so: folders
+list empty and then refill from the disk under new record ids, search comes up
+short and thumbnails go missing. A newer build upgrades its own copy instead,
+so one schema 8 asset serves them all. If a newer public library is ever
+needed, it gets a new tag.
+
+A change to the corpus or the recipe is still built and checked, but does not
+reach the public asset.
+
+The archive is about 875 MB and unpacks to about 1.1 GB on disk (the thumbnail
+cache is a sparse file where the filesystem supports it). The counts in this
+file describe the corpus recipe, and `manifest.json` describes the asset:
+`item_count` (3,205) is every record in the store (2,986 files, 216 folders,
+3 symlinks) and `total_files` (2,989) is records that are not folders. Library
+totals are cached, so they look right even when the store cannot be read.
 
 ## What is in the folder
 
@@ -94,7 +111,7 @@ which the preview CI lane runs, has the op.
 
 Use a build of `sd-daemon` and `sd-cli` from the same commit, or newer than
 `manifest.json`'s `core.sha`. A newer daemon migrates its copy when it opens it,
-which is why you always run a copy. What an older one does with it is not defined.
+which is why you always run a copy. An older one cannot read a newer store.
 
     sd-daemon --data-dir demo-library/data --instance demo --no-default-sources
 
@@ -144,17 +161,37 @@ the gap in about a minute:
 
     sd-cli --data-dir demo-library/data --instance demo thumbs generate demo-library/corpus --recursive --mode missing
 
-## How it is built
+## What CI checks
 
-`.github/workflows/demo-library.yml` runs on manual dispatch, weekly, and on
-push to `main` when this folder or the core migrations change. It uses the
-nightly binaries when the nightly is the commit being built, and builds
-`sd-cli` and `sd-daemon` from source otherwise. A pull request that changes this
-folder runs the build and the unpack check below and publishes nothing. The job
-that runs repository code holds a read-only token; a separate job publishes the
-checked archive. Push and schedule runs refresh the `demo-library` release in
-place and never create it: only a person dispatching the workflow with
-`create_release` does that.
+`.github/workflows/demo-library.yml` runs on manual dispatch, weekly, and on a
+push to `main` or a pull request that changes this folder, the store schema
+(`crates/store/src/migrate.rs`) or the core migrations. It uses the nightly
+binaries when the nightly is the commit being checked, and builds `sd-cli` and
+`sd-daemon` from source otherwise. Every job has a read-only token and nothing
+publishes.
+
+**The frozen asset.** `check-frozen.sh <bin-dir> <work-dir>` downloads the
+release, verifies it against the digests pinned in `expectation-schema8.json`,
+and opens a writable copy with the build's own daemon. Before and after a
+restart, the copy must show the fixed content in that file: 12 folders with
+their names, types, sizes and record ids, 69 results for `sqlite` and one
+photo's thumbnail. The store must reach the build's schema version, and an
+upgrade must leave a `data.pre-schema-<n>.db` that opens as schema 8 and passes
+`integrity_check`. The first answer to each listing is the one judged, with no
+retries: a folder that is empty first and fills in later is what an unreadable
+store looks like.
+
+A folder inside a listing has two right sizes, its own (the store's answer
+just after the relocation) and its recursive total (the index's). The file
+pins both.
+
+`expect.py content` runs the same content check against any daemon already
+serving a copy, and Native Build uses it. The gpui preview harness checks the
+same file before it renders a live scene. `test_expect.py` shows the check
+failing on each fault. A freshly built snapshot has new record ids, so none of
+this applies to it.
+
+**The recipe.** The corpus is fetched, built into a library and checked:
 
 1. `fetch.py` downloads and verifies the corpus and builds the folder.
 2. `build-library.sh` starts a daemon on a fresh data directory, tracks the
