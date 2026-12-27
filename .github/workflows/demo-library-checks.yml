@@ -1,5 +1,4 @@
-# Demo library: checks of the frozen public release, and of the recipe that
-# made it.
+# Demo library checks: the frozen public release, and the recipe that made it.
 #
 # The `demo-library` prerelease is frozen at store schema 8 and nothing here
 # writes to it: every job has a read-only token and there is no publish job.
@@ -7,6 +6,10 @@
 # open a store newer than its own schema, so replacing the asset would break
 # them. A newer build upgrades its own copy instead. A newer public library,
 # if one is ever needed, gets a new tag.
+#
+# This replaces demo-library.yml, whose older versions could publish. That
+# workflow stays disabled on GitHub permanently, and that is the guard: other
+# branches still hold copies of it, and a privileged user can enable it again.
 #
 # Two checks run, on this commit's sd-cli and sd-daemon:
 #
@@ -25,7 +28,7 @@
 # release build from source, because a schema change that has not reached the
 # nightly yet would otherwise go untested. A pull request builds from source
 # too: its scripts can depend on a CLI change in the same pull request.
-name: Demo library
+name: Demo library checks
 
 on:
   workflow_dispatch:
@@ -44,7 +47,7 @@ on:
       - scripts/demo-corpus/**
       - core/src/infra/db/migration/**
       - crates/store/src/migrate.rs
-      - .github/workflows/demo-library.yml
+      - .github/workflows/demo-library-checks.yml
   # A pull request runs both checks on binaries built from its own source,
   # with a read-only token and no secrets.
   pull_request:
@@ -52,7 +55,7 @@ on:
       - scripts/demo-corpus/**
       - core/src/infra/db/migration/**
       - crates/store/src/migrate.rs
-      - .github/workflows/demo-library.yml
+      - .github/workflows/demo-library-checks.yml
 
 permissions:
   contents: read
@@ -69,7 +72,7 @@ env:
 # One run per ref. A newer push to a pull request replaces its run; runs on
 # main finish, so every commit that changed the schema has a result.
 concurrency:
-  group: demo-library-${{ github.ref }}
+  group: demo-library-checks-${{ github.ref }}
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:

@@ -163,12 +163,16 @@ the gap in about a minute:
 
 ## What CI checks
 
-`.github/workflows/demo-library.yml` runs on manual dispatch, weekly, and on a
-push to `main` or a pull request that changes this folder, the store schema
+`.github/workflows/demo-library-checks.yml` runs on manual dispatch, weekly, and
+on a push to `main` or a pull request that changes this folder, the store schema
 (`crates/store/src/migrate.rs`) or the core migrations. It uses the nightly
 binaries when the nightly is the commit being checked, and builds `sd-cli` and
 `sd-daemon` from source otherwise. Every job has a read-only token and nothing
 publishes.
+
+It replaces `demo-library.yml`, whose older versions could publish. That
+workflow stays disabled on GitHub permanently, and that is the guard: other
+branches still hold copies of it, and a privileged user can enable it again.
 
 **The frozen asset.** `check-frozen.sh <bin-dir> <work-dir>` downloads the
 release, verifies it against the digests pinned in `expectation-schema8.json`,

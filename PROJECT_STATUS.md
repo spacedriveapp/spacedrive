@@ -71,9 +71,11 @@ builds a home folder from pinned public-domain and CC0 files and runs a real
 daemon over it. The library and corpus are published as `demo-library.tar.zst`
 and `demo-library.tar.gz` on the `demo-library` prerelease, which is frozen at
 store schema 8 (December 27, SD-193): it no longer refreshes, because builds
-already in use cannot read a newer store. `.github/workflows/demo-library.yml`
-publishes nothing; it checks that each schema or recipe change still opens the
-frozen asset with its fixed content, and that the recipe still builds. gpui
+already in use cannot read a newer store. The old publishing workflow,
+`demo-library.yml`, stays disabled on GitHub permanently.
+`.github/workflows/demo-library-checks.yml` publishes nothing; it checks that
+each schema or recipe change still opens the frozen asset with its fixed
+content, and that the recipe still builds. gpui
 previews and `sdn demo` read it; the
 consumer contract is `scripts/demo-corpus/README.md`. A consumer points the
 copied source at its corpus with `sd sources relocate` (`sources.relocate`,
