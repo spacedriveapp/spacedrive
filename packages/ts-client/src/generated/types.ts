@@ -2317,6 +2317,19 @@ export type DirectorySortBy =
  */
 "datetaken";
 
+export type DiscardHoldInput = { source: string; record: string; confirm: string };
+
+export type DiscardHoldOutput = { already_discarded: boolean; retractions: number };
+
+export type DiscardPreviewOutput = { tag_assertions: number; record_scoped_applied_tags: number; content_keyed_rows: number; overlays: number; 
+/**
+ * Pass back to `files.identity_holds.discard`. Tagging the record
+ * since this preview invalidates it.
+ */
+confirm: string; note: string };
+
+export type DiscardPreviewQuery = { source: string; record: string };
+
 export type DiscoverRemoteLibrariesInput = { 
 /**
  * Device ID to query for libraries
@@ -4020,6 +4033,36 @@ export type GroupType =
 export type HealthState = "ok" | "failing" | "unknown";
 
 /**
+ * One candidate a held record may be merged into.
+ */
+export type HoldCandidateInfo = { uuid: string; present: boolean; retired: boolean; path: string | null; size: number | null; mtime_ms: number | null };
+
+/**
+ * Evidence a person can weigh. Birth time is a hint only: identity is
+ * never inferred from it.
+ */
+export type HoldHints = { inode_equal: boolean; size_equal: boolean; birth_ms_equal: boolean | null };
+
+export type HoldImpact = { tag_assertions: number; overlays: number };
+
+export type IdentityHoldInfo = { source: string; record: string; type: string; old_path: string; held_at: number; reason: string; content_uuid: string | null; 
+/**
+ * `held`, `merged` or `discarded`.
+ */
+state: string; resolved_at: number | null; merged_from: string | null; 
+/**
+ * `pending`, `stale` or `conflict` while a merge's arena step is
+ * still owed.
+ */
+arena_state: string | null; candidates: HoldCandidateInfo[]; hints: HoldHints; impact: HoldImpact };
+
+/**
+ * List identity holds, read-only, so an offline source lists from its
+ * offline copy.
+ */
+export type IdentityHoldsListQuery = { source: string | null; include_resolved?: boolean };
+
+/**
  * Image metadata extracted from EXIF
  */
 export type ImageMediaData = { uuid: string; width: number | null; height: number | null; blurhash: string | null; date_taken: string | null; latitude: number | null; longitude: number | null; camera_make: string | null; camera_model: string | null; lens_model: string | null; focal_length: string | null; aperture: string | null; shutter_speed: string | null; iso: number | null; orientation: number | null; color_space: string | null; color_profile: string | null; bit_depth: string | null; artist: string | null; copyright: string | null; description: string | null };
@@ -4504,6 +4547,11 @@ export type Keep =
  * goes.
  */
 { kind: "these"; paths: SdPath[] };
+
+/**
+ * Which overlay a merge keeps when both records carry one.
+ */
+export type KeepOverlay = "held" | "candidate";
 
 /**
  * A file extension two loaded extensions both claimed. The kind loaded
@@ -5506,6 +5554,15 @@ export type MergeConflictPolicy =
  * which is a claim the filesystem makes rather than proof.
  */
 "keep_newer";
+
+export type MergeHoldInput = { source: string; record: string; into: string; keep_overlay: KeepOverlay | null };
+
+export type MergeHoldOutput = { already_merged: boolean; path: string | null; 
+/**
+ * `settled`, `reassigned`, `stale`, `conflict`, `not_indexed` or
+ * `in_use`. Anything but the first two stays pending for reconcile.
+ */
+arena: string };
 
 /**
  * Information about a model
@@ -9542,6 +9599,8 @@ export type LibraryAction =
   |  { type: 'files.delete'; input: FileDeleteInput; output: JobReceipt }
   |  { type: 'files.extract'; input: FileExtractInput; output: JobReceipt }
   |  { type: 'files.flatten'; input: FileFlattenInput; output: JobReceipt }
+  |  { type: 'files.identity_holds.discard'; input: DiscardHoldInput; output: DiscardHoldOutput }
+  |  { type: 'files.identity_holds.merge'; input: MergeHoldInput; output: MergeHoldOutput }
   |  { type: 'files.link'; input: FileLinkInput; output: JobReceipt }
   |  { type: 'files.merge'; input: FileMergeInput; output: JobReceipt }
   |  { type: 'files.organize'; input: FileOrganizeInput; output: JobReceipt }
@@ -9680,6 +9739,8 @@ export type LibraryQuery =
   |  { type: 'files.by_tag'; input: GetFilesByTagInput; output: GetFilesByTagOutput }
   |  { type: 'files.content_kind_stats'; input: ContentKindStatsInput; output: ContentKindStatsOutput }
   |  { type: 'files.directory_listing'; input: DirectoryListingInput; output: DirectoryListingOutput }
+  |  { type: 'files.identity_holds.discard_preview'; input: DiscardPreviewQuery; output: DiscardPreviewOutput }
+  |  { type: 'files.identity_holds.list'; input: IdentityHoldsListQuery; output: [IdentityHoldInfo] }
   |  { type: 'files.media_listing'; input: MediaListingInput; output: MediaListingOutput }
   |  { type: 'files.sidecars'; input: FileSidecarsInput; output: FileSidecarsOutput }
   |  { type: 'files.trash_list'; input: TrashListInput; output: TrashListOutput }
@@ -9855,6 +9916,8 @@ export const WIRE_METHODS = {
     'files.delete': 'action:files.delete.input',
     'files.extract': 'action:files.extract.input',
     'files.flatten': 'action:files.flatten.input',
+    'files.identity_holds.discard': 'action:files.identity_holds.discard.input',
+    'files.identity_holds.merge': 'action:files.identity_holds.merge.input',
     'files.link': 'action:files.link.input',
     'files.merge': 'action:files.merge.input',
     'files.organize': 'action:files.organize.input',
@@ -9993,6 +10056,8 @@ export const WIRE_METHODS = {
     'files.by_tag': 'query:files.by_tag',
     'files.content_kind_stats': 'query:files.content_kind_stats',
     'files.directory_listing': 'query:files.directory_listing',
+    'files.identity_holds.discard_preview': 'query:files.identity_holds.discard_preview',
+    'files.identity_holds.list': 'query:files.identity_holds.list',
     'files.media_listing': 'query:files.media_listing',
     'files.sidecars': 'query:files.sidecars',
     'files.trash_list': 'query:files.trash_list',
