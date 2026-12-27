@@ -1349,32 +1349,7 @@ async fn fetch_database_and_publish(
 
 	// The parse-and-rebuild is the gate: the complete database must open
 	// read-only and yield an arena before it may replace anything.
-	let db = match sd_store::SourceManager::open_file_read_only(&part).await {
-		Ok(db) => db,
-		Err(err) => {
-			let _ = tokio::fs::remove_file(&part).await;
-			if let sd_store::Error::NewerSchema { found, supported } = err {
-				return Err(FetchError::UpgradeRequired {
-					found,
-					supported,
-					generation: info.generation,
-				});
-			}
-			return Err(FetchError::Failed(anyhow::anyhow!(
-				"delivered database refused to open: {err}"
-			)));
-		}
-	};
-	let index = match arena_from_database(&db, &info.root).await {
-		Ok(index) => index,
-		Err(err) => {
-			db.pool().close().await;
-			let _ = tokio::fs::remove_file(&part).await;
-			return Err(FetchError::Failed(err));
-		}
-	};
-	// The pool must release its handle before the file moves.
-	db.pool().close().await;
+	let index = open_delivered_database(&part, info).await?;
 
 	let db_path = replica_dir.join(format!("{}.db", info.id.simple()));
 	tokio::fs::rename(&part, &db_path)
@@ -1402,6 +1377,43 @@ async fn fetch_database_and_publish(
 		"replica database received and published"
 	);
 	Ok(())
+}
+
+/// The gate a delivered database passes before it may replace anything:
+/// it opens read-only and rebuilds into an arena. On refusal the `.part`
+/// is removed and nothing published changes. A database a newer build
+/// wrote is `UpgradeRequired`, naming the generation refused.
+async fn open_delivered_database(
+	part: &std::path::Path,
+	info: &RemoteSourceInfo,
+) -> Result<Arena, FetchError> {
+	let db = match sd_store::SourceManager::open_file_read_only(part).await {
+		Ok(db) => db,
+		Err(err) => {
+			let _ = tokio::fs::remove_file(part).await;
+			if let sd_store::Error::NewerSchema { found, supported } = err {
+				return Err(FetchError::UpgradeRequired {
+					found,
+					supported,
+					generation: info.generation,
+				});
+			}
+			return Err(FetchError::Failed(anyhow::anyhow!(
+				"delivered database refused to open: {err}"
+			)));
+		}
+	};
+	let index = match arena_from_database(&db, &info.root).await {
+		Ok(index) => index,
+		Err(err) => {
+			db.pool().close().await;
+			let _ = tokio::fs::remove_file(part).await;
+			return Err(FetchError::Failed(err));
+		}
+	};
+	// The pool must release its handle before the file moves.
+	db.pool().close().await;
+	Ok(index)
 }
 
 /// Fetch one source's snapshot into the device's replica directory and
@@ -2570,5 +2582,129 @@ mod tests {
 		restore_from(base.path()).await;
 		assert!(known_map().read().await.contains_key(&device_id));
 		assert!(!published_facts().await.contains_key(&device_id));
+	}
+}
+
+#[cfg(test)]
+mod upgrade_required_tests {
+	//! T-REPLICA-UPGRADE: a delivered database a newer build wrote is
+	//! refused as `UpgradeRequired`, its `.part` is removed, the published
+	//! replica is untouched and still opens, the generation is not fetched
+	//! again, and `sources.list` says why.
+	use super::*;
+
+	fn info(id: Uuid, generation: u64) -> RemoteSourceInfo {
+		RemoteSourceInfo {
+			id,
+			root: PathBuf::from("/mnt/pool/kept"),
+			volume_uuid: None,
+			attached: true,
+			volume_state: None,
+			entry_count: Some(0),
+			total_bytes: Some(0),
+			generation,
+			dirty: false,
+			nested: true,
+			sidecar_store: Uuid::nil(),
+			sidecar_cursor: 0,
+		}
+	}
+
+	async fn store_file(dir: &std::path::Path, name: &str, user_version: Option<i64>) -> PathBuf {
+		let manager = sd_store::SourceManager::new(dir.join("stores"));
+		manager
+			.create(name, &sd_store::filesystem_schema())
+			.await
+			.expect("create");
+		let db = manager.open(name).await.expect("open");
+		if let Some(version) = user_version {
+			sqlx::query(&format!("PRAGMA user_version = {version}"))
+				.execute(db.pool())
+				.await
+				.expect("version");
+		}
+		let out = dir.join(format!("{name}.db"));
+		sqlx::query("VACUUM INTO ?")
+			.bind(out.to_string_lossy().into_owned())
+			.execute(db.pool())
+			.await
+			.expect("vacuum");
+		db.pool().close().await;
+		out
+	}
+
+	#[tokio::test]
+	async fn a_replica_from_a_newer_build_is_refused_and_the_old_one_stays() {
+		let base = tempfile::tempdir().expect("dir");
+		let source_id = Uuid::now_v7();
+
+		// The published, good replica at this build's schema.
+		let good = store_file(base.path(), "good", None).await;
+		let published = base.path().join(format!("{}.db", source_id.simple()));
+		std::fs::rename(&good, &published).expect("publish");
+		let published_bytes = std::fs::read(&published).expect("read");
+
+		// A delivery written by a newer build.
+		let newer = store_file(base.path(), "newer", Some(sd_store::SCHEMA_VERSION + 1)).await;
+		let part = base.path().join("delivery.part");
+		std::fs::rename(&newer, &part).expect("part");
+
+		let refused = open_delivered_database(&part, &info(source_id, 12)).await;
+		match refused {
+			Err(FetchError::UpgradeRequired {
+				found,
+				supported,
+				generation,
+			}) => {
+				assert_eq!(found, sd_store::SCHEMA_VERSION + 1);
+				assert_eq!(supported, sd_store::SCHEMA_VERSION);
+				assert_eq!(generation, 12);
+			}
+			Err(other) => panic!("expected UpgradeRequired, got {other}"),
+			Ok(_) => panic!("a newer store must not publish"),
+		}
+		assert!(!part.exists(), "the .part is removed");
+		assert_eq!(
+			std::fs::read(&published).expect("read"),
+			published_bytes,
+			"the published replica is untouched"
+		);
+		sd_store::SourceManager::open_file_read_only(&published)
+			.await
+			.expect("the previous replica still opens");
+
+		// The caller records the refusal; the same generation is then
+		// skipped, a new one is tried, and the listing says why.
+		note_upgrade_required(
+			source_id,
+			Some(UpgradeRequired {
+				found: sd_store::SCHEMA_VERSION + 1,
+				supported: sd_store::SCHEMA_VERSION,
+				generation: 12,
+			}),
+		);
+		assert!(generation_refused(source_id, 12));
+		assert!(!generation_refused(source_id, 13));
+		let entry = ReplicaEntry {
+			info: info(source_id, 12),
+			generation: 11,
+			synced_at_secs: 1,
+		};
+		let listed = crate::ops::sources::list::SourceInfo::from_replica_manifest(
+			Uuid::nil(),
+			"owner",
+			&entry,
+		);
+		assert_eq!(listed.status, "replica_upgrade_required");
+
+		// A later success clears it.
+		note_upgrade_required(source_id, None);
+		assert!(!generation_refused(source_id, 12));
+		let listed = crate::ops::sources::list::SourceInfo::from_replica_manifest(
+			Uuid::nil(),
+			"owner",
+			&entry,
+		);
+		assert_eq!(listed.status, "replica_unavailable");
 	}
 }
