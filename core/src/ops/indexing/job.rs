@@ -493,6 +493,7 @@ impl JobHandler for IndexerJob {
 				}
 				match &result {
 					Ok(_) => {
+						cache.reconcile_hold_reassigns_at(local_path).await;
 						ctx.log(format!(
 							"Marked indexing complete for: {}",
 							local_path.display()

@@ -195,6 +195,122 @@ pub enum RootAnnouncement {
 /// cost a page holds the lock for a few milliseconds.
 const REBUILD_PAGE: usize = 2_000;
 
+/// Pending hold reassigns written per partition lock. Each one runs the
+/// arena's own `InUse` scan, so the cap bounds the work under one lock; the
+/// lock is released between chunks and every chunk is processed.
+pub const RECONCILE_CHUNK: usize = 64;
+
+/// What the store says the file at a merged record's path looks like: its
+/// facet's size and exact stored modified time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreStat {
+	pub size: Option<i64>,
+	pub mtime_ms: Option<i64>,
+}
+
+impl StoreStat {
+	/// Whether an arena entry with this size and packed modified time
+	/// describes the same file. The time compares at the arena's precision,
+	/// packed the way a store rebuild packs it.
+	fn matches(&self, size: u64, modified_secs: Option<u32>) -> bool {
+		let Some(expected_size) = self.size.and_then(|size| u64::try_from(size).ok()) else {
+			return false;
+		};
+		expected_size == size && pack_store_mtime(self.mtime_ms) == modified_secs.unwrap_or(0)
+	}
+}
+
+/// A stored millisecond time as the arena packs it: through the same
+/// bounding `fill_arena_from_store` applies, then `pack_secs`.
+fn pack_store_mtime(ms: Option<i64>) -> u32 {
+	super::types::pack_secs(stored_time(ms))
+}
+
+/// How one attempt to settle a merge's arena step ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReassignOutcome {
+	/// The entry already carries the held record; nothing was written.
+	Settled,
+	/// The entry was rebound from the merged-away record to the held one.
+	Reassigned,
+	/// The entry carries the merged-away record but its stat differs from
+	/// the store's: the file changed since. The next walk decides.
+	Stale,
+	/// The entry carries some other record, or none.
+	Conflict(Option<Uuid>),
+	/// Nothing is indexed at the path yet (mid-handoff or not walked).
+	NotIndexed,
+	/// Another entry already carries the held record.
+	InUse(PathBuf),
+}
+
+/// How a merge's arena step stands after the last reconcile, for the hold
+/// list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArenaReassignState {
+	Pending,
+	Stale,
+	Conflict,
+}
+
+impl ArenaReassignState {
+	pub fn as_str(&self) -> &'static str {
+		match self {
+			Self::Pending => "pending",
+			Self::Stale => "stale",
+			Self::Conflict => "conflict",
+		}
+	}
+}
+
+/// What one reconcile of a source's pending merges did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+	pub settled: u64,
+	pub reassigned: u64,
+	pub obsolete: u64,
+	pub stale: u64,
+	pub conflict: u64,
+	pub not_indexed: u64,
+	pub corrupt: u64,
+	/// Keys left pending: everything but settled, reassigned and obsolete.
+	pub pending: u64,
+	/// Partition lock acquisitions, one per chunk of at most
+	/// [`RECONCILE_CHUNK`] keys.
+	pub chunks: u64,
+}
+
+/// Classify and, when the arena entry is provably the merged file, rebind
+/// it. Called under the partition's write lock.
+fn reassign_entry(
+	index: &mut Arena,
+	path: &Path,
+	from: Uuid,
+	to: Uuid,
+	expect: StoreStat,
+) -> ReassignOutcome {
+	let Some((id, _)) = index.child_ids(path) else {
+		return ReassignOutcome::NotIndexed;
+	};
+	let Some(facts) = index.child_facts(id) else {
+		return ReassignOutcome::NotIndexed;
+	};
+	match facts.uuid {
+		Some(held) if held == to => return ReassignOutcome::Settled,
+		Some(held) if held == from => {}
+		held => return ReassignOutcome::Conflict(held),
+	}
+	if !expect.matches(facts.size, facts.modified_secs) {
+		return ReassignOutcome::Stale;
+	}
+	match index.reassign_uuid(path, from, to) {
+		Ok(()) => ReassignOutcome::Reassigned,
+		Err(super::arena::ReassignError::NotIndexed) => ReassignOutcome::NotIndexed,
+		Err(super::arena::ReassignError::Mismatch { held }) => ReassignOutcome::Conflict(held),
+		Err(super::arena::ReassignError::InUse(other)) => ReassignOutcome::InUse(other),
+	}
+}
+
 /// A stored Unix-millisecond time as the arena can hold it, or `None`.
 ///
 /// The arena packs times as whole seconds in a `u32`; the time returned
@@ -470,6 +586,10 @@ pub struct VolumeIndex {
 	/// or going retires it on the next read instead of serving a file that
 	/// is no longer the one to read.
 	read_stores: RwLock<HashMap<Uuid, ReadHandle>>,
+	/// How the last reconcile left each merge whose arena step is still
+	/// owed, by held record, with its source. Cleared per source on the next
+	/// reconcile of that source.
+	reassign_states: Mutex<HashMap<Uuid, (Uuid, ArenaReassignState)>>,
 	/// One async gate per source, so concurrent first opens coalesce into a
 	/// single pool, ledger load, and writer task. See [`Self::store_for`].
 	store_open_gates: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
@@ -552,6 +672,7 @@ impl VolumeIndex {
 			volumes: Mutex::new(Vec::new()),
 			stores: RwLock::new(HashMap::new()),
 			read_stores: RwLock::new(HashMap::new()),
+			reassign_states: Mutex::new(HashMap::new()),
 			store_open_gates: Mutex::new(HashMap::new()),
 			relocating: tokio::sync::Mutex::new(()),
 			restored_roots: RwLock::new(None),
@@ -2222,6 +2343,229 @@ impl VolumeIndex {
 		None
 	}
 
+	/// Point the arena entry at `path` from the merged-away record `from` to
+	/// the held record `to` that a committed merge put there, provided the
+	/// entry still describes the file the store binds `to` to.
+	///
+	/// Identity is never inferred here: the entry must carry `from`, and its
+	/// size and packed modified time must match the store's facet for `to`.
+	/// Anything else is reported and left alone.
+	pub async fn reassign_record(
+		&self,
+		path: &Path,
+		from: Uuid,
+		to: Uuid,
+		expect: StoreStat,
+	) -> ReassignOutcome {
+		let Some(slot) = self.existing_slot(path) else {
+			return ReassignOutcome::NotIndexed;
+		};
+		let mut index = slot.index.write().await;
+		reassign_entry(&mut index, path, from, to, expect)
+	}
+
+	/// Settle every merge whose arena step is still owed for `store`'s
+	/// source, store first.
+	///
+	/// One store read classifies every pending key. The arena is then
+	/// written at most [`RECONCILE_CHUNK`] keys per partition lock, and the
+	/// lock is released between chunks, so a long backlog never holds a
+	/// listing on the drive for more than one chunk. A key is dropped only
+	/// when the arena carries the held record already or now (`Settled`,
+	/// `Reassigned`) or the store proves the record gone (`Obsolete`);
+	/// every other outcome stays pending and is counted.
+	pub async fn reconcile_hold_reassigns(
+		&self,
+		store: &SourceStore,
+	) -> anyhow::Result<ReconcileReport> {
+		let db = store.db();
+		let mut report = ReconcileReport::default();
+		if db.schema_version() < 9 {
+			return Ok(report);
+		}
+		let keys = db.hold_reassigns().await?;
+		if keys.is_empty() {
+			self.reassign_states
+				.lock()
+				.retain(|_, (source, _)| *source != store.id());
+			return Ok(report);
+		}
+		let facts = db.reassign_facts(&keys).await?;
+
+		let mut done = Vec::new();
+		let mut states = HashMap::new();
+		let mut by_partition: HashMap<
+			VolumeKey,
+			(Arc<Partition>, Vec<(Uuid, Uuid, PathBuf, StoreStat)>),
+		> = HashMap::new();
+		for fact in facts {
+			if !fact.hold_matches {
+				// Impossible through the API: the key names a merge the
+				// hold does not record. Kept, so nothing is lost silently.
+				tracing::error!(
+					source = %store.id(),
+					record = %fact.record,
+					from = %fact.from,
+					"hold reassign key does not match a merged hold; kept"
+				);
+				report.corrupt += 1;
+				states.insert(fact.record, ArenaReassignState::Conflict);
+				continue;
+			}
+			let Some(live) = fact.live else {
+				tracing::info!(
+					source = %store.id(),
+					record = %fact.record,
+					"merged record later left the store; its arena step is obsolete"
+				);
+				report.obsolete += 1;
+				done.push(fact.record);
+				continue;
+			};
+			let path = store.root().join(&live.path);
+			let expect = StoreStat {
+				size: live.size,
+				mtime_ms: live.mtime,
+			};
+			match self.locate(&path).and_then(|resolved| {
+				let slot = self.slots.read().get(&resolved.volume).cloned()?;
+				Some((resolved.volume, slot))
+			}) {
+				Some((volume, slot)) => by_partition
+					.entry(volume)
+					.or_insert_with(|| (slot, Vec::new()))
+					.1
+					.push((fact.record, fact.from, path, expect)),
+				None => {
+					report.not_indexed += 1;
+					states.insert(fact.record, ArenaReassignState::Pending);
+				}
+			}
+		}
+
+		for (_, (slot, pending)) in by_partition {
+			for chunk in pending.chunks(RECONCILE_CHUNK) {
+				report.chunks += 1;
+				let mut index = slot.index.write().await;
+				for (record, from, path, expect) in chunk {
+					match reassign_entry(&mut index, path, *from, *record, *expect) {
+						ReassignOutcome::Settled => {
+							report.settled += 1;
+							done.push(*record);
+						}
+						ReassignOutcome::Reassigned => {
+							report.reassigned += 1;
+							done.push(*record);
+						}
+						ReassignOutcome::Stale => {
+							report.stale += 1;
+							states.insert(*record, ArenaReassignState::Stale);
+						}
+						ReassignOutcome::NotIndexed => {
+							report.not_indexed += 1;
+							states.insert(*record, ArenaReassignState::Pending);
+						}
+						ReassignOutcome::Conflict(held) => {
+							tracing::warn!(
+								record = %record,
+								held = ?held,
+								path = %path.display(),
+								"arena holds another record where the store binds this one; kept"
+							);
+							report.conflict += 1;
+							states.insert(*record, ArenaReassignState::Conflict);
+						}
+						ReassignOutcome::InUse(other) => {
+							tracing::warn!(
+								record = %record,
+								other = %other.display(),
+								"arena already carries this record elsewhere; kept"
+							);
+							report.conflict += 1;
+							states.insert(*record, ArenaReassignState::Conflict);
+						}
+					}
+				}
+				// The lock drops here, between chunks.
+			}
+		}
+
+		if !done.is_empty() {
+			db.settle_hold_reassigns(&done).await?;
+		}
+		{
+			let mut recorded = self.reassign_states.lock();
+			recorded.retain(|_, (source, _)| *source != store.id());
+			recorded.extend(
+				states
+					.into_iter()
+					.map(|(record, state)| (record, (store.id(), state))),
+			);
+		}
+		report.pending = report.stale + report.conflict + report.not_indexed + report.corrupt;
+		Ok(report)
+	}
+
+	/// How the last reconcile left a merge's arena step, when it is still
+	/// owed. `None` when no reconcile has looked at it this session.
+	pub fn arena_reassign_state(&self, record: Uuid) -> Option<ArenaReassignState> {
+		self.reassign_states
+			.lock()
+			.get(&record)
+			.map(|(_, state)| *state)
+	}
+
+	/// Run the reconcile for the source under `path`, logging rather than
+	/// failing: the merge is durable in the store, only the arena lags.
+	pub async fn reconcile_hold_reassigns_at(&self, path: &Path) {
+		let Some(store) = self.store_for(path).await else {
+			return;
+		};
+		match self.reconcile_hold_reassigns(&store).await {
+			Ok(report) if report.pending > 0 => tracing::warn!(
+				source = %store.id(),
+				pending = report.pending,
+				"identity hold merges still owe an arena step"
+			),
+			Ok(_) => {}
+			Err(error) => tracing::warn!(
+				source = %store.id(),
+				%error,
+				"identity hold reconcile failed; the keys stay pending"
+			),
+		}
+	}
+
+	/// Reconcile every attached source on a partition that was just
+	/// restored or filled, before its first walk. A snapshot may still carry
+	/// a merged-away record where the store now binds the held one. A fill
+	/// still running leaves its keys `NotIndexed`, and the post-walk
+	/// reconcile settles them. A detached drive is skipped: nothing on it
+	/// can be written.
+	async fn reconcile_restored(&self, slot: &Arc<Partition>) {
+		if slot.is_detached() {
+			return;
+		}
+		let roots: Vec<PathBuf> = self
+			.all_sources()
+			.into_iter()
+			.filter(|(_, located)| {
+				located.volume == slot.volume
+					&& self.root_attached(&located.volume, &located.record.root)
+			})
+			.map(|(_, located)| located.record.root)
+			.collect();
+		for root in roots {
+			self.reconcile_hold_reassigns_at(&root).await;
+		}
+	}
+
+	/// The partition already serving `path`, without creating one.
+	fn existing_slot(&self, path: &Path) -> Option<Arc<Partition>> {
+		let resolved = self.locate(path)?;
+		self.slots.read().get(&resolved.volume).cloned()
+	}
+
 	/// The identity of the bytes behind a record, asked of whichever source
 	/// holds it.
 	///
@@ -2467,6 +2811,9 @@ impl VolumeIndex {
 
 		if outcome == RestoreOutcome::Snapshot && !already_restored {
 			self.announce_restored(&root);
+		}
+		if outcome != RestoreOutcome::Nothing && !already_restored {
+			self.reconcile_restored(&slot).await;
 		}
 
 		outcome != RestoreOutcome::Nothing || !slot.indexed_paths.read().is_empty()
