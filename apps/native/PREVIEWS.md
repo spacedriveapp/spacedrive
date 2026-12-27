@@ -173,6 +173,10 @@ ends.
   It runs when `SD_PREVIEW_LIBRARY` and `SD_PREVIEW_DAEMON` are set, as CI
   sets them. Pixels match on one host and renderer, not across operating
   systems.
+- Another, `tests/unreadable_store.rs`, needs the same two variables and fails
+  without them. It checks that the harness refuses a library whose store the
+  daemon cannot open. `scripts/demo-corpus/README.md` covers its second half,
+  which is run by hand.
 
 ## Running it
 
@@ -244,8 +248,9 @@ file to be previewed.
    apps/native/scripts/preview-linux.sh render --scene <name> --viewport narrow --viewport wide --out /tmp/previews
    ```
 
-4. Run `cargo test -p sd-native-preview`. A test checks that scene names
-   are unique and file safe.
+4. Run `cargo test -p sd-native-preview --bins`. A test checks that scene names
+   are unique and file safe. Without `--bins` it also runs the tests that need a
+   daemon and the demo library.
 
 ## Scenes
 

@@ -379,3 +379,134 @@ struct Sidecar {
 	variant: String,
 	format: String,
 }
+
+/// The rows here are made up from the expectation, so these are synthetic
+/// cases. A real daemon on a store it cannot open was only ever seen listing
+/// folders empty first, never with either of a folder's sizes;
+/// `tests/unreadable_store.rs` covers that one.
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	const OTHER_ID: &str = "00000000-0000-0000-0000-000000000000";
+
+	fn file(folder: &str, name: &str, entry: &Entry, id: &str, size: u64) -> wire::File {
+		let mut kind = entry.kind.clone();
+		kind[..1].make_ascii_uppercase();
+		serde_json::from_value(serde_json::json!({
+			"id": id,
+			"sd_path": { "Physical": {
+				"device_slug": "local",
+				"path": format!("/corpus/{folder}/{name}"),
+			} },
+			"kind": kind,
+			"name": name,
+			"extension": null,
+			"size": size,
+			"content_identity": null,
+			"tags": [],
+			"image_media_data": null,
+			"video_media_data": null,
+			"audio_media_data": null,
+			"created_at": "",
+			"modified_at": "",
+			"accessed_at": null,
+			"content_kind": "unknown",
+			"is_local": true,
+			"duration_seconds": null,
+		}))
+		.unwrap()
+	}
+
+	/// Judge `folder` listed as expected, except that the row called `name`
+	/// has this id and size.
+	fn judge(
+		folder: &str,
+		want: &BTreeMap<String, Entry>,
+		name: &str,
+		id: &str,
+		size: u64,
+	) -> Vec<String> {
+		let files: Vec<_> = want
+			.iter()
+			.map(|(other, entry)| {
+				if other == name {
+					file(folder, other, entry, id, size)
+				} else {
+					file(folder, other, entry, &entry.id, entry.sizes[0])
+				}
+			})
+			.collect();
+		let listing = wire::DirectoryListingOutput {
+			total_count: files.len() as u32,
+			files,
+			has_more: false,
+			awaiting_permission: false,
+			next: None,
+		};
+		listing_differences(folder, want, &listing)
+	}
+
+	/// Call `case` with every child folder in the expectation, as its parent,
+	/// the parent's rows, its name, and its own size and total.
+	fn each_child_folder(
+		mut case: impl FnMut(&str, &BTreeMap<String, Entry>, &str, &Entry, [u64; 2]),
+	) {
+		let expectation: Expectation = serde_json::from_str(EXPECTATION).unwrap();
+		let mut seen = 0;
+		for (folder, want) in &expectation.folders {
+			for (name, entry) in want.iter().filter(|(_, entry)| entry.kind == "directory") {
+				let sizes = <[u64; 2]>::try_from(entry.sizes.as_slice())
+					.unwrap_or_else(|_| panic!("{folder}/{name} needs exactly two sizes"));
+				case(folder, want, name, entry, sizes);
+				seen += 1;
+			}
+		}
+		assert_eq!(seen, 60, "child folders in the expectation");
+	}
+
+	#[test]
+	fn right_rows_pass_with_either_folder_size() {
+		each_child_folder(|folder, want, name, entry, sizes| {
+			for size in sizes {
+				let out = judge(folder, want, name, &entry.id, size);
+				assert!(out.is_empty(), "{folder}/{name} at {size}: {out:?}");
+			}
+		});
+	}
+
+	#[test]
+	fn another_record_id_fails_with_each_folder_size() {
+		each_child_folder(|folder, want, name, entry, sizes| {
+			for size in sizes {
+				assert_eq!(
+					judge(folder, want, name, OTHER_ID, size),
+					[format!(
+						"{folder}: {name}: record id {OTHER_ID}, expected {}",
+						entry.id
+					)],
+					"at size {size}"
+				);
+			}
+		});
+	}
+
+	#[test]
+	fn a_folder_size_outside_its_pair_fails() {
+		each_child_folder(|folder, want, name, entry, [own, total]| {
+			// 4096 is most folders' own size, and wrong for any other.
+			let outside = [0, 4096, own - 1, own + 1, total + 1, own + total];
+			for size in outside {
+				if size == own || size == total {
+					continue;
+				}
+				assert_eq!(
+					judge(folder, want, name, &entry.id, size),
+					[format!(
+						"{folder}: {name}: size {size}, expected {own} or {total}"
+					)]
+				);
+			}
+		});
+	}
+}

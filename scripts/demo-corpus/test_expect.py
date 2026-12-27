@@ -3,7 +3,10 @@
     python3 -m unittest discover -s scripts/demo-corpus -p 'test_*.py'
 
 A stand-in answers as sd-cli would for the expectation itself, then with one
-fault at a time. No daemon or library is needed.
+fault at a time. No daemon or library is needed. The cases are synthetic: a real
+daemon on a store it cannot open was only seen listing folders empty first, never
+with either of a folder's sizes. apps/native/preview/tests/unreadable_store.rs
+runs that daemon.
 """
 
 import os
@@ -102,7 +105,24 @@ class ContentTest(unittest.TestCase):
         for listing in library.listings.values():
             for entry in listing:
                 entry["id"] = "00000000-0000-0000-0000-000000000000"
-        self.assert_fails(library, f"{FILE}: record id 00000000")
+        # A file, and a folder at its own size.
+        self.assert_fails(library, f"{FILE}: record id 00000000", "Videos: Blender: record id 00000000")
+
+    def test_folder_totals_under_other_ids(self):
+        """The case above has each folder's own size; this has its total."""
+        library = Library()
+        for folder, entries in EXPECTATION["folders"].items():
+            library.listings[folder] = [
+                row(folder, name, [entry[0], entry[1], entry[-1]]) for name, entry in entries.items()
+            ]
+        self.assertEqual(self.differences(library), [])
+        library.asked.clear()
+        for listing in library.listings.values():
+            for entry in listing:
+                entry["id"] = "00000000-0000-0000-0000-000000000000"
+        # Videos holds only folders.
+        self.assert_fails(library, "Videos: Blender: record id 00000000", "Videos: Clips: record id 00000000")
+        self.assertNotIn(": size ", "\n".join(self.differences(library)))
 
     def test_a_wrong_size(self):
         library = Library()

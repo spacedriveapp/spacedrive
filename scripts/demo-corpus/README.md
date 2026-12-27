@@ -191,6 +191,27 @@ same file before it renders a live scene. `test_expect.py` shows the check
 failing on each fault. A freshly built snapshot has new record ids, so none of
 this applies to it.
 
+The fault cases in `test_expect.py` and in the unit tests of
+`apps/native/preview/src/expect.rs` are synthetic. That includes wrong record
+ids beside a folder's own size or its total: a real daemon on a store it cannot
+open was only seen listing folders empty first.
+
+`apps/native/preview/tests/unreadable_store.rs` runs that real daemon, on a
+scratch copy whose store claims schema 99, and requires both checks to reject
+it. It fails, rather than skips, when a binary or the library is missing. Where
+each half runs:
+
+- **Preview harness check:** in Client CI's macOS job, which already runs
+  `cargo test -p sd-native-preview` with a daemon and the library.
+- **`expect.py`:** by hand only. It needs `sd-cli`, which that job does not
+  have, so the test is ignored by default and no workflow runs it.
+
+To run both, from `apps/native` on macOS or Linux, with an unpacked demo library
+you can spare (its `corpus/` loses its write bits):
+
+    SD_PREVIEW_LIBRARY=<demo-library> SD_PREVIEW_DAEMON=<sd-daemon> SD_PREVIEW_CLI=<sd-cli> \
+      cargo test -p sd-native-preview --locked --test unreadable_store -- --include-ignored
+
 **The recipe.** The corpus is fetched, built into a library and checked:
 
 1. `fetch.py` downloads and verifies the corpus and builds the folder.
