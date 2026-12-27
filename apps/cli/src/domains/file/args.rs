@@ -887,3 +887,32 @@ impl TrashCmd {
 		FileTrashEmptyInput { os_trash: os }
 	}
 }
+
+#[derive(clap::Subcommand, Debug)]
+pub enum HoldsCmd {
+	/// Records held after a legacy pre-1970 move, with their candidates
+	List {
+		/// Include merged and discarded holds
+		#[arg(long, default_value_t = false)]
+		all: bool,
+	},
+	/// Merge a held record into the candidate that replaced it
+	Merge {
+		/// The held record
+		record: uuid::Uuid,
+		/// The candidate record to merge into
+		#[arg(long)]
+		into: uuid::Uuid,
+		/// Which overlay to keep when both records carry one: held or candidate
+		#[arg(long)]
+		keep_overlay: Option<String>,
+	},
+	/// Discard a held record for good, after seeing what it carries
+	Discard {
+		/// The held record
+		record: uuid::Uuid,
+		/// The token `discard` printed; without it only the preview is shown
+		#[arg(long)]
+		confirm: Option<String>,
+	},
+}
