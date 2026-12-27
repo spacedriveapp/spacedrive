@@ -64,6 +64,7 @@ pub mod error;
 pub mod file;
 pub mod fts;
 pub mod grants;
+pub mod hold;
 pub mod image;
 pub mod migrate;
 pub mod pre_upgrade;

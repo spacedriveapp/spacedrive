@@ -556,11 +556,26 @@ impl DecisionIndex {
 	}
 
 	/// Remove rows whose record is gone.
+	///
+	/// A held record is not gone: it waits for a person to merge or discard
+	/// it, and a merge brings its decisions back without asking the model
+	/// again. Discarded and merged-away records are gone and pruned.
 	pub async fn prune(&self) -> Result<u64> {
-		Ok(sqlx::query(
-			"DELETE FROM decision WHERE record_uuid NOT IN \
-			 (SELECT uuid FROM src.record WHERE type = 'file')",
+		let holds: Option<i64> = sqlx::query_scalar(
+			"SELECT 1 FROM src.sqlite_master WHERE type = 'table' AND name = 'identity_hold'",
 		)
+		.fetch_optional(&self.pool)
+		.await?;
+		let keep_held = if holds.is_some() {
+			" AND record_uuid NOT IN \
+			 (SELECT record_uuid FROM src.identity_hold WHERE state = 'held')"
+		} else {
+			""
+		};
+		Ok(sqlx::query(&format!(
+			"DELETE FROM decision WHERE record_uuid NOT IN \
+			 (SELECT uuid FROM src.record WHERE type = 'file'){keep_held}"
+		))
 		.execute(&self.pool)
 		.await?
 		.rows_affected())

@@ -209,12 +209,16 @@ impl SourceDb {
 		// Bare columns beside MAX(hlc) take their values from the winning
 		// row, which SQLite guarantees, so each stale uuid resolves through
 		// its most recently written evidence.
-		let orphans: Vec<(Uuid, Option<String>, Option<Uuid>, String)> = sqlx::query_as(
+		//
+		// A retired uuid is not an orphan: its record is held, discarded or
+		// merged away, and its rows wait for a person, never for a rebind.
+		let orphans: Vec<(Uuid, Option<String>, Option<Uuid>, String)> = sqlx::query_as(&format!(
 			"SELECT a.record_uuid, a.external_id, a.content_uuid, MAX(a.hlc)
 				 FROM tag_assertion a
-				 WHERE NOT EXISTS (SELECT 1 FROM record r WHERE r.uuid = a.record_uuid)
+				 WHERE NOT EXISTS (SELECT 1 FROM record r WHERE r.uuid = a.record_uuid){}
 				 GROUP BY a.record_uuid",
-		)
+			crate::hold::not_retired(self.schema_version(), "a.record_uuid")
+		))
 		.fetch_all(self.pool())
 		.await?;
 
