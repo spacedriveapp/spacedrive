@@ -208,6 +208,17 @@ pub(crate) struct Prune {
 	/// the tops of subtrees that are walked as they go.
 	flat: bool,
 	layout: u64,
+	/// Storage the closing compaction replaced, for the caller to drop once
+	/// it has let go of the arena's lock. See [`Prune::take_retired`].
+	retired: Option<NodeArena>,
+}
+
+impl Prune {
+	/// The node storage the last piece's compaction replaced, if it
+	/// compacted. Dropping it is slow at a million slots and needs no lock.
+	pub(crate) fn take_retired(&mut self) -> Option<NodeArena> {
+		self.retired.take()
+	}
 }
 
 /// Memory-efficient index for browsing unmanaged paths.
@@ -1145,6 +1156,16 @@ impl Arena {
 	/// built in full before it replaces the old one, so a failure to map the
 	/// backing file leaves the index as it was.
 	pub fn compact(&mut self) -> std::io::Result<()> {
+		self.compact_retiring().map(drop)
+	}
+
+	/// [`Arena::compact`], handing back the node storage it replaced instead
+	/// of dropping it. Dropping a million-slot arena walks every slot and
+	/// unmaps its file, which is most of what a compaction costs, and it
+	/// needs nothing from this arena: the caller drops it once the lock is
+	/// released. The swap itself is still one step under the caller's lock,
+	/// so no reader sees the old and new layouts mixed.
+	pub(crate) fn compact_retiring(&mut self) -> std::io::Result<NodeArena> {
 		let map = self.live_projection();
 		let renumber = |id: EntryId| map.get(id.as_usize()).copied().flatten();
 
@@ -1162,7 +1183,7 @@ impl Arena {
 			moved.file_count = node.file_count;
 			fresh.insert(moved)?;
 		}
-		self.arena = fresh;
+		let retired = std::mem::replace(&mut self.arena, fresh);
 
 		self.path_index.retain(|_, id| match renumber(*id) {
 			Some(new) => {
@@ -1184,20 +1205,32 @@ impl Arena {
 		// Slots moved, so an order held as slot numbers names other entries.
 		self.generation = next_generation();
 		self.layout = next_generation();
-		Ok(())
+		Ok(retired)
 	}
 
 	/// Compact when the free list has outgrown the live tree. Called after
 	/// every removal; a failure keeps the inflated arena, which still answers.
 	fn compact_if_inflated(&mut self) {
+		drop(self.compact_if_inflated_retiring());
+	}
+
+	/// [`Arena::compact_if_inflated`], handing back the replaced storage for
+	/// the caller to drop off the lock. `None` when nothing was compacted.
+	fn compact_if_inflated_retiring(&mut self) -> Option<NodeArena> {
 		let vacant = self.arena.vacant();
 		if vacant < COMPACT_MIN_VACANT || vacant <= self.arena.live() {
-			return;
+			return None;
 		}
 		let live = self.arena.live();
-		match self.compact() {
-			Ok(()) => tracing::debug!(live, vacant, "compacted arena"),
-			Err(err) => tracing::warn!(%err, live, vacant, "arena compaction failed"),
+		match self.compact_retiring() {
+			Ok(old) => {
+				tracing::debug!(live, vacant, "compacted arena");
+				Some(old)
+			}
+			Err(err) => {
+				tracing::warn!(%err, live, vacant, "arena compaction failed");
+				None
+			}
 		}
 	}
 
@@ -1889,6 +1922,7 @@ impl Arena {
 			pending: Vec::new(),
 			flat: false,
 			layout: self.layout,
+			retired: None,
 		};
 		let Some(&root_id) = self.path_index.get(root) else {
 			return prune;
@@ -2023,7 +2057,7 @@ impl Arena {
 			self.mark_dirty();
 		}
 		if prune.pending.is_empty() {
-			self.compact_if_inflated();
+			prune.retired = self.compact_if_inflated_retiring();
 			prune.layout = self.layout;
 			return false;
 		}
@@ -3261,5 +3295,170 @@ mod rollup_tests {
 		moved(&mut index, "remove a child directory", &|index| {
 			assert!(index.remove_directory_tree(&dir.join("sub")) > 0);
 		});
+	}
+}
+
+/// B4: the end-of-discard compaction of scratch holds its lock only for the
+/// swap; the replaced storage is dropped by the caller, off the lock.
+#[cfg(test)]
+mod scratch_compaction {
+	use super::*;
+	use tokio::sync::RwLock as TokioRwLock;
+
+	fn meta(path: &Path) -> EntryMetadata {
+		EntryMetadata {
+			kind: EntryKind::File,
+			path: path.to_path_buf(),
+			size: 1,
+			modified: None,
+			accessed: None,
+			created: None,
+			inode: None,
+			permissions: None,
+			uid: None,
+			gid: None,
+			link_target: None,
+			is_hidden: false,
+		}
+	}
+
+	fn put(index: &mut Arena, path: &Path) {
+		index
+			.add_entry(path.to_path_buf(), Uuid::now_v7(), meta(path))
+			.unwrap();
+	}
+
+	/// An arena with one kept file and enough pruned ones that vacancy
+	/// outgrows the live tree.
+	fn inflated() -> (Arena, PathBuf, PathBuf) {
+		let mut index = Arena::new().unwrap();
+		let keep = PathBuf::from("/keep");
+		let gone = PathBuf::from("/gone");
+		put(&mut index, &keep.join("a.bin"));
+		for i in 0..COMPACT_MIN_VACANT + 100 {
+			put(&mut index, &gone.join(format!("f{i}.bin")));
+		}
+		(index, keep, gone)
+	}
+
+	fn prune_all(index: &mut Arena, root: &Path) -> Prune {
+		let mut prune = index.begin_prune(root, Vec::new());
+		while index.prune_step(&mut prune, 512) {}
+		prune
+	}
+
+	/// Compaction completes and frees the space when nothing interferes,
+	/// and hands the replaced storage back instead of dropping it.
+	#[test]
+	fn compaction_frees_space_and_retires_the_old_storage() {
+		let (mut index, keep, gone) = inflated();
+		let slots = index.arena.len();
+		let layout = index.layout;
+		let uuid = index.get_entry_uuid(&keep.join("a.bin")).unwrap();
+
+		let mut prune = prune_all(&mut index, &gone);
+		let retired = prune.take_retired().expect("the closing step compacted");
+
+		assert_eq!(retired.len(), slots, "the old storage comes back whole");
+		assert_eq!(index.arena.vacant(), 0);
+		assert!(index.arena.len() < slots);
+		assert_ne!(index.layout, layout, "slot-numbered orders are invalidated");
+		assert_eq!(index.get_entry_uuid(&keep.join("a.bin")), Some(uuid));
+		assert_eq!(index.child_count(&keep), Some(1));
+		assert!(prune.take_retired().is_none());
+	}
+
+	/// A reader taking the lock around a compaction sees the arena before
+	/// it or after it, never between: the swap is one step under the lock.
+	#[tokio::test]
+	async fn a_reader_sees_the_old_arena_or_the_new_one() {
+		let (index, keep, gone) = inflated();
+		let slots = index.arena.len();
+		let index = Arc::new(TokioRwLock::new(index));
+
+		let mut guard = index.write().await;
+		let reader = {
+			let (index, keep) = (index.clone(), keep.clone());
+			tokio::spawn(async move {
+				let index = index.read().await;
+				(
+					index.arena.len(),
+					index.arena.vacant(),
+					index.child_count(&keep),
+					index.get_entry_uuid(&keep.join("a.bin")).is_some(),
+				)
+			})
+		};
+		tokio::task::yield_now().await;
+		assert!(!reader.is_finished(), "the reader waits on the compaction");
+		let mut prune = prune_all(&mut guard, &gone);
+		let retired = prune.take_retired();
+		drop(guard);
+
+		let (len, vacant, children, uuid) = reader.await.unwrap();
+		assert!(retired.is_some());
+		assert_ne!(len, slots, "the reader sees the compacted arena");
+		assert_eq!((vacant, children, uuid), (0, Some(1), true));
+	}
+
+	/// A write queued behind the compaction lands in the new arena and is
+	/// kept, never applied to the retired one.
+	#[tokio::test]
+	async fn a_write_during_compaction_is_kept() {
+		let (index, keep, gone) = inflated();
+		let index = Arc::new(TokioRwLock::new(index));
+
+		let mut guard = index.write().await;
+		let writer = {
+			let (index, keep) = (index.clone(), keep.clone());
+			tokio::spawn(async move {
+				let mut index = index.write().await;
+				put(&mut index, &keep.join("late.bin"));
+			})
+		};
+		tokio::task::yield_now().await;
+		let mut prune = prune_all(&mut guard, &gone);
+		let retired = prune.take_retired();
+		drop(guard);
+		writer.await.unwrap();
+
+		let index = index.read().await;
+		assert!(retired.is_some());
+		assert_eq!(index.child_count(&keep), Some(2));
+		assert_eq!(index.arena.vacant(), 0);
+		let late = index
+			.path_index
+			.get(&keep.join("late.bin"))
+			.copied()
+			.unwrap();
+		assert!(index.arena.get(late).is_some());
+	}
+
+	/// The replaced storage leaves the lock with the caller: the lock is
+	/// free while it is still alive, which is the point of the change.
+	#[tokio::test]
+	async fn the_lock_is_free_while_the_old_storage_is_alive() {
+		let (index, _keep, gone) = inflated();
+		let index = Arc::new(TokioRwLock::new(index));
+		let mut prune = index.write().await.begin_prune(&gone, Vec::new());
+		loop {
+			let more = index.write().await.prune_step(&mut prune, 512);
+			if !more {
+				break;
+			}
+		}
+		let retired = prune.take_retired().expect("compacted");
+		assert!(index.try_write().is_ok(), "the lock is not held with it");
+		drop(retired);
+	}
+
+	/// Nothing to retire when the arena is not inflated.
+	#[test]
+	fn a_small_prune_retires_nothing() {
+		let mut index = Arena::new().unwrap();
+		put(&mut index, Path::new("/a/one.bin"));
+		put(&mut index, Path::new("/b/two.bin"));
+		let mut prune = prune_all(&mut index, Path::new("/b"));
+		assert!(prune.take_retired().is_none());
 	}
 }

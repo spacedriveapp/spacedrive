@@ -161,10 +161,24 @@ pub(super) async fn prune(index: &Arc<TokioRwLock<Arena>>, root: &Path, keep: Ve
 		})
 		.await;
 		prune = back;
+		// The storage a closing compaction replaced is dropped here, with
+		// the lock already let go: at a million slots the drop is most of
+		// what the compaction costs.
+		if let Some(retired) = prune.take_retired() {
+			retire(retired).await;
+		}
 		if !more {
 			break;
 		}
 		tokio::task::yield_now().await;
+	}
+}
+
+/// Drop node storage a compaction replaced, on a blocking thread when there
+/// is a runtime, so neither a lock nor a runtime worker waits on it.
+async fn retire(old: crate::ops::indexing::NodeArena) {
+	if tokio::runtime::Handle::try_current().is_ok() {
+		let _ = tokio::task::spawn_blocking(move || drop(old)).await;
 	}
 }
 
