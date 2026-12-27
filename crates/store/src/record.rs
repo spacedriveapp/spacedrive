@@ -73,7 +73,7 @@ CREATE TABLE IF NOT EXISTS identity_alias (
 
 -- A late assertion keyed to a retired uuid whose forward could not settle:
 -- an alias cycle, a chain past its depth bound, or a differing row already
--- at the target. The delivered row itself is stored; this is the durable
+-- at the target. The delivered row itself is stored, and this is the durable
 -- record that its forward is still owed. Never deleted.
 CREATE TABLE IF NOT EXISTS identity_forward_pending (
     tag_uuid BLOB NOT NULL,
@@ -89,6 +89,16 @@ CREATE TABLE IF NOT EXISTS identity_forward_pending (
 
 /// See [`identity_schema`].
 pub const IDENTITY_SCHEMA: &str = identity_schema!();
+
+/// [`IDENTITY_SCHEMA`] split into its statements. No statement or comment in
+/// it contains a semicolon other than as a terminator.
+pub(crate) fn identity_statements() -> impl Iterator<Item = &'static str> {
+	IDENTITY_SCHEMA.split(';').filter(|chunk| {
+		chunk
+			.lines()
+			.any(|line| !line.trim().is_empty() && !line.trim_start().starts_with("--"))
+	})
+}
 
 /// Applied to every per-source index on open. All statements are
 /// `IF NOT EXISTS`, so re-applying to a populated index is a no-op.

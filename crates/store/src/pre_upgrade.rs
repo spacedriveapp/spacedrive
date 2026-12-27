@@ -40,7 +40,6 @@
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
-use futures::TryStreamExt;
 use serde::{Deserialize, Serialize};
 use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
 use sqlx::{ConnectOptions, Connection};
@@ -135,7 +134,7 @@ pub async fn measure(conn: &mut SqliteConnection) -> Result<Snapshot> {
 
 	// Virtual tables are measured through their shadow tables, which are
 	// ordinary tables and listed here like any other.
-	let names: Vec<&str> = master
+	let names: Vec<(&str, bool)> = master
 		.iter()
 		.filter(|(kind, name, _, sql)| {
 			kind == "table"
@@ -146,13 +145,19 @@ pub async fn measure(conn: &mut SqliteConnection) -> Result<Snapshot> {
 						.starts_with("CREATE VIRTUAL")
 				})
 		})
-		.map(|(_, name, _, _)| name.as_str())
+		.map(|(_, name, _, sql)| {
+			let rowid = !sql
+				.as_deref()
+				.is_some_and(|sql| sql.to_ascii_uppercase().contains("WITHOUT ROWID"));
+			(name.as_str(), rowid)
+		})
 		.collect();
 
 	let mut tables = BTreeMap::new();
-	for name in &names {
-		tables.insert(name.to_string(), measure_table(conn, name).await?);
+	for (name, rowid) in &names {
+		tables.insert(name.to_string(), measure_table(conn, name, *rowid).await?);
 	}
+	let names: Vec<&str> = names.iter().map(|(name, _)| *name).collect();
 
 	let schema_hash = if names.contains(&"_schema") {
 		sqlx::query_scalar("SELECT schema_hash FROM _schema WHERE id = 1")
@@ -181,7 +186,19 @@ pub async fn measure(conn: &mut SqliteConnection) -> Result<Snapshot> {
 	})
 }
 
-async fn measure_table(conn: &mut SqliteConnection, table: &str) -> Result<TableMeasure> {
+/// Rows read per page while measuring a rowid table.
+const MEASURE_PAGE: i64 = 4096;
+
+/// Rows are read in pages of `fetch_all` rather than through a stream: a
+/// row stream held across awaits makes every caller's future lose `Send`
+/// (sqlx's executor lifetimes do not generalize), and the open path is
+/// spawned onto the runtime. A rowid table is paged by rowid, so memory
+/// stays bounded; a `WITHOUT ROWID` table is read in one go.
+async fn measure_table(
+	conn: &mut SqliteConnection,
+	table: &str,
+	rowid: bool,
+) -> Result<TableMeasure> {
 	let columns: Vec<String> = sqlx::query_scalar("SELECT name FROM pragma_table_info(?)")
 		.bind(table)
 		.fetch_all(&mut *conn)
@@ -199,12 +216,9 @@ async fn measure_table(conn: &mut SqliteConnection, table: &str) -> Result<Table
 		.map(|column| format!("quote({})", quote_ident(column)))
 		.collect::<Vec<_>>()
 		.join(" || ',' || ");
-	let sql = format!("SELECT {row} FROM {}", quote_ident(table));
-
 	let mut lanes = [0u64; 4];
 	let mut count = 0u64;
-	let mut rows = sqlx::query_scalar::<_, String>(&sql).fetch(&mut *conn);
-	while let Some(text) = rows.try_next().await? {
+	let mut fold = |text: &str| {
 		let mut hasher = blake3::Hasher::new();
 		hasher.update(table.as_bytes());
 		hasher.update(&[0]);
@@ -216,6 +230,34 @@ async fn measure_table(conn: &mut SqliteConnection, table: &str) -> Result<Table
 			*lane = lane.wrapping_add(u64::from_le_bytes(word));
 		}
 		count += 1;
+	};
+
+	if rowid {
+		let sql = format!(
+			"SELECT _rowid_, {row} FROM {} WHERE _rowid_ > ? ORDER BY _rowid_ LIMIT ?",
+			quote_ident(table)
+		);
+		let mut after = i64::MIN;
+		loop {
+			let page: Vec<(i64, String)> = sqlx::query_as(&sql)
+				.bind(after)
+				.bind(MEASURE_PAGE)
+				.fetch_all(&mut *conn)
+				.await?;
+			for (_, text) in &page {
+				fold(text);
+			}
+			match page.last() {
+				Some((last, _)) if page.len() as i64 == MEASURE_PAGE => after = *last,
+				_ => break,
+			}
+		}
+	} else {
+		let sql = format!("SELECT {row} FROM {}", quote_ident(table));
+		let rows: Vec<String> = sqlx::query_scalar(&sql).fetch_all(&mut *conn).await?;
+		for text in &rows {
+			fold(text);
+		}
 	}
 	Ok(TableMeasure {
 		count,

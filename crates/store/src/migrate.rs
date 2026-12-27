@@ -189,9 +189,12 @@ async fn apply(conn: &mut SqliteConnection, next: i64) -> Result<()> {
 /// record's. Both start empty; [`crate::record::RECORD_SCHEMA`] creates the
 /// same shape on a fresh store.
 async fn file_identities_can_be_held(tx: &mut SqliteConnection) -> Result<()> {
-	sqlx::raw_sql(crate::record::IDENTITY_SCHEMA)
-		.execute(&mut *tx)
-		.await?;
+	// One statement at a time: `raw_sql` on a borrowed connection makes the
+	// upgrade future lose `Send` (sqlx's executor lifetimes do not
+	// generalize), and every store open is spawned onto the runtime.
+	for statement in crate::record::identity_statements() {
+		sqlx::query(statement).execute(&mut *tx).await?;
+	}
 	sqlx::query("PRAGMA user_version = 9")
 		.execute(&mut *tx)
 		.await?;

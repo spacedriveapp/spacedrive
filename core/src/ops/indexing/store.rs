@@ -21,8 +21,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use sd_store::{
-	filesystem_schema, ContentIdentity, FileKind, FileWrite, ImageFacet, Ledger, Observation,
-	PendingFacet, SourceDb, SourceManager, SubtreeRename, VideoFacet,
+	filesystem_schema, ContentIdentity, FileKind, FileWrite, Forgotten, HoldPlan, ImageFacet,
+	Ledger, Observation, PendingFacet, SourceDb, SourceManager, SubtreeRename, VideoFacet,
 };
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -1001,6 +1001,9 @@ async fn write_loop(
 	let db = &store.db;
 	let mut writes: Vec<FileWrite> = Vec::with_capacity(BATCH_SIZE);
 	let mut removals: Vec<Uuid> = Vec::new();
+	// Records to move into an identity hold instead of removing, staged
+	// beside the removals and committed in the same transaction.
+	let mut holds: Vec<HoldPlan> = Vec::new();
 	let mut renames: Vec<SubtreeRename> = Vec::new();
 	// Writes that failed to land since the last flush barrier. The next
 	// flush reports them so no job can mistake drainage for durability.
@@ -1009,25 +1012,27 @@ async fn write_loop(
 	loop {
 		// A partial batch waits out the linger; an empty one waits forever, so
 		// an idle source costs nothing.
-		let next = if writes.is_empty() && removals.is_empty() && renames.is_empty() {
-			rx.recv().await
-		} else {
-			match tokio::time::timeout(BATCH_LINGER, rx.recv()).await {
-				Ok(next) => next,
-				Err(_) => {
-					store
-						.commit(
-							&mut ledger,
-							&mut writes,
-							&mut removals,
-							&mut renames,
-							&mut failures,
-						)
-						.await;
-					continue;
+		let next =
+			if writes.is_empty() && removals.is_empty() && holds.is_empty() && renames.is_empty() {
+				rx.recv().await
+			} else {
+				match tokio::time::timeout(BATCH_LINGER, rx.recv()).await {
+					Ok(next) => next,
+					Err(_) => {
+						store
+							.commit(
+								&mut ledger,
+								&mut writes,
+								&mut removals,
+								&mut holds,
+								&mut renames,
+								&mut failures,
+							)
+							.await;
+						continue;
+					}
 				}
-			}
-		};
+			};
 
 		let Some(ingest) = next else {
 			store
@@ -1035,6 +1040,7 @@ async fn write_loop(
 					&mut ledger,
 					&mut writes,
 					&mut removals,
+					&mut holds,
 					&mut renames,
 					&mut failures,
 				)
@@ -1085,7 +1091,9 @@ async fn write_loop(
 				// rows stay: the bytes may still sit behind another record,
 				// and a hash is evidence worth keeping either way.
 				if from != observation.external_id && ledger.uuid_of(&from).is_some() {
-					removals.extend(ledger.forget_tree(&observation.external_id));
+					let (gone, held) = ledger.forget_tree(&observation.external_id);
+					removals.extend(gone);
+					holds.extend(held);
 				}
 
 				// The mover rebinds first, at its old key: a directory's
@@ -1124,9 +1132,15 @@ async fn write_loop(
 				subtree,
 			} => {
 				if subtree {
-					removals.extend(ledger.forget_tree(&external_id));
-				} else if let Some(uuid) = ledger.forget(&external_id) {
-					removals.push(uuid);
+					let (gone, held) = ledger.forget_tree(&external_id);
+					removals.extend(gone);
+					holds.extend(held);
+				} else {
+					match ledger.forget(&external_id) {
+						Some(Forgotten::Gone(uuid)) => removals.push(uuid),
+						Some(Forgotten::Held(plan)) => holds.push(plan),
+						None => {}
+					}
 				}
 			}
 			Ingest::BeginSweep => {
@@ -1137,6 +1151,7 @@ async fn write_loop(
 						&mut ledger,
 						&mut writes,
 						&mut removals,
+						&mut holds,
 						&mut renames,
 						&mut failures,
 					)
@@ -1144,12 +1159,15 @@ async fn write_loop(
 				ledger.begin_sweep();
 			}
 			Ingest::FinishSweep { unreachable } => {
-				removals.extend(ledger.finish_sweep(&unreachable));
+				let end = ledger.finish_sweep(&unreachable);
+				removals.extend(end.gone);
+				holds.extend(end.holds);
 				store
 					.commit(
 						&mut ledger,
 						&mut writes,
 						&mut removals,
+						&mut holds,
 						&mut renames,
 						&mut failures,
 					)
@@ -1170,6 +1188,7 @@ async fn write_loop(
 						&mut ledger,
 						&mut writes,
 						&mut removals,
+						&mut holds,
 						&mut renames,
 						&mut failures,
 					)
@@ -1192,6 +1211,7 @@ async fn write_loop(
 						&mut ledger,
 						&mut writes,
 						&mut removals,
+						&mut holds,
 						&mut renames,
 						&mut failures,
 					)
@@ -1208,6 +1228,7 @@ async fn write_loop(
 						&mut ledger,
 						&mut writes,
 						&mut removals,
+						&mut holds,
 						&mut renames,
 						&mut failures,
 					)
@@ -1223,6 +1244,7 @@ async fn write_loop(
 						&mut ledger,
 						&mut writes,
 						&mut removals,
+						&mut holds,
 						&mut renames,
 						&mut failures,
 					)
@@ -1238,6 +1260,7 @@ async fn write_loop(
 						&mut ledger,
 						&mut writes,
 						&mut removals,
+						&mut holds,
 						&mut renames,
 						&mut failures,
 					)
@@ -1252,12 +1275,23 @@ async fn write_loop(
 					&mut ledger,
 					&mut writes,
 					&mut removals,
+					&mut holds,
 					&mut renames,
 					&mut failures,
 				)
 				.await;
 		}
 	}
+}
+
+/// Unix milliseconds now, the time a hold is stamped with. Only the writer
+/// reads the clock; the store takes the value as an argument, so its tests
+/// pass a fixed one.
+fn unix_now_ms() -> i64 {
+	std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+		.unwrap_or(0)
 }
 
 /// The writer's handle on its store, and where it reports a full disk.
@@ -1286,16 +1320,39 @@ impl Committer {
 		ledger: &mut Ledger,
 		writes: &mut Vec<FileWrite>,
 		removals: &mut Vec<Uuid>,
+		holds: &mut Vec<HoldPlan>,
 		renames: &mut Vec<SubtreeRename>,
 		failures: &mut Failures,
 	) {
-		if writes.is_empty() && removals.is_empty() && renames.is_empty() {
+		if writes.is_empty() && removals.is_empty() && holds.is_empty() && renames.is_empty() {
 			return;
 		}
+		// A hold that cannot land must not fall back to a removal: the
+		// record stays in the store, unbound, and the next sweep decides
+		// again. Holds join the removals for the salvage's skip check.
+		let plans = std::mem::take(holds);
+		let held_at = unix_now_ms();
+		removals.extend(plans.iter().map(|plan| plan.record));
+		let plain: Vec<Uuid> = removals
+			.iter()
+			.copied()
+			.filter(|uuid| !plans.iter().any(|plan| plan.record == *uuid))
+			.collect();
 
-		match self.db.apply_files(writes, removals, renames, None).await {
+		match self
+			.db
+			.apply_files_with_holds(writes, &plain, &plans, held_at, renames, None)
+			.await
+		{
 			Ok(applied) => {
-				tracing::trace!(applied, removed = removals.len(), "source store batch");
+				tracing::trace!(
+					applied = applied.applied,
+					removed = plain.len(),
+					held = applied.held.len(),
+					"source store batch"
+				);
+				// Retired only now that the transaction committed.
+				ledger.retire(applied.held);
 				self.disk_full.lock().reason = None;
 			}
 			Err(error) if error.is_disk_full() => {
@@ -1319,7 +1376,12 @@ impl Committer {
 				// row, and name the row that actually failed, because a
 				// batch-sized error message hides the bug.
 				tracing::error!(%error, rows = writes.len(), "source store batch failed; salvaging row by row");
-				if let Err(error) = self.db.apply_files(&[], removals, renames, None).await {
+				if let Err(error) = self
+					.db
+					.apply_files_with_holds(&[], &plain, &plans, held_at, renames, None)
+					.await
+					.map(|applied| ledger.retire(applied.held))
+				{
 					tracing::error!(%error, "removals and renames failed to land");
 					self.failed(failures, removals.len() + renames.len(), &error);
 				}
