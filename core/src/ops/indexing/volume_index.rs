@@ -7235,6 +7235,7 @@ mod hold_reconcile {
 		root: PathBuf,
 		source: Uuid,
 		c: Uuid,
+		library: Arc<crate::infra::db::Database>,
 	}
 
 	const FILE: &str = "moved.bin";
@@ -7267,7 +7268,7 @@ mod hold_reconcile {
 		// A new session, as a restarted daemon sees it.
 		let cache = VolumeIndex::with_sources_dir(Some(_data.path().to_path_buf())).expect("cache");
 		cache
-			.attach_library(LIBRARY, library)
+			.attach_library(LIBRARY, library.clone())
 			.await
 			.expect("attach");
 		assert!(cache.open_stores().is_empty());
@@ -7278,6 +7279,7 @@ mod hold_reconcile {
 			root,
 			source,
 			c,
+			library,
 		}
 	}
 
@@ -7534,5 +7536,88 @@ mod hold_reconcile {
 
 		r.cache.forget_source(r.source).await.expect("forgotten");
 		assert!(r.slot().holds_settled.lock().get(&r.source).is_none());
+	}
+
+	/// Relocation clears the new root and refills it from the store, which
+	/// already binds C, so a settled merge stays settled and no cell needs
+	/// removing.
+	#[tokio::test]
+	async fn relocating_a_settled_source_keeps_the_held_record() {
+		let r = restarted(N, true).await;
+		r.restore().await;
+		assert_eq!(r.arena_uuid().await, Some(r.c));
+		let moved = tempfile::tempdir().unwrap();
+		let new_root = moved.path().to_path_buf();
+		std::fs::write(new_root.join(FILE), b"x").expect("file");
+		let anchor = tracked_volume(&r.library, &new_root).await;
+		let mut announced = r.cache.subscribe_restored_roots();
+		r.cache
+			.relocate_source(r.source, &new_root, Some(anchor))
+			.await
+			.expect("relocated");
+		// The new drive's map is new to this session, so its restore fills
+		// it from the store on a task of its own; wait for that fill to land.
+		if r.cache.is_filling_from_store(&new_root) {
+			loop {
+				let announced = announced.recv().await.expect("announcement");
+				if announced == RootAnnouncement::Available(new_root.clone()) {
+					break;
+				}
+			}
+		}
+		r.cache.ensure_restored(&new_root).await;
+		let index = r.cache.resolve_index(&new_root);
+		let at = index.read().await.get_entry_uuid(&new_root.join(FILE));
+		assert_eq!(at, Some(r.c), "the refill carries C, never N");
+		assert!(r.keys().await.is_empty());
+	}
+
+	/// More than one chunk of keys settles through the restore, and a
+	/// second restore writes nothing and leaves the generation as it was.
+	#[tokio::test]
+	async fn a_large_backlog_settles_through_the_restore_in_chunks() {
+		let s = setup().await;
+		let count = RECONCILE_CHUNK * 2 + 5;
+		let all = names("restore", count);
+		let c = s.records(&all).await;
+		let n = |i: usize| Uuid::from_u128(0xF000 + i as u128);
+		for (i, name) in all.iter().enumerate() {
+			s.arena_put(name, n(i), 1).await;
+		}
+		s.cache.mark_indexing_complete(&s.root);
+		s.cache.save_snapshot(&s.root).await.expect("save");
+		for i in 0..count {
+			s.merged(c[i], n(i)).await;
+		}
+		s.store.flush().await.expect("flush");
+		s.store.db().pool().close().await;
+		let Setup {
+			_data,
+			_root_dir,
+			cache,
+			root,
+			store,
+			library,
+		} = s;
+		drop(store);
+		drop(cache);
+		let cache = VolumeIndex::with_sources_dir(Some(_data.path().to_path_buf())).expect("cache");
+		cache
+			.attach_library(LIBRARY, library)
+			.await
+			.expect("attach");
+		assert!(cache.ensure_restored(&root).await);
+		let index = cache.resolve_index(&root);
+		for (i, name) in all.iter().enumerate() {
+			assert_eq!(
+				index.read().await.get_entry_uuid(&root.join(name)),
+				Some(c[i])
+			);
+		}
+		let generation = index.read().await.generation();
+		assert!(cache.ensure_restored(&root).await);
+		assert_eq!(index.read().await.generation(), generation);
+		let store = cache.store_for(&root.join("x")).await.expect("store");
+		assert!(store.db().hold_reassigns().await.unwrap().is_empty());
 	}
 }
