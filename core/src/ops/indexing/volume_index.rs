@@ -6689,3 +6689,318 @@ pub(crate) mod tests {
 		);
 	}
 }
+
+#[cfg(test)]
+mod hold_reconcile {
+	//! T-RECON: one case per row of the reconcile table, each asserting the
+	//! store (key present or gone) and the arena (uuid at the path, and the
+	//! generation where nothing may be written). Merged-hold state is
+	//! written directly with fixed constants; no sleeps, no wall clock.
+	use super::tests::{test_library, tracked_volume};
+	use super::*;
+	use crate::ops::indexing::metadata::EntryMetadata;
+	use crate::ops::indexing::state::EntryKind;
+
+	const LIBRARY: Uuid = Uuid::from_u128(0x5D186);
+	const HELD_AT: i64 = 1_800_000_000_000;
+
+	fn meta(path: &Path, size: u64) -> EntryMetadata {
+		EntryMetadata {
+			kind: EntryKind::File,
+			path: path.to_path_buf(),
+			size,
+			modified: None,
+			accessed: None,
+			created: None,
+			inode: None,
+			permissions: None,
+			uid: None,
+			gid: None,
+			link_target: None,
+			is_hidden: false,
+		}
+	}
+
+	struct Setup {
+		_data: tempfile::TempDir,
+		_root_dir: tempfile::TempDir,
+		cache: VolumeIndex,
+		root: PathBuf,
+		store: Arc<SourceStore>,
+	}
+
+	async fn setup() -> Setup {
+		let data = tempfile::tempdir().unwrap();
+		let root_dir = tempfile::tempdir().unwrap();
+		let root = root_dir.path().to_path_buf();
+		let library = test_library(data.path()).await;
+		let cache = VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache");
+		cache
+			.attach_library(LIBRARY, library.clone())
+			.await
+			.expect("attach");
+		let anchor = tracked_volume(&library, &root).await;
+		cache
+			.register_source(&root, Some(anchor))
+			.await
+			.expect("register");
+		let store = cache.store_for(&root.join("x")).await.expect("store");
+		Setup {
+			_data: data,
+			_root_dir: root_dir,
+			cache,
+			root,
+			store,
+		}
+	}
+
+	impl Setup {
+		/// Records in the store for `names` (size 1, no mtime), as C.
+		async fn records(&self, names: &[String]) -> Vec<Uuid> {
+			let metas: Vec<EntryMetadata> =
+				names.iter().map(|n| meta(&self.root.join(n), 1)).collect();
+			let known = vec![None; metas.len()];
+			let uuids: Vec<Uuid> = self
+				.store
+				.identify(&metas, &known)
+				.await
+				.into_iter()
+				.map(|u| u.expect("identified"))
+				.collect();
+			self.store.flush().await.expect("flush");
+			uuids
+		}
+
+		/// The store side of a committed merge C <- N: the merged hold
+		/// tombstone and the pending arena key.
+		async fn merged(&self, c: Uuid, n: Uuid) {
+			let pool = self.store.db().pool();
+			sqlx::query(
+				"INSERT INTO identity_hold (record_uuid, type, old_path, title, facet, reason,
+				  candidates, held_at, state, resolved_at, resolved_hlc, resolved_device, merged_from)
+				 VALUES (?, 'file', 'old.bin', 'old.bin', '{}', 'pre_epoch_mtime_upgrade', ?, ?,
+				  'merged', ?, '1', ?, ?)",
+			)
+			.bind(c)
+			.bind(format!("[\"{n}\"]"))
+			.bind(HELD_AT)
+			.bind(HELD_AT + 1)
+			.bind(Uuid::from_u128(0xD1))
+			.bind(n)
+			.execute(pool)
+			.await
+			.unwrap();
+			sqlx::query("INSERT INTO _sync_state (key, value) VALUES (?, ?)")
+				.bind(format!("hold_reassign:{c}"))
+				.bind(format!("{{\"from\":\"{n}\",\"revision\":0}}"))
+				.execute(pool)
+				.await
+				.unwrap();
+		}
+
+		async fn arena_put(&self, name: &str, uuid: Uuid, size: u64) {
+			let index = self.cache.create_for_indexing(self.root.clone());
+			let path = self.root.join(name);
+			index
+				.write()
+				.await
+				.add_entry(path.clone(), uuid, meta(&path, size))
+				.unwrap();
+		}
+
+		async fn arena_uuid(&self, name: &str) -> Option<Uuid> {
+			let index = self.cache.resolve_index(&self.root);
+			let index = index.read().await;
+			index.get_entry_uuid(&self.root.join(name))
+		}
+
+		async fn generation(&self) -> u64 {
+			let index = self.cache.resolve_index(&self.root);
+			let index = index.read().await;
+			index.generation()
+		}
+
+		async fn keys(&self) -> Vec<(Uuid, Uuid)> {
+			self.store.db().hold_reassigns().await.unwrap()
+		}
+	}
+
+	fn names(prefix: &str, n: usize) -> Vec<String> {
+		(0..n).map(|i| format!("{prefix}-{i}.bin")).collect()
+	}
+
+	#[tokio::test]
+	async fn reconcile_classifies_every_row_store_first() {
+		let s = setup().await;
+		let all: Vec<String> = [
+			"settled",
+			"reassign",
+			"stale",
+			"conflict",
+			"inuse",
+			"unindexed",
+			"moved",
+		]
+		.iter()
+		.map(|n| format!("{n}.bin"))
+		.collect();
+		let c = s.records(&all).await;
+		let n: Vec<Uuid> = (0..all.len())
+			.map(|i| Uuid::from_u128(0xA00 + i as u128))
+			.collect();
+		for i in 0..all.len() {
+			s.merged(c[i], n[i]).await;
+		}
+		let x = Uuid::from_u128(0xFFF);
+		s.arena_put("settled.bin", c[0], 1).await; // carries C
+		s.arena_put("reassign.bin", n[1], 1).await; // carries N, stat matches
+		s.arena_put("stale.bin", n[2], 7).await; // carries N, size differs
+		s.arena_put("conflict.bin", x, 1).await; // carries X
+		s.arena_put("inuse.bin", n[4], 1).await; // carries N, but C is elsewhere
+		s.arena_put("elsewhere.bin", c[4], 1).await;
+		// unindexed.bin: nothing at the path.
+		// moved: the store has C at moved.bin; the arena still has N at the
+		// pre-crash path and at moved.bin. Only moved.bin may change.
+		s.arena_put("before-move.bin", n[6], 1).await;
+		s.arena_put("moved.bin", n[6], 1).await;
+
+		let report = s.cache.reconcile_hold_reassigns(&s.store).await.unwrap();
+		assert_eq!(report.settled, 1);
+		assert_eq!(report.reassigned, 2, "reassign and moved");
+		assert_eq!(report.stale, 1);
+		assert_eq!(report.conflict, 2, "conflict X and InUse");
+		assert_eq!(report.not_indexed, 1);
+		assert_eq!(report.pending, 4);
+
+		assert_eq!(s.arena_uuid("settled.bin").await, Some(c[0]));
+		assert_eq!(s.arena_uuid("reassign.bin").await, Some(c[1]));
+		assert_eq!(s.arena_uuid("stale.bin").await, Some(n[2]));
+		assert_eq!(s.arena_uuid("conflict.bin").await, Some(x));
+		assert_eq!(s.arena_uuid("inuse.bin").await, Some(n[4]));
+		assert_eq!(s.arena_uuid("moved.bin").await, Some(c[6]));
+		assert_eq!(
+			s.arena_uuid("before-move.bin").await,
+			Some(n[6]),
+			"P never gets C"
+		);
+
+		let mut left: Vec<Uuid> = s.keys().await.into_iter().map(|(c, _)| c).collect();
+		left.sort();
+		let mut expect = vec![c[2], c[3], c[4], c[5]];
+		expect.sort();
+		assert_eq!(left, expect, "only settled and reassigned keys are dropped");
+		assert_eq!(s.store.counts().await.unwrap().arena_reassign_pending, 4);
+		assert_eq!(
+			s.cache.arena_reassign_state(c[2]),
+			Some(ArenaReassignState::Stale)
+		);
+		assert_eq!(
+			s.cache.arena_reassign_state(c[3]),
+			Some(ArenaReassignState::Conflict)
+		);
+		assert_eq!(
+			s.cache.arena_reassign_state(c[4]),
+			Some(ArenaReassignState::Conflict)
+		);
+		assert_eq!(
+			s.cache.arena_reassign_state(c[5]),
+			Some(ArenaReassignState::Pending)
+		);
+
+		// A second run writes nothing to the arena.
+		let generation = s.generation().await;
+		let again = s.cache.reconcile_hold_reassigns(&s.store).await.unwrap();
+		assert_eq!(again.reassigned, 0);
+		assert_eq!(again.pending, 4);
+		assert_eq!(s.generation().await, generation);
+	}
+
+	#[tokio::test]
+	async fn a_record_gone_from_the_store_makes_its_key_obsolete() {
+		let s = setup().await;
+		let c = s.records(&["gone.bin".to_string()]).await[0];
+		let n = Uuid::from_u128(0xB01);
+		s.merged(c, n).await;
+		sqlx::query("DELETE FROM record WHERE uuid = ?")
+			.bind(c)
+			.execute(s.store.db().pool())
+			.await
+			.unwrap();
+		s.arena_put("gone.bin", n, 1).await;
+		let generation = s.generation().await;
+		let report = s.cache.reconcile_hold_reassigns(&s.store).await.unwrap();
+		assert_eq!(report.obsolete, 1);
+		assert!(s.keys().await.is_empty());
+		assert_eq!(s.arena_uuid("gone.bin").await, Some(n), "arena untouched");
+		assert_eq!(s.generation().await, generation);
+	}
+
+	#[tokio::test]
+	async fn a_key_the_hold_does_not_record_is_kept() {
+		let s = setup().await;
+		let c = s.records(&["odd.bin".to_string()]).await[0];
+		let n = Uuid::from_u128(0xC01);
+		s.merged(c, n).await;
+		sqlx::query("UPDATE _sync_state SET value = ? WHERE key = ?")
+			.bind(format!(
+				"{{\"from\":\"{}\",\"revision\":0}}",
+				Uuid::from_u128(0xC02)
+			))
+			.bind(format!("hold_reassign:{c}"))
+			.execute(s.store.db().pool())
+			.await
+			.unwrap();
+		s.arena_put("odd.bin", n, 1).await;
+		let report = s.cache.reconcile_hold_reassigns(&s.store).await.unwrap();
+		assert_eq!(report.corrupt, 1);
+		assert_eq!(s.keys().await.len(), 1);
+		assert_eq!(s.arena_uuid("odd.bin").await, Some(n));
+	}
+
+	/// T-RECON-BATCH: many keys in one partition run in chunks of at most
+	/// 64 per lock, every chunk is processed, and a second run writes
+	/// nothing and leaves the generation where it was.
+	#[tokio::test]
+	async fn every_chunk_of_a_large_backlog_settles_and_a_rerun_is_a_no_op() {
+		let s = setup().await;
+		let count = RECONCILE_CHUNK * 2 + 5;
+		let all = names("batch", count);
+		let c = s.records(&all).await;
+		for (i, name) in all.iter().enumerate() {
+			let n = Uuid::from_u128(0xD000 + i as u128);
+			s.merged(c[i], n).await;
+			s.arena_put(name, n, 1).await;
+		}
+		let report = s.cache.reconcile_hold_reassigns(&s.store).await.unwrap();
+		assert_eq!(report.reassigned, count as u64);
+		assert_eq!(report.chunks, 3, "64 + 64 + 5, one lock per chunk");
+		assert!(s.keys().await.is_empty());
+		for (i, name) in all.iter().enumerate() {
+			assert_eq!(s.arena_uuid(name).await, Some(c[i]));
+		}
+
+		// The keys are gone, so a rerun reads nothing. Re-arm them as
+		// settled work to prove the Settled path bumps no generation.
+		for (i, _) in all.iter().enumerate().take(5) {
+			sqlx::query("INSERT INTO _sync_state (key, value) VALUES (?, ?)")
+				.bind(format!("hold_reassign:{}", c[i]))
+				.bind(format!(
+					"{{\"from\":\"{}\",\"revision\":0}}",
+					Uuid::from_u128(0xD000 + i as u128)
+				))
+				.execute(s.store.db().pool())
+				.await
+				.unwrap();
+		}
+		let generation = s.generation().await;
+		let again = s.cache.reconcile_hold_reassigns(&s.store).await.unwrap();
+		assert_eq!(again.settled, 5);
+		assert_eq!(again.reassigned, 0);
+		assert_eq!(
+			s.generation().await,
+			generation,
+			"settled keys write nothing"
+		);
+		assert!(s.keys().await.is_empty());
+	}
+}
