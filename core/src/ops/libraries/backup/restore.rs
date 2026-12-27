@@ -587,6 +587,9 @@ mod tests {
 				.await
 				.expect("closed");
 			drop(index.quiesce_stores(&sources, &targets).await);
+			// Windows refuses to move or copy a database another handle holds,
+			// and the fixture still holds the library; close its pool outright.
+			let _ = fixture.library.db().conn().clone().close().await;
 			Self {
 				fixture,
 				id,
@@ -668,7 +671,13 @@ mod tests {
 			let before = self.state();
 			assert!(!before.is_empty());
 			let error = self.restore().await.expect_err("refused").to_string();
-			assert!(self.state() == before, "the library changed: {error}");
+			let after = self.state();
+			let changed: Vec<&PathBuf> = before
+				.keys()
+				.chain(after.keys())
+				.filter(|path| before.get(*path) != after.get(*path))
+				.collect();
+			assert!(changed.is_empty(), "{changed:?} changed: {error}");
 			assert!(!self.data_dir().join("restore-trash").exists());
 			assert!(
 				contents(&self.data_dir().join("restore-staging")).is_empty(),
