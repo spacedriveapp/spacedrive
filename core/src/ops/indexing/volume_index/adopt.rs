@@ -58,6 +58,24 @@ pub(super) fn spawn(work: impl Future<Output = ()> + Send + 'static) {
 	}
 }
 
+/// Run `work` on an arena under its write lock, on a blocking thread when
+/// there is a runtime. A piece is milliseconds of work, but one that grows
+/// the arena's backing file flushes and remaps it, which takes far longer
+/// and must not hold a runtime worker: every task queued on that worker,
+/// listings of other drives included, would wait for it.
+pub(super) async fn write_off_runtime<T: Send + 'static>(
+	index: &Arc<TokioRwLock<Arena>>,
+	work: impl FnOnce(&mut Arena) -> T + Send + 'static,
+) -> T {
+	if tokio::runtime::Handle::try_current().is_err() {
+		return work(&mut *index.write().await);
+	}
+	let index = index.clone();
+	tokio::task::spawn_blocking(move || work(&mut index.blocking_write()))
+		.await
+		.expect("arena write on a blocking thread")
+}
+
 /// What a new partition still has to take over from scratch, once it is
 /// published.
 pub(super) struct Handoff {
@@ -133,9 +151,19 @@ pub(super) fn publish(scratch: &Partition, slot: &Partition, root: &Path, stops:
 
 /// Remove `root` and everything beneath it from an arena, a piece at a
 /// time, keeping what lies under `keep`.
-pub(super) async fn prune(index: &TokioRwLock<Arena>, root: &Path, keep: Vec<PathBuf>) {
-	let mut prune = index.write().await.begin_prune(root, keep);
-	while index.write().await.prune_step(&mut prune, CHUNK) {
+pub(super) async fn prune(index: &Arc<TokioRwLock<Arena>>, root: &Path, keep: Vec<PathBuf>) {
+	let root = root.to_path_buf();
+	let mut prune = write_off_runtime(index, move |arena| arena.begin_prune(&root, keep)).await;
+	loop {
+		let (more, back) = write_off_runtime(index, move |arena| {
+			let more = arena.prune_step(&mut prune, CHUNK);
+			(more, prune)
+		})
+		.await;
+		prune = back;
+		if !more {
+			break;
+		}
 		tokio::task::yield_now().await;
 	}
 }
@@ -225,7 +253,7 @@ async fn copy(handoff: &Handoff, root: &Path, stops: &[PathBuf]) -> bool {
 					.filter_map(|entry| entry.directory_stamp())
 					.map(|(path, stamp)| (path.to_path_buf(), stamp)),
 			);
-			slot.index.write().await.adopt_entries(piece);
+			write_off_runtime(&slot.index, move |arena| arena.adopt_entries(piece)).await;
 			#[cfg(test)]
 			held::wait(&handoff.volume_root).await;
 			tokio::task::yield_now().await;
