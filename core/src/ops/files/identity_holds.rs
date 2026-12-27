@@ -770,4 +770,44 @@ mod tests {
 		assert_eq!(holds[0].state, "held");
 		assert_eq!(held.arena_uuid().await, Some(held.n));
 	}
+
+	/// A filled settle cell does not hide a later merge: the merge removes
+	/// the cell, its own arena step fails, and the next restore settles it.
+	#[tokio::test]
+	async fn a_merge_after_the_settle_is_settled_by_the_next_restore() {
+		let held = Held::new().await;
+		let cache = held.fixture.core.context.volume_index();
+		cache.ensure_restored(&held.fixture.source).await;
+		fail_reconcile(held.c, 1);
+		let output = held.merge().await.expect("merged");
+		assert_eq!(output.arena, "pending");
+		assert_eq!(held.arena_uuid().await, Some(held.n));
+		cache.ensure_restored(&held.fixture.source).await;
+		assert_eq!(held.arena_uuid().await, Some(held.c));
+		assert!(held.rows().await.keys.is_empty());
+	}
+
+	/// A merge request dropped once its task is spawned still commits and
+	/// settles; a retry finds it merged, and nothing is written twice.
+	#[tokio::test]
+	async fn a_canceled_merge_request_still_commits() {
+		let held = Held::new().await;
+		{
+			let request = held.merge();
+			tokio::pin!(request);
+			assert!(
+				futures::poll!(request.as_mut()).is_pending(),
+				"the merge task runs"
+			);
+		}
+		// The dropped request's task was spawned first and its writer op
+		// queues first on this single-threaded runtime.
+		let retry = held.merge().await.expect("retried");
+		assert!(retry.already_merged, "the dropped request committed");
+		let rows = held.rows().await;
+		assert_eq!((rows.merged, rows.aliases), (1, 1));
+		let cache = held.fixture.core.context.volume_index();
+		cache.ensure_restored(&held.fixture.source).await;
+		assert_eq!(held.arena_uuid().await, Some(held.c));
+	}
 }
