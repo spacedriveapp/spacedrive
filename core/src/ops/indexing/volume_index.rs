@@ -6944,6 +6944,7 @@ mod hold_reconcile {
 		cache: VolumeIndex,
 		root: PathBuf,
 		store: Arc<SourceStore>,
+		library: Arc<crate::infra::db::Database>,
 	}
 
 	async fn setup() -> Setup {
@@ -6968,6 +6969,7 @@ mod hold_reconcile {
 			cache,
 			root,
 			store,
+			library,
 		}
 	}
 
@@ -7219,5 +7221,318 @@ mod hold_reconcile {
 			"settled keys write nothing"
 		);
 		assert!(s.keys().await.is_empty());
+	}
+
+	/// N, the merged-away record a snapshot saved before the merge carries.
+	const N: Uuid = Uuid::from_u128(0xE1);
+
+	/// A new session over a source whose merge C <- N committed, its arena
+	/// step owed, with `in_snapshot` saved at the path. No store is open.
+	struct Restarted {
+		_data: tempfile::TempDir,
+		_root_dir: tempfile::TempDir,
+		cache: VolumeIndex,
+		root: PathBuf,
+		source: Uuid,
+		c: Uuid,
+	}
+
+	const FILE: &str = "moved.bin";
+
+	async fn restarted(in_snapshot: Uuid, merge: bool) -> Restarted {
+		let s = setup().await;
+		let c = s.records(&[FILE.to_string()]).await[0];
+		s.arena_put(FILE, in_snapshot, 1).await;
+		s.cache.mark_indexing_complete(&s.root);
+		s.cache.save_snapshot(&s.root).await.expect("save");
+		// After the save: a save restores first, and its settle would
+		// reconcile a key already there into the snapshot.
+		if merge {
+			s.merged(c, N).await;
+		}
+		let source = s.store.id();
+		s.store.flush().await.expect("flush");
+		s.store.db().pool().close().await;
+		let Setup {
+			_data,
+			_root_dir,
+			cache,
+			root,
+			store,
+			library,
+		} = s;
+		drop(store);
+		drop(cache);
+
+		// A new session, as a restarted daemon sees it.
+		let cache = VolumeIndex::with_sources_dir(Some(_data.path().to_path_buf())).expect("cache");
+		cache
+			.attach_library(LIBRARY, library)
+			.await
+			.expect("attach");
+		assert!(cache.open_stores().is_empty());
+		Restarted {
+			_data,
+			_root_dir,
+			cache,
+			root,
+			source,
+			c,
+		}
+	}
+
+	impl Restarted {
+		async fn arena_uuid(&self) -> Option<Uuid> {
+			let index = self.cache.resolve_index(&self.root);
+			let index = index.read().await;
+			index.get_entry_uuid(&self.root.join(FILE))
+		}
+
+		fn file(&self) -> PathBuf {
+			let record = self.cache.find_source(self.source).expect("source").record;
+			self.cache
+				.store_dir_of(&record)
+				.expect("dir")
+				.join("data.db")
+		}
+
+		/// The store's keys, read without opening a writer.
+		async fn keys(&self) -> Vec<(Uuid, Uuid)> {
+			let db = sd_store::SourceManager::open_file_read_only(&self.file())
+				.await
+				.expect("read");
+			let keys = db.hold_reassigns().await.expect("keys");
+			db.pool().close().await;
+			keys
+		}
+
+		fn slot(&self) -> Arc<Partition> {
+			self.cache.existing_slot(&self.root).expect("slot")
+		}
+
+		fn settled(&self) -> bool {
+			self.slot()
+				.holds_settled
+				.lock()
+				.get(&self.source)
+				.is_some_and(|cell| cell.initialized())
+		}
+
+		async fn restore(&self) {
+			assert!(self.cache.ensure_restored(&self.root).await);
+		}
+	}
+
+	fn hook(source: Uuid) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+		let entered = Arc::new(tokio::sync::Notify::new());
+		let release = Arc::new(tokio::sync::Notify::new());
+		settle_hooks::install(
+			source,
+			settle_hooks::Hook {
+				pause: Some((entered.clone(), release.clone())),
+				..Default::default()
+			},
+		);
+		(entered, release)
+	}
+
+	fn failing(source: Uuid, fail: u32) {
+		settle_hooks::install(
+			source,
+			settle_hooks::Hook {
+				fail,
+				..Default::default()
+			},
+		);
+	}
+
+	/// T-SETTLE-FIRST: the first `ensure_restored` of a new session puts C
+	/// at P although the source's store was not open, and settles the key.
+	#[tokio::test]
+	async fn the_first_restore_settles_a_merge_whose_store_is_not_open() {
+		let r = restarted(N, true).await;
+		assert_eq!(r.keys().await.len(), 1);
+		r.restore().await;
+		assert_eq!(r.arena_uuid().await, Some(r.c));
+		assert!(r.keys().await.is_empty());
+		assert!(r.settled());
+	}
+
+	/// A store first opened through `store_for`, after a restore that did
+	/// not settle, reconciles on that open.
+	#[tokio::test]
+	async fn a_store_first_opened_after_the_restore_reconciles_on_open() {
+		let r = restarted(N, true).await;
+		failing(r.source, u32::MAX);
+		r.restore().await;
+		assert_eq!(r.arena_uuid().await, Some(N), "the settle failed");
+		assert!(r.cache.open_stores().is_empty());
+		r.cache.store_for(&r.root.join(FILE)).await.expect("store");
+		assert_eq!(r.arena_uuid().await, Some(r.c));
+		assert!(r.keys().await.is_empty());
+	}
+
+	/// Two first callers share one attempt; neither returns before it ends,
+	/// and both see C.
+	#[tokio::test]
+	async fn concurrent_first_callers_share_one_attempt_and_both_see_it() {
+		let r = restarted(N, true).await;
+		let (entered, release) = hook(r.source);
+		let watch = async {
+			entered.notified().await;
+			assert_eq!(r.arena_uuid().await, Some(N), "the attempt is held");
+			release.notify_one();
+		};
+		let first = async {
+			r.restore().await;
+			r.arena_uuid().await
+		};
+		let second = async {
+			r.restore().await;
+			r.arena_uuid().await
+		};
+		let (a, b, ()) = tokio::join!(first, second, watch);
+		assert_eq!((a, b), (Some(r.c), Some(r.c)));
+		assert_eq!(settle_hooks::attempts(r.source), 1);
+	}
+
+	/// The caller running the attempt is dropped partway: the cell stays
+	/// empty and the next caller settles.
+	#[tokio::test]
+	async fn a_canceled_attempt_leaves_the_cell_empty_for_the_next_caller() {
+		let r = restarted(N, true).await;
+		let (entered, _release) = hook(r.source);
+		tokio::select! {
+			_ = r.cache.ensure_restored(&r.root) => panic!("the attempt is held"),
+			_ = entered.notified() => {}
+		}
+		assert!(!r.settled());
+		assert_eq!(r.arena_uuid().await, Some(N));
+		settle_hooks::update(r.source, |hook| hook.pause = None);
+		r.restore().await;
+		assert_eq!(r.arena_uuid().await, Some(r.c));
+		assert_eq!(settle_hooks::attempts(r.source), 2);
+	}
+
+	/// A failed attempt fails nothing; the key stays pending and the next
+	/// call settles it. A detached drive and a fill in progress defer the
+	/// same way.
+	#[tokio::test]
+	async fn a_failed_or_deferred_attempt_is_retried_by_the_next_call() {
+		let r = restarted(N, true).await;
+		failing(r.source, 1);
+		r.restore().await;
+		assert_eq!(r.arena_uuid().await, Some(N));
+		assert_eq!(r.keys().await.len(), 1);
+		assert!(!r.settled());
+
+		r.slot().set_detached(true);
+		r.restore().await;
+		assert!(!r.settled(), "a detached drive is not written");
+		r.slot().set_detached(false);
+
+		r.slot().filling_from_store.write().insert(r.root.clone());
+		r.restore().await;
+		assert!(!r.settled(), "a fill in progress defers");
+		r.slot().filling_from_store.write().remove(&r.root);
+		assert_eq!(
+			settle_hooks::attempts(r.source),
+			1,
+			"deferred before the seam"
+		);
+
+		r.restore().await;
+		assert_eq!(r.arena_uuid().await, Some(r.c));
+		assert!(r.keys().await.is_empty());
+	}
+
+	/// A genuine conflict is tried, stays pending and visible, and the
+	/// restore still answers. Filled means attempted, not resolved.
+	#[tokio::test]
+	async fn a_conflict_stays_pending_and_the_restore_still_answers() {
+		let other = Uuid::from_u128(0xE2);
+		let r = restarted(other, true).await;
+		r.restore().await;
+		assert_eq!(r.arena_uuid().await, Some(other));
+		assert_eq!(r.keys().await.len(), 1);
+		assert_eq!(
+			r.cache.arena_reassign_state(r.c),
+			Some(ArenaReassignState::Conflict)
+		);
+		assert!(r.settled());
+	}
+
+	/// A source with nothing owed gets no writer from the restore path, and
+	/// a store below schema 9 is read without migrating it.
+	#[tokio::test]
+	async fn the_restore_opens_no_writer_without_keys_and_migrates_nothing() {
+		let r = restarted(N, false).await;
+		r.restore().await;
+		assert!(r.cache.open_stores().is_empty());
+		assert!(r.settled());
+
+		let r = restarted(N, true).await;
+		let options = sqlx::sqlite::SqliteConnectOptions::new().filename(r.file());
+		let mut conn = sqlx::ConnectOptions::connect(&options).await.expect("open");
+		sqlx::query("PRAGMA user_version = 8")
+			.execute(&mut conn)
+			.await
+			.expect("version");
+		sqlx::Connection::close(conn).await.expect("close");
+		r.restore().await;
+		assert!(r.cache.open_stores().is_empty());
+		assert!(r.settled(), "below schema 9 nothing is owed");
+		let db = sd_store::SourceManager::open_file_read_only(&r.file())
+			.await
+			.expect("read");
+		assert_eq!(db.schema_version(), 8, "not migrated");
+		db.pool().close().await;
+	}
+
+	/// With every cell filled a restore makes no attempt; settling twice
+	/// changes nothing. A merge's or a forget's removal of the cell makes
+	/// the next call try again, and an attempt that was running when the
+	/// cell went fills only the cell it started with.
+	#[tokio::test]
+	async fn removing_a_cell_makes_the_next_restore_try_again() {
+		let r = restarted(N, true).await;
+		let (entered, release) = hook(r.source);
+		let forget = async {
+			entered.notified().await;
+			r.cache.forget_hold_settlement(r.source);
+			release.notify_one();
+		};
+		tokio::join!(r.restore(), forget);
+		assert!(!r.settled(), "the running attempt's cell was removed");
+		settle_hooks::update(r.source, |hook| hook.pause = None);
+
+		r.restore().await;
+		assert!(r.settled());
+		assert_eq!(settle_hooks::attempts(r.source), 2);
+		let generation = {
+			let index = r.cache.resolve_index(&r.root);
+			let index = index.read().await;
+			index.generation()
+		};
+		r.restore().await;
+		assert_eq!(
+			settle_hooks::attempts(r.source),
+			2,
+			"a filled cell makes no attempt"
+		);
+		let index = r.cache.resolve_index(&r.root);
+		assert_eq!(index.read().await.generation(), generation);
+
+		r.cache.forget_hold_settlement(r.source);
+		r.restore().await;
+		assert_eq!(settle_hooks::attempts(r.source), 3);
+		assert_eq!(
+			r.arena_uuid().await,
+			Some(r.c),
+			"settling again changes nothing"
+		);
+
+		r.cache.forget_source(r.source).await.expect("forgotten");
+		assert!(r.slot().holds_settled.lock().get(&r.source).is_none());
 	}
 }

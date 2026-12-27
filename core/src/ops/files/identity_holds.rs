@@ -336,55 +336,76 @@ impl LibraryAction for MergeHoldAction {
 		context: Arc<CoreContext>,
 	) -> Result<Self::Output, ActionError> {
 		let store = source_store(&context, self.input.source).await?;
-		let resolution = store
-			.resolve_hold(HoldOp::Merge {
-				record: self.input.record,
-				candidate: self.input.into,
-				overlay: self.input.keep_overlay.map(Into::into),
-				stamp: device_stamp(&context)?,
-				at: now_ms(),
-			})
-			.await
-			.map_err(refusal)?;
-		let crate::ops::indexing::store::HoldResolution::Merged(outcome) = resolution else {
-			return Err(ActionError::Internal("unexpected resolution".into()));
+		let op = HoldOp::Merge {
+			record: self.input.record,
+			candidate: self.input.into,
+			overlay: self.input.keep_overlay.map(Into::into),
+			stamp: device_stamp(&context)?,
+			at: now_ms(),
 		};
-		let (already_merged, path) = match outcome {
-			sd_store::hold::MergeOutcome::Merged { path, .. } => (false, Some(path)),
-			sd_store::hold::MergeOutcome::AlreadyMerged { .. } => (true, None),
-		};
-		// The merge is durable; the arena step settles here or on the next
-		// reconcile. The reconcile checks the store, so it is the one path.
-		let cache = context.volume_index();
-		let arena = match settle_arena(cache, &store, self.input.record).await {
-			Ok(report) => match cache.arena_reassign_state(self.input.record) {
-				Some(state) => state.as_str(),
-				None if report.reassigned > 0 => "reassigned",
-				None => "settled",
-			},
-			// Reporting a failure here would claim a committed merge did not
-			// happen. The durable key is still there, so a later reconcile
-			// settles it. Any state recorded earlier may be out of date.
-			Err(error) => {
-				tracing::error!(
-					source = %self.input.source,
-					record = %self.input.record,
-					error = %format!("{error:#}"),
-					"identity hold merged, but its arena step failed; the key stays pending"
-				);
-				"pending"
-			}
-		};
-		Ok(MergeHoldOutput {
-			already_merged,
-			path,
-			arena: arena.to_string(),
-		})
+		// The store's writer finishes a queued merge even when this request
+		// is dropped, so the merge, the forgetting of the source's settled
+		// cells and the reconcile run on one task the request cannot cancel.
+		// The cells go whether the merge reports success or not: an error can
+		// hide a commit, and any settle that read the keys earlier is void.
+		let input = self.input.clone();
+		let task = tokio::spawn(async move {
+			let resolved = store.resolve_hold(op).await;
+			let cache = context.volume_index();
+			cache.forget_hold_settlement(input.source);
+			let resolution = resolved.map_err(refusal)?;
+			merged(cache, &store, &input, resolution).await
+		});
+		task.await
+			.map_err(|e| ActionError::Internal(format!("merge task: {e}")))?
 	}
 
 	fn action_kind(&self) -> &'static str {
 		"files.identity_holds.merge"
 	}
+}
+
+/// The answer to a merge that `resolve_hold` returned, settling its arena
+/// step on the way.
+async fn merged(
+	cache: &VolumeIndex,
+	store: &SourceStore,
+	input: &MergeHoldInput,
+	resolution: crate::ops::indexing::store::HoldResolution,
+) -> Result<MergeHoldOutput, ActionError> {
+	let crate::ops::indexing::store::HoldResolution::Merged(outcome) = resolution else {
+		return Err(ActionError::Internal("unexpected resolution".into()));
+	};
+	let (already_merged, path) = match outcome {
+		sd_store::hold::MergeOutcome::Merged { path, .. } => (false, Some(path)),
+		sd_store::hold::MergeOutcome::AlreadyMerged { .. } => (true, None),
+	};
+	// The merge is durable; the arena step settles here or on the next
+	// reconcile. The reconcile checks the store, so it is the one path.
+	let arena = match settle_arena(cache, store, input.record).await {
+		Ok(report) => match cache.arena_reassign_state(input.record) {
+			Some(state) => state.as_str(),
+			None if report.reassigned > 0 => "reassigned",
+			None => "settled",
+		},
+		// Reporting a failure here would claim a committed merge did not
+		// happen. The durable key is still there, so a later reconcile
+		// settles it. Any state recorded earlier may be out of date.
+		Err(error) => {
+			tracing::error!(
+				source = %input.source,
+				record = %input.record,
+				error = %format!("{error:#}"),
+				"identity hold merged, but its arena step failed; the key stays pending"
+			);
+			"pending"
+		}
+	};
+	Ok(MergeHoldOutput {
+		already_merged,
+		path,
+		arena: arena.to_string(),
+	})
 }
 
 crate::register_library_action!(MergeHoldAction, "files.identity_holds.merge");
