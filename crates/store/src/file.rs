@@ -210,6 +210,67 @@ pub struct Ledger {
 	/// Held only for the duration of a walk, so the resting cost of a ledger
 	/// is the bindings and the two indexes.
 	unseen: Option<HashSet<Uuid>>,
+	/// Uuids no new file may take: records held or discarded by an identity
+	/// hold, and uuids a merge retired. Changed only after the store
+	/// transaction that retires them commits.
+	retired: HashSet<Uuid>,
+}
+
+/// Why a record is held rather than removed. The only reason today.
+pub const HOLD_REASON_PRE_EPOCH: &str = "pre_epoch_mtime_upgrade";
+
+/// A record a sweep or a lost event would have removed, kept because
+/// another binding looks like the same file seen through a newer build.
+///
+/// Before pre-1970 mtimes were stored as negative milliseconds, every one of
+/// them was stored as `0`. The first walk after the change sees the same file
+/// with a negative mtime, which no longer corroborates the move, so the file
+/// resolves fresh under a new uuid and the old record would be swept along
+/// with everything a person said about it. A hold keeps the old record aside
+/// until a person merges or discards it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HoldPlan {
+	pub record: Uuid,
+	pub old_path: Arc<str>,
+	pub candidates: Vec<Uuid>,
+}
+
+/// What ending a sweep forgot.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SweepEnd {
+	/// Records to remove.
+	pub gone: Vec<Uuid>,
+	/// Records to hold instead.
+	pub holds: Vec<HoldPlan>,
+}
+
+/// What forgetting one path forgot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Forgotten {
+	Gone(Uuid),
+	Held(HoldPlan),
+}
+
+/// Whether `held` and `twin` are the legacy and the current view of one file:
+/// the legacy row stored `0` for a pre-1970 mtime, the twin stores it negative,
+/// and inode and size agree.
+///
+/// | held mtime | twin mtime | hold? |
+/// |---|---|---|
+/// | 0 | below 0 | yes |
+/// | 0 | 1 (the exact epoch) | no |
+/// | 0 | 0 (no mtime) | no |
+/// | anything else, `-1` (unsettled) included | any | no |
+///
+/// An unsettled binding carries size `-1`, which never equals a held size of
+/// at least 0, so neither side of the sentinel can trigger a hold.
+fn is_twin(held: &Binding, twin: &Binding) -> bool {
+	held.mtime == 0
+		&& held.size >= 0
+		&& held.inode.is_some()
+		&& twin.inode == held.inode
+		&& twin.mtime < 0
+		&& twin.size == held.size
 }
 
 impl Ledger {
@@ -239,6 +300,7 @@ impl Ledger {
 		let mut ledger = Self {
 			bindings: HashMap::with_capacity(capacity),
 			by_inode: HashMap::with_capacity(capacity),
+			retired: load_retired(pool).await?,
 			..Self::default()
 		};
 		let mut rows = sqlx::query_as::<_, LedgerRow>(
@@ -267,6 +329,75 @@ impl Ledger {
 			);
 		}
 		Ok(ledger)
+	}
+
+	/// Whether a uuid is retired: held, discarded, or merged away.
+	pub fn is_retired(&self, uuid: Uuid) -> bool {
+		self.retired.contains(&uuid)
+	}
+
+	/// Mark uuids retired once the transaction that retired them committed.
+	pub fn retire(&mut self, uuids: impl IntoIterator<Item = Uuid>) {
+		self.retired.extend(uuids);
+	}
+
+	/// Return a uuid to use once a merge has brought its record back.
+	pub fn unretire(&mut self, uuid: Uuid) {
+		self.retired.remove(&uuid);
+	}
+
+	/// Move the binding of `from` to `to`, as a committed merge re-inserted
+	/// the held record `to` where `from` stood. A sweep in progress counts
+	/// `to` as seen exactly when it counted `from`.
+	pub fn replace_identity(&mut self, from: Uuid, to: Uuid) {
+		let Some(binding) = self.bindings.remove(&from) else {
+			return;
+		};
+		if self.by_path.get(&binding.external_id) == Some(&from) {
+			self.by_path.insert(binding.external_id.clone(), to);
+		}
+		if let Some(inode) = binding.inode {
+			if self.by_inode.get(&inode) == Some(&from) {
+				self.by_inode.insert(inode, to);
+			}
+		}
+		if let Some(unseen) = &mut self.unseen {
+			if unseen.remove(&from) {
+				unseen.insert(to);
+			}
+		}
+		self.bindings.insert(to, binding);
+	}
+
+	/// Drop a binding, touching the inode index only where it points at this
+	/// uuid: another binding may share the inode, and its entry is its own.
+	fn unbind(&mut self, uuid: Uuid) -> Option<Binding> {
+		let binding = self.bindings.remove(&uuid)?;
+		if self.by_path.get(&binding.external_id) == Some(&uuid) {
+			self.by_path.remove(&binding.external_id);
+		}
+		if let Some(inode) = binding.inode {
+			if self.by_inode.get(&inode) == Some(&uuid) {
+				self.by_inode.remove(&inode);
+			}
+		}
+		Some(binding)
+	}
+
+	/// A hold for `uuid` against the binding the inode index points at, if
+	/// that binding is its twin. Read before `uuid` is unbound.
+	fn hold_against_inode(&self, uuid: Uuid) -> Option<HoldPlan> {
+		let held = self.bindings.get(&uuid)?;
+		let twin_uuid = *self.by_inode.get(&held.inode?)?;
+		if twin_uuid == uuid {
+			return None;
+		}
+		let twin = self.bindings.get(&twin_uuid)?;
+		is_twin(held, twin).then(|| HoldPlan {
+			record: uuid,
+			old_path: held.external_id.clone(),
+			candidates: vec![twin_uuid],
+		})
 	}
 
 	fn bind(&mut self, uuid: Uuid, binding: Binding) {
@@ -356,7 +487,14 @@ impl Ledger {
 			}
 		}
 
-		Resolution::Fresh(observation.identity.unwrap_or_else(Uuid::now_v7))
+		// A uuid the arena still hands out for a held, discarded or merged
+		// record is never taken again: the record it names is not this file.
+		Resolution::Fresh(
+			observation
+				.identity
+				.filter(|identity| !self.retired.contains(identity))
+				.unwrap_or_else(Uuid::now_v7),
+		)
 	}
 
 	/// Rebind a record whose move the watcher actually saw.
@@ -409,9 +547,14 @@ impl Ledger {
 	/// one cannot delete a source by accident. That also covers a walk resumed
 	/// in a new process: the ledger reloaded without a sweep, and the resumed
 	/// half of the enumeration is not grounds for condemning the first half.
-	pub fn finish_sweep(&mut self, unreachable: &[String]) -> Vec<Uuid> {
+	///
+	/// An unseen file or symlink whose twin this sweep did see is held rather
+	/// than removed (see [`HoldPlan`]). Twins are found in one pass over the
+	/// seen bindings, not through the inode index, which keeps one binding
+	/// per inode.
+	pub fn finish_sweep(&mut self, unreachable: &[String]) -> SweepEnd {
 		let Some(unseen) = self.unseen.take() else {
-			return Vec::new();
+			return SweepEnd::default();
 		};
 
 		// A sweep that wants to erase most of the store is evidence about the
@@ -428,11 +571,12 @@ impl Ledger {
 				total,
 				"sweep refused: it saw too little of what the store holds"
 			);
-			return Vec::new();
+			return SweepEnd::default();
 		}
 
 		let gone: Vec<Uuid> = unseen
-			.into_iter()
+			.iter()
+			.copied()
 			.filter(|uuid| {
 				let Some(binding) = self.bindings.get(uuid) else {
 					return false;
@@ -443,15 +587,46 @@ impl Ledger {
 			})
 			.collect();
 
-		for uuid in &gone {
-			if let Some(binding) = self.bindings.remove(uuid) {
-				self.by_path.remove(&binding.external_id);
-				if let Some(inode) = binding.inode {
-					self.by_inode.remove(&inode);
-				}
+		let mut twins: HashMap<i64, Vec<Uuid>> = HashMap::new();
+		for (uuid, binding) in &self.bindings {
+			if unseen.contains(uuid) || binding.mtime >= 0 || binding.size < 0 {
+				continue;
+			}
+			if let Some(inode) = binding.inode {
+				twins.entry(inode).or_default().push(*uuid);
 			}
 		}
-		gone
+
+		let mut end = SweepEnd::default();
+		for uuid in gone {
+			let held = &self.bindings[&uuid];
+			let mut candidates: Vec<Uuid> = held
+				.inode
+				.and_then(|inode| twins.get(&inode))
+				.into_iter()
+				.flatten()
+				.copied()
+				.filter(|twin| is_twin(held, &self.bindings[twin]))
+				.collect();
+			candidates.sort();
+			if candidates.is_empty() {
+				end.gone.push(uuid);
+			} else {
+				end.holds.push(HoldPlan {
+					record: uuid,
+					old_path: held.external_id.clone(),
+					candidates,
+				});
+			}
+		}
+		for uuid in end
+			.gone
+			.iter()
+			.chain(end.holds.iter().map(|plan| &plan.record))
+		{
+			self.unbind(*uuid);
+		}
+		end
 	}
 
 	/// Whether a sweep is running.
@@ -462,22 +637,18 @@ impl Ledger {
 	/// Forget a path and everything under it, which is what a directory delete
 	/// comes to: one event in, a subtree out.
 	///
-	pub fn forget_tree(&mut self, external_id: &str) -> Vec<Uuid> {
-		let gone: Vec<Uuid> = self
-			.subtree(external_id)
-			.into_iter()
-			.map(|(_, uuid)| uuid)
-			.collect();
-
-		for uuid in &gone {
-			if let Some(binding) = self.bindings.remove(uuid) {
-				self.by_path.remove(&binding.external_id);
-				if let Some(inode) = binding.inode {
-					self.by_inode.remove(&inode);
-				}
+	/// A record under it with a twin elsewhere is held rather than removed.
+	pub fn forget_tree(&mut self, external_id: &str) -> (Vec<Uuid>, Vec<HoldPlan>) {
+		let mut gone = Vec::new();
+		let mut holds = Vec::new();
+		for (_, uuid) in self.subtree(external_id) {
+			match self.hold_against_inode(uuid) {
+				Some(plan) => holds.push(plan),
+				None => gone.push(uuid),
 			}
+			self.unbind(uuid);
 		}
-		gone
+		(gone, holds)
 	}
 
 	/// Re-key a path and everything under it, which is what a directory rename
@@ -514,15 +685,17 @@ impl Ledger {
 			.collect()
 	}
 
-	/// Forget a path. The watcher calls this on a delete it saw.
-	pub fn forget(&mut self, external_id: &str) -> Option<Uuid> {
-		let uuid = self.by_path.remove(external_id)?;
-		if let Some(binding) = self.bindings.remove(&uuid) {
-			if let Some(inode) = binding.inode {
-				self.by_inode.remove(&inode);
-			}
-		}
-		Some(uuid)
+	/// Forget a path. The watcher calls this on a delete it saw. A record
+	/// whose twin is bound elsewhere is held rather than removed.
+	pub fn forget(&mut self, external_id: &str) -> Option<Forgotten> {
+		let uuid = *self.by_path.get(external_id)?;
+		let forgotten = match self.hold_against_inode(uuid) {
+			Some(plan) => Forgotten::Held(plan),
+			None => Forgotten::Gone(uuid),
+		};
+		self.unbind(uuid);
+		self.by_path.remove(external_id);
+		Some(forgotten)
 	}
 
 	/// Keep a record's identity at its path but forget that a row landed for
@@ -598,6 +771,59 @@ const INSERT_DIRECTORY_PATH: &str = "\
 INSERT INTO directory_path (record_uuid, path) VALUES (?, ?)
  ON CONFLICT (record_uuid) DO UPDATE SET path = excluded.path";
 
+/// Every uuid a new file may not take, from a store at schema 9 or later.
+/// An older store has no hold tables and nothing retired.
+async fn load_retired(pool: &sqlx::SqlitePool) -> Result<HashSet<Uuid>> {
+	let present: Option<i64> = sqlx::query_scalar(
+		"SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'identity_alias'",
+	)
+	.fetch_optional(pool)
+	.await?;
+	if present.is_none() {
+		return Ok(HashSet::new());
+	}
+	Ok(sqlx::query_scalar::<_, Uuid>(
+		"SELECT record_uuid FROM identity_hold WHERE state IN ('held', 'discarded')
+		 UNION SELECT old_uuid FROM identity_alias",
+	)
+	.fetch_all(pool)
+	.await?
+	.into_iter()
+	.collect())
+}
+
+/// What [`SourceDb::apply_files_with_holds`] did.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct FilesApplied {
+	/// Rows written.
+	pub applied: u64,
+	/// Records moved into a hold. A plan missing here was removed instead:
+	/// a directory, or a record already gone.
+	pub held: Vec<Uuid>,
+}
+
+/// Move a record into `identity_hold`, copying its facet and edges, when it
+/// is a file or symlink still in `record`. Uuids travel as hex inside the
+/// JSON, which carries no blobs.
+const HOLD_RECORD: &str = "\
+INSERT INTO identity_hold
+	(record_uuid, type, old_parent_uuid, old_path, title, created_at, modified_at,
+	 content_uuid, facet, edges, reason, candidates, held_at, state)
+ SELECT r.uuid, r.type, r.parent_uuid, ?, coalesce(r.title, ''), r.created_at, r.modified_at,
+	c.uuid,
+	json_object('size', f.size, 'mtime', f.mtime, 'atime', f.atime, 'inode', f.inode,
+		'mode', f.mode, 'uid', f.uid, 'gid', f.gid, 'link_target', f.link_target,
+		'extension', f.extension, 'is_hidden', f.is_hidden, 'content_error', f.content_error),
+	(SELECT json_group_array(json_object('src', hex(e.src_uuid), 'dst', hex(e.dst_uuid),
+		'type', e.type, 'ord', e.ord, 'created_at', e.created_at))
+	   FROM edge e WHERE e.src_uuid = r.uuid OR e.dst_uuid = r.uuid),
+	?, ?, ?, 'held'
+ FROM record r
+ JOIN facet_file f ON f.record_uuid = r.uuid
+ LEFT JOIN content c ON c.id = r.content_id
+ WHERE r.uuid = ? AND r.type IN ('file', 'symlink')
+   AND NOT EXISTS (SELECT 1 FROM identity_hold h WHERE h.record_uuid = r.uuid)";
+
 /// The order a batch has to be written in, as indexes into it.
 ///
 /// `record.parent_uuid` is a foreign key, so a child written ahead of a parent
@@ -659,9 +885,51 @@ impl SourceDb {
 		renames: &[SubtreeRename],
 		watermark: Option<Watermark<'_>>,
 	) -> Result<u64> {
+		Ok(self
+			.apply_files_with_holds(writes, removals, &[], 0, renames, watermark)
+			.await?
+			.applied)
+	}
+
+	/// [`Self::apply_files`], moving each hold plan's record into
+	/// `identity_hold` first, in the same transaction. `held_at` is the unix
+	/// milliseconds the caller stamps the holds with.
+	///
+	/// A held record leaves `record`, so its facet and edges cascade; their
+	/// copies live in the hold row. Its tags and overlay stay keyed by its
+	/// uuid and inert. A plan whose record is a directory, or no longer in
+	/// `record`, is removed as it always was.
+	pub async fn apply_files_with_holds(
+		&self,
+		writes: &[FileWrite],
+		removals: &[Uuid],
+		holds: &[HoldPlan],
+		held_at: i64,
+		renames: &[SubtreeRename],
+		watermark: Option<Watermark<'_>>,
+	) -> Result<FilesApplied> {
 		let mut tx = self.pool().begin().await?;
 		let epoch = self.scan_epoch();
 		let mut applied = 0;
+		let mut held = Vec::new();
+		let mut removals = removals.to_vec();
+		for plan in holds {
+			let candidates = serde_json::to_string(&plan.candidates)?;
+			let inserted = sqlx::query(HOLD_RECORD)
+				.bind(plan.old_path.as_ref())
+				.bind(HOLD_REASON_PRE_EPOCH)
+				.bind(&candidates)
+				.bind(held_at)
+				.bind(plan.record)
+				.execute(&mut *tx)
+				.await?
+				.rows_affected();
+			if inserted == 1 {
+				held.push(plan.record);
+			}
+			removals.push(plan.record);
+		}
+		let removals = removals.as_slice();
 
 		// Removals land first, so a record renamed over another in this
 		// batch takes its name without colliding on `(parent_uuid, title)`
@@ -770,7 +1038,13 @@ impl SourceDb {
 		}
 
 		tx.commit().await?;
-		Ok(applied)
+		if !held.is_empty() {
+			tracing::warn!(
+				holds = held.len(),
+				"identity holds created; see files.identity_holds.list"
+			);
+		}
+		Ok(FilesApplied { applied, held })
 	}
 }
 
