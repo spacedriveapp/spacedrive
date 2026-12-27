@@ -1024,6 +1024,15 @@ pub(crate) async fn forward_aliased(
 	Ok(report)
 }
 
+/// [`forward_aliased`] outside a delivery, so a test can bound its cost.
+#[doc(hidden)]
+pub async fn forward_aliased_for_test(
+	conn: &mut SqliteConnection,
+	rows: &[TagAssertion],
+) -> Result<ForwardReport> {
+	forward_aliased(conn, rows).await
+}
+
 /// A seam for the commit-failure tests: fail a resolution of one record
 /// right before it commits. Unset outside tests.
 #[doc(hidden)]
