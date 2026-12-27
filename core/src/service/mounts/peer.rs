@@ -355,14 +355,19 @@ async fn restore_artifact(replica_dir: &std::path::Path, info: &RemoteSourceInfo
 
 	let db_path = replica_dir.join(format!("{}.db", info.id.simple()));
 	if db_path.exists() {
-		if let Ok(db) = sd_store::SourceManager::open_file_read_only(&db_path).await {
-			let built = arena_from_database(&db, &info.root).await;
-			db.pool().close().await;
-			match built {
-				Ok(index) => return Some(index),
-				Err(err) => {
-					tracing::warn!(source = %info.id, %err, "replica database would not rebuild");
+		match sd_store::SourceManager::open_file_read_only(&db_path).await {
+			Ok(db) => {
+				let built = arena_from_database(&db, &info.root).await;
+				db.pool().close().await;
+				match built {
+					Ok(index) => return Some(index),
+					Err(err) => {
+						tracing::warn!(source = %info.id, %err, "replica database would not rebuild");
+					}
 				}
+			}
+			Err(err) => {
+				tracing::warn!(source = %info.id, %err, "replica database would not open");
 			}
 		}
 	}
@@ -806,6 +811,53 @@ fn fetch_due(source_id: Uuid) -> bool {
 	}
 }
 
+/// Generations whose delivered database this build refused because a newer
+/// build wrote it, per source, with the schema found and the one supported.
+/// The same generation would be refused again, so it is not downloaded
+/// again; a new generation is tried, since the owner may have changed.
+static UPGRADE_REQUIRED: OnceLock<std::sync::Mutex<HashMap<Uuid, UpgradeRequired>>> =
+	OnceLock::new();
+
+/// Why a replica could not be refreshed: the owner's store is newer than
+/// this build can read.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UpgradeRequired {
+	pub found: i64,
+	pub supported: i64,
+	pub generation: u64,
+}
+
+fn upgrade_map() -> &'static std::sync::Mutex<HashMap<Uuid, UpgradeRequired>> {
+	UPGRADE_REQUIRED.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
+}
+
+/// The refusal recorded for a source, if its last delivered database was
+/// too new for this build.
+pub fn upgrade_required(source_id: Uuid) -> Option<UpgradeRequired> {
+	upgrade_map()
+		.lock()
+		.unwrap_or_else(|p| p.into_inner())
+		.get(&source_id)
+		.copied()
+}
+
+/// Whether `generation` of a source was already refused as too new.
+fn generation_refused(source_id: Uuid, generation: u64) -> bool {
+	upgrade_required(source_id).is_some_and(|refused| refused.generation == generation)
+}
+
+fn note_upgrade_required(source_id: Uuid, refused: Option<UpgradeRequired>) {
+	let mut map = upgrade_map().lock().unwrap_or_else(|p| p.into_inner());
+	match refused {
+		Some(refused) => {
+			map.insert(source_id, refused);
+		}
+		None => {
+			map.remove(&source_id);
+		}
+	}
+}
+
 fn note_fetch_outcome(source_id: Uuid, ok: bool) {
 	let mut map = backoff_map().lock().unwrap();
 	if ok {
@@ -983,12 +1035,28 @@ impl ArtifactHeader {
 enum FetchError {
 	Unavailable(anyhow::Error),
 	Failed(anyhow::Error),
+	/// The delivered database was written by a newer build than this one.
+	/// Nothing replaced the published replica; the same generation is not
+	/// downloaded again.
+	UpgradeRequired {
+		found: i64,
+		supported: i64,
+		generation: u64,
+	},
 }
 
 impl std::fmt::Display for FetchError {
 	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
 		match self {
 			FetchError::Unavailable(err) | FetchError::Failed(err) => write!(f, "{err}"),
+			FetchError::UpgradeRequired {
+				found,
+				supported,
+				generation,
+			} => write!(
+				f,
+				"delivered database (generation {generation}) has store schema {found}, newer than this build's {supported}; upgrade required"
+			),
 		}
 	}
 }
@@ -1285,6 +1353,13 @@ async fn fetch_database_and_publish(
 		Ok(db) => db,
 		Err(err) => {
 			let _ = tokio::fs::remove_file(&part).await;
+			if let sd_store::Error::NewerSchema { found, supported } = err {
+				return Err(FetchError::UpgradeRequired {
+					found,
+					supported,
+					generation: info.generation,
+				});
+			}
 			return Err(FetchError::Failed(anyhow::anyhow!(
 				"delivered database refused to open: {err}"
 			)));
@@ -1477,6 +1552,16 @@ pub async fn sync_device(
 		if !fetch_due(info.id) {
 			continue;
 		}
+		// A generation this build already refused as too new would be
+		// refused again; only a new generation is worth the transfer.
+		if generation_refused(info.id, info.generation) {
+			tracing::debug!(
+				source = %info.id,
+				generation = info.generation,
+				"replica generation needs a newer build; not downloaded again"
+			);
+			continue;
+		}
 
 		let fetched = if info.nested {
 			// A nested source travels as its own database, which carries
@@ -1503,7 +1588,29 @@ pub async fn sync_device(
 		match fetched {
 			Ok(()) => {
 				note_fetch_outcome(info.id, true);
+				note_upgrade_required(info.id, None);
 				synced += 1;
+			}
+			Err(FetchError::UpgradeRequired {
+				found,
+				supported,
+				generation,
+			}) => {
+				note_upgrade_required(
+					info.id,
+					Some(UpgradeRequired {
+						found,
+						supported,
+						generation,
+					}),
+				);
+				tracing::warn!(
+					source = %info.id,
+					found,
+					supported,
+					generation,
+					"replica needs a newer build; the previous replica, if any, stays published"
+				);
 			}
 			Err(err) if super::replication::paused() => {
 				// A pause is not the owner failing; no backoff accrues.
