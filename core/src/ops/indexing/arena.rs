@@ -51,7 +51,7 @@ use super::types::{
 };
 use super::{EntryId, NameCache, NameRegistry, NodeArena};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -134,6 +134,80 @@ pub struct KnownChild {
 	pub summarised: bool,
 	/// The entry plus, for a directory, the files beneath it.
 	pub entries: u64,
+}
+
+/// How many times a piece-by-piece copy out of an arena starts over after
+/// the arena was compacted under it, before it gives up.
+const SUBTREE_RESTARTS: u32 = 8;
+
+/// One entry read out of an arena with everything a copy of it needs, so
+/// the copy can be made after the arena's lock is let go.
+pub(crate) struct AdoptedEntry {
+	uuid: Option<Uuid>,
+	metadata: EntryMetadata,
+	meta: PackedMetadata,
+	content_kind: Option<ContentKind>,
+	flags: Option<u32>,
+	stub: Option<Rollup>,
+	/// A directory's stamp when it was read, for a copy that has to tell
+	/// whether the directory changed before it lands. `None` for a file and
+	/// for a directory the read stops at.
+	stamp: Option<u32>,
+}
+
+impl AdoptedEntry {
+	/// The directory this entry is and its stamp when it was read, unless it
+	/// is a file or a directory the read stopped at.
+	pub(crate) fn directory_stamp(&self) -> Option<(&Path, u32)> {
+		self.stamp
+			.map(|stamp| (self.metadata.path.as_path(), stamp))
+	}
+}
+
+/// How far a copy out of an arena has got, between the pieces it is read
+/// in. See [`Arena::read_subtree`].
+pub(crate) struct SubtreeRead {
+	root: PathBuf,
+	/// Directories that are taken without anything beneath them.
+	stops: Vec<PathBuf>,
+	pending: Vec<EntryId>,
+	layout: Option<u64>,
+	restarts: u32,
+}
+
+impl SubtreeRead {
+	pub(crate) fn new(root: PathBuf, stops: Vec<PathBuf>) -> Self {
+		Self {
+			root,
+			stops,
+			pending: Vec::new(),
+			layout: None,
+			restarts: 0,
+		}
+	}
+}
+
+/// What one piece of a [`SubtreeRead`] came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubtreeStep {
+	/// More of the subtree is left to read.
+	More,
+	/// The whole subtree has been read.
+	Done,
+	/// The copy cannot be finished: the root is gone, or the arena kept
+	/// being renumbered under it.
+	Lost,
+}
+
+/// A removal of part of an arena made in pieces. See [`Arena::begin_prune`].
+pub(crate) struct Prune {
+	root: PathBuf,
+	keep: Vec<PathBuf>,
+	pending: Vec<EntryId>,
+	/// `pending` is every entry left to remove, found by path, rather than
+	/// the tops of subtrees that are walked as they go.
+	flat: bool,
+	layout: u64,
 }
 
 /// Memory-efficient index for browsing unmanaged paths.
@@ -1658,66 +1732,302 @@ impl Arena {
 		count
 	}
 
-	/// Copy `root` and everything beneath it out of another arena into this
-	/// one, and answer how many entries were copied. Nothing in `from`
-	/// changes.
+	/// The stamp of the directory at `path`, as [`Arena::children_stamp`]
+	/// reads it. `None` when the arena does not hold the path.
+	pub(crate) fn stamp_of(&self, path: &Path) -> Option<u32> {
+		let id = *self.path_index.get(path)?;
+		self.children_stamp(id)
+	}
+
+	/// Read the next piece of a copy out of this arena: up to `budget`
+	/// entries of `read`'s subtree, parents before what they hold, into
+	/// `out`. Nothing in this arena changes.
+	///
+	/// A copy is made of pieces so the lock on this arena is held for one
+	/// piece at a time; see [`Arena::adopt_entries`] for the other half. A
+	/// directory named in the read's stops is taken without anything beneath
+	/// it. Between pieces the arena may change: an entry removed and its slot
+	/// reused is recognised by its path and passed over, and a compaction,
+	/// which renumbers every slot, starts the read again from its root (what
+	/// was already copied is offered again and taken as the same entries).
+	/// `Lost` means the root is gone, or the arena kept being renumbered, and
+	/// the copy cannot be finished.
+	pub(crate) fn read_subtree(
+		&self,
+		read: &mut SubtreeRead,
+		budget: usize,
+		out: &mut Vec<AdoptedEntry>,
+	) -> SubtreeStep {
+		if read.layout != Some(self.layout) {
+			if read.layout.is_some() {
+				read.restarts += 1;
+				if read.restarts > SUBTREE_RESTARTS {
+					return SubtreeStep::Lost;
+				}
+			}
+			read.layout = Some(self.layout);
+			read.pending.clear();
+			match self.path_index.get(&read.root) {
+				Some(&id) => read.pending.push(id),
+				None => return SubtreeStep::Lost,
+			}
+		}
+		let mut taken = 0usize;
+		while taken < budget {
+			let Some(id) = read.pending.pop() else {
+				break;
+			};
+			let (Some(node), Some(path)) = (self.arena.get(id), self.id_to_path.get(&id)) else {
+				continue;
+			};
+			if !path.starts_with(&read.root)
+				|| read
+					.stops
+					.iter()
+					.any(|stop| path.starts_with(stop) && path != stop)
+			{
+				continue;
+			}
+			let Some(metadata) = self.get_entry_ref(path) else {
+				continue;
+			};
+			let stopped = read.stops.iter().any(|stop| path == stop);
+			if !stopped {
+				read.pending.extend(node.children.iter().copied());
+			}
+			out.push(AdoptedEntry {
+				uuid: self.entry_uuids.get(&id).copied(),
+				metadata,
+				meta: node.meta,
+				content_kind: self.content_kinds.get(&id).copied(),
+				flags: self.collection_flags.get(&id).copied(),
+				stub: self.stubs.get(&id).copied(),
+				stamp: (node.is_directory() && !stopped).then_some(node.children_stamp),
+			});
+			taken += 1;
+		}
+		if read.pending.is_empty() {
+			SubtreeStep::Done
+		} else {
+			SubtreeStep::More
+		}
+	}
+
+	/// Add entries read out of another arena by [`Arena::read_subtree`], and
+	/// answer how many were added.
 	///
 	/// This is how a partition created after a folder was browsed takes the
 	/// folder over from the scratch arena. Each entry keeps its identity,
 	/// stat, content kind and, for a directory the walk summarised, the
-	/// totals it stood for. Everything else is built by this arena the way a
-	/// walk would build it: a node takes a fresh directory stamp from the
-	/// process-wide counter and this arena has its own layout, so an order a
-	/// listing cached against the old arena can never match the copy.
-	/// Ancestors of `root` are created as placeholders, as `add_entry` does.
-	///
-	/// A `root` that `from` does not hold copies nothing.
-	pub fn adopt_subtree(&mut self, from: &Arena, root: &Path) -> usize {
-		let Some(&root_id) = from.path_index.get(root) else {
-			return 0;
-		};
+	/// totals it stood for, and counts in this arena's indexer stats as the
+	/// walk that found it counted it. Everything else is built by this arena
+	/// the way a walk would build it: a node takes a fresh directory stamp
+	/// from the process-wide counter and this arena has its own layout, so an
+	/// order a listing cached against the old arena can never match the copy.
+	/// Ancestors are created as placeholders, as `add_entry` does. An entry
+	/// offered twice is taken as the same entry.
+	pub(crate) fn adopt_entries(&mut self, entries: Vec<AdoptedEntry>) -> usize {
 		let registry = FileTypeRegistry::current();
-		let mut pending = vec![root_id];
 		let mut copied = 0usize;
-		while let Some(id) = pending.pop() {
-			let Some(node) = from.arena.get(id) else {
+		for entry in entries {
+			let path = entry.metadata.path.clone();
+			let (kind, size) = (entry.metadata.kind, entry.metadata.size);
+			let Ok((added, _)) =
+				self.add_entry_with_registry(path.clone(), entry.uuid, entry.metadata, &registry)
+			else {
 				continue;
 			};
-			let Some(path) = from.id_to_path.get(&id) else {
-				continue;
-			};
-			let Some(metadata) = from.get_entry_ref(path) else {
-				continue;
-			};
-			pending.extend(node.children.iter().copied());
-
-			let uuid = from.entry_uuids.get(&id).copied();
-			if self
-				.add_entry_with_registry(path.clone(), uuid, metadata, &registry)
-				.is_err()
-			{
-				continue;
-			}
-			let Some(&adopted) = self.path_index.get(path) else {
+			let Some(&adopted) = self.path_index.get(&path) else {
 				continue;
 			};
 			// What the walk learned beyond the stat: the node's own packed
 			// metadata, the content kind it was given, and its collections.
 			if let Some(copy) = self.arena.get_mut(adopted) {
-				copy.meta = node.meta;
+				copy.meta = entry.meta;
 			}
-			if let Some(&kind) = from.content_kinds.get(&id) {
+			if let Some(kind) = entry.content_kind {
 				self.content_kinds.insert(adopted, kind);
 			}
-			if let Some(&flags) = from.collection_flags.get(&id) {
+			if let Some(flags) = entry.flags {
 				self.collection_flags.insert(adopted, flags);
 			}
-			if let Some(&totals) = from.stubs.get(&id) {
-				self.summarise(path, totals);
+			if let Some(totals) = entry.stub {
+				self.summarise(&path, totals);
+			}
+			if added.is_some() {
+				match kind {
+					EntryKind::File => {
+						self.stats.files += 1;
+						self.stats.bytes += size;
+					}
+					EntryKind::Directory => self.stats.dirs += 1,
+					EntryKind::Symlink => self.stats.symlinks += 1,
+				}
 			}
 			copied += 1;
 		}
 		copied
+	}
+
+	/// Start removing `root` and everything beneath it, except what lies at
+	/// or under a path in `keep` and the directories leading down to it,
+	/// which stay as they are. [`Arena::prune_step`] removes the rest a piece
+	/// at a time.
+	///
+	/// What goes is cut out of the tree here, at once: from here on no
+	/// listing reaches it and no rollup counts it. Only the bookkeeping of
+	/// the entries themselves is left for the pieces, so a lock on this arena
+	/// is never held for the whole of a large subtree.
+	pub(crate) fn begin_prune(&mut self, root: &Path, keep: Vec<PathBuf>) -> Prune {
+		let keep: Vec<PathBuf> = keep
+			.into_iter()
+			.filter(|kept| kept.starts_with(root))
+			.collect();
+		let mut prune = Prune {
+			root: root.to_path_buf(),
+			keep,
+			pending: Vec::new(),
+			flat: false,
+			layout: self.layout,
+		};
+		let Some(&root_id) = self.path_index.get(root) else {
+			return prune;
+		};
+		if prune.keep.iter().any(|kept| kept == root) {
+			return prune;
+		}
+		let mut leading: HashSet<EntryId> = HashSet::new();
+		for kept in &prune.keep {
+			for ancestor in kept.ancestors().skip(1) {
+				if !ancestor.starts_with(root) {
+					break;
+				}
+				if let Some(&id) = self.path_index.get(ancestor) {
+					leading.insert(id);
+				}
+			}
+		}
+
+		if leading.is_empty() {
+			let Some(node) = self.arena.get(root_id) else {
+				return prune;
+			};
+			let (removed, parent) = (Rollup::of(node), node.parent());
+			if let Some(parent_node) = parent.and_then(|parent| self.arena.get_mut(parent)) {
+				parent_node.remove_child(root_id);
+			}
+			self.cut_from_parent(root_id);
+			self.touch(parent);
+			self.bump_ancestors(parent, removed.removed());
+			prune.pending.push(root_id);
+		} else {
+			for &dir in &leading {
+				let Some(node) = self.arena.get(dir) else {
+					continue;
+				};
+				let doomed: Vec<EntryId> = node
+					.children
+					.iter()
+					.copied()
+					.filter(|child| {
+						!leading.contains(child)
+							&& !self
+								.id_to_path
+								.get(child)
+								.is_some_and(|path| prune.keep.iter().any(|kept| kept == path))
+					})
+					.collect();
+				if doomed.is_empty() {
+					continue;
+				}
+				let mut removed = Rollup::default();
+				for &child in &doomed {
+					if let Some(child_node) = self.arena.get(child) {
+						removed += Rollup::of(child_node);
+					}
+				}
+				for &child in &doomed {
+					self.cut_from_parent(child);
+				}
+				let gone: HashSet<EntryId> = doomed.iter().copied().collect();
+				if let Some(node) = self.arena.get_mut(dir) {
+					node.children.retain(|child| !gone.contains(child));
+				}
+				self.touch(Some(dir));
+				self.bump_ancestors(Some(dir), removed.removed());
+				prune.pending.extend(doomed);
+			}
+		}
+		self.mark_dirty();
+		prune
+	}
+
+	/// Unlink a node that is going from the directory above it, so an entry
+	/// written under it before it is gone carries its bytes no higher.
+	fn cut_from_parent(&mut self, id: EntryId) {
+		let Some(node) = self.arena.get(id) else {
+			return;
+		};
+		let name_ref = NameRef::new(node.name(), MaybeEntryId::NONE);
+		if let Some(node) = self.arena.get_mut(id) {
+			node.name_ref = name_ref;
+		}
+	}
+
+	/// Remove up to `budget` more entries of a [`Prune`], and answer whether
+	/// any are left. A compaction between pieces renumbers the slots still
+	/// to go, so they are found again by path; an entry whose slot was
+	/// reused for something else is recognised by its path and left alone.
+	pub(crate) fn prune_step(&mut self, prune: &mut Prune, budget: usize) -> bool {
+		if prune.layout != self.layout {
+			prune.layout = self.layout;
+			prune.flat = true;
+			let (root, keep) = (&prune.root, &prune.keep);
+			prune.pending = self
+				.path_index
+				.iter()
+				.filter(|(path, _)| {
+					path.starts_with(root)
+						&& !keep
+							.iter()
+							.any(|kept| path.starts_with(kept) || kept.starts_with(path))
+				})
+				.map(|(_, &id)| id)
+				.collect();
+		}
+		let mut removed = 0usize;
+		while removed < budget {
+			let Some(id) = prune.pending.pop() else {
+				break;
+			};
+			let Some(path) = self.id_to_path.get(&id).cloned() else {
+				continue;
+			};
+			if !path.starts_with(&prune.root)
+				|| prune
+					.keep
+					.iter()
+					.any(|kept| path.starts_with(kept) || kept.starts_with(&path))
+			{
+				continue;
+			}
+			if !prune.flat {
+				if let Some(node) = self.arena.get(id) {
+					prune.pending.extend(node.children.iter().copied());
+				}
+			}
+			self.detach(&path, id);
+			removed += 1;
+		}
+		if removed > 0 {
+			self.mark_dirty();
+		}
+		if prune.pending.is_empty() {
+			self.compact_if_inflated();
+			prune.layout = self.layout;
+			return false;
+		}
+		true
 	}
 
 	/// Reconstructs paths for all entries and returns them as a HashMap.
