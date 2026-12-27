@@ -1203,15 +1203,17 @@ fn key_of_entry(
 
 /// The seconds an arena ranks a stored modification time by: the time
 /// `fill_arena_from_store` reads from the store's milliseconds, packed as
-/// the arena packs it. The store writes 0 for an entry without a time (and
-/// for one before 1970, which it cannot hold), and the arena reads both as
-/// no time, so both are `None` here.
+/// the arena packs it (`pack_stored_millis`). The store writes 0 for an
+/// entry without a time, `None` here. A negative time, before 1970, ranks
+/// as the pre-epoch marker, oldest of all dated rows; a time in the epoch's
+/// first two seconds ranks as its first dated second. Rows written before
+/// negatives were kept hold 0 for a pre-1970 file and stay undated until a
+/// walk stats it again.
 pub(crate) fn store_modified_secs(mtime_ms: Option<i64>) -> Option<i64> {
-	// What `pack_secs` gives the time, worked on the integer: a
-	// `SystemTime` cannot hold every stored value on every platform
-	// (Windows' ends in 30828), and a listing must not panic on one row.
-	let ms = u64::try_from(mtime_ms?).ok()?;
-	match u32::try_from(ms / 1_000).unwrap_or(u32::MAX) {
+	// Worked on the integer: a `SystemTime` cannot hold every stored value
+	// on every platform (Windows' ends in 30828), and a listing must not
+	// panic on one row.
+	match crate::ops::indexing::types::pack_stored_millis(mtime_ms) {
 		0 => None,
 		secs => Some(i64::from(secs)),
 	}
@@ -3740,5 +3742,124 @@ mod tests {
 			.execute(fixture.core.context.clone(), fixture.session())
 			.await;
 		assert!(matches!(lapsed, Err(QueryError::InvalidInput(_))));
+	}
+}
+
+/// SD-182: rows the writer stores, served straight from the store and
+/// from an arena filled from it: one order, with every pre-1970 row
+/// oldest and every 1970-01-01T00:00:01.xxx row after them, dated.
+#[cfg(test)]
+mod pre_epoch_times {
+	use sd_store::file::FileKind;
+
+	use super::*;
+	use crate::ops::files::fixture::Fixture;
+	use crate::ops::indexing::types::{
+		pack_stored_millis, unpack_secs, FIRST_DATED_SECS, PRE_EPOCH_SECS,
+	};
+
+	/// `(name, ms stored by the writer, packed)`, newest first.
+	const ROWS: [(&str, i64, u32); 10] = [
+		("beyond.bin", (u32::MAX as i64 + 1) * 1_000, u32::MAX),
+		("modern.bin", 1_700_000_000_123, 1_700_000_000),
+		("at_2000ms.bin", 2_000, 2),
+		("at_1999ms.bin", 1_999, FIRST_DATED_SECS),
+		("at_1500ms.bin", 1_500, FIRST_DATED_SECS),
+		("at_1000ms.bin", 1_000, FIRST_DATED_SECS),
+		("at_999ms.bin", 999, FIRST_DATED_SECS),
+		("epoch_and_1ms.bin", 1, FIRST_DATED_SECS),
+		("minus_1ms.bin", -1, PRE_EPOCH_SECS),
+		("minus_1s.bin", -1_000, PRE_EPOCH_SECS),
+	];
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn the_store_listing_ranks_every_time_as_the_arena_does() {
+		let fixture = Fixture::new().await;
+		let mut entries: Vec<crate::ops::files::fixture::Entry<'_>> = ROWS
+			.iter()
+			.map(|(name, ms, _)| (*name, FileKind::File, 1, *ms, None, None, None))
+			.collect();
+		// A row with no time, which a newest-first order puts first.
+		entries.push(("undated.bin", FileKind::File, 1, 0, None, None, None));
+		let paths: Vec<String> = entries.iter().map(|e| format!("t/{}", e.0)).collect();
+		for (entry, path) in entries.iter_mut().zip(&paths) {
+			entry.0 = path.as_str();
+		}
+		fixture.index(&fixture.source, &entries).await;
+		let dir = fixture.source.join("t");
+
+		for (name, ms, packed) in ROWS {
+			assert_eq!(
+				store_modified_secs(Some(ms)),
+				Some(i64::from(packed)),
+				"{name}"
+			);
+			let shown = unpack_secs(pack_stored_millis(Some(ms)));
+			assert_eq!(shown.is_none(), packed == PRE_EPOCH_SECS, "{name}");
+		}
+		assert_eq!(store_modified_secs(Some(0)), None);
+
+		let mut query = DirectoryListingQuery::new(SdPath::local(&dir));
+		query.input.sort_by = DirectorySortBy::Modified;
+		query.input.limit = None;
+		let from_store = query
+			.list_from_store(&fixture.core.context, &dir, None)
+			.await
+			.expect("listed")
+			.expect("the store holds the directory");
+		let names = |listing: &DirectoryListingOutput| -> Vec<String> {
+			listing
+				.files
+				.iter()
+				.map(|file| {
+					file.sd_path
+						.path()
+						.and_then(|path| path.file_name())
+						.map(|name| name.to_string_lossy().into_owned())
+						.unwrap_or_default()
+				})
+				.collect()
+		};
+		let listed = names(&from_store);
+		let pre: Vec<usize> = ["minus_1ms.bin", "minus_1s.bin"]
+			.iter()
+			.map(|n| listed.iter().position(|l| l == n).expect("listed"))
+			.collect();
+		for name in [
+			"at_1000ms.bin",
+			"at_1500ms.bin",
+			"at_1999ms.bin",
+			"epoch_and_1ms.bin",
+		] {
+			let at = listed.iter().position(|l| l == name).expect("listed");
+			assert!(
+				pre.iter().all(|&p| at < p),
+				"{name} lists newer than pre-1970: {listed:?}"
+			);
+		}
+		assert_eq!(listed.first().map(String::as_str), Some("undated.bin"));
+		assert_eq!(&listed[1..3], ["beyond.bin", "modern.bin"]);
+
+		let store = fixture
+			.core
+			.context
+			.volume_index()
+			.store_for(&fixture.source)
+			.await
+			.expect("store");
+		let arena = Arc::new(RwLock::new(Arena::new().expect("arena")));
+		crate::ops::indexing::volume_index::fill_arena_from_store(
+			&arena,
+			store.db(),
+			&fixture.source,
+		)
+		.await
+		.expect("filled");
+		let from_arena = query
+			.list_arena(&arena, &dir, "here", None, None)
+			.await
+			.expect("listed")
+			.expect("held");
+		assert_eq!(names(&from_arena), listed, "one order on both paths");
 	}
 }
