@@ -195,6 +195,27 @@ pub enum RootAnnouncement {
 /// cost a page holds the lock for a few milliseconds.
 const REBUILD_PAGE: usize = 2_000;
 
+/// A stored Unix-millisecond time as the arena can hold it, or `None`.
+///
+/// The arena packs times as whole seconds in a `u32`; the time returned
+/// here packs to the rank the store-path listing (`store_modified_secs`)
+/// gives the same row. A negative value comes back undated, as it does
+/// there. A value past the last second 32 bits hold is that second, which
+/// is what `pack_secs` clamps a later time to, so it never wraps. Bounding
+/// first also keeps the addition inside every platform's `SystemTime`:
+/// Windows' is narrower than Unix's, and an unchecked add of an extreme
+/// stored value panics there.
+fn stored_time(ms: Option<i64>) -> Option<std::time::SystemTime> {
+	let ms = u64::try_from(ms?).ok()?;
+	let last = u64::from(u32::MAX);
+	let since = if ms / 1_000 > last {
+		std::time::Duration::from_secs(last)
+	} else {
+		std::time::Duration::from_millis(ms)
+	};
+	std::time::UNIX_EPOCH.checked_add(since)
+}
+
 /// Add every filesystem row of a store to an arena, rooted at `root`.
 ///
 /// Ancestors are synthesized by the arena itself and content kinds derive
@@ -210,7 +231,6 @@ pub(crate) async fn fill_arena_from_store(
 ) -> anyhow::Result<usize> {
 	use crate::ops::indexing::metadata::EntryMetadata;
 	use crate::ops::indexing::state::EntryKind;
-	use std::time::{Duration, UNIX_EPOCH};
 
 	let mut added = 0usize;
 	let mut after_rowid = 0i64;
@@ -225,10 +245,6 @@ pub(crate) async fn fill_arena_from_store(
 		let mut index = index.write().await;
 		for entry in entries {
 			let path = root.join(&entry.relative_path);
-			let from_ms = |ms: Option<i64>| {
-				ms.and_then(|ms| u64::try_from(ms).ok())
-					.map(|ms| UNIX_EPOCH + Duration::from_millis(ms))
-			};
 			let metadata = EntryMetadata {
 				path: path.clone(),
 				kind: match entry.kind {
@@ -237,9 +253,9 @@ pub(crate) async fn fill_arena_from_store(
 					sd_store::FileKind::Symlink => EntryKind::Symlink,
 				},
 				size: entry.size.unwrap_or(0).max(0) as u64,
-				modified: from_ms(entry.mtime_ms),
-				accessed: from_ms(entry.atime_ms),
-				created: from_ms(entry.created_ms),
+				modified: stored_time(entry.mtime_ms),
+				accessed: stored_time(entry.atime_ms),
+				created: stored_time(entry.created_ms),
 				inode: entry.inode.and_then(|inode| u64::try_from(inode).ok()),
 				permissions: entry.mode.and_then(|mode| u32::try_from(mode).ok()),
 				uid: entry.uid.and_then(|uid| u32::try_from(uid).ok()),
@@ -4383,6 +4399,217 @@ pub(crate) mod tests {
 					.is_some_and(|children| !children.is_empty()),
 				"the source root has coverage, so the heal has nothing to walk"
 			);
+		}
+
+		/// What the arena ranks a rebuilt row's modification time by: the
+		/// time `stored_time` reads, packed by `with_times` exactly as
+		/// `add_entry` packs it.
+		fn rebuilt_rank(ms: Option<i64>) -> Option<u32> {
+			use crate::ops::indexing::types::{FileType, NodeState, PackedMetadata};
+			PackedMetadata::new(NodeState::Accessible, FileType::File, 1)
+				.with_times(stored_time(ms), None)
+				.modified_secs()
+		}
+
+		/// The last millisecond of the last second 32 bits hold.
+		const LAST_MS: i64 = u32::MAX as i64 * 1_000 + 999;
+		/// Every stored value these tests probe, oldest first as stored.
+		const PROBES: [i64; 17] = [
+			i64::MIN,
+			-62_135_596_800_000, // 0001-01-01
+			-86_400_000,
+			-1_000,
+			-999,
+			-1,
+			0,
+			999,
+			1_000,
+			1_999,
+			2_000,
+			1_700_000_000_123,
+			u32::MAX as i64 * 1_000 - 1,
+			u32::MAX as i64 * 1_000,
+			LAST_MS,
+			LAST_MS + 1,
+			i64::MAX,
+		];
+
+		/// A stored time never panics (Windows' `SystemTime` overflows on an
+		/// unchecked add) or wraps: a negative one is undated, one past the
+		/// last second 32 bits hold is that second, and one inside the
+		/// range converts exactly as before.
+		#[test]
+		fn a_stored_time_out_of_range_never_panics_or_wraps() {
+			let last = std::time::UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX));
+			assert_eq!(stored_time(None), None);
+			assert_eq!(stored_time(Some(i64::MIN)), None);
+			assert_eq!(stored_time(Some(-62_135_596_800_000)), None);
+			assert_eq!(stored_time(Some(-1_000)), None);
+			assert_eq!(stored_time(Some(-1)), None);
+			assert_eq!(stored_time(Some(i64::MAX)), Some(last));
+			assert_eq!(stored_time(Some(LAST_MS + 1)), Some(last));
+
+			assert_eq!(
+				stored_time(Some(LAST_MS)),
+				Some(std::time::UNIX_EPOCH + Duration::from_millis(LAST_MS as u64))
+			);
+			assert_eq!(stored_time(Some(0)), Some(std::time::UNIX_EPOCH));
+			assert_eq!(
+				stored_time(Some(999)),
+				Some(std::time::UNIX_EPOCH + Duration::from_millis(999))
+			);
+			assert_eq!(
+				stored_time(Some(1_700_000_000_123)),
+				Some(std::time::UNIX_EPOCH + Duration::from_millis(1_700_000_000_123))
+			);
+		}
+
+		/// A rebuilt row ranks exactly as the store-path listing ranks the
+		/// same row (`store_modified_secs`), and as `pack_secs` packs the
+		/// time read, across negatives, the epoch's first seconds and the
+		/// 32-bit boundary. A time before 1970 is stored as 0 or not at all
+		/// by the indexer, so this pins the rebuild against what is stored,
+		/// not against a live walk of the file (SD-182 tracks that gap).
+		#[test]
+		fn a_rebuilt_rank_matches_the_store_listing_and_pack_secs() {
+			use crate::ops::files::query::directory_listing::store_modified_secs;
+			use crate::ops::indexing::types::pack_secs;
+
+			for ms in PROBES.map(Some).into_iter().chain([None]) {
+				let rank = rebuilt_rank(ms);
+				assert_eq!(
+					rank.map(i64::from),
+					store_modified_secs(ms),
+					"rebuild and store listing disagree on {ms:?}"
+				);
+				let packed = pack_secs(stored_time(ms));
+				assert_eq!(rank, (packed != 0).then_some(packed), "{ms:?}");
+			}
+
+			let expect = [
+				(i64::MIN, None),
+				(-62_135_596_800_000, None),
+				(-1_000, None),
+				(-1, None),
+				(0, None),
+				(999, None),
+				(1_000, Some(1)),
+				(1_999, Some(1)),
+				(2_000, Some(2)),
+				(u32::MAX as i64 * 1_000 - 1, Some(u32::MAX - 1)),
+				(u32::MAX as i64 * 1_000, Some(u32::MAX)),
+				(LAST_MS, Some(u32::MAX)),
+				(LAST_MS + 1, Some(u32::MAX)),
+				(i64::MAX, Some(u32::MAX)),
+			];
+			for (ms, rank) in expect {
+				assert_eq!(rebuilt_rank(Some(ms)), rank, "{ms}");
+			}
+		}
+
+		/// Sorted by the rebuilt rank, rows come out in the order the
+		/// store-path listing sorts them, undated ones first.
+		#[test]
+		fn rebuilt_rows_sort_as_the_store_listing_sorts_them() {
+			use crate::ops::files::query::directory_listing::store_modified_secs;
+
+			let mut rebuilt: Vec<i64> = PROBES.to_vec();
+			rebuilt.reverse();
+			rebuilt.sort_by_key(|&ms| (rebuilt_rank(Some(ms)), ms));
+			let mut listed: Vec<i64> = PROBES.to_vec();
+			listed.reverse();
+			listed.sort_by_key(|&ms| (store_modified_secs(Some(ms)), ms));
+			assert_eq!(rebuilt, listed);
+			assert_eq!(rebuilt, PROBES.to_vec());
+		}
+
+		/// The same through a real store: rows whose mtime is `i64::MAX`
+		/// or negative rebuild as the last 32-bit second and as undated,
+		/// beside a normally dated one, without panicking.
+		#[tokio::test]
+		async fn a_store_row_with_an_extreme_mtime_rebuilds_bounded() {
+			use sd_store::file::{FileKind, FileWrite, Ledger, Observation};
+
+			let dir = tempfile::tempdir().unwrap();
+			let manager = sd_store::SourceManager::new(dir.path().to_path_buf());
+			manager
+				.create("source-1", &sd_store::filesystem_schema())
+				.await
+				.expect("create");
+			let db = manager.open("source-1").await.expect("open");
+			db.begin_sync().await.expect("epoch");
+			let mut ledger = Ledger::load(db.pool()).await.expect("ledger");
+			let observe = |name: &str, mtime: i64| Observation {
+				external_id: name.to_string(),
+				kind: FileKind::File,
+				name: name.to_string(),
+				size: 1_000,
+				mtime,
+				created: Some(mtime),
+				accessed: Some(mtime),
+				inode: None,
+				mode: Some(0o644),
+				uid: None,
+				gid: None,
+				link_target: None,
+				extension: Some("dat".to_string()),
+				is_hidden: false,
+				identity: None,
+			};
+			let writes: Vec<FileWrite> = [
+				observe("extreme.dat", i64::MAX),
+				observe("negative.dat", i64::MIN),
+				observe("normal.dat", 1_700_000_000_123),
+			]
+			.into_iter()
+			.map(|observation| FileWrite {
+				resolution: ledger.resolve(&observation),
+				parent_uuid: None,
+				observation,
+			})
+			.collect();
+			db.apply_files(&writes, &[], &[], None)
+				.await
+				.expect("apply");
+
+			let index = TokioRwLock::new(Arena::new().expect("arena"));
+			let root = PathBuf::from("/volume/source");
+			let loaded = fill_arena_from_store(&index, &db, &root)
+				.await
+				.expect("rebuild");
+			assert_eq!(loaded, 3);
+
+			let mut index = index.write().await;
+			let extreme = index
+				.get_entry(&root.join("extreme.dat"))
+				.expect("extreme row rebuilt");
+			assert_eq!(
+				extreme.modified,
+				Some(std::time::UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX)))
+			);
+			let negative = index
+				.get_entry(&root.join("negative.dat"))
+				.expect("negative row rebuilt");
+			assert_eq!(negative.modified, None);
+			let normal = index
+				.get_entry(&root.join("normal.dat"))
+				.expect("normal row rebuilt");
+			assert_eq!(
+				normal.modified,
+				Some(std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000))
+			);
+
+			let (_, ids) = index.child_ids(&root).expect("root");
+			let rank = |name: &str| {
+				ids.iter()
+					.filter_map(|&id| index.child_facts(id))
+					.find(|facts| facts.name == name)
+					.expect("child")
+					.modified_secs
+			};
+			assert_eq!(rank("negative.dat"), None);
+			assert_eq!(rank("normal.dat"), Some(1_700_000_000));
+			assert_eq!(rank("extreme.dat"), Some(u32::MAX));
 		}
 
 		/// The rebuild time behind the missing-snapshot path: a store of

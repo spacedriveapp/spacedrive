@@ -1206,7 +1206,7 @@ fn key_of_entry(
 /// the arena packs it. The store writes 0 for an entry without a time (and
 /// for one before 1970, which it cannot hold), and the arena reads both as
 /// no time, so both are `None` here.
-fn store_modified_secs(mtime_ms: Option<i64>) -> Option<i64> {
+pub(crate) fn store_modified_secs(mtime_ms: Option<i64>) -> Option<i64> {
 	// What `pack_secs` gives the time, worked on the integer: a
 	// `SystemTime` cannot hold every stored value on every platform
 	// (Windows' ends in 30828), and a listing must not panic on one row.
