@@ -5559,8 +5559,9 @@ export type MergeHoldInput = { source: string; record: string; into: string; kee
 
 export type MergeHoldOutput = { already_merged: boolean; path: string | null; 
 /**
- * `settled`, `reassigned`, `stale`, `conflict`, `not_indexed` or
- * `in_use`. Anything but the first two stays pending for reconcile.
+ * `settled`, `reassigned`, `pending`, `stale` or `conflict`. The merge
+ * is durable in every case; anything but the first two leaves the
+ * arena step owed to a later reconcile.
  */
 arena: string };
 

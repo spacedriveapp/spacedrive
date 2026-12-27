@@ -17,7 +17,13 @@ use crate::{
 		query::{LibraryQuery, QueryError, QueryResult},
 	},
 	library::Library,
-	ops::{indexing::store::HoldOp, tags::stamp},
+	ops::{
+		indexing::{
+			store::{HoldOp, SourceStore},
+			volume_index::{ReconcileReport, VolumeIndex},
+		},
+		tags::stamp,
+	},
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -231,7 +237,7 @@ crate::register_library_query!(DiscardPreviewQuery, "files.identity_holds.discar
 async fn source_store(
 	context: &CoreContext,
 	source: Uuid,
-) -> Result<Arc<crate::ops::indexing::store::SourceStore>, ActionError> {
+) -> Result<Arc<SourceStore>, ActionError> {
 	let cache = context.volume_index();
 	let root = cache
 		.source_root(source)
@@ -294,9 +300,21 @@ impl From<KeepOverlay> for sd_store::hold::OverlayChoice {
 pub struct MergeHoldOutput {
 	pub already_merged: bool,
 	pub path: Option<String>,
-	/// `settled`, `reassigned`, `stale`, `conflict`, `not_indexed` or
-	/// `in_use`. Anything but the first two stays pending for reconcile.
+	/// `settled`, `reassigned`, `pending`, `stale` or `conflict`. The merge
+	/// is durable in every case; anything but the first two leaves the
+	/// arena step owed to a later reconcile.
 	pub arena: String,
+}
+
+/// Settle the arena step of a merge that has already committed.
+async fn settle_arena(
+	cache: &VolumeIndex,
+	store: &SourceStore,
+	_record: Uuid,
+) -> anyhow::Result<ReconcileReport> {
+	#[cfg(test)]
+	tests::before_reconcile(_record)?;
+	cache.reconcile_hold_reassigns(store).await
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -338,14 +356,24 @@ impl LibraryAction for MergeHoldAction {
 		// The merge is durable; the arena step settles here or on the next
 		// reconcile. The reconcile checks the store, so it is the one path.
 		let cache = context.volume_index();
-		let report = cache
-			.reconcile_hold_reassigns(&store)
-			.await
-			.map_err(|e| ActionError::Internal(format!("{e:#}")))?;
-		let arena = match cache.arena_reassign_state(self.input.record) {
-			Some(state) => state.as_str(),
-			None if report.reassigned > 0 => "reassigned",
-			None => "settled",
+		let arena = match settle_arena(cache, &store, self.input.record).await {
+			Ok(report) => match cache.arena_reassign_state(self.input.record) {
+				Some(state) => state.as_str(),
+				None if report.reassigned > 0 => "reassigned",
+				None => "settled",
+			},
+			// Reporting a failure here would claim a committed merge did not
+			// happen. The durable key is still there, so a later reconcile
+			// settles it. Any state recorded earlier may be out of date.
+			Err(error) => {
+				tracing::error!(
+					source = %self.input.source,
+					record = %self.input.record,
+					error = %format!("{error:#}"),
+					"identity hold merged, but its arena step failed; the key stays pending"
+				);
+				"pending"
+			}
 		};
 		Ok(MergeHoldOutput {
 			already_merged,
@@ -426,3 +454,299 @@ impl LibraryAction for DiscardHoldAction {
 }
 
 crate::register_library_action!(DiscardHoldAction, "files.identity_holds.discard");
+
+#[cfg(test)]
+mod tests {
+	//! What a merge reports when its arena step fails after the commit, and
+	//! when the commit itself fails. Failures are injected per record.
+	use super::*;
+	use crate::ops::{
+		files::fixture::Fixture,
+		indexing::{metadata::EntryMetadata, state::EntryKind},
+	};
+	use sd_store::{
+		file::{FileKind, FileWrite, Ledger, Observation},
+		hold::testing::fail_before_commit,
+		tags::TagAssertion,
+	};
+	use std::{
+		collections::HashMap,
+		sync::{Mutex, OnceLock},
+	};
+
+	const DATED: i64 = 1_700_000_000_000;
+	const HELD_AT: i64 = 1_800_000_000_000;
+	const DAY_BEFORE_EPOCH: i64 = -86_400_000;
+
+	fn failures() -> &'static Mutex<HashMap<Uuid, u32>> {
+		static FAILURES: OnceLock<Mutex<HashMap<Uuid, u32>>> = OnceLock::new();
+		FAILURES.get_or_init(Default::default)
+	}
+
+	/// Fail the next `times` arena steps of merges of `record`.
+	fn fail_reconcile(record: Uuid, times: u32) {
+		failures().lock().unwrap().insert(record, times);
+	}
+
+	pub(super) fn before_reconcile(record: Uuid) -> anyhow::Result<()> {
+		match failures().lock().unwrap().get_mut(&record) {
+			Some(left) if *left > 0 => {
+				*left -= 1;
+				anyhow::bail!("injected reconcile failure for {record}")
+			}
+			_ => Ok(()),
+		}
+	}
+
+	fn seen(path: &str, kind: FileKind, size: i64, mtime: i64, inode: i64) -> Observation {
+		Observation {
+			external_id: path.to_string(),
+			kind,
+			name: path.rsplit('/').next().unwrap_or(path).to_string(),
+			size,
+			mtime,
+			created: Some(DATED),
+			accessed: None,
+			inode: Some(inode),
+			mode: Some(0o644),
+			uid: None,
+			gid: None,
+			link_target: None,
+			extension: None,
+			is_hidden: false,
+			identity: None,
+		}
+	}
+
+	fn writes(ledger: &mut Ledger, observations: Vec<Observation>) -> Vec<FileWrite> {
+		observations
+			.into_iter()
+			.map(|observation| {
+				let resolution = ledger.resolve(&observation);
+				let parent_uuid = observation
+					.external_id
+					.rsplit_once('/')
+					.and_then(|(parent, _)| ledger.uuid_of(parent));
+				FileWrite {
+					resolution,
+					parent_uuid,
+					observation,
+				}
+			})
+			.collect()
+	}
+
+	/// A source holding C, with the file now recorded as N at `b/a.bin` in
+	/// the store and in the arena, and one tag on N.
+	struct Held {
+		fixture: Fixture,
+		store: Arc<SourceStore>,
+		source: Uuid,
+		c: Uuid,
+		n: Uuid,
+	}
+
+	/// The rows a merge writes.
+	#[derive(Debug, PartialEq, Eq)]
+	struct Rows {
+		merged: i64,
+		aliases: i64,
+		assertions: i64,
+		keys: Vec<(Uuid, Uuid)>,
+		revision: sd_store::Revision,
+	}
+
+	impl Held {
+		async fn new() -> Self {
+			let fixture = Fixture::new().await;
+			let cache = fixture.core.context.volume_index();
+			let source = cache.source_id_for(&fixture.source).expect("registered");
+			let store = cache.store_for(&fixture.source).await.expect("store");
+			let db = store.db();
+			let mut ledger = Ledger::load(db.pool()).await.expect("ledger");
+
+			let keep = |i: i64| seen(&format!("keep{i}.bin"), FileKind::File, 1, DATED, 100 + i);
+			let mut before = vec![
+				seen("b", FileKind::Directory, 0, DATED, 9),
+				seen("a.bin", FileKind::File, 100, 0, 10),
+			];
+			before.extend((0..4).map(keep));
+			let batch = writes(&mut ledger, before);
+			let c = batch[1].resolution.uuid();
+			db.apply_files(&batch, &[], &[], None).await.expect("apply");
+
+			ledger.begin_sweep();
+			let mut after = vec![
+				seen("b", FileKind::Directory, 0, DATED, 9),
+				seen("b/a.bin", FileKind::File, 100, DAY_BEFORE_EPOCH, 10),
+			];
+			after.extend((0..4).map(keep));
+			let batch = writes(&mut ledger, after);
+			let n = batch[1].resolution.uuid();
+			let end = ledger.finish_sweep(&[]);
+			assert_eq!(end.holds.len(), 1, "C is held");
+			db.apply_files_with_holds(&batch, &end.gone, &end.holds, HELD_AT, &[], None)
+				.await
+				.expect("sweep");
+			db.append_tag_assertions(&[TagAssertion {
+				tag_uuid: Uuid::from_u128(0x7A6),
+				record_uuid: n,
+				external_id: Some("b/a.bin".into()),
+				content_uuid: None,
+				asserted: true,
+				stamp: sd_store::Stamp {
+					hlc: "0005".into(),
+					device_uuid: Uuid::from_u128(0xD1),
+				},
+			}])
+			.await
+			.expect("tag");
+
+			let path = fixture.source.join("b/a.bin");
+			cache
+				.create_for_indexing(fixture.source.clone())
+				.write()
+				.await
+				.add_entry(
+					path.clone(),
+					n,
+					EntryMetadata {
+						kind: EntryKind::File,
+						path,
+						size: 100,
+						modified: None,
+						accessed: None,
+						created: None,
+						inode: None,
+						permissions: None,
+						uid: None,
+						gid: None,
+						link_target: None,
+						is_hidden: false,
+					},
+				)
+				.expect("arena entry");
+			Self {
+				fixture,
+				store,
+				source,
+				c,
+				n,
+			}
+		}
+
+		async fn merge(&self) -> Result<MergeHoldOutput, ActionError> {
+			self.merge_in(self.source).await
+		}
+
+		async fn merge_in(&self, source: Uuid) -> Result<MergeHoldOutput, ActionError> {
+			MergeHoldAction::from_input(MergeHoldInput {
+				source,
+				record: self.c,
+				into: self.n,
+				keep_overlay: None,
+			})
+			.expect("input")
+			.execute(
+				self.fixture.library.clone(),
+				self.fixture.core.context.clone(),
+			)
+			.await
+		}
+
+		async fn rows(&self) -> Rows {
+			let db = self.store.db();
+			let count = |sql: &'static str| async move {
+				sqlx::query_scalar::<_, i64>(sql)
+					.fetch_one(db.pool())
+					.await
+					.expect(sql)
+			};
+			Rows {
+				merged: count("SELECT count(*) FROM identity_hold WHERE state = 'merged'").await,
+				aliases: count("SELECT count(*) FROM identity_alias").await,
+				assertions: count("SELECT count(*) FROM tag_assertion").await,
+				keys: db.hold_reassigns().await.expect("keys"),
+				revision: db.revision().await.expect("revision"),
+			}
+		}
+
+		async fn arena_uuid(&self) -> Option<Uuid> {
+			let index = self
+				.fixture
+				.core
+				.context
+				.volume_index()
+				.resolve_index(&self.fixture.source);
+			let index = index.read().await;
+			index.get_entry_uuid(&self.fixture.source.join("b/a.bin"))
+		}
+	}
+
+	#[tokio::test]
+	async fn a_committed_merge_succeeds_when_its_arena_step_fails() {
+		let held = Held::new().await;
+		fail_reconcile(held.c, 1);
+
+		let output = held.merge().await.expect("the merge committed");
+		assert!(!output.already_merged);
+		assert_eq!(output.path.as_deref(), Some("b/a.bin"));
+		assert_eq!(output.arena, "pending");
+
+		let rows = held.rows().await;
+		assert_eq!((rows.merged, rows.aliases), (1, 1));
+		assert_eq!(rows.assertions, 2, "N's own row and its copy on C");
+		assert_eq!(rows.keys, vec![(held.c, held.n)], "the arena step is owed");
+		assert_eq!(held.arena_uuid().await, Some(held.n));
+	}
+
+	#[tokio::test]
+	async fn retrying_a_merge_settles_the_arena_and_writes_nothing_else() {
+		let held = Held::new().await;
+		fail_reconcile(held.c, 1);
+		held.merge().await.expect("the merge committed");
+		let before = held.rows().await;
+
+		let output = held.merge().await.expect("retry");
+		assert!(output.already_merged);
+		assert_eq!(output.arena, "reassigned");
+		assert_eq!(held.arena_uuid().await, Some(held.c));
+		assert_eq!(
+			held.rows().await,
+			Rows {
+				keys: Vec::new(),
+				..before
+			}
+		);
+	}
+
+	#[tokio::test]
+	async fn a_retry_whose_arena_step_fails_again_still_succeeds() {
+		let held = Held::new().await;
+		fail_reconcile(held.c, 2);
+		held.merge().await.expect("the merge committed");
+		let before = held.rows().await;
+
+		let output = held.merge().await.expect("retry");
+		assert!(output.already_merged);
+		assert_eq!(output.arena, "pending");
+		assert_eq!(held.rows().await, before);
+	}
+
+	#[tokio::test]
+	async fn a_merge_that_does_not_commit_is_an_error_and_stays_held() {
+		let held = Held::new().await;
+		let before = held.rows().await;
+
+		assert!(held.merge_in(Uuid::from_u128(0xBAD)).await.is_err());
+		fail_before_commit(held.c);
+		assert!(held.merge().await.is_err());
+
+		assert_eq!(held.rows().await, before);
+		assert!(before.keys.is_empty());
+		let holds = held.store.db().identity_holds(false).await.expect("holds");
+		assert_eq!(holds.len(), 1);
+		assert_eq!(holds[0].state, "held");
+		assert_eq!(held.arena_uuid().await, Some(held.n));
+	}
+}
