@@ -123,6 +123,17 @@ pub async fn store_identity(copy: &Path) -> Result<super::manifest::StoreEntry, 
 	})
 }
 
+/// The schema version a store copy is at. Reading it migrates nothing.
+pub async fn schema_version(copy: &Path) -> Result<i64, String> {
+	let mut conn = open_copy(copy).await?;
+	let version: i64 = sqlx::query_scalar("PRAGMA user_version")
+		.fetch_one(&mut conn)
+		.await
+		.map_err(|e| format!("read schema version of {}: {e}", copy.display()))?;
+	let _ = conn.close().await;
+	Ok(version)
+}
+
 /// Migration names applied to a library database copy, in application order.
 pub async fn applied_migrations(copy: &Path) -> Result<Vec<String>, String> {
 	let mut conn = open_copy(copy).await?;

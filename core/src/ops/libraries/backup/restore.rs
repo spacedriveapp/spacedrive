@@ -3,9 +3,9 @@
 //! Puts a backup's library and source stores onto this data directory,
 //! either in place of an existing library or as a new one. Nothing in the
 //! data directory is touched until every file has matched its manifest hash
-//! and the backup's schema is one this build knows. The files are staged
-//! under the data directory first and renamed into place, so each swap is
-//! one rename, and whatever a replace displaces is moved to
+//! and this build knows the schema of the library and of every store. The
+//! files are staged under the data directory first and renamed into place,
+//! so each swap is one rename, and whatever a replace displaces is moved to
 //! `restore-trash/` rather than deleted.
 //!
 //! Replacing a library other devices are members of is refused without
@@ -119,6 +119,14 @@ impl LibraryRestoreAction {
 			return Err(refuse(format!(
 				"backup was written by a newer build: it applied migrations this build does not know ({}). Upgrade before restoring",
 				unknown.join(", ")
+			)));
+		}
+		let newer = newer_stores(manifest, stage).await.map_err(refuse)?;
+		if !newer.is_empty() {
+			return Err(refuse(format!(
+				"backup holds source stores newer than schema {}, the newest this build supports: {}. Upgrade before restoring",
+				sd_store::SCHEMA_VERSION,
+				newer.join(", ")
 			)));
 		}
 
@@ -353,6 +361,40 @@ impl LibraryRestoreAction {
 	}
 }
 
+/// The staged stores this build cannot open, each named with its version.
+///
+/// Covers every store the swap would place: a source's own, the copy of a
+/// catalog kept on its drive, and replicas of other devices' sources.
+async fn newer_stores(manifest: &BackupManifest, stage: &Path) -> Result<Vec<String>, String> {
+	let mut stores = Vec::new();
+	for source in manifest.sources.iter().filter(|s| s.store.is_some()) {
+		let staged = stage
+			.join("sources")
+			.join(source.id.simple().to_string())
+			.join("data.db");
+		stores.push((format!("\"{}\" ({})", source.name, source.id), staged));
+	}
+	let replicas = stage.join("replicas");
+	if replicas.is_dir() {
+		for relative in snapshot::files_under(&replicas)? {
+			let name = relative.to_string_lossy();
+			// Thumbnail sidecars and replica manifests are not stores.
+			if name.ends_with(".db") && !name.ends_with(".sidecars.db") {
+				stores.push((format!("replica {name}"), replicas.join(&relative)));
+			}
+		}
+	}
+
+	let mut newer = Vec::new();
+	for (label, path) in stores {
+		let version = snapshot::schema_version(&path).await?;
+		if version > sd_store::SCHEMA_VERSION {
+			newer.push(format!("{label} is at schema {version}"));
+		}
+	}
+	Ok(newer)
+}
+
 /// Every rename of the swap, in order: the old library out, the staged
 /// library in, then each store, sidecar and replica file. Returns the
 /// number of stores restored and whether anything was displaced; on error,
@@ -470,3 +512,299 @@ fn sidecar_of(path: &Path, suffix: &str) -> PathBuf {
 }
 
 crate::register_core_action!(LibraryRestoreAction, "libraries.restore");
+
+#[cfg(test)]
+mod tests {
+	//! Which backups a restore accepts by manifest format and store schema,
+	//! and that a refusal leaves the library as it was.
+	use super::super::{
+		action::LibraryBackupAction,
+		input::LibraryBackupInput,
+		manifest::{MANIFEST_FILE, MANIFEST_FORMAT},
+	};
+	use super::*;
+	use crate::{
+		infra::action::LibraryAction,
+		ops::files::fixture::{Fixture, T},
+	};
+	use sd_store::{file::FileKind, SCHEMA_VERSION};
+	use sqlx::{sqlite::SqliteConnectOptions, ConnectOptions, Connection};
+	use std::collections::BTreeMap;
+
+	const NEWER: i64 = SCHEMA_VERSION + 1;
+
+	/// A closed library whose `src` store holds one file, and its backup.
+	struct BackedUp {
+		fixture: Fixture,
+		id: Uuid,
+		source: Uuid,
+		library_path: PathBuf,
+		_out: tempfile::TempDir,
+		backup: PathBuf,
+	}
+
+	impl BackedUp {
+		async fn new(placement: StorePlacement) -> Self {
+			let fixture = Fixture::new().await;
+			let index = fixture.core.context.volume_index();
+			let source = index.source_id_for(&fixture.source).expect("registered");
+			let mut config = index.source_config(source).expect("config");
+			config.placement = placement;
+			index
+				.set_source_config(source, config)
+				.await
+				.expect("placement");
+			fixture
+				.index(
+					&fixture.source,
+					&[("a.bin", FileKind::File, 4, T, None, None, None)],
+				)
+				.await;
+
+			let out = tempfile::tempdir().expect("tempdir");
+			let backup = out.path().join("backup");
+			LibraryBackupAction::from_input(LibraryBackupInput {
+				library_id: fixture.library.id(),
+				destination: backup.clone(),
+				include_sidecars: true,
+				include_replicas: true,
+			})
+			.expect("input")
+			.execute(fixture.library.clone(), fixture.core.context.clone())
+			.await
+			.expect("backup");
+
+			// Nothing may write to the library or its stores from here on, so
+			// that any change to them is the restore's.
+			let id = fixture.library.id();
+			let library_path = fixture.library.path().to_path_buf();
+			let sources: Vec<Uuid> = index.sources_of(id).iter().map(|s| s.id).collect();
+			let targets = index.quiesce_targets(&sources);
+			fixture
+				.core
+				.libraries
+				.close_library(id)
+				.await
+				.expect("closed");
+			drop(index.quiesce_stores(&sources, &targets).await);
+			Self {
+				fixture,
+				id,
+				source,
+				library_path,
+				_out: out,
+				backup,
+			}
+		}
+
+		async fn manifest(&self) -> BackupManifest {
+			BackupManifest::load(&self.backup.join(MANIFEST_FILE))
+				.await
+				.expect("manifest")
+		}
+
+		async fn set_format(&self, format: u32) {
+			let mut manifest = self.manifest().await;
+			manifest.format = format;
+			manifest
+				.save(&self.backup.join(MANIFEST_FILE))
+				.await
+				.expect("save");
+		}
+
+		/// Run SQL on one of the backup's databases and record its new hash.
+		async fn alter(&self, relative: &str, statements: &[String]) {
+			let path = BackupManifest::file_path(&self.backup, relative);
+			run(&path, statements).await;
+			let (bytes, blake3) = snapshot::hash_file(&path).await.expect("hash");
+			let mut manifest = self.manifest().await;
+			let entry = manifest
+				.files
+				.iter_mut()
+				.find(|file| file.path == relative)
+				.expect("listed");
+			entry.bytes = bytes;
+			entry.blake3 = blake3;
+			manifest
+				.save(&self.backup.join(MANIFEST_FILE))
+				.await
+				.expect("save");
+		}
+
+		fn store(&self) -> String {
+			format!("sources/{}/data.db", self.source.simple())
+		}
+
+		async fn restore(&self) -> Result<LibraryRestoreOutput, ActionError> {
+			LibraryRestoreAction::from_input(LibraryRestoreInput {
+				source: self.backup.clone(),
+				mode: RestoreMode::Replace,
+				library_id: Some(self.id),
+				force: false,
+			})
+			.expect("input")
+			.execute(self.fixture.core.context.clone())
+			.await
+		}
+
+		fn data_dir(&self) -> &Path {
+			&self.fixture.core.context.data_dir
+		}
+
+		/// Every byte of the library, its stores and the tracked folder.
+		fn state(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+			[
+				self.library_path.clone(),
+				self.data_dir().join("sources"),
+				self.fixture.source.clone(),
+			]
+			.iter()
+			.flat_map(|root| contents(root))
+			.collect()
+		}
+
+		/// The restore is refused, and nothing but its answer is new.
+		async fn refused(&self) -> String {
+			let before = self.state();
+			assert!(!before.is_empty());
+			let error = self.restore().await.expect_err("refused").to_string();
+			assert!(self.state() == before, "the library changed: {error}");
+			assert!(!self.data_dir().join("restore-trash").exists());
+			assert!(
+				contents(&self.data_dir().join("restore-staging")).is_empty(),
+				"the staged copy is gone"
+			);
+			error
+		}
+	}
+
+	fn contents(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+		snapshot::files_under(root)
+			.expect("files")
+			.into_iter()
+			.map(|relative| {
+				let path = root.join(relative);
+				let bytes = std::fs::read(&path).expect("read");
+				(path, bytes)
+			})
+			.collect()
+	}
+
+	async fn run(path: &Path, statements: &[String]) {
+		let mut conn = SqliteConnectOptions::new()
+			.filename(path)
+			.connect()
+			.await
+			.expect("open");
+		for sql in statements {
+			sqlx::query(sql).execute(&mut conn).await.expect(sql);
+		}
+		conn.close().await.expect("close");
+	}
+
+	/// A new database holding nothing but its schema version.
+	async fn create_at(path: &Path, version: i64) {
+		std::fs::File::create_new(path).expect("new file");
+		run(path, &at_version(version)).await;
+	}
+
+	fn at_version(version: i64) -> Vec<String> {
+		vec![format!("PRAGMA user_version = {version}")]
+	}
+
+	/// What a schema 8 store lacks.
+	fn at_schema_8() -> Vec<String> {
+		let mut statements: Vec<String> = [
+			"identity_hold",
+			"identity_alias",
+			"identity_forward_pending",
+		]
+		.iter()
+		.map(|table| format!("DROP TABLE {table}"))
+		.collect();
+		statements.extend(at_version(8));
+		statements
+	}
+
+	#[tokio::test]
+	async fn a_format_1_backup_with_an_older_store_restores() {
+		let backed_up = BackedUp::new(StorePlacement::InLibrary).await;
+		assert_eq!(backed_up.manifest().await.format, MANIFEST_FORMAT);
+		backed_up.alter(&backed_up.store(), &at_schema_8()).await;
+		backed_up.set_format(1).await;
+
+		let output = backed_up.restore().await.expect("restored");
+		assert_eq!(output.library_id, backed_up.id);
+		let store = backed_up
+			.fixture
+			.core
+			.context
+			.volume_index()
+			.store_for(&backed_up.fixture.source)
+			.await
+			.expect("store");
+		assert_eq!(store.db().schema_version(), SCHEMA_VERSION);
+		assert!(sd_store::read::entry_by_path(store.db().pool(), "a.bin")
+			.await
+			.expect("lookup")
+			.is_some());
+	}
+
+	#[tokio::test]
+	async fn an_unknown_newer_format_is_refused() {
+		let backed_up = BackedUp::new(StorePlacement::InLibrary).await;
+		backed_up.set_format(MANIFEST_FORMAT + 1).await;
+		let error = backed_up.refused().await;
+		assert!(error.contains("manifest format 3"), "{error}");
+	}
+
+	#[tokio::test]
+	async fn a_store_from_a_newer_build_is_refused_before_anything_moves() {
+		for placement in [StorePlacement::InLibrary, StorePlacement::OnSource] {
+			let backed_up = BackedUp::new(placement).await;
+			let manifest = backed_up.manifest().await;
+			let entry = manifest
+				.sources
+				.iter()
+				.find(|source| source.id == backed_up.source)
+				.expect("source");
+			assert_eq!(entry.placement, placement);
+			backed_up
+				.alter(&backed_up.store(), &at_version(NEWER))
+				.await;
+
+			let error = backed_up.refused().await;
+			for part in [
+				entry.name.clone(),
+				backed_up.source.to_string(),
+				format!("is at schema {NEWER}"),
+				format!("newer than schema {SCHEMA_VERSION}"),
+			] {
+				assert!(error.contains(&part), "{part:?} is not in {error}");
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn the_preflight_reads_every_store_and_changes_none() {
+		let backed_up = BackedUp::new(StorePlacement::InLibrary).await;
+		backed_up.alter(&backed_up.store(), &at_schema_8()).await;
+		let replicas = backed_up.backup.join("replicas").join("peer");
+		std::fs::create_dir_all(&replicas).expect("dir");
+		create_at(&replicas.join("current.db"), SCHEMA_VERSION).await;
+		create_at(&replicas.join("thumbs.sidecars.db"), NEWER).await;
+
+		let manifest = backed_up.manifest().await;
+		let before = contents(&backed_up.backup);
+		let newer = newer_stores(&manifest, &backed_up.backup).await;
+		assert_eq!(newer.expect("read"), Vec::<String>::new());
+		assert!(contents(&backed_up.backup) == before, "a store changed");
+
+		create_at(&replicas.join("newer.db"), NEWER).await;
+		let newer = newer_stores(&manifest, &backed_up.backup)
+			.await
+			.expect("read");
+		assert_eq!(newer.len(), 1, "{newer:?}");
+		assert!(newer[0].contains("newer.db"), "{newer:?}");
+	}
+}
