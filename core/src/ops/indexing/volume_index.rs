@@ -2536,27 +2536,43 @@ impl VolumeIndex {
 		}
 	}
 
-	/// Reconcile every attached source on a partition that was just
-	/// restored or filled, before its first walk. A snapshot may still carry
-	/// a merged-away record where the store now binds the held one. A fill
-	/// still running leaves its keys `NotIndexed`, and the post-walk
-	/// reconcile settles them. A detached drive is skipped: nothing on it
-	/// can be written.
+	/// Reconcile the sources on a partition that was just restored or
+	/// filled, before its first walk. A snapshot may still carry a
+	/// merged-away record where the store now binds the held one.
+	///
+	/// Only stores already open are reconciled. Every reader funnels
+	/// through the restore gate, so it never opens a writer store (DDL,
+	/// ledger load, writer task) itself. A store not yet open keeps its keys
+	/// pending, and the post-walk reconcile settles them, as it does for a
+	/// fill still running, whose keys read `NotIndexed`. A detached drive is
+	/// skipped: nothing on it can be written.
 	async fn reconcile_restored(&self, slot: &Arc<Partition>) {
 		if slot.is_detached() {
 			return;
 		}
-		let roots: Vec<PathBuf> = self
+		let ids: Vec<Uuid> = self
 			.all_sources()
 			.into_iter()
 			.filter(|(_, located)| {
 				located.volume == slot.volume
 					&& self.root_attached(&located.volume, &located.record.root)
 			})
-			.map(|(_, located)| located.record.root)
+			.map(|(_, located)| located.record.id)
 			.collect();
-		for root in roots {
-			self.reconcile_hold_reassigns_at(&root).await;
+		let open: Vec<Arc<SourceStore>> = {
+			let stores = self.stores.read();
+			ids.iter()
+				.filter_map(|id| stores.get(id).cloned())
+				.collect()
+		};
+		for store in open {
+			if let Err(error) = self.reconcile_hold_reassigns(&store).await {
+				tracing::warn!(
+					source = %store.id(),
+					%error,
+					"identity hold reconcile failed; the keys stay pending"
+				);
+			}
 		}
 	}
 
