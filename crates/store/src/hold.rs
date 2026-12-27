@@ -207,8 +207,15 @@ struct HoldState {
 	held_at: i64,
 }
 
+/// A hold row as `load_hold` reads it.
+type HoldStateRow = (String, String, Option<Uuid>, String, String, String, i64);
+
+/// A candidate's live row as the list reads it: path, size, mtime, inode,
+/// created.
+type CandidateRow = (String, Option<i64>, Option<i64>, Option<i64>, Option<i64>);
+
 async fn load_hold(conn: &mut SqliteConnection, record: Uuid) -> Result<Option<HoldState>> {
-	let row: Option<(String, String, Option<Uuid>, String, String, String, i64)> = sqlx::query_as(
+	let row: Option<HoldStateRow> = sqlx::query_as(
 		"SELECT type, state, merged_from, candidates, edges, old_path, held_at
 		 FROM identity_hold WHERE record_uuid = ?",
 	)
@@ -362,16 +369,15 @@ impl SourceDb {
 			let candidate_ids: Vec<Uuid> = serde_json::from_str(&row.9)?;
 			let mut candidates = Vec::with_capacity(candidate_ids.len());
 			for uuid in candidate_ids {
-				let live: Option<(String, Option<i64>, Option<i64>, Option<i64>, Option<i64>)> =
-					sqlx::query_as(&format!(
-						"SELECT {PATH_OF}, f.size, f.mtime, f.inode, r.created_at
+				let live: Option<CandidateRow> = sqlx::query_as(&format!(
+					"SELECT {PATH_OF}, f.size, f.mtime, f.inode, r.created_at
 						 FROM record r {PATH_JOINS}
 						 LEFT JOIN facet_file f ON f.record_uuid = r.uuid
 						 WHERE r.uuid = ?"
-					))
-					.bind(uuid)
-					.fetch_optional(&mut *conn)
-					.await?;
+				))
+				.bind(uuid)
+				.fetch_optional(&mut *conn)
+				.await?;
 				let retired = is_retired(&mut conn, uuid).await?;
 				candidates.push(match live {
 					Some((path, size, mtime, inode, created)) => HoldCandidate {

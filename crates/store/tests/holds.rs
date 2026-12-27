@@ -456,7 +456,7 @@ async fn a_legacy_pre_epoch_record_is_held_not_deleted() {
 	assert_eq!(fixture.db.rebind_tag_assertions().await.unwrap(), 0);
 	assert_eq!(fixture.db.rebind_overlays().await.unwrap(), 0);
 	assert!(
-		fixture.applied(&[n]).await.get(&n).is_none(),
+		!fixture.applied(&[n]).await.contains_key(&n),
 		"nothing reaches N"
 	);
 	assert!(fixture.db.records_with_tag(tag).await.unwrap().is_empty());
@@ -647,7 +647,7 @@ async fn a_merge_copies_assertions_with_their_stamps() {
 	.unwrap();
 	assert_eq!(rows, vec![("0001".into(), true), ("0002".into(), false)]);
 	assert!(
-		fixture.applied(&[c]).await.get(&c).is_none(),
+		!fixture.applied(&[c]).await.contains_key(&c),
 		"the hlc-2 retraction wins"
 	);
 }
@@ -963,7 +963,7 @@ async fn a_late_row_cannot_resurrect_a_discarded_record() {
 	);
 	assert_eq!(fixture.db.rebind_tag_assertions().await.unwrap(), 0);
 	assert!(fixture.db.records_with_tag(t).await.unwrap().is_empty());
-	assert!(fixture.applied(&[n]).await.get(&n).is_none());
+	assert!(!fixture.applied(&[n]).await.contains_key(&n));
 	// Path reuse: a new file at C's old path is fresh and gets nothing.
 	let mut ledger = Ledger::load(fixture.db.pool()).await.unwrap();
 	let mut reuse = file("a.bin", 7, DATED, Some(77));
@@ -988,7 +988,7 @@ async fn a_late_row_for_a_merged_away_uuid_reaches_the_merged_record() {
 	assert_eq!(
 		fixture
 			.db
-			.append_tag_assertions(&[late.clone()])
+			.append_tag_assertions(std::slice::from_ref(&late))
 			.await
 			.unwrap(),
 		1,
@@ -1008,7 +1008,7 @@ async fn a_late_row_for_a_merged_away_uuid_reaches_the_merged_record() {
 	assert_eq!(
 		fixture
 			.db
-			.append_tag_assertions(&[late.clone()])
+			.append_tag_assertions(std::slice::from_ref(&late))
 			.await
 			.unwrap(),
 		0
@@ -1026,7 +1026,7 @@ async fn a_late_row_for_a_merged_away_uuid_reaches_the_merged_record() {
 		.append_tag_assertions(&[assertion(t, n, None, true, "0060")])
 		.await
 		.unwrap();
-	assert!(fixture.applied(&[c]).await.get(&c).is_none());
+	assert!(!fixture.applied(&[c]).await.contains_key(&c));
 	assert_eq!(
 		fixture.db.rebind_tag_assertions().await.unwrap(),
 		0,
