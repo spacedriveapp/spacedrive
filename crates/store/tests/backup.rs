@@ -105,6 +105,7 @@ impl Fixture {
 		let mut statements = vec![
 			"DROP TABLE identity_hold".to_string(),
 			"DROP TABLE identity_alias".to_string(),
+			"DROP TABLE identity_forward_pending".to_string(),
 		];
 		if version <= 7 {
 			statements.push("ALTER TABLE space DROP COLUMN origin".into());

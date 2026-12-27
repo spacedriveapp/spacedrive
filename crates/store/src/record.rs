@@ -70,6 +70,19 @@ CREATE TABLE IF NOT EXISTS identity_alias (
     device_uuid BLOB NOT NULL,
     at INTEGER NOT NULL
 );
+
+-- A late assertion keyed to a retired uuid whose forward could not settle:
+-- an alias cycle, a chain past its depth bound, or a differing row already
+-- at the target. The delivered row itself is stored; this is the durable
+-- record that its forward is still owed. Never deleted.
+CREATE TABLE IF NOT EXISTS identity_forward_pending (
+    tag_uuid BLOB NOT NULL,
+    record_uuid BLOB NOT NULL,
+    hlc TEXT NOT NULL,
+    device_uuid BLOB NOT NULL,
+    reason TEXT NOT NULL CHECK (reason IN ('alias_cycle', 'alias_depth', 'alias_conflict')),
+    PRIMARY KEY (tag_uuid, record_uuid, hlc, device_uuid)
+);
 "#
 	};
 }

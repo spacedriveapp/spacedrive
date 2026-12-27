@@ -751,7 +751,7 @@ pub struct Watermark<'a> {
 /// `content_error` resets on every rewrite: a facet row only changes when the
 /// walk saw the file change, and new bytes deserve a fresh attempt at reading
 /// them.
-const INSERT_FACET_FILE: &str = "\
+pub(crate) const INSERT_FACET_FILE: &str = "\
 INSERT INTO facet_file (record_uuid, size, mtime, atime, inode, mode, uid, gid, link_target, extension, is_hidden)
  VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
  ON CONFLICT (record_uuid) DO UPDATE SET

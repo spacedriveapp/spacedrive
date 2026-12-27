@@ -28,6 +28,10 @@ pub enum Error {
 	#[error("pre-upgrade backup failed, store left unmigrated: {0}")]
 	BackupFailed(String),
 
+	/// An identity hold resolution was refused; nothing was written.
+	#[error("{0}")]
+	Hold(#[from] crate::hold::HoldRefusal),
+
 	#[error("io error: {0}")]
 	Io(#[from] std::io::Error),
 

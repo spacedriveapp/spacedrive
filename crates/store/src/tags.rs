@@ -171,6 +171,19 @@ impl SourceDb {
 			.await?;
 			inserted += result.rows_affected();
 		}
+		// A late row keyed to a uuid a merge retired is also delivered to
+		// the record it merged into, with its original stamp. The return
+		// value still counts only the rows delivered as sent.
+		if self.schema_version() >= 9 {
+			let report = crate::hold::forward_aliased(&mut tx, assertions).await?;
+			if report.forwarded > 0 || report.unresolved > 0 {
+				tracing::info!(
+					forwarded = report.forwarded,
+					unresolved = report.unresolved,
+					"forwarded late assertions across identity aliases"
+				);
+			}
+		}
 		tx.commit().await?;
 
 		Ok(inserted)
