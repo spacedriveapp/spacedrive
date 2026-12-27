@@ -95,12 +95,14 @@ async fn a_store_from_a_newer_build_is_refused() {
 
 	let writer = fixture.manager.open("source-1").await;
 	assert!(
-		matches!(writer, Err(sd_store::Error::UnsupportedGeneration(_))),
+		matches!(writer, Err(sd_store::Error::NewerSchema { found, supported })
+			if found == SCHEMA_VERSION + 1 && supported == SCHEMA_VERSION),
 		"a writer must not downgrade a store"
 	);
 	let reader = SourceManager::open_file_read_only(&fixture.db_path()).await;
 	assert!(
-		matches!(reader, Err(sd_store::Error::UnsupportedGeneration(_))),
+		matches!(reader, Err(sd_store::Error::NewerSchema { found, supported })
+			if found == SCHEMA_VERSION + 1 && supported == SCHEMA_VERSION),
 		"a reader cannot know a shape newer than its own"
 	);
 }

@@ -66,6 +66,7 @@ pub mod fts;
 pub mod grants;
 pub mod image;
 pub mod migrate;
+pub mod pre_upgrade;
 pub mod provenance;
 pub mod read;
 pub mod record;
