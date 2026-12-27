@@ -25,6 +25,9 @@ INSTANCE=${SD_DEMO_INSTANCE:-demo}
 # to 3 seconds. SD-197 tracks the slow ones.
 STOP_WARN=60
 STOP_LIMIT=180
+# How long the `sd stop` client gets to end by itself once the wait for the
+# daemon is over, then again after TERM and after KILL.
+CLIENT_GRACE=5
 ASSETS="$WORK/assets"
 COPY="$WORK/copy"
 DATA="$COPY/demo-library/data"
@@ -74,42 +77,91 @@ daemon_logs() {
   echo "--- daemon log" >&2
   find "$DATA" -path '*logs*' -type f -exec tail -n 20 {} + >&2 || true
 }
-# The core logs this line last, after everything is closed. Exit status 0 is
-# not enough: the daemon also returns 0 on SIGTERM and on a failed shutdown.
+# The core logs this line last. It marks that the shutdown steps ran, not that
+# everything closed: the core only logs some close failures and carries on.
+# Exit status 0 is not enough either: the daemon also returns 0 on SIGTERM and
+# on a failed shutdown.
 completed_shutdowns() {
   cat "$DATA/instances/$INSTANCE/logs/"daemon.log* 2>/dev/null |
     grep -c 'sd_core: Spacedrive Core shutdown complete' || true
 }
+# The PID of the `sd stop` client that has not been reaped yet, if any.
+client=
+# Asks this shell's job table, so another process that got the PID never counts.
+client_running() {
+  local pid
+  for pid in $(jobs -pr); do
+    [ "$pid" = "$client" ] && return 0
+  done
+  return 1
+}
+# Ends and reaps the client within three grace periods, and says how it ended.
+# Fails if it outlived KILL. It is only waited for once it is known to be gone.
+end_client() {
+  local began=$SECONDS step signal sent="" status=0
+  for signal in none TERM KILL; do
+    if [ "$signal" != none ]; then
+      sent="$sent $signal"
+      kill -"$signal" "$client" 2>/dev/null || true
+    fi
+    step=$SECONDS
+    while client_running && [ $((SECONDS - step)) -lt "$CLIENT_GRACE" ]; do
+      sleep 1
+    done
+    client_running || break
+  done
+  if client_running; then
+    echo "stop client: still running $((SECONDS - began))s after the daemon wait ended, sent$sent, gave up"
+    client=
+    return 1
+  fi
+  wait "$client" || status=$?
+  client=
+  if [ -n "$sent" ]; then
+    echo "stop client: had to be terminated, sent$sent, exit status $status, $((SECONDS - began))s after the daemon wait ended"
+  else
+    echo "stop client: exit status $status, $((SECONDS - began))s after the daemon wait ended"
+  fi
+}
 # Succeeds only once the daemon has exited, and in order.
 stop() {
-  local began before elapsed client status outcome
+  local began before elapsed exited client_ended status outcome
   [ -f "$RUN/started" ] || return 0
   if [ -f "$RUN/exit" ]; then
     rm "$RUN/started"
-    echo "the daemon exited before it was asked to stop, status $(cat "$RUN/exit")" >&2
+    status=$(cat "$RUN/exit")
+    echo "stop-request wait: 0s (daemon exited before request), exit status $status"
+    echo "the daemon exited before it was asked to stop, status $status" >&2
     daemon_logs
     return 1
   fi
   before=$(completed_shutdowns)
   began=$SECONDS
-  sd stop >/dev/null 2>&1 &
+  # Not through sd(): $! would be a subshell, and ending that leaves the CLI.
+  "$RUN/sd-cli" --data-dir "$DATA" --instance "$INSTANCE" stop >/dev/null 2>&1 &
   client=$!
   while [ ! -f "$RUN/exit" ] && [ $((SECONDS - began)) -lt "$STOP_LIMIT" ]; do
     sleep 1
   done
   elapsed=$((SECONDS - began))
+  # Settled here: an exit while the client is ended below is past the limit.
+  exited=no
+  [ ! -f "$RUN/exit" ] || exited=yes
   rm "$RUN/started"
+  # No late stop request may reach the next daemon, however this one ended.
+  client_ended=yes
+  end_client || client_ended=no
 
-  if [ ! -f "$RUN/exit" ]; then
+  if [ "$exited" = no ]; then
     outcome="still running, gave up"
   else
-    # No late stop request may reach the next daemon.
-    wait "$client" || true
     status=$(cat "$RUN/exit")
     if [ "$status" != 0 ]; then
       outcome="failed, exit status $status (above 128 is a signal)"
     elif [ "$(completed_shutdowns)" -le "$before" ]; then
       outcome="failed, exit status 0 but the core did not finish shutting down"
+    elif [ "$client_ended" = no ]; then
+      outcome="failed, exit status 0 but the stop client is still running"
     else
       outcome="orderly, exit status 0"
     fi
@@ -128,6 +180,8 @@ finish() {
   status=$?
   # A failed stop has already printed the log and removed "started".
   if [ "$status" != 0 ] && [ -f "$RUN/started" ]; then daemon_logs; fi
+  # Left only when a signal ended the script inside stop.
+  [ -z "$client" ] || end_client || true
   stop || true
   chmod -R u+w "$COPY" 2>/dev/null || true
   rm -rf "$RUN"

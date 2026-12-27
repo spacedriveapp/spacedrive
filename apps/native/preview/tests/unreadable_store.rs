@@ -59,13 +59,21 @@ fn the_preview_harness_rejects_a_store_the_daemon_cannot_open() {
 		.output()
 		.expect("run sd-native-preview");
 
-	let logs: Vec<PathBuf> = fs::read_dir(&scratch)
-		.unwrap()
-		.map(|entry| entry.unwrap().path().join("daemon.log"))
-		.filter(|log| log.is_file())
-		.collect();
-	assert_eq!(logs.len(), 1, "one daemon ran: {}", text(&output));
-	assert_store_did_not_open(&read(&logs[0]));
+	// A run whose daemon loses its port tries again with a fresh one, so there
+	// can be more than one log. The harness names each attempt's directory as
+	// it ends, so the last one named is the attempt it reported on.
+	let stderr = String::from_utf8_lossy(&output.stderr);
+	let log = stderr
+		.lines()
+		.rev()
+		.find_map(|line| {
+			let kept = line
+				.strip_prefix("sd-native-preview: kept ")?
+				.strip_suffix(" (SD_PREVIEW_KEEP)")?;
+			Some(Path::new(kept).join("daemon.log"))
+		})
+		.unwrap_or_else(|| panic!("the harness kept no daemon log: {}", text(&output)));
+	assert_store_did_not_open(&read(&log));
 	assert_rejected(&output);
 	assert!(output.stdout.is_empty(), "a scene was rendered");
 }
