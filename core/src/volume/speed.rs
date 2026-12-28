@@ -5,13 +5,14 @@ use crate::volume::{
 	types::{MountType, Volume, VolumeType},
 };
 use std::{
-	io,
+	fs::{File, OpenOptions},
+	io::{self, Read, Write},
 	path::{Path, PathBuf},
+	sync::{Arc, Mutex, MutexGuard, PoisonError},
 	time::Instant,
 };
 use tokio::{
-	fs::{File, OpenOptions},
-	io::{AsyncReadExt, AsyncWriteExt},
+	task::spawn_blocking,
 	time::{timeout, Duration},
 };
 use tracing::{debug, instrument, warn};
@@ -56,9 +57,12 @@ const MAX_NAME_ATTEMPTS: usize = 3;
 const NAME_PREFIX: &str = ".spacedrive-speedtest-";
 
 type UuidSource = Box<dyn Fn() -> Uuid + Send + Sync>;
-type FileHook = Box<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
+type PathHook = Arc<dyn Fn(&Path) + Send + Sync>;
+type FileHook = Arc<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
 
 /// Injection points. Production uses [`Seams::production`]; tests replace them.
+///
+/// Every hook runs on the blocking thread that does the matching operation.
 struct Seams {
 	/// Source of the UUID used in every generated name.
 	next_uuid: UuidSource,
@@ -66,8 +70,16 @@ struct Seams {
 	temp_dir: PathBuf,
 	/// Force creation of the unique directory to fail (exercises the root fallback).
 	fail_dir_create: bool,
-	/// Called with the path of each file right after this run created it.
+	/// Called before each attempt to create the unique directory.
+	before_dir_create: Option<PathHook>,
+	/// Called after this run created and recorded the directory.
+	after_dir_created: Option<PathHook>,
+	/// Called before each attempt to create a file.
+	before_file_create: Option<PathHook>,
+	/// Called after this run created and recorded a file.
 	after_file_created: Option<FileHook>,
+	/// Called before the write test, while the file is open.
+	before_write: Option<PathHook>,
 }
 
 impl Seams {
@@ -76,7 +88,11 @@ impl Seams {
 			next_uuid: Box::new(Uuid::new_v4),
 			temp_dir: std::env::temp_dir(),
 			fail_dir_create: false,
+			before_dir_create: None,
+			after_dir_created: None,
+			before_file_create: None,
 			after_file_created: None,
+			before_write: None,
 		}
 	}
 }
@@ -118,12 +134,14 @@ async fn run_speed_test_inner(
 ) -> VolumeResult<(u64, u64)> {
 	debug!("Starting speed test with config: {:?}", config);
 
-	let mut location = TestLocation::new(volume_path, mount_type, seams).await?;
-	let result = perform_speed_test(&mut location, config, seams).await;
+	let location = TestLocation::new(volume_path, mount_type, seams).await?;
+	let result = perform_speed_test(&location, config, seams).await;
 
 	// Clean up on every path (success, I/O error, timeout). Drop also covers
 	// panics and cancellation.
-	location.cleanup();
+	location
+		.finish(Duration::from_secs(config.timeout_secs))
+		.await;
 	let result = result?;
 
 	debug!(
@@ -137,6 +155,111 @@ async fn run_speed_test_inner(
 	))
 }
 
+/// Paths this run created and has not yet removed.
+///
+/// Shared by [`TestLocation`] and every blocking operation on the test volume.
+/// Such an operation cannot be cancelled: after a timeout or a dropped future it
+/// still runs to completion. Each one holds the ledger until it has finished and
+/// closed its handle, so a path created late is still recorded, and dropping the
+/// last reference retries whatever is left.
+///
+/// Where deleting an open file is deferred (some Windows filesystems, NFS),
+/// removing the directory can fail while a late write still holds its handle.
+/// The path stays recorded and that last drop retries it. This is best effort: a
+/// killed process, or a filesystem that keeps refusing, leaves the uniquely
+/// named entry behind.
+#[derive(Default)]
+struct Ledger(Mutex<Recorded>);
+
+#[derive(Default)]
+struct Recorded {
+	dir: Option<PathBuf>,
+	files: Vec<PathBuf>,
+}
+
+impl Ledger {
+	fn recorded(&self) -> MutexGuard<'_, Recorded> {
+		self.0.lock().unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// Remove recorded files. A path that cannot be removed stays recorded.
+	fn remove_files(&self) {
+		// The lock is not held during I/O.
+		let files = std::mem::take(&mut self.recorded().files);
+		for file in files {
+			match std::fs::remove_file(&file) {
+				Ok(()) => {}
+				Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+				Err(e) => {
+					warn!("Failed to remove test file {}: {}", file.display(), e);
+					self.recorded().files.push(file);
+				}
+			}
+		}
+	}
+
+	/// Remove only what this run created. Never recursive; a non-empty owned
+	/// directory is left in place.
+	fn remove_all(&self) {
+		self.remove_files();
+
+		let dir = self.recorded().dir.take();
+		if let Some(dir) = dir {
+			match std::fs::remove_dir(&dir) {
+				Ok(()) => {}
+				Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+				Err(e) => {
+					warn!(
+						"Failed to remove test directory {} (left in place): {}",
+						dir.display(),
+						e
+					);
+					self.recorded().dir = Some(dir);
+				}
+			}
+		}
+	}
+}
+
+impl Drop for Ledger {
+	fn drop(&mut self) {
+		self.remove_all();
+	}
+}
+
+/// Run blocking filesystem work off the async workers. Dropping the returned
+/// future does not stop the work.
+async fn blocking<T: Send + 'static>(
+	work: impl FnOnce() -> io::Result<T> + Send + 'static,
+) -> io::Result<T> {
+	match spawn_blocking(work).await {
+		Ok(result) => result,
+		Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+		Err(e) => Err(io::Error::other(e)),
+	}
+}
+
+/// Wait at most `limit` for a cleanup. Past that it carries on in the
+/// background, so a stalled drive does not hold up the caller.
+async fn bounded_cleanup(limit: Duration, work: impl FnOnce() + Send + 'static) {
+	let work = blocking(move || {
+		work();
+		Ok(())
+	});
+	match timeout(limit, work).await {
+		Ok(Ok(())) => {}
+		Ok(Err(e)) => warn!("Speed test cleanup did not run: {e}"),
+		Err(_) => warn!("Speed test cleanup is still running in the background"),
+	}
+}
+
+/// A file this run created. Field order matters: the handle closes before the
+/// ledger reference is released.
+struct OwnedFile {
+	file: File,
+	ledger: Arc<Ledger>,
+}
+
 /// Helper for managing test files and directories.
 ///
 /// A resource is recorded only after this run created it, and cleanup removes
@@ -144,62 +267,67 @@ async fn run_speed_test_inner(
 struct TestLocation {
 	/// Directory new files are created in.
 	base: PathBuf,
-	/// Directory created by this run, if any.
-	owned_dir: Option<PathBuf>,
-	/// Files created by this run that still exist.
-	owned_files: Vec<PathBuf>,
+	/// What this run created.
+	ledger: Arc<Ledger>,
+	/// Set once [`TestLocation::finish`] has taken over cleanup.
+	finished: bool,
 }
 
 impl TestLocation {
 	async fn new(volume_path: &Path, mount_type: &MountType, seams: &Seams) -> VolumeResult<Self> {
+		let mut location = Self {
+			base: volume_path.to_path_buf(),
+			ledger: Arc::default(),
+			finished: false,
+		};
 		match mount_type {
-			MountType::System => Ok(Self {
-				base: seams.temp_dir.clone(),
-				owned_dir: None,
-				owned_files: Vec::new(),
-			}),
-			_ => {
-				let mut location = Self {
-					base: volume_path.to_path_buf(),
-					owned_dir: None,
-					owned_files: Vec::new(),
-				};
-				match create_unique_dir(volume_path, seams).await {
-					Ok(dir) => {
-						location.base = dir.clone();
-						location.owned_dir = Some(dir);
-					}
-					Err(e) => {
-						// Root fallback: a unique file directly in the volume root.
-						warn!("Could not create speed test directory, using volume root: {e}");
-					}
+			MountType::System => location.base = seams.temp_dir.clone(),
+			_ => match create_unique_dir(volume_path, &location.ledger, seams).await {
+				Ok(dir) => location.base = dir,
+				Err(e) => {
+					// Root fallback: a unique file directly in the volume root.
+					warn!("Could not create speed test directory, using volume root: {e}");
 				}
-				Ok(location)
-			}
+			},
 		}
+		Ok(location)
 	}
 
 	/// Exclusively create a uniquely named file in the base directory.
-	async fn create_file(&mut self, seams: &Seams) -> VolumeResult<(File, PathBuf)> {
+	async fn create_file(&self, seams: &Seams) -> VolumeResult<(OwnedFile, PathBuf)> {
 		for _ in 0..MAX_NAME_ATTEMPTS {
 			let path = self
 				.base
 				.join(format!("{NAME_PREFIX}{}.tmp", (seams.next_uuid)()));
-			match OpenOptions::new()
-				.write(true)
-				.create_new(true)
-				.open(&path)
-				.await
-			{
-				Ok(file) => {
-					self.owned_files.push(path.clone());
-					if let Some(hook) = &seams.after_file_created {
-						hook(&path)?;
-					}
-					return Ok((file, path));
+			let ledger = self.ledger.clone();
+			let before = seams.before_file_create.clone();
+			let after = seams.after_file_created.clone();
+			let target = path.clone();
+			// The path is recorded on the thread that creates it, so ownership
+			// survives a caller that has stopped waiting.
+			let created = blocking(move || {
+				if let Some(hook) = before {
+					hook(&target);
 				}
-				Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-				Err(e) => return Err(e.into()),
+				let file = match OpenOptions::new()
+					.write(true)
+					.create_new(true)
+					.open(&target)
+				{
+					Ok(file) => file,
+					Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
+					Err(e) => return Err(e),
+				};
+				let owned = OwnedFile { file, ledger };
+				owned.ledger.recorded().files.push(target.clone());
+				if let Some(hook) = after {
+					hook(&target)?;
+				}
+				Ok(Some(owned))
+			})
+			.await?;
+			if let Some(owned) = created {
+				return Ok((owned, path));
 			}
 		}
 		Err(io::Error::new(
@@ -210,50 +338,65 @@ impl TestLocation {
 	}
 
 	/// Remove owned files only (between iterations).
-	fn cleanup_files(&mut self) {
-		for file in self.owned_files.drain(..) {
-			if let Err(e) = std::fs::remove_file(&file) {
-				if e.kind() != io::ErrorKind::NotFound {
-					warn!("Failed to remove test file {}: {}", file.display(), e);
-				}
-			}
-		}
+	async fn remove_files(&self, limit: Duration) {
+		let ledger = self.ledger.clone();
+		bounded_cleanup(limit, move || ledger.remove_files()).await;
 	}
 
-	/// Remove only what this run created. Never recursive; a non-empty owned
-	/// directory is left in place.
-	fn cleanup(&mut self) {
-		self.cleanup_files();
-
-		if let Some(dir) = self.owned_dir.take() {
-			if let Err(e) = std::fs::remove_dir(&dir) {
-				warn!(
-					"Failed to remove test directory {} (left in place): {}",
-					dir.display(),
-					e
-				);
-			}
-		}
+	/// Normal-path cleanup, off the async workers.
+	async fn finish(mut self, limit: Duration) {
+		let ledger = self.ledger.clone();
+		self.finished = true;
+		// Release this reference first, so any retry on last drop also happens
+		// on the blocking thread.
+		drop(self);
+		bounded_cleanup(limit, move || ledger.remove_all()).await;
 	}
 }
 
+/// Backstop for panics and cancellation. It runs synchronously.
 impl Drop for TestLocation {
 	fn drop(&mut self) {
-		self.cleanup();
+		if !self.finished {
+			self.ledger.remove_all();
+		}
 	}
 }
 
-/// Exclusively create a uniquely named directory inside `parent`.
-async fn create_unique_dir(parent: &Path, seams: &Seams) -> io::Result<PathBuf> {
+/// Exclusively create a uniquely named directory inside `parent` and record it.
+async fn create_unique_dir(
+	parent: &Path,
+	ledger: &Arc<Ledger>,
+	seams: &Seams,
+) -> io::Result<PathBuf> {
 	if seams.fail_dir_create {
 		return Err(io::Error::other("injected directory creation failure"));
 	}
 	for _ in 0..MAX_NAME_ATTEMPTS {
 		let path = parent.join(format!("{NAME_PREFIX}{}", (seams.next_uuid)()));
-		match tokio::fs::create_dir(&path).await {
-			Ok(()) => return Ok(path),
-			Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
-			Err(e) => return Err(e),
+		let ledger = ledger.clone();
+		let before = seams.before_dir_create.clone();
+		let after = seams.after_dir_created.clone();
+		let target = path.clone();
+		let created = blocking(move || {
+			if let Some(hook) = before {
+				hook(&target);
+			}
+			match std::fs::create_dir(&target) {
+				Ok(()) => {
+					ledger.recorded().dir = Some(target.clone());
+					if let Some(hook) = after {
+						hook(&target);
+					}
+					Ok(true)
+				}
+				Err(e) if e.kind() == io::ErrorKind::AlreadyExists => Ok(false),
+				Err(e) => Err(e),
+			}
+		})
+		.await?;
+		if created {
+			return Ok(path);
 		}
 	}
 	Err(io::Error::new(
@@ -264,11 +407,11 @@ async fn create_unique_dir(parent: &Path, seams: &Seams) -> io::Result<PathBuf> 
 
 /// Perform the actual speed test
 async fn perform_speed_test(
-	location: &mut TestLocation,
+	location: &TestLocation,
 	config: &SpeedTestConfig,
 	seams: &Seams,
 ) -> VolumeResult<SpeedTestResult> {
-	let test_data = generate_test_data(config.file_size_mb);
+	let test_data = Arc::new(generate_test_data(config.file_size_mb));
 	let timeout_duration = Duration::from_secs(config.timeout_secs);
 
 	let mut write_speeds = Vec::new();
@@ -282,18 +425,22 @@ async fn perform_speed_test(
 			config.iterations
 		);
 
-		let (mut file, path) = location.create_file(seams).await?;
-
-		// Write test
-		let write_speed = timeout(timeout_duration, perform_write_test(&mut file, &test_data))
+		// Bounded on its own, so it is not part of the write timing.
+		let (file, path) = timeout(timeout_duration, location.create_file(seams))
 			.await
 			.map_err(|_| VolumeError::Timeout)??;
-		drop(file);
+
+		// Write test
+		let write = perform_write_test(file, path.clone(), test_data.clone(), seams);
+		let write_speed = timeout(timeout_duration, write)
+			.await
+			.map_err(|_| VolumeError::Timeout)??;
 
 		write_speeds.push(write_speed);
 
 		// Read test
-		let read_speed = timeout(timeout_duration, perform_read_test(&path, test_data.len()))
+		let read = perform_read_test(path, test_data.len(), location.ledger.clone());
+		let read_speed = timeout(timeout_duration, read)
 			.await
 			.map_err(|_| VolumeError::Timeout)??;
 
@@ -301,7 +448,7 @@ async fn perform_speed_test(
 
 		// Remove this iteration's file (owned) before the next one
 		if iteration < config.iterations - 1 {
-			location.cleanup_files();
+			location.remove_files(timeout_duration).await;
 		}
 	}
 
@@ -330,29 +477,52 @@ fn generate_test_data(size_mb: usize) -> Vec<u8> {
 	data
 }
 
-/// Perform write speed test on a file this run created
-async fn perform_write_test(file: &mut File, data: &[u8]) -> VolumeResult<f64> {
-	let start = Instant::now();
+/// Perform write speed test on a file this run created, then close it
+async fn perform_write_test(
+	owned: OwnedFile,
+	path: PathBuf,
+	data: Arc<Vec<u8>>,
+	seams: &Seams,
+) -> VolumeResult<f64> {
+	let before = seams.before_write.clone();
+	let speed_mbps = blocking(move || {
+		// Take the whole value, so the ledger reference lives as long as the handle.
+		let mut owned = owned;
+		if let Some(hook) = before {
+			hook(&path);
+		}
+		let start = Instant::now();
 
-	file.write_all(data).await?;
-	file.sync_all().await?; // Ensure data is written to disk
+		owned.file.write_all(&data)?;
+		owned.file.sync_all()?; // Ensure data is written to disk
 
-	let duration = start.elapsed();
-	let speed_mbps = (data.len() as f64 / 1024.0 / 1024.0) / duration.as_secs_f64();
+		let duration = start.elapsed();
+		Ok((data.len() as f64 / 1024.0 / 1024.0) / duration.as_secs_f64())
+	})
+	.await?;
 
 	Ok(speed_mbps)
 }
 
 /// Perform read speed test
-async fn perform_read_test(file_path: &Path, expected_size: usize) -> VolumeResult<f64> {
-	let start = Instant::now();
+async fn perform_read_test(
+	file_path: PathBuf,
+	expected_size: usize,
+	ledger: Arc<Ledger>,
+) -> VolumeResult<f64> {
+	let speed_mbps = blocking(move || {
+		// Declared before the file, so it is released after the handle closes.
+		let _ledger = ledger;
+		let start = Instant::now();
 
-	let mut file = File::open(file_path).await?;
-	let mut buffer = Vec::with_capacity(expected_size);
-	file.read_to_end(&mut buffer).await?;
+		let mut file = File::open(&file_path)?;
+		let mut buffer = Vec::with_capacity(expected_size);
+		file.read_to_end(&mut buffer)?;
 
-	let duration = start.elapsed();
-	let speed_mbps = (buffer.len() as f64 / 1024.0 / 1024.0) / duration.as_secs_f64();
+		let duration = start.elapsed();
+		Ok((buffer.len() as f64 / 1024.0 / 1024.0) / duration.as_secs_f64())
+	})
+	.await?;
 
 	Ok(speed_mbps)
 }
@@ -373,6 +543,7 @@ mod tests {
 		time::SystemTime,
 	};
 	use tempfile::TempDir;
+	use tokio::sync::mpsc;
 
 	#[derive(Debug, PartialEq)]
 	enum Entry {
@@ -528,9 +699,11 @@ mod tests {
 		symlink(&target_dir, vol.path().join(".spacedrive_temp")).unwrap();
 		symlink(&target_file, vol.path().join("test_write_permissions")).unwrap();
 		symlink(&target_file, vol.path().join("spacedrive_speed_test.tmp")).unwrap();
-		// Dangling symlink target must not be created either.
+		// A dangling symlink at the first generated file name must not create
+		// its target.
+		let u = Uuid::new_v4();
 		let dangling = outside.path().join("dangling_target");
-		symlink(&dangling, vol.path().join("dangling")).unwrap();
+		symlink(&dangling, vol.path().join(format!("{NAME_PREFIX}{u}.tmp"))).unwrap();
 
 		let vol_before = snapshot(vol.path());
 		let out_before = snapshot(outside.path());
@@ -538,8 +711,10 @@ mod tests {
 		run(vol.path(), MountType::External, Seams::production())
 			.await
 			.unwrap();
+		// The root fallback takes its first UUID for the file, so it hits the link.
 		let seams = Seams {
 			fail_dir_create: true,
+			next_uuid: sequence(vec![u]),
 			..Seams::production()
 		};
 		run(vol.path(), MountType::External, seams).await.unwrap();
@@ -594,6 +769,33 @@ mod tests {
 	}
 
 	#[tokio::test]
+	async fn forced_file_collision_retries_with_fresh_name() {
+		let vol = TempDir::new().unwrap();
+		let u = Uuid::new_v4();
+		let colliding = vol.path().join(format!("{NAME_PREFIX}{u}.tmp"));
+		std::fs::write(&colliding, b"user file").unwrap();
+		let before = snapshot(vol.path());
+
+		let created = Arc::new(Mutex::new(Vec::new()));
+		let seen = created.clone();
+		let seams = Seams {
+			fail_dir_create: true,
+			next_uuid: sequence(vec![u]),
+			after_file_created: Some(Arc::new(move |p: &Path| {
+				seen.lock().unwrap().push(p.to_path_buf());
+				Ok(())
+			})),
+			..Seams::production()
+		};
+		run(vol.path(), MountType::External, seams).await.unwrap();
+
+		let created = created.lock().unwrap();
+		assert_eq!(created.len(), 1);
+		assert_ne!(created[0], colliding);
+		assert_eq!(before, snapshot(vol.path()));
+	}
+
+	#[tokio::test]
 	async fn forced_collision_gives_up_after_three_attempts() {
 		let vol = TempDir::new().unwrap();
 		let u = Uuid::new_v4();
@@ -630,7 +832,7 @@ mod tests {
 		let created = Arc::new(Mutex::new(Vec::new()));
 		let seen = created.clone();
 		let seams = Seams {
-			after_file_created: Some(Box::new(move |p| {
+			after_file_created: Some(Arc::new(move |p: &Path| {
 				assert!(p.exists());
 				seen.lock().unwrap().push(p.to_path_buf());
 				Err(io::Error::other("injected failure"))
@@ -656,7 +858,7 @@ mod tests {
 		let seen = created.clone();
 		let seams = Seams {
 			fail_dir_create: true,
-			after_file_created: Some(Box::new(move |p| {
+			after_file_created: Some(Arc::new(move |p: &Path| {
 				seen.lock().unwrap().push(p.to_path_buf());
 				Err(io::Error::other("injected failure"))
 			})),
@@ -679,7 +881,7 @@ mod tests {
 		let root = vol.path().to_path_buf();
 		let seams = Seams {
 			fail_dir_create: true,
-			after_file_created: Some(Box::new(move |p| {
+			after_file_created: Some(Arc::new(move |p: &Path| {
 				// At this moment the root holds exactly the owned file, no dirs.
 				let names: Vec<_> = std::fs::read_dir(&root)
 					.unwrap()
@@ -699,24 +901,36 @@ mod tests {
 
 	#[tokio::test]
 	async fn system_mount_uses_unique_file_and_preserves_existing() {
+		let vol = TempDir::new().unwrap();
 		let temp = TempDir::new().unwrap();
 		write_legacy_fixtures(temp.path());
-		let before = snapshot(temp.path());
+		let vol_before = snapshot(vol.path());
+		let temp_before = snapshot(temp.path());
 
+		let created = Arc::new(Mutex::new(Vec::new()));
+		let seen = created.clone();
 		let seams = Seams {
 			temp_dir: temp.path().to_path_buf(),
+			after_file_created: Some(Arc::new(move |p: &Path| {
+				seen.lock().unwrap().push(p.to_path_buf());
+				Ok(())
+			})),
 			..Seams::production()
 		};
-		run(temp.path(), MountType::System, seams).await.unwrap();
+		run(vol.path(), MountType::System, seams).await.unwrap();
 
-		assert_eq!(before, snapshot(temp.path()));
+		let created = created.lock().unwrap();
+		assert_eq!(created.len(), 1);
+		assert_eq!(created[0].parent().unwrap(), temp.path());
+		assert_eq!(vol_before, snapshot(vol.path()));
+		assert_eq!(temp_before, snapshot(temp.path()));
 	}
 
 	#[tokio::test]
 	async fn owned_dir_with_extra_file_is_left_in_place() {
 		let vol = TempDir::new().unwrap();
 		let seams = Seams {
-			after_file_created: Some(Box::new(|p| {
+			after_file_created: Some(Arc::new(|p: &Path| {
 				std::fs::write(p.parent().unwrap().join("extra.txt"), b"extra")?;
 				Ok(())
 			})),
@@ -733,6 +947,220 @@ mod tests {
 		let (extra, entry) = after.iter().nth(1).unwrap();
 		assert_eq!(extra, &dir.join("extra.txt"));
 		assert!(matches!(entry, Entry::File(b, _) if b == b"extra"));
+	}
+
+	/// Test side of a hook that blocks its thread until released.
+	struct Gate {
+		entered: mpsc::UnboundedReceiver<PathBuf>,
+		release: std::sync::mpsc::Sender<()>,
+	}
+
+	impl Gate {
+		async fn entered(&mut self) -> PathBuf {
+			next(&mut self.entered).await
+		}
+
+		fn release(&self) {
+			self.release.send(()).unwrap();
+		}
+	}
+
+	fn gate() -> (PathHook, Gate) {
+		let (entered_tx, entered) = mpsc::unbounded_channel();
+		let (release, release_rx) = std::sync::mpsc::channel();
+		let release_rx = Mutex::new(release_rx);
+		let hook: PathHook = Arc::new(move |p: &Path| {
+			entered_tx.send(p.to_path_buf()).unwrap();
+			// Bounded, so a failing test cannot hang.
+			let _ = release_rx
+				.lock()
+				.unwrap()
+				.recv_timeout(Duration::from_secs(30));
+		});
+		(hook, Gate { entered, release })
+	}
+
+	async fn next<T>(rx: &mut mpsc::UnboundedReceiver<T>) -> T {
+		timeout(Duration::from_secs(10), rx.recv())
+			.await
+			.expect("hook did not run")
+			.expect("hook was dropped")
+	}
+
+	async fn eventually(condition: impl Fn() -> bool) {
+		for _ in 0..1000 {
+			if condition() {
+				return;
+			}
+			tokio::time::sleep(Duration::from_millis(10)).await;
+		}
+		panic!("condition not met in time");
+	}
+
+	/// Hook reporting each created file and whether it really existed.
+	fn report_files() -> (FileHook, mpsc::UnboundedReceiver<(PathBuf, bool)>) {
+		let (tx, rx) = mpsc::unbounded_channel();
+		let hook: FileHook = Arc::new(move |p: &Path| {
+			tx.send((p.to_path_buf(), p.exists())).unwrap();
+			Ok(())
+		});
+		(hook, rx)
+	}
+
+	fn short_timeout() -> SpeedTestConfig {
+		SpeedTestConfig {
+			timeout_secs: 1,
+			..small_config()
+		}
+	}
+
+	/// Drop the run once the gated hook is reached.
+	async fn cancel_at(gate: &mut Gate, volume: &Path, seams: &Seams) -> PathBuf {
+		let config = small_config();
+		let mount_type = MountType::External;
+		let mut run = Box::pin(run_speed_test_inner(volume, &mount_type, &config, seams));
+		let path = tokio::select! {
+			_ = &mut run => panic!("run finished before it was cancelled"),
+			path = gate.entered() => path,
+		};
+		drop(run);
+		path
+	}
+
+	#[tokio::test]
+	async fn file_created_after_open_timeout_is_removed() {
+		let vol = TempDir::new().unwrap();
+		let (before, mut gate) = gate();
+		let (after, mut created) = report_files();
+		// Root fallback, so the late open still succeeds.
+		let seams = Seams {
+			fail_dir_create: true,
+			before_file_create: Some(before),
+			after_file_created: Some(after),
+			..Seams::production()
+		};
+
+		let result =
+			run_speed_test_inner(vol.path(), &MountType::External, &short_timeout(), &seams).await;
+		assert!(matches!(result, Err(VolumeError::Timeout)));
+		let path = gate.entered().await;
+		assert!(!path.exists());
+
+		gate.release();
+		assert_eq!(next(&mut created).await, (path, true));
+		eventually(|| snapshot(vol.path()).is_empty()).await;
+	}
+
+	#[tokio::test]
+	async fn write_timeout_retries_removal_after_the_handle_closes() {
+		let vol = TempDir::new().unwrap();
+		let (stall, mut gate) = gate();
+		// An unrecorded entry makes the first directory removal fail, standing
+		// in for a delete that is deferred while the file is open.
+		let seams = Seams {
+			before_write: Some(Arc::new(move |p: &Path| {
+				std::fs::write(p.parent().unwrap().join("blocker"), b"blocker").unwrap();
+				stall(p);
+			})),
+			..Seams::production()
+		};
+
+		let result =
+			run_speed_test_inner(vol.path(), &MountType::External, &short_timeout(), &seams).await;
+		assert!(matches!(result, Err(VolumeError::Timeout)));
+		let path = gate.entered().await;
+		let dir = path.parent().unwrap().to_path_buf();
+		assert!(dir.join("blocker").exists());
+
+		std::fs::remove_file(dir.join("blocker")).unwrap();
+		gate.release();
+		eventually(|| snapshot(vol.path()).is_empty()).await;
+	}
+
+	#[tokio::test]
+	async fn cancel_during_dir_create_removes_late_dir() {
+		let vol = TempDir::new().unwrap();
+		let (before, mut gate) = gate();
+		let (tx, mut created) = mpsc::unbounded_channel();
+		let seams = Seams {
+			before_dir_create: Some(before),
+			after_dir_created: Some(Arc::new(move |p: &Path| {
+				tx.send(p.is_dir()).unwrap();
+			})),
+			..Seams::production()
+		};
+
+		let dir = cancel_at(&mut gate, vol.path(), &seams).await;
+		assert!(!dir.exists());
+
+		gate.release();
+		assert!(next(&mut created).await);
+		eventually(|| snapshot(vol.path()).is_empty()).await;
+	}
+
+	#[tokio::test]
+	async fn cancel_during_file_create_removes_late_file() {
+		let vol = TempDir::new().unwrap();
+		let (before, mut gate) = gate();
+		let (after, mut created) = report_files();
+		let seams = Seams {
+			fail_dir_create: true,
+			before_file_create: Some(before),
+			after_file_created: Some(after),
+			..Seams::production()
+		};
+
+		let path = cancel_at(&mut gate, vol.path(), &seams).await;
+		assert!(!path.exists());
+
+		gate.release();
+		assert_eq!(next(&mut created).await, (path, true));
+		eventually(|| snapshot(vol.path()).is_empty()).await;
+	}
+
+	#[tokio::test]
+	async fn cancel_during_write_cleans_up_on_drop() {
+		let vol = TempDir::new().unwrap();
+		write_legacy_fixtures(vol.path());
+		let before = snapshot(vol.path());
+		let (stall, mut gate) = gate();
+		let seams = Seams {
+			before_write: Some(stall),
+			..Seams::production()
+		};
+
+		let path = cancel_at(&mut gate, vol.path(), &seams).await;
+		// Drop removes the open file at once. Where deletion is deferred, the
+		// directory only goes after the write lets go.
+		#[cfg(unix)]
+		assert_eq!(before, snapshot(vol.path()));
+
+		gate.release();
+		eventually(|| !path.parent().unwrap().exists()).await;
+		assert_eq!(before, snapshot(vol.path()));
+	}
+
+	#[test]
+	fn second_cleanup_is_a_no_op() {
+		let vol = TempDir::new().unwrap();
+		let dir = vol.path().join("dir");
+		let file = dir.join("file");
+		std::fs::create_dir(&dir).unwrap();
+		std::fs::write(&file, b"owned").unwrap();
+		let ledger = Ledger::default();
+		ledger.recorded().dir = Some(dir.clone());
+		ledger.recorded().files.push(file.clone());
+
+		ledger.remove_all();
+		assert!(!dir.exists());
+
+		// Whatever appears at those paths afterwards is not ours.
+		std::fs::create_dir(&dir).unwrap();
+		std::fs::write(&file, b"someone else's").unwrap();
+		let before = snapshot(vol.path());
+		ledger.remove_all();
+		drop(ledger);
+		assert_eq!(before, snapshot(vol.path()));
 	}
 
 	#[tokio::test]
