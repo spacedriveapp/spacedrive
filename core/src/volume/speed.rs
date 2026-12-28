@@ -5,14 +5,17 @@ use crate::volume::{
 	types::{MountType, Volume, VolumeType},
 };
 use std::{
-	fs::{File, OpenOptions},
-	io::{self, Read, Write},
+	fs::OpenOptions,
+	future::Future,
+	io,
 	path::{Path, PathBuf},
 	sync::{Arc, Mutex, MutexGuard, PoisonError},
 	time::Instant,
 };
 use tokio::{
-	task::spawn_blocking,
+	fs::File,
+	io::{AsyncReadExt, AsyncWriteExt},
+	task::{spawn_blocking, JoinError},
 	time::{timeout, Duration},
 };
 use tracing::{debug, instrument, warn};
@@ -56,13 +59,23 @@ const MAX_NAME_ATTEMPTS: usize = 3;
 /// Prefix of every entry the speed test creates.
 const NAME_PREFIX: &str = ".spacedrive-speedtest-";
 
+/// Longest the caller waits for a cleanup, between iterations and at the end.
+///
+/// The caller holds the volume manager's write lock, so this is kept far below
+/// the per-phase I/O timeout: a healthy drive removes one file and one empty
+/// directory well within it. It bounds only the await. A removal that is still
+/// running when it expires cannot be cancelled and carries on in the
+/// background, holding its ledger reference.
+const CLEANUP_WAIT: Duration = Duration::from_secs(5);
+
 type UuidSource = Box<dyn Fn() -> Uuid + Send + Sync>;
 type PathHook = Arc<dyn Fn(&Path) + Send + Sync>;
 type FileHook = Arc<dyn Fn(&Path) -> io::Result<()> + Send + Sync>;
 
 /// Injection points. Production uses [`Seams::production`]; tests replace them.
 ///
-/// Every hook runs on the blocking thread that does the matching operation.
+/// Every hook runs on the thread that does the matching operation, or, for the
+/// write and read hooks, on a blocking thread just before it.
 struct Seams {
 	/// Source of the UUID used in every generated name.
 	next_uuid: UuidSource,
@@ -76,10 +89,19 @@ struct Seams {
 	after_dir_created: Option<PathHook>,
 	/// Called before each attempt to create a file.
 	before_file_create: Option<PathHook>,
+	/// Called after this run created a file and before it recorded it.
+	before_file_record: Option<PathHook>,
 	/// Called after this run created and recorded a file.
 	after_file_created: Option<FileHook>,
 	/// Called before the write test, while the file is open.
 	before_write: Option<PathHook>,
+	/// Called before the read test.
+	before_read: Option<PathHook>,
+	/// Called before each removal call. An error stands in for that call
+	/// failing.
+	before_remove: Option<FileHook>,
+	/// See [`CLEANUP_WAIT`].
+	cleanup_wait: Duration,
 }
 
 impl Seams {
@@ -91,8 +113,12 @@ impl Seams {
 			before_dir_create: None,
 			after_dir_created: None,
 			before_file_create: None,
+			before_file_record: None,
 			after_file_created: None,
 			before_write: None,
+			before_read: None,
+			before_remove: None,
+			cleanup_wait: CLEANUP_WAIT,
 		}
 	}
 }
@@ -139,9 +165,7 @@ async fn run_speed_test_inner(
 
 	// Clean up on every path (success, I/O error, timeout). Drop also covers
 	// panics and cancellation.
-	location
-		.finish(Duration::from_secs(config.timeout_secs))
-		.await;
+	location.finish(seams.cleanup_wait).await;
 	let result = result?;
 
 	debug!(
@@ -155,21 +179,27 @@ async fn run_speed_test_inner(
 	))
 }
 
-/// Paths this run created and has not yet removed.
+/// Paths this run created and has not yet tried to remove.
 ///
-/// Shared by [`TestLocation`] and every blocking operation on the test volume.
-/// Such an operation cannot be cancelled: after a timeout or a dropped future it
-/// still runs to completion. Each one holds the ledger until it has finished and
-/// closed its handle, so a path created late is still recorded, and dropping the
-/// last reference retries whatever is left.
+/// Shared by [`TestLocation`] and every operation on the test volume. Those
+/// operations are not cancelled: after a timeout or a dropped future they still
+/// run to completion. Each one holds the ledger until it has finished and closed
+/// its handle, so a path created late is still recorded, and dropping the last
+/// reference removes it.
 ///
-/// Where deleting an open file is deferred (some Windows filesystems, NFS),
-/// removing the directory can fail while a late write still holds its handle.
-/// The path stays recorded and that last drop retries it. This is best effort: a
-/// killed process, or a filesystem that keeps refusing, leaves the uniquely
-/// named entry behind.
+/// Each path gets one removal call. It is taken off the ledger before the call
+/// and never put back: once a name has been deleted or replaced it is no longer
+/// ours, and checking it first would not close the gap before a removal by path.
+/// Whatever that call cannot remove is logged and left in place. That includes a
+/// directory still holding a file that is being written or removed (where
+/// deletion of an open file is deferred, as on some Windows filesystems and
+/// NFS) or that was created but not yet recorded.
 #[derive(Default)]
-struct Ledger(Mutex<Recorded>);
+struct Ledger {
+	paths: Mutex<Recorded>,
+	/// [`Seams::before_remove`].
+	before_remove: Option<FileHook>,
+}
 
 #[derive(Default)]
 struct Recorded {
@@ -179,20 +209,31 @@ struct Recorded {
 
 impl Ledger {
 	fn recorded(&self) -> MutexGuard<'_, Recorded> {
-		self.0.lock().unwrap_or_else(PoisonError::into_inner)
+		self.paths.lock().unwrap_or_else(PoisonError::into_inner)
 	}
 
-	/// Remove recorded files. A path that cannot be removed stays recorded.
+	/// Make the single removal call for a path already taken off the ledger.
+	fn remove_once(&self, path: &Path, remove: fn(&Path) -> io::Result<()>) -> io::Result<()> {
+		if let Some(hook) = &self.before_remove {
+			hook(path)?;
+		}
+		remove(path)
+	}
+
+	/// Remove recorded files.
 	fn remove_files(&self) {
 		// The lock is not held during I/O.
 		let files = std::mem::take(&mut self.recorded().files);
 		for file in files {
-			match std::fs::remove_file(&file) {
+			match self.remove_once(&file, |path| std::fs::remove_file(path)) {
 				Ok(()) => {}
 				Err(e) if e.kind() == io::ErrorKind::NotFound => {}
 				Err(e) => {
-					warn!("Failed to remove test file {}: {}", file.display(), e);
-					self.recorded().files.push(file);
+					warn!(
+						"Failed to remove test file {} (left in place): {}",
+						file.display(),
+						e
+					);
 				}
 			}
 		}
@@ -205,7 +246,7 @@ impl Ledger {
 
 		let dir = self.recorded().dir.take();
 		if let Some(dir) = dir {
-			match std::fs::remove_dir(&dir) {
+			match self.remove_once(&dir, |path| std::fs::remove_dir(path)) {
 				Ok(()) => {}
 				Err(e) if e.kind() == io::ErrorKind::NotFound => {}
 				Err(e) => {
@@ -214,7 +255,6 @@ impl Ledger {
 						dir.display(),
 						e
 					);
-					self.recorded().dir = Some(dir);
 				}
 			}
 		}
@@ -227,16 +267,41 @@ impl Drop for Ledger {
 	}
 }
 
+/// The outcome of a spawned operation, re-raising its panic.
+fn joined<T>(result: Result<io::Result<T>, JoinError>) -> io::Result<T> {
+	match result {
+		Ok(result) => result,
+		Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
+		Err(e) => Err(io::Error::other(e)),
+	}
+}
+
 /// Run blocking filesystem work off the async workers. Dropping the returned
 /// future does not stop the work.
 async fn blocking<T: Send + 'static>(
 	work: impl FnOnce() -> io::Result<T> + Send + 'static,
 ) -> io::Result<T> {
-	match spawn_blocking(work).await {
-		Ok(result) => result,
-		Err(e) if e.is_panic() => std::panic::resume_unwind(e.into_panic()),
-		Err(e) => Err(io::Error::other(e)),
-	}
+	joined(spawn_blocking(work).await)
+}
+
+/// Run async file I/O on its own task. Dropping the returned future does not
+/// drop the I/O part way, so `work` keeps its handle until it is done. The task
+/// holds `ledger` past that and releases it on a blocking thread, because a last
+/// drop removes files.
+async fn detached<T: Send + 'static>(
+	ledger: Arc<Ledger>,
+	work: impl Future<Output = io::Result<T>> + Send + 'static,
+) -> io::Result<T> {
+	let task = tokio::spawn(async move {
+		let result = work.await;
+		let released = blocking(move || {
+			drop(ledger);
+			Ok(())
+		})
+		.await;
+		result.and_then(|value| released.map(|()| value))
+	});
+	joined(task.await)
 }
 
 /// Wait at most `limit` for a cleanup. Past that it carries on in the
@@ -248,7 +313,7 @@ async fn bounded_cleanup(limit: Duration, work: impl FnOnce() + Send + 'static) 
 	});
 	match timeout(limit, work).await {
 		Ok(Ok(())) => {}
-		Ok(Err(e)) => warn!("Speed test cleanup did not run: {e}"),
+		Ok(Err(e)) => warn!("Speed test cleanup was cancelled: {e}"),
 		Err(_) => warn!("Speed test cleanup is still running in the background"),
 	}
 }
@@ -277,7 +342,10 @@ impl TestLocation {
 	async fn new(volume_path: &Path, mount_type: &MountType, seams: &Seams) -> VolumeResult<Self> {
 		let mut location = Self {
 			base: volume_path.to_path_buf(),
-			ledger: Arc::default(),
+			ledger: Arc::new(Ledger {
+				paths: Mutex::default(),
+				before_remove: seams.before_remove.clone(),
+			}),
 			finished: false,
 		};
 		match mount_type {
@@ -301,6 +369,7 @@ impl TestLocation {
 				.join(format!("{NAME_PREFIX}{}.tmp", (seams.next_uuid)()));
 			let ledger = self.ledger.clone();
 			let before = seams.before_file_create.clone();
+			let before_record = seams.before_file_record.clone();
 			let after = seams.after_file_created.clone();
 			let target = path.clone();
 			// The path is recorded on the thread that creates it, so ownership
@@ -318,7 +387,13 @@ impl TestLocation {
 					Err(e) if e.kind() == io::ErrorKind::AlreadyExists => return Ok(None),
 					Err(e) => return Err(e),
 				};
-				let owned = OwnedFile { file, ledger };
+				if let Some(hook) = before_record {
+					hook(&target);
+				}
+				let owned = OwnedFile {
+					file: File::from_std(file),
+					ledger,
+				};
 				owned.ledger.recorded().files.push(target.clone());
 				if let Some(hook) = after {
 					hook(&target)?;
@@ -347,8 +422,8 @@ impl TestLocation {
 	async fn finish(mut self, limit: Duration) {
 		let ledger = self.ledger.clone();
 		self.finished = true;
-		// Release this reference first, so any retry on last drop also happens
-		// on the blocking thread.
+		// Release this reference first, so a last drop with paths still recorded
+		// happens on the blocking thread.
 		drop(self);
 		bounded_cleanup(limit, move || ledger.remove_all()).await;
 	}
@@ -439,7 +514,7 @@ async fn perform_speed_test(
 		write_speeds.push(write_speed);
 
 		// Read test
-		let read = perform_read_test(path, test_data.len(), location.ledger.clone());
+		let read = perform_read_test(path, test_data.len(), location.ledger.clone(), seams);
 		let read_speed = timeout(timeout_duration, read)
 			.await
 			.map_err(|_| VolumeError::Timeout)??;
@@ -448,7 +523,7 @@ async fn perform_speed_test(
 
 		// Remove this iteration's file (owned) before the next one
 		if iteration < config.iterations - 1 {
-			location.remove_files(timeout_duration).await;
+			location.remove_files(seams.cleanup_wait).await;
 		}
 	}
 
@@ -477,7 +552,11 @@ fn generate_test_data(size_mb: usize) -> Vec<u8> {
 	data
 }
 
-/// Perform write speed test on a file this run created, then close it
+/// Perform write speed test on a file this run created, then close it.
+///
+/// Both tests measure chunked `tokio::fs` I/O. Results are stored and shown next
+/// to earlier ones, so changing how they are measured would make them
+/// incomparable.
 async fn perform_write_test(
 	owned: OwnedFile,
 	path: PathBuf,
@@ -485,23 +564,34 @@ async fn perform_write_test(
 	seams: &Seams,
 ) -> VolumeResult<f64> {
 	let before = seams.before_write.clone();
-	let speed_mbps = blocking(move || {
-		// Take the whole value, so the ledger reference lives as long as the handle.
-		let mut owned = owned;
-		if let Some(hook) = before {
+	let ledger = owned.ledger.clone();
+	Ok(detached(ledger, write_file(owned, path, data, before)).await?)
+}
+
+/// Takes the whole [`OwnedFile`], so its ledger reference lives as long as the
+/// handle.
+async fn write_file(
+	mut owned: OwnedFile,
+	path: PathBuf,
+	data: Arc<Vec<u8>>,
+	before: Option<PathHook>,
+) -> io::Result<f64> {
+	if let Some(hook) = before {
+		blocking(move || {
 			hook(&path);
-		}
-		let start = Instant::now();
+			Ok(())
+		})
+		.await?;
+	}
+	let start = Instant::now();
 
-		owned.file.write_all(&data)?;
-		owned.file.sync_all()?; // Ensure data is written to disk
+	owned.file.write_all(&data).await?;
+	// A failed write is reported by the next write or flush, not by `sync_all`.
+	owned.file.flush().await?;
+	owned.file.sync_all().await?; // Ensure data is written to disk
 
-		let duration = start.elapsed();
-		Ok((data.len() as f64 / 1024.0 / 1024.0) / duration.as_secs_f64())
-	})
-	.await?;
-
-	Ok(speed_mbps)
+	let duration = start.elapsed();
+	Ok((data.len() as f64 / 1024.0 / 1024.0) / duration.as_secs_f64())
 }
 
 /// Perform read speed test
@@ -509,22 +599,33 @@ async fn perform_read_test(
 	file_path: PathBuf,
 	expected_size: usize,
 	ledger: Arc<Ledger>,
+	seams: &Seams,
 ) -> VolumeResult<f64> {
-	let speed_mbps = blocking(move || {
-		// Declared before the file, so it is released after the handle closes.
-		let _ledger = ledger;
-		let start = Instant::now();
+	let before = seams.before_read.clone();
+	Ok(detached(ledger, read_file(file_path, expected_size, before)).await?)
+}
 
-		let mut file = File::open(&file_path)?;
-		let mut buffer = Vec::with_capacity(expected_size);
-		file.read_to_end(&mut buffer)?;
+async fn read_file(
+	file_path: PathBuf,
+	expected_size: usize,
+	before: Option<PathHook>,
+) -> io::Result<f64> {
+	if let Some(hook) = before {
+		let target = file_path.clone();
+		blocking(move || {
+			hook(&target);
+			Ok(())
+		})
+		.await?;
+	}
+	let start = Instant::now();
 
-		let duration = start.elapsed();
-		Ok((buffer.len() as f64 / 1024.0 / 1024.0) / duration.as_secs_f64())
-	})
-	.await?;
+	let mut file = File::open(&file_path).await?;
+	let mut buffer = Vec::with_capacity(expected_size);
+	file.read_to_end(&mut buffer).await?;
 
-	Ok(speed_mbps)
+	let duration = start.elapsed();
+	Ok((buffer.len() as f64 / 1024.0 / 1024.0) / duration.as_secs_f64())
 }
 
 #[cfg(test)]
@@ -554,27 +655,40 @@ mod tests {
 
 	/// Snapshot a tree without following symlinks (bytes + mtime for files).
 	fn snapshot(root: &Path) -> BTreeMap<PathBuf, Entry> {
-		fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Entry>) {
-			for entry in std::fs::read_dir(dir).unwrap() {
-				let path = entry.unwrap().path();
+		try_snapshot(root).unwrap()
+	}
+
+	fn try_snapshot(root: &Path) -> io::Result<BTreeMap<PathBuf, Entry>> {
+		fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, Entry>) -> io::Result<()> {
+			for entry in std::fs::read_dir(dir)? {
+				let path = entry?.path();
 				let rel = path.strip_prefix(root).unwrap().to_path_buf();
-				let meta = std::fs::symlink_metadata(&path).unwrap();
+				let meta = std::fs::symlink_metadata(&path)?;
 				if meta.file_type().is_symlink() {
-					out.insert(rel, Entry::Link(std::fs::read_link(&path).unwrap()));
+					out.insert(rel, Entry::Link(std::fs::read_link(&path)?));
 				} else if meta.is_dir() {
 					out.insert(rel, Entry::Dir);
-					walk(root, &path, out);
+					walk(root, &path, out)?;
 				} else {
-					out.insert(
-						rel,
-						Entry::File(std::fs::read(&path).unwrap(), meta.modified().unwrap()),
-					);
+					out.insert(rel, Entry::File(std::fs::read(&path)?, meta.modified()?));
 				}
 			}
+			Ok(())
 		}
 		let mut out = BTreeMap::new();
-		walk(root, root, &mut out);
-		out
+		walk(root, root, &mut out)?;
+		Ok(out)
+	}
+
+	/// Whether `root` is empty, for polling while a background cleanup runs. An
+	/// entry that vanishes during the walk means "not yet"; any other error
+	/// fails the test.
+	fn is_emptied(root: &Path) -> bool {
+		match try_snapshot(root) {
+			Ok(tree) => tree.is_empty(),
+			Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+			Err(e) => panic!("snapshot of {} failed: {e}", root.display()),
+		}
 	}
 
 	fn small_config() -> SpeedTestConfig {
@@ -1048,13 +1162,40 @@ mod tests {
 
 		gate.release();
 		assert_eq!(next(&mut created).await, (path, true));
-		eventually(|| snapshot(vol.path()).is_empty()).await;
+		eventually(|| is_emptied(vol.path())).await;
+	}
+
+	/// Removal hook that only records the calls.
+	///
+	/// The receiver closes once the seams and the run's ledger are both gone,
+	/// and the ledger's last cleanup has finished by then.
+	fn observe_removals() -> (FileHook, mpsc::UnboundedReceiver<PathBuf>) {
+		let (tx, rx) = mpsc::unbounded_channel();
+		let hook: FileHook = Arc::new(move |p: &Path| {
+			tx.send(p.to_path_buf()).unwrap();
+			Ok(())
+		});
+		(hook, rx)
+	}
+
+	/// Every removal call of a run, once its ledger has been dropped.
+	async fn all_removals(mut rx: mpsc::UnboundedReceiver<PathBuf>) -> Vec<PathBuf> {
+		timeout(Duration::from_secs(10), async {
+			let mut paths = Vec::new();
+			while let Some(path) = rx.recv().await {
+				paths.push(path);
+			}
+			paths
+		})
+		.await
+		.expect("ledger was not dropped")
 	}
 
 	#[tokio::test]
-	async fn write_timeout_retries_removal_after_the_handle_closes() {
+	async fn failed_dir_removal_is_not_retried_after_the_handle_closes() {
 		let vol = TempDir::new().unwrap();
 		let (stall, mut gate) = gate();
+		let (observe, removals) = observe_removals();
 		// An unrecorded entry makes the first directory removal fail, standing
 		// in for a delete that is deferred while the file is open.
 		let seams = Seams {
@@ -1062,6 +1203,7 @@ mod tests {
 				std::fs::write(p.parent().unwrap().join("blocker"), b"blocker").unwrap();
 				stall(p);
 			})),
+			before_remove: Some(observe),
 			..Seams::production()
 		};
 
@@ -1073,8 +1215,11 @@ mod tests {
 		assert!(dir.join("blocker").exists());
 
 		std::fs::remove_file(dir.join("blocker")).unwrap();
+		drop(seams);
 		gate.release();
-		eventually(|| snapshot(vol.path()).is_empty()).await;
+		let removals = all_removals(removals).await;
+		assert_eq!(removals.iter().filter(|p| **p == dir).count(), 1);
+		assert!(dir.is_dir());
 	}
 
 	#[tokio::test]
@@ -1095,7 +1240,7 @@ mod tests {
 
 		gate.release();
 		assert!(next(&mut created).await);
-		eventually(|| snapshot(vol.path()).is_empty()).await;
+		eventually(|| is_emptied(vol.path())).await;
 	}
 
 	#[tokio::test]
@@ -1115,7 +1260,7 @@ mod tests {
 
 		gate.release();
 		assert_eq!(next(&mut created).await, (path, true));
-		eventually(|| snapshot(vol.path()).is_empty()).await;
+		eventually(|| is_emptied(vol.path())).await;
 	}
 
 	#[tokio::test]
@@ -1124,20 +1269,276 @@ mod tests {
 		write_legacy_fixtures(vol.path());
 		let before = snapshot(vol.path());
 		let (stall, mut gate) = gate();
+		let (observe, removals) = observe_removals();
 		let seams = Seams {
 			before_write: Some(stall),
+			before_remove: Some(observe),
+			..Seams::production()
+		};
+
+		cancel_at(&mut gate, vol.path(), &seams).await;
+		// Drop removes the open file at once. Where deletion is deferred, the
+		// directory is left in place.
+		#[cfg(unix)]
+		assert_eq!(before, snapshot(vol.path()));
+
+		drop(seams);
+		gate.release();
+		all_removals(removals).await;
+		let after = snapshot(vol.path());
+		assert!(before
+			.iter()
+			.all(|(path, entry)| after.get(path) == Some(entry)));
+		#[cfg(unix)]
+		assert_eq!(before, after);
+	}
+
+	/// What takes over a recorded path after its removal failed.
+	#[cfg(unix)]
+	#[derive(Debug, Clone, Copy)]
+	enum Foreign {
+		File,
+		LinkToFile,
+		LinkToDir,
+		EmptyDir,
+	}
+
+	#[cfg(unix)]
+	const FOREIGN: [Foreign; 4] = [
+		Foreign::File,
+		Foreign::LinkToFile,
+		Foreign::LinkToDir,
+		Foreign::EmptyDir,
+	];
+
+	#[cfg(unix)]
+	type Tree = Arc<Mutex<Option<BTreeMap<PathBuf, Entry>>>>;
+
+	/// Symlink targets, outside the volume under test.
+	#[cfg(unix)]
+	fn link_targets() -> TempDir {
+		let outside = TempDir::new().unwrap();
+		std::fs::write(outside.path().join("file"), b"outside file").unwrap();
+		std::fs::create_dir(outside.path().join("dir")).unwrap();
+		std::fs::write(outside.path().join("dir/inside"), b"outside dir").unwrap();
+		outside
+	}
+
+	/// Removal hook that fails the first removal of the test file (or of the
+	/// test directory) after putting a foreign entry in its place. Later calls
+	/// go through, so a retry would reach the foreign entry. Also returns the
+	/// volume as it was right after the replacement.
+	#[cfg(unix)]
+	fn replace_on_removal(
+		replace_dir: bool,
+		foreign: Foreign,
+		volume: &Path,
+		outside: &Path,
+	) -> (FileHook, mpsc::UnboundedReceiver<PathBuf>, Tree) {
+		use std::os::unix::fs::symlink;
+
+		let (tx, rx) = mpsc::unbounded_channel();
+		let tree = Tree::default();
+		let seen = tree.clone();
+		let volume = volume.to_path_buf();
+		let outside = outside.to_path_buf();
+		let hook: FileHook = Arc::new(move |p: &Path| {
+			tx.send(p.to_path_buf()).unwrap();
+			let mut seen = seen.lock().unwrap();
+			// Only the test file has an extension.
+			if p.extension().is_none() != replace_dir || seen.is_some() {
+				return Ok(());
+			}
+			if replace_dir {
+				std::fs::remove_dir(p).unwrap();
+			} else {
+				std::fs::remove_file(p).unwrap();
+			}
+			match foreign {
+				Foreign::File => std::fs::write(p, b"foreign").unwrap(),
+				Foreign::LinkToFile => symlink(outside.join("file"), p).unwrap(),
+				Foreign::LinkToDir => symlink(outside.join("dir"), p).unwrap(),
+				Foreign::EmptyDir => std::fs::create_dir(p).unwrap(),
+			}
+			*seen = Some(snapshot(&volume));
+			Err(io::Error::other("injected removal failure"))
+		});
+		(hook, rx, tree)
+	}
+
+	#[cfg(unix)]
+	fn assert_one_call_per_path(removals: &[PathBuf]) {
+		// One file and one directory.
+		assert_eq!(removals.len(), 2, "{removals:?}");
+		assert_ne!(removals[0], removals[1]);
+	}
+
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn replacement_after_failed_removal_survives_a_normal_run() {
+		for replace_dir in [false, true] {
+			for foreign in FOREIGN {
+				let vol = TempDir::new().unwrap();
+				let outside = link_targets();
+				let outside_before = snapshot(outside.path());
+				let (hook, removals, tree) =
+					replace_on_removal(replace_dir, foreign, vol.path(), outside.path());
+				let seams = Seams {
+					before_remove: Some(hook),
+					..Seams::production()
+				};
+
+				run(vol.path(), MountType::External, seams).await.unwrap();
+				assert_one_call_per_path(&all_removals(removals).await);
+
+				let replaced = tree.lock().unwrap().take().expect("nothing was replaced");
+				assert_eq!(replaced, snapshot(vol.path()), "{replace_dir} {foreign:?}");
+				assert_eq!(outside_before, snapshot(outside.path()));
+			}
+		}
+	}
+
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn replacement_after_failed_removal_survives_cancellation() {
+		for replace_dir in [false, true] {
+			for foreign in FOREIGN {
+				let vol = TempDir::new().unwrap();
+				let outside = link_targets();
+				let outside_before = snapshot(outside.path());
+				let (hook, removals, tree) =
+					replace_on_removal(replace_dir, foreign, vol.path(), outside.path());
+				let (stall, mut gate) = gate();
+				let seams = Seams {
+					before_write: Some(stall),
+					before_remove: Some(hook),
+					..Seams::production()
+				};
+
+				// The Drop backstop makes the failing calls; the last ledger
+				// reference is dropped after the gate is released.
+				cancel_at(&mut gate, vol.path(), &seams).await;
+				drop(seams);
+				gate.release();
+				assert_one_call_per_path(&all_removals(removals).await);
+
+				let replaced = tree.lock().unwrap().take().expect("nothing was replaced");
+				assert_eq!(replaced, snapshot(vol.path()), "{replace_dir} {foreign:?}");
+				assert_eq!(outside_before, snapshot(outside.path()));
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn read_timeout_is_reported_and_cleaned_up() {
+		let vol = TempDir::new().unwrap();
+		let (stall, mut gate) = gate();
+		let (observe, removals) = observe_removals();
+		let seams = Seams {
+			before_read: Some(stall),
+			before_remove: Some(observe),
+			..Seams::production()
+		};
+		// Room for the write to finish on a slow runner before the read stalls.
+		let config = SpeedTestConfig {
+			timeout_secs: 5,
+			..small_config()
+		};
+
+		let result = run_speed_test_inner(vol.path(), &MountType::External, &config, &seams).await;
+		assert!(matches!(result, Err(VolumeError::Timeout)));
+		gate.entered().await;
+		assert!(snapshot(vol.path()).is_empty());
+
+		drop(seams);
+		gate.release();
+		all_removals(removals).await;
+		assert!(snapshot(vol.path()).is_empty());
+	}
+
+	#[tokio::test]
+	async fn caller_stops_waiting_for_a_stalled_cleanup() {
+		let vol = TempDir::new().unwrap();
+		let (stall, mut gate) = gate();
+		let (observe, removals) = observe_removals();
+		let seams = Seams {
+			before_remove: Some(Arc::new(move |p: &Path| {
+				if p.extension().is_some() {
+					stall(p);
+				}
+				observe(p)
+			})),
+			cleanup_wait: Duration::from_millis(50),
+			..Seams::production()
+		};
+
+		run_speed_test_inner(vol.path(), &MountType::External, &small_config(), &seams)
+			.await
+			.unwrap();
+		// The run has returned and the removal has not happened.
+		let path = gate.entered().await;
+		assert!(path.exists());
+
+		drop(seams);
+		gate.release();
+		assert_eq!(all_removals(removals).await.len(), 2);
+		assert!(snapshot(vol.path()).is_empty());
+	}
+
+	#[tokio::test]
+	async fn stalled_removal_between_iterations_leaves_the_empty_dir() {
+		let vol = TempDir::new().unwrap();
+		let (stall, mut gate) = gate();
+		let (observe, removals) = observe_removals();
+		let first = AtomicUsize::new(0);
+		let seams = Seams {
+			before_remove: Some(Arc::new(move |p: &Path| {
+				if first.fetch_add(1, Ordering::SeqCst) == 0 {
+					stall(p);
+				}
+				observe(p)
+			})),
+			..Seams::production()
+		};
+		let config = SpeedTestConfig {
+			iterations: 2,
+			..small_config()
+		};
+
+		run_speed_test_inner(vol.path(), &MountType::External, &config, &seams)
+			.await
+			.unwrap();
+		let path = gate.entered().await;
+		assert!(path.exists());
+
+		drop(seams);
+		gate.release();
+		// Two files and the directory, which was not empty at its one attempt.
+		assert_eq!(all_removals(removals).await.len(), 3);
+		let after = snapshot(vol.path());
+		assert_eq!(after.values().collect::<Vec<_>>(), vec![&Entry::Dir]);
+	}
+
+	#[tokio::test]
+	async fn cancel_between_open_and_record_removes_the_late_file() {
+		let vol = TempDir::new().unwrap();
+		let (stall, mut gate) = gate();
+		let (observe, removals) = observe_removals();
+		let seams = Seams {
+			before_file_record: Some(stall),
+			before_remove: Some(observe),
 			..Seams::production()
 		};
 
 		let path = cancel_at(&mut gate, vol.path(), &seams).await;
-		// Drop removes the open file at once. Where deletion is deferred, the
-		// directory only goes after the write lets go.
-		#[cfg(unix)]
-		assert_eq!(before, snapshot(vol.path()));
+		assert!(path.exists());
 
+		drop(seams);
 		gate.release();
-		eventually(|| !path.parent().unwrap().exists()).await;
-		assert_eq!(before, snapshot(vol.path()));
+		assert_eq!(all_removals(removals).await.len(), 2);
+		// The directory was not empty at its one attempt, so it stays.
+		let after = snapshot(vol.path());
+		assert_eq!(after.values().collect::<Vec<_>>(), vec![&Entry::Dir]);
 	}
 
 	#[test]
