@@ -240,11 +240,13 @@ impl LibraryRestoreAction {
 		// and what a replace displaces goes to the trash directory named in
 		// the output rather than being deleted.
 		let _creating = libraries.mark_creating(final_path.clone()).await;
-		let trash = context.data_dir.join("restore-trash").join(format!(
-			"{}-{}",
-			target_id.simple(),
-			chrono::Utc::now().format("%Y%m%dT%H%M%SZ")
-		));
+		let trash = free_trash_entry(
+			&context.data_dir.join("restore-trash"),
+			target_id,
+			&chrono::Utc::now().format("%Y%m%dT%H%M%SZ").to_string(),
+		)
+		.await
+		.map_err(ActionError::Internal)?;
 
 		let mut quiesced: Vec<Uuid> = restored_sources.clone();
 		if let Some(old_path) = &existing_path {
@@ -559,6 +561,23 @@ impl SwapLedger {
 		}
 		parts.join("; ")
 	}
+}
+
+/// A trash directory no earlier restore has used. The time in the name is to
+/// the second, so a second replace within it takes a numbered name, which
+/// still sorts after the first for [`trash::prune`].
+async fn free_trash_entry(root: &Path, library: Uuid, time: &str) -> Result<PathBuf, String> {
+	let name = format!("{}-{time}", library.simple());
+	let mut entry = root.join(&name);
+	let mut number = 1u32;
+	while present(&entry)
+		.await
+		.map_err(|e| format!("check {}: {e}", entry.display()))?
+	{
+		number += 1;
+		entry = root.join(format!("{name}-{number:03}"));
+	}
+	Ok(entry)
 }
 
 /// Whether anything is at `path`, a dangling link included. An error is not

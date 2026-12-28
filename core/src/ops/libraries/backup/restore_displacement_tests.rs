@@ -405,6 +405,32 @@ async fn a_library_that_vanished_stops_the_swap() {
 	assert!(!files.library().exists());
 }
 
+#[tokio::test]
+async fn replaces_within_one_second_get_their_own_trash() {
+	let temp = tempfile::tempdir().expect("tempdir");
+	let library = Uuid::now_v7();
+	let mut entries = Vec::new();
+	for _ in 0..3 {
+		let entry = free_trash_entry(temp.path(), library, "20261228T165318Z")
+			.await
+			.expect("entry");
+		assert!(!entry.exists());
+		write(&entry.join("library").join("library.json"), "displaced");
+		entries.push(entry);
+	}
+	let later = free_trash_entry(temp.path(), library, "20261228T165319Z")
+		.await
+		.expect("entry");
+	std::fs::create_dir(&later).expect("dir");
+	entries.push(later);
+
+	// Pruning takes name order for age and must drop the oldest first.
+	let removed = trash::prune(temp.path(), library, 2, None).await;
+	assert_eq!(removed, vec![entries[1].clone(), entries[0].clone()]);
+	assert!(entries[2].exists());
+	assert!(entries[3].exists());
+}
+
 // ---- Whole restores ----
 
 /// A core with two open libraries whose sources sit on one drive, and a
