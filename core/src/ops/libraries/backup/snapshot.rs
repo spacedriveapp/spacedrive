@@ -261,8 +261,29 @@ pub async fn copy_file(from: &Path, to: &Path) -> Result<u64, String> {
 		.map_err(|e| format!("copy {} to {}: {e}", from.display(), to.display()))
 }
 
-/// Rename, falling back to copy-and-remove across filesystems.
+/// Move an original out of the way with one rename and nothing else.
+///
+/// The parent of `to` must exist. A failure leaves `from` alone whatever the
+/// reason: a rename also fails for a locked file or a missing permission, and
+/// copying and then removing the original there would destroy it piecemeal.
+pub async fn rename_only(from: &Path, to: &Path) -> std::io::Result<()> {
+	#[cfg(test)]
+	{
+		faults::check(faults::Step::Displace, from)?;
+	}
+	tokio::fs::rename(from, to).await
+}
+
+/// Rename, falling back to copy-and-remove when the rename fails.
+///
+/// The fallback removes `from`, so this is only for staged copies. An
+/// original is moved with [`rename_only`].
 pub async fn move_path(from: &Path, to: &Path) -> Result<(), String> {
+	#[cfg(test)]
+	{
+		faults::check(faults::Step::Place, to)
+			.map_err(|e| format!("place {}: {e}", to.display()))?;
+	}
 	if let Some(parent) = to.parent() {
 		tokio::fs::create_dir_all(parent)
 			.await
@@ -336,4 +357,41 @@ pub async fn source_ids_of(library_db: &Path) -> Result<Vec<Uuid>, String> {
 		.map_err(|e| format!("read sources of {}: {e}", library_db.display()))?;
 	let _ = conn.close().await;
 	Ok(ids)
+}
+
+/// Move failures a test asks for, keyed by path so that tests running in
+/// parallel on their own directories never see each other's. Compiled only
+/// for unit tests.
+#[cfg(test)]
+pub(super) mod faults {
+	use std::{
+		io::{Error, ErrorKind, Result},
+		path::{Path, PathBuf},
+		sync::Mutex,
+	};
+
+	#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+	pub enum Step {
+		/// Renaming the original at this path out of the way.
+		Displace,
+		/// Placing a staged file at this path, copy fallback included.
+		Place,
+	}
+
+	static INJECTED: Mutex<Vec<(Step, PathBuf, ErrorKind)>> = Mutex::new(Vec::new());
+
+	pub fn inject(step: Step, path: &Path, kind: ErrorKind) {
+		INJECTED
+			.lock()
+			.expect("faults")
+			.push((step, path.to_path_buf(), kind));
+	}
+
+	pub fn check(step: Step, path: &Path) -> Result<()> {
+		let injected = INJECTED.lock().expect("faults");
+		match injected.iter().find(|(s, p, _)| *s == step && p == path) {
+			Some((_, _, kind)) => Err(Error::from(*kind)),
+			None => Ok(()),
+		}
+	}
 }
