@@ -475,7 +475,13 @@ impl FileTransferProtocolHandler {
 			}
 		}
 
-		staged.commit(&destination).await.map_err(|e| {
+		let commit = if std::env::var_os("SD_LAN_BIND").is_some() {
+			let mut staged = staged;
+			staged.commit_new(&destination).await
+		} else {
+			staged.commit(&destination).await
+		};
+		commit.map_err(|e| {
 			NetworkingError::file_system_error(format!(
 				"Failed to move received file into place: {}",
 				e

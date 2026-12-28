@@ -49,6 +49,8 @@ impl CoreQuery for NetworkStatusQuery {
 				connected_devices: connected,
 				version: env!("CARGO_PKG_VERSION").to_string(),
 				relay_url,
+				lan_route: net.lan_route(),
+				lan_target: net.lan_target().await,
 			})
 		} else {
 			Ok(NetworkStatus {
@@ -59,6 +61,8 @@ impl CoreQuery for NetworkStatusQuery {
 				connected_devices: 0,
 				version: env!("CARGO_PKG_VERSION").to_string(),
 				relay_url: None,
+				lan_route: None,
+				lan_target: None,
 			})
 		}
 	}

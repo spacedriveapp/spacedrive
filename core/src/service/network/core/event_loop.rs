@@ -235,6 +235,14 @@ impl NetworkingEventLoop {
 	async fn handle_connection(&self, conn: Connection) {
 		// Extract the remote node ID from the connection (now infallible in v0.95+)
 		let remote_node_id = conn.remote_id();
+		match super::lan_peer() {
+			Ok(None) => (),
+			Ok(Some(peer)) if peer.id == remote_node_id => (),
+			_ => {
+				conn.close(0u32.into(), b"unknown LAN peer");
+				return;
+			}
+		}
 
 		// Track the connection (keyed by node_id and alpn)
 		{
