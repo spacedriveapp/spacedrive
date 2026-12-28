@@ -67,10 +67,16 @@ On the demo library on CPU: document type 95%, photo kind 96%, keeper 67/67,
 then a client surface.
 
 Demo library snapshot (Capy FAN-16713, December 4). `scripts/demo-corpus`
-builds a home folder from pinned public-domain and CC0 files, and
-`.github/workflows/demo-library.yml` runs a real daemon over it and publishes the
-library and corpus as `demo-library.tar.zst` and `demo-library.tar.gz` on the
-rolling `demo-library` prerelease. gpui previews and `sdn demo` read it; the
+builds a home folder from pinned public-domain and CC0 files and runs a real
+daemon over it. The library and corpus are published as `demo-library.tar.zst`
+and `demo-library.tar.gz` on the `demo-library` prerelease, which is frozen at
+store schema 8 (December 27, SD-193): it no longer refreshes, because builds
+already in use cannot read a newer store. The old publishing workflow,
+`demo-library.yml`, stays disabled on GitHub permanently.
+`.github/workflows/demo-library-checks.yml` publishes nothing; it checks that
+each schema or recipe change still opens the frozen asset with its fixed
+content, and that the recipe still builds. gpui
+previews and `sdn demo` read it; the
 consumer contract is `scripts/demo-corpus/README.md`. A consumer points the
 copied source at its corpus with `sd sources relocate` (`sources.relocate`,
 Capy SPAC-196, December 4), which replaced `repoint.py`; the preview harness

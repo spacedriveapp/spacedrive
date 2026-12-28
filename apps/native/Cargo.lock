@@ -5902,6 +5902,7 @@ dependencies = [
  "sd-native-theme",
  "sd-native-ui",
  "serde",
+ "serde_json",
  "tempfile",
  "tokio",
  "x11rb",

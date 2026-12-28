@@ -6,7 +6,8 @@
 #   sdn --version show the installed build's commit
 # Needs curl and macOS, nothing else: no gh, no login, no Homebrew, no Python.
 # The release assets are public. SDN_DEMO_BASE overrides where the demo
-# library is downloaded from (a mirror, or a file:// folder).
+# library is downloaded from (a mirror, or a file:// folder). The demo library
+# is frozen at store schema 8; a newer build upgrades its own copy of it.
 set -eu
 
 repo=spacedriveapp/spacedrive
