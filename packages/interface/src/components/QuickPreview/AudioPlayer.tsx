@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useState, useRef, useEffect } from "react";
 import {
 	Play,
@@ -200,7 +201,7 @@ export function AudioPlayer({ src, file, startSeconds }: AudioPlayerProps) {
 						) : (
 							<div className="text-center">
 								<div className="mb-4 text-6xl font-bold text-white/30">♪</div>
-								<p className="text-white/50">No transcript</p>
+								<p className="text-white/50">{translateMessage("No transcript")}</p>
 							</div>
 						)}
 					</div>
@@ -256,7 +257,7 @@ export function AudioPlayer({ src, file, startSeconds }: AudioPlayerProps) {
 						<button
 							onClick={skipBack}
 							className="rounded-full p-2 text-white/70 transition-colors hover:bg-white/10 hover:text-white"
-							title="Skip back 10s"
+							title={translateMessage("Skip back 10s")}
 						>
 							<SkipBack size={24} weight="fill" />
 						</button>
@@ -275,7 +276,7 @@ export function AudioPlayer({ src, file, startSeconds }: AudioPlayerProps) {
 						<button
 							onClick={skipForward}
 							className="rounded-full p-2 text-white/70 transition-colors hover:bg-white/10 hover:text-white"
-							title="Skip forward 10s"
+							title={translateMessage("Skip forward 10s")}
 						>
 							<SkipForward size={24} weight="fill" />
 						</button>

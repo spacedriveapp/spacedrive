@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import {
 	Books,
 	Database,
@@ -42,7 +43,7 @@ export function useVolumeContextMenu({
 	const items: ContextMenuItem[] = [
 		{
 			icon: Books,
-			label: 'Add to Library',
+			get label(){return translateMessage("Add to Library");},
 			onClick: () => {
 				openAddToLibrary({ target: { kind: 'volume', volume } });
 			},
@@ -50,7 +51,7 @@ export function useVolumeContextMenu({
 		},
 		{
 			icon: EyeSlash,
-			label: 'Untrack Volume',
+			get label(){return translateMessage("Untrack Volume");},
 			onClick: async () => {
 				try {
 					await untrackVolume.mutateAsync({
@@ -66,7 +67,7 @@ export function useVolumeContextMenu({
 		{ type: 'separator' },
 		{
 			icon: Database,
-			label: 'Re-index Volume',
+			get label(){return translateMessage("Re-index Volume");},
 			onClick: async () => {
 				try {
 					const result = await indexVolume.mutateAsync({
@@ -84,7 +85,7 @@ export function useVolumeContextMenu({
 		},
 		{
 			icon: Gauge,
-			label: 'Speed Test',
+			get label(){return translateMessage("Speed Test");},
 			onClick: async () => {
 				try {
 					const result = await speedTestVolume.mutateAsync({
@@ -105,7 +106,7 @@ export function useVolumeContextMenu({
 		},
 		{
 			icon: EjectSimple,
-			label: 'Eject',
+			get label(){return translateMessage("Eject");},
 			onClick: async () => {
 				try {
 					const result = await ejectVolume.mutateAsync({

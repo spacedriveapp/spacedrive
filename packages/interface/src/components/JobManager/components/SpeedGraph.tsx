@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import { useRef, useEffect, useState } from "react";
 import type { SpeedSample } from "../hooks/useJobs";
 
@@ -15,7 +16,7 @@ export function SpeedGraph({ jobId, speedHistory }: SpeedGraphProps) {
   if (speedHistory.length === 0) {
     return (
       <div className="h-24 bg-app-darkBox rounded-lg flex items-center justify-center">
-        <span className="text-xs text-ink-faint">No speed data yet</span>
+        <span className="text-xs text-ink-faint">{translateMessage("No speed data yet")}</span>
       </div>
     );
   }
@@ -28,7 +29,7 @@ export function SpeedGraph({ jobId, speedHistory }: SpeedGraphProps) {
   return (
     <div className="space-y-2">
       <div className="flex items-center justify-between">
-        <span className="text-xs text-ink-faint">Transfer Speed</span>
+        <span className="text-xs text-ink-faint">{translateMessage("Transfer Speed")}</span>
         <div className="flex gap-3 text-[10px]">
           <span className="text-ink-faint">
             Avg: <span className="text-ink font-medium">{formatSpeed(avgRate)}</span>

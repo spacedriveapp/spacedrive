@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {MagnifyingGlass, Plus} from '@phosphor-icons/react';
 import type {SearchTagsOutput, Tag} from '@sd/ts-client';
 import {Popover, usePopover} from '@spacedrive/primitives';
@@ -153,7 +154,7 @@ export function TagSelector({
 					value={query}
 					onChange={(e) => setQuery(e.target.value)}
 					onKeyDown={handleKeyDown}
-					placeholder="Search tags..."
+					placeholder={translateMessage("Search tags...")}
 					autoFocus={autoFocus}
 					className="text-ink placeholder:text-ink-faint flex-1 bg-transparent text-sm outline-none"
 				/>
@@ -189,8 +190,7 @@ export function TagSelector({
 
 				{filteredTags.length === 0 && !query.trim() ? (
 					<div className="text-ink-dull px-3 py-4 text-center text-sm">
-						No tags yet
-					</div>
+						{translateMessage("No tags yet")}</div>
 				) : filteredTags.length === 0 && query.trim() ? null : (
 					filteredTags.map((tag, index) => (
 						<button

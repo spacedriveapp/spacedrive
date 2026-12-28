@@ -23,6 +23,7 @@ import {useAutoUpdater} from './hooks/useAutoUpdater';
 import {useDaemonStatus} from './hooks/useDaemonStatus';
 import {useLibraries} from './hooks/useLibraries';
 import {useTheme} from './hooks/useTheme';
+import {LocaleBoundary} from './i18n/LocaleBoundary';
 import {explorerRoutes} from './router';
 
 interface ShellProps {
@@ -155,29 +156,31 @@ export function Shell({client}: ShellProps) {
 
 	return (
 		<SpacedriveProvider client={client}>
-			<ServerProvider>
-				<TooltipProvider>
-					{isTauri ? (
-						// Tauri: Wait for daemon connection before rendering content
-						<ShellWithDaemonCheck />
-					) : (
-						// Web: Render immediately (daemon connection handled differently)
-						<>
-							<TabManagerProvider routes={explorerRoutes}>
-								<TabKeyboardHandler />
-								<ShellWithTabs />
-							</TabManagerProvider>
-							<Dialogs />
-							<ClientConsentWatcher />
-							<Toaster />
-							<ReactQueryDevtools
-								initialIsOpen={false}
-								buttonPosition="bottom-right"
-							/>
-						</>
-					)}
-				</TooltipProvider>
-			</ServerProvider>
+			<LocaleBoundary>
+				<ServerProvider>
+					<TooltipProvider>
+						{isTauri ? (
+							// Tauri: Wait for daemon connection before rendering content
+							<ShellWithDaemonCheck />
+						) : (
+							// Web: Render immediately (daemon connection handled differently)
+							<>
+								<TabManagerProvider routes={explorerRoutes}>
+									<TabKeyboardHandler />
+									<ShellWithTabs />
+								</TabManagerProvider>
+								<Dialogs />
+								<ClientConsentWatcher />
+								<Toaster />
+								<ReactQueryDevtools
+									initialIsOpen={false}
+									buttonPosition="bottom-right"
+								/>
+							</>
+						)}
+					</TooltipProvider>
+				</ServerProvider>
+			</LocaleBoundary>
 		</SpacedriveProvider>
 	);
 }

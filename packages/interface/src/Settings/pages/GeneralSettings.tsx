@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useState } from "react";
 import { Button, Input } from "@spacedrive/primitives";
 import { useCoreMutation, useCoreQuery } from "../../contexts/SpacedriveContext";
@@ -112,7 +113,7 @@ function CommandLineToolSetting() {
 
 	return (
 		<>
-			<SettingItem label="Command Line Tool" description={description}>
+			<SettingItem label={translateMessage("Command Line Tool")} description={description}>
 				{link?.kind === "bundled" ? (
 					<Button
 						variant="gray"
@@ -178,21 +179,21 @@ export function GeneralSettings() {
 	return (
 		<SettingsPageContent>
 			<Section
-				title="Device"
-				description="How this device identifies itself to others on your network."
+				title={translateMessage("Device")}
+				description={translateMessage("How this device identifies itself to others on your network.")}
 			>
 				<SectionCard padded>
 					<div className="space-y-4">
 						<Field
-							label="Device Name"
-							description="User-friendly name for this device"
+							label={translateMessage("Device Name")}
+							description={translateMessage("User-friendly name for this device")}
 							value={device?.name ?? ""}
-							placeholder="My Computer"
+							placeholder={translateMessage("My Computer")}
 							onCommit={(name) => updateDevice.mutate({ name })}
 						/>
 						<Field
-							label="Device Slug"
-							description="Unique identifier for this device (alphanumeric and hyphens only)"
+							label={translateMessage("Device Slug")}
+							description={translateMessage("Unique identifier for this device (alphanumeric and hyphens only)")}
 							value={device?.slug ?? ""}
 							placeholder="my-computer"
 							mono
@@ -203,8 +204,8 @@ export function GeneralSettings() {
 			</Section>
 
 			<Section
-				title="Storage"
-				description="Where Spacedrive keeps its libraries, indexes and caches."
+				title={translateMessage("Storage")}
+				description={translateMessage("Where Spacedrive keeps its libraries, indexes and caches.")}
 			>
 				<SectionCard padded>
 					<div className="flex flex-col gap-3">
@@ -217,8 +218,7 @@ export function GeneralSettings() {
 									disabled={!dataDirectory}
 									onClick={() => platform.revealFile?.(dataDirectory)}
 								>
-									Reveal in Finder
-								</Button>
+									{translateMessage("Reveal in Finder")}</Button>
 							</div>
 						)}
 					</div>
@@ -227,8 +227,8 @@ export function GeneralSettings() {
 
 			{platform.platform === "tauri" && (
 				<Section
-					title="Command Line"
-					description="Use Spacedrive from a terminal with the sd command."
+					title={translateMessage("Command Line")}
+					description={translateMessage("Use Spacedrive from a terminal with the sd command.")}
 				>
 					<SectionRows>
 						<CommandLineToolSetting />
@@ -237,13 +237,13 @@ export function GeneralSettings() {
 			)}
 
 			<Section
-				title="Reset"
-				description="Destructive actions that cannot be undone."
+				title={translateMessage("Reset")}
+				description={translateMessage("Destructive actions that cannot be undone.")}
 			>
 				<SectionRows>
 					<SettingItem
-						label="Reset All Data"
-						description="Permanently delete all libraries, settings and cached data"
+						label={translateMessage("Reset All Data")}
+						description={translateMessage("Permanently delete all libraries, settings and cached data")}
 					>
 						<Button
 							variant="colored"

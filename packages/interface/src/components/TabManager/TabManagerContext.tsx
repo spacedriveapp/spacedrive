@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {
 	createContext,
 	useState,
@@ -218,7 +219,7 @@ export function TabManagerProvider({
 		return [
 			{
 				id: initialTabId,
-				title: "Overview",
+				get title(){return translateMessage("Overview");},
 				icon: null,
 				isPinned: false,
 				lastActive: Date.now(),

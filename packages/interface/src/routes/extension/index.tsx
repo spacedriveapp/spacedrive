@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import type {
 	ExtensionModelsInput,
 	ExtensionModelsOutput,
@@ -129,8 +130,7 @@ export function ExtensionView() {
 	if (data && !view) {
 		return (
 			<div className="text-ink-dull flex h-full items-center justify-center">
-				This extension view is not loaded.
-			</div>
+				{translateMessage("This extension view is not loaded.")}</div>
 		);
 	}
 	if (error) {

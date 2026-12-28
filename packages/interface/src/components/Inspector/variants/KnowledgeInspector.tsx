@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import { Sparkle, PaperPlaneRight, Paperclip } from "@phosphor-icons/react";
 import { useState } from "react";
 import clsx from "clsx";
@@ -56,11 +57,9 @@ export function KnowledgeInspector() {
           </div>
           <div>
             <div className="text-sm font-semibold text-sidebar-ink">
-              AI Assistant
-            </div>
+              {translateMessage("AI Assistant")}</div>
             <div className="text-[10px] text-sidebar-inkDull">
-              Knowledge & Insights
-            </div>
+              {translateMessage("Knowledge & Insights")}</div>
           </div>
         </div>
       </div>
@@ -87,7 +86,7 @@ export function KnowledgeInspector() {
               {msg.role === "assistant" ? (
                 <Sparkle className="size-3.5 text-accent" weight="fill" />
               ) : (
-                <div className="text-[10px] font-bold text-sidebar-ink">U</div>
+                <div className="text-[10px] font-bold text-sidebar-ink">{translateMessage("U")}</div>
               )}
             </div>
 
@@ -126,7 +125,7 @@ export function KnowledgeInspector() {
         <div className="flex items-end gap-2">
           <button
             className="p-2 rounded-lg hover:bg-sidebar-selected transition-colors text-sidebar-inkDull hover:text-sidebar-ink"
-            title="Attach file"
+            title={translateMessage("Attach file")}
           >
             <Paperclip className="size-4" weight="bold" />
           </button>
@@ -142,7 +141,7 @@ export function KnowledgeInspector() {
                   handleSend();
                 }
               }}
-              placeholder="Ask me anything..."
+              placeholder={translateMessage("Ask me anything...")}
               className="flex-1 bg-transparent text-sm text-sidebar-ink placeholder:text-sidebar-inkDull outline-none"
             />
           </div>
@@ -156,7 +155,7 @@ export function KnowledgeInspector() {
                 ? "bg-accent hover:bg-accent/90 text-white"
                 : "bg-app-box text-sidebar-inkDull cursor-not-allowed",
             )}
-            title="Send message"
+            title={translateMessage("Send message")}
           >
             <PaperPlaneRight className="size-4" weight="fill" />
           </button>
@@ -165,14 +164,11 @@ export function KnowledgeInspector() {
         {/* Quick actions */}
         <div className="flex flex-wrap gap-1.5">
           <button className="px-2.5 py-1.5 text-[11px] font-medium text-sidebar-inkDull hover:text-sidebar-ink bg-app-box/40 hover:bg-app-box/60 rounded-md transition-colors">
-            Organize files
-          </button>
+            {translateMessage("Organize files")}</button>
           <button className="px-2.5 py-1.5 text-[11px] font-medium text-sidebar-inkDull hover:text-sidebar-ink bg-app-box/40 hover:bg-app-box/60 rounded-md transition-colors">
-            Find duplicates
-          </button>
+            {translateMessage("Find duplicates")}</button>
           <button className="px-2.5 py-1.5 text-[11px] font-medium text-sidebar-inkDull hover:text-sidebar-ink bg-app-box/40 hover:bg-app-box/60 rounded-md transition-colors">
-            Smart search
-          </button>
+            {translateMessage("Smart search")}</button>
         </div>
       </div>
     </div>

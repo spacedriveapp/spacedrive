@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {
 	Camera,
 	CircleNotch,
@@ -365,7 +366,7 @@ export function Sidebar({
 				)}
 			>
 				<nav
-					aria-label="Library"
+					aria-label={translateMessage("Library")}
 					className={clsx(
 						'relative z-[51] flex h-full flex-col p-2.5 pb-2',
 						platform.platform === 'tauri' && 'pt-[43px]'
@@ -387,39 +388,39 @@ export function Sidebar({
 						<SidebarSection>
 							<SidebarItem
 								id="home"
-								label="Home"
+								label={translateMessage("Home")}
 								icon={House}
 								href="/"
 							/>
 							<SidebarItem
 								id="recents"
-								label="Recents"
+								label={translateMessage("Recents")}
 								icon={Clock}
 								href="/recents"
 							/>
 							{photoSource && (
 								<SidebarItem
 									id="photos"
-									label="Photos"
+									label={translateMessage("Photos")}
 									icon={Images}
 									href={`/sources/${photoSource.id}`}
 								/>
 							)}
 							<SidebarItem
 								id="screenshots"
-								label="Screenshots"
+								label={translateMessage("Screenshots")}
 								icon={Camera}
 								href="/collection/screenshots"
 							/>
 							<SidebarItem
 								id="videos"
-								label="Videos"
+								label={translateMessage("Videos")}
 								icon={FilmStrip}
 								href="/videos"
 							/>
 							<SidebarItem
 								id="storage"
-								label="Storage"
+								label={translateMessage("Storage")}
 								icon={HardDrives}
 								href="/sources"
 								activePathPrefixes={[
@@ -429,14 +430,14 @@ export function Sidebar({
 							/>
 							<SidebarItem
 								id="protection"
-								label="Protection"
+								label={translateMessage("Protection")}
 								icon={ShieldCheck}
 								href="/redundancy"
 								activePathPrefixes={['/redundancy']}
 							/>
 							<SidebarItem
 								id="trash"
-								label="Trash"
+								label={translateMessage("Trash")}
 								icon={Trash}
 								href="/trash"
 								activePathPrefixes={['/trash']}
@@ -446,14 +447,14 @@ export function Sidebar({
 						<SpacesSection deviceSlug={deviceSlug} />
 
 						{hasPlaces && (
-							<SidebarSection title="Places">
+							<SidebarSection title={translateMessage("Places")}>
 								{systemFolders.map((folder) => {
 									const href = routeForPath(folder.sd_path);
 									return (
 										<SidebarItem
 											key={href}
 											id={`system-folder-${folder.name.toLowerCase()}`}
-											label={folder.name}
+											label={translateMessage(folder.name)}
 											iconNode={
 												<img
 													src={
@@ -492,7 +493,7 @@ export function Sidebar({
 										<SidebarItem
 											key={source.id}
 											id={`source-${source.id}`}
-											label={source.name}
+											label={source.device_label ? source.device_label+' · '+source.name : source.name}
 											iconNode={
 												<img
 													src={sourceIcon(
@@ -552,7 +553,7 @@ export function Sidebar({
 						)}
 
 						{tags.length > 0 && (
-							<SidebarSection title="Tags">
+							<SidebarSection title={translateMessage("Tags")}>
 								{tags.map((tag) => {
 									const href = `/tag/${tag.id}`;
 									return (
@@ -583,7 +584,7 @@ export function Sidebar({
 						)}
 
 						{extensionViews.length > 0 && (
-							<SidebarSection title="Extensions">
+							<SidebarSection title={translateMessage("Extensions")}>
 								{extensionViews.map(({extension, view}) => (
 									<SidebarItem
 										key={`${extension.id}:${view.id}`}
@@ -598,7 +599,7 @@ export function Sidebar({
 						)}
 
 						{currentLayout && customRootItems.length > 0 && (
-							<SidebarSection title="Pinned">
+							<SidebarSection title={translateMessage("Pinned")}>
 								{customRootItems.map((item) => (
 									<StoredItem
 										key={item.id}
@@ -660,8 +661,8 @@ export function Sidebar({
 							type="button"
 							size="lg"
 							icon={GearSix}
-							title="Settings"
-							aria-label="Settings"
+							title={translateMessage("Settings")}
+							aria-label={translateMessage("Settings")}
 							onClick={() => openSettings('general')}
 							className="focus-visible:ring-accent/70 outline-none focus-visible:ring-2"
 						/>

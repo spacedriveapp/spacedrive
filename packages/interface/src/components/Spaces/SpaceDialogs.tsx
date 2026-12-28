@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {Planet, Robot, Trash} from '@phosphor-icons/react';
 import type {Space, SpaceKind} from '@sd/ts-client';
 import {
@@ -35,7 +36,7 @@ function ContentIndexing({
 	return (
 		<label className="bg-app-box flex cursor-pointer items-center justify-between gap-3 rounded-md px-3 py-2">
 			<div>
-				<div className="text-ink text-sm">Content indexing</div>
+				<div className="text-ink text-sm">{translateMessage("Content indexing")}</div>
 				<div className="text-ink-dull text-[11px]">
 					Hash and read the files inside, so their text is searchable
 					and duplicates are found. Names and sizes are indexed either
@@ -117,7 +118,7 @@ function CreateSpaceDialog(props: CreateSpaceProps) {
 						: 'A space is a folder you and your agents work in, with its own settings. Nothing on disk changes.'}
 				</div>
 				<div>
-					<Label>Name</Label>
+					<Label>{translateMessage("Name")}</Label>
 					<Input
 						value={name}
 						onChange={(event) => setName(event.target.value)}
@@ -226,7 +227,7 @@ function SpaceSettingsDialog(props: SpaceSettingsProps) {
 		>
 			<div className="space-y-4 py-1">
 				<div>
-					<Label>Name</Label>
+					<Label>{translateMessage("Name")}</Label>
 					<Input value={name} onChange={(event) => setName(event.target.value)} />
 					<div className="text-ink-dull mt-1 truncate text-[11px]" title={space.path ?? space.root}>
 						{space.kind === 'workspace' ? 'Workspace' : 'Folder'} ·{' '}
@@ -246,7 +247,7 @@ function SpaceSettingsDialog(props: SpaceSettingsProps) {
 				/>
 
 				<div className="bg-app-box rounded-md px-3 py-2">
-					<div className="text-ink text-sm">Protected from agents</div>
+					<div className="text-ink text-sm">{translateMessage("Protected from agents")}</div>
 					<div className="text-ink-dull text-[11px]">
 						Agents with write access cannot change these anywhere in the
 						space. Per-space patterns come later.
@@ -280,7 +281,7 @@ function SpaceSettingsDialog(props: SpaceSettingsProps) {
 					</Button>
 					{confirmDelete ? (
 						<div className="flex items-center gap-2">
-							<span className="text-ink-dull text-[11px]">Files stay on disk.</span>
+							<span className="text-ink-dull text-[11px]">{translateMessage("Files stay on disk.")}</span>
 							<Button
 								type="button"
 								variant="colored"
@@ -289,8 +290,7 @@ function SpaceSettingsDialog(props: SpaceSettingsProps) {
 								disabled={remove.isPending}
 								onClick={() => void deleteSpace()}
 							>
-								Remove space
-							</Button>
+								{translateMessage("Remove space")}</Button>
 						</div>
 					) : (
 						<Button

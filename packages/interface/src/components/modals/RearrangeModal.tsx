@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useEffect, useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
 import { Eye, FolderSimple, TreeStructure } from "@phosphor-icons/react";
@@ -118,19 +119,19 @@ function OrganizeDialog(props: OrganizeDialogProps) {
 		>
 			<div className="space-y-4 py-1">
 				<div className="space-y-2">
-					<div className="text-xs font-medium text-ink-dull">Subfolders named by</div>
+					<div className="text-xs font-medium text-ink-dull">{translateMessage("Subfolders named by")}</div>
 					<div className="flex flex-wrap items-center gap-2">
 						<Select<RuleKind> value={kind} size="sm" onChange={setKind}>
-							<SelectOption value="by_date">Date</SelectOption>
-							<SelectOption value="by_kind">Kind</SelectOption>
-							<SelectOption value="by_extension">Extension</SelectOption>
+							<SelectOption value="by_date">{translateMessage("Date")}</SelectOption>
+							<SelectOption value="by_kind">{translateMessage("Kind")}</SelectOption>
+							<SelectOption value="by_extension">{translateMessage("Extension")}</SelectOption>
 						</Select>
 						{kind === "by_date" && (
 							<>
 								<Select<OrganizeDateField> value={field} size="sm" onChange={setField}>
-									<SelectOption value="modified">modified</SelectOption>
-									<SelectOption value="created">created</SelectOption>
-									<SelectOption value="captured">captured</SelectOption>
+									<SelectOption value="modified">{translateMessage("modified")}</SelectOption>
+									<SelectOption value="created">{translateMessage("created")}</SelectOption>
+									<SelectOption value="captured">{translateMessage("captured")}</SelectOption>
 								</Select>
 								<Select<Granularity> value={granularity} size="sm" onChange={setGranularity}>
 									<SelectOption value="year">2024</SelectOption>
@@ -150,7 +151,7 @@ function OrganizeDialog(props: OrganizeDialogProps) {
 
 				<label className="flex cursor-pointer items-center justify-between gap-3 rounded-md bg-app-box px-3 py-2">
 					<div>
-						<div className="text-sm text-ink">Include files in subfolders</div>
+						<div className="text-sm text-ink">{translateMessage("Include files in subfolders")}</div>
 						<div className="text-[11px] text-ink-dull">
 							Every file beneath the folder, at any depth, ends up directly under its
 							new subfolder.
@@ -168,7 +169,7 @@ function OrganizeDialog(props: OrganizeDialogProps) {
 				/>
 
 				{nothing && (
-					<div className="text-xs text-ink-faint">Nothing moves with this rule.</div>
+					<div className="text-xs text-ink-faint">{translateMessage("Nothing moves with this rule.")}</div>
 				)}
 				{failure && <Failure message={failure} />}
 				<BrowseButton disabled={!preview.data} onClick={browse} />
@@ -258,12 +259,12 @@ function FlattenDialog(props: FlattenDialogProps) {
 					removed.
 				</div>
 				<div className="space-y-1">
-					<div className="text-xs font-medium text-ink-dull">When a name is already taken</div>
+					<div className="text-xs font-medium text-ink-dull">{translateMessage("When a name is already taken")}</div>
 					<div className="grid grid-cols-2 gap-1">
 						{(
 							[
-								{ value: "keep_both", label: "Keep both", hint: "the deeper file is numbered" },
-								{ value: "skip", label: "Leave it", hint: "the deeper file stays where it is" },
+								{ value: "keep_both", get label(){return translateMessage("Keep both");}, hint: "the deeper file is numbered" },
+								{ value: "skip", get label(){return translateMessage("Leave it");}, hint: "the deeper file stays where it is" },
 							] as { value: FlattenPolicy; label: string; hint: string }[]
 						).map((option) => (
 							<button
@@ -292,7 +293,7 @@ function FlattenDialog(props: FlattenDialogProps) {
 				/>
 
 				{nothing && (
-					<div className="text-xs text-ink-faint">Nothing beneath the folder to move up.</div>
+					<div className="text-xs text-ink-faint">{translateMessage("Nothing beneath the folder to move up.")}</div>
 				)}
 				{failure && <Failure message={failure} />}
 				<BrowseButton disabled={!preview.data} onClick={browse} />

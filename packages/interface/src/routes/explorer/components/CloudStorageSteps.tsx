@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import { useForm } from "react-hook-form";
 import { CloudArrowUp } from "@phosphor-icons/react";
 import { Input, Label } from "@spacedrive/primitives";
@@ -270,7 +271,7 @@ export function CloudConnectionFields({
 				<>
 					{field("bucket", "Bucket", { placeholder: "my-gcs-bucket" })}
 					<div className="space-y-2">
-						<Label>Service Account Credential (JSON)</Label>
+						<Label>{translateMessage("Service Account Credential (JSON)")}</Label>
 						<textarea
 							{...form.register("credential")}
 							rows={6}

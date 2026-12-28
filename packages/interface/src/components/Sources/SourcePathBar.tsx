@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { CaretRight, Database } from "@phosphor-icons/react";
 import { useNavigate } from "react-router-dom";
 
@@ -22,8 +23,7 @@ export function SourcePathBar({
 				onClick={() => navigate("/sources")}
 				className="text-sidebar-inkDull hover:text-sidebar-ink whitespace-nowrap text-xs font-medium transition-colors"
 			>
-				Sources
-			</button>
+				{translateMessage("Sources")}</button>
 
 			<CaretRight size={12} className="text-ink-faint shrink-0 opacity-50" />
 

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useEffect, useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
 import {
@@ -217,7 +218,7 @@ function FileOperationDialog(props: FileOperationDialogProps) {
 		<Dialog
 			dialog={dialog}
 			form={form}
-			title="File Operation"
+			title={translateMessage("File Operation")}
 			icon={<Files size={20} weight="bold" />}
 			ctaLabel={ctaLabel}
 			submitDisabled={refused || validation.isLoading || copyFiles.isPending}
@@ -238,7 +239,7 @@ function FileOperationDialog(props: FileOperationDialogProps) {
 									<FileStack files={sourceFiles} size={80} />
 								)}
 								<div className="text-center w-full">
-									<div className="text-xs text-ink-dull mb-0.5">Source</div>
+									<div className="text-xs text-ink-dull mb-0.5">{translateMessage("Source")}</div>
 									{sourceFiles.length === 1 ? (
 										<div className="text-sm font-medium text-ink truncate w-full">
 											{sourceFiles[0].name}
@@ -254,7 +255,7 @@ function FileOperationDialog(props: FileOperationDialogProps) {
 							<>
 								<Files className="size-20 text-ink-dull" weight="fill" />
 								<div className="text-center">
-									<div className="text-xs text-ink-dull mb-0.5">Source</div>
+									<div className="text-xs text-ink-dull mb-0.5">{translateMessage("Source")}</div>
 									<div className="text-sm font-medium text-ink">
 										{sourceCount} {pluralItems}
 									</div>
@@ -272,7 +273,7 @@ function FileOperationDialog(props: FileOperationDialogProps) {
 							<>
 								<File.Thumb file={destFile} size={80} />
 								<div className="text-center w-full">
-									<div className="text-xs text-ink-dull mb-0.5">To</div>
+									<div className="text-xs text-ink-dull mb-0.5">{translateMessage("To")}</div>
 									<div className="text-sm font-medium text-ink truncate w-full">
 										{destFile.name}
 									</div>
@@ -282,7 +283,7 @@ function FileOperationDialog(props: FileOperationDialogProps) {
 							<>
 								<FolderOpen className="size-20 text-accent" weight="fill" />
 								<div className="text-center">
-									<div className="text-xs text-ink-dull mb-0.5">To</div>
+									<div className="text-xs text-ink-dull mb-0.5">{translateMessage("To")}</div>
 									<div className="text-sm font-medium text-ink truncate max-w-full">
 										{pathName(props.destination)}
 									</div>
@@ -294,20 +295,20 @@ function FileOperationDialog(props: FileOperationDialogProps) {
 
 				{/* Operation type selection */}
 				<div className="space-y-2">
-					<div className="text-xs font-medium text-ink-dull mb-2">Operation:</div>
+					<div className="text-xs font-medium text-ink-dull mb-2">{translateMessage("Operation:")}</div>
 					<div className="flex gap-2">
 						<OperationButton
 							active={operation === "copy"}
 							onClick={() => setOperation("copy")}
 							icon={<CopyIcon className="size-4" weight="bold" />}
-							label="Copy"
+							label={translateMessage("Copy")}
 							shortcut="⌘1"
 						/>
 						<OperationButton
 							active={operation === "move"}
 							onClick={() => setOperation("move")}
 							icon={<ArrowsLeftRight className="size-4" weight="bold" />}
-							label="Move"
+							label={translateMessage("Move")}
 							shortcut="⌘2"
 						/>
 						{mergeInto && (
@@ -315,7 +316,7 @@ function FileOperationDialog(props: FileOperationDialogProps) {
 								active={false}
 								onClick={handleMerge}
 								icon={<FolderSimplePlus className="size-4" weight="bold" />}
-								label="Merge"
+								label={translateMessage("Merge")}
 								shortcut="⌘3"
 							/>
 						)}
@@ -331,14 +332,13 @@ function FileOperationDialog(props: FileOperationDialogProps) {
 				{/* Conflict resolution options */}
 				<div className="space-y-2">
 					<div className="text-xs font-medium text-ink-dull mb-2">
-						If files already exist:
-					</div>
+						{translateMessage("If files already exist:")}</div>
 					<div className="space-y-1">
 						{(
 							[
-								{ value: "Skip", label: "Skip existing files", key: "S" },
-								{ value: "AutoModifyName", label: "Keep both (rename new files)", key: "K" },
-								{ value: "Overwrite", label: "Overwrite existing files", key: "O" },
+								{ value: "Skip", get label(){return translateMessage("Skip existing files");}, key: "S" },
+								{ value: "AutoModifyName", get label(){return translateMessage("Keep both (rename new files)");}, key: "K" },
+								{ value: "Overwrite", get label(){return translateMessage("Overwrite existing files");}, key: "O" },
 							] as { value: FileConflictResolution; label: string; key: string }[]
 						).map((option) => (
 							<label

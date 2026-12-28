@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { motion, AnimatePresence } from 'framer-motion';
 import { Tag as TagIcon } from '@phosphor-icons/react';
 import clsx from 'clsx';
@@ -106,7 +107,7 @@ export function TagAssignmentMode({ isActive, onExit }: TagAssignmentModeProps) 
 						{/* Mode Label */}
 						<div className="flex items-center gap-2">
 							<TagIcon size={16} weight="bold" className="text-accent" />
-							<span className="text-sm font-semibold text-sidebar-ink">Tag Mode</span>
+							<span className="text-sm font-semibold text-sidebar-ink">{translateMessage("Tag Mode")}</span>
 							{selectedFiles.length > 0 && (
 								<span className="text-xs text-sidebar-inkDull">
 									{selectedFiles.length} {selectedFiles.length === 1 ? 'item' : 'items'}
@@ -154,15 +155,13 @@ export function TagAssignmentMode({ isActive, onExit }: TagAssignmentModeProps) 
 
 						{/* Exit Button */}
 						<Button size="sm" variant="accent" onClick={onExit}>
-							Done
-						</Button>
+							{translateMessage("Done")}</Button>
 					</div>
 
 					{/* Help Text */}
 					{selectedFiles.length === 0 && (
 						<div className="mt-2 text-xs text-sidebar-inkFaint text-center">
-							Select files to start tagging • Press 1-9/0 to toggle tags • Esc to exit
-						</div>
+							{translateMessage("Select files to start tagging • Press 1-9/0 to toggle tags • Esc to exit")}</div>
 					)}
 				</div>
 			</motion.div>

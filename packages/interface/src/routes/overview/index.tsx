@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 /**
  * Overview Screen - The homepage of Spacedrive
  *
@@ -29,8 +30,7 @@ export function Overview() {
 				<div className="flex flex-col h-full overflow-hidden">
 					<div className="flex-1 overflow-auto p-6 space-y-4">
 						<div className="text-center text-ink-dull">
-							Loading library statistics...
-						</div>
+							{translateMessage("Loading library statistics...")}</div>
 					</div>
 				</div>
 			</>

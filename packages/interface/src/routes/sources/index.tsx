@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {ArrowLeft, ChartPieSlice, Plus} from '@phosphor-icons/react';
 import type {Device} from '@sd/ts-client';
 import {CircleButton, SearchBar} from '@spacedrive/primitives';
@@ -59,24 +60,23 @@ export function SourcesHome() {
 			<TopBarPortal
 				left={
 					<>
-						<TopBarItem id="back" label="Back" priority="high">
+						<TopBarItem id="back" label={translateMessage("Back")} priority="high">
 							<CircleButton
 								icon={ArrowLeft}
 								onClick={() => navigate(-1)}
 							/>
 						</TopBarItem>
-						<TopBarItem id="title" label="Title" priority="high">
+						<TopBarItem id="title" label={translateMessage("Title")} priority="high">
 							<h1 className="text-ink text-xl font-bold">
-								Storage
-							</h1>
+								{translateMessage("Storage")}</h1>
 						</TopBarItem>
 					</>
 				}
 				right={
 					<>
-						<TopBarItem id="search" label="Search" priority="high">
+						<TopBarItem id="search" label={translateMessage("Search")} priority="high">
 							<SearchBar
-								placeholder="Search sources..."
+								placeholder={translateMessage("Search sources...")}
 								value=""
 								onChange={() => {}}
 								onClear={() => {}}
@@ -85,18 +85,18 @@ export function SourcesHome() {
 						</TopBarItem>
 						<TopBarItem
 							id="storage-usage"
-							label="Usage"
+							label={translateMessage("Usage")}
 							priority="normal"
 						>
 							<CircleButton
 								icon={ChartPieSlice}
 								onClick={() => navigate('/analyzer')}
-								title="Storage usage"
+								title={translateMessage("Storage usage")}
 							/>
 						</TopBarItem>
 						<TopBarItem
 							id="add-source"
-							label="Add Source"
+							label={translateMessage("Add Source")}
 							priority="high"
 						>
 							<CircleButton
@@ -104,7 +104,7 @@ export function SourcesHome() {
 								onClick={() =>
 									createTab('Adapters', '/sources/adapters')
 								}
-								title="Add Source"
+								title={translateMessage("Add Source")}
 							/>
 						</TopBarItem>
 					</>
@@ -113,7 +113,7 @@ export function SourcesHome() {
 			<div className="p-6">
 				{isLoading && (
 					<div className="flex items-center justify-center py-20">
-						<div className="text-ink-faint text-sm">Loading...</div>
+						<div className="text-ink-faint text-sm">{translateMessage("Loading...")}</div>
 					</div>
 				)}
 
@@ -127,19 +127,16 @@ export function SourcesHome() {
 
 				{sources && totalCount === 0 && (
 					<div className="flex flex-col items-center justify-center py-20">
-						<p className="text-ink-dull text-sm">No storage yet</p>
+						<p className="text-ink-dull text-sm">{translateMessage("No storage yet")}</p>
 						<p className="text-ink-faint mt-1 text-xs">
-							Track a folder, drive, server, or provider to get
-							started
-						</p>
+							{translateMessage("Track a folder, drive, server, or provider to get started")}</p>
 						<button
 							onClick={() =>
 								createTab('Adapters', '/sources/adapters')
 							}
 							className="bg-accent hover:bg-accent-deep mt-4 rounded-lg px-3.5 py-1.5 text-sm font-medium text-white transition-colors"
 						>
-							Add Source
-						</button>
+							{translateMessage("Add Source")}</button>
 					</div>
 				)}
 

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import { CheckCircle, Circle, X, Spinner } from "@phosphor-icons/react";
 import clsx from "clsx";
 import { useEffect, useRef } from "react";
@@ -85,8 +86,7 @@ export function CopyJobDetails({ job, speedHistory }: CopyJobDetailsProps) {
   if (!generic) {
     return (
       <div className="p-4 text-xs text-ink-faint">
-        No progress data available
-      </div>
+        {translateMessage("No progress data available")}</div>
     );
   }
 
@@ -104,7 +104,7 @@ export function CopyJobDetails({ job, speedHistory }: CopyJobDetailsProps) {
       {/* File queue */}
       {files.length > 0 && (
         <div>
-          <div className="text-xs font-medium text-ink mb-2">Transfer Queue</div>
+          <div className="text-xs font-medium text-ink mb-2">{translateMessage("Transfer Queue")}</div>
           <div
             ref={scrollContainerRef}
             className="space-y-0 max-h-[200px] overflow-y-auto border border-app-line rounded-lg"

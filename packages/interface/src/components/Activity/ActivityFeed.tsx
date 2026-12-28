@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {ArrowCounterClockwise, Desktop, Robot, User} from '@phosphor-icons/react';
 import type {Actor, Space, SpaceChange} from '@sd/ts-client';
 import {Button} from '@spacedrive/primitives';
@@ -101,7 +102,7 @@ export function ActivityFeed({path}: {path: string}) {
 	const you = useLocalPersonId();
 
 	if (isLoading) {
-		return <p className="text-sidebar-inkDull px-2 pt-2 text-xs">Loading activity…</p>;
+		return <p className="text-sidebar-inkDull px-2 pt-2 text-xs">{translateMessage("Loading activity…")}</p>;
 	}
 	if (!space) {
 		return (
@@ -151,8 +152,7 @@ export function ActivityFeed({path}: {path: string}) {
 							}
 						>
 							<ArrowCounterClockwise size={12} className="mr-1 inline" />
-							Undo
-						</Button>
+							{translateMessage("Undo")}</Button>
 					)}
 				</div>
 			))}

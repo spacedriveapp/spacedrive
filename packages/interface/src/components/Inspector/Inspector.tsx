@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {ArrowSquareOut} from '@phosphor-icons/react';
 import type {File} from '@sd/ts-client';
 import clsx from 'clsx';
@@ -110,7 +111,7 @@ function InspectorView({
 						<button
 							onClick={onPopOut}
 							className="hover:bg-sidebar-selected rounded-lg p-1.5 transition-colors"
-							title="Pop out Inspector"
+							title={translateMessage("Pop out Inspector")}
 						>
 							<ArrowSquareOut
 								className="text-sidebar-inkDull hover:text-sidebar-ink size-4 transition-colors"
@@ -128,8 +129,7 @@ function EmptyState() {
 	return (
 		<div className="flex flex-1 items-center justify-center px-4 text-center">
 			<p className="text-sidebar-inkDull text-xs">
-				Select an item to view details
-			</p>
+				{translateMessage("Select an item to view details")}</p>
 		</div>
 	);
 }
@@ -222,7 +222,7 @@ export function PopoutInspector() {
 		return (
 			<div className="bg-sidebar/65 flex h-full flex-col overflow-hidden rounded-2xl">
 				<div className="flex flex-1 items-center justify-center">
-					<p className="text-sidebar-inkDull text-xs">Loading...</p>
+					<p className="text-sidebar-inkDull text-xs">{translateMessage("Loading...")}</p>
 				</div>
 			</div>
 		);

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../../i18n";
 import { useEffect, useCallback, useMemo, useRef } from "react";
 import type { SdPath, File } from "@sd/ts-client";
 import { useExplorer } from "../../context";
@@ -431,7 +432,7 @@ export function ColumnView() {
 	if (!currentPath && !isVirtualView) {
 		return (
 			<div className="flex items-center justify-center h-full">
-				<div className="text-ink-dull">No folder selected</div>
+				<div className="text-ink-dull">{translateMessage("No folder selected")}</div>
 			</div>
 		);
 	}

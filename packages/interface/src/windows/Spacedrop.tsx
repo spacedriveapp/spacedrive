@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../i18n";
 import { motion } from 'framer-motion';
 import { X, ShareNetwork, Users } from '@phosphor-icons/react';
 import { useState, useMemo } from 'react';
@@ -69,15 +70,14 @@ export function Spacedrop({ onClose, people = [] }: SpacedropProps) {
 			<div className="relative z-10 flex items-center justify-between border-b border-app-line/30 bg-app/80 p-3 backdrop-blur-xl">
 				<div className="flex gap-2">
 					<CircleButton icon={X} onClick={onClose}>
-						Close
-					</CircleButton>
+						{translateMessage("Close")}</CircleButton>
 				</div>
 
 				<div className="flex items-center gap-2">
 					<CircleButton icon={Users}>
 						{people.length} {people.length === 1 ? 'Device' : 'Devices'}
 					</CircleButton>
-					<CircleButton icon={ShareNetwork}>Share</CircleButton>
+					<CircleButton icon={ShareNetwork}>{translateMessage("Share")}</CircleButton>
 				</div>
 			</div>
 
@@ -95,11 +95,9 @@ export function Spacedrop({ onClose, people = [] }: SpacedropProps) {
 							</div>
 						</div>
 						<h2 className="mb-2 text-lg font-semibold text-sidebar-ink">
-							No devices found
-						</h2>
+							{translateMessage("No devices found")}</h2>
 						<p className="text-sm text-sidebar-inkFaint">
-							Waiting for nearby devices...
-						</p>
+							{translateMessage("Waiting for nearby devices...")}</p>
 					</motion.div>
 				) : (
 					<div className="grid max-w-4xl grid-cols-2 gap-6 sm:grid-cols-3 lg:grid-cols-4">

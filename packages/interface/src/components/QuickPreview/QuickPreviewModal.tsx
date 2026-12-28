@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { motion, AnimatePresence } from 'framer-motion';
 import { X, ArrowLeft, ArrowRight } from '@phosphor-icons/react';
 import { useEffect } from 'react';
@@ -83,12 +84,12 @@ export function QuickPreviewModal({
 					>
 						{isLoading || !file ? (
 							<div className="flex h-full items-center justify-center text-ink">
-								<div className="animate-pulse">Loading...</div>
+								<div className="animate-pulse">{translateMessage("Loading...")}</div>
 							</div>
 						) : error ? (
 							<div className="flex h-full items-center justify-center text-red-400">
 								<div>
-									<div className="mb-2 text-lg font-medium">Error loading file</div>
+									<div className="mb-2 text-lg font-medium">{translateMessage("Error loading file")}</div>
 									<div className="text-sm">{error.message}</div>
 								</div>
 							</div>
@@ -144,8 +145,8 @@ export function QuickPreviewModal({
 								{/* Footer with keyboard hints */}
 								<div className="border-t border-app-line bg-app-box/30 px-4 py-2">
 									<div className="text-center text-xs text-ink-dull">
-										<span className="text-ink">ESC</span> or{' '}
-										<span className="text-ink">Space</span> to close
+										<span className="text-ink">{translateMessage("ESC")}</span> or{' '}
+										<span className="text-ink">{translateMessage("Space")}</span> to close
 										{(hasPrevious || hasNext) && (
 											<>
 												{' • '}

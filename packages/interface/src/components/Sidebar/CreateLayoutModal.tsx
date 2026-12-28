@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {useLibraryMutation} from '@sd/ts-client';
 import {
 	Dialog,
@@ -69,22 +70,22 @@ function CreateLayoutDialog(props: {id: number}) {
 		<Dialog
 			form={form}
 			dialog={dialog}
-			title="Create Layout"
+			title={translateMessage("Create Layout")}
 			onSubmit={onSubmit}
 			ctaLabel="Create"
 		>
 			<div className="space-y-4">
 				<div>
-					<Label>Layout Name</Label>
+					<Label>{translateMessage("Layout Name")}</Label>
 					<Input
 						{...form.register('name', {required: true})}
-						placeholder="e.g., Work Files, Personal Photos"
+						placeholder={translateMessage("e.g., Work Files, Personal Photos")}
 						autoFocus
 					/>
 				</div>
 
 				<div>
-					<Label>Color</Label>
+					<Label>{translateMessage("Color")}</Label>
 					<div className="flex flex-wrap gap-2">
 						{PRESET_COLORS.map((color) => (
 							<button
@@ -104,7 +105,7 @@ function CreateLayoutDialog(props: {id: number}) {
 				</div>
 
 				<div>
-					<Label>Icon</Label>
+					<Label>{translateMessage("Icon")}</Label>
 					<div className="flex flex-wrap gap-2">
 						{PRESET_ICONS.map((icon) => (
 							<button

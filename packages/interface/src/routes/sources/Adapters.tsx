@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useState, useCallback, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import {
@@ -44,7 +45,7 @@ export function AdaptersScreen() {
 					<>
 						<TopBarItem
 							id="navigation"
-							label="Navigation"
+							label={translateMessage("Navigation")}
 							priority="high"
 						>
 							<CircleButton
@@ -54,12 +55,11 @@ export function AdaptersScreen() {
 						</TopBarItem>
 						<TopBarItem
 							id="title"
-							label="Title"
+							label={translateMessage("Title")}
 							priority="high"
 						>
 							<span className="text-ink whitespace-nowrap text-xs font-medium">
-								Data Adapters
-							</span>
+								{translateMessage("Data Adapters")}</span>
 						</TopBarItem>
 					</>
 				}
@@ -67,11 +67,11 @@ export function AdaptersScreen() {
 					<>
 						<TopBarItem
 							id="search"
-							label="Search"
+							label={translateMessage("Search")}
 							priority="high"
 						>
 							<ExpandableSearchButton
-								placeholder="Search adapters..."
+								placeholder={translateMessage("Search adapters...")}
 								value={searchValue}
 								onChange={setSearchValue}
 								onClear={() => setSearchValue("")}
@@ -79,7 +79,7 @@ export function AdaptersScreen() {
 						</TopBarItem>
 						<TopBarItem
 							id="install"
-							label="Install"
+							label={translateMessage("Install")}
 							priority="high"
 						>
 							<CircleButton
@@ -87,7 +87,7 @@ export function AdaptersScreen() {
 								onClick={() => {
 									/* TODO: Install from directory */
 								}}
-								title="Install adapter from directory"
+								title={translateMessage("Install adapter from directory")}
 							/>
 						</TopBarItem>
 					</>
@@ -96,22 +96,21 @@ export function AdaptersScreen() {
 			<div className="p-6">
 			{isLoading && (
 				<div className="flex items-center justify-center py-20">
-					<div className="text-ink-faint text-sm">Loading...</div>
+					<div className="text-ink-faint text-sm">{translateMessage("Loading...")}</div>
 				</div>
 			)}
 
 			{adapters && adapters.length === 0 && !searchValue && (
 				<div className="flex flex-col items-center justify-center py-20">
-					<p className="text-ink-dull text-sm">No adapters installed</p>
+					<p className="text-ink-dull text-sm">{translateMessage("No adapters installed")}</p>
 					<p className="text-ink-faint mt-1 text-xs">
-						Adapters are loaded from the adapters directory on startup
-					</p>
+						{translateMessage("Adapters are loaded from the adapters directory on startup")}</p>
 				</div>
 			)}
 
 			{filteredAdapters && filteredAdapters.length === 0 && searchValue && (
 				<div className="flex items-center justify-center py-20">
-					<p className="text-ink-faint text-sm">No matching adapters</p>
+					<p className="text-ink-faint text-sm">{translateMessage("No matching adapters")}</p>
 				</div>
 			)}
 
@@ -138,8 +137,7 @@ export function AdaptersScreen() {
 									</span>
 									{adapter.update_available && (
 										<span className="shrink-0 rounded-full bg-blue-500/15 px-2 py-0.5 text-[10px] font-medium text-blue-400 ring-1 ring-blue-500/30">
-											Update
-										</span>
+											{translateMessage("Update")}</span>
 									)}
 								</div>
 								<div className="text-ink-faint mt-0.5 truncate text-xs">
@@ -262,8 +260,7 @@ function ConfigureForm({
 	if (isLoading) {
 		return (
 			<div className="text-ink-faint py-8 text-center text-sm">
-				Loading...
-			</div>
+				{translateMessage("Loading...")}</div>
 		);
 	}
 
@@ -292,8 +289,7 @@ function ConfigureForm({
 					}}
 					className="bg-accent hover:bg-accent-deep mt-4 rounded-lg px-3.5 py-1.5 text-sm font-medium text-white transition-colors"
 				>
-					Done
-				</button>
+					{translateMessage("Done")}</button>
 			</div>
 		);
 	}
@@ -302,8 +298,7 @@ function ConfigureForm({
 		<div className="flex flex-col gap-3">
 			<div>
 				<label className="text-ink-dull mb-1 block text-xs font-medium">
-					Source Name
-				</label>
+					{translateMessage("Source Name")}</label>
 				<input
 					value={name}
 					onChange={(e) => setName(e.target.value)}
@@ -353,14 +348,12 @@ function ConfigureForm({
 					disabled={createSource.isPending}
 					className="bg-accent hover:bg-accent-deep flex-1 rounded-lg px-3.5 py-1.5 text-sm font-medium text-white transition-colors disabled:opacity-40"
 				>
-					Add & Sync
-				</button>
+					{translateMessage("Add & Sync")}</button>
 				<button
 					onClick={onDone}
 					className="text-ink-faint hover:text-ink rounded-lg px-3.5 py-1.5 text-sm font-medium transition-colors"
 				>
-					Cancel
-				</button>
+					{translateMessage("Cancel")}</button>
 			</div>
 		</div>
 	);

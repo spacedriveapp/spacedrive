@@ -36,6 +36,17 @@ Physical-drive identity remains separate from product recognition and visuals.
 
 ## Immediate register
 
+Direct LAN, source-store protection and Simplified Chinese contribution
+(December 28, proposed). An opt-in single-peer IPv4 profile disables relays and
+public discovery while preserving pairing. The inspector selects a paired
+destination source and confirms each file result. Protection aggregates attached
+local source stores and distinguishes cross-volume coverage from disk-failure
+protection. The React interface has an English fallback and a Simplified Chinese
+catalog selected by the saved language setting. The source port needs a fresh
+desktop integration pass. See docs/core/direct-lan-profile.mdx for the scope and
+the earlier two-Windows-device prototype results.
+
+
 gpui client fresh start (Capy FAN-16758, December 4). The Photos prototype
 moved to `archive/native-photos` (reference only, never built). `apps/native`
 is now a skeleton for parallel work: theme, UI kit with a gallery, platform,

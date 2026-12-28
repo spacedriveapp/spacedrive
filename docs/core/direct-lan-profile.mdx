@@ -1,0 +1,89 @@
+---
+title: Direct LAN profile
+description: Pair two known IPv4 devices without a relay or public discovery
+---
+
+The opt-in LAN profile pins one peer by its Iroh endpoint identity and private
+IPv4 address. Both daemons disable relays and public discovery for this profile.
+Pairing still uses the existing authenticated handshake. A failed direct dial
+returns an error. It cannot select a relay as a fallback.
+
+Set all three environment variables before starting each daemon.
+
+```powershell
+$env:SD_LAN_BIND = '10.42.0.10:47963'
+$env:SD_LAN_REMOTE = '10.42.0.11:47963'
+$env:SD_LAN_ID = '<the other daemon endpoint ID>'
+sd-daemon --data-dir C:\Spacedrive-Test --no-default-sources
+```
+
+On the other device, swap the addresses and use the first device's endpoint ID.
+Obtain endpoint IDs using `sd network status` before enabling the profile. Use a
+pairing code once, through `sd network pair generate` and `sd network pair join`.
+The static provider also supplies addresses for reconnection and file transfers.
+The RPC listener remains on loopback. `--socket` accepts an explicit loopback
+address so a desktop, CLI and daemon can select the same isolated instance.
+
+Partial profiles, invalid identities, zero ports, nonprivate addresses and the
+same IPv4 host on both sides return errors. This profile currently supports one
+IPv4 peer. Address changes require updating the environment on both devices.
+When these variables are absent, normal discovery and relay behavior is retained.
+
+`network.status` includes `lan_route` and `lan_target`. A direct transport has a
+value such as `direct(10.42.0.11:47963)` and a null `relay_url`. The interface
+compares the actual route with the pinned peer before enabling a send.
+
+## Sending files
+
+Pair the devices and track a destination folder on the receiving device. In the
+file inspector, select that peer's available source and send the local file.
+This uses `files.copy` and waits for the individual copy metadata to confirm
+success. The outer job's completed state alone does not establish success.
+The LAN receiver commits a new file without replacing a taken filename.
+Existing directory access checks and pairing permissions remain in effect.
+
+Remote source names in the sidebar include their owning device name. A remote
+catalog is a searchable index. It does not establish that a file has been copied
+to the local device.
+
+## Protection statistics
+
+The protection query reads filesystem stores registered to the current library
+and attached to this device. It groups content by volume, rereads candidate
+duplicates to establish full byte identity, and counts one content size per
+volume. Missing, changed or unreadable candidates do not establish a protected
+copy. Detached catalogs and paired-device indexes are excluded.
+
+The score describes indexed content stored on two or more volumes. Two
+partitions on one physical disk count as two volumes, so this score does not
+establish protection against physical disk failure. It also does not describe
+version history or prove that a backup can be restored.
+
+The refresh action explicitly rescans attached local sources before reading the
+summary. Large scans can continue in Activity after the page stops waiting.
+Query errors show a retry action instead of an indefinite loading indicator.
+Verifying candidate duplicates reads file contents and can take time on large
+sources. These costs and the volume-based definition need review before release.
+
+## Review and validation scope
+
+The original Windows prototype used the `4c2d8349` beta.1 daemon and the
+`02d68eb` React desktop build. Two physical Windows devices paired, reconnected
+after restart, and exchanged six files. SHA-256 matched for every sent/received
+pair. Duplicate-name attempts left the existing file unchanged. Both transport
+records were direct and their relay URLs were null.
+
+An independent filesystem scan agreed with the prototype's summary. A
+same-volume duplicate changed the file count without increasing coverage.
+Adding a verified copy on another volume changed coverage from zero to about
+47 percent. Both partitions happened to share a physical disk, which is why
+the interface states the distinction.
+
+This PR ports that prototype to source and replaces the private device map
+with configuration and paired-device source selection. The refactored interface
+and its language switching require a fresh end-to-end desktop pass. The earlier
+installed prototype's results do not constitute that pass.
+
+The older 0.4.3 tree was compared with the official tag. All 2,240 regular
+source files matched. Its installation, discovery and transfer configuration
+produced no product source patch to backport.

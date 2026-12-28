@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {Planet} from '@phosphor-icons/react';
 import type {File} from '@sd/ts-client';
 import {Button} from '@spacedrive/primitives';
@@ -17,17 +18,17 @@ export function SpaceInspectorSection({file}: {file: File}) {
 	const usedBy = space.used_by ?? [];
 
 	return (
-		<Section title="Space" icon={Planet}>
-			<InfoRow label="Name" value={space.name} />
+		<Section title={translateMessage("Space")} icon={Planet}>
+			<InfoRow label={translateMessage("Name")} value={space.name} />
 			<InfoRow
-				label="Kind"
+				label={translateMessage("Kind")}
 				value={space.kind === 'workspace' ? 'Workspace' : 'Folder'}
 			/>
 			<InfoRow
-				label="Content indexing"
+				label={translateMessage("Content indexing")}
 				value={space.content_indexing ? 'On' : 'Off'}
 			/>
-			<InfoRow label="Versioning" value={space.versioning ? 'On' : 'Off'} />
+			<InfoRow label={translateMessage("Versioning")} value={space.versioning ? 'On' : 'Off'} />
 			{usedBy.length > 0 && <InfoRow label="Used by" value={usedBy.join(', ')} />}
 			<Button
 				type="button"
@@ -36,8 +37,7 @@ export function SpaceInspectorSection({file}: {file: File}) {
 				className="w-full"
 				onClick={() => openSettings(space)}
 			>
-				Space settings…
-			</Button>
+				{translateMessage("Space settings…")}</Button>
 		</Section>
 	);
 }

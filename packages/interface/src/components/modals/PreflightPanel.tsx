@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { CircleNotch, Info, Warning, XCircle } from "@phosphor-icons/react";
 import clsx from "clsx";
 import type {
@@ -33,7 +34,7 @@ export function PreflightPanel({
 		<div className="space-y-3">
 			<Findings validation={validation} validating={validating} />
 			{planning && !plan ? (
-				<Pending>Reading the plan from the index…</Pending>
+				<Pending>{translateMessage("Reading the plan from the index…")}</Pending>
 			) : plan ? (
 				<PlanSummaryView plan={plan} />
 			) : planError ? (
@@ -66,7 +67,7 @@ function Findings({
 	validating: boolean;
 }) {
 	if (!validation) {
-		return validating ? <Pending>Checking…</Pending> : null;
+		return validating ? <Pending>{translateMessage("Checking…")}</Pending> : null;
 	}
 	const facts = validation.facts;
 	const about: string[] = [`runs on ${facts.executes_on}`];
@@ -203,21 +204,21 @@ function Row({
 
 function summaryRows(summary: FsPlanSummary) {
 	return [
-		{ label: "Create", files: summary.creates.files, bytes: summary.creates.bytes },
-		{ label: "New folders", files: summary.directories_created },
-		{ label: "Replace", files: summary.replaces.files, bytes: summary.replaces.bytes, tone: "warn" as const },
-		{ label: "Merge into", files: summary.merged_into },
-		{ label: "Move", files: summary.moves.files, bytes: summary.moves.bytes },
-		{ label: "Delete", files: summary.deletes.files, bytes: summary.deletes.bytes, tone: "danger" as const },
+		{ get label(){return translateMessage("Create");}, files: summary.creates.files, bytes: summary.creates.bytes },
+		{ get label(){return translateMessage("New folders");}, files: summary.directories_created },
+		{ get label(){return translateMessage("Replace");}, files: summary.replaces.files, bytes: summary.replaces.bytes, tone: "warn" as const },
+		{ get label(){return translateMessage("Merge into");}, files: summary.merged_into },
+		{ get label(){return translateMessage("Move");}, files: summary.moves.files, bytes: summary.moves.bytes },
+		{ get label(){return translateMessage("Delete");}, files: summary.deletes.files, bytes: summary.deletes.bytes, tone: "danger" as const },
 		{
-			label: "Skip, same bytes",
+			get label(){return translateMessage("Skip, same bytes");},
 			files: summary.skips.duplicates_confirmed.files + summary.skips.duplicate_candidates.files,
 			bytes: summary.skips.duplicates_confirmed.bytes + summary.skips.duplicate_candidates.bytes,
 		},
-		{ label: "Skip, by policy", files: summary.skips.policy.files, bytes: summary.skips.policy.bytes },
-		{ label: "Skip, junk", files: summary.skips.junk },
-		{ label: "Conflicts", files: summary.conflicts, tone: "danger" as const },
-		{ label: "Attributes", files: summary.attributes },
+		{ get label(){return translateMessage("Skip, by policy");}, files: summary.skips.policy.files, bytes: summary.skips.policy.bytes },
+		{ get label(){return translateMessage("Skip, junk");}, files: summary.skips.junk },
+		{ get label(){return translateMessage("Conflicts");}, files: summary.conflicts, tone: "danger" as const },
+		{ get label(){return translateMessage("Attributes");}, files: summary.attributes },
 	];
 }
 

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useState, useEffect } from "react";
 import clsx from "clsx";
 import {
@@ -37,16 +38,16 @@ interface Section {
 }
 
 const sections: Section[] = [
-	{ id: "general", label: "General", icon: Gear },
-	{ id: "appearance", label: "Appearance", icon: Palette },
-	{ id: "library", label: "Library", icon: Books },
-	{ id: "indexer", label: "Indexer", icon: MagnifyingGlass },
-	{ id: "services", label: "Services", icon: Broadcast },
-	{ id: "models", label: "Models", icon: Cube },
-	{ id: "privacy", label: "Privacy", icon: ShieldCheck },
+	{ id: "general", get label(){return translateMessage("General");}, icon: Gear },
+	{ id: "appearance", get label(){return translateMessage("Appearance");}, icon: Palette },
+	{ id: "library", get label(){return translateMessage("Library");}, icon: Books },
+	{ id: "indexer", get label(){return translateMessage("Indexer");}, icon: MagnifyingGlass },
+	{ id: "services", get label(){return translateMessage("Services");}, icon: Broadcast },
+	{ id: "models", get label(){return translateMessage("Models");}, icon: Cube },
+	{ id: "privacy", get label(){return translateMessage("Privacy");}, icon: ShieldCheck },
 	{ id: "connected-apps", label: "Connected Apps", icon: PlugsConnected },
-	{ id: "advanced", label: "Advanced", icon: Wrench },
-	{ id: "about", label: "About", icon: Info },
+	{ id: "advanced", get label(){return translateMessage("Advanced");}, icon: Wrench },
+	{ id: "about", get label(){return translateMessage("About");}, icon: Info },
 ];
 
 interface SettingsSidebarProps {
@@ -120,7 +121,7 @@ function SettingsFooter({ isAboutPage }: { isAboutPage: boolean }) {
 		>
 			<button
 				type="button"
-				title="Copy version to clipboard"
+				title={translateMessage("Copy version to clipboard")}
 				onClick={() => {
 					navigator.clipboard
 						.writeText(status.version)
@@ -204,8 +205,7 @@ function SettingsContentWrapper() {
 						isAboutPage ? "text-white" : "text-sidebar-ink",
 					)}
 				>
-					Settings
-				</h1>
+					{translateMessage("Settings")}</h1>
 				<SettingsSidebar
 					currentPage={currentPage}
 					onPageChange={setCurrentPage}

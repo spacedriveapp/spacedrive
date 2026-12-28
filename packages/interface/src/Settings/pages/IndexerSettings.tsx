@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {
 	Section,
 	SectionRows,
@@ -15,12 +16,12 @@ export function IndexerSettings() {
 		return (
 			<SettingsPageContent>
 				<Section
-					title="Indexer"
-					description="Configure what files are indexed in your library."
+					title={translateMessage("Indexer")}
+					description={translateMessage("Configure what files are indexed in your library.")}
 				>
 					<SettingsEmptyState
-						title="No library selected"
-						description="Open or create a library to configure its indexer."
+						title={translateMessage("No library selected")}
+						description={translateMessage("Open or create a library to configure its indexer.")}
 					/>
 				</Section>
 			</SettingsPageContent>
@@ -34,31 +35,31 @@ export function IndexerSettings() {
 	return (
 		<SettingsPageContent>
 			<Section
-				title="Exclusions"
-				description="Paths the indexer walks past without recording."
+				title={translateMessage("Exclusions")}
+				description={translateMessage("Paths the indexer walks past without recording.")}
 			>
 				<SectionRows>
 					<ToggleSettingItem
-						label="Skip System Files"
-						description="Ignore OS system files and directories"
+						label={translateMessage("Skip System Files")}
+						description={translateMessage("Ignore OS system files and directories")}
 						value={indexer.no_system_files}
 						onChange={(no_system_files) => update({ no_system_files })}
 					/>
 					<ToggleSettingItem
-						label="Skip Git Repositories"
-						description="Ignore .git directories"
+						label={translateMessage("Skip Git Repositories")}
+						description={translateMessage("Ignore .git directories")}
 						value={indexer.no_git}
 						onChange={(no_git) => update({ no_git })}
 					/>
 					<ToggleSettingItem
-						label="Skip Dev Directories"
-						description="Ignore node_modules, vendor, target, etc."
+						label={translateMessage("Skip Dev Directories")}
+						description={translateMessage("Ignore node_modules, vendor, target, etc.")}
 						value={indexer.no_dev_dirs}
 						onChange={(no_dev_dirs) => update({ no_dev_dirs })}
 					/>
 					<ToggleSettingItem
-						label="Skip Hidden Files"
-						description="Ignore files starting with a dot"
+						label={translateMessage("Skip Hidden Files")}
+						description={translateMessage("Ignore files starting with a dot")}
 						value={indexer.no_hidden}
 						onChange={(no_hidden) => update({ no_hidden })}
 					/>
@@ -66,19 +67,19 @@ export function IndexerSettings() {
 			</Section>
 
 			<Section
-				title="Filters"
-				description="Narrow what gets indexed within the paths above."
+				title={translateMessage("Filters")}
+				description={translateMessage("Narrow what gets indexed within the paths above.")}
 			>
 				<SectionRows>
 					<ToggleSettingItem
-						label="Respect .gitignore"
-						description="Honor .gitignore files when indexing"
+						label={translateMessage("Respect .gitignore")}
+						description={translateMessage("Honor .gitignore files when indexing")}
 						value={indexer.gitignore}
 						onChange={(gitignore) => update({ gitignore })}
 					/>
 					<ToggleSettingItem
-						label="Only Index Images"
-						description="Only index image files (photos, graphics)"
+						label={translateMessage("Only Index Images")}
+						description={translateMessage("Only index image files (photos, graphics)")}
 						value={indexer.only_images}
 						onChange={(only_images) => update({ only_images })}
 					/>

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useMemo } from "react";
 import type { SizeNode } from "@sd/ts-client";
 
@@ -117,7 +118,7 @@ export function buildSlices(root: SizeNode): Slice[] {
 				if (ofrac >= MIN_FRACTION) {
 					slices.push({
 						path: child.path,
-						label: "other",
+						get label(){return translateMessage("other");},
 						color: OTHER_COLOR,
 						start: inner,
 						end: inner + ofrac,
@@ -135,7 +136,7 @@ export function buildSlices(root: SizeNode): Slice[] {
 		const ofrac = root.other_size / total;
 		slices.push({
 			path: root.path,
-			label: "other",
+			get label(){return translateMessage("other");},
 			color: OTHER_COLOR,
 			start: cursor,
 			end: cursor + ofrac,

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useEffect, useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
 import { ArrowDown, ArrowUp, Eye, Plus, TextAa, X } from "@phosphor-icons/react";
@@ -33,11 +34,11 @@ type RuleKind = RenameRule["kind"];
 type CaseValue = Extract<RenameRule, { kind: "case" }>["stem"];
 
 const KINDS: { value: RuleKind; label: string }[] = [
-	{ value: "replace", label: "Replace text" },
-	{ value: "case", label: "Change case" },
-	{ value: "affix", label: "Add text" },
-	{ value: "sequence", label: "Number" },
-	{ value: "template", label: "Format" },
+	{ value: "replace", get label(){return translateMessage("Replace text");} },
+	{ value: "case", get label(){return translateMessage("Change case");} },
+	{ value: "affix", get label(){return translateMessage("Add text");} },
+	{ value: "sequence", get label(){return translateMessage("Number");} },
+	{ value: "template", get label(){return translateMessage("Format");} },
 ];
 
 const TOKENS = "{name} {ext} {n} {n:04} {parent} {date:%Y-%m-%d} {captured:%Y-%m-%d}";
@@ -191,7 +192,7 @@ function RenameDialog(props: RenameDialogProps) {
 							value={"replace"}
 							size="sm"
 							onChange={(kind) => setRules((state) => [...state, blank(kind)])}
-							placeholder="Add a rule"
+							placeholder={translateMessage("Add a rule")}
 						>
 							{KINDS.map((kind) => (
 								<SelectOption key={kind.value} value={kind.value}>
@@ -242,7 +243,7 @@ function RenameDialog(props: RenameDialogProps) {
 				/>
 
 				{nothing && (
-					<div className="text-xs text-ink-faint">No name changes with these rules.</div>
+					<div className="text-xs text-ink-faint">{translateMessage("No name changes with these rules.")}</div>
 				)}
 
 				{failure && (
@@ -298,7 +299,7 @@ function RuleRow({
 				className="rounded p-0.5 text-ink-faint hover:text-ink disabled:opacity-30"
 				disabled={first}
 				onClick={onUp}
-				title="Apply earlier"
+				title={translateMessage("Apply earlier")}
 			>
 				<ArrowUp className="size-3.5" weight="bold" />
 			</button>
@@ -307,7 +308,7 @@ function RuleRow({
 				className="rounded p-0.5 text-ink-faint hover:text-ink disabled:opacity-30"
 				disabled={last}
 				onClick={onDown}
-				title="Apply later"
+				title={translateMessage("Apply later")}
 			>
 				<ArrowDown className="size-3.5" weight="bold" />
 			</button>
@@ -315,7 +316,7 @@ function RuleRow({
 				type="button"
 				className="rounded p-0.5 text-ink-faint hover:text-red-500"
 				onClick={onRemove}
-				title="Remove the rule"
+				title={translateMessage("Remove the rule")}
 			>
 				<X className="size-3.5" weight="bold" />
 			</button>
@@ -337,24 +338,24 @@ function RuleFields({
 					<Input
 						size="xs"
 						className="w-32"
-						placeholder="find"
+						placeholder={translateMessage("find")}
 						value={rule.find}
 						onChange={(event) => onChange({ ...rule, find: event.target.value })}
 					/>
 					<Input
 						size="xs"
 						className="w-32"
-						placeholder="with"
+						placeholder={translateMessage("with")}
 						value={rule.with}
 						onChange={(event) => onChange({ ...rule, with: event.target.value })}
 					/>
 					<Check
-						label="regex"
+						label={translateMessage("regex")}
 						checked={rule.regex ?? false}
 						onChange={(regex) => onChange({ ...rule, regex })}
 					/>
 					<Check
-						label="whole name"
+						label={translateMessage("whole name")}
 						checked={rule.whole_name ?? false}
 						onChange={(whole_name) => onChange({ ...rule, whole_name })}
 					/>
@@ -368,13 +369,13 @@ function RuleFields({
 						size="sm"
 						onChange={(stem) => onChange({ ...rule, stem })}
 					>
-						<SelectOption value="lower">lowercase</SelectOption>
-						<SelectOption value="upper">UPPERCASE</SelectOption>
-						<SelectOption value="title">Title Case</SelectOption>
-						<SelectOption value="keep">keep the stem</SelectOption>
+						<SelectOption value="lower">{translateMessage("lowercase")}</SelectOption>
+						<SelectOption value="upper">{translateMessage("UPPERCASE")}</SelectOption>
+						<SelectOption value="title">{translateMessage("Title Case")}</SelectOption>
+						<SelectOption value="keep">{translateMessage("keep the stem")}</SelectOption>
 					</Select>
 					<Check
-						label="lowercase extension"
+						label={translateMessage("lowercase extension")}
 						checked={rule.extension === "lower"}
 						onChange={(lower) => onChange({ ...rule, extension: lower ? "lower" : "keep" })}
 					/>
@@ -386,14 +387,14 @@ function RuleFields({
 					<Input
 						size="xs"
 						className="w-32"
-						placeholder="before"
+						placeholder={translateMessage("before")}
 						value={rule.prefix}
 						onChange={(event) => onChange({ ...rule, prefix: event.target.value })}
 					/>
 					<Input
 						size="xs"
 						className="w-32"
-						placeholder="after"
+						placeholder={translateMessage("after")}
 						value={rule.suffix}
 						onChange={(event) => onChange({ ...rule, suffix: event.target.value })}
 					/>
@@ -409,8 +410,8 @@ function RuleFields({
 						value={rule.pattern}
 						onChange={(event) => onChange({ ...rule, pattern: event.target.value })}
 					/>
-					<Counter label="from" value={rule.start ?? 1} onChange={(start) => onChange({ ...rule, start })} />
-					<Counter label="step" value={rule.step ?? 1} onChange={(step) => onChange({ ...rule, step })} />
+					<Counter label={translateMessage("from")} value={rule.start ?? 1} onChange={(start) => onChange({ ...rule, start })} />
+					<Counter label={translateMessage("step")} value={rule.step ?? 1} onChange={(step) => onChange({ ...rule, step })} />
 				</>
 			);
 		case "template":

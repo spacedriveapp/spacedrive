@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { motion, AnimatePresence } from "framer-motion";
 import { BallBlue } from "@sd/assets/images";
 import { CircleNotch } from "@phosphor-icons/react";
@@ -53,7 +54,7 @@ export function DaemonStartupOverlay({ show }: { show: boolean }) {
 						<div className="absolute inset-[8%] z-0">
 							<img
 								src={BallBlue}
-								alt="Spacedrive"
+								alt={translateMessage("Spacedrive")}
 								className="w-full h-full object-contain select-none"
 								draggable={false}
 							/>
@@ -84,8 +85,7 @@ export function DaemonStartupOverlay({ show }: { show: boolean }) {
 						/>
 						<div className="flex flex-col">
 							<p className="text-lg font-bold text-white">
-								Starting Spacedrive
-							</p>
+								{translateMessage("Starting Spacedrive")}</p>
 							<p className="text-sm text-white/50">
 								v{versionText}
 							</p>

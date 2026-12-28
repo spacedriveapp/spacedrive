@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {
 	Cpu,
 	HardDrive,
@@ -135,8 +136,8 @@ export function DevicePanel() {
 		return (
 			<div className="bg-app-box border-app-line overflow-hidden rounded-xl border">
 				<div className="border-app-line border-b px-6 py-4">
-					<h2 className="text-ink text-base font-semibold">Devices</h2>
-					<p className="text-ink-dull mt-1 text-sm">Loading devices...</p>
+					<h2 className="text-ink text-base font-semibold">{translateMessage("Devices")}</h2>
+					<p className="text-ink-dull mt-1 text-sm">{translateMessage("Loading devices...")}</p>
 				</div>
 			</div>
 		);
@@ -236,10 +237,9 @@ export function DevicePanel() {
 					<div className="bg-app-box border-app-line overflow-hidden rounded-xl border">
 						<div className="text-ink-faint py-12 text-center">
 							<HardDrive className="mx-auto mb-3 size-12 opacity-20" />
-							<p className="text-sm">No devices detected</p>
+							<p className="text-sm">{translateMessage("No devices detected")}</p>
 							<p className="mt-1 text-xs">
-								Pair a device to get started
-							</p>
+								{translateMessage("Pair a device to get started")}</p>
 						</div>
 					</div>
 				)}
@@ -266,35 +266,35 @@ interface ConnectionBadgeProps {
 function ConnectionBadge({method, online, current, icon: customIcon, color: customColor}: ConnectionBadgeProps) {
 	const configs: Record<string, ConnectionBadgeConfig> = {
 		LocalNetwork: {
-			label: 'Local',
-			description: 'Connected via local network',
+			get label(){return translateMessage("Local");},
+			get description(){return translateMessage("Connected via local network");},
 			icon: WifiHigh,
 			color: 'bg-green-500'
 		},
 		DirectInternet: {
-			label: 'Direct',
-			description: 'Connected directly via internet',
+			get label(){return translateMessage("Direct");},
+			get description(){return translateMessage("Connected directly via internet");},
 			color: 'bg-blue-500'
 		},
 		Tailscale: {
 			label: 'Tailscale',
-			description: 'Connected directly over your Tailscale network',
+			get description(){return translateMessage("Connected directly over your Tailscale network");},
 			color: 'bg-indigo-400'
 		},
 		RelayProxy: {
-			label: 'Relay',
-			description: 'Connected via relay proxy',
+			get label(){return translateMessage("Relay");},
+			get description(){return translateMessage("Connected via relay proxy");},
 			color: 'bg-yellow-500'
 		},
 		Offline: {
-			label: 'Offline',
-			description: 'Device is currently offline',
+			get label(){return translateMessage("Offline");},
+			get description(){return translateMessage("Device is currently offline");},
 			icon: WifiSlash,
 			color: 'bg-ink-dull'
 		},
 		Current: {
-			label: 'This device',
-			description: 'This is your current device',
+			get label(){return translateMessage("This device");},
+			get description(){return translateMessage("This is your current device");},
 		}
 	};
 
@@ -471,8 +471,7 @@ function DeviceCard({
 				<div className="space-y-3 px-3 py-3">
 					{volumesLoading ? (
 						<div className="text-ink-dull text-center text-xs">
-							Loading volumes...
-						</div>
+							{translateMessage("Loading volumes...")}</div>
 					) : volumes.length > 0 ? (
 						volumes.map((volume, idx) => (
 							<VolumeBar
@@ -487,7 +486,7 @@ function DeviceCard({
 						<div className="flex flex-col items-center justify-center py-8 text-center">
 							<div className="text-ink-faint">
 								<HardDrive className="mx-auto mb-2 size-8 opacity-20" />
-								<p className="text-xs">No volumes</p>
+								<p className="text-xs">{translateMessage("No volumes")}</p>
 							</div>
 						</div>
 					)}

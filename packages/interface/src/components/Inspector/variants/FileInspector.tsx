@@ -1,3 +1,5 @@
+import {t as translateMessage, getFormatLocale} from "../../../i18n";
+import {LanTransfer} from '../LanTransfer';
 import {
 	Calendar,
 	ChatCircle,
@@ -108,16 +110,16 @@ export function FileInspector({file}: FileInspectorProps) {
 		fileData?.is_local && 'Physical' in fileData.sd_path ? fileData.sd_path.Physical.path : null;
 
 	const tabs = [
-		{id: 'overview', label: 'Overview', icon: Info},
-		{id: 'sidecars', label: 'Sidecars', icon: Image},
-		{id: 'instances', label: 'Instances', icon: MapPin},
+		{id: 'overview', get label(){return translateMessage("Overview");}, icon: Info},
+		{id: 'sidecars', get label(){return translateMessage("Sidecars");}, icon: Image},
+		{id: 'instances', get label(){return translateMessage("Instances");}, icon: MapPin},
 		...(isDev
 			? [{id: 'chat', label: 'Chat', icon: ChatCircle, badge: 3}]
 			: []),
 		...(localPath
-			? [{id: 'activity', label: 'Activity', icon: ClockCounterClockwise}]
+			? [{id: 'activity', get label(){return translateMessage("Activity");}, icon: ClockCounterClockwise}]
 			: []),
-		{id: 'details', label: 'More', icon: DotsThree}
+		{id: 'details', get label(){return translateMessage("More");}, icon: DotsThree}
 	];
 
 	return (
@@ -184,7 +186,7 @@ function FileQuickActions({file}: {file: File}) {
 	const handleShare = async () => {
 		if (!physicalPath || !platform.shareFiles) {
 			toast.error({
-				title: 'Cannot Share',
+				get title(){return translateMessage("Cannot Share");},
 				body: 'This file cannot be shared from its current location'
 			});
 			return;
@@ -195,7 +197,7 @@ function FileQuickActions({file}: {file: File}) {
 		} catch (err) {
 			console.error('Failed to share file:', err);
 			toast.error({
-				title: 'Share Failed',
+				get title(){return translateMessage("Share Failed");},
 				body: String(err)
 			});
 		}
@@ -209,7 +211,7 @@ function FileQuickActions({file}: {file: File}) {
 					type="button"
 					onClick={() => explorer.openQuickPreview(file.id)}
 					className="border-sidebar-line/30 bg-sidebar-box/20 text-sidebar-inkDull hover:bg-sidebar-box/30 hover:text-sidebar-ink flex size-7 items-center justify-center rounded-full border transition-all active:scale-95"
-					title="Quick Preview"
+					title={translateMessage("Quick Preview")}
 				>
 					<Eye size={14} weight="bold" />
 				</button>
@@ -236,7 +238,7 @@ function FileQuickActions({file}: {file: File}) {
 					type="button"
 					onClick={handleShare}
 					className="border-sidebar-line/30 bg-sidebar-box/20 text-sidebar-inkDull hover:bg-sidebar-box/30 hover:text-sidebar-ink flex size-7 items-center justify-center rounded-full border transition-all active:scale-95"
-					title="Share"
+					title={translateMessage("Share")}
 				>
 					<ShareNetwork size={14} weight="bold" />
 				</button>
@@ -257,13 +259,13 @@ function MediaMetadataCard({file}: {file: File}) {
 	const formatMediaDate = (dateStr: string | null | undefined) => {
 		if (!dateStr) return null;
 		const date = new Date(dateStr);
-		const weekday = date.toLocaleDateString('en-US', {weekday: 'long'});
-		const monthDay = date.toLocaleDateString('en-US', {
+		const weekday = date.toLocaleDateString(getFormatLocale(), {weekday: 'long'});
+		const monthDay = date.toLocaleDateString(getFormatLocale(), {
 			month: 'short',
 			day: 'numeric',
 			year: 'numeric'
 		});
-		const time = date.toLocaleTimeString('en-US', {
+		const time = date.toLocaleTimeString(getFormatLocale(), {
 			hour: '2-digit',
 			minute: '2-digit',
 			hour12: false
@@ -542,7 +544,7 @@ function formatCoordinates(latitude: number, longitude: number) {
 function OverviewTab({file}: {file: File}) {
 	const formatDate = (dateStr: string) => {
 		const date = new Date(dateStr);
-		return date.toLocaleDateString('en-US', {
+		return date.toLocaleDateString(getFormatLocale(), {
 			month: 'short',
 			day: 'numeric',
 			year: 'numeric'
@@ -550,7 +552,7 @@ function OverviewTab({file}: {file: File}) {
 	};
 	// A capture time is a moment, not a day: the clock tells two frames apart.
 	const formatDateTime = (dateStr: string) =>
-		new Date(dateStr).toLocaleString('en-US', {
+		new Date(dateStr).toLocaleString(getFormatLocale(), {
 			month: 'short',
 			day: 'numeric',
 			year: 'numeric',
@@ -619,34 +621,34 @@ function OverviewTab({file}: {file: File}) {
 			<Divider />
 
 			{/* Details */}
-			<Section title="Details" icon={Info}>
-				<InfoRow label="Size" value={formatBytes(file.size)} />
+			<Section title={translateMessage("Details")} icon={Info}>
+				<InfoRow label={translateMessage("Size")} value={formatBytes(file.size)} />
 				{file.kind === 'File' && file.extension && (
-					<InfoRow label="Extension" value={file.extension} />
+					<InfoRow label={translateMessage("Extension")} value={file.extension} />
 				)}
-				<InfoRow label="Kind" value={fileKind} />
+				<InfoRow label={translateMessage("Kind")} value={fileKind} />
 			</Section>
 
 			<SpaceInspectorSection file={file} />
 
 			{/* Dates */}
-			<Section title="Dates" icon={Calendar}>
+			<Section title={translateMessage("Dates")} icon={Calendar}>
 				{/* Show capture date for media files */}
 				{file.video_media_data?.date_captured && (
 					<InfoRow
-						label="Captured"
+						label={translateMessage("Captured")}
 						value={formatDate(file.video_media_data.date_captured)}
 					/>
 				)}
 				{file.image_media_data?.date_taken && (
 					<InfoRow
-						label="Taken"
+						label={translateMessage("Taken")}
 						value={formatDateTime(file.image_media_data.date_taken)}
 					/>
 				)}
-				<InfoRow label="Created" value={formatDate(file.created_at)} />
+				<InfoRow label={translateMessage("Created")} value={formatDate(file.created_at)} />
 				<InfoRow
-					label="Modified"
+					label={translateMessage("Modified")}
 					value={formatDate(file.modified_at)}
 				/>
 				{file.is_local && 'Physical' in file.sd_path && (
@@ -654,7 +656,7 @@ function OverviewTab({file}: {file: File}) {
 				)}
 				{file.accessed_at && (
 					<InfoRow
-						label="Accessed"
+						label={translateMessage("Accessed")}
 						value={formatDate(file.accessed_at)}
 					/>
 				)}
@@ -664,17 +666,17 @@ function OverviewTab({file}: {file: File}) {
 
 			{/* Image Metadata */}
 			{file.image_media_data && (
-				<Section title="Image Info" icon={Image}>
+				<Section title={translateMessage("Image Info")} icon={Image}>
 					{file.image_media_data.width && file.image_media_data.height && (
 						<InfoRow
-							label="Dimensions"
+							label={translateMessage("Dimensions")}
 							value={`${file.image_media_data.width} × ${file.image_media_data.height}`}
 						/>
 					)}
 					{file.image_media_data.latitude != null &&
 						file.image_media_data.longitude != null && (
 							<InfoRow
-								label="Location"
+								label={translateMessage("Location")}
 								value={formatCoordinates(
 									file.image_media_data.latitude,
 									file.image_media_data.longitude
@@ -683,13 +685,13 @@ function OverviewTab({file}: {file: File}) {
 						)}
 					{file.image_media_data.camera_make && (
 						<InfoRow
-							label="Camera"
+							label={translateMessage("Camera")}
 							value={`${file.image_media_data.camera_make} ${file.image_media_data.camera_model || ''}`}
 						/>
 					)}
 					{file.image_media_data.lens_model && (
 						<InfoRow
-							label="Lens"
+							label={translateMessage("Lens")}
 							value={file.image_media_data.lens_model}
 						/>
 					)}
@@ -701,19 +703,19 @@ function OverviewTab({file}: {file: File}) {
 					)}
 					{file.image_media_data.focal_length && (
 						<InfoRow
-							label="Focal Length"
+							label={translateMessage("Focal Length")}
 							value={file.image_media_data.focal_length}
 						/>
 					)}
 					{file.image_media_data.aperture && (
 						<InfoRow
-							label="Aperture"
+							label={translateMessage("Aperture")}
 							value={file.image_media_data.aperture}
 						/>
 					)}
 					{file.image_media_data.shutter_speed && (
 						<InfoRow
-							label="Shutter Speed"
+							label={translateMessage("Shutter Speed")}
 							value={file.image_media_data.shutter_speed}
 						/>
 					)}
@@ -722,28 +724,28 @@ function OverviewTab({file}: {file: File}) {
 
 			{/* Video Metadata */}
 			{file.video_media_data && (
-				<Section title="Video Info" icon={Image}>
+				<Section title={translateMessage("Video Info")} icon={Image}>
 					{file.video_media_data.width != null && file.video_media_data.height != null && (
 						<InfoRow
-							label="Resolution"
+							label={translateMessage("Resolution")}
 							value={`${file.video_media_data.width} × ${file.video_media_data.height}`}
 						/>
 					)}
 					{file.video_media_data.duration_seconds && (
 						<InfoRow
-							label="Duration"
+							label={translateMessage("Duration")}
 							value={`${Math.floor(file.video_media_data.duration_seconds / 60)}:${String(Math.floor(file.video_media_data.duration_seconds % 60)).padStart(2, '0')}`}
 						/>
 					)}
 					{file.video_media_data.codec && (
 						<InfoRow
-							label="Codec"
+							label={translateMessage("Codec")}
 							value={file.video_media_data.codec}
 						/>
 					)}
 					{file.video_media_data.bit_rate && (
 						<InfoRow
-							label="Bitrate"
+							label={translateMessage("Bitrate")}
 							value={`${Math.round(file.video_media_data.bit_rate / 1000000)} Mbps`}
 						/>
 					)}
@@ -751,13 +753,13 @@ function OverviewTab({file}: {file: File}) {
 						file.video_media_data.fps_den &&
 						file.video_media_data.fps_den !== 0 && (
 							<InfoRow
-								label="Frame Rate"
+								label={translateMessage("Frame Rate")}
 								value={`${Math.round((file.video_media_data.fps_num / file.video_media_data.fps_den) * 100) / 100} fps`}
 							/>
 						)}
 					{file.video_media_data.audio_codec && (
 						<InfoRow
-							label="Audio"
+							label={translateMessage("Audio")}
 							value={`${file.video_media_data.audio_codec} · ${file.video_media_data.audio_channels || ''}`}
 						/>
 					)}
@@ -766,52 +768,52 @@ function OverviewTab({file}: {file: File}) {
 
 			{/* Audio Metadata */}
 			{file.audio_media_data && (
-				<Section title="Audio Info" icon={Image}>
+				<Section title={translateMessage("Audio Info")} icon={Image}>
 					{file.audio_media_data.artist && (
 						<InfoRow
-							label="Artist"
+							label={translateMessage("Artist")}
 							value={file.audio_media_data.artist}
 						/>
 					)}
 					{file.audio_media_data.album && (
 						<InfoRow
-							label="Album"
+							label={translateMessage("Album")}
 							value={file.audio_media_data.album}
 						/>
 					)}
 					{file.audio_media_data.title && (
 						<InfoRow
-							label="Title"
+							label={translateMessage("Title")}
 							value={file.audio_media_data.title}
 						/>
 					)}
 					{file.audio_media_data.duration_seconds && (
 						<InfoRow
-							label="Duration"
+							label={translateMessage("Duration")}
 							value={`${Math.floor(file.audio_media_data.duration_seconds / 60)}:${String(Math.floor(file.audio_media_data.duration_seconds % 60)).padStart(2, '0')}`}
 						/>
 					)}
 					{file.audio_media_data.codec && (
 						<InfoRow
-							label="Codec"
+							label={translateMessage("Codec")}
 							value={file.audio_media_data.codec}
 						/>
 					)}
 					{file.audio_media_data.bit_rate && (
 						<InfoRow
-							label="Bitrate"
+							label={translateMessage("Bitrate")}
 							value={`${Math.round(file.audio_media_data.bit_rate / 1000)} kbps`}
 						/>
 					)}
 					{file.audio_media_data.genre && (
 						<InfoRow
-							label="Genre"
+							label={translateMessage("Genre")}
 							value={file.audio_media_data.genre}
 						/>
 					)}
 					{file.audio_media_data.year && (
 						<InfoRow
-							label="Year"
+							label={translateMessage("Year")}
 							value={String(file.audio_media_data.year)}
 						/>
 					)}
@@ -819,9 +821,10 @@ function OverviewTab({file}: {file: File}) {
 			)}
 
 			{/* Storage */}
-			<Section title="Storage" icon={HardDrive}>
+			<Section title={translateMessage("Storage")} icon={HardDrive}>
+                <LanTransfer key={file.id} file={file} />
 				<InfoRow
-					label="Path"
+					label={translateMessage("Path")}
 					value={
 						'Physical' in file.sd_path
 							? String(file.sd_path.Physical.path)
@@ -830,11 +833,11 @@ function OverviewTab({file}: {file: File}) {
 								: 'Content'
 					}
 				/>
-				<InfoRow label="Local" value={file.is_local ? 'Yes' : 'No'} />
+				<InfoRow label={translateMessage("Local")} value={file.is_local ? 'Yes' : 'No'} />
 			</Section>
 
 			{/* Tags */}
-			<Section title="Tags" icon={TagIcon}>
+			<Section title={translateMessage("Tags")} icon={TagIcon}>
 				<div className="flex flex-wrap gap-1.5">
 						{file.tags &&
 							file.tags.length > 0 &&
@@ -894,7 +897,7 @@ function OverviewTab({file}: {file: File}) {
 
 			{/* Extracted text, when something has produced it */}
 			{(isImage || isVideo || isAudio) && (
-				<Section title="AI Processing" icon={Sparkle}>
+				<Section title={translateMessage("AI Processing")} icon={Sparkle}>
 					<div className="flex flex-col gap-2">
 						{/* Show extracted text if available */}
 						{hasText && (
@@ -904,8 +907,7 @@ function OverviewTab({file}: {file: File}) {
 										<TextAa size={16} weight="bold" />
 									</span>
 									<span className="text-sidebar-ink text-xs font-medium">
-										Extracted Text
-									</span>
+										{translateMessage("Extracted Text")}</span>
 								</div>
 								<pre className="text-sidebar-inkDull no-scrollbar max-h-40 overflow-y-auto whitespace-pre-wrap text-xs">
 									{file.content_identity?.text_content}
@@ -953,8 +955,7 @@ function SidecarsTab({file}: {file: File}) {
 	return (
 		<div className="no-scrollbar mask-fade-out flex flex-col space-y-4 overflow-x-hidden overflow-y-scroll px-2 pb-10 pt-2">
 			<p className="text-sidebar-inkDull text-xs">
-				Derivative files and associated content generated by Spacedrive
-			</p>
+				{translateMessage("Derivative files and associated content generated by Spacedrive")}</p>
 
 			{list.length === 0 ? (
 				<div className="text-sidebar-inkDull flex items-center justify-center py-8 text-xs">
@@ -1040,7 +1041,7 @@ function SidecarItem({
 		items: [
 			{
 				icon: MagnifyingGlass,
-				label: 'Show in Finder',
+				get label(){return translateMessage("Show in Finder");},
 				onClick: async () => {
 					try {
 						await platform.revealFile?.(sidecar.path);
@@ -1152,8 +1153,7 @@ function InstancesTab({file}: {file: File}) {
 	if (instancesQuery.isLoading) {
 		return (
 			<div className="text-sidebar-inkDull flex items-center justify-center py-8 text-xs">
-				Loading instances...
-			</div>
+				{translateMessage("Loading instances...")}</div>
 		);
 	}
 
@@ -1171,13 +1171,11 @@ function InstancesTab({file}: {file: File}) {
 	return (
 		<div className="no-scrollbar mask-fade-out flex flex-col space-y-5 overflow-x-hidden overflow-y-scroll px-2 pb-10 pt-2">
 			<p className="text-sidebar-inkDull text-xs">
-				All copies of this file across your devices and sources
-			</p>
+				{translateMessage("All copies of this file across your devices and sources")}</p>
 
 			{instances.length === 0 || instances.length === 1 ? (
 				<div className="text-sidebar-inkDull flex items-center justify-center py-8 text-xs">
-					No alternate instances found
-				</div>
+					{translateMessage("No alternate instances found")}</div>
 			) : (
 				<div className="space-y-4">
 					{Object.entries(instancesByDevice).map(
@@ -1235,7 +1233,7 @@ function InstanceRow({instance}: {instance: File}) {
 
 	const formatDate = (dateStr: string) => {
 		const date = new Date(dateStr);
-		return date.toLocaleDateString('en-US', {
+		return date.toLocaleDateString(getFormatLocale(), {
 			month: 'short',
 			day: 'numeric'
 		});
@@ -1435,7 +1433,7 @@ function ChatTab() {
 				<div className="flex items-end gap-1.5">
 					<button
 						className="hover:bg-sidebar-selected text-sidebar-inkDull hover:text-sidebar-ink rounded-lg p-1.5 transition-colors"
-						title="Attach file"
+						title={translateMessage("Attach file")}
 					>
 						<Paperclip size={4} weight="bold" />
 					</button>
@@ -1452,7 +1450,7 @@ function ChatTab() {
 
 					<button
 						className="bg-accent hover:bg-accent/90 rounded-lg p-1.5 text-white transition-colors"
-						title="Send message"
+						title={translateMessage("Send message")}
 					>
 						<PaperPlaneRight size={4} weight="bold" />
 					</button>
@@ -1478,7 +1476,7 @@ function ChatTab() {
 function ChangedByRow({path}: {path: string}) {
 	const latest = useSpaceChanges(path, 1).changes[0];
 	if (!latest) return null;
-	return <InfoRow label="Changed by" value={<ChangedBy change={latest} />} />;
+	return <InfoRow label={translateMessage("Changed by")} value={<ChangedBy change={latest} />} />;
 }
 
 function DetailsTab({file}: {file: File}) {
@@ -1486,9 +1484,9 @@ function DetailsTab({file}: {file: File}) {
 		<div className="no-scrollbar mask-fade-out flex flex-col space-y-5 overflow-x-hidden overflow-y-scroll pb-10">
 			{/* Content Identity */}
 			{file.content_identity && (
-				<Section title="Content Identity" icon={Fingerprint}>
+				<Section title={translateMessage("Content Identity")} icon={Fingerprint}>
 					<InfoRow
-						label="Content Hash"
+						label={translateMessage("Content Hash")}
 						value={
 							String(file.content_identity.content_hash).slice(
 								0,
@@ -1499,7 +1497,7 @@ function DetailsTab({file}: {file: File}) {
 					/>
 					{file.content_identity.integrity_hash && (
 						<InfoRow
-							label="Integrity Hash"
+							label={translateMessage("Integrity Hash")}
 							value={
 								String(
 									file.content_identity.integrity_hash
@@ -1510,7 +1508,7 @@ function DetailsTab({file}: {file: File}) {
 					)}
 					{file.content_identity.mime_type_id !== null && (
 						<InfoRow
-							label="MIME Type ID"
+							label={translateMessage("MIME Type ID")}
 							value={String(file.content_identity.mime_type_id)}
 						/>
 					)}
@@ -1518,30 +1516,30 @@ function DetailsTab({file}: {file: File}) {
 			)}
 
 			{/* Metadata */}
-			<Section title="Metadata" icon={Hash}>
+			<Section title={translateMessage("Metadata")} icon={Hash}>
 				<InfoRow
-					label="File ID"
+					label={translateMessage("File ID")}
 					value={String(file.id).slice(0, 8) + '...'}
 					mono
 				/>
 				<InfoRow
-					label="Content Kind"
+					label={translateMessage("Content Kind")}
 					value={String(file.content_kind || 'Unknown')}
 				/>
 				{file.content_kind_name && (
-					<InfoRow label="Kind Name" value={getContentKindName(file)} mono />
+					<InfoRow label={translateMessage("Kind Name")} value={getContentKindName(file)} mono />
 				)}
 				{file.extension && (
-					<InfoRow label="Extension" value={String(file.extension)} />
+					<InfoRow label={translateMessage("Extension")} value={String(file.extension)} />
 				)}
 			</Section>
 
 			{/* System */}
-			<Section title="System" icon={DotsThree}>
-				<InfoRow label="Entry Kind" value={file.kind} />
-				<InfoRow label="Local" value={file.is_local ? 'Yes' : 'No'} />
+			<Section title={translateMessage("System")} icon={DotsThree}>
+				<InfoRow label={translateMessage("Entry Kind")} value={file.kind} />
+				<InfoRow label={translateMessage("Local")} value={file.is_local ? 'Yes' : 'No'} />
 				<InfoRow
-					label="Instances"
+					label={translateMessage("Instances")}
 					value={String((file.alternate_paths?.length || 0) + 1)}
 				/>
 			</Section>

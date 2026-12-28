@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useState, useRef, useEffect, useCallback } from "react";
 import type { File } from "@sd/ts-client";
 import { Subtitles, type SubtitleSettings } from "./Subtitles";
@@ -350,16 +351,14 @@ export function VideoPlayer({
 				{playingProxy && zoom <= 1 && (
 					<div
 						className="absolute left-4 top-4 z-20 rounded-md bg-black/70 px-2 py-1 text-xs font-medium text-white/80 backdrop-blur-xl"
-						title="This webview cannot decode the original, so its proxy is playing"
+						title={translateMessage("This webview cannot decode the original, so its proxy is playing")}
 					>
-						Proxy
-					</div>
+						{translateMessage("Proxy")}</div>
 				)}
 
 				{originalFailed && !proxyUrl && (
 					<div className="absolute inset-x-0 top-1/2 z-20 -translate-y-1/2 px-8 text-center text-sm text-white/70">
-						This video cannot be played here. Make a proxy to preview it.
-					</div>
+						{translateMessage("This video cannot be played here. Make a proxy to preview it.")}</div>
 				)}
 
 				{/* Video container with zoom/pan */}

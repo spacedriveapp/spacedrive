@@ -5774,7 +5774,7 @@ export type NetworkStartInput = Record<string, never>;
 
 export type NetworkStartOutput = { started: boolean };
 
-export type NetworkStatus = { running: boolean; node_id: string | null; addresses: string[]; paired_devices: number; connected_devices: number; version: string; relay_url: string | null };
+export type NetworkStatus = { running: boolean; node_id: string | null; addresses: string[]; paired_devices: number; connected_devices: number; version: string; relay_url: string | null; lan_route: string | null; lan_target: LanTarget | null };
 
 export type NetworkStatusQueryInput = null;
 
@@ -10077,3 +10077,5 @@ export const WIRE_METHODS = {
   },
 
 } as const;
+
+export type LanTarget = { device_id: string | null; device_slug: string | null; device_name: string | null; address: string };

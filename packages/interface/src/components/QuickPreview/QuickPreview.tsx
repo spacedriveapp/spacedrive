@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useNormalizedQuery } from "../../contexts/SpacedriveContext";
 import { usePlatform } from "../../contexts/PlatformContext";
 import type { File } from "@sd/ts-client";
@@ -12,21 +13,21 @@ function MetadataPanel({ file }: { file: File }) {
 		<div className="w-[280px] min-w-[280px] bg-sidebar-box border-l border-sidebar-line p-4 overflow-y-auto">
 			<div className="space-y-4">
 				<div>
-					<div className="text-xs text-ink-dull mb-1">Name</div>
+					<div className="text-xs text-ink-dull mb-1">{translateMessage("Name")}</div>
 					<div className="text-sm text-ink break-words">
 						{file.name}
 					</div>
 				</div>
 
 				<div>
-					<div className="text-xs text-ink-dull mb-1">Kind</div>
+					<div className="text-xs text-ink-dull mb-1">{translateMessage("Kind")}</div>
 					<div className="text-sm text-ink capitalize">
 						{getContentKind(file)}
 					</div>
 				</div>
 
 				<div>
-					<div className="text-xs text-ink-dull mb-1">Size</div>
+					<div className="text-xs text-ink-dull mb-1">{translateMessage("Size")}</div>
 					<div className="text-sm text-ink">
 						{formatBytes(file.size || 0)}
 					</div>
@@ -35,8 +36,7 @@ function MetadataPanel({ file }: { file: File }) {
 				{file.extension && (
 					<div>
 						<div className="text-xs text-ink-dull mb-1">
-							Extension
-						</div>
+							{translateMessage("Extension")}</div>
 						<div className="text-sm text-ink">{file.extension}</div>
 					</div>
 				)}
@@ -44,8 +44,7 @@ function MetadataPanel({ file }: { file: File }) {
 				{file.created_at && (
 					<div>
 						<div className="text-xs text-ink-dull mb-1">
-							Created
-						</div>
+							{translateMessage("Created")}</div>
 						<div className="text-sm text-ink">
 							{new Date(file.created_at).toLocaleString()}
 						</div>
@@ -55,8 +54,7 @@ function MetadataPanel({ file }: { file: File }) {
 				{file.modified_at && (
 					<div>
 						<div className="text-xs text-ink-dull mb-1">
-							Modified
-						</div>
+							{translateMessage("Modified")}</div>
 						<div className="text-sm text-ink">
 							{new Date(file.modified_at).toLocaleString()}
 						</div>
@@ -117,7 +115,7 @@ export function QuickPreview() {
 	if (isLoading || !file) {
 		return (
 			<div className="h-screen flex items-center justify-center bg-app text-ink">
-				<div className="animate-pulse">Loading...</div>
+				<div className="animate-pulse">{translateMessage("Loading...")}</div>
 			</div>
 		);
 	}
@@ -127,8 +125,7 @@ export function QuickPreview() {
 			<div className="h-screen flex items-center justify-center bg-app text-red-400">
 				<div>
 					<div className="text-lg font-medium mb-2">
-						Error loading file
-					</div>
+						{translateMessage("Error loading file")}</div>
 					<div className="text-sm">{error.message}</div>
 				</div>
 			</div>
@@ -164,7 +161,7 @@ export function QuickPreview() {
 			{/* Footer with keyboard hints */}
 			<div className="px-4 py-2 border-t border-app-line bg-app-box/30">
 				<div className="text-xs text-ink-dull text-center">
-					Press <span className="text-ink">ESC</span> to close
+					Press <span className="text-ink">{translateMessage("ESC")}</span> to close
 				</div>
 			</div>
 		</div>

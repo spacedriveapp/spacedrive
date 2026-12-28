@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {
 	Section,
 	SectionRows,
@@ -10,11 +11,11 @@ import {
 import { useAppConfig } from "../useConfig";
 
 const LOG_LEVELS = [
-	{ value: "trace", label: "Trace" },
-	{ value: "debug", label: "Debug" },
-	{ value: "info", label: "Info" },
-	{ value: "warn", label: "Warn" },
-	{ value: "error", label: "Error" },
+	{ value: "trace", get label(){return translateMessage("Trace");} },
+	{ value: "debug", get label(){return translateMessage("Debug");} },
+	{ value: "info", get label(){return translateMessage("Info");} },
+	{ value: "warn", get label(){return translateMessage("Warn");} },
+	{ value: "error", get label(){return translateMessage("Error");} },
 ];
 
 export function AdvancedSettings() {
@@ -25,13 +26,13 @@ export function AdvancedSettings() {
 	return (
 		<SettingsPageContent>
 			<Section
-				title="Diagnostics"
-				description="Expert options. Incorrect configuration may affect performance."
+				title={translateMessage("Diagnostics")}
+				description={translateMessage("Expert options. Incorrect configuration may affect performance.")}
 			>
 				<SectionRows>
 					<SelectSettingItem
-						label="Daemon Log Level"
-						description="Set the verbosity of daemon logs"
+						label={translateMessage("Daemon Log Level")}
+						description={translateMessage("Set the verbosity of daemon logs")}
 						value={config.log_level}
 						onChange={(log_level) => update({ log_level })}
 						options={LOG_LEVELS}
@@ -40,19 +41,19 @@ export function AdvancedSettings() {
 			</Section>
 
 			<Section
-				title="Job Logging"
-				description="Detailed records of background jobs."
+				title={translateMessage("Job Logging")}
+				description={translateMessage("Detailed records of background jobs.")}
 			>
 				<SectionRows>
 					<ToggleSettingItem
-						label="Enable Job Logging"
-						description="Write detailed logs for background jobs"
+						label={translateMessage("Enable Job Logging")}
+						description={translateMessage("Write detailed logs for background jobs")}
 						value={config.job_logging.enabled}
 						onChange={(job_logging_enabled) => update({ job_logging_enabled })}
 					/>
 					<ToggleSettingItem
-						label="Include Debug Logs"
-						description="Include verbose debug information in job logs"
+						label={translateMessage("Include Debug Logs")}
+						description={translateMessage("Include verbose debug information in job logs")}
 						value={config.job_logging.include_debug}
 						disabled={!config.job_logging.enabled}
 						onChange={(job_logging_include_debug) =>

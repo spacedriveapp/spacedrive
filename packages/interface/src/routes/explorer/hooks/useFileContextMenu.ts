@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import {
 	ArrowSquareOut,
 	ArrowClockwise,
@@ -155,7 +156,7 @@ export function useFileContextMenu({
 		items: [
 			{
 				icon: ArrowClockwise,
-				label: 'Regenerate Thumbnails',
+				get label(){return translateMessage("Regenerate Thumbnails");},
 				condition: () => getTargetFiles().some((target) => 'Physical' in target.sd_path),
 				onClick: async () => {
 					try {
@@ -175,7 +176,7 @@ export function useFileContextMenu({
 			},
 			{
 				icon: Eye,
-				label: 'Quick Look',
+				get label(){return translateMessage("Quick Look");},
 				onClick: () => {
 					if (!file) return;
 					console.log('Quick Look:', file.name);
@@ -186,7 +187,7 @@ export function useFileContextMenu({
 			},
 			{
 				icon: FolderOpen,
-				label: 'Open',
+				get label(){return translateMessage("Open");},
 				onClick: async () => {
 					if (!file) return;
 					if (file.kind === 'Directory') {
@@ -202,7 +203,7 @@ export function useFileContextMenu({
 			},
 			{
 				icon: Browsers,
-				label: 'Open in New Tab',
+				get label(){return translateMessage("Open in New Tab");},
 				onClick: () => {
 					if (!file) return;
 					createTab(
@@ -215,7 +216,7 @@ export function useFileContextMenu({
 			{
 				type: 'submenu',
 				icon: ArrowSquareOut,
-				label: 'Open With',
+				get label(){return translateMessage("Open With");},
 				condition: () =>
 					!!file &&
 					file.kind === 'File' &&
@@ -235,7 +236,7 @@ export function useFileContextMenu({
 			},
 			{
 				icon: MagnifyingGlass,
-				label: 'Show in Finder',
+				get label(){return translateMessage("Show in Finder");},
 				onClick: async () => {
 					if (!file) return;
 					// Extract the physical path from SdPath
@@ -292,7 +293,7 @@ export function useFileContextMenu({
 			},
 			{
 				icon: Robot,
-				label: 'Give to an Agent…',
+				get label(){return translateMessage("Give to an Agent…");},
 				// A grant names a directory on the daemon's own device, so only
 				// a local folder can be lent.
 				onClick: () => {
@@ -329,7 +330,7 @@ export function useFileContextMenu({
 			},
 			{
 				icon: Books,
-				label: 'Add to Library',
+				get label(){return translateMessage("Add to Library");},
 				// Everything on the drive is already searchable. What this adds
 				// is what a walk cannot rebuild: tags and notes that stay put,
 				// files still listed when the drive is unplugged, and sync to
@@ -350,7 +351,7 @@ export function useFileContextMenu({
 			{
 				type: 'submenu',
 				icon: FilmReel,
-				label: 'Footage',
+				get label(){return translateMessage("Footage");},
 				condition: () => canRunFootage,
 				submenu: [
 					...FOOTAGE_JOBS.map(({job, label, icon}) => ({
@@ -362,7 +363,7 @@ export function useFileContextMenu({
 					{type: 'separator' as const},
 					{
 						icon: Export,
-						label: 'Export timeline…',
+						get label(){return translateMessage("Export timeline…");},
 						disabled: !footageCapabilities?.export.available || !footage.canPickFolder,
 						onClick: () => void footage.startExport(footageTargets)
 					}
@@ -371,7 +372,7 @@ export function useFileContextMenu({
 			{type: 'separator'},
 			{
 				icon: Pencil,
-				label: 'Rename',
+				get label(){return translateMessage("Rename");},
 				onClick: () => {
 					if (!file) return;
 					startRename(file.id);
@@ -398,7 +399,7 @@ export function useFileContextMenu({
 			},
 			{
 				icon: FolderPlus,
-				label: 'New Folder',
+				get label(){return translateMessage("New Folder");},
 				onClick: async () => {
 					if (!currentPath) return;
 					try {
@@ -417,7 +418,7 @@ export function useFileContextMenu({
 			},
 			{
 				icon: FolderPlus,
-				label: 'New Folder with Items',
+				get label(){return translateMessage("New Folder with Items");},
 				onClick: async () => {
 					if (!currentPath) return;
 					const targets = getTargetFiles();
@@ -490,7 +491,7 @@ export function useFileContextMenu({
 			},
 			{
 				icon: Copy,
-				label: 'Paste',
+				get label(){return translateMessage("Paste");},
 				onClick: () => {
 					if (!clipboard.hasClipboard() || !currentPath) {
 						console.log(
@@ -602,7 +603,7 @@ export function useFileContextMenu({
 			{type: 'separator'},
 			{
 				icon: Stack,
-				label: 'Remove duplicates inside',
+				get label(){return translateMessage("Remove duplicates inside");},
 				// Of each content held more than once under this folder, the
 				// first copy in walk order stays; the plan shows both before
 				// anything goes.
@@ -629,7 +630,7 @@ export function useFileContextMenu({
 			},
 			{
 				icon: Stack,
-				label: 'Remove other copies',
+				get label(){return translateMessage("Remove other copies");},
 				// This file stays; every other copy of its content, anywhere
 				// attached, goes.
 				onClick: () => {
@@ -655,7 +656,7 @@ export function useFileContextMenu({
 			},
 			{
 				icon: TreeStructure,
-				label: 'Organize…',
+				get label(){return translateMessage("Organize…");},
 				// Subfolders by date, kind or extension, previewed as moves.
 				onClick: () => {
 					if (!file) return;
@@ -670,7 +671,7 @@ export function useFileContextMenu({
 			},
 			{
 				icon: FolderSimple,
-				label: 'Flatten…',
+				get label(){return translateMessage("Flatten…");},
 				onClick: () => {
 					if (!file) return;
 					openFlatten({scope: file.sd_path});
@@ -700,7 +701,7 @@ export function useFileContextMenu({
 			},
 			{
 				icon: FileArchive,
-				label: 'Extract here…',
+				get label(){return translateMessage("Extract here…");},
 				onClick: () => {
 					if (!file || !currentPath) return;
 					openExtract({archive: file.sd_path, directory: currentPath});
@@ -718,7 +719,7 @@ export function useFileContextMenu({
 			},
 			{
 				icon: SlidersHorizontal,
-				label: 'Attributes…',
+				get label(){return translateMessage("Attributes…");},
 				onClick: () => {
 					const paths = getTargetFiles()
 						.filter((target) => 'Physical' in target.sd_path)
@@ -730,7 +731,7 @@ export function useFileContextMenu({
 			},
 			{
 				icon: LinkSimple,
-				label: 'Make link',
+				get label(){return translateMessage("Make link");},
 				// A symlink beside the file, named after it, after validation.
 				onClick: () => {
 					if (!file) return;

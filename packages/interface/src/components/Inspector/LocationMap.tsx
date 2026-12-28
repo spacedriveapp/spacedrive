@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useEffect, useRef, useState } from 'react';
 import { MapPin, X } from '@phosphor-icons/react';
 import type maplibregl from 'maplibre-gl';
@@ -371,8 +372,7 @@ export function LocationMap({ latitude, longitude, className }: LocationMapProps
 				<div ref={mapContainerRef} className="h-full w-full" />
 				<div className="absolute inset-0 flex items-center justify-center bg-app/20 opacity-0 transition-opacity group-hover:opacity-100">
 					<div className="rounded-md bg-app-box/90 px-3 py-2 text-xs font-medium text-ink backdrop-blur-sm">
-						Click to expand
-					</div>
+						{translateMessage("Click to expand")}</div>
 				</div>
 			</div>
 			<div className="flex items-center justify-between border-t border-app-line/30 px-3 py-2">
@@ -396,8 +396,7 @@ export function LocationMap({ latitude, longitude, className }: LocationMapProps
 					}}
 					className="text-xs font-medium text-accent opacity-60 transition-opacity hover:opacity-100"
 				>
-					Open in Maps
-				</button>
+					{translateMessage("Open in Maps")}</button>
 			</div>
 		</div>
 	);

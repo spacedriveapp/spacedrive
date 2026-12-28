@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useMemo } from "react";
 import type { File } from "@sd/ts-client";
 import { File as FileComponent } from "../../routes/explorer/File";
@@ -45,8 +46,7 @@ export function DirectoryPreview({ file }: DirectoryPreviewProps) {
 						{file.name}
 					</div>
 					<div className="text-sm text-ink-dull mt-2">
-						Loading directories...
-					</div>
+						{translateMessage("Loading directories...")}</div>
 				</div>
 			</div>
 		);
@@ -65,8 +65,7 @@ export function DirectoryPreview({ file }: DirectoryPreviewProps) {
 						{file.name}
 					</div>
 					<div className="text-sm text-ink-dull mt-2">
-						No subdirectories
-					</div>
+						{translateMessage("No subdirectories")}</div>
 				</div>
 			</div>
 		);

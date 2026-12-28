@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../i18n";
 import { ShinyButton } from "@spacedrive/primitives";
 import { SpacedriveProvider } from "../contexts/SpacedriveContext";
 import { useLibraries } from "../hooks/useLibraries";
@@ -133,7 +134,7 @@ function LibrariesView() {
 													</span>
 												</div>
 												<div className="flex justify-between text-gray-400">
-													<span>Size</span>
+													<span>{translateMessage("Size")}</span>
 													<span className="text-white">
 														{formatBytes(
 															lib.stats
@@ -200,8 +201,7 @@ function LibrariesView() {
 									openWindow("Settings", "general")
 								}
 							>
-								Settings
-							</ShinyButton>
+								{translateMessage("Settings")}</ShinyButton>
 							<ShinyButton
 								onClick={() =>
 									openWindow("Inspector", {
@@ -209,8 +209,7 @@ function LibrariesView() {
 									})
 								}
 							>
-								Inspector
-							</ShinyButton>
+								{translateMessage("Inspector")}</ShinyButton>
 							<ShinyButton
 								onClick={() => openWindow("FloatingControls")}
 							>
@@ -232,8 +231,7 @@ function LibrariesView() {
 				<div className="absolute inset-0 bg-black/50 backdrop-blur flex items-center justify-center">
 					<div className="bg-gray-900 rounded-lg p-6 border border-red-500 max-w-md">
 						<h2 className="text-xl font-bold mb-2 text-red-400">
-							Error
-						</h2>
+							{translateMessage("Error")}</h2>
 						<p className="text-sm text-gray-300">{error.message}</p>
 					</div>
 				</div>

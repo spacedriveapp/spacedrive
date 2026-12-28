@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { CheckCircle, CircleNotch } from "@phosphor-icons/react";
 import {
 	useJobs,
@@ -37,24 +38,24 @@ import {
 
 const CATEGORIES: Record<Category, { label: string; description: string }> = {
 	face_detection: {
-		label: "Face detection",
-		description: "Finds faces in photos and video frames.",
+		get label(){return translateMessage("Face detection");},
+		get description(){return translateMessage("Finds faces in photos and video frames.");},
 	},
 	face_embedding: {
-		label: "Face recognition",
-		description: "Groups faces of the same person.",
+		get label(){return translateMessage("Face recognition");},
+		get description(){return translateMessage("Groups faces of the same person.");},
 	},
 	scene_classification: {
-		label: "Scene labels",
-		description: "Tags photos with places and settings like beach or kitchen.",
+		get label(){return translateMessage("Scene labels");},
+		get description(){return translateMessage("Tags photos with places and settings like beach or kitchen.");},
 	},
 	image_caption: {
-		label: "Image captions",
-		description: "Writes a short description of a photo or shot.",
+		get label(){return translateMessage("Image captions");},
+		get description(){return translateMessage("Writes a short description of a photo or shot.");},
 	},
 	text_embedding: {
-		label: "Text search",
-		description: "Matches searches to transcripts and captions by meaning.",
+		get label(){return translateMessage("Text search");},
+		get description(){return translateMessage("Matches searches to transcripts and captions by meaning.");},
 	},
 };
 
@@ -161,8 +162,7 @@ function ModelRow({
 						<p className="text-ink text-sm font-medium">{model.name}</p>
 						{model.active && (
 							<span className="bg-accent/15 text-tiny text-accent rounded-full px-2 py-0.5">
-								Active
-							</span>
+								{translateMessage("Active")}</span>
 						)}
 					</div>
 					{model.description && (
@@ -196,8 +196,7 @@ function ModelRow({
 							size="sm"
 							onClick={() => onCancel(download.jobIds)}
 						>
-							Cancel
-						</Button>
+							{translateMessage("Cancel")}</Button>
 					) : model.installed ? (
 						<Button
 							variant="gray"
@@ -205,8 +204,7 @@ function ModelRow({
 							disabled={busy}
 							onClick={model.remove}
 						>
-							Delete
-						</Button>
+							{translateMessage("Delete")}</Button>
 					) : (
 						<Button
 							variant="accent"
@@ -257,7 +255,7 @@ function ActiveProviders({
 
 	return (
 		<SectionRows>
-			<SettingItem label="Speech to text">
+			<SettingItem label={translateMessage("Speech to text")}>
 				<span className="text-ink-dull text-xs">{whisperActive ?? "None"}</span>
 			</SettingItem>
 			{CATEGORY_ORDER.map((category) => (
@@ -302,7 +300,7 @@ function CloudCaptionForm({
 	return (
 		<SectionCard className="divide-app-line divide-y">
 			<SettingItem
-				label="Use the cloud for captions"
+				label={translateMessage("Use the cloud for captions")}
 				description={
 					configured
 						? "Used only when no local caption model is installed, and only for extensions that allow it."
@@ -320,7 +318,7 @@ function CloudCaptionForm({
 			</SettingItem>
 			<div className="space-y-3 px-4 py-4">
 				<label className="block">
-					<span className="text-ink-dull mb-1.5 block text-xs">Endpoint</span>
+					<span className="text-ink-dull mb-1.5 block text-xs">{translateMessage("Endpoint")}</span>
 					<Input
 						className="w-full"
 						inputElementClassName="font-mono"
@@ -330,17 +328,17 @@ function CloudCaptionForm({
 					/>
 				</label>
 				<label className="block">
-					<span className="text-ink-dull mb-1.5 block text-xs">Model</span>
+					<span className="text-ink-dull mb-1.5 block text-xs">{translateMessage("Model")}</span>
 					<Input
 						className="w-full"
 						inputElementClassName="font-mono"
-						placeholder="Model name"
+						placeholder={translateMessage("Model name")}
 						value={model}
 						onChange={(e) => setModel(e.target.value)}
 					/>
 				</label>
 				<label className="block">
-					<span className="text-ink-dull mb-1.5 block text-xs">API key</span>
+					<span className="text-ink-dull mb-1.5 block text-xs">{translateMessage("API key")}</span>
 					<PasswordInput
 						className="w-full"
 						inputElementClassName="font-mono"
@@ -370,8 +368,7 @@ function CloudCaptionForm({
 								})
 							}
 						>
-							Remove key
-						</Button>
+							{translateMessage("Remove key")}</Button>
 					)}
 					<Button
 						variant="accent"
@@ -386,8 +383,7 @@ function CloudCaptionForm({
 							})
 						}
 					>
-						Save
-					</Button>
+						{translateMessage("Save")}</Button>
 				</div>
 			</div>
 		</SectionCard>
@@ -534,8 +530,8 @@ export function ModelsSettings() {
 	return (
 		<SettingsPageContent>
 			<Section
-				title="Active Providers"
-				description="What answers each kind of analysis. Analysis runs only when you start it."
+				title={translateMessage("Active Providers")}
+				description={translateMessage("What answers each kind of analysis. Analysis runs only when you start it.")}
 			>
 				<ActiveProviders
 					providers={providers}
@@ -549,20 +545,19 @@ export function ModelsSettings() {
 			{actionError && <SettingsNote>{actionError.message}</SettingsNote>}
 
 			<Section
-				title="Speech to Text"
-				description="Transcribes the speech in videos and audio on this device."
+				title={translateMessage("Speech to Text")}
+				description={translateMessage("Transcribes the speech in videos and audio on this device.")}
 			>
 				{renderRows(whisperModels)}
 			</Section>
 
 			{!providers.inference_available ? (
 				<SettingsNote>
-					This build of Spacedrive cannot run on-device analysis models.
-				</SettingsNote>
+					{translateMessage("This build of Spacedrive cannot run on-device analysis models.")}</SettingsNote>
 			) : categories.length === 0 ? (
 				<SettingsEmptyState
-					title="No analysis models available"
-					description="This build has no models for faces, scenes, captions or text search yet."
+					title={translateMessage("No analysis models available")}
+					description={translateMessage("This build has no models for faces, scenes, captions or text search yet.")}
 				/>
 			) : (
 				categories.map((category) => (
@@ -577,8 +572,8 @@ export function ModelsSettings() {
 			)}
 
 			<Section
-				title="Cloud Captions"
-				description="Caption images through any service that speaks the OpenAI chat completions format, with your own key. Images leave this device only while this is on. The key is stored encrypted in the library and is never shown again."
+				title={translateMessage("Cloud Captions")}
+				description={translateMessage("Caption images through any service that speaks the OpenAI chat completions format, with your own key. Images leave this device only while this is on. The key is stored encrypted in the library and is never shown again.")}
 			>
 				<CloudCaptionForm
 					key={`${client.getCurrentLibraryId()}|${providers.cloud_caption.base_url}|${providers.cloud_caption.model}`}

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
 import { FileArchive, FileZip } from "@phosphor-icons/react";
@@ -121,7 +122,7 @@ function ArchiveDialog(props: ArchiveDialogProps) {
 						className="flex-1"
 						value={stem}
 						onChange={(event) => setStem(event.target.value)}
-						placeholder="Archive name"
+						placeholder={translateMessage("Archive name")}
 					/>
 					<Select<ArchiveFormat> value={format} size="sm" onChange={setFormat}>
 						<SelectOption value="zip">.zip</SelectOption>
@@ -134,7 +135,7 @@ function ArchiveDialog(props: ArchiveDialogProps) {
 
 				<label className="flex cursor-pointer items-center justify-between gap-3 rounded-md bg-app-box px-3 py-2">
 					<div>
-						<div className="text-sm text-ink">Move the originals to the trash</div>
+						<div className="text-sm text-ink">{translateMessage("Move the originals to the trash")}</div>
 						<div className="text-[11px] text-ink-dull">
 							Once the archive is complete. Validation says which are the last copy of
 							their content.
@@ -166,10 +167,10 @@ interface ExtractDialogProps {
 }
 
 const POLICIES: { value: MergeConflictPolicy; label: string; hint: string }[] = [
-	{ value: "skip", label: "Keep existing", hint: "an entry whose file is there is left" },
-	{ value: "overwrite", label: "Overwrite", hint: "the previous file goes to the trash" },
-	{ value: "keep_both", label: "Keep both", hint: "the entry is written beside it, numbered" },
-	{ value: "keep_newer", label: "Keep newer", hint: "the later modification time wins" },
+	{ value: "skip", get label(){return translateMessage("Keep existing");}, hint: "an entry whose file is there is left" },
+	{ value: "overwrite", get label(){return translateMessage("Overwrite");}, hint: "the previous file goes to the trash" },
+	{ value: "keep_both", get label(){return translateMessage("Keep both");}, hint: "the entry is written beside it, numbered" },
+	{ value: "keep_newer", get label(){return translateMessage("Keep newer");}, hint: "the later modification time wins" },
 ];
 
 /**
@@ -252,11 +253,11 @@ function ExtractDialog(props: ExtractDialogProps) {
 		>
 			<div className="space-y-4 py-1">
 				<div className="text-sm text-ink-dull">
-					Into {pathName(props.directory)}, entry by entry, from the archive's own
+					{translateMessage("Into")}{pathName(props.directory)}, entry by entry, from the archive's own
 					directory.
 				</div>
 				<div className="space-y-1">
-					<div className="text-xs font-medium text-ink-dull">When a file is already there</div>
+					<div className="text-xs font-medium text-ink-dull">{translateMessage("When a file is already there")}</div>
 					<div className="grid grid-cols-2 gap-1">
 						{POLICIES.map((option) => (
 							<button
@@ -277,10 +278,9 @@ function ExtractDialog(props: ExtractDialogProps) {
 				</div>
 				<label className="flex items-center justify-between gap-3 rounded-md bg-app-box px-3 py-2 text-sm text-ink">
 					<div>
-						<div>Drop leading folders</div>
+						<div>{translateMessage("Drop leading folders")}</div>
 						<div className="text-[11px] text-ink-dull">
-							How many path components to strip from every entry.
-						</div>
+							{translateMessage("How many path components to strip from every entry.")}</div>
 					</div>
 					<Input
 						size="xs"

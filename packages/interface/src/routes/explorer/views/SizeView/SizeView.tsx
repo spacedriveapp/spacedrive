@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../../i18n";
 import {
 	ArrowCounterClockwise,
 	ArrowsOut,
@@ -1109,8 +1110,7 @@ export function SizeView() {
 					dataSource && (
 						<div className="pointer-events-none absolute inset-0 flex items-center justify-center">
 							<p className="text-ink-dull">
-								No files with size data to display
-							</p>
+								{translateMessage("No files with size data to display")}</p>
 						</div>
 					)}
 
@@ -1123,25 +1123,25 @@ export function SizeView() {
 						<CircleButton
 							icon={Minus}
 							onClick={handleZoomOut}
-							title="Zoom Out"
+							title={translateMessage("Zoom Out")}
 							disabled={sizeViewTransform.k <= 0.1}
 						/>
 						<CircleButton
 							icon={Plus}
 							onClick={handleZoomIn}
-							title="Zoom In"
+							title={translateMessage("Zoom In")}
 							disabled={sizeViewTransform.k >= 100}
 						/>
 					</CircleButtonGroup>
 					<CircleButton
 						icon={ArrowsOut}
 						onClick={handleFitToView}
-						title="Fit to View"
+						title={translateMessage("Fit to View")}
 					/>
 					<CircleButton
 						icon={ArrowCounterClockwise}
 						onClick={handleResetZoom}
-						title="Reset Zoom"
+						title={translateMessage("Reset Zoom")}
 					/>
 					<div className="text-ink-dull px-2 text-xs font-medium">
 						{sizeViewTransform.k.toFixed(1)}x

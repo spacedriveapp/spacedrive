@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import { useState } from "react";
 import { FolderOpen } from "@phosphor-icons/react";
 import { Button, Input, Label } from "@spacedrive/primitives";
@@ -28,26 +29,26 @@ const categories: {
 }[] = [
 	{
 		id: "local",
-		label: "Local Folder",
-		description: "Add a folder on this computer",
+		get label(){return translateMessage("Local Folder");},
+		get description(){return translateMessage("Add a folder on this computer");},
 		icon: FolderIcon,
 	},
 	{
 		id: "cloud",
-		label: "Cloud Storage",
-		description: "Connect S3, Google Drive, Dropbox, etc.",
+		get label(){return translateMessage("Cloud Storage");},
+		get description(){return translateMessage("Connect S3, Google Drive, Dropbox, etc.");},
 		icon: DriveIcon,
 	},
 	{
 		id: "network",
-		label: "Network Protocol",
+		get label(){return translateMessage("Network Protocol");},
 		description: "SMB, NFS, SFTP, WebDAV",
 		icon: ServerIcon,
 	},
 	{
 		id: "external",
-		label: "External Drive",
-		description: "Add a connected drive",
+		get label(){return translateMessage("External Drive");},
+		get description(){return translateMessage("Add a connected drive");},
 		icon: HDDIcon,
 	},
 ];
@@ -104,7 +105,7 @@ export function FolderPicker({ onPick }: { onPick: (path: string) => void }) {
 	const browse = async () => {
 		if (!platform.openDirectoryPickerDialog) return;
 		const selected = await platform.openDirectoryPickerDialog({
-			title: "Choose a folder to add",
+			get title(){return translateMessage("Choose a folder to add");},
 			multiple: false,
 		});
 		if (selected && typeof selected === "string") onPick(selected);
@@ -128,14 +129,14 @@ export function FolderPicker({ onPick }: { onPick: (path: string) => void }) {
 				>
 					<FolderOpen size={24} className="text-accent" weight="fill" />
 					<div className="text-left">
-						<div className="text-sm font-medium text-ink">Browse for a folder</div>
-						<div className="text-xs text-ink-faint">Choose any folder on this computer</div>
+						<div className="text-sm font-medium text-ink">{translateMessage("Browse for a folder")}</div>
+						<div className="text-xs text-ink-faint">{translateMessage("Choose any folder on this computer")}</div>
 					</div>
 				</button>
 			)}
 
 			<div className="space-y-2">
-				<Label>Folder path</Label>
+				<Label>{translateMessage("Folder path")}</Label>
 				<div className="flex gap-2">
 					<Input
 						size="md"
@@ -157,14 +158,13 @@ export function FolderPicker({ onPick }: { onPick: (path: string) => void }) {
 						disabled={!typed.trim()}
 						onClick={submitTyped}
 					>
-						Continue
-					</Button>
+						{translateMessage("Continue")}</Button>
 				</div>
 			</div>
 
 			{suggested.length > 0 && (
 				<div className="space-y-2">
-					<Label>Suggested</Label>
+					<Label>{translateMessage("Suggested")}</Label>
 					<div className="max-h-[260px] space-y-1 overflow-y-auto pr-1">
 						{suggested.map((folder) => (
 							<button
@@ -208,8 +208,7 @@ export function DrivePicker({ onPick }: { onPick: (volume: Volume) => void }) {
 		return (
 			<div className="rounded-lg border border-app-line bg-app-box p-6 text-center">
 				<p className="text-sm text-ink-dull">
-					No untracked drives are connected. Plug one in and it appears here.
-				</p>
+					{translateMessage("No untracked drives are connected. Plug one in and it appears here.")}</p>
 			</div>
 		);
 	}
@@ -254,7 +253,7 @@ export function NetworkComingSoon() {
 	return (
 		<div className="space-y-3">
 			<div className="rounded-lg border border-accent/20 bg-accent/10 p-4 text-sm text-ink">
-				<strong>Coming soon</strong>
+				<strong>{translateMessage("Coming soon")}</strong>
 				<p className="mt-1 text-ink-dull">
 					Network protocols (SMB, NFS, SFTP, WebDAV) are in development. A share
 					mounted by the operating system can be added as a local folder today.

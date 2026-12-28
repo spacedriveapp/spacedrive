@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {Check, Copy, Robot, Warning} from '@phosphor-icons/react';
 import type {
 	CreateGrantOutput,
@@ -48,10 +49,10 @@ const LIFETIMES: {seconds: number; label: string}[] = [
 const DEFAULT_LIFETIME = 2 * HOUR;
 
 const ACCESS: {cap: GrantCap; label: string; hint: string}[] = [
-	{cap: 'read', label: 'Read only', hint: 'List, read, grep and search.'},
+	{cap: 'read', get label(){return translateMessage("Read only");}, hint: 'List, read, grep and search.'},
 	{
 		cap: 'read_write',
-		label: 'Read and write',
+		get label(){return translateMessage("Read and write");},
 		hint: 'Also write, move and delete. Every change can be undone.'
 	}
 ];
@@ -177,7 +178,7 @@ function GiveToAgentDialog(props: GiveToAgentDialogProps) {
 								onChange={(event) =>
 									setLabel(event.target.value)
 								}
-								placeholder="Agent name (optional)"
+								placeholder={translateMessage("Agent name (optional)")}
 							/>
 							<Select<string>
 								value={String(lifetime)}
@@ -248,7 +249,7 @@ function SetupPanel(props: {
 			? [
 					{
 						id: 'skill',
-						label: 'Skill',
+						get label(){return translateMessage("Skill");},
 						hint: "What the agent's get_skill tool returns. Paste it into a skill file or a prompt.",
 						text: setup.skill
 					}
@@ -349,7 +350,7 @@ function CodeBlock({text}: {text: string}) {
 			<button
 				type="button"
 				onClick={copy}
-				title="Copy"
+				title={translateMessage("Copy")}
 				className="text-ink-dull hover:bg-app-hover hover:text-ink absolute right-2 top-2 rounded p-1"
 			>
 				{copied ? <Check size={14} /> : <Copy size={14} />}
@@ -385,8 +386,7 @@ function EndpointOff() {
 					onClick={turnOn}
 					disabled={update.isPending}
 				>
-					Turn on
-				</Button>
+					{translateMessage("Turn on")}</Button>
 			)}
 		</div>
 	);
@@ -436,8 +436,7 @@ function ActiveGrants(props: {
 	return (
 		<div className="space-y-1.5">
 			<div className="text-ink-faint text-[11px] font-medium uppercase tracking-wide">
-				Active access
-			</div>
+				{translateMessage("Active access")}</div>
 			<div className="divide-app-line border-app-line divide-y overflow-hidden rounded-md border">
 				{ordered.map((grant) => (
 					<div
@@ -504,8 +503,7 @@ function ActiveGrants(props: {
 								)
 							}
 						>
-							Revoke
-						</Button>
+							{translateMessage("Revoke")}</Button>
 					</div>
 				))}
 			</div>
