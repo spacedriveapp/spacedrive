@@ -127,6 +127,13 @@ impl Files {
 		self.data.join("mounts-remote").join("peer").join("r.db")
 	}
 
+	fn staged_store(&self) -> PathBuf {
+		self.stage
+			.join("sources")
+			.join(self.source.simple().to_string())
+			.join("data.db")
+	}
+
 	/// Where the swap parks the original at `path`.
 	fn parked(&self, path: &Path) -> PathBuf {
 		if path == self.library() {
@@ -514,7 +521,8 @@ async fn a_journal_that_cannot_be_located_is_named_at_both_paths() {
 	files.write_original(&db);
 	let mut ledger = SwapLedger::default();
 	ledger.displace(&db, &parked).await.expect("displaced");
-	// The move of the `-wal` failed, and it is not where it was.
+	// The move of the `-wal` was tried and failed, and it is not where it was.
+	ledger.unconfirmed = Some((sidecar_of(&db, "-wal"), sidecar_of(&parked, "-wal")));
 	ledger.note_stranded(&db, &parked, &JOURNALS).await;
 
 	let report = ledger.describe().await;
@@ -529,6 +537,93 @@ async fn a_journal_that_cannot_be_located_is_named_at_both_paths() {
 	);
 	assert_eq!(ledger.stranded.len(), 1, "there never was a `-shm`");
 	assert_warns(&report);
+}
+
+#[tokio::test]
+async fn a_journal_after_the_failed_one_is_not_said_to_be_in_the_trash() {
+	let files = Files::new();
+	let db = files.source_file("data.db");
+	let parked = files.parked(&db);
+	let (wal, shm) = (sidecar_of(&db, "-wal"), sidecar_of(&db, "-shm"));
+	for path in [&db, &wal, &shm] {
+		files.write_original(path);
+	}
+	inject(Step::Displace, &wal, ErrorKind::PermissionDenied);
+	let mut ledger = SwapLedger {
+		fail_check: Some(shm.clone()),
+		..Default::default()
+	};
+	let error = ledger
+		.swap_file(&files.staged_store(), &db, &parked)
+		.await
+		.expect_err("refused");
+	assert!(ledger.fail_check.is_none(), "the check never failed");
+
+	let report = format!("{error}; {}", ledger.describe().await);
+	assert_warns(&report);
+	assert!(
+		report.contains(&format!("the journal {} was left behind", wal.display())),
+		"{report}"
+	);
+	assert!(
+		report.contains(&format!("{} could not be checked", shm.display())),
+		"{report}"
+	);
+	assert_eq!(report.matches(&shm.display().to_string()).count(), 1);
+	let shm_parked = sidecar_of(&parked, "-shm").display().to_string();
+	assert!(!report.contains(&shm_parked), "{report}");
+	assert!(
+		report.contains("may delete the journal left there"),
+		"{report}"
+	);
+	assert!(!db.exists(), "the restored database was placed");
+	files.assert_original(&wal, &wal);
+	files.assert_original(&shm, &shm);
+	files.assert_original(&db, &parked);
+}
+
+#[tokio::test]
+async fn a_journal_whose_move_was_never_tried_is_not_said_to_be_in_the_trash() {
+	let files = Files::new();
+	let db = files.source_file("data.db");
+	let parked = files.parked(&db);
+	let (wal, wal_parked) = (sidecar_of(&db, "-wal"), sidecar_of(&parked, "-wal"));
+	files.write_original(&db);
+	files.write_original(&wal);
+	// Stops the step before its rename.
+	write(&wal_parked, "an earlier recovery copy");
+	let mut ledger = SwapLedger {
+		fail_check: Some(wal.clone()),
+		..Default::default()
+	};
+	let error = ledger
+		.swap_file(&files.staged_store(), &db, &parked)
+		.await
+		.expect_err("refused");
+	assert!(error.contains("already exists"), "{error}");
+	assert!(ledger.fail_check.is_none(), "the check never failed");
+
+	// The error names the occupied trash path, so only the report is checked.
+	let report = ledger.describe().await;
+	assert_warns(&report);
+	assert!(
+		report.contains(&format!("{} could not be checked", wal.display())),
+		"{report}"
+	);
+	assert_eq!(report.matches(&wal.display().to_string()).count(), 1);
+	assert!(
+		!report.contains(&wal_parked.display().to_string()),
+		"{report}"
+	);
+	assert!(!report.contains("left behind"), "{report}");
+	assert!(report.contains("may delete any journal there"), "{report}");
+	assert!(!db.exists(), "the restored database was placed");
+	files.assert_original(&wal, &wal);
+	files.assert_original(&db, &parked);
+	assert_eq!(
+		std::fs::read(&wal_parked).expect("kept"),
+		b"an earlier recovery copy"
+	);
 }
 
 #[tokio::test]
@@ -977,26 +1072,37 @@ async fn a_replace_that_stops_partway_lists_what_moved_and_stays_closed() {
 	restorable.shutdown().await;
 }
 
-/// Unix only, because Windows does not let the folder of an open library be
-/// moved.
+/// Unix only, because on Windows `sync.db` may still be held after the close
+/// (SD-200), and a folder with an open file in it cannot be moved.
 #[cfg(unix)]
 #[tokio::test]
-async fn a_library_that_vanished_while_open_stays_closed() {
+async fn a_library_that_vanished_during_the_restore_stays_closed() {
+	use crate::infra::event::Event;
+
+	// Start no thumbnail job here: closing the library can wait 30 seconds for one.
 	let restorable = Restorable::new().await;
-	// Its database pool replaces old connections by path, which fails once the
-	// folder has moved, so the library starts this with new ones.
-	restorable.close().await;
-	restorable
-		.core
-		.libraries
-		.open_library(&restorable.library, restorable.core.context.clone())
-		.await
-		.expect("reopened")
-		.sidecars_settled()
-		.await;
+	let context = &restorable.core.context;
+	let mut events = context.events.subscribe();
+	// The restore waits for this between closing the library and moving it.
+	let hold = context.thumbs.hold_sidecars(&[]).await;
+	let mut restore = Box::pin(restorable.restore());
+	loop {
+		tokio::select! {
+			result = &mut restore => {
+				panic!("the restore ended before the folder could be moved: {result:?}")
+			}
+			event = events.recv() => {
+				match event.expect("the subscriber missed events") {
+					Event::LibraryClosed { id, .. } if id == restorable.id => break,
+					_ => {}
+				}
+			}
+		}
+	}
 	let elsewhere = restorable.data_dir().join("moved-by-someone-else");
 	std::fs::rename(&restorable.library, &elsewhere).expect("moved");
-	let error = restorable.restore().await.expect_err("refused").to_string();
+	drop(hold);
+	let error = restore.await.expect_err("refused").to_string();
 
 	assert!(error.contains("no longer there"), "{error}");
 	assert!(error.contains("original uncertain"), "{error}");

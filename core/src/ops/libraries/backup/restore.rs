@@ -427,6 +427,9 @@ struct SwapLedger {
 	stranded: Vec<StrandedJournal>,
 	/// The library folder, when it was gone before anything could move it.
 	vanished: Option<PathBuf>,
+	/// A journal whose next check in [`Self::note_stranded`] fails, once.
+	#[cfg(test)]
+	fail_check: Option<PathBuf>,
 }
 
 /// A journal whose database is in the trash without it.
@@ -434,13 +437,22 @@ struct SwapLedger {
 struct StrandedJournal {
 	/// Beside where the database was.
 	journal: PathBuf,
-	/// Where the journal would have been parked, when it could not be
-	/// confirmed to be at `journal`.
-	or_parked: Option<PathBuf>,
+	found: JournalFound,
 	/// Where the database was.
 	original: PathBuf,
 	/// Where the database is.
 	parked: PathBuf,
+}
+
+/// What is known of a journal that did not follow its database.
+#[derive(Debug)]
+enum JournalFound {
+	/// It is still beside where the database was.
+	Left,
+	/// It was not moved, and whether there is one could not be checked.
+	Unchecked,
+	/// Its move may have taken effect: it is where it was, or here.
+	Either(PathBuf),
 }
 
 /// What SQLite keeps beside a database, in the order a swap moves them.
@@ -544,27 +556,46 @@ impl SwapLedger {
 	}
 
 	/// Record the journals left behind when moving the first of `suffixes`
-	/// failed; the rest were not attempted. Looked up now, while the stores
-	/// are still held closed, because a later open can delete a journal.
+	/// failed; the rest were not attempted. The first may not have been either,
+	/// so the trash is offered only for a journal whose rename was tried and
+	/// has an unconfirmed outcome. Looked up now, while the stores are still
+	/// held closed, because a later open can delete a journal.
 	async fn note_stranded(&mut self, dest: &Path, parked: &Path, suffixes: &[&str]) {
 		if !self.displaced.iter().any(|(from, _)| from == dest) {
 			return;
 		}
-		for (at, suffix) in suffixes.iter().enumerate() {
+		for suffix in suffixes {
 			let journal = sidecar_of(dest, suffix);
-			let or_parked = match present(&journal).await {
-				Ok(true) => None,
-				// Never attempted and not there: it has no such journal.
-				Ok(false) if at > 0 => continue,
-				_ => Some(sidecar_of(parked, suffix)),
+			let maybe_moved = self
+				.unconfirmed
+				.as_ref()
+				.filter(|(from, _)| *from == journal)
+				.map(|(_, to)| to.clone());
+			let found = match (self.check_journal(&journal).await, maybe_moved) {
+				(Ok(true), _) => JournalFound::Left,
+				(_, Some(to)) => JournalFound::Either(to),
+				// Not moved and not there: it has no such journal.
+				(Ok(false), None) => continue,
+				(Err(_), None) => JournalFound::Unchecked,
 			};
 			self.stranded.push(StrandedJournal {
 				journal,
-				or_parked,
+				found,
 				original: dest.to_path_buf(),
 				parked: parked.to_path_buf(),
 			});
 		}
+	}
+
+	async fn check_journal(&mut self, journal: &Path) -> std::io::Result<bool> {
+		#[cfg(test)]
+		{
+			if self.fail_check.as_deref() == Some(journal) {
+				self.fail_check = None;
+				return Err(std::io::ErrorKind::PermissionDenied.into());
+			}
+		}
+		present(journal).await
 	}
 
 	/// The state of the originals and where everything is, for an error.
@@ -618,11 +649,14 @@ impl SwapLedger {
 		for stranded in &self.stranded {
 			let journal = stranded.journal.display();
 			let parked = stranded.parked.display();
-			parts.push(match &stranded.or_parked {
-				None => format!(
+			parts.push(match &stranded.found {
+				JournalFound::Left => format!(
 					"the journal {journal} was left behind; it belongs to the database now at {parked}"
 				),
-				Some(other) => format!(
+				JournalFound::Unchecked => format!(
+					"{journal} could not be checked; any journal there belongs to the database now at {parked}"
+				),
+				JournalFound::Either(other) => format!(
 					"a journal of the database now at {parked} could not be located: check both {journal} and {}",
 					other.display()
 				),
@@ -635,8 +669,17 @@ impl SwapLedger {
 			);
 		}
 		if let Some(stranded) = self.stranded.first() {
+			let journal = if self
+				.stranded
+				.iter()
+				.any(|stranded| matches!(stranded.found, JournalFound::Left))
+			{
+				"the journal left there"
+			} else {
+				"any journal there"
+			};
 			parts.push(format!(
-				"opening a database at the original path {} may delete the journal left there and the changes in it",
+				"opening a database at the original path {} may delete {journal} and the changes in it",
 				stranded.original.display()
 			));
 		}
