@@ -423,11 +423,32 @@ struct SwapLedger {
 	unconfirmed: Option<(PathBuf, PathBuf)>,
 	/// The destination of a placement that failed.
 	unplaced: Option<PathBuf>,
+	/// Journals that did not follow their database to the trash.
+	stranded: Vec<StrandedJournal>,
+	/// The library folder, when it was gone before anything could move it.
+	vanished: Option<PathBuf>,
 }
+
+/// A journal whose database is in the trash without it.
+#[derive(Debug)]
+struct StrandedJournal {
+	/// Beside where the database was.
+	journal: PathBuf,
+	/// Where the journal would have been parked, when it could not be
+	/// confirmed to be at `journal`.
+	or_parked: Option<PathBuf>,
+	/// Where the database was.
+	original: PathBuf,
+	/// Where the database is.
+	parked: PathBuf,
+}
+
+/// What SQLite keeps beside a database, in the order a swap moves them.
+const JOURNALS: [&str; 2] = ["-wal", "-shm"];
 
 impl SwapLedger {
 	fn state(&self) -> OriginalState {
-		if self.unconfirmed.is_some() {
+		if self.unconfirmed.is_some() || self.vanished.is_some() {
 			OriginalState::Uncertain
 		} else if self.displaced.is_empty() {
 			OriginalState::Unchanged
@@ -510,11 +531,40 @@ impl SwapLedger {
 	/// hold writes the displaced database does not.
 	async fn swap_file(&mut self, staged: &Path, dest: &Path, parked: &Path) -> Result<(), String> {
 		self.displace(dest, parked).await?;
-		for suffix in ["-wal", "-shm"] {
-			self.displace(&sidecar_of(dest, suffix), &sidecar_of(parked, suffix))
-				.await?;
+		for (at, suffix) in JOURNALS.iter().enumerate() {
+			if let Err(error) = self
+				.displace(&sidecar_of(dest, suffix), &sidecar_of(parked, suffix))
+				.await
+			{
+				self.note_stranded(dest, parked, &JOURNALS[at..]).await;
+				return Err(error);
+			}
 		}
 		self.place(staged, dest).await
+	}
+
+	/// Record the journals left behind when moving the first of `suffixes`
+	/// failed; the rest were not attempted. Looked up now, while the stores
+	/// are still held closed, because a later open can delete a journal.
+	async fn note_stranded(&mut self, dest: &Path, parked: &Path, suffixes: &[&str]) {
+		if !self.displaced.iter().any(|(from, _)| from == dest) {
+			return;
+		}
+		for (at, suffix) in suffixes.iter().enumerate() {
+			let journal = sidecar_of(dest, suffix);
+			let or_parked = match present(&journal).await {
+				Ok(true) => None,
+				// Never attempted and not there: it has no such journal.
+				Ok(false) if at > 0 => continue,
+				_ => Some(sidecar_of(parked, suffix)),
+			};
+			self.stranded.push(StrandedJournal {
+				journal,
+				or_parked,
+				original: dest.to_path_buf(),
+				parked: parked.to_path_buf(),
+			});
+		}
 	}
 
 	/// The state of the originals and where everything is, for an error.
@@ -556,8 +606,39 @@ impl SwapLedger {
 				path.display()
 			));
 		}
+		if let Some(path) = &self.vanished {
+			parts.push(format!(
+				"{} disappeared before the restore could move it, and where it is now is unknown",
+				path.display()
+			));
+		}
 		for path in &self.placed {
 			parts.push(format!("a restored copy was placed at {}", path.display()));
+		}
+		for stranded in &self.stranded {
+			let journal = stranded.journal.display();
+			let parked = stranded.parked.display();
+			parts.push(match &stranded.or_parked {
+				None => format!(
+					"the journal {journal} was left behind; it belongs to the database now at {parked}"
+				),
+				Some(other) => format!(
+					"a journal of the database now at {parked} could not be located: check both {journal} and {}",
+					other.display()
+				),
+			});
+		}
+		if !self.displaced.is_empty() || self.unconfirmed.is_some() {
+			parts.push(
+				"WARNING: stop Spacedrive now, including its background daemon, and do not reopen this library or start Spacedrive again until these files have been recovered by hand"
+					.to_string(),
+			);
+		}
+		if let Some(stranded) = self.stranded.first() {
+			parts.push(format!(
+				"opening a database at the original path {} may delete the journal left there and the changes in it",
+				stranded.original.display()
+			));
 		}
 		parts.join("; ")
 	}
@@ -612,8 +693,9 @@ async fn swap_into_place(
 	if let Some(old_path) = existing_path {
 		ledger.displace(old_path, &trash.join("library")).await?;
 		// Going on would put the restored library where the original was last
-		// seen and call the original unchanged.
+		// seen, with no idea where the original is.
 		if ledger.displaced.is_empty() {
+			ledger.vanished = Some(old_path.to_path_buf());
 			return Err(format!("{} is no longer there", old_path.display()));
 		}
 	}

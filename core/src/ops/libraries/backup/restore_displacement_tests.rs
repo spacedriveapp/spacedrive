@@ -406,6 +406,132 @@ async fn a_library_that_vanished_stops_the_swap() {
 }
 
 #[tokio::test]
+async fn a_library_that_vanished_is_uncertain_not_unchanged() {
+	let files = Files::new();
+	let (ledger, result) = files.swap(true).await;
+	result.expect_err("refused");
+
+	assert_eq!(ledger.state(), OriginalState::Uncertain);
+	let report = ledger.describe().await;
+	assert!(report.starts_with("original uncertain"), "{report}");
+	assert!(
+		report.contains(&format!(
+			"{} disappeared before the restore could move it",
+			files.library().display()
+		)),
+		"{report}"
+	);
+	assert!(!report.contains("original unchanged"), "{report}");
+}
+
+/// What every failure after a displacement tells the user to do.
+fn assert_warns(report: &str) {
+	for part in [
+		"stop Spacedrive now, including its background daemon",
+		"do not reopen this library or start Spacedrive again",
+		"recovered by hand",
+	] {
+		assert!(report.contains(part), "{part:?} is not in: {report}");
+	}
+}
+
+#[tokio::test]
+async fn a_failure_warns_only_once_something_was_displaced() {
+	let files = Files::new();
+	files.write_originals();
+	inject(
+		Step::Displace,
+		&files.library(),
+		ErrorKind::PermissionDenied,
+	);
+	let (ledger, result) = files.swap(true).await;
+	result.expect_err("refused");
+	let report = ledger.describe().await;
+	assert!(!report.contains("WARNING"), "{report}");
+
+	let files = Files::new();
+	files.write_originals();
+	inject(Step::Place, &files.library(), ErrorKind::StorageFull);
+	let (ledger, result) = files.swap(true).await;
+	result.expect_err("not placed");
+	let report = ledger.describe().await;
+	assert_warns(&report);
+	assert!(!report.contains("may delete the journal"), "{report}");
+}
+
+#[tokio::test]
+async fn a_stranded_journal_is_named_with_its_parked_database() {
+	for target in [
+		|files: &Files| files.source_file("data.db"),
+		|files: &Files| files.source_file("sidecars.db"),
+		|files: &Files| files.replica(),
+	] {
+		// A `-wal` that cannot be moved leaves the `-shm` behind it too.
+		for (refused, left) in [("-wal", &["-wal", "-shm"][..]), ("-shm", &["-shm"][..])] {
+			let files = Files::new();
+			files.write_originals();
+			let db = target(&files);
+			inject(
+				Step::Displace,
+				&sidecar_of(&db, refused),
+				ErrorKind::PermissionDenied,
+			);
+			let (ledger, result) = files.swap(true).await;
+			result.expect_err("refused");
+
+			let report = ledger.describe().await;
+			assert_warns(&report);
+			assert!(
+				report.contains(&format!(
+					"opening a database at the original path {} may delete the journal",
+					db.display()
+				)),
+				"{report}"
+			);
+			assert_eq!(ledger.stranded.len(), left.len());
+			for suffix in left {
+				let journal = sidecar_of(&db, suffix);
+				assert!(
+					report.contains(&format!(
+						"the journal {} was left behind; it belongs to the database now at {}",
+						journal.display(),
+						files.parked(&db).display()
+					)),
+					"{report}"
+				);
+				files.assert_original(&journal, &journal);
+			}
+			files.assert_original(&db, &files.parked(&db));
+		}
+	}
+}
+
+#[tokio::test]
+async fn a_journal_that_cannot_be_located_is_named_at_both_paths() {
+	let files = Files::new();
+	let db = files.source_file("data.db");
+	let parked = files.parked(&db);
+	files.write_original(&db);
+	let mut ledger = SwapLedger::default();
+	ledger.displace(&db, &parked).await.expect("displaced");
+	// The move of the `-wal` failed, and it is not where it was.
+	ledger.note_stranded(&db, &parked, &JOURNALS).await;
+
+	let report = ledger.describe().await;
+	assert!(
+		report.contains(&format!(
+			"a journal of the database now at {} could not be located: check both {} and {}",
+			parked.display(),
+			sidecar_of(&db, "-wal").display(),
+			sidecar_of(&parked, "-wal").display()
+		)),
+		"{report}"
+	);
+	assert_eq!(ledger.stranded.len(), 1, "there never was a `-shm`");
+	assert_warns(&report);
+}
+
+#[tokio::test]
 async fn replaces_within_one_second_get_their_own_trash() {
 	let temp = tempfile::tempdir().expect("tempdir");
 	let library = Uuid::now_v7();
@@ -421,7 +547,7 @@ async fn replaces_within_one_second_get_their_own_trash() {
 	let later = free_trash_entry(temp.path(), library, "20261228T165319Z")
 		.await
 		.expect("entry");
-	std::fs::create_dir(&later).expect("dir");
+	write(&later.join("library").join("library.json"), "displaced");
 	entries.push(later);
 
 	// Pruning takes name order for age and must drop the oldest first.
@@ -848,6 +974,106 @@ async fn a_replace_that_stops_partway_lists_what_moved_and_stays_closed() {
 		)),
 		"{error}"
 	);
+	restorable.shutdown().await;
+}
+
+/// Unix only, because Windows does not let the folder of an open library be
+/// moved.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_library_that_vanished_while_open_stays_closed() {
+	let restorable = Restorable::new().await;
+	// Its database pool replaces old connections by path, which fails once the
+	// folder has moved, so the library starts this with new ones.
+	restorable.close().await;
+	restorable
+		.core
+		.libraries
+		.open_library(&restorable.library, restorable.core.context.clone())
+		.await
+		.expect("reopened")
+		.sidecars_settled()
+		.await;
+	let elsewhere = restorable.data_dir().join("moved-by-someone-else");
+	std::fs::rename(&restorable.library, &elsewhere).expect("moved");
+	let error = restorable.restore().await.expect_err("refused").to_string();
+
+	assert!(error.contains("no longer there"), "{error}");
+	assert!(error.contains("original uncertain"), "{error}");
+	assert!(!error.contains("original unchanged"), "{error}");
+	assert!(error.contains("the library was left closed"), "{error}");
+	assert!(!restorable.is_open().await);
+	assert!(!restorable.library.exists(), "nothing was put in its place");
+	assert_eq!(
+		std::fs::read(elsewhere.join(MARKER)).expect("marker"),
+		b"original marker"
+	);
+	assert!(restorable.trashed().is_empty());
+	assert!(restorable.is_mapped(restorable.second).await);
+	restorable.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_refused_replace_does_not_cost_an_earlier_recovery_copy() {
+	let restorable = Restorable::new().await;
+	let keep = crate::config::AppConfig::load_from(&restorable.data_dir().to_path_buf())
+		.expect("config")
+		.backup
+		.restore_trash_keep;
+	assert_eq!(keep, 2);
+	std::fs::create_dir(restorable.library.join("empty")).expect("empty folder");
+
+	// A succeeds.
+	let a = restorable
+		.restore()
+		.await
+		.expect("restored")
+		.replaced_state
+		.expect("listed");
+	let copy = contents(&a);
+	assert_eq!(copy[&Path::new("library").join(MARKER)], b"original marker");
+	assert!(a.join("library").join("empty").is_dir());
+	restorable
+		.core
+		.libraries
+		.get_library(restorable.id)
+		.await
+		.expect("open")
+		.sidecars_settled()
+		.await;
+	restorable.close().await;
+
+	// B is refused, and the restore itself leaves its folder empty.
+	inject(
+		Step::Displace,
+		&restorable.library,
+		ErrorKind::PermissionDenied,
+	);
+	let error = restorable.restore().await.expect_err("refused").to_string();
+	assert!(error.contains("original unchanged"), "{error}");
+	let left: Vec<PathBuf> = std::fs::read_dir(restorable.data_dir().join("restore-trash"))
+		.expect("trash")
+		.map(|entry| entry.expect("entry").path())
+		.filter(|path| *path != a)
+		.collect();
+	assert_eq!(left.len(), 1, "{left:?}");
+	let b = &left[0];
+	let is_empty = |dir: &Path| std::fs::read_dir(dir).expect("dir").next().is_none();
+	assert!(is_empty(b));
+
+	// C succeeds. The injected failure is tied to the library's path, so the
+	// closed library moves to another name first.
+	let moved = restorable.library.with_file_name("Moved.sdlibrary");
+	std::fs::rename(&restorable.library, &moved).expect("renamed");
+	let output = restorable.restore().await.expect("restored");
+	assert_eq!(output.path, moved);
+	let c = output.replaced_state.expect("listed");
+
+	assert!(output.pruned_state.is_empty(), "{:?}", output.pruned_state);
+	assert!(contents(&a) == copy, "the first recovery copy changed");
+	assert!(a.join("library").join("empty").is_dir());
+	assert!(is_empty(b));
+	assert!(c.join("library").join(LIBRARY_DB_FILENAME).is_file());
 	restorable.shutdown().await;
 }
 
