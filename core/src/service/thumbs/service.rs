@@ -7,7 +7,7 @@ use sd_bake::{BakePool, BakeRequest, ImageProducer, Producer, ScaleMode, Tile, W
 use sd_pvcache::{Frame, Pvcache, TileState, DEFAULT_INITIAL_CAPACITY};
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use tokio::sync::{mpsc, watch};
+use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
@@ -97,6 +97,11 @@ pub enum GenerationOutcome {
 struct PendingBake {
 	key: TileKey,
 	completion: watch::Sender<Option<bool>>,
+}
+
+enum DirectSubmission {
+	Skipped,
+	Pending(oneshot::Receiver<DirectResult>),
 }
 
 enum BakeSubmission {
@@ -232,7 +237,14 @@ struct TileKey {
 	/// The registered source whose sidecars keep the tile, when one owns the
 	/// file.
 	sidecar: Option<Uuid>,
+	/// A bulk bake: the finished tile goes to whoever waits on `attempt` in
+	/// [`ThumbService::direct`], never to the hot cache.
+	direct: bool,
 }
+
+/// A bulk bake's result, handed to the task that waits to put it in the
+/// sidecars.
+type DirectResult = Result<Tile, Vec<sd_bake::Decline>>;
 
 /// A tile baked here, on its way to its source's sidecars.
 struct SidecarWrite {
@@ -285,6 +297,9 @@ pub struct ThumbService {
 	/// Tiles baked here, queued for their sources' sidecars. `None` for a
 	/// service built outside a runtime, which leaves nothing to write them on.
 	sidecar_tx: Option<mpsc::UnboundedSender<SidecarWrite>>,
+	/// Bulk bakes waiting for their tile, by attempt. See
+	/// [`ThumbService::generate_one`].
+	direct: Mutex<HashMap<Uuid, oneshot::Sender<DirectResult>>>,
 }
 
 impl ThumbService {
@@ -326,6 +341,7 @@ impl ThumbService {
 			remote_asked: Mutex::new(HashMap::new()),
 			sidecars: tokio::sync::Mutex::new(HashMap::new()),
 			sidecar_tx: runtime.is_some().then_some(sidecar_tx),
+			direct: Mutex::new(HashMap::new()),
 		});
 		if let Some(runtime) = runtime {
 			runtime.spawn(service.clone().run_sidecar_writer(sidecar_rx));
@@ -445,7 +461,19 @@ impl ThumbService {
 		}
 	}
 
-	/// Wait until pixels have reached the cache, rather than merely the queue.
+	/// Bulk generation of one file's tile, waiting until it is kept.
+	///
+	/// A file whose source has a sidecar store is encoded and recorded in
+	/// that store directly. The hot cache is a view-driven, disposable tier
+	/// (raw BGRA cells, about 300 KB each against 5 to 15 KB of WebP), and a
+	/// bulk run over a large source would fill the disk with cells nobody is
+	/// looking at. It is neither read, written nor created here, and the
+	/// skip decision follows the sidecar's version. A viewport request
+	/// refills the cache from the sidecar when the tile is drawn.
+	///
+	/// A file with no sidecar store (unindexed, or owned by no registered
+	/// source) has nowhere durable to keep its tile, so it goes through the
+	/// hot cache as before.
 	pub async fn generate_one(
 		self: &Arc<Self>,
 		path: &PathBuf,
@@ -463,11 +491,127 @@ impl ThumbService {
 		let Some(identity) = self.thumbnail_identity(path).await else {
 			return GenerationOutcome::Failed;
 		};
+		if let Some(store) = self.local_sidecar(path).await {
+			return self.generate_to_sidecar(path, identity, mode, &store).await;
+		}
 		let outcome = self.bake(path, identity, 0, mode).await;
 		if outcome == GenerationOutcome::Skipped {
 			self.keep_sidecar(path, identity).await;
 		}
 		outcome
+	}
+
+	/// The sidecar-only half of [`Self::generate_one`]. `Generated` means the
+	/// row is committed.
+	async fn generate_to_sidecar(
+		self: &Arc<Self>,
+		path: &PathBuf,
+		identity: TileIdentity,
+		mode: ThumbnailGenerationMode,
+		store: &SidecarStore,
+	) -> GenerationOutcome {
+		if mode != ThumbnailGenerationMode::Force {
+			let held = store.version_of(identity.uuid);
+			// Missing keeps a stale tile; Stale replaces it.
+			if held == Some(identity.version)
+				|| (mode == ThumbnailGenerationMode::Missing && held.is_some())
+			{
+				return GenerationOutcome::Skipped;
+			}
+			// A cache that predates sidecars may hold the tile. Encoding it is
+			// far cheaper than decoding the file. Only a cache already on disk
+			// is asked; a bulk run never creates one.
+			if self.cache_exists(identity.source_id) {
+				self.keep_sidecar(path, identity).await;
+				if store.version_of(identity.uuid) == Some(identity.version) {
+					return GenerationOutcome::Skipped;
+				}
+			}
+		}
+
+		let service = self.clone();
+		let file = path.clone();
+		let submitted =
+			tokio::task::spawn_blocking(move || service.submit_direct(file, identity)).await;
+		let receiver = match submitted {
+			Ok(Some(DirectSubmission::Skipped)) => return GenerationOutcome::Skipped,
+			Ok(Some(DirectSubmission::Pending(receiver))) => receiver,
+			_ => return GenerationOutcome::Failed,
+		};
+		let Ok(Ok(tile)) = receiver.await else {
+			return GenerationOutcome::Failed;
+		};
+		let encoded = tokio::task::spawn_blocking(move || {
+			let frame = Frame {
+				content_width: tile.width(),
+				content_height: tile.height(),
+				source_width: tile.source_width(),
+				source_height: tile.source_height(),
+			};
+			let pixels = TilePixels {
+				version: identity.version,
+				frame,
+				bgra: tile.into_bgra(),
+			};
+			Some(StoredTile {
+				version: identity.version,
+				frame,
+				webp: sidecars::encode(&pixels)?,
+			})
+		})
+		.await
+		.ok()
+		.flatten();
+		let Some(stored) = encoded else {
+			return GenerationOutcome::Failed;
+		};
+		match store.record(vec![(identity.uuid, stored)]).await {
+			Ok(()) => GenerationOutcome::Generated,
+			Err(error) => {
+				warn!("thumbnail sidecar for {}: {error:#}", identity.uuid);
+				GenerationOutcome::Failed
+			}
+		}
+	}
+
+	/// Queue a bake whose tile comes back to the caller instead of the cache.
+	fn submit_direct(&self, path: PathBuf, identity: TileIdentity) -> Option<DirectSubmission> {
+		if crate::ops::indexing::metadata::refuse_dataless_blocking(&path).is_err() {
+			return Some(DirectSubmission::Skipped);
+		}
+		let sidecar = self.volume_index.source_id_for(&path)?;
+		let attempt = Uuid::new_v4();
+		let (sender, receiver) = oneshot::channel();
+		self.direct
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.insert(attempt, sender);
+		self.pool.submit(BakeRequest {
+			key: TileKey {
+				source_id: identity.source_id,
+				uuid: identity.uuid,
+				version: identity.version,
+				attempt,
+				sidecar: Some(sidecar),
+				direct: true,
+			},
+			item: WorkItem::file(path),
+			priority: 0,
+		});
+		Some(DirectSubmission::Pending(receiver))
+	}
+
+	/// Whether a cache for `source_id` is open or on disk, without creating
+	/// one.
+	fn cache_exists(&self, source_id: Uuid) -> bool {
+		self.writers
+			.lock()
+			.unwrap_or_else(|e| e.into_inner())
+			.contains_key(&source_id)
+			|| self
+				.dirs
+				.as_ref()
+				.is_some_and(|dirs| dirs.thumbs_file(source_id).exists())
 	}
 
 	/// Give a tile the hot cache already holds a sidecar, when its source has
@@ -873,6 +1017,7 @@ impl ThumbService {
 			version: identity.version,
 			attempt: Uuid::new_v4(),
 			sidecar: self.volume_index.source_id_for(&path),
+			direct: false,
 		};
 		let (completion, receiver) = watch::channel(None);
 		if let Some(obsolete) = pending.insert(address, PendingBake { key, completion }) {
@@ -1106,6 +1251,17 @@ impl ThumbService {
 			match baked.recv_timeout(timeout) {
 				Ok(done) => {
 					let key = done.key;
+					if key.direct {
+						let waiting = self
+							.direct
+							.lock()
+							.unwrap_or_else(|e| e.into_inner())
+							.remove(&key.attempt);
+						if let Some(waiting) = waiting {
+							let _ = waiting.send(done.result);
+						}
+						continue;
+					}
 					let Some(ok) = self.finish_bake(&key, done.result) else {
 						continue;
 					};
@@ -1646,38 +1802,33 @@ pub(super) mod tests {
 	}
 
 	#[tokio::test]
-	async fn a_baked_tile_is_kept_and_refills_the_cache_without_baking_again() {
+	async fn a_bulk_tile_goes_to_the_sidecar_and_never_the_cache() {
 		let (_temp, service, path, calls, _) = source_fixture().await;
 		assert_eq!(
 			generate(&service, &path, ThumbnailGenerationMode::Missing).await,
 			GenerationOutcome::Generated
 		);
 		let identity = service.thumbnail_identity(&path).await.unwrap();
-		let store = sidecar_for(&service, &path, identity).await;
+		let store = service
+			.sidecar_holding(&path, identity)
+			.await
+			.expect("recorded before Generated");
 		assert_eq!(store.version_of(identity.uuid), Some(identity.version));
 		assert_eq!(calls.load(Ordering::SeqCst), 1);
+		assert!(!service.cache_path(identity.source_id).unwrap().exists());
 
-		stale(&service, identity);
-		assert_eq!(
-			generate(&service, &path, ThumbnailGenerationMode::Stale).await,
-			GenerationOutcome::Generated
-		);
-		assert_eq!(calls.load(Ordering::SeqCst), 1, "restored, not baked");
-		let mut pixels = vec![0; TILE as usize * TILE as usize * 4];
-		let state = service
-			.writer_for(identity.source_id, service.dirs.as_ref().unwrap())
-			.unwrap()
-			.lock()
-			.unwrap()
-			.get(identity.uuid, identity.version, &mut pixels)
-			.unwrap();
-		let TileState::Fresh { frame } = state else {
-			panic!("the cache holds the current version again, got {state:?}");
-		};
-		assert_eq!((frame.content_width, frame.content_height), (2, 2));
-		assert!(pixels[0].abs_diff(1) < 8, "the baked pixels came back");
+		for mode in [
+			ThumbnailGenerationMode::Missing,
+			ThumbnailGenerationMode::Stale,
+		] {
+			assert_eq!(
+				generate(&service, &path, mode).await,
+				GenerationOutcome::Skipped
+			);
+		}
+		assert_eq!(calls.load(Ordering::SeqCst), 1);
+		assert!(!service.cache_path(identity.source_id).unwrap().exists());
 
-		stale(&service, identity);
 		assert_eq!(
 			generate(&service, &path, ThumbnailGenerationMode::Force).await,
 			GenerationOutcome::Generated
@@ -1687,6 +1838,117 @@ pub(super) mod tests {
 			2,
 			"a forced bake reads the file"
 		);
+		assert!(!service.cache_path(identity.source_id).unwrap().exists());
+	}
+
+	/// Add `count` more indexed files beside the fixture's.
+	async fn more_files(service: &Arc<ThumbService>, dir: &Path, count: usize) -> Vec<PathBuf> {
+		let mut paths = Vec::new();
+		for n in 0..count {
+			let path = dir.join(format!("extra-{n}.png"));
+			tokio::fs::write(&path, b"test input").await.unwrap();
+			service
+				.volume_index
+				.resolve_index(&path)
+				.write()
+				.await
+				.add_entry(
+					path.clone(),
+					Uuid::new_v4(),
+					EntryMetadata {
+						path: path.clone(),
+						kind: EntryKind::File,
+						size: 10,
+						modified: None,
+						accessed: None,
+						created: None,
+						inode: None,
+						permissions: None,
+						uid: None,
+						gid: None,
+						link_target: None,
+						is_hidden: false,
+					},
+				)
+				.unwrap();
+			paths.push(path);
+		}
+		paths
+	}
+
+	#[tokio::test]
+	async fn a_bulk_run_records_every_sidecar_leaves_no_cache_and_skips_on_rerun() {
+		let (temp, service, path, calls, _) = source_fixture().await;
+		let mut paths = more_files(&service, temp.path(), 11).await;
+		paths.push(path);
+		for path in &paths {
+			assert_eq!(
+				generate(&service, path, ThumbnailGenerationMode::Missing).await,
+				GenerationOutcome::Generated
+			);
+		}
+		let identity = service.thumbnail_identity(&paths[0]).await.unwrap();
+		let store = service.local_sidecar(&paths[0]).await.unwrap();
+		assert_eq!(store.len(), paths.len());
+		assert_eq!(calls.load(Ordering::SeqCst), paths.len());
+		assert!(!service.cache_path(identity.source_id).unwrap().exists());
+		assert!(service.writers.lock().unwrap().is_empty());
+
+		for path in &paths {
+			assert_eq!(
+				generate(&service, path, ThumbnailGenerationMode::Missing).await,
+				GenerationOutcome::Skipped
+			);
+		}
+		assert_eq!(calls.load(Ordering::SeqCst), paths.len(), "no rebakes");
+		assert!(!service.cache_path(identity.source_id).unwrap().exists());
+		assert!(service.writers.lock().unwrap().is_empty());
+	}
+
+	#[tokio::test]
+	async fn a_sidecar_write_failure_is_a_failed_tile() {
+		let (_temp, service, path, _, _) = source_fixture().await;
+		service.local_sidecar(&path).await.unwrap().close().await;
+		assert_eq!(
+			generate(&service, &path, ThumbnailGenerationMode::Missing).await,
+			GenerationOutcome::Failed
+		);
+	}
+
+	#[tokio::test]
+	async fn an_unindexed_path_still_bakes_into_the_cache() {
+		let (_temp, service, path, _, _) = fixture().await;
+		assert_eq!(
+			generate(&service, &path, ThumbnailGenerationMode::Missing).await,
+			GenerationOutcome::Generated
+		);
+		let identity = service.thumbnail_identity(&path).await.unwrap();
+		assert!(service.cache_path(identity.source_id).unwrap().exists());
+	}
+
+	#[tokio::test]
+	async fn a_view_request_after_a_bulk_run_refills_the_cache_from_the_sidecar() {
+		let (_temp, service, path, calls, _) = source_fixture().await;
+		generate(&service, &path, ThumbnailGenerationMode::Missing).await;
+		let identity = service.thumbnail_identity(&path).await.unwrap();
+		assert!(!service.cache_path(identity.source_id).unwrap().exists());
+
+		let mut events = service.events.subscribe();
+		assert_eq!(service.request(&[path.clone()]).await[0], Some(identity));
+		tokio::time::timeout(Duration::from_secs(5), events.recv())
+			.await
+			.expect("the refill is announced")
+			.unwrap();
+		let mut pixels = vec![0; TILE as usize * TILE as usize * 4];
+		let state = service
+			.writer_for(identity.source_id, service.dirs.as_ref().unwrap())
+			.unwrap()
+			.lock()
+			.unwrap()
+			.get(identity.uuid, identity.version, &mut pixels)
+			.unwrap();
+		assert!(matches!(state, TileState::Fresh { .. }));
+		assert_eq!(calls.load(Ordering::SeqCst), 1, "restored, not baked");
 	}
 
 	#[tokio::test]
@@ -1897,6 +2159,7 @@ pub(super) mod tests {
 			version: identity.version,
 			attempt: Uuid::new_v4(),
 			sidecar: None,
+			direct: false,
 		};
 		let new = TileKey {
 			attempt: Uuid::new_v4(),
