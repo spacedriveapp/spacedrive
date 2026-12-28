@@ -66,3 +66,5 @@ export type {
 	KeybindDefinition,
 	KeyCombo,
 } from "./util/keybinds";
+
+export {LocaleBoundary} from './i18n/LocaleBoundary';

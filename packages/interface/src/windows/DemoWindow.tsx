@@ -1,3 +1,4 @@
+import {LocaleBoundary} from '../i18n/LocaleBoundary';
 import {t as translateMessage} from "../i18n";
 import { ShinyButton } from "@spacedrive/primitives";
 import { SpacedriveProvider } from "../contexts/SpacedriveContext";
@@ -242,13 +243,13 @@ function LibrariesView() {
 
 export function DemoWindow({ client }: AppProps) {
 	return (
-		<SpacedriveProvider client={client}>
+		<SpacedriveProvider client={client}><LocaleBoundary>
 			<LibrariesView />
 			<ReactQueryDevtools
 				initialIsOpen={false}
 				buttonPosition="bottom-right"
 			/>
-		</SpacedriveProvider>
+		</LocaleBoundary></SpacedriveProvider>
 	);
 }
 
