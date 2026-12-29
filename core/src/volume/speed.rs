@@ -66,6 +66,10 @@ const NAME_PREFIX: &str = ".spacedrive-speedtest-";
 /// directory well within it. It bounds only the await. A removal that is still
 /// running when it expires cannot be cancelled and carries on in the
 /// background, holding its ledger reference.
+///
+/// This is not a ceiling on how long that lock is held. With the default config
+/// the bounded waits total 95 s per iteration, plus unbounded directory create
+/// and synchronous Drop cleanup.
 const CLEANUP_WAIT: Duration = Duration::from_secs(5);
 
 type UuidSource = Box<dyn Fn() -> Uuid + Send + Sync>;
@@ -124,6 +128,9 @@ impl Seams {
 }
 
 /// Run a speed test on the given volume
+///
+/// The volume manager holds its volumes write lock across this call. Directory
+/// create and the synchronous Drop backstop run under it with no time limit.
 #[instrument(skip(volume), fields(volume_name = %volume.name))]
 pub async fn run_speed_test(volume: &Volume) -> VolumeResult<(u64, u64)> {
 	run_speed_test_with_config(volume, SpeedTestConfig::default()).await
@@ -194,6 +201,9 @@ async fn run_speed_test_inner(
 /// directory still holding a file that is being written or removed (where
 /// deletion of an open file is deferred, as on some Windows filesystems and
 /// NFS) or that was created but not yet recorded.
+///
+/// [`CLEANUP_WAIT`] does not cover the synchronous Drop backstop, which is
+/// unbounded and runs while the caller holds the volumes write lock.
 #[derive(Default)]
 struct Ledger {
 	paths: Mutex<Recorded>,
@@ -350,6 +360,8 @@ impl TestLocation {
 		};
 		match mount_type {
 			MountType::System => location.base = seams.temp_dir.clone(),
+			// Directory create is unbounded: no timeout covers it, and the caller
+			// holds the volumes write lock.
 			_ => match create_unique_dir(volume_path, &location.ledger, seams).await {
 				Ok(dir) => location.base = dir,
 				Err(e) => {
@@ -429,7 +441,8 @@ impl TestLocation {
 	}
 }
 
-/// Backstop for panics and cancellation. It runs synchronously.
+/// Backstop for panics and cancellation. It runs synchronously, with no time
+/// limit, while the caller still holds the volumes write lock.
 impl Drop for TestLocation {
 	fn drop(&mut self) {
 		if !self.finished {
@@ -1373,6 +1386,12 @@ mod tests {
 		assert_ne!(removals[0], removals[1]);
 	}
 
+	/// Unix only, as is the cancellation variant below.
+	///
+	/// A retry would fail anyway for File, LinkToFile and LinkToDir at the dir path,
+	/// and for EmptyDir at the file path. There the unchanged tree shows nothing and
+	/// only the removal call count is evidence. A call count is not proof against
+	/// replacement.
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn replacement_after_failed_removal_survives_a_normal_run() {
@@ -1398,6 +1417,7 @@ mod tests {
 		}
 	}
 
+	/// Unix only. The limits on the evidence noted on the normal-run test apply.
 	#[cfg(unix)]
 	#[tokio::test]
 	async fn replacement_after_failed_removal_survives_cancellation() {
