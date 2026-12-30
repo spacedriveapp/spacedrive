@@ -80,6 +80,10 @@ pub struct Section {
 /// The tooltip of a row whose destination has no route yet.
 pub const NOT_YET: &str = "Not available yet";
 
+/// The tooltip of a row on a device missing from the device list. Its path
+/// means nothing without the device, least of all a path on this one.
+pub const UNKNOWN_DEVICE: &str = "Spacedrive doesn't know which device this is on";
+
 impl Row {
 	fn new(id: impl Into<String>, label: impl Into<String>, mark: Mark, target: Target) -> Row {
 		Row {
@@ -125,8 +129,8 @@ const DESTINATIONS: [(&str, &str); 7] = [
 ];
 
 impl SidebarData {
-	/// The device this app runs on. Sources and volumes live on it unless
-	/// they say otherwise.
+	/// The device this app runs on. The library's own sources live on it;
+	/// a replica names its device, and so does every volume.
 	pub fn current_device(&self) -> Option<&Device> {
 		self.devices.iter().find(|device| device.is_current)
 	}
@@ -237,21 +241,26 @@ impl SidebarData {
 			.collect()
 	}
 
-	/// Sources. One with a local root browses it; an unattached one is muted
-	/// with the Offline glyph (R-SB-7).
+	/// Sources. One with a root browses it on the device it is on; an
+	/// unattached one is muted with the Offline glyph (R-SB-7).
 	fn locations(&self) -> Vec<Row> {
-		let slug = self.current_device().map(|device| device.slug.clone());
+		let here = self.current_device().map(|device| device.slug.as_str());
 		self.sources
 			.iter()
 			.map(|source| {
-				let target = match (&source.root, &slug) {
+				let slug = match source.device_id {
+					Some(id) => self.device_slug(id),
+					None => here,
+				};
+				let target = match (&source.root, slug) {
 					(Some(root), Some(slug)) if source.attached => {
 						Target::Browse(SdPath::Physical {
-							device_slug: slug.clone(),
+							device_slug: slug.to_owned(),
 							path: PathBuf::from(root),
 						})
 					}
 					(_, _) if !source.attached => Target::Disabled("Offline"),
+					(Some(_), None) => Target::Disabled(UNKNOWN_DEVICE),
 					_ => Target::Disabled(NOT_YET),
 				};
 				let mut row = Row::new(
@@ -305,14 +314,15 @@ impl SidebarData {
 			.collect()
 	}
 
-	/// Tracked volumes browse their mount point on their device.
+	/// Tracked volumes browse their mount point on their device. One whose
+	/// device is not listed is disabled until a reload brings the device: it
+	/// must never borrow this device's slug, which would show this device's
+	/// files as the volume's.
 	fn volume_rows(&self) -> Vec<Row> {
-		let fallback = self.current_device().map(|device| device.slug.as_str());
 		self.volumes
 			.iter()
 			.map(|volume| {
-				let slug = self.device_slug(volume.device_id).or(fallback);
-				let (target, status) = match slug {
+				let (target, status) = match self.device_slug(volume.device_id) {
 					_ if volume.locked => (
 						Target::Disabled("Locked"),
 						Some(Status {
@@ -334,7 +344,7 @@ impl SidebarData {
 						}),
 						None,
 					),
-					None => (Target::Disabled(NOT_YET), None),
+					None => (Target::Disabled(UNKNOWN_DEVICE), None),
 				};
 				let mut row = Row::new(
 					format!("volume:{}", volume.id),
@@ -458,6 +468,7 @@ mod tests {
 			root: root.map(str::to_owned),
 			volume_uuid: None,
 			attached,
+			device_id: None,
 		}
 	}
 
@@ -650,6 +661,57 @@ mod tests {
 		assert_eq!(rows[1].status.map(|status| status.glyph), Some("eject"));
 		assert_eq!(rows[2].target, Target::Disabled("Locked"));
 		assert_eq!(rows[2].status.map(|status| status.glyph), Some("lock"));
+	}
+
+	#[test]
+	fn a_volume_on_an_unknown_device_waits_for_its_device() {
+		let mut data = data();
+		data.volumes[0].device_id = id(3);
+		data.volumes.push(volume(23, true, false));
+		let target = |data: &SidebarData, row: usize| {
+			section(&data.sections(), "volumes").rows[row]
+				.target
+				.clone()
+		};
+		// This Mac is in the list, and is not what the volume is on.
+		assert_eq!(target(&data, 0), Target::Disabled(UNKNOWN_DEVICE));
+		// This Mac's own volume still works.
+		let own = Target::Browse(SdPath::Physical {
+			device_slug: "mac".into(),
+			path: "/Volumes/V23".into(),
+		});
+		assert_eq!(target(&data, 3), own);
+
+		// The device arrives.
+		data.devices.push(device(3, "Laptop", false, true));
+		assert_eq!(
+			target(&data, 0),
+			Target::Browse(SdPath::Physical {
+				device_slug: "laptop".into(),
+				path: "/Volumes/V20".into()
+			})
+		);
+		assert_eq!(target(&data, 3), own);
+	}
+
+	#[test]
+	fn a_replicated_location_browses_its_own_device_or_nothing() {
+		let mut data = data();
+		data.sources[0].device_id = Some(id(3));
+		let target = |data: &SidebarData| {
+			section(&data.sections(), "locations").rows[0]
+				.target
+				.clone()
+		};
+		assert_eq!(target(&data), Target::Disabled(UNKNOWN_DEVICE));
+		data.devices.push(device(3, "Laptop", false, true));
+		assert_eq!(
+			target(&data),
+			Target::Browse(SdPath::Physical {
+				device_slug: "laptop".into(),
+				path: "/Users/me/Photos".into()
+			})
+		);
 	}
 
 	#[test]

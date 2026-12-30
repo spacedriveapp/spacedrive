@@ -10,6 +10,47 @@ use sd_client::{CoreClient, DaemonRequest, DaemonResponse};
 
 use crate::wire::Op;
 
+/// The daemon answered a call by refusing it, with this message. Any other
+/// error of a call leaves open whether the daemon took it: sd-client reports
+/// a connection lost before the request and one lost after it alike.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Refused(pub String);
+
+impl std::fmt::Display for Refused {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.0)
+	}
+}
+
+impl std::error::Error for Refused {}
+
+/// Why a command has no receipt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CommandError {
+	/// The daemon said no: nothing was queued.
+	Refused(String),
+	/// No answer that can be read. The daemon may have queued the command.
+	Unconfirmed(String),
+}
+
+impl CommandError {
+	/// The runtime dropped the call before it answered.
+	pub fn dropped() -> Self {
+		CommandError::Unconfirmed("the daemon runtime dropped the call".into())
+	}
+}
+
+impl From<anyhow::Error> for CommandError {
+	fn from(error: anyhow::Error) -> Self {
+		let message = error.to_string();
+		if error.is::<Refused>() {
+			CommandError::Refused(message)
+		} else {
+			CommandError::Unconfirmed(message)
+		}
+	}
+}
+
 /// Run a query and decode its answer.
 pub async fn query<Q: Op, O: DeserializeOwned>(
 	client: &CoreClient,
@@ -43,7 +84,7 @@ pub async fn action<A: Op>(
 async fn answer(client: &CoreClient, request: &DaemonRequest) -> anyhow::Result<serde_json::Value> {
 	match client.send_raw_request(request).await? {
 		DaemonResponse::JsonOk(json) => Ok(json),
-		DaemonResponse::Error(error) => Err(anyhow::anyhow!(error.to_string())),
+		DaemonResponse::Error(error) => Err(Refused(error.to_string()).into()),
 		other => Err(anyhow::anyhow!("unexpected response: {other:?}")),
 	}
 }

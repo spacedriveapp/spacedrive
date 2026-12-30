@@ -560,7 +560,9 @@ mod tests {
 	use std::sync::Arc;
 
 	use sd_native_services::memory::MemoryClient;
-	use sd_native_services::wire::Tag;
+	use sd_native_services::wire::{
+		Device, DiskType, MountType, OperatingSystem, Tag, Volume, VolumeType,
+	};
 
 	use super::*;
 
@@ -706,6 +708,69 @@ mod tests {
 		);
 	}
 
+	/// Volumes that load before their device. The reload is the one a device
+	/// event sets off (`only_the_sidebar_resources_trigger_a_reload`).
+	#[gpui::test]
+	async fn a_volume_becomes_browsable_once_its_device_loads(cx: &mut gpui::TestAppContext) {
+		cx.executor().allow_parking();
+		let library = Uuid::from_u128(1);
+		let device = |n: u128, slug: &str| Device {
+			id: Uuid::from_u128(n),
+			name: slug.into(),
+			slug: slug.into(),
+			os: OperatingSystem::MacOS,
+			hardware_model: None,
+			is_online: true,
+			is_current: n == 1,
+			is_paired: n != 1,
+			is_connected: n != 1,
+		};
+		let client = Arc::new(MemoryClient::online(Vec::new()));
+		client.set_devices(vec![device(1, "mac")]);
+		client.set_volumes(vec![Volume {
+			id: Uuid::from_u128(20),
+			device_id: Uuid::from_u128(2),
+			name: "Backup".into(),
+			is_tracked: true,
+			mount_point: "/Volumes/Backup".into(),
+			volume_type: VolumeType::External,
+			mount_type: MountType::External,
+			disk_type: DiskType::SSD,
+			total_capacity: 0,
+			available_space: 0,
+			is_read_only: false,
+			is_mounted: true,
+			locked: false,
+		}]);
+		let sidebar = cx.new(|_| {
+			let mut sidebar = Sidebar::new();
+			sidebar.serving = Some(library);
+			sidebar
+		});
+		let this = sidebar.downgrade();
+		let clients = Clients::from_one(client.clone());
+		let target = |cx: &gpui::TestAppContext| {
+			sidebar.read_with(cx, |sidebar, _| {
+				let sections = sidebar.data.sections();
+				let volumes = sections.iter().find(|section| section.id == "volumes");
+				volumes.expect("volumes").rows[0].target.clone()
+			})
+		};
+
+		assert!(reload(&this, &mut cx.to_async(), clients.clone(), library).await);
+		assert_eq!(target(cx), Target::Disabled(crate::data::UNKNOWN_DEVICE));
+
+		client.set_devices(vec![device(1, "mac"), device(2, "laptop")]);
+		assert!(reload(&this, &mut cx.to_async(), clients, library).await);
+		assert_eq!(
+			target(cx),
+			Target::Browse(SdPath::Physical {
+				device_slug: "laptop".into(),
+				path: "/Volumes/Backup".into()
+			})
+		);
+	}
+
 	#[test]
 	fn only_the_sidebar_resources_trigger_a_reload() {
 		let event = |resource_type: &str| Event::ResourceChanged {
@@ -715,6 +780,7 @@ mod tests {
 		};
 		assert!(watched(&event("tag")));
 		assert!(watched(&event("volume")));
+		assert!(watched(&event("device")));
 		assert!(!watched(&event("file")));
 		assert!(watched(&Event::ResourceDeleted {
 			resource_type: "tag".into(),

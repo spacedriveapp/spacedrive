@@ -38,7 +38,7 @@ use sd_native_model::{Row, RowId, WindowCx};
 use sd_native_services::wire::{
 	FileConflictResolution, FileCopyInput, FileDeleteInput, FileRenameInput, JobReceipt, SdPath,
 };
-use sd_native_services::FileOpsClient;
+use sd_native_services::{CommandError, FileOpsClient};
 use sd_native_ui::dialog::oneshot::Canceled;
 use sd_native_ui::DialogResult;
 
@@ -320,11 +320,15 @@ pub struct Sent {
 	pub requested: Vec<SdPath>,
 	/// The items of the request it refused, and its message.
 	pub refused: Option<(Vec<SdPath>, String)>,
-	/// The items of the requests after that one, which were never sent.
+	/// The items of the request it gave no answer to, and why. It may have
+	/// taken them.
+	pub unconfirmed: Option<(Vec<SdPath>, String)>,
+	/// The items of the requests after either, which were never sent.
 	pub unsent: Vec<SdPath>,
 }
 
-/// Send `inputs` in order, stopping at the first the daemon refuses.
+/// Send `inputs` in order, stopping at the first the daemon refuses or does
+/// not answer.
 pub async fn send_all(
 	client: Arc<dyn FileOpsClient>,
 	library: RowId,
@@ -333,13 +337,16 @@ pub async fn send_all(
 	let mut sent = Sent::default();
 	for input in inputs {
 		let paths = input.sources.paths.clone();
-		if sent.refused.is_some() {
+		if sent.refused.is_some() || sent.unconfirmed.is_some() {
 			sent.unsent.extend(paths);
 			continue;
 		}
 		match client.copy(library, input).await {
 			Ok(_) => sent.requested.extend(paths),
-			Err(error) => sent.refused = Some((paths, error.to_string())),
+			Err(error) => match error.into() {
+				CommandError::Refused(why) => sent.refused = Some((paths, why)),
+				CommandError::Unconfirmed(why) => sent.unconfirmed = Some((paths, why)),
+			},
 		}
 	}
 	sent
@@ -347,18 +354,26 @@ pub async fn send_all(
 
 /// The names of `paths`, quoted: the first few, then how many more.
 pub fn names_label(paths: &[SdPath]) -> String {
-	const SHOWN: usize = 3;
-	let mut label = paths
+	let names: Vec<String> = paths
 		.iter()
-		.take(SHOWN)
 		.map(|path| match physical_path(path).and_then(Path::file_name) {
-			Some(name) => format!("'{}'", name.to_string_lossy()),
-			None => format!("'{path}'"),
+			Some(name) => name.to_string_lossy().into_owned(),
+			None => path.to_string(),
 		})
+		.collect();
+	quoted_names(&names, 3)
+}
+
+/// `names`, quoted: the first `shown`, then how many more.
+pub fn quoted_names(names: &[String], shown: usize) -> String {
+	let mut label = names
+		.iter()
+		.take(shown)
+		.map(|name| format!("'{name}'"))
 		.collect::<Vec<_>>()
 		.join(", ");
-	if paths.len() > SHOWN {
-		label.push_str(&format!(" and {} more", paths.len() - SHOWN));
+	if names.len() > shown {
+		label.push_str(&format!(" and {} more", names.len() - shown));
 	}
 	label
 }
@@ -448,13 +463,13 @@ pub async fn delete_if_confirmed(
 	library: RowId,
 	input: FileDeleteInput,
 	answer: impl Future<Output = Result<DialogResult, Canceled>>,
-) -> Result<Option<JobReceipt>, String> {
+) -> Result<Option<JobReceipt>, CommandError> {
 	match answer.await {
 		Ok(DialogResult::Confirmed) => client
 			.delete(library, input)
 			.await
 			.map(Some)
-			.map_err(|error| error.to_string()),
+			.map_err(CommandError::from),
 		Ok(DialogResult::Dismissed) | Err(Canceled) => Ok(None),
 	}
 }

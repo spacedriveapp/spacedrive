@@ -22,6 +22,7 @@ use sd_native_services::{Clients, FileOpsClient};
 use sd_native_ui::ToastKind;
 
 use super::*;
+use crate::pane::DEVICE_RETRY;
 use crate::search::SearchField;
 
 const LIBRARY: RowId = RowId::from_u128(7);
@@ -46,6 +47,8 @@ struct Recorder {
 	sent: Mutex<Vec<Request>>,
 	/// Refuse every copy after this many.
 	copies_allowed: Mutex<Option<usize>>,
+	/// Lose the connection on a copy past `copies_allowed`, not refuse it.
+	lose_connection: Mutex<bool>,
 }
 
 impl FileOpsClient for Recorder {
@@ -97,7 +100,11 @@ impl FileOpsClient for Recorder {
 			.filter(|request| matches!(request, Request::Copy(_)))
 			.count();
 		if (*self.copies_allowed.lock().unwrap()).is_some_and(|allowed| copies > allowed) {
-			return Box::pin(async { Err(std::io::Error::other("the disk is full").into()) });
+			if *self.lose_connection.lock().unwrap() {
+				return Box::pin(async { Err(std::io::Error::other("connection reset").into()) });
+			}
+			let refused = sd_native_services::Refused("the disk is full".into());
+			return Box::pin(async { Err(refused.into()) });
 		}
 		self.memory.copy(library, input)
 	}
@@ -208,6 +215,7 @@ fn fixture_on(device: &str, known: Vec<Device>, name: &str, cx: &mut TestAppCont
 		memory: memory.clone(),
 		sent: Mutex::default(),
 		copies_allowed: Mutex::default(),
+		lose_connection: Mutex::default(),
 	});
 	let mut clients = Clients::from_one(memory.clone());
 	clients.file_ops = recorder.clone();
@@ -407,6 +415,23 @@ impl Fixture {
 		self.cx.run_until_parked();
 		self.press("enter");
 		assert!(!self.dialog_open());
+	}
+
+	/// Cut `a.txt` and `b.txt`, then paste into Docs, which holds `b.txt`.
+	/// The dialog is left open; Replace sends `b.txt` first, then `a.txt`.
+	fn move_over_b(&mut self) {
+		let docs = self.scratch.0.join("Docs");
+		std::fs::write(docs.join("b.txt"), "old").unwrap();
+		self.select(&["a.txt", "b.txt"]);
+		self.press("secondary-x");
+		self.go(&docs);
+		self.press("secondary-v");
+		assert!(self.dialog_open());
+	}
+
+	fn advance(&mut self, by: Duration) {
+		self.cx.executor().advance_clock(by);
+		self.cx.run_until_parked();
 	}
 
 	fn dialog_text(&self) -> Option<String> {
@@ -920,4 +945,220 @@ fn a_delete_reply_leaves_a_later_selection_alone(cx: &mut TestAppContext) {
 	f.cx.run_until_parked();
 	assert_eq!(f.sent().len(), 1);
 	assert_eq!(f.selected(), 1);
+}
+
+#[gpui::test]
+fn the_conflict_dialog_lists_the_clashing_names(cx: &mut TestAppContext) {
+	let text = |count: usize, cx: &mut TestAppContext| {
+		let names: Vec<String> = (1..=count).map(|n| format!("{n}.txt")).collect();
+		let body = cx.update(conflict_body);
+		let dialog = conflict_dialog(false, &names, body);
+		dialog.text().1.expect("a description").to_string()
+	};
+	assert_eq!(
+		text(2, cx),
+		"2 items are already in this folder: '1.txt', '2.txt'."
+	);
+	assert_eq!(
+		text(7, cx),
+		"7 items are already in this folder: '1.txt', '2.txt', '3.txt', '4.txt', '5.txt' and 2 more."
+	);
+}
+
+/// A lost connection and a dropped call: the daemon may have taken either.
+#[gpui::test]
+fn a_call_without_an_answer_is_unknown_and_reloads(cx: &mut TestAppContext) {
+	for dropped in [false, true] {
+		let mut f = fixture(&format!("unknown-{dropped}"), cx);
+		f.select(&["b.txt"]);
+		f.press("secondary-c");
+		if dropped {
+			f.cx.update(|_, cx| cx.set_global(DaemonRuntime(Arc::new(drop))));
+		} else {
+			f.recorder.memory.set_online(false);
+		}
+		f.select(&["a.txt"]);
+		f.press(TRASH_KEYS);
+		f.select(&["a.txt"]);
+		f.press("enter");
+		f.cx.simulate_input("changed");
+		f.press("enter");
+		assert!(!f.renaming(), "there is nothing to correct");
+		f.go(&f.scratch.0.join("Docs"));
+		f.press("secondary-v");
+		std::fs::write(f.scratch.0.join("Docs/b.txt"), "moved after all").unwrap();
+		assert!(f.names().is_empty(), "not reloaded yet");
+
+		let toasts = f.toasts();
+		let titles: Vec<&str> = toasts.iter().map(|toast| toast.title.as_ref()).collect();
+		assert_eq!(
+			titles,
+			[
+				"Result unknown: move of 'a.txt' to the Trash",
+				"Result unknown: rename of 'a.txt' to 'changed.txt'",
+				"Result unknown: copy of 'b.txt'",
+			]
+		);
+		for toast in &toasts {
+			assert_eq!(toast.kind, ToastKind::Error);
+			let body = toast.body.as_ref().expect("a body");
+			assert!(body.contains("may have taken the request"), "{body}");
+		}
+		assert_eq!(f.names(), ["b.txt"], "the folder reloaded");
+	}
+}
+
+/// Each op alone, so no other op's reload hides a missing one.
+#[gpui::test]
+fn an_unknown_trash_or_rename_reloads_the_folder(cx: &mut TestAppContext) {
+	for rename in [false, true] {
+		let mut f = fixture(&format!("unknown-reload-{rename}"), cx);
+		f.recorder.memory.set_online(false);
+		f.select(&["a.txt"]);
+		if rename {
+			f.press("enter");
+			f.cx.simulate_input("changed");
+			f.press("enter");
+		} else {
+			f.press(TRASH_KEYS);
+		}
+		std::fs::remove_file(f.scratch.0.join("a.txt")).unwrap();
+		assert_eq!(f.names(), ["a.txt", "b.txt", "Docs"], "not reloaded yet");
+		assert_eq!(f.toasts().len(), 1);
+		assert_eq!(f.names(), ["b.txt", "Docs"], "rename: {rename}");
+	}
+}
+
+#[gpui::test]
+fn a_connection_lost_mid_paste_says_what_is_known(cx: &mut TestAppContext) {
+	let mut f = fixture("unknown-partial", cx);
+	*f.recorder.copies_allowed.lock().unwrap() = Some(1);
+	*f.recorder.lose_connection.lock().unwrap() = true;
+	f.move_over_b();
+	f.replace();
+	let toasts = f.toasts();
+	assert_eq!(toasts.len(), 1, "{toasts:?}");
+	assert_eq!(toasts[0].title.as_ref(), "Result unknown: move of 'a.txt'");
+	assert_eq!(
+		toasts[0].body.as_ref().map(|body| body.as_ref()),
+		Some("The daemon may have taken the request (connection reset). Requested: 'b.txt'.")
+	);
+	// `a.txt` may not have been taken, so it can still be pasted.
+	assert_eq!(f.clip().expect("a clip").names, ["a.txt"]);
+}
+
+#[gpui::test]
+fn after_a_partial_move_a_paste_sends_only_the_rest(cx: &mut TestAppContext) {
+	let mut f = fixture("partial-move", cx);
+	*f.recorder.copies_allowed.lock().unwrap() = Some(1);
+	f.move_over_b();
+	f.replace();
+	assert_eq!(f.sent().len(), 2);
+	let a = local(f.scratch.0.join("a.txt"));
+	let clip = f.clip().expect("the rest");
+	assert_eq!(clip.op, ClipOp::Cut);
+	assert_eq!(clip.paths, std::slice::from_ref(&a));
+	assert_eq!(clip.names, ["a.txt"]);
+
+	*f.recorder.copies_allowed.lock().unwrap() = None;
+	f.press("secondary-v");
+	let sent = f.sent();
+	let Some(Request::Copy(last)) = sent.last() else {
+		panic!("{sent:?}");
+	};
+	assert_eq!(sent.len(), 3);
+	assert!(last.move_files);
+	assert_eq!(last.sources.paths, [a]);
+	assert_eq!(f.toasts().last().unwrap().kind, ToastKind::Info);
+}
+
+#[gpui::test]
+fn a_partial_move_leaves_a_newer_clipboard_alone(cx: &mut TestAppContext) {
+	let mut f = fixture("partial-newer", cx);
+	*f.recorder.copies_allowed.lock().unwrap() = Some(1);
+	f.move_over_b();
+	// Copied elsewhere, in another window, while the dialog was open. It
+	// shares `b.txt` with the move.
+	let newer = Clip {
+		op: ClipOp::Copy,
+		..f.clip().expect("the cut")
+	};
+	f.cx.update(|_, cx| Clipboard::set(Some(newer.clone()), cx));
+	f.replace();
+	assert_eq!(f.sent().len(), 2);
+	assert_eq!(f.clip(), Some(newer));
+}
+
+#[gpui::test]
+fn a_refused_delete_keeps_the_case_of_the_name(cx: &mut TestAppContext) {
+	let mut f = fixture("title-case", cx);
+	// On disk but not in the in-memory daemon, which refuses it.
+	std::fs::write(f.scratch.0.join("Report FINAL.TXT"), "r").unwrap();
+	f.go(&f.scratch.0.join("Docs"));
+	f.go(&f.scratch.0.clone());
+	f.select(&["Report FINAL.TXT"]);
+	f.press(TRASH_KEYS);
+	let toasts = f.toasts();
+	assert_eq!(toasts.len(), 1, "{toasts:?}");
+	assert_eq!(
+		toasts[0].title.as_ref(),
+		"Could not trash 'Report FINAL.TXT'"
+	);
+}
+
+#[gpui::test]
+fn a_failed_slug_lookup_is_tried_again_without_navigation(cx: &mut TestAppContext) {
+	let mut f = fixture_on(THIS, Vec::new(), "slug-retry", cx);
+	f.recorder.memory.set_online(false);
+	f.advance(DEVICE_RETRY[0]);
+	f.assert_nothing_acts();
+	f.recorder.memory.set_online(true);
+	f.recorder.memory.set_devices(devices());
+	f.advance(DEVICE_RETRY[1]);
+	assert_eq!(f.names(), ["a.txt", "b.txt", "Docs"]);
+	assert_eq!(f.notice(), None);
+}
+
+#[gpui::test]
+fn slug_lookups_stop_and_the_folder_stays_blocked(cx: &mut TestAppContext) {
+	let mut f = fixture_on(THIS, Vec::new(), "slug-bound", cx);
+	for wait in DEVICE_RETRY {
+		f.advance(wait);
+	}
+	f.recorder.memory.set_devices(devices());
+	f.advance(Duration::from_secs(600));
+	f.assert_nothing_acts();
+	assert!(f.notice().unwrap().contains("doesn't know yet"));
+}
+
+#[gpui::test]
+fn switching_library_drops_the_old_slug(cx: &mut TestAppContext) {
+	let mut f = fixture_on(THIS, devices(), "library", cx);
+	assert_eq!(f.names().len(), 3);
+	// The new library does not answer yet.
+	f.recorder.memory.set_online(false);
+	f.cx.update(|window, cx| {
+		let mut window_cx = WindowCx::get(window, cx).cloned().unwrap();
+		window_cx.library_id = Some(RowId::from_u128(8));
+		window_cx.install(window, cx);
+		window.refresh();
+	});
+	f.cx.run_until_parked();
+	f.assert_nothing_acts();
+	assert!(f.notice().unwrap().contains("doesn't know yet"));
+
+	// There, the old slug is another device's.
+	let mut known = devices();
+	known[0].slug = "mini".into();
+	known[1].slug = THIS.into();
+	f.recorder.memory.set_devices(known);
+	f.recorder.memory.set_online(true);
+	f.advance(DEVICE_RETRY[0]);
+	f.assert_nothing_acts();
+	assert!(f.notice().unwrap().contains("another device (studio)"));
+
+	f.go_to(on("mini", f.scratch.0.clone()));
+	f.select(&["a.txt"]);
+	f.press(TRASH_KEYS);
+	assert_eq!(f.sent().len(), 1);
 }

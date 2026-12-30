@@ -20,6 +20,7 @@
 //! shows why in place of the rows, and no file action runs.
 
 use std::path::Path;
+use std::time::Duration;
 
 use gpui::{
 	div, AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
@@ -43,6 +44,16 @@ use crate::ops::flows::{self, DeletePermanently, PasteMove};
 use crate::rename::RenameField;
 use crate::search::{CloseSearch, SearchResults};
 use crate::KEY_CONTEXT;
+
+/// How long to wait before asking again for this device's slug, after each
+/// lookup without one. Then the next folder or library asks.
+pub(crate) const DEVICE_RETRY: [Duration; 5] = [
+	Duration::from_millis(500),
+	Duration::from_secs(1),
+	Duration::from_secs(2),
+	Duration::from_secs(4),
+	Duration::from_secs(8),
+];
 
 pub struct ExplorerPane {
 	pub(crate) focus: FocusHandle,
@@ -284,7 +295,8 @@ impl ExplorerPane {
 	}
 
 	/// Ask the daemon for this device's slug, which the sidebar's own folders
-	/// carry. Without an answer what was known stands.
+	/// carry, and again after each of [`DEVICE_RETRY`] while none comes.
+	/// Without an answer what was known stands.
 	fn load_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		let Some(window_cx) = WindowCx::get(window, cx) else {
 			return;
@@ -295,13 +307,25 @@ impl ExplorerPane {
 		let client = window_cx.clients.sidebar.clone();
 		let runtime = cx.try_global::<DaemonRuntime>().cloned();
 		self.device_load = Some(cx.spawn_in(window, async move |this, cx| {
-			let answer = on_daemon(runtime, async move { client.devices(library).await }).await;
-			let Some(Ok(devices)) = answer else { return };
-			let slug = devices
-				.into_iter()
-				.find(|device| device.is_current)
-				.map(|device| device.slug);
-			let _ = this.update_in(cx, |pane, window, cx| pane.set_device(slug, window, cx));
+			let mut retries = DEVICE_RETRY.into_iter();
+			loop {
+				let client = client.clone();
+				let call = async move { client.devices(library).await };
+				if let Some(Ok(devices)) = on_daemon(runtime.clone(), call).await {
+					let slug = devices
+						.into_iter()
+						.find(|device| device.is_current)
+						.map(|device| device.slug);
+					let known = slug.is_some();
+					let shown =
+						this.update_in(cx, |pane, window, cx| pane.set_device(slug, window, cx));
+					if known || shown.is_err() {
+						return;
+					}
+				}
+				let Some(wait) = retries.next() else { return };
+				cx.background_executor().timer(wait).await;
+			}
 		}));
 	}
 

@@ -29,4 +29,10 @@ pub struct SourceInfo {
 	pub root: Option<String>,
 	pub volume_uuid: Option<Uuid>,
 	pub attached: bool,
+	/// The paired device a replica came from; none for this library's own
+	/// source. `root` is a path on that device. Required, so an answer
+	/// without it fails to decode instead of reading as a source on this
+	/// device.
+	#[serde(deserialize_with = "Option::deserialize")]
+	pub device_id: Option<Uuid>,
 }
