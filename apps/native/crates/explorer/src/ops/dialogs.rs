@@ -114,6 +114,7 @@ impl Render for ConflictBody {
 						let chosen = self.choice == choice;
 						div()
 							.id(("conflict-choice", index))
+							.debug_selector(|| format!("conflict-{choice:?}"))
 							.flex()
 							.items_center()
 							.gap(px(8.0))

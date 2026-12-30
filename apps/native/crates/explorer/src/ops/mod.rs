@@ -10,7 +10,10 @@
 //! - A copy or move never overwrites unless the user chose Replace in the
 //!   conflict dialog: every [`copy_input`] names its conflict policy, and the
 //!   policy without a choice is Skip, so a file that appears after the check
-//!   is skipped, never replaced.
+//!   is skipped. Core looks once more as it starts each item; it does not
+//!   look again when it puts the finished copy in place.
+//! - Replace covers only the items the conflict dialog named. The rest of the
+//!   paste goes in a request of its own, under Skip.
 //! - Replace never applies to an item whose name in the folder is a pasted
 //!   item itself (pasting into the folder it is in) or a folder holding one
 //!   (`/d/Docs/Docs` into `/d`): [`plan_paste`] gives those Keep both, apart
@@ -176,7 +179,7 @@ pub enum PastePlan {
 	Refused(&'static str),
 	/// A move of items that are all in the folder already: nothing to do.
 	AlreadyHere,
-	Send(PasteBatches),
+	Send(Box<PasteBatches>),
 }
 
 /// A paste split by what the conflict dialog may decide.
@@ -188,6 +191,8 @@ pub struct PasteBatches {
 	/// The names in `chosen` already in the folder. The dialog asks about
 	/// these alone; none means no dialog.
 	pub clashes: Vec<String>,
+	/// The items of `chosen` that `clashes` names: all Replace may cover.
+	pub named: Vec<SdPath>,
 	/// Items whose name in the folder is one of the pasted items itself (a
 	/// copy into the folder it is in, or anything sharing a name with one)
 	/// or a folder holding one (`/d/Docs/Docs` into `/d`). Replace there
@@ -198,26 +203,28 @@ pub struct PasteBatches {
 
 impl PasteBatches {
 	/// The `files.copy` requests for `choice`: one per batch that has items.
-	/// `choice` never reaches `keep_both`.
+	/// `choice` never reaches `keep_both`, and Replace reaches only `named`:
+	/// a file that turned up at another item's name since the dialog was
+	/// built is one the user was never asked about.
 	pub fn inputs(&self, move_files: bool, choice: Option<ConflictChoice>) -> Vec<FileCopyInput> {
-		let mut inputs = Vec::new();
-		if !self.chosen.is_empty() {
-			inputs.push(copy_input(
-				self.chosen.clone(),
-				self.destination.clone(),
-				move_files,
-				choice,
-			));
-		}
-		if !self.keep_both.is_empty() {
-			inputs.push(copy_input(
-				self.keep_both.clone(),
-				self.destination.clone(),
-				move_files,
-				Some(ConflictChoice::KeepBoth),
-			));
-		}
-		inputs
+		let mut batches = if choice == Some(ConflictChoice::Replace) {
+			let (named, rest) = self
+				.chosen
+				.iter()
+				.cloned()
+				.partition(|path| self.named.contains(path));
+			vec![(named, choice), (rest, None)]
+		} else {
+			vec![(self.chosen.clone(), choice)]
+		};
+		batches.push((self.keep_both.clone(), Some(ConflictChoice::KeepBoth)));
+		batches
+			.into_iter()
+			.filter(|(sources, _)| !sources.is_empty())
+			.map(|(sources, choice)| {
+				copy_input(sources, self.destination.clone(), move_files, choice)
+			})
+			.collect()
 	}
 }
 
@@ -290,12 +297,31 @@ pub fn plan_paste<'a>(
 			chosen_names.push(name.clone());
 		}
 	}
-	PastePlan::Send(PasteBatches {
+	let clashes = collisions(existing, &chosen_names);
+	let named = chosen
+		.iter()
+		.zip(&chosen_names)
+		.filter(|(_, name)| clashes.contains(name))
+		.map(|(path, _): (&SdPath, _)| path.clone())
+		.collect();
+	PastePlan::Send(Box::new(PasteBatches {
 		destination: destination.clone(),
-		clashes: collisions(existing, &chosen_names),
+		clashes,
+		named,
 		chosen,
 		keep_both,
-	})
+	}))
+}
+
+/// How far [`send_all`] got. `requested` is queued, not done.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Sent {
+	/// The items of the requests the daemon took.
+	pub requested: Vec<SdPath>,
+	/// The items of the request it refused, and its message.
+	pub refused: Option<(Vec<SdPath>, String)>,
+	/// The items of the requests after that one, which were never sent.
+	pub unsent: Vec<SdPath>,
 }
 
 /// Send `inputs` in order, stopping at the first the daemon refuses.
@@ -303,14 +329,38 @@ pub async fn send_all(
 	client: Arc<dyn FileOpsClient>,
 	library: RowId,
 	inputs: Vec<FileCopyInput>,
-) -> Result<(), String> {
+) -> Sent {
+	let mut sent = Sent::default();
 	for input in inputs {
-		client
-			.copy(library, input)
-			.await
-			.map_err(|error| error.to_string())?;
+		let paths = input.sources.paths.clone();
+		if sent.refused.is_some() {
+			sent.unsent.extend(paths);
+			continue;
+		}
+		match client.copy(library, input).await {
+			Ok(_) => sent.requested.extend(paths),
+			Err(error) => sent.refused = Some((paths, error.to_string())),
+		}
 	}
-	Ok(())
+	sent
+}
+
+/// The names of `paths`, quoted: the first few, then how many more.
+pub fn names_label(paths: &[SdPath]) -> String {
+	const SHOWN: usize = 3;
+	let mut label = paths
+		.iter()
+		.take(SHOWN)
+		.map(|path| match physical_path(path).and_then(Path::file_name) {
+			Some(name) => format!("'{}'", name.to_string_lossy()),
+			None => format!("'{path}'"),
+		})
+		.collect::<Vec<_>>()
+		.join(", ");
+	if paths.len() > SHOWN {
+		label.push_str(&format!(" and {} more", paths.len() - SHOWN));
+	}
+	label
 }
 
 pub fn is_physical(row: &Row) -> bool {
@@ -734,11 +784,11 @@ pub(crate) mod tests {
 		choice: Option<ConflictChoice>,
 	) -> Option<Result<(), String>> {
 		match plan {
-			PastePlan::Send(batches) => Some(block_on(send_all(
-				recorder.clone(),
-				LIBRARY,
-				batches.inputs(move_files, choice),
-			))),
+			PastePlan::Send(batches) => {
+				let inputs = batches.inputs(move_files, choice);
+				let sent = block_on(send_all(recorder.clone(), LIBRARY, inputs));
+				Some(sent.refused.map_or(Ok(()), |(_, error)| Err(error)))
+			}
 			PastePlan::Refused(_) | PastePlan::AlreadyHere => None,
 		}
 	}
@@ -1102,7 +1152,8 @@ pub(crate) mod tests {
 			);
 			for input in recorder.copies() {
 				if input.overwrite {
-					assert_eq!(input.sources.paths, [x_b.clone(), paths[2].clone()]);
+					// Not `f.txt`, which the dialog never named (SD-234).
+					assert_eq!(input.sources.paths, std::slice::from_ref(&x_b));
 				}
 			}
 			// `/d/Docs` is still in `/d`, still holding the inner `Docs`, and
@@ -1118,8 +1169,17 @@ pub(crate) mod tests {
 	#[cfg(unix)]
 	#[test]
 	fn a_symlink_into_the_folder_counts_as_inside_it() {
+		/// Removes the folder even when an assertion fails.
+		struct Scratch(PathBuf);
+		impl Drop for Scratch {
+			fn drop(&mut self) {
+				let _ = std::fs::remove_dir_all(&self.0);
+			}
+		}
+
 		let root = std::env::temp_dir().join(format!("sd123-link-{}", std::process::id()));
 		let _ = std::fs::remove_dir_all(&root);
+		let _scratch = Scratch(root.clone());
 		std::fs::create_dir_all(root.join("foo/sub")).unwrap();
 		std::fs::create_dir_all(root.join("foobar")).unwrap();
 		std::os::unix::fs::symlink(root.join("foo/sub"), root.join("link")).unwrap();
@@ -1137,7 +1197,5 @@ pub(crate) mod tests {
 		let (copy, _, sent) = into(&at("foo"), &at("foobar"));
 		assert!(matches!(copy, PastePlan::Send(_)), "{copy:?}");
 		assert_eq!(sent.len(), 2);
-
-		std::fs::remove_dir_all(&root).unwrap();
 	}
 }

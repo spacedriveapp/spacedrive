@@ -15,16 +15,9 @@ use sd_native_services::wire::{ContentKind, DirectorySortBy, SdPath, Tag};
 
 use super::format::rfc3339;
 
-/// The device slug local rows carry. The daemon's real slug replaces it once
-/// rows come from the daemon.
-const DEVICE: &str = "local";
-
-/// The user's home directory.
-pub fn home() -> Option<PathBuf> {
-	std::env::var_os("HOME")
-		.or_else(|| std::env::var_os("USERPROFILE"))
-		.map(PathBuf::from)
-}
+/// The device slug local rows carry, which the daemon reads as its own
+/// device. The daemon's real slug replaces it once rows come from the daemon.
+pub(crate) const DEVICE: &str = "local";
 
 /// The visible entries of `dir`, sorted by name. Dot files are skipped, as the
 /// session's `show_hidden` default is off.

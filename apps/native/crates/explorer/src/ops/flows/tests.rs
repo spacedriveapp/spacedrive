@@ -15,12 +15,14 @@ use sd_native_model::session::SessionLink;
 use sd_native_model::{ExplorerSession, RowId, WindowCx};
 use sd_native_services::memory::{file, MemoryClient};
 use sd_native_services::wire::{
-	EntryKind, FileCopyInput, FileDeleteInput, FileRenameInput, JobReceipt, LibraryInfo,
+	Device, EntryKind, FileConflictResolution, FileCopyInput, FileDeleteInput, FileRenameInput,
+	JobReceipt, LibraryInfo, OperatingSystem,
 };
 use sd_native_services::{Clients, FileOpsClient};
 use sd_native_ui::ToastKind;
 
 use super::*;
+use crate::search::SearchField;
 
 const LIBRARY: RowId = RowId::from_u128(7);
 
@@ -42,6 +44,8 @@ type Reply<'a> = Pin<Box<dyn Future<Output = gpui::Result<JobReceipt>> + Send + 
 struct Recorder {
 	memory: Arc<MemoryClient>,
 	sent: Mutex<Vec<Request>>,
+	/// Refuse every copy after this many.
+	copies_allowed: Mutex<Option<usize>>,
 }
 
 impl FileOpsClient for Recorder {
@@ -86,7 +90,15 @@ impl FileOpsClient for Recorder {
 		'life0: 'async_trait,
 		Self: 'async_trait,
 	{
-		self.sent.lock().unwrap().push(Request::Copy(input.clone()));
+		let mut sent = self.sent.lock().unwrap();
+		sent.push(Request::Copy(input.clone()));
+		let copies = sent
+			.iter()
+			.filter(|request| matches!(request, Request::Copy(_)))
+			.count();
+		if (*self.copies_allowed.lock().unwrap()).is_some_and(|allowed| copies > allowed) {
+			return Box::pin(async { Err(std::io::Error::other("the disk is full").into()) });
+		}
 		self.memory.copy(library, input)
 	}
 }
@@ -94,10 +106,36 @@ impl FileOpsClient for Recorder {
 /// `path` as the pane's rows, read from disk, address it. The in-memory
 /// daemon matches whole paths, device included.
 fn local(path: impl Into<PathBuf>) -> SdPath {
+	on("local", path)
+}
+
+fn on(device: &str, path: impl Into<PathBuf>) -> SdPath {
 	SdPath::Physical {
-		device_slug: "local".into(),
+		device_slug: device.into(),
 		path: path.into(),
 	}
+}
+
+/// The slugs the in-memory daemon gives this device and another.
+const THIS: &str = "studio";
+const OTHER: &str = "laptop";
+
+fn devices() -> Vec<Device> {
+	[THIS, OTHER]
+		.into_iter()
+		.enumerate()
+		.map(|(n, slug)| Device {
+			id: RowId::from_u128(n as u128 + 1),
+			name: slug.into(),
+			slug: slug.into(),
+			os: OperatingSystem::MacOS,
+			hardware_model: None,
+			is_online: true,
+			is_current: slug == THIS,
+			is_paired: slug == OTHER,
+			is_connected: slug == OTHER,
+		})
+		.collect()
 }
 
 /// A folder of this test's own, removed when it ends.
@@ -121,11 +159,16 @@ impl Drop for Scratch {
 	}
 }
 
-struct Host(Entity<ExplorerPane>);
+struct Host(Entity<ExplorerPane>, Entity<SearchField>);
 
 impl Render for Host {
 	fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
-		div().size_full().child(self.0.clone())
+		div()
+			.size_full()
+			.flex()
+			.flex_col()
+			.child(self.1.clone())
+			.child(div().flex_1().min_h_0().child(self.0.clone()))
 	}
 }
 
@@ -138,6 +181,12 @@ struct Fixture {
 }
 
 fn fixture(name: &str, cx: &mut TestAppContext) -> Fixture {
+	fixture_on("local", devices(), name, cx)
+}
+
+/// A pane built on a session at the scratch folder's path on `device`, with
+/// a daemon that lists `known` devices.
+fn fixture_on(device: &str, known: Vec<Device>, name: &str, cx: &mut TestAppContext) -> Fixture {
 	crate::search::install_test_runtime(cx);
 	let scratch = Scratch::new(name);
 	let dir = local(scratch.0.clone());
@@ -154,9 +203,11 @@ fn fixture(name: &str, cx: &mut TestAppContext) -> Fixture {
 		],
 	);
 	memory.set_folder(local(scratch.0.join("Docs")), Vec::new());
+	memory.set_devices(known);
 	let recorder = Arc::new(Recorder {
 		memory: memory.clone(),
 		sent: Mutex::default(),
+		copies_allowed: Mutex::default(),
 	});
 	let mut clients = Clients::from_one(memory.clone());
 	clients.file_ops = recorder.clone();
@@ -167,7 +218,8 @@ fn fixture(name: &str, cx: &mut TestAppContext) -> Fixture {
 		// Dialogs open in place, so a click on one does not chase it.
 		cx.set_reduce_motion(true);
 	});
-	let session = cx.new(|_| ExplorerSession::new(ExplorerMode::Browse(dir)));
+	let session =
+		cx.new(|_| ExplorerSession::new(ExplorerMode::Browse(on(device, scratch.0.clone()))));
 	session.update(cx, |session, cx| {
 		session.connect(
 			SessionLink {
@@ -182,7 +234,8 @@ fn fixture(name: &str, cx: &mut TestAppContext) -> Fixture {
 		)
 	});
 	let pane = cx.update(|cx| ExplorerPane::build(session.clone(), cx));
-	let (_, vcx) = cx.add_window_view(|_, _| Host(pane.clone()));
+	let search = cx.update(|cx| SearchField::build(session.clone(), cx));
+	let (_, vcx) = cx.add_window_view(|_, _| Host(pane.clone(), search));
 	vcx.update(|window, cx| {
 		WindowCx {
 			clients,
@@ -191,6 +244,7 @@ fn fixture(name: &str, cx: &mut TestAppContext) -> Fixture {
 		}
 		.install(window, cx);
 		window.activate_window();
+		window.refresh();
 	});
 	vcx.run_until_parked();
 	Fixture {
@@ -237,7 +291,11 @@ impl Fixture {
 	}
 
 	fn go(&mut self, dir: &Path) {
-		let mode = ExplorerMode::Browse(local(dir));
+		self.go_to(local(dir));
+	}
+
+	fn go_to(&mut self, dir: SdPath) {
+		let mode = ExplorerMode::Browse(dir);
 		self.session
 			.update(&mut self.cx, |session, cx| session.navigate(mode, cx));
 		self.cx.run_until_parked();
@@ -257,6 +315,105 @@ impl Fixture {
 		self.session
 			.update(&mut self.cx, |session, cx| session.close_search(cx));
 		self.cx.run_until_parked();
+	}
+
+	fn names(&self) -> Vec<String> {
+		self.pane.read_with(&self.cx, |pane, _| {
+			pane.rows.iter().map(|row| row.name.to_string()).collect()
+		})
+	}
+
+	fn notice(&self) -> Option<String> {
+		self.pane.read_with(&self.cx, |pane, _| {
+			pane.notice.as_ref().map(|n| n.to_string())
+		})
+	}
+
+	/// Fire every file command at whatever the pane shows, with `a.txt` on
+	/// the clipboard, and check that none of them does anything.
+	fn assert_nothing_acts(&mut self) {
+		let a = local(self.scratch.0.join("elsewhere/a.txt"));
+		let clip = Clip {
+			op: ClipOp::Copy,
+			paths: vec![a],
+			names: vec!["a.txt".into()],
+			folders_only: false,
+		};
+		self.cx
+			.update(|_, cx| Clipboard::set(Some(clip.clone()), cx));
+		for keys in [
+			TRASH_KEYS,
+			DELETE_KEYS,
+			"secondary-c",
+			"secondary-x",
+			"secondary-v",
+			"secondary-alt-v",
+			"enter",
+		] {
+			// Whatever rows are there, the user could select one.
+			if self.names().contains(&"a.txt".to_string()) {
+				self.select(&["a.txt"]);
+			}
+			self.press(keys);
+			assert!(self.sent().is_empty(), "{keys} sent {:?}", self.sent());
+			assert!(!self.dialog_open(), "{keys} opened a dialog");
+			assert!(!self.renaming(), "{keys} started a rename");
+			assert_eq!(self.clip(), Some(clip.clone()), "{keys} changed the clip");
+		}
+		for command in [
+			MenuCommand::Rename,
+			MenuCommand::Copy,
+			MenuCommand::Cut,
+			MenuCommand::Paste,
+			MenuCommand::Trash,
+		] {
+			self.run(command);
+			assert!(self.sent().is_empty(), "{} sent", command.id());
+			assert!(!self.renaming());
+			assert_eq!(self.clip(), Some(clip.clone()));
+		}
+		assert_eq!(self.names(), Vec::<String>::new());
+		assert_eq!(self.selected(), 0);
+		assert!(self
+			.pane
+			.read_with(&self.cx, |pane, _| pane.current_folder().is_none()));
+		assert!(self.notice().is_some(), "the pane says why it is empty");
+		assert!(self.cx.debug_bounds("explorer-notice").is_some());
+	}
+
+	/// Copy `a.txt` and `b.txt`, then paste into Docs, which holds `b.txt`.
+	/// The dialog is left open, and `a.txt` turns up in Docs behind it.
+	fn paste_over_b(&mut self) {
+		let docs = self.scratch.0.join("Docs");
+		std::fs::write(docs.join("b.txt"), "old").unwrap();
+		self.select(&["a.txt", "b.txt"]);
+		self.press("secondary-c");
+		self.go(&docs);
+		self.press("secondary-v");
+		assert_eq!(
+			self.dialog_text().as_deref(),
+			Some("An item named 'b.txt' is already in this folder.")
+		);
+		std::fs::write(docs.join("a.txt"), "new here").unwrap();
+	}
+
+	/// Click Replace in the conflict dialog, then confirm it.
+	fn replace(&mut self) {
+		let row = self
+			.cx
+			.debug_bounds("conflict-Replace")
+			.expect("Replace is drawn");
+		self.cx.simulate_click(row.center(), Modifiers::none());
+		self.cx.run_until_parked();
+		self.press("enter");
+		assert!(!self.dialog_open());
+	}
+
+	fn dialog_text(&self) -> Option<String> {
+		self.pane.read_with(&self.cx, |pane, cx| {
+			let (_, dialog) = pane.dialogs.read(cx).top()?;
+			dialog.text().1.map(str::to_string)
+		})
 	}
 
 	fn sent(&self) -> Vec<Request> {
@@ -539,4 +696,228 @@ fn a_receipt_is_not_success_and_a_cut_stays_on_the_clipboard(cx: &mut TestAppCon
 		.pane
 		.read_with(&f.cx, |pane, cx| pane.toasts.read(cx).len());
 	assert_eq!(on_screen, toasts.len());
+}
+
+#[gpui::test]
+fn a_pane_built_on_another_device_shows_and_does_nothing(cx: &mut TestAppContext) {
+	// The path exists on this disk too: the slug alone tells them apart.
+	let mut f = fixture_on(OTHER, devices(), "remote-build", cx);
+	f.assert_nothing_acts();
+	assert!(f.notice().unwrap().contains("another device (laptop)"));
+
+	// This device's folders still work, by either name.
+	for (device, sent) in [(THIS, 1), ("local", 2)] {
+		f.go_to(on(device, f.scratch.0.clone()));
+		assert_eq!(f.names(), ["a.txt", "b.txt", "Docs"], "{device}");
+		assert_eq!(f.notice(), None);
+		f.select(&[["a.txt", "b.txt"][sent - 1]]);
+		f.press(TRASH_KEYS);
+		assert_eq!(f.sent().len(), sent, "{device}");
+	}
+}
+
+#[gpui::test]
+fn navigating_to_another_device_leaves_nothing_to_act_on(cx: &mut TestAppContext) {
+	let mut f = fixture("remote-nav", cx);
+	f.select(&["a.txt"]);
+	f.press("enter");
+	assert!(f.renaming());
+	f.cx.simulate_input("changed");
+	// The very same path, on the other device.
+	f.go_to(on(OTHER, f.scratch.0.clone()));
+	assert!(!f.renaming());
+	f.assert_nothing_acts();
+}
+
+#[gpui::test]
+fn a_pane_built_on_this_devices_own_slug_lists_it_and_pastes(cx: &mut TestAppContext) {
+	let mut f = fixture_on(THIS, devices(), "own-slug", cx);
+	assert_eq!(f.names(), ["a.txt", "b.txt", "Docs"]);
+	f.select(&["a.txt"]);
+	f.press("secondary-c");
+	f.go_to(on(THIS, f.scratch.0.join("Docs")));
+	f.press("secondary-v");
+	// Both ends carry one slug, which core needs to finish a move.
+	assert!(matches!(
+		f.sent().as_slice(),
+		[Request::Copy(input)]
+			if input.destination == local(f.scratch.0.join("Docs"))
+				&& input.sources.paths == [local(f.scratch.0.join("a.txt"))]
+	));
+}
+
+#[gpui::test]
+fn until_this_devices_slug_is_known_only_local_is_shown(cx: &mut TestAppContext) {
+	let mut f = fixture_on(THIS, Vec::new(), "no-slug", cx);
+	f.assert_nothing_acts();
+	assert!(f.notice().unwrap().contains("doesn't know yet"));
+	f.go(&f.scratch.0.clone());
+	assert_eq!(f.names().len(), 3);
+
+	// The next visit asks the daemon again.
+	f.recorder.memory.set_devices(devices());
+	f.go_to(on(THIS, f.scratch.0.clone()));
+	assert_eq!(f.names().len(), 3);
+}
+
+#[gpui::test]
+fn a_folder_that_cannot_be_read_clears_the_old_one(cx: &mut TestAppContext) {
+	let mut f = fixture("unreadable", cx);
+	f.select(&["a.txt"]);
+	f.press("enter");
+	assert!(f.renaming());
+	f.cx.simulate_input("changed");
+	f.go(&f.scratch.0.join("missing"));
+	assert!(!f.renaming());
+	f.assert_nothing_acts();
+	assert!(f.notice().unwrap().starts_with("Could not open "));
+
+	f.go(&f.scratch.0.clone());
+	assert_eq!(f.names(), ["a.txt", "b.txt", "Docs"]);
+	assert_eq!(f.notice(), None);
+	f.select(&["a.txt"]);
+	f.press(TRASH_KEYS);
+	assert_eq!(f.sent().len(), 1);
+}
+
+#[gpui::test]
+fn a_reload_of_a_folder_that_vanished_clears_it(cx: &mut TestAppContext) {
+	let mut f = fixture("vanished", cx);
+	f.select(&["a.txt"]);
+	std::fs::remove_dir_all(&f.scratch.0).unwrap();
+	let pane = f.pane.clone();
+	f.cx.update(|window, cx| pane.update(cx, |pane, cx| pane.reload(window, cx)));
+	f.cx.run_until_parked();
+	f.assert_nothing_acts();
+}
+
+#[gpui::test]
+fn a_paste_into_a_folder_that_vanished_sends_nothing(cx: &mut TestAppContext) {
+	let mut f = fixture("paste-vanished", cx);
+	let docs = f.scratch.0.join("Docs");
+	f.select(&["b.txt"]);
+	f.press("secondary-c");
+	f.go(&docs);
+	std::fs::remove_dir(&docs).unwrap();
+	f.press("secondary-v");
+	assert!(f.sent().is_empty());
+	let toasts = f.toasts();
+	assert_eq!(toasts.len(), 1, "{toasts:?}");
+	assert_eq!(toasts[0].kind, ToastKind::Error);
+	assert_eq!(toasts[0].title.as_ref(), "Could not paste 'b.txt'");
+}
+
+/// The second guard: a command that runs after the session has moved but
+/// before the pane has followed it.
+#[gpui::test]
+fn no_command_runs_while_the_pane_is_behind_the_session(cx: &mut TestAppContext) {
+	let mut f = fixture("behind", cx);
+	f.select(&["a.txt"]);
+	let (pane, session) = (f.pane.clone(), f.session.clone());
+	let docs = ExplorerMode::Browse(local(f.scratch.0.join("Docs")));
+	f.cx.update(|window, cx| {
+		session.update(cx, |session, cx| session.navigate(docs, cx));
+		pane.update(cx, |pane, cx| {
+			assert_eq!(pane.selected_rows(cx).len(), 1, "not followed yet");
+			pane.run_command(MenuCommand::Trash, window, cx)
+		});
+	});
+	f.cx.run_until_parked();
+	assert!(f.sent().is_empty());
+}
+
+#[gpui::test]
+fn replace_is_sent_only_for_the_names_the_dialog_showed(cx: &mut TestAppContext) {
+	let mut f = fixture("replace", cx);
+	f.paste_over_b();
+	f.replace();
+	let sent = f.sent();
+	let [Request::Copy(named), Request::Copy(rest)] = sent.as_slice() else {
+		panic!("{sent:?}");
+	};
+	assert!(named.overwrite);
+	assert_eq!(named.sources.paths, [local(f.scratch.0.join("b.txt"))]);
+	assert!(!rest.overwrite);
+	assert_eq!(rest.on_conflict, Some(FileConflictResolution::Skip));
+	assert_eq!(rest.sources.paths, [local(f.scratch.0.join("a.txt"))]);
+}
+
+#[gpui::test]
+fn a_paste_reads_the_folder_again_before_it_asks(cx: &mut TestAppContext) {
+	let mut f = fixture("reread", cx);
+	let docs = f.scratch.0.join("Docs");
+	f.select(&["b.txt"]);
+	f.press("secondary-c");
+	f.go(&docs);
+	assert!(f.names().is_empty());
+	std::fs::write(docs.join("B.txt"), "since the listing").unwrap();
+	f.press("secondary-v");
+	assert!(f.dialog_open(), "the dialog asks about the new file");
+	assert!(f.sent().is_empty());
+}
+
+#[gpui::test]
+fn a_half_refused_paste_says_so_and_reloads(cx: &mut TestAppContext) {
+	let mut f = fixture("partial", cx);
+	*f.recorder.copies_allowed.lock().unwrap() = Some(1);
+	f.paste_over_b();
+	f.replace();
+	assert_eq!(f.sent().len(), 2);
+	assert_eq!(f.names(), ["b.txt"], "not reloaded yet");
+	let toasts = f.toasts();
+	assert_eq!(toasts.len(), 1, "{toasts:?}");
+	assert_eq!(toasts[0].kind, ToastKind::Error);
+	assert_eq!(
+		toasts[0].title.as_ref(),
+		"Only part of the paste was requested"
+	);
+	assert_eq!(
+		toasts[0].body.as_ref().map(|body| body.as_ref()),
+		Some("Requested copy of 'b.txt'. Refused: 'a.txt' (the disk is full).")
+	);
+	assert_eq!(f.names(), ["a.txt", "b.txt"], "the folder reloaded");
+}
+
+#[gpui::test]
+fn moving_focus_to_the_search_field_commits_a_rename(cx: &mut TestAppContext) {
+	let mut f = fixture("rename-blur", cx);
+	f.select(&["a.txt"]);
+	f.press("enter");
+	f.cx.simulate_input("changed");
+	assert!(f.renaming());
+	f.press("secondary-f");
+	f.cx.run_until_parked();
+	assert!(!f.renaming());
+	let committed = |f: &Fixture| matches!(f.sent().as_slice(), [Request::Rename(input)] if input.new_name == "changed.txt");
+	assert!(committed(&f), "{:?}", f.sent());
+
+	// The field has the focus, and the search it starts sends nothing more.
+	f.cx.simulate_input("txt");
+	f.cx.executor().advance_clock(Duration::from_secs(1));
+	f.cx.run_until_parked();
+	assert!(f
+		.session
+		.read_with(&f.cx, |session, _| session.is_searching()));
+	assert!(committed(&f), "{:?}", f.sent());
+}
+
+#[gpui::test]
+fn a_delete_reply_leaves_a_later_selection_alone(cx: &mut TestAppContext) {
+	let mut f = fixture("late-reply", cx);
+	f.select(&["a.txt"]);
+	let pane = f.pane.clone();
+	f.cx.update(|window, cx| {
+		pane.update(cx, |pane, cx| {
+			pane.run_command(MenuCommand::Trash, window, cx);
+			let b = pane.rows.iter().find(|row| row.name.as_ref() == "b.txt");
+			let b = b.expect("listed").id;
+			pane.selection.update(cx, |selection, cx| {
+				selection.select_only(b);
+				cx.notify();
+			});
+		})
+	});
+	f.cx.run_until_parked();
+	assert_eq!(f.sent().len(), 1);
+	assert_eq!(f.selected(), 1);
 }

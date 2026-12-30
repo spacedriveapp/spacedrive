@@ -13,17 +13,26 @@
 //! right-click menus go to the flows in [`crate::ops::flows`], which open the
 //! pane's dialogs and toasts. None of them runs while the session searches,
 //! since the folder's selection is out of sight then.
+//!
+//! The rows come from this device's disk, so the pane lists a folder only
+//! when the session's path names this device, by `"local"` or by the slug the
+//! daemon gives it. For any other folder, and for one that cannot be read, it
+//! shows why in place of the rows, and no file action runs.
 
-use std::path::PathBuf;
+use std::path::Path;
 
 use gpui::{
 	div, AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
-	InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, Styled as _,
-	Subscription, Window,
+	InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
+	Styled as _, Subscription, Task, Window,
 };
 
-use sd_native_model::{ExplorerMode, ExplorerSession, Row, Selection, VecRowSource, ViewMode};
+use sd_native_model::adapters::dir::{on_daemon, DaemonRuntime};
+use sd_native_model::{
+	ExplorerMode, ExplorerSession, Row, RowId, Selection, VecRowSource, ViewMode, WindowCx,
+};
 use sd_native_services::wire::{DirectorySortBy, SdPath};
+use sd_native_theme::ActiveTheme as _;
 use sd_native_ui::{DialogHost, ToastHost};
 
 use crate::actions::{Copy, Cut, Open, Paste, Rename, Trash, ViewGrid, ViewList};
@@ -46,8 +55,19 @@ pub struct ExplorerPane {
 	search: Entity<SearchResults>,
 	pub(crate) dialogs: Entity<DialogHost>,
 	pub(crate) toasts: Entity<ToastHost>,
-	pub(crate) dir: Option<PathBuf>,
+	/// The session folder last followed, whether or not it could be shown.
+	place: Option<SdPath>,
+	/// The folder `rows` lists, as the session names it. None when the
+	/// session's folder is not on this device or cannot be read.
+	pub(crate) dir: Option<SdPath>,
 	pub(crate) rows: Vec<Row>,
+	/// Why there are no rows, shown in their place.
+	pub(crate) notice: Option<SharedString>,
+	/// The slug the daemon gives this device, once it has answered.
+	device: Option<String>,
+	/// The library `device` was asked of.
+	device_library: Option<RowId>,
+	device_load: Option<Task<()>>,
 	sort: DirectorySortBy,
 	pub(crate) renaming: Option<(Entity<RenameField>, Subscription)>,
 	/// Every toast shown, for the tests.
@@ -58,12 +78,43 @@ pub struct ExplorerPane {
 	focused_once: bool,
 }
 
-/// The folder on this disk the session browses; none while it searches.
-fn session_folder(session: &Entity<ExplorerSession>, cx: &App) -> Option<PathBuf> {
-	match session.read(cx).path() {
-		Some(SdPath::Physical { path, .. }) => Some(path.clone()),
+/// `place` as a path on this disk, or none when it is not known to be on this
+/// device. `device` is this device's slug; until it is known only
+/// [`local::DEVICE`] counts, since another device's paths read as this one's.
+fn path_here<'a>(place: &'a SdPath, device: Option<&str>) -> Option<&'a Path> {
+	match place {
+		SdPath::Physical { device_slug, path }
+			if device_slug == local::DEVICE || Some(device_slug.as_str()) == device =>
+		{
+			Some(path)
+		}
 		_ => None,
 	}
+}
+
+/// The rows of `place`, or what to tell the user instead.
+fn read_place(
+	place: &SdPath,
+	device: Option<&str>,
+	sort: DirectorySortBy,
+) -> Result<Vec<Row>, SharedString> {
+	let Some(path) = path_here(place, device) else {
+		return Err(match place {
+			SdPath::Physical { .. } if device.is_none() => {
+				"Can't show this folder: Spacedrive doesn't know yet whether it is on this device"
+					.into()
+			}
+			SdPath::Physical { device_slug, .. } => format!(
+				"This folder is on another device ({device_slug}) and can't be shown here yet"
+			)
+			.into(),
+			_ => "This folder is not on this device and can't be shown here yet".into(),
+		});
+	};
+	let mut rows = local::read_dir(path)
+		.map_err(|error| format!("Could not open {}: {error}", path.display()))?;
+	local::sort_rows(&mut rows, sort);
+	Ok(rows)
 }
 
 impl ExplorerPane {
@@ -71,11 +122,15 @@ impl ExplorerPane {
 		flows::bind_keys(cx);
 		let search = SearchResults::build(session.clone(), cx);
 		cx.new(|cx| {
-			let dir = session_folder(&session, cx).or_else(local::home);
-			let rows = dir
-				.as_deref()
-				.and_then(|dir| local::read_dir(dir).ok())
-				.unwrap_or_default();
+			let sort = DirectorySortBy::Name;
+			let place = session.read(cx).path().cloned();
+			// The window, and so the daemon, comes with the first render.
+			// Until then only a `"local"` folder is known to be here.
+			let (dir, rows, notice) = match place.as_ref().map(|at| read_place(at, None, sort)) {
+				Some(Ok(rows)) => (place.clone(), rows, None),
+				Some(Err(notice)) => (None, Vec::new(), Some(notice)),
+				None => (None, Vec::new(), None),
+			};
 			let selection = cx.new(|_| Selection::default());
 			let source = cx.new(|_| VecRowSource::new(rows.clone()));
 			let list = cx.new(|cx| ListView::new(source.clone(), selection.clone(), cx));
@@ -91,9 +146,14 @@ impl ExplorerPane {
 				session,
 				dialogs: cx.new(DialogHost::new),
 				toasts: cx.new(ToastHost::new),
+				place,
 				dir,
 				rows,
-				sort: DirectorySortBy::Name,
+				notice,
+				device: None,
+				device_library: None,
+				device_load: None,
+				sort,
 				renaming: None,
 				#[cfg(test)]
 				toast_log: Default::default(),
@@ -124,15 +184,14 @@ impl ExplorerPane {
 			// The grid opens folders through the session; follow it.
 			cx.observe_in(&self.session, window, |pane, session, window, cx| {
 				if session.read(cx).is_searching() {
-					pane.search_started(window, cx);
+					pane.close_overlays(window, cx);
 				}
-				let target = session_folder(&session, cx);
-				if let Some(path) = target.filter(|path| pane.dir.as_ref() != Some(path)) {
-					pane.navigate(path, cx);
-				}
+				pane.follow_session(window, cx);
 				cx.notify();
 			}),
 		];
+		// The session may have moved between the build and this render.
+		self.follow_session(window, cx);
 	}
 
 	fn list_event(&mut self, event: &ListEvent, window: &mut Window, cx: &mut Context<Self>) {
@@ -158,35 +217,121 @@ impl ExplorerPane {
 		}
 	}
 
-	/// Open a folder. A folder that cannot be read leaves the pane where it
-	/// is.
-	fn navigate(&mut self, dir: PathBuf, cx: &mut Context<Self>) {
-		let Ok(mut rows) = local::read_dir(&dir) else {
+	/// Go where the session has gone. A search has no folder and leaves the
+	/// pane on the one it covers.
+	fn follow_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		let Some(place) = self.session.read(cx).path().cloned() else {
 			return;
 		};
-		local::sort_rows(&mut rows, self.sort);
-		self.rows = rows;
-		self.dir = Some(dir);
+		if self.place.as_ref() == Some(&place) {
+			return;
+		}
+		let known = path_here(&place, self.device.as_deref()).is_some();
+		self.open(place, window, cx);
+		// The slug may not have loaded, or may have changed since.
+		if !known {
+			self.load_device(window, cx);
+		}
+	}
+
+	/// Show `place` with nothing selected, or why it cannot be shown.
+	fn open(&mut self, place: SdPath, window: &mut Window, cx: &mut Context<Self>) {
+		self.close_overlays(window, cx);
+		self.place = Some(place);
 		self.selection.update(cx, |selection, cx| {
 			selection.clear();
 			cx.notify();
 		});
+		self.read(window, cx);
 		self.show_rows(true, cx);
 	}
 
-	/// Read the folder again after a file op, keeping the scroll position
-	/// and what is still selected.
-	pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
-		let Some(Ok(mut rows)) = self.dir.as_deref().map(local::read_dir) else {
-			return;
-		};
-		local::sort_rows(&mut rows, self.sort);
-		self.rows = rows;
+	/// Read `place` into `rows`. When that fails nothing of the old folder
+	/// stays for a file action to reach.
+	fn read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		let Some(place) = &self.place else { return };
+		match read_place(place, self.device.as_deref(), self.sort) {
+			Ok(rows) => {
+				self.rows = rows;
+				self.dir = Some(place.clone());
+				self.notice = None;
+			}
+			Err(notice) => {
+				self.rows.clear();
+				self.dir = None;
+				self.notice = Some(notice);
+				self.close_overlays(window, cx);
+			}
+		}
+		cx.notify();
+	}
+
+	/// Read the folder again, keeping the scroll position and what is still
+	/// selected.
+	pub(crate) fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		self.read(window, cx);
 		self.show_rows(false, cx);
 		let source = self.source.clone();
 		self.selection.update(cx, |selection, cx| {
 			selection.retain_present(source.read(cx));
 			cx.notify();
+		});
+	}
+
+	/// Whether the rows are those of the folder the session is on.
+	pub(crate) fn shows_session_folder(&self, cx: &App) -> bool {
+		self.dir.is_some() && self.dir.as_ref() == self.session.read(cx).path()
+	}
+
+	/// Ask the daemon for this device's slug, which the sidebar's own folders
+	/// carry. Without an answer what was known stands.
+	fn load_device(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		let Some(window_cx) = WindowCx::get(window, cx) else {
+			return;
+		};
+		let Some(library) = window_cx.library_id else {
+			return;
+		};
+		let client = window_cx.clients.sidebar.clone();
+		let runtime = cx.try_global::<DaemonRuntime>().cloned();
+		self.device_load = Some(cx.spawn_in(window, async move |this, cx| {
+			let answer = on_daemon(runtime, async move { client.devices(library).await }).await;
+			let Some(Ok(devices)) = answer else { return };
+			let slug = devices
+				.into_iter()
+				.find(|device| device.is_current)
+				.map(|device| device.slug);
+			let _ = this.update_in(cx, |pane, window, cx| pane.set_device(slug, window, cx));
+		}));
+	}
+
+	/// This device's slug is now `slug`: look again at a folder named by one.
+	fn set_device(&mut self, slug: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+		if self.device == slug {
+			return;
+		}
+		self.device = slug;
+		if let Some(place) = self
+			.place
+			.clone()
+			.filter(|place| path_here(place, None).is_none())
+		{
+			self.open(place, window, cx);
+		}
+	}
+
+	/// Ask for the slug again when the window's library changes. Another
+	/// library may give the old slug to another device.
+	fn follow_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		let library = WindowCx::get(window, cx).and_then(|window_cx| window_cx.library_id);
+		if self.device_library == library {
+			return;
+		}
+		self.device_library = library;
+		cx.defer_in(window, |pane, window, cx| {
+			pane.device_load = None;
+			pane.set_device(None, window, cx);
+			pane.load_device(window, cx);
 		});
 	}
 
@@ -226,9 +371,24 @@ impl Render for ExplorerPane {
 			window.focus(&self.focus, cx);
 			self.subscribe(window, cx);
 		}
+		self.follow_library(window, cx);
+		let theme = cx.theme();
+		let (text_size, text_color) = (theme.text_sm, theme.ink_dull);
 		let session = self.session.read(cx);
 		let view: AnyElement = if session.is_searching() {
 			self.search.clone().into_any_element()
+		} else if let Some(notice) = &self.notice {
+			div()
+				.debug_selector(|| "explorer-notice".into())
+				.flex_1()
+				.flex()
+				.items_center()
+				.justify_center()
+				.p_4()
+				.text_size(text_size)
+				.text_color(text_color)
+				.child(notice.clone())
+				.into_any_element()
 		} else {
 			match session.view_mode {
 				ViewMode::List => self.list.clone().into_any_element(),
