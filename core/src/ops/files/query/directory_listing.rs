@@ -433,6 +433,16 @@ impl DirectoryListingQuery {
 
 		tracing::debug!("DirectoryListingQuery path={:?}", self.input.path);
 
+		// A folder a new partition is still taking over resolves to scratch,
+		// and a walk dispatched there would be dropped with the scratch copy.
+		// The partition may answer for the folder once the handoff is over, so
+		// the listing starts again. The same goes for a store refill about to
+		// clear the copy: a walk started before it would be cleared too.
+		if cache.handed_over(&local_path).await {
+			return Box::pin(self.query_arena_directory_impl(context.clone(), library_id, after))
+				.await;
+		}
+
 		// Get library to dispatch indexer job
 		if let Some(library) = context.get_library(library_id).await {
 			// Create cache entry and get the index to share with the job
@@ -3740,5 +3750,126 @@ mod tests {
 			.execute(fixture.core.context.clone(), fixture.session())
 			.await;
 		assert!(matches!(lapsed, Err(QueryError::InvalidInput(_))));
+	}
+
+	/// With no source on a drive, opening a folder walks it into scratch. The
+	/// first source on the drive creates the drive's partition, and the folder
+	/// resolves to it from then on. A listing straight after must still hold
+	/// the folder (it read as `total_count` 0 until a fresh walk landed, about
+	/// 47s at a million entries), and must not dispatch that walk at all.
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_listing_right_after_the_first_source_on_a_drive_is_not_empty() {
+		use crate::ops::indexing::{volume_index::tests::tracked_volume, VolumeAnchor};
+
+		const FILES: usize = 40;
+		let fixture = Fixture::new().await;
+		let drive = fixture.source.parent().expect("a root").to_path_buf();
+		let browsed = drive.join("browsed");
+		let sibling = drive.join("sibling");
+		std::fs::create_dir(&browsed).expect("mkdir");
+		std::fs::create_dir(&sibling).expect("mkdir");
+		for i in 0..FILES {
+			std::fs::write(browsed.join(format!("file-{i}.txt")), "x").expect("write");
+		}
+
+		// Browsed with nothing tracked over its drive: the walk lands in scratch.
+		walk(&fixture, &browsed, FILES as u32).await;
+		let index = fixture.core.context.volume_index();
+		assert_eq!(
+			index.resolve(&browsed).volume,
+			crate::ops::indexing::sources::VolumeKey::Scratch
+		);
+
+		// The first source on the drive, as `sources.track` makes it: the drive
+		// is mapped, then the source registered over it.
+		let anchor = tracked_volume(fixture.library.db(), &drive).await;
+		index.track_volume(anchor.uuid, drive.clone());
+		index
+			.register_source_in(
+				Some(fixture.library.id()),
+				&sibling,
+				Some(VolumeAnchor {
+					uuid: anchor.uuid,
+					mount_point: drive.clone(),
+				}),
+			)
+			.await
+			.expect("registered");
+		assert_ne!(
+			index.resolve(&browsed).volume,
+			crate::ops::indexing::sources::VolumeKey::Scratch,
+			"the drive has a partition of its own now"
+		);
+
+		// Straight away, on the first look, with nothing waited for.
+		let listing = page(
+			&fixture,
+			&browsed,
+			DirectorySortBy::Name,
+			false,
+			Some(10),
+			None,
+			None,
+		)
+		.await
+		.expect("listed");
+		assert_eq!(listing.total_count, FILES as u32);
+		assert_eq!(listing.files.len(), 10);
+		assert!(
+			!index.is_indexing(&browsed),
+			"the folder was served, not walked over again"
+		);
+	}
+
+	/// A folder opened while the drive's new partition is still taking over the
+	/// folder around it is walked into the partition, never into the scratch
+	/// copy that is about to be dropped.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_folder_opened_during_a_handoff_is_walked_into_the_partition() {
+		use crate::ops::indexing::{
+			sources::VolumeKey,
+			volume_index::{held_handoff as held, tests::tracked_volume},
+		};
+
+		let fixture = Fixture::new().await;
+		let drive = fixture.source.parent().expect("a root").to_path_buf();
+		let browsed = drive.join("browsed");
+		let sub = browsed.join("sub");
+		std::fs::create_dir_all(&sub).expect("mkdir");
+		for name in ["a.txt", "b.txt", "c.txt"] {
+			std::fs::write(sub.join(name), "x").expect("write");
+		}
+		walk(&fixture, &browsed, 1).await;
+		let index = fixture.core.context.volume_index();
+		assert_eq!(index.resolve(&browsed).volume, VolumeKey::Scratch);
+
+		held::hold(&drive);
+		let anchor = tracked_volume(fixture.library.db(), &drive).await;
+		index.track_volume(anchor.uuid, drive.clone());
+		assert_eq!(index.resolve(&sub).volume, VolumeKey::Scratch);
+		held::reached(&drive).await;
+
+		let listing = page(
+			&fixture,
+			&sub,
+			DirectorySortBy::Name,
+			false,
+			None,
+			None,
+			None,
+		);
+		let settled = async {
+			while index.handoff_waiters(&sub) == 0 && !index.is_indexing(&sub) {
+				tokio::task::yield_now().await;
+			}
+			let walked_into_scratch = index.is_indexing(&sub);
+			held::release(&drive);
+			walked_into_scratch
+		};
+		let (listing, walked_into_scratch) = tokio::join!(listing, settled);
+		listing.expect("listed");
+		assert!(!walked_into_scratch, "the walk waits for the handoff");
+		assert_ne!(index.resolve(&sub).volume, VolumeKey::Scratch);
+		walk(&fixture, &sub, 3).await;
 	}
 }

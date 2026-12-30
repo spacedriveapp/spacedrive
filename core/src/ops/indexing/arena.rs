@@ -51,7 +51,7 @@ use super::types::{
 };
 use super::{EntryId, NameCache, NameRegistry, NodeArena};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
@@ -136,6 +136,93 @@ pub struct KnownChild {
 	pub entries: u64,
 }
 
+/// How many times a piece-by-piece copy out of an arena starts over after
+/// the arena was compacted under it, before it gives up.
+const SUBTREE_RESTARTS: u32 = 8;
+
+/// One entry read out of an arena with everything a copy of it needs, so
+/// the copy can be made after the arena's lock is let go.
+pub(crate) struct AdoptedEntry {
+	uuid: Option<Uuid>,
+	metadata: EntryMetadata,
+	meta: PackedMetadata,
+	content_kind: Option<ContentKind>,
+	flags: Option<u32>,
+	stub: Option<Rollup>,
+	/// A directory's stamp when it was read, for a copy that has to tell
+	/// whether the directory changed before it lands. `None` for a file and
+	/// for a directory the read stops at.
+	stamp: Option<u32>,
+}
+
+impl AdoptedEntry {
+	/// The directory this entry is and its stamp when it was read, unless it
+	/// is a file or a directory the read stopped at.
+	pub(crate) fn directory_stamp(&self) -> Option<(&Path, u32)> {
+		self.stamp
+			.map(|stamp| (self.metadata.path.as_path(), stamp))
+	}
+}
+
+/// How far a copy out of an arena has got, between the pieces it is read
+/// in. See [`Arena::read_subtree`].
+pub(crate) struct SubtreeRead {
+	root: PathBuf,
+	/// Directories that are taken without anything beneath them.
+	stops: Vec<PathBuf>,
+	pending: Vec<EntryId>,
+	layout: Option<u64>,
+	restarts: u32,
+}
+
+impl SubtreeRead {
+	pub(crate) fn new(root: PathBuf, stops: Vec<PathBuf>) -> Self {
+		Self {
+			root,
+			stops,
+			pending: Vec::new(),
+			layout: None,
+			restarts: 0,
+		}
+	}
+}
+
+/// What one piece of a [`SubtreeRead`] came to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum SubtreeStep {
+	/// More of the subtree is left to read.
+	More,
+	/// The whole subtree has been read.
+	Done,
+	/// The copy cannot be finished: the root is gone, or the arena kept
+	/// being renumbered under it.
+	Lost,
+}
+
+/// A removal of part of an arena made in pieces. See [`Arena::begin_prune`].
+pub(crate) struct Prune {
+	root: PathBuf,
+	keep: Vec<PathBuf>,
+	/// The entry at `root` itself stays; only what lies beneath it goes.
+	spare_root: bool,
+	pending: Vec<EntryId>,
+	/// `pending` is every entry left to remove, found by path, rather than
+	/// the tops of subtrees that are walked as they go.
+	flat: bool,
+	layout: u64,
+	/// Storage the closing compaction replaced, for the caller to drop once
+	/// it has let go of the arena's lock. See [`Prune::take_retired`].
+	retired: Option<NodeArena>,
+}
+
+impl Prune {
+	/// The node storage the last piece's compaction replaced, if it
+	/// compacted. Dropping it is slow at a million slots and needs no lock.
+	pub(crate) fn take_retired(&mut self) -> Option<NodeArena> {
+		self.retired.take()
+	}
+}
+
 /// Memory-efficient index for browsing unmanaged paths.
 pub struct Arena {
 	arena: NodeArena,
@@ -169,7 +256,24 @@ pub struct Arena {
 	/// built. Slot numbers read under one value name the same entries, or a
 	/// vacant slot, under the same value later.
 	layout: u64,
+	/// The folder being copied into this arena, while one is. See
+	/// [`Arena::begin_adoption`].
+	adoption: Option<Adoption>,
 	pub stats: IndexerStats,
+}
+
+/// A folder being copied into an arena a piece at a time, whether any of it
+/// has gone missing since the copy began, and which entries are the copy's.
+struct Adoption {
+	root: PathBuf,
+	lost: bool,
+	/// Entries that are here only because the copy added them. One the arena
+	/// already held is not among them, and one another writer has since
+	/// written is no longer: only these may be taken back.
+	added: HashSet<EntryId>,
+	/// The same entries as they were added, a directory before what it
+	/// holds. May name entries no longer in `added`.
+	order: Vec<EntryId>,
 }
 
 /// Detailed memory breakdown by component
@@ -254,6 +358,7 @@ impl Arena {
 			dirty: false,
 			generation: next_generation(),
 			layout: next_generation(),
+			adoption: None,
 			stats: IndexerStats::default(),
 		})
 	}
@@ -312,6 +417,8 @@ impl Arena {
 	fn detach(&mut self, path: &Path, id: EntryId) -> Rollup {
 		let rollup = self.arena.get(id).map(Rollup::of).unwrap_or_default();
 
+		self.note_adoption_loss(path);
+		self.disown_adopted(id);
 		self.path_index.remove(path);
 		self.id_to_path.remove(&id);
 		self.entry_uuids.remove(&id);
@@ -453,6 +560,7 @@ impl Arena {
 		registry: &FileTypeRegistry,
 	) -> std::io::Result<(Option<ContentKind>, Uuid)> {
 		if let Some(&existing_id) = self.path_index.get(&path) {
+			self.disown_adopted(existing_id);
 			// A repeat sighting of a known path is how a modification arrives:
 			// the watcher's update handler routes through here. Adopt the new
 			// size and timestamps and carry the difference up the ancestor
@@ -693,6 +801,19 @@ impl Arena {
 		let uuid = Uuid::now_v7();
 		self.entry_uuids.insert(entry_id, uuid);
 		uuid
+	}
+
+	/// Give the entry at `path` the identity its source's store has for it,
+	/// whatever it carried before.
+	pub(crate) fn set_uuid(&mut self, path: &Path, uuid: Uuid) {
+		let Some(&id) = self.path_index.get(path) else {
+			return;
+		};
+		if self.entry_uuids.insert(id, uuid) != Some(uuid) {
+			let parent = self.arena.get(id).and_then(|node| node.parent());
+			self.touch(parent);
+			self.mark_dirty();
+		}
 	}
 
 	/// Get the path for an entry by its UUID
@@ -1071,6 +1192,16 @@ impl Arena {
 	/// built in full before it replaces the old one, so a failure to map the
 	/// backing file leaves the index as it was.
 	pub fn compact(&mut self) -> std::io::Result<()> {
+		self.compact_retiring().map(drop)
+	}
+
+	/// [`Arena::compact`], handing back the node storage it replaced instead
+	/// of dropping it. Dropping a million-slot arena walks every slot and
+	/// unmaps its file, which is most of what a compaction costs, and it
+	/// needs nothing from this arena: the caller drops it once the lock is
+	/// released. The swap itself is still one step under the caller's lock,
+	/// so no reader sees the old and new layouts mixed.
+	pub(crate) fn compact_retiring(&mut self) -> std::io::Result<NodeArena> {
 		let map = self.live_projection();
 		let renumber = |id: EntryId| map.get(id.as_usize()).copied().flatten();
 
@@ -1088,7 +1219,7 @@ impl Arena {
 			moved.file_count = node.file_count;
 			fresh.insert(moved)?;
 		}
-		self.arena = fresh;
+		let retired = std::mem::replace(&mut self.arena, fresh);
 
 		self.path_index.retain(|_, id| match renumber(*id) {
 			Some(new) => {
@@ -1106,24 +1237,43 @@ impl Arena {
 		remap_keys(&mut self.content_kinds, renumber);
 		remap_keys(&mut self.collection_flags, renumber);
 		remap_keys(&mut self.stubs, renumber);
+		if let Some(adoption) = &mut self.adoption {
+			// The order may name slots the set has dropped, and a slot reused
+			// since then is somebody else's.
+			adoption.order.retain(|id| adoption.added.contains(id));
+			adoption.order = adoption.order.drain(..).filter_map(renumber).collect();
+			adoption.added = adoption.order.iter().copied().collect();
+		}
 		self.registry.remap(renumber);
 		// Slots moved, so an order held as slot numbers names other entries.
 		self.generation = next_generation();
 		self.layout = next_generation();
-		Ok(())
+		Ok(retired)
 	}
 
 	/// Compact when the free list has outgrown the live tree. Called after
 	/// every removal; a failure keeps the inflated arena, which still answers.
 	fn compact_if_inflated(&mut self) {
+		drop(self.compact_if_inflated_retiring());
+	}
+
+	/// [`Arena::compact_if_inflated`], handing back the replaced storage for
+	/// the caller to drop off the lock. `None` when nothing was compacted.
+	fn compact_if_inflated_retiring(&mut self) -> Option<NodeArena> {
 		let vacant = self.arena.vacant();
 		if vacant < COMPACT_MIN_VACANT || vacant <= self.arena.live() {
-			return;
+			return None;
 		}
 		let live = self.arena.live();
-		match self.compact() {
-			Ok(()) => tracing::debug!(live, vacant, "compacted arena"),
-			Err(err) => tracing::warn!(%err, live, vacant, "arena compaction failed"),
+		match self.compact_retiring() {
+			Ok(old) => {
+				tracing::debug!(live, vacant, "compacted arena");
+				Some(old)
+			}
+			Err(err) => {
+				tracing::warn!(%err, live, vacant, "arena compaction failed");
+				None
+			}
 		}
 	}
 
@@ -1582,6 +1732,8 @@ impl Arena {
 			let Some(descendant) = self.path_index.remove(&old_path) else {
 				continue;
 			};
+			self.note_adoption_loss(&old_path);
+			self.disown_adopted(descendant);
 			// `join("")` appends a separator, so the entry's own path is taken
 			// as given rather than built from an empty remainder.
 			let new_path = match old_path.strip_prefix(from) {
@@ -1656,6 +1808,472 @@ impl Arena {
 
 		self.compact_if_inflated();
 		count
+	}
+
+	/// Start watching over a copy of `root` into this arena: from here until
+	/// [`Arena::end_adoption`], an entry at or under `root` that is removed,
+	/// moved away or could not be written makes the copy short. What the copy
+	/// adds is remembered, so [`Arena::take_back_step`] can undo it.
+	pub(crate) fn begin_adoption(&mut self, root: &Path) {
+		self.adoption = Some(Adoption {
+			root: root.to_path_buf(),
+			lost: false,
+			added: HashSet::new(),
+			order: Vec::new(),
+		});
+	}
+
+	/// The folder being copied into this arena and what the copy added, a
+	/// directory before what it holds, for [`Arena::resume_adoption`].
+	pub(crate) fn adopted_paths(&self) -> Option<(PathBuf, Vec<PathBuf>)> {
+		let adoption = self.adoption.as_ref()?;
+		let paths = adoption
+			.order
+			.iter()
+			.filter(|id| adoption.added.contains(id))
+			.filter_map(|id| self.id_to_path.get(id).cloned())
+			.collect();
+		Some((adoption.root.clone(), paths))
+	}
+
+	/// Carry a copy's record into this arena, which replaced the one the copy
+	/// was being made in. `paths` are the entries the copy added that this
+	/// arena did not hold on its own. The copy counts as short, since it was
+	/// not made here.
+	pub(crate) fn resume_adoption(&mut self, root: PathBuf, paths: Vec<PathBuf>) {
+		let order: Vec<EntryId> = paths
+			.iter()
+			.filter_map(|path| self.path_index.get(path).copied())
+			.collect();
+		self.adoption = Some(Adoption {
+			root,
+			lost: true,
+			added: order.iter().copied().collect(),
+			order,
+		});
+	}
+
+	/// The entry is another writer's from here on, or is going away.
+	fn disown_adopted(&mut self, id: EntryId) {
+		if let Some(adoption) = &mut self.adoption {
+			adoption.added.remove(&id);
+		}
+	}
+
+	/// Take back up to `budget` more of the entries the copy of `root` added,
+	/// and answer whether any are left. An entry this arena held before the
+	/// copy, or that another writer has written since, stays, and so does a
+	/// directory that still holds one. The second value is the storage a
+	/// closing compaction replaced, for the caller to drop off the lock.
+	pub(crate) fn take_back_step(
+		&mut self,
+		root: &Path,
+		budget: usize,
+	) -> (bool, Option<NodeArena>) {
+		if !self
+			.adoption
+			.as_ref()
+			.is_some_and(|adoption| adoption.root == root)
+		{
+			return (false, None);
+		}
+		let Some(mut adoption) = self.adoption.take() else {
+			return (false, None);
+		};
+		// Children are dropped from a directory's list once per piece; taking
+		// them out one at a time is quadratic in a large folder.
+		let mut gone: HashMap<EntryId, HashSet<EntryId>> = HashMap::new();
+		for _ in 0..budget {
+			let Some(id) = adoption.order.pop() else {
+				break;
+			};
+			if !adoption.added.remove(&id) {
+				continue;
+			}
+			let (Some(node), Some(path)) = (self.arena.get(id), self.id_to_path.get(&id).cloned())
+			else {
+				continue;
+			};
+			// What it held went before it, so anything left is not the copy's.
+			if node.children.len() > gone.get(&id).map_or(0, HashSet::len) {
+				continue;
+			}
+			let (removed, parent) = (Rollup::of(node), node.parent());
+			gone.remove(&id);
+			self.bump_ancestors(parent, removed.removed());
+			self.detach(&path, id);
+			if let Some(parent) = parent {
+				gone.entry(parent).or_default().insert(id);
+			}
+			self.mark_dirty();
+		}
+		for (parent, children) in gone {
+			if let Some(node) = self.arena.get_mut(parent) {
+				node.children.retain(|child| !children.contains(child));
+			}
+			self.touch(Some(parent));
+		}
+		let more = !adoption.order.is_empty();
+		adoption.lost = true;
+		self.adoption = Some(adoption);
+		if more {
+			return (true, None);
+		}
+		(false, self.compact_if_inflated_retiring())
+	}
+
+	/// Whether everything copied under `root` since
+	/// [`Arena::begin_adoption`] is still here. False as well for an arena
+	/// that replaced the one the copy began in.
+	pub(crate) fn adoption_is_whole(&self, root: &Path) -> bool {
+		self.adoption
+			.as_ref()
+			.is_some_and(|adoption| adoption.root == root && !adoption.lost)
+	}
+
+	pub(crate) fn end_adoption(&mut self) {
+		self.adoption = None;
+	}
+
+	fn note_adoption_loss(&mut self, path: &Path) {
+		if let Some(adoption) = &mut self.adoption {
+			adoption.lost = adoption.lost || path.starts_with(&adoption.root);
+		}
+	}
+
+	/// The stamp of the directory at `path`, as [`Arena::children_stamp`]
+	/// reads it. `None` when the arena does not hold the path.
+	pub(crate) fn stamp_of(&self, path: &Path) -> Option<u32> {
+		let id = *self.path_index.get(path)?;
+		self.children_stamp(id)
+	}
+
+	/// Read the next piece of a copy out of this arena: up to `budget`
+	/// entries of `read`'s subtree, parents before what they hold, into
+	/// `out`. Nothing in this arena changes.
+	///
+	/// A copy is made of pieces so the lock on this arena is held for one
+	/// piece at a time; see [`Arena::adopt_entries`] for the other half. A
+	/// directory named in the read's stops is taken without anything beneath
+	/// it. Between pieces the arena may change: an entry removed and its slot
+	/// reused is recognised by its path and passed over, and a compaction,
+	/// which renumbers every slot, starts the read again from its root (what
+	/// was already copied is offered again and taken as the same entries).
+	/// `Lost` means the root is gone, or the arena kept being renumbered, and
+	/// the copy cannot be finished.
+	pub(crate) fn read_subtree(
+		&self,
+		read: &mut SubtreeRead,
+		budget: usize,
+		out: &mut Vec<AdoptedEntry>,
+	) -> SubtreeStep {
+		if read.layout != Some(self.layout) {
+			if read.layout.is_some() {
+				read.restarts += 1;
+				if read.restarts > SUBTREE_RESTARTS {
+					return SubtreeStep::Lost;
+				}
+			}
+			read.layout = Some(self.layout);
+			read.pending.clear();
+			match self.path_index.get(&read.root) {
+				Some(&id) => read.pending.push(id),
+				None => return SubtreeStep::Lost,
+			}
+		}
+		let mut taken = 0usize;
+		while taken < budget {
+			let Some(id) = read.pending.pop() else {
+				break;
+			};
+			let (Some(node), Some(path)) = (self.arena.get(id), self.id_to_path.get(&id)) else {
+				continue;
+			};
+			if !path.starts_with(&read.root)
+				|| read
+					.stops
+					.iter()
+					.any(|stop| path.starts_with(stop) && path != stop)
+			{
+				continue;
+			}
+			let Some(metadata) = self.get_entry_ref(path) else {
+				continue;
+			};
+			let stopped = read.stops.iter().any(|stop| path == stop);
+			if !stopped {
+				read.pending.extend(node.children.iter().copied());
+			}
+			out.push(AdoptedEntry {
+				uuid: self.entry_uuids.get(&id).copied(),
+				metadata,
+				meta: node.meta,
+				content_kind: self.content_kinds.get(&id).copied(),
+				flags: self.collection_flags.get(&id).copied(),
+				stub: self.stubs.get(&id).copied(),
+				stamp: (node.is_directory() && !stopped).then_some(node.children_stamp),
+			});
+			taken += 1;
+		}
+		if read.pending.is_empty() {
+			SubtreeStep::Done
+		} else {
+			SubtreeStep::More
+		}
+	}
+
+	/// Add entries read out of another arena by [`Arena::read_subtree`], and
+	/// answer how many were added.
+	///
+	/// This is how a partition created after a folder was browsed takes the
+	/// folder over from the scratch arena. Each entry keeps its identity,
+	/// stat, content kind and, for a directory the walk summarised, the
+	/// totals it stood for, and counts in this arena's indexer stats as the
+	/// walk that found it counted it. Everything else is built by this arena
+	/// the way a walk would build it: a node takes a fresh directory stamp
+	/// from the process-wide counter and this arena has its own layout, so an
+	/// order a listing cached against the old arena can never match the copy.
+	/// Ancestors are created as placeholders, as `add_entry` does. An entry
+	/// offered twice is taken as the same entry, and one this arena already
+	/// held stays its own: only what was added here is the copy's to take
+	/// back.
+	pub(crate) fn adopt_entries(&mut self, entries: Vec<AdoptedEntry>) -> usize {
+		let registry = FileTypeRegistry::current();
+		let mut copied = 0usize;
+		for entry in entries {
+			let path = entry.metadata.path.clone();
+			let (kind, size) = (entry.metadata.kind, entry.metadata.size);
+			let already_ours = self.path_index.get(&path).is_some_and(|id| {
+				self.adoption
+					.as_ref()
+					.is_some_and(|adoption| adoption.added.contains(id))
+			});
+			let Ok((added, _)) =
+				self.add_entry_with_registry(path.clone(), entry.uuid, entry.metadata, &registry)
+			else {
+				self.note_adoption_loss(&path);
+				continue;
+			};
+			let Some(&adopted) = self.path_index.get(&path) else {
+				continue;
+			};
+			if let Some(adoption) = &mut self.adoption {
+				if added.is_some() {
+					adoption.order.push(adopted);
+				}
+				if added.is_some() || already_ours {
+					adoption.added.insert(adopted);
+				}
+			}
+			// What the walk learned beyond the stat: the node's own packed
+			// metadata, the content kind it was given, and its collections.
+			if let Some(copy) = self.arena.get_mut(adopted) {
+				copy.meta = entry.meta;
+			}
+			if let Some(kind) = entry.content_kind {
+				self.content_kinds.insert(adopted, kind);
+			}
+			if let Some(flags) = entry.flags {
+				self.collection_flags.insert(adopted, flags);
+			}
+			// A count never stands in for a directory this arena enumerates.
+			let enumerated = self
+				.arena
+				.get(adopted)
+				.is_some_and(|node| !node.children.is_empty());
+			if let Some(totals) = entry.stub.filter(|_| !enumerated) {
+				self.summarise(&path, totals);
+			}
+			if added.is_some() {
+				match kind {
+					EntryKind::File => {
+						self.stats.files += 1;
+						self.stats.bytes += size;
+					}
+					EntryKind::Directory => self.stats.dirs += 1,
+					EntryKind::Symlink => self.stats.symlinks += 1,
+				}
+			}
+			copied += 1;
+		}
+		copied
+	}
+
+	/// Start removing `root` and everything beneath it, except what lies at
+	/// or under a path in `keep` and the directories leading down to it,
+	/// which stay as they are. [`Arena::prune_step`] removes the rest a piece
+	/// at a time.
+	///
+	/// What goes is cut out of the tree here, at once: from here on no
+	/// listing reaches it and no rollup counts it. Only the bookkeeping of
+	/// the entries themselves is left for the pieces, so a lock on this arena
+	/// is never held for the whole of a large subtree.
+	pub(crate) fn begin_prune(&mut self, root: &Path, keep: Vec<PathBuf>) -> Prune {
+		self.start_prune(root, keep, false)
+	}
+
+	/// [`Arena::begin_prune`] for what lies beneath `root`, leaving the entry
+	/// at `root` itself with its identity.
+	pub(crate) fn begin_prune_beneath(&mut self, root: &Path, keep: Vec<PathBuf>) -> Prune {
+		self.start_prune(root, keep, true)
+	}
+
+	fn start_prune(&mut self, root: &Path, keep: Vec<PathBuf>, spare_root: bool) -> Prune {
+		let keep: Vec<PathBuf> = keep
+			.into_iter()
+			.filter(|kept| kept.starts_with(root))
+			.collect();
+		let mut prune = Prune {
+			root: root.to_path_buf(),
+			keep,
+			spare_root,
+			pending: Vec::new(),
+			flat: false,
+			layout: self.layout,
+			retired: None,
+		};
+		let Some(&root_id) = self.path_index.get(root) else {
+			return prune;
+		};
+		if prune.keep.iter().any(|kept| kept == root) {
+			return prune;
+		}
+		let mut leading: HashSet<EntryId> = HashSet::new();
+		if spare_root {
+			leading.insert(root_id);
+		}
+		for kept in &prune.keep {
+			for ancestor in kept.ancestors().skip(1) {
+				if !ancestor.starts_with(root) {
+					break;
+				}
+				if let Some(&id) = self.path_index.get(ancestor) {
+					leading.insert(id);
+				}
+			}
+		}
+
+		if leading.is_empty() {
+			let Some(node) = self.arena.get(root_id) else {
+				return prune;
+			};
+			let (removed, parent) = (Rollup::of(node), node.parent());
+			if let Some(parent_node) = parent.and_then(|parent| self.arena.get_mut(parent)) {
+				parent_node.remove_child(root_id);
+			}
+			self.cut_from_parent(root_id);
+			self.touch(parent);
+			self.bump_ancestors(parent, removed.removed());
+			prune.pending.push(root_id);
+		} else {
+			for &dir in &leading {
+				let Some(node) = self.arena.get(dir) else {
+					continue;
+				};
+				let doomed: Vec<EntryId> = node
+					.children
+					.iter()
+					.copied()
+					.filter(|child| {
+						!leading.contains(child)
+							&& !self
+								.id_to_path
+								.get(child)
+								.is_some_and(|path| prune.keep.iter().any(|kept| kept == path))
+					})
+					.collect();
+				if doomed.is_empty() {
+					continue;
+				}
+				let mut removed = Rollup::default();
+				for &child in &doomed {
+					if let Some(child_node) = self.arena.get(child) {
+						removed += Rollup::of(child_node);
+					}
+				}
+				for &child in &doomed {
+					self.cut_from_parent(child);
+				}
+				let gone: HashSet<EntryId> = doomed.iter().copied().collect();
+				if let Some(node) = self.arena.get_mut(dir) {
+					node.children.retain(|child| !gone.contains(child));
+				}
+				self.touch(Some(dir));
+				self.bump_ancestors(Some(dir), removed.removed());
+				prune.pending.extend(doomed);
+			}
+		}
+		self.mark_dirty();
+		prune
+	}
+
+	/// Unlink a node that is going from the directory above it, so an entry
+	/// written under it before it is gone carries its bytes no higher.
+	fn cut_from_parent(&mut self, id: EntryId) {
+		let Some(node) = self.arena.get(id) else {
+			return;
+		};
+		let name_ref = NameRef::new(node.name(), MaybeEntryId::NONE);
+		if let Some(node) = self.arena.get_mut(id) {
+			node.name_ref = name_ref;
+		}
+	}
+
+	/// Remove up to `budget` more entries of a [`Prune`], and answer whether
+	/// any are left. A compaction between pieces renumbers the slots still
+	/// to go, so they are found again by path; an entry whose slot was
+	/// reused for something else is recognised by its path and left alone.
+	pub(crate) fn prune_step(&mut self, prune: &mut Prune, budget: usize) -> bool {
+		if prune.layout != self.layout {
+			prune.layout = self.layout;
+			prune.flat = true;
+			let (root, keep, spare_root) = (&prune.root, &prune.keep, prune.spare_root);
+			prune.pending = self
+				.path_index
+				.iter()
+				.filter(|(path, _)| {
+					path.starts_with(root)
+						&& !(spare_root && *path == root)
+						&& !keep
+							.iter()
+							.any(|kept| path.starts_with(kept) || kept.starts_with(path))
+				})
+				.map(|(_, &id)| id)
+				.collect();
+		}
+		let mut removed = 0usize;
+		while removed < budget {
+			let Some(id) = prune.pending.pop() else {
+				break;
+			};
+			let Some(path) = self.id_to_path.get(&id).cloned() else {
+				continue;
+			};
+			if !path.starts_with(&prune.root)
+				|| prune
+					.keep
+					.iter()
+					.any(|kept| path.starts_with(kept) || kept.starts_with(&path))
+			{
+				continue;
+			}
+			if !prune.flat {
+				if let Some(node) = self.arena.get(id) {
+					prune.pending.extend(node.children.iter().copied());
+				}
+			}
+			self.detach(&path, id);
+			removed += 1;
+		}
+		if removed > 0 {
+			self.mark_dirty();
+		}
+		if prune.pending.is_empty() {
+			prune.retired = self.compact_if_inflated_retiring();
+			prune.layout = self.layout;
+			return false;
+		}
+		true
 	}
 
 	/// Reconstructs paths for all entries and returns them as a HashMap.
@@ -1775,6 +2393,7 @@ impl Arena {
 			dirty: false,
 			generation: next_generation(),
 			layout: next_generation(),
+			adoption: None,
 			stats,
 		};
 		index.recompute_rollups();
@@ -2889,5 +3508,192 @@ mod rollup_tests {
 		moved(&mut index, "remove a child directory", &|index| {
 			assert!(index.remove_directory_tree(&dir.join("sub")) > 0);
 		});
+	}
+}
+
+/// B4: the end-of-discard compaction of scratch holds its lock only for the
+/// swap; the replaced storage is dropped by the caller, off the lock.
+#[cfg(test)]
+mod scratch_compaction {
+	use super::*;
+	use tokio::sync::RwLock as TokioRwLock;
+
+	fn meta(path: &Path) -> EntryMetadata {
+		EntryMetadata {
+			kind: EntryKind::File,
+			path: path.to_path_buf(),
+			size: 1,
+			modified: None,
+			accessed: None,
+			created: None,
+			inode: None,
+			permissions: None,
+			uid: None,
+			gid: None,
+			link_target: None,
+			is_hidden: false,
+		}
+	}
+
+	fn put(index: &mut Arena, path: &Path) {
+		index
+			.add_entry(path.to_path_buf(), Uuid::now_v7(), meta(path))
+			.unwrap();
+	}
+
+	/// An arena with one kept file and enough pruned ones that vacancy
+	/// outgrows the live tree.
+	fn inflated() -> (Arena, PathBuf, PathBuf) {
+		let mut index = Arena::new().unwrap();
+		let keep = PathBuf::from("/keep");
+		let gone = PathBuf::from("/gone");
+		put(&mut index, &keep.join("a.bin"));
+		for i in 0..COMPACT_MIN_VACANT + 100 {
+			put(&mut index, &gone.join(format!("f{i}.bin")));
+		}
+		(index, keep, gone)
+	}
+
+	fn prune_all(index: &mut Arena, root: &Path) -> Prune {
+		let mut prune = index.begin_prune(root, Vec::new());
+		while index.prune_step(&mut prune, 512) {}
+		prune
+	}
+
+	/// Compaction completes and frees the space when nothing interferes,
+	/// and hands the replaced storage back instead of dropping it.
+	#[test]
+	fn compaction_frees_space_and_retires_the_old_storage() {
+		let (mut index, keep, gone) = inflated();
+		let slots = index.arena.len();
+		let layout = index.layout;
+		let uuid = index.get_entry_uuid(&keep.join("a.bin")).unwrap();
+
+		let mut prune = prune_all(&mut index, &gone);
+		let retired = prune.take_retired().expect("the closing step compacted");
+
+		assert_eq!(retired.len(), slots, "the old storage comes back whole");
+		assert_eq!(index.arena.vacant(), 0);
+		assert!(index.arena.len() < slots);
+		assert_ne!(index.layout, layout, "slot-numbered orders are invalidated");
+		assert_eq!(index.get_entry_uuid(&keep.join("a.bin")), Some(uuid));
+		assert_eq!(index.child_count(&keep), Some(1));
+		assert!(prune.take_retired().is_none());
+	}
+
+	/// A reader taking the lock around a compaction sees the arena before
+	/// it or after it, never between: the swap is one step under the lock.
+	#[tokio::test]
+	async fn a_reader_sees_the_old_arena_or_the_new_one() {
+		let (index, keep, gone) = inflated();
+		let slots = index.arena.len();
+		let index = Arc::new(TokioRwLock::new(index));
+
+		let mut guard = index.write().await;
+		let reader = {
+			let (index, keep) = (index.clone(), keep.clone());
+			tokio::spawn(async move {
+				let index = index.read().await;
+				(
+					index.arena.len(),
+					index.arena.vacant(),
+					index.child_count(&keep),
+					index.get_entry_uuid(&keep.join("a.bin")).is_some(),
+				)
+			})
+		};
+		tokio::task::yield_now().await;
+		assert!(!reader.is_finished(), "the reader waits on the compaction");
+		let mut prune = prune_all(&mut guard, &gone);
+		let retired = prune.take_retired();
+		drop(guard);
+
+		let (len, vacant, children, uuid) = reader.await.unwrap();
+		assert!(retired.is_some());
+		assert_ne!(len, slots, "the reader sees the compacted arena");
+		assert_eq!((vacant, children, uuid), (0, Some(1), true));
+	}
+
+	/// A write queued behind the compaction lands in the new arena and is
+	/// kept, never applied to the retired one.
+	#[tokio::test]
+	async fn a_write_during_compaction_is_kept() {
+		let (index, keep, gone) = inflated();
+		let index = Arc::new(TokioRwLock::new(index));
+
+		let mut guard = index.write().await;
+		let writer = {
+			let (index, keep) = (index.clone(), keep.clone());
+			tokio::spawn(async move {
+				let mut index = index.write().await;
+				put(&mut index, &keep.join("late.bin"));
+			})
+		};
+		tokio::task::yield_now().await;
+		let mut prune = prune_all(&mut guard, &gone);
+		let retired = prune.take_retired();
+		drop(guard);
+		writer.await.unwrap();
+
+		let index = index.read().await;
+		assert!(retired.is_some());
+		assert_eq!(index.child_count(&keep), Some(2));
+		assert_eq!(index.arena.vacant(), 0);
+		let late = index
+			.path_index
+			.get(&keep.join("late.bin"))
+			.copied()
+			.unwrap();
+		assert!(index.arena.get(late).is_some());
+	}
+
+	/// The replaced storage leaves the lock with the caller: the lock is
+	/// free while it is still alive, which is the point of the change.
+	#[tokio::test]
+	async fn the_lock_is_free_while_the_old_storage_is_alive() {
+		let (index, _keep, gone) = inflated();
+		let index = Arc::new(TokioRwLock::new(index));
+		let mut prune = index.write().await.begin_prune(&gone, Vec::new());
+		loop {
+			let more = index.write().await.prune_step(&mut prune, 512);
+			if !more {
+				break;
+			}
+		}
+		let retired = prune.take_retired().expect("compacted");
+		assert!(index.try_write().is_ok(), "the lock is not held with it");
+		drop(retired);
+	}
+
+	/// Emptying a folder keeps its own entry and id, also when the arena is
+	/// renumbered between pieces.
+	#[test]
+	fn a_prune_beneath_a_folder_keeps_the_folder() {
+		for renumbered in [false, true] {
+			let mut index = Arena::new().unwrap();
+			let root = PathBuf::from("/drive/root");
+			put(&mut index, &root.join("gone"));
+			put(&mut index, &root.join("inner").join("kept"));
+			let uuid = index.get_or_assign_uuid(&root);
+			let mut prune = index.begin_prune_beneath(&root, vec![root.join("inner")]);
+			if renumbered {
+				index.compact().unwrap();
+			}
+			while index.prune_step(&mut prune, 1) {}
+			assert_eq!(index.get_entry_uuid(&root), Some(uuid));
+			assert!(!index.has_entry(&root.join("gone")));
+			assert!(index.has_entry(&root.join("inner").join("kept")));
+			assert_eq!(index.child_count(&root), Some(1));
+		}
+	}
+
+	/// Nothing to retire when the arena is not inflated.
+	#[test]
+	fn a_small_prune_retires_nothing() {
+		let mut index = Arena::new().unwrap();
+		put(&mut index, Path::new("/a/one.bin"));
+		put(&mut index, Path::new("/b/two.bin"));
+		let mut prune = prune_all(&mut index, Path::new("/b"));
+		assert!(prune.take_retired().is_none());
 	}
 }

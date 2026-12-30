@@ -487,9 +487,13 @@ impl JobHandler for IndexerJob {
 			if let Some(local_path) = self.config.path.index_key() {
 				let local_path = local_path.as_path();
 				let cache = ctx.library().core_context().volume_index();
+				// The walk's own arena says which partition it wrote to, so a
+				// walk whose folder moved to a new partition while it ran
+				// settles there and leaves the new partition alone.
+				let arena = self.arena.as_ref();
 				match &result {
-					Ok(_) => cache.mark_indexing_complete(local_path),
-					Err(_) => cache.mark_walk_failed(local_path),
+					Ok(_) => cache.mark_walk_complete(local_path, arena),
+					Err(_) => cache.mark_walk_failed_in(local_path, arena),
 				}
 				match &result {
 					Ok(_) => {
