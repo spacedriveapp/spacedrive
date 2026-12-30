@@ -82,9 +82,14 @@ impl ProcessManager {
 	fn load_definitions(&self) -> Vec<ServiceDefinition> {
 		match std::fs::read_to_string(&self.definitions_path) {
 			Ok(raw) => serde_json::from_str(&raw).unwrap_or_else(|err| {
+				// Log the kind and position of the failure, as the RPC
+				// server does for a request it cannot parse.
 				warn!(
-					"unreadable service definitions at {}: {err}",
-					self.definitions_path.display()
+					"unreadable service definitions at {}: {:?} error at line {} column {}",
+					self.definitions_path.display(),
+					err.classify(),
+					err.line(),
+					err.column()
 				);
 				Vec::new()
 			}),

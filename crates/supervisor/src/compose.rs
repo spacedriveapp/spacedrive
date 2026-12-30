@@ -21,11 +21,13 @@ async fn compose(
 	exec(&cmd, dir, &full_env).await.map_err(|e| e.to_string())
 }
 
+// The error names the action and the exit code only; compose's own output is
+// not part of it.
 fn must(result: ExecResult, action: &str) -> Result<ExecResult, String> {
 	if result.code != 0 {
 		return Err(format!(
-			"docker compose {action} failed: {}",
-			result.reason()
+			"docker compose {action} failed (exit code {}); run it in the project directory for details",
+			result.code
 		));
 	}
 	Ok(result)
@@ -117,4 +119,30 @@ pub async fn compose_summary(dir: &Path, runtime: &ContainerRuntime) -> Result<S
 		.filter(|c| c.state.as_deref() == Some("running"))
 		.count();
 	Ok(format!("{running}/{} containers running", containers.len()))
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn a_failure_names_the_action_and_exit_code_only() {
+		let value = "distinctive-value-5d20";
+		for (stdout, stderr) in [
+			(String::new(), format!("compose output {value}")),
+			(format!("compose output {value}"), String::new()),
+		] {
+			let result = ExecResult {
+				code: 15,
+				stdout,
+				stderr,
+			};
+			let error = must(result, "up").unwrap_err();
+			assert!(
+				error.contains("docker compose up failed (exit code 15)"),
+				"{error}"
+			);
+			assert!(!error.contains(value), "{error}");
+		}
+	}
 }
