@@ -215,6 +215,8 @@ pub struct PairConfirmProxyOutput {
 9. When all vouches reach a terminal state, the session becomes `Completed`.
 10. The voucher sends `ProxyPairingComplete` to the vouchee.
 
+The first `Accepted`, `Rejected` or `Unreachable` status a device gets in a round is final. Later changes to it are ignored.
+
 Once a device has accepted a vouch, `network.pair.vouch` refuses another round for the same session. A round that no device accepted can be repeated.
 
 ## Receiving device flow

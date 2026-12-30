@@ -282,35 +282,51 @@ fn vouch_request(voucher: &Node, info: &DeviceInfo) -> PairingMessage {
 	}
 }
 
+/// A registry change made while a message is being handled.
+enum Change<'a> {
+	Pair(&'a DeviceInfo),
+	Trust(Uuid, TrustLevel),
+}
+
 /// Handle `message` with a writer queued behind every use the handler makes
 /// of the registry. The registry lock is first come, first served, so a
 /// handler that asks for it again while still holding it never finishes.
 ///
-/// With `pair`, the writer at that turn pairs the device directly. Returns
-/// whether that turn came before the handler finished.
+/// With `change`, the writer at that turn makes it. Returns whether that turn
+/// came before the handler finished.
 async fn receive_between_writers(
 	node: &Node,
 	message: PairingMessage,
 	from: EndpointId,
-	pair: Option<(usize, &DeviceInfo)>,
+	change: Option<(usize, Change<'_>)>,
 ) -> bool {
-	let mut paired = false;
+	let mut changed = false;
 	let writers = async {
 		let mut held = node.registry.clone().write_owned().await;
 		for turn in 0.. {
-			if let Some((_, info)) = pair.filter(|(at, _)| *at == turn) {
-				held.complete_pairing(
-					info.device_id,
-					info.clone(),
-					keys(9),
-					None,
-					PairingType::Direct,
-					None,
-					None,
-				)
-				.await
-				.unwrap();
-				paired = true;
+			if let Some((_, change)) = change.as_ref().filter(|(at, _)| *at == turn) {
+				match change {
+					Change::Pair(info) => held
+						.complete_pairing(
+							info.device_id,
+							(*info).clone(),
+							keys(9),
+							None,
+							PairingType::Direct,
+							None,
+							None,
+						)
+						.await
+						.unwrap(),
+					Change::Trust(device, level) => {
+						let persistence = held.persistence();
+						persistence
+							.set_device_trust_level(*device, level.clone())
+							.await
+							.unwrap();
+					}
+				}
+				changed = true;
 			}
 			// The handler runs until it queues for the registry.
 			tokio::task::yield_now().await;
@@ -329,7 +345,44 @@ async fn receive_between_writers(
 	})
 	.await;
 	assert!(handled.is_ok(), "the handler waits for a lock it holds");
-	paired
+	changed
+}
+
+/// The target's answer to a vouch.
+fn vouch_answer(session_id: Uuid, target: Uuid, accepted: bool) -> PairingMessage {
+	PairingMessage::ProxyPairingResponse {
+		session_id,
+		accepting_device_id: target,
+		accepted,
+		reason: None,
+	}
+}
+
+async fn vouch_status(voucher: &Node, session_id: Uuid, target: Uuid) -> VouchStatus {
+	let session = voucher.handler.get_vouching_session(session_id).await;
+	let vouches = session.unwrap().vouches;
+	let vouch = vouches.into_iter().find(|vouch| vouch.device_id == target);
+	vouch.unwrap().status
+}
+
+/// The devices accepted and rejected in the one completion `voucher` sent.
+fn only_completion(voucher: &mut Node) -> (PairingMessage, Vec<Uuid>, Vec<Uuid>) {
+	let (_, message) = voucher.sent().expect("the round completes");
+	assert!(voucher.sent().is_none(), "one completion");
+	let PairingMessage::ProxyPairingComplete {
+		accepted_by,
+		rejected_by,
+		..
+	} = &message
+	else {
+		panic!("expected a completion");
+	};
+	let accepted = accepted_by
+		.iter()
+		.map(|device| device.device_info.device_id)
+		.collect();
+	let rejected = rejected_by.iter().map(|device| device.device_id).collect();
+	(message, accepted, rejected)
 }
 
 async fn stored(node: &Node, device: Uuid) -> PersistedPairedDevice {
@@ -1077,7 +1130,7 @@ async fn automatic_acceptance_keeps_a_direct_pairing() {
 	loop {
 		let vouchee = other_device("vouchee").await;
 		let request = vouch_request(&voucher, &vouchee);
-		let pair = Some((turns, &vouchee));
+		let pair = Some((turns, Change::Pair(&vouchee)));
 		if !receive_between_writers(&target, request, voucher.node(), pair).await {
 			break;
 		}
@@ -1090,4 +1143,278 @@ async fn automatic_acceptance_keeps_a_direct_pairing() {
 		turns += 1;
 	}
 	assert!(turns >= 3, "only {turns} turns");
+}
+
+#[tokio::test]
+async fn automatic_acceptance_requires_a_trusted_voucher() {
+	let voucher = Node::new("voucher").await;
+	let mut target = Node::new("target").await;
+	pair(&voucher, &target).await;
+	let persistence = target.registry.read().await.persistence();
+
+	// The trust changes before each of the handler's three uses of the
+	// registry, the last of which stores the device.
+	for turn in 0..3 {
+		persistence
+			.set_device_trust_level(voucher.id(), TrustLevel::Trusted)
+			.await
+			.unwrap();
+		let vouchee = other_device("vouchee").await;
+		let request = vouch_request(&voucher, &vouchee);
+		let change = Some((turn, Change::Trust(voucher.id(), TrustLevel::Blocked)));
+		assert!(receive_between_writers(&target, request, voucher.node(), change).await);
+		let (memory, disk) = target.paired().await;
+		assert!(!memory.contains_key(&vouchee.device_id), "turn {turn}");
+		assert!(!disk.contains_key(&vouchee.device_id), "turn {turn}");
+		assert_eq!(
+			rejection(&mut target, voucher.node()),
+			"Voucher not trusted for proxy pairing",
+			"turn {turn}"
+		);
+	}
+}
+
+#[tokio::test]
+async fn completion_with_one_conflict_changes_nothing() {
+	let voucher = Node::new("voucher").await;
+	let vouchee = Node::new("vouchee").await;
+	let session_id = pair(&voucher, &vouchee).await;
+	let known = other_device("known").await;
+	let other = other_device("other").await;
+	vouchee.register(&known, PairingType::Direct).await;
+	vouchee.register(&other, PairingType::Direct).await;
+	let new = other_device("new").await;
+	let mut conflicting = other_device("conflicting").await;
+	conflicting.device_id = other.device_id;
+
+	let entries = [entry(&known), entry(&new), entry(&conflicting)];
+	for order in [[0, 1, 2], [2, 1, 0], [1, 2, 0]] {
+		let entries = order.map(|at| entries[at].clone()).to_vec();
+		let message = completion(session_id, voucher.id(), entries);
+		assert_refused(&vouchee, message, voucher.node(), "one conflict").await;
+	}
+
+	// The session still takes a completion without the conflict.
+	let message = completion(session_id, voucher.id(), vec![entry(&known), entry(&new)]);
+	vouchee.receive(message, voucher.node()).await;
+	assert!(vouchee.keys_for(new.device_id).await.is_some());
+}
+
+#[tokio::test]
+async fn acceptance_after_unreachable_is_ignored() {
+	let mut voucher = Node::new("voucher").await;
+	let vouchee = Node::new("vouchee").await;
+	let first = Node::new("first").await;
+	let mut second = Node::new("second").await;
+	pair(&voucher, &first).await;
+	pair(&voucher, &second).await;
+	let session_id = pair(&voucher, &vouchee).await;
+	voucher
+		.handler
+		.start_proxy_vouching(session_id, vec![first.id(), second.id()])
+		.await
+		.unwrap();
+
+	// The first device's request went unanswered for a day.
+	let queue = voucher.handler.vouching_queue.read().await.clone().unwrap();
+	let sent_at = chrono::Utc::now() - chrono::Duration::days(1);
+	queue
+		.update_status(
+			session_id,
+			first.id(),
+			VouchQueueStatus::Waiting,
+			1,
+			Some(sent_at),
+		)
+		.await
+		.unwrap();
+	voucher.handler.process_vouching_queue().await.unwrap();
+	let status = vouch_status(&voucher, session_id, first.id()).await;
+	assert!(matches!(status, VouchStatus::Unreachable));
+
+	let bus = Arc::new(EventBus::default());
+	let mut events = bus.subscribe();
+	voucher.handler.set_event_bus(bus).await;
+	voucher
+		.receive(vouch_answer(session_id, first.id(), true), first.node())
+		.await;
+	let status = vouch_status(&voucher, session_id, first.id()).await;
+	assert!(matches!(status, VouchStatus::Unreachable));
+	assert!(events.try_recv().is_err(), "nothing changed");
+	assert!(voucher.sent().is_none());
+
+	voucher
+		.receive(vouch_answer(session_id, second.id(), false), second.node())
+		.await;
+	let (message, accepted, rejected) = only_completion(&mut voucher);
+	assert!(accepted.is_empty());
+	assert_eq!(rejected, [first.id(), second.id()]);
+	vouchee.receive(message, voucher.node()).await;
+
+	// No device was accepted, so the session takes another round.
+	let complete = vouch(&mut voucher, &vouchee, &mut second, session_id, true).await;
+	vouchee.receive(complete, voucher.node()).await;
+	assert_paired_by_vouch(&vouchee, &second, voucher.id()).await;
+}
+
+#[tokio::test]
+async fn acceptance_before_waiting_is_kept() {
+	for others in [0, 1] {
+		let mut voucher = Node::new("voucher").await;
+		let vouchee = Node::new("vouchee").await;
+		let mut first = Node::new("first").await;
+		let second = Node::new("second").await;
+		pair(&voucher, &first).await;
+		pair(&voucher, &second).await;
+		let session_id = pair(&voucher, &vouchee).await;
+		let targets = [first.id(), second.id()][..=others].to_vec();
+		voucher
+			.handler
+			.start_proxy_vouching(session_id, targets)
+			.await
+			.unwrap();
+		let request = queued_request(&voucher, first.id()).await;
+		first.receive(request, voucher.node()).await;
+		let (_, response) = first.sent().unwrap();
+		voucher.receive(response, first.node()).await;
+
+		// The two writes that follow sending a request, made after its answer.
+		let bus = Arc::new(EventBus::default());
+		let mut events = bus.subscribe();
+		voucher.handler.set_event_bus(bus).await;
+		let queue = voucher.handler.vouching_queue.read().await.clone().unwrap();
+		queue
+			.update_status(
+				session_id,
+				first.id(),
+				VouchQueueStatus::Waiting,
+				1,
+				Some(chrono::Utc::now()),
+			)
+			.await
+			.unwrap();
+		voucher
+			.handler
+			.update_vouch_status(session_id, first.id(), VouchStatus::Waiting, None)
+			.await
+			.unwrap();
+		let status = vouch_status(&voucher, session_id, first.id()).await;
+		assert!(matches!(status, VouchStatus::Accepted));
+		assert!(events.try_recv().is_err(), "nothing changed");
+		let queued = queue.list_entries().await.unwrap();
+		assert!(queued
+			.iter()
+			.all(|queued| queued.target_device_id != first.id()));
+		let again = voucher
+			.handler
+			.start_proxy_vouching(session_id, vec![second.id()])
+			.await;
+		assert!(again.is_err());
+
+		if others > 0 {
+			voucher
+				.receive(vouch_answer(session_id, second.id(), false), second.node())
+				.await;
+		}
+		let (message, accepted, _) = only_completion(&mut voucher);
+		assert_eq!(accepted, [first.id()]);
+		vouchee.receive(message, voucher.node()).await;
+		assert_paired_by_vouch(&vouchee, &first, voucher.id()).await;
+	}
+}
+
+#[tokio::test]
+async fn rejection_after_acceptance_is_ignored() {
+	let mut voucher = Node::new("voucher").await;
+	let vouchee = Node::new("vouchee").await;
+	let mut first = Node::new("first").await;
+	let second = Node::new("second").await;
+	pair(&voucher, &first).await;
+	pair(&voucher, &second).await;
+	let session_id = pair(&voucher, &vouchee).await;
+	voucher
+		.handler
+		.start_proxy_vouching(session_id, vec![first.id(), second.id()])
+		.await
+		.unwrap();
+	let request = queued_request(&voucher, first.id()).await;
+	first.receive(request, voucher.node()).await;
+	let (_, response) = first.sent().unwrap();
+	voucher.receive(response, first.node()).await;
+
+	let bus = Arc::new(EventBus::default());
+	let mut events = bus.subscribe();
+	voucher.handler.set_event_bus(bus).await;
+	voucher
+		.receive(vouch_answer(session_id, first.id(), false), first.node())
+		.await;
+	let status = vouch_status(&voucher, session_id, first.id()).await;
+	assert!(matches!(status, VouchStatus::Accepted));
+	let kept = voucher.handler.vouching_keys.read().await;
+	assert!(kept.contains_key(&(session_id, first.id())), "keys");
+	drop(kept);
+	assert!(events.try_recv().is_err(), "nothing changed");
+
+	voucher
+		.receive(vouch_answer(session_id, second.id(), false), second.node())
+		.await;
+	let (message, accepted, rejected) = only_completion(&mut voucher);
+	assert_eq!(accepted, [first.id()]);
+	assert_eq!(rejected, [second.id()]);
+	vouchee.receive(message, voucher.node()).await;
+	assert_paired_by_vouch(&vouchee, &first, voucher.id()).await;
+}
+
+#[tokio::test]
+async fn another_round_starts_with_fresh_statuses() {
+	// The first round is replaced while one device is pending, or once both
+	// have rejected.
+	for finished in [false, true] {
+		let mut voucher = Node::new("voucher").await;
+		let vouchee = Node::new("vouchee").await;
+		let mut first = Node::new("first").await;
+		let mut second = Node::new("second").await;
+		pair(&voucher, &first).await;
+		pair(&voucher, &second).await;
+		let session_id = pair(&voucher, &vouchee).await;
+		let targets = vec![first.id(), second.id()];
+		voucher
+			.handler
+			.start_proxy_vouching(session_id, targets.clone())
+			.await
+			.unwrap();
+		voucher
+			.receive(vouch_answer(session_id, first.id(), false), first.node())
+			.await;
+		if finished {
+			voucher
+				.receive(vouch_answer(session_id, second.id(), false), second.node())
+				.await;
+			let (message, accepted, _) = only_completion(&mut voucher);
+			assert!(accepted.is_empty());
+			vouchee.receive(message, voucher.node()).await;
+		}
+
+		let session = voucher
+			.handler
+			.start_proxy_vouching(session_id, targets.clone())
+			.await
+			.unwrap();
+		assert_eq!(session.vouches.len(), 2);
+		assert!(session
+			.vouches
+			.iter()
+			.all(|vouch| matches!(vouch.status, VouchStatus::Queued)));
+		for target in [&mut first, &mut second] {
+			let request = queued_request(&voucher, target.id()).await;
+			target.receive(request, voucher.node()).await;
+			let (_, response) = target.sent().unwrap();
+			voucher.receive(response, target.node()).await;
+		}
+		let (message, accepted, _) = only_completion(&mut voucher);
+		assert_eq!(accepted, targets);
+		vouchee.receive(message, voucher.node()).await;
+		assert_paired_by_vouch(&vouchee, &first, voucher.id()).await;
+		assert_paired_by_vouch(&vouchee, &second, voucher.id()).await;
+	}
 }

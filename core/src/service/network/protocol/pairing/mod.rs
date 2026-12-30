@@ -86,6 +86,14 @@ fn has_accepted(session: &VouchingSession) -> bool {
 		.any(|vouch| matches!(vouch.status, VouchStatus::Accepted))
 }
 
+/// Whether a vouch with this status is over for the current round.
+fn is_final(status: &VouchStatus) -> bool {
+	matches!(
+		status,
+		VouchStatus::Accepted | VouchStatus::Rejected | VouchStatus::Unreachable
+	)
+}
+
 /// Pairing protocol handler
 pub struct PairingProtocolHandler {
 	/// Network identity for signing
@@ -139,7 +147,8 @@ pub struct PairingProtocolHandler {
 	/// Persistent queue for offline vouches
 	vouching_queue: Arc<RwLock<Option<Arc<VouchingQueue>>>>,
 
-	/// Cached vouchee session keys for proxy pairing completion
+	/// Cached vouchee session keys for proxy pairing completion. When both are
+	/// needed, lock `vouching_sessions` first.
 	vouching_keys: Arc<RwLock<HashMap<(Uuid, Uuid), SessionKeys>>>,
 }
 
@@ -779,6 +788,8 @@ impl PairingProtocolHandler {
 		Ok(())
 	}
 
+	/// Record a vouch's status. The first final status in a round stands, and
+	/// any later change is ignored.
 	async fn update_vouch_status(
 		&self,
 		session_id: Uuid,
@@ -786,11 +797,6 @@ impl PairingProtocolHandler {
 		status: VouchStatus,
 		reason: Option<String>,
 	) -> Result<()> {
-		if matches!(status, VouchStatus::Rejected | VouchStatus::Unreachable) {
-			let mut keys = self.vouching_keys.write().await;
-			keys.remove(&(session_id, device_id));
-		}
-
 		let mut should_finalize = false;
 		let session_snapshot = {
 			let mut sessions = self.vouching_sessions.write().await;
@@ -798,11 +804,21 @@ impl PairingProtocolHandler {
 				NetworkingError::Protocol(format!("Vouching session not found: {}", session_id))
 			})?;
 
-			if let Some(entry) = session
+			let position = session
 				.vouches
-				.iter_mut()
-				.find(|v| v.device_id == device_id)
-			{
+				.iter()
+				.position(|vouch| vouch.device_id == device_id);
+			if position.is_some_and(|at| is_final(&session.vouches[at].status)) {
+				return Ok(());
+			}
+
+			if matches!(status, VouchStatus::Rejected | VouchStatus::Unreachable) {
+				let mut keys = self.vouching_keys.write().await;
+				keys.remove(&(session_id, device_id));
+			}
+
+			if let Some(at) = position {
+				let entry = &mut session.vouches[at];
 				entry.status = status;
 				entry.reason = reason;
 				entry.updated_at = chrono::Utc::now();
@@ -816,12 +832,7 @@ impl PairingProtocolHandler {
 				});
 			}
 
-			let all_terminal = session.vouches.iter().all(|v| {
-				matches!(
-					v.status,
-					VouchStatus::Accepted | VouchStatus::Rejected | VouchStatus::Unreachable
-				)
-			});
+			let all_terminal = session.vouches.iter().all(|v| is_final(&v.status));
 
 			if all_terminal && !matches!(session.state, VouchingSessionState::Completed) {
 				session.state = VouchingSessionState::Completed;
@@ -1719,11 +1730,6 @@ impl PairingProtocolHandler {
 		} else {
 			VouchStatus::Rejected
 		};
-
-		if !accepted {
-			let mut keys = self.vouching_keys.write().await;
-			keys.remove(&(session_id, accepting_device_id));
-		}
 
 		let queue = { self.vouching_queue.read().await.clone() };
 		if let Some(queue) = queue {
