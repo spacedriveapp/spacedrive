@@ -88,7 +88,9 @@ impl SidecarStore {
 	/// Close the pool. Every later call on this store fails, which is the
 	/// point: the file is about to be replaced underneath it.
 	pub async fn close(&self) {
-		self.pool.close().await;
+		if !crate::infra::db::close_pool(&self.pool).await {
+			tracing::warn!("a sidecar store still has open connections after its close");
+		}
 	}
 
 	/// Open a sidecar file, creating it and its directory when missing.
