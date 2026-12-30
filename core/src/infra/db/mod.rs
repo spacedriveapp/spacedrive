@@ -27,6 +27,23 @@ const CLOSE_SETTLE: Duration = Duration::from_secs(5);
 /// left. Returns whether that happened in time.
 pub async fn close_pool(pool: &sqlx::SqlitePool) -> bool {
 	pool.close().await;
+	// SD-231 PROBE: removed before handoff.
+	#[cfg(test)]
+	{
+		if pool.size() > 0 {
+			let options = pool.connect_options();
+			let tail: Vec<_> = options.get_filename().components().rev().take(4).collect();
+			let tail: std::path::PathBuf = tail.into_iter().rev().collect();
+			eprintln!(
+				"SD231 close-left-open size={} {}",
+				pool.size(),
+				tail.display()
+			);
+		}
+		if std::env::var_os("SD231_PLAIN").is_some() {
+			return true;
+		}
+	}
 	tokio::time::timeout(CLOSE_SETTLE, async {
 		while pool.size() > 0 {
 			tokio::time::sleep(Duration::from_millis(1)).await;
@@ -157,6 +174,38 @@ impl Database {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// SD-231 PROBE: removed before handoff.
+	#[cfg(windows)]
+	#[tokio::test]
+	async fn sd231_probe_rename_after_close() {
+		for (max, min) in [(30, 5), (1, 0)] {
+			let (mut left, mut refused_left, mut refused_clean) = (0, 0, 0);
+			for _ in 0..500 {
+				let temp = tempfile::tempdir().unwrap();
+				let dir = temp.path().join("library");
+				std::fs::create_dir(&dir).unwrap();
+				let url = format!("sqlite://{}?mode=rwc", dir.join("library.db").display());
+				let pool = sqlx::pool::PoolOptions::<sqlx::Sqlite>::new()
+					.max_connections(max)
+					.min_connections(min)
+					.connect_with(sqlite_connect_options(&url).unwrap())
+					.await
+					.unwrap();
+				sqlx::query("PRAGMA wal_checkpoint(TRUNCATE)")
+					.execute(&pool)
+					.await
+					.unwrap();
+				close_pool(&pool).await;
+				let open = pool.size() > 0;
+				let refused = std::fs::rename(&dir, temp.path().join("moved")).is_err();
+				left += open as u32;
+				refused_left += (refused && open) as u32;
+				refused_clean += (refused && !open) as u32;
+			}
+			eprintln!("SD231 replica max={max}: left open {left}/500, rename refused with one open {refused_left}, with none open {refused_clean}");
+		}
+	}
 
 	/// The connection is still on its way back to the pool when the close
 	/// begins. With `Pool::close` alone it was left open in nearly every round.

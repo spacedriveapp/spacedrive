@@ -286,6 +286,34 @@ pub async fn rename_only(from: &Path, to: &Path) -> std::io::Result<()> {
 		Err(error) if may_clear(&error) => error,
 		done => return done,
 	};
+	// SD-231 PROBE: removed before handoff.
+	#[cfg(all(test, windows))]
+	{
+		use std::os::windows::fs::OpenOptionsExt;
+		let injected = faults::is_refused(from);
+		if !injected {
+			let mut held = Vec::new();
+			for file in files_under(from).unwrap_or_default() {
+				if let Err(e) = std::fs::OpenOptions::new()
+					.read(true)
+					.share_mode(0)
+					.open(from.join(&file))
+				{
+					held.push(format!("{} ({:?})", file.display(), e.raw_os_error()));
+				}
+			}
+			let tail: Vec<_> = from.components().rev().take(3).collect();
+			let tail: PathBuf = tail.into_iter().rev().collect();
+			eprintln!(
+				"SD231 refused {} code={:?} held={held:?}",
+				tail.display(),
+				refusal.raw_os_error()
+			);
+		}
+		if !injected && std::env::var_os("SD231_PLAIN").is_some() {
+			return Err(refusal);
+		}
+	}
 	for wait in RENAME_RETRIES {
 		tokio::time::sleep(wait).await;
 		if !matches!(
@@ -460,6 +488,11 @@ pub(super) mod faults {
 			tried: 0,
 			on_refusal: Box::new(on_refusal),
 		});
+	}
+
+	pub fn is_refused(path: &Path) -> bool {
+		let refused = REFUSED.lock().expect("faults");
+		refused.iter().any(|r| r.path == path)
 	}
 
 	/// How often displacing `path`, which [`refuse`] was given, was tried.
