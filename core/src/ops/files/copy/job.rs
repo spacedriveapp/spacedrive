@@ -2164,14 +2164,17 @@ mod tests {
 	/// Moves `link` with the copy-and-delete path a move across volumes
 	/// takes: streaming forces it on a single test volume.
 	#[cfg(windows)]
-	async fn streamed_move(fixture: &crate::ops::files::fixture::Fixture, link: &Path) {
+	async fn streamed_move(
+		fixture: &crate::ops::files::fixture::Fixture,
+		link: &Path,
+	) -> JobOutput {
 		let mut job = FileCopyJob::new_move(
 			SdPathBatch::new(vec![SdPath::local(link)]),
 			SdPath::local(&fixture.destination),
 			MoveMode::Move,
 		);
 		job.options.copy_method = CopyMethod::Streaming;
-		run_job(fixture, job).await;
+		run_job(fixture, job).await
 	}
 
 	/// A junction moved across volumes lands as a junction, not as a
@@ -2260,10 +2263,20 @@ mod tests {
 		let landed = fixture.destination.join("shared");
 
 		let held = hold_link(&link);
-		let moved = move_link(&link, &landed).await;
+		let output = streamed_move(&fixture, &link).await;
 		drop(held);
 
-		assert!(moved.is_err(), "the source was removed while held");
+		assert!(
+			matches!(
+				output,
+				JobOutput::FileMove {
+					moved_count: 0,
+					failed_count: 1,
+					..
+				}
+			),
+			"the source was removed while held: {output:?}"
+		);
 		assert!(
 			std::fs::symlink_metadata(&landed).is_err(),
 			"the new link was left beside the source"
@@ -2291,10 +2304,20 @@ mod tests {
 		let landed = fixture.destination.join("shared");
 
 		let held = hold_link(&link);
-		let moved = move_link(&link, &landed).await;
+		let output = streamed_move(&fixture, &link).await;
 		drop(held);
 
-		assert!(moved.is_err(), "the source was removed while held");
+		assert!(
+			matches!(
+				output,
+				JobOutput::FileMove {
+					moved_count: 0,
+					failed_count: 1,
+					..
+				}
+			),
+			"the source was removed while held: {output:?}"
+		);
 		assert!(
 			std::fs::symlink_metadata(&landed).is_err(),
 			"the new link was left beside the source"
