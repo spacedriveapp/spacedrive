@@ -1029,6 +1029,71 @@ fn an_unknown_trash_or_rename_reloads_the_folder(cx: &mut TestAppContext) {
 	}
 }
 
+/// Core can queue a job and still answer with an error. Each op alone, so no
+/// other op's reload hides a missing one.
+#[gpui::test]
+fn a_refusal_reloads_the_folder(cx: &mut TestAppContext) {
+	for rename in [false, true] {
+		let mut f = fixture(&format!("refused-reload-{rename}"), cx);
+		// On disk but not in the in-memory daemon, which refuses it.
+		let c = f.scratch.0.join("c.txt");
+		std::fs::write(&c, "c").unwrap();
+		f.go(&f.scratch.0.join("Docs"));
+		f.go(&f.scratch.0.clone());
+		f.select(&["c.txt"]);
+		if rename {
+			f.press("enter");
+			f.cx.simulate_input("changed");
+			f.press("enter");
+			assert!(f.renaming(), "open for a correction");
+		} else {
+			f.press(TRASH_KEYS);
+		}
+		std::fs::remove_file(&c).unwrap();
+		assert_eq!(f.names().len(), 4, "not reloaded yet");
+		let toasts = f.toasts();
+		assert_eq!(toasts.len(), 1, "{toasts:?}");
+		assert!(toasts[0].title.starts_with("Could not "), "{toasts:?}");
+		assert_eq!(f.names(), ["a.txt", "b.txt", "Docs"], "rename: {rename}");
+		assert!(!f.renaming(), "the row is gone");
+	}
+
+	let mut f = fixture("refused-reload-paste", cx);
+	*f.recorder.copies_allowed.lock().unwrap() = Some(0);
+	f.select(&["a.txt"]);
+	f.press("secondary-c");
+	let docs = f.scratch.0.join("Docs");
+	f.go(&docs);
+	f.press("secondary-v");
+	std::fs::write(docs.join("a.txt"), "copied after all").unwrap();
+	assert!(f.names().is_empty(), "not reloaded yet");
+	let toasts = f.toasts();
+	assert_eq!(toasts.len(), 1, "{toasts:?}");
+	assert_eq!(toasts[0].title.as_ref(), "Could not paste 'a.txt'");
+	assert_eq!(f.names(), ["a.txt"]);
+}
+
+#[gpui::test]
+fn the_reload_after_a_refused_rename_keeps_the_field_open(cx: &mut TestAppContext) {
+	let mut f = fixture("refused-field", cx);
+	std::fs::write(f.scratch.0.join("c.txt"), "c").unwrap();
+	f.go(&f.scratch.0.join("Docs"));
+	f.go(&f.scratch.0.clone());
+	f.select(&["c.txt"]);
+	f.press("enter");
+	f.cx.simulate_input("changed");
+	f.press("enter");
+	assert_eq!(f.toasts().len(), 1);
+	assert!(f.renaming());
+	// The typed name is still there to send again.
+	f.press("enter");
+	let sent = f.sent();
+	assert_eq!(sent.len(), 2);
+	assert!(sent.iter().all(
+		|request| matches!(request, Request::Rename(input) if input.new_name == "changed.txt")
+	));
+}
+
 #[gpui::test]
 fn a_connection_lost_mid_paste_says_what_is_known(cx: &mut TestAppContext) {
 	let mut f = fixture("unknown-partial", cx);
@@ -1129,6 +1194,21 @@ fn slug_lookups_stop_and_the_folder_stays_blocked(cx: &mut TestAppContext) {
 	f.advance(Duration::from_secs(600));
 	f.assert_nothing_acts();
 	assert!(f.notice().unwrap().contains("doesn't know yet"));
+}
+
+/// This device was renamed, and another now has the slug it had.
+#[gpui::test]
+fn a_slug_this_device_no_longer_has_is_not_shown(cx: &mut TestAppContext) {
+	let mut f = fixture_on(THIS, devices(), "renamed", cx);
+	assert_eq!(f.names().len(), 3);
+	f.go(&f.scratch.0.join("Docs"));
+	let mut known = devices();
+	known[0].slug = "mini".into();
+	known[1].slug = THIS.into();
+	f.recorder.memory.set_devices(known);
+	f.go_to(on(THIS, f.scratch.0.clone()));
+	f.assert_nothing_acts();
+	assert!(f.notice().unwrap().contains("another device (studio)"));
 }
 
 #[gpui::test]

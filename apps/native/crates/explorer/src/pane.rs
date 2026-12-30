@@ -237,10 +237,11 @@ impl ExplorerPane {
 		if self.place.as_ref() == Some(&place) {
 			return;
 		}
-		let known = path_here(&place, self.device.as_deref()).is_some();
+		let by_slug = path_here(&place, None).is_none();
 		self.open(place, window, cx);
-		// The slug may not have loaded, or may have changed since.
-		if !known {
+		// The slug may not have loaded, or may have changed since: another
+		// device can have the one this device had.
+		if by_slug {
 			self.load_device(window, cx);
 		}
 	}

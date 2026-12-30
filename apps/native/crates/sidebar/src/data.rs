@@ -84,6 +84,23 @@ pub const NOT_YET: &str = "Not available yet";
 /// means nothing without the device, least of all a path on this one.
 pub const UNKNOWN_DEVICE: &str = "Spacedrive doesn't know which device this is on";
 
+/// The tooltip of a row on another device whose slug also names this one:
+/// its path would open this device's files.
+pub const READS_AS_THIS_DEVICE: &str =
+	"Spacedrive can't tell the device from the one you're using by its short name";
+
+/// The tooltip of a row on a device that shares its slug with another one.
+pub const READS_AS_ANOTHER_DEVICE: &str =
+	"Spacedrive can't tell the device from another one by its short name";
+
+/// The tooltip of a row on another device while the list does not say which
+/// device is this one, so its slug may be this one's.
+pub const UNKNOWN_THIS_DEVICE: &str = "Spacedrive doesn't know yet which device you're using";
+
+/// The slug that names this device whatever its own is, to the explorer and
+/// to core. A device called "Local" gets it too.
+const LOCAL: &str = "local";
+
 impl Row {
 	fn new(id: impl Into<String>, label: impl Into<String>, mark: Mark, target: Target) -> Row {
 		Row {
@@ -135,11 +152,41 @@ impl SidebarData {
 		self.devices.iter().find(|device| device.is_current)
 	}
 
-	fn device_slug(&self, id: Uuid) -> Option<&str> {
-		self.devices
+	/// The slug that addresses the device `id`, or why none does. Paths name
+	/// devices by slug, and core keeps slugs apart only within a library: a
+	/// paired device outside it can have this device's slug, or a third
+	/// one's. This device's own slug always means this device.
+	fn device_slug(&self, id: Uuid) -> Result<&str, &'static str> {
+		let device = self
+			.devices
 			.iter()
 			.find(|device| device.id == id)
-			.map(|device| device.slug.as_str())
+			.ok_or(UNKNOWN_DEVICE)?;
+		let slug = device.slug.as_str();
+		if device.is_current {
+			return Ok(slug);
+		}
+		let here = self.current_device().ok_or(UNKNOWN_THIS_DEVICE)?;
+		if slug == LOCAL || slug == here.slug || self.is_system_folder_slug(slug) {
+			return Err(READS_AS_THIS_DEVICE);
+		}
+		let shared = self
+			.devices
+			.iter()
+			.any(|other| other.id != id && other.slug == slug);
+		if shared {
+			return Err(READS_AS_ANOTHER_DEVICE);
+		}
+		Ok(slug)
+	}
+
+	/// Whether the daemon names this device `slug` in its system folders. That
+	/// is the slug core takes for this device, which a library that had it
+	/// taken lists under another.
+	fn is_system_folder_slug(&self, slug: &str) -> bool {
+		self.system_folders.iter().any(
+			|folder| matches!(&folder.sd_path, SdPath::Physical { device_slug, .. } if device_slug == slug),
+		)
 	}
 
 	fn system_folder(&self, name: &str) -> Option<&SystemFolder> {
@@ -250,17 +297,15 @@ impl SidebarData {
 			.map(|source| {
 				let slug = match source.device_id {
 					Some(id) => self.device_slug(id),
-					None => here,
+					None => here.ok_or(UNKNOWN_DEVICE),
 				};
 				let target = match (&source.root, slug) {
-					(Some(root), Some(slug)) if source.attached => {
-						Target::Browse(SdPath::Physical {
-							device_slug: slug.to_owned(),
-							path: PathBuf::from(root),
-						})
-					}
+					(Some(root), Ok(slug)) if source.attached => Target::Browse(SdPath::Physical {
+						device_slug: slug.to_owned(),
+						path: PathBuf::from(root),
+					}),
 					(_, _) if !source.attached => Target::Disabled("Offline"),
-					(Some(_), None) => Target::Disabled(UNKNOWN_DEVICE),
+					(Some(_), Err(why)) => Target::Disabled(why),
 					_ => Target::Disabled(NOT_YET),
 				};
 				let mut row = Row::new(
@@ -282,19 +327,19 @@ impl SidebarData {
 	}
 
 	/// Devices browse from their root. An offline device that is not this one
-	/// cannot be browsed.
+	/// cannot be browsed, nor one its slug does not single out.
 	fn device_rows(&self) -> Vec<Row> {
 		self.devices
 			.iter()
 			.map(|device| {
 				let reachable = device.is_current || device.is_online;
-				let target = if reachable {
-					Target::Browse(SdPath::Physical {
-						device_slug: device.slug.clone(),
+				let target = match self.device_slug(device.id) {
+					_ if !reachable => Target::Disabled("Offline"),
+					Ok(slug) => Target::Browse(SdPath::Physical {
+						device_slug: slug.to_owned(),
 						path: PathBuf::from("/"),
-					})
-				} else {
-					Target::Disabled("Offline")
+					}),
+					Err(why) => Target::Disabled(why),
 				};
 				let mut row = Row::new(
 					format!("device:{}", device.id),
@@ -315,9 +360,9 @@ impl SidebarData {
 	}
 
 	/// Tracked volumes browse their mount point on their device. One whose
-	/// device is not listed is disabled until a reload brings the device: it
-	/// must never borrow this device's slug, which would show this device's
-	/// files as the volume's.
+	/// device is not listed, or not singled out by its slug, is disabled until
+	/// a reload settles it: it must never carry this device's slug, which
+	/// would show this device's files as the volume's.
 	fn volume_rows(&self) -> Vec<Row> {
 		self.volumes
 			.iter()
@@ -337,14 +382,14 @@ impl SidebarData {
 							tooltip: "Unmounted",
 						}),
 					),
-					Some(slug) => (
+					Ok(slug) => (
 						Target::Browse(SdPath::Physical {
 							device_slug: slug.to_owned(),
 							path: volume.mount_point.clone(),
 						}),
 						None,
 					),
-					None => (Target::Disabled(UNKNOWN_DEVICE), None),
+					Err(why) => (Target::Disabled(why), None),
 				};
 				let mut row = Row::new(
 					format!("volume:{}", volume.id),
@@ -712,6 +757,144 @@ mod tests {
 				path: "/Users/me/Photos".into()
 			})
 		);
+	}
+
+	/// The volume, location and device rows of device 3, then of this one.
+	fn rows_of_3_and_this(data: &SidebarData) -> ([Target; 3], [Target; 3]) {
+		let sections = data.sections();
+		let target = |section_id: &str, row_id: String| {
+			let rows = &section(&sections, section_id).rows;
+			let row = rows.iter().find(|row| row.id == row_id);
+			row.expect("the row is listed").target.clone()
+		};
+		let rows = |volume, source, device| {
+			[
+				target("volumes", format!("volume:{}", id(volume))),
+				target("locations", format!("source:{}", id(source))),
+				target("devices", format!("device:{}", id(device))),
+			]
+		};
+		(rows(23, 13, 3), rows(20, 10, 1))
+	}
+
+	/// Where those rows go when their device's slug is `slug`.
+	fn browse(slug: &str, volume: &str, root: &str) -> [Target; 3] {
+		[volume, root, "/"].map(|path| {
+			Target::Browse(SdPath::Physical {
+				device_slug: slug.into(),
+				path: path.into(),
+			})
+		})
+	}
+
+	fn browse_this() -> [Target; 3] {
+		browse("mac", "/Volumes/V20", "/Users/me/Photos")
+	}
+
+	fn browse_3(slug: &str) -> [Target; 3] {
+		browse(slug, "/Volumes/V23", "/Users/me/Work")
+	}
+
+	/// `data`, with device 3 online under `slug`, a volume and a location on it.
+	fn data_with_3(slug: &str) -> SidebarData {
+		let mut data = data();
+		data.devices.push(Device {
+			slug: slug.into(),
+			..device(3, "Mac", false, true)
+		});
+		data.volumes.push(Volume {
+			device_id: id(3),
+			..volume(23, true, false)
+		});
+		data.sources.push(SourceInfo {
+			device_id: Some(id(3)),
+			..source(13, Some("/Users/me/Work"), true)
+		});
+		data
+	}
+
+	#[test]
+	fn a_device_with_this_devices_slug_is_disabled_until_it_changes() {
+		let mut data = data_with_3("mac");
+		// The device list alone tells.
+		data.system_folders.clear();
+		let disabled = [READS_AS_THIS_DEVICE; 3].map(Target::Disabled);
+		assert_eq!(rows_of_3_and_this(&data), (disabled.clone(), browse_this()));
+		// Whichever is listed first.
+		data.devices.reverse();
+		assert_eq!(rows_of_3_and_this(&data), (disabled, browse_this()));
+
+		data.devices[0].slug = "mac-2".into();
+		assert_eq!(
+			rows_of_3_and_this(&data),
+			(browse_3("mac-2"), browse_this())
+		);
+	}
+
+	#[test]
+	fn this_devices_replicated_location_works_during_a_collision() {
+		let mut data = data_with_3("mac");
+		data.sources[0].device_id = Some(id(1));
+		assert_eq!(rows_of_3_and_this(&data).1, browse_this());
+	}
+
+	#[test]
+	fn two_other_devices_with_one_slug_are_disabled_until_one_leaves() {
+		let mut data = data_with_3("laptop");
+		data.devices.push(device(4, "Laptop", false, true));
+		let disabled = [READS_AS_ANOTHER_DEVICE; 3].map(Target::Disabled);
+		assert_eq!(rows_of_3_and_this(&data), (disabled.clone(), browse_this()));
+		let device_4 = |data: &SidebarData| section(&data.sections(), "devices").rows[3].clone();
+		assert_eq!(device_4(&data).target, disabled[0]);
+
+		// Offline, it still answers to the slug.
+		data.devices[3].is_online = false;
+		assert_eq!(rows_of_3_and_this(&data).0, disabled);
+
+		data.devices.pop();
+		assert_eq!(
+			rows_of_3_and_this(&data),
+			(browse_3("laptop"), browse_this())
+		);
+	}
+
+	#[test]
+	fn a_device_called_local_does_not_read_as_this_one() {
+		let disabled = [READS_AS_THIS_DEVICE; 3].map(Target::Disabled);
+		assert_eq!(
+			rows_of_3_and_this(&data_with_3("local")),
+			(disabled, browse_this())
+		);
+	}
+
+	/// Core still takes "mac" for this device, whatever the library lists.
+	#[test]
+	fn a_device_with_the_slug_core_gives_this_one_is_disabled() {
+		let mut data = data_with_3("mac");
+		data.devices[0].slug = "mac-2".into();
+		let disabled = [READS_AS_THIS_DEVICE; 3].map(Target::Disabled);
+		let own = browse("mac-2", "/Volumes/V20", "/Users/me/Photos");
+		assert_eq!(rows_of_3_and_this(&data), (disabled, own));
+	}
+
+	#[test]
+	fn until_this_device_is_known_no_row_guesses_it() {
+		let mut data = data_with_3("mac");
+		data.devices.remove(0);
+		let sections = data.sections();
+		for (id, why) in [
+			("volumes", UNKNOWN_THIS_DEVICE),
+			("locations", UNKNOWN_THIS_DEVICE),
+			("devices", UNKNOWN_THIS_DEVICE),
+		] {
+			let row = section(&sections, id).rows.last().unwrap();
+			assert_eq!(row.target, Target::Disabled(why), "{id}");
+		}
+		// This device's own rows wait too.
+		for id in ["volumes", "locations"] {
+			let row = &section(&sections, id).rows[0];
+			assert_eq!(row.target, Target::Disabled(UNKNOWN_DEVICE), "{id}");
+		}
 	}
 
 	#[test]

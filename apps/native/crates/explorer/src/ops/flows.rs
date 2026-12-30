@@ -135,6 +135,20 @@ impl ExplorerPane {
 		self.reload_soon(window, cx);
 	}
 
+	/// The daemon answered a request with an error: say so, and reload the
+	/// folder, since it may have queued the job all the same
+	/// ([`CommandError::Refused`]).
+	fn refused(
+		&mut self,
+		title: impl Into<String>,
+		why: String,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) {
+		self.error(title, why, cx);
+		self.reload_soon(window, cx);
+	}
+
 	/// No answer came for `what`, which the daemon may have queued: say so,
 	/// and reload the folder to show whatever happened.
 	fn unconfirmed(&mut self, what: &str, why: &str, window: &mut Window, cx: &mut Context<Self>) {
@@ -193,7 +207,7 @@ impl ExplorerPane {
 			// A cut stays on the clipboard: the move is only queued.
 			None => self.job_queued(format!("Requested {verb} of {what}"), window, cx),
 			Some((_, error)) if sent.requested.is_empty() => {
-				self.error(format!("Could not paste {what}"), error, cx)
+				self.refused(format!("Could not paste {what}"), error, window, cx)
 			}
 			Some((refused, error)) => {
 				let mut body = format!(
@@ -464,7 +478,7 @@ impl ExplorerPane {
 					pane.job_queued(format!("Requested {op}"), window, cx);
 				}
 				Err(CommandError::Refused(why)) => {
-					pane.error(format!("Could not {verb} {what}"), why, cx)
+					pane.refused(format!("Could not {verb} {what}"), why, window, cx)
 				}
 				Err(CommandError::Unconfirmed(why)) => pane.unconfirmed(&op, &why, window, cx),
 			});
@@ -573,7 +587,7 @@ impl ExplorerPane {
 						}
 						// The field stays open for a correction (R-FOP-11).
 						Err(CommandError::Refused(why)) => {
-							pane.error("Could not rename", why, cx);
+							pane.refused("Could not rename", why, window, cx);
 							if pane.is_open_field(&field) {
 								field.update(cx, |field, cx| field.refused(window, cx));
 							}
