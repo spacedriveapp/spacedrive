@@ -29,4 +29,46 @@ pub struct SourceInfo {
 	pub root: Option<String>,
 	pub volume_uuid: Option<Uuid>,
 	pub attached: bool,
+	/// The paired device a replica came from; none for this library's own
+	/// source. `root` is a path on that device. Required, so an answer
+	/// without it fails to decode instead of reading as a source on this
+	/// device.
+	#[serde(deserialize_with = "Option::deserialize")]
+	pub device_id: Option<Uuid>,
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+
+	/// A source as the daemon sends it, without its `device_id`.
+	fn source() -> serde_json::Value {
+		serde_json::json!({
+			"id": Uuid::from_u128(1),
+			"name": "Photos",
+			"data_type": "file",
+			"adapter_id": null,
+			"item_count": 0,
+			"status": "idle",
+			"root": "/Users/me/Photos",
+			"volume_uuid": null,
+			"attached": true,
+		})
+	}
+
+	#[test]
+	fn a_source_without_a_device_id_does_not_decode() {
+		let error = serde_json::from_value::<SourceInfo>(source()).unwrap_err();
+		assert!(error.to_string().contains("device_id"), "{error}");
+	}
+
+	#[test]
+	fn a_source_keeps_the_device_id_it_is_sent_with() {
+		for device in [Some(Uuid::from_u128(2)), None] {
+			let mut json = source();
+			json["device_id"] = serde_json::json!(device);
+			let source: SourceInfo = serde_json::from_value(json).unwrap();
+			assert_eq!(source.device_id, device);
+		}
+	}
 }

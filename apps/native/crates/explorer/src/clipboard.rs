@@ -9,6 +9,8 @@
 //!
 //! A pasted cut stays here: the daemon only says the move was queued, and a
 //! cut may be cleared (R-FOP-2) only once the move is known to have worked.
+//! A move the daemon took only in part leaves the rest here
+//! ([`Clipboard::moved`]): core refuses a whole move when one source is gone.
 
 use gpui::{App, Global};
 
@@ -74,6 +76,28 @@ impl Clipboard {
 
 	pub fn set(clip: Option<Clip>, cx: &mut App) {
 		cx.default_global::<Clipboard>().0 = clip;
+	}
+
+	/// A move of `clip` was requested for `requested` alone: drop those, so
+	/// a paste sends the others. Does nothing when the clipboard holds
+	/// something else by now.
+	pub fn moved(clip: &Clip, requested: &[SdPath], cx: &mut App) {
+		if Self::get(cx) != Some(clip) {
+			return;
+		}
+		let (paths, names) = clip
+			.paths
+			.iter()
+			.cloned()
+			.zip(clip.names.iter().cloned())
+			.filter(|(path, _)| !requested.contains(path))
+			.unzip();
+		let rest = Clip {
+			paths,
+			names,
+			..clip.clone()
+		};
+		Self::set((!rest.is_empty()).then_some(rest), cx);
 	}
 }
 

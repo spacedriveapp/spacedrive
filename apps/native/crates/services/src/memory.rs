@@ -160,13 +160,14 @@ impl MemoryClient {
 			.unwrap_or_else(|poisoned| poisoned.into_inner())
 	}
 
-	/// Run `f` on the state, or fail as an absent daemon does.
+	/// Run `f` on the state, or fail as an absent daemon does. An error of
+	/// `f` is the daemon refusing.
 	fn answer<T>(&self, f: impl FnOnce(&mut State) -> anyhow::Result<T>) -> anyhow::Result<T> {
 		let mut state = self.lock();
 		if !state.online {
 			anyhow::bail!("the daemon is not answering");
 		}
-		f(&mut state)
+		f(&mut state).map_err(|error| crate::Refused(error.to_string()).into())
 	}
 }
 
@@ -862,6 +863,21 @@ mod tests {
 			.unwrap();
 		assert_eq!(thumbs.tiles, [None]);
 		assert_eq!(memory.thumb_requests(), [vec![home_child("a.jpg")]]);
+	}
+
+	#[tokio::test]
+	async fn only_an_answer_from_the_daemon_is_a_refusal() {
+		use crate::CommandError;
+		let client = client();
+		let input = || FileRenameInput {
+			target: home_child("no such file"),
+			new_name: "x".into(),
+		};
+		let error = client.rename(Uuid::nil(), input()).await.unwrap_err();
+		assert!(matches!(error.into(), CommandError::Refused(_)));
+		client.set_online(false);
+		let error = client.rename(Uuid::nil(), input()).await.unwrap_err();
+		assert!(matches!(error.into(), CommandError::Unconfirmed(_)));
 	}
 
 	#[tokio::test]

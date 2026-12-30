@@ -103,6 +103,7 @@ fn source(n: u128, name: &str, root: Option<&str>, attached: bool) -> SourceInfo
 		root: root.map(str::to_owned),
 		volume_uuid: None,
 		attached,
+		device_id: None,
 	}
 }
 

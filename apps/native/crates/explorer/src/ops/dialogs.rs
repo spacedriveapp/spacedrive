@@ -13,7 +13,10 @@ use gpui::{div, px, App, Context, Entity, Window};
 use sd_native_theme::{ActiveTheme as _, Icon};
 use sd_native_ui::Dialog;
 
-use super::{delete_title, items_label, ConflictChoice};
+use super::{delete_title, items_label, quoted_names, ConflictChoice};
+
+/// How many clashing names the conflict dialog lists before it counts.
+const CLASHES_SHOWN: usize = 5;
 
 /// The trash confirmation, asked when a folder is among `names`.
 pub fn trash_dialog(names: &[&str]) -> Dialog {
@@ -58,8 +61,9 @@ pub fn conflict_dialog(
 	let description = match collisions {
 		[one] => format!("An item named '{one}' is already in this folder."),
 		many => format!(
-			"{} items with these names are already in this folder.",
-			many.len()
+			"{} items are already in this folder: {}.",
+			many.len(),
+			quoted_names(many, CLASHES_SHOWN)
 		),
 	};
 	Dialog::new(if move_files { "Move" } else { "Copy" })

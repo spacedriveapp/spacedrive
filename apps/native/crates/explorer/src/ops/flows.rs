@@ -2,8 +2,9 @@
 //! sets off. Each op runs on the daemon runtime. The daemon answers with a
 //! receipt once the job is queued, which is not success: a job can still be
 //! refused or fail. So the toast says only that the op was requested, and a
-//! cut stays on the clipboard. A call the daemon refuses outright is an error
-//! toast with its message.
+//! cut stays on the clipboard. A call the daemon refuses outright is a "Could
+//! not" toast with its message. One that gets no answer may have been taken,
+//! so its toast says the result is unknown and the folder reloads.
 //!
 //! No client trait reads a job's outcome yet, so the folder reloads twice on
 //! a short timer to show whatever the job did.
@@ -23,11 +24,12 @@ use gpui::{
 use sd_native_model::adapters::dir::{on_daemon, DaemonRuntime};
 use sd_native_model::{ExplorerMode, Row, RowSource as _};
 use sd_native_services::wire::SdPath;
+use sd_native_services::CommandError;
 use sd_native_ui::{DialogResult, Toast};
 
 use super::dialogs::{conflict_body, conflict_dialog, permanent_delete_dialog, trash_dialog};
 use super::{delete_if_confirmed, delete_input, is_physical, names_label, plan_paste, send_all};
-use super::{delete_title, rename_input, OpTarget, PastePlan, Sent};
+use super::{rename_input, OpTarget, PastePlan, Sent};
 use crate::actions::{QuickPreview, ToggleInspector};
 use crate::clipboard::{Clip, ClipOp, Clipboard};
 use crate::context_menu::{empty_space_menu, file_menu, FileMenuState, MenuCommand};
@@ -133,6 +135,31 @@ impl ExplorerPane {
 		self.reload_soon(window, cx);
 	}
 
+	/// The daemon answered a request with an error: say so, and reload the
+	/// folder, since it may have queued the job all the same
+	/// ([`CommandError::Refused`]).
+	fn refused(
+		&mut self,
+		title: impl Into<String>,
+		why: String,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) {
+		self.error(title, why, cx);
+		self.reload_soon(window, cx);
+	}
+
+	/// No answer came for `what`, which the daemon may have queued: say so,
+	/// and reload the folder to show whatever happened.
+	fn unconfirmed(&mut self, what: &str, why: &str, window: &mut Window, cx: &mut Context<Self>) {
+		self.error(
+			format!("Result unknown: {what}"),
+			format!("The daemon may have taken the request ({why})."),
+			cx,
+		);
+		self.reload_soon(window, cx);
+	}
+
 	fn reload_soon(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		cx.spawn_in(window, async move |this, cx| {
 			for wait in RELOAD_AFTER {
@@ -143,29 +170,44 @@ impl ExplorerPane {
 		.detach();
 	}
 
-	/// Say what became of a paste of `what`. The daemon may have taken one of
-	/// its requests and refused the next.
+	/// Say what became of a paste of `clip`. The daemon may have taken one of
+	/// its requests and refused the next, or not answered it.
 	fn pasted(
 		&mut self,
 		sent: Option<Sent>,
-		verb: &str,
-		what: &str,
+		clip: &Clip,
+		move_files: bool,
 		window: &mut Window,
 		cx: &mut Context<Self>,
 	) {
+		let verb = if move_files { "move" } else { "copy" };
+		let names: Vec<&str> = clip.names.iter().map(String::as_str).collect();
+		let what = super::items_label(&names);
 		let Some(sent) = sent else {
-			self.error(
-				format!("Could not confirm the {verb} of {what}"),
-				"The daemon runtime dropped the call, so some of it may have been requested",
-				cx,
-			);
-			return self.reload_soon(window, cx);
+			let why = "the daemon runtime dropped the call";
+			return self.unconfirmed(&format!("{verb} of {what}"), why, window, cx);
 		};
+		let partial = sent.refused.is_some() || sent.unconfirmed.is_some();
+		if move_files && partial && !sent.requested.is_empty() {
+			Clipboard::moved(clip, &sent.requested, cx);
+		}
+		if let Some((items, why)) = &sent.unconfirmed {
+			let mut body = format!("The daemon may have taken the request ({why}).");
+			if !sent.requested.is_empty() {
+				body.push_str(&format!(" Requested: {}.", names_label(&sent.requested)));
+			}
+			if !sent.unsent.is_empty() {
+				body.push_str(&format!(" Not sent: {}.", names_label(&sent.unsent)));
+			}
+			let title = format!("Result unknown: {verb} of {}", names_label(items));
+			self.error(title, body, cx);
+			return self.reload_soon(window, cx);
+		}
 		match sent.refused {
 			// A cut stays on the clipboard: the move is only queued.
 			None => self.job_queued(format!("Requested {verb} of {what}"), window, cx),
 			Some((_, error)) if sent.requested.is_empty() => {
-				self.error(format!("Could not paste {what}"), error, cx)
+				self.refused(format!("Could not paste {what}"), error, window, cx)
 			}
 			Some((refused, error)) => {
 				let mut body = format!(
@@ -326,7 +368,6 @@ impl ExplorerPane {
 		};
 		let clashes = batches.clashes.clone();
 		let runtime = cx.try_global::<DaemonRuntime>().cloned();
-		let verb = if move_files { "move" } else { "copy" };
 
 		let choice = if clashes.is_empty() {
 			None
@@ -351,7 +392,7 @@ impl ExplorerPane {
 			let inputs = batches.inputs(move_files, choice);
 			let sent = on_daemon(runtime, send_all(target.client, target.library, inputs)).await;
 			let _ = this.update_in(cx, |pane, window, cx| {
-				pane.pasted(sent, verb, &what, window, cx)
+				pane.pasted(sent, &clip, move_files, window, cx)
 			});
 		})
 		.detach();
@@ -384,7 +425,6 @@ impl ExplorerPane {
 			return;
 		};
 		let names: Vec<&str> = rows.iter().map(|row| row.name.as_ref()).collect();
-		let title = delete_title(&names, permanent);
 		let dialog = if permanent {
 			Some(permanent_delete_dialog(&names))
 		} else if rows.iter().any(|row| row.is_dir) {
@@ -413,10 +453,10 @@ impl ExplorerPane {
 		let runtime = cx.try_global::<DaemonRuntime>().cloned();
 		let what = super::items_label(&names);
 		let ids: Vec<_> = rows.iter().map(|row| row.id).collect();
-		let requested = if permanent {
-			format!("Requested permanent delete of {what}")
+		let (verb, op) = if permanent {
+			("delete", format!("permanent delete of {what}"))
 		} else {
-			format!("Requested move of {what} to the Trash")
+			("trash", format!("move of {what} to the Trash"))
 		};
 		cx.spawn_in(window, async move |this, cx| {
 			let sent = on_daemon(
@@ -424,7 +464,7 @@ impl ExplorerPane {
 				delete_if_confirmed(target.client, target.library, input, answer),
 			)
 			.await
-			.unwrap_or_else(|| Err("the daemon runtime dropped the call".into()));
+			.unwrap_or_else(|| Err(CommandError::dropped()));
 			let _ = this.update_in(cx, |pane, window, cx| match sent {
 				Ok(None) => {}
 				Ok(Some(_)) => {
@@ -435,9 +475,12 @@ impl ExplorerPane {
 							cx.notify();
 						});
 					}
-					pane.job_queued(requested, window, cx);
+					pane.job_queued(format!("Requested {op}"), window, cx);
 				}
-				Err(error) => pane.error(format!("Could not {}", title.to_lowercase()), error, cx),
+				Err(CommandError::Refused(why)) => {
+					pane.refused(format!("Could not {verb} {what}"), why, window, cx)
+				}
+				Err(CommandError::Unconfirmed(why)) => pane.unconfirmed(&op, &why, window, cx),
 			});
 		})
 		.detach();
@@ -520,10 +563,10 @@ impl ExplorerPane {
 						client
 							.rename(target.library, input)
 							.await
-							.map_err(|e| e.to_string())
+							.map_err(CommandError::from)
 					})
 					.await
-					.unwrap_or_else(|| Err("the daemon runtime dropped the call".into()));
+					.unwrap_or_else(|| Err(CommandError::dropped()));
 					let _ = this.update_in(cx, |pane, window, cx| match sent {
 						Ok(_) => {
 							field.update(cx, |field, _| field.finished());
@@ -533,9 +576,18 @@ impl ExplorerPane {
 							let requested = format!("Requested rename of '{old}' to '{new}'");
 							pane.job_queued(requested, window, cx);
 						}
+						// Nothing to correct: the row may have its new name.
+						Err(CommandError::Unconfirmed(why)) => {
+							field.update(cx, |field, _| field.finished());
+							if pane.is_open_field(&field) {
+								pane.end_rename(window, cx);
+							}
+							let op = format!("rename of '{old}' to '{new}'");
+							pane.unconfirmed(&op, &why, window, cx);
+						}
 						// The field stays open for a correction (R-FOP-11).
-						Err(error) => {
-							pane.error("Could not rename", error, cx);
+						Err(CommandError::Refused(why)) => {
+							pane.refused("Could not rename", why, window, cx);
 							if pane.is_open_field(&field) {
 								field.update(cx, |field, cx| field.refused(window, cx));
 							}
