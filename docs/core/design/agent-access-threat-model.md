@@ -24,7 +24,7 @@ because every mount write becomes one of those tool calls (F8).
 | Local process as that user | Anything the user can do, including connect to every loopback port and read the data directory. A coding agent with a shell is one of these. | Full. A grant does not constrain it. |
 | Other OS account or container on the host | Connect to loopback ports. On a NAS or shared Linux host this is a real actor. | Should be none. Today it gets full access (F1). |
 | Web page in the user's browser | Send HTTP to any loopback port, rebind its own DNS name to 127.0.0.1. Cannot read responses without CORS or a rebind. | None. |
-| Paired device | Run registered ops on this daemon over remote ops, and read every attached source over byterange. Authenticated by its Iroh node key. It cannot mint, extend or revoke a grant, undo or restore a change, restore or delete a library, reset all data, or write through a grant unless the owner opted that device in (F9). | High. Pairing is the trust boundary, and it does not lend this device's grants. |
+| Paired device | Run registered ops on this daemon over remote ops, and read every attached source over byterange. Authenticated by its Iroh node key. It cannot mint, extend or revoke a grant, undo or restore a change, restore or delete a library, reset all data, supervise processes, install software, or write through a grant unless the owner opted that device in (F9). | High. Pairing is the trust boundary, and it does not lend this device's grants. |
 | Agent holding a grant | Call the curated MCP tools with a bearer token. Assume its prompt can be steered by the files it reads and that its token can leak. | Only the grant: one subtree, read or read and write, until expiry or revocation. |
 | Network attacker | Reach any non-loopback listener, observe plaintext, replay what it observes, flood. | None. |
 
@@ -201,17 +201,20 @@ agents.
   `grants.extend`, `grants.revoke`, `files.undo`, `spaces.restore` or the
   opt-in switch itself. It can never call `libraries.restore`,
   `libraries.delete` or `core.reset` either: these administer the device
-  rather than its files, and run only from the device itself. The agent
-  write ops run only for a device the owner
+  rather than its files, and run only from the device itself. The same holds
+  for process supervision (`processes.*`, except the port ledger read
+  `processes.leases`) and for `tools.install`, `adapters.update`,
+  `cli.install` and `cli.uninstall`. The agent write ops run only for a
+  device the owner
   opted in under Settings, Privacy, and still need a writable grant this
   node accepts: an opaque grant minted here, or a signed grant whose issuer
   key the space's store publishes, which may have been minted on another
-  device of the library (P9). Any other `agent.*` or `grants.*` op is refused unless it is listed
-  as a read. A peer's call runs with a session that names the peer, and the
+  device of the library (P9). Any other `agent.*`, `grants.*` or
+  `processes.*` op is refused unless it is listed as a read. A peer's call runs with a session that names the peer, and the
   grant audit records its device id. `core/tests/peer_policy_test.rs` checks
   the refusals, the opt-in and the audit row; a unit test in `remote_ops.rs`
-  fails when an `agent.*` or `grants.*` op is registered without a
-  classification, and one in `byterange.rs` fails to compile when a request
+  fails when an `agent.*`, `grants.*` or `processes.*` op is registered
+  without a classification, and one in `byterange.rs` fails to compile when a request
   is added without being marked read-only.
   What is left: every other registered op, including file deletes, moves and
   copies, still runs for a paired device under pairing trust. The serving
