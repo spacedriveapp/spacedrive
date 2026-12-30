@@ -499,3 +499,6 @@ impl ExplorerPane {
 		}
 	}
 }
+
+#[cfg(test)]
+mod tests;
