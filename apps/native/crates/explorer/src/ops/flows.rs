@@ -1,21 +1,28 @@
 //! The pane's file-op flows: what a key, a menu row or the rename field
-//! sets off. Each op runs on the daemon runtime, shows a progress toast once
-//! the daemon has queued its job, then reloads the folder and turns the
-//! toast to success; a failure is an error toast with the daemon's message.
+//! sets off. Each op runs on the daemon runtime. The daemon answers with a
+//! receipt once the job is queued, which is not success: a job can still be
+//! refused or fail. So the toast says only that the op was requested, and a
+//! cut stays on the clipboard. A call the daemon refuses outright is an error
+//! toast with its message.
 //!
-//! The daemon's own job events and `jobs.list` would end the progress toast
-//! when the job ends; no client trait reads them yet, so the folder reloads
-//! twice on a short timer instead.
+//! No client trait reads a job's outcome yet, so the folder reloads twice on
+//! a short timer to show whatever the job did.
+//!
+//! Every op here reads the folder's selection, which a search hides, so none
+//! runs while the session searches ([`ExplorerPane::is_busy`]).
 
 use std::path::PathBuf;
 use std::time::Duration;
 
-use gpui::{App, AppContext as _, ClipboardItem, Context, Entity, Global, KeyBinding, Window};
+use gpui::{
+	App, AppContext as _, ClipboardItem, Context, Entity, Focusable as _, Global, KeyBinding,
+	Window,
+};
 
 use sd_native_model::adapters::dir::{on_daemon, DaemonRuntime};
 use sd_native_model::{ExplorerMode, Row, RowSource as _};
 use sd_native_services::wire::SdPath;
-use sd_native_ui::{DialogResult, Toast, ToastId};
+use sd_native_ui::{DialogResult, Toast};
 
 use super::dialogs::{conflict_body, conflict_dialog, permanent_delete_dialog, trash_dialog};
 use super::{delete_if_confirmed, delete_input, is_physical, plan_paste, send_all};
@@ -91,8 +98,10 @@ impl ExplorerPane {
 		})
 	}
 
-	fn toast(&self, toast: Toast, cx: &mut App) -> ToastId {
-		self.toasts.update(cx, |host, cx| host.show(toast, cx))
+	fn toast(&self, toast: Toast, cx: &mut App) {
+		#[cfg(test)]
+		self.toast_log.borrow_mut().push(toast.clone());
+		self.toasts.update(cx, |host, cx| host.show(toast, cx));
 	}
 
 	fn error(&self, title: impl Into<String>, body: impl Into<String>, cx: &mut App) {
@@ -109,32 +118,36 @@ impl ExplorerPane {
 		}
 	}
 
-	/// A job was queued: show `progress` until the folder has reloaded, then
-	/// `done`.
-	fn job_queued(&mut self, progress: String, done: String, cx: &mut Context<Self>) {
-		let toast = self.toast(Toast::info(progress).sticky(), cx);
+	/// A job was queued: say what was requested, and reload the folder. The
+	/// receipt does not say how the job ends, so `requested` must not either.
+	fn job_queued(&mut self, requested: String, cx: &mut Context<Self>) {
+		self.toast(Toast::info(requested), cx);
 		cx.spawn(async move |this, cx| {
-			for (step, wait) in RELOAD_AFTER.iter().enumerate() {
-				cx.background_executor().timer(*wait).await;
-				let last = step + 1 == RELOAD_AFTER.len();
-				let done = done.clone();
-				let _ = this.update(cx, |pane, cx| {
-					pane.reload(cx);
-					if last {
-						pane.toasts
-							.update(cx, |host, cx| host.update(toast, Toast::success(done), cx));
-					}
-				});
+			for wait in RELOAD_AFTER {
+				cx.background_executor().timer(wait).await;
+				let _ = this.update(cx, |pane, cx| pane.reload(cx));
 			}
 		})
 		.detach();
 	}
 
-	/// Whether file actions wait: a rename field or a dialog has the keys.
-	/// Explorer keys a field does not bind itself, such as Command-Backspace,
-	/// still reach the pane, and must not act on the files behind it.
+	/// Whether file actions do nothing: a rename field or a dialog has the
+	/// keys, or a search covers the folder. Explorer keys a field does not
+	/// bind itself, such as Command-Backspace, still reach the pane, and must
+	/// not act on the files behind it. A search keeps the folder's selection
+	/// but hides its rows, and nothing may act on rows the user cannot see.
 	pub(crate) fn is_busy(&self, cx: &App) -> bool {
-		self.renaming.is_some() || self.dialogs.read(cx).has_open()
+		self.renaming.is_some()
+			|| self.dialogs.read(cx).has_open()
+			|| self.session.read(cx).is_searching()
+	}
+
+	/// A search now covers the folder: end what is still open over its rows,
+	/// a rename without committing it and a dialog as if canceled.
+	pub(crate) fn search_started(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		self.end_rename(window, cx);
+		self.dialogs
+			.update(cx, |host, cx| host.dismiss_all(window, cx));
 	}
 
 	/// Run a menu row or the matching key.
@@ -214,7 +227,7 @@ impl ExplorerPane {
 		}
 	}
 
-	pub(crate) fn clip(&mut self, op: ClipOp, cx: &mut Context<Self>) {
+	fn clip(&mut self, op: ClipOp, cx: &mut Context<Self>) {
 		let rows = self.selected_rows(cx);
 		let rows: Vec<&Row> = rows.iter().filter(|row| is_physical(row)).collect();
 		if let Some(clip) = Clip::of(op, &rows) {
@@ -255,12 +268,8 @@ impl ExplorerPane {
 		let runtime = cx.try_global::<DaemonRuntime>().cloned();
 		let names: Vec<&str> = clip.names.iter().map(String::as_str).collect();
 		let what = super::items_label(&names);
-		let (verb, done) = if move_files {
-			("Moving", "Moved")
-		} else {
-			("Copying", "Copied")
-		};
-		let (progress, done) = (format!("{verb} {what}…"), format!("{done} {what}"));
+		let verb = if move_files { "move" } else { "copy" };
+		let requested = format!("Requested {verb} of {what}");
 
 		let choice = if clashes.is_empty() {
 			None
@@ -287,10 +296,8 @@ impl ExplorerPane {
 				.await
 				.unwrap_or_else(|| Err("the daemon runtime dropped the call".into()));
 			let _ = this.update(cx, |pane, cx| match sent {
-				Ok(_) => {
-					Clipboard::pasted(clip.op, cx);
-					pane.job_queued(progress, done, cx);
-				}
+				// A cut stays on the clipboard: the move is only queued.
+				Ok(_) => pane.job_queued(requested, cx),
 				Err(error) => pane.error(format!("Could not paste {what}"), error, cx),
 			});
 		})
@@ -299,7 +306,7 @@ impl ExplorerPane {
 
 	/// Move the selection to the Trash: at once for files, after a
 	/// confirmation when a folder is among them.
-	pub(crate) fn trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+	fn trash(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		self.delete(false, window, cx);
 	}
 
@@ -351,10 +358,11 @@ impl ExplorerPane {
 			permanent,
 		);
 		let runtime = cx.try_global::<DaemonRuntime>().cloned();
-		let progress = if permanent {
-			format!("Deleting {}…", super::items_label(&names))
+		let what = super::items_label(&names);
+		let requested = if permanent {
+			format!("Requested permanent delete of {what}")
 		} else {
-			format!("Moving {} to the Trash…", super::items_label(&names))
+			format!("Requested move of {what} to the Trash")
 		};
 		cx.spawn_in(window, async move |this, cx| {
 			let sent = on_daemon(
@@ -370,7 +378,7 @@ impl ExplorerPane {
 						selection.clear();
 						cx.notify();
 					});
-					pane.job_queued(progress, title, cx);
+					pane.job_queued(requested, cx);
 				}
 				Err(error) => pane.error(format!("Could not {}", title.to_lowercase()), error, cx),
 			});
@@ -379,7 +387,7 @@ impl ExplorerPane {
 	}
 
 	/// Put the rename field over the one selected row's name (R-FOP-8).
-	pub(crate) fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+	fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		let rows = self.selected_rows(cx);
 		let [row] = rows.as_slice() else { return };
 		if !is_physical(row) || self.renaming.is_some() {
@@ -402,12 +410,23 @@ impl ExplorerPane {
 			.update(cx, |grid, cx| grid.set_name_editor(for_grid, cx));
 	}
 
-	/// Leave rename mode and give the explorer its focus back.
+	/// Leave rename mode. The explorer takes focus back from the field, but
+	/// not from anywhere else it has gone since, such as the search field.
 	pub(crate) fn end_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-		if self.renaming.take().is_some() {
+		if let Some((field, _)) = self.renaming.take() {
 			self.show_editor(None, cx);
-			window.focus(&self.focus, cx);
+			if window.focused(cx).is_none() || field.focus_handle(cx).is_focused(window) {
+				window.focus(&self.focus, cx);
+			}
 		}
+	}
+
+	/// Whether `field` is the open rename field. A search or a new rename may
+	/// have replaced it while its request was out.
+	fn is_open_field(&self, field: &Entity<RenameField>) -> bool {
+		self.renaming
+			.as_ref()
+			.is_some_and(|(open, _)| open == field)
 	}
 
 	fn rename_event(
@@ -446,17 +465,17 @@ impl ExplorerPane {
 					let _ = this.update_in(cx, |pane, window, cx| match sent {
 						Ok(_) => {
 							field.update(cx, |field, _| field.finished());
-							pane.end_rename(window, cx);
-							pane.job_queued(
-								format!("Renaming '{old}'…"),
-								format!("Renamed to '{new}'"),
-								cx,
-							);
+							if pane.is_open_field(&field) {
+								pane.end_rename(window, cx);
+							}
+							pane.job_queued(format!("Requested rename of '{old}' to '{new}'"), cx);
 						}
 						// The field stays open for a correction (R-FOP-11).
 						Err(error) => {
 							pane.error("Could not rename", error, cx);
-							field.update(cx, |field, cx| field.refused(window, cx));
+							if pane.is_open_field(&field) {
+								field.update(cx, |field, cx| field.refused(window, cx));
+							}
 						}
 					});
 				})

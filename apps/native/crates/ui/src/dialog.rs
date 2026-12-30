@@ -111,6 +111,11 @@ impl Dialog {
 		}
 	}
 
+	/// The title and description as shown.
+	pub fn text(&self) -> (&str, Option<&str>) {
+		(&self.title, self.description.as_deref())
+	}
+
 	/// A 20 px glyph before the title.
 	pub fn icon(mut self, icon: Icon) -> Self {
 		self.icon = Some(icon);
@@ -259,6 +264,27 @@ impl DialogHost {
 		}
 	}
 
+	/// Dismiss every open dialog, the top one first, as when what they ask
+	/// about has left the screen.
+	pub fn dismiss_all(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		while let Some(id) = self.stack.top_id() {
+			self.resolve(id, DialogResult::Dismissed, window, cx);
+		}
+	}
+
+	/// The dialog on top, if any is open.
+	pub fn top(&self) -> Option<(DialogId, &Dialog)> {
+		let id = self.stack.top_id()?;
+		Some((id, &self.stack.get(id)?.dialog))
+	}
+
+	/// Whether the top dialog's Close button has focus.
+	pub fn is_close_focused(&self, window: &Window) -> bool {
+		self.stack
+			.top()
+			.is_some_and(|open| open.close_focus.is_focused(window))
+	}
+
 	/// Enable or disable dialog `id`'s CTA while it is open, as a field's
 	/// validity changes.
 	pub fn set_cta_disabled(&mut self, id: DialogId, disabled: bool, cx: &mut Context<Self>) {
@@ -345,6 +371,7 @@ impl DialogHost {
 		let close = div()
 			.key_context(CLOSE_KEY_CONTEXT)
 			.track_focus(&open.close_focus)
+			.debug_selector(|| "dialog-close".into())
 			.on_action(cx.listener(move |host, _: &PressClose, window, cx| {
 				host.resolve(id, DialogResult::Dismissed, window, cx)
 			}))
@@ -526,6 +553,10 @@ impl<T> Stack<T> {
 
 	fn top(&self) -> Option<&T> {
 		self.entries.last().map(|(_, item, _)| item)
+	}
+
+	fn top_id(&self) -> Option<DialogId> {
+		self.entries.last().map(|(id, ..)| *id)
 	}
 
 	fn contains(&self, id: DialogId) -> bool {

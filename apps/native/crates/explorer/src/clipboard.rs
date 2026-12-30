@@ -6,6 +6,9 @@
 //!
 //! One clipboard per app, as React's store is one per page: copy in one
 //! window, paste in another.
+//!
+//! A pasted cut stays here: the daemon only says the move was queued, and a
+//! cut may be cleared (R-FOP-2) only once the move is known to have worked.
 
 use gpui::{App, Global};
 
@@ -71,14 +74,6 @@ impl Clipboard {
 
 	pub fn set(clip: Option<Clip>, cx: &mut App) {
 		cx.default_global::<Clipboard>().0 = clip;
-	}
-
-	/// Clear after a successful cut-paste; a copy stays to paste again
-	/// (R-FOP-2).
-	pub fn pasted(op: ClipOp, cx: &mut App) {
-		if op == ClipOp::Cut {
-			Self::set(None, cx);
-		}
 	}
 }
 

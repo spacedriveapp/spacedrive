@@ -11,7 +11,8 @@
 //!
 //! File actions (W1-12, SD-123) run from here: the keys and both views'
 //! right-click menus go to the flows in [`crate::ops::flows`], which open the
-//! pane's dialogs and toasts.
+//! pane's dialogs and toasts. None of them runs while the session searches,
+//! since the folder's selection is out of sight then.
 
 use std::path::PathBuf;
 
@@ -49,6 +50,9 @@ pub struct ExplorerPane {
 	pub(crate) rows: Vec<Row>,
 	sort: DirectorySortBy,
 	pub(crate) renaming: Option<(Entity<RenameField>, Subscription)>,
+	/// Every toast shown, for the tests.
+	#[cfg(test)]
+	pub(crate) toast_log: std::cell::RefCell<Vec<sd_native_ui::Toast>>,
 	/// Made on the first render, which has the window they need.
 	subscriptions: Vec<Subscription>,
 	focused_once: bool,
@@ -91,6 +95,8 @@ impl ExplorerPane {
 				rows,
 				sort: DirectorySortBy::Name,
 				renaming: None,
+				#[cfg(test)]
+				toast_log: Default::default(),
 				subscriptions: Vec::new(),
 				focused_once: false,
 			}
@@ -116,7 +122,10 @@ impl ExplorerPane {
 				pane.selection_changed(window, cx)
 			}),
 			// The grid opens folders through the session; follow it.
-			cx.observe(&self.session, |pane, session, cx| {
+			cx.observe_in(&self.session, window, |pane, session, window, cx| {
+				if session.read(cx).is_searching() {
+					pane.search_started(window, cx);
+				}
 				let target = session_folder(&session, cx);
 				if let Some(path) = target.filter(|path| pane.dir.as_ref() != Some(path)) {
 					pane.navigate(path, cx);
