@@ -1,7 +1,8 @@
 //! The remote-ops peer policy: a paired device cannot mint a grant on this
 //! device or write through one unless the owner opted it in, and a write it
 //! is allowed is recorded as that device's. Nor can it restore or delete a
-//! library here or reset this device, which only a local caller may do.
+//! library here, reset this device, supervise its processes or install
+//! software on it, which only a local caller may do.
 //!
 //! The calls go through `RemoteOpsProtocolHandler::respond_call`, the same
 //! entry an Iroh stream reaches after the pairing check, with one paired
@@ -593,4 +594,268 @@ async fn a_local_caller_still_restores_deletes_and_resets() -> anyhow::Result<()
 		serving.abort();
 	}
 	Ok(())
+}
+
+/// A core with one service registered here and left stopped, and one
+/// registered and started here. Each service writes its own marker file.
+struct ServiceHost {
+	host: Host,
+	handler: RemoteOpsProtocolHandler,
+	peers: [(&'static str, Uuid); 2],
+}
+
+impl ServiceHost {
+	async fn new() -> anyhow::Result<Self> {
+		let host = Host::new().await?;
+		let (handler, peers) = host.peers().await?;
+		let services = Self {
+			host,
+			handler,
+			peers,
+		};
+		for name in ["idle", "running"] {
+			services
+				.local("action:processes.register.input", services.service(name))
+				.await?;
+		}
+		services
+			.local("action:processes.start.input", json!({ "name": "running" }))
+			.await?;
+		services.wait_for_marker("running").await?;
+		Ok(services)
+	}
+
+	fn marker(&self, name: &str) -> PathBuf {
+		self.host.temp.path().join(format!("{name}.marker"))
+	}
+
+	/// The definition of a service that writes its marker, then idles.
+	fn service(&self, name: &str) -> Value {
+		json!({
+			"name": name,
+			"type": "daemon",
+			"command": ["sh", "-c", "echo started > \"$MARKER\"; exec sleep 300"],
+			"cwd": self.host.temp.path(),
+			"env": { "MARKER": self.marker(name) },
+			"health": "http://127.0.0.1:1/",
+		})
+	}
+
+	async fn wait_for_marker(&self, name: &str) -> anyhow::Result<()> {
+		let marker = self.marker(name);
+		wait_until("the service to start", Duration::from_secs(30), || async {
+			marker.exists().then_some(())
+		})
+		.await
+	}
+
+	async fn local(&self, method: &str, payload: Value) -> anyhow::Result<Value> {
+		execute_json_operation_with_context(
+			method,
+			None,
+			payload,
+			&self.host.core.context,
+			Caller::Local,
+			None,
+		)
+		.await
+		.map_err(anyhow::Error::msg)
+	}
+
+	/// Every service's status, the persisted definitions, and which marker
+	/// files exist.
+	async fn state(&self) -> anyhow::Result<(Value, String, Vec<PathBuf>)> {
+		let list = self.local("query:processes.list", json!({})).await?;
+		let data_dir = &self.host.core.context.data_dir;
+		let persisted = std::fs::read_to_string(data_dir.join("processes/services.json"))?;
+		let mut markers: Vec<_> = std::fs::read_dir(self.host.temp.path())?
+			.flatten()
+			.map(|entry| entry.path())
+			.filter(|path| path.extension().is_some_and(|ext| ext == "marker"))
+			.collect();
+		markers.sort();
+		Ok((list, persisted, markers))
+	}
+
+	/// `method` is refused from a paired and a vouched device, with agent
+	/// writes off and on, and leaves every service as it was.
+	async fn assert_refused(
+		&self,
+		method: &str,
+		input: impl Fn(&str) -> Value,
+	) -> anyhow::Result<()> {
+		let name = method
+			.trim_start_matches("action:")
+			.trim_start_matches("query:")
+			.trim_end_matches(".input");
+		let expected = format!("{name} is not allowed from a peer; run it on that device");
+		let persistence = DeviceRegistry::new(
+			self.host.core.context.device_manager.clone(),
+			self.host.core.context.key_manager.clone(),
+			Arc::new(SilentLogger),
+		)
+		.persistence();
+		let before = self.state().await?;
+
+		let mut allowed = Vec::new();
+		for agent_writes in [false, true] {
+			for (pairing, peer) in self.peers {
+				assert!(
+					persistence
+						.set_remote_agent_writes(peer, agent_writes)
+						.await?
+				);
+				let case = format!("{pairing}-{agent_writes}");
+				let response = self
+					.handler
+					.respond_call(peer, method.into(), None, input(&case))
+					.await;
+				if !matches!(&response, RemoteOpResponse::Err(message) if *message == expected) {
+					allowed.push(format!("{case}: {response:?}"));
+				}
+			}
+		}
+		// Time for a service that was started to write its marker.
+		tokio::time::sleep(Duration::from_millis(500)).await;
+		let after = self.state().await?;
+		assert!(
+			allowed.is_empty() && before == after,
+			"{name} was not refused: {allowed:#?}\nbefore: {before:#?}\nafter: {after:#?}"
+		);
+		Ok(())
+	}
+
+	async fn stop(&self) -> anyhow::Result<()> {
+		self.local("action:processes.stop.input", json!({ "name": "running" }))
+			.await?;
+		Ok(())
+	}
+}
+
+#[tokio::test]
+async fn registering_a_service_needs_a_local_caller() -> anyhow::Result<()> {
+	let services = ServiceHost::new().await?;
+	services
+		.assert_refused("action:processes.register.input", |case| {
+			services.service(case)
+		})
+		.await?;
+	services.stop().await
+}
+
+#[tokio::test]
+async fn starting_a_service_needs_a_local_caller() -> anyhow::Result<()> {
+	let services = ServiceHost::new().await?;
+	services
+		.assert_refused(
+			"action:processes.start.input",
+			|_| json!({ "name": "idle" }),
+		)
+		.await?;
+	services.stop().await
+}
+
+#[tokio::test]
+async fn stopping_a_service_needs_a_local_caller() -> anyhow::Result<()> {
+	let services = ServiceHost::new().await?;
+	services
+		.assert_refused(
+			"action:processes.stop.input",
+			|_| json!({ "name": "running" }),
+		)
+		.await?;
+	services.stop().await
+}
+
+#[tokio::test]
+async fn service_status_and_logs_need_a_local_caller() -> anyhow::Result<()> {
+	let services = ServiceHost::new().await?;
+	services
+		.assert_refused("query:processes.list", |_| json!({}))
+		.await?;
+	services
+		.assert_refused("query:processes.logs", |_| json!({ "name": "running" }))
+		.await?;
+	let response = services
+		.handler
+		.respond_call(
+			services.peers[0].1,
+			"query:processes.leases".into(),
+			None,
+			json!({}),
+		)
+		.await;
+	assert!(matches!(response, RemoteOpResponse::Ok(_)), "{response:?}");
+	services.stop().await
+}
+
+/// The payload is not a valid input for any of these, so none of them can run
+/// here whatever the policy says.
+#[tokio::test]
+async fn installing_software_needs_a_local_caller() -> anyhow::Result<()> {
+	let services = ServiceHost::new().await?;
+	for name in [
+		"tools.install",
+		"adapters.update",
+		"cli.install",
+		"cli.uninstall",
+	] {
+		services
+			.assert_refused(&format!("action:{name}.input"), |_| json!("not an input"))
+			.await?;
+	}
+	services.stop().await
+}
+
+/// Services are registered, started, read and stopped over the daemon socket
+/// when the request names no device and when it names this one.
+#[tokio::test]
+async fn a_local_caller_still_supervises_services() -> anyhow::Result<()> {
+	let services = ServiceHost::new().await?;
+	let core = &services.host.core;
+	let this_device = core.context.device_manager.device_id()?.to_string();
+	let (client, serving) = serve(core, &core.context.data_dir).await?;
+
+	for (service, device) in [("unnamed", None), ("named", Some(this_device))] {
+		let named = json!({ "name": service });
+		for (method, payload) in [
+			("action:processes.register.input", services.service(service)),
+			("action:processes.start.input", named.clone()),
+			("query:processes.list", json!({})),
+			("query:processes.logs", named.clone()),
+			("query:processes.leases", json!({})),
+			("action:processes.stop.input", named),
+		] {
+			let (method_name, library_id, device) = (method.to_string(), None, device.clone());
+			let request = if method.starts_with("action:") {
+				DaemonRequest::Action {
+					method: method_name,
+					library_id,
+					payload,
+					device,
+				}
+			} else {
+				DaemonRequest::Query {
+					method: method_name,
+					library_id,
+					payload,
+					device,
+				}
+			};
+			let response = client
+				.send::<Value, Value>(&request)
+				.await
+				.map_err(|e| anyhow::anyhow!("{method}: {e}"))?;
+			assert!(
+				matches!(response, DaemonResponse::JsonOk(_)),
+				"{method} for {service}: {response:?}"
+			);
+			if method.contains("start") {
+				services.wait_for_marker(service).await?;
+			}
+		}
+		assert!(services.state().await?.1.contains(service));
+	}
+	serving.abort();
+	services.stop().await
 }
