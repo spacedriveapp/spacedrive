@@ -433,6 +433,15 @@ impl DirectoryListingQuery {
 
 		tracing::debug!("DirectoryListingQuery path={:?}", self.input.path);
 
+		// A folder a new partition is still taking over resolves to scratch,
+		// and a walk dispatched there would be dropped with the scratch copy.
+		// The partition may answer for the folder once the handoff is over, so
+		// the listing starts again. A partition takes over from scratch once.
+		if cache.handed_over(&local_path).await {
+			return Box::pin(self.query_arena_directory_impl(context.clone(), library_id, after))
+				.await;
+		}
+
 		// Get library to dispatch indexer job
 		if let Some(library) = context.get_library(library_id).await {
 			// Create cache entry and get the index to share with the job
@@ -3809,5 +3818,57 @@ mod tests {
 			!index.is_indexing(&browsed),
 			"the folder was served, not walked over again"
 		);
+	}
+
+	/// A folder opened while the drive's new partition is still taking over the
+	/// folder around it is walked into the partition, never into the scratch
+	/// copy that is about to be dropped.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_folder_opened_during_a_handoff_is_walked_into_the_partition() {
+		use crate::ops::indexing::{
+			sources::VolumeKey,
+			volume_index::{held_handoff as held, tests::tracked_volume},
+		};
+
+		let fixture = Fixture::new().await;
+		let drive = fixture.source.parent().expect("a root").to_path_buf();
+		let browsed = drive.join("browsed");
+		let sub = browsed.join("sub");
+		std::fs::create_dir_all(&sub).expect("mkdir");
+		for name in ["a.txt", "b.txt", "c.txt"] {
+			std::fs::write(sub.join(name), "x").expect("write");
+		}
+		walk(&fixture, &browsed, 1).await;
+		let index = fixture.core.context.volume_index();
+		assert_eq!(index.resolve(&browsed).volume, VolumeKey::Scratch);
+
+		held::hold(&drive);
+		let anchor = tracked_volume(fixture.library.db(), &drive).await;
+		index.track_volume(anchor.uuid, drive.clone());
+		assert_eq!(index.resolve(&sub).volume, VolumeKey::Scratch);
+		held::reached(&drive).await;
+
+		let listing = page(
+			&fixture,
+			&sub,
+			DirectorySortBy::Name,
+			false,
+			None,
+			None,
+			None,
+		);
+		let settled = async {
+			while index.handoff_waiters(&sub) == 0 && !index.is_indexing(&sub) {
+				tokio::task::yield_now().await;
+			}
+			let walked_into_scratch = index.is_indexing(&sub);
+			held::release(&drive);
+			walked_into_scratch
+		};
+		let (listing, walked_into_scratch) = tokio::join!(listing, settled);
+		listing.expect("listed");
+		assert!(!walked_into_scratch, "the walk waits for the handoff");
+		assert_ne!(index.resolve(&sub).volume, VolumeKey::Scratch);
+		walk(&fixture, &sub, 3).await;
 	}
 }

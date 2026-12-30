@@ -34,6 +34,8 @@ use tokio::sync::RwLock as TokioRwLock;
 use uuid::Uuid;
 
 mod adopt;
+#[cfg(test)]
+pub(crate) use adopt::held as held_handoff;
 
 /// How long the scratch copy of what a new partition adopted outlives the
 /// handoff. See [`adopt::adopt`].
@@ -1725,9 +1727,10 @@ impl VolumeIndex {
 	/// still adopting, so they keep resolving to scratch, and the copy runs
 	/// on its own task a piece at a time; each folder switches to the
 	/// partition once its copy is whole (see [`adopt`]). A folder whose copy
-	/// cannot land (a walk still writing into it, or scratch changing under
-	/// it each time) is walked afresh instead: never served from a partition
-	/// that lacks it, and never left behind in scratch. A path is taken only
+	/// cannot land (a walk of it is still writing into scratch) is left to
+	/// what the partition restored for it, or walked afresh: never served
+	/// from a partition that lacks it, and never left behind in scratch. A
+	/// handoff never removes what the partition holds. A path is taken only
 	/// when it is this drive's: under its root, and not under a deeper
 	/// tracked drive or a longer partition, so entries of another volume are
 	/// neither copied here nor dropped from scratch.
@@ -2948,12 +2951,22 @@ impl VolumeIndex {
 			// side's data is lost. add_entry keeps existing identities on
 			// duplicate paths, so snapshot entries win their uuids.
 			let mut fresh = std::mem::replace(&mut *index, loaded_index);
+			// A handoff from scratch may be partway into the arena this
+			// replaces. It may still take back what it added, and only that,
+			// so what the snapshot holds itself is no longer the copy's.
+			let adopted = fresh.adopted_paths().map(|(root, mut paths)| {
+				paths.retain(|path| !index.has_entry(path));
+				(root, paths)
+			});
 			let fresh_paths: Vec<PathBuf> = fresh.snapshot_data().3.keys().cloned().collect();
 			for path in fresh_paths {
 				let uuid = fresh.get_entry_uuid(&path).unwrap_or_else(Uuid::now_v7);
 				if let Some(entry_meta) = fresh.get_entry(&path) {
 					let _ = index.add_entry(path, uuid, entry_meta);
 				}
+			}
+			if let Some((root, paths)) = adopted {
+				index.resume_adoption(root, paths);
 			}
 		}
 		slot.indexed_paths.write().insert(meta.root_path.clone());
@@ -3208,6 +3221,44 @@ impl VolumeIndex {
 			record.root.display()
 		);
 		Ok(())
+	}
+
+	/// Wait for the handoff `path` is part of, when a new partition is still
+	/// taking it over from scratch, and say whether there was one.
+	pub async fn handed_over(&self, path: &Path) -> bool {
+		let Some(resolved) = self.locate(path) else {
+			return false;
+		};
+		let slot = self.slot_for(&resolved);
+		if !slot.serves_from_scratch(path) {
+			return false;
+		}
+		slot.handed_over().await;
+		true
+	}
+
+	/// Prepare the drive under `path` for a walk that is to outlast this
+	/// session, and answer the arena the walk writes to.
+	///
+	/// The partition is seeded from its snapshot first: duplicate paths keep
+	/// their identities, and a partition that skipped restore is barred from
+	/// saving over an existing snapshot. Then everything it is taking over
+	/// from scratch lands. Until it has, `path` can resolve to scratch, and a
+	/// walk that started there would be dropped with the scratch copy.
+	pub async fn prepare_walk(&self, path: &Path) -> Arc<TokioRwLock<Arena>> {
+		self.ensure_restored(path).await;
+		if let Some(resolved) = self.locate(path) {
+			self.slot_for(&resolved).handed_over().await;
+		}
+		self.create_for_indexing(path.to_path_buf())
+	}
+
+	/// How many callers are waiting for the handoff on the drive of `path`.
+	#[cfg(test)]
+	pub(crate) fn handoff_waiters(&self, path: &Path) -> usize {
+		self.locate(path).map_or(0, |resolved| {
+			self.slot_for(&resolved).handed_over.receiver_count()
+		})
 	}
 
 	/// Prepare the owning partition for indexing a new path.
@@ -7514,6 +7565,334 @@ pub(crate) mod tests {
 			held.cache.handoffs_settled().await;
 			assert_eq!(listed(&held.cache, &held.big).await, Some(COUNT));
 			assert_eq!(scratch_count(&held.cache, &held.big).await, 0);
+		}
+
+		/// Files in `deep/` of the drive [`SnapshotDrive`] sets up.
+		const DEEP: usize = 5_000;
+
+		/// A drive with a saved snapshot: ten loose files, `deep/` with
+		/// [`DEEP`] files and `sub/` with three.
+		struct SnapshotDrive {
+			data: tempfile::TempDir,
+			drive: tempfile::TempDir,
+			uuid: Uuid,
+		}
+
+		impl SnapshotDrive {
+			async fn new() -> Self {
+				let this = Self {
+					data: tempfile::tempdir().unwrap(),
+					drive: tempfile::tempdir().unwrap(),
+					uuid: Uuid::now_v7(),
+				};
+				std::fs::create_dir(this.deep()).unwrap();
+				std::fs::create_dir(this.sub()).unwrap();
+				let cache = this.session();
+				cache.track_volume(this.uuid, this.root().to_path_buf());
+				let arena = cache.create_for_indexing(this.root().to_path_buf());
+				this.list_root_into(&arena).await;
+				let names: Vec<String> = (0..DEEP).map(|i| format!("file-{i}")).collect();
+				let names: Vec<&str> = names.iter().map(String::as_str).collect();
+				add_files(&arena, &this.deep(), &names).await;
+				add_files(&arena, &this.sub(), &["a", "b", "c"]).await;
+				finish_walk(&cache, this.root(), &arena);
+				cache.save_snapshot(this.root()).await.expect("save");
+				this
+			}
+
+			fn root(&self) -> &Path {
+				self.drive.path()
+			}
+
+			fn deep(&self) -> PathBuf {
+				self.root().join("deep")
+			}
+
+			fn sub(&self) -> PathBuf {
+				self.root().join("sub")
+			}
+
+			/// A new session over the same data directory, tracking nothing.
+			fn session(&self) -> Arc<VolumeIndex> {
+				Arc::new(
+					VolumeIndex::with_sources_dir(Some(self.data.path().to_path_buf()))
+						.expect("cache"),
+				)
+			}
+
+			/// What a one-level walk of the root finds.
+			async fn list_root_into(&self, arena: &Arc<TokioRwLock<Arena>>) {
+				let names: Vec<String> = (0..10).map(|i| format!("loose-{i}")).collect();
+				let names: Vec<&str> = names.iter().map(String::as_str).collect();
+				add_files(arena, self.root(), &names).await;
+				let mut index = arena.write().await;
+				for dir in [self.deep(), self.sub()] {
+					let mut dir = entry(&dir);
+					dir.kind = EntryKind::Directory;
+					index
+						.add_entry(dir.path.clone(), Uuid::now_v7(), dir)
+						.expect("add");
+				}
+			}
+
+			/// A session that browsed the root into scratch, then tracked the
+			/// drive and restored its snapshot with the copy held.
+			async fn restored_mid_copy(&self) -> (Arc<VolumeIndex>, Arc<Partition>) {
+				use super::super::adopt::held;
+				let cache = self.session();
+				let arena = cache.create_for_indexing(self.root().to_path_buf());
+				self.list_root_into(&arena).await;
+				finish_walk(&cache, self.root(), &arena);
+				assert_eq!(cache.resolve(self.root()).volume, VolumeKey::Scratch);
+
+				held::hold(self.root());
+				cache.track_volume(self.uuid, self.root().to_path_buf());
+				assert_eq!(cache.resolve(self.root()).volume, VolumeKey::Scratch);
+				// A failsafe so a broken hook fails the test instead of hanging it.
+				tokio::time::timeout(Duration::from_secs(120), held::reached(self.root()))
+					.await
+					.expect("the copy reached its hold");
+				assert!(cache.ensure_restored(self.root()).await);
+				assert!(cache.restored_from_snapshot(self.root()));
+				let slot = cache.slots.read()[&VolumeKey::Id(self.uuid)].clone();
+				(cache, slot)
+			}
+
+			async fn release(&self, slot: &Partition) {
+				super::super::adopt::held::release(self.root());
+				tokio::time::timeout(Duration::from_secs(120), slot.handed_over())
+					.await
+					.expect("the handoff ended");
+			}
+
+			/// What the root, `deep/` and `sub/` list.
+			async fn counts(&self, cache: &VolumeIndex) -> [Option<usize>; 3] {
+				[
+					listed(cache, self.root()).await,
+					listed(cache, &self.deep()).await,
+					listed(cache, &self.sub()).await,
+				]
+			}
+
+			/// Save the drive and list it from a new session.
+			async fn counts_next_session(&self, cache: &VolumeIndex) -> [Option<usize>; 3] {
+				cache.save_snapshot(self.root()).await.expect("save");
+				let next = self.session();
+				next.track_volume(self.uuid, self.root().to_path_buf());
+				assert!(next.ensure_restored(self.root()).await);
+				assert!(next.is_indexed(self.root()));
+				self.counts(&next).await
+			}
+		}
+
+		/// B7: a drive whose root was browsed is mapped, with the cache calls
+		/// `map_volume` makes. The walk belongs to the drive's partition, so
+		/// what it found is listed, and listed again in the next session.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn mapping_a_drive_whose_root_was_browsed_keeps_the_walk() {
+			use super::super::adopt::held;
+			const COUNT: usize = 5_000;
+			let data = tempfile::tempdir().unwrap();
+			let drive = tempfile::tempdir().unwrap();
+			let root = drive.path().to_path_buf();
+			let deep = root.join("deep");
+			std::fs::create_dir(&deep).unwrap();
+			let session = || {
+				Arc::new(
+					VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache"),
+				)
+			};
+			let uuid = Uuid::now_v7();
+			let cache = session();
+			browse_all(&cache, &root, 10).await;
+
+			held::hold(&root);
+			cache.track_volume(uuid, root.clone());
+			let prepare = {
+				let (cache, root) = (cache.clone(), root.clone());
+				tokio::spawn(async move { cache.prepare_walk(&root).await })
+			};
+			tokio::time::timeout(Duration::from_secs(120), held::reached(&root))
+				.await
+				.expect("the copy reached its hold");
+			// Held until the walk has its arena or is seen waiting for one.
+			while !prepare.is_finished() && cache.handoff_waiters(&root) == 0 {
+				tokio::task::yield_now().await;
+			}
+			held::release(&root);
+			let arena = prepare.await.expect("task");
+			let names: Vec<String> = (0..COUNT).map(|i| format!("file-{i}")).collect();
+			let names: Vec<&str> = names.iter().map(String::as_str).collect();
+			add_files(&arena, &deep, &names).await;
+			finish_walk(&cache, &root, &arena);
+			cache.save_snapshot(&root).await.expect("save");
+			cache.handoffs_settled().await;
+
+			let next = session();
+			next.track_volume(uuid, root.clone());
+			next.ensure_restored(&root).await;
+			assert_eq!(
+				[
+					listed(&cache, &root).await,
+					listed(&cache, &deep).await,
+					listed(&next, &root).await,
+					listed(&next, &deep).await,
+				],
+				[Some(11), Some(COUNT), Some(11), Some(COUNT)],
+				"root and deep, in this session and the next"
+			);
+			assert!(cache.is_indexed(&root));
+			assert!(next.is_indexed(&root));
+		}
+
+		/// B8: a file added to the folder during the copy has the copy made
+		/// again, which takes nothing the snapshot restored.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_file_added_during_the_copy_keeps_the_restored_snapshot() {
+			let drive = SnapshotDrive::new().await;
+			let (cache, slot) = drive.restored_mid_copy().await;
+			add_files(&cache.scratch.index(), drive.root(), &["late"]).await;
+			drive.release(&slot).await;
+
+			let whole = [Some(13), Some(DEEP), Some(3)];
+			assert_eq!(drive.counts(&cache).await, whole);
+			assert!(cache.is_indexed(drive.root()));
+			assert_eq!(drive.counts_next_session(&cache).await, whole);
+		}
+
+		/// B8: a folder inside the one being copied is opened during the copy.
+		/// Its walk is into scratch, so it is left out, and the rest lands over
+		/// what the snapshot restored.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_subfolder_opened_during_the_copy_keeps_the_restored_snapshot() {
+			let drive = SnapshotDrive::new().await;
+			let (cache, slot) = drive.restored_mid_copy().await;
+			let walk = cache.create_for_indexing(drive.sub());
+			cache.clear_for_reindex(&drive.sub()).await;
+			add_files(&walk, &drive.sub(), &["a"]).await;
+			drive.release(&slot).await;
+
+			let whole = [Some(12), Some(DEEP), Some(3)];
+			assert_eq!(drive.counts(&cache).await, whole);
+			assert!(cache.is_indexed(drive.root()));
+			finish_walk(&cache, &drive.sub(), &walk);
+			assert_eq!(drive.counts(&cache).await, whole);
+			assert_eq!(drive.counts_next_session(&cache).await, whole);
+		}
+
+		/// A copy given up over a restored snapshot takes back what it added
+		/// and nothing else.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn giving_up_a_copy_takes_back_only_what_it_added() {
+			let drive = SnapshotDrive::new().await;
+			let cache = drive.session();
+			let arena = cache.create_for_indexing(drive.root().to_path_buf());
+			drive.list_root_into(&arena).await;
+			add_files(&arena, &drive.root().join("new"), &["x", "y"]).await;
+			finish_walk(&cache, drive.root(), &arena);
+
+			use super::super::adopt::held;
+			held::hold(drive.root());
+			cache.track_volume(drive.uuid, drive.root().to_path_buf());
+			cache.resolve(drive.root());
+			tokio::time::timeout(Duration::from_secs(120), held::reached(drive.root()))
+				.await
+				.expect("the copy reached its hold");
+			assert!(cache.ensure_restored(drive.root()).await);
+			let slot = cache.slots.read()[&VolumeKey::Id(drive.uuid)].clone();
+			assert!(slot
+				.index()
+				.read()
+				.await
+				.has_entry(&drive.root().join("new/x")));
+			// A walk of the folder itself into scratch is what gives it up.
+			cache.create_for_indexing(drive.root().to_path_buf());
+			drive.release(&slot).await;
+
+			assert_eq!(drive.counts(&cache).await, [Some(12), Some(DEEP), Some(3)]);
+			let index = slot.index();
+			let index = index.read().await;
+			assert!(!index.has_entry(&drive.root().join("new")));
+			assert_eq!(
+				index.subtree_file_count(drive.root()),
+				Some(DEEP as u32 + 13),
+				"the totals went with what was taken back"
+			);
+		}
+
+		/// A folder that changes under every copy made a piece at a time still
+		/// lands whole, over what the snapshot restored.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_folder_that_keeps_changing_still_lands() {
+			use super::super::adopt::held;
+			let drive = SnapshotDrive::new().await;
+			let (cache, slot) = drive.restored_mid_copy().await;
+			let scratch = cache.scratch.index();
+			add_files(&scratch, drive.root(), &["late-1"]).await;
+			held::step(drive.root());
+			tokio::time::timeout(Duration::from_secs(120), held::reached(drive.root()))
+				.await
+				.expect("the copy is made again");
+			add_files(&scratch, drive.root(), &["late-2"]).await;
+			drive.release(&slot).await;
+
+			let whole = [Some(14), Some(DEEP), Some(3)];
+			assert_eq!(drive.counts(&cache).await, whole);
+			assert!(cache.is_indexed(drive.root()));
+			assert_eq!(drive.counts_next_session(&cache).await, whole);
+		}
+
+		/// With no snapshot, a folder walked into scratch during the copy is
+		/// not recorded as walked; the folder around it lands without it.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_subfolder_walked_during_the_copy_is_left_to_be_walked_afresh() {
+			let mut held = HeldCopy::start(20_000, false).await;
+			let sub = held.big.join("sub");
+			let walk = held.cache.create_for_indexing(sub.clone());
+			add_files(&walk, &sub, &["a"]).await;
+			held.release().await;
+
+			assert_eq!(listed(&held.cache, &held.big).await, Some(20_001));
+			assert!(held.cache.is_indexed(&held.big));
+			let slot = held.cache.resolve(&sub);
+			assert_ne!(slot.volume, VolumeKey::Scratch);
+			assert!(!held.cache.is_indexed(&sub));
+			assert_eq!(slot.index().read().await.child_count(&sub), Some(0));
+
+			finish_walk(&held.cache, &sub, &walk);
+			held.cache.handoffs_settled().await;
+			assert!(!held.cache.is_indexed(&sub));
+			assert_eq!(scratch_count(&held.cache, &held.big).await, 0);
+		}
+
+		/// A handoff that panics lets go of everything that waits on it, and
+		/// leaves nothing of a half-made copy to be served.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_handoff_that_panics_releases_the_drive() {
+			let data = tempfile::tempdir().unwrap();
+			let drive = tempfile::tempdir().unwrap();
+			let root = drive.path().to_path_buf();
+			let cache =
+				VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache");
+			browse_all(&cache, &root, 20_000).await;
+			super::super::adopt::held::fail(&root);
+			cache.track_volume(Uuid::now_v7(), root.clone());
+			cache.resolve(&root);
+
+			let limit = Duration::from_secs(60);
+			tokio::time::timeout(limit, cache.save_snapshot(&root))
+				.await
+				.expect("a save does not wait forever")
+				.expect("save");
+			tokio::time::timeout(limit, cache.handoffs_settled())
+				.await
+				.expect("settled");
+			assert!(cache.scratch.handing_over.read().is_empty());
+			let slot = cache.resolve(&root);
+			assert_ne!(slot.volume, VolumeKey::Scratch);
+			assert!(slot.adopting.read().is_empty());
+			assert!(!cache.is_indexed(&root), "it is walked afresh");
+			assert_eq!(slot.index().read().await.child_count(&root).unwrap_or(0), 0);
 		}
 
 		/// Release-build timings for the handoff: how long `track` (the first

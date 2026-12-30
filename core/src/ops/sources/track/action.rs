@@ -531,12 +531,7 @@ pub(crate) async fn dispatch_source_walk(
 	let source_config = context.volume_index().source_config(id).unwrap_or_default();
 	let unfiltered = source_config.unfiltered;
 
-	// Seed the partition from its snapshot before walking over it. A partition
-	// that skipped restore is barred from saving over an existing snapshot, so
-	// tracking a root that already has one would index and then fail to persist.
-	context.volume_index().ensure_restored(&root).await;
-
-	let index = context.volume_index().create_for_indexing(root.clone());
+	let index = context.volume_index().prepare_walk(&root).await;
 
 	// Entries from a previous pass that this one will not revisit would
 	// otherwise linger in the arena as files that no longer exist.
