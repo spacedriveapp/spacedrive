@@ -2,6 +2,8 @@
 
 pub mod initiator;
 pub mod joiner;
+#[cfg(test)]
+mod message_tests;
 pub mod messages;
 pub mod persistence;
 pub mod proxy;
@@ -21,7 +23,7 @@ pub use proxy::{
 };
 pub use types::{PairingAdvertisement, PairingCode, PairingRole, PairingSession, PairingState};
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -36,7 +38,10 @@ use crate::{
 	config::app_config::ProxyPairingConfig,
 	infra::event::{Event, EventBus, ResourceMetadata},
 	service::network::{
-		device::{DeviceInfo, DeviceRegistry, SessionKeys},
+		device::{
+			DeviceInfo, DeviceRegistry, DeviceState, PairingType, PersistedPairedDevice,
+			SessionKeys, TrustLevel,
+		},
 		utils::{self, identity::NetworkFingerprint, logging::NetworkLogger, NetworkIdentity},
 		NetworkingError, Result,
 	},
@@ -46,6 +51,32 @@ use bincode::serde::encode_to_vec;
 use persistence::PairingPersistence;
 use security::PairingSecurity;
 use vouching_queue::{VouchQueueStatus, VouchingQueue, VouchingQueueEntry};
+
+/// How long a vouchee waits for its voucher's completion: the seven days a
+/// vouch may stay queued, plus time to start it and to answer it.
+const COMPLETION_WINDOW: chrono::Duration = chrono::Duration::hours(7 * 24 + 1);
+
+/// How long a completion waits for the direct pairing it follows. The two
+/// travel on separate connections, so they can arrive in either order.
+const DIRECT_PAIRING_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// Whether `info` carries `node` as its network identity.
+fn names_node(info: &DeviceInfo, node: EndpointId) -> bool {
+	info.network_fingerprint
+		.node_id
+		.parse::<EndpointId>()
+		.is_ok_and(|id| id == node)
+}
+
+/// The device's info when the registry holds it as paired.
+fn paired_info(registry: &DeviceRegistry, device_id: Uuid) -> Option<&DeviceInfo> {
+	match registry.get_device_state(device_id)? {
+		DeviceState::Paired { info, .. }
+		| DeviceState::Connected { info, .. }
+		| DeviceState::Disconnected { info, .. } => Some(info),
+		DeviceState::Discovered { .. } | DeviceState::Pairing { .. } => None,
+	}
+}
 
 /// Pairing protocol handler
 pub struct PairingProtocolHandler {
@@ -1322,18 +1353,6 @@ impl PairingProtocolHandler {
 			)
 		};
 
-		if let Some(node_id) = voucher_node_id {
-			if node_id != remote_node_id {
-				self.send_proxy_pairing_rejection(
-					remote_node_id,
-					session_id,
-					"Voucher node mismatch".to_string(),
-				)
-				.await?;
-				return Ok(());
-			}
-		}
-
 		let Some(voucher_info) = voucher_info else {
 			self.send_proxy_pairing_rejection(
 				remote_node_id,
@@ -1343,6 +1362,16 @@ impl PairingProtocolHandler {
 			.await?;
 			return Ok(());
 		};
+
+		if voucher_node_id != Some(remote_node_id) {
+			self.send_proxy_pairing_rejection(
+				remote_node_id,
+				session_id,
+				"Voucher node mismatch".to_string(),
+			)
+			.await?;
+			return Ok(());
+		}
 
 		let payload = self.build_vouch_payload(
 			session_id,
@@ -1375,10 +1404,20 @@ impl PairingProtocolHandler {
 		}
 
 		{
+			let local_device_id = self.get_device_info().await?.device_id;
 			let registry = self.device_registry.read().await;
-			if registry
-				.get_device_state(vouchee_device_info.device_id)
-				.is_some()
+			let known_node = vouchee_device_info
+				.network_fingerprint
+				.node_id
+				.parse::<EndpointId>()
+				.is_ok_and(|node| {
+					node == self.identity.node_id() || registry.get_device_by_node(node).is_some()
+				});
+			if known_node
+				|| vouchee_device_info.device_id == local_device_id
+				|| registry
+					.get_device_state(vouchee_device_info.device_id)
+					.is_some()
 			{
 				self.send_proxy_pairing_rejection(
 					remote_node_id,
@@ -1562,11 +1601,35 @@ impl PairingProtocolHandler {
 		accepting_device_id: Uuid,
 		accepted: bool,
 		reason: Option<String>,
+		remote_node_id: EndpointId,
 	) -> Result<()> {
-		if self.get_vouching_session(session_id).await.is_none() {
+		let Some(session) = self.get_vouching_session(session_id).await else {
 			self.log_warn(&format!(
 				"Proxy pairing response for unknown session {}",
 				session_id
+			))
+			.await;
+			return Ok(());
+		};
+
+		let from_named_device = {
+			let registry = self.device_registry.read().await;
+			paired_info(&registry, accepting_device_id)
+				.is_some_and(|info| names_node(info, remote_node_id))
+		};
+		let is_target = session
+			.vouches
+			.iter()
+			.any(|vouch| vouch.device_id == accepting_device_id);
+		if !from_named_device || !is_target {
+			self.log_warn(&format!(
+				"Ignoring proxy pairing response for session {}: {}",
+				session_id,
+				if from_named_device {
+					"device is not a target"
+				} else {
+					"sender is not the named device"
+				}
 			))
 			.await;
 			return Ok(());
@@ -1594,28 +1657,121 @@ impl PairingProtocolHandler {
 		Ok(())
 	}
 
+	/// Let `voucher_device_id` complete `session_id` for this device, once.
+	/// Direct pairing stands on its own, so a failure here is only logged.
+	async fn expect_proxy_completion(&self, session_id: Uuid, voucher_device_id: Uuid) {
+		let queue = { self.vouching_queue.read().await.clone() };
+		let recorded = match queue {
+			Some(queue) => {
+				let expires_at = chrono::Utc::now() + COMPLETION_WINDOW;
+				queue
+					.expect_completion(session_id, voucher_device_id, expires_at)
+					.await
+			}
+			None => Err(NetworkingError::Protocol(
+				"Vouching queue not available".to_string(),
+			)),
+		};
+		if let Err(e) = recorded {
+			self.log_warn(&format!(
+				"Session {} will not accept a proxy pairing completion: {}",
+				session_id, e
+			))
+			.await;
+		}
+	}
+
+	/// Wait while the direct pairing with `node` for this session is one
+	/// message from done.
+	async fn wait_for_direct_pairing(&self, session_id: Uuid, node: EndpointId) {
+		let deadline = tokio::time::Instant::now() + DIRECT_PAIRING_WAIT;
+		while tokio::time::Instant::now() < deadline {
+			let finishing = {
+				let sessions = self.active_sessions.read().await;
+				sessions.get(&session_id).is_some_and(|session| {
+					matches!(session.state, PairingState::ResponseSent)
+						&& session
+							.remote_device_info
+							.as_ref()
+							.is_some_and(|info| names_node(info, node))
+				})
+			};
+			if !finishing {
+				return;
+			}
+			tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+		}
+	}
+
 	async fn handle_proxy_pairing_complete(
 		&self,
 		session_id: Uuid,
 		voucher_device_id: Uuid,
 		accepted_by: Vec<proxy::AcceptedDevice>,
 		rejected_by: Vec<proxy::RejectedDevice>,
+		remote_node_id: EndpointId,
 	) -> Result<()> {
+		self.wait_for_direct_pairing(session_id, remote_node_id)
+			.await;
+
+		let local_device_id = self.get_device_info().await?.device_id;
+		let queue = { self.vouching_queue.read().await.clone() };
+
+		// Held from the first check to the last write, so nothing pairs in
+		// between.
+		let mut registry = self.device_registry.write().await;
+		let stored = registry.persistence().load_paired_devices().await?;
+		let mut refusal = self
+			.check_proxy_completion(
+				&registry,
+				&stored,
+				local_device_id,
+				voucher_device_id,
+				&accepted_by,
+				remote_node_id,
+			)
+			.err();
+
+		// A completion that adds no device leaves the session open, so the
+		// voucher can still try others.
+		if refusal.is_none() && !accepted_by.is_empty() {
+			let expected = match queue {
+				Some(queue) => {
+					queue
+						.take_expected_completion(session_id, voucher_device_id)
+						.await?
+				}
+				None => false,
+			};
+			if !expected {
+				refusal = Some("session is not waiting for it");
+			}
+		}
+
+		if let Some(reason) = refusal {
+			drop(registry);
+			self.log_warn(&format!(
+				"Ignoring proxy pairing completion for session {}: {}",
+				session_id, reason
+			))
+			.await;
+			return Ok(());
+		}
+
 		for accepted in accepted_by {
-			let device_id = accepted.device_info.device_id;
-			let mut registry = self.device_registry.write().await;
 			registry
 				.complete_pairing(
-					device_id,
-					accepted.device_info.clone(),
-					accepted.session_keys.clone(),
+					accepted.device_info.device_id,
+					accepted.device_info,
+					accepted.session_keys,
 					None,
-					crate::service::network::device::PairingType::Proxied,
+					PairingType::Proxied,
 					Some(voucher_device_id),
 					Some(chrono::Utc::now()),
 				)
 				.await?;
 		}
+		drop(registry);
 
 		if !rejected_by.is_empty() {
 			self.log_info(&format!(
@@ -1631,6 +1787,63 @@ impl PairingProtocolHandler {
 		))
 		.await;
 
+		Ok(())
+	}
+
+	/// Check a completion's sender and every device in it before any of them
+	/// is registered. The error is a short reason for the log.
+	fn check_proxy_completion(
+		&self,
+		registry: &DeviceRegistry,
+		stored: &HashMap<Uuid, PersistedPairedDevice>,
+		local_device_id: Uuid,
+		voucher_device_id: Uuid,
+		accepted_by: &[proxy::AcceptedDevice],
+		remote_node_id: EndpointId,
+	) -> std::result::Result<(), &'static str> {
+		let from_voucher = paired_info(registry, voucher_device_id)
+			.is_some_and(|info| names_node(info, remote_node_id))
+			&& registry.get_device_by_node(remote_node_id) == Some(voucher_device_id);
+		if !from_voucher {
+			return Err("sender is not the paired voucher");
+		}
+		let trusted = stored.get(&voucher_device_id).is_some_and(|voucher| {
+			names_node(&voucher.device_info, remote_node_id)
+				&& matches!(voucher.trust_level, TrustLevel::Trusted)
+				&& matches!(voucher.pairing_type, PairingType::Direct)
+		});
+		if !trusted {
+			return Err("voucher is not trusted for proxy pairing");
+		}
+
+		let mut devices = HashSet::new();
+		let mut nodes = HashSet::new();
+		for accepted in accepted_by {
+			let info = &accepted.device_info;
+			let node = info
+				.network_fingerprint
+				.node_id
+				.parse::<EndpointId>()
+				.map_err(|_| "a device has no valid node ID")?;
+			if info.device_id == local_device_id || node == self.identity.node_id() {
+				return Err("it names this device");
+			}
+			if registry.get_device_state(info.device_id).is_some()
+				|| registry.get_device_by_node(node).is_some()
+				|| stored.contains_key(&info.device_id)
+				|| stored
+					.values()
+					.any(|device| names_node(&device.device_info, node))
+			{
+				return Err("a device is already paired");
+			}
+			if !devices.insert(info.device_id) || !nodes.insert(node) {
+				return Err("a device is listed twice");
+			}
+			if accepted.session_keys.send_key == accepted.session_keys.receive_key {
+				return Err("a device has invalid session keys");
+			}
+		}
 		Ok(())
 	}
 
@@ -1798,6 +2011,11 @@ impl PairingProtocolHandler {
 				device_info,
 				public_key,
 			} => {
+				if public_key != remote_node_id.as_bytes() {
+					return Err(NetworkingError::Protocol(
+						"Pairing request key does not match its sender".to_string(),
+					));
+				}
 				// Generate a temporary device ID based on node ID
 				let from_device = self.get_device_id_for_node(remote_node_id).await;
 				let response = self
@@ -1805,36 +2023,35 @@ impl PairingProtocolHandler {
 					.await?;
 				Ok(Some(response))
 			}
-			PairingMessage::Challenge {
-				session_id,
-				challenge,
-				device_info,
-			} => {
-				let response = self
-					.handle_pairing_challenge(session_id, challenge, device_info)
-					.await?;
-				Ok(Some(response))
+			// A joiner reads both of these on the stream it opened to the
+			// initiator, never on one opened to it.
+			PairingMessage::Challenge { .. } | PairingMessage::Complete { .. } => {
+				Err(NetworkingError::Protocol(
+					"Message is only valid on the joiner's own stream".to_string(),
+				))
 			}
 			PairingMessage::Response {
 				session_id,
 				response,
 				device_info,
 			} => {
+				let from_requester = {
+					let sessions = self.active_sessions.read().await;
+					sessions
+						.get(&session_id)
+						.and_then(|session| session.remote_public_key.as_deref())
+						.is_some_and(|key| key == remote_node_id.as_bytes())
+				};
+				if !from_requester || !names_node(&device_info, remote_node_id) {
+					return Err(NetworkingError::Protocol(
+						"Pairing response does not match its sender".to_string(),
+					));
+				}
 				let from_device = self.get_device_id_for_node(remote_node_id).await;
 				let response = self
 					.handle_pairing_response(from_device, session_id, response, device_info)
 					.await?;
 				Ok(Some(response))
-			}
-			PairingMessage::Complete {
-				session_id,
-				success,
-				reason,
-			} => {
-				let from_device = self.get_device_id_for_node(remote_node_id).await;
-				self.handle_completion(session_id, success, reason, from_device, remote_node_id)
-					.await?;
-				Ok(None) // No response needed
 			}
 			PairingMessage::ProxyPairingRequest {
 				session_id,
@@ -1869,6 +2086,7 @@ impl PairingProtocolHandler {
 					accepting_device_id,
 					accepted,
 					reason,
+					remote_node_id,
 				)
 				.await?;
 				Ok(None)
@@ -1884,6 +2102,7 @@ impl PairingProtocolHandler {
 					voucher_device_id,
 					accepted_by,
 					rejected_by,
+					remote_node_id,
 				)
 				.await?;
 				Ok(None)
@@ -2025,7 +2244,7 @@ impl PairingProtocolHandler {
 				))
 				.await;
 				let response = self
-					.handle_pairing_challenge(session_id, challenge, device_info)
+					.handle_pairing_challenge(session_id, challenge, device_info, initiator_node_id)
 					.await?;
 				(session_id, response)
 			}
@@ -2090,6 +2309,12 @@ impl PairingProtocolHandler {
 					complete_session_id, success
 				))
 				.await;
+
+				if complete_session_id != session_id {
+					return Err(NetworkingError::Protocol(
+						"Complete message names another session".to_string(),
+					));
+				}
 
 				// Process completion
 				let from_device = self.get_device_id_for_node(initiator_node_id).await;
@@ -2411,7 +2636,7 @@ impl ProtocolHandler for PairingProtocolHandler {
 
 				// Call the existing handle_pairing_challenge method
 				match self
-					.handle_pairing_challenge(session_id, challenge.clone(), device_info)
+					.handle_pairing_challenge(session_id, challenge.clone(), device_info, from_node)
 					.await
 				{
 					Ok(response_data) => {

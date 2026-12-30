@@ -229,9 +229,11 @@ pub struct PairConfirmProxyOutput {
 ## Vouchee flow
 
 1. Complete direct pairing with the voucher.
-2. Receive `ProxyPairingComplete`.
-3. Store accepted devices with `pairing_type: Proxied`.
-4. Update the device registry and emit resource updates.
+2. Record that the voucher may complete this session. The record is used once and expires after seven days and one hour.
+3. Receive `ProxyPairingComplete`.
+4. Check that it comes from the trusted, directly paired voucher this session is waiting for, and that every listed device is new. If any check fails, store nothing.
+5. Store accepted devices with `pairing_type: Proxied`.
+6. Update the device registry and emit resource updates.
 
 ## Vouch payload signature
 

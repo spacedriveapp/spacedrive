@@ -1,9 +1,7 @@
 //! Initiator-specific pairing logic
 
 use super::{
-	messages::PairingMessage,
-	security::PairingSecurity,
-	types::{PairingSession, PairingState},
+	messages::PairingMessage, security::PairingSecurity, types::PairingState,
 	PairingProtocolHandler,
 };
 use crate::service::network::{
@@ -49,6 +47,19 @@ impl PairingProtocolHandler {
 		.await;
 
 		if let Some(existing_session) = sessions.get_mut(&session_id) {
+			// A finished session, or one this device joined, takes no request.
+			if matches!(
+				existing_session.state,
+				PairingState::Completed
+					| PairingState::Scanning
+					| PairingState::ResponseSent
+					| PairingState::ResponsePending { .. }
+			) {
+				return Err(NetworkingError::Protocol(format!(
+					"Session {} is not waiting for a request",
+					session_id
+				)));
+			}
 			self.log_debug(&format!(
 				"INITIATOR_HANDLER_DEBUG: Found existing session {} in state {:?}",
 				session_id, existing_session.state
@@ -68,31 +79,10 @@ impl PairingProtocolHandler {
 			existing_session.remote_device_info = Some(device_info.clone());
 			existing_session.remote_public_key = Some(public_key.clone());
 		} else {
-			self.log_debug(&format!(
-				"INITIATOR_HANDLER_DEBUG: No existing session found for {}, creating new session",
+			return Err(NetworkingError::Protocol(format!(
+				"No pairing session {} is open",
 				session_id
-			))
-			.await;
-			self.log_debug(&format!(
-				"Creating new session {} for pairing request",
-				session_id
-			))
-			.await;
-
-			// Create new session only if none exists
-			let session = PairingSession {
-				id: session_id,
-				state: PairingState::ChallengeReceived {
-					challenge: challenge.clone(),
-				},
-				remote_device_id: Some(from_device),
-				remote_device_info: Some(device_info.clone()),
-				remote_public_key: Some(public_key.clone()),
-				shared_secret: None,
-				created_at: chrono::Utc::now(),
-			};
-
-			sessions.insert(session_id, session);
+			)));
 		}
 		// Write lock is automatically released here
 
