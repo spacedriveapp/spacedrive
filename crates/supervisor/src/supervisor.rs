@@ -579,7 +579,9 @@ impl Inner {
 			let _ = child.start_kill();
 			return;
 		};
-		info!("[{name}] spawned {} (pid {pid})", spec.cmd.join(" "));
+		// The program as configured, so two installs of one tool stay
+		// distinguishable. Arguments belong to the service, not to the log.
+		info!("[{name}] spawned {program} (pid {pid})");
 
 		let monitor_inner = inner.clone();
 		let monitor_name = name.to_string();

@@ -111,6 +111,15 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		features: None,
 		group: Group::Unit,
 	},
+	// What the supervisor writes to the log. Its parity suite is left out
+	// because it depends on wall-clock timing.
+	TestSuite {
+		name: "Supervisor log tests",
+		package: "sd-supervisor",
+		test_args: &["--lib", "--test", "start_log"],
+		features: None,
+		group: Group::Unit,
+	},
 	core(
 		"Database migration test",
 		&["--test", "database_migration_test"],
