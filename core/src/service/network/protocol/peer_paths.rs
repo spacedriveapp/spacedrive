@@ -1,9 +1,15 @@
 //! Which paths a paired device may name.
 //!
 //! Spacedrive's own folders are not user files: the data directory, the
-//! default data directory and every library folder. A peer's file operation may not read,
-//! write, move or remove anything in them. Workspace spaces are the
-//! exception, since `<data dir>/spaces/<id>` holds the user's files.
+//! default data directory, every library folder, and the catalogs a source
+//! keeps on its own drive (`.spacedrive/sources`). A peer's file operation
+//! may not read, write, move or remove anything in them. Workspace spaces are
+//! the exception, since `<data dir>/spaces/<id>` holds the user's files.
+//!
+//! A folder that contains a catalog is still the user's folder. It can be
+//! copied, catalog included, and written to beside the catalog. It cannot be
+//! removed or moved, and nothing may be written over the catalog. The rest of
+//! `.spacedrive`, such as its trash, is not protected.
 //!
 //! Paths are compared by what they reach rather than by spelling: links are
 //! resolved, and folders are matched by filesystem identity, which settles
@@ -16,7 +22,7 @@
 
 use std::{
 	collections::HashSet,
-	path::{Path, PathBuf},
+	path::{Component, Path, PathBuf},
 	sync::Arc,
 };
 
@@ -24,18 +30,19 @@ use serde::de::DeserializeOwned;
 use serde_json::Value;
 
 use crate::{
-	config::{default_data_dir, path_spellings, WORKSPACES_DIR},
+	config::{default_data_dir, path_spellings, MANAGED_DIR, WORKSPACES_DIR},
 	context::CoreContext,
 	domain::addressing::SdPath,
 	ops::{
 		files::{
-			archive::{FileArchiveInput, FileExtractInput},
+			archive::{directory, ArchiveFormat, FileArchiveInput, FileExtractInput},
 			attributes_action::FileSetAttributesInput,
 			copy::input::FileCopyInput,
 			delete::{DeleteTargets, FileDeleteInput, Keep},
 			link::FileLinkInput,
 			merge::FileMergeInput,
 			organize::{FileFlattenInput, FileOrganizeInput},
+			rename::resolve::{resolve as resolve_names, RenameSet},
 			CreateFolderInput, FileRenameBatchInput, FileRenameInput,
 		},
 		grants::{bucket::BucketUrl, scope::split_existing},
@@ -51,17 +58,84 @@ const LIBRARY_EXTENSION: &str = ".sdlibrary";
 
 const OWN_DATA: &str = "Spacedrive keeps its own data there";
 
+/// The folder beneath `.spacedrive` that holds a drive's catalogs.
+const CATALOGS: &str = "sources";
+
+/// What an operation takes away from a folder it names.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Removes {
+	Nothing,
+	Everything,
+	/// Everything but the folder's own `.spacedrive`, as a mirror does.
+	AllButManaged,
+}
+
 /// One path an operation names, and how much of what is there it touches.
 enum Check {
 	/// Only the entry itself: a new file, or a folder to put something in.
 	Entry(PathBuf),
-	/// The entry and everything beneath it, leaving links as links.
-	Tree(PathBuf),
-	/// The entry and everything beneath it, through links.
-	Reach(PathBuf),
+	/// The entry and everything beneath it, through links or not.
+	Tree {
+		path: PathBuf,
+		links: bool,
+		removes: Removes,
+	},
 	/// `name` placed at `into`, which may be a folder, a file to land beside,
-	/// or a new name.
-	Landing { into: PathBuf, name: PathBuf },
+	/// or a new name. `from` is what is placed, when it is on this device.
+	Landing {
+		into: PathBuf,
+		name: PathBuf,
+		from: Option<PathBuf>,
+	},
+	/// What is in `from` placed in the folder `to`.
+	Onto { from: PathBuf, to: PathBuf },
+	/// The entries of `archive` placed in the folder `into`.
+	Extract {
+		archive: PathBuf,
+		into: PathBuf,
+		strip: u32,
+	},
+}
+
+impl Check {
+	/// Read through links, and left where it is.
+	fn read(path: PathBuf) -> Self {
+		Self::Tree {
+			path,
+			links: true,
+			removes: Removes::Nothing,
+		}
+	}
+
+	/// Removed or renamed, links as links.
+	fn removed(path: PathBuf) -> Self {
+		Self::Tree {
+			path,
+			links: false,
+			removes: Removes::Everything,
+		}
+	}
+
+	/// Read through links, then removed when `removes`.
+	fn taken(path: PathBuf, removes: bool) -> Self {
+		Self::Tree {
+			path,
+			links: true,
+			removes: match removes {
+				true => Removes::Everything,
+				false => Removes::Nothing,
+			},
+		}
+	}
+
+	/// Worked on through the index, which leaves links and catalogs out.
+	fn indexed(path: PathBuf) -> Self {
+		Self::Tree {
+			path,
+			links: false,
+			removes: Removes::Nothing,
+		}
+	}
 }
 
 /// The folders a peer may not touch.
@@ -91,7 +165,7 @@ pub(crate) async fn may_open(context: &CoreContext, path: &Path) -> bool {
 
 /// Whether a peer may change the entry at `path` and all beneath it.
 pub(crate) async fn may_change(context: &CoreContext, path: &Path) -> bool {
-	allowed(context, Check::Tree(path.to_path_buf())).await
+	allowed(context, Check::removed(path.to_path_buf())).await
 }
 
 async fn allowed(context: &CoreContext, check: Check) -> bool {
@@ -119,56 +193,86 @@ async fn checks(context: &CoreContext, name: &str, payload: &Value) -> Result<Ve
 		};
 	}
 	let mut checks = Vec::new();
+	// Adds `$check` for each place `$path` is on this device.
+	macro_rules! add {
+		($path:expr, $check:expr) => {
+			checks.extend(paths_of(context, $path).await.into_iter().map($check))
+		};
+	}
 	match name {
 		"files.copy" => {
 			let input = parse!(FileCopyInput);
+			let destinations = paths_of(context, &input.destination).await;
+			checks.extend(destinations.iter().cloned().map(Check::Entry));
 			for source in &input.sources.paths {
 				let here = paths_of(context, source).await;
-				let mut names: Vec<PathBuf> = here.clone();
+				let mut placed: Vec<(PathBuf, Option<PathBuf>)> = Vec::new();
+				for path in &here {
+					let Some(name) = path.file_name() else {
+						return Err(format!(" for {}: name a file or folder", path.display()));
+					};
+					placed.push((name.into(), Some(path.clone())));
+				}
 				if here.is_empty() {
 					// Another device or a bucket holds it; it lands by name.
-					names.extend(source.file_name().map(PathBuf::from));
+					placed.extend(source.file_name().map(|name| (name.into(), None)));
 				}
-				for into in paths_of(context, &input.destination).await {
-					checks.push(Check::Entry(into.clone()));
-					for named in &names {
-						let Some(name) = named.file_name() else {
-							return Err(format!(" for {}: name a file or folder", named.display()));
-						};
+				for into in &destinations {
+					for (name, from) in &placed {
 						checks.push(Check::Landing {
 							into: into.clone(),
-							name: name.into(),
+							name: name.clone(),
+							from: from.clone(),
 						});
 					}
 				}
-				checks.extend(here.into_iter().map(Check::Reach));
+				checks.extend(
+					here.into_iter()
+						.map(|path| Check::taken(path, input.move_files)),
+				);
 			}
 		}
 		"files.merge" => {
 			let input = parse!(FileMergeInput);
-			for path in input.sources.paths.iter().chain([&input.destination]) {
-				checks.extend(paths_of(context, path).await.into_iter().map(Check::Reach));
+			let destinations = paths_of(context, &input.destination).await;
+			for source in &input.sources.paths {
+				for from in paths_of(context, source).await {
+					for to in &destinations {
+						checks.push(Check::Onto {
+							from: from.clone(),
+							to: to.clone(),
+						});
+					}
+					checks.push(Check::taken(from, input.consume_sources));
+				}
 			}
+			checks.extend(destinations.into_iter().map(|path| Check::Tree {
+				path,
+				links: true,
+				removes: match input.remove_extras {
+					true => Removes::AllButManaged,
+					false => Removes::Nothing,
+				},
+			}));
 		}
 		"files.delete" => match parse!(FileDeleteInput).targets {
 			DeleteTargets::Paths { paths } => {
 				for path in &paths {
-					checks.extend(paths_of(context, path).await.into_iter().map(Check::Tree));
+					add!(path, Check::removed);
 				}
 			}
 			DeleteTargets::Comparison { comparison } => {
-				for path in [&comparison.a, &comparison.b] {
-					checks.extend(paths_of(context, path).await.into_iter().map(Check::Tree));
-				}
+				add!(&comparison.a, Check::indexed);
+				add!(&comparison.b, Check::indexed);
 			}
 			DeleteTargets::Duplicates { duplicates } => {
 				let Some(scope) = &duplicates.scope else {
 					return Err(" without a folder to look in".to_string());
 				};
-				checks.extend(paths_of(context, scope).await.into_iter().map(Check::Tree));
+				add!(scope, Check::indexed);
 				if let Keep::These { paths } = &duplicates.keep {
 					for path in paths {
-						checks.extend(paths_of(context, path).await.into_iter().map(Check::Entry));
+						add!(path, Check::Entry);
 					}
 				}
 			}
@@ -177,67 +281,80 @@ async fn checks(context: &CoreContext, name: &str, payload: &Value) -> Result<Ve
 			let input = parse!(FileRenameInput);
 			for path in paths_of(context, &input.target).await {
 				checks.push(Check::Entry(path.with_file_name(&input.new_name)));
-				checks.push(Check::Tree(path));
+				checks.push(Check::removed(path));
 			}
 		}
 		"files.rename_batch" => {
-			for path in &parse!(FileRenameBatchInput).targets {
-				checks.extend(paths_of(context, path).await.into_iter().map(Check::Tree));
+			let input = parse!(FileRenameBatchInput);
+			for path in &input.targets {
+				add!(path, Check::removed);
 			}
-		}
-		"files.organize" => {
-			let scope = parse!(FileOrganizeInput).scope;
+			// The names the rules give, as the job will work them out.
+			let set = RenameSet::Ruled {
+				targets: input.targets,
+				rules: input.rules,
+			};
+			let named = resolve_names(&context.volume_manager, context.volume_index(), &set).await;
 			checks.extend(
-				paths_of(context, &scope)
-					.await
+				named
+					.renames
 					.into_iter()
-					.map(Check::Reach),
+					.filter(|rename| !rename.refused)
+					.map(|rename| Check::Entry(rename.to)),
 			);
 		}
-		"files.flatten" => {
-			let scope = parse!(FileFlattenInput).scope;
-			checks.extend(
-				paths_of(context, &scope)
-					.await
-					.into_iter()
-					.map(Check::Reach),
-			);
-		}
+		"files.organize" => add!(&parse!(FileOrganizeInput).scope, Check::read),
+		// Flattening also removes the folders it finds empty, indexed or not.
+		"files.flatten" => add!(&parse!(FileFlattenInput).scope, |path| Check::taken(
+			path, true
+		)),
 		"files.archive" => {
 			let input = parse!(FileArchiveInput);
 			for path in &input.sources {
-				checks.extend(paths_of(context, path).await.into_iter().map(Check::Tree));
+				match input.remove_sources {
+					true => add!(path, Check::removed),
+					false => add!(path, Check::indexed),
+				}
 			}
-			let destination = paths_of(context, &input.destination).await;
-			checks.extend(destination.into_iter().map(Check::Entry));
+			add!(&input.destination, Check::Entry);
 		}
 		"files.extract" => {
 			let input = parse!(FileExtractInput);
-			let archive = paths_of(context, &input.archive).await;
-			checks.extend(archive.into_iter().map(Check::Entry));
-			let destination = paths_of(context, &input.destination).await;
-			checks.extend(destination.into_iter().map(Check::Reach));
+			let destinations = paths_of(context, &input.destination).await;
+			for archive in paths_of(context, &input.archive).await {
+				checks.push(Check::Entry(archive.clone()));
+				for into in &destinations {
+					checks.push(Check::read(into.clone()));
+					checks.push(Check::Extract {
+						archive: archive.clone(),
+						into: into.clone(),
+						strip: input.strip_components,
+					});
+				}
+			}
 		}
 		"files.set_attributes" => {
 			for path in &parse!(FileSetAttributesInput).paths {
-				checks.extend(paths_of(context, path).await.into_iter().map(Check::Entry));
+				add!(path, Check::Entry);
 			}
 		}
 		"files.link" => {
 			let input = parse!(FileLinkInput);
-			let at = paths_of(context, &input.at).await;
-			checks.extend(at.into_iter().map(Check::Entry));
-			let target = paths_of(context, &input.target).await;
-			checks.extend(target.into_iter().map(Check::Reach));
+			add!(&input.at, Check::Entry);
+			add!(&input.target, Check::read);
 		}
 		"files.createFolder" => {
 			let input = parse!(CreateFolderInput);
 			// The folder is made here whichever device the parent names.
-			if let Some(parent) = input.parent.path() {
-				checks.push(Check::Entry(parent.join(&input.name)));
-			}
-			for path in &input.items {
-				checks.extend(paths_of(context, path).await.into_iter().map(Check::Reach));
+			let folder = input.parent.path().map(|parent| parent.join(&input.name));
+			checks.extend(folder.clone().map(Check::Entry));
+			for item in &input.items {
+				for path in paths_of(context, item).await {
+					if let (Some(folder), Some(name)) = (&folder, path.file_name()) {
+						checks.push(Check::Entry(folder.join(name)));
+					}
+					checks.push(Check::taken(path, true));
+				}
 			}
 		}
 		"libraries.backup" => checks.push(Check::Entry(parse!(LibraryBackupInput).destination)),
@@ -258,7 +375,7 @@ async fn checks(context: &CoreContext, name: &str, payload: &Value) -> Result<Ve
 		"media.footage.export" => {
 			let input = parse!(FootageExportInput);
 			for path in input.paths.iter().chain([&input.destination]) {
-				checks.extend(paths_of(context, path).await.into_iter().map(Check::Entry));
+				add!(path, Check::Entry);
 			}
 		}
 		#[cfg(feature = "footage-clips")]
@@ -266,7 +383,7 @@ async fn checks(context: &CoreContext, name: &str, payload: &Value) -> Result<Ve
 			let input = parse!(crate::ops::media::clips::TimelineExportInput);
 			let clips = input.clips.iter().map(|clip| &clip.path);
 			for path in clips.chain(&input.destination) {
-				checks.extend(paths_of(context, path).await.into_iter().map(Check::Entry));
+				add!(path, Check::Entry);
 			}
 		}
 		_ => return Err("; run it on that device".to_string()),
@@ -339,9 +456,12 @@ impl Protected {
 				let real = resolve(path)?;
 				self.refuse(path, self.holds(&real))
 			}
-			Check::Tree(path) => self.check_tree(path, false),
-			Check::Reach(path) => self.check_tree(path, true),
-			Check::Landing { into, name } => {
+			Check::Tree {
+				path,
+				links,
+				removes,
+			} => self.check_tree(path, *links, *removes),
+			Check::Landing { into, name, from } => {
 				let real = resolve(into)?;
 				self.refuse(into, self.holds(&real))?;
 				let landing = if real.is_file() {
@@ -349,8 +469,18 @@ impl Protected {
 				} else {
 					real.join(name)
 				};
-				self.check_tree(&landing, true)
+				self.check_tree(&landing, true, Removes::Nothing)?;
+				match from {
+					Some(from) => self.refuse(into, writes_a_catalog(from, &resolve(&landing)?)),
+					None => Ok(()),
+				}
 			}
+			Check::Onto { from, to } => self.refuse(to, writes_a_catalog(from, &resolve(to)?)),
+			Check::Extract {
+				archive,
+				into,
+				strip,
+			} => self.refuse(into, extracts_a_catalog(archive, &resolve(into)?, *strip)?),
 		}
 	}
 
@@ -364,7 +494,7 @@ impl Protected {
 	/// Check an entry and what is beneath it. The entry is checked where it
 	/// sits and, when it is a link, where it leads, since an operation may
 	/// act on either.
-	fn check_tree(&self, path: &Path, through_links: bool) -> Result<(), String> {
+	fn check_tree(&self, path: &Path, through_links: bool, removes: Removes) -> Result<(), String> {
 		let path = &native(path);
 		if let (Some(parent), Some(name)) = (path.parent(), path.file_name()) {
 			let entry = resolve(parent)?.join(name);
@@ -380,12 +510,17 @@ impl Protected {
 		let real = resolve(path)?;
 		self.refuse(
 			path,
-			self.holds(&real) || self.is_above(&real) || self.found_beneath(&real, through_links),
+			self.holds(&real)
+				|| self.is_above(&real)
+				|| self.found_beneath(&real, through_links, removes),
 		)
 	}
 
 	/// Whether the resolved `path` is a protected folder or inside one.
 	fn holds(&self, path: &Path) -> bool {
+		if catalog_of(path).is_some() {
+			return true;
+		}
 		if path
 			.components()
 			.any(|part| names_a_library(&part.as_os_str().to_string_lossy()))
@@ -417,13 +552,17 @@ impl Protected {
 		})
 	}
 
-	/// Whether walking the resolved `root` finds a library, or a link that
-	/// leads to a protected folder. The roots themselves are settled by
-	/// [`Self::is_above`], so ordinary entries need no lookup.
-	fn found_beneath(&self, root: &Path, through_links: bool) -> bool {
+	/// Whether walking the resolved `root` finds a library, a catalog the
+	/// operation would remove, or a link that leads to a protected folder. The
+	/// roots themselves are settled by [`Self::is_above`], so ordinary entries
+	/// need no lookup.
+	fn found_beneath(&self, root: &Path, through_links: bool, removes: Removes) -> bool {
+		let managed = root.join(MANAGED_DIR);
 		let mut seen = HashSet::from([root.to_path_buf()]);
-		let mut folders = vec![root.to_path_buf()];
-		while let Some(folder) = folders.pop() {
+		// Each folder, and whether it is removed with the root. What a link
+		// leads to stays.
+		let mut folders = vec![(root.to_path_buf(), removes != Removes::Nothing)];
+		while let Some((folder, removed)) = folders.pop() {
 			let Ok(entries) = std::fs::read_dir(&folder) else {
 				continue;
 			};
@@ -431,26 +570,99 @@ impl Protected {
 				let Ok(kind) = entry.file_type() else {
 					continue;
 				};
+				let path = entry.path();
+				let kept = removes == Removes::AllButManaged && path.starts_with(&managed);
+				if removed && !kept && catalog_of(&path).is_some() {
+					return true;
+				}
 				if kind.is_dir() {
 					if names_a_library(&entry.file_name().to_string_lossy()) {
 						return true;
 					}
-					folders.push(entry.path());
+					folders.push((path, removed));
 				} else if kind.is_symlink() && through_links {
-					let Ok(target) = entry.path().canonicalize() else {
+					let Ok(target) = path.canonicalize() else {
 						continue;
 					};
 					if self.holds(&target) || self.is_above(&target) {
 						return true;
 					}
 					if target.is_dir() && seen.insert(target.clone()) {
-						folders.push(target);
+						folders.push((target, false));
 					}
 				}
 			}
 		}
 		false
 	}
+}
+
+/// The catalogs folder `path` is or sits in, by name.
+fn catalog_of(path: &Path) -> Option<PathBuf> {
+	let named = |part: &Component, name: &str| {
+		// As in `names_a_library`.
+		let part = part.as_os_str().to_string_lossy();
+		part.trim_end_matches(['.', ' ']).eq_ignore_ascii_case(name)
+	};
+	let parts: Vec<Component> = path.components().collect();
+	let at = parts
+		.windows(2)
+		.position(|pair| named(&pair[0], MANAGED_DIR) && named(&pair[1], CATALOGS))?;
+	Some(parts[..at + 2].iter().collect())
+}
+
+/// Whether the resolved `path` is in a catalogs folder that is there now.
+fn in_a_catalog(path: &Path) -> bool {
+	catalog_of(path).is_some_and(|catalog| catalog.exists())
+}
+
+/// Whether placing the folder `from` over the resolved folder `to` reaches a
+/// catalog already there. Only folders on both sides can hold one, so the
+/// walk stops where `to` has nothing.
+fn writes_a_catalog(from: &Path, to: &Path) -> bool {
+	let mut seen = HashSet::new();
+	let mut folders = vec![(from.to_path_buf(), to.to_path_buf())];
+	while let Some((from, to)) = folders.pop() {
+		let Ok(from) = from.canonicalize() else {
+			continue;
+		};
+		if !from.is_dir() || !to.is_dir() || !seen.insert((from.clone(), to.clone())) {
+			continue;
+		}
+		let Ok(entries) = std::fs::read_dir(&from) else {
+			continue;
+		};
+		for entry in entries.flatten() {
+			// What does not resolve cannot be written through either.
+			let Ok(landing) = resolve(&to.join(entry.file_name())) else {
+				continue;
+			};
+			if in_a_catalog(&landing) {
+				return true;
+			}
+			folders.push((entry.path(), landing));
+		}
+	}
+	false
+}
+
+/// Whether extracting `archive` in the resolved folder `into` reaches a
+/// catalog already there. An archive that cannot be read is refused.
+fn extracts_a_catalog(archive: &Path, into: &Path, strip: u32) -> Result<bool, String> {
+	if !into.is_dir() {
+		return Ok(false);
+	}
+	let unread = |reason: String| format!(" for {}: {reason}", archive.display());
+	let name = archive.file_name().unwrap_or_default().to_string_lossy();
+	let format = ArchiveFormat::of_name(&name)
+		.ok_or_else(|| unread("only .zip and .tar.zst are read".to_string()))?;
+	let entries = directory::read(archive, format)
+		.map_err(|error| unread(format!("it cannot be read: {error}")))?;
+	Ok(entries
+		.iter()
+		.filter_map(|entry| entry.landing(strip))
+		.filter_map(|landing| resolve(&into.join(landing)).ok())
+		.any(|landing| in_a_catalog(&landing)))
 }
 
 fn names_a_library(name: &str) -> bool {
@@ -527,12 +739,12 @@ mod tests {
 		}
 
 		fn removes(&self, path: &str) -> bool {
-			let check = Check::Tree(self.base.join(path));
+			let check = Check::removed(self.base.join(path));
 			self.protected.check(&check).is_ok()
 		}
 
 		fn reads(&self, path: &str) -> bool {
-			let check = Check::Reach(self.base.join(path));
+			let check = Check::read(self.base.join(path));
 			self.protected.check(&check).is_ok()
 		}
 
@@ -540,6 +752,7 @@ mod tests {
 			let check = Check::Landing {
 				into: self.base.join(into),
 				name: name.into(),
+				from: None,
 			};
 			self.protected.check(&check).is_ok()
 		}
@@ -589,6 +802,128 @@ mod tests {
 		assert!(!tree.lands("home", "data"));
 		assert!(!tree.lands("", "home"));
 		assert!(!tree.lands("home/data/adapters", "x"));
+	}
+
+	/// A drive with a catalog and trash beside the user's photos, and another
+	/// with the same layout.
+	fn drives() -> Tree {
+		let tree = tree();
+		for dir in [
+			"drive/.spacedrive/sources/one",
+			"drive/.spacedrive/trash/job",
+			"drive/photos",
+			"other/.spacedrive/sources/two",
+			"other/photos",
+			"plain/photos",
+			"shelf/drive/.spacedrive/sources/one",
+		] {
+			std::fs::create_dir_all(tree.base.join(dir)).unwrap();
+		}
+		tree
+	}
+
+	#[test]
+	fn a_catalog_is_closed_and_the_trash_beside_it_is_open() {
+		let tree = drives();
+		for path in [
+			"drive/.spacedrive/sources",
+			"drive/.spacedrive/sources/one/data.db",
+			"drive/.SPACEDRIVE/Sources/one",
+			"plain/.spacedrive/sources",
+		] {
+			assert!(!tree.entry(path), "{path}");
+			assert!(!tree.removes(path), "{path}");
+			assert!(!tree.reads(path), "{path}");
+		}
+		assert!(!tree.lands("drive/.spacedrive", "sources"));
+		for path in [
+			"drive/photos",
+			"drive/.spacedrive/trash/job",
+			"drive/.spacedrive/trash/job/a.txt",
+			"drive/sources",
+		] {
+			assert!(tree.entry(path), "{path}");
+			assert!(tree.removes(path), "{path}");
+		}
+	}
+
+	#[test]
+	fn a_folder_with_a_catalog_is_read_and_filled_but_not_removed() {
+		let tree = drives();
+		for path in ["drive", "drive/.spacedrive", "shelf"] {
+			assert!(tree.entry(path), "{path}");
+			assert!(tree.reads(path), "{path}");
+			assert!(!tree.removes(path), "{path}");
+		}
+		let mirror = |path: &str| {
+			let check = Check::Tree {
+				path: tree.base.join(path),
+				links: true,
+				removes: Removes::AllButManaged,
+			};
+			tree.protected.check(&check).is_ok()
+		};
+		assert!(mirror("drive"));
+		assert!(!mirror("shelf"));
+	}
+
+	#[test]
+	fn nothing_is_placed_over_a_catalog() {
+		let tree = drives();
+		let at = |path: &str| tree.base.join(path);
+		let onto = |from: &str, to: &str| {
+			let (from, to) = (at(from), at(to));
+			tree.protected.check(&Check::Onto { from, to }).is_ok()
+		};
+		assert!(!onto("other", "drive"));
+		assert!(onto("other", "plain"));
+		assert!(onto("plain", "drive"));
+		assert!(!onto("other/.spacedrive", "drive/.spacedrive"));
+
+		let copy = |from: &str, into: &str| {
+			let check = Check::Landing {
+				into: at(into),
+				name: at(from).file_name().unwrap().into(),
+				from: Some(at(from)),
+			};
+			tree.protected.check(&check).is_ok()
+		};
+		assert!(!copy("drive", "shelf"));
+		assert!(copy("drive", "plain"));
+		assert!(copy("other", "shelf"));
+		assert!(!copy("other/.spacedrive", "drive"));
+	}
+
+	#[test]
+	fn an_archive_is_not_extracted_over_a_catalog() {
+		let tree = drives();
+		let zip = |name: &str, entry: &str| {
+			let path = tree.base.join(name);
+			let mut writer = zip::ZipWriter::new(std::fs::File::create(&path).unwrap());
+			let options = zip::write::SimpleFileOptions::default();
+			writer.start_file(entry, options).unwrap();
+			writer.finish().unwrap();
+			path
+		};
+		let extracts = |archive: &Path, into: &str, strip: u32| {
+			let check = Check::Extract {
+				archive: archive.to_path_buf(),
+				into: tree.base.join(into),
+				strip,
+			};
+			tree.protected.check(&check).is_ok()
+		};
+		let own = zip("own.zip", ".spacedrive/sources/one/data.db");
+		assert!(!extracts(&own, "drive", 0));
+		assert!(extracts(&own, "drive", 1));
+		assert!(extracts(&own, "plain", 0));
+		assert!(!extracts(
+			&zip("deep.zip", "sources/one"),
+			"drive/.spacedrive",
+			0
+		));
+		assert!(extracts(&zip("photos.zip", "photos/a.txt"), "drive", 0));
+		assert!(!extracts(&tree.base.join("missing.zip"), "drive", 0));
 	}
 
 	#[test]
@@ -657,7 +992,7 @@ mod tests {
 			return;
 		}
 		assert!(tree.protected.check(&Check::Entry(spelled)).is_err());
-		let volume = Check::Tree(PathBuf::from("/System/Volumes/Data"));
+		let volume = Check::removed(PathBuf::from("/System/Volumes/Data"));
 		assert!(tree.protected.check(&volume).is_err());
 	}
 

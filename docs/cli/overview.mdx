@@ -160,12 +160,17 @@ example over SSH:
   history
 - mounting and ejecting
 - creating or syncing adapter sources, running extension jobs, supervising
-  processes, and installing software or models
+  processes, flushing worktree snapshots, and installing software or models
 
 File commands from another device also refuse paths in Spacedrive's own data
 directory and library folders. That includes a folder that contains one of
-them when the command would copy, move or delete it. `file dedupe --keep` needs
-a folder to look in.
+them when the command would copy, move or delete it. A catalog that a source
+keeps on its own drive, in `.spacedrive/sources`, is closed too. A folder that
+contains one can be copied, but not moved, renamed or deleted from another
+device. `file dedupe --keep` needs a folder to look in.
+
+A paired device can change files this account can change, so pair only devices
+you trust.
 
 ## File and search operations
 

@@ -284,7 +284,6 @@ pub const PEER_OPEN: &[&str] = &[
 	"layouts.reorder_items",
 	"navigation.set_focus",
 	"mounts.sync_peers",
-	"worktree.snapshot.flush",
 ];
 
 /// Actions a peer may call on the user's files and folders. Each needs an
@@ -355,7 +354,7 @@ pub const PEER_REFUSED: &[&str] = &[
 	"network.stop",
 	"network.sync_setup",
 	"network.spacedrop.send",
-	// Backup drives, keys and cloud credentials.
+	// Backup drives and cloud volumes. See also PEER_REFUSED_PREFIXES.
 	"backup.create",
 	"backup.run",
 	"backup.restore",
@@ -367,17 +366,6 @@ pub const PEER_REFUSED: &[&str] = &[
 	"backup.devices.revoke",
 	"backup.devices.rotate",
 	"backup.devices.repair",
-	"backup.cloud.sign_in.start",
-	"backup.cloud.sign_in.poll",
-	"backup.cloud.sign_out",
-	"backup.cloud.remove_device",
-	"backup.cloud.drives.create",
-	"backup.cloud.drives.delete",
-	"backup.cloud.drives.detach",
-	"backup.cloud.keys.request",
-	"backup.cloud.keys.answer",
-	"backup.cloud.keys.finish",
-	"backup.cloud.credentials.mint",
 	"volumes.add_cloud",
 	"volumes.remove_cloud",
 	// Mounts and drives.
@@ -398,6 +386,7 @@ pub const PEER_REFUSED: &[&str] = &[
 	"sources.create",
 	"sources.sync",
 	"extensions.run_job",
+	"worktree.snapshot.flush",
 	"tools.install",
 	"adapters.update",
 	"cli.install",
@@ -407,6 +396,10 @@ pub const PEER_REFUSED: &[&str] = &[
 	"models.whisper.download",
 	"models.whisper.delete",
 ];
+
+/// Actions under these prefixes are refused as a whole: they sign in to the
+/// owner's cloud account and handle its keys.
+pub const PEER_REFUSED_PREFIXES: &[&str] = &["backup.cloud."];
 
 /// What follows the operation's name in every refusal. The calling daemon
 /// tells a refusal from a failure by it, so changing it makes older devices
@@ -489,7 +482,7 @@ pub fn peer_access(method: &str) -> PeerAccess {
 		return PeerAccess::Refused;
 	}
 	if method.starts_with("action:") {
-		return if PEER_REFUSED.contains(&name) {
+		return if under(PEER_REFUSED_PREFIXES) || PEER_REFUSED.contains(&name) {
 			PeerAccess::Refused
 		} else if PEER_AGENT_WRITES.contains(&name) {
 			PeerAccess::AgentWrite
@@ -875,6 +868,7 @@ mod tests {
 			let test_only = name.starts_with("probe.");
 			let closed = PEER_CLOSED_PREFIXES
 				.iter()
+				.chain(PEER_REFUSED_PREFIXES)
 				.any(|prefix| name.starts_with(prefix));
 			if test_only || closed {
 				continue;

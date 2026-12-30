@@ -499,7 +499,7 @@ async fn peers_cannot_create_a_library_or_clear_the_index() -> anyhow::Result<()
 async fn every_refused_action_is_refused_before_its_input_is_read() -> anyhow::Result<()> {
 	let host = Host::new().await?;
 	let (handler, peers) = host.peers().await?;
-	for name in PEER_REFUSED {
+	for name in PEER_REFUSED.iter().chain(&["backup.cloud.sign_out"]) {
 		for (pairing, peer) in peers {
 			let response = handler
 				.respond_call(
@@ -536,6 +536,16 @@ async fn peers_cannot_name_spacedrives_own_folders() -> anyhow::Result<()> {
 	std::os::unix::fs::symlink(&data, files.join("own"))?;
 	std::os::unix::fs::symlink(&data, files.join("holder/own"))?;
 	let owned = data.join("adapters/one/file");
+	// Two drives that each keep their catalog on themselves.
+	let (drive, other) = (files.join("drive"), files.join("other"));
+	for root in [&drive, &other] {
+		std::fs::create_dir_all(root.join(".spacedrive/sources/one"))?;
+		std::fs::write(root.join(".spacedrive/sources/one/data.db"), "db")?;
+	}
+	let catalog = drive.join(".spacedrive/sources");
+	// A drive with trash and no catalog yet.
+	let trash = files.join("plain/.spacedrive/trash");
+	std::fs::create_dir_all(&trash)?;
 	let id = Uuid::now_v7();
 
 	let copy = |from: &Path, to: &Path| {
@@ -582,6 +592,23 @@ async fn peers_cannot_name_spacedrives_own_folders() -> anyhow::Result<()> {
 		("files.copy", move_to(&data, &into)),
 		("files.copy", move_to(&library, &into)),
 		("files.copy", move_to(&temp, &into)),
+		("files.copy", copy(&file, &catalog)),
+		("files.copy", copy(&catalog.join("one/data.db"), &into)),
+		("files.copy", move_to(&drive, &into)),
+		("files.delete", delete(&catalog)),
+		("files.delete", delete(&drive)),
+		("files.merge", merge(&other, &drive)),
+		(
+			"files.rename",
+			json!({ "target": physical(&drive), "new_name": "renamed drive" }),
+		),
+		(
+			"files.rename_batch",
+			json!({
+				"targets": [physical(&trash)],
+				"rules": [{ "kind": "template", "pattern": "sources" }],
+			}),
+		),
 		("files.delete", delete(&owned)),
 		("files.delete", delete(&data)),
 		("files.delete", delete(&library)),
@@ -817,6 +844,75 @@ async fn peers_can_still_work_on_ordinary_files() -> anyhow::Result<()> {
 		.then_some(())
 	})
 	.await
+}
+
+/// A drive that keeps its catalog on itself still takes ordinary work from a
+/// peer, and what the peer sends to the Trash can be put back here.
+#[tokio::test]
+async fn peers_can_work_beside_a_catalog() -> anyhow::Result<()> {
+	let host = Host::new().await?;
+	let (handler, peers) = host.peers().await?;
+	let files = host.temp.path().join("files");
+	let (drive, into) = (files.join("drive"), files.join("into"));
+	let photo = drive.join("photos/a.txt");
+	std::fs::create_dir_all(drive.join(".spacedrive/sources/one"))?;
+	std::fs::write(drive.join(".spacedrive/sources/one/data.db"), "db")?;
+	std::fs::create_dir_all(drive.join("photos"))?;
+	std::fs::write(&photo, "a")?;
+	let call = |name: &str, input: Value| {
+		let method = format!("action:{name}.input");
+		let answer = handler.respond_call(peers[0].1, method, Some(host.library.id()), input);
+		async move {
+			match answer.await {
+				RemoteOpResponse::Ok(value) => Ok(value),
+				other => Err(anyhow::anyhow!("{other:?}")),
+			}
+		}
+	};
+	let limit = Duration::from_secs(60);
+
+	call(
+		"files.copy",
+		serde_json::to_value(FileCopyInput::single_file(&drive, &into))?,
+	)
+	.await?;
+	wait_until("the copied folder", limit, || async {
+		into.join("drive/photos/a.txt").exists().then_some(())
+	})
+	.await?;
+
+	let receipt = call(
+		"files.delete",
+		json!({
+			"targets": { "kind": "paths", "paths": [physical(&photo)] },
+			"permanent": false,
+			"recursive": false,
+		}),
+	)
+	.await?;
+	let job: Uuid = serde_json::from_value(receipt["id"].clone())?;
+	wait_until("the delete to finish", limit, || async {
+		let info = host.library.jobs().get_job_info(job).await.ok()??;
+		(info.status == sd_core::infra::job::types::JobStatus::Completed).then_some(())
+	})
+	.await?;
+	assert!(!photo.exists());
+	execute_json_operation_with_context(
+		"action:files.undo.input",
+		Some(host.library.id()),
+		json!({ "job": job }),
+		&host.core.context,
+		Caller::Local,
+		None,
+	)
+	.await
+	.map_err(anyhow::Error::msg)?;
+	wait_until("the file to come back", limit, || async {
+		photo.exists().then_some(())
+	})
+	.await?;
+	assert!(drive.join(".spacedrive/sources/one/data.db").exists());
+	Ok(())
 }
 
 /// Serve `core` over a socket. Another process can take the free port before
