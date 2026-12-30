@@ -263,6 +263,99 @@ async fn queued_request(voucher: &Node, target: Uuid) -> PairingMessage {
 	}
 }
 
+/// A signed request from `voucher` for a device it names.
+fn vouch_request(voucher: &Node, info: &DeviceInfo) -> PairingMessage {
+	let session_id = Uuid::new_v4();
+	let timestamp = chrono::Utc::now();
+	let public_key = vec![1; 32];
+	let payload = voucher
+		.handler
+		.build_vouch_payload(session_id, info, &public_key, timestamp);
+	PairingMessage::ProxyPairingRequest {
+		session_id,
+		vouchee_device_info: info.clone(),
+		vouchee_public_key: public_key,
+		voucher_device_id: voucher.id(),
+		voucher_signature: voucher.handler.sign_vouch_payload(&payload).unwrap(),
+		timestamp,
+		proxied_session_keys: keys(3),
+	}
+}
+
+/// Handle `message` with a writer queued behind every use the handler makes
+/// of the registry. The registry lock is first come, first served, so a
+/// handler that asks for it again while still holding it never finishes.
+///
+/// With `pair`, the writer at that turn pairs the device directly. Returns
+/// whether that turn came before the handler finished.
+async fn receive_between_writers(
+	node: &Node,
+	message: PairingMessage,
+	from: EndpointId,
+	pair: Option<(usize, &DeviceInfo)>,
+) -> bool {
+	let mut paired = false;
+	let writers = async {
+		let mut held = node.registry.clone().write_owned().await;
+		for turn in 0.. {
+			if let Some((_, info)) = pair.filter(|(at, _)| *at == turn) {
+				held.complete_pairing(
+					info.device_id,
+					info.clone(),
+					keys(9),
+					None,
+					PairingType::Direct,
+					None,
+					None,
+				)
+				.await
+				.unwrap();
+				paired = true;
+			}
+			// The handler runs until it queues for the registry.
+			tokio::task::yield_now().await;
+			let mut next = Box::pin(node.registry.clone().write_owned());
+			assert!(futures::poll!(next.as_mut()).is_pending());
+			drop(held);
+			held = next.await;
+		}
+	};
+	let handled = tokio::time::timeout(std::time::Duration::from_secs(20), async {
+		tokio::select! {
+			biased;
+			_ = writers => unreachable!(),
+			_ = node.receive(message, from) => {}
+		}
+	})
+	.await;
+	assert!(handled.is_ok(), "the handler waits for a lock it holds");
+	paired
+}
+
+async fn stored(node: &Node, device: Uuid) -> PersistedPairedDevice {
+	let persistence = node.registry.read().await.persistence();
+	persistence
+		.get_paired_device(device)
+		.await
+		.unwrap()
+		.unwrap()
+}
+
+/// The reason in the rejection `node` sent to `to`.
+fn rejection(node: &mut Node, to: EndpointId) -> String {
+	match node.sent() {
+		Some((
+			node_id,
+			PairingMessage::ProxyPairingResponse {
+				accepted: false,
+				reason: Some(reason),
+				..
+			},
+		)) if node_id == to => reason,
+		_ => panic!("expected a rejection"),
+	}
+}
+
 async fn assert_paired_by_vouch(vouchee: &Node, target: &Node, voucher: Uuid) {
 	let near = vouchee.keys_for(target.id()).await.expect("vouchee side");
 	let far = target.keys_for(vouchee.id()).await.expect("target side");
@@ -508,6 +601,8 @@ async fn completion_registers_only_new_devices() {
 		info.network_fingerprint = from.network_fingerprint.clone();
 		info
 	};
+	let mut mixed_up = with_node(&known);
+	mixed_up.device_id = voucher.id();
 	let mut unreadable_node = valid.clone();
 	unreadable_node.device_id = Uuid::new_v4();
 	unreadable_node.network_fingerprint.node_id = "not a node".to_string();
@@ -516,9 +611,9 @@ async fn completion_registers_only_new_devices() {
 	same_keys.session_keys.send_key = same_keys.session_keys.receive_key.clone();
 
 	for (bad, case) in [
-		(entry(&known), "paired device"),
 		(entry(&with_id(known.device_id)), "paired id, new node"),
 		(entry(&with_node(&known)), "paired node, new id"),
+		(entry(&mixed_up), "paired id, another paired node"),
 		(entry(&with_id(voucher.id())), "the voucher's id"),
 		(entry(&with_id(vouchee.id())), "this device's id"),
 		(entry(&with_node(&vouchee.info)), "this device's node"),
@@ -745,23 +840,7 @@ async fn vouch_request_must_name_a_new_device() {
 	let mut voucher_node = valid.clone();
 	voucher_node.network_fingerprint = voucher.info.network_fingerprint.clone();
 
-	let request = |info: &DeviceInfo| {
-		let session_id = Uuid::new_v4();
-		let timestamp = chrono::Utc::now();
-		let public_key = vec![1; 32];
-		let payload = voucher
-			.handler
-			.build_vouch_payload(session_id, info, &public_key, timestamp);
-		PairingMessage::ProxyPairingRequest {
-			session_id,
-			vouchee_device_info: info.clone(),
-			vouchee_public_key: public_key,
-			voucher_device_id: voucher.id(),
-			voucher_signature: voucher.handler.sign_vouch_payload(&payload).unwrap(),
-			timestamp,
-			proxied_session_keys: keys(3),
-		}
-	};
+	let request = |info: &DeviceInfo| vouch_request(&voucher, info);
 	assert_refused(&target, request(&own_id), voucher.node(), "own id").await;
 	assert_refused(
 		&target,
@@ -773,4 +852,242 @@ async fn vouch_request_must_name_a_new_device() {
 
 	target.receive(request(&valid), voucher.node()).await;
 	assert!(target.keys_for(valid.device_id).await.is_some());
+}
+
+#[tokio::test]
+async fn vouching_ends_once_a_device_has_accepted() {
+	let mut voucher = Node::new("voucher").await;
+	let vouchee = Node::new("vouchee").await;
+	let mut target = Node::new("target").await;
+	let second = Node::new("second").await;
+	pair(&voucher, &target).await;
+	pair(&voucher, &second).await;
+	let session_id = pair(&voucher, &vouchee).await;
+	let answer = |device: Uuid, accepted: bool| PairingMessage::ProxyPairingResponse {
+		session_id,
+		accepting_device_id: device,
+		accepted,
+		reason: None,
+	};
+
+	// A round that no device accepted can be repeated.
+	voucher
+		.handler
+		.start_proxy_vouching(session_id, vec![second.id()])
+		.await
+		.unwrap();
+	voucher
+		.receive(answer(second.id(), false), second.node())
+		.await;
+	let (_, complete) = voucher.sent().expect("the round completes");
+	vouchee.receive(complete, voucher.node()).await;
+
+	let complete = vouch(&mut voucher, &vouchee, &mut target, session_id, true).await;
+	vouchee.receive(complete, voucher.node()).await;
+	assert_paired_by_vouch(&vouchee, &target, voucher.id()).await;
+
+	// A repeated answer does not open the session again.
+	for repeated in [None, Some(false)] {
+		if let Some(accepted) = repeated {
+			voucher
+				.receive(answer(target.id(), accepted), target.node())
+				.await;
+		}
+		let error = voucher
+			.handler
+			.start_proxy_vouching(session_id, vec![second.id()])
+			.await
+			.expect_err("the session is finished");
+		assert!(error.to_string().contains("already accepted a vouch"));
+		let queue = voucher.handler.vouching_queue.read().await.clone().unwrap();
+		assert!(queue.list_entries().await.unwrap().is_empty());
+		assert!(voucher.sent().is_none());
+		let session = voucher.handler.get_vouching_session(session_id).await;
+		assert_eq!(session.unwrap().vouches[0].device_id, target.id());
+	}
+}
+
+#[tokio::test]
+async fn vouching_round_is_not_replaced_after_an_acceptance() {
+	let mut voucher = Node::new("voucher").await;
+	let vouchee = Node::new("vouchee").await;
+	let mut first = Node::new("first").await;
+	let mut second = Node::new("second").await;
+	pair(&voucher, &first).await;
+	pair(&voucher, &second).await;
+	let session_id = pair(&voucher, &vouchee).await;
+	voucher
+		.handler
+		.start_proxy_vouching(session_id, vec![first.id(), second.id()])
+		.await
+		.unwrap();
+
+	let request = queued_request(&voucher, first.id()).await;
+	first.receive(request, voucher.node()).await;
+	let (_, response) = first.sent().unwrap();
+	voucher.receive(response, first.node()).await;
+	let again = voucher
+		.handler
+		.start_proxy_vouching(session_id, vec![second.id()])
+		.await;
+	assert!(again.is_err());
+
+	// The round still finishes for both devices.
+	let request = queued_request(&voucher, second.id()).await;
+	second.receive(request, voucher.node()).await;
+	let (_, response) = second.sent().unwrap();
+	voucher.receive(response, second.node()).await;
+	let (_, complete) = voucher.sent().expect("the round completes");
+	vouchee.receive(complete, voucher.node()).await;
+	assert_paired_by_vouch(&vouchee, &first, voucher.id()).await;
+	assert_paired_by_vouch(&vouchee, &second, voucher.id()).await;
+}
+
+#[tokio::test]
+async fn completion_keeps_devices_already_paired() {
+	let mut voucher = Node::new("voucher").await;
+	let vouchee = Node::new("vouchee").await;
+	let mut first = Node::new("first").await;
+	let mut second = Node::new("second").await;
+	pair(&voucher, &first).await;
+	pair(&voucher, &second).await;
+	pair(&first, &vouchee).await;
+	let session_id = pair(&voucher, &vouchee).await;
+
+	// Only the vouchee still lists the first device.
+	{
+		let mut registry = first.registry.write().await;
+		registry.remove_device(vouchee.id()).unwrap();
+		registry.remove_paired_device(vouchee.id()).await.unwrap();
+	}
+	let persistence = vouchee.registry.read().await.persistence();
+	persistence
+		.set_device_trust_level(first.id(), TrustLevel::Unreliable)
+		.await
+		.unwrap();
+
+	// With no new device, nothing changes and the session stays open.
+	let only_known = completion(session_id, voucher.id(), vec![entry(&first.info)]);
+	assert_refused(&vouchee, only_known, voucher.node(), "no new device").await;
+
+	voucher
+		.handler
+		.start_proxy_vouching(session_id, vec![first.id(), second.id()])
+		.await
+		.unwrap();
+	for target in [&mut first, &mut second] {
+		let request = queued_request(&voucher, target.id()).await;
+		target.receive(request, voucher.node()).await;
+		let (_, response) = target.sent().unwrap();
+		voucher.receive(response, target.node()).await;
+	}
+	let (_, complete) = voucher.sent().expect("the round completes");
+	let PairingMessage::ProxyPairingComplete { accepted_by, .. } = &complete else {
+		panic!("expected a completion");
+	};
+	assert_eq!(accepted_by.len(), 2);
+
+	let (memory, disk) = vouchee.paired().await;
+	vouchee.receive(complete, voucher.node()).await;
+	assert_paired_by_vouch(&vouchee, &second, voucher.id()).await;
+	let (memory_after, disk_after) = vouchee.paired().await;
+	assert!(memory[&first.id()] == memory_after[&first.id()]);
+	assert!(disk[&first.id()] == disk_after[&first.id()]);
+}
+
+#[tokio::test]
+async fn vouch_rejection_does_not_hold_the_registry() {
+	let voucher = Node::new("voucher").await;
+	let mut target = Node::new("target").await;
+	pair(&voucher, &target).await;
+	let known = other_device("known").await;
+	target.register(&known, PairingType::Direct).await;
+
+	let request = vouch_request(&voucher, &known);
+	receive_between_writers(&target, request, voucher.node(), None).await;
+	assert_eq!(
+		rejection(&mut target, voucher.node()),
+		"Device already paired"
+	);
+}
+
+#[tokio::test]
+async fn confirmation_repeats_the_vouch_checks() {
+	let voucher = Node::new("voucher").await;
+	let mut target = Node::new("target").await;
+	pair(&voucher, &target).await;
+	target
+		.handler
+		.set_proxy_config(ProxyPairingConfig {
+			auto_accept_vouched: false,
+			..Default::default()
+		})
+		.await;
+
+	// The device pairs directly while the prompt is open.
+	let vouchee = other_device("vouchee").await;
+	let request = vouch_request(&voucher, &vouchee);
+	let PairingMessage::ProxyPairingRequest { session_id, .. } = &request else {
+		unreachable!();
+	};
+	let session_id = *session_id;
+	target.receive(request, voucher.node()).await;
+	target.register(&vouchee, PairingType::Direct).await;
+	let before = target.paired().await;
+	let confirmed = target.handler.confirm_proxy_pairing(session_id, true).await;
+	assert!(before == target.paired().await);
+	assert!(confirmed.is_err());
+	assert_eq!(
+		rejection(&mut target, voucher.node()),
+		"Device already paired"
+	);
+
+	// The voucher loses its trust while the prompt is open.
+	let vouchee = other_device("vouchee").await;
+	let request = vouch_request(&voucher, &vouchee);
+	let PairingMessage::ProxyPairingRequest { session_id, .. } = &request else {
+		unreachable!();
+	};
+	let session_id = *session_id;
+	target.receive(request, voucher.node()).await;
+	let persistence = target.registry.read().await.persistence();
+	persistence
+		.set_device_trust_level(voucher.id(), TrustLevel::Blocked)
+		.await
+		.unwrap();
+	let before = target.paired().await;
+	let confirmed = target.handler.confirm_proxy_pairing(session_id, true).await;
+	assert!(before == target.paired().await);
+	assert!(confirmed.is_err());
+	assert_eq!(
+		rejection(&mut target, voucher.node()),
+		"Voucher not trusted for proxy pairing"
+	);
+}
+
+#[tokio::test]
+async fn automatic_acceptance_keeps_a_direct_pairing() {
+	let voucher = Node::new("voucher").await;
+	let target = Node::new("target").await;
+	pair(&voucher, &target).await;
+
+	// Pair the device directly at each point where the handler lets go of
+	// the registry.
+	let mut turns = 0;
+	loop {
+		let vouchee = other_device("vouchee").await;
+		let request = vouch_request(&voucher, &vouchee);
+		let pair = Some((turns, &vouchee));
+		if !receive_between_writers(&target, request, voucher.node(), pair).await {
+			break;
+		}
+		let kept = stored(&target, vouchee.device_id).await;
+		assert!(
+			matches!(kept.pairing_type, PairingType::Direct),
+			"turn {turns}"
+		);
+		assert!(kept.session_keys.send_key == keys(9).send_key);
+		turns += 1;
+	}
+	assert!(turns >= 3, "only {turns} turns");
 }
