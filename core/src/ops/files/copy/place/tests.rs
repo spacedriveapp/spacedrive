@@ -139,24 +139,28 @@ async fn assert_trashed(fixture: &Fixture, _job: JobId, expected: &[&str]) {
 	use ::trash::{os_limited, TrashItemSize};
 
 	let from = strip_windows_extended_prefix(fixture.destination.clone());
-	let items: Vec<_> = os_limited::list()
-		.expect("listed")
-		.into_iter()
-		.filter(|item| item.original_parent == from)
-		.collect();
-	let mut sizes: Vec<u64> = items
-		.iter()
-		.map(
-			|item| match os_limited::metadata(item).expect("metadata").size {
-				TrashItemSize::Bytes(bytes) => bytes,
-				TrashItemSize::Entries(_) => panic!("a folder: {item:?}"),
-			},
-		)
-		.collect();
+	// The trash crate panics on a thread whose COM mode is already set, as
+	// the test's own is, so a new thread asks.
+	let (mut sizes, listed) = std::thread::spawn(move || {
+		let items = os_limited::list().expect("listed");
+		let sizes: Vec<u64> = items
+			.iter()
+			.filter(|item| item.original_parent == from)
+			.map(
+				|item| match os_limited::metadata(item).expect("metadata").size {
+					TrashItemSize::Bytes(bytes) => bytes,
+					TrashItemSize::Entries(_) => panic!("a folder: {item:?}"),
+				},
+			)
+			.collect();
+		(sizes, format!("from {}: {items:?}", from.display()))
+	})
+	.join()
+	.expect("the bin was read");
 	sizes.sort();
 	let mut wanted: Vec<u64> = expected.iter().map(|bytes| bytes.len() as u64).collect();
 	wanted.sort();
-	assert_eq!(sizes, wanted, "{items:?}");
+	assert_eq!(sizes, wanted, "{listed}");
 }
 
 fn job(
