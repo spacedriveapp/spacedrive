@@ -665,7 +665,13 @@ async fn run_client_command(
 				DaemonResponse::JsonOk(value) => {
 					println!("{}", serde_json::to_string_pretty(&value)?)
 				}
-				DaemonResponse::Error(err) => anyhow::bail!("op '{name}' failed: {err:?}"),
+				DaemonResponse::Error(err) => {
+					use crate::util::error::{improve_core_error, CliError};
+					match improve_core_error(err.to_string()) {
+						refusal @ CliError::Refused(_) => return Err(refusal.into()),
+						_ => anyhow::bail!("op '{name}' failed: {err:?}"),
+					}
+				}
 				other => anyhow::bail!("unexpected daemon response: {other:?}"),
 			}
 		}

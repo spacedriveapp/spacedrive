@@ -930,7 +930,13 @@ async fn execute_targeted_operation(
 		payload,
 	)
 	.await
-	.map_err(|e| format!("remote operation on '{target}' failed: {e}"))
+	.map_err(|e| {
+		crate::service::network::protocol::remote_ops::forwarded_error(
+			&target,
+			method,
+			&e.to_string(),
+		)
+	})
 }
 
 /// Resolve a device target by name, slug, or id. `Ok(None)` means the target

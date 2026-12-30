@@ -24,7 +24,7 @@ because every mount write becomes one of those tool calls (F8).
 | Local process as that user | Anything the user can do, including connect to every loopback port and read the data directory. A coding agent with a shell is one of these. | Full. A grant does not constrain it. |
 | Other OS account or container on the host | Connect to loopback ports. On a NAS or shared Linux host this is a real actor. | Should be none. Today it gets full access (F1). |
 | Web page in the user's browser | Send HTTP to any loopback port, rebind its own DNS name to 127.0.0.1. Cannot read responses without CORS or a rebind. | None. |
-| Paired device | Run registered ops on this daemon over remote ops, and read every attached source over byterange. Authenticated by its Iroh node key. It cannot mint, extend or revoke a grant, undo or restore a change, or write through a grant unless the owner opted that device in (F9). | High. Pairing is the trust boundary, and it does not lend this device's grants. |
+| Paired device | Run registered ops on this daemon over remote ops, and read every attached source over byterange. Authenticated by its Iroh node key. It cannot mint, extend or revoke a grant, undo or restore a change, restore or delete a library, reset all data, or write through a grant unless the owner opted that device in (F9). | High. Pairing is the trust boundary, and it does not lend this device's grants. |
 | Agent holding a grant | Call the curated MCP tools with a bearer token. Assume its prompt can be steered by the files it reads and that its token can leak. | Only the grant: one subtree, read or read and write, until expiry or revocation. |
 | Network attacker | Reach any non-loopback listener, observe plaintext, replay what it observes, flood. | None. |
 
@@ -199,7 +199,10 @@ agents.
   Fixed: remote ops classify each method before it runs
   (`peer_access` in `remote_ops.rs`). A peer can never call `grants.create`,
   `grants.extend`, `grants.revoke`, `files.undo`, `spaces.restore` or the
-  opt-in switch itself. The agent write ops run only for a device the owner
+  opt-in switch itself. It can never call `libraries.restore`,
+  `libraries.delete` or `core.reset` either: these administer the device
+  rather than its files, and run only from the device itself. The agent
+  write ops run only for a device the owner
   opted in under Settings, Privacy, and still need a writable grant this
   node accepts: an opaque grant minted here, or a signed grant whose issuer
   key the space's store publishes, which may have been minted on another
@@ -210,8 +213,9 @@ agents.
   fails when an `agent.*` or `grants.*` op is registered without a
   classification, and one in `byterange.rs` fails to compile when a request
   is added without being marked read-only.
-  What is left: every other registered op, including deletes, moves and
-  copies, still runs for a paired device under pairing trust.
+  What is left: every other registered op, including file deletes, moves and
+  copies, still runs for a paired device under pairing trust. The serving
+  device enforces the policy, so a device is covered once it is upgraded.
 - F10. The authority fence is opt-in for the writer. `authorize` checks the
   epoch only when the request names one, and only signed grants are retired
   when the space's epoch moves. A device that lost authority and still holds
@@ -257,7 +261,7 @@ check, so a refused attempt is still audited, and before the tool runs.
 | P3 | Remote ops call over Iroh (`network/protocol/remote_ops.rs`) to an agent write op | Only from a paired device the owner opted in, with a writable grant this node accepts: an opaque grant minted here or a signed grant its space's store vouches for (P9). Every other peer is refused. | Fixed (F9). |
 | P4 | Remote ops call to `grants.create`, `grants.extend` or `grants.revoke` | No. A peer can never call them, opted in or not. | Fixed (F9). |
 | P5 | Daemon RPC with the `device` field | Only for a local process holding `rpc.secret`. It is the sending side of P3. | Held for the local boundary (F1). |
-| P6 | Remote ops call to any other action (delete, move, copy) | Yes, for a paired device. Not specific to agents. | Pairing trust, as stated in the Actors table. |
+| P6 | Remote ops call to any other action (file delete, move, copy) | Yes, for a paired device, except `libraries.restore`, `libraries.delete`, `core.reset` and the rest of the refused set in F9. Not specific to agents. | Pairing trust, as stated in the Actors table. |
 | P7 | byterange | No. Its requests are stat, ranged reads, listings, summaries, snapshots, tiles, sidecars and database exports. | Held. A request added without being marked read-only does not compile (F9). |
 | P8 | Library sync | Not through the write path. A synced record can still change grants (P9). | Held for the write path. |
 | P9 | A space's store merged from another device, then a signed token used on it | A device that can write the store can publish an issuer key and mint tokens. The token works only on a node that holds the space's source root. | Held while replicas hold no source root. Merges must come only from devices of the library. |

@@ -149,6 +149,9 @@ sd-cli --device <DEVICE_ID> devices list
 
 Library commands resolve against the target device's own current library.
 
+Restoring a library, deleting a library and resetting all data are refused from
+another device. Run them on the device itself, for example over SSH.
+
 ## File and search operations
 
 Explore each domain from the installed binary:
