@@ -2,6 +2,8 @@
 
 use super::{
 	messages::PairingMessage,
+	names_node,
+	security::PairingSecurity,
 	types::{PairingSession, PairingState},
 	PairingProtocolHandler,
 };
@@ -19,6 +21,7 @@ impl PairingProtocolHandler {
 		session_id: Uuid,
 		challenge: Vec<u8>,
 		initiator_device_info: DeviceInfo,
+		from_node: EndpointId,
 	) -> Result<Vec<u8>> {
 		self.log_info(&format!(
 			"handle_pairing_challenge ENTRY - session {} with {} bytes",
@@ -26,6 +29,25 @@ impl PairingProtocolHandler {
 			challenge.len()
 		))
 		.await;
+
+		PairingSecurity::validate_challenge(&challenge)?;
+		if !names_node(&initiator_device_info, from_node) {
+			return Err(NetworkingError::Protocol(
+				"Challenge device info does not match its sender".to_string(),
+			));
+		}
+		{
+			let sessions = self.active_sessions.read().await;
+			if !matches!(
+				sessions.get(&session_id).map(|session| &session.state),
+				Some(PairingState::Scanning | PairingState::ResponseSent)
+			) {
+				return Err(NetworkingError::Protocol(format!(
+					"Session {} is not waiting for a challenge",
+					session_id
+				)));
+			}
+		}
 
 		// Sign the challenge
 		self.log_debug("About to sign challenge...").await;
@@ -125,6 +147,33 @@ impl PairingProtocolHandler {
 		))
 		.await;
 
+		{
+			let sessions = self.active_sessions.read().await;
+			let session = sessions.get(&session_id).ok_or_else(|| {
+				NetworkingError::Protocol(format!("Session {} not found", session_id))
+			})?;
+			match session.state {
+				PairingState::ResponseSent => {}
+				// The joiner's stream and its caller both report the outcome.
+				PairingState::Completed | PairingState::Failed { .. } => return Ok(()),
+				_ => {
+					return Err(NetworkingError::Protocol(format!(
+						"Session {} is not waiting for completion",
+						session_id
+					)))
+				}
+			}
+			if !session
+				.remote_device_info
+				.as_ref()
+				.is_some_and(|info| names_node(info, from_node))
+			{
+				return Err(NetworkingError::Protocol(
+					"Completion does not come from the session's initiator".to_string(),
+				));
+			}
+		}
+
 		if success {
 			// initiator has verified our signature and confirmed pairing success
 			// NOW we can complete pairing on our side
@@ -202,6 +251,10 @@ impl PairingProtocolHandler {
 					)
 					.await?;
 			}
+
+			// The initiator may now vouch for this device. Recorded before the
+			// session completes, which is what an early completion waits for.
+			self.expect_proxy_completion(session_id, device_id).await;
 
 			// Mark initiator as connected
 			{

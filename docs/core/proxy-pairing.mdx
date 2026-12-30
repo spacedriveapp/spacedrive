@@ -215,6 +215,10 @@ pub struct PairConfirmProxyOutput {
 9. When all vouches reach a terminal state, the session becomes `Completed`.
 10. The voucher sends `ProxyPairingComplete` to the vouchee.
 
+The first `Accepted`, `Rejected` or `Unreachable` status a device gets in a round is final. Later changes to it are ignored.
+
+Once a device has accepted a vouch, `network.pair.vouch` refuses another round for the same session. A round that no device accepted can be repeated.
+
 ## Receiving device flow
 
 1. Receive `ProxyPairingRequest`.
@@ -224,14 +228,16 @@ pub struct PairConfirmProxyOutput {
 5. If auto accept is enabled, accept and store the device.
 6. If manual confirmation is required, emit `ProxyPairingConfirmationRequired`.
 7. Send `ProxyPairingResponse` with accepted or rejected.
-8. Store the vouchee as `pairing_type: Proxied` when accepted.
+8. Store the vouchee as `pairing_type: Proxied` when accepted. Steps 2 and 4 are repeated under the lock that stores it, because either answer can change while a prompt is open.
 
 ## Vouchee flow
 
 1. Complete direct pairing with the voucher.
-2. Receive `ProxyPairingComplete`.
-3. Store accepted devices with `pairing_type: Proxied`.
-4. Update the device registry and emit resource updates.
+2. Record that the voucher may complete this session. The record is used once and expires after seven days and one hour.
+3. Receive `ProxyPairingComplete`.
+4. Check that it comes from the trusted, directly paired voucher this session is waiting for. A listed device must be new, or already paired with the same device ID and node ID. If any check fails, store nothing.
+5. Store the new devices with `pairing_type: Proxied`. Devices that were already paired keep their trust level, pairing type and keys. If there are no new devices, nothing changes and the record from step 2 is not used.
+6. Update the device registry and emit resource updates.
 
 ## Vouch payload signature
 
