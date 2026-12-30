@@ -19,6 +19,7 @@
 //! minting never is. Restoring or deleting a library and resetting all data
 //! administer this device, so they are refused too. See [`peer_access`].
 
+use crate::common::redact::redact_secrets;
 use crate::context::CoreContext;
 use crate::infra::wire::registry::op_name;
 use crate::service::network::core::REMOTE_OPS_ALPN;
@@ -289,7 +290,8 @@ fn escape_controls(text: &str) -> String {
 /// as `error`. A refusal reads as one, not as a failed connection. Devices
 /// from before refusals named the operation send the whole method instead.
 pub fn forwarded_error(target: &str, method: &str, error: &str) -> String {
-	let error = escape_controls(error);
+	// Redact first: an escape's backslash would end a URL's userinfo early.
+	let error = escape_controls(&redact_secrets(error));
 	let refused = [op_name(method), method].iter().any(|name| {
 		error
 			.strip_prefix(name)
@@ -657,6 +659,10 @@ mod tests {
 		assert_eq!(
 			forwarded_error("titan", method, "disk\u{7}\u{1b}[31m full"),
 			"remote operation on 'titan' failed: disk\\u{7}\\u{1b}[31m full"
+		);
+		assert_eq!(
+			forwarded_error("titan", method, "mount smb://bob:p\u{1}w@nas/x"),
+			"remote operation on 'titan' failed: mount smb://***@nas/x"
 		);
 	}
 
