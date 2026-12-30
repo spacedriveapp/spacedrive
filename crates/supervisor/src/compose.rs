@@ -26,7 +26,7 @@ async fn compose(
 fn must(result: ExecResult, action: &str) -> Result<ExecResult, String> {
 	if result.code != 0 {
 		return Err(format!(
-			"docker compose {action} failed (exit code {}); run it in the project directory for details",
+			"docker compose {action} failed (exit code {}); check the service's compose file and environment",
 			result.code
 		));
 	}
