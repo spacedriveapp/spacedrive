@@ -390,7 +390,7 @@ jobs:
   windows:
     name: Core Tests (windows unit)
     runs-on: windows-latest
-    timeout-minutes: 170
+    timeout-minutes: 90
     permissions:
       contents: read
     needs: changes
@@ -422,28 +422,7 @@ jobs:
       - name: Build sd-cli and sd-daemon
         run: cargo build --locked -p sd-cli -p sd-core --bin sd-cli --bin sd-daemon
 
-      # SD-231 PROBE: removed before handoff.
-      - name: SD-231 probe
-        shell: bash
-        run: |
-          cargo test --locked -p sd-core --lib --no-run
-          t() { cargo test --locked -p sd-core --lib "$@" -- --nocapture > probe.log 2>&1; }
-          show() { grep -aoE 'SD231 .*|test [a-z_:0-9]+ \.\.\. FAILED|test result: .*' probe.log || true; }
-          for mode in plain fixed; do
-            if [ "$mode" = plain ]; then export SD231_PLAIN=1; else unset SD231_PLAIN; fi
-            echo "=== $mode: replica"; t infra::db::tests || true; show
-            pass=0; fail=0
-            for i in $(seq 1 30); do
-              if t displacement_tests; then pass=$((pass+1)); else fail=$((fail+1)); fi
-              echo "--- $mode run $i"; show
-            done
-            echo "=== $mode: displacement runs passed=$pass failed=$fail"
-          done
-          rm -f probe.log
-          [ "$fail" = 0 ]
-
       - name: Run sd-core unit tests
-        if: ${{ !cancelled() }}
         run: cargo test --locked -p sd-core --lib
 
       # Reinit renames a new cache file over one a reader holds open and
