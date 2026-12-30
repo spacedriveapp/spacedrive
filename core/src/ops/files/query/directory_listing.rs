@@ -436,7 +436,8 @@ impl DirectoryListingQuery {
 		// A folder a new partition is still taking over resolves to scratch,
 		// and a walk dispatched there would be dropped with the scratch copy.
 		// The partition may answer for the folder once the handoff is over, so
-		// the listing starts again. A partition takes over from scratch once.
+		// the listing starts again. The same goes for a store refill about to
+		// clear the copy: a walk started before it would be cleared too.
 		if cache.handed_over(&local_path).await {
 			return Box::pin(self.query_arena_directory_impl(context.clone(), library_id, after))
 				.await;

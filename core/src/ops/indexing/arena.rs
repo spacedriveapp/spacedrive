@@ -203,6 +203,8 @@ pub(crate) enum SubtreeStep {
 pub(crate) struct Prune {
 	root: PathBuf,
 	keep: Vec<PathBuf>,
+	/// The entry at `root` itself stays; only what lies beneath it goes.
+	spare_root: bool,
 	pending: Vec<EntryId>,
 	/// `pending` is every entry left to remove, found by path, rather than
 	/// the tops of subtrees that are walked as they go.
@@ -799,6 +801,19 @@ impl Arena {
 		let uuid = Uuid::now_v7();
 		self.entry_uuids.insert(entry_id, uuid);
 		uuid
+	}
+
+	/// Give the entry at `path` the identity its source's store has for it,
+	/// whatever it carried before.
+	pub(crate) fn set_uuid(&mut self, path: &Path, uuid: Uuid) {
+		let Some(&id) = self.path_index.get(path) else {
+			return;
+		};
+		if self.entry_uuids.insert(id, uuid) != Some(uuid) {
+			let parent = self.arena.get(id).and_then(|node| node.parent());
+			self.touch(parent);
+			self.mark_dirty();
+		}
 	}
 
 	/// Get the path for an entry by its UUID
@@ -2094,6 +2109,16 @@ impl Arena {
 	/// the entries themselves is left for the pieces, so a lock on this arena
 	/// is never held for the whole of a large subtree.
 	pub(crate) fn begin_prune(&mut self, root: &Path, keep: Vec<PathBuf>) -> Prune {
+		self.start_prune(root, keep, false)
+	}
+
+	/// [`Arena::begin_prune`] for what lies beneath `root`, leaving the entry
+	/// at `root` itself with its identity.
+	pub(crate) fn begin_prune_beneath(&mut self, root: &Path, keep: Vec<PathBuf>) -> Prune {
+		self.start_prune(root, keep, true)
+	}
+
+	fn start_prune(&mut self, root: &Path, keep: Vec<PathBuf>, spare_root: bool) -> Prune {
 		let keep: Vec<PathBuf> = keep
 			.into_iter()
 			.filter(|kept| kept.starts_with(root))
@@ -2101,6 +2126,7 @@ impl Arena {
 		let mut prune = Prune {
 			root: root.to_path_buf(),
 			keep,
+			spare_root,
 			pending: Vec::new(),
 			flat: false,
 			layout: self.layout,
@@ -2113,6 +2139,9 @@ impl Arena {
 			return prune;
 		}
 		let mut leading: HashSet<EntryId> = HashSet::new();
+		if spare_root {
+			leading.insert(root_id);
+		}
 		for kept in &prune.keep {
 			for ancestor in kept.ancestors().skip(1) {
 				if !ancestor.starts_with(root) {
@@ -2198,12 +2227,13 @@ impl Arena {
 		if prune.layout != self.layout {
 			prune.layout = self.layout;
 			prune.flat = true;
-			let (root, keep) = (&prune.root, &prune.keep);
+			let (root, keep, spare_root) = (&prune.root, &prune.keep, prune.spare_root);
 			prune.pending = self
 				.path_index
 				.iter()
 				.filter(|(path, _)| {
 					path.starts_with(root)
+						&& !(spare_root && *path == root)
 						&& !keep
 							.iter()
 							.any(|kept| path.starts_with(kept) || kept.starts_with(path))
@@ -3633,6 +3663,28 @@ mod scratch_compaction {
 		let retired = prune.take_retired().expect("compacted");
 		assert!(index.try_write().is_ok(), "the lock is not held with it");
 		drop(retired);
+	}
+
+	/// Emptying a folder keeps its own entry and id, also when the arena is
+	/// renumbered between pieces.
+	#[test]
+	fn a_prune_beneath_a_folder_keeps_the_folder() {
+		for renumbered in [false, true] {
+			let mut index = Arena::new().unwrap();
+			let root = PathBuf::from("/drive/root");
+			put(&mut index, &root.join("gone"));
+			put(&mut index, &root.join("inner").join("kept"));
+			let uuid = index.get_or_assign_uuid(&root);
+			let mut prune = index.begin_prune_beneath(&root, vec![root.join("inner")]);
+			if renumbered {
+				index.compact().unwrap();
+			}
+			while index.prune_step(&mut prune, 1) {}
+			assert_eq!(index.get_entry_uuid(&root), Some(uuid));
+			assert!(!index.has_entry(&root.join("gone")));
+			assert!(index.has_entry(&root.join("inner").join("kept")));
+			assert_eq!(index.child_count(&root), Some(1));
+		}
 	}
 
 	/// Nothing to retire when the arena is not inflated.

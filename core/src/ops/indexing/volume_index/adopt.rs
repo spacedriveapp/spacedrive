@@ -15,7 +15,7 @@
 //! See [`super::VolumeIndex::hand_over_from_scratch`].
 
 use super::{Partition, SCRATCH_GRACE};
-use crate::ops::indexing::arena::{SubtreeRead, SubtreeStep};
+use crate::ops::indexing::arena::{Prune, SubtreeRead, SubtreeStep};
 use crate::ops::indexing::Arena;
 use futures::FutureExt;
 use std::{
@@ -155,6 +155,7 @@ fn publish(
 ) {
 	let ours = |path: &Path| within(path, root, stops);
 	let copied = |path: &Path| ours(path) && within(path, root, walking);
+	slot.copied.write().insert(root.to_path_buf());
 	copy_paths(&scratch.indexed_paths, &slot.indexed_paths, copied);
 	move_paths(&scratch.watched_paths, &slot.watched_paths, ours);
 	move_paths(&scratch.incomplete_trees, &slot.incomplete_trees, copied);
@@ -168,7 +169,27 @@ fn publish(
 /// time, keeping what lies under `keep`.
 async fn prune(index: &Arc<TokioRwLock<Arena>>, root: &Path, keep: Vec<PathBuf>) {
 	let root = root.to_path_buf();
-	let mut prune = write_off_runtime(index, move |arena| arena.begin_prune(&root, keep)).await;
+	let prune = write_off_runtime(index, move |arena| arena.begin_prune(&root, keep)).await;
+	finish_prune(index, prune).await;
+}
+
+/// Empty the source folder at `root` in the partition before its store fills
+/// it, keeping the folder's own entry and what lies under `keep`. The folder
+/// stops counting as walked in the same step that cuts its contents out, so
+/// no listing takes it for an empty one.
+pub(super) async fn clear_source(slot: &Arc<Partition>, root: &Path, keep: Vec<PathBuf>) {
+	let (cleared, root) = (slot.clone(), root.to_path_buf());
+	let prune = write_off_runtime(&slot.index, move |arena| {
+		let gone = |path: &PathBuf| within(path, &root, &keep);
+		cleared.indexed_paths.write().retain(|path| !gone(path));
+		cleared.incomplete_trees.write().retain(|path| !gone(path));
+		arena.begin_prune_beneath(&root, keep.clone())
+	})
+	.await;
+	finish_prune(&slot.index, prune).await;
+}
+
+async fn finish_prune(index: &Arc<TokioRwLock<Arena>>, mut prune: Prune) {
 	loop {
 		let (more, back) = write_off_runtime(index, move |arena| {
 			let more = arena.prune_step(&mut prune, CHUNK);
