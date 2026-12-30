@@ -442,7 +442,8 @@ impl ByteRangeProtocolHandler {
 	}
 
 	/// The attached source root a peer's path names, and the path beneath it.
-	fn locate_path(&self, path: &Path) -> Result<(PathBuf, PathBuf), String> {
+	/// Spacedrive's own folders inside a source are not served.
+	async fn locate_path(&self, path: &Path) -> Result<(PathBuf, PathBuf), String> {
 		let roots = self
 			.context
 			.volume_index()
@@ -450,13 +451,17 @@ impl ByteRangeProtocolHandler {
 			.into_iter()
 			.filter(|s| s.attached)
 			.map(|s| s.root);
-		locate(roots, path)
+		let located = locate(roots, path)?;
+		if !super::peer_paths::may_open(&self.context, path).await {
+			return Err("path is not served to paired devices".into());
+		}
+		Ok(located)
 	}
 
 	/// Opens a peer's path beneath the attached source that holds it, so a
 	/// symlink inside a source cannot serve a file outside every source.
 	async fn open_path(&self, path: &Path) -> Result<tokio::fs::File, String> {
-		let (root, relative) = self.locate_path(path)?;
+		let (root, relative) = self.locate_path(path).await?;
 		open_located(root, relative)
 			.await
 			.map_err(|err| err.to_string())
@@ -477,9 +482,9 @@ impl ByteRangeProtocolHandler {
 			.into_iter()
 			.enumerate()
 			.map(|(index, ask)| {
-				let located = self.locate_path(&ask.path);
 				let thumbs = self.context.thumbs.clone();
 				async move {
+					let located = self.locate_path(&ask.path).await;
 					// The bake reopens the file by path, so this check stops
 					// a link out of the source but not one swapped in during
 					// the bake.
@@ -690,7 +695,7 @@ impl ByteRangeProtocolHandler {
 	) -> anyhow::Result<()> {
 		match request {
 			ByteRangeRequest::Stat { path } => {
-				let (root, relative) = match self.locate_path(&path) {
+				let (root, relative) = match self.locate_path(&path).await {
 					Ok(located) => located,
 					Err(reason) => {
 						return write_frame(send, &ByteRangeResponse::Error(reason)).await;
@@ -1148,6 +1153,35 @@ mod tests {
 			}
 		}
 		assert!(read_only(&ByteRangeRequest::ListSources));
+	}
+
+	/// A source that holds Spacedrive's own folders does not serve them.
+	#[tokio::test]
+	async fn spacedrives_own_folders_are_not_served() {
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let id = context
+			.volume_index()
+			.register_source_in(Some(fixture.library.id()), &context.data_dir, None)
+			.await
+			.expect("registered");
+		let root = context.volume_index().source_root(id).expect("root");
+		let registry = DeviceRegistry::new(
+			context.device_manager.clone(),
+			context.key_manager.clone(),
+			Arc::new(crate::service::network::utils::logging::SilentLogger),
+		);
+		let handler = ByteRangeProtocolHandler::new(context, Arc::new(RwLock::new(registry)));
+
+		std::fs::write(fixture.source.join("a.txt"), "a").expect("file");
+		assert!(handler
+			.locate_path(&fixture.source.join("a.txt"))
+			.await
+			.is_ok());
+		assert_eq!(
+			handler.locate_path(&root.join("libraries")).await,
+			Err("path is not served to paired devices".to_string())
+		);
 	}
 
 	/// A peer built before the header carried artifact identity sends only a

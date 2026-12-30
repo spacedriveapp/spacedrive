@@ -510,9 +510,18 @@ impl FileTransferProtocolHandler {
 		paths
 	}
 
-	/// Check if a path is within one of the allowed paths.
+	/// Check if a path is within one of the allowed paths and outside
+	/// Spacedrive's own folders.
 	/// Uses canonicalization to prevent traversal attacks.
 	async fn is_path_allowed(&self, path: &std::path::Path) -> bool {
+		// A source can hold Spacedrive's own folders, which are not its files.
+		if let Some(context) = &self.core_context {
+			if !super::peer_paths::may_open(context, path).await {
+				tracing::warn!(path = ?path, "File transfer denied: not a path a peer may name");
+				return false;
+			}
+		}
+
 		// Canonicalize the target path to resolve symlinks and `..`
 		let canonical_path = match path.canonicalize() {
 			Ok(p) => p,
@@ -2403,5 +2412,22 @@ mod tests {
 
 		// Clean up
 		std::fs::remove_dir_all(&temp_dir).ok();
+	}
+
+	/// An allowed root does not open Spacedrive's own folders inside it.
+	#[tokio::test]
+	async fn spacedrives_own_folders_are_not_allowed() {
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let data = context.data_dir.clone();
+		let mut handler = FileTransferProtocolHandler::new_default(Arc::new(SilentLogger));
+		handler.set_context(context);
+		handler.add_allowed_path(data.clone());
+
+		assert!(!handler.is_path_allowed(&data.join("new")).await);
+		let inside = fixture.library.path().join("library.db");
+		assert!(inside.exists());
+		assert!(!handler.is_path_allowed(&inside).await);
+		assert!(handler.is_path_allowed(&fixture.source.join("new")).await);
 	}
 }

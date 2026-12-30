@@ -1,8 +1,10 @@
 //! The remote-ops peer policy: a paired device cannot mint a grant on this
 //! device or write through one unless the owner opted it in, and a write it
 //! is allowed is recorded as that device's. Nor can it restore or delete a
-//! library here, reset this device, supervise its processes or install
-//! software on it, which only a local caller may do.
+//! library here, reset this device, change its settings or pairings,
+//! supervise its processes or install software on it, which only a local
+//! caller may do. Its file operations work on the user's files and not on
+//! Spacedrive's own folders.
 //!
 //! The calls go through `RemoteOpsProtocolHandler::respond_call`, the same
 //! entry an Iroh stream reaches after the pairing check, with one paired
@@ -43,7 +45,7 @@ use sd_core::{
 	},
 	service::network::{
 		device::{registry::DeviceRegistry, DeviceInfo, DeviceType, PairingType, SessionKeys},
-		protocol::remote_ops::{RemoteOpResponse, RemoteOpsProtocolHandler},
+		protocol::remote_ops::{RemoteOpResponse, RemoteOpsProtocolHandler, PEER_REFUSED},
 		utils::{identity::NetworkFingerprint, logging::SilentLogger},
 	},
 	Core,
@@ -198,6 +200,18 @@ async fn peers_cannot_mint_grants_or_write_without_opt_in() -> anyhow::Result<()
 		.await;
 	assert!(matches!(response, RemoteOpResponse::Ok(_)), "{response:?}");
 	assert_eq!(std::fs::read_to_string(project.join("peer.md"))?, "peer");
+	// A library folder inside the grant stays closed to the peer.
+	std::fs::create_dir(project.join("Old.sdlibrary"))?;
+	let response = handler
+		.respond_call(
+			peer,
+			"action:agent.write_file.input".into(),
+			library_id,
+			write("Old.sdlibrary/note.md", "peer"),
+		)
+		.await;
+	assert!(matches!(response, RemoteOpResponse::Err(_)), "{response:?}");
+	assert!(!project.join("Old.sdlibrary/note.md").exists());
 	let response = handler
 		.respond_call(
 			peer,
@@ -292,7 +306,7 @@ impl Host {
 		let data_dir = temp.path().join("data");
 		std::fs::create_dir_all(&data_dir)?;
 		std::fs::create_dir_all(temp.path().join("files/into"))?;
-		for name in ["copied", "moved", "deleted"] {
+		for name in ["copied", "moved", "deleted", "renamed"] {
 			std::fs::write(temp.path().join("files").join(name), name)?;
 		}
 		TestConfigBuilder::new(data_dir.clone()).build()?;
@@ -334,7 +348,10 @@ impl Host {
 				"library_id": self.library.id(),
 				"delete_data": true,
 			}),
-			"core.reset" => json!({ "confirm": true }),
+			"core.reset" | "core.index_reset" => json!({ "confirm": true }),
+			"config.app.update" => json!({ "theme": "dark" }),
+			"device.update" => json!({ "name": "Renamed" }),
+			"libraries.create" => json!({ "name": "Another" }),
 			other => panic!("no input for {other}"),
 		}
 	}
@@ -465,7 +482,285 @@ async fn peers_cannot_reset_this_device() -> anyhow::Result<()> {
 }
 
 #[tokio::test]
-async fn peers_can_still_copy_move_and_delete_files() -> anyhow::Result<()> {
+async fn peers_cannot_change_this_devices_settings() -> anyhow::Result<()> {
+	assert_closed_to_peers("config.app.update").await?;
+	assert_closed_to_peers("device.update").await
+}
+
+#[tokio::test]
+async fn peers_cannot_create_a_library_or_clear_the_index() -> anyhow::Result<()> {
+	assert_closed_to_peers("libraries.create").await?;
+	assert_closed_to_peers("core.index_reset").await
+}
+
+/// Every refused action, with a payload that is not a valid input, so none
+/// of them can run here whatever the policy says.
+#[tokio::test]
+async fn every_refused_action_is_refused_before_its_input_is_read() -> anyhow::Result<()> {
+	let host = Host::new().await?;
+	let (handler, peers) = host.peers().await?;
+	for name in PEER_REFUSED {
+		for (pairing, peer) in peers {
+			let response = handler
+				.respond_call(
+					peer,
+					format!("action:{name}.input"),
+					Some(host.library.id()),
+					json!("not an input"),
+				)
+				.await;
+			assert!(refused(&response), "{name}, {pairing}: {response:?}");
+		}
+	}
+	Ok(())
+}
+
+fn physical(path: impl AsRef<Path>) -> Value {
+	json!({ "Physical": { "device_slug": "local", "path": path.as_ref() } })
+}
+
+/// Every file operation is refused when a path it names is, holds or leads
+/// to one of Spacedrive's own folders, and changes no file.
+#[tokio::test]
+async fn peers_cannot_name_spacedrives_own_folders() -> anyhow::Result<()> {
+	let host = Host::new().await?;
+	let (handler, peers) = host.peers().await?;
+	let temp = host.temp.path().to_path_buf();
+	let (data, files) = (temp.join("data"), temp.join("files"));
+	let (file, into) = (files.join("copied"), files.join("into"));
+	let library = host.library.path().to_path_buf();
+	std::fs::create_dir_all(data.join("adapters/one"))?;
+	std::fs::write(data.join("adapters/one/file"), "one")?;
+	// A link to the data directory, alone and inside an ordinary folder.
+	std::fs::create_dir(files.join("holder"))?;
+	std::os::unix::fs::symlink(&data, files.join("own"))?;
+	std::os::unix::fs::symlink(&data, files.join("holder/own"))?;
+	let owned = data.join("adapters/one/file");
+	let id = Uuid::now_v7();
+
+	let copy = |from: &Path, to: &Path| {
+		serde_json::to_value(FileCopyInput::single_file(from, to)).expect("copy input")
+	};
+	let move_to = |from: &Path, to: &Path| {
+		serde_json::to_value(FileCopyInput::single_file(from, to).with_move(true))
+			.expect("move input")
+	};
+	let delete = |path: &Path| {
+		json!({
+			"targets": { "kind": "paths", "paths": [physical(path)] },
+			"permanent": true,
+			"recursive": true,
+		})
+	};
+	let delete_set =
+		|targets: Value| json!({ "targets": targets, "permanent": true, "recursive": true });
+	let merge = |from: &Path, to: &Path| {
+		json!({
+			"sources": { "paths": [physical(from)] },
+			"destination": physical(to),
+			"on_conflict": "overwrite",
+			"consume_sources": true,
+		})
+	};
+	// No such file, so this cannot land in the default directory even if the
+	// call were allowed.
+	let default_dir = sd_core::config::default_data_dir()?;
+	let mut unnamed_device = copy(&file, &data.join("adapters/new"));
+	unnamed_device["destination"]["Physical"]["device_slug"] = json!("");
+
+	let cases = vec![
+		("files.copy", copy(&file, &data)),
+		("files.copy", copy(&file, &data.join("adapters/new"))),
+		("files.copy", copy(&file, &files.join("../data/adapters"))),
+		("files.copy", copy(&file, &files.join("own/adapters"))),
+		("files.copy", copy(&file, &library)),
+		("files.copy", unnamed_device),
+		("files.copy", copy(&files.join("missing"), &default_dir)),
+		("files.copy", copy(&owned, &into)),
+		("files.copy", copy(&temp, &into)),
+		("files.copy", copy(&files.join("holder"), &into)),
+		("files.copy", move_to(&data, &into)),
+		("files.copy", move_to(&library, &into)),
+		("files.copy", move_to(&temp, &into)),
+		("files.delete", delete(&owned)),
+		("files.delete", delete(&data)),
+		("files.delete", delete(&library)),
+		("files.delete", delete(&temp)),
+		("files.delete", delete(&files.join("own/adapters"))),
+		(
+			"files.delete",
+			delete_set(json!({ "kind": "comparison", "comparison": {
+				"a": physical(&data), "b": physical(&files), "by": "content", "show": "only_a",
+			}})),
+		),
+		(
+			"files.delete",
+			delete_set(json!({ "kind": "duplicates", "duplicates": {
+				"scope": physical(&data), "keep": { "kind": "first" },
+			}})),
+		),
+		(
+			"files.delete",
+			delete_set(json!({ "kind": "duplicates", "duplicates": {
+				"keep": { "kind": "these", "paths": [physical(&file)] },
+			}})),
+		),
+		("files.merge", merge(&files, &data)),
+		("files.merge", merge(&data, &into)),
+		(
+			"files.rename",
+			json!({ "target": physical(&data), "new_name": "other" }),
+		),
+		(
+			"files.rename",
+			json!({ "target": physical(&owned), "new_name": "other" }),
+		),
+		(
+			"files.rename_batch",
+			json!({
+				"targets": [physical(&owned)],
+				"rules": [{ "kind": "affix", "prefix": "x" }],
+			}),
+		),
+		(
+			"files.organize",
+			json!({ "scope": physical(&data), "rule": { "kind": "by_extension" } }),
+		),
+		(
+			"files.flatten",
+			json!({ "scope": physical(&temp), "on_conflict": "skip" }),
+		),
+		(
+			"files.archive",
+			json!({
+				"sources": [physical(&data)],
+				"destination": physical(into.join("a.zip")),
+				"format": "zip",
+			}),
+		),
+		(
+			"files.archive",
+			json!({
+				"sources": [physical(&file)],
+				"destination": physical(data.join("a.zip")),
+				"format": "zip",
+			}),
+		),
+		(
+			"files.extract",
+			json!({
+				"archive": physical(files.join("a.zip")),
+				"destination": physical(data.join("adapters")),
+				"on_conflict": "overwrite",
+			}),
+		),
+		(
+			"files.set_attributes",
+			json!({ "paths": [physical(&owned)], "attributes": { "mode": 0o700 } }),
+		),
+		(
+			"files.link",
+			json!({
+				"at": physical(into.join("link")),
+				"target": physical(&data),
+				"kind": "symlink",
+			}),
+		),
+		(
+			"files.link",
+			json!({
+				"at": physical(data.join("link")),
+				"target": physical(&file),
+				"kind": "hardlink",
+			}),
+		),
+		(
+			"files.createFolder",
+			json!({ "parent": physical(data.join("adapters")), "name": "new" }),
+		),
+		(
+			"files.createFolder",
+			json!({ "parent": physical(&into), "name": "new", "items": [physical(&owned)] }),
+		),
+		(
+			"libraries.backup",
+			json!({ "library_id": host.library.id(), "destination": data.join("backup") }),
+		),
+		("sources.track", json!({ "path": data.join("adapters") })),
+		("sources.relocate", json!({ "source_id": id, "root": data })),
+		(
+			"sources.delete",
+			json!({ "source_id": id, "delete_catalog": true }),
+		),
+		(
+			"spaces.create",
+			json!({ "kind": "workspace", "path": data.join("adapters/new") }),
+		),
+		(
+			"spaces.export",
+			json!({ "id": id, "path": data.join("out.sdspace") }),
+		),
+		(
+			"spaces.import",
+			json!({ "path": files.join("in.sdspace"), "destination": data.join("in") }),
+		),
+		(
+			"media.footage.export",
+			json!({
+				"paths": [physical(&file)],
+				"destination": physical(&data),
+				"name": "cut",
+			}),
+		),
+	];
+
+	let before = host.settled_files().await?;
+	let mut allowed = Vec::new();
+	for (name, input) in &cases {
+		for (pairing, peer) in peers {
+			let response = handler
+				.respond_call(
+					peer,
+					format!("action:{name}.input"),
+					Some(host.library.id()),
+					input.clone(),
+				)
+				.await;
+			let expected = format!("{name} is not allowed from a peer");
+			if !matches!(&response, RemoteOpResponse::Err(message) if message.starts_with(&expected))
+			{
+				allowed.push(format!("{pairing}, {name} {input}: {response:?}"));
+			}
+		}
+	}
+	assert!(allowed.is_empty(), "not refused: {allowed:#?}");
+	// Time for a job that was started to change something.
+	tokio::time::sleep(Duration::from_millis(500)).await;
+	let after = host.files();
+	let changed: Vec<_> = before
+		.keys()
+		.chain(after.keys())
+		.filter(|path| before.get(*path) != after.get(*path))
+		.collect();
+	assert!(changed.is_empty(), "changed {changed:?}");
+
+	// The person at this device may still use the same paths.
+	execute_json_operation_with_context(
+		"action:files.createFolder.input",
+		Some(host.library.id()),
+		json!({ "parent": physical(data.join("adapters")), "name": "new" }),
+		&host.core.context,
+		Caller::Local,
+		None,
+	)
+	.await
+	.map_err(anyhow::Error::msg)?;
+	assert!(data.join("adapters/new").is_dir());
+	Ok(())
+}
+
+#[tokio::test]
+async fn peers_can_still_work_on_ordinary_files() -> anyhow::Result<()> {
 	let host = Host::new().await?;
 	let (handler, peers) = host.peers().await?;
 	let files = host.temp.path().join("files");
@@ -486,6 +781,14 @@ async fn peers_can_still_copy_move_and_delete_files() -> anyhow::Result<()> {
 				permanent: true,
 				recursive: false,
 			})?,
+		),
+		(
+			"files.rename",
+			json!({ "target": physical(files.join("renamed")), "new_name": "new name" }),
+		),
+		(
+			"files.createFolder",
+			json!({ "parent": physical(&files), "name": "folder" }),
 		),
 	];
 	for (name, input) in calls {
@@ -508,6 +811,8 @@ async fn peers_can_still_copy_move_and_delete_files() -> anyhow::Result<()> {
 			&& holds(into.join("copied"), "copied")
 			&& holds(into.join("moved"), "moved")
 			&& !files.join("moved").exists()
+			&& holds(files.join("new name"), "renamed")
+			&& files.join("folder").is_dir()
 			&& !files.join("deleted").exists())
 		.then_some(())
 	})
@@ -634,7 +939,7 @@ impl ServiceHost {
 		json!({
 			"name": name,
 			"type": "daemon",
-			"command": ["sh", "-c", "echo started > \"$MARKER\"; exec sleep 300"],
+			"command": ["sh", "-c", "echo started > \"$MARKER\"; exec sleep 60"],
 			"cwd": self.host.temp.path(),
 			"env": { "MARKER": self.marker(name) },
 			"health": "http://127.0.0.1:1/",
@@ -718,8 +1023,13 @@ impl ServiceHost {
 		// Time for a service that was started to write its marker.
 		tokio::time::sleep(Duration::from_millis(500)).await;
 		let after = self.state().await?;
+		let held = allowed.is_empty() && before == after;
+		if !held {
+			// Leave no service running behind the panic.
+			let _ = self.stop().await;
+		}
 		assert!(
-			allowed.is_empty() && before == after,
+			held,
 			"{name} was not refused: {allowed:#?}\nbefore: {before:#?}\nafter: {after:#?}"
 		);
 		Ok(())
@@ -854,7 +1164,11 @@ async fn a_local_caller_still_supervises_services() -> anyhow::Result<()> {
 				services.wait_for_marker(service).await?;
 			}
 		}
-		assert!(services.state().await?.1.contains(service));
+		let (list, _, _) = services.state().await?;
+		let listed = list["processes"]
+			.as_array()
+			.is_some_and(|all| all.iter().any(|process| process["name"] == service));
+		assert!(listed, "{service} is not in {list}");
 	}
 	serving.abort();
 	services.stop().await

@@ -11,20 +11,20 @@
 //! is the trust boundary, and a paired device already reads source bytes over
 //! byterange, so operating the daemon is the same trust tier made explicit.
 //!
-//! Pairing does not lend a device this one's agent grants. The ops that
-//! mint, extend or revoke a grant, and the ones that write through one, are
-//! refused from a peer: a paired device that could mint a read-write grant
-//! here could write anything the grant gate is meant to bound. The agent
-//! write ops are allowed only for a device the owner opted in, and grant
-//! minting never is. Restoring or deleting a library and resetting all data
-//! administer this device, so they are refused too, as are supervising its
-//! processes and installing software on it. See [`peer_access`].
+//! Pairing lends a device the user's files here, not this device itself.
+//! Every action has a decision below: it runs, it runs unless it names one
+//! of Spacedrive's own folders, it needs the owner's opt-in, or it is
+//! refused. Refused are the ones that change this device's settings,
+//! pairings, credentials, libraries or stores, mint or extend an agent
+//! grant, or run a program. An action with no decision is refused, and a
+//! test fails until it has one. See [`peer_access`] and `peer_paths`.
 
 use crate::common::redact::redact_secrets;
 use crate::context::CoreContext;
 use crate::infra::wire::registry::op_name;
 use crate::service::network::core::REMOTE_OPS_ALPN;
 use crate::service::network::device::registry::DeviceRegistry;
+use crate::service::network::protocol::peer_paths;
 use async_trait::async_trait;
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
@@ -222,6 +222,8 @@ pub async fn subscribe_logs(
 pub enum PeerAccess {
 	/// Runs, under the trust pairing already gives.
 	Open,
+	/// Runs unless its input names one of Spacedrive's own folders.
+	Limited,
 	/// Runs only for a device whose owner turned on remote agent writes.
 	AgentWrite,
 	/// Never runs from a peer.
@@ -238,32 +240,172 @@ pub const PEER_AGENT_WRITES: &[&str] = &[
 	"agent.delete",
 ];
 
-/// Ops a peer may never call. Minting, extending or revoking a grant is the
-/// owner's act on this device. Undo and restore write through the same
-/// change path as the agent ops with no grant at all. The opt-in itself
-/// would let a peer grant itself writes. Restoring or deleting a library and
-/// resetting all data administer this device rather than its files, so they
-/// run only from this device. So do supervising its processes, reading
-/// their status and logs, and installing software on it.
+/// Actions a peer may call: they work on library data, derived media, the
+/// index and jobs, and take no path to write to.
+pub const PEER_OPEN: &[&str] = &[
+	"sources.assertions.merge",
+	"sources.update",
+	"sources.verify",
+	"sources.freeze",
+	"tags.create",
+	"tags.apply",
+	"tags.unapply",
+	"tags.delete",
+	"thumbs.generate",
+	"thumbs.request",
+	"thumbstrips.request",
+	"decisions.run",
+	"jobs.pause",
+	"jobs.resume",
+	"jobs.cancel",
+	"indexing.start",
+	"indexing.startup",
+	"search.content.rebuild",
+	"spaces.snapshot.create",
+	"files.trash_empty",
+	"media.transcribe",
+	"media.proxies.generate",
+	"media.footage.run",
+	"media.shots.detect",
+	"volumes.track",
+	"volumes.untrack",
+	"volumes.refresh",
+	"volumes.index",
+	"volumes.speed_test",
+	"layouts.create",
+	"layouts.update",
+	"layouts.delete",
+	"layouts.add_group",
+	"layouts.update_group",
+	"layouts.delete_group",
+	"layouts.add_item",
+	"layouts.delete_item",
+	"layouts.reorder_groups",
+	"layouts.reorder_items",
+	"navigation.set_focus",
+	"mounts.sync_peers",
+	"worktree.snapshot.flush",
+];
+
+/// Actions a peer may call on the user's files and folders. Each needs an
+/// arm in `peer_paths` that lists the paths its input names.
+pub const PEER_LIMITED: &[&str] = &[
+	"files.copy",
+	"files.delete",
+	"files.merge",
+	"files.rename",
+	"files.rename_batch",
+	"files.organize",
+	"files.flatten",
+	"files.archive",
+	"files.extract",
+	"files.set_attributes",
+	"files.link",
+	"files.createFolder",
+	"libraries.backup",
+	"media.timeline.export",
+	"media.footage.export",
+	"sources.track",
+	"sources.relocate",
+	"sources.delete",
+	"spaces.create",
+	"spaces.export",
+	"spaces.import",
+];
+
+/// Actions a peer may never call, because they act on this device rather
+/// than on the user's files. Listing one records the decision; an unlisted
+/// action is refused as well.
 pub const PEER_REFUSED: &[&str] = &[
+	// Agent grants, and the opt-in that lets a peer write through one.
 	"grants.create",
 	"grants.extend",
 	"grants.revoke",
+	"network.device.agent_writes",
+	// Changes made with no grant, or that drop a space's history or rules.
 	"files.undo",
 	"spaces.restore",
-	"network.device.agent_writes",
+	"spaces.copy_in",
+	"spaces.update",
+	"spaces.delete",
+	"spaces.history.purge",
+	"spaces.snapshot.delete",
+	// Libraries and the index.
+	"libraries.create",
+	"libraries.open",
+	"libraries.rename",
 	"libraries.restore",
 	"libraries.delete",
 	"core.reset",
+	"core.index_reset",
+	// Settings.
+	"config.app.update",
+	"config.library.update",
+	"device.update",
+	"decisions.backend.configure",
+	"ai.cloud_caption.configure",
+	// Pairing and networking.
+	"network.pair.generate",
+	"network.pair.join",
+	"network.pair.cancel",
+	"network.pair.vouch",
+	"network.pair.confirmProxy",
+	"network.device.revoke",
+	"network.start",
+	"network.stop",
+	"network.sync_setup",
+	"network.spacedrop.send",
+	// Backup drives, keys and cloud credentials.
+	"backup.create",
+	"backup.run",
+	"backup.restore",
+	"backup.gc",
+	"backup.gc.configure",
+	"backup.devices.join",
+	"backup.devices.finish_attach",
+	"backup.devices.approve",
+	"backup.devices.revoke",
+	"backup.devices.rotate",
+	"backup.devices.repair",
+	"backup.cloud.sign_in.start",
+	"backup.cloud.sign_in.poll",
+	"backup.cloud.sign_out",
+	"backup.cloud.remove_device",
+	"backup.cloud.drives.create",
+	"backup.cloud.drives.delete",
+	"backup.cloud.drives.detach",
+	"backup.cloud.keys.request",
+	"backup.cloud.keys.answer",
+	"backup.cloud.keys.finish",
+	"backup.cloud.credentials.mint",
+	"volumes.add_cloud",
+	"volumes.remove_cloud",
+	// Mounts and drives.
+	"volumes.eject",
+	"mounts.fuse_mount",
+	"mounts.fuse_unmount",
+	"mounts.nfs_mount",
+	"mounts.nfs_unmount",
+	"mounts.replication_set_paused",
+	"mounts.cache_clear",
+	"mounts.trace_set",
+	// Programs, extensions and installed software.
 	"processes.register",
 	"processes.start",
 	"processes.stop",
 	"processes.list",
 	"processes.logs",
+	"sources.create",
+	"sources.sync",
+	"extensions.run_job",
 	"tools.install",
 	"adapters.update",
 	"cli.install",
 	"cli.uninstall",
+	"ai.models.download",
+	"ai.models.delete",
+	"models.whisper.download",
+	"models.whisper.delete",
 ];
 
 /// What follows the operation's name in every refusal. The calling daemon
@@ -281,7 +423,9 @@ fn refusal(method: &str) -> String {
 	match peer_access(method) {
 		PeerAccess::Refused => format!("{name}{NOT_FROM_A_PEER}; run it on that device"),
 		// The owner can open these to a peer, so the remedy is not to move.
-		PeerAccess::AgentWrite | PeerAccess::Open => format!("{name}{NOT_FROM_A_PEER}"),
+		PeerAccess::AgentWrite | PeerAccess::Limited | PeerAccess::Open => {
+			format!("{name}{NOT_FROM_A_PEER}")
+		}
 	}
 }
 
@@ -328,35 +472,37 @@ pub const PEER_READS: &[&str] = &[
 /// manage those clients, so none of them runs for a peer.
 pub const PEER_CLOSED_PREFIXES: &[&str] = &["clients.", "bindings."];
 
-/// Every op under these prefixes must be listed above. One that is not is
-/// refused, so a new grant, agent or process op is closed to peers until
-/// someone decides otherwise.
+/// Queries under these prefixes must be listed in [`PEER_READS`]. One that is
+/// not is refused, so a new grant, agent or process query is closed to peers
+/// until someone decides otherwise.
 pub const PEER_GUARDED_PREFIXES: &[&str] = &["agent.", "grants.", "processes."];
 
 /// Classify a wire method for a call from a paired device.
 ///
-/// Only actions are guarded. Validation and preview handlers read over an
-/// action's input and change nothing.
+/// An action runs only when a list above says so. A query runs unless its
+/// prefix is closed or guarded. Validation and preview handlers read over an
+/// action's input and change nothing, so only the closed prefixes stop them.
 pub fn peer_access(method: &str) -> PeerAccess {
 	let name = op_name(method);
-	if PEER_CLOSED_PREFIXES
-		.iter()
-		.any(|prefix| name.starts_with(prefix))
-	{
+	let under = |prefixes: &[&str]| prefixes.iter().any(|prefix| name.starts_with(prefix));
+	if under(PEER_CLOSED_PREFIXES) {
 		return PeerAccess::Refused;
 	}
-	let is_action = method.starts_with("action:");
-	if PEER_REFUSED.contains(&name) && is_action {
-		return PeerAccess::Refused;
+	if method.starts_with("action:") {
+		return if PEER_REFUSED.contains(&name) {
+			PeerAccess::Refused
+		} else if PEER_AGENT_WRITES.contains(&name) {
+			PeerAccess::AgentWrite
+		} else if PEER_LIMITED.contains(&name) {
+			PeerAccess::Limited
+		} else if PEER_OPEN.contains(&name) {
+			PeerAccess::Open
+		} else {
+			PeerAccess::Refused
+		};
 	}
-	if PEER_AGENT_WRITES.contains(&name) && is_action {
-		return PeerAccess::AgentWrite;
-	}
-	let guarded = PEER_GUARDED_PREFIXES
-		.iter()
-		.any(|prefix| name.starts_with(prefix));
 	let preflight = method.starts_with("validate:") || method.starts_with("preview:");
-	if guarded && !preflight && !PEER_READS.contains(&name) {
+	if under(PEER_GUARDED_PREFIXES) && !preflight && !PEER_READS.contains(&name) {
 		return PeerAccess::Refused;
 	}
 	PeerAccess::Open
@@ -379,7 +525,8 @@ impl RemoteOpsProtocolHandler {
 	/// the device's own opt-in.
 	async fn peer_may_call(&self, device_id: Uuid, method: &str) -> bool {
 		match peer_access(method) {
-			PeerAccess::Open => true,
+			// A limited call's paths are checked before it runs.
+			PeerAccess::Open | PeerAccess::Limited => true,
 			PeerAccess::Refused => false,
 			PeerAccess::AgentWrite => {
 				let persistence = self.device_registry.read().await.persistence();
@@ -410,6 +557,13 @@ impl RemoteOpsProtocolHandler {
 		if !self.peer_may_call(device_id, &method).await {
 			tracing::info!(%device_id, method, "remote_ops: refused a call from a paired device");
 			return RemoteOpResponse::Err(refusal(&method));
+		}
+		if peer_access(&method) == PeerAccess::Limited {
+			let name = op_name(&method);
+			if let Err(reason) = peer_paths::check(&self.context, name, &payload).await {
+				tracing::info!(%device_id, method, "remote_ops: refused a path from a paired device");
+				return RemoteOpResponse::Err(format!("{name}{NOT_FROM_A_PEER}{reason}"));
+			}
 		}
 
 		// A caller that names no library means "your library": resolve the
@@ -614,11 +768,15 @@ mod tests {
 		for method in [
 			"query:grants.list",
 			"query:agent.stat",
-			"action:files.copy.input",
+			"action:tags.apply.input",
 			"query:core.status",
 			"validate:files.undo",
 		] {
 			assert_eq!(peer_access(method), PeerAccess::Open, "{method}");
+		}
+		for name in PEER_LIMITED {
+			let method = format!("action:{name}.input");
+			assert_eq!(peer_access(&method), PeerAccess::Limited, "{method}");
 		}
 	}
 
@@ -698,24 +856,52 @@ mod tests {
 		);
 	}
 
-	/// Fails when an op under a guarded prefix is registered without a
-	/// decision about peers, so a new grant, agent or process op cannot slip
-	/// through.
-	#[test]
-	fn every_registered_op_under_a_guarded_prefix_is_classified() {
-		let classified: Vec<&str> = PEER_REFUSED
-			.iter()
-			.chain(PEER_AGENT_WRITES)
-			.chain(PEER_READS)
+	/// Every list an action can be decided in.
+	fn decisions() -> impl Iterator<Item = &'static str> {
+		[PEER_OPEN, PEER_LIMITED, PEER_AGENT_WRITES, PEER_REFUSED]
+			.into_iter()
+			.flatten()
 			.copied()
-			.collect();
-		for method in registered() {
+	}
+
+	/// Fails when an action is registered without a decision about peers, or
+	/// with two. Add it to one of the `PEER_*` lists.
+	#[test]
+	fn every_registered_action_has_one_peer_decision() {
+		for method in LIBRARY_ACTIONS.keys().chain(CORE_ACTIONS.keys()) {
+			assert!(method.starts_with("action:"), "{method}");
+			let name = op_name(method);
+			// Registered by the preflight tests only.
+			let test_only = name.starts_with("probe.");
+			let closed = PEER_CLOSED_PREFIXES
+				.iter()
+				.any(|prefix| name.starts_with(prefix));
+			if test_only || closed {
+				continue;
+			}
+			let found = decisions().filter(|decided| *decided == name).count();
+			assert_eq!(
+				found, 1,
+				"{name} needs one peer decision in remote_ops.rs, found {found}"
+			);
+		}
+		assert_eq!(
+			peer_access("action:files.unlisted.input"),
+			PeerAccess::Refused
+		);
+	}
+
+	/// Fails when a query under a guarded prefix is registered without a
+	/// decision about peers.
+	#[test]
+	fn every_guarded_query_is_classified() {
+		for method in LIBRARY_QUERIES.keys().chain(CORE_QUERIES.keys()) {
 			let name = op_name(method);
 			let guarded = PEER_GUARDED_PREFIXES
 				.iter()
 				.any(|prefix| name.starts_with(prefix));
 			assert!(
-				!guarded || classified.contains(&name),
+				!guarded || PEER_READS.contains(&name) || PEER_REFUSED.contains(&name),
 				"{method} is not classified for peers in remote_ops.rs"
 			);
 		}
@@ -726,12 +912,19 @@ mod tests {
 	#[test]
 	fn every_listed_op_is_registered() {
 		let names: Vec<&str> = registered().into_iter().map(op_name).collect();
-		for name in PEER_REFUSED
-			.iter()
-			.chain(PEER_AGENT_WRITES)
-			.chain(PEER_READS)
-		{
-			assert!(names.contains(name), "{name} is listed but not registered");
+		for name in decisions().chain(PEER_READS.iter().copied()) {
+			// These are built only with their feature.
+			let left_out = match name {
+				"media.timeline.export" => !cfg!(feature = "footage-clips"),
+				"media.proxies.generate" => !cfg!(feature = "video-proxies"),
+				"media.shots.detect" => !cfg!(feature = "video-shots"),
+				"media.transcribe" => !cfg!(feature = "speech-to-text"),
+				_ => false,
+			};
+			assert!(
+				left_out || names.contains(&name),
+				"{name} is listed but not registered"
+			);
 		}
 	}
 }

@@ -138,7 +138,7 @@ current library's members, so it lists the peer only after that step.
 
 ## Run a command on a paired device
 
-The global `--device` flag sends any command to a paired device and prints its
+The global `--device` flag sends a command to a paired device and prints its
 answer. Name the device by display name, slug, or id:
 
 ~~~bash
@@ -149,9 +149,23 @@ sd-cli --device <DEVICE_ID> devices list
 
 Library commands resolve against the target device's own current library.
 
-Restoring a library, deleting a library, resetting all data, supervising
-processes and installing software are refused from another device. Run them on
-the device itself, for example over SSH.
+Another device can work with the files, tags, jobs and sources on this one. It
+cannot administer it. These are refused, so run them on the device itself, for
+example over SSH:
+
+- creating, opening, renaming, restoring or deleting a library, clearing the
+  index, and resetting all data
+- changing settings, pairing, networking, cloud accounts or backup drives
+- changing or deleting a space, copying into one, or deleting its snapshots or
+  history
+- mounting and ejecting
+- creating or syncing adapter sources, running extension jobs, supervising
+  processes, and installing software or models
+
+File commands from another device also refuse paths in Spacedrive's own data
+directory and library folders. That includes a folder that contains one of
+them when the command would copy, move or delete it. `file dedupe --keep` needs
+a folder to look in.
 
 ## File and search operations
 
