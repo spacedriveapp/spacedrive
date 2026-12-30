@@ -273,10 +273,23 @@ fn refusal(method: &str) -> String {
 	}
 }
 
+/// `text` with its control characters escaped. Another device wrote it, and
+/// clients print it to a terminal.
+fn escape_controls(text: &str) -> String {
+	text.chars()
+		.flat_map(|c| {
+			let escaped = c.is_control().then(|| c.escape_default());
+			let plain = escaped.is_none().then_some(c);
+			escaped.into_iter().flatten().chain(plain)
+		})
+		.collect()
+}
+
 /// The error a client sees when its call to `method` on `target` came back
 /// as `error`. A refusal reads as one, not as a failed connection. Devices
 /// from before refusals named the operation send the whole method instead.
 pub fn forwarded_error(target: &str, method: &str, error: &str) -> String {
+	let error = escape_controls(error);
 	let refused = [op_name(method), method].iter().any(|name| {
 		error
 			.strip_prefix(name)
@@ -628,6 +641,23 @@ mod tests {
 				format!("remote operation on 'titan' failed: {error}")
 			);
 		}
+	}
+
+	#[test]
+	fn a_forwarded_error_carries_no_control_characters() {
+		let method = "action:libraries.delete.input";
+		assert_eq!(
+			forwarded_error(
+				"titan",
+				method,
+				"libraries.delete is not allowed from a peer\u{1b}[2K\r\ndeleted \u{9b}é"
+			),
+			"refused by 'titan': libraries.delete is not allowed from a peer\\u{1b}[2K\\r\\ndeleted \\u{9b}é"
+		);
+		assert_eq!(
+			forwarded_error("titan", method, "disk\u{7}\u{1b}[31m full"),
+			"remote operation on 'titan' failed: disk\\u{7}\\u{1b}[31m full"
+		);
 	}
 
 	/// Fails when an op under a guarded prefix is registered without a
