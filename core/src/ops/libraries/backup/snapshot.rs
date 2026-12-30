@@ -261,17 +261,69 @@ pub async fn copy_file(from: &Path, to: &Path) -> Result<u64, String> {
 		.map_err(|e| format!("copy {} to {}: {e}", from.display(), to.display()))
 }
 
-/// Move an original out of the way with one rename and nothing else.
+/// Waits between tries of a rename Windows refused, about 1.5 seconds in all.
+const RENAME_RETRIES: [Duration; 5] = [
+	Duration::from_millis(50),
+	Duration::from_millis(100),
+	Duration::from_millis(200),
+	Duration::from_millis(400),
+	Duration::from_millis(800),
+];
+
+/// Move an original out of the way by renaming it and nothing else.
 ///
 /// The parent of `to` must exist. A failure leaves `from` alone whatever the
 /// reason: a rename also fails for a locked file or a missing permission, and
 /// copying and then removing the original there would destroy it piecemeal.
+///
+/// Windows refuses to rename a folder while anything in it is open, and a
+/// virus scanner or indexer can hold a file for a moment. Such a refusal is
+/// tried again a few times, but only while `from` is confirmed to be there and
+/// `to` is confirmed not to be. If it never clears, the first error is
+/// returned.
 pub async fn rename_only(from: &Path, to: &Path) -> std::io::Result<()> {
+	let refusal = match rename_once(from, to).await {
+		Err(error) if may_clear(&error) => error,
+		done => return done,
+	};
+	for wait in RENAME_RETRIES {
+		tokio::time::sleep(wait).await;
+		if !matches!(
+			(present(from).await, present(to).await),
+			(Ok(true), Ok(false))
+		) {
+			break;
+		}
+		match rename_once(from, to).await {
+			Err(error) if may_clear(&error) => {}
+			done => return done,
+		}
+	}
+	Err(refusal)
+}
+
+async fn rename_once(from: &Path, to: &Path) -> std::io::Result<()> {
 	#[cfg(test)]
 	{
 		faults::check(faults::Step::Displace, from)?;
 	}
 	tokio::fs::rename(from, to).await
+}
+
+/// Whether a refused rename may be down to a file someone holds briefly:
+/// ERROR_ACCESS_DENIED or ERROR_SHARING_VIOLATION.
+fn may_clear(error: &std::io::Error) -> bool {
+	cfg!(windows) && matches!(error.raw_os_error(), Some(5 | 32))
+}
+
+/// Whether anything is at `path`, a dangling link included. An error is not
+/// an answer: taking it for "no" would place a restored file over an original.
+pub async fn present(path: &Path) -> std::io::Result<bool> {
+	match tokio::fs::symlink_metadata(path).await {
+		Ok(_) => Ok(true),
+		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+		Err(e) => Err(e),
+	}
 }
 
 /// Rename, falling back to copy-and-remove when the rename fails.
@@ -387,7 +439,50 @@ pub(super) mod faults {
 			.push((step, path.to_path_buf(), kind));
 	}
 
+	/// A rename the OS refuses with `code` the first `times` it is tried.
+	struct Refusal {
+		path: PathBuf,
+		code: i32,
+		times: u32,
+		tried: u32,
+		on_refusal: Box<dyn FnMut() + Send>,
+	}
+
+	static REFUSED: Mutex<Vec<Refusal>> = Mutex::new(Vec::new());
+
+	/// Refuse to displace `path` with the OS error `code` the first `times`,
+	/// running `on_refusal` each time.
+	pub fn refuse(path: &Path, code: i32, times: u32, on_refusal: impl FnMut() + Send + 'static) {
+		REFUSED.lock().expect("faults").push(Refusal {
+			path: path.to_path_buf(),
+			code,
+			times,
+			tried: 0,
+			on_refusal: Box::new(on_refusal),
+		});
+	}
+
+	/// How often displacing `path`, which [`refuse`] was given, was tried.
+	pub fn tries(path: &Path) -> u32 {
+		let refused = REFUSED.lock().expect("faults");
+		refused
+			.iter()
+			.find(|r| r.path == path)
+			.expect("refused")
+			.tried
+	}
+
 	pub fn check(step: Step, path: &Path) -> Result<()> {
+		if step == Step::Displace {
+			let mut refused = REFUSED.lock().expect("faults");
+			if let Some(refusal) = refused.iter_mut().find(|r| r.path == path) {
+				refusal.tried += 1;
+				if refusal.tried <= refusal.times {
+					(refusal.on_refusal)();
+					return Err(Error::from_raw_os_error(refusal.code));
+				}
+			}
+		}
 		let injected = INJECTED.lock().expect("faults");
 		match injected.iter().find(|(s, p, _)| *s == step && p == path) {
 			Some((_, _, kind)) => Err(Error::from(*kind)),

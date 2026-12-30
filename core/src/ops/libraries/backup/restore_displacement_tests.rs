@@ -8,7 +8,7 @@ use super::super::{
 	action::LibraryBackupAction,
 	input::LibraryBackupInput,
 	manifest::{LibraryEntry, SourceEntry, StoreEntry, MANIFEST_FORMAT},
-	snapshot::faults::{inject, Step},
+	snapshot::faults::{self, inject, Step},
 };
 use super::*;
 use crate::{
@@ -271,6 +271,101 @@ async fn refuses_to_displace(target: impl Fn(&Files) -> PathBuf) {
 	files.assert_displaced(&ledger, &originals[..at]).await;
 	for untouched in &originals[at..] {
 		files.assert_original(untouched, untouched);
+	}
+}
+
+/// Windows refuses to rename a folder while a file in it is open.
+#[cfg(windows)]
+mod refused_by_windows {
+	use super::*;
+
+	const ACCESS_DENIED: i32 = 5;
+	const SHARING_VIOLATION: i32 = 32;
+
+	#[tokio::test]
+	async fn a_refusal_that_clears_is_tried_again() {
+		for code in [ACCESS_DENIED, SHARING_VIOLATION] {
+			let files = Files::new();
+			let library = files.library();
+			files.write_original(&library);
+			faults::refuse(&library, code, 2, || {});
+			let (ledger, result) = files.swap(true).await;
+			result.expect("replaced");
+
+			assert_eq!(faults::tries(&library), 3);
+			files.assert_displaced(&ledger, &[library]).await;
+		}
+	}
+
+	#[tokio::test]
+	async fn a_refusal_that_stays_leaves_the_original_intact() {
+		let files = Files::new();
+		let library = files.library();
+		files.write_original(&library);
+		faults::refuse(&library, SHARING_VIOLATION, u32::MAX, || {});
+		let (ledger, result) = files.swap(true).await;
+		let error = result.expect_err("refused");
+
+		assert!(error.contains("os error 32"), "{error}");
+		assert_eq!(faults::tries(&library), 6);
+		assert_eq!(ledger.state(), OriginalState::Unchanged);
+		files.assert_original(&library, &library);
+		assert!(contents(&files.trash).is_empty());
+	}
+
+	#[tokio::test]
+	async fn another_error_is_not_tried_again() {
+		const DISK_FULL: i32 = 112;
+		let files = Files::new();
+		let library = files.library();
+		files.write_original(&library);
+		faults::refuse(&library, DISK_FULL, u32::MAX, || {});
+		let (ledger, result) = files.swap(true).await;
+		result.expect_err("refused");
+
+		assert_eq!(faults::tries(&library), 1);
+		assert_eq!(ledger.state(), OriginalState::Unchanged);
+		files.assert_original(&library, &library);
+	}
+
+	#[tokio::test]
+	async fn nothing_is_tried_again_once_the_original_is_gone() {
+		let files = Files::new();
+		let library = files.library();
+		files.write_original(&library);
+		let elsewhere = files.data.join("elsewhere");
+		let (from, to) = (library.clone(), elsewhere.clone());
+		faults::refuse(&library, ACCESS_DENIED, u32::MAX, move || {
+			std::fs::rename(&from, &to).expect("moved");
+		});
+		let (ledger, result) = files.swap(true).await;
+		let error = result.expect_err("refused");
+
+		assert!(error.contains("os error 5"), "{error}");
+		assert_eq!(faults::tries(&library), 1);
+		assert_eq!(ledger.state(), OriginalState::Uncertain);
+		files.assert_original(&library, &elsewhere);
+	}
+
+	#[tokio::test]
+	async fn nothing_is_tried_again_once_the_destination_exists() {
+		let files = Files::new();
+		let library = files.library();
+		files.write_original(&library);
+		let parked = files.parked(&library);
+		let taken = parked.join("someone-elses.bin");
+		let put = taken.clone();
+		faults::refuse(&library, ACCESS_DENIED, u32::MAX, move || {
+			write(&put, "not ours");
+		});
+		let (ledger, result) = files.swap(true).await;
+		let error = result.expect_err("refused");
+
+		assert!(error.contains("os error 5"), "{error}");
+		assert_eq!(faults::tries(&library), 1);
+		assert_eq!(ledger.state(), OriginalState::Uncertain);
+		files.assert_original(&library, &library);
+		assert_eq!(std::fs::read(&taken).expect("kept"), b"not ours");
 	}
 }
 

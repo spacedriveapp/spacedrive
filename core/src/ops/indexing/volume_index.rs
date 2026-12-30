@@ -2114,10 +2114,14 @@ impl VolumeIndex {
 			if let Err(error) = store.flush().await {
 				tracing::warn!(source = %store.id(), %error, "store released without a clean flush");
 			}
-			store.db().pool().close().await;
+			if !crate::infra::db::close_pool(store.db().pool()).await {
+				tracing::warn!(source = %store.id(), "store released with connections still open");
+			}
 		}
 		for reader in readers {
-			reader.db.pool().close().await;
+			if !crate::infra::db::close_pool(reader.db.pool()).await {
+				tracing::warn!("read store released with connections still open");
+			}
 		}
 
 		// The partition goes so nothing restores the replaced arena from

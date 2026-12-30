@@ -2502,8 +2502,8 @@ impl JobManager {
 			info!("Job database WAL file checkpointed successfully");
 		}
 
-		if let Err(e) = self.db.conn().clone().close().await {
-			warn!("Failed to close job database connection: {}", e);
+		if !crate::infra::db::close_pool(self.db.conn().get_sqlite_connection_pool()).await {
+			warn!("The job database still has open connections after its close");
 		} else {
 			info!("Job database connection closed successfully");
 		}

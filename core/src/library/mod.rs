@@ -498,8 +498,8 @@ impl Library {
 			debug!("WAL file checkpointed successfully");
 		}
 
-		if let Err(e) = self.db.as_ref().conn().clone().close().await {
-			warn!("Failed to close library database connection: {}", e);
+		if !crate::infra::db::close_pool(self.db.conn().get_sqlite_connection_pool()).await {
+			warn!("The library database still has open connections after its close");
 		} else {
 			debug!("Library database connection closed successfully");
 		}

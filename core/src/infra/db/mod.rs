@@ -13,6 +13,30 @@ use tracing::info;
 pub mod entities;
 pub mod migration;
 
+/// How long [`close_pool`] waits for connections the pool's own close missed.
+const CLOSE_SETTLE: Duration = Duration::from_secs(5);
+
+/// Close `pool` and wait until every connection it has is closed.
+///
+/// sqlx's `Pool::close` can return while a connection is still open. A
+/// statement's connection goes back to the pool in a spawned task, and one
+/// that was on its way when the close began can land in the idle queue after
+/// the close last emptied it, or still be closing. Its files then stay open,
+/// and on Windows nobody can move the folder they are in. The pool counts a
+/// connection until its files are closed, so this closes again until none is
+/// left. Returns whether that happened in time.
+pub async fn close_pool(pool: &sqlx::SqlitePool) -> bool {
+	pool.close().await;
+	tokio::time::timeout(CLOSE_SETTLE, async {
+		while pool.size() > 0 {
+			tokio::time::sleep(Duration::from_millis(1)).await;
+			pool.close().await;
+		}
+	})
+	.await
+	.is_ok()
+}
+
 /// Database wrapper for Spacedrive
 pub struct Database {
 	/// SeaORM database connection
@@ -133,6 +157,28 @@ impl Database {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The connection is still on its way back to the pool when the close
+	/// begins. With `Pool::close` alone it was left open in nearly every round.
+	#[tokio::test]
+	async fn a_closed_pool_has_no_connection_left() {
+		let dir = tempfile::tempdir().unwrap();
+		let url = format!(
+			"sqlite://{}?mode=rwc",
+			dir.path().join("library.db").display()
+		);
+		for _ in 0..50 {
+			let pool = sqlx::pool::PoolOptions::<sqlx::Sqlite>::new()
+				.max_connections(1)
+				.connect_with(sqlite_connect_options(&url).unwrap())
+				.await
+				.unwrap();
+			drop(pool.acquire().await.unwrap());
+			tokio::task::yield_now().await;
+			assert!(close_pool(&pool).await);
+			assert_eq!(pool.size(), 0);
+		}
+	}
 
 	/// Every connection of a 30-connection pool opens before the first
 	/// statement. The migrator rotates through them, and the connection that

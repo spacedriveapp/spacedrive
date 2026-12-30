@@ -8,8 +8,9 @@
 //! one rename, and whatever a replace displaces is moved to
 //! `restore-trash/` rather than deleted.
 //!
-//! An original only ever moves by rename. If that rename fails, for whatever
-//! reason, the restore stops there: it never copies or removes the original
+//! An original only ever moves by rename. Windows may refuse one while a file
+//! is briefly held, so that same rename is tried again for a moment. If it
+//! still fails, the restore stops there: it never copies or removes the original
 //! instead, so replacing a library on another filesystem is refused. A failed
 //! restore says whether the original is unchanged, displaced or uncertain,
 //! names what it moved, and removes nothing.
@@ -23,7 +24,7 @@
 use super::input::{LibraryRestoreInput, RestoreMode};
 use super::manifest::BackupManifest;
 use super::output::{LibraryRestoreOutput, UnplacedCatalog};
-use super::snapshot;
+use super::snapshot::{self, present};
 use super::trash;
 use super::verify::OpenedBackup;
 use crate::ops::indexing::sources::StorePlacement;
@@ -702,16 +703,6 @@ async fn free_trash_entry(root: &Path, library: Uuid, time: &str) -> Result<Path
 		entry = root.join(format!("{name}-{number:03}"));
 	}
 	Ok(entry)
-}
-
-/// Whether anything is at `path`, a dangling link included. An error is not
-/// an answer: taking it for "no" would place a restored file over an original.
-async fn present(path: &Path) -> std::io::Result<bool> {
-	match tokio::fs::symlink_metadata(path).await {
-		Ok(_) => Ok(true),
-		Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
-		Err(e) => Err(e),
-	}
 }
 
 fn rebuilt_note(rebuilt: usize) -> String {
