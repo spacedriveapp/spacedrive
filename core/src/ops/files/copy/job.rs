@@ -8,7 +8,7 @@ use super::{
 	database::CopyDatabaseQuery,
 	input::CopyMethod,
 	paths,
-	place::{Placing, WhenTaken},
+	place::{before_unlinking, Placing, WhenTaken},
 	routing::CopyStrategyRouter,
 	strategy::partial_path,
 };
@@ -21,6 +21,7 @@ use crate::{
 		merge::{job::Merge, MergeConflictPolicy},
 		trash,
 	},
+	service::network::protocol::staged_receive::identity,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -1554,6 +1555,12 @@ impl FileCopyJob {
 /// Move a link as a link where a rename cannot: write a link with the same
 /// target at the destination, then remove the source link. The target is
 /// never read or touched.
+///
+/// If the source link cannot be removed, the new one is taken back only while
+/// it is still the link made here and the source still points where it does.
+/// Otherwise it stays, because it may be the only link or another program's
+/// file. The check and the removal are two calls, so a change in the short
+/// window between them is missed.
 async fn move_link(
 	ctx: &JobContext<'_>,
 	placing: &mut Placing,
@@ -1582,16 +1589,47 @@ async fn move_link(
 			"links cannot be moved across volumes on this platform",
 		));
 	}
+	let ours = link_at(&partial).await;
 	if let Err(error) = placing.put(ctx, &partial, destination).await {
 		let _ = remove_link(&partial).await;
 		return Err(error);
 	}
-	if let Err(error) = remove_link(source).await {
-		// Leave one link, not two.
-		let _ = remove_link(placing.landed().unwrap_or(destination)).await;
-		return Err(error);
+	let removed = match before_unlinking(source) {
+		Ok(()) => remove_link(source).await,
+		Err(error) => Err(error),
+	};
+	match removed {
+		// Something else removed it, and the new link is in place.
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+		Err(error) => {
+			let landed = placing.landed().unwrap_or(destination);
+			let source_target = link_at(source).await.map(|(_, target)| target);
+			let same_target =
+				ours.is_some() && source_target.as_ref() == ours.as_ref().map(|(_, target)| target);
+			if same_target && link_at(landed).await == ours {
+				let _ = remove_link(landed).await;
+			} else {
+				ctx.log(format!(
+					"Left {} in place after the move failed",
+					landed.display()
+				));
+			}
+			Err(error)
+		}
+		Ok(()) => Ok(()),
 	}
-	Ok(())
+}
+
+/// Which link is at `path` and where it points, if one is there. The number
+/// alone is not enough, since a filesystem can reuse it.
+async fn link_at(path: &Path) -> Option<((u64, u64), PathBuf)> {
+	let path = path.to_path_buf();
+	tokio::task::spawn_blocking(move || {
+		let target = std::fs::read_link(&path).ok()?;
+		Some((identity(&path)?, target))
+	})
+	.await
+	.ok()?
 }
 
 /// Remove a link and never what it points at. Windows removes a link to a

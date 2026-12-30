@@ -24,7 +24,7 @@ use uuid::Uuid;
 
 use crate::{
 	infra::job::prelude::JobContext,
-	ops::files::copy::{strategy::partial_path, Placing},
+	ops::files::copy::{before_unlinking, strategy::partial_path, Placing},
 };
 
 /// Directory under the data directory that names every open partial.
@@ -174,14 +174,37 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
 /// such as exFAT, are checked and then renamed. That leaves a short window in
 /// which a file created at `to` is replaced; a folder with anything in it is
 /// not, since a rename refuses one.
+///
+/// If the first name cannot be removed, the second is taken back only while
+/// both still name one file. Otherwise `to` stays, because it may be the only
+/// copy or another program's file, and the error is returned with it in place.
+/// The check and the removal are two calls, so a change to either name in the
+/// short window between them is missed.
 fn rename_by_link(from: &Path, to: &Path) -> std::io::Result<()> {
 	if !std::fs::symlink_metadata(from)?.is_dir() {
 		match std::fs::hard_link(from, to) {
 			Ok(()) => {
-				return std::fs::remove_file(from).inspect_err(|_| {
-					// Leave one name, not two.
-					let _ = std::fs::remove_file(to);
-				});
+				let unlinked = before_unlinking(from).and_then(|()| std::fs::remove_file(from));
+				return match unlinked {
+					// Something else removed it, or a network filesystem did
+					// and lost the answer. Either way `to` holds the file.
+					Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+					Err(error) => {
+						let ours = identity(from);
+						if ours.is_some() && ours == identity(to) {
+							let _ = std::fs::remove_file(to);
+						} else {
+							warn!(
+								from = %from.display(),
+								to = %to.display(),
+								%error,
+								"A failed move left the file at its new name"
+							);
+						}
+						Err(error)
+					}
+					Ok(()) => Ok(()),
+				};
 			}
 			Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(error),
 			Err(_) => {}
@@ -201,6 +224,44 @@ fn rename_by_link(from: &Path, to: &Path) -> std::io::Result<()> {
 		);
 	});
 	std::fs::rename(from, to)
+}
+
+/// The volume and file number behind `path`, without following a link. `None`
+/// when they cannot be read or the filesystem does not number its files.
+pub(crate) fn identity(path: &Path) -> Option<(u64, u64)> {
+	#[cfg(not(windows))]
+	let (volume, file) = {
+		use std::os::unix::fs::MetadataExt;
+
+		let meta = std::fs::symlink_metadata(path).ok()?;
+		(meta.dev(), meta.ino())
+	};
+	#[cfg(windows)]
+	let (volume, file) = {
+		use std::os::windows::{fs::OpenOptionsExt, io::AsRawHandle};
+		use windows_sys::Win32::{
+			Foundation::HANDLE,
+			Storage::FileSystem::{
+				GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+				FILE_FLAG_OPEN_REPARSE_POINT,
+			},
+		};
+
+		let file = std::fs::OpenOptions::new()
+			.access_mode(0)
+			.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
+			.open(path)
+			.ok()?;
+		let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
+		if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
+			return None;
+		}
+		(
+			u64::from(info.dwVolumeSerialNumber),
+			(u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
+		)
+	};
+	(file != 0).then_some((volume, file))
 }
 
 /// Rename `from` to `to` in one call that fails with `AlreadyExists`
@@ -383,6 +444,7 @@ fn is_staging_name(path: &Path) -> bool {
 #[cfg(test)]
 pub(crate) mod tests {
 	use super::*;
+	use crate::ops::files::copy::{assert_unlink_hook_ran, when_unlinking};
 
 	/// Wait for a drop's cleanup, which runs on the blocking pool.
 	pub(crate) async fn eventually(what: &str, check: impl Fn() -> bool) {
@@ -428,6 +490,72 @@ pub(crate) mod tests {
 			assert!(at("free folder").is_dir());
 			assert!(!at("mine").exists() && !at("folder").exists());
 		}
+	}
+
+	/// Move `from` to `to` by link in a new folder, with `meanwhile` run after
+	/// the link is made and right before `from` is removed.
+	fn link_rename(
+		meanwhile: impl FnOnce(&Path, &Path) -> std::io::Result<()> + Send + 'static,
+	) -> (tempfile::TempDir, PathBuf, PathBuf, std::io::Result<()>) {
+		let dir = tempfile::tempdir().unwrap();
+		let (from, to) = (dir.path().join("from"), dir.path().join("to"));
+		std::fs::write(&from, b"mine").unwrap();
+		let at = to.clone();
+		when_unlinking(&from, move |from| {
+			assert_eq!(std::fs::read(&at).unwrap(), b"mine", "linked first");
+			meanwhile(from, &at)
+		});
+		let renamed = rename_by_link(&from, &to);
+		assert_unlink_hook_ran(&from);
+		(dir, from, to, renamed)
+	}
+
+	fn unlink_fails() -> std::io::Result<()> {
+		Err(std::io::ErrorKind::PermissionDenied.into())
+	}
+
+	/// The new name is then the only one, so removing it loses the file.
+	#[test]
+	fn a_source_that_vanishes_before_the_unlink_is_a_finished_rename() {
+		let (_dir, from, to, renamed) = link_rename(|from, _| std::fs::remove_file(from));
+		assert_eq!(std::fs::read(&to).expect("the only copy"), b"mine");
+		assert!(!from.exists());
+		renamed.expect("renamed");
+	}
+
+	#[test]
+	fn a_failed_unlink_takes_back_only_the_new_link() {
+		let (_dir, from, to, renamed) = link_rename(|_, _| unlink_fails());
+		assert_eq!(
+			renamed.expect_err("not removed").kind(),
+			std::io::ErrorKind::PermissionDenied
+		);
+		assert_eq!(std::fs::read(&from).unwrap(), b"mine");
+		assert!(!to.exists());
+	}
+
+	#[test]
+	fn a_failed_unlink_leaves_a_file_that_replaced_the_new_link() {
+		let (_dir, from, to, renamed) = link_rename(|_, to| {
+			std::fs::remove_file(to)?;
+			std::fs::write(to, b"theirs")?;
+			unlink_fails()
+		});
+		renamed.expect_err("not removed");
+		assert_eq!(std::fs::read(&from).unwrap(), b"mine");
+		assert_eq!(std::fs::read(&to).unwrap(), b"theirs");
+	}
+
+	/// An unlink can work and still answer with an error.
+	#[test]
+	fn a_failed_unlink_keeps_the_only_copy() {
+		let (_dir, from, to, renamed) = link_rename(|from, _| {
+			std::fs::remove_file(from)?;
+			unlink_fails()
+		});
+		renamed.expect_err("reported");
+		assert!(!from.exists());
+		assert_eq!(std::fs::read(&to).unwrap(), b"mine");
 	}
 
 	/// Paths past Windows' `MAX_PATH` still move.

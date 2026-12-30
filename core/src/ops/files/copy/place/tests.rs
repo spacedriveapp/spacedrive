@@ -59,6 +59,42 @@ pub(crate) fn before_placing(to: &Path) {
 	}
 }
 
+type UnlinkHook = Box<dyn FnOnce(&Path) -> std::io::Result<()> + Send>;
+
+static UNLINK_HOOKS: Mutex<Vec<(PathBuf, UnlinkHook)>> = Mutex::new(Vec::new());
+
+/// Run `hook` once, after an item has its new name and right before `from`,
+/// its old one, is removed. An error stands in for one from the removal.
+pub(crate) fn when_unlinking(
+	from: &Path,
+	hook: impl FnOnce(&Path) -> std::io::Result<()> + Send + 'static,
+) {
+	let from = strip_windows_extended_prefix(from.to_path_buf());
+	UNLINK_HOOKS.lock().unwrap().push((from, Box::new(hook)));
+}
+
+pub(crate) fn before_unlinking(from: &Path) -> std::io::Result<()> {
+	let wanted = strip_windows_extended_prefix(from.to_path_buf());
+	let hook = {
+		let mut hooks = UNLINK_HOOKS.lock().unwrap();
+		hooks
+			.iter()
+			.position(|(path, _)| *path == wanted)
+			.map(|at| hooks.remove(at).1)
+	};
+	hook.map_or(Ok(()), |hook| hook(from))
+}
+
+pub(crate) fn assert_unlink_hook_ran(from: &Path) {
+	let from = strip_windows_extended_prefix(from.to_path_buf());
+	let waiting = UNLINK_HOOKS
+		.lock()
+		.unwrap()
+		.iter()
+		.any(|(path, _)| *path == from);
+	assert!(!waiting, "the unlink hook never ran");
+}
+
 /// Something else writes `theirs` at `to` right before the job gets there.
 fn appears(to: &Path) {
 	when_placing(to, |to| std::fs::write(to, b"theirs").expect("theirs"));
@@ -439,6 +475,111 @@ async fn a_streamed_link_move_applies_the_policy() {
 			assert_eq!(names(&fixture.destination), ["link", "link (1)"]);
 		}
 	}
+}
+
+/// Move a link by copying it, with `meanwhile` run once the new link is in
+/// place and right before the source link is removed. Answers with the source,
+/// the destination and whether the job counted the link as moved.
+#[cfg(unix)]
+async fn link_move(
+	meanwhile: impl FnOnce(&Path, &Path) -> std::io::Result<()> + Send + 'static,
+) -> (Fixture, PathBuf, PathBuf, bool) {
+	let fixture = Fixture::new().await;
+	let link = fixture.source.join("link");
+	let target = fixture.other.join("target");
+	std::fs::write(&target, b"target").unwrap();
+	std::os::unix::fs::symlink(&target, &link).unwrap();
+	let to = fixture.destination.join("link");
+	let at = to.clone();
+	when_unlinking(&link, move |link| {
+		assert!(at.is_symlink(), "placed first");
+		meanwhile(link, &at)
+	});
+	let job = job(
+		&fixture,
+		"link",
+		true,
+		CopyMethod::Streaming,
+		FileConflictResolution::Skip,
+	);
+	let (_, output) = run(&fixture, job).await;
+	assert_unlink_hook_ran(&link);
+	let JobOutput::FileMove {
+		moved_count,
+		failed_count,
+		..
+	} = output
+	else {
+		panic!("not a move output: {output:?}");
+	};
+	assert_eq!(moved_count + failed_count, 1);
+	(fixture, link, to, moved_count == 1)
+}
+
+#[cfg(unix)]
+fn unlink_fails() -> std::io::Result<()> {
+	Err(std::io::ErrorKind::PermissionDenied.into())
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_that_vanishes_before_its_removal_is_moved() {
+	let (_fixture, link, to, moved) = link_move(|link, _| std::fs::remove_file(link)).await;
+	assert!(to.is_symlink(), "the only link");
+	assert_eq!(read(&to), "target");
+	assert!(!link.is_symlink());
+	assert!(moved);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_that_cannot_be_removed_takes_back_only_the_new_one() {
+	let (_fixture, link, to, moved) = link_move(|_, _| unlink_fails()).await;
+	assert!(!moved);
+	assert!(link.is_symlink());
+	assert!(!to.is_symlink());
+}
+
+/// Another program's file or link at the new name stays, even a link with the
+/// same target.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_link_move_leaves_what_replaced_the_new_link() {
+	let (_fixture, link, to, moved) = link_move(|_, to| {
+		std::fs::remove_file(to)?;
+		std::fs::write(to, b"theirs")?;
+		unlink_fails()
+	})
+	.await;
+	assert!(!moved);
+	assert!(link.is_symlink());
+	assert_eq!(read(&to), "theirs");
+
+	let (_fixture, link, to, moved) = link_move(|_, to| {
+		// Made before the old one goes, so its number cannot be reused.
+		let other = to.with_file_name("other");
+		std::os::unix::fs::symlink(std::fs::read_link(to)?, &other)?;
+		std::fs::rename(&other, to)?;
+		unlink_fails()
+	})
+	.await;
+	assert!(!moved);
+	assert!(link.is_symlink());
+	assert!(to.is_symlink());
+}
+
+/// A removal can work and still answer with an error.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_failed_link_move_keeps_the_only_link() {
+	let (_fixture, link, to, moved) = link_move(|link, _| {
+		std::fs::remove_file(link)?;
+		unlink_fails()
+	})
+	.await;
+	assert!(!moved);
+	assert!(!link.is_symlink());
+	assert!(to.is_symlink());
 }
 
 async fn merge(policy: MergeConflictPolicy, consume: bool) -> (Fixture, MergeOutput) {

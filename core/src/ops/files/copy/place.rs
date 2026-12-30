@@ -65,8 +65,9 @@ impl Placing {
 		self.refused.as_deref() == Some(to)
 	}
 
-	/// Rename `from` to `to` without replacing anything. On failure `from`
-	/// is still where it was.
+	/// Rename `from` to `to` without replacing anything where the filesystem
+	/// allows it; see `rename_noreplace` for the rest. There, a failure can
+	/// also leave the file at `to` as well as, or instead of, `from`.
 	pub(crate) async fn put(
 		&mut self,
 		ctx: &JobContext<'_>,
@@ -153,11 +154,18 @@ impl Placing {
 }
 
 #[cfg(test)]
-pub(crate) use tests::before_placing;
+pub(crate) use tests::{assert_unlink_hook_ran, before_placing, before_unlinking, when_unlinking};
 
 #[cfg(not(test))]
 #[inline(always)]
 fn before_placing(_to: &Path) {}
+
+/// Runs between giving an item its new name and removing its old one, `from`.
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn before_unlinking(_from: &Path) -> io::Result<()> {
+	Ok(())
+}
 
 #[cfg(test)]
 mod tests;
