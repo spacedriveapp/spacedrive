@@ -17,15 +17,16 @@ use std::cell::Cell;
 use std::rc::Rc;
 
 use gpui::{
-	canvas, div, prelude::FluentBuilder as _, px, uniform_list, AnyElement, App, AppContext as _,
-	Bounds, ClickEvent, Context, Entity, InteractiveElement as _, IntoElement, MouseButton,
-	ParentElement as _, PinchEvent, Pixels, Point, Render, ScrollStrategy, SharedString,
-	StatefulInteractiveElement as _, Styled as _, Subscription, TouchPhase,
-	UniformListScrollHandle, Window,
+	canvas, div, prelude::FluentBuilder as _, px, uniform_list, AnyElement, AnyView, App,
+	AppContext as _, Bounds, ClickEvent, Context, Entity, EventEmitter, InteractiveElement as _,
+	IntoElement, MouseButton, ParentElement as _, PinchEvent, Pixels, Point, Render,
+	ScrollStrategy, SharedString, StatefulInteractiveElement as _, Styled as _, Subscription,
+	TouchPhase, UniformListScrollHandle, WeakEntity, Window,
 };
 
 use sd_native_model::{
-	ExplorerMode, ExplorerSession, Row, RowSource, Selection, ThemeMode, ThumbProvider, Thumbs,
+	ExplorerMode, ExplorerSession, Row, RowId, RowSource, Selection, ThemeMode, ThumbProvider,
+	Thumbs,
 };
 use sd_native_theme::{ActiveTheme as _, Assets, ThemeName};
 
@@ -34,6 +35,19 @@ use crate::ViewGeometry;
 
 pub use card::{format_bytes, FileCard};
 pub use layout::GridLayout;
+
+/// What the grid asks of the pane around it (SD-123).
+#[derive(Clone, Debug, PartialEq)]
+pub enum GridEvent {
+	/// A right-click, after the cell was selected if it was not: the file
+	/// menu, or the empty-space menu when `row` is none.
+	ContextMenu {
+		row: Option<RowId>,
+		position: Point<Pixels>,
+	},
+}
+
+impl<S: RowSource> EventEmitter<GridEvent> for GridView<S> {}
 
 pub struct GridView<S: RowSource> {
 	source: Entity<S>,
@@ -48,6 +62,8 @@ pub struct GridView<S: RowSource> {
 	layout: GridLayout,
 	/// The size a pinch started from, and the pinch.
 	pinch: Option<(f32, Pinch)>,
+	/// The inline rename field and the row it edits (SD-123).
+	name_editor: Option<(RowId, AnyView)>,
 	_subscriptions: Vec<Subscription>,
 }
 
@@ -83,8 +99,15 @@ impl<S: RowSource> GridView<S> {
 			width: Rc::default(),
 			layout,
 			pinch: None,
+			name_editor: None,
 			_subscriptions: subscriptions,
 		}
+	}
+
+	/// Draw `editor` in place of row `row`'s name pill, or no editor.
+	pub fn set_name_editor(&mut self, editor: Option<(RowId, AnyView)>, cx: &mut Context<Self>) {
+		self.name_editor = editor;
+		cx.notify();
 	}
 
 	pub fn item_size(&self, cx: &App) -> f32 {
@@ -176,6 +199,8 @@ struct Frame<S: RowSource> {
 	selection: Entity<Selection>,
 	layout: GridLayout,
 	show_file_size: bool,
+	view: WeakEntity<GridView<S>>,
+	editor: Option<(RowId, AnyView)>,
 }
 
 impl<S: RowSource> Frame<S> {
@@ -212,7 +237,13 @@ impl<S: RowSource> Frame<S> {
 					.selected(selection.contains(row.id))
 					.focused(selection.focus == Some(row.id))
 					.show_file_size(self.show_file_size)
-					.thumb(thumb);
+					.thumb(thumb)
+					.editor(
+						self.editor
+							.as_ref()
+							.filter(|(id, _)| *id == row.id)
+							.map(|(_, editor)| editor.clone()),
+					);
 				self.handlers(cell, row).child(card).into_any_element()
 			}))
 			.into_any_element()
@@ -225,6 +256,7 @@ impl<S: RowSource> Frame<S> {
 		let (id, is_dir, path) = (row.id, row.is_dir, row.sd_path.clone());
 		let (selection, session) = (self.selection.clone(), self.session.clone());
 		let right_selection = self.selection.clone();
+		let view = self.view.clone();
 		cell.on_click(move |event: &ClickEvent, _, cx| {
 			cx.stop_propagation();
 			let multi = event.modifiers().secondary();
@@ -242,13 +274,22 @@ impl<S: RowSource> Frame<S> {
 				session.update(cx, |session, cx| session.navigate(mode, cx));
 			}
 		})
-		.on_mouse_down(MouseButton::Right, move |_, _, cx| {
+		.on_mouse_down(MouseButton::Right, move |event, _, cx| {
+			cx.stop_propagation();
 			right_selection.update(cx, |selection, cx| {
 				if !selection.contains(id) {
 					selection.select_only(id);
 					cx.notify();
 				}
 			});
+			let position = event.position;
+			view.update(cx, |_, cx| {
+				cx.emit(GridEvent::ContextMenu {
+					row: Some(id),
+					position,
+				})
+			})
+			.ok();
 		})
 	}
 }
@@ -286,6 +327,8 @@ impl<S: RowSource> Render for GridView<S> {
 			selection: self.selection.clone(),
 			layout: self.layout,
 			show_file_size: self.settings.show_file_size,
+			view: cx.entity().downgrade(),
+			editor: self.name_editor.clone(),
 		};
 		let list = uniform_list(
 			"explorer-grid",
@@ -324,6 +367,16 @@ impl<S: RowSource> Render for GridView<S> {
 				div()
 					.id("explorer-grid-space")
 					.size_full()
+					.on_mouse_down(
+						MouseButton::Right,
+						cx.listener(|_, event: &gpui::MouseDownEvent, _, cx| {
+							// A cell stops its own right-click; this one is empty space.
+							cx.emit(GridEvent::ContextMenu {
+								row: None,
+								position: event.position,
+							});
+						}),
+					)
 					.on_click(move |_, _, cx| {
 						selection.update(cx, |selection, cx| {
 							if !selection.is_empty() {

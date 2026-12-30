@@ -22,9 +22,12 @@ sd-native-ui       = { path = "../ui" }
 tokio              = { workspace = true, features = ["rt", "rt-multi-thread", "time"], optional = true }
 
 [dev-dependencies]
-# TestAppContext and the in-memory client, for the search field tests.
+# TestAppContext and the in-memory client, for the search field and
+# file-op (SD-123) tests.
 gpui               = { workspace = true, features = ["test-support"] }
 sd-native-services = { path = "../services", features = ["test-support"] }
+# The event channel a test window's context holds.
+tokio              = { workspace = true, features = ["sync"] }
 uuid               = { workspace = true }
 
 # The workspace table plus `string_slice`, which panics on a multibyte

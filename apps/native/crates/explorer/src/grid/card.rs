@@ -6,9 +6,9 @@
 use std::sync::Arc;
 
 use gpui::{
-	div, img, prelude::FluentBuilder as _, px, rgb, App, Div, FontWeight, Hsla, ImageSource,
-	IntoElement, ObjectFit, ParentElement as _, RenderImage, RenderOnce, Rgba, SharedString,
-	Styled as _, StyledImage as _, Window,
+	div, img, prelude::FluentBuilder as _, px, rgb, AnyView, App, Div, FontWeight, Hsla,
+	ImageSource, IntoElement, ObjectFit, ParentElement as _, RenderImage, RenderOnce, Rgba,
+	SharedString, Styled as _, StyledImage as _, Window,
 };
 
 use sd_native_model::Row;
@@ -29,6 +29,8 @@ pub struct FileCard {
 	show_file_size: bool,
 	icon: SharedString,
 	thumb: Option<Arc<RenderImage>>,
+	/// The inline rename field, drawn in place of the name pill (SD-123).
+	editor: Option<AnyView>,
 }
 
 impl FileCard {
@@ -42,7 +44,14 @@ impl FileCard {
 			show_file_size: true,
 			icon,
 			thumb: None,
+			editor: None,
 		}
+	}
+
+	/// Draw `editor` in place of the name pill while renaming.
+	pub fn editor(mut self, editor: Option<AnyView>) -> Self {
+		self.editor = editor;
+		self
 	}
 
 	pub fn selected(mut self, selected: bool) -> Self {
@@ -80,6 +89,7 @@ impl RenderOnce for FileCard {
 			show_file_size,
 			icon,
 			thumb,
+			editor,
 		} = self;
 		let source: ImageSource = match thumb {
 			Some(thumb) => thumb.into(),
@@ -112,26 +122,31 @@ impl RenderOnce for FileCard {
 					.flex()
 					.flex_col()
 					.items_center()
-					.child(
-						// The name pill, `text-sm truncate px-2 py-0.5
-						// rounded-md`, accent with white text when selected.
-						div()
-							.max_w_full()
-							.px(px(8.0))
-							.py(px(2.0))
-							.rounded(theme.radius_md)
-							.text_size(theme.text_sm)
-							.line_height(px(NAME_LINE - 4.0))
-							.truncate()
-							.map(|pill| {
-								if selected {
-									pill.bg(theme.accent).text_color(theme.white)
-								} else {
-									pill.text_color(theme.ink)
-								}
-							})
-							.child(row.name.clone()),
-					)
+					.when_some(editor.clone(), |labels, editor| {
+						labels.child(div().max_w_full().child(editor))
+					})
+					.when(editor.is_none(), |labels| {
+						labels.child(
+							// The name pill, `text-sm truncate px-2 py-0.5
+							// rounded-md`, accent with white text when selected.
+							div()
+								.max_w_full()
+								.px(px(8.0))
+								.py(px(2.0))
+								.rounded(theme.radius_md)
+								.text_size(theme.text_sm)
+								.line_height(px(NAME_LINE - 4.0))
+								.truncate()
+								.map(|pill| {
+									if selected {
+										pill.bg(theme.accent).text_color(theme.white)
+									} else {
+										pill.text_color(theme.ink)
+									}
+								})
+								.child(row.name.clone()),
+						)
+					})
 					.when(show_file_size && row.size > 0, |labels| {
 						labels.child(
 							div()
