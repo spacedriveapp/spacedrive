@@ -799,7 +799,10 @@ impl<'a, 'c> Merge<'a, 'c> {
 	/// The previous bytes at `to`, moved to the trash with their location
 	/// recorded, so the replacement can be undone.
 	async fn stash(&self, to: &Path) -> std::io::Result<Option<PathBuf>> {
-		trash::trash(to, self.ctx.volume_manager().as_deref(), self.ctx.id()).await
+		let location =
+			trash::trash(to, self.ctx.volume_manager().as_deref(), self.ctx.id()).await?;
+		self.ctx.log(format!("Moved {} to the trash", to.display()));
+		Ok(location)
 	}
 
 	/// A file at `to`, which is `asked` or a numbered name beside it:

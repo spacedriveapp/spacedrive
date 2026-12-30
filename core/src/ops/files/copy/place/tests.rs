@@ -29,9 +29,11 @@ use crate::{
 		},
 		plan::SkipReason,
 		rename::RenameJob,
-		trash,
 	},
 };
+
+#[cfg(unix)]
+use crate::ops::files::trash;
 
 type Hook = Box<dyn FnOnce(&Path) + Send>;
 
@@ -105,6 +107,56 @@ async fn journal(fixture: &Fixture, job: JobId) -> Vec<Effect> {
 		.into_iter()
 		.map(|recorded| recorded.effect)
 		.collect()
+}
+
+/// The job journaled exactly these files as trashed, and the trash holds
+/// their bytes.
+#[cfg(unix)]
+async fn assert_trashed(fixture: &Fixture, job: JobId, expected: &[&str]) {
+	let locations: Vec<PathBuf> = journal(fixture, job)
+		.await
+		.into_iter()
+		.filter_map(|effect| match effect {
+			Effect::Trashed { to, .. } => to,
+			Effect::Replaced { previous, .. } => previous,
+			_ => None,
+		})
+		.collect();
+	let mut trashed: Vec<String> = locations.iter().map(read).collect();
+	trashed.sort();
+	assert_eq!(trashed, expected);
+	for location in &locations {
+		trash::purge(location).await.expect("purged");
+	}
+}
+
+/// The Recycle Bin holds files of these sizes from the destination. It is
+/// asked directly because the journal does not always learn where an item
+/// went on Windows. The items stay there: removing them could fail another
+/// test that is listing the bin.
+#[cfg(windows)]
+async fn assert_trashed(fixture: &Fixture, _job: JobId, expected: &[&str]) {
+	use ::trash::{os_limited, TrashItemSize};
+
+	let from = strip_windows_extended_prefix(fixture.destination.clone());
+	let items: Vec<_> = os_limited::list()
+		.expect("listed")
+		.into_iter()
+		.filter(|item| item.original_parent == from)
+		.collect();
+	let mut sizes: Vec<u64> = items
+		.iter()
+		.map(
+			|item| match os_limited::metadata(item).expect("metadata").size {
+				TrashItemSize::Bytes(bytes) => bytes,
+				TrashItemSize::Entries(_) => panic!("a folder: {item:?}"),
+			},
+		)
+		.collect();
+	sizes.sort();
+	let mut wanted: Vec<u64> = expected.iter().map(|bytes| bytes.len() as u64).collect();
+	wanted.sort();
+	assert_eq!(sizes, wanted, "{items:?}");
 }
 
 fn job(
@@ -289,25 +341,7 @@ async fn replace_trashes_the_file_it_really_replaces() {
 	let (id, _) = run(&fixture, job).await;
 
 	assert_eq!(read(&to), "mine");
-	let locations: Vec<PathBuf> = journal(&fixture, id)
-		.await
-		.into_iter()
-		.filter_map(|effect| match effect {
-			Effect::Trashed { to, .. } => to,
-			Effect::Replaced { previous, .. } => previous,
-			_ => None,
-		})
-		.collect();
-	assert_eq!(locations.len(), 2, "both files are in the trash");
-	#[cfg(unix)]
-	{
-		let mut trashed: Vec<String> = locations.iter().map(read).collect();
-		trashed.sort();
-		assert_eq!(trashed, ["old", "theirs"]);
-	}
-	for location in &locations {
-		trash::purge(location).await.expect("purged");
-	}
+	assert_trashed(&fixture, id, &["old", "theirs"]).await;
 }
 
 /// A file that appears inside the folder being copied is left alone, and a
@@ -487,16 +521,7 @@ async fn a_keep_newer_merge_leaves_a_file_that_appears() {
 		"the file that appeared was overwritten"
 	);
 	assert_eq!(read(fixture.source.join("a.txt")), "mine");
-	let effects = journal(&fixture, id).await;
-	let [Effect::Trashed {
-		to: Some(location), ..
-	}] = effects.as_slice()
-	else {
-		panic!("the older file's place in the trash is not journaled: {effects:?}");
-	};
-	#[cfg(unix)]
-	assert_eq!(read(location), "old");
-	trash::purge(location).await.expect("purged");
+	assert_trashed(&fixture, id, &["old"]).await;
 }
 
 /// Changing only the case of a name still works where the filesystem says
