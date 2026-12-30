@@ -513,6 +513,43 @@ async fn peers_can_still_copy_move_and_delete_files() -> anyhow::Result<()> {
 	.await
 }
 
+/// Serve `core` over a socket. Another process can take the free port before
+/// the daemon binds it, so a daemon that stops early is tried on another port.
+async fn serve(
+	core: &Arc<Core>,
+	data_dir: &Path,
+) -> anyhow::Result<(DaemonClient, tokio::task::JoinHandle<()>)> {
+	for _ in 0..5 {
+		let port = std::net::TcpListener::bind("127.0.0.1:0")?
+			.local_addr()?
+			.port();
+		let address = format!("127.0.0.1:{port}");
+		let mut server = RpcServer::new(address.clone(), core.clone());
+		let serving = tokio::spawn(async move {
+			if let Err(error) = server.start().await {
+				eprintln!("daemon: {error}");
+			}
+		});
+		let client = DaemonClient::new(address, data_dir.to_path_buf());
+		let ours = wait_until("the daemon", Duration::from_secs(30), || async {
+			if serving.is_finished() {
+				return Some(false);
+			}
+			let ping = client.send::<Value, Value>(&DaemonRequest::Ping);
+			let pong = tokio::time::timeout(Duration::from_secs(5), ping)
+				.await
+				.ok()?
+				.ok()?;
+			matches!(pong, DaemonResponse::Pong).then(|| !serving.is_finished())
+		})
+		.await?;
+		if ours {
+			return Ok((client, serving));
+		}
+	}
+	anyhow::bail!("the daemon did not start on any of 5 ports")
+}
+
 /// All three run over the daemon socket when the request names no device and
 /// when it names this one.
 #[tokio::test]
@@ -525,25 +562,7 @@ async fn a_local_caller_still_restores_deletes_and_resets() -> anyhow::Result<()
 			.transpose()?
 			.map(|id| id.to_string());
 
-		let port = std::net::TcpListener::bind("127.0.0.1:0")?
-			.local_addr()?
-			.port();
-		let address = format!("127.0.0.1:{port}");
-		let mut server = RpcServer::new(address.clone(), host.core.clone());
-		let serving = tokio::spawn(async move {
-			if let Err(error) = server.start().await {
-				eprintln!("daemon: {error}");
-			}
-		});
-		let client = DaemonClient::new(address, data_dir.clone());
-		wait_until("the daemon", Duration::from_secs(30), || async {
-			let pong = client
-				.send::<Value, Value>(&DaemonRequest::Ping)
-				.await
-				.ok()?;
-			matches!(pong, DaemonResponse::Pong).then_some(())
-		})
-		.await?;
+		let (client, serving) = serve(&host.core, &data_dir).await?;
 
 		let library_path = host.library.path().to_path_buf();
 		for name in ["libraries.restore", "libraries.delete", "core.reset"] {
