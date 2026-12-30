@@ -1,0 +1,163 @@
+//! Putting a finished item at its destination.
+//!
+//! The job looks at the destination before it starts, but a copy can take
+//! hours and anything may take the name meanwhile. The last step therefore
+//! never replaces: it refuses a taken name, and what the person chose for a
+//! conflict is applied then, to bytes that are already complete.
+
+use std::{
+	io,
+	path::{Path, PathBuf},
+};
+
+use crate::{
+	infra::job::{journal::Effect, prelude::*},
+	ops::{
+		files::{merge::job::unique_name, trash},
+		spaces::events::{hold, Held},
+	},
+	service::network::protocol::staged_receive::rename_noreplace,
+};
+
+/// Names tried before giving up on a destination that keeps being taken.
+const ATTEMPTS: usize = 100;
+
+/// What to do when the destination was taken after the job checked it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WhenTaken {
+	/// Leave what is there and refuse the item.
+	Refuse,
+	/// Take the next numbered name.
+	Number,
+	/// Move what is there to the trash, then take its name.
+	Trash,
+}
+
+/// How one source takes its place, and where it ended up.
+pub struct Placing {
+	when_taken: WhenTaken,
+	/// The name asked for, which numbered names count from.
+	asked: PathBuf,
+	landed: Option<PathBuf>,
+	refused: Option<PathBuf>,
+	/// Names chosen here, which the watcher must see as the job's own.
+	held: Vec<Held>,
+}
+
+impl Placing {
+	pub fn new(when_taken: WhenTaken, asked: &Path) -> Self {
+		Self {
+			when_taken,
+			asked: asked.to_path_buf(),
+			landed: None,
+			refused: None,
+			held: Vec::new(),
+		}
+	}
+
+	/// Where the source itself landed, once it has.
+	pub fn landed(&self) -> Option<&Path> {
+		self.landed.as_deref()
+	}
+
+	/// Whether the last item refused was the one meant for `to`.
+	pub fn refused(&self, to: &Path) -> bool {
+		self.refused.as_deref() == Some(to)
+	}
+
+	/// Rename `from` to `to` without replacing anything. On failure `from`
+	/// is still where it was.
+	pub(crate) async fn put(
+		&mut self,
+		ctx: &JobContext<'_>,
+		from: &Path,
+		to: &Path,
+	) -> io::Result<()> {
+		let is_dir = tokio::fs::symlink_metadata(from).await?.is_dir();
+		let from = from.to_path_buf();
+		self.take(ctx, to, is_dir, move |to| rename_noreplace(&from, to))
+			.await?;
+		Ok(())
+	}
+
+	/// Make a new folder at `to` and answer where it is, so a copy never
+	/// mixes its files into a folder that appeared.
+	pub(crate) async fn folder(&mut self, ctx: &JobContext<'_>, to: &Path) -> io::Result<PathBuf> {
+		self.take(ctx, to, true, |to| std::fs::create_dir(to)).await
+	}
+
+	async fn take(
+		&mut self,
+		ctx: &JobContext<'_>,
+		to: &Path,
+		is_dir: bool,
+		attempt: impl Fn(&Path) -> io::Result<()> + Clone + Send + 'static,
+	) -> io::Result<PathBuf> {
+		// Files inside a folder being copied number from their own names.
+		let itself = to.parent() == self.asked.parent();
+		let mut target = to.to_path_buf();
+		for _ in 0..ATTEMPTS {
+			before_placing(&target);
+			let (attempt, at) = (attempt.clone(), target.clone());
+			match tokio::task::spawn_blocking(move || attempt(&at))
+				.await
+				.map_err(io::Error::other)?
+			{
+				Ok(()) => {
+					if itself {
+						self.landed = Some(target.clone());
+					}
+					return Ok(target);
+				}
+				Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+				Err(error) => return Err(error),
+			}
+			ctx.log(format!(
+				"Something appeared at {} during the operation",
+				target.display()
+			));
+			match self.when_taken {
+				WhenTaken::Refuse => break,
+				WhenTaken::Number => {
+					target = unique_name(if itself { &self.asked } else { to }).await;
+					self.held.push(hold(&[&target]));
+				}
+				WhenTaken::Trash => {
+					let Ok(there) = tokio::fs::symlink_metadata(&target).await else {
+						continue;
+					};
+					// A folder is never replaced whole, nor by a file.
+					if is_dir || there.is_dir() {
+						break;
+					}
+					let location =
+						trash::trash(&target, ctx.volume_manager().as_deref(), ctx.id()).await?;
+					ctx.record(vec![Effect::trashed(
+						target.clone(),
+						location,
+						Some(&there),
+					)])
+					.await;
+				}
+			}
+		}
+		self.refused = Some(to.to_path_buf());
+		Err(io::Error::new(
+			io::ErrorKind::AlreadyExists,
+			format!(
+				"something else appeared at {} during the operation, and it was left alone",
+				target.display()
+			),
+		))
+	}
+}
+
+#[cfg(test)]
+pub(crate) use tests::before_placing;
+
+#[cfg(not(test))]
+#[inline(always)]
+fn before_placing(_to: &Path) {}
+
+#[cfg(test)]
+mod tests;

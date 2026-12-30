@@ -4,8 +4,13 @@
 //! progress tracking and transfer speed calculation. Supports resume on interruption.
 
 use super::{
-	action::FileConflictResolution, database::CopyDatabaseQuery, input::CopyMethod, paths,
+	action::FileConflictResolution,
+	database::CopyDatabaseQuery,
+	input::CopyMethod,
+	paths,
+	place::{Placing, WhenTaken},
 	routing::CopyStrategyRouter,
+	strategy::partial_path,
 };
 use crate::{
 	domain::addressing::{SdPath, SdPathBatch},
@@ -698,11 +703,21 @@ impl JobHandler for FileCopyJob {
 				}
 				_ => None,
 			};
+			let mut placing = Placing::new(
+				match resolution {
+					FileConflictResolution::Overwrite => WhenTaken::Trash,
+					FileConflictResolution::AutoModifyName => WhenTaken::Number,
+					_ => WhenTaken::Refuse,
+				},
+				dest_path.as_deref().unwrap_or(Path::new("")),
+			);
 			let result = match link_move {
-				Some((source_path, dest_path)) => move_link(&source_path, &dest_path)
-					.await
-					.map(|()| 0)
-					.map_err(anyhow::Error::from),
+				Some((source_path, dest_path)) => {
+					move_link(&ctx, &mut placing, &source_path, &dest_path)
+						.await
+						.map(|()| 0)
+						.map_err(anyhow::Error::from)
+				}
 				None => {
 					strategy
 						.execute(
@@ -710,12 +725,32 @@ impl JobHandler for FileCopyJob {
 							&resolved_source,
 							&final_destination,
 							self.options.verify_checksum,
+							&mut placing,
 							Some(&progress_aggregator.create_callback()),
 						)
 						.await
 				}
 			};
+			let final_destination = match (placing.landed(), final_destination) {
+				(Some(landed), SdPath::Physical { device_slug, .. }) => SdPath::Physical {
+					device_slug,
+					path: landed.to_path_buf(),
+				},
+				(_, asked) => asked,
+			};
 			match result {
+				Err(error)
+					if resolution == FileConflictResolution::Skip
+						&& dest_path.as_deref().is_some_and(|to| placing.refused(to)) =>
+				{
+					ctx.log(format!("Skipping: {error}"));
+					self.job_metadata
+						.update_status(&resolved_source, super::metadata::CopyFileStatus::Skipped);
+					progress_aggregator.complete_source();
+					skipped_count += files_in_source;
+					self.completed_indices.push(index);
+					self.skipped_indices.push(index);
+				}
 				Ok(bytes) => {
 					// Mark source as complete (bytes/files already updated by callback)
 					progress_aggregator.complete_source();
@@ -820,6 +855,13 @@ impl JobHandler for FileCopyJob {
 								"Could not put {} back after the copy failed: {error}",
 								dest_path.display()
 							));
+							// Journaled, so it can still be put back from the trash.
+							ctx.record(vec![Effect::trashed(
+								dest_path.clone(),
+								Some(previous),
+								None,
+							)])
+							.await;
 						}
 					}
 				}
@@ -1512,19 +1554,26 @@ impl FileCopyJob {
 /// Move a link as a link where a rename cannot: write a link with the same
 /// target at the destination, then remove the source link. The target is
 /// never read or touched.
-async fn move_link(source: &Path, destination: &Path) -> Result<(), std::io::Error> {
+async fn move_link(
+	ctx: &JobContext<'_>,
+	placing: &mut Placing,
+	source: &Path,
+	destination: &Path,
+) -> Result<(), std::io::Error> {
 	if let Some(parent) = destination.parent() {
 		tokio::fs::create_dir_all(parent).await?;
 	}
+	// Beside the destination, so a relative target means the same there.
+	let partial = partial_path(destination);
 	#[cfg(unix)]
-	tokio::fs::symlink(tokio::fs::read_link(source).await?, destination).await?;
+	tokio::fs::symlink(tokio::fs::read_link(source).await?, &partial).await?;
 	#[cfg(windows)]
 	// The same kind of link: a junction stays a junction and a directory
 	// symlink a directory symlink. Any other reparse type is refused before
 	// anything is written.
 	super::link::Link::read(source.to_path_buf())
 		.await?
-		.create(destination.to_path_buf())
+		.create(partial.clone())
 		.await?;
 	#[cfg(not(any(unix, windows)))]
 	{
@@ -1533,9 +1582,13 @@ async fn move_link(source: &Path, destination: &Path) -> Result<(), std::io::Err
 			"links cannot be moved across volumes on this platform",
 		));
 	}
+	if let Err(error) = placing.put(ctx, &partial, destination).await {
+		let _ = remove_link(&partial).await;
+		return Err(error);
+	}
 	if let Err(error) = remove_link(source).await {
 		// Leave one link, not two.
-		let _ = remove_link(destination).await;
+		let _ = remove_link(placing.landed().unwrap_or(destination)).await;
 		return Err(error);
 	}
 	Ok(())

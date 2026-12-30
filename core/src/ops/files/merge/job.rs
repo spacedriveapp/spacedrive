@@ -40,7 +40,10 @@ use crate::{
 	},
 	ops::{
 		files::{
-			copy::{input::CopyMethod, routing::CopyStrategyRouter},
+			copy::{
+				input::CopyMethod, routing::CopyStrategyRouter, strategy::partial_path, Placing,
+				WhenTaken,
+			},
 			plan::{ChangeKind, ConflictKind, SkipReason},
 			planner::{is_junk, Planner},
 			trash,
@@ -595,7 +598,16 @@ impl<'a, 'c> Merge<'a, 'c> {
 			MergeResult::Skipped { .. } if removed => {
 				self.effects.push(Effect::removed(from.to_path_buf()));
 			}
-			_ => {}
+			// The file set aside for a replacement that then failed.
+			_ => {
+				if let Some(previous) = &settled.previous {
+					self.effects.push(Effect::trashed(
+						landed.to_path_buf(),
+						Some(previous.clone()),
+						None,
+					));
+				}
+			}
 		}
 	}
 
@@ -637,7 +649,10 @@ impl<'a, 'c> Merge<'a, 'c> {
 			}
 		};
 		match tokio::fs::symlink_metadata(to).await {
-			Err(_) => self.place_link(from, &target, to).await,
+			Err(_) => {
+				self.place_link(from, &target, to, to, self.when_taken())
+					.await
+			}
 			Ok(meta) if meta.file_type().is_symlink() => {
 				if tokio::fs::read_link(to).await.ok().as_deref() == Some(target.as_path()) {
 					return Settled::of(MergeResult::Skipped {
@@ -654,7 +669,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 								})
 							}
 						};
-						let mut settled = self.place_link(from, &target, to).await;
+						let mut settled = self
+							.place_link(from, &target, to, to, self.when_taken())
+							.await;
 						if let MergeResult::Copied { bytes } = settled.result {
 							settled.result = MergeResult::Replaced { bytes };
 						}
@@ -662,9 +679,8 @@ impl<'a, 'c> Merge<'a, 'c> {
 						settled
 					}
 					Resolution::KeepBoth(renamed) => {
-						let mut settled = self.place_link(from, &target, &renamed).await;
-						settled.written = Some(renamed);
-						settled
+						self.place_link(from, &target, &renamed, to, WhenTaken::Number)
+							.await
 					}
 					Resolution::Skip => Settled::of(MergeResult::Skipped {
 						reason: SkipReason::Policy,
@@ -680,24 +696,45 @@ impl<'a, 'c> Merge<'a, 'c> {
 		}
 	}
 
-	/// A link at `at`: renamed from the source when moving, else made anew.
-	async fn place_link(&self, from: &Path, target: &Path, at: &Path) -> Settled {
-		// `at` may be a numbered name beside the planned one.
-		let _held = crate::ops::spaces::events::hold(&[at]);
-		if self.moving {
-			return match tokio::fs::rename(from, at).await {
-				Ok(()) => Settled {
-					result: MergeResult::Copied { bytes: 0 },
-					written: None,
-					previous: None,
-					moved: true,
-				},
-				Err(error) => Settled::of(MergeResult::Failed {
-					error: error.to_string(),
-				}),
-			};
+	/// What the policy makes of a name taken after the leaf was checked. Keep
+	/// newer refuses: what just appeared was never compared, and is likely the
+	/// newer one.
+	fn when_taken(&self) -> WhenTaken {
+		match self.policy {
+			MergeConflictPolicy::Overwrite => WhenTaken::Trash,
+			MergeConflictPolicy::KeepBoth => WhenTaken::Number,
+			MergeConflictPolicy::Skip | MergeConflictPolicy::KeepNewer => WhenTaken::Refuse,
 		}
-		Settled::of(link(target, at).await)
+	}
+
+	/// A link at `at`, which is `asked` or a numbered name beside it:
+	/// renamed from the source when moving, else made anew.
+	async fn place_link(
+		&self,
+		from: &Path,
+		target: &Path,
+		at: &Path,
+		asked: &Path,
+		when_taken: WhenTaken,
+	) -> Settled {
+		let _held = crate::ops::spaces::events::hold(&[at]);
+		let mut placing = Placing::new(when_taken, asked);
+		let placed = if self.moving {
+			placing.put(self.ctx, from, at).await
+		} else {
+			let partial = partial_path(at);
+			match link(target, &partial).await {
+				Ok(()) => {
+					let placed = placing.put(self.ctx, &partial, at).await;
+					if placed.is_err() {
+						let _ = tokio::fs::remove_file(&partial).await;
+					}
+					placed
+				}
+				Err(error) => Err(error),
+			}
+		};
+		self.placed(placed.map(|()| 0), &placing, at, asked)
 	}
 
 	/// Settle a file.
@@ -712,7 +749,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 			});
 		}
 		match tokio::fs::symlink_metadata(to).await {
-			Err(_) => self.place(from, to).await,
+			Err(_) => self.place(from, to, to, self.when_taken()).await,
 			Ok(meta) if meta.is_dir() => Settled::of(MergeResult::Conflict {
 				kind: ConflictKind::FileVsDirectory,
 			}),
@@ -741,7 +778,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 								})
 							}
 						};
-						let mut settled = self.place(from, to).await;
+						let mut settled = self.place(from, to, to, self.when_taken()).await;
 						if let MergeResult::Copied { bytes } = settled.result {
 							settled.result = MergeResult::Replaced { bytes };
 						}
@@ -749,9 +786,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 						settled
 					}
 					Resolution::KeepBoth(renamed) => {
-						let mut settled = self.place(from, &renamed).await;
-						settled.written = Some(renamed);
-						settled
+						self.place(from, &renamed, to, WhenTaken::Number).await
 					}
 					Resolution::Skip => Settled::of(MergeResult::Skipped {
 						reason: SkipReason::Policy,
@@ -767,29 +802,54 @@ impl<'a, 'c> Merge<'a, 'c> {
 		trash::trash(to, self.ctx.volume_manager().as_deref(), self.ctx.id()).await
 	}
 
-	/// A file at `to`: renamed from the source when moving, else copied
-	/// with the strategy the router picks.
-	async fn place(&self, from: &Path, to: &Path) -> Settled {
-		// `to` may be a numbered name beside the planned one.
+	/// A file at `to`, which is `asked` or a numbered name beside it:
+	/// renamed from the source when moving, else copied with the strategy
+	/// the router picks.
+	async fn place(&self, from: &Path, to: &Path, asked: &Path, when_taken: WhenTaken) -> Settled {
 		let _held = crate::ops::spaces::events::hold(&[to]);
-		if self.moving {
+		let mut placing = Placing::new(when_taken, asked);
+		let placed = if self.moving {
 			let size = tokio::fs::symlink_metadata(from)
 				.await
 				.map(|meta| meta.len())
 				.unwrap_or(0);
-			return match tokio::fs::rename(from, to).await {
-				Ok(()) => Settled {
-					result: MergeResult::Copied { bytes: size },
-					written: None,
-					previous: None,
-					moved: true,
-				},
-				Err(error) => Settled::of(MergeResult::Failed {
+			placing
+				.put(self.ctx, from, to)
+				.await
+				.map(|()| size)
+				.map_err(anyhow::Error::from)
+		} else {
+			self.copy(from, to, &mut placing).await
+		};
+		self.placed(placed, &placing, to, asked)
+	}
+
+	/// What putting a leaf in place came to.
+	fn placed<E: std::fmt::Display>(
+		&self,
+		placed: Result<u64, E>,
+		placing: &Placing,
+		to: &Path,
+		asked: &Path,
+	) -> Settled {
+		let landed = placing.landed().unwrap_or(to);
+		let moved = self.moving && placed.is_ok();
+		Settled {
+			result: match placed {
+				Ok(bytes) => MergeResult::Copied { bytes },
+				Err(_) if self.when_taken() == WhenTaken::Refuse && placing.refused(to) => {
+					MergeResult::Skipped {
+						reason: SkipReason::Policy,
+					}
+				}
+				Err(error) => MergeResult::Failed {
 					error: error.to_string(),
-				}),
-			};
+				},
+			},
+			written: (landed != asked).then(|| landed.to_path_buf()),
+			previous: None,
+			moved,
 		}
-		Settled::of(self.copy(from, to).await)
 	}
 
 	/// What the policy makes of a collision at execution.
@@ -818,7 +878,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 	}
 
 	/// Copy one file with the strategy the router picks for it.
-	async fn copy(&self, from: &Path, to: &Path) -> MergeResult {
+	async fn copy(&self, from: &Path, to: &Path, placing: &mut Placing) -> anyhow::Result<u64> {
 		let (source, destination) = (SdPath::local(from), SdPath::local(to));
 		let (strategy, _) = CopyStrategyRouter::select_strategy_with_metadata(
 			&source,
@@ -828,15 +888,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 			self.ctx.volume_manager().as_deref(),
 		)
 		.await;
-		match strategy
-			.execute(self.ctx, &source, &destination, false, None)
+		strategy
+			.execute(self.ctx, &source, &destination, false, placing, None)
 			.await
-		{
-			Ok(bytes) => MergeResult::Copied { bytes },
-			Err(error) => MergeResult::Failed {
-				error: error.to_string(),
-			},
-		}
 	}
 
 	/// Keep the outcome, move the cursor past the leaf, and checkpoint every
@@ -942,17 +996,11 @@ pub(crate) async fn unique_name(path: &Path) -> PathBuf {
 	unreachable!("the counter never runs out")
 }
 
-async fn link(target: &Path, at: &Path) -> MergeResult {
+async fn link(target: &Path, at: &Path) -> std::io::Result<()> {
 	#[cfg(unix)]
-	let made = tokio::fs::symlink(target, at).await;
+	return tokio::fs::symlink(target, at).await;
 	#[cfg(windows)]
-	let made = tokio::fs::symlink_file(target, at).await;
-	match made {
-		Ok(()) => MergeResult::Copied { bytes: 0 },
-		Err(error) => MergeResult::Failed {
-			error: error.to_string(),
-		},
-	}
+	return tokio::fs::symlink_file(target, at).await;
 }
 
 /// Whether an outcome is what the plan said. A candidate duplicate the job

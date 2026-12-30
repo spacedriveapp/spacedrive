@@ -22,7 +22,10 @@ use tokio::fs;
 use tracing::{debug, warn};
 use uuid::Uuid;
 
-use crate::ops::files::copy::strategy::partial_path;
+use crate::{
+	infra::job::prelude::JobContext,
+	ops::files::copy::{strategy::partial_path, Placing},
+};
 
 /// Directory under the data directory that names every open partial.
 pub(crate) const JOURNAL_DIR: &str = "receiving";
@@ -106,6 +109,28 @@ impl StagedReceive {
 }
 
 impl StagedReceive {
+	/// Flush the partial and put it at `destination` the way a copy job
+	/// does, applying its policy if the name is taken.
+	pub(crate) async fn place(
+		mut self,
+		ctx: &JobContext<'_>,
+		placing: &mut Placing,
+		destination: &Path,
+	) -> std::io::Result<()> {
+		fs::OpenOptions::new()
+			.write(true)
+			.open(&self.partial)
+			.await?
+			.sync_all()
+			.await?;
+		placing.put(ctx, &self.partial, destination).await?;
+		self.settled = true;
+		if let Some(entry) = self.journal_entry.take() {
+			let _ = fs::remove_file(entry).await;
+		}
+		Ok(())
+	}
+
 	/// Flush the partial and rename it to `destination` only if nothing is
 	/// there.
 	///
@@ -133,13 +158,34 @@ impl StagedReceive {
 /// Rename `from` to `to`, failing with `AlreadyExists` instead of replacing
 /// what is at `to`.
 ///
-/// Linux and macOS check and rename in one call. A filesystem that does not
-/// support that call, and every other platform, check first and then rename,
-/// which leaves a window in which another process could create `to`.
+/// One call checks and renames where the platform and filesystem have it. See
+/// [`rename_by_link`] for the rest.
 pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
 	match rename_exclusive(from, to) {
-		Err(error) if error.kind() == std::io::ErrorKind::Unsupported => {}
-		done => return done,
+		Err(error) if error.kind() == std::io::ErrorKind::Unsupported => rename_by_link(from, to),
+		done => done,
+	}
+}
+
+/// [`rename_noreplace`] on a filesystem without an exclusive rename.
+///
+/// A hard link also refuses a taken name in one call, so a file gets a second
+/// name and then loses its first. Folders, and filesystems without hard links
+/// such as exFAT, are checked and then renamed. That leaves a short window in
+/// which a file created at `to` is replaced; a folder with anything in it is
+/// not, since a rename refuses one.
+fn rename_by_link(from: &Path, to: &Path) -> std::io::Result<()> {
+	if !std::fs::symlink_metadata(from)?.is_dir() {
+		match std::fs::hard_link(from, to) {
+			Ok(()) => {
+				return std::fs::remove_file(from).inspect_err(|_| {
+					// Leave one name, not two.
+					let _ = std::fs::remove_file(to);
+				});
+			}
+			Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => return Err(error),
+			Err(_) => {}
+		}
 	}
 	if std::fs::symlink_metadata(to).is_ok() {
 		return Err(std::io::Error::new(
@@ -147,6 +193,13 @@ pub(crate) fn rename_noreplace(from: &Path, to: &Path) -> std::io::Result<()> {
 			format!("{} exists", to.display()),
 		));
 	}
+	static WARNED: std::sync::Once = std::sync::Once::new();
+	WARNED.call_once(|| {
+		warn!(
+			path = %to.display(),
+			"This filesystem cannot refuse a taken name in one call; a file created at the same moment could be replaced"
+		);
+	});
 	std::fs::rename(from, to)
 }
 
@@ -183,11 +236,62 @@ pub(crate) fn rename_exclusive(from: &Path, to: &Path) -> std::io::Result<()> {
 			return Err(error);
 		}
 	}
-	let _ = (from, to);
-	Err(std::io::Error::new(
-		std::io::ErrorKind::Unsupported,
-		"this filesystem cannot rename without replacing in one call",
-	))
+	#[cfg(windows)]
+	{
+		use windows_sys::Win32::Storage::FileSystem::MoveFileExW;
+
+		let (from, to) = (wide_path(from)?, wide_path(to)?);
+		// No flags: neither replace what is there nor copy across volumes.
+		if unsafe { MoveFileExW(from.as_ptr(), to.as_ptr(), 0) } != 0 {
+			return Ok(());
+		}
+		return Err(std::io::Error::last_os_error());
+	}
+	#[cfg(not(windows))]
+	{
+		let _ = (from, to);
+		Err(std::io::Error::new(
+			std::io::ErrorKind::Unsupported,
+			"this filesystem cannot rename without replacing in one call",
+		))
+	}
+}
+
+/// `path` for a Windows call that takes more than `MAX_PATH` characters only
+/// in the verbatim form.
+#[cfg(windows)]
+fn wide_path(path: &Path) -> std::io::Result<Vec<u16>> {
+	use std::{
+		os::windows::ffi::OsStrExt,
+		path::{Component, Prefix},
+	};
+
+	// The limit on a folder's path, the lower of the two.
+	const LONGEST: usize = 247;
+
+	let path = std::path::absolute(path)?;
+	let mut units: Vec<u16> = path.as_os_str().encode_wide().collect();
+	if units.contains(&0) {
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::InvalidInput,
+			"the path contains a NUL",
+		));
+	}
+	if units.len() > LONGEST {
+		if let Some(Component::Prefix(prefix)) = path.components().next() {
+			match prefix.kind() {
+				Prefix::Disk(_) => {
+					units.splice(0..0, r"\\?\".encode_utf16());
+				}
+				Prefix::UNC(..) => {
+					units.splice(0..2, r"\\?\UNC\".encode_utf16());
+				}
+				_ => {}
+			}
+		}
+	}
+	units.push(0);
+	Ok(units)
 }
 
 impl Drop for StagedReceive {
@@ -289,6 +393,54 @@ pub(crate) mod tests {
 			tokio::time::sleep(std::time::Duration::from_millis(10)).await;
 		}
 		panic!("timed out waiting for {}", what);
+	}
+
+	/// Neither the one-call rename nor its stand-in replaces a file or folder.
+	#[test]
+	fn a_rename_never_replaces() {
+		for rename in [rename_noreplace, rename_by_link] {
+			let dir = tempfile::tempdir().unwrap();
+			let at = |name: &str| dir.path().join(name);
+			std::fs::write(at("mine"), b"mine").unwrap();
+			std::fs::write(at("theirs"), b"theirs").unwrap();
+			std::fs::create_dir(at("folder")).unwrap();
+			std::fs::create_dir(at("empty")).unwrap();
+
+			for (from, to) in [
+				("mine", "theirs"),
+				("mine", "empty"),
+				("folder", "theirs"),
+				("folder", "empty"),
+			] {
+				let error = rename(&at(from), &at(to)).expect_err("taken");
+				assert_eq!(
+					error.kind(),
+					std::io::ErrorKind::AlreadyExists,
+					"{from} to {to}: {error}"
+				);
+			}
+			assert_eq!(std::fs::read(at("mine")).unwrap(), b"mine");
+			assert_eq!(std::fs::read(at("theirs")).unwrap(), b"theirs");
+
+			rename(&at("mine"), &at("free")).unwrap();
+			rename(&at("folder"), &at("free folder")).unwrap();
+			assert_eq!(std::fs::read(at("free")).unwrap(), b"mine");
+			assert!(at("free folder").is_dir());
+			assert!(!at("mine").exists() && !at("folder").exists());
+		}
+	}
+
+	/// Paths past Windows' `MAX_PATH` still move.
+	#[test]
+	fn a_long_path_moves() {
+		let dir = tempfile::tempdir().unwrap();
+		let deep = dir.path().join("d".repeat(120)).join("e".repeat(120));
+		std::fs::create_dir_all(&deep).unwrap();
+		let (from, to) = (deep.join("from.txt"), deep.join("to.txt"));
+		std::fs::write(&from, b"mine").unwrap();
+		rename_noreplace(&from, &to).unwrap();
+		assert_eq!(std::fs::read(&to).unwrap(), b"mine");
+		assert!(!from.exists());
 	}
 
 	#[tokio::test]
