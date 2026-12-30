@@ -1,6 +1,7 @@
 //! The remote-ops peer policy: a paired device cannot mint a grant on this
 //! device or write through one unless the owner opted it in, and a write it
-//! is allowed is recorded as that device's.
+//! is allowed is recorded as that device's. Nor can it restore or delete a
+//! library here or reset this device, which only a local caller may do.
 //!
 //! The calls go through `RemoteOpsProtocolHandler::respond_call`, the same
 //! entry an Iroh stream reaches after the pairing check, with one paired
@@ -10,23 +11,44 @@
 
 mod helpers;
 
-use std::{path::Path, sync::Arc};
+use std::{
+	collections::BTreeMap,
+	path::{Path, PathBuf},
+	sync::Arc,
+	time::Duration,
+};
 
 use chrono::Utc;
 use helpers::*;
+use sd_client::{DaemonClient, DaemonRequest, DaemonResponse};
 use sd_core::{
-	infra::{action::LibraryAction, api::Caller, daemon::rpc::execute_json_operation_with_context},
-	ops::grants::{
-		create::{CreateGrantAction, CreateGrantInput},
-		GrantCap,
+	domain::addressing::SdPath,
+	infra::{
+		action::LibraryAction,
+		api::Caller,
+		daemon::rpc::{execute_json_operation_with_context, RpcServer},
+	},
+	library::Library,
+	ops::{
+		files::{
+			copy::input::FileCopyInput,
+			delete::input::{DeleteTargets, FileDeleteInput},
+		},
+		grants::{
+			create::{CreateGrantAction, CreateGrantInput},
+			GrantCap,
+		},
+		libraries::backup::{LibraryBackupAction, LibraryBackupInput},
 	},
 	service::network::{
 		device::{registry::DeviceRegistry, DeviceInfo, DeviceType, PairingType, SessionKeys},
 		protocol::remote_ops::{RemoteOpResponse, RemoteOpsProtocolHandler},
 		utils::{identity::NetworkFingerprint, logging::SilentLogger},
 	},
+	Core,
 };
-use serde_json::json;
+use serde_json::{json, Value};
+use tempfile::TempDir;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -250,5 +272,325 @@ async fn peers_cannot_mint_grants_or_write_without_opt_in() -> anyhow::Result<()
 	.map_err(anyhow::Error::msg)?;
 	assert_eq!(audit["entries"][0]["peer_device"], json!(null));
 
+	Ok(())
+}
+
+/// A core on temporary data with one library, a backup of it, and some files
+/// outside the data directory. Its background services are off, so nothing
+/// but the call under test writes.
+struct Host {
+	temp: TempDir,
+	core: Arc<Core>,
+	library: Arc<Library>,
+	backup: PathBuf,
+}
+
+impl Host {
+	async fn new() -> anyhow::Result<Self> {
+		let temp = TempDir::new()?;
+		let data_dir = temp.path().join("data");
+		std::fs::create_dir_all(&data_dir)?;
+		std::fs::create_dir_all(temp.path().join("files/into"))?;
+		for name in ["copied", "moved", "deleted"] {
+			std::fs::write(temp.path().join("files").join(name), name)?;
+		}
+		TestConfigBuilder::new(data_dir.clone()).build()?;
+		let core = Core::new(data_dir)
+			.await
+			.map_err(|e| anyhow::anyhow!("{e}"))?;
+		let library = core
+			.libraries
+			.create_library("Host", None, core.context.clone())
+			.await?;
+		let backup = temp.path().join("backup");
+		LibraryBackupAction::from_input(LibraryBackupInput {
+			library_id: library.id(),
+			destination: backup.clone(),
+			include_sidecars: true,
+			include_replicas: false,
+		})
+		.map_err(anyhow::Error::msg)?
+		.execute(library.clone(), core.context.clone())
+		.await?;
+		Ok(Self {
+			temp,
+			core: Arc::new(core),
+			library,
+			backup,
+		})
+	}
+
+	/// An input that would run `name` here.
+	fn input(&self, name: &str) -> Value {
+		match name {
+			"libraries.restore" => json!({
+				"source": self.backup,
+				"mode": "replace",
+				"library_id": self.library.id(),
+				"force": true,
+			}),
+			"libraries.delete" => json!({
+				"library_id": self.library.id(),
+				"delete_data": true,
+			}),
+			"core.reset" => json!({ "confirm": true }),
+			other => panic!("no input for {other}"),
+		}
+	}
+
+	/// The serving side of remote ops, with one device paired directly and
+	/// one that it vouched for.
+	async fn peers(&self) -> anyhow::Result<(RemoteOpsProtocolHandler, [(&'static str, Uuid); 2])> {
+		let context = self.core.context.clone();
+		let registry = DeviceRegistry::new(
+			context.device_manager.clone(),
+			context.key_manager.clone(),
+			Arc::new(SilentLogger),
+		);
+		let (direct, vouched) = (Uuid::now_v7(), Uuid::now_v7());
+		for (peer, pairing, voucher) in [
+			(direct, PairingType::Direct, None),
+			(vouched, PairingType::Proxied, Some(direct)),
+		] {
+			registry
+				.persistence()
+				.add_paired_device(
+					peer,
+					device_info(peer),
+					SessionKeys::from_shared_secret(vec![7; 32]),
+					None,
+					pairing,
+					voucher,
+					voucher.map(|_| Utc::now()),
+				)
+				.await?;
+		}
+		let handler = RemoteOpsProtocolHandler::new(context, Arc::new(RwLock::new(registry)));
+		Ok((handler, [("direct", direct), ("vouched", vouched)]))
+	}
+
+	/// Every file's bytes by path, logs aside: a refusal is logged.
+	fn files(&self) -> BTreeMap<PathBuf, Vec<u8>> {
+		let mut files = BTreeMap::new();
+		let mut folders = vec![self.temp.path().to_path_buf()];
+		while let Some(folder) = folders.pop() {
+			for entry in std::fs::read_dir(&folder).into_iter().flatten().flatten() {
+				let path = entry.path();
+				match entry.file_type() {
+					Ok(kind) if kind.is_dir() && entry.file_name() != "logs" => folders.push(path),
+					Ok(kind) if kind.is_file() => {
+						let bytes = std::fs::read(&path).unwrap_or_default();
+						files.insert(path, bytes);
+					}
+					_ => {}
+				}
+			}
+		}
+		files
+	}
+
+	/// The files once startup work has stopped changing them.
+	async fn settled_files(&self) -> anyhow::Result<BTreeMap<PathBuf, Vec<u8>>> {
+		self.library.sidecars_settled().await;
+		wait_until(
+			"the data directory to settle",
+			Duration::from_secs(60),
+			|| async {
+				let before = self.files();
+				tokio::time::sleep(Duration::from_secs(1)).await;
+				(self.files() == before).then_some(before)
+			},
+		)
+		.await
+	}
+}
+
+/// `name` is refused from a paired and a vouched device, with and without a
+/// library id, and changes no file.
+async fn assert_closed_to_peers(name: &str) -> anyhow::Result<()> {
+	let host = Host::new().await?;
+	let (handler, peers) = host.peers().await?;
+	let before = host.settled_files().await?;
+	assert!(before.keys().any(|path| path.ends_with("library.db")));
+
+	let expected = format!("{name} is not allowed from a peer; run it on that device");
+	let mut allowed = Vec::new();
+	for (pairing, peer) in peers {
+		for library_id in [None, Some(host.library.id())] {
+			let response = handler
+				.respond_call(
+					peer,
+					format!("action:{name}.input"),
+					library_id,
+					host.input(name),
+				)
+				.await;
+			if !matches!(&response, RemoteOpResponse::Err(message) if *message == expected) {
+				allowed.push(format!("{pairing}, library {library_id:?}: {response:?}"));
+			}
+		}
+	}
+	assert!(allowed.is_empty(), "{name} was not refused: {allowed:#?}");
+
+	let after = host.files();
+	let changed: Vec<_> = before
+		.keys()
+		.chain(after.keys())
+		.filter(|path| before.get(*path) != after.get(*path))
+		.collect();
+	assert!(changed.is_empty(), "{name} changed {changed:?}");
+	assert!(host
+		.core
+		.context
+		.get_library(host.library.id())
+		.await
+		.is_some());
+	Ok(())
+}
+
+#[tokio::test]
+async fn peers_cannot_restore_a_library() -> anyhow::Result<()> {
+	assert_closed_to_peers("libraries.restore").await
+}
+
+#[tokio::test]
+async fn peers_cannot_delete_a_library() -> anyhow::Result<()> {
+	assert_closed_to_peers("libraries.delete").await
+}
+
+#[tokio::test]
+async fn peers_cannot_reset_this_device() -> anyhow::Result<()> {
+	assert_closed_to_peers("core.reset").await
+}
+
+#[tokio::test]
+async fn peers_can_still_copy_move_and_delete_files() -> anyhow::Result<()> {
+	let host = Host::new().await?;
+	let (handler, peers) = host.peers().await?;
+	let files = host.temp.path().join("files");
+	let into = files.join("into");
+	let copy = |name: &str| FileCopyInput::single_file(files.join(name), into.clone());
+	let calls = [
+		("files.copy", serde_json::to_value(copy("copied"))?),
+		(
+			"files.copy",
+			serde_json::to_value(copy("moved").with_move(true))?,
+		),
+		(
+			"files.delete",
+			serde_json::to_value(FileDeleteInput {
+				targets: DeleteTargets::Paths {
+					paths: vec![SdPath::local(files.join("deleted"))],
+				},
+				permanent: true,
+				recursive: false,
+			})?,
+		),
+	];
+	for (name, input) in calls {
+		let response = handler
+			.respond_call(
+				peers[0].1,
+				format!("action:{name}.input"),
+				Some(host.library.id()),
+				input,
+			)
+			.await;
+		assert!(
+			matches!(response, RemoteOpResponse::Ok(_)),
+			"{name}: {response:?}"
+		);
+	}
+	let holds = |path: PathBuf, text: &str| std::fs::read_to_string(path).is_ok_and(|t| t == text);
+	wait_until("the peer's file jobs", Duration::from_secs(60), || async {
+		(holds(files.join("copied"), "copied")
+			&& holds(into.join("copied"), "copied")
+			&& holds(into.join("moved"), "moved")
+			&& !files.join("moved").exists()
+			&& !files.join("deleted").exists())
+		.then_some(())
+	})
+	.await
+}
+
+/// Serve `core` over a socket. Another process can take the free port before
+/// the daemon binds it, so a daemon that stops early is tried on another port.
+async fn serve(
+	core: &Arc<Core>,
+	data_dir: &Path,
+) -> anyhow::Result<(DaemonClient, tokio::task::JoinHandle<()>)> {
+	for _ in 0..5 {
+		let port = std::net::TcpListener::bind("127.0.0.1:0")?
+			.local_addr()?
+			.port();
+		let address = format!("127.0.0.1:{port}");
+		let mut server = RpcServer::new(address.clone(), core.clone());
+		let serving = tokio::spawn(async move {
+			if let Err(error) = server.start().await {
+				eprintln!("daemon: {error}");
+			}
+		});
+		let client = DaemonClient::new(address, data_dir.to_path_buf());
+		let ours = wait_until("the daemon", Duration::from_secs(30), || async {
+			if serving.is_finished() {
+				return Some(false);
+			}
+			let ping = client.send::<Value, Value>(&DaemonRequest::Ping);
+			let pong = tokio::time::timeout(Duration::from_secs(5), ping)
+				.await
+				.ok()?
+				.ok()?;
+			matches!(pong, DaemonResponse::Pong).then(|| !serving.is_finished())
+		})
+		.await?;
+		if ours {
+			return Ok((client, serving));
+		}
+	}
+	anyhow::bail!("the daemon did not start on any of 5 ports")
+}
+
+/// All three run over the daemon socket when the request names no device and
+/// when it names this one.
+#[tokio::test]
+async fn a_local_caller_still_restores_deletes_and_resets() -> anyhow::Result<()> {
+	for names_this_device in [false, true] {
+		let host = Host::new().await?;
+		let data_dir = host.core.context.data_dir.clone();
+		let device = names_this_device
+			.then(|| host.core.context.device_manager.device_id())
+			.transpose()?
+			.map(|id| id.to_string());
+
+		let (client, serving) = serve(&host.core, &data_dir).await?;
+
+		let library_path = host.library.path().to_path_buf();
+		for name in ["libraries.restore", "libraries.delete", "core.reset"] {
+			let response = client
+				.send::<Value, Value>(&DaemonRequest::Action {
+					method: format!("action:{name}.input"),
+					library_id: None,
+					payload: host.input(name),
+					device: device.clone(),
+				})
+				.await
+				.map_err(|e| anyhow::anyhow!("{name}: {e}"))?;
+			let DaemonResponse::JsonOk(output) = response else {
+				panic!("{name}, device {device:?}: {response:?}");
+			};
+			match name {
+				"libraries.restore" => {
+					assert!(output["replaced_state"].is_string(), "{output}");
+					assert!(library_path.exists());
+				}
+				"libraries.delete" => assert!(!library_path.exists()),
+				_ => {
+					assert_eq!(output["success"], json!(true), "{output}");
+					assert!(!data_dir.join("libraries").exists());
+				}
+			}
+		}
+		serving.abort();
+	}
 	Ok(())
 }

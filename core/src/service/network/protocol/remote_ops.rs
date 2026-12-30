@@ -16,8 +16,10 @@
 //! refused from a peer: a paired device that could mint a read-write grant
 //! here could write anything the grant gate is meant to bound. The agent
 //! write ops are allowed only for a device the owner opted in, and grant
-//! minting never is. See [`peer_access`].
+//! minting never is. Restoring or deleting a library and resetting all data
+//! administer this device, so they are refused too. See [`peer_access`].
 
+use crate::common::redact::redact_secrets;
 use crate::context::CoreContext;
 use crate::infra::wire::registry::op_name;
 use crate::service::network::core::REMOTE_OPS_ALPN;
@@ -238,7 +240,9 @@ pub const PEER_AGENT_WRITES: &[&str] = &[
 /// Ops a peer may never call. Minting, extending or revoking a grant is the
 /// owner's act on this device. Undo and restore write through the same
 /// change path as the agent ops with no grant at all. The opt-in itself
-/// would let a peer grant itself writes.
+/// would let a peer grant itself writes. Restoring or deleting a library and
+/// resetting all data administer this device rather than its files, so they
+/// run only from this device.
 pub const PEER_REFUSED: &[&str] = &[
 	"grants.create",
 	"grants.extend",
@@ -246,7 +250,59 @@ pub const PEER_REFUSED: &[&str] = &[
 	"files.undo",
 	"spaces.restore",
 	"network.device.agent_writes",
+	"libraries.restore",
+	"libraries.delete",
+	"core.reset",
 ];
+
+/// What follows the operation's name in every refusal. The calling daemon
+/// tells a refusal from a failure by it, so changing it makes older devices
+/// report refusals as failures.
+const NOT_FROM_A_PEER: &str = " is not allowed from a peer";
+
+/// How the calling daemon starts the error for a call the other device
+/// refused. A client matches on it to show a refusal.
+pub const REFUSED_BY: &str = "refused by ";
+
+/// The error a refused peer gets for `method`.
+fn refusal(method: &str) -> String {
+	let name = op_name(method);
+	match peer_access(method) {
+		PeerAccess::Refused => format!("{name}{NOT_FROM_A_PEER}; run it on that device"),
+		// The owner can open these to a peer, so the remedy is not to move.
+		PeerAccess::AgentWrite | PeerAccess::Open => format!("{name}{NOT_FROM_A_PEER}"),
+	}
+}
+
+/// `text` with its control characters escaped. Another device wrote it, and
+/// clients print it to a terminal.
+fn escape_controls(text: &str) -> String {
+	text.chars()
+		.flat_map(|c| {
+			let escaped = c.is_control().then(|| c.escape_default());
+			let plain = escaped.is_none().then_some(c);
+			escaped.into_iter().flatten().chain(plain)
+		})
+		.collect()
+}
+
+/// The error a client sees when its call to `method` on `target` came back
+/// as `error`. A refusal reads as one, not as a failed connection. Devices
+/// from before refusals named the operation send the whole method instead.
+pub fn forwarded_error(target: &str, method: &str, error: &str) -> String {
+	// Redact first: an escape's backslash would end a URL's userinfo early.
+	let error = escape_controls(&redact_secrets(error));
+	let refused = [op_name(method), method].iter().any(|name| {
+		error
+			.strip_prefix(name)
+			.is_some_and(|rest| rest.starts_with(NOT_FROM_A_PEER))
+	});
+	if refused {
+		format!("{REFUSED_BY}'{target}': {error}")
+	} else {
+		format!("remote operation on '{target}' failed: {error}")
+	}
+}
 
 /// Reads under the guarded prefixes that a peer may make.
 pub const PEER_GRANT_READS: &[&str] =
@@ -337,7 +393,7 @@ impl RemoteOpsProtocolHandler {
 	) -> RemoteOpResponse {
 		if !self.peer_may_call(device_id, &method).await {
 			tracing::info!(%device_id, method, "remote_ops: refused a call from a paired device");
-			return RemoteOpResponse::Err(format!("{method} is not allowed from a peer"));
+			return RemoteOpResponse::Err(refusal(&method));
 		}
 
 		// A caller that names no library means "your library": resolve the
@@ -548,6 +604,66 @@ mod tests {
 		] {
 			assert_eq!(peer_access(method), PeerAccess::Open, "{method}");
 		}
+	}
+
+	#[test]
+	fn host_administration_is_closed_to_peers() {
+		for name in ["libraries.restore", "libraries.delete", "core.reset"] {
+			let method = format!("action:{name}.input");
+			assert_eq!(peer_access(&method), PeerAccess::Refused, "{method}");
+			assert_eq!(
+				refusal(&method),
+				format!("{name} is not allowed from a peer; run it on that device")
+			);
+		}
+	}
+
+	#[test]
+	fn a_forwarded_refusal_does_not_read_as_a_failure() {
+		let method = "action:libraries.delete.input";
+		assert_eq!(
+			forwarded_error("titan", method, &refusal(method)),
+			"refused by 'titan': libraries.delete is not allowed from a peer; run it on that device"
+		);
+		// The wording of devices from before refusals named the operation.
+		assert_eq!(
+			forwarded_error(
+				"titan",
+				"action:grants.create.input",
+				"action:grants.create.input is not allowed from a peer"
+			),
+			"refused by 'titan': action:grants.create.input is not allowed from a peer"
+		);
+		for error in [
+			"connect failed: timed out",
+			"library 'x' is not allowed from a peer",
+		] {
+			assert_eq!(
+				forwarded_error("titan", method, error),
+				format!("remote operation on 'titan' failed: {error}")
+			);
+		}
+	}
+
+	#[test]
+	fn a_forwarded_error_carries_no_control_characters() {
+		let method = "action:libraries.delete.input";
+		assert_eq!(
+			forwarded_error(
+				"titan",
+				method,
+				"libraries.delete is not allowed from a peer\u{1b}[2K\r\ndeleted \u{9b}é"
+			),
+			"refused by 'titan': libraries.delete is not allowed from a peer\\u{1b}[2K\\r\\ndeleted \\u{9b}é"
+		);
+		assert_eq!(
+			forwarded_error("titan", method, "disk\u{7}\u{1b}[31m full"),
+			"remote operation on 'titan' failed: disk\\u{7}\\u{1b}[31m full"
+		);
+		assert_eq!(
+			forwarded_error("titan", method, "mount smb://bob:p\u{1}w@nas/x"),
+			"remote operation on 'titan' failed: mount smb://***@nas/x"
+		);
 	}
 
 	/// Fails when an op under a guarded prefix is registered without a
