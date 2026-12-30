@@ -18,6 +18,7 @@ thiserror   = { workspace = true }
 tracing     = { workspace = true }
 indexmap    = { workspace = true, features = ["serde"] }
 unicode-normalization = { workspace = true }
+libc        = { workspace = true }
 
 [dev-dependencies]
 tempfile = { workspace = true }

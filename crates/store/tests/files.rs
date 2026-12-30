@@ -448,7 +448,10 @@ async fn a_removal_takes_the_facet_and_leaves_the_assertion() {
 	.await
 	.expect("rate it");
 
-	let removed = ledger.forget("a.txt").expect("bound");
+	let removed = match ledger.forget("a.txt").expect("bound") {
+		sd_store::Forgotten::Gone(uuid) => uuid,
+		sd_store::Forgotten::Held(plan) => panic!("unexpected hold {plan:?}"),
+	};
 	assert_eq!(removed, fresh.uuid());
 	db.apply_files(&[], &[removed], &[], None)
 		.await
@@ -498,7 +501,7 @@ async fn a_sweep_turns_absence_into_removals() {
 			write(ledger.resolve(&observation), observation)
 		})
 		.collect();
-	let removals = ledger.finish_sweep(&[]);
+	let removals = ledger.finish_sweep(&[]).gone;
 	db.apply_files(&writes, &removals, &[], None)
 		.await
 		.expect("second walk");
@@ -534,7 +537,7 @@ async fn an_interrupted_sweep_does_not_delete_the_source() {
 	let observation = observe("b.txt", 10, 1_000, None);
 	ledger.resolve(&observation);
 
-	assert!(ledger.finish_sweep(&[]).is_empty());
+	assert_eq!(ledger.finish_sweep(&[]), sd_store::SweepEnd::default());
 	assert_eq!(ledger.len(), 2);
 }
 
@@ -544,7 +547,7 @@ async fn finishing_without_a_sweep_removes_nothing() {
 	let observation = observe("a.txt", 10, 1_000, None);
 	ledger.resolve(&observation);
 
-	assert!(ledger.finish_sweep(&[]).is_empty());
+	assert_eq!(ledger.finish_sweep(&[]), sd_store::SweepEnd::default());
 	assert_eq!(ledger.len(), 1);
 }
 
@@ -602,7 +605,7 @@ async fn a_subtree_the_walk_could_not_read_survives_the_sweep() {
 	// is a walk that did not look, not a subtree that went away.
 	ledger.begin_sweep();
 	let second = walk(&mut ledger, &[("open/a.txt", 10, None)]);
-	let removals = ledger.finish_sweep(&["locked".to_string()]);
+	let removals = ledger.finish_sweep(&["locked".to_string()]).gone;
 	db.apply_files(&second, &removals, &[], None)
 		.await
 		.expect("second walk");
@@ -638,7 +641,7 @@ async fn an_exemption_matches_on_path_segments() {
 	}
 
 	ledger.begin_sweep();
-	let removals = ledger.finish_sweep(&["locked".to_string()]);
+	let removals = ledger.finish_sweep(&["locked".to_string()]).gone;
 
 	// A shared prefix is not containment: `locked-elsewhere` was reachable and
 	// the walk found nothing in it.
@@ -974,7 +977,7 @@ async fn a_sweep_that_saw_almost_nothing_is_refused() {
 	ledger.begin_sweep();
 	ledger.resolve(&observe("f000.bin", 10, 1_000, Some(0)));
 	ledger.resolve(&observe("f001.bin", 10, 1_000, Some(1)));
-	let gone = ledger.finish_sweep(&[]);
+	let gone = ledger.finish_sweep(&[]).gone;
 	assert!(
 		gone.is_empty(),
 		"the blind sweep deleted {} rows",
@@ -987,7 +990,7 @@ async fn a_sweep_that_saw_almost_nothing_is_refused() {
 	for i in 0..150 {
 		ledger.resolve(&observe(&format!("f{i:03}.bin"), 10, 1_000, Some(i as i64)));
 	}
-	let gone = ledger.finish_sweep(&[]);
+	let gone = ledger.finish_sweep(&[]).gone;
 	assert_eq!(
 		gone.len(),
 		50,
@@ -1019,7 +1022,7 @@ fn a_subtree_leaves_siblings_that_share_its_prefix() {
 		assert!(ledger.uuid_of(path).is_some(), "{path} kept its path");
 	}
 
-	assert_eq!(ledger.forget_tree("archive").len(), 4);
+	assert_eq!(ledger.forget_tree("archive").0.len(), 4);
 	assert!(ledger.uuid_of("archive/a.jpg").is_none());
 	for path in kept {
 		assert!(ledger.uuid_of(path).is_some(), "{path} survived the delete");

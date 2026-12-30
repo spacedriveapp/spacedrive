@@ -10,6 +10,7 @@ pub mod create_folder;
 pub mod delete;
 #[cfg(test)]
 pub(crate) mod fixture;
+pub mod identity_holds;
 pub mod link;
 pub mod merge;
 pub mod organize;

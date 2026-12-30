@@ -15,6 +15,23 @@ pub enum Error {
 	#[error("source index uses an unsupported generation: {0}")]
 	UnsupportedGeneration(String),
 
+	/// The store was written by a newer build. Neither a writer nor a reader
+	/// of this build may touch it; the remedy is upgrading this build.
+	#[error(
+		"store schema version {found} is newer than this build's {supported}; upgrade required"
+	)]
+	NewerSchema { found: i64, supported: i64 },
+
+	/// The backup taken before a schema upgrade could not be made or could
+	/// not be verified. Nothing was migrated: the store is still at the
+	/// version it started at.
+	#[error("pre-upgrade backup failed, store left unmigrated: {0}")]
+	BackupFailed(String),
+
+	/// An identity hold resolution was refused; nothing was written.
+	#[error("{0}")]
+	Hold(#[from] crate::hold::HoldRefusal),
+
 	#[error("io error: {0}")]
 	Io(#[from] std::io::Error),
 
@@ -34,6 +51,19 @@ impl Error {
 		match self {
 			Error::Database(error) => sqlx_disk_full(error),
 			Error::Io(error) => io_disk_full(error),
+			_ => false,
+		}
+	}
+
+	/// Whether this failed because another connection held the write lock
+	/// past the busy timeout.
+	pub fn is_busy(&self) -> bool {
+		const SQLITE_BUSY: i32 = 5;
+		match self {
+			Error::Database(sqlx::Error::Database(error)) => error
+				.code()
+				.and_then(|code| code.parse::<i32>().ok())
+				.is_some_and(|code| code & 0xff == SQLITE_BUSY),
 			_ => false,
 		}
 	}

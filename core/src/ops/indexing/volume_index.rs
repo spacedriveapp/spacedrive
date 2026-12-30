@@ -71,6 +71,16 @@ pub struct Partition {
 	/// When this drive's snapshot was last written or found on disk, and its
 	/// size then, which paces the watcher's flush.
 	last_save: Mutex<Option<(Instant, u64)>>,
+	/// Per source, whether the merges still owed to this map were tried
+	/// once this session. A filled cell means every `hold_reassign` key that
+	/// existed when the attempt started was tried once: attempted, never
+	/// resolved. Keys that came back stale, conflicting, not indexed or
+	/// corrupt stay pending and visible, and the reconcile after a walk
+	/// still retries them. A merge, the only thing that writes keys, and a
+	/// forget remove the cell from every partition, even while the drive is
+	/// detached; a detach and reattach keeps a filled cell, since nothing
+	/// writes keys without a merge.
+	holds_settled: Mutex<HashMap<Uuid, Arc<tokio::sync::OnceCell<()>>>>,
 }
 
 /// How a partition's session restore ended.
@@ -105,6 +115,7 @@ impl Partition {
 			save_lock: tokio::sync::Mutex::new(()),
 			last_saved_entries: std::sync::atomic::AtomicU64::new(u64::MAX),
 			last_save: Mutex::new(None),
+			holds_settled: Mutex::new(HashMap::new()),
 		}))
 	}
 
@@ -194,6 +205,122 @@ pub enum RootAnnouncement {
 /// Rows read per arena lock during a store rebuild. At the measured insert
 /// cost a page holds the lock for a few milliseconds.
 const REBUILD_PAGE: usize = 2_000;
+
+/// Pending hold reassigns written per partition lock. Each one runs the
+/// arena's own `InUse` scan, so the cap bounds the work under one lock; the
+/// lock is released between chunks and every chunk is processed.
+pub const RECONCILE_CHUNK: usize = 64;
+
+/// What the store says the file at a merged record's path looks like: its
+/// facet's size and exact stored modified time.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct StoreStat {
+	pub size: Option<i64>,
+	pub mtime_ms: Option<i64>,
+}
+
+impl StoreStat {
+	/// Whether an arena entry with this size and packed modified time
+	/// describes the same file. The time compares at the arena's precision,
+	/// packed the way a store rebuild packs it.
+	fn matches(&self, size: u64, modified_secs: Option<u32>) -> bool {
+		let Some(expected_size) = self.size.and_then(|size| u64::try_from(size).ok()) else {
+			return false;
+		};
+		expected_size == size && pack_store_mtime(self.mtime_ms) == modified_secs.unwrap_or(0)
+	}
+}
+
+/// A stored millisecond time as the arena packs it: through the same
+/// bounding `fill_arena_from_store` applies, then `pack_secs`.
+fn pack_store_mtime(ms: Option<i64>) -> u32 {
+	super::types::pack_secs(stored_time(ms))
+}
+
+/// How one attempt to settle a merge's arena step ended.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReassignOutcome {
+	/// The entry already carries the held record; nothing was written.
+	Settled,
+	/// The entry was rebound from the merged-away record to the held one.
+	Reassigned,
+	/// The entry carries the merged-away record but its stat differs from
+	/// the store's: the file changed since. The next walk decides.
+	Stale,
+	/// The entry carries some other record, or none.
+	Conflict(Option<Uuid>),
+	/// Nothing is indexed at the path yet (mid-handoff or not walked).
+	NotIndexed,
+	/// Another entry already carries the held record.
+	InUse(PathBuf),
+}
+
+/// How a merge's arena step stands after the last reconcile, for the hold
+/// list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ArenaReassignState {
+	Pending,
+	Stale,
+	Conflict,
+}
+
+impl ArenaReassignState {
+	pub fn as_str(&self) -> &'static str {
+		match self {
+			Self::Pending => "pending",
+			Self::Stale => "stale",
+			Self::Conflict => "conflict",
+		}
+	}
+}
+
+/// What one reconcile of a source's pending merges did.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct ReconcileReport {
+	pub settled: u64,
+	pub reassigned: u64,
+	pub obsolete: u64,
+	pub stale: u64,
+	pub conflict: u64,
+	pub not_indexed: u64,
+	pub corrupt: u64,
+	/// Keys left pending: everything but settled, reassigned and obsolete.
+	pub pending: u64,
+	/// Partition lock acquisitions, one per chunk of at most
+	/// [`RECONCILE_CHUNK`] keys.
+	pub chunks: u64,
+}
+
+/// Classify and, when the arena entry is provably the merged file, rebind
+/// it. Called under the partition's write lock.
+fn reassign_entry(
+	index: &mut Arena,
+	path: &Path,
+	from: Uuid,
+	to: Uuid,
+	expect: StoreStat,
+) -> ReassignOutcome {
+	let Some((id, _)) = index.child_ids(path) else {
+		return ReassignOutcome::NotIndexed;
+	};
+	let Some(facts) = index.child_facts(id) else {
+		return ReassignOutcome::NotIndexed;
+	};
+	match facts.uuid {
+		Some(held) if held == to => return ReassignOutcome::Settled,
+		Some(held) if held == from => {}
+		held => return ReassignOutcome::Conflict(held),
+	}
+	if !expect.matches(facts.size, facts.modified_secs) {
+		return ReassignOutcome::Stale;
+	}
+	match index.reassign_uuid(path, from, to) {
+		Ok(()) => ReassignOutcome::Reassigned,
+		Err(super::arena::ReassignError::NotIndexed) => ReassignOutcome::NotIndexed,
+		Err(super::arena::ReassignError::Mismatch { held }) => ReassignOutcome::Conflict(held),
+		Err(super::arena::ReassignError::InUse(other)) => ReassignOutcome::InUse(other),
+	}
+}
 
 /// A stored Unix-millisecond time as the arena can hold it, or `None`.
 ///
@@ -470,6 +597,10 @@ pub struct VolumeIndex {
 	/// or going retires it on the next read instead of serving a file that
 	/// is no longer the one to read.
 	read_stores: RwLock<HashMap<Uuid, ReadHandle>>,
+	/// How the last reconcile left each merge whose arena step is still
+	/// owed, by held record, with its source. Cleared per source on the next
+	/// reconcile of that source.
+	reassign_states: Mutex<HashMap<Uuid, (Uuid, ArenaReassignState)>>,
 	/// One async gate per source, so concurrent first opens coalesce into a
 	/// single pool, ledger load, and writer task. See [`Self::store_for`].
 	store_open_gates: Mutex<HashMap<Uuid, Arc<tokio::sync::Mutex<()>>>>,
@@ -552,6 +683,7 @@ impl VolumeIndex {
 			volumes: Mutex::new(Vec::new()),
 			stores: RwLock::new(HashMap::new()),
 			read_stores: RwLock::new(HashMap::new()),
+			reassign_states: Mutex::new(HashMap::new()),
 			store_open_gates: Mutex::new(HashMap::new()),
 			relocating: tokio::sync::Mutex::new(()),
 			restored_roots: RwLock::new(None),
@@ -1144,6 +1276,9 @@ impl VolumeIndex {
 	/// registration, would keep writing into a file nothing reads.
 	pub async fn forget_source(&self, id: Uuid) -> Option<(SourceRecord, Option<PathBuf>)> {
 		let record = self.update_registry(id, |registry| registry.remove(id))?;
+		// After the record is gone, so no settle can fill a cell again for
+		// a source being forgotten; one added again starts fresh.
+		self.forget_hold_settlement(id);
 		let dir = self.store_dir_of(&record);
 		self.release_store(id).await;
 		Some((record, dir))
@@ -1834,25 +1969,33 @@ impl VolumeIndex {
 	/// arena the read path and the store an addition to it.
 	pub async fn store_for(&self, path: &Path) -> Option<Arc<SourceStore>> {
 		let id = self.resolve_source(path)?.record.id;
+		let (store, opened) = self.open_store(id).await?;
+		// The open gate is released by now. A store opened here never
+		// passed through a settle, so its owed merges are tried once, on
+		// this caller, through the one reconcile that checks the store.
+		if opened {
+			self.reconcile_logged(&store).await;
+		}
+		Some(store)
+	}
+
+	/// A source's writer store, opened if it is not yet, and whether this
+	/// call opened it. The open path of [`Self::store_for`], without its
+	/// reconcile, so a settle can open a store without re-entering it.
+	async fn open_store(&self, id: Uuid) -> Option<(Arc<SourceStore>, bool)> {
 		if let Some(store) = self.stores.read().get(&id) {
-			return Some(store.clone());
+			return Some((store.clone(), false));
 		}
 
 		// One open per source, even for concurrent first callers. Without the
 		// gate, simultaneous callers each open the pool, load the ledger, and
 		// spawn a writer task before one wins the map insertion; the losers'
 		// writers run until their queues drop.
-		let gate = {
-			let mut gates = self.store_open_gates.lock();
-			gates
-				.entry(id)
-				.or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-				.clone()
-		};
+		let gate = self.open_gate(id);
 		let _open = gate.lock().await;
 
 		if let Some(store) = self.stores.read().get(&id) {
-			return Some(store.clone());
+			return Some((store.clone(), false));
 		}
 
 		// Read the registration under the gate: a relocation holds it while
@@ -1871,7 +2014,16 @@ impl VolumeIndex {
 		};
 
 		self.stores.write().insert(record.id, store.clone());
-		Some(store)
+		Some((store, true))
+	}
+
+	/// The gate every open of `id`'s store files takes.
+	fn open_gate(&self, id: Uuid) -> Arc<tokio::sync::Mutex<()>> {
+		self.store_open_gates
+			.lock()
+			.entry(id)
+			.or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+			.clone()
 	}
 
 	/// Persist what a source's store now holds on its registry row.
@@ -2222,6 +2374,352 @@ impl VolumeIndex {
 		None
 	}
 
+	/// Point the arena entry at `path` from the merged-away record `from` to
+	/// the held record `to` that a committed merge put there, provided the
+	/// entry still describes the file the store binds `to` to.
+	///
+	/// Identity is never inferred here: the entry must carry `from`, and its
+	/// size and packed modified time must match the store's facet for `to`.
+	/// Anything else is reported and left alone.
+	pub async fn reassign_record(
+		&self,
+		path: &Path,
+		from: Uuid,
+		to: Uuid,
+		expect: StoreStat,
+	) -> ReassignOutcome {
+		let Some(slot) = self.existing_slot(path) else {
+			return ReassignOutcome::NotIndexed;
+		};
+		let mut index = slot.index.write().await;
+		reassign_entry(&mut index, path, from, to, expect)
+	}
+
+	/// Settle every merge whose arena step is still owed for `store`'s
+	/// source, store first.
+	///
+	/// One store read classifies every pending key. The arena is then
+	/// written at most [`RECONCILE_CHUNK`] keys per partition lock, and the
+	/// lock is released between chunks, so a long backlog never holds a
+	/// listing on the drive for more than one chunk. A key is dropped only
+	/// when the arena carries the held record already or now (`Settled`,
+	/// `Reassigned`) or the store proves the record gone (`Obsolete`);
+	/// every other outcome stays pending and is counted.
+	pub async fn reconcile_hold_reassigns(
+		&self,
+		store: &SourceStore,
+	) -> anyhow::Result<ReconcileReport> {
+		let db = store.db();
+		let mut report = ReconcileReport::default();
+		if db.schema_version() < 9 {
+			return Ok(report);
+		}
+		let keys = db.hold_reassigns().await?;
+		if keys.is_empty() {
+			self.reassign_states
+				.lock()
+				.retain(|_, (source, _)| *source != store.id());
+			return Ok(report);
+		}
+		let facts = db.reassign_facts(&keys).await?;
+
+		let mut done = Vec::new();
+		let mut states = HashMap::new();
+		let mut by_partition: HashMap<
+			VolumeKey,
+			(Arc<Partition>, Vec<(Uuid, Uuid, PathBuf, StoreStat)>),
+		> = HashMap::new();
+		for fact in facts {
+			if !fact.hold_matches {
+				// Impossible through the API: the key names a merge the
+				// hold does not record. Kept, so nothing is lost silently.
+				tracing::error!(
+					source = %store.id(),
+					record = %fact.record,
+					from = %fact.from,
+					"hold reassign key does not match a merged hold; kept"
+				);
+				report.corrupt += 1;
+				states.insert(fact.record, ArenaReassignState::Conflict);
+				continue;
+			}
+			let Some(live) = fact.live else {
+				tracing::info!(
+					source = %store.id(),
+					record = %fact.record,
+					"merged record later left the store; its arena step is obsolete"
+				);
+				report.obsolete += 1;
+				done.push(fact.record);
+				continue;
+			};
+			let path = store.root().join(&live.path);
+			let expect = StoreStat {
+				size: live.size,
+				mtime_ms: live.mtime,
+			};
+			match self.locate(&path).and_then(|resolved| {
+				let slot = self.slots.read().get(&resolved.volume).cloned()?;
+				Some((resolved.volume, slot))
+			}) {
+				Some((volume, slot)) => by_partition
+					.entry(volume)
+					.or_insert_with(|| (slot, Vec::new()))
+					.1
+					.push((fact.record, fact.from, path, expect)),
+				None => {
+					report.not_indexed += 1;
+					states.insert(fact.record, ArenaReassignState::Pending);
+				}
+			}
+		}
+
+		for (_, (slot, pending)) in by_partition {
+			for chunk in pending.chunks(RECONCILE_CHUNK) {
+				report.chunks += 1;
+				let mut index = slot.index.write().await;
+				for (record, from, path, expect) in chunk {
+					match reassign_entry(&mut index, path, *from, *record, *expect) {
+						ReassignOutcome::Settled => {
+							report.settled += 1;
+							done.push(*record);
+						}
+						ReassignOutcome::Reassigned => {
+							report.reassigned += 1;
+							done.push(*record);
+						}
+						ReassignOutcome::Stale => {
+							report.stale += 1;
+							states.insert(*record, ArenaReassignState::Stale);
+						}
+						ReassignOutcome::NotIndexed => {
+							report.not_indexed += 1;
+							states.insert(*record, ArenaReassignState::Pending);
+						}
+						ReassignOutcome::Conflict(held) => {
+							tracing::warn!(
+								record = %record,
+								held = ?held,
+								path = %path.display(),
+								"arena holds another record where the store binds this one; kept"
+							);
+							report.conflict += 1;
+							states.insert(*record, ArenaReassignState::Conflict);
+						}
+						ReassignOutcome::InUse(other) => {
+							tracing::warn!(
+								record = %record,
+								other = %other.display(),
+								"arena already carries this record elsewhere; kept"
+							);
+							report.conflict += 1;
+							states.insert(*record, ArenaReassignState::Conflict);
+						}
+					}
+				}
+				// The lock drops here, between chunks.
+			}
+		}
+
+		if !done.is_empty() {
+			db.settle_hold_reassigns(&done).await?;
+		}
+		{
+			let mut recorded = self.reassign_states.lock();
+			recorded.retain(|_, (source, _)| *source != store.id());
+			recorded.extend(
+				states
+					.into_iter()
+					.map(|(record, state)| (record, (store.id(), state))),
+			);
+		}
+		report.pending = report.stale + report.conflict + report.not_indexed + report.corrupt;
+		Ok(report)
+	}
+
+	/// How the last reconcile left a merge's arena step, when it is still
+	/// owed. `None` when no reconcile has looked at it this session.
+	pub fn arena_reassign_state(&self, record: Uuid) -> Option<ArenaReassignState> {
+		self.reassign_states
+			.lock()
+			.get(&record)
+			.map(|(_, state)| *state)
+	}
+
+	/// Run the reconcile for the source under `path`, logging rather than
+	/// failing: the merge is durable in the store, only the arena lags.
+	pub async fn reconcile_hold_reassigns_at(&self, path: &Path) {
+		let Some(id) = self.resolve_source(path).map(|located| located.record.id) else {
+			return;
+		};
+		// The open helper, not `store_for`: a store opened here would
+		// otherwise be reconciled twice in a row.
+		if let Some((store, _)) = self.open_store(id).await {
+			self.reconcile_logged(&store).await;
+		}
+	}
+
+	/// Reconcile `store`'s source, logging rather than failing, and say
+	/// whether the reconcile ran to the end.
+	async fn reconcile_logged(&self, store: &SourceStore) -> bool {
+		match self.reconcile_hold_reassigns(store).await {
+			Ok(report) => {
+				if report.pending > 0 {
+					tracing::warn!(
+						source = %store.id(),
+						pending = report.pending,
+						"identity hold merges still owe an arena step"
+					);
+				}
+				true
+			}
+			Err(error) => {
+				tracing::warn!(
+					source = %store.id(),
+					%error,
+					"identity hold reconcile failed; the keys stay pending"
+				);
+				false
+			}
+		}
+	}
+
+	/// Try once the merges still owed to every source on a partition, so
+	/// a map restored from a snapshot that predates a merge never serves
+	/// the merged-away record where the store binds the held one.
+	///
+	/// Runs after the restore gate, never inside it, on every
+	/// `ensure_restored`. A source whose cell is filled costs a map lookup
+	/// and nothing else. Otherwise concurrent callers share one attempt
+	/// and each waits for it, so none reads the map half reconciled. A
+	/// failed, canceled or deferred attempt leaves the cell empty for the
+	/// next call to retry, and never fails the caller.
+	///
+	/// A store not yet open is opened as a writer only when a read-only
+	/// look finds keys in it, so a restore opens no writer for a source
+	/// with nothing owed. A detached drive, whose keys cannot be written
+	/// off, keeps them pending until it is attached again.
+	async fn settle_holds(&self, slot: &Arc<Partition>) {
+		let sources: Vec<Located> = self
+			.all_sources()
+			.into_iter()
+			.filter(|(_, located)| located.volume == slot.volume)
+			.map(|(_, located)| located)
+			.collect();
+		for located in sources {
+			let id = located.record.id;
+			let cell = slot.holds_settled.lock().entry(id).or_default().clone();
+			if cell.initialized() {
+				continue;
+			}
+			if let Err(error) = cell
+				.get_or_try_init(|| self.settle_source(slot, &located))
+				.await
+			{
+				tracing::debug!(source = %id, error = %format!("{error:#}"), "identity hold merges not settled yet; the next restore check retries");
+				continue;
+			}
+			// A forget that ran during the attempt has already removed
+			// the cell; one inserted after it must not outlive the source.
+			if self.find_source(id).is_none() {
+				let mut cells = slot.holds_settled.lock();
+				if cells.get(&id).is_some_and(|held| Arc::ptr_eq(held, &cell)) {
+					cells.remove(&id);
+				}
+			}
+		}
+	}
+
+	/// One settle attempt for one source. `Ok` fills its cell: every key
+	/// was tried, whatever each came back as. An error leaves it empty.
+	///
+	/// Never calls `store_for` or `ensure_restored`, and holds no map,
+	/// stores or gate guard across the reconcile.
+	async fn settle_source(&self, slot: &Arc<Partition>, located: &Located) -> anyhow::Result<()> {
+		let id = located.record.id;
+		if self.find_source(id).is_none() {
+			anyhow::bail!("source is no longer registered");
+		}
+		if slot.is_detached() || !self.root_attached(&located.volume, &located.record.root) {
+			anyhow::bail!("drive detached");
+		}
+		if slot
+			.filling_from_store
+			.read()
+			.contains(&located.record.root)
+		{
+			anyhow::bail!("map still filling from the store");
+		}
+		#[cfg(test)]
+		hold_reconcile::settle_hooks::attempt(id).await?;
+
+		let open = self.stores.read().get(&id).cloned();
+		let store = match open {
+			Some(store) => store,
+			None => {
+				if !self.holds_pending_unopened(&located.record).await? {
+					return Ok(());
+				}
+				let (store, _) = self
+					.open_store(id)
+					.await
+					.ok_or_else(|| anyhow::anyhow!("source store unavailable"))?;
+				store
+			}
+		};
+		let report = self.reconcile_hold_reassigns(&store).await?;
+		if report.pending > 0 {
+			tracing::warn!(
+				source = %id,
+				pending = report.pending,
+				"identity hold merges still owe an arena step"
+			);
+		}
+		Ok(())
+	}
+
+	/// Whether a source's store, not open as a writer, holds merges whose
+	/// arena step is owed. Read without migrating: a store below schema 9
+	/// cannot hold any, and one that does not exist holds none. `true` when
+	/// a writer opened in the meantime, so the caller reconciles it.
+	async fn holds_pending_unopened(&self, record: &SourceRecord) -> anyhow::Result<bool> {
+		let Some(dir) = self.store_dir_of(record) else {
+			return Ok(false);
+		};
+		let file = dir.join("data.db");
+		let gate = self.open_gate(record.id);
+		let _open = gate.lock().await;
+		if self.stores.read().contains_key(&record.id) {
+			return Ok(true);
+		}
+		if !tokio::fs::try_exists(&file).await.unwrap_or(false) {
+			return Ok(false);
+		}
+		let db = sd_store::SourceManager::open_file_read_only(&file).await?;
+		let pending = if db.schema_version() < 9 {
+			Ok(false)
+		} else {
+			db.hold_reassigns().await.map(|keys| !keys.is_empty())
+		};
+		db.pool().close().await;
+		Ok(pending?)
+	}
+
+	/// Forget whether `source`'s owed merges were tried, on every
+	/// partition, so the next `ensure_restored` tries again. For a merge,
+	/// which writes a new key, and for a forgotten source.
+	pub(crate) fn forget_hold_settlement(&self, source: Uuid) {
+		for slot in self.slots.read().values() {
+			slot.holds_settled.lock().remove(&source);
+		}
+	}
+
+	/// The partition already serving `path`, without creating one.
+	fn existing_slot(&self, path: &Path) -> Option<Arc<Partition>> {
+		let resolved = self.locate(path)?;
+		self.slots.read().get(&resolved.volume).cloned()
+	}
+
 	/// The identity of the bytes behind a record, asked of whichever source
 	/// holds it.
 	///
@@ -2468,6 +2966,10 @@ impl VolumeIndex {
 		if outcome == RestoreOutcome::Snapshot && !already_restored {
 			self.announce_restored(&root);
 		}
+		// Outside the restore gate and whatever `restored` said on entry: a
+		// caller arriving while another settles waits for that attempt, and
+		// one that failed or was cut short is tried again here.
+		self.settle_holds(&slot).await;
 
 		outcome != RestoreOutcome::Nothing || !slot.indexed_paths.read().is_empty()
 	}
@@ -6340,5 +6842,782 @@ pub(crate) mod tests {
 				.await,
 			Some((id, StorePlacement::InLibrary))
 		);
+	}
+}
+
+#[cfg(test)]
+mod hold_reconcile {
+	//! T-RECON: one case per row of the reconcile table, each asserting the
+	//! store (key present or gone) and the arena (uuid at the path, and the
+	//! generation where nothing may be written). Merged-hold state is
+	//! written directly with fixed constants; no sleeps, no wall clock.
+	use super::tests::{test_library, tracked_volume};
+	use super::*;
+	use crate::ops::indexing::metadata::EntryMetadata;
+	use crate::ops::indexing::state::EntryKind;
+
+	/// Test-only seam at the start of a settle attempt, past its detach and
+	/// fill checks. Process-wide, keyed by source, so it reaches attempts
+	/// on any task; a source with no hook installed passes straight through.
+	pub(super) mod settle_hooks {
+		use super::*;
+		use std::sync::OnceLock;
+		use tokio::sync::Notify;
+
+		#[derive(Default)]
+		pub(crate) struct Hook {
+			/// Attempts that reached the seam.
+			pub attempts: u32,
+			/// How many of the next attempts fail.
+			pub fail: u32,
+			/// Signaled when an attempt reaches the seam; the attempt then
+			/// waits for `release`.
+			pub pause: Option<(Arc<Notify>, Arc<Notify>)>,
+		}
+
+		fn hooks() -> &'static Mutex<HashMap<Uuid, Hook>> {
+			static HOOKS: OnceLock<Mutex<HashMap<Uuid, Hook>>> = OnceLock::new();
+			HOOKS.get_or_init(Default::default)
+		}
+
+		pub(crate) fn install(source: Uuid, hook: Hook) {
+			hooks().lock().insert(source, hook);
+		}
+
+		pub(crate) fn attempts(source: Uuid) -> u32 {
+			hooks().lock().get(&source).map_or(0, |hook| hook.attempts)
+		}
+
+		pub(crate) fn update(source: Uuid, change: impl FnOnce(&mut Hook)) {
+			if let Some(hook) = hooks().lock().get_mut(&source) {
+				change(hook);
+			}
+		}
+
+		pub(crate) async fn attempt(source: Uuid) -> anyhow::Result<()> {
+			let (pause, fail) = {
+				let mut all = hooks().lock();
+				let Some(hook) = all.get_mut(&source) else {
+					return Ok(());
+				};
+				hook.attempts += 1;
+				let fail = hook.fail > 0;
+				if fail {
+					hook.fail -= 1;
+				}
+				(hook.pause.clone(), fail)
+			};
+			if let Some((entered, release)) = pause {
+				entered.notify_one();
+				release.notified().await;
+			}
+			if fail {
+				anyhow::bail!("injected settle failure");
+			}
+			Ok(())
+		}
+	}
+
+	const LIBRARY: Uuid = Uuid::from_u128(0x5D186);
+	const HELD_AT: i64 = 1_800_000_000_000;
+
+	fn meta(path: &Path, size: u64) -> EntryMetadata {
+		EntryMetadata {
+			kind: EntryKind::File,
+			path: path.to_path_buf(),
+			size,
+			modified: None,
+			accessed: None,
+			created: None,
+			inode: None,
+			permissions: None,
+			uid: None,
+			gid: None,
+			link_target: None,
+			is_hidden: false,
+		}
+	}
+
+	struct Setup {
+		_data: tempfile::TempDir,
+		_root_dir: tempfile::TempDir,
+		cache: VolumeIndex,
+		root: PathBuf,
+		store: Arc<SourceStore>,
+		library: Arc<crate::infra::db::Database>,
+	}
+
+	async fn setup() -> Setup {
+		let data = tempfile::tempdir().unwrap();
+		let root_dir = tempfile::tempdir().unwrap();
+		let root = root_dir.path().to_path_buf();
+		let library = test_library(data.path()).await;
+		let cache = VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache");
+		cache
+			.attach_library(LIBRARY, library.clone())
+			.await
+			.expect("attach");
+		let anchor = tracked_volume(&library, &root).await;
+		cache
+			.register_source(&root, Some(anchor))
+			.await
+			.expect("register");
+		let store = cache.store_for(&root.join("x")).await.expect("store");
+		Setup {
+			_data: data,
+			_root_dir: root_dir,
+			cache,
+			root,
+			store,
+			library,
+		}
+	}
+
+	impl Setup {
+		/// Records in the store for `names` (size 1, no mtime), as C.
+		async fn records(&self, names: &[String]) -> Vec<Uuid> {
+			let metas: Vec<EntryMetadata> =
+				names.iter().map(|n| meta(&self.root.join(n), 1)).collect();
+			let known = vec![None; metas.len()];
+			let uuids: Vec<Uuid> = self
+				.store
+				.identify(&metas, &known)
+				.await
+				.into_iter()
+				.map(|u| u.expect("identified"))
+				.collect();
+			self.store.flush().await.expect("flush");
+			uuids
+		}
+
+		/// The store side of a committed merge C <- N: the merged hold
+		/// tombstone and the pending arena key.
+		async fn merged(&self, c: Uuid, n: Uuid) {
+			let pool = self.store.db().pool();
+			sqlx::query(
+				"INSERT INTO identity_hold (record_uuid, type, old_path, title, facet, reason,
+				  candidates, held_at, state, resolved_at, resolved_hlc, resolved_device, merged_from)
+				 VALUES (?, 'file', 'old.bin', 'old.bin', '{}', 'pre_epoch_mtime_upgrade', ?, ?,
+				  'merged', ?, '1', ?, ?)",
+			)
+			.bind(c)
+			.bind(format!("[\"{n}\"]"))
+			.bind(HELD_AT)
+			.bind(HELD_AT + 1)
+			.bind(Uuid::from_u128(0xD1))
+			.bind(n)
+			.execute(pool)
+			.await
+			.unwrap();
+			sqlx::query("INSERT INTO _sync_state (key, value) VALUES (?, ?)")
+				.bind(format!("hold_reassign:{c}"))
+				.bind(format!("{{\"from\":\"{n}\",\"revision\":0}}"))
+				.execute(pool)
+				.await
+				.unwrap();
+		}
+
+		async fn arena_put(&self, name: &str, uuid: Uuid, size: u64) {
+			let index = self.cache.create_for_indexing(self.root.clone());
+			let path = self.root.join(name);
+			index
+				.write()
+				.await
+				.add_entry(path.clone(), uuid, meta(&path, size))
+				.unwrap();
+		}
+
+		async fn arena_uuid(&self, name: &str) -> Option<Uuid> {
+			let index = self.cache.resolve_index(&self.root);
+			let index = index.read().await;
+			index.get_entry_uuid(&self.root.join(name))
+		}
+
+		async fn generation(&self) -> u64 {
+			let index = self.cache.resolve_index(&self.root);
+			let index = index.read().await;
+			index.generation()
+		}
+
+		async fn keys(&self) -> Vec<(Uuid, Uuid)> {
+			self.store.db().hold_reassigns().await.unwrap()
+		}
+	}
+
+	fn names(prefix: &str, n: usize) -> Vec<String> {
+		(0..n).map(|i| format!("{prefix}-{i}.bin")).collect()
+	}
+
+	#[tokio::test]
+	async fn reconcile_classifies_every_row_store_first() {
+		let s = setup().await;
+		let all: Vec<String> = [
+			"settled",
+			"reassign",
+			"stale",
+			"conflict",
+			"inuse",
+			"unindexed",
+			"moved",
+		]
+		.iter()
+		.map(|n| format!("{n}.bin"))
+		.collect();
+		let c = s.records(&all).await;
+		let n: Vec<Uuid> = (0..all.len())
+			.map(|i| Uuid::from_u128(0xA00 + i as u128))
+			.collect();
+		for i in 0..all.len() {
+			s.merged(c[i], n[i]).await;
+		}
+		let x = Uuid::from_u128(0xFFF);
+		s.arena_put("settled.bin", c[0], 1).await; // carries C
+		s.arena_put("reassign.bin", n[1], 1).await; // carries N, stat matches
+		s.arena_put("stale.bin", n[2], 7).await; // carries N, size differs
+		s.arena_put("conflict.bin", x, 1).await; // carries X
+		s.arena_put("inuse.bin", n[4], 1).await; // carries N, but C is elsewhere
+		s.arena_put("elsewhere.bin", c[4], 1).await;
+		// unindexed.bin: nothing at the path.
+		// moved: the store has C at moved.bin; the arena still has N at the
+		// pre-crash path and at moved.bin. Only moved.bin may change.
+		s.arena_put("before-move.bin", n[6], 1).await;
+		s.arena_put("moved.bin", n[6], 1).await;
+
+		let report = s.cache.reconcile_hold_reassigns(&s.store).await.unwrap();
+		assert_eq!(report.settled, 1);
+		assert_eq!(report.reassigned, 2, "reassign and moved");
+		assert_eq!(report.stale, 1);
+		assert_eq!(report.conflict, 2, "conflict X and InUse");
+		assert_eq!(report.not_indexed, 1);
+		assert_eq!(report.pending, 4);
+
+		assert_eq!(s.arena_uuid("settled.bin").await, Some(c[0]));
+		assert_eq!(s.arena_uuid("reassign.bin").await, Some(c[1]));
+		assert_eq!(s.arena_uuid("stale.bin").await, Some(n[2]));
+		assert_eq!(s.arena_uuid("conflict.bin").await, Some(x));
+		assert_eq!(s.arena_uuid("inuse.bin").await, Some(n[4]));
+		assert_eq!(s.arena_uuid("moved.bin").await, Some(c[6]));
+		assert_eq!(
+			s.arena_uuid("before-move.bin").await,
+			Some(n[6]),
+			"P never gets C"
+		);
+
+		let mut left: Vec<Uuid> = s.keys().await.into_iter().map(|(c, _)| c).collect();
+		left.sort();
+		let mut expect = vec![c[2], c[3], c[4], c[5]];
+		expect.sort();
+		assert_eq!(left, expect, "only settled and reassigned keys are dropped");
+		assert_eq!(s.store.counts().await.unwrap().arena_reassign_pending, 4);
+		assert_eq!(
+			s.cache.arena_reassign_state(c[2]),
+			Some(ArenaReassignState::Stale)
+		);
+		assert_eq!(
+			s.cache.arena_reassign_state(c[3]),
+			Some(ArenaReassignState::Conflict)
+		);
+		assert_eq!(
+			s.cache.arena_reassign_state(c[4]),
+			Some(ArenaReassignState::Conflict)
+		);
+		assert_eq!(
+			s.cache.arena_reassign_state(c[5]),
+			Some(ArenaReassignState::Pending)
+		);
+
+		// A second run writes nothing to the arena.
+		let generation = s.generation().await;
+		let again = s.cache.reconcile_hold_reassigns(&s.store).await.unwrap();
+		assert_eq!(again.reassigned, 0);
+		assert_eq!(again.pending, 4);
+		assert_eq!(s.generation().await, generation);
+	}
+
+	#[tokio::test]
+	async fn a_record_gone_from_the_store_makes_its_key_obsolete() {
+		let s = setup().await;
+		let c = s.records(&["gone.bin".to_string()]).await[0];
+		let n = Uuid::from_u128(0xB01);
+		s.merged(c, n).await;
+		sqlx::query("DELETE FROM record WHERE uuid = ?")
+			.bind(c)
+			.execute(s.store.db().pool())
+			.await
+			.unwrap();
+		s.arena_put("gone.bin", n, 1).await;
+		let generation = s.generation().await;
+		let report = s.cache.reconcile_hold_reassigns(&s.store).await.unwrap();
+		assert_eq!(report.obsolete, 1);
+		assert!(s.keys().await.is_empty());
+		assert_eq!(s.arena_uuid("gone.bin").await, Some(n), "arena untouched");
+		assert_eq!(s.generation().await, generation);
+	}
+
+	#[tokio::test]
+	async fn a_key_the_hold_does_not_record_is_kept() {
+		let s = setup().await;
+		let c = s.records(&["odd.bin".to_string()]).await[0];
+		let n = Uuid::from_u128(0xC01);
+		s.merged(c, n).await;
+		sqlx::query("UPDATE _sync_state SET value = ? WHERE key = ?")
+			.bind(format!(
+				"{{\"from\":\"{}\",\"revision\":0}}",
+				Uuid::from_u128(0xC02)
+			))
+			.bind(format!("hold_reassign:{c}"))
+			.execute(s.store.db().pool())
+			.await
+			.unwrap();
+		s.arena_put("odd.bin", n, 1).await;
+		let report = s.cache.reconcile_hold_reassigns(&s.store).await.unwrap();
+		assert_eq!(report.corrupt, 1);
+		assert_eq!(s.keys().await.len(), 1);
+		assert_eq!(s.arena_uuid("odd.bin").await, Some(n));
+	}
+
+	/// T-RECON-BATCH: many keys in one partition run in chunks of at most
+	/// 64 per lock, every chunk is processed, and a second run writes
+	/// nothing and leaves the generation where it was.
+	#[tokio::test]
+	async fn every_chunk_of_a_large_backlog_settles_and_a_rerun_is_a_no_op() {
+		let s = setup().await;
+		let count = RECONCILE_CHUNK * 2 + 5;
+		let all = names("batch", count);
+		let c = s.records(&all).await;
+		for (i, name) in all.iter().enumerate() {
+			let n = Uuid::from_u128(0xD000 + i as u128);
+			s.merged(c[i], n).await;
+			s.arena_put(name, n, 1).await;
+		}
+		let report = s.cache.reconcile_hold_reassigns(&s.store).await.unwrap();
+		assert_eq!(report.reassigned, count as u64);
+		assert_eq!(report.chunks, 3, "64 + 64 + 5, one lock per chunk");
+		assert!(s.keys().await.is_empty());
+		for (i, name) in all.iter().enumerate() {
+			assert_eq!(s.arena_uuid(name).await, Some(c[i]));
+		}
+
+		// The keys are gone, so a rerun reads nothing. Re-arm them as
+		// settled work to prove the Settled path bumps no generation.
+		for (i, _) in all.iter().enumerate().take(5) {
+			sqlx::query("INSERT INTO _sync_state (key, value) VALUES (?, ?)")
+				.bind(format!("hold_reassign:{}", c[i]))
+				.bind(format!(
+					"{{\"from\":\"{}\",\"revision\":0}}",
+					Uuid::from_u128(0xD000 + i as u128)
+				))
+				.execute(s.store.db().pool())
+				.await
+				.unwrap();
+		}
+		let generation = s.generation().await;
+		let again = s.cache.reconcile_hold_reassigns(&s.store).await.unwrap();
+		assert_eq!(again.settled, 5);
+		assert_eq!(again.reassigned, 0);
+		assert_eq!(
+			s.generation().await,
+			generation,
+			"settled keys write nothing"
+		);
+		assert!(s.keys().await.is_empty());
+	}
+
+	/// N, the merged-away record a snapshot saved before the merge carries.
+	const N: Uuid = Uuid::from_u128(0xE1);
+
+	/// A new session over a source whose merge C <- N committed, its arena
+	/// step owed, with `in_snapshot` saved at the path. No store is open.
+	struct Restarted {
+		_data: tempfile::TempDir,
+		_root_dir: tempfile::TempDir,
+		cache: VolumeIndex,
+		root: PathBuf,
+		source: Uuid,
+		c: Uuid,
+		library: Arc<crate::infra::db::Database>,
+	}
+
+	const FILE: &str = "moved.bin";
+
+	async fn restarted(in_snapshot: Uuid, merge: bool) -> Restarted {
+		let s = setup().await;
+		let c = s.records(&[FILE.to_string()]).await[0];
+		s.arena_put(FILE, in_snapshot, 1).await;
+		s.cache.mark_indexing_complete(&s.root);
+		s.cache.save_snapshot(&s.root).await.expect("save");
+		// After the save: a save restores first, and its settle would
+		// reconcile a key already there into the snapshot.
+		if merge {
+			s.merged(c, N).await;
+		}
+		let source = s.store.id();
+		s.store.flush().await.expect("flush");
+		s.store.db().pool().close().await;
+		let Setup {
+			_data,
+			_root_dir,
+			cache,
+			root,
+			store,
+			library,
+		} = s;
+		drop(store);
+		drop(cache);
+
+		// A new session, as a restarted daemon sees it.
+		let cache = VolumeIndex::with_sources_dir(Some(_data.path().to_path_buf())).expect("cache");
+		cache
+			.attach_library(LIBRARY, library.clone())
+			.await
+			.expect("attach");
+		assert!(cache.open_stores().is_empty());
+		Restarted {
+			_data,
+			_root_dir,
+			cache,
+			root,
+			source,
+			c,
+			library,
+		}
+	}
+
+	impl Restarted {
+		async fn arena_uuid(&self) -> Option<Uuid> {
+			let index = self.cache.resolve_index(&self.root);
+			let index = index.read().await;
+			index.get_entry_uuid(&self.root.join(FILE))
+		}
+
+		fn file(&self) -> PathBuf {
+			let record = self.cache.find_source(self.source).expect("source").record;
+			self.cache
+				.store_dir_of(&record)
+				.expect("dir")
+				.join("data.db")
+		}
+
+		/// The store's keys, read without opening a writer.
+		async fn keys(&self) -> Vec<(Uuid, Uuid)> {
+			let db = sd_store::SourceManager::open_file_read_only(&self.file())
+				.await
+				.expect("read");
+			let keys = db.hold_reassigns().await.expect("keys");
+			db.pool().close().await;
+			keys
+		}
+
+		fn slot(&self) -> Arc<Partition> {
+			self.cache.existing_slot(&self.root).expect("slot")
+		}
+
+		fn settled(&self) -> bool {
+			self.slot()
+				.holds_settled
+				.lock()
+				.get(&self.source)
+				.is_some_and(|cell| cell.initialized())
+		}
+
+		async fn restore(&self) {
+			assert!(self.cache.ensure_restored(&self.root).await);
+		}
+	}
+
+	fn hook(source: Uuid) -> (Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>) {
+		let entered = Arc::new(tokio::sync::Notify::new());
+		let release = Arc::new(tokio::sync::Notify::new());
+		settle_hooks::install(
+			source,
+			settle_hooks::Hook {
+				pause: Some((entered.clone(), release.clone())),
+				..Default::default()
+			},
+		);
+		(entered, release)
+	}
+
+	fn failing(source: Uuid, fail: u32) {
+		settle_hooks::install(
+			source,
+			settle_hooks::Hook {
+				fail,
+				..Default::default()
+			},
+		);
+	}
+
+	/// T-SETTLE-FIRST: the first `ensure_restored` of a new session puts C
+	/// at P although the source's store was not open, and settles the key.
+	#[tokio::test]
+	async fn the_first_restore_settles_a_merge_whose_store_is_not_open() {
+		let r = restarted(N, true).await;
+		assert_eq!(r.keys().await.len(), 1);
+		r.restore().await;
+		assert_eq!(r.arena_uuid().await, Some(r.c));
+		assert!(r.keys().await.is_empty());
+		assert!(r.settled());
+	}
+
+	/// A store first opened through `store_for`, after a restore that did
+	/// not settle, reconciles on that open.
+	#[tokio::test]
+	async fn a_store_first_opened_after_the_restore_reconciles_on_open() {
+		let r = restarted(N, true).await;
+		failing(r.source, u32::MAX);
+		r.restore().await;
+		assert_eq!(r.arena_uuid().await, Some(N), "the settle failed");
+		assert!(r.cache.open_stores().is_empty());
+		r.cache.store_for(&r.root.join(FILE)).await.expect("store");
+		assert_eq!(r.arena_uuid().await, Some(r.c));
+		assert!(r.keys().await.is_empty());
+	}
+
+	/// Two first callers share one attempt; neither returns before it ends,
+	/// and both see C.
+	#[tokio::test]
+	async fn concurrent_first_callers_share_one_attempt_and_both_see_it() {
+		let r = restarted(N, true).await;
+		let (entered, release) = hook(r.source);
+		let watch = async {
+			entered.notified().await;
+			assert_eq!(r.arena_uuid().await, Some(N), "the attempt is held");
+			release.notify_one();
+		};
+		let first = async {
+			r.restore().await;
+			r.arena_uuid().await
+		};
+		let second = async {
+			r.restore().await;
+			r.arena_uuid().await
+		};
+		let (a, b, ()) = tokio::join!(first, second, watch);
+		assert_eq!((a, b), (Some(r.c), Some(r.c)));
+		assert_eq!(settle_hooks::attempts(r.source), 1);
+	}
+
+	/// The caller running the attempt is dropped partway: the cell stays
+	/// empty and the next caller settles.
+	#[tokio::test]
+	async fn a_canceled_attempt_leaves_the_cell_empty_for_the_next_caller() {
+		let r = restarted(N, true).await;
+		let (entered, _release) = hook(r.source);
+		tokio::select! {
+			_ = r.cache.ensure_restored(&r.root) => panic!("the attempt is held"),
+			_ = entered.notified() => {}
+		}
+		assert!(!r.settled());
+		assert_eq!(r.arena_uuid().await, Some(N));
+		settle_hooks::update(r.source, |hook| hook.pause = None);
+		r.restore().await;
+		assert_eq!(r.arena_uuid().await, Some(r.c));
+		assert_eq!(settle_hooks::attempts(r.source), 2);
+	}
+
+	/// A failed attempt fails nothing; the key stays pending and the next
+	/// call settles it. A detached drive and a fill in progress defer the
+	/// same way.
+	#[tokio::test]
+	async fn a_failed_or_deferred_attempt_is_retried_by_the_next_call() {
+		let r = restarted(N, true).await;
+		failing(r.source, 1);
+		r.restore().await;
+		assert_eq!(r.arena_uuid().await, Some(N));
+		assert_eq!(r.keys().await.len(), 1);
+		assert!(!r.settled());
+
+		r.slot().set_detached(true);
+		r.restore().await;
+		assert!(!r.settled(), "a detached drive is not written");
+		r.slot().set_detached(false);
+
+		r.slot().filling_from_store.write().insert(r.root.clone());
+		r.restore().await;
+		assert!(!r.settled(), "a fill in progress defers");
+		r.slot().filling_from_store.write().remove(&r.root);
+		assert_eq!(
+			settle_hooks::attempts(r.source),
+			1,
+			"deferred before the seam"
+		);
+
+		r.restore().await;
+		assert_eq!(r.arena_uuid().await, Some(r.c));
+		assert!(r.keys().await.is_empty());
+	}
+
+	/// A genuine conflict is tried, stays pending and visible, and the
+	/// restore still answers. Filled means attempted, not resolved.
+	#[tokio::test]
+	async fn a_conflict_stays_pending_and_the_restore_still_answers() {
+		let other = Uuid::from_u128(0xE2);
+		let r = restarted(other, true).await;
+		r.restore().await;
+		assert_eq!(r.arena_uuid().await, Some(other));
+		assert_eq!(r.keys().await.len(), 1);
+		assert_eq!(
+			r.cache.arena_reassign_state(r.c),
+			Some(ArenaReassignState::Conflict)
+		);
+		assert!(r.settled());
+	}
+
+	/// A source with nothing owed gets no writer from the restore path, and
+	/// a store below schema 9 is read without migrating it.
+	#[tokio::test]
+	async fn the_restore_opens_no_writer_without_keys_and_migrates_nothing() {
+		let r = restarted(N, false).await;
+		r.restore().await;
+		assert!(r.cache.open_stores().is_empty());
+		assert!(r.settled());
+
+		let r = restarted(N, true).await;
+		let options = sqlx::sqlite::SqliteConnectOptions::new().filename(r.file());
+		let mut conn = sqlx::ConnectOptions::connect(&options).await.expect("open");
+		sqlx::query("PRAGMA user_version = 8")
+			.execute(&mut conn)
+			.await
+			.expect("version");
+		sqlx::Connection::close(conn).await.expect("close");
+		r.restore().await;
+		assert!(r.cache.open_stores().is_empty());
+		assert!(r.settled(), "below schema 9 nothing is owed");
+		let db = sd_store::SourceManager::open_file_read_only(&r.file())
+			.await
+			.expect("read");
+		assert_eq!(db.schema_version(), 8, "not migrated");
+		db.pool().close().await;
+	}
+
+	/// With every cell filled a restore makes no attempt; settling twice
+	/// changes nothing. A merge's or a forget's removal of the cell makes
+	/// the next call try again, and an attempt that was running when the
+	/// cell went fills only the cell it started with.
+	#[tokio::test]
+	async fn removing_a_cell_makes_the_next_restore_try_again() {
+		let r = restarted(N, true).await;
+		let (entered, release) = hook(r.source);
+		let forget = async {
+			entered.notified().await;
+			r.cache.forget_hold_settlement(r.source);
+			release.notify_one();
+		};
+		tokio::join!(r.restore(), forget);
+		assert!(!r.settled(), "the running attempt's cell was removed");
+		settle_hooks::update(r.source, |hook| hook.pause = None);
+
+		r.restore().await;
+		assert!(r.settled());
+		assert_eq!(settle_hooks::attempts(r.source), 2);
+		let generation = {
+			let index = r.cache.resolve_index(&r.root);
+			let index = index.read().await;
+			index.generation()
+		};
+		r.restore().await;
+		assert_eq!(
+			settle_hooks::attempts(r.source),
+			2,
+			"a filled cell makes no attempt"
+		);
+		let index = r.cache.resolve_index(&r.root);
+		assert_eq!(index.read().await.generation(), generation);
+
+		r.cache.forget_hold_settlement(r.source);
+		r.restore().await;
+		assert_eq!(settle_hooks::attempts(r.source), 3);
+		assert_eq!(
+			r.arena_uuid().await,
+			Some(r.c),
+			"settling again changes nothing"
+		);
+
+		r.cache.forget_source(r.source).await.expect("forgotten");
+		assert!(r.slot().holds_settled.lock().get(&r.source).is_none());
+	}
+
+	/// Relocation clears the new root and refills it from the store, which
+	/// already binds C, so a settled merge stays settled and no cell needs
+	/// removing.
+	#[tokio::test]
+	async fn relocating_a_settled_source_keeps_the_held_record() {
+		let r = restarted(N, true).await;
+		r.restore().await;
+		assert_eq!(r.arena_uuid().await, Some(r.c));
+		let moved = tempfile::tempdir().unwrap();
+		let new_root = moved.path().to_path_buf();
+		std::fs::write(new_root.join(FILE), b"x").expect("file");
+		let anchor = tracked_volume(&r.library, &new_root).await;
+		let mut announced = r.cache.subscribe_restored_roots();
+		r.cache
+			.relocate_source(r.source, &new_root, Some(anchor))
+			.await
+			.expect("relocated");
+		// The new drive's map is new to this session, so its restore fills
+		// it from the store on a task of its own; wait for that fill to land.
+		if r.cache.is_filling_from_store(&new_root) {
+			loop {
+				let announced = announced.recv().await.expect("announcement");
+				if announced == RootAnnouncement::Available(new_root.clone()) {
+					break;
+				}
+			}
+		}
+		r.cache.ensure_restored(&new_root).await;
+		let index = r.cache.resolve_index(&new_root);
+		let at = index.read().await.get_entry_uuid(&new_root.join(FILE));
+		assert_eq!(at, Some(r.c), "the refill carries C, never N");
+		assert!(r.keys().await.is_empty());
+	}
+
+	/// More than one chunk of keys settles through the restore, and a
+	/// second restore writes nothing and leaves the generation as it was.
+	#[tokio::test]
+	async fn a_large_backlog_settles_through_the_restore_in_chunks() {
+		let s = setup().await;
+		let count = RECONCILE_CHUNK * 2 + 5;
+		let all = names("restore", count);
+		let c = s.records(&all).await;
+		let n = |i: usize| Uuid::from_u128(0xF000 + i as u128);
+		for (i, name) in all.iter().enumerate() {
+			s.arena_put(name, n(i), 1).await;
+		}
+		s.cache.mark_indexing_complete(&s.root);
+		s.cache.save_snapshot(&s.root).await.expect("save");
+		for i in 0..count {
+			s.merged(c[i], n(i)).await;
+		}
+		s.store.flush().await.expect("flush");
+		s.store.db().pool().close().await;
+		let Setup {
+			_data,
+			_root_dir,
+			cache,
+			root,
+			store,
+			library,
+		} = s;
+		drop(store);
+		drop(cache);
+		let cache = VolumeIndex::with_sources_dir(Some(_data.path().to_path_buf())).expect("cache");
+		cache
+			.attach_library(LIBRARY, library)
+			.await
+			.expect("attach");
+		assert!(cache.ensure_restored(&root).await);
+		let index = cache.resolve_index(&root);
+		for (i, name) in all.iter().enumerate() {
+			assert_eq!(
+				index.read().await.get_entry_uuid(&root.join(name)),
+				Some(c[i])
+			);
+		}
+		let generation = index.read().await.generation();
+		assert!(cache.ensure_restored(&root).await);
+		assert_eq!(index.read().await.generation(), generation);
+		let store = cache.store_for(&root.join("x")).await.expect("store");
+		assert!(store.db().hold_reassigns().await.unwrap().is_empty());
 	}
 }

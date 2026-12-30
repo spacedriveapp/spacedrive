@@ -133,9 +133,13 @@ impl SourceManager {
 	/// Bring the store to the current schema version, then apply the record
 	/// table and the data type's facet DDL. The DDL is idempotent; the
 	/// migrations run once each and only on a writer.
-	async fn apply_schema(pool: &SqlitePool, schema: &DataTypeSchema) -> Result<()> {
+	async fn apply_schema(
+		pool: &SqlitePool,
+		db_path: &Path,
+		schema: &DataTypeSchema,
+	) -> Result<()> {
 		Self::refuse_unaddressable_generation(pool).await?;
-		crate::migrate::run(pool).await?;
+		crate::migrate::run(pool, db_path).await?;
 		sqlx::raw_sql(RECORD_SCHEMA).execute(pool).await?;
 		for sql in crate::provenance::PROVENANCE_SCHEMA {
 			sqlx::query(sql).execute(pool).await?;
@@ -195,9 +199,10 @@ impl SourceManager {
 		let source_dir = self.sources_dir.join(source_id);
 		std::fs::create_dir_all(&source_dir)?;
 
-		let pool = open_pool(&source_dir.join("data.db"), true).await?;
+		let db_path = source_dir.join("data.db");
+		let pool = open_pool(&db_path, true).await?;
 
-		Self::apply_schema(&pool, schema).await?;
+		Self::apply_schema(&pool, &db_path, schema).await?;
 		Self::store_schema(&pool, schema).await?;
 
 		pool.close().await;
@@ -212,11 +217,16 @@ impl SourceManager {
 			return Err(Error::SourceNotFound(source_id.to_string()));
 		}
 
-		let pool = open_pool(&source_dir.join("data.db"), false).await?;
+		let db_path = source_dir.join("data.db");
+		let pool = open_pool(&db_path, false).await?;
 		let schema = Self::load_schema(&pool).await?;
 
 		// An index created before a record table was introduced still needs it.
-		Self::apply_schema(&pool, &schema).await?;
+		// A failed upgrade closes the pool so nothing it opened lingers.
+		if let Err(error) = Self::apply_schema(&pool, &db_path, &schema).await {
+			pool.close().await;
+			return Err(error);
+		}
 
 		let epoch = crate::record::next_scan_epoch(&pool).await? - 1;
 		let db = SourceDb::new(pool, schema, epoch.max(0), crate::migrate::SCHEMA_VERSION);
@@ -246,9 +256,21 @@ impl SourceManager {
 		}
 
 		db.pool().close().await;
-		let writer = self.open(source_id).await?;
-		writer.pool().close().await;
-		Self::open_file_read_only(&db_path).await
+		match self.open(source_id).await {
+			Ok(writer) => {
+				writer.pool().close().await;
+				Self::open_file_read_only(&db_path).await
+			}
+			// Another opener holds the write lock, most likely migrating this
+			// store, or the backup an upgrade needs could not be made. Either
+			// way the store is intact at its old version, which this build can
+			// read; hold-aware readers check `schema_version()` first.
+			Err(error) if error.is_busy() || matches!(error, Error::BackupFailed(_)) => {
+				tracing::warn!(source_id, %error, "store not upgraded; reading it at its current version");
+				Self::open_file_read_only(&db_path).await
+			}
+			Err(error) => Err(error),
+		}
 	}
 
 	/// The same read-only open against a database file wherever it lives.
@@ -264,10 +286,11 @@ impl SourceManager {
 		let schema = Self::load_schema(&pool).await?;
 		let version = crate::migrate::version(&pool).await?;
 		if version > crate::migrate::SCHEMA_VERSION {
-			return Err(Error::UnsupportedGeneration(format!(
-				"store schema version {version} is newer than this build's {}",
-				crate::migrate::SCHEMA_VERSION
-			)));
+			pool.close().await;
+			return Err(Error::NewerSchema {
+				found: version,
+				supported: crate::migrate::SCHEMA_VERSION,
+			});
 		}
 
 		// The epoch only stamps writes, which this handle cannot make.
@@ -285,12 +308,16 @@ impl SourceManager {
 			return Err(Error::SourceNotFound(source_id.to_string()));
 		}
 
-		let pool = open_pool(&source_dir.join("data.db"), false).await?;
+		let db_path = source_dir.join("data.db");
+		let pool = open_pool(&db_path, false).await?;
 		let stored_schema = Self::load_schema(&pool).await?;
 		let migration_result = diff_schemas(&stored_schema, current_schema);
 
 		// New facet tables and columns both land through the idempotent DDL path.
-		Self::apply_schema(&pool, current_schema).await?;
+		if let Err(error) = Self::apply_schema(&pool, &db_path, current_schema).await {
+			pool.close().await;
+			return Err(error);
+		}
 
 		if !migration_result.applied.is_empty() {
 			Self::store_schema(&pool, current_schema).await?;

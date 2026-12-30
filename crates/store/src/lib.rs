@@ -64,8 +64,10 @@ pub mod error;
 pub mod file;
 pub mod fts;
 pub mod grants;
+pub mod hold;
 pub mod image;
 pub mod migrate;
+pub mod pre_upgrade;
 pub mod provenance;
 pub mod read;
 pub mod record;
@@ -101,8 +103,9 @@ pub use file::{
 	clear_content_errors, content_of, copies_of_content, count_files_needing_content,
 	count_files_needing_verification, duplicate_copies, files_needing_content,
 	files_needing_verification, filesystem_schema, mark_content_unreadable,
-	name_content_kind_by_extension, ContentCopy, FileKind, FileWrite, Ledger, Observation,
-	PendingContent, PendingVerification, Resolution, SubtreeRename, Watermark,
+	name_content_kind_by_extension, ContentCopy, FileKind, FileWrite, FilesApplied, Forgotten,
+	HoldPlan, Ledger, Observation, PendingContent, PendingVerification, Resolution, SubtreeRename,
+	SweepEnd, Watermark, HOLD_REASON_PRE_EPOCH,
 };
 pub use grants::{GrantAssertions, GrantIssuer, GrantRevocation, GrantRow};
 pub use image::{

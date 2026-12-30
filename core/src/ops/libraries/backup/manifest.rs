@@ -10,6 +10,10 @@
 //! SeaORM tracks them. A build restores a backup only when it knows every
 //! migration the backup has applied; a backup from a newer build is refused
 //! instead of being opened and migrated downward.
+//!
+//! Format 2 has format 1's layout. The number moved because builds that only
+//! know format 1 never compare a backup's source stores with the schema they
+//! support, and would swap in stores they cannot open.
 
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -17,7 +21,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 /// Bump when the layout or the meaning of a manifest field changes.
-pub const MANIFEST_FORMAT: u32 = 1;
+pub const MANIFEST_FORMAT: u32 = 2;
 
 pub const MANIFEST_FILE: &str = "manifest.json";
 

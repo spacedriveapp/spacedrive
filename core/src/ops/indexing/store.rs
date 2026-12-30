@@ -21,8 +21,8 @@ use std::time::{Duration, UNIX_EPOCH};
 
 use anyhow::{Context, Result};
 use sd_store::{
-	filesystem_schema, ContentIdentity, FileKind, FileWrite, ImageFacet, Ledger, Observation,
-	PendingFacet, SourceDb, SourceManager, SubtreeRename, VideoFacet,
+	filesystem_schema, ContentIdentity, FileKind, FileWrite, Forgotten, HoldPlan, ImageFacet,
+	Ledger, Observation, PendingFacet, SourceDb, SourceManager, SubtreeRename, VideoFacet,
 };
 use tokio::sync::{mpsc, oneshot};
 use uuid::Uuid;
@@ -77,6 +77,37 @@ enum Ingest {
 	/// Commit what is pending and answer with what has failed to land since
 	/// the previous flush barrier. Nothing is the only success.
 	Flush(oneshot::Sender<Failures>),
+	/// Merge or discard an identity hold, behind everything staged, so a
+	/// resolution serializes with walks and the watcher.
+	ResolveHold {
+		op: HoldOp,
+		reply: oneshot::Sender<sd_store::Result<HoldResolution>>,
+	},
+}
+
+/// One resolution of an identity hold, as the writer runs it.
+#[derive(Debug, Clone)]
+pub enum HoldOp {
+	Merge {
+		record: Uuid,
+		candidate: Uuid,
+		overlay: Option<sd_store::hold::OverlayChoice>,
+		stamp: sd_store::Stamp,
+		at: i64,
+	},
+	Discard {
+		record: Uuid,
+		confirm: String,
+		stamp: sd_store::Stamp,
+		at: i64,
+	},
+}
+
+/// What a resolution did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HoldResolution {
+	Merged(sd_store::hold::MergeOutcome),
+	Discarded(sd_store::hold::DiscardOutcome),
 }
 
 /// Writes that failed to land since the last flush barrier, and why the last
@@ -127,6 +158,11 @@ pub struct SourceCounts {
 	/// copy: each distinct content counted once, plus every file that has no
 	/// content identity yet, which is unique until proven otherwise.
 	pub unique_bytes: u64,
+	/// Records held after a legacy pre-1970 move, waiting for a merge or a
+	/// discard. They are counted here and nowhere else.
+	pub identity_holds: u64,
+	/// Merges whose arena step has not landed yet.
+	pub arena_reassign_pending: u64,
 }
 
 /// One copy of some bytes inside a source.
@@ -810,7 +846,16 @@ impl SourceStore {
 		.fetch_one(self.db.pool())
 		.await
 		.ok()?;
+		let identity_holds = self.db.identity_hold_count().await.unwrap_or(0);
+		let arena_reassign_pending = self
+			.db
+			.hold_reassigns()
+			.await
+			.map(|keys| keys.len() as u64)
+			.unwrap_or(0);
 		Some(SourceCounts {
+			identity_holds,
+			arena_reassign_pending,
 			records: row.0.max(0) as u64,
 			directories: row.1.max(0) as u64,
 			bytes: row.2.unwrap_or(0).max(0) as u64,
@@ -840,6 +885,23 @@ impl SourceStore {
 				self.id
 			),
 		}
+	}
+
+	/// Merge or discard an identity hold through the writer, so it lands
+	/// behind every staged write and the ledger moves only after it commits.
+	pub async fn resolve_hold(&self, op: HoldOp) -> Result<HoldResolution> {
+		let (reply, wait) = oneshot::channel();
+		if self
+			.tx
+			.send(Ingest::ResolveHold { op, reply })
+			.await
+			.is_err()
+		{
+			anyhow::bail!("source store writer is gone");
+		}
+		Ok(wait
+			.await
+			.context("source store writer dropped the resolution")??)
 	}
 
 	async fn send(&self, ingest: Ingest) {
@@ -1001,6 +1063,9 @@ async fn write_loop(
 	let db = &store.db;
 	let mut writes: Vec<FileWrite> = Vec::with_capacity(BATCH_SIZE);
 	let mut removals: Vec<Uuid> = Vec::new();
+	// Records to move into an identity hold instead of removing, staged
+	// beside the removals and committed in the same transaction.
+	let mut holds: Vec<HoldPlan> = Vec::new();
 	let mut renames: Vec<SubtreeRename> = Vec::new();
 	// Writes that failed to land since the last flush barrier. The next
 	// flush reports them so no job can mistake drainage for durability.
@@ -1009,25 +1074,27 @@ async fn write_loop(
 	loop {
 		// A partial batch waits out the linger; an empty one waits forever, so
 		// an idle source costs nothing.
-		let next = if writes.is_empty() && removals.is_empty() && renames.is_empty() {
-			rx.recv().await
-		} else {
-			match tokio::time::timeout(BATCH_LINGER, rx.recv()).await {
-				Ok(next) => next,
-				Err(_) => {
-					store
-						.commit(
-							&mut ledger,
-							&mut writes,
-							&mut removals,
-							&mut renames,
-							&mut failures,
-						)
-						.await;
-					continue;
+		let next =
+			if writes.is_empty() && removals.is_empty() && holds.is_empty() && renames.is_empty() {
+				rx.recv().await
+			} else {
+				match tokio::time::timeout(BATCH_LINGER, rx.recv()).await {
+					Ok(next) => next,
+					Err(_) => {
+						store
+							.commit(
+								&mut ledger,
+								&mut writes,
+								&mut removals,
+								&mut holds,
+								&mut renames,
+								&mut failures,
+							)
+							.await;
+						continue;
+					}
 				}
-			}
-		};
+			};
 
 		let Some(ingest) = next else {
 			store
@@ -1035,6 +1102,7 @@ async fn write_loop(
 					&mut ledger,
 					&mut writes,
 					&mut removals,
+					&mut holds,
 					&mut renames,
 					&mut failures,
 				)
@@ -1085,7 +1153,9 @@ async fn write_loop(
 				// rows stay: the bytes may still sit behind another record,
 				// and a hash is evidence worth keeping either way.
 				if from != observation.external_id && ledger.uuid_of(&from).is_some() {
-					removals.extend(ledger.forget_tree(&observation.external_id));
+					let (gone, held) = ledger.forget_tree(&observation.external_id);
+					removals.extend(gone);
+					holds.extend(held);
 				}
 
 				// The mover rebinds first, at its old key: a directory's
@@ -1124,9 +1194,15 @@ async fn write_loop(
 				subtree,
 			} => {
 				if subtree {
-					removals.extend(ledger.forget_tree(&external_id));
-				} else if let Some(uuid) = ledger.forget(&external_id) {
-					removals.push(uuid);
+					let (gone, held) = ledger.forget_tree(&external_id);
+					removals.extend(gone);
+					holds.extend(held);
+				} else {
+					match ledger.forget(&external_id) {
+						Some(Forgotten::Gone(uuid)) => removals.push(uuid),
+						Some(Forgotten::Held(plan)) => holds.push(plan),
+						None => {}
+					}
 				}
 			}
 			Ingest::BeginSweep => {
@@ -1137,6 +1213,7 @@ async fn write_loop(
 						&mut ledger,
 						&mut writes,
 						&mut removals,
+						&mut holds,
 						&mut renames,
 						&mut failures,
 					)
@@ -1144,12 +1221,15 @@ async fn write_loop(
 				ledger.begin_sweep();
 			}
 			Ingest::FinishSweep { unreachable } => {
-				removals.extend(ledger.finish_sweep(&unreachable));
+				let end = ledger.finish_sweep(&unreachable);
+				removals.extend(end.gone);
+				holds.extend(end.holds);
 				store
 					.commit(
 						&mut ledger,
 						&mut writes,
 						&mut removals,
+						&mut holds,
 						&mut renames,
 						&mut failures,
 					)
@@ -1170,6 +1250,7 @@ async fn write_loop(
 						&mut ledger,
 						&mut writes,
 						&mut removals,
+						&mut holds,
 						&mut renames,
 						&mut failures,
 					)
@@ -1192,6 +1273,7 @@ async fn write_loop(
 						&mut ledger,
 						&mut writes,
 						&mut removals,
+						&mut holds,
 						&mut renames,
 						&mut failures,
 					)
@@ -1208,6 +1290,7 @@ async fn write_loop(
 						&mut ledger,
 						&mut writes,
 						&mut removals,
+						&mut holds,
 						&mut renames,
 						&mut failures,
 					)
@@ -1223,6 +1306,7 @@ async fn write_loop(
 						&mut ledger,
 						&mut writes,
 						&mut removals,
+						&mut holds,
 						&mut renames,
 						&mut failures,
 					)
@@ -1238,11 +1322,27 @@ async fn write_loop(
 						&mut ledger,
 						&mut writes,
 						&mut removals,
+						&mut holds,
 						&mut renames,
 						&mut failures,
 					)
 					.await;
 				let _ = done.send(std::mem::take(&mut failures));
+			}
+			Ingest::ResolveHold { op, reply } => {
+				// Behind whatever is staged, as `Identified` is: the
+				// candidate's latest facet must be in the store first.
+				store
+					.commit(
+						&mut ledger,
+						&mut writes,
+						&mut removals,
+						&mut holds,
+						&mut renames,
+						&mut failures,
+					)
+					.await;
+				let _ = reply.send(resolve_hold(db, &mut ledger, op).await);
 			}
 		}
 
@@ -1252,12 +1352,62 @@ async fn write_loop(
 					&mut ledger,
 					&mut writes,
 					&mut removals,
+					&mut holds,
 					&mut renames,
 					&mut failures,
 				)
 				.await;
 		}
 	}
+}
+
+/// Run one hold resolution against the store, then move the ledger. The
+/// ledger changes only after the store transaction committed, so a failed
+/// merge or discard leaves bindings and the retired set exactly as they were.
+async fn resolve_hold(
+	db: &SourceDb,
+	ledger: &mut Ledger,
+	op: HoldOp,
+) -> sd_store::Result<HoldResolution> {
+	match op {
+		HoldOp::Merge {
+			record,
+			candidate,
+			overlay,
+			stamp,
+			at,
+		} => {
+			let outcome = db
+				.merge_hold(record, candidate, overlay, &stamp, at)
+				.await?;
+			if let sd_store::hold::MergeOutcome::Merged { from, .. } = &outcome {
+				ledger.replace_identity(*from, record);
+				ledger.unretire(record);
+				ledger.retire([*from]);
+			}
+			Ok(HoldResolution::Merged(outcome))
+		}
+		HoldOp::Discard {
+			record,
+			confirm,
+			stamp,
+			at,
+		} => {
+			// The held uuid is already retired; a discard keeps it so.
+			let outcome = db.discard_hold(record, &confirm, &stamp, at).await?;
+			Ok(HoldResolution::Discarded(outcome))
+		}
+	}
+}
+
+/// Unix milliseconds now, the time a hold is stamped with. Only the writer
+/// reads the clock; the store takes the value as an argument, so its tests
+/// pass a fixed one.
+fn unix_now_ms() -> i64 {
+	std::time::SystemTime::now()
+		.duration_since(std::time::UNIX_EPOCH)
+		.map(|elapsed| i64::try_from(elapsed.as_millis()).unwrap_or(i64::MAX))
+		.unwrap_or(0)
 }
 
 /// The writer's handle on its store, and where it reports a full disk.
@@ -1286,16 +1436,39 @@ impl Committer {
 		ledger: &mut Ledger,
 		writes: &mut Vec<FileWrite>,
 		removals: &mut Vec<Uuid>,
+		holds: &mut Vec<HoldPlan>,
 		renames: &mut Vec<SubtreeRename>,
 		failures: &mut Failures,
 	) {
-		if writes.is_empty() && removals.is_empty() && renames.is_empty() {
+		if writes.is_empty() && removals.is_empty() && holds.is_empty() && renames.is_empty() {
 			return;
 		}
+		// A hold that cannot land must not fall back to a removal: the
+		// record stays in the store, unbound, and the next sweep decides
+		// again. Holds join the removals for the salvage's skip check.
+		let plans = std::mem::take(holds);
+		let held_at = unix_now_ms();
+		removals.extend(plans.iter().map(|plan| plan.record));
+		let plain: Vec<Uuid> = removals
+			.iter()
+			.copied()
+			.filter(|uuid| !plans.iter().any(|plan| plan.record == *uuid))
+			.collect();
 
-		match self.db.apply_files(writes, removals, renames, None).await {
+		match self
+			.db
+			.apply_files_with_holds(writes, &plain, &plans, held_at, renames, None)
+			.await
+		{
 			Ok(applied) => {
-				tracing::trace!(applied, removed = removals.len(), "source store batch");
+				tracing::trace!(
+					applied = applied.applied,
+					removed = plain.len(),
+					held = applied.held.len(),
+					"source store batch"
+				);
+				// Retired only now that the transaction committed.
+				ledger.retire(applied.held);
 				self.disk_full.lock().reason = None;
 			}
 			Err(error) if error.is_disk_full() => {
@@ -1319,7 +1492,12 @@ impl Committer {
 				// row, and name the row that actually failed, because a
 				// batch-sized error message hides the bug.
 				tracing::error!(%error, rows = writes.len(), "source store batch failed; salvaging row by row");
-				if let Err(error) = self.db.apply_files(&[], removals, renames, None).await {
+				if let Err(error) = self
+					.db
+					.apply_files_with_holds(&[], &plain, &plans, held_at, renames, None)
+					.await
+					.map(|applied| ledger.retire(applied.held))
+				{
 					tracing::error!(%error, "removals and renames failed to land");
 					self.failed(failures, removals.len() + renames.len(), &error);
 				}

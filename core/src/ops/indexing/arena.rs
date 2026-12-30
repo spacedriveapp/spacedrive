@@ -711,6 +711,35 @@ impl Arena {
 			.map(|(path, _)| path.clone())
 	}
 
+	/// Rebind the entry at `path` from record `from` to record `to`, as a
+	/// resolved identity hold merges two store records. Slot, path, stat,
+	/// rollups and order are untouched; repeating the call is a no-op.
+	pub fn reassign_uuid(
+		&mut self,
+		path: &Path,
+		from: Uuid,
+		to: Uuid,
+	) -> Result<(), ReassignError> {
+		let id = *self.path_index.get(path).ok_or(ReassignError::NotIndexed)?;
+		match self.entry_uuids.get(&id).copied() {
+			Some(held) if held == to => return Ok(()),
+			Some(held) if held == from => {}
+			held => return Err(ReassignError::Mismatch { held }),
+		}
+		if let Some((other, _)) = self
+			.entry_uuids
+			.iter()
+			.find(|(other, uuid)| **other != id && **uuid == to)
+		{
+			return Err(ReassignError::InUse(
+				self.reconstruct_path(*other).unwrap_or_default(),
+			));
+		}
+		self.entry_uuids.insert(id, to);
+		self.mark_dirty();
+		Ok(())
+	}
+
 	pub fn get_content_kind(&self, path: &PathBuf) -> ContentKind {
 		let entry_id = match self.path_index.get(path) {
 			Some(&id) => id,
@@ -1781,6 +1810,14 @@ impl Arena {
 		index.recompute_collections();
 		index
 	}
+}
+
+/// Why [`Arena::reassign_uuid`] refused.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ReassignError {
+	NotIndexed,
+	Mismatch { held: Option<Uuid> },
+	InUse(PathBuf),
 }
 
 impl Default for Arena {
@@ -2889,5 +2926,113 @@ mod rollup_tests {
 		moved(&mut index, "remove a child directory", &|index| {
 			assert!(index.remove_directory_tree(&dir.join("sub")) > 0);
 		});
+	}
+}
+
+#[cfg(test)]
+mod hold_reassign {
+	use super::*;
+
+	const FROM: Uuid = Uuid::from_u128(0x0187_0000_0000_7000_8000_0000_0000_00a1);
+	const TO: Uuid = Uuid::from_u128(0x0187_0000_0000_7000_8000_0000_0000_00c1);
+	const OTHER: Uuid = Uuid::from_u128(0x0187_0000_0000_7000_8000_0000_0000_00f1);
+
+	fn file(index: &mut Arena, path: &Path, uuid: Uuid) {
+		let metadata = EntryMetadata {
+			kind: EntryKind::File,
+			path: path.to_path_buf(),
+			size: 100,
+			modified: None,
+			accessed: None,
+			created: None,
+			inode: None,
+			permissions: None,
+			uid: None,
+			gid: None,
+			link_target: None,
+			is_hidden: false,
+		};
+		index.add_entry(path.to_path_buf(), uuid, metadata).unwrap();
+	}
+
+	#[test]
+	fn reassign_rebinds_only_the_uuid() {
+		let mut index = Arena::new().unwrap();
+		let p = PathBuf::from("/vol/b/a.bin");
+		file(&mut index, &p, FROM);
+		let size = index.subtree_size(&Path::new("/vol")).unwrap();
+		let len = index.len();
+		let generation = index.generation();
+
+		assert_eq!(index.reassign_uuid(&p, FROM, TO), Ok(()));
+		assert_eq!(index.get_entry_uuid(&p), Some(TO));
+		assert_eq!(index.get_path_by_uuid(FROM), None);
+		assert!(index.is_dirty());
+		assert_ne!(index.generation(), generation);
+		assert_eq!(index.len(), len);
+		assert_eq!(index.subtree_size(&Path::new("/vol")), Some(size));
+		assert!(index.has_entry(&p));
+	}
+
+	#[test]
+	fn repeating_a_settled_reassign_writes_nothing() {
+		let mut index = Arena::new().unwrap();
+		let p = PathBuf::from("/vol/a.bin");
+		file(&mut index, &p, FROM);
+		index.reassign_uuid(&p, FROM, TO).unwrap();
+		let generation = index.generation();
+		assert_eq!(index.reassign_uuid(&p, FROM, TO), Ok(()));
+		assert_eq!(
+			index.generation(),
+			generation,
+			"no mark_dirty on a settled entry"
+		);
+	}
+
+	#[test]
+	fn each_refusal_writes_nothing() {
+		let mut index = Arena::new().unwrap();
+		let p = PathBuf::from("/vol/a.bin");
+		let q = PathBuf::from("/vol/q.bin");
+		file(&mut index, &p, OTHER);
+		file(&mut index, &q, TO);
+		let generation = index.generation();
+
+		assert_eq!(
+			index.reassign_uuid(Path::new("/vol/missing.bin"), FROM, TO),
+			Err(ReassignError::NotIndexed)
+		);
+		assert_eq!(
+			index.reassign_uuid(&p, FROM, TO),
+			Err(ReassignError::Mismatch { held: Some(OTHER) })
+		);
+
+		let r = PathBuf::from("/vol/r.bin");
+		file(&mut index, &r, FROM);
+		let generation_r = index.generation();
+		assert_eq!(
+			index.reassign_uuid(&r, FROM, TO),
+			Err(ReassignError::InUse(q.clone()))
+		);
+		assert_eq!(index.generation(), generation_r);
+		assert_eq!(index.get_entry_uuid(&r), Some(FROM));
+		assert_eq!(index.get_entry_uuid(&p), Some(OTHER));
+		assert_ne!(generation, 0);
+	}
+
+	#[test]
+	fn a_reassigned_uuid_survives_a_snapshot_round_trip() {
+		let dir = tempfile::tempdir().unwrap();
+		let snapshot = dir.path().join("arena.snapshot");
+		let mut index = Arena::new().unwrap();
+		let p = PathBuf::from("/vol/b/a.bin");
+		file(&mut index, &p, FROM);
+		index.reassign_uuid(&p, FROM, TO).unwrap();
+		index
+			.save_snapshot(&snapshot, Uuid::nil(), Path::new("/vol"))
+			.unwrap();
+		let (restored, _) = Arena::load_snapshot(&snapshot).unwrap().unwrap();
+		assert_eq!(restored.get_entry_uuid(&p), Some(TO));
+		assert_eq!(restored.get_path_by_uuid(FROM), None);
 	}
 }

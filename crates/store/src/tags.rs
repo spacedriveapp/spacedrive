@@ -171,6 +171,19 @@ impl SourceDb {
 			.await?;
 			inserted += result.rows_affected();
 		}
+		// A late row keyed to a uuid a merge retired is also delivered to
+		// the record it merged into, with its original stamp. The return
+		// value still counts only the rows delivered as sent.
+		if self.schema_version() >= 9 {
+			let report = crate::hold::forward_aliased(&mut tx, assertions).await?;
+			if report.forwarded > 0 || report.unresolved > 0 {
+				tracing::info!(
+					forwarded = report.forwarded,
+					unresolved = report.unresolved,
+					"forwarded late assertions across identity aliases"
+				);
+			}
+		}
 		tx.commit().await?;
 
 		Ok(inserted)
@@ -209,12 +222,16 @@ impl SourceDb {
 		// Bare columns beside MAX(hlc) take their values from the winning
 		// row, which SQLite guarantees, so each stale uuid resolves through
 		// its most recently written evidence.
-		let orphans: Vec<(Uuid, Option<String>, Option<Uuid>, String)> = sqlx::query_as(
+		//
+		// A retired uuid is not an orphan: its record is held, discarded or
+		// merged away, and its rows wait for a person, never for a rebind.
+		let orphans: Vec<(Uuid, Option<String>, Option<Uuid>, String)> = sqlx::query_as(&format!(
 			"SELECT a.record_uuid, a.external_id, a.content_uuid, MAX(a.hlc)
 				 FROM tag_assertion a
-				 WHERE NOT EXISTS (SELECT 1 FROM record r WHERE r.uuid = a.record_uuid)
+				 WHERE NOT EXISTS (SELECT 1 FROM record r WHERE r.uuid = a.record_uuid){}
 				 GROUP BY a.record_uuid",
-		)
+			crate::hold::not_retired(self.schema_version(), "a.record_uuid")
+		))
 		.fetch_all(self.pool())
 		.await?;
 

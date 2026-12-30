@@ -778,11 +778,14 @@ impl SourceDb {
 	/// copied from another device is opened here. Returns the number of rows
 	/// that found a home.
 	pub async fn rebind_overlays(&self) -> Result<u64> {
-		let orphans: Vec<(Uuid, String, String, Option<Uuid>)> = sqlx::query_as(
+		// A retired uuid's overlay is inert, as in the tag rebind: its record
+		// is held, discarded or merged away.
+		let orphans: Vec<(Uuid, String, String, Option<Uuid>)> = sqlx::query_as(&format!(
 			"SELECT o.record_uuid, o.type, o.external_id, o.content_uuid
 				 FROM record_overlay o
-				 WHERE NOT EXISTS (SELECT 1 FROM record r WHERE r.uuid = o.record_uuid)",
-		)
+				 WHERE NOT EXISTS (SELECT 1 FROM record r WHERE r.uuid = o.record_uuid){}",
+			crate::hold::not_retired(self.schema_version, "o.record_uuid")
+		))
 		.fetch_all(&self.pool)
 		.await?;
 

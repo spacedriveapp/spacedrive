@@ -6,6 +6,17 @@ use specta::Type;
 use std::path::Path;
 use uuid::Uuid;
 
+/// A replica's status: `replica_upgrade_required` when the owner's last
+/// delivered database was written by a newer build than this one (the
+/// previous replica, if any, stays published), else `otherwise`.
+fn replica_status(source_id: Uuid, otherwise: &'static str) -> &'static str {
+	if crate::service::mounts::peer::upgrade_required(source_id).is_some() {
+		"replica_upgrade_required"
+	} else {
+		otherwise
+	}
+}
+
 /// A registered source of either kind.
 ///
 /// `data_type` is what forks them: `filesystem` for a walked root, the
@@ -162,7 +173,7 @@ impl SourceInfo {
 			adapter_id: None,
 			item_count: entry.info.entry_count.unwrap_or(0) as i64,
 			last_synced: synced_at.clone(),
-			status: "replica_unavailable".to_string(),
+			status: replica_status(entry.info.id, "replica_unavailable").to_string(),
 			root: Some(root.to_string_lossy().into_owned()),
 			volume_uuid: entry.info.volume_uuid,
 			attached: false,
@@ -238,7 +249,7 @@ impl SourceInfo {
 			adapter_id: None,
 			item_count: share.info.entry_count.unwrap_or(0) as i64,
 			last_synced: synced_at.clone(),
-			status: "replica".to_string(),
+			status: replica_status(share.info.id, "replica").to_string(),
 			root: Some(root.to_string_lossy().into_owned()),
 			volume_uuid: share.info.volume_uuid,
 			attached: share.info.attached,

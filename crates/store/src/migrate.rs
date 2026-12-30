@@ -16,8 +16,11 @@
 //! whichever shape its version names until the owner upgrades.
 
 use std::collections::HashMap;
+use std::path::Path;
+use std::time::Duration;
 
-use sqlx::{Connection, SqlitePool};
+use sqlx::sqlite::{SqliteConnectOptions, SqliteConnection};
+use sqlx::{ConnectOptions, Connection, SqlitePool};
 use uuid::Uuid;
 
 use crate::content::uuid_for;
@@ -44,7 +47,12 @@ use crate::error::{Error, Result};
 /// 8. `space.origin` and `space.visibility`, who asked for a space and
 ///    whether the library's views show it, `user` and `visible` for every
 ///    space that predates them.
-pub const SCHEMA_VERSION: i64 = 8;
+/// 9. `identity_hold` and `identity_alias`: records held instead of deleted
+///    when a likely twin with a pre-1970 mtime appears, and the uuids a
+///    resolved merge retired. Empty for every store that predates them. The
+///    upgrade to 9, like every upgrade, runs only after a verified backup
+///    ([`crate::pre_upgrade`]).
+pub const SCHEMA_VERSION: i64 = 9;
 
 /// The version a store carries. `0` for a store written before versions
 /// existed.
@@ -58,51 +66,141 @@ pub async fn version(pool: &SqlitePool) -> Result<i64> {
 ///
 /// Refuses a store written by a newer Spacedrive, because downgrading would
 /// read rows through a shape they do not have.
-pub(crate) async fn run(pool: &SqlitePool) -> Result<()> {
+///
+/// A store below the current version is upgraded by [`upgrade`], on one
+/// connection of its own that holds the write lock from before the backup
+/// until the last migration commits.
+pub(crate) async fn run(pool: &SqlitePool, db_path: &Path) -> Result<()> {
 	let current = version(pool).await?;
 	if current > SCHEMA_VERSION {
-		return Err(Error::UnsupportedGeneration(format!(
-			"store schema version {current} is newer than this build's {SCHEMA_VERSION}"
-		)));
+		return Err(Error::NewerSchema {
+			found: current,
+			supported: SCHEMA_VERSION,
+		});
 	}
 	if current == SCHEMA_VERSION {
 		return add_space_columns(&mut *pool.acquire().await?).await;
 	}
+	#[cfg(test)]
+	tests::before_lock(db_path).await;
+	upgrade(db_path).await
+}
 
-	let has_record: Option<i64> =
-		sqlx::query_scalar("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'record'")
-			.fetch_optional(pool)
-			.await?;
-	if has_record.is_none() {
-		sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
-			.execute(pool)
-			.await?;
+/// Upgrade the store at `db_path` from whatever version it carries.
+///
+/// 1. A dedicated connection takes `BEGIN IMMEDIATE`, the write lock every
+///    other connection, in this process or another, has to wait for. sqlx's
+///    `begin()` would be `BEGIN DEFERRED`, which takes no lock until the
+///    first write, so another writer could commit between the version read
+///    and the migration.
+/// 2. The version is read again inside the transaction. Another opener may
+///    have migrated first, or a newer build may have written the store.
+/// 3. A store with records gets a verified, durable backup
+///    ([`crate::pre_upgrade`]) before anything is written. The manifest
+///    records the version the store actually started at.
+/// 4. Every migration from that version on runs on the same connection,
+///    inside the same transaction, and commits once.
+///
+/// Any failure rolls the whole transaction back, so a store keeps the
+/// version it started at: never an intermediate one.
+///
+/// Foreign keys are off on this connection: migration 1 drops and rebuilds
+/// `content`, which `record.content_id` references, and the pragma cannot be
+/// changed once the transaction is open. No migration relies on a cascade.
+async fn upgrade(db_path: &Path) -> Result<()> {
+	let mut conn = SqliteConnectOptions::new()
+		.filename(db_path)
+		.foreign_keys(false)
+		.busy_timeout(Duration::from_secs(5))
+		.connect()
+		.await?;
+	let outcome = upgrade_locked(&mut conn, db_path).await;
+	let _ = conn.close().await;
+	outcome
+}
+
+async fn upgrade_locked(conn: &mut SqliteConnection, db_path: &Path) -> Result<()> {
+	let mut tx = conn.begin_with("BEGIN IMMEDIATE").await?;
+
+	let start: i64 = sqlx::query_scalar("PRAGMA user_version")
+		.fetch_one(&mut *tx)
+		.await?;
+	if start > SCHEMA_VERSION {
+		return Err(Error::NewerSchema {
+			found: start,
+			supported: SCHEMA_VERSION,
+		});
+	}
+	if start == SCHEMA_VERSION {
+		tx.commit().await?;
 		return Ok(());
 	}
 
-	for next in (current + 1)..=SCHEMA_VERSION {
-		apply(pool, next).await?;
-		tracing::info!(version = next, "migrated source store");
+	let has_record: Option<i64> =
+		sqlx::query_scalar("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'record'")
+			.fetch_optional(&mut *tx)
+			.await?;
+	if has_record.is_none() {
+		// A fresh store: the DDL that follows creates the current shape and
+		// there is nothing yet to protect.
+		sqlx::query(&format!("PRAGMA user_version = {SCHEMA_VERSION}"))
+			.execute(&mut *tx)
+			.await?;
+		tx.commit().await?;
+		return Ok(());
 	}
 
+	if let Some(dir) = db_path.parent() {
+		crate::pre_upgrade::testing::locked(dir).await;
+	}
+	if let Err(error) = crate::pre_upgrade::secure(&mut tx, db_path, start, SCHEMA_VERSION).await {
+		tracing::warn!(store = %db_path.display(), start, %error, "store left unmigrated");
+		return Err(error);
+	}
+
+	for next in (start + 1)..=SCHEMA_VERSION {
+		apply(&mut tx, next).await?;
+	}
+	tx.commit().await?;
+	tracing::info!(from = start, to = SCHEMA_VERSION, "migrated source store");
 	Ok(())
 }
 
-/// One migration, from `next - 1` to `next`, committed with its version.
-async fn apply(pool: &SqlitePool, next: i64) -> Result<()> {
+/// One migration, from `next - 1` to `next`, written with its version on the
+/// upgrade's locked connection.
+async fn apply(conn: &mut SqliteConnection, next: i64) -> Result<()> {
 	match next {
-		1 => content_rows_own_their_hash(pool).await,
-		2 => content_rows_name_their_kind(pool).await,
-		3 => spaces_name_protected_patterns(pool).await,
-		4 => spaces_say_whether_they_keep_versions(pool).await,
-		5 => spaces_carry_an_authority_epoch(pool).await,
-		6 => spaces_keep_history_for_a_set_time(pool).await,
-		7 => spaces_record_where_copies_came_from(pool).await,
-		8 => spaces_say_who_asked_for_them(pool).await,
+		1 => content_rows_own_their_hash(conn).await,
+		2 => content_rows_name_their_kind(conn).await,
+		3 => spaces_name_protected_patterns(conn).await,
+		4 => spaces_say_whether_they_keep_versions(conn).await,
+		5 => spaces_carry_an_authority_epoch(conn).await,
+		6 => spaces_keep_history_for_a_set_time(conn).await,
+		7 => spaces_record_where_copies_came_from(conn).await,
+		8 => spaces_say_who_asked_for_them(conn).await,
+		9 => file_identities_can_be_held(conn).await,
 		_ => Err(Error::Other(format!(
 			"no migration defined for schema version {next}"
 		))),
 	}
+}
+
+/// Migration 9: `identity_hold` and `identity_alias`. A record a sweep
+/// would have deleted while a likely twin of it exists is moved into a hold
+/// instead, and a resolved merge leaves an alias from the twin's uuid to the
+/// record's. Both start empty; [`crate::record::RECORD_SCHEMA`] creates the
+/// same shape on a fresh store.
+async fn file_identities_can_be_held(tx: &mut SqliteConnection) -> Result<()> {
+	// One statement at a time: `raw_sql` on a borrowed connection makes the
+	// upgrade future lose `Send` (sqlx's executor lifetimes do not
+	// generalize), and every store open is spawned onto the runtime.
+	for statement in crate::record::identity_statements() {
+		sqlx::query(statement).execute(&mut *tx).await?;
+	}
+	sqlx::query("PRAGMA user_version = 9")
+		.execute(&mut *tx)
+		.await?;
+	Ok(())
 }
 
 /// The `content` table at schema version 1, as the migration creates it.
@@ -135,9 +233,7 @@ pub const FACET_FILE_EXTENSION_INDEX: &str =
 
 /// Migration 3: `space.protected`. A store from before spaces has no
 /// `space` table yet, and the record DDL that follows creates it whole.
-async fn spaces_name_protected_patterns(pool: &SqlitePool) -> Result<()> {
-	let mut conn = pool.acquire().await?;
-	let mut tx = conn.begin().await?;
+async fn spaces_name_protected_patterns(tx: &mut SqliteConnection) -> Result<()> {
 	let has_space: Option<i64> =
 		sqlx::query_scalar("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'space'")
 			.fetch_optional(&mut *tx)
@@ -150,19 +246,15 @@ async fn spaces_name_protected_patterns(pool: &SqlitePool) -> Result<()> {
 	sqlx::query("PRAGMA user_version = 3")
 		.execute(&mut *tx)
 		.await?;
-	tx.commit().await?;
 	Ok(())
 }
 
 /// Migration 4: `space.versioning`, off by default.
-async fn spaces_say_whether_they_keep_versions(pool: &SqlitePool) -> Result<()> {
-	let mut conn = pool.acquire().await?;
-	let mut tx = conn.begin().await?;
-	add_space_versioning(&mut tx).await?;
+async fn spaces_say_whether_they_keep_versions(tx: &mut SqliteConnection) -> Result<()> {
+	add_space_versioning(&mut *tx).await?;
 	sqlx::query("PRAGMA user_version = 4")
 		.execute(&mut *tx)
 		.await?;
-	tx.commit().await?;
 	Ok(())
 }
 
@@ -170,55 +262,43 @@ async fn spaces_say_whether_they_keep_versions(pool: &SqlitePool) -> Result<()> 
 ///
 /// It also adds `space.versioning` where it is missing: a development build
 /// numbered the epoch 4, so a store at 4 can lack versioning.
-async fn spaces_carry_an_authority_epoch(pool: &SqlitePool) -> Result<()> {
-	let mut conn = pool.acquire().await?;
-	let mut tx = conn.begin().await?;
-	add_space_columns(&mut tx).await?;
+async fn spaces_carry_an_authority_epoch(tx: &mut SqliteConnection) -> Result<()> {
+	add_space_columns(&mut *tx).await?;
 	sqlx::query("PRAGMA user_version = 5")
 		.execute(&mut *tx)
 		.await?;
-	tx.commit().await?;
 	Ok(())
 }
 
 /// Migration 6: `space.retention_days`, 30 by default.
-async fn spaces_keep_history_for_a_set_time(pool: &SqlitePool) -> Result<()> {
-	let mut conn = pool.acquire().await?;
-	let mut tx = conn.begin().await?;
-	add_space_columns(&mut tx).await?;
+async fn spaces_keep_history_for_a_set_time(tx: &mut SqliteConnection) -> Result<()> {
+	add_space_columns(&mut *tx).await?;
 	sqlx::query("PRAGMA user_version = 6")
 		.execute(&mut *tx)
 		.await?;
-	tx.commit().await?;
 	Ok(())
 }
 
 /// Migration 7: `space_provenance`. A replica of an owner below 7 has no
 /// table, and its readers treat that as no copies recorded.
-async fn spaces_record_where_copies_came_from(pool: &SqlitePool) -> Result<()> {
-	let mut conn = pool.acquire().await?;
-	let mut tx = conn.begin().await?;
+async fn spaces_record_where_copies_came_from(tx: &mut SqliteConnection) -> Result<()> {
 	for sql in crate::provenance::PROVENANCE_SCHEMA {
 		sqlx::query(sql).execute(&mut *tx).await?;
 	}
 	sqlx::query("PRAGMA user_version = 7")
 		.execute(&mut *tx)
 		.await?;
-	tx.commit().await?;
 	Ok(())
 }
 
 /// Migration 8: `space.origin` and `space.visibility`, so a space a client
 /// declared can stay out of the library's views. Every older space was made
 /// by a person and stays visible.
-async fn spaces_say_who_asked_for_them(pool: &SqlitePool) -> Result<()> {
-	let mut conn = pool.acquire().await?;
-	let mut tx = conn.begin().await?;
-	add_space_columns(&mut tx).await?;
+async fn spaces_say_who_asked_for_them(tx: &mut SqliteConnection) -> Result<()> {
+	add_space_columns(&mut *tx).await?;
 	sqlx::query("PRAGMA user_version = 8")
 		.execute(&mut *tx)
 		.await?;
-	tx.commit().await?;
 	Ok(())
 }
 
@@ -227,7 +307,7 @@ async fn spaces_say_who_asked_for_them(pool: &SqlitePool) -> Result<()> {
 /// This also runs on a store already at [`SCHEMA_VERSION`], because a
 /// development store can carry another branch's migration under the same
 /// number without these columns.
-async fn add_space_columns(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+async fn add_space_columns(conn: &mut SqliteConnection) -> Result<()> {
 	add_space_versioning(&mut *conn).await?;
 	add_space_column(&mut *conn, "authority_epoch INTEGER NOT NULL DEFAULT 0").await?;
 	add_space_column(&mut *conn, "retention_days INTEGER NOT NULL DEFAULT 30").await?;
@@ -235,14 +315,14 @@ async fn add_space_columns(conn: &mut sqlx::SqliteConnection) -> Result<()> {
 	add_space_column(conn, "visibility TEXT NOT NULL DEFAULT 'visible'").await
 }
 
-async fn add_space_versioning(conn: &mut sqlx::SqliteConnection) -> Result<()> {
+async fn add_space_versioning(conn: &mut SqliteConnection) -> Result<()> {
 	add_space_column(conn, "versioning INTEGER NOT NULL DEFAULT 0").await
 }
 
 /// Add a column to `space` unless the table already has it. A store from
 /// before spaces has no table yet; the record DDL that follows creates it
 /// with the column.
-async fn add_space_column(conn: &mut sqlx::SqliteConnection, column: &str) -> Result<()> {
+async fn add_space_column(conn: &mut SqliteConnection, column: &str) -> Result<()> {
 	let name = column.split_whitespace().next().unwrap_or(column);
 	let has_space: Option<i64> =
 		sqlx::query_scalar("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'space'")
@@ -266,9 +346,7 @@ async fn add_space_column(conn: &mut sqlx::SqliteConnection, column: &str) -> Re
 /// every read. Rows identified from here on get `kind` and `kind_name` at
 /// the content identity phase, and an extension that loads with kinds runs
 /// one reidentification update by extension over the rows it can name.
-async fn content_rows_name_their_kind(pool: &SqlitePool) -> Result<()> {
-	let mut conn = pool.acquire().await?;
-	let mut tx = conn.begin().await?;
+async fn content_rows_name_their_kind(tx: &mut SqliteConnection) -> Result<()> {
 	let present: Option<i64> =
 		sqlx::query_scalar("SELECT 1 FROM pragma_table_info('content') WHERE name = 'kind_name'")
 			.fetch_optional(&mut *tx)
@@ -291,7 +369,6 @@ async fn content_rows_name_their_kind(pool: &SqlitePool) -> Result<()> {
 	sqlx::query("PRAGMA user_version = 2")
 		.execute(&mut *tx)
 		.await?;
-	tx.commit().await?;
 	Ok(())
 }
 
@@ -316,16 +393,8 @@ async fn content_rows_name_their_kind(pool: &SqlitePool) -> Result<()> {
 /// Runs with foreign keys off because `record.content_id` references the
 /// table being dropped; the revision triggers on `content` go with the table
 /// and are reinstalled by the open that runs this.
-async fn content_rows_own_their_hash(pool: &SqlitePool) -> Result<()> {
-	let mut conn = pool.acquire().await?;
-	sqlx::query("PRAGMA foreign_keys = OFF")
-		.execute(&mut *conn)
-		.await?;
-	let outcome = rebuild_content(&mut conn).await;
-	sqlx::query("PRAGMA foreign_keys = ON")
-		.execute(&mut *conn)
-		.await?;
-	outcome
+async fn content_rows_own_their_hash(conn: &mut SqliteConnection) -> Result<()> {
+	rebuild_content(conn).await
 }
 
 /// Rows per insert statement: seven binds each, well under SQLite's limit.
@@ -341,7 +410,7 @@ struct NewContent {
 	kind: Option<i64>,
 }
 
-async fn insert_batch(tx: &mut sqlx::SqliteConnection, batch: &[NewContent]) -> Result<()> {
+async fn insert_batch(tx: &mut SqliteConnection, batch: &[NewContent]) -> Result<()> {
 	if batch.is_empty() {
 		return Ok(());
 	}
@@ -374,9 +443,7 @@ struct OldContent {
 	kind: Option<i64>,
 }
 
-async fn rebuild_content(conn: &mut sqlx::SqliteConnection) -> Result<()> {
-	let mut tx = conn.begin().await?;
-
+async fn rebuild_content(tx: &mut SqliteConnection) -> Result<()> {
 	let present: Option<i64> =
 		sqlx::query_scalar("SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'content'")
 			.fetch_optional(&mut *tx)
@@ -385,7 +452,6 @@ async fn rebuild_content(conn: &mut sqlx::SqliteConnection) -> Result<()> {
 		sqlx::query("PRAGMA user_version = 1")
 			.execute(&mut *tx)
 			.await?;
-		tx.commit().await?;
 		return Ok(());
 	}
 
@@ -448,11 +514,11 @@ async fn rebuild_content(conn: &mut sqlx::SqliteConnection) -> Result<()> {
 			kind: row.kind,
 		});
 		if batch.len() == INSERT_BATCH {
-			insert_batch(&mut tx, &batch).await?;
+			insert_batch(&mut *tx, &batch).await?;
 			batch.clear();
 		}
 	}
-	insert_batch(&mut tx, &batch).await?;
+	insert_batch(&mut *tx, &batch).await?;
 
 	// Assertions keyed by a uuid their record's row no longer carries take
 	// the row's new uuid. Rows keep their ids, so old and new join on id.
@@ -482,7 +548,6 @@ async fn rebuild_content(conn: &mut sqlx::SqliteConnection) -> Result<()> {
 	sqlx::query("PRAGMA user_version = 1")
 		.execute(&mut *tx)
 		.await?;
-	tx.commit().await?;
 
 	tracing::info!(
 		kept,
@@ -491,4 +556,139 @@ async fn rebuild_content(conn: &mut sqlx::SqliteConnection) -> Result<()> {
 		"rebuilt content rows to carry their own integrity hash"
 	);
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	//! Two opens that both read the old version before either takes the write
+	//! lock. The hook that stops them there is compiled only for this crate's
+	//! own unit tests, which is why this is not in `tests/backup.rs`.
+	use std::collections::HashMap;
+	use std::future::Future;
+	use std::path::PathBuf;
+	use std::sync::{Mutex, OnceLock};
+
+	use tokio::sync::{mpsc, oneshot};
+	use tokio::task::JoinHandle;
+
+	use super::*;
+	use crate::{filesystem_schema, pre_upgrade, SourceManager};
+
+	const SOURCE: &str = "source-1";
+
+	/// An open stopped before the write lock; sending lets it go on.
+	type Stopped = oneshot::Sender<()>;
+
+	fn gates() -> &'static Mutex<HashMap<PathBuf, mpsc::UnboundedSender<Stopped>>> {
+		static GATES: OnceLock<Mutex<HashMap<PathBuf, mpsc::UnboundedSender<Stopped>>>> =
+			OnceLock::new();
+		GATES.get_or_init(Default::default)
+	}
+
+	/// Stop here if a test gates this store, until the test lets go.
+	pub(super) async fn before_lock(db_path: &Path) {
+		let gate = gates().lock().unwrap().get(db_path).cloned();
+		if let Some(gate) = gate {
+			let (release, released) = oneshot::channel();
+			if gate.send(release).is_ok() {
+				let _ = released.await;
+			}
+		}
+	}
+
+	/// Start an open and wait until it has read the old version and stopped.
+	async fn start(
+		stopped: &mut mpsc::UnboundedReceiver<Stopped>,
+		open: impl Future<Output = Result<i64>> + Send + 'static,
+	) -> (JoinHandle<Result<i64>>, Stopped) {
+		let mut task = tokio::spawn(open);
+		tokio::select! {
+			release = stopped.recv() => (task, release.expect("gate")),
+			ended = &mut task => panic!("the open ended before the write lock: {ended:?}"),
+		}
+	}
+
+	async fn writer(sources: PathBuf) -> Result<i64> {
+		let db = SourceManager::new(sources).open(SOURCE).await?;
+		let version = db.schema_version();
+		db.pool().close().await;
+		Ok(version)
+	}
+
+	async fn reader(sources: PathBuf) -> Result<i64> {
+		let db = SourceManager::new(sources).open_read_only(SOURCE).await?;
+		let version = db.schema_version();
+		db.pool().close().await;
+		Ok(version)
+	}
+
+	/// T-BACKUP-CONCURRENT: a writer and a reader both find the store at 8.
+	/// Whichever takes the lock first migrates it behind one backup; the other
+	/// reads the version again under the lock, migrates nothing, and neither
+	/// sees an error.
+	#[tokio::test]
+	async fn racing_opens_migrate_once() {
+		for writer_first in [true, false] {
+			let dir = tempfile::tempdir().expect("tempdir");
+			let sources = dir.path().join("sources");
+			let source_dir = sources.join(SOURCE);
+			let db_path = source_dir.join("data.db");
+			SourceManager::new(sources.clone())
+				.create(SOURCE, &filesystem_schema())
+				.await
+				.expect("source created");
+			let mut conn = SqliteConnectOptions::new()
+				.filename(&db_path)
+				.connect()
+				.await
+				.expect("raw connection");
+			for sql in [
+				"INSERT INTO record (uuid, type, title) VALUES (x'C0', 'file', 'a.bin')",
+				"DROP TABLE identity_hold",
+				"DROP TABLE identity_alias",
+				"DROP TABLE identity_forward_pending",
+				"PRAGMA user_version = 8",
+			] {
+				sqlx::query(sql).execute(&mut conn).await.expect(sql);
+			}
+			conn.close().await.expect("close");
+
+			let (gate, mut stopped) = mpsc::unbounded_channel();
+			gates().lock().unwrap().insert(db_path.clone(), gate);
+			let (writing, release_writer) = start(&mut stopped, writer(sources.clone())).await;
+			let (reading, release_reader) = start(&mut stopped, reader(sources.clone())).await;
+			let ((first, release_first), (second, release_second)) = if writer_first {
+				((writing, release_writer), (reading, release_reader))
+			} else {
+				((reading, release_reader), (writing, release_writer))
+			};
+
+			let manifest = pre_upgrade::manifest_path(&source_dir, SCHEMA_VERSION);
+			assert!(!manifest.exists(), "neither open has taken the lock");
+			release_first.send(()).expect("first is waiting");
+			assert_eq!(first.await.unwrap().expect("first"), SCHEMA_VERSION);
+			let backed_up = std::fs::read(&manifest).expect("the first open backed up");
+
+			release_second.send(()).expect("second is waiting");
+			assert_eq!(second.await.unwrap().expect("second"), SCHEMA_VERSION);
+			gates().lock().unwrap().remove(&db_path);
+
+			assert_eq!(
+				std::fs::read(&manifest).expect("manifest"),
+				backed_up,
+				"the second open made no backup of its own"
+			);
+			let mut backups: Vec<String> = std::fs::read_dir(&source_dir)
+				.expect("read dir")
+				.flatten()
+				.map(|entry| entry.file_name().to_string_lossy().to_string())
+				.filter(|name| name.contains("pre-schema-") && !name.ends_with(".json"))
+				.collect();
+			backups.sort();
+			assert_eq!(
+				backups,
+				vec![format!("data.pre-schema-{SCHEMA_VERSION}.db")]
+			);
+		}
+	}
 }

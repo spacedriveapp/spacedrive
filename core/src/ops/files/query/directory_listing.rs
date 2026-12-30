@@ -3741,4 +3741,149 @@ mod tests {
 			.await;
 		assert!(matches!(lapsed, Err(QueryError::InvalidInput(_))));
 	}
+
+	/// A source whose merge C <- N committed after its drive map was saved,
+	/// with `in_snapshot` at `a.bin` in that map, then a restart: the
+	/// source's store and its drive map are dropped, so no store is open.
+	/// Answers the source and C.
+	async fn restarted_after_merge(fixture: &Fixture, in_snapshot: Uuid) -> (Uuid, Uuid) {
+		use crate::ops::indexing::{metadata::EntryMetadata, state::EntryKind};
+		fixture
+			.index(
+				&fixture.source,
+				&[("a.bin", FileKind::File, 4, 0, None, None, None)],
+			)
+			.await;
+		let index = fixture.core.context.volume_index();
+		let source = index.source_id_for(&fixture.source).expect("registered");
+		let store = index.store_for(&fixture.source).await.expect("store");
+		let c = sd_store::read::entry_by_path(store.db().pool(), "a.bin")
+			.await
+			.expect("lookup")
+			.expect("row")
+			.uuid;
+		let path = fixture.source.join("a.bin");
+		std::fs::write(&path, b"four").expect("file");
+		let meta = EntryMetadata {
+			kind: EntryKind::File,
+			path: path.clone(),
+			size: 4,
+			modified: None,
+			accessed: None,
+			created: None,
+			inode: None,
+			permissions: None,
+			uid: None,
+			gid: None,
+			link_target: None,
+			is_hidden: false,
+		};
+		index
+			.create_for_indexing(fixture.source.clone())
+			.write()
+			.await
+			.add_entry(path, in_snapshot, meta)
+			.expect("arena");
+		index.mark_indexing_complete(&fixture.source);
+		index.save_snapshot(&fixture.source).await.expect("save");
+
+		// The merge commits after the save, as one made before a restart.
+		let pool = store.db().pool();
+		sqlx::query(
+			"INSERT INTO identity_hold (record_uuid, type, old_path, title, facet, reason,
+			  candidates, held_at, state, resolved_at, resolved_hlc, resolved_device, merged_from)
+			 VALUES (?, 'file', 'old.bin', 'old.bin', '{}', 'pre_epoch_mtime_upgrade', ?, 1, 'merged', 2, '1', ?, ?)",
+		)
+		.bind(c)
+		.bind(format!("[\"{MERGED_AWAY}\"]"))
+		.bind(Uuid::from_u128(0xD1))
+		.bind(MERGED_AWAY)
+		.execute(pool)
+		.await
+		.expect("hold");
+		sqlx::query("INSERT INTO _sync_state (key, value) VALUES (?, ?)")
+			.bind(format!("hold_reassign:{c}"))
+			.bind(format!("{{\"from\":\"{MERGED_AWAY}\",\"revision\":0}}"))
+			.execute(pool)
+			.await
+			.expect("key");
+		drop(store);
+
+		// A quiesce drops the store and the drive map as a restart does, but
+		// also deletes the map's snapshot, which a restart keeps; put it back.
+		let snapshot = index
+			.snapshot_path_for(&fixture.source)
+			.expect("snapshot path");
+		let saved = std::fs::read(&snapshot).expect("snapshot saved");
+		let targets = index.quiesce_targets(&[source]);
+		drop(index.quiesce_stores(&[source], &targets).await);
+		std::fs::write(&snapshot, saved).expect("snapshot kept");
+		assert!(index.open_stores().is_empty(), "no store is open");
+		(source, c)
+	}
+
+	const MERGED_AWAY: Uuid = Uuid::from_u128(0xE1);
+
+	fn id_of(listing: &DirectoryListingOutput, name: &str) -> Option<Uuid> {
+		listing
+			.files
+			.iter()
+			.find(|file| file.name == name)
+			.map(|file| file.id)
+	}
+
+	/// Fix 1: the first listing after a restart returns the held record C
+	/// at the merged path, not N, although the store was not open.
+	#[tokio::test]
+	async fn the_first_listing_after_a_restart_returns_the_held_record() {
+		let fixture = Fixture::new().await;
+		let (_, c) = restarted_after_merge(&fixture, MERGED_AWAY).await;
+		let listing = run(&fixture, SdPath::local(&fixture.source))
+			.await
+			.expect("listed");
+		assert_eq!(id_of(&listing, "a"), Some(c));
+		assert!(
+			fixture
+				.core
+				.context
+				.volume_index()
+				.restored_from_snapshot(&fixture.source),
+			"the listing must come from the restored map, which carried N"
+		);
+	}
+
+	/// Concurrent first listings all return C.
+	#[tokio::test]
+	async fn concurrent_first_listings_all_return_the_held_record() {
+		let fixture = Fixture::new().await;
+		let (_, c) = restarted_after_merge(&fixture, MERGED_AWAY).await;
+		let path = || SdPath::local(&fixture.source);
+		let (a, b, d) = tokio::join!(
+			run(&fixture, path()),
+			run(&fixture, path()),
+			run(&fixture, path())
+		);
+		for listing in [a, b, d] {
+			assert_eq!(id_of(&listing.expect("listed"), "a"), Some(c));
+		}
+	}
+
+	/// A genuine conflict stays pending and visible, and the listing still
+	/// answers.
+	#[tokio::test]
+	async fn a_conflicting_merge_stays_pending_and_the_listing_answers() {
+		let fixture = Fixture::new().await;
+		let other = Uuid::from_u128(0xE2);
+		let (_, c) = restarted_after_merge(&fixture, other).await;
+		let listing = run(&fixture, SdPath::local(&fixture.source))
+			.await
+			.expect("listed");
+		assert_eq!(id_of(&listing, "a"), Some(other));
+		let index = fixture.core.context.volume_index();
+		assert!(index.restored_from_snapshot(&fixture.source));
+		assert_eq!(
+			index.arena_reassign_state(c),
+			Some(crate::ops::indexing::volume_index::ArenaReassignState::Conflict)
+		);
+	}
 }

@@ -22,6 +22,84 @@
 use crate::error::Result;
 use uuid::Uuid;
 
+/// The identity tables, created by migration 9 on an existing store and as
+/// part of [`RECORD_SCHEMA`] on a fresh one. One literal, so the two can
+/// never disagree.
+///
+/// `identity_hold` takes a record a sweep would otherwise have deleted while
+/// a likely twin of it exists: same inode and size, the twin's mtime before
+/// 1970 where the record's stored mtime is the legacy 0. The record leaves
+/// `record`, so no reader sees it, and its facet and edges are copied here.
+/// Its tags and overlay stay keyed by its uuid. Rows are never deleted: a
+/// person resolves a hold by merging it into a candidate or discarding it,
+/// and `state` records which.
+///
+/// `identity_alias` names the uuid a merge retired and the record it merged
+/// into, so a late assertion keyed to the retired uuid is forwarded.
+macro_rules! identity_schema {
+	() => {
+		r#"
+CREATE TABLE IF NOT EXISTS identity_hold (
+    record_uuid BLOB PRIMARY KEY,
+    type TEXT NOT NULL CHECK (type IN ('file', 'symlink')),
+    old_parent_uuid BLOB,
+    old_path TEXT NOT NULL,
+    title TEXT NOT NULL,
+    created_at INTEGER,
+    modified_at INTEGER,
+    content_uuid BLOB,
+    facet TEXT NOT NULL,
+    edges TEXT NOT NULL DEFAULT '[]',
+    reason TEXT NOT NULL,
+    candidates TEXT NOT NULL,
+    held_at INTEGER NOT NULL,
+    state TEXT NOT NULL DEFAULT 'held' CHECK (state IN ('held', 'merged', 'discarded')),
+    resolved_at INTEGER,
+    resolved_hlc TEXT,
+    resolved_device BLOB,
+    merged_from BLOB,
+    superseded_overlay TEXT
+);
+CREATE INDEX IF NOT EXISTS idx_identity_hold_state ON identity_hold(state);
+
+CREATE TABLE IF NOT EXISTS identity_alias (
+    old_uuid BLOB PRIMARY KEY,
+    new_uuid BLOB NOT NULL,
+    reason TEXT NOT NULL,
+    hlc TEXT NOT NULL,
+    device_uuid BLOB NOT NULL,
+    at INTEGER NOT NULL
+);
+
+-- A late assertion keyed to a retired uuid whose forward could not settle:
+-- an alias cycle, a chain past its depth bound, or a differing row already
+-- at the target. The delivered row itself is stored, and this is the durable
+-- record that its forward is still owed. Never deleted.
+CREATE TABLE IF NOT EXISTS identity_forward_pending (
+    tag_uuid BLOB NOT NULL,
+    record_uuid BLOB NOT NULL,
+    hlc TEXT NOT NULL,
+    device_uuid BLOB NOT NULL,
+    reason TEXT NOT NULL CHECK (reason IN ('alias_cycle', 'alias_depth', 'alias_conflict')),
+    PRIMARY KEY (tag_uuid, record_uuid, hlc, device_uuid)
+);
+"#
+	};
+}
+
+/// See [`identity_schema`].
+pub const IDENTITY_SCHEMA: &str = identity_schema!();
+
+/// [`IDENTITY_SCHEMA`] split into its statements. No statement or comment in
+/// it contains a semicolon other than as a terminator.
+pub(crate) fn identity_statements() -> impl Iterator<Item = &'static str> {
+	IDENTITY_SCHEMA.split(';').filter(|chunk| {
+		chunk
+			.lines()
+			.any(|line| !line.trim().is_empty() && !line.trim_start().starts_with("--"))
+	})
+}
+
 /// Applied to every per-source index on open. All statements are
 /// `IF NOT EXISTS`, so re-applying to a populated index is a no-op.
 ///
@@ -65,7 +143,8 @@ use uuid::Uuid;
 /// from the sampled hash, so a content reference minted before verification
 /// still finds every copy afterwards. Schema version 1 rebuilt the table into
 /// this shape; see [`crate::migrate`].
-pub const RECORD_SCHEMA: &str = r#"
+pub const RECORD_SCHEMA: &str = concat!(
+	r#"
 CREATE TABLE IF NOT EXISTS record (
     uuid BLOB PRIMARY KEY,
     external_id TEXT,
@@ -226,7 +305,9 @@ CREATE TABLE IF NOT EXISTS _schema (
     schema_toml TEXT NOT NULL,
     applied_at TEXT NOT NULL DEFAULT (datetime('now'))
 );
-"#;
+"#,
+	identity_schema!()
+);
 
 /// The record-table write, shared by both ingests: the adapter path writes one
 /// at a time through [`crate::db::SourceDb::upsert`], the walker writes

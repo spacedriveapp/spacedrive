@@ -63,6 +63,9 @@ pub enum FileCmd {
 	/// The trash: what the journals put there, restoring, and emptying
 	#[command(subcommand)]
 	Trash(TrashCmd),
+	/// Identity holds: records kept aside instead of swept after a pre-1970 move
+	#[command(subcommand)]
+	Holds(HoldsCmd),
 }
 
 pub async fn run(ctx: &Context, cmd: FileCmd) -> Result<()> {
@@ -210,6 +213,144 @@ pub async fn run(ctx: &Context, cmd: FileCmd) -> Result<()> {
 			run_with_preflight(ctx, args.into_input()?, "Link", dry_run, yes).await?;
 		}
 		FileCmd::Trash(cmd) => trash(ctx, cmd).await?,
+		FileCmd::Holds(cmd) => holds(ctx, cmd).await?,
+	}
+	Ok(())
+}
+
+/// Identity holds: list them, merge one into its candidate, or discard one
+/// after previewing what it carries.
+async fn holds(ctx: &Context, cmd: HoldsCmd) -> Result<()> {
+	use sd_core::ops::files::identity_holds::{
+		DiscardHoldInput, DiscardHoldOutput, DiscardPreviewOutput, DiscardPreviewQuery,
+		IdentityHoldInfo, IdentityHoldsListQuery, KeepOverlay, MergeHoldInput, MergeHoldOutput,
+	};
+	// The source a held record belongs to, found from the list so the
+	// record uuid alone names it.
+	async fn source_of(ctx: &Context, record: uuid::Uuid) -> Result<uuid::Uuid> {
+		let holds: Vec<IdentityHoldInfo> = execute_query!(
+			ctx,
+			IdentityHoldsListQuery {
+				source: None,
+				include_resolved: true,
+			}
+		);
+		holds
+			.iter()
+			.find(|hold| hold.record == record)
+			.map(|hold| hold.source)
+			.ok_or_else(|| anyhow::anyhow!("no identity hold for record {record}"))
+	}
+	match cmd {
+		HoldsCmd::List { all } => {
+			let holds: Vec<IdentityHoldInfo> = execute_query!(
+				ctx,
+				IdentityHoldsListQuery {
+					source: None,
+					include_resolved: all,
+				}
+			);
+			print_output!(ctx, &holds, |holds: &Vec<IdentityHoldInfo>| {
+				if holds.is_empty() {
+					println!("No identity holds");
+				}
+				for hold in holds {
+					println!(
+						"{}  {}  {}  {} tags, {} overlays{}",
+						hold.record,
+						hold.state,
+						hold.old_path,
+						hold.impact.tag_assertions,
+						hold.impact.overlays,
+						hold.arena_state
+							.as_deref()
+							.map(|state| format!("  (arena {state})"))
+							.unwrap_or_default()
+					);
+					for candidate in &hold.candidates {
+						println!(
+							"    candidate {}  {}{}",
+							candidate.uuid,
+							candidate.path.as_deref().unwrap_or("-"),
+							if candidate.present { "" } else { "  (gone)" }
+						);
+					}
+				}
+			});
+		}
+		HoldsCmd::Merge {
+			record,
+			into,
+			keep_overlay,
+		} => {
+			let keep_overlay = match keep_overlay.as_deref() {
+				None => None,
+				Some("held") => Some(KeepOverlay::Held),
+				Some("candidate") => Some(KeepOverlay::Candidate),
+				Some(other) => anyhow::bail!("--keep-overlay is held or candidate, not {other}"),
+			};
+			let source = source_of(ctx, record).await?;
+			let out: MergeHoldOutput = execute_action!(
+				ctx,
+				MergeHoldInput {
+					source,
+					record,
+					into,
+					keep_overlay,
+				}
+			);
+			print_output!(ctx, &out, |out: &MergeHoldOutput| {
+				if out.already_merged {
+					println!("{record} was already merged from {into}");
+				} else {
+					println!(
+						"{record} merged into {}; arena {}",
+						out.path.as_deref().unwrap_or("its place"),
+						out.arena
+					);
+				}
+			});
+		}
+		HoldsCmd::Discard { record, confirm } => {
+			let source = source_of(ctx, record).await?;
+			let Some(confirm) = confirm else {
+				let preview: DiscardPreviewOutput =
+					execute_query!(ctx, DiscardPreviewQuery { source, record });
+				print_output!(ctx, &preview, |p: &DiscardPreviewOutput| {
+					println!(
+						"Discarding {record} retracts {} tag(s) applied to it alone; {} assertion row(s), {} content-keyed, {} overlay(s).",
+						p.record_scoped_applied_tags,
+						p.tag_assertions,
+						p.content_keyed_rows,
+						p.overlays
+					);
+					println!("{}", p.note);
+					println!(
+						"To discard: sd file holds discard {record} --confirm {}",
+						p.confirm
+					);
+				});
+				return Ok(());
+			};
+			let out: DiscardHoldOutput = execute_action!(
+				ctx,
+				DiscardHoldInput {
+					source,
+					record,
+					confirm,
+				}
+			);
+			print_output!(ctx, &out, |out: &DiscardHoldOutput| {
+				if out.already_discarded {
+					println!("{record} was already discarded");
+				} else {
+					println!(
+						"{record} discarded; {} retraction(s) appended",
+						out.retractions
+					);
+				}
+			});
+		}
 	}
 	Ok(())
 }
