@@ -203,6 +203,8 @@ pub(crate) enum SubtreeStep {
 pub(crate) struct Prune {
 	root: PathBuf,
 	keep: Vec<PathBuf>,
+	/// `root`'s own entry stays; only what lies beneath it goes.
+	keep_root: bool,
 	pending: Vec<EntryId>,
 	/// `pending` is every entry left to remove, found by path, rather than
 	/// the tops of subtrees that are walked as they go.
@@ -254,7 +256,17 @@ pub struct Arena {
 	/// built. Slot numbers read under one value name the same entries, or a
 	/// vacant slot, under the same value later.
 	layout: u64,
+	/// The folder being copied into this arena, while one is. See
+	/// [`Arena::begin_adoption`].
+	adoption: Option<Adoption>,
 	pub stats: IndexerStats,
+}
+
+/// A folder being copied into an arena a piece at a time, and whether any of
+/// it has gone missing since the copy began.
+struct Adoption {
+	root: PathBuf,
+	lost: bool,
 }
 
 /// Detailed memory breakdown by component
@@ -339,6 +351,7 @@ impl Arena {
 			dirty: false,
 			generation: next_generation(),
 			layout: next_generation(),
+			adoption: None,
 			stats: IndexerStats::default(),
 		})
 	}
@@ -397,6 +410,7 @@ impl Arena {
 	fn detach(&mut self, path: &Path, id: EntryId) -> Rollup {
 		let rollup = self.arena.get(id).map(Rollup::of).unwrap_or_default();
 
+		self.note_adoption_loss(path);
 		self.path_index.remove(path);
 		self.id_to_path.remove(&id);
 		self.entry_uuids.remove(&id);
@@ -1689,6 +1703,7 @@ impl Arena {
 			let Some(descendant) = self.path_index.remove(&old_path) else {
 				continue;
 			};
+			self.note_adoption_loss(&old_path);
 			// `join("")` appends a separator, so the entry's own path is taken
 			// as given rather than built from an empty remainder.
 			let new_path = match old_path.strip_prefix(from) {
@@ -1763,6 +1778,35 @@ impl Arena {
 
 		self.compact_if_inflated();
 		count
+	}
+
+	/// Start watching over a copy of `root` into this arena: from here until
+	/// [`Arena::end_adoption`], an entry at or under `root` that is removed,
+	/// moved away or could not be written makes the copy short.
+	pub(crate) fn begin_adoption(&mut self, root: &Path) {
+		self.adoption = Some(Adoption {
+			root: root.to_path_buf(),
+			lost: false,
+		});
+	}
+
+	/// Whether everything copied under `root` since
+	/// [`Arena::begin_adoption`] is still here. False as well for an arena
+	/// that replaced the one the copy began in.
+	pub(crate) fn adoption_is_whole(&self, root: &Path) -> bool {
+		self.adoption
+			.as_ref()
+			.is_some_and(|adoption| adoption.root == root && !adoption.lost)
+	}
+
+	pub(crate) fn end_adoption(&mut self) {
+		self.adoption = None;
+	}
+
+	fn note_adoption_loss(&mut self, path: &Path) {
+		if let Some(adoption) = &mut self.adoption {
+			adoption.lost = adoption.lost || path.starts_with(&adoption.root);
+		}
 	}
 
 	/// The stamp of the directory at `path`, as [`Arena::children_stamp`]
@@ -1868,6 +1912,7 @@ impl Arena {
 			let Ok((added, _)) =
 				self.add_entry_with_registry(path.clone(), entry.uuid, entry.metadata, &registry)
 			else {
+				self.note_adoption_loss(&path);
 				continue;
 			};
 			let Some(&adopted) = self.path_index.get(&path) else {
@@ -1905,13 +1950,18 @@ impl Arena {
 	/// Start removing `root` and everything beneath it, except what lies at
 	/// or under a path in `keep` and the directories leading down to it,
 	/// which stay as they are. [`Arena::prune_step`] removes the rest a piece
-	/// at a time.
+	/// at a time. With `keep_root`, `root`'s own entry stays too, emptied.
 	///
 	/// What goes is cut out of the tree here, at once: from here on no
 	/// listing reaches it and no rollup counts it. Only the bookkeeping of
 	/// the entries themselves is left for the pieces, so a lock on this arena
 	/// is never held for the whole of a large subtree.
-	pub(crate) fn begin_prune(&mut self, root: &Path, keep: Vec<PathBuf>) -> Prune {
+	pub(crate) fn begin_prune(
+		&mut self,
+		root: &Path,
+		keep: Vec<PathBuf>,
+		keep_root: bool,
+	) -> Prune {
 		let keep: Vec<PathBuf> = keep
 			.into_iter()
 			.filter(|kept| kept.starts_with(root))
@@ -1919,6 +1969,7 @@ impl Arena {
 		let mut prune = Prune {
 			root: root.to_path_buf(),
 			keep,
+			keep_root,
 			pending: Vec::new(),
 			flat: false,
 			layout: self.layout,
@@ -1931,6 +1982,9 @@ impl Arena {
 			return prune;
 		}
 		let mut leading: HashSet<EntryId> = HashSet::new();
+		if keep_root {
+			leading.insert(root_id);
+		}
 		for kept in &prune.keep {
 			for ancestor in kept.ancestors().skip(1) {
 				if !ancestor.starts_with(root) {
@@ -2016,12 +2070,13 @@ impl Arena {
 		if prune.layout != self.layout {
 			prune.layout = self.layout;
 			prune.flat = true;
-			let (root, keep) = (&prune.root, &prune.keep);
+			let (root, keep, keep_root) = (&prune.root, &prune.keep, prune.keep_root);
 			prune.pending = self
 				.path_index
 				.iter()
 				.filter(|(path, _)| {
 					path.starts_with(root)
+						&& !(keep_root && *path == root)
 						&& !keep
 							.iter()
 							.any(|kept| path.starts_with(kept) || kept.starts_with(path))
@@ -2181,6 +2236,7 @@ impl Arena {
 			dirty: false,
 			generation: next_generation(),
 			layout: next_generation(),
+			adoption: None,
 			stats,
 		};
 		index.recompute_rollups();
@@ -3342,7 +3398,7 @@ mod scratch_compaction {
 	}
 
 	fn prune_all(index: &mut Arena, root: &Path) -> Prune {
-		let mut prune = index.begin_prune(root, Vec::new());
+		let mut prune = index.begin_prune(root, Vec::new(), false);
 		while index.prune_step(&mut prune, 512) {}
 		prune
 	}
@@ -3440,7 +3496,7 @@ mod scratch_compaction {
 	async fn the_lock_is_free_while_the_old_storage_is_alive() {
 		let (index, _keep, gone) = inflated();
 		let index = Arc::new(TokioRwLock::new(index));
-		let mut prune = index.write().await.begin_prune(&gone, Vec::new());
+		let mut prune = index.write().await.begin_prune(&gone, Vec::new(), false);
 		loop {
 			let more = index.write().await.prune_step(&mut prune, 512);
 			if !more {

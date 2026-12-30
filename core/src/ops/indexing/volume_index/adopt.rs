@@ -5,8 +5,9 @@
 //! answers them exactly as it did a moment before, while the copy is made a
 //! piece at a time: each piece holds the scratch lock, then the partition's
 //! lock, for a few thousand entries and lets go. The copy lands only when
-//! scratch still holds every directory it read as it read it; then the
-//! folders switch to the partition together. A copy that cannot land is
+//! scratch still holds every directory it read as it read it, and the
+//! partition still holds everything that was copied; then the folder
+//! switches to the partition. A copy that cannot land is
 //! taken back out of the partition and the folders are walked afresh the
 //! next time someone opens one, which is all a failed handoff ever costs.
 //! See [`super::VolumeIndex::hand_over_from_scratch`].
@@ -27,8 +28,9 @@ use tokio::sync::RwLock as TokioRwLock;
 /// measured copy cost a piece holds a lock for a few milliseconds.
 pub(super) const CHUNK: usize = 4_096;
 
-/// How many times a copy is made again after scratch changed under it
-/// before the folder is left to be walked afresh.
+/// How many times a copy is made before a folder that keeps changing in
+/// scratch, or keeps losing entries in the partition, is given up and left
+/// to be walked afresh.
 const ATTEMPTS: usize = 3;
 
 /// Counts adoptions and discards still running, so a caller can wait for
@@ -136,8 +138,9 @@ fn move_paths(
 
 /// Hand the folder at `root` over to the partition: its walked roots, its
 /// watch registrations and its unfinished trees move, then it stops
-/// resolving to scratch. Run while scratch is read-locked, so no scratch
-/// write lands between the check that the copy is whole and the switch.
+/// resolving to scratch. Run while both arenas are read-locked, so nothing
+/// is written to either between the check that the copy is whole and the
+/// switch.
 pub(super) fn publish(scratch: &Partition, slot: &Partition, root: &Path, stops: &[PathBuf]) {
 	let ours = |path: &Path| within(path, root, stops);
 	copy_paths(&scratch.indexed_paths, &slot.indexed_paths, ours);
@@ -150,10 +153,14 @@ pub(super) fn publish(scratch: &Partition, slot: &Partition, root: &Path, stops:
 }
 
 /// Remove `root` and everything beneath it from an arena, a piece at a
-/// time, keeping what lies under `keep`.
-pub(super) async fn prune(index: &Arc<TokioRwLock<Arena>>, root: &Path, keep: Vec<PathBuf>) {
+/// time, keeping what lies under `keep` and, with `keep_root`, `root`'s own
+/// entry.
+async fn prune(index: &Arc<TokioRwLock<Arena>>, root: &Path, keep: Vec<PathBuf>, keep_root: bool) {
 	let root = root.to_path_buf();
-	let mut prune = write_off_runtime(index, move |arena| arena.begin_prune(&root, keep)).await;
+	let mut prune = write_off_runtime(index, move |arena| {
+		arena.begin_prune(&root, keep, keep_root)
+	})
+	.await;
 	loop {
 		let (more, back) = write_off_runtime(index, move |arena| {
 			let more = arena.prune_step(&mut prune, CHUNK);
@@ -182,41 +189,73 @@ async fn retire(old: crate::ops::indexing::NodeArena) {
 	}
 }
 
-/// Drop the scratch copy of `root`, past `grace`. What scratch holds under a
-/// boundary, or under a root scratch still serves or still walks, belongs
-/// to something else and stays.
+/// Drop what an orphaned walk of `root` wrote into scratch. A folder being
+/// handed over, or still in its grace period, is still read from scratch, so
+/// it stays; its own handoff drops it.
+pub(super) async fn discard_orphan(scratch: &Partition, root: &Path, boundaries: &[PathBuf]) {
+	let covered = scratch.handing_over.read().iter().any(|handed| {
+		root.starts_with(handed) && within(root, handed, &stops_under(boundaries, handed))
+	});
+	if !covered {
+		discard(scratch, root, boundaries).await;
+	}
+}
+
+/// Drop the scratch copies of a handoff's folders once the grace period is
+/// over.
 ///
-/// `grace` covers a listing that took the scratch arena just before the
+/// The grace covers a listing that took the scratch arena just before the
 /// folder switched and has not read it yet. One that is slower than that
 /// reads the folder as missing, answers an empty page and dispatches a walk
 /// of it into the partition, which lands the folder again: a stale handle
 /// costs one rewalk, never a folder served as empty for good.
-pub(super) async fn discard(
-	scratch: &Partition,
-	roots: &[PathBuf],
-	boundaries: &[PathBuf],
-	grace: Duration,
-) {
-	if !grace.is_zero() && tokio::runtime::Handle::try_current().is_ok() {
+async fn discard_handed_over(handoff: &Handoff, grace: Duration) {
+	let Handoff {
+		scratch,
+		roots,
+		boundaries,
+		..
+	} = handoff;
+	if tokio::runtime::Handle::try_current().is_ok() {
 		tokio::time::sleep(grace).await;
 	}
+	// Before the walks in progress are read below: an orphaned walk clears
+	// its flag before it reads this set, so one of the two drops its output.
+	scratch
+		.handing_over
+		.write()
+		.retain(|handed| !roots.contains(handed));
 	for root in roots {
-		let under = |path: &PathBuf| path.starts_with(root);
-		let mut keep = stops_under(boundaries, root);
-		scratch
-			.indexed_paths
-			.write()
-			.retain(|path| !within(path, root, &keep));
-		keep.extend(
-			scratch
-				.indexing_in_progress
-				.read()
-				.iter()
-				.filter(|p| under(p))
-				.cloned(),
-		);
-		prune(&scratch.index, root, keep).await;
+		discard(scratch, root, boundaries).await;
 	}
+}
+
+/// Drop what scratch holds at `root`. What lies under a boundary, under a
+/// folder another handoff still reads from scratch, or under a root scratch
+/// still walks belongs to something else and stays.
+async fn discard(scratch: &Partition, root: &Path, boundaries: &[PathBuf]) {
+	let mut keep = stops_under(boundaries, root);
+	keep.extend(
+		scratch
+			.handing_over
+			.read()
+			.iter()
+			.filter(|handed| handed.starts_with(root))
+			.cloned(),
+	);
+	scratch
+		.indexed_paths
+		.write()
+		.retain(|path| !within(path, root, &keep));
+	keep.extend(
+		scratch
+			.indexing_in_progress
+			.read()
+			.iter()
+			.filter(|walking| walking.starts_with(root))
+			.cloned(),
+	);
+	prune(&scratch.index, root, keep, false).await;
 }
 
 /// Take every folder of a handoff over, then drop the scratch copies.
@@ -231,6 +270,7 @@ pub(super) async fn adopt(handoff: Handoff) {
 			give_up(&handoff, root, &stops).await;
 		}
 	}
+	write_off_runtime(&handoff.slot.index, Arena::end_adoption).await;
 	handoff.slot.handed_over.send_replace(true);
 	tracing::debug!(
 		volume = %handoff.volume_root.display(),
@@ -238,22 +278,19 @@ pub(super) async fn adopt(handoff: Handoff) {
 		landed,
 		"new partition took over what scratch held under its drive"
 	);
-	discard(
-		&handoff.scratch,
-		&handoff.roots,
-		&handoff.boundaries,
-		SCRATCH_GRACE,
-	)
-	.await;
+	discard_handed_over(&handoff, SCRATCH_GRACE).await;
 }
 
 /// Copy the folder at `root` into the partition and hand it over, and say
 /// whether that happened.
 async fn copy(handoff: &Handoff, root: &Path, stops: &[PathBuf]) -> bool {
 	let Handoff { slot, scratch, .. } = handoff;
+	// Every directory the partition's copy was read from, and its stamp then.
+	let mut stamps: Vec<(PathBuf, u32)> = Vec::new();
 	for _ in 0..ATTEMPTS {
+		let watched = root.to_path_buf();
+		write_off_runtime(&slot.index, move |arena| arena.begin_adoption(&watched)).await;
 		let mut read = SubtreeRead::new(root.to_path_buf(), stops.to_vec());
-		let mut stamps: Vec<(PathBuf, u32)> = Vec::new();
 		loop {
 			let mut piece = Vec::with_capacity(CHUNK);
 			let step = scratch
@@ -278,6 +315,10 @@ async fn copy(handoff: &Handoff, root: &Path, stops: &[PathBuf]) -> bool {
 			}
 		}
 
+		// The partition first: a snapshot save can hold it for seconds, and
+		// scratch must stay writable meanwhile. Nothing takes the two in the
+		// other order.
+		let into = slot.index.read().await;
 		let from = scratch.index.read().await;
 		// A walk still writing into the folder finishes into scratch, and
 		// what it writes after the switch would be lost; the folder is
@@ -290,17 +331,23 @@ async fn copy(handoff: &Handoff, root: &Path, stops: &[PathBuf]) -> bool {
 		{
 			return false;
 		}
-		if stamps
+		let source_unchanged = stamps
 			.iter()
-			.all(|(path, stamp)| from.stamp_of(path) == Some(*stamp))
-		{
+			.all(|(path, stamp)| from.stamp_of(path) == Some(*stamp));
+		if source_unchanged && into.adoption_is_whole(root) {
 			publish(scratch, slot, root, stops);
 			return true;
 		}
 		drop(from);
-		// Scratch changed under the copy. What was copied may hold entries
-		// scratch has since dropped, so it goes before the next attempt.
-		prune(&slot.index, root, Vec::new()).await;
+		drop(into);
+		// A partition that only lost entries is filled in by reading the
+		// folder again: an entry offered twice is the same entry. If scratch
+		// changed, what was copied may hold entries scratch has since
+		// dropped, so it goes before the next attempt.
+		if !source_unchanged {
+			prune(&slot.index, root, Vec::new(), true).await;
+			stamps.clear();
+		}
 	}
 	false
 }
@@ -308,14 +355,17 @@ async fn copy(handoff: &Handoff, root: &Path, stops: &[PathBuf]) -> bool {
 /// Leave the folder at `root` to be walked afresh: take the copy back out
 /// of the partition while the folder still resolves to scratch, so nothing
 /// reads it half there, then switch the folder to the partition, where it
-/// is not walked and the next listing walks it.
+/// is not walked and the next listing walks it. The folder's own entry
+/// stays while scratch still knows it, since a walk of its parent may have
+/// listed it.
 async fn give_up(handoff: &Handoff, root: &Path, stops: &[PathBuf]) {
 	let Handoff { slot, scratch, .. } = handoff;
 	tracing::debug!(
 		root = %root.display(),
 		"could not take a browsed folder over from scratch; it is walked afresh"
 	);
-	prune(&slot.index, root, Vec::new()).await;
+	let exists = scratch.index.read().await.has_entry(root);
+	prune(&slot.index, root, Vec::new(), exists).await;
 	let ours = |path: &PathBuf| within(path, root, stops);
 	scratch.watched_paths.write().retain(|path| !ours(path));
 	scratch.incomplete_trees.write().retain(|path| !ours(path));

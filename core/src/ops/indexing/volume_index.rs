@@ -36,7 +36,7 @@ use uuid::Uuid;
 mod adopt;
 
 /// How long the scratch copy of what a new partition adopted outlives the
-/// handoff. See [`adopt::discard`].
+/// handoff. See [`adopt::adopt`].
 #[cfg(not(test))]
 const SCRATCH_GRACE: Duration = Duration::from_secs(10);
 #[cfg(test)]
@@ -67,6 +67,10 @@ pub struct Partition {
 	/// which answers them as it did before the partition existed. See
 	/// [`VolumeIndex::hand_over_from_scratch`].
 	adopting: RwLock<HashSet<PathBuf>>,
+	/// On scratch: folders a drive's partition is taking over, from the start
+	/// of the handoff until its grace period ends. Scratch is still read for
+	/// them, so nothing but the handoff itself may drop them.
+	handing_over: RwLock<HashSet<PathBuf>>,
 	/// False while a handoff from scratch is running, true otherwise.
 	handed_over: tokio::sync::watch::Sender<bool>,
 	watched_paths: RwLock<HashSet<PathBuf>>,
@@ -115,6 +119,7 @@ impl Partition {
 			filling_from_store: RwLock::new(HashSet::new()),
 			incomplete_trees: RwLock::new(HashSet::new()),
 			adopting: RwLock::new(HashSet::new()),
+			handing_over: RwLock::new(HashSet::new()),
 			handed_over: tokio::sync::watch::Sender::new(true),
 			watched_paths: RwLock::new(HashSet::new()),
 			detached: AtomicBool::new(false),
@@ -1782,6 +1787,10 @@ impl VolumeIndex {
 			}
 		}
 
+		self.scratch
+			.handing_over
+			.write()
+			.extend(outermost.iter().cloned());
 		slot.adopting.write().extend(outermost.iter().cloned());
 		slot.handed_over.send_replace(false);
 		Some(adopt::Handoff {
@@ -3036,6 +3045,13 @@ impl VolumeIndex {
 			return Ok(());
 		}
 
+		// A folder partway through its copy from scratch must not be written
+		// as the whole of it. The other modes skip such a save and are asked
+		// again; this one is asked for once, so it waits.
+		if mode == SaveMode::Any {
+			slot.handed_over().await;
+		}
+
 		let _save_guard = slot.save_lock.lock().await;
 		if mode == SaveMode::Paced {
 			let last_save = *slot.last_save.lock();
@@ -3205,11 +3221,23 @@ impl VolumeIndex {
 	}
 
 	/// Clear stale entries for a path before re-indexing.
+	///
+	/// A folder being handed over from scratch stays, on both sides, with the
+	/// directories leading down to it: the partition holds a copy still being
+	/// made, and scratch is still read for it.
 	pub async fn clear_for_reindex(&self, path: &Path) -> usize {
 		let slot = self.resolve(path);
-		let indexed = slot.indexed_paths.read().clone();
 		let mut index = slot.index.write().await;
-		let (cleared, deleted_browsed_dirs) = index.clear_directory_children(path, &indexed);
+		// Read under the arena's lock, which a handoff also holds when it
+		// lands, so a folder is always seen as being taken over or as walked.
+		let mut preserved = slot.indexed_paths.read().clone();
+		for handoff in [&slot.adopting, &slot.handing_over] {
+			preserved.extend(handoff.read().iter().filter_map(|root| {
+				let below = root.strip_prefix(path).ok()?;
+				Some(path.join(below.components().next()?))
+			}));
+		}
+		let (cleared, deleted_browsed_dirs) = index.clear_directory_children(path, &preserved);
 		if cleared > 0 {
 			slot.incomplete_trees.write().insert(path.to_path_buf());
 		}
@@ -3317,10 +3345,10 @@ impl VolumeIndex {
 		let scratch = self.scratch.clone();
 		let boundaries = self.boundaries();
 		let pending = adopt::Pending::new(&self.adoptions);
-		let roots = vec![path.to_path_buf()];
+		let root = path.to_path_buf();
 		adopt::spawn(async move {
 			let _pending = pending;
-			adopt::discard(&scratch, &roots, &boundaries, Duration::ZERO).await;
+			adopt::discard_orphan(&scratch, &root, &boundaries).await;
 		});
 	}
 
@@ -7278,6 +7306,214 @@ pub(crate) mod tests {
 			assert_ne!(cache.resolve(&big).volume, VolumeKey::Scratch);
 			assert_eq!(listed(&cache, &big).await, Some(COUNT));
 			assert_eq!(listed(&cache, &written).await, Some(3));
+		}
+
+		/// A drive whose copy of `parent/big` out of scratch is held after its
+		/// first piece, with the registration that started it still waiting.
+		struct HeldCopy {
+			_data: tempfile::TempDir,
+			drive: tempfile::TempDir,
+			cache: Arc<VolumeIndex>,
+			parent: PathBuf,
+			big: PathBuf,
+			/// The arena of a walk of `parent` that was writing into scratch
+			/// when the partition was created, when the test asked for one.
+			orphan: Option<Arc<TokioRwLock<Arena>>>,
+			register: tokio::task::JoinHandle<()>,
+		}
+
+		impl HeldCopy {
+			async fn start(count: usize, parent_walking: bool) -> Self {
+				use super::super::adopt::held;
+				let data = tempfile::tempdir().unwrap();
+				let library = test_library(data.path()).await;
+				let drive = tempfile::tempdir().unwrap();
+				let parent = drive.path().join("parent");
+				let big = parent.join("big");
+				let sibling = drive.path().join("sibling");
+				for dir in [&big, &sibling] {
+					std::fs::create_dir_all(dir).unwrap();
+				}
+				let cache = Arc::new(
+					VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache"),
+				);
+				cache
+					.attach_library(LIBRARY, library.clone())
+					.await
+					.expect("attach");
+				browse_all(&cache, &big, count).await;
+				let orphan = if parent_walking {
+					let arena = cache.create_for_indexing(parent.clone());
+					add_files(&arena, &parent, &["loose"]).await;
+					Some(arena)
+				} else {
+					None
+				};
+				let anchor = tracked_volume(&library, drive.path()).await;
+				cache.track_volume(anchor.uuid, drive.path().to_path_buf());
+
+				held::hold(drive.path());
+				let register = {
+					let cache = cache.clone();
+					tokio::spawn(async move {
+						cache
+							.register_source(&sibling, Some(anchor))
+							.await
+							.expect("register");
+					})
+				};
+				// A failsafe so a broken hook fails the test instead of hanging it.
+				tokio::time::timeout(Duration::from_secs(120), held::reached(drive.path()))
+					.await
+					.expect("the copy reached its hold");
+				assert_eq!(cache.resolve(&big).volume, VolumeKey::Scratch);
+				assert_ne!(cache.resolve(&parent).volume, VolumeKey::Scratch);
+				Self {
+					_data: data,
+					drive,
+					cache,
+					parent,
+					big,
+					orphan,
+					register,
+				}
+			}
+
+			/// List `parent` as `directory_listing` does when nothing covers
+			/// it: clear what is stale, then walk it one level.
+			async fn list_parent(&self) {
+				let arena = self.cache.create_for_indexing(self.parent.clone());
+				self.cache.clear_for_reindex(&self.parent).await;
+				{
+					let mut index = arena.write().await;
+					let mut dir = entry(&self.big);
+					dir.kind = EntryKind::Directory;
+					index
+						.add_entry(self.big.clone(), Uuid::now_v7(), dir)
+						.expect("add");
+				}
+				add_files(&arena, &self.parent, &["loose"]).await;
+				finish_walk(&self.cache, &self.parent, &arena);
+			}
+
+			async fn release(&mut self) {
+				super::super::adopt::held::release(self.drive.path());
+				(&mut self.register).await.expect("register task");
+			}
+		}
+
+		/// B5: a parent listed while a folder in it is being copied leaves the
+		/// copy whole, whether the folder is mid-copy or fully read.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn listing_the_parent_during_the_copy_keeps_every_entry() {
+			for count in [20_000, 10] {
+				let mut held = HeldCopy::start(count, false).await;
+				held.list_parent().await;
+				assert_eq!(listed(&held.cache, &held.big).await, Some(count));
+				held.release().await;
+
+				assert_ne!(held.cache.resolve(&held.big).volume, VolumeKey::Scratch);
+				assert_eq!(listed(&held.cache, &held.big).await, Some(count));
+				assert!(held.cache.is_indexed(&held.big));
+				assert_eq!(listed(&held.cache, &held.parent).await, Some(2));
+
+				held.cache.handoffs_settled().await;
+				assert_eq!(listed(&held.cache, &held.big).await, Some(count));
+			}
+		}
+
+		/// B5, any other writer: entries removed from the partition under the
+		/// copy are noticed before it lands, and the folder is copied again.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_copy_that_lost_entries_is_not_published_short() {
+			for count in [20_000, 10] {
+				let mut held = HeldCopy::start(count, false).await;
+				let slot = held.cache.resolve(&held.parent);
+				let removed = slot
+					.index()
+					.write()
+					.await
+					.remove_directory_tree(&held.parent);
+				assert!(removed > 0);
+				held.release().await;
+
+				assert_ne!(held.cache.resolve(&held.big).volume, VolumeKey::Scratch);
+				assert_eq!(listed(&held.cache, &held.big).await, Some(count));
+				assert!(held.cache.is_indexed(&held.big));
+			}
+		}
+
+		/// A copy given up after its parent was listed takes back what it
+		/// copied, not the folder's own row in the parent's listing.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn giving_up_a_copy_keeps_the_folder_in_its_parents_listing() {
+			let mut held = HeldCopy::start(20_000, false).await;
+			held.list_parent().await;
+			// A walk of the folder into scratch is what makes the copy give up.
+			held.cache.create_for_indexing(held.big.clone());
+			held.release().await;
+
+			assert_eq!(listed(&held.cache, &held.parent).await, Some(2));
+			assert!(!held.cache.is_indexed(&held.big), "it is walked afresh");
+			let slot = held.cache.resolve(&held.big);
+			assert_ne!(slot.volume, VolumeKey::Scratch);
+			assert_eq!(slot.index().read().await.child_count(&held.big), Some(0));
+		}
+
+		/// A snapshot asked for during the copy is written once the copy has
+		/// landed, never with the folder partway.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_snapshot_saved_during_the_copy_holds_the_whole_folder() {
+			const COUNT: usize = 20_000;
+			let mut held = HeldCopy::start(COUNT, false).await;
+			held.list_parent().await;
+			let slot = held.cache.resolve(&held.parent);
+			let save = {
+				let (cache, parent) = (held.cache.clone(), held.parent.clone());
+				tokio::spawn(async move { cache.save_snapshot(&parent).await })
+			};
+			held.release().await;
+			save.await.expect("task").expect("save");
+			let saved = slot.last_saved_entries.load(Ordering::Acquire);
+			assert_ne!(saved, u64::MAX, "the snapshot was written");
+			assert!(saved >= COUNT as u64, "saved {saved} entries");
+		}
+
+		/// B6: a walk of the parent that was writing into scratch when the
+		/// partition was created ends during the copy. What it wrote is
+		/// dropped; the folder scratch still serves is not.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn an_orphaned_parent_walk_ending_mid_copy_keeps_the_folder_served() {
+			const COUNT: usize = 20_000;
+			let mut held = HeldCopy::start(COUNT, true).await;
+			let orphan = held.orphan.take().expect("a walk of the parent");
+			finish_walk(&held.cache, &held.parent, &orphan);
+			// The held copy is the one still pending once the orphan's discard
+			// has run.
+			let mut pending = held.cache.adoptions.subscribe();
+			tokio::time::timeout(
+				Duration::from_secs(120),
+				pending.wait_for(|pending| *pending <= 1),
+			)
+			.await
+			.expect("the orphan's discard ran")
+			.expect("counter");
+			assert!(
+				!orphan.read().await.has_entry(&held.parent.join("loose")),
+				"the orphaned walk's own output is dropped"
+			);
+			assert_eq!(held.cache.resolve(&held.big).volume, VolumeKey::Scratch);
+			assert_eq!(listed(&held.cache, &held.big).await, Some(COUNT));
+			assert!(held.cache.is_indexed(&held.big));
+
+			held.release().await;
+			assert_ne!(held.cache.resolve(&held.big).volume, VolumeKey::Scratch);
+			assert_eq!(listed(&held.cache, &held.big).await, Some(COUNT));
+			assert!(held.cache.is_indexed(&held.big));
+
+			held.cache.handoffs_settled().await;
+			assert_eq!(listed(&held.cache, &held.big).await, Some(COUNT));
+			assert_eq!(scratch_count(&held.cache, &held.big).await, 0);
 		}
 
 		/// Release-build timings for the handoff: how long `track` (the first
