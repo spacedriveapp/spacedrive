@@ -41,8 +41,8 @@ use crate::{
 	infra::event::{Event, EventBus, ResourceMetadata},
 	service::network::{
 		device::{
-			DeviceInfo, DeviceRegistry, DeviceState, PairingType, PersistedPairedDevice,
-			SessionKeys, TrustLevel,
+			DeviceInfo, DeviceRegistry, DeviceState, PairingLease, PairingType,
+			PersistedPairedDevice, SessionKeys, TrustLevel,
 		},
 		utils::{self, identity::NetworkFingerprint, logging::NetworkLogger, NetworkIdentity},
 		NetworkingError, Result,
@@ -123,6 +123,13 @@ fn paired_info(registry: &DeviceRegistry, device_id: Uuid) -> Option<&DeviceInfo
 		| DeviceState::Disconnected { info, .. } => Some(info),
 		DeviceState::Discovered { .. } | DeviceState::Pairing { .. } => None,
 	}
+}
+
+/// A lease on the pairing of the device a vouch introduces, while it is paired
+/// on the node the vouch names.
+fn vouchee_lease(registry: &DeviceRegistry, vouchee: &DeviceInfo) -> Option<PairingLease> {
+	let (node, lease) = registry.lease_for_device(vouchee.device_id)?;
+	names_node(vouchee, node).then_some(lease)
 }
 
 /// Whether any device has accepted a vouch in the session's current round.
@@ -1215,6 +1222,11 @@ impl PairingProtocolHandler {
 
 			(device_info, public_key, secret)
 		};
+		if vouchee_lease(&*self.device_registry.read().await, &vouchee_device_info).is_none() {
+			return Err(NetworkingError::Protocol(
+				"The device to vouch for is no longer paired".to_string(),
+			));
+		}
 
 		let voucher_device_id = self.get_device_info().await?.device_id;
 
@@ -1377,35 +1389,25 @@ impl PairingProtocolHandler {
 				queue.upsert_entry(&queue_entry).await?;
 			}
 
+			let connected_node = match &self.endpoint {
+				Some(endpoint) => {
+					let registry = self.device_registry.read().await;
+					registry
+						.get_node_id_for_device(target_device_id)
+						.filter(|_| registry.is_node_connected(endpoint, target_device_id))
+				}
+				None => None,
+			};
 			let mut sent_now = false;
-			if let Some(endpoint) = &self.endpoint {
-				let registry = self.device_registry.read().await;
-				if registry.is_node_connected(endpoint, target_device_id) {
-					if let Some(node_id) = registry.get_node_id_for_device(target_device_id) {
-						let request = PairingMessage::ProxyPairingRequest {
-							session_id,
-							vouchee_device_info: vouchee_device_info.clone(),
-							vouchee_public_key: vouchee_public_key.clone(),
-							voucher_device_id,
-							voucher_signature: signature,
-							timestamp,
-							proxied_session_keys: receiver_keys,
-						};
-						match self
-							.send_pairing_message_fire_and_forget(node_id, &request)
-							.await
-						{
-							Ok(_) => {
-								sent_now = true;
-							}
-							Err(e) => {
-								self.log_warn(&format!(
-									"Failed to send proxy pairing request to {}: {}",
-									target_device_id, e
-								))
-								.await;
-							}
-						}
+			if let Some(node_id) = connected_node {
+				match self.send_vouch(node_id, &queue_entry).await {
+					Ok(sent) => sent_now = sent,
+					Err(e) => {
+						self.log_warn(&format!(
+							"Failed to send proxy pairing request to {}: {}",
+							target_device_id, e
+						))
+						.await;
 					}
 				}
 			}
@@ -2178,6 +2180,112 @@ impl PairingProtocolHandler {
 		Ok(added)
 	}
 
+	/// Send a vouch to `node_id`, signed now, if the device it introduces is
+	/// still paired on the node it names. Returns whether it was sent. The
+	/// event loop checks the pairing again when it writes the message.
+	async fn send_vouch(&self, node_id: EndpointId, vouch: &VouchingQueueEntry) -> Result<bool> {
+		let timestamp = chrono::Utc::now();
+		let payload = self.build_vouch_payload(
+			vouch.session_id,
+			&vouch.vouchee_device_info,
+			&vouch.vouchee_public_key,
+			timestamp,
+		);
+		let request = PairingMessage::ProxyPairingRequest {
+			session_id: vouch.session_id,
+			vouchee_device_info: vouch.vouchee_device_info.clone(),
+			vouchee_public_key: vouch.vouchee_public_key.clone(),
+			voucher_device_id: vouch.voucher_device_id,
+			voucher_signature: self.sign_vouch_payload(&payload)?,
+			timestamp,
+			proxied_session_keys: vouch.proxied_session_keys.clone(),
+		};
+		let data = serde_json::to_vec(&request).map_err(NetworkingError::Serialization)?;
+
+		let registry = self.device_registry.read().await;
+		let Some(vouchee) = vouchee_lease(&registry, &vouch.vouchee_device_info) else {
+			return Ok(false);
+		};
+		self.command_sender
+			.send(
+				crate::service::network::core::event_loop::EventLoopCommand::SendVouch {
+					node_id,
+					data,
+					vouchee,
+				},
+			)
+			.map_err(|_| NetworkingError::Protocol("Pairing command channel closed".to_string()))?;
+		Ok(true)
+	}
+
+	/// Drop the sessions, keys and queued vouches that name a revoked device.
+	/// Vouches for other devices continue without it.
+	pub async fn forget_devices(&self, device_ids: &[Uuid]) -> Result<()> {
+		let named = |id: &Uuid| device_ids.contains(id);
+		self.active_sessions
+			.write()
+			.await
+			.retain(|_, session| !session.remote_device_id.as_ref().is_some_and(named));
+
+		let (ended, targeted) = {
+			let mut sessions = self.vouching_sessions.write().await;
+			let mut ended = Vec::new();
+			sessions.retain(|id, session| {
+				let ends = named(&session.vouchee_device_id);
+				if ends {
+					ended.push(*id);
+				}
+				!ends
+			});
+			let mut targeted = Vec::new();
+			for (id, session) in sessions.iter() {
+				for vouch in session
+					.vouches
+					.iter()
+					.filter(|vouch| named(&vouch.device_id))
+				{
+					targeted.push((*id, vouch.device_id));
+				}
+			}
+			self.finished_vouching
+				.write()
+				.await
+				.retain(|id| !ended.contains(id));
+			self.vouching_keys
+				.write()
+				.await
+				.retain(|(session_id, target), _| !ended.contains(session_id) && !named(target));
+			(ended, targeted)
+		};
+		if let Some(event_bus) = self.event_bus.read().await.clone() {
+			for session_id in ended {
+				event_bus.emit(Event::ResourceDeleted {
+					resource_type: "vouching_session".to_string(),
+					resource_id: session_id,
+				});
+			}
+		}
+
+		// Each step runs even when an earlier one fails.
+		let mut result = self.save_sessions_to_persistence().await;
+		let queue = { self.vouching_queue.read().await.clone() };
+		if let Some(queue) = queue {
+			for device_id in device_ids {
+				result = result.and(queue.remove_device(*device_id).await);
+			}
+		}
+		for (session_id, device_id) in targeted {
+			let update = self.update_vouch_status(
+				session_id,
+				device_id,
+				VouchStatus::Unreachable,
+				Some("Device is no longer paired".to_string()),
+			);
+			result = result.and(update.await);
+		}
+		result
+	}
+
 	async fn process_vouching_queue(&self) -> Result<()> {
 		let queue = { self.vouching_queue.read().await.clone() };
 		let Some(queue) = queue else {
@@ -2205,6 +2313,24 @@ impl PairingProtocolHandler {
 					entry.target_device_id,
 					VouchStatus::Unreachable,
 					Some("Vouch expired".to_string()),
+				)
+				.await?;
+				continue;
+			}
+
+			let vouchee_paired = {
+				let registry = self.device_registry.read().await;
+				vouchee_lease(&registry, &entry.vouchee_device_info).is_some()
+			};
+			if !vouchee_paired {
+				queue
+					.remove_entry(entry.session_id, entry.target_device_id)
+					.await?;
+				self.update_vouch_status(
+					entry.session_id,
+					entry.target_device_id,
+					VouchStatus::Unreachable,
+					Some("Device is no longer paired".to_string()),
 				)
 				.await?;
 				continue;
@@ -2268,43 +2394,28 @@ impl PairingProtocolHandler {
 				continue;
 			};
 
-			let timestamp = chrono::Utc::now();
-			let payload = self.build_vouch_payload(
-				entry.session_id,
-				&entry.vouchee_device_info,
-				&entry.vouchee_public_key,
-				timestamp,
-			);
-			let signature = self.sign_vouch_payload(&payload)?;
-
-			let request = PairingMessage::ProxyPairingRequest {
-				session_id: entry.session_id,
-				vouchee_device_info: entry.vouchee_device_info.clone(),
-				vouchee_public_key: entry.vouchee_public_key.clone(),
-				voucher_device_id: entry.voucher_device_id,
-				voucher_signature: signature,
-				timestamp,
-				proxied_session_keys: entry.proxied_session_keys.clone(),
+			let sent = match self.send_vouch(node_id, &entry).await {
+				Ok(sent) => sent,
+				Err(e) => {
+					self.log_warn(&format!(
+						"Failed to send queued proxy pairing request to {}: {}",
+						entry.target_device_id, e
+					))
+					.await;
+					queue
+						.update_status(
+							entry.session_id,
+							entry.target_device_id,
+							VouchQueueStatus::Queued,
+							entry.retry_count + 1,
+							Some(now),
+						)
+						.await?;
+					continue;
+				}
 			};
-
-			if let Err(e) = self
-				.send_pairing_message_fire_and_forget(node_id, &request)
-				.await
-			{
-				self.log_warn(&format!(
-					"Failed to send queued proxy pairing request to {}: {}",
-					entry.target_device_id, e
-				))
-				.await;
-				queue
-					.update_status(
-						entry.session_id,
-						entry.target_device_id,
-						VouchQueueStatus::Queued,
-						entry.retry_count + 1,
-						Some(now),
-					)
-					.await?;
+			if !sent {
+				// Unpaired since the check above; the next pass removes the entry.
 				continue;
 			}
 

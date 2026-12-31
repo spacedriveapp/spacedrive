@@ -125,7 +125,9 @@ sd-cli network pair cancel <SESSION_ID>
 ~~~
 
 Revoke a device when it is lost, replaced, or no longer trusted. Revocation
-blocks future authenticated sessions and removes active grants.
+closes its connections, stops transfers in progress, and blocks future
+authenticated sessions. It covers every device ID paired with the same node.
+A revoked device can pair again with a new code.
 
 Revocation cannot recall bytes or metadata the device was previously allowed to
 retain. Use narrow scopes and explicit cache retention for sensitive data.
