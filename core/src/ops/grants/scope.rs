@@ -92,7 +92,7 @@ fn lexical(root: &Path, requested: &Path) -> Result<PathBuf, GrantError> {
 
 /// Split `candidate` into its deepest existing ancestor, canonical, and the
 /// names below it that do not exist yet.
-fn split_existing(candidate: &Path) -> Result<(PathBuf, Vec<OsString>), GrantError> {
+pub(crate) fn split_existing(candidate: &Path) -> Result<(PathBuf, Vec<OsString>), GrantError> {
 	let mut current = candidate.to_path_buf();
 	let mut tail = Vec::new();
 	loop {

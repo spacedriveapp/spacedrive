@@ -28,6 +28,7 @@ use crate::{
 			store::{self as spaces, slash_path},
 		},
 	},
+	service::network::protocol::peer_paths::Protected,
 };
 
 /// Search file contents under a path, live, on the device that holds them.
@@ -56,8 +57,12 @@ impl LibraryQuery for GrepQuery {
 		context: Arc<CoreContext>,
 		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
-		let LocalScope { root, relative, .. } =
-			resolve_local_scope(&context, &session, &self.input.scope, "grep").await?;
+		let LocalScope {
+			root,
+			relative,
+			closed,
+			..
+		} = resolve_local_scope(&context, &session, &self.input.scope, "grep").await?;
 
 		debug!(scope = %root.join(&relative).display(), pattern = %self.input.options.pattern, "search.grep");
 
@@ -66,7 +71,15 @@ impl LibraryQuery for GrepQuery {
 		let _stop = CancelOnDrop(cancel.clone());
 		let options = self.input.options;
 		tokio::task::spawn_blocking(move || {
-			scan::grep(&root, &relative, &options, &LeftOut::default(), &cancel)
+			let leaves_out = closed.map(|closed| Box::new(closed.leaves_out()) as scan::LeavesOut);
+			scan::grep_outside(
+				&root,
+				&relative,
+				&options,
+				&LeftOut::default(),
+				leaves_out,
+				&cancel,
+			)
 		})
 		.await
 		.map_err(|e| QueryError::Internal(format!("grep task failed: {e}")))?
@@ -87,13 +100,16 @@ pub(crate) struct LocalScope {
 	pub root: PathBuf,
 	/// The requested path below `root`, symlinks resolved.
 	pub relative: PathBuf,
+	/// Folders below the scope that are closed to a peer.
+	pub closed: Option<Arc<Protected>>,
 }
 
 /// Resolve a requested path to the tracked source that holds it.
 ///
 /// The path must sit inside a source of the session's library and stay
-/// inside it once symlinks in it are resolved. `what` names the operation
-/// in the errors a caller sees.
+/// inside it once symlinks in it are resolved. A peer's may not be in one of
+/// Spacedrive's own folders. `what` names the operation in the errors a
+/// caller sees.
 pub(crate) async fn resolve_local_scope(
 	context: &Arc<CoreContext>,
 	session: &crate::infra::api::SessionContext,
@@ -137,6 +153,14 @@ pub(crate) async fn resolve_local_scope(
 			})?,
 	);
 
+	let closed = Protected::for_caller(context, session.caller).await;
+	if let Some(closed) = &closed {
+		closed
+			.admit(what, &canonical)
+			.await
+			.map_err(QueryError::InvalidInput)?;
+	}
+
 	let index = context.volume_index();
 	let not_tracked = || {
 		QueryError::InvalidInput(format!(
@@ -168,6 +192,7 @@ pub(crate) async fn resolve_local_scope(
 		registered_root,
 		root,
 		relative,
+		closed,
 	})
 }
 
@@ -187,6 +212,9 @@ pub(crate) struct IndexScope {
 	pub except_under: Vec<String>,
 	/// The space searched, when the request named a space instead of a path.
 	pub space: Option<Space>,
+	/// Folders of the source that are closed to a peer. Hits in them are
+	/// dropped.
+	pub closed: Option<Arc<Protected>>,
 }
 
 /// Resolve an indexed search's request to the store and folder it runs in.
@@ -222,15 +250,22 @@ pub(crate) async fn resolve_index_scope(
 		Vec::new()
 	};
 
-	let (source_id, registered_root, under, space) = match (scope, space) {
+	let (source_id, registered_root, under, space, closed) = match (scope, space) {
 		(Some(scope), None) => {
 			let LocalScope {
 				source_id,
 				registered_root,
 				relative,
+				closed,
 				..
 			} = resolve_local_scope(context, session, scope, what).await?;
-			(source_id, registered_root, slash_path(&relative), None)
+			(
+				source_id,
+				registered_root,
+				slash_path(&relative),
+				None,
+				closed,
+			)
 		}
 		(None, Some(id)) => {
 			let space = all_spaces
@@ -266,6 +301,7 @@ pub(crate) async fn resolve_index_scope(
 				registered_root,
 				space.root.clone(),
 				Some(space),
+				Protected::for_caller(context, session.caller).await,
 			)
 		}
 		_ => {
@@ -293,10 +329,12 @@ pub(crate) async fn resolve_index_scope(
 		not_under,
 		except_under,
 		space,
+		closed,
 	})
 }
 
-struct CancelOnDrop(Arc<AtomicBool>);
+/// Sets the flag when dropped.
+pub(crate) struct CancelOnDrop(pub(crate) Arc<AtomicBool>);
 
 impl Drop for CancelOnDrop {
 	fn drop(&mut self) {

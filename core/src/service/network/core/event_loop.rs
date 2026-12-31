@@ -842,27 +842,16 @@ impl NetworkingEventLoop {
 						// Bidirectional stream
 						match conn.open_bi().await {
 							Ok((mut send, _recv)) => {
-								// For pairing, send with length prefix like send_pairing_message_to_node does
-								if protocol == "pairing" {
+								// Both handlers read a length before the message
+								let len = data.len() as u32;
+								if let Err(e) = send.write_all(&len.to_be_bytes()).await {
 									self.logger
-										.info(&format!(
-											"Sending pairing message to {} ({} bytes)",
-											node_id,
-											data.len()
+										.error(&format!(
+											"Failed to write {} message length: {}",
+											protocol, e
 										))
 										.await;
-
-									// Send message length first
-									let len = data.len() as u32;
-									if let Err(e) = send.write_all(&len.to_be_bytes()).await {
-										self.logger
-											.error(&format!(
-												"Failed to write pairing message length: {}",
-												e
-											))
-											.await;
-										return;
-									}
+									return;
 								}
 
 								// Send the data

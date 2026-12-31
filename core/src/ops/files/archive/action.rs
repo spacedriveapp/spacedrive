@@ -10,6 +10,7 @@ use crate::{
 	context::CoreContext,
 	infra::{
 		action::{error::ActionError, LibraryAction},
+		api::Caller,
 		job::handle::JobReceipt,
 	},
 };
@@ -64,9 +65,12 @@ impl LibraryAction for FileExtractAction {
 		library: Arc<crate::library::Library>,
 		_context: Arc<CoreContext>,
 	) -> Result<Self::Output, ActionError> {
+		let mut job = ExtractJob::new(self.input);
+		// The caller is known here and not in the job.
+		job.leave_links = Caller::current().peer().is_some();
 		let job_handle = library
 			.jobs()
-			.dispatch(ExtractJob::new(self.input))
+			.dispatch(job)
 			.await
 			.map_err(ActionError::Job)?;
 		Ok(job_handle.into())

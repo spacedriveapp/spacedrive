@@ -469,6 +469,10 @@ pub struct ExtractJob {
 	pub input: FileExtractInput,
 	/// The entry index the job reached, which a resumed job continues from.
 	pub next: usize,
+	/// Report the archive's links as failed instead of creating them, as an
+	/// extract asked for by a paired device does.
+	#[serde(default)]
+	pub leave_links: bool,
 	#[serde(skip, default = "Instant::now")]
 	started_at: Instant,
 }
@@ -478,6 +482,7 @@ impl ExtractJob {
 		Self {
 			input,
 			next: 0,
+			leave_links: false,
 			started_at: Instant::now(),
 		}
 	}
@@ -652,12 +657,14 @@ impl JobHandler for ExtractJob {
 		let worker = {
 			let archive = archive.clone();
 			let cancel = cancel.clone();
+			let leave_links = self.leave_links;
 			let plan: Vec<(usize, PathBuf, bool)> = pending
 				.iter()
 				.map(|write| (write.index, write.path.clone(), write.is_dir))
 				.collect();
 			tokio::task::spawn_blocking(move || {
-				let result = extract_entries(&archive, format, &plan, &cancel, &report_tx);
+				let result =
+					extract_entries(&archive, format, &plan, leave_links, &cancel, &report_tx);
 				let _ = report_tx.send(Report::Done(result.map_err(|error| error.to_string())));
 			})
 		};
@@ -775,6 +782,7 @@ fn extract_entries(
 	archive: &Path,
 	format: ArchiveFormat,
 	plan: &[(usize, PathBuf, bool)],
+	leave_links: bool,
 	cancel: &AtomicBool,
 	report: &mpsc::UnboundedSender<Report>,
 ) -> io::Result<()> {
@@ -831,8 +839,13 @@ fn extract_entries(
 				let Some((path, is_dir)) = wanted.get(&index) else {
 					continue;
 				};
+				let kind = entry.header().entry_type();
 				let written = if *is_dir {
 					std::fs::create_dir_all(path).map(|()| 0)
+				} else if leave_links && (kind.is_symlink() || kind.is_hard_link()) {
+					Err(io::Error::other(
+						"links are not extracted for a paired device",
+					))
 				} else {
 					(|| {
 						if let Some(parent) = path.parent() {

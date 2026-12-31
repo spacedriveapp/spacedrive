@@ -262,3 +262,58 @@ async fn a_resumed_extract_continues_at_its_entry() {
 		);
 	}
 }
+
+/// An extract asked for by a paired device writes the files and leaves the
+/// links out; one asked for here writes both.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_peers_extract_leaves_links_out() {
+	use crate::infra::{action::LibraryAction, api::Caller};
+
+	let fixture = Fixture::new().await;
+	let archive = fixture.other.join("linked.tar.zst");
+	{
+		let file = std::fs::File::create(&archive).expect("file");
+		let encoder = zstd::stream::write::Encoder::new(file, 0).expect("encoder");
+		let mut builder = tar::Builder::new(encoder);
+		let mut link = tar::Header::new_gnu();
+		link.set_entry_type(tar::EntryType::Symlink);
+		link.set_size(0);
+		builder
+			.append_link(&mut link, "link", &fixture.other)
+			.expect("link");
+		let mut plain = tar::Header::new_gnu();
+		plain.set_size(1);
+		plain.set_mode(0o644);
+		builder
+			.append_data(&mut plain, "a.txt", &b"a"[..])
+			.expect("entry");
+		let encoder = builder.into_inner().expect("archive");
+		encoder.finish().expect("finished");
+	}
+	for (caller, folder, links) in [
+		(Caller::Peer(uuid::Uuid::now_v7()), "peer", false),
+		(Caller::Local, "local", true),
+	] {
+		let destination = fixture.destination.join(folder);
+		let action = FileExtractAction::from_input(FileExtractInput {
+			archive: SdPath::local(&archive),
+			destination: SdPath::local(&destination),
+			on_conflict: MergeConflictPolicy::Skip,
+			strip_components: 0,
+		})
+		.expect("input");
+		caller
+			.scope(action.execute(fixture.library.clone(), fixture.core.context.clone()))
+			.await
+			.expect("dispatched");
+		// The link comes first in the archive, so the file settles both.
+		let started = std::time::Instant::now();
+		while std::fs::read(destination.join("a.txt")).ok().as_deref() != Some(b"a") {
+			assert!(started.elapsed() < Duration::from_secs(60), "{folder}");
+			tokio::time::sleep(Duration::from_millis(50)).await;
+		}
+		let made = destination.join("link").symlink_metadata().is_ok();
+		assert_eq!(made, links, "{folder}");
+	}
+}

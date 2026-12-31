@@ -7,10 +7,14 @@ pub mod job_activity;
 pub mod library_messages;
 pub mod messaging;
 pub mod pairing;
+pub(crate) mod peer_paths;
 pub mod registry;
 pub mod remote_ops;
 pub(crate) mod staged_receive;
 pub mod sync;
+
+#[cfg(test)]
+mod paired_access_tests;
 
 use crate::service::network::{NetworkingError, Result};
 use async_trait::async_trait;

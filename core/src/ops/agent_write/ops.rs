@@ -29,9 +29,12 @@ use super::{
 };
 use crate::{
 	context::CoreContext,
-	infra::job::{
-		journal::{Attributes, Effect, Subject},
-		types::JobId,
+	infra::{
+		api::Caller,
+		job::{
+			journal::{Attributes, Effect, Subject},
+			types::JobId,
+		},
 	},
 	ops::{
 		files::{attributes_action::fs as attributes, trash},
@@ -41,8 +44,9 @@ use crate::{
 		},
 		spaces::events::{self as space_events, Attribution, Origin},
 	},
-	service::network::protocol::staged_receive::{
-		rename_exclusive, rename_noreplace, StagedReceive, JOURNAL_DIR,
+	service::network::protocol::{
+		peer_paths,
+		staged_receive::{rename_exclusive, rename_noreplace, StagedReceive, JOURNAL_DIR},
 	},
 };
 
@@ -95,6 +99,9 @@ pub async fn stat(context: &CoreContext, input: StatInput) -> Result<PathState, 
 	let scope = authorize(context, &access).await?.scope;
 	if let Some(bucket) = Bucket::of(context, &scope).await? {
 		return bucket::state(&bucket, &AtomicBool::new(false)).await;
+	}
+	if Caller::current().peer().is_some() && !peer_paths::may_open(context, &scope.path).await {
+		return Err(GrantError::Protected(scope.relative.display().to_string()).into());
 	}
 	Ok(state::read(context, &scope.root, &scope.path).await?.0)
 }
@@ -813,6 +820,13 @@ async fn writable(
 		return Err(WriteError::Invalid(
 			"name a path inside the granted directory".to_string(),
 		));
+	}
+	// A grant can cover a folder that holds Spacedrive's own data. The owner
+	// decides about that on this device; a paired device does not reach it.
+	// A bucket's objects are not on this disk.
+	let checked = Caller::current().peer().is_some() && BucketUrl::parse(&scope.path).is_none();
+	if checked && !peer_paths::may_change(context, &scope.path).await {
+		return Err(GrantError::Protected(scope.relative.display().to_string()).into());
 	}
 	Ok(scope)
 }

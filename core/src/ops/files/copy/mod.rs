@@ -8,6 +8,7 @@ mod link;
 pub mod metadata;
 pub mod output;
 mod paths;
+mod place;
 pub mod preflight;
 pub mod routing;
 pub mod strategy;
@@ -15,6 +16,10 @@ pub mod strategy;
 pub use job::{CopyError, CopyOptions, CopyProgress, FileCopyJob, MoveMode};
 pub use metadata::{CopyFileEntry, CopyFileStatus, CopyJobMetadata};
 pub use output::FileCopyActionOutput;
+pub(crate) use place::before_unlinking;
+#[cfg(test)]
+pub(crate) use place::{assert_unlink_hook_ran, when_unlinking};
+pub use place::{Placing, WhenTaken};
 pub use routing::{CopyStrategyMetadata, CopyStrategyRouter};
 pub use strategy::{
 	CopyStrategy, LocalMoveStrategy, LocalStreamCopyStrategy, RemoteTransferStrategy,
