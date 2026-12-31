@@ -222,6 +222,12 @@ pub const CORE_TESTS: &[TestSuite] = &[
 	),
 	// A walk running when the core shuts down is paused, not run out.
 	core("Job shutdown test", &["--test", "job_shutdown_test"]),
+	// A folder moved into its own parent, under each name of this device. In
+	// a process of its own, since those names are process-wide.
+	core(
+		"Copy into own parent test",
+		&["--test", "copy_own_parent_test"],
+	),
 	core("Copy progress test", &["--test", "copy_progress_test"]),
 	core(
 		"Browse streaming bridge test",
