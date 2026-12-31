@@ -1518,7 +1518,7 @@ is_directory: boolean;
  */
 status: CopyFileStatus; 
 /**
- * Error message if status is Failed
+ * Error message if status is Failed, or what stayed behind if Skipped
  */
 error: string | null; 
 /**
@@ -4394,7 +4394,7 @@ export type JobOutput =
 /**
  * File copy job output
  */
-{ type: "FileCopy"; data: { copied_count: number; total_bytes: number } } | 
+{ type: "FileCopy"; data: { copied_count: number; total_bytes: number; failed_count?: number } } | 
 /**
  * Indexer job output
  */

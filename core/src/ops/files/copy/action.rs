@@ -130,17 +130,21 @@ impl FileCopyActionBuilder {
 		// Then do filesystem validation for local paths only
 		for source in &self.input.sources.paths {
 			if let Some(local_path) = source.as_local_path() {
-				if !local_path.exists() {
-					self.errors.push(format!(
+				// A move takes a link itself, so its target may be missing.
+				let meta = if self.input.move_files {
+					std::fs::symlink_metadata(local_path)
+				} else {
+					std::fs::metadata(local_path)
+				};
+				match meta {
+					Err(_) => self.errors.push(format!(
 						"Source file does not exist: {}",
 						local_path.display()
-					));
-				} else if local_path.is_dir() && std::fs::read_dir(local_path).is_err() {
-					self.errors
-						.push(format!("Cannot read directory: {}", local_path.display()));
-				} else if local_path.is_file() && std::fs::metadata(local_path).is_err() {
-					self.errors
-						.push(format!("Cannot access file: {}", local_path.display()));
+					)),
+					Ok(meta) if meta.is_dir() && std::fs::read_dir(local_path).is_err() => self
+						.errors
+						.push(format!("Cannot read directory: {}", local_path.display())),
+					Ok(_) => {}
 				}
 			}
 		}

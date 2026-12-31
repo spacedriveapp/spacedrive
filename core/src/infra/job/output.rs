@@ -18,6 +18,8 @@ pub enum JobOutput {
 	FileCopy {
 		copied_count: usize,
 		total_bytes: u64,
+		#[serde(default)]
+		failed_count: usize,
 	},
 
 	/// Indexer job output
@@ -128,11 +130,15 @@ impl JobOutput {
 			Self::FileCopy {
 				copied_count,
 				total_bytes,
+				failed_count,
 			} => Some(Progress::generic(
 				crate::infra::job::generic_progress::GenericProgress::new(
 					1.0,
 					"Completed",
-					format!("Copied {} files", copied_count),
+					match failed_count {
+						0 => format!("Copied {} files", copied_count),
+						failed => format!("Copied {} files, {} failed", copied_count, failed),
+					},
 				)
 				.with_bytes(*total_bytes, *total_bytes),
 			)),
@@ -153,7 +159,21 @@ impl JobOutput {
 					format!("Generated {} thumbnails", generated_count),
 				),
 			)),
-			Self::FileMove { moved_count, .. } => Some(Progress::percentage(1.0)),
+			Self::FileMove {
+				moved_count,
+				failed_count,
+				total_bytes,
+			} => Some(Progress::generic(
+				crate::infra::job::generic_progress::GenericProgress::new(
+					1.0,
+					"Completed",
+					match failed_count {
+						0 => format!("Moved {} files", moved_count),
+						failed => format!("Moved {} files, {} failed", moved_count, failed),
+					},
+				)
+				.with_bytes(*total_bytes, *total_bytes),
+			)),
 			Self::FileDelete { deleted_count, .. } => Some(Progress::percentage(1.0)),
 			Self::DuplicateDetection {
 				duplicate_groups, ..
@@ -187,8 +207,13 @@ impl fmt::Display for JobOutput {
 			Self::FileCopy {
 				copied_count,
 				total_bytes,
+				failed_count,
 			} => {
-				write!(f, "Copied {} files ({} bytes)", copied_count, total_bytes)
+				write!(
+					f,
+					"Copied {} files ({} failed, {} bytes)",
+					copied_count, failed_count, total_bytes
+				)
 			}
 			Self::Indexed { stats, metrics } => {
 				write!(

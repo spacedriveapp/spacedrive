@@ -11,7 +11,7 @@
 
 #![cfg_attr(not(windows), allow(dead_code))]
 
-use std::io;
+use std::{io, path::Path};
 
 /// `IO_REPARSE_TAG_MOUNT_POINT`: a junction.
 pub(super) const TAG_JUNCTION: u32 = 0xA000_0003;
@@ -24,6 +24,44 @@ const MAX_BUFFER: usize = 16 * 1024;
 const HEADER: usize = 8;
 /// A mount point's four name offsets and lengths, before its names.
 const JUNCTION_FIELDS: usize = 8;
+
+/// Write a link at `at` like the one at `from`: the same target and, on
+/// Windows, the same kind. The target is never read, so it may be missing.
+/// `at` must not exist, and nothing is left there when this fails.
+pub(crate) async fn recreate(from: &Path, at: &Path) -> io::Result<()> {
+	#[cfg(unix)]
+	return tokio::fs::symlink(tokio::fs::read_link(from).await?, at).await;
+	#[cfg(windows)]
+	return Link::read(from.to_path_buf())
+		.await?
+		.create(at.to_path_buf())
+		.await;
+	#[cfg(not(any(unix, windows)))]
+	{
+		let _ = (from, at);
+		Err(refused(
+			"links cannot be copied on this platform".to_string(),
+		))
+	}
+}
+
+/// Remove a link and never what it points at. Windows removes a link to a
+/// folder as a directory, so a failed file removal is retried as one there;
+/// `remove_dir` on a link removes only the link.
+pub(crate) async fn remove(link: &Path) -> io::Result<()> {
+	let link = link.to_path_buf();
+	tokio::task::spawn_blocking(move || remove_blocking(&link))
+		.await
+		.map_err(io::Error::other)?
+}
+
+pub(super) fn remove_blocking(link: &Path) -> io::Result<()> {
+	match std::fs::remove_file(link) {
+		#[cfg(windows)]
+		Err(_) => std::fs::remove_dir(link),
+		done => done,
+	}
+}
 
 /// What a reparse point is, as far as moving it goes.
 #[derive(Debug, PartialEq, Eq)]

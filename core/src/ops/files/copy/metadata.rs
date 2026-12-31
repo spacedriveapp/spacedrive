@@ -44,7 +44,7 @@ pub struct CopyFileEntry {
 	pub is_directory: bool,
 	/// Current status of this file/directory
 	pub status: CopyFileStatus,
-	/// Error message if status is Failed
+	/// Error message if status is Failed, or what stayed behind if Skipped
 	pub error: Option<String>,
 	/// Entry UUID if source is in database (for building File objects)
 	pub entry_id: Option<uuid::Uuid>,
@@ -117,6 +117,18 @@ impl CopyJobMetadata {
 			.find(|e| &e.source_path == source_path)
 		{
 			entry.status = status;
+		}
+	}
+
+	/// Mark a source as skipped by source path, with what was left of it
+	pub fn set_skipped(&mut self, source_path: &SdPath, note: String) {
+		if let Some(entry) = self
+			.files
+			.iter_mut()
+			.find(|e| &e.source_path == source_path)
+		{
+			entry.status = CopyFileStatus::Skipped;
+			entry.error = Some(note);
 		}
 	}
 

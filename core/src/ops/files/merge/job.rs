@@ -41,8 +41,8 @@ use crate::{
 	ops::{
 		files::{
 			copy::{
-				input::CopyMethod, routing::CopyStrategyRouter, strategy::partial_path, Placing,
-				WhenTaken,
+				input::CopyMethod, recreate_link, remove_link, routing::CopyStrategyRouter,
+				special_file, strategy::partial_path, Placing, WhenTaken,
 			},
 			plan::{ChangeKind, ConflictKind, SkipReason},
 			planner::{is_junk, Planner},
@@ -471,8 +471,19 @@ impl<'a, 'c> Merge<'a, 'c> {
 				};
 				let from = directory.join(&name);
 				let to = destination.join(&relative);
-				let Ok(meta) = tokio::fs::symlink_metadata(&from).await else {
-					continue;
+				let meta = match tokio::fs::symlink_metadata(&from).await {
+					Ok(meta) => meta,
+					// Named rather than passed over: the source still has it,
+					// for one when its name is not valid Unicode.
+					Err(error) => {
+						if !self.done(source, &relative) {
+							let result = MergeResult::Failed {
+								error: error.to_string(),
+							};
+							self.record(source, relative, result).await?;
+						}
+						continue;
+					}
 				};
 
 				// A folder is claimed only where the merge creates it, since one
@@ -493,7 +504,12 @@ impl<'a, 'c> Merge<'a, 'c> {
 					} else {
 						Some(self.settle_directory(&to).await)
 					};
-					let descend = !matches!(result, Some(MergeResult::Conflict { .. }));
+					// Without a folder to go into, everything in it stays, and
+					// so does the folder itself, even when it is empty.
+					let descend = !matches!(
+						result,
+						Some(MergeResult::Conflict { .. } | MergeResult::Failed { .. })
+					);
 					if let Some(result) = result {
 						if result == MergeResult::CreatedDirectory {
 							let subject = tokio::fs::symlink_metadata(&to).await.ok();
@@ -521,6 +537,13 @@ impl<'a, 'c> Merge<'a, 'c> {
 				}
 				let settled = if meta.file_type().is_symlink() {
 					self.settle_link(&from, &to).await
+				} else if !meta.is_file()
+					&& (!self.moving || tokio::fs::symlink_metadata(&to).await.is_ok())
+				{
+					// It can be renamed to a free name, but never read.
+					Settled::of(MergeResult::Failed {
+						error: special_file().to_string(),
+					})
 				} else {
 					self.settle_file(&from, &to, meta.len()).await
 				};
@@ -536,7 +559,12 @@ impl<'a, 'c> Merge<'a, 'c> {
 					);
 				let mut removed = settled.moved;
 				if consumed && !settled.moved {
-					match tokio::fs::remove_file(&from).await {
+					let gone = if meta.is_symlink() {
+						remove_link(&from).await
+					} else {
+						tokio::fs::remove_file(&from).await
+					};
+					match gone {
 						Ok(()) => removed = true,
 						Err(error) => self
 							.ctx
@@ -649,10 +677,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 			}
 		};
 		match tokio::fs::symlink_metadata(to).await {
-			Err(_) => {
-				self.place_link(from, &target, to, to, self.when_taken())
-					.await
-			}
+			Err(_) => self.place_link(from, to, to, self.when_taken()).await,
 			Ok(meta) if meta.file_type().is_symlink() => {
 				if tokio::fs::read_link(to).await.ok().as_deref() == Some(target.as_path()) {
 					return Settled::of(MergeResult::Skipped {
@@ -669,9 +694,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 								})
 							}
 						};
-						let mut settled = self
-							.place_link(from, &target, to, to, self.when_taken())
-							.await;
+						let mut settled = self.place_link(from, to, to, self.when_taken()).await;
 						if let MergeResult::Copied { bytes } = settled.result {
 							settled.result = MergeResult::Replaced { bytes };
 						}
@@ -679,8 +702,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 						settled
 					}
 					Resolution::KeepBoth(renamed) => {
-						self.place_link(from, &target, &renamed, to, WhenTaken::Number)
-							.await
+						self.place_link(from, &renamed, to, WhenTaken::Number).await
 					}
 					Resolution::Skip => Settled::of(MergeResult::Skipped {
 						reason: SkipReason::Policy,
@@ -712,7 +734,6 @@ impl<'a, 'c> Merge<'a, 'c> {
 	async fn place_link(
 		&self,
 		from: &Path,
-		target: &Path,
 		at: &Path,
 		asked: &Path,
 		when_taken: WhenTaken,
@@ -723,18 +744,18 @@ impl<'a, 'c> Merge<'a, 'c> {
 			placing.put(self.ctx, from, at).await
 		} else {
 			let partial = partial_path(at);
-			match link(target, &partial).await {
+			match recreate_link(from, &partial).await {
 				Ok(()) => {
 					let placed = placing.put(self.ctx, &partial, at).await;
 					if placed.is_err() {
-						let _ = tokio::fs::remove_file(&partial).await;
+						let _ = remove_link(&partial).await;
 					}
 					placed
 				}
 				Err(error) => Err(error),
 			}
 		};
-		self.placed(placed.map(|()| 0), &placing, at, asked)
+		self.placed(placed.map(|_| 0), &placing, at, asked)
 	}
 
 	/// Settle a file.
@@ -819,7 +840,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 			placing
 				.put(self.ctx, from, to)
 				.await
-				.map(|()| size)
+				.map(|_| size)
 				.map_err(anyhow::Error::from)
 		} else {
 			self.copy(from, to, &mut placing).await
@@ -997,13 +1018,6 @@ pub(crate) async fn unique_name(path: &Path) -> PathBuf {
 		}
 	}
 	unreachable!("the counter never runs out")
-}
-
-async fn link(target: &Path, at: &Path) -> std::io::Result<()> {
-	#[cfg(unix)]
-	return tokio::fs::symlink(target, at).await;
-	#[cfg(windows)]
-	return tokio::fs::symlink_file(target, at).await;
 }
 
 /// Whether an outcome is what the plan said. A candidate duplicate the job
