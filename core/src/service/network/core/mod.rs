@@ -6,7 +6,11 @@ pub mod reconnect;
 use crate::device::DeviceManager;
 use crate::service::network::{
 	device::{DeviceInfo, DeviceRegistry},
-	protocol::{pairing::PairingProtocolHandler, sync::SyncMultiplexer, ProtocolRegistry},
+	protocol::{
+		pairing::{PairingProtocolHandler, HANDSHAKE_STEP_TIMEOUT},
+		sync::SyncMultiplexer,
+		ProtocolRegistry,
+	},
 	utils::{logging::NetworkLogger, NetworkIdentity},
 	NetworkingError, Result,
 };
@@ -1143,9 +1147,12 @@ impl NetworkingService {
 		};
 		if let Some(endpoint) = &self.endpoint {
 			// Use pairing ALPN for initial connection during pairing
-			let conn = endpoint
-				.connect(endpoint_addr.clone(), PAIRING_ALPN)
+			let connect = endpoint.connect(endpoint_addr.clone(), PAIRING_ALPN);
+			let conn = tokio::time::timeout(HANDSHAKE_STEP_TIMEOUT, connect)
 				.await
+				.map_err(|_| {
+					NetworkingError::Timeout("Could not reach the other device".to_string())
+				})?
 				.map_err(|e| {
 					NetworkingError::ConnectionFailed(format!("Failed to connect: {}", e))
 				})?;
@@ -1224,7 +1231,8 @@ impl NetworkingService {
 		let mut discovery_stream = mdns_discovery.subscribe().await;
 		let session_id_str = session_id.to_string();
 		let timeout = tokio::time::Duration::from_secs(5); // Shorter timeout for mDNS
-		let start = tokio::time::Instant::now();
+		let mut deadline = tokio::time::Instant::now() + timeout;
+		let mut unreachable = std::collections::HashSet::new();
 
 		self.logger
 			.debug(&format!(
@@ -1233,7 +1241,7 @@ impl NetworkingService {
 			))
 			.await;
 
-		while start.elapsed() < timeout {
+		while tokio::time::Instant::now() < deadline {
 			tokio::select! {
 				Some(event) = discovery_stream.next() => {
 					match event {
@@ -1258,6 +1266,10 @@ impl NetworkingService {
 										self.logger
 											.warn(&format!("[mDNS] Failed to connect to initiator: {}", e))
 											.await;
+										// Leave time to find another node after this one.
+										if unreachable.insert(endpoint_id) {
+											deadline = tokio::time::Instant::now() + timeout;
+										}
 									} else {
 										self.logger.info("[mDNS] Successfully connected to initiator!").await;
 										return Ok(endpoint_id);
@@ -1541,7 +1553,14 @@ impl NetworkingService {
 					.await
 			}
 			None if force_relay => self.try_relay_discovery(&pairing_code).await,
-			None => self.join_discovered_node(pairing_handler, session_id).await,
+			None => {
+				pairing_handler
+					.pair_with_first(session_id, |skipped| async move {
+						self.try_mdns_discovery(session_id, |id| !skipped.contains(&id))
+							.await
+					})
+					.await
+			}
 		};
 		if let Err(e) = &result {
 			self.logger.error(&format!("Pairing failed: {}", e)).await;
@@ -1595,70 +1614,7 @@ impl NetworkingService {
 			.boxed();
 			select_ok([mdns, relay]).await?;
 		}
-		self.pair_with_node(pairing_handler, session_id, node_id)
-			.await
-	}
-
-	/// Join the initiator found on the local network. The session ID is
-	/// public, so a node that advertises it may still be the wrong one: skip
-	/// a node that cannot confirm the code and keep looking.
-	async fn join_discovered_node(
-		&self,
-		pairing_handler: &PairingProtocolHandler,
-		session_id: Uuid,
-	) -> Result<()> {
-		let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(60);
-		let mut skipped = std::collections::HashSet::new();
-		let mut last_error = None;
-		while tokio::time::Instant::now() < deadline
-			&& pairing_handler.is_scanning(session_id).await
-		{
-			let node_id = match self
-				.try_mdns_discovery(session_id, |id| !skipped.contains(&id))
-				.await
-			{
-				Ok(node_id) => node_id,
-				Err(e) => return Err(last_error.unwrap_or(e)),
-			};
-			match self
-				.pair_with_node(pairing_handler, session_id, node_id)
-				.await
-			{
-				Ok(()) => return Ok(()),
-				Err(e) => {
-					self.logger
-						.warn(&format!("Could not pair with {}: {}", node_id, e))
-						.await;
-					skipped.insert(node_id);
-					last_error = Some(e);
-				}
-			}
-		}
-		Err(last_error.unwrap_or_else(|| {
-			NetworkingError::Protocol("The pairing session has ended".to_string())
-		}))
-	}
-
-	/// Run the handshake with one node, again if the connection drops.
-	async fn pair_with_node(
-		&self,
-		pairing_handler: &PairingProtocolHandler,
-		session_id: Uuid,
-		node_id: EndpointId,
-	) -> Result<()> {
-		const ATTEMPTS: u32 = 3;
-		let mut attempt = 1;
-		loop {
-			match pairing_handler.request_pairing(session_id, node_id).await {
-				Err(NetworkingError::Transport(_) | NetworkingError::ConnectionFailed(_))
-					if attempt < ATTEMPTS =>
-				{
-					attempt += 1;
-					tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-				}
-				result => return result,
-			}
-		}
+		pairing_handler.pair_with_node(session_id, node_id).await
 	}
 
 	/// Get the PairingCode object for the current session (for generating QR codes)

@@ -12,6 +12,7 @@ use crate::service::network::{
 	utils, NetworkingError, Result,
 };
 use iroh::EndpointId;
+use std::collections::HashSet;
 use uuid::Uuid;
 
 /// What the joiner checks the initiator's completion against.
@@ -24,6 +25,61 @@ pub(crate) struct ExpectedCompletion {
 }
 
 impl PairingProtocolHandler {
+	/// Pair with the first node from `find` that confirms the code. The
+	/// session ID is public, so a node that advertises it may still be the
+	/// wrong one: skip a node that fails and keep looking. `find` gets the
+	/// nodes skipped so far.
+	pub(crate) async fn pair_with_first<F, Fut>(&self, session_id: Uuid, mut find: F) -> Result<()>
+	where
+		F: FnMut(HashSet<EndpointId>) -> Fut,
+		Fut: std::future::Future<Output = Result<EndpointId>>,
+	{
+		let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(60);
+		let mut skipped = HashSet::new();
+		let mut last_error = None;
+		while tokio::time::Instant::now() < deadline && self.is_scanning(session_id).await {
+			let node_id = match tokio::time::timeout_at(deadline, find(skipped.clone())).await {
+				Ok(Ok(node_id)) => node_id,
+				Ok(Err(e)) => return Err(last_error.unwrap_or(e)),
+				Err(_) => {
+					return Err(last_error.unwrap_or_else(|| {
+						NetworkingError::Timeout("Could not find the other device".to_string())
+					}))
+				}
+			};
+			match self.pair_with_node(session_id, node_id).await {
+				Ok(()) => return Ok(()),
+				Err(e) => {
+					self.log_warn(&format!("Could not pair with {}: {}", node_id, e))
+						.await;
+					skipped.insert(node_id);
+					last_error = Some(e);
+				}
+			}
+		}
+		Err(last_error.unwrap_or_else(|| {
+			NetworkingError::Protocol("The pairing session has ended".to_string())
+		}))
+	}
+
+	/// Run the handshake with one node, again if the connection drops. A
+	/// timeout is not retried.
+	pub(crate) async fn pair_with_node(&self, session_id: Uuid, node_id: EndpointId) -> Result<()> {
+		const ATTEMPTS: u32 = 3;
+		let mut attempt = 1;
+		loop {
+			match self.request_pairing(session_id, node_id).await {
+				Err(NetworkingError::Transport(_) | NetworkingError::ConnectionFailed(_))
+					if attempt < ATTEMPTS =>
+				{
+					attempt += 1;
+					tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+				}
+				result => return result,
+			}
+		}
+	}
+
 	/// Ask `node` to pair for a session this device has joined, and run the
 	/// handshake. An error leaves the session open for another node, unless
 	/// the session itself has ended.
@@ -45,9 +101,13 @@ impl PairingProtocolHandler {
 			.map_err(|_| {
 				NetworkingError::Timeout("Could not reach the other device".to_string())
 			})??;
-		let (send, recv) = conn.open_bi().await.map_err(|e| {
-			NetworkingError::ConnectionFailed(format!("Failed to open stream: {}", e))
-		})?;
+		// This waits for as long as the other device allows no new stream.
+		let (send, recv) = tokio::time::timeout(HANDSHAKE_STEP_TIMEOUT, conn.open_bi())
+			.await
+			.map_err(|_| NetworkingError::Timeout("The other device did not answer".to_string()))?
+			.map_err(|e| {
+				NetworkingError::ConnectionFailed(format!("Failed to open stream: {}", e))
+			})?;
 		self.join_over_stream(session_id, send, recv, node).await
 	}
 
@@ -144,7 +204,7 @@ impl PairingProtocolHandler {
 				.direct_refusal(&registry, &initiator, from_node)
 				.await?
 			{
-				return Err(NetworkingError::Protocol(reason.to_string()));
+				return Err(NetworkingError::Protocol(reason));
 			}
 		}
 

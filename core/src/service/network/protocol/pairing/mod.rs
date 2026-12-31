@@ -63,7 +63,7 @@ const COMPLETION_WINDOW: chrono::Duration = chrono::Duration::hours(7 * 24 + 1);
 const DIRECT_PAIRING_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// How long the joiner waits for each step of the handshake.
-const HANDSHAKE_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+pub(crate) const HANDSHAKE_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
 
 /// Shown when the other device runs a version that cannot confirm the code.
 const UPDATE_BOTH_DEVICES: &str =
@@ -1777,13 +1777,14 @@ impl PairingProtocolHandler {
 		registry: &DeviceRegistry,
 		peer: &DeviceInfo,
 		node: EndpointId,
-	) -> Result<Option<&'static str>> {
+	) -> Result<Option<String>> {
 		let id = peer.device_id;
+		let local = registry.get_local_device_info()?;
 		if node == self.identity.node_id()
 			|| id == self.identity.device_id()
-			|| id == registry.get_local_device_info()?.device_id
+			|| id == local.device_id
 		{
-			return Ok(Some("A device cannot pair with itself"));
+			return Ok(Some("A device cannot pair with itself".to_string()));
 		}
 		let stored = registry.persistence().load_paired_devices().await?;
 		let paired = registry.get_paired_devices();
@@ -1793,9 +1794,13 @@ impl PairingProtocolHandler {
 			.chain(stored.iter().map(|(id, device)| (*id, &device.device_info)))
 			// A record of another device matches neither, one of this device both.
 			.any(|(known_id, info)| (known_id == id) != names_node(info, node));
-		Ok(conflict.then_some(
-			"This device conflicts with one that is already paired. Revoke the old device, then pair again.",
-		))
+		// Either device may show this, so name the one that holds the old entry.
+		Ok(conflict.then(|| {
+			format!(
+				"This pairing conflicts with an older one. Remove the old device with `sd network revoke` on {}, then pair again.",
+				local.device_name
+			)
+		}))
 	}
 
 	/// Register a device whose handshake is confirmed. One write lock covers
@@ -1815,7 +1820,7 @@ impl PairingProtocolHandler {
 		let connected = {
 			let mut registry = self.device_registry.write().await;
 			if let Some(reason) = self.direct_refusal(&registry, peer, node).await? {
-				return Err(NetworkingError::Protocol(reason.to_string()));
+				return Err(NetworkingError::Protocol(reason));
 			}
 			registry
 				.complete_pairing(

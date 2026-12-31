@@ -730,6 +730,100 @@ async fn advertising_stops_with_the_session() {
 	endpoint.close().await;
 }
 
+/// An endpoint on loopback, without discovery or a relay.
+async fn loopback_endpoint(node: &Node, bidi_streams: u32) -> Endpoint {
+	use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
+	let mut transport = iroh::endpoint::TransportConfig::default();
+	transport.max_concurrent_bidi_streams(bidi_streams.into());
+	Endpoint::empty_builder(iroh::RelayMode::Disabled)
+		.secret_key(node.identity.to_iroh_secret_key().unwrap())
+		.alpns(vec![crate::service::network::core::PAIRING_ALPN.to_vec()])
+		.transport_config(transport)
+		.bind_addr_v4(SocketAddrV4::new(Ipv4Addr::LOCALHOST, 0))
+		.bind_addr_v6(SocketAddrV6::new(Ipv6Addr::LOCALHOST, 0, 0, 0))
+		.bind()
+		.await
+		.unwrap()
+}
+
+/// Connect `joiner` to `endpoint`, as discovery does, and return the
+/// accepted side.
+async fn connect(joiner: &Node, endpoint: &Endpoint) -> Connection {
+	let alpn = crate::service::network::core::PAIRING_ALPN;
+	let sockets = endpoint.bound_sockets();
+	let socket = sockets.into_iter().find(|s| s.is_ipv4()).unwrap();
+	let address = EndpointAddr::new(endpoint.id()).with_ip_addr(socket);
+	let local = joiner.handler.endpoint.as_ref().unwrap();
+	let (near, far) = tokio::join!(local.connect(address, alpn), async {
+		endpoint.accept().await.unwrap().await.unwrap()
+	});
+	let mut connections = joiner.handler.connections.write().await;
+	connections.insert((endpoint.id(), alpn.to_vec()), near.unwrap());
+	far
+}
+
+#[tokio::test]
+async fn a_node_that_allows_no_stream_is_skipped() {
+	let silent = Node::new("silent").await;
+	let initiator = Node::new("initiator").await;
+	let mut joiner = Node::new("joiner").await;
+	let silent_endpoint = loopback_endpoint(&silent, 0).await;
+	let initiator_endpoint = loopback_endpoint(&initiator, 8).await;
+	joiner.handler.endpoint = Some(loopback_endpoint(&joiner, 8).await);
+	let session_id = open_session(&initiator, &joiner).await;
+	let _silent_side = connect(&joiner, &silent_endpoint).await;
+
+	let (joiner, endpoint) = (&joiner, &initiator_endpoint);
+	let (silent_node, initiator_node) = (silent.node(), initiator.node());
+	let (accepted, accepting) = tokio::sync::oneshot::channel();
+	let mut accepted = Some(accepted);
+	let mut asked = false;
+
+	// The clock is paused only while the joiner waits for the silent node, so
+	// that wait takes no real time and the handshake runs on a normal clock.
+	tokio::time::pause();
+	let start = tokio::time::Instant::now();
+	let join = joiner.handler.pair_with_first(session_id, |skipped| {
+		let first = !std::mem::replace(&mut asked, true);
+		let accepted = if first { None } else { accepted.take() };
+		async move {
+			if first {
+				assert!(skipped.is_empty());
+				return Ok(silent_node);
+			}
+			tokio::time::resume();
+			// One timeout: the silent node was not asked again.
+			let waited = start.elapsed();
+			assert!(waited >= HANDSHAKE_STEP_TIMEOUT && waited < 2 * HANDSHAKE_STEP_TIMEOUT);
+			assert_eq!(skipped, HashSet::from([silent_node]));
+			let far = connect(joiner, endpoint).await;
+			assert!(accepted.unwrap().send(far).is_ok());
+			Ok(initiator_node)
+		}
+	});
+	let serve = async {
+		let connection: Connection = accepting.await.unwrap();
+		let (send, recv) = connection.accept_bi().await.unwrap();
+		initiator
+			.handler
+			.handle_stream(Box::new(send), Box::new(recv), joiner.node())
+			.await;
+	};
+	let both = async { tokio::join!(join, serve) };
+	let (joined, ()) = tokio::time::timeout(std::time::Duration::from_secs(120), both)
+		.await
+		.expect("the joiner moves on");
+	joined.unwrap();
+
+	assert!(joiner.keys_for(initiator.id()).await.is_some());
+	assert!(initiator.keys_for(joiner.id()).await.is_some());
+	assert!(joiner.keys_for(silent.id()).await.is_none());
+	assert!(matches!(
+		state(joiner, session_id).await,
+		PairingState::Completed
+	));
+}
+
 #[test]
 fn debug_output_leaves_out_the_code() {
 	let code = PairingCode::generate().unwrap();
