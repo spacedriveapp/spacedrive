@@ -1146,17 +1146,17 @@ async fn stream_into<'a>(
 	dest_file.flush().await?;
 	dest_file.sync_all().await?;
 
+	if let Some(hasher) = source_hasher {
+		drop(dest_file);
+		verify_written(ctx, source, destination, hasher.finalize()).await?;
+	}
+
 	if let Some(callback) = progress_callback {
 		callback(file_size, u64::MAX);
 		ctx.log(format!(
 			"Strategy final progress: {} / {} bytes (100%)",
 			total_copied, file_size
 		));
-	}
-
-	if let Some(hasher) = source_hasher {
-		drop(dest_file);
-		verify_written(ctx, source, destination, hasher.finalize()).await?;
 	}
 
 	let source_metadata = fs::metadata(source).await?;

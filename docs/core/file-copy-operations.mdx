@@ -135,7 +135,7 @@ The job reports progress through five phases:
 
 Copy operations collect errors in a `failed_copies` vector rather than stopping execution. This lets you see which files succeeded and which failed in a single job run.
 
-A move that copies removes a source item only when it is unchanged since before the copy and its copy is in place. Otherwise the item stays at the source and counts as failed, with an error that names it. This also applies when a folder merges into one that is already at the destination.
+A move that copies removes a source item only when it is unchanged since before the copy and its copy is in place. Otherwise the item stays at the source and counts as failed, with an error that names it. This also applies when a folder merges into one that is already at the destination. The last check of a copied file before its source is removed compares its size, not its contents.
 
 A merge does not write through a link. If the destination has a link where the source has a folder, that folder is refused and stays at the source, even when the link was put there on purpose. To merge into the folder the link points at, choose that folder as the destination.
 
@@ -147,12 +147,20 @@ This protection does not fully survive a pause. A resumed copy or move job remem
 
 ## Items That Would Land on Themselves
 
-A folder cannot be moved, copied or merged onto itself or into its own contents. The paths are resolved first, so this also applies when a link or a second path to the same folder leads back to the source, including a chosen destination that is a link. Each source item is checked where it will land, before work on it starts. Folders deeper inside are not checked this way.
+A folder cannot be moved, copied or merged onto or into itself. The paths are resolved first, so this also applies when a link or a second path to the same folder leads back to the source, including a chosen destination that is a link. Each source item is checked where it will land, before work on it starts. Folders deeper inside are not checked this way, but each file in a merge is: if the destination name turns out to be the source file itself, the file is kept and counts as failed.
 
 - A copy or move job reports that item as failed and continues with the others. A `files.merge` job checks every source first and fails before it changes anything.
 - If a path or a folder's file number cannot be read, the item is refused.
-- A file is refused only when Overwrite would move it to the trash to make room for itself.
+- A single file or link is refused when Overwrite would move it to the trash to make room for itself. A link is also refused when what it would replace is its own target, directly or through other links.
+- A `files.merge` job with `remove_extras` fails before it changes anything if the destination contains a source, because the source's own files would count as extras. `validate:files.merge` compares paths as written, so through a link it can approve a merge that the job then refuses.
+- With Overwrite, when several source items have the same name and a file of that name is already at the destination, a copy or move job refuses all of them and leaves the file. This is known up front only for the items chosen, not for files inside chosen folders, and not for names that differ only in case.
 - Keep both in the same folder still works: a copy makes `name (1)` beside the original. Moving a link into the folder it points at also works, because a move takes the link itself.
+
+### What the Check Cannot See
+
+Folders are told apart by their resolved paths, then by volume and file number. Two cases are not detected: one folder seen through two mounts that report different device numbers, and a bind mount of a source subfolder somewhere outside the source.
+
+Some filesystems report 0 for every file number, and ReFS reports all ones for an ID that does not fit. Such a number causes a refusal only when both folders being compared have it, and for all ones only when they are also on one volume. A copy between an unnumbered share and a local disk works, while a folder copy or move within the share, or between two such shares, is refused.
 
 <Callout type="warn">
 When using checksum verification, corrupted copies are automatically deleted to prevent partial or incorrect files from persisting.
@@ -163,7 +171,7 @@ When using checksum verification, corrupted copies are automatically deleted to 
 With verification on, each copied file is read back in full and compared with what was read from the source, before it takes its final name. A file that does not match is reported as failed.
 
 - **Cost:** a streamed copy reads the whole destination file once more. A fast copy reads both files in full, so an instant clone takes as long as reading the file twice.
-- **What it shows:** the system is asked not to answer from its cache (`F_NOCACHE` on Apple platforms, `posix_fadvise` on Linux), but it may still do so, and drives have caches of their own. A match means the system returns the right bytes for the file. It does not prove that they are on the physical medium.
+- **What it shows:** the system is asked not to answer from its cache (`F_NOCACHE` on Apple platforms, `posix_fadvise` on Linux), but it may still do so, and drives have caches of their own. A match means the system returns the right bytes for the file. It does not prove that they are on the physical medium. On Windows the read does not avoid the cache, and a fast copy is not flushed first.
 - **What it skips:** a move on one volume is a rename and copies nothing, so there is nothing to verify.
 
 ## Job Resumption

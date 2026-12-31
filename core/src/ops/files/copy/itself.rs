@@ -3,6 +3,11 @@
 //! A folder that lands on or inside itself would be read, written and, on a
 //! move, removed at the same time. The jobs ask here, with the final path,
 //! before they touch anything. Whatever cannot be read is refused.
+//!
+//! Folders are told apart by canonical path, then by volume and file number.
+//! Two cases get past both: one folder seen through two mounts that report
+//! different device numbers, and a bind mount of a subfolder of the source
+//! somewhere outside it.
 
 use std::{
 	io,
@@ -10,7 +15,10 @@ use std::{
 };
 
 use super::paths;
-use crate::service::network::protocol::staged_receive::identity;
+use crate::service::network::protocol::staged_receive::{identity, numbers};
+
+/// Links followed from a source before giving up.
+const MAX_LINKS: usize = 40;
 
 /// Refuse a folder whose landing path is the folder itself or is inside it.
 /// `source` is followed when it is a link, so this is not for a link that is
@@ -20,9 +28,55 @@ pub(crate) async fn refuse_folder_in_itself(source: &Path, landing: &Path) -> Re
 }
 
 /// Refuse a file or link whose landing path is its own directory entry. A
-/// hard link to it elsewhere is another entry.
-pub(super) async fn refuse_file_on_itself(source: &Path, landing: &Path) -> Result<(), String> {
+/// hard link to it elsewhere is another entry. Names are compared as written,
+/// so `a.txt` landing on `A.txt` in the same folder is allowed, even on a
+/// volume that takes them for one name.
+pub(crate) async fn refuse_file_on_itself(source: &Path, landing: &Path) -> Result<(), String> {
 	refuse(source, landing, "file", file_lands_on_itself).await
+}
+
+/// Before `landing` is replaced by `source`: refuse what
+/// [`refuse_file_on_itself`] does, and also a link that leads to `landing`,
+/// directly or through other links. Replacing it would set aside what the
+/// link points at and leave the link pointing nowhere or at itself.
+pub(crate) async fn refuse_replacing_own_target(
+	source: &Path,
+	landing: &Path,
+) -> Result<(), String> {
+	refuse(source, landing, "file", file_leads_to_landing).await
+}
+
+/// For a merge that removes what no source holds: refuse a destination that
+/// contains the source, which would put the source's own files among the
+/// extras.
+pub(crate) async fn refuse_mirror_over_source(
+	source: &Path,
+	destination: &Path,
+) -> Result<(), String> {
+	match ask(source, destination, holds_source).await {
+		Ok(false) => Ok(()),
+		Ok(true) => Err(format!(
+			"a merge that removes extras cannot write into a folder that contains its source: {} is inside {}",
+			source.display(),
+			destination.display()
+		)),
+		Err(error) => Err(format!(
+			"could not check whether {} is inside {}, so nothing was touched: {error}",
+			source.display(),
+			destination.display()
+		)),
+	}
+}
+
+async fn ask(
+	source: &Path,
+	landing: &Path,
+	check: fn(&Path, &Path) -> io::Result<bool>,
+) -> io::Result<bool> {
+	let (from, to) = (paths::normalize(source), paths::normalize(landing));
+	tokio::task::spawn_blocking(move || check(&from, &to))
+		.await
+		.unwrap_or_else(|error| Err(io::Error::other(error)))
 }
 
 async fn refuse(
@@ -31,14 +85,10 @@ async fn refuse(
 	kind: &str,
 	check: fn(&Path, &Path) -> io::Result<bool>,
 ) -> Result<(), String> {
-	let (from, to) = (paths::normalize(source), paths::normalize(landing));
-	let lands = tokio::task::spawn_blocking(move || check(&from, &to))
-		.await
-		.unwrap_or_else(|error| Err(io::Error::other(error)));
-	match lands {
+	match ask(source, landing, check).await {
 		Ok(false) => Ok(()),
 		Ok(true) => Err(format!(
-			"a {kind} cannot be moved or copied into itself: {} would land at {}",
+			"a {kind} cannot be moved or copied onto or into itself: {} would land at {}",
 			source.display(),
 			landing.display()
 		)),
@@ -47,6 +97,17 @@ async fn refuse(
 			source.display(),
 			landing.display()
 		)),
+	}
+}
+
+/// Whether the source, or the entry naming it, is in `destination`.
+fn holds_source(source: &Path, destination: &Path) -> io::Result<bool> {
+	if folder_lands_in_itself(destination, source)? {
+		return Ok(true);
+	}
+	match source.parent() {
+		Some(parent) => folder_lands_in_itself(destination, parent),
+		None => Ok(false),
 	}
 }
 
@@ -76,23 +137,100 @@ fn file_lands_on_itself(source: &Path, landing: &Path) -> io::Result<bool> {
 	same_folder(&std::fs::canonicalize(from)?, &nearest_existing(to)?)
 }
 
+fn file_leads_to_landing(source: &Path, landing: &Path) -> io::Result<bool> {
+	if file_lands_on_itself(source, landing)? {
+		return Ok(true);
+	}
+	let mut at = source.to_path_buf();
+	for _ in 0..MAX_LINKS {
+		match std::fs::symlink_metadata(&at) {
+			Ok(meta) if meta.is_symlink() => {}
+			Ok(_) => return Ok(false),
+			Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(false),
+			Err(error) => return Err(error),
+		}
+		let target = std::fs::read_link(&at)?;
+		at = at.parent().unwrap_or(Path::new("")).join(target);
+		if same_entry(&at, landing)? {
+			return Ok(true);
+		}
+	}
+	Err(io::Error::other("too many links to follow"))
+}
+
+/// Whether a link's target is the directory entry at `landing`. A target may
+/// spell the name in another case than the volume holds it.
+fn same_entry(target: &Path, landing: &Path) -> io::Result<bool> {
+	let (Some(ours), Some(theirs)) = (target.file_name(), landing.file_name()) else {
+		return Ok(false);
+	};
+	let folded = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
+	if ours != theirs
+		&& (folded(ours) != folded(theirs)
+			|| identity(target).is_none()
+			|| identity(target) != identity(landing))
+	{
+		return Ok(false);
+	}
+	let (Some(from), Some(to)) = (target.parent(), landing.parent()) else {
+		return Ok(false);
+	};
+	match std::fs::canonicalize(from) {
+		Ok(from) => same_folder(&from, &nearest_existing(to)?),
+		Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(false),
+		Err(error) => Err(error),
+	}
+}
+
+/// What tells one folder from another.
+#[derive(Debug, Clone, Copy)]
+struct Number {
+	volume: u64,
+	file: u64,
+	root: bool,
+}
+
 /// Whether two canonical paths name one folder.
 fn same_folder(a: &Path, b: &Path) -> io::Result<bool> {
 	if a == b {
 		return Ok(true);
 	}
-	Ok(number(a)? == number(b)?)
+	match (number(a)?, number(b)?) {
+		(Some(ours), Some(theirs)) => same_number(ours, theirs),
+		_ => Ok(false),
+	}
 }
 
-/// The volume and file number of a folder. Some filesystems do not number
-/// their root, which no numbered folder can then be.
-fn number(folder: &Path) -> io::Result<Option<(u64, u64)>> {
-	match identity(folder) {
-		None if folder.parent().is_some() => Err(io::Error::other(format!(
-			"{} has no readable file number",
+/// `None` for a root that cannot be read, which no other folder can then be.
+fn number(folder: &Path) -> io::Result<Option<Number>> {
+	let root = folder.parent().is_none();
+	match numbers(folder) {
+		Ok((volume, file)) => Ok(Some(Number { volume, file, root })),
+		Err(_) if root => Ok(None),
+		Err(error) => Err(io::Error::other(format!(
+			"{} has no readable file number: {error}",
 			folder.display()
 		))),
-		number => Ok(number),
+	}
+}
+
+/// Different file numbers are different folders. An equal number that
+/// identifies nothing cannot tell: some filesystems report 0, and ReFS
+/// reports all ones for an ID that does not fit. Some do not number their
+/// root, which no numbered folder can then be.
+fn same_number(a: Number, b: Number) -> io::Result<bool> {
+	if a.file != b.file {
+		return Ok(false);
+	}
+	let unknown = || {
+		io::Error::other("the filesystem does not give these folders numbers that tell them apart")
+	};
+	match a.file {
+		0 if a.root && b.root => Ok(true),
+		0 => Err(unknown()),
+		u64::MAX if a.volume == b.volume => Err(unknown()),
+		u64::MAX => Ok(false),
+		_ => Ok(a.volume == b.volume),
 	}
 }
 
