@@ -440,9 +440,9 @@ impl TestHarness {
 		let config = IndexerJobConfig::new(sd_path, IndexScope::Current, false);
 		let mut indexer_job = IndexerJob::new(config);
 
-		// Get the partition's arena to share with the job
-		let arena = core.context.volume_index().resolve_index(&test_dir);
-		indexer_job.set_arena(arena);
+		// Claim the walk, which writes into the partition's arena
+		let walk = core.context.volume_index().claim_walk(&test_dir);
+		indexer_job.set_walk(walk, false);
 
 		// Dispatch job
 		let job_handle = library.jobs().dispatch(indexer_job).await?;

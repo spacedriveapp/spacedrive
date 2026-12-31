@@ -110,7 +110,7 @@ pub async fn map_volume(
 		)));
 	}
 
-	let index = cache.prepare_walk(&volume.mount_point).await;
+	let walk = cache.prepare_walk(&volume.mount_point).await;
 
 	let mut config = IndexerJobConfig::new(sd_path, options.scope, true);
 	config.retention = options.retention;
@@ -122,19 +122,9 @@ pub async fn map_volume(
 	}
 
 	let mut job = IndexerJob::new(config);
-	job.set_arena(index);
+	job.set_walk(walk, options.reindex);
 	if let Some(store) = cache.store_for(&volume.mount_point).await {
 		job.set_source_store(store);
-	}
-
-	if options.reindex {
-		let cleared = cache.clear_for_reindex(&volume.mount_point).await;
-		if cleared > 0 {
-			info!(
-				"Cleared {} stale entries before re-indexing {}",
-				cleared, volume.name
-			);
-		}
 	}
 
 	let handle = library

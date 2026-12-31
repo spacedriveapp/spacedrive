@@ -24,8 +24,8 @@ use std::{
 	collections::{BTreeMap, HashMap, HashSet},
 	path::{Path, PathBuf},
 	sync::{
-		atomic::{AtomicBool, Ordering},
-		Arc,
+		atomic::{AtomicBool, AtomicU64, Ordering},
+		Arc, Weak,
 	},
 	time::{Duration, Instant},
 };
@@ -56,7 +56,9 @@ pub struct Partition {
 	root: RwLock<Option<PathBuf>>,
 	index: Arc<TokioRwLock<Arena>>,
 	indexed_paths: RwLock<HashSet<PathBuf>>,
-	indexing_in_progress: RwLock<HashSet<PathBuf>>,
+	/// Folders being walked or filled, each with whose work it is. Only the
+	/// owner takes its entry out, so an entry is never left without one.
+	indexing_in_progress: RwLock<HashMap<PathBuf, InProgress>>,
 	/// Source roots whose arena is being filled from their stores. A fill
 	/// covers everything beneath its root and the store answers for all of
 	/// it, which a walk in `indexing_in_progress` does not promise.
@@ -104,6 +106,125 @@ pub struct Partition {
 	last_save: Mutex<Option<(Instant, u64)>>,
 }
 
+/// Whose work keeps a folder in progress.
+struct InProgress {
+	id: u64,
+	/// The claim, for a walk that has one. A store refill has none.
+	walk: Weak<Walk>,
+}
+
+impl InProgress {
+	fn unclaimed() -> Self {
+		Self {
+			id: next_walk_id(),
+			walk: Weak::new(),
+		}
+	}
+}
+
+fn next_walk_id() -> u64 {
+	static NEXT: AtomicU64 = AtomicU64::new(0);
+	NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
+/// Whether the walk `id` may settle `path`: not while the folder is in
+/// progress for other work. `None` settles whatever is there.
+fn settles(in_progress: &HashMap<PathBuf, InProgress>, path: &Path, id: Option<u64>) -> bool {
+	match (in_progress.get(path), id) {
+		(Some(current), Some(id)) => current.id == id,
+		_ => true,
+	}
+}
+
+/// A claim on walking one folder into one partition.
+///
+/// The folder is in progress from the claim until the walk settles it with
+/// [`VolumeIndex::settle_walk`]. Every dispatch of the walk shares the claim,
+/// and dropping the last of them releases the folder, so a walk that is
+/// refused, cancelled in the queue or panics leaves it free to walk again.
+pub struct Walk {
+	id: u64,
+	path: PathBuf,
+	slot: Arc<Partition>,
+	/// Set once a job has started on the walk.
+	begun: AtomicBool,
+}
+
+impl Walk {
+	/// Tells this walk apart from every other one of the same folder.
+	pub fn id(&self) -> u64 {
+		self.id
+	}
+
+	/// The arena the walk writes into.
+	pub fn arena(&self) -> Arc<TokioRwLock<Arena>> {
+		self.slot.index()
+	}
+
+	/// Start the walk, first clearing what an earlier one left when `clear`.
+	///
+	/// Clearing is left to the job that walks because a dispatch may turn out
+	/// to join a walk already running, whose rows have to stay.
+	pub async fn begin(self: &Arc<Self>, clear: bool) {
+		let first = {
+			let mut in_progress = self.slot.indexing_in_progress.write();
+			let begun = self.begun.swap(true, Ordering::AcqRel);
+			match in_progress.get(&self.path) {
+				Some(current) => current.id == self.id && !begun,
+				// The walk this claim was shared with ended before this job
+				// could join it, so the folder is walked again.
+				None => {
+					in_progress.insert(self.path.clone(), self.entry());
+					self.slot.indexed_paths.write().remove(&self.path);
+					true
+				}
+			}
+		};
+		if first && clear {
+			let cleared = self.slot.clear_for_reindex(&self.path).await;
+			if cleared > 0 {
+				tracing::debug!(
+				path = %self.path.display(),
+				cleared,
+				"cleared stale entries before re-indexing"
+				);
+			}
+		}
+	}
+
+	fn entry(self: &Arc<Self>) -> InProgress {
+		InProgress {
+			id: self.id,
+			walk: Arc::downgrade(self),
+		}
+	}
+}
+
+impl Drop for Walk {
+	fn drop(&mut self) {
+		self.slot.release(&self.path, self.id);
+	}
+}
+
+impl std::fmt::Debug for Walk {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("Walk")
+			.field("id", &self.id)
+			.field("path", &self.path)
+			.finish_non_exhaustive()
+	}
+}
+
+/// What a browse that found nothing to serve should do.
+pub enum BrowseClaim {
+	/// Dispatch this walk.
+	Walk(Arc<Walk>),
+	/// The folder is being walked already.
+	Walking,
+	/// A walk of the folder finished meanwhile; list it again.
+	Walked,
+}
+
 /// How a partition's session restore ended.
 ///
 /// A snapshot carries the whole drive map; a store rebuild carries only the
@@ -120,13 +241,91 @@ enum RestoreOutcome {
 }
 
 impl Partition {
+	/// Record a new walk of `path` in the set the caller has locked.
+	fn claim(
+		self: &Arc<Self>,
+		path: &Path,
+		in_progress: &mut HashMap<PathBuf, InProgress>,
+	) -> Arc<Walk> {
+		let walk = Arc::new(Walk {
+			id: next_walk_id(),
+			path: path.to_path_buf(),
+			slot: self.clone(),
+			begun: AtomicBool::new(false),
+		});
+		self.indexed_paths.write().remove(path);
+		in_progress.insert(path.to_path_buf(), walk.entry());
+		walk
+	}
+
+	/// Stop counting `path` as in progress for the work `id`.
+	fn release(&self, path: &Path, id: u64) {
+		let mut in_progress = self.indexing_in_progress.write();
+		if in_progress.get(path).is_some_and(|entry| entry.id == id) {
+			in_progress.remove(path);
+		}
+	}
+
+	/// Record how a walk of `path` ended. The sets change together, so nobody
+	/// finds the folder neither in progress nor walked in between.
+	///
+	/// A failed walk is not recorded as walked, or what it left would be served
+	/// as if complete and nothing would try again.
+	fn settle(&self, path: &Path, id: Option<u64>, landed: bool) {
+		let mut in_progress = self.indexing_in_progress.write();
+		if !settles(&in_progress, path, id) {
+			return;
+		}
+		let mut indexed = self.indexed_paths.write();
+		let mut incomplete = self.incomplete_trees.write();
+		in_progress.remove(path);
+		if landed {
+			indexed.insert(path.to_path_buf());
+			incomplete.retain(|cleared| !cleared.starts_with(path));
+		} else {
+			indexed.remove(path);
+			incomplete.insert(path.to_path_buf());
+		}
+	}
+
+	/// Clear stale entries for a path before re-indexing.
+	///
+	/// A folder being handed over from scratch stays, on both sides, with the
+	/// directories leading down to it: the partition holds a copy still being
+	/// made, and scratch is still read for it.
+	async fn clear_for_reindex(&self, path: &Path) -> usize {
+		let mut index = self.index.write().await;
+		// Read under the arena's lock, which a handoff also holds when it
+		// lands, so a folder is always seen as being taken over or as walked.
+		let mut preserved = self.indexed_paths.read().clone();
+		for handoff in [&self.adopting, &self.handing_over] {
+			preserved.extend(handoff.read().iter().filter_map(|root| {
+				let below = root.strip_prefix(path).ok()?;
+				Some(path.join(below.components().next()?))
+			}));
+		}
+		let (cleared, deleted_browsed_dirs) = index.clear_directory_children(path, &preserved);
+		if cleared > 0 {
+			self.incomplete_trees.write().insert(path.to_path_buf());
+		}
+
+		if !deleted_browsed_dirs.is_empty() {
+			let mut indexed_paths = self.indexed_paths.write();
+			for deleted_path in deleted_browsed_dirs {
+				indexed_paths.remove(&deleted_path);
+			}
+		}
+
+		cleared
+	}
+
 	fn new(volume: VolumeKey, root: Option<PathBuf>) -> std::io::Result<Arc<Self>> {
 		Ok(Arc::new(Self {
 			volume,
 			root: RwLock::new(root),
 			index: Arc::new(TokioRwLock::new(Arena::new()?)),
 			indexed_paths: RwLock::new(HashSet::new()),
-			indexing_in_progress: RwLock::new(HashSet::new()),
+			indexing_in_progress: RwLock::new(HashMap::new()),
 			filling_from_store: RwLock::new(HashSet::new()),
 			incomplete_trees: RwLock::new(HashSet::new()),
 			adopting: RwLock::new(HashSet::new()),
@@ -234,7 +433,7 @@ impl Partition {
 		let walking = self
 			.indexing_in_progress
 			.read()
-			.iter()
+			.keys()
 			.any(|path| overlaps(path) && !filling.contains(path));
 		if !walking {
 			adopt::clear_source(self, root, nested.to_vec()).await;
@@ -2751,7 +2950,7 @@ impl VolumeIndex {
 		self.resolve(path)
 			.indexing_in_progress
 			.read()
-			.contains(path)
+			.contains_key(path)
 	}
 
 	/// Whether `path` sits under a source root being filled from its store.
@@ -2872,14 +3071,16 @@ impl VolumeIndex {
 				);
 				continue;
 			};
+			let fill = InProgress::unclaimed();
+			let fill_id = fill.id;
 			slot.indexing_in_progress
 				.write()
-				.insert(located.record.root.clone());
+				.insert(located.record.root.clone(), fill);
 			slot.filling_from_store
 				.write()
 				.insert(located.record.root.clone());
 			let nested = self.sources_inside(&slot.volume, &located.record.root);
-			pending.push((located.record.id, located.record.root, nested, db));
+			pending.push((located.record.id, located.record.root, nested, db, fill_id));
 		}
 		if pending.is_empty() {
 			return false;
@@ -2892,14 +3093,14 @@ impl VolumeIndex {
 			// What the partition takes over from scratch carries the browse
 			// walk's ids, so it lands and is cleared before any store fills.
 			slot.handoff_ended().await;
-			for (_, root, nested, _) in &pending {
+			for (_, root, nested, ..) in &pending {
 				slot.reclaim(root, nested).await;
 			}
 			drop(clearing);
-			for (source_id, root, nested, db) in pending {
+			for (source_id, root, nested, db, fill_id) in pending {
 				let started = Instant::now();
 				let filled = fill_source_from_store(&slot, &db, &root, &nested).await;
-				slot.indexing_in_progress.write().remove(&root);
+				slot.release(&root, fill_id);
 				slot.filling_from_store.write().remove(&root);
 				match filled {
 					Some(loaded) if loaded > 0 => {
@@ -3415,19 +3616,19 @@ impl VolumeIndex {
 	}
 
 	/// Prepare the drive under `path` for a walk that is to outlast this
-	/// session, and answer the arena the walk writes to.
+	/// session, and claim it.
 	///
 	/// The partition is seeded from its snapshot first: duplicate paths keep
 	/// their identities, and a partition that skipped restore is barred from
 	/// saving over an existing snapshot. Then everything it is taking over
 	/// from scratch lands. Until it has, `path` can resolve to scratch, and a
 	/// walk that started there would be dropped with the scratch copy.
-	pub async fn prepare_walk(&self, path: &Path) -> Arc<TokioRwLock<Arena>> {
+	pub async fn prepare_walk(&self, path: &Path) -> Arc<Walk> {
 		self.ensure_restored(path).await;
 		if let Some(resolved) = self.locate(path) {
 			self.slot_for(&resolved).handed_over().await;
 		}
-		self.create_for_indexing(path.to_path_buf())
+		self.claim_walk(path)
 	}
 
 	/// How many callers are waiting for the handoff on the drive of `path`.
@@ -3438,77 +3639,79 @@ impl VolumeIndex {
 		})
 	}
 
-	/// Prepare the owning partition for indexing a new path.
+	/// Claim a walk of `path` in the partition it resolves to, marking it in
+	/// progress, or share the claim of the walk that already has it.
+	pub fn claim_walk(&self, path: &Path) -> Arc<Walk> {
+		let slot = self.resolve(path);
+		let mut in_progress = slot.indexing_in_progress.write();
+		if let Some(walk) = in_progress.get(path).and_then(|entry| entry.walk.upgrade()) {
+			return walk;
+		}
+		slot.claim(path, &mut in_progress)
+	}
+
+	/// The claim of the walk `path` is in progress for, when it has one.
+	pub fn running_walk(&self, path: &Path) -> Option<Arc<Walk>> {
+		let slot = self.resolve(path);
+		let in_progress = slot.indexing_in_progress.read();
+		in_progress.get(path)?.walk.upgrade()
+	}
+
+	/// Claim a walk of `path` for a browse that found nothing to serve.
+	///
+	/// `was_walked` is whether the folder counted as walked when the browse
+	/// began. One that counts as walked only now was finished in between, and
+	/// is there to be listed.
+	pub fn claim_browse(&self, path: &Path, was_walked: bool) -> BrowseClaim {
+		let slot = self.resolve(path);
+		let mut in_progress = slot.indexing_in_progress.write();
+		if in_progress.contains_key(path) {
+			return BrowseClaim::Walking;
+		}
+		if !was_walked && slot.indexed_paths.read().contains(path) {
+			return BrowseClaim::Walked;
+		}
+		BrowseClaim::Walk(slot.claim(path, &mut in_progress))
+	}
+
+	/// Mark `path` in progress for a test that plays the walk itself.
+	#[cfg(test)]
 	pub fn create_for_indexing(&self, path: PathBuf) -> Arc<TokioRwLock<Arena>> {
 		let slot = self.resolve(&path);
 		let mut in_progress = slot.indexing_in_progress.write();
-		let mut indexed = slot.indexed_paths.write();
-		indexed.remove(&path);
-		in_progress.insert(path);
+		slot.indexed_paths.write().remove(&path);
+		in_progress.insert(path, InProgress::unclaimed());
 		slot.index()
 	}
 
-	/// Clear stale entries for a path before re-indexing.
-	///
-	/// A folder being handed over from scratch stays, on both sides, with the
-	/// directories leading down to it: the partition holds a copy still being
-	/// made, and scratch is still read for it.
+	/// Drop what the arena holds under `path`, outside any walk. A walk clears
+	/// for itself, in [`Walk::begin`].
 	pub async fn clear_for_reindex(&self, path: &Path) -> usize {
-		let slot = self.resolve(path);
-		let mut index = slot.index.write().await;
-		// Read under the arena's lock, which a handoff also holds when it
-		// lands, so a folder is always seen as being taken over or as walked.
-		let mut preserved = slot.indexed_paths.read().clone();
-		for handoff in [&slot.adopting, &slot.handing_over] {
-			preserved.extend(handoff.read().iter().filter_map(|root| {
-				let below = root.strip_prefix(path).ok()?;
-				Some(path.join(below.components().next()?))
-			}));
-		}
-		let (cleared, deleted_browsed_dirs) = index.clear_directory_children(path, &preserved);
-		if cleared > 0 {
-			slot.incomplete_trees.write().insert(path.to_path_buf());
-		}
-
-		if !deleted_browsed_dirs.is_empty() {
-			let mut indexed_paths = slot.indexed_paths.write();
-			for deleted_path in deleted_browsed_dirs {
-				indexed_paths.remove(&deleted_path);
-			}
-		}
-
-		cleared
+		self.resolve(path).clear_for_reindex(path).await
 	}
 
 	/// Indexing finished and the arena holds the result.
 	pub fn mark_indexing_complete(&self, path: &Path) {
-		let slot = self.resolve(path);
-		slot.indexing_in_progress.write().remove(path);
-		slot.indexed_paths.write().insert(path.to_path_buf());
-		slot.incomplete_trees
-			.write()
-			.retain(|cleared| !cleared.starts_with(path));
-	}
-
-	/// Indexing ended without producing a result. Clearing the in-progress
-	/// flag is what lets the next browse re-dispatch; the path must not be
-	/// recorded as indexed, or the partial arena is served as if complete
-	/// and nothing ever tries again.
-	pub fn mark_indexing_failed(&self, path: &Path) {
-		let slot = self.resolve(path);
-		slot.indexing_in_progress.write().remove(path);
-		slot.indexed_paths.write().remove(path);
+		self.resolve(path).settle(path, None, true);
 	}
 
 	/// A walk ran and failed. Whatever it wrote is part of the tree, so the
 	/// snapshot keeps its last whole copy until a walk of the tree lands.
 	pub fn mark_walk_failed(&self, path: &Path) {
-		// Mark before releasing the walk so a flush never sees neither.
-		self.resolve(path)
-			.incomplete_trees
-			.write()
-			.insert(path.to_path_buf());
-		self.mark_indexing_failed(path);
+		self.resolve(path).settle(path, None, false);
+	}
+
+	/// Settle a claimed walk that ended, `landed` when it finished. From here
+	/// on nothing joins it: the next claim of the folder is a new walk.
+	///
+	/// A walk whose folder moved to another partition while it ran settles in
+	/// its own, as in [`Self::mark_walk_complete`].
+	pub fn settle_walk(&self, walk: &Walk, landed: bool) {
+		if Arc::ptr_eq(&self.resolve(&walk.path), &walk.slot) {
+			walk.slot.settle(&walk.path, Some(walk.id), landed);
+		} else {
+			self.settle_orphan(&walk.slot, &walk.path, Some(walk.id));
+		}
 	}
 
 	/// A walk that wrote into `arena` finished. When `arena` is still the
@@ -3522,7 +3725,7 @@ impl VolumeIndex {
 	/// any walk of the same folder running in it are left as they are.
 	pub fn mark_walk_complete(&self, path: &Path, arena: Option<&Arc<TokioRwLock<Arena>>>) {
 		match self.orphaned_by(path, arena) {
-			Some(owner) => self.settle_orphan(&owner, path),
+			Some(owner) => self.settle_orphan(&owner, path, None),
 			None => self.mark_indexing_complete(path),
 		}
 	}
@@ -3531,7 +3734,7 @@ impl VolumeIndex {
 	/// the same rule as [`Self::mark_walk_complete`].
 	pub fn mark_walk_failed_in(&self, path: &Path, arena: Option<&Arc<TokioRwLock<Arena>>>) {
 		match self.orphaned_by(path, arena) {
-			Some(owner) => self.settle_orphan(&owner, path),
+			Some(owner) => self.settle_orphan(&owner, path, None),
 			None => self.mark_walk_failed(path),
 		}
 	}
@@ -3560,9 +3763,15 @@ impl VolumeIndex {
 
 	/// Close the books on a walk whose folder moved to another partition
 	/// while it ran.
-	fn settle_orphan(&self, owner: &Arc<Partition>, path: &Path) {
-		owner.indexing_in_progress.write().remove(path);
-		owner.indexed_paths.write().remove(path);
+	fn settle_orphan(&self, owner: &Arc<Partition>, path: &Path, id: Option<u64>) {
+		{
+			let mut in_progress = owner.indexing_in_progress.write();
+			if !settles(&in_progress, path, id) {
+				return;
+			}
+			in_progress.remove(path);
+			owner.indexed_paths.write().remove(path);
+		}
 		owner
 			.incomplete_trees
 			.write()
@@ -3611,7 +3820,7 @@ impl VolumeIndex {
 		self.fold_slots(|s| {
 			s.indexing_in_progress
 				.read()
-				.iter()
+				.keys()
 				.cloned()
 				.collect::<Vec<_>>()
 		})
@@ -3905,12 +4114,14 @@ impl VolumeIndex {
 
 		let mut cleared = 0usize;
 		for slot in old_slots {
-			cleared += slot.indexed_paths.read().len() + slot.indexing_in_progress.read().len();
+			cleared += slot.indexing_in_progress.read().len();
+			cleared += slot.indexed_paths.read().len();
 		}
 
 		{
-			let mut indexed = self.scratch.indexed_paths.write();
+			// In the order a walk's claim and settling take them.
 			let mut in_progress = self.scratch.indexing_in_progress.write();
+			let mut indexed = self.scratch.indexed_paths.write();
 			let mut watched = self.scratch.watched_paths.write();
 			cleared += indexed.len() + in_progress.len();
 			indexed.clear();
@@ -4239,6 +4450,40 @@ pub(crate) mod tests {
 		let stats = cache.stats();
 		assert_eq!(stats.indexed_paths, 1);
 		assert_eq!(stats.indexing_in_progress, 1);
+	}
+
+	/// Work that shares a claim is one walk, and the folder is released when
+	/// the last claim goes without a walk having settled it.
+	#[test]
+	fn a_claim_nobody_walks_releases_the_folder() {
+		let cache = VolumeIndex::new().expect("cache");
+		let path = PathBuf::from("/scratch/claimed");
+		let first = cache.claim_walk(&path);
+		let joined = cache.claim_walk(&path);
+		assert_eq!(first.id(), joined.id());
+		drop(first);
+		assert!(cache.is_indexing(&path), "the other dispatch still has it");
+		drop(joined);
+		assert!(!cache.is_indexing(&path) && !cache.is_indexed(&path));
+	}
+
+	/// A settled walk is not joined, and its claim going away afterwards
+	/// leaves the next walk's alone.
+	#[test]
+	fn a_settled_walk_leaves_the_next_one_alone() {
+		let cache = VolumeIndex::new().expect("cache");
+		let path = PathBuf::from("/scratch/settled");
+		let settled = cache.claim_walk(&path);
+		cache.settle_walk(&settled, true);
+		assert!(cache.is_indexed(&path) && !cache.is_indexing(&path));
+
+		let next = cache.claim_walk(&path);
+		assert_ne!(settled.id(), next.id());
+		cache.settle_walk(&settled, true);
+		drop(settled);
+		assert!(cache.is_indexing(&path) && !cache.is_indexed(&path));
+		cache.settle_walk(&next, false);
+		assert!(!cache.is_indexing(&path) && !cache.is_indexed(&path));
 	}
 
 	/// The real lifecycle, driven the way the app drives it.
@@ -7897,7 +8142,7 @@ pub(crate) mod tests {
 				tokio::task::yield_now().await;
 			}
 			held::release(&root);
-			let arena = prepare.await.expect("task");
+			let arena = prepare.await.expect("task").arena();
 			let names: Vec<String> = (0..COUNT).map(|i| format!("file-{i}")).collect();
 			let names: Vec<&str> = names.iter().map(String::as_str).collect();
 			add_files(&arena, &deep, &names).await;
@@ -8465,7 +8710,7 @@ pub(crate) mod tests {
 			let cache = stored.browsed_then_attached().await;
 			assert!(cache.ensure_restored(&stored.outer).await);
 			let mut walk = Box::pin(async {
-				let arena = cache.prepare_walk(&stored.outer).await;
+				let arena = cache.prepare_walk(&stored.outer).await.arena();
 				add_files(&arena, &stored.outer, &["added"]).await;
 			});
 			assert!(
