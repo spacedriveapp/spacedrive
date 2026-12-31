@@ -163,8 +163,25 @@ async fn initiator_requires_the_pairing_code() {
 		PairingState::WaitingForConnection
 	));
 
-	// The same response without a change is accepted.
+	// A valid proof over a signature that is not the joiner's.
 	let third = Node::new("third").await;
+	let (bytes, _) = challenge(&initiator, &third, session_id).await;
+	let mut response = response_with(
+		&initiator,
+		&third,
+		session_id,
+		&bytes,
+		&secret,
+		PairingRole::Joiner,
+		|t| t.signature = &[1; 64],
+	);
+	if let PairingMessage::Response { response, .. } = &mut response {
+		*response = vec![1; 64];
+	}
+	failure_reason(answer(&initiator, response, third.node()).await);
+	assert!(before == initiator.paired().await);
+
+	// The same response without a change is accepted.
 	let (from_third, _) = challenge(&initiator, &third, session_id).await;
 	let role = PairingRole::Joiner;
 	let response = response_with(
