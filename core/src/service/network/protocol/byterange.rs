@@ -1740,20 +1740,79 @@ mod tests {
 		refused("root missing").await;
 		std::fs::rename(&away, root).expect("returned");
 		served("root returned").await;
+	}
 
-		// Only this process is told that the drive went.
-		let status = index.sources().into_iter().find(|s| s.id == source_id);
-		if let Some(drive) = status.expect("source").volume_uuid {
-			let mount = index.volume_root_of(root).expect("drive");
+	/// A drive that is away sends nothing while its folders are still there,
+	/// nor does one that reads as mounted when only its folder is left.
+	#[tokio::test]
+	async fn no_sidecars_are_sent_while_the_drive_is_away() {
+		use crate::ops::indexing::sources::VolumeAnchor;
+
+		let mut fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let index = context.volume_index();
+		let (handler, node) = paired_handler(&context).await;
+		let library = Some(fixture.library.id());
+
+		// Drives only this process knows. The first is mounted where the
+		// scratch folder's own drive is.
+		let root = fixture.source.with_file_name("on a drive");
+		std::fs::create_dir(&root).expect("folder");
+		let mount = root
+			.ancestors()
+			.find(|path| crate::volume::utils::is_mount_point(path))
+			.expect("a mount point")
+			.to_path_buf();
+		let drive = VolumeAnchor {
+			uuid: Uuid::now_v7(),
+			mount_point: mount.clone(),
+		};
+		let uuid = drive.uuid;
+		index
+			.register_source_in(library, &root, Some(drive))
+			.await
+			.expect("registered");
+		index
+			.volume_state_changed(uuid, &mount, VolumeState::Mounted)
+			.await;
+		fixture.source = root.clone();
+		let (source_id, ids) = tiled(&fixture, &["a.png", "b.png"]).await;
+		let all = [ids["a.png"], ids["b.png"]];
+		assert_eq!(fetched_sidecars(&handler, node, source_id, 1).await, all);
+
+		for state in [VolumeState::Unmounted, VolumeState::Locked] {
+			index.volume_state_changed(uuid, &mount, state).await;
+			assert!(root.join("a.png").exists());
+			let got = sidecar_answer(&handler, node, source_id, 0, MAX_SIDECAR_PAGE).await;
+			assert_eq!(got, Err(SOURCE_AWAY.to_string()), "{state:?}");
 			index
-				.volume_state_changed(drive, &mount, VolumeState::Unmounted)
+				.volume_state_changed(uuid, &mount, VolumeState::Mounted)
 				.await;
-			refused("drive away").await;
-			index
-				.volume_state_changed(drive, &mount, VolumeState::Mounted)
-				.await;
-			served("drive returned").await;
+			assert_eq!(fetched_sidecars(&handler, node, source_id, 1).await, all);
 		}
+
+		let left = root.with_file_name("left behind");
+		std::fs::create_dir(&left).expect("folder");
+		let drive = VolumeAnchor {
+			uuid: Uuid::now_v7(),
+			mount_point: left.clone(),
+		};
+		let uuid = drive.uuid;
+		let left_id = index
+			.register_source_in(library, &left, Some(drive))
+			.await
+			.expect("registered");
+		index
+			.volume_state_changed(uuid, &left, VolumeState::Mounted)
+			.await;
+		assert!(index
+			.sources()
+			.iter()
+			.any(|s| s.id == left_id && s.attached));
+		assert_eq!(
+			sidecar_answer(&handler, node, left_id, 0, MAX_SIDECAR_PAGE).await,
+			Err(SOURCE_AWAY.to_string())
+		);
 	}
 
 	/// A source that leaves, or has its root replaced, once a page was started
