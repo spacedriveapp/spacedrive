@@ -64,12 +64,15 @@ The pairing protocol:
 5. Records the paired device on both sides.
 6. Invalidates the code and stops advertising the session.
 
-A failed or canceled session creates no lasting trust. A device that cannot
-confirm the code is refused, and the session stays open until it expires.
+A device that cannot confirm the code is never saved, and the session stays
+open until it expires. If the connection drops at the last step, the device that
+showed the code may list the other one while the other reports a failure. Pair
+again with a new code, or revoke the entry.
 
-Both devices need a version that confirms the code. If one is older, pairing
-stops with a message to update both devices. Devices that are already paired
-stay paired.
+Both devices need a version that confirms the code. If one is older, pairing is
+refused. An older joining device may only report that pairing did not complete,
+so update both devices and try again. Devices that are already paired stay
+paired.
 
 A device that reuses the device ID or node ID of another paired device is
 refused. Revoke the old device first. The same device can pair again.
