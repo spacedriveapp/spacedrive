@@ -159,7 +159,7 @@ pub(crate) struct Protected {
 	roots: Vec<(PathBuf, bool)>,
 	/// Set when nobody waits for the answer any more. A walk that sees it
 	/// fails, since it has not looked everywhere.
-	cancelled: Arc<AtomicBool>,
+	canceled: Arc<AtomicBool>,
 }
 
 /// The input of a query that opens the one file it names.
@@ -188,7 +188,7 @@ async fn run(
 	checks: Vec<Check>,
 ) -> Result<(), String> {
 	let unchecked = |error: String| format!(": its paths could not be checked: {error}");
-	let _stop = CancelOnDrop(protected.cancelled.clone());
+	let _stop = CancelOnDrop(protected.canceled.clone());
 	// Reading one path is short, and byte reads do it for every request.
 	let walks = checks.iter().any(|check| !matches!(check, Check::Entry(_)));
 	let permit = match walks {
@@ -579,19 +579,41 @@ impl Protected {
 		.map_err(|error| format!("the results could not be checked: {error}"))
 	}
 
-	/// The entries of `found` whose absolute path, given by `path`, is outside
-	/// these folders.
-	pub(super) async fn keep_open_paths<T: Send + 'static>(
-		self: Arc<Self>,
-		mut found: Vec<T>,
-		path: fn(&T) -> &Path,
-	) -> Result<Vec<T>, String> {
-		tokio::task::spawn_blocking(move || {
-			found.retain(|entry| resolve(path(entry)).is_ok_and(|real| !self.holds(&real)));
-			found
-		})
-		.await
-		.map_err(|error| format!("the results could not be checked: {error}"))
+	/// Whether the file recorded at `path` is outside these folders and
+	/// `reads` accepts it. The folder it is in is resolved once, and both look
+	/// at the file there. Its own name is not followed, so a link stays one.
+	///
+	/// A file that is gone is not accepted. One that cannot be looked up, or
+	/// whose folder is not in place, is an error.
+	pub(super) fn open_file(
+		&self,
+		path: &Path,
+		reads: impl FnOnce(&Path) -> std::io::Result<bool>,
+	) -> std::io::Result<bool> {
+		let path = native(path);
+		let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+			return Ok(false);
+		};
+		if !path.is_absolute() {
+			return Ok(false);
+		}
+		let folder = match parent.canonicalize() {
+			Ok(folder) => folder,
+			Err(error)
+				if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
+			{
+				return Ok(false);
+			}
+			Err(error) => return Err(error),
+		};
+		let file = folder.join(name);
+		if !reads(&file)? || self.holds(&file) {
+			return Ok(false);
+		}
+		match folder.canonicalize()? == folder {
+			true => Ok(true),
+			false => Err(std::io::Error::other("its folder is not in place")),
+		}
 	}
 
 	/// Which entries a walk that follows no links leaves out, given each
@@ -657,7 +679,7 @@ impl Protected {
 		roots.dedup();
 		Self {
 			roots,
-			cancelled: Arc::default(),
+			canceled: Arc::default(),
 		}
 	}
 
@@ -683,21 +705,21 @@ impl Protected {
 				self.check_tree(&landing, true, Removes::Nothing)?;
 				match from {
 					Some(from) => {
-						let writes = writes_a_catalog(from, &resolve(&landing)?, &self.cancelled)?;
+						let writes = writes_a_catalog(from, &resolve(&landing)?, &self.canceled)?;
 						self.refuse(into, writes)
 					}
 					None => Ok(()),
 				}
 			}
 			Check::Onto { from, to } => {
-				self.refuse(to, writes_a_catalog(from, &resolve(to)?, &self.cancelled)?)
+				self.refuse(to, writes_a_catalog(from, &resolve(to)?, &self.canceled)?)
 			}
 			Check::Extract {
 				archive,
 				into,
 				strip,
 			} => {
-				let writes = extracts_a_catalog(archive, &resolve(into)?, *strip, &self.cancelled)?;
+				let writes = extracts_a_catalog(archive, &resolve(into)?, *strip, &self.canceled)?;
 				self.refuse(into, writes)
 			}
 		}
@@ -783,7 +805,7 @@ impl Protected {
 		// leads to stays.
 		let mut folders = vec![(root.to_path_buf(), removes != Removes::Nothing)];
 		while let Some((folder, removed)) = folders.pop() {
-			go_on(&self.cancelled)?;
+			go_on(&self.canceled)?;
 			let entries = match std::fs::read_dir(&folder) {
 				Ok(entries) => entries,
 				Err(error) => {
@@ -792,7 +814,7 @@ impl Protected {
 				}
 			};
 			for entry in entries {
-				go_on(&self.cancelled)?;
+				go_on(&self.canceled)?;
 				let read = entry.and_then(|entry| Ok((entry.file_type()?, entry)));
 				let (kind, entry) = match read {
 					Ok(read) => read,
@@ -828,11 +850,11 @@ impl Protected {
 	}
 }
 
-/// Fails once the check was cancelled, so that a walk cut short is never read
+/// Fails once the check was canceled, so that a walk cut short is never read
 /// as one that found nothing.
-fn go_on(cancelled: &AtomicBool) -> Result<(), String> {
-	match cancelled.load(Ordering::Relaxed) {
-		true => Err(": the check of its paths was cancelled".to_string()),
+fn go_on(canceled: &AtomicBool) -> Result<(), String> {
+	match canceled.load(Ordering::Relaxed) {
+		true => Err(": the check of its paths was canceled".to_string()),
 		false => Ok(()),
 	}
 }
@@ -904,11 +926,11 @@ fn in_a_catalog(path: &Path) -> bool {
 /// Whether placing the folder `from` over the resolved folder `to` reaches a
 /// catalog already there. Only folders on both sides can hold one, so the
 /// walk stops where `to` has nothing.
-fn writes_a_catalog(from: &Path, to: &Path, cancelled: &AtomicBool) -> Result<bool, String> {
+fn writes_a_catalog(from: &Path, to: &Path, canceled: &AtomicBool) -> Result<bool, String> {
 	let mut seen = HashSet::new();
 	let mut folders = vec![(from.to_path_buf(), to.to_path_buf())];
 	while let Some((from, to)) = folders.pop() {
-		go_on(cancelled)?;
+		go_on(canceled)?;
 		let Ok(from) = from.canonicalize() else {
 			continue;
 		};
@@ -919,7 +941,7 @@ fn writes_a_catalog(from: &Path, to: &Path, cancelled: &AtomicBool) -> Result<bo
 			continue;
 		};
 		for entry in entries.flatten() {
-			go_on(cancelled)?;
+			go_on(canceled)?;
 			// What does not resolve cannot be written through either.
 			let Ok(landing) = resolve(&to.join(entry.file_name())) else {
 				continue;
@@ -939,7 +961,7 @@ fn extracts_a_catalog(
 	archive: &Path,
 	into: &Path,
 	strip: u32,
-	cancelled: &AtomicBool,
+	canceled: &AtomicBool,
 ) -> Result<bool, String> {
 	if !into.is_dir() {
 		return Ok(false);
@@ -951,7 +973,7 @@ fn extracts_a_catalog(
 	let entries = directory::read(archive, format)
 		.map_err(|error| unread(format!("it cannot be read: {error}")))?;
 	for landing in entries.iter().filter_map(|entry| entry.landing(strip)) {
-		go_on(cancelled)?;
+		go_on(canceled)?;
 		if resolve(&into.join(landing)).is_ok_and(|landing| in_a_catalog(&landing)) {
 			return Ok(true);
 		}
@@ -1291,7 +1313,42 @@ mod tests {
 	}
 
 	#[test]
-	fn a_cancelled_walk_is_not_an_answer() {
+	fn a_file_is_opened_under_every_spelling() {
+		let tree = tree();
+		let files = [
+			("home/files/a.txt", true),
+			("home/data/spaces/one/b.txt", true),
+			("home/data/adapters/c.txt", false),
+			("opened/d.txt", false),
+		];
+		let open = |path: PathBuf| {
+			let read = |file: &Path| Ok(file.symlink_metadata()?.is_file());
+			tree.protected.open_file(&path, read).unwrap()
+		};
+		// On Windows only the second is a verbatim path.
+		for base in [tree._temp.path(), &tree.base] {
+			for (path, expected) in files {
+				std::fs::write(base.join(path), "text").unwrap();
+				assert_eq!(open(base.join(path)), expected, "{path}");
+				let (folder, name) = path.rsplit_once('/').unwrap();
+				let folder = base.join(folder.to_uppercase());
+				if folder.exists() {
+					assert_eq!(open(folder.join(name)), expected, "{path} in capitals");
+				}
+			}
+		}
+		#[cfg(unix)]
+		for (path, expected) in files {
+			let (folder, name) = path.rsplit_once('/').unwrap();
+			let link = tree.base.join("link");
+			std::os::unix::fs::symlink(tree.base.join(folder), &link).unwrap();
+			assert_eq!(open(link.join(name)), expected, "{path} through a link");
+			std::fs::remove_file(link).unwrap();
+		}
+	}
+
+	#[test]
+	fn a_canceled_walk_is_not_an_answer() {
 		let tree = drives();
 		let at = |path: &str| tree.base.join(path);
 		let checks = [
@@ -1305,10 +1362,10 @@ mod tests {
 		for check in &checks {
 			assert!(tree.protected.check(check).is_ok());
 		}
-		tree.protected.cancelled.store(true, Ordering::Relaxed);
+		tree.protected.canceled.store(true, Ordering::Relaxed);
 		for check in &checks {
 			let error = tree.protected.check(check).unwrap_err();
-			assert!(error.contains("cancelled"), "{error}");
+			assert!(error.contains("canceled"), "{error}");
 		}
 	}
 
@@ -1323,17 +1380,17 @@ mod tests {
 		let files = base.join("home/files");
 		let again = || Protected {
 			roots: protected.roots.clone(),
-			cancelled: Arc::default(),
+			canceled: Arc::default(),
 		};
 		let turn = ONE.acquire().await.unwrap();
 
 		let waiting = again();
-		let cancelled = waiting.cancelled.clone();
+		let canceled = waiting.canceled.clone();
 		let mut dropped = Box::pin(run(&ONE, waiting, vec![Check::read(files.clone())]));
 		assert!(futures::poll!(dropped.as_mut()).is_pending());
-		assert!(!cancelled.load(Ordering::Relaxed));
+		assert!(!canceled.load(Ordering::Relaxed));
 		drop(dropped);
-		assert!(cancelled.load(Ordering::Relaxed));
+		assert!(canceled.load(Ordering::Relaxed));
 
 		// One path is looked up without a turn.
 		let entry = vec![Check::Entry(files.clone())];

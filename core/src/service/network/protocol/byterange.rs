@@ -692,32 +692,11 @@ impl ByteRangeProtocolHandler {
 		protected: &Arc<Protected>,
 		located: Vec<(PathBuf, SidecarRow)>,
 	) -> anyhow::Result<Vec<SidecarRow>> {
-		let current = tokio::task::spawn_blocking(move || {
-			let mut current = Vec::with_capacity(located.len());
-			for (path, row) in located {
-				match crate::service::thumbs::made_from(&path, row.tile.version) {
-					Ok(true) => current.push((path, row)),
-					Ok(false) => {}
-					// One closed folder must not hold up the rest of the
-					// source. A replica asks for the tile by path when it
-					// shows the file. A closed root fails the whole page.
-					Err(error) if never_readable(&error) => {
-						tracing::debug!(uuid = %row.uuid, %error, "left out a sidecar");
-					}
-					Err(error) => {
-						anyhow::bail!("a file of the source cannot be checked: {}", error.kind())
-					}
-				}
-			}
-			Ok(current)
+		let protected = protected.clone();
+		tokio::task::spawn_blocking(move || {
+			open_rows(&protected, located, crate::service::thumbs::made_from)
 		})
-		.await??;
-		let open = protected
-			.clone()
-			.keep_open_paths(current, |(path, _)| path)
-			.await
-			.map_err(anyhow::Error::msg)?;
-		Ok(open.into_iter().map(|(_, row)| row).collect())
+		.await?
 	}
 
 	/// One page of a registered source's sidecars, as its WebP is stored,
@@ -1112,11 +1091,42 @@ fn locate(
 	Ok((root, relative))
 }
 
+/// The rows of `located` whose file is outside Spacedrive's own folders and is
+/// the one `made_from` finds the row's tile was made from.
+fn open_rows(
+	protected: &Protected,
+	located: Vec<(PathBuf, SidecarRow)>,
+	made_from: impl Fn(&Path, u64) -> std::io::Result<bool>,
+) -> anyhow::Result<Vec<SidecarRow>> {
+	let mut open = Vec::with_capacity(located.len());
+	for (path, row) in located {
+		match protected.open_file(&path, |file| made_from(file, row.tile.version)) {
+			Ok(true) => open.push(row),
+			Ok(false) => {}
+			// One closed folder must not hold up the rest of the source. A
+			// replica asks for the tile by path when it shows the file. A
+			// closed root fails the whole page.
+			Err(error) if never_readable(&error) => {
+				tracing::debug!(uuid = %row.uuid, %error, "left out a sidecar");
+			}
+			Err(error) => {
+				anyhow::bail!("a file of the source cannot be checked: {}", error.kind())
+			}
+		}
+	}
+	Ok(open)
+}
+
 /// Whether a file cannot be looked up because of what is at its path, rather
 /// than because its drive is failing or going away.
 fn never_readable(error: &std::io::Error) -> bool {
 	#[cfg(unix)]
 	if error.raw_os_error() == Some(libc::ELOOP) {
+		return true;
+	}
+	// ERROR_CANT_RESOLVE_FILENAME, a loop of links.
+	#[cfg(windows)]
+	if error.raw_os_error() == Some(1921) {
 		return true;
 	}
 	use std::io::ErrorKind::{InvalidFilename, PermissionDenied};
@@ -1698,6 +1708,26 @@ mod tests {
 		(index.source_id_for(root).expect("source"), ids)
 	}
 
+	/// Every tile the source holds, beside the path of its file.
+	async fn located(
+		context: &CoreContext,
+		root: &Path,
+		source_id: Uuid,
+		ids: &HashMap<&'static str, Uuid>,
+	) -> Vec<(PathBuf, SidecarRow)> {
+		let (_, rows) = context
+			.thumbs
+			.sidecar_rows(source_id, 0, MAX_SIDECAR_PAGE)
+			.await
+			.expect("rows");
+		rows.into_iter()
+			.map(|row| {
+				let (name, _) = ids.iter().find(|(_, id)| **id == row.uuid).expect("named");
+				(root.join(name), row)
+			})
+			.collect()
+	}
+
 	/// What a tile was made from cannot be checked while the source is
 	/// unavailable, whatever its record says by then.
 	#[cfg(unix)]
@@ -1886,9 +1916,13 @@ mod tests {
 
 		let closed = root.join("closed");
 		allow(&closed, 0o000);
-		// The superuser reads everything.
+		// The superuser reads everything. Written past the test harness, which
+		// hides what a passing test prints.
 		if closed.join("b.png").symlink_metadata().is_ok() {
 			allow(&closed, 0o755);
+			use std::io::Write;
+			let note = "SKIPPED an_unreadable_folder_does_not_hold_up_the_source: run as superuser";
+			writeln!(std::io::stderr(), "{note}").expect("stderr");
 			return;
 		}
 		let partly = fetched_sidecars(&handler, node, source_id, 1).await;
@@ -1905,6 +1939,129 @@ mod tests {
 			fetched_sidecars(&handler, node, source_id, 1).await,
 			names.map(|name| ids[name])
 		);
+	}
+
+	/// A row's file is looked up at one resolved path. A linked folder of
+	/// ordinary files is served.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn sidecar_rows_use_one_resolved_path() {
+		use crate::service::thumbs::made_from;
+		use std::os::unix::fs::symlink;
+
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let root = &fixture.source;
+		let (handler, node) = paired_handler(&context).await;
+		let own = context.data_dir.join("own");
+		let elsewhere = root.with_file_name("elsewhere");
+		for (folder, link) in [(&own, "folder"), (&elsewhere, "linked")] {
+			std::fs::create_dir_all(folder).expect("folder");
+			symlink(folder, root.join(link)).expect("link");
+		}
+		let names = ["a.png", "folder/b.png", "linked/c.png"];
+		let (source_id, ids) = tiled(&fixture, &names).await;
+		let ordinary = [ids["a.png"], ids["linked/c.png"]];
+		assert_eq!(
+			fetched_sidecars(&handler, node, source_id, 1).await,
+			ordinary
+		);
+
+		let located = located(&context, root, source_id, &ids).await;
+		let protected = Protected::of(&context).await;
+		let open = open_rows(&protected, located, |file, version| {
+			let made = made_from(file, version);
+			for (name, link) in [("b.png", "folder"), ("c.png", "linked")] {
+				if file.ends_with(name) {
+					std::fs::rename(root.join(link), root.join("moved ".to_string() + link))
+						.expect("moved");
+				}
+			}
+			made
+		})
+		.expect("rows");
+		let open: Vec<Uuid> = open.iter().map(|row| row.uuid).collect();
+		assert_eq!(open, ordinary);
+	}
+
+	/// A page needs the folders of its files to stay in place.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_page_needs_its_folders_in_place() {
+		use crate::service::thumbs::made_from;
+		use std::os::unix::fs::symlink;
+
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let root = &fixture.source;
+		let own = context.data_dir.join("own");
+		std::fs::create_dir_all(&own).expect("folder");
+		let folder = root.join("folder");
+		symlink(&own, &folder).expect("link");
+		let (source_id, ids) = tiled(&fixture, &["folder/b.png"]).await;
+		std::fs::remove_file(&folder).expect("removed");
+		std::fs::create_dir(&folder).expect("folder");
+
+		let located = located(&context, root, source_id, &ids).await;
+		let protected = Protected::of(&context).await;
+		let matched = std::cell::Cell::new(false);
+		let page = open_rows(&protected, located, |file, version| {
+			std::fs::remove_dir(&folder).expect("removed");
+			symlink(&own, &folder).expect("link");
+			let made = made_from(file, version);
+			matched.set(matches!(made, Ok(true)));
+			made
+		});
+		assert!(matched.get());
+		assert!(page.is_err());
+	}
+
+	/// Files that are gone or cannot be read for what they are leave out only
+	/// themselves. Any other error fails the page.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn only_lasting_errors_leave_a_row_out() {
+		use crate::service::thumbs::made_from;
+		use std::io::{Error, ErrorKind};
+
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let root = &fixture.source;
+		let (source_id, ids) = tiled(&fixture, &["a.png", "b.png"]).await;
+		let protected = Protected::of(&context).await;
+		std::os::unix::fs::symlink(root.join("loop"), root.join("loop")).expect("link");
+
+		let long = "n".repeat(4096);
+		for folder in ["gone", "a.png", "loop", long.as_str()] {
+			let mut located = located(&context, root, source_id, &ids).await;
+			located[0].0 = root.join(folder).join("a.png");
+			let open = open_rows(&protected, located, made_from).expect("rows");
+			let open: Vec<Uuid> = open.iter().map(|row| row.uuid).collect();
+			assert_eq!(open, [ids["b.png"]], "{folder:.10}");
+		}
+
+		let cases = [
+			(Error::from(ErrorKind::PermissionDenied), true),
+			(Error::from(ErrorKind::InvalidFilename), true),
+			(Error::from_raw_os_error(libc::ELOOP), true),
+			(Error::from_raw_os_error(libc::EIO), false),
+			(Error::from(ErrorKind::TimedOut), false),
+		];
+		for (error, left_out) in cases {
+			let case = error.to_string();
+			let error = std::cell::Cell::new(Some(error));
+			let located = located(&context, root, source_id, &ids).await;
+			let page = open_rows(&protected, located, |file, version| {
+				match file.ends_with("a.png") {
+					true => Err(error.take().expect("read once")),
+					false => made_from(file, version),
+				}
+			});
+			let open = page
+				.ok()
+				.map(|rows| rows.iter().map(|row| row.uuid).collect());
+			assert_eq!(open, left_out.then(|| vec![ids["b.png"]]), "{case}");
+		}
 	}
 
 	/// Only tiles of regular files are served, and only when they were made
