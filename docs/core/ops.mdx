@@ -153,8 +153,12 @@ destination through the compare engine.
 from the index as it runs: paths named one by one, folder A's files in one set
 of its comparison with folder B, and the surplus copies of duplicated content,
 keeping either the first copy in walk order beneath a folder or the copies the
-caller names. A copy and the copy that stands for it are read in full before
-it goes, and what the reads learn is written back to the stores. The action and
+caller names. Just before a copy goes, the job reads it and the file that stands
+for it in full on disk. Both must be separate regular files with the same bytes,
+and must still match any integrity hash the index holds for them; otherwise the
+copy stays and is reported. A file that stands for several copies is not read
+again while its metadata shows it is unchanged. What the reads learn is written
+back to the stores. The action and
 the job both refuse a target on another device or in the cloud before anything
 is removed. To delete on another device, run it there with `--device`.
 
