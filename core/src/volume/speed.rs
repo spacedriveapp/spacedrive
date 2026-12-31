@@ -694,12 +694,14 @@ mod tests {
 	}
 
 	/// Whether `root` is empty, for polling while a background cleanup runs. An
-	/// entry that vanishes during the walk means "not yet"; any other error
-	/// fails the test.
+	/// entry that vanishes during the walk means "not yet". So does access
+	/// denied on Windows, which reports it for an entry whose deletion is
+	/// pending. Any other error fails the test.
 	fn is_emptied(root: &Path) -> bool {
 		match try_snapshot(root) {
 			Ok(tree) => tree.is_empty(),
 			Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+			Err(e) if cfg!(windows) && e.kind() == io::ErrorKind::PermissionDenied => false,
 			Err(e) => panic!("snapshot of {} failed: {e}", root.display()),
 		}
 	}
@@ -1273,6 +1275,35 @@ mod tests {
 
 		gate.release();
 		assert_eq!(next(&mut created).await, (path, true));
+		eventually(|| is_emptied(vol.path())).await;
+	}
+
+	#[tokio::test]
+	#[cfg(windows)]
+	async fn pending_deletion_is_not_yet_emptied() {
+		use std::os::windows::fs::OpenOptionsExt;
+
+		const DELETE: u32 = 0x0001_0000;
+		const FILE_FLAG_DELETE_ON_CLOSE: u32 = 0x0400_0000;
+
+		let vol = TempDir::new().unwrap();
+		let path = vol.path().join("pending");
+		// Closing the second handle marks the file for deletion. The first one
+		// keeps the deletion pending.
+		let open = std::fs::File::create(&path).unwrap();
+		drop(
+			OpenOptions::new()
+				.access_mode(DELETE)
+				.custom_flags(FILE_FLAG_DELETE_ON_CLOSE)
+				.open(&path)
+				.unwrap(),
+		);
+
+		let error = try_snapshot(vol.path()).unwrap_err();
+		assert_eq!(error.kind(), io::ErrorKind::PermissionDenied, "{error}");
+		assert!(!is_emptied(vol.path()));
+
+		drop(open);
 		eventually(|| is_emptied(vol.path())).await;
 	}
 

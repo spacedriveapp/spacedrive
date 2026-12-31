@@ -12,6 +12,9 @@ pub mod remote_ops;
 pub(crate) mod staged_receive;
 pub mod sync;
 
+#[cfg(test)]
+mod paired_access_tests;
+
 use crate::service::network::{NetworkingError, Result};
 use async_trait::async_trait;
 use iroh::EndpointId;

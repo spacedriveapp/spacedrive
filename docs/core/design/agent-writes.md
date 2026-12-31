@@ -137,10 +137,12 @@ by a killed process is listed under `receiving/` in the data directory and
 removed at the next start.
 
 The rename never replaces an existing name. On Linux it uses
-`renameat2(RENAME_NOREPLACE)` and on macOS `renamex_np(RENAME_EXCL)`. A
-filesystem that does not support those calls, and other platforms, check for
-the name and then rename. If the name is taken at commit time, the write
-takes the next conflict name.
+`renameat2(RENAME_NOREPLACE)`, on macOS `renamex_np(RENAME_EXCL)` and on
+Windows `MoveFileExW` without the replace flag. A filesystem that does not
+support those calls gets a hard link, which also refuses a taken name, and
+then loses the staging name. Folders, and filesystems without hard links,
+check for the name and then rename, which leaves a short window. If the name
+is taken at commit time, the write takes the next conflict name.
 
 A move with `replace` is the one write that takes a name that is in use, the
 way rename(2) does for editors, git and build tools. `replace` names what was
