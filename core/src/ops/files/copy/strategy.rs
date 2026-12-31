@@ -33,10 +33,12 @@
 //!     &source_path,
 //!     &dest_path,
 //!     true,  // verify_checksum
+//!     &mut Placing::new(WhenTaken::Refuse, &dest),
 //!     None,  // no progress callback
 //! ).await?;
 //! ```
 
+use super::place::Placing;
 use crate::{
 	domain::addressing::SdPath, infra::job::prelude::*, ops::files::copy::job::CopyPhase,
 	volume::VolumeManager,
@@ -60,13 +62,15 @@ pub type ProgressCallback<'a> = Box<dyn Fn(u64, u64) + Send + Sync + 'a>;
 /// and checksum verification.
 #[async_trait]
 pub trait CopyStrategy: Send + Sync {
-	/// Executes the copy strategy for a single source path
+	/// Executes the copy strategy for a single source path. The finished item
+	/// takes its name through `placing`, which never replaces what is there.
 	async fn execute<'a>(
 		&self,
 		ctx: &JobContext<'a>,
 		source: &SdPath,
 		destination: &SdPath,
 		verify_checksum: bool,
+		placing: &mut Placing,
 		progress_callback: Option<&ProgressCallback<'a>>,
 	) -> Result<u64>;
 }
@@ -82,6 +86,7 @@ impl CopyStrategy for LocalMoveStrategy {
 		source: &SdPath,
 		destination: &SdPath,
 		verify_checksum: bool,
+		placing: &mut Placing,
 		progress_callback: Option<&ProgressCallback<'a>>,
 	) -> Result<u64> {
 		let source_path = source
@@ -108,7 +113,8 @@ impl CopyStrategy for LocalMoveStrategy {
 			fs::create_dir_all(parent).await?;
 		}
 
-		fs::rename(source_path, dest_path).await?;
+		placing.put(ctx, source_path, dest_path).await?;
+		let dest_path = placing.landed().unwrap_or(dest_path);
 
 		if let Some(callback) = progress_callback {
 			callback(size, u64::MAX);
@@ -135,6 +141,7 @@ impl CopyStrategy for LocalStreamCopyStrategy {
 		source: &SdPath,
 		destination: &SdPath,
 		verify_checksum: bool,
+		placing: &mut Placing,
 		progress_callback: Option<&ProgressCallback<'a>>,
 	) -> Result<u64> {
 		let source_path = source
@@ -164,9 +171,11 @@ impl CopyStrategy for LocalStreamCopyStrategy {
 			volume_info,
 			ctx,
 			verify_checksum,
+			placing,
 			progress_callback,
 		)
 		.await?;
+		let dest_path = placing.landed().unwrap_or(dest_path);
 
 		ctx.log(format!(
 			"Streaming copy: {} -> {} ({} bytes)",
@@ -194,6 +203,7 @@ impl CopyStrategy for FastCopyStrategy {
 		source: &SdPath,
 		destination: &SdPath,
 		verify_checksum: bool,
+		placing: &mut Placing,
 		progress_callback: Option<&ProgressCallback<'a>>,
 	) -> Result<u64> {
 		let source_path = source
@@ -211,7 +221,14 @@ impl CopyStrategy for FastCopyStrategy {
 				source_path.display()
 			));
 			return LocalStreamCopyStrategy
-				.execute(ctx, source, destination, verify_checksum, progress_callback)
+				.execute(
+					ctx,
+					source,
+					destination,
+					verify_checksum,
+					placing,
+					progress_callback,
+				)
 				.await;
 		}
 
@@ -249,7 +266,11 @@ impl CopyStrategy for FastCopyStrategy {
 				return Err(anyhow::anyhow!("Checksum verification failed"));
 			}
 		}
-		fs::rename(&partial, dest_path).await?;
+		if let Err(error) = placing.put(ctx, &partial, dest_path).await {
+			let _ = fs::remove_file(&partial).await;
+			return Err(error.into());
+		}
+		let dest_path = placing.landed().unwrap_or(dest_path);
 
 		// Signal file completion to aggregator
 		if let Some(callback) = progress_callback {
@@ -437,6 +458,7 @@ impl RemoteTransferStrategy {
 		source: &SdPath,
 		destination: &SdPath,
 		verify_checksum: bool,
+		placing: &mut Placing,
 		progress_callback: Option<&ProgressCallback<'a>>,
 	) -> Result<u64> {
 		let (source_device_slug, source_path) = source
@@ -773,7 +795,7 @@ impl RemoteTransferStrategy {
 
 		file.flush().await?;
 		drop(file);
-		staged.commit(&final_dest_path).await?;
+		staged.place(ctx, placing, &final_dest_path).await?;
 
 		info!(
 			"PULL transfer completed: {} bytes from device:{} to {}",
@@ -806,6 +828,7 @@ impl CopyStrategy for RemoteTransferStrategy {
 		source: &SdPath,
 		destination: &SdPath,
 		verify_checksum: bool,
+		placing: &mut Placing,
 		progress_callback: Option<&ProgressCallback<'a>>,
 	) -> Result<u64> {
 		use crate::service::network::protocol::TransferDirection;
@@ -823,8 +846,15 @@ impl CopyStrategy for RemoteTransferStrategy {
 					.await
 			}
 			TransferDirection::Pull => {
-				self.execute_pull(ctx, source, destination, verify_checksum, progress_callback)
-					.await
+				self.execute_pull(
+					ctx,
+					source,
+					destination,
+					verify_checksum,
+					placing,
+					progress_callback,
+				)
+				.await
 			}
 		}
 	}
@@ -859,6 +889,7 @@ async fn copy_single_file<'a>(
 	ctx: &JobContext<'a>,
 	verify_checksum: bool,
 	file_size: u64,
+	placing: &mut Placing,
 	progress_callback: Option<&ProgressCallback<'a>>,
 ) -> Result<u64, std::io::Error> {
 	let result = copy_single_file_with_offset(
@@ -868,6 +899,7 @@ async fn copy_single_file<'a>(
 		ctx,
 		verify_checksum,
 		file_size,
+		placing,
 		progress_callback,
 		0,
 	)
@@ -889,6 +921,7 @@ async fn copy_single_file_with_offset<'a>(
 	ctx: &JobContext<'a>,
 	verify_checksum: bool,
 	file_size: u64,
+	placing: &mut Placing,
 	progress_callback: Option<&ProgressCallback<'a>>,
 	byte_offset: u64,
 ) -> Result<u64, std::io::Error> {
@@ -907,16 +940,17 @@ async fn copy_single_file_with_offset<'a>(
 		progress_callback,
 	)
 	.await;
-	match result {
-		Ok(total_copied) => {
-			fs::rename(&partial, destination).await?;
-			Ok(total_copied)
-		}
-		Err(error) => {
-			let _ = fs::remove_file(&partial).await;
-			Err(error)
-		}
+	let placed = match result {
+		Ok(total_copied) => placing
+			.put(ctx, &partial, destination)
+			.await
+			.map(|()| total_copied),
+		Err(error) => Err(error),
+	};
+	if placed.is_err() {
+		let _ = fs::remove_file(&partial).await;
 	}
+	placed
 }
 
 /// Where a copy writes before it is complete: a hidden sibling of the
@@ -1074,6 +1108,7 @@ async fn copy_file_streaming<'a>(
 	volume_info: Option<(&crate::volume::Volume, &crate::volume::Volume)>,
 	ctx: &JobContext<'a>,
 	verify_checksum: bool,
+	placing: &mut Placing,
 	progress_callback: Option<&ProgressCallback<'a>>,
 ) -> Result<u64, std::io::Error> {
 	if let Some(parent) = destination.parent() {
@@ -1082,12 +1117,12 @@ async fn copy_file_streaming<'a>(
 
 	let metadata = fs::metadata(source).await?;
 	if metadata.is_dir() {
-		fs::create_dir_all(destination).await?;
+		let destination = placing.folder(ctx, destination).await?;
 		let mut total_size = 0u64;
 
 		// Collect all files first to avoid holding directory handles during copy.
 		let mut files_to_copy = Vec::new();
-		let mut stack = vec![(source.to_path_buf(), destination.to_path_buf())];
+		let mut stack = vec![(source.to_path_buf(), destination)];
 
 		while let Some((src_path, dest_path)) = stack.pop() {
 			if src_path.is_file() {
@@ -1104,6 +1139,7 @@ async fn copy_file_streaming<'a>(
 		}
 
 		let mut cumulative_bytes = 0u64;
+		let mut left = Vec::new();
 		for (src_path, dest_path) in files_to_copy {
 			if let Err(_) = ctx.check_interrupt().await {
 				return Err(std::io::Error::new(
@@ -1115,17 +1151,26 @@ async fn copy_file_streaming<'a>(
 			let file_metadata = fs::metadata(&src_path).await?;
 			let file_size = file_metadata.len();
 
-			let bytes_copied = copy_single_file_with_offset(
+			let copied = copy_single_file_with_offset(
 				&src_path,
 				&dest_path,
 				volume_info,
 				ctx,
 				verify_checksum,
 				file_size,
+				placing,
 				progress_callback,
 				0,
 			)
-			.await?;
+			.await;
+			let bytes_copied = match copied {
+				Ok(bytes) => bytes,
+				Err(_) if placing.refused(&dest_path) => {
+					left.push(dest_path);
+					continue;
+				}
+				Err(error) => return Err(error),
+			};
 			cumulative_bytes += bytes_copied;
 			total_size += bytes_copied;
 
@@ -1133,6 +1178,16 @@ async fn copy_file_streaming<'a>(
 			if let Some(callback) = progress_callback {
 				callback(bytes_copied, u64::MAX);
 			}
+		}
+
+		// An error, not a skip: a move deletes its source on success, and the
+		// source still holds the only copy of what was left out.
+		if let Some(first) = left.first() {
+			return Err(std::io::Error::other(format!(
+				"{} of its files were not copied because something else appeared at the destination, first {}",
+				left.len(),
+				first.display()
+			)));
 		}
 
 		return Ok(total_size);
@@ -1146,6 +1201,7 @@ async fn copy_file_streaming<'a>(
 		ctx,
 		verify_checksum,
 		file_size,
+		placing,
 		progress_callback,
 	)
 	.await
