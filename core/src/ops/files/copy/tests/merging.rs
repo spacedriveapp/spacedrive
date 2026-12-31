@@ -10,6 +10,7 @@ use crate::{
 	},
 	ops::files::{
 		merge::{FileMergeInput, FolderMergeJob, MergeConflictPolicy, MergeOutput, MergeResult},
+		plan::ConflictKind,
 		undo::{FileUndoAction, FileUndoInput},
 	},
 };
@@ -339,4 +340,91 @@ async fn a_pause_during_a_file_resumes_a_merging_move_with_it() {
 	assert_moved(&output, 2, 0, 4);
 	assert!(!there(&fixture.source.join("f")));
 	assert_eq!(names(&fixture.destination.join("f")), ["a.txt", "b.txt"]);
+}
+
+/// Moves `a.txt` from two folders with Overwrite, or the folders `f` holding
+/// one each. The second would replace what the first left at the destination.
+#[tokio::test]
+async fn a_move_does_not_replace_what_it_just_moved() {
+	for name in ["a.txt", "f/a.txt"] {
+		for method in [CopyMethod::Auto, CopyMethod::Streaming] {
+			let fixture = Fixture::new().await;
+			for (side, bytes) in [(&fixture.source, b"one"), (&fixture.other, b"two")] {
+				let at = side.join(name);
+				std::fs::create_dir_all(at.parent().unwrap()).unwrap();
+				std::fs::write(at, bytes).unwrap();
+			}
+			let top = &name[..name.find('/').unwrap_or(name.len())];
+			let mut job = moving(&fixture.source.join(top), &fixture.destination, method);
+			job.sources.paths.push(here(&fixture.other.join(top)));
+			job.options.overwrite = true;
+
+			let (output, job) = run_saving(&fixture, job).await;
+
+			let read = |side: &Path| std::fs::read(side.join(name)).expect("kept");
+			assert_eq!(read(&fixture.destination), b"one");
+			assert_eq!(read(&fixture.other), b"two");
+			assert!(!there(&fixture.source.join(top)));
+			let error = job.job_metadata.files[1].error.as_deref();
+			let error = error.unwrap_or_default();
+			assert!(error.contains("another item of this job"), "{error}");
+			assert_moved(&output, 1, 1, 3);
+		}
+	}
+}
+
+/// A folder holding two names that the destination takes for one. A rename of
+/// the first copy to the second name stands in for such a volume.
+#[tokio::test]
+async fn a_folder_move_keeps_names_the_destination_takes_for_one() {
+	let fixture = Fixture::new().await;
+	let folder = fixture.source.join("f");
+	let landed = fixture.destination.join("f");
+	std::fs::create_dir(&folder).unwrap();
+	for (name, other) in [("a.txt", "b.txt"), ("b.txt", "a.txt")] {
+		std::fs::write(folder.join(name), name).unwrap();
+		let other = landed.join(other);
+		// The items come in no fixed order, and the first finds no other.
+		when_placing(&landed.join(name), move |at| {
+			if there(&other) {
+				std::fs::rename(&other, at).unwrap();
+			}
+		});
+	}
+	let mut job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
+	job.options.overwrite = true;
+
+	let (output, error) = run_reporting(&fixture, job).await;
+
+	for name in ["a.txt", "b.txt"] {
+		assert_eq!(std::fs::read(folder.join(name)).unwrap(), name.as_bytes());
+	}
+	assert!(error.contains("another item of this job"), "{error}");
+	assert_moved(&output, 0, 1, 0);
+}
+
+#[tokio::test]
+async fn a_merge_of_two_sources_reports_a_name_both_have() {
+	let fixture = Fixture::new().await;
+	std::fs::write(fixture.source.join("a.txt"), b"one").unwrap();
+	std::fs::write(fixture.other.join("a.txt"), b"two").unwrap();
+	let mut input = consuming(&fixture);
+	input.sources.paths.push(here(&fixture.other));
+	input.on_conflict = MergeConflictPolicy::Overwrite;
+
+	let output = run_merge(&fixture, input).await;
+
+	assert_eq!(
+		(output.copied, output.conflicts, output.replaced),
+		(1, 1, 0)
+	);
+	assert_eq!(
+		output.outcomes[1].result,
+		MergeResult::Conflict {
+			kind: ConflictKind::Sources
+		}
+	);
+	let read = |side: &Path| std::fs::read(side.join("a.txt")).expect("kept");
+	assert_eq!(read(&fixture.destination), b"one");
+	assert_eq!(read(&fixture.other), b"two");
 }

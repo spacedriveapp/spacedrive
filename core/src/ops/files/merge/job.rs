@@ -50,7 +50,7 @@ use crate::{
 				routing::CopyStrategyRouter,
 				special_file,
 				strategy::{partial_path, was_interrupted},
-				Placing, Stamp, WhenTaken,
+				OwnItems, Placing, Stamp, WhenTaken,
 			},
 			plan::{ChangeKind, ConflictKind, SkipReason},
 			planner::{is_junk, Planner},
@@ -378,6 +378,8 @@ pub(crate) struct Merge<'a, 'c> {
 	moving: bool,
 	/// How a file that is not renamed is copied.
 	method: CopyMethod,
+	/// What the job has put in place so far, which it never replaces.
+	own: OwnItems,
 	plan: HashMap<String, ChangeKind>,
 	total: u64,
 	/// The cursor a resumed job walks up to; leaves before it are done.
@@ -433,6 +435,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 			consume,
 			moving,
 			method: CopyMethod::Auto,
+			own: OwnItems::default(),
 			total: plan.len() as u64,
 			plan,
 			resuming: None,
@@ -451,6 +454,24 @@ impl<'a, 'c> Merge<'a, 'c> {
 	pub(crate) fn copying(mut self, method: CopyMethod) -> Self {
 		self.method = method;
 		self
+	}
+
+	/// Share what the job has put in place outside this merge.
+	pub(crate) fn sparing(mut self, own: &OwnItems) -> Self {
+		self.own = own.clone();
+		self
+	}
+
+	/// How a leaf takes its place. Only a merge that replaces files has to
+	/// know which are its own.
+	fn placing(&self, when_taken: WhenTaken, asked: &Path) -> Placing {
+		let placing = Placing::new(when_taken, asked);
+		match self.policy {
+			MergeConflictPolicy::Overwrite | MergeConflictPolicy::KeepNewer => {
+				placing.sparing(&self.own)
+			}
+			MergeConflictPolicy::Skip | MergeConflictPolicy::KeepBoth => placing,
+		}
 	}
 
 	/// Write what is pending to the journal and checkpoint, then hand back
@@ -801,6 +822,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 						settled.previous = previous;
 						settled
 					}
+					Resolution::Own => Settled::of(MergeResult::Conflict {
+						kind: ConflictKind::Sources,
+					}),
 					Resolution::KeepBoth(renamed) => {
 						self.place_link(from, &renamed, to, WhenTaken::Number).await
 					}
@@ -839,7 +863,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 		when_taken: WhenTaken,
 	) -> Settled {
 		let _held = crate::ops::spaces::events::hold(&[at]);
-		let mut placing = Placing::new(when_taken, asked);
+		let mut placing = self.placing(when_taken, asked);
 		let placed = if self.moving {
 			placing.put(self.ctx, from, at).await
 		} else {
@@ -906,6 +930,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 						settled.previous = previous;
 						settled
 					}
+					Resolution::Own => Settled::of(MergeResult::Conflict {
+						kind: ConflictKind::Sources,
+					}),
 					Resolution::KeepBoth(renamed) => {
 						self.place(from, &renamed, to, WhenTaken::Number).await
 					}
@@ -947,7 +974,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 	/// the router picks.
 	async fn place(&self, from: &Path, to: &Path, asked: &Path, when_taken: WhenTaken) -> Settled {
 		let _held = crate::ops::spaces::events::hold(&[to]);
-		let mut placing = Placing::new(when_taken, asked);
+		let mut placing = self.placing(when_taken, asked);
 		let placed = if self.moving {
 			let size = tokio::fs::symlink_metadata(from)
 				.await
@@ -1004,7 +1031,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 		to: &Path,
 		existing: Option<&std::fs::Metadata>,
 	) -> Resolution {
-		match self.policy {
+		let resolution = match self.policy {
 			MergeConflictPolicy::Skip => Resolution::Skip,
 			MergeConflictPolicy::Overwrite => Resolution::Replace,
 			MergeConflictPolicy::KeepBoth => Resolution::KeepBoth(unique_name(to).await),
@@ -1019,7 +1046,11 @@ impl<'a, 'c> Merge<'a, 'c> {
 					_ => Resolution::Skip,
 				}
 			}
+		};
+		if matches!(resolution, Resolution::Replace) && self.own.has(to).await {
+			return Resolution::Own;
 		}
+		resolution
 	}
 
 	/// Copy one file with the strategy the router picks for it.
@@ -1133,6 +1164,8 @@ async fn link_in_the_way(to: &Path) -> Option<MergeResult> {
 
 enum Resolution {
 	Replace,
+	/// Another source item has the name, so there is nothing to choose.
+	Own,
 	KeepBoth(PathBuf),
 	Skip,
 }

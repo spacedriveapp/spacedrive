@@ -12,7 +12,7 @@ use std::{
 use super::job::CopyError;
 use crate::ops::files::{
 	merge::{job::MergeOutcome, MergeResult},
-	plan::SkipReason,
+	plan::{ConflictKind, SkipReason},
 };
 
 #[derive(Default)]
@@ -79,6 +79,9 @@ impl MergedFolder {
 				| MergeResult::Replaced { .. }
 				| MergeResult::Skipped { .. } => "it is still at the source".to_string(),
 				MergeResult::Failed { error } => error.clone(),
+				MergeResult::Conflict {
+					kind: ConflictKind::Sources,
+				} => super::own::taken_by_own(&to).to_string(),
 				MergeResult::Conflict { .. } => {
 					"something of another kind has its name at the destination".to_string()
 				}
