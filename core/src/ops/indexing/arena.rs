@@ -832,6 +832,22 @@ impl Arena {
 			.map(|(path, _)| path.clone())
 	}
 
+	/// The paths of the regular files with these UUIDs, in one pass over the
+	/// map. Links and folders are left out.
+	pub fn files_by_uuids(&self, uuids: &HashSet<Uuid>) -> HashMap<Uuid, PathBuf> {
+		self.path_index
+			.iter()
+			.filter_map(|(path, id)| {
+				let uuid = self
+					.entry_uuids
+					.get(id)
+					.filter(|uuid| uuids.contains(uuid))?;
+				let is_file = self.arena.get(*id)?.meta.file_type() == FileType::File;
+				is_file.then(|| (*uuid, path.clone()))
+			})
+			.collect()
+	}
+
 	pub fn get_content_kind(&self, path: &PathBuf) -> ContentKind {
 		let entry_id = match self.path_index.get(path) {
 			Some(&id) => id,

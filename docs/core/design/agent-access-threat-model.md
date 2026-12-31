@@ -45,8 +45,8 @@ agents.
 | NFS mount (`core/src/service/mounts/nfs/`) | `127.0.0.1`, two ephemeral ports per mount (the front and nfsserve behind it) | A random export path per mount, honored for one MOUNT, and file handles tagged with a per-mount key | Read access to what the mount shows: every source, or the one folder a grant lends. A writable thin mount (F8) also takes writes, which it sends to the node as write tool calls |
 | Agent HTTP endpoint (`core/src/service/agent_mcp/`) | Off by default; `127.0.0.1` when on, or one explicit address with TLS | Grant token from `Authorization: Bearer` | The curated tools under `/mcp` and the REST routes under `/v1/spaces`, limited to the grant. Writes only for a direct local request (see "Where a write can come from") |
 | Thin mount client (`sd mount`, `core/src/service/mounts/client/`) | A local FUSE or NFS mount of a remote space, reached over the agent HTTP endpoint | The grant token it was given | What the grant lends. Writes only when the node is on loopback and offers them (F8) |
-| byterange (`core/src/service/network/protocol/byterange.rs`) | Iroh QUIC | Paired node key | Stat, ranged reads (8 MiB per request), snapshots and database exports of attached sources |
-| remote ops (`core/src/service/network/protocol/remote_ops.rs`) | Iroh QUIC | Paired node key | Every op in the registry except the peer policy's refused set (F9), and the log stream |
+| byterange (`core/src/service/network/protocol/byterange.rs`) | Iroh QUIC | Paired node key | Stat, ranged reads (8 MiB per request), snapshots and database exports of attached sources. Paths in Spacedrive's own folders are not served |
+| remote ops (`core/src/service/network/protocol/remote_ops.rs`) | Iroh QUIC | Paired node key | The actions the peer policy lists as allowed, every query outside its guarded prefixes (F9), and the log stream |
 | `sd-server` (`apps/server/src/main.rs`) | `127.0.0.1:8080` by default; `SD_HOST` widens it | HTTP Basic from `SD_AUTH`; release builds refuse to start without it unless set to `disabled` | `/rpc` proxies the whole registry, plus sidecars, thumbnails, extension bundles and the share |
 
 ### Findings
@@ -197,27 +197,31 @@ agents.
   never applied to this path, so "remote agent access is read-only" held for
   the endpoint and not for the node.
   Fixed: remote ops classify each method before it runs
-  (`peer_access` in `remote_ops.rs`). A peer can never call `grants.create`,
-  `grants.extend`, `grants.revoke`, `files.undo`, `spaces.restore` or the
-  opt-in switch itself. It can never call `libraries.restore`,
-  `libraries.delete` or `core.reset` either: these administer the device
-  rather than its files, and run only from the device itself. The same holds
-  for process supervision (`processes.*`, except the port ledger read
-  `processes.leases`) and for `tools.install`, `adapters.update`,
-  `cli.install` and `cli.uninstall`. The agent write ops run only for a
+  (`peer_access` in `remote_ops.rs`). Every action is listed there as open,
+  limited, opt-in or refused, and an unlisted action is refused. Refused are
+  the actions that mint, extend or revoke a grant, write with no grant
+  (`files.undo`, `spaces.restore`), or administer the device rather than its
+  files: libraries and their backups, settings, pairing, backup drives, mounts, processes and
+  installed software. Limited actions work on the user's files and are
+  refused when a path they name is in the data directory, a library folder or
+  a catalog kept on a source's drive (`peer_paths.rs`). Their validate and
+  preview handlers, and the queries that open a file they name, get the same
+  check. Content searches refuse a scope in those folders and leave them out of
+  a wider one, and a source's thumbnail sidecars are sent without theirs, and not at all while
+  the source is unavailable. The agent write ops run only for a
   device the owner
   opted in under Settings, Privacy, and still need a writable grant this
   node accepts: an opaque grant minted here, or a signed grant whose issuer
   key the space's store publishes, which may have been minted on another
   device of the library (P9). Any other `agent.*`, `grants.*` or
-  `processes.*` op is refused unless it is listed as a read. A peer's call runs with a session that names the peer, and the
+  `processes.*` query is refused unless it is listed as a read. A peer's call runs with a session that names the peer, and the
   grant audit records its device id. `core/tests/peer_policy_test.rs` checks
   the refusals, the opt-in and the audit row; a unit test in `remote_ops.rs`
-  fails when an `agent.*`, `grants.*` or `processes.*` op is registered
-  without a classification, and one in `byterange.rs` fails to compile when a request
+  fails when any action, or a query under those prefixes, is registered
+  without a decision, and one in `byterange.rs` fails to compile when a request
   is added without being marked read-only.
-  What is left: every other registered op, including file deletes, moves and
-  copies, still runs for a paired device under pairing trust. The serving
+  What is left: file work on the user's own files, including deletes, moves
+  and copies, still runs for a paired device under pairing trust. The serving
   device enforces the policy, so a device is covered once it is upgraded.
 - F10. The authority fence is opt-in for the writer. `authorize` checks the
   epoch only when the request names one, and only signed grants are retired
@@ -264,7 +268,7 @@ check, so a refused attempt is still audited, and before the tool runs.
 | P3 | Remote ops call over Iroh (`network/protocol/remote_ops.rs`) to an agent write op | Only from a paired device the owner opted in, with a writable grant this node accepts: an opaque grant minted here or a signed grant its space's store vouches for (P9). Every other peer is refused. | Fixed (F9). |
 | P4 | Remote ops call to `grants.create`, `grants.extend` or `grants.revoke` | No. A peer can never call them, opted in or not. | Fixed (F9). |
 | P5 | Daemon RPC with the `device` field | Only for a local process holding `rpc.secret`. It is the sending side of P3. | Held for the local boundary (F1). |
-| P6 | Remote ops call to any other action (file delete, move, copy) | Yes, for a paired device, except `libraries.restore`, `libraries.delete`, `core.reset` and the rest of the refused set in F9. Not specific to agents. | Pairing trust, as stated in the Actors table. |
+| P6 | Remote ops call to any other action (file delete, move, copy) | Yes, for a paired device, on the user's files. Spacedrive's own folders and the refused set in F9 are closed. Not specific to agents. | Pairing trust, as stated in the Actors table. |
 | P7 | byterange | No. Its requests are stat, ranged reads, listings, summaries, snapshots, tiles, sidecars and database exports. | Held. A request added without being marked read-only does not compile (F9). |
 | P8 | Library sync | Not through the write path. A synced record can still change grants (P9). | Held for the write path. |
 | P9 | A space's store merged from another device, then a signed token used on it | A device that can write the store can publish an issuer key and mint tokens. The token works only on a node that holds the space's source root. | Held while replicas hold no source root. Merges must come only from devices of the library. |

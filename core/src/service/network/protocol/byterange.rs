@@ -20,12 +20,18 @@ use crate::domain::device::{parse_device_form_factor_from_string, Device};
 use crate::domain::volume::{
 	DiskType, FileSystem, Volume, VolumeFingerprint, VolumeState, VolumeType,
 };
+use crate::ops::indexing::volume_index::{is_cloud_root, SourceStatus};
 use crate::service::network::device::registry::DeviceRegistry;
+use crate::service::network::protocol::peer_paths::Protected;
+use crate::service::thumbs::sidecars::SidecarRow;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::stream::{FuturesUnordered, StreamExt};
 use iroh::EndpointId;
+use same_file::Handle;
+use sd_store::file::FileKind;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -44,6 +50,11 @@ pub const MAX_SNAPSHOT_LEN: u64 = 8 * 1024 * 1024 * 1024;
 pub const MAX_REQUEST_FRAME: u32 = 64 * 1024;
 /// Most sidecars one `FetchSidecars` answer carries, about 2.5 MB of WebP.
 pub const MAX_SIDECAR_PAGE: u32 = 256;
+/// Rows without a record held back before they are looked up in the drive's map,
+/// about 10 MB of WebP.
+const MAX_UNRECORDED: usize = 1024;
+/// Why no sidecars are sent while a source cannot be read.
+const SOURCE_AWAY: &str = "the source is unavailable";
 /// Largest encoded tile either side will transfer. No encoding of a tile
 /// outgrows its raw envelope, so a length past this is a corrupt header or a
 /// hostile peer.
@@ -442,7 +453,8 @@ impl ByteRangeProtocolHandler {
 	}
 
 	/// The attached source root a peer's path names, and the path beneath it.
-	fn locate_path(&self, path: &Path) -> Result<(PathBuf, PathBuf), String> {
+	/// Spacedrive's own folders inside a source are not served.
+	async fn locate_path(&self, path: &Path) -> Result<(PathBuf, PathBuf), String> {
 		let roots = self
 			.context
 			.volume_index()
@@ -450,13 +462,17 @@ impl ByteRangeProtocolHandler {
 			.into_iter()
 			.filter(|s| s.attached)
 			.map(|s| s.root);
-		locate(roots, path)
+		let located = locate(roots, path)?;
+		if !super::peer_paths::may_open(&self.context, path).await {
+			return Err("path is not served to paired devices".into());
+		}
+		Ok(located)
 	}
 
 	/// Opens a peer's path beneath the attached source that holds it, so a
 	/// symlink inside a source cannot serve a file outside every source.
 	async fn open_path(&self, path: &Path) -> Result<tokio::fs::File, String> {
-		let (root, relative) = self.locate_path(path)?;
+		let (root, relative) = self.locate_path(path).await?;
 		open_located(root, relative)
 			.await
 			.map_err(|err| err.to_string())
@@ -477,9 +493,9 @@ impl ByteRangeProtocolHandler {
 			.into_iter()
 			.enumerate()
 			.map(|(index, ask)| {
-				let located = self.locate_path(&ask.path);
 				let thumbs = self.context.thumbs.clone();
 				async move {
+					let located = self.locate_path(&ask.path).await;
 					// The bake reopens the file by path, so this check stops
 					// a link out of the source but not one swapped in during
 					// the bake.
@@ -510,7 +526,181 @@ impl ByteRangeProtocolHandler {
 		Ok(())
 	}
 
-	/// One page of a registered source's sidecars, as its WebP is stored.
+	/// A source and its root folder as they are now, or an error while its
+	/// drive is away or the folder is missing or unreadable. A bucket has no
+	/// folder here.
+	async fn reach_source(&self, id: Uuid) -> anyhow::Result<(SourceStatus, Option<Handle>)> {
+		let index = self.context.volume_index();
+		let source = index
+			.sources()
+			.into_iter()
+			.find(|source| source.id == id)
+			.ok_or_else(|| anyhow::anyhow!("no such source"))?;
+		// The recorded state can lag an unmount, which leaves an empty folder.
+		let unmounted = index
+			.volume_root_of(&source.root)
+			.is_some_and(|drive| index.unmounted_volume_at(&drive).is_some());
+		anyhow::ensure!(source.attached && !unmounted, SOURCE_AWAY);
+		if is_cloud_root(&source.root) {
+			return Ok((source, None));
+		}
+		// Through `.`, a folder that can be listed but not entered fails too.
+		let root = match cfg!(unix) {
+			true => source.root.join("."),
+			false => source.root.clone(),
+		};
+		let folder = tokio::task::spawn_blocking(move || Handle::from_path(root))
+			.await?
+			.map_err(|_| anyhow::anyhow!(SOURCE_AWAY))?;
+		Ok((source, Some(folder)))
+	}
+
+	/// The next `limit` sidecars of `source` a paired device may have, with the
+	/// id of their store. A replica takes a short page for the last one and
+	/// resumes after the last row it was given, so rows left out are made up
+	/// for with later ones and a short page still means the end.
+	///
+	/// `reached` is the source's root from before the page was read. It is
+	/// looked up again once every row is settled: rows of a source that left
+	/// partway look like rows of deleted files, and a replica would not ask for
+	/// them again.
+	async fn sidecar_page(
+		&self,
+		source: &SourceStatus,
+		reached: &Option<Handle>,
+		mut after: u64,
+		limit: u32,
+	) -> anyhow::Result<(Uuid, Vec<SidecarRow>)> {
+		let protected = Arc::new(Protected::of(&self.context).await);
+		let limit = limit as usize;
+		let mut first = None;
+		let mut open: Vec<SidecarRow> = Vec::new();
+		// Rows the store has no record of wait here, since finding them in the
+		// drive's map is a scan of all of it.
+		let mut unrecorded: Vec<SidecarRow> = Vec::new();
+		loop {
+			let (store, rows) = self
+				.context
+				.thumbs
+				.sidecar_rows(source.id, after, MAX_SIDECAR_PAGE)
+				.await?;
+			anyhow::ensure!(
+				*first.get_or_insert(store) == store,
+				"the sidecars were replaced"
+			);
+			let exhausted = rows.len() < MAX_SIDECAR_PAGE as usize;
+			if let Some(last) = rows.last() {
+				after = last.seq;
+				let (kept, unknown) = self.recorded_sidecars(&protected, source, rows).await?;
+				open.extend(kept);
+				unrecorded.extend(unknown);
+			}
+			let enough = exhausted || open.len() >= limit;
+			if enough || unrecorded.len() >= MAX_UNRECORDED {
+				let rows = std::mem::take(&mut unrecorded);
+				open.extend(self.unrecorded_sidecars(&protected, source, rows).await?);
+			}
+			if exhausted || open.len() >= limit {
+				// Everything read so far is settled, so the first rows of it
+				// in order are the page.
+				open.sort_by_key(|row| row.seq);
+				open.truncate(limit);
+				let (_, still) = self.reach_source(source.id).await?;
+				anyhow::ensure!(still == *reached, SOURCE_AWAY);
+				return Ok((store, open));
+			}
+		}
+	}
+
+	/// The rows a paired device may have among those the store has a record of,
+	/// and the rows it has none of. A sidecar names its record, and the record
+	/// gives the path.
+	///
+	/// Only a regular file's tile is sent. A replica shows tiles for nothing
+	/// else, and a link's tile shows what the link led to when it was made.
+	async fn recorded_sidecars(
+		&self,
+		protected: &Arc<Protected>,
+		source: &SourceStatus,
+		rows: Vec<SidecarRow>,
+	) -> anyhow::Result<(Vec<SidecarRow>, Vec<SidecarRow>)> {
+		let index = self.context.volume_index();
+		// An error rather than an empty page, which a replica would take for
+		// having read everything.
+		let db = index
+			.read_store(source.id)
+			.await
+			.ok_or_else(|| anyhow::anyhow!("the source's records cannot be read"))?;
+		let uuids: Vec<Uuid> = rows.iter().map(|row| row.uuid).collect();
+		let mut records: HashMap<Uuid, _> = sd_store::read::entries_by_uuids(db.pool(), &uuids)
+			.await?
+			.into_iter()
+			.map(|entry| (entry.uuid, entry))
+			.collect();
+		let mut located = Vec::new();
+		let mut unrecorded = Vec::new();
+		for row in rows {
+			match records.remove(&row.uuid) {
+				Some(entry) if entry.kind == FileKind::File => {
+					located.push((PathBuf::from(entry.relative_path), row));
+				}
+				Some(_) => {}
+				None => unrecorded.push(row),
+			}
+		}
+
+		for (path, _) in &mut located {
+			*path = source.root.join(&*path);
+		}
+		let open = self.open_sidecars(protected, located).await?;
+		Ok((open, unrecorded))
+	}
+
+	/// The rows a paired device may have among those the store has no record
+	/// of. The drive's map can be ahead of the store, so they are looked up
+	/// there. A row in neither has no path to check and is left out: its file
+	/// is gone, so no replica lists it, or is not recorded yet, and then a
+	/// replica asks for the tile by path when it shows the file.
+	async fn unrecorded_sidecars(
+		&self,
+		protected: &Arc<Protected>,
+		source: &SourceStatus,
+		rows: Vec<SidecarRow>,
+	) -> anyhow::Result<Vec<SidecarRow>> {
+		if rows.is_empty() {
+			return Ok(Vec::new());
+		}
+		let uuids: HashSet<Uuid> = rows.iter().map(|row| row.uuid).collect();
+		let arena = self
+			.context
+			.volume_index()
+			.resolve_index(&source.root)
+			.read_owned()
+			.await;
+		let mut files = tokio::task::spawn_blocking(move || arena.files_by_uuids(&uuids)).await?;
+		let located = rows
+			.into_iter()
+			.filter_map(|row| Some((files.remove(&row.uuid)?, row)))
+			.collect();
+		self.open_sidecars(protected, located).await
+	}
+
+	/// The rows whose tile was made from the regular file now at the path
+	/// beside each, when that file is outside Spacedrive's own folders.
+	async fn open_sidecars(
+		&self,
+		protected: &Arc<Protected>,
+		located: Vec<(PathBuf, SidecarRow)>,
+	) -> anyhow::Result<Vec<SidecarRow>> {
+		let protected = protected.clone();
+		tokio::task::spawn_blocking(move || {
+			open_rows(&protected, located, crate::service::thumbs::made_from)
+		})
+		.await?
+	}
+
+	/// One page of a registered source's sidecars, as its WebP is stored,
+	/// without the files a paired device may not read.
 	async fn serve_sidecars<W: AsyncWrite + Send + Unpin>(
 		&self,
 		source_id: Uuid,
@@ -518,21 +708,13 @@ impl ByteRangeProtocolHandler {
 		limit: u32,
 		send: &mut W,
 	) -> anyhow::Result<()> {
-		let registered = self
-			.context
-			.volume_index()
-			.sources()
-			.iter()
-			.any(|source| source.id == source_id);
-		if !registered {
-			return write_frame(send, &ByteRangeResponse::Error("no such source".into())).await;
-		}
-		let (store, rows) = match self
-			.context
-			.thumbs
-			.sidecar_rows(source_id, after, limit.min(MAX_SIDECAR_PAGE))
-			.await
-		{
+		// An error leaves a replica where it is, to ask again later.
+		let page = async {
+			let (source, reached) = self.reach_source(source_id).await?;
+			self.sidecar_page(&source, &reached, after, limit.min(MAX_SIDECAR_PAGE))
+				.await
+		};
+		let (store, rows) = match page.await {
 			Ok(page) => page,
 			Err(err) => {
 				return write_frame(send, &ByteRangeResponse::Error(err.to_string())).await;
@@ -690,7 +872,7 @@ impl ByteRangeProtocolHandler {
 	) -> anyhow::Result<()> {
 		match request {
 			ByteRangeRequest::Stat { path } => {
-				let (root, relative) = match self.locate_path(&path) {
+				let (root, relative) = match self.locate_path(&path).await {
 					Ok(located) => located,
 					Err(reason) => {
 						return write_frame(send, &ByteRangeResponse::Error(reason)).await;
@@ -907,6 +1089,48 @@ fn locate(
 		.components()
 		.collect();
 	Ok((root, relative))
+}
+
+/// The rows of `located` whose file is outside Spacedrive's own folders and is
+/// the one `made_from` finds the row's tile was made from.
+fn open_rows(
+	protected: &Protected,
+	located: Vec<(PathBuf, SidecarRow)>,
+	made_from: impl Fn(&Path, u64) -> std::io::Result<bool>,
+) -> anyhow::Result<Vec<SidecarRow>> {
+	let mut open = Vec::with_capacity(located.len());
+	for (path, row) in located {
+		match protected.open_file(&path, |file| made_from(file, row.tile.version)) {
+			Ok(true) => open.push(row),
+			Ok(false) => {}
+			// One closed folder must not hold up the rest of the source. A
+			// replica asks for the tile by path when it shows the file. A
+			// closed root fails the whole page.
+			Err(error) if never_readable(&error) => {
+				tracing::debug!(uuid = %row.uuid, %error, "left out a sidecar");
+			}
+			Err(error) => {
+				anyhow::bail!("a file of the source cannot be checked: {}", error.kind())
+			}
+		}
+	}
+	Ok(open)
+}
+
+/// Whether a file cannot be looked up because of what is at its path, rather
+/// than because its drive is failing or going away.
+fn never_readable(error: &std::io::Error) -> bool {
+	#[cfg(unix)]
+	if error.raw_os_error() == Some(libc::ELOOP) {
+		return true;
+	}
+	// ERROR_CANT_RESOLVE_FILENAME, a loop of links.
+	#[cfg(windows)]
+	if error.raw_os_error() == Some(1921) {
+		return true;
+	}
+	use std::io::ErrorKind::{InvalidFilename, PermissionDenied};
+	matches!(error.kind(), PermissionDenied | InvalidFilename)
 }
 
 /// Opens `relative` beneath a source root. The root itself is the folder the
@@ -1148,6 +1372,833 @@ mod tests {
 			}
 		}
 		assert!(read_only(&ByteRangeRequest::ListSources));
+	}
+
+	/// A source that holds Spacedrive's own folders does not serve them.
+	#[tokio::test]
+	async fn spacedrives_own_folders_are_not_served() {
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let id = context
+			.volume_index()
+			.register_source_in(Some(fixture.library.id()), &context.data_dir, None)
+			.await
+			.expect("registered");
+		let root = context.volume_index().source_root(id).expect("root");
+		let registry = DeviceRegistry::new(
+			context.device_manager.clone(),
+			context.key_manager.clone(),
+			Arc::new(crate::service::network::utils::logging::SilentLogger),
+		);
+		let handler = ByteRangeProtocolHandler::new(context, Arc::new(RwLock::new(registry)));
+
+		std::fs::write(fixture.source.join("a.txt"), "a").expect("file");
+		assert!(handler
+			.locate_path(&fixture.source.join("a.txt"))
+			.await
+			.is_ok());
+		assert_eq!(
+			handler.locate_path(&root.join("libraries")).await,
+			Err("path is not served to paired devices".to_string())
+		);
+	}
+
+	/// One answer to a paired device: the position and id of each row, or the
+	/// error it was sent.
+	async fn sidecar_answer(
+		handler: &ByteRangeProtocolHandler,
+		node: EndpointId,
+		source_id: Uuid,
+		after: u64,
+		limit: u32,
+	) -> Result<Vec<(u64, Uuid)>, String> {
+		use crate::service::network::protocol::ProtocolHandler;
+		let mut request = Vec::new();
+		let fetch = ByteRangeRequest::FetchSidecars {
+			source_id,
+			after,
+			limit,
+		};
+		write_frame(&mut request, &fetch).await.expect("request");
+		let (send, mut answer) = tokio::io::duplex(1024 * 1024);
+		let recv = Box::new(std::io::Cursor::new(request));
+		let serve = handler.handle_stream(Box::new(send), recv, node);
+		let read = async {
+			let rows = match read_frame(&mut answer).await.expect("page") {
+				ByteRangeResponse::SidecarPage { rows, .. } => rows,
+				ByteRangeResponse::Error(error) => return Err(error),
+				other => panic!("expected a page, got {other:?}"),
+			};
+			let mut got = Vec::new();
+			for _ in 0..rows {
+				let row = read_frame(&mut answer).await.expect("row");
+				let ByteRangeResponse::Sidecar { seq, uuid, len, .. } = row else {
+					panic!("expected a sidecar, got {row:?}");
+				};
+				let mut webp = vec![0; len as usize];
+				answer.read_exact(&mut webp).await.expect("bytes");
+				got.push((seq, uuid));
+			}
+			Ok(got)
+		};
+		tokio::join!(serve, read).1
+	}
+
+	/// Every row a paired device gets for `source_id`, read page by page the
+	/// way a replica reads them.
+	async fn fetched_sidecars(
+		handler: &ByteRangeProtocolHandler,
+		node: EndpointId,
+		source_id: Uuid,
+		limit: u32,
+	) -> Vec<Uuid> {
+		let mut all = Vec::new();
+		let mut after = 0;
+		loop {
+			let got = sidecar_answer(handler, node, source_id, after, limit)
+				.await
+				.expect("a page");
+			after = got.last().map_or(after, |(seq, _)| *seq);
+			let short = got.len() < limit as usize;
+			all.extend(got.into_iter().map(|(_, uuid)| uuid));
+			if short {
+				return all;
+			}
+		}
+	}
+
+	/// The serving side, with one paired device and the node it calls from.
+	async fn paired_handler(context: &Arc<CoreContext>) -> (ByteRangeProtocolHandler, EndpointId) {
+		use crate::service::network::device::{DeviceInfo, DeviceType, PairingType, SessionKeys};
+		use crate::service::network::utils::identity::NetworkFingerprint;
+
+		let node = iroh::SecretKey::from_bytes(&[7; 32]).public();
+		let mut registry = DeviceRegistry::new(
+			context.device_manager.clone(),
+			context.key_manager.clone(),
+			Arc::new(crate::service::network::utils::logging::SilentLogger),
+		);
+		let device_id = Uuid::now_v7();
+		let info = DeviceInfo {
+			device_id,
+			device_name: "peer".to_string(),
+			device_slug: "peer".to_string(),
+			device_type: DeviceType::Desktop,
+			os_version: "test".to_string(),
+			app_version: "test".to_string(),
+			network_fingerprint: NetworkFingerprint {
+				node_id: node.to_string(),
+				public_key_hash: "test".to_string(),
+			},
+			last_seen: Utc::now(),
+		};
+		let keys = SessionKeys::from_shared_secret(vec![7; 32]);
+		registry
+			.complete_pairing(device_id, info, keys, None, PairingType::Direct, None, None)
+			.await
+			.expect("paired");
+		let handler =
+			ByteRangeProtocolHandler::new(context.clone(), Arc::new(RwLock::new(registry)));
+		(handler, node)
+	}
+
+	/// Put `path` in its drive's map as `kind`, with the id its record has.
+	async fn map_entry(
+		context: &CoreContext,
+		path: &Path,
+		kind: crate::ops::indexing::state::EntryKind,
+		uuid: Uuid,
+	) {
+		let metadata = crate::ops::indexing::metadata::EntryMetadata {
+			path: path.to_path_buf(),
+			kind,
+			size: 1,
+			modified: None,
+			accessed: None,
+			created: None,
+			inode: None,
+			permissions: None,
+			uid: None,
+			gid: None,
+			link_target: None,
+			is_hidden: false,
+		};
+		let arena = context.volume_index().resolve_index(path);
+		let mut arena = arena.write().await;
+		arena
+			.add_entry(path.to_path_buf(), uuid, metadata)
+			.expect("entry");
+		arena.set_uuid(path, uuid);
+	}
+
+	/// Tiles this device made for files in Spacedrive's own folders stay here;
+	/// the rest of the source's are served, and none while its folder is away.
+	#[tokio::test]
+	async fn sidecars_of_spacedrives_own_folders_are_left_out() {
+		use crate::ops::files::fixture::{Fixture, T};
+		use crate::ops::indexing::state::EntryKind;
+		use crate::service::thumbs::{GenerationOutcome, ThumbnailGenerationMode};
+
+		let fixture = Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let index = context.volume_index();
+		let data_id = index
+			.register_source_in(Some(fixture.library.id()), &context.data_dir, None)
+			.await
+			.expect("registered");
+		let data = index.source_root(data_id).expect("root");
+		let source_id = index.source_id_for(&fixture.source).expect("source");
+
+		let (handler, node) = paired_handler(&context).await;
+
+		// Each source starts and ends with files that are left out.
+		let cases = [
+			(
+				source_id,
+				fixture.source.clone(),
+				[
+					("Old.sdlibrary/a.png", false),
+					("drive/.spacedrive/sources/one/b.png", false),
+					("c.png", true),
+					("photos/d.png", true),
+					("Old.sdlibrary/e.png", false),
+				],
+			),
+			(
+				data_id,
+				data,
+				[
+					("own/a.png", false),
+					("b.png", false),
+					("spaces/one/c.png", true),
+					("spaces/one/d.png", true),
+					("own/e.png", false),
+				],
+			),
+		];
+		let mut expected = Vec::new();
+		for (id, root, files) in &cases {
+			let entries = files.map(|(path, _)| (path, FileKind::File, 1, T, None, None, None));
+			fixture.index(root, &entries).await;
+			let db = index.store_for(root).await.expect("store");
+			let mut open = Vec::new();
+			for (name, served) in files {
+				let path = root.join(name);
+				std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+				image::RgbaImage::new(4, 4).save(&path).expect("image");
+				let uuid = db
+					.db()
+					.resolve_path(name)
+					.await
+					.expect("lookup")
+					.expect("recorded");
+				map_entry(&context, &path, EntryKind::File, uuid).await;
+				let made = context
+					.thumbs
+					.generate_one(&path, ThumbnailGenerationMode::Force)
+					.await;
+				assert_eq!(made, GenerationOutcome::Generated, "{name}");
+				if *served {
+					open.push(uuid);
+				}
+			}
+			let (_, held) = context
+				.thumbs
+				.sidecar_rows(*id, 0, MAX_SIDECAR_PAGE)
+				.await
+				.expect("rows");
+			assert_eq!(held.len(), files.len(), "this device holds every tile");
+			for limit in [1, 2, MAX_SIDECAR_PAGE] {
+				let got = fetched_sidecars(&handler, node, *id, limit).await;
+				assert_eq!(got, open, "pages of {limit}");
+			}
+			expected.push(open);
+		}
+
+		// A tile with no record left has no path to check.
+		let store = index.store_for(&fixture.source).await.expect("store");
+		let file = crate::infra::source_dirs::SourceDirs::under_data_dir(&context.data_dir)
+			.expect("dirs")
+			.sidecars_file(source_id);
+		let tiles = context.thumbs.sidecar_store(&file).await.expect("tiles");
+		let tile = tiles
+			.read(expected[0][0])
+			.await
+			.expect("read")
+			.expect("held");
+		tiles
+			.record(vec![(Uuid::now_v7(), tile)])
+			.await
+			.expect("recorded");
+		assert_eq!(
+			fetched_sidecars(&handler, node, source_id, MAX_SIDECAR_PAGE).await,
+			expected[0]
+		);
+		drop(store);
+
+		// With the folder away nothing is sent, and other sources still are.
+		let away = fixture.source.with_file_name("away");
+		std::fs::rename(&fixture.source, &away).expect("moved");
+		assert!(index
+			.sources()
+			.iter()
+			.any(|source| source.id == source_id && !source.attached));
+		assert_eq!(
+			sidecar_answer(&handler, node, source_id, 0, MAX_SIDECAR_PAGE).await,
+			Err(SOURCE_AWAY.to_string())
+		);
+		assert_eq!(
+			fetched_sidecars(&handler, node, data_id, MAX_SIDECAR_PAGE).await,
+			expected[1]
+		);
+		std::fs::rename(&away, &fixture.source).expect("returned");
+		for limit in [1, 2, MAX_SIDECAR_PAGE] {
+			let got = fetched_sidecars(&handler, node, source_id, limit).await;
+			assert_eq!(got, expected[0], "returned, pages of {limit}");
+		}
+	}
+
+	/// A source of the fixture with a tile made for each of `names`.
+	async fn tiled(
+		fixture: &crate::ops::files::fixture::Fixture,
+		names: &[&'static str],
+	) -> (Uuid, HashMap<&'static str, Uuid>) {
+		use crate::ops::files::fixture::T;
+		use crate::ops::indexing::state::EntryKind;
+		use crate::service::thumbs::{GenerationOutcome, ThumbnailGenerationMode};
+
+		let (context, root) = (&fixture.core.context, &fixture.source);
+		let index = context.volume_index();
+		let mut entries = Vec::new();
+		for name in names {
+			let path = root.join(name);
+			std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+			// A link the test made is recorded as one.
+			let link = path
+				.symlink_metadata()
+				.is_ok_and(|meta| meta.file_type().is_symlink());
+			if !link {
+				image::RgbaImage::new(4, 4).save(&path).expect("image");
+			}
+			let (kind, target) = match link {
+				true => (FileKind::Symlink, Some("own")),
+				false => (FileKind::File, None),
+			};
+			entries.push((*name, kind, 1, T, None, None, target));
+		}
+		fixture.index(root, &entries).await;
+		let store = index.store_for(root).await.expect("store");
+		let mut ids = HashMap::new();
+		for (name, kind, ..) in &entries {
+			let uuid = store.db().resolve_path(name).await.expect("lookup");
+			let uuid = uuid.expect("recorded");
+			let kind = match kind {
+				FileKind::Symlink => EntryKind::Symlink,
+				_ => EntryKind::File,
+			};
+			let path = root.join(name);
+			map_entry(context, &path, kind, uuid).await;
+			let made = context
+				.thumbs
+				.generate_one(&path, ThumbnailGenerationMode::Force)
+				.await;
+			assert_eq!(made, GenerationOutcome::Generated, "{name}");
+			ids.insert(*name, uuid);
+		}
+		(index.source_id_for(root).expect("source"), ids)
+	}
+
+	/// Every tile the source holds, beside the path of its file.
+	async fn located(
+		context: &CoreContext,
+		root: &Path,
+		source_id: Uuid,
+		ids: &HashMap<&'static str, Uuid>,
+	) -> Vec<(PathBuf, SidecarRow)> {
+		let (_, rows) = context
+			.thumbs
+			.sidecar_rows(source_id, 0, MAX_SIDECAR_PAGE)
+			.await
+			.expect("rows");
+		rows.into_iter()
+			.map(|row| {
+				let (name, _) = ids.iter().find(|(_, id)| **id == row.uuid).expect("named");
+				(root.join(name), row)
+			})
+			.collect()
+	}
+
+	/// What a tile was made from cannot be checked while the source is
+	/// unavailable, whatever its record says by then.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn no_sidecars_are_sent_while_the_source_is_unavailable() {
+		use crate::ops::files::fixture::{Fixture, T};
+
+		let fixture = Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let index = context.volume_index();
+		let root = &fixture.source;
+		let (handler, node) = paired_handler(&context).await;
+
+		let own = context.data_dir.join("own");
+		std::fs::create_dir_all(&own).expect("folder");
+		std::fs::create_dir_all(root.join("photos")).expect("folder");
+		image::RgbaImage::new(4, 4)
+			.save(own.join("b.png"))
+			.expect("image");
+		std::os::unix::fs::symlink(own.join("b.png"), root.join("photos/c.png")).expect("link");
+		let (source_id, ids) = tiled(&fixture, &["a.png", "photos/c.png", "z.png"]).await;
+		let ordinary = vec![ids["a.png"], ids["z.png"]];
+		let served = |when: &'static str| {
+			let (handler, ordinary) = (&handler, &ordinary);
+			async move {
+				for limit in [1, 2, MAX_SIDECAR_PAGE] {
+					let got = fetched_sidecars(handler, node, source_id, limit).await;
+					assert_eq!(&got, ordinary, "{when}, pages of {limit}");
+				}
+			}
+		};
+		served("at first").await;
+
+		// An ordinary file takes the path, and the record with it.
+		std::fs::rename(root.join("photos"), root.join("before")).expect("moved");
+		std::fs::create_dir(root.join("photos")).expect("folder");
+		image::RgbaImage::new(64, 64)
+			.save(root.join("photos/c.png"))
+			.expect("image");
+		let entry = ("photos/c.png", FileKind::File, 2, T, None, None, None);
+		fixture.index(root, &[entry]).await;
+		let store = index.store_for(root).await.expect("store");
+		let recorded = store.db().resolve_path("photos/c.png").await;
+		assert_eq!(recorded.expect("lookup"), Some(ids["photos/c.png"]));
+		served("replaced").await;
+
+		let refused = |when: &'static str| {
+			let handler = &handler;
+			async move {
+				for (after, limit) in [(0, 1), (0, MAX_SIDECAR_PAGE), (2, 1)] {
+					let got = sidecar_answer(handler, node, source_id, after, limit).await;
+					assert_eq!(got, Err(SOURCE_AWAY.to_string()), "{when}, after {after}");
+				}
+			}
+		};
+		let away = root.with_file_name("away");
+		std::fs::rename(root, &away).expect("moved");
+		refused("root missing").await;
+		std::fs::rename(&away, root).expect("returned");
+		served("root returned").await;
+	}
+
+	/// A drive that is away sends nothing while its folders are still there,
+	/// nor does one that reads as mounted when only its folder is left.
+	#[tokio::test]
+	async fn no_sidecars_are_sent_while_the_drive_is_away() {
+		use crate::ops::indexing::sources::VolumeAnchor;
+
+		let mut fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let index = context.volume_index();
+		let (handler, node) = paired_handler(&context).await;
+		let library = Some(fixture.library.id());
+
+		// Drives only this process knows. The first is mounted where the
+		// scratch folder's own drive is.
+		let root = fixture.source.with_file_name("on a drive");
+		std::fs::create_dir(&root).expect("folder");
+		let mount = root
+			.ancestors()
+			.find(|path| crate::volume::utils::is_mount_point(path))
+			.expect("a mount point")
+			.to_path_buf();
+		let drive = VolumeAnchor {
+			uuid: Uuid::now_v7(),
+			mount_point: mount.clone(),
+		};
+		let uuid = drive.uuid;
+		index
+			.register_source_in(library, &root, Some(drive))
+			.await
+			.expect("registered");
+		index
+			.volume_state_changed(uuid, &mount, VolumeState::Mounted)
+			.await;
+		fixture.source = root.clone();
+		let (source_id, ids) = tiled(&fixture, &["a.png", "b.png"]).await;
+		let all = [ids["a.png"], ids["b.png"]];
+		assert_eq!(fetched_sidecars(&handler, node, source_id, 1).await, all);
+
+		for state in [VolumeState::Unmounted, VolumeState::Locked] {
+			index.volume_state_changed(uuid, &mount, state).await;
+			assert!(root.join("a.png").exists());
+			let got = sidecar_answer(&handler, node, source_id, 0, MAX_SIDECAR_PAGE).await;
+			assert_eq!(got, Err(SOURCE_AWAY.to_string()), "{state:?}");
+			index
+				.volume_state_changed(uuid, &mount, VolumeState::Mounted)
+				.await;
+			assert_eq!(fetched_sidecars(&handler, node, source_id, 1).await, all);
+		}
+
+		let left = root.with_file_name("left behind");
+		std::fs::create_dir(&left).expect("folder");
+		let drive = VolumeAnchor {
+			uuid: Uuid::now_v7(),
+			mount_point: left.clone(),
+		};
+		let uuid = drive.uuid;
+		let left_id = index
+			.register_source_in(library, &left, Some(drive))
+			.await
+			.expect("registered");
+		index
+			.volume_state_changed(uuid, &left, VolumeState::Mounted)
+			.await;
+		assert!(index
+			.sources()
+			.iter()
+			.any(|s| s.id == left_id && s.attached));
+		assert_eq!(
+			sidecar_answer(&handler, node, left_id, 0, MAX_SIDECAR_PAGE).await,
+			Err(SOURCE_AWAY.to_string())
+		);
+	}
+
+	/// A source that leaves, or has its root replaced, once a page was started
+	/// fails the page rather than ending it early.
+	#[tokio::test]
+	async fn a_source_that_leaves_partway_fails_the_page() {
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let root = &fixture.source;
+		let (handler, node) = paired_handler(&context).await;
+		let (source_id, ids) = tiled(&fixture, &["a.png", "b.png"]).await;
+
+		let away = root.with_file_name("away");
+		for replaced in [false, true] {
+			let (source, reached) = handler.reach_source(source_id).await.expect("there");
+			std::fs::rename(root, &away).expect("moved");
+			if replaced {
+				std::fs::create_dir(root).expect("folder");
+			}
+			let page = handler
+				.sidecar_page(&source, &reached, 0, MAX_SIDECAR_PAGE)
+				.await;
+			let error = page.expect_err("an error, not a short page");
+			assert_eq!(error.to_string(), SOURCE_AWAY, "replaced: {replaced}");
+			if replaced {
+				std::fs::remove_dir(root).expect("removed");
+			}
+			std::fs::rename(&away, root).expect("returned");
+			drop(reached);
+		}
+		assert_eq!(
+			fetched_sidecars(&handler, node, source_id, 1).await,
+			[ids["a.png"], ids["b.png"]]
+		);
+	}
+
+	/// One folder that cannot be read leaves out its own files. A root that
+	/// cannot be read fails the page.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn an_unreadable_folder_does_not_hold_up_the_source() {
+		use std::os::unix::fs::PermissionsExt;
+
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let root = &fixture.source;
+		let (handler, node) = paired_handler(&context).await;
+		let names = ["a.png", "closed/b.png", "z.png"];
+		let (source_id, ids) = tiled(&fixture, &names).await;
+		let allow = |path: &Path, mode| {
+			std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).expect("mode")
+		};
+
+		let closed = root.join("closed");
+		allow(&closed, 0o000);
+		// The superuser reads everything. Written past the test harness, which
+		// hides what a passing test prints.
+		if closed.join("b.png").symlink_metadata().is_ok() {
+			allow(&closed, 0o755);
+			use std::io::Write;
+			let note = "SKIPPED an_unreadable_folder_does_not_hold_up_the_source: run as superuser";
+			writeln!(std::io::stderr(), "{note}").expect("stderr");
+			return;
+		}
+		let partly = fetched_sidecars(&handler, node, source_id, 1).await;
+		allow(&closed, 0o755);
+		assert_eq!(partly, [ids["a.png"], ids["z.png"]]);
+
+		for mode in [0o000, 0o444] {
+			allow(root, mode);
+			let got = sidecar_answer(&handler, node, source_id, 0, MAX_SIDECAR_PAGE).await;
+			allow(root, 0o755);
+			assert_eq!(got, Err(SOURCE_AWAY.to_string()), "{mode:o}");
+		}
+		assert_eq!(
+			fetched_sidecars(&handler, node, source_id, 1).await,
+			names.map(|name| ids[name])
+		);
+	}
+
+	/// A row's file is looked up at one resolved path. A linked folder of
+	/// ordinary files is served.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn sidecar_rows_use_one_resolved_path() {
+		use crate::service::thumbs::made_from;
+		use std::os::unix::fs::symlink;
+
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let root = &fixture.source;
+		let (handler, node) = paired_handler(&context).await;
+		let own = context.data_dir.join("own");
+		let elsewhere = root.with_file_name("elsewhere");
+		for (folder, link) in [(&own, "folder"), (&elsewhere, "linked")] {
+			std::fs::create_dir_all(folder).expect("folder");
+			symlink(folder, root.join(link)).expect("link");
+		}
+		let names = ["a.png", "folder/b.png", "linked/c.png"];
+		let (source_id, ids) = tiled(&fixture, &names).await;
+		let ordinary = [ids["a.png"], ids["linked/c.png"]];
+		assert_eq!(
+			fetched_sidecars(&handler, node, source_id, 1).await,
+			ordinary
+		);
+
+		let located = located(&context, root, source_id, &ids).await;
+		let protected = Protected::of(&context).await;
+		let open = open_rows(&protected, located, |file, version| {
+			let made = made_from(file, version);
+			for (name, link) in [("b.png", "folder"), ("c.png", "linked")] {
+				if file.ends_with(name) {
+					std::fs::rename(root.join(link), root.join("moved ".to_string() + link))
+						.expect("moved");
+				}
+			}
+			made
+		})
+		.expect("rows");
+		let open: Vec<Uuid> = open.iter().map(|row| row.uuid).collect();
+		assert_eq!(open, ordinary);
+	}
+
+	/// A page needs the folders of its files to stay in place.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_page_needs_its_folders_in_place() {
+		use crate::service::thumbs::made_from;
+		use std::os::unix::fs::symlink;
+
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let root = &fixture.source;
+		let own = context.data_dir.join("own");
+		std::fs::create_dir_all(&own).expect("folder");
+		let folder = root.join("folder");
+		symlink(&own, &folder).expect("link");
+		let (source_id, ids) = tiled(&fixture, &["folder/b.png"]).await;
+		std::fs::remove_file(&folder).expect("removed");
+		std::fs::create_dir(&folder).expect("folder");
+
+		let located = located(&context, root, source_id, &ids).await;
+		let protected = Protected::of(&context).await;
+		let matched = std::cell::Cell::new(false);
+		let page = open_rows(&protected, located, |file, version| {
+			std::fs::remove_dir(&folder).expect("removed");
+			symlink(&own, &folder).expect("link");
+			let made = made_from(file, version);
+			matched.set(matches!(made, Ok(true)));
+			made
+		});
+		assert!(matched.get());
+		assert!(page.is_err());
+	}
+
+	/// Files that are gone or cannot be read for what they are leave out only
+	/// themselves. Any other error fails the page.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn only_lasting_errors_leave_a_row_out() {
+		use crate::service::thumbs::made_from;
+		use std::io::{Error, ErrorKind};
+
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let root = &fixture.source;
+		let (source_id, ids) = tiled(&fixture, &["a.png", "b.png"]).await;
+		let protected = Protected::of(&context).await;
+		std::os::unix::fs::symlink(root.join("loop"), root.join("loop")).expect("link");
+
+		let long = "n".repeat(4096);
+		for folder in ["gone", "a.png", "loop", long.as_str()] {
+			let mut located = located(&context, root, source_id, &ids).await;
+			located[0].0 = root.join(folder).join("a.png");
+			let open = open_rows(&protected, located, made_from).expect("rows");
+			let open: Vec<Uuid> = open.iter().map(|row| row.uuid).collect();
+			assert_eq!(open, [ids["b.png"]], "{folder:.10}");
+		}
+
+		let cases = [
+			(Error::from(ErrorKind::PermissionDenied), true),
+			(Error::from(ErrorKind::InvalidFilename), true),
+			(Error::from_raw_os_error(libc::ELOOP), true),
+			(Error::from_raw_os_error(libc::EIO), false),
+			(Error::from(ErrorKind::TimedOut), false),
+		];
+		for (error, left_out) in cases {
+			let case = error.to_string();
+			let error = std::cell::Cell::new(Some(error));
+			let located = located(&context, root, source_id, &ids).await;
+			let page = open_rows(&protected, located, |file, version| {
+				match file.ends_with("a.png") {
+					true => Err(error.take().expect("read once")),
+					false => made_from(file, version),
+				}
+			});
+			let open = page
+				.ok()
+				.map(|rows| rows.iter().map(|row| row.uuid).collect());
+			assert_eq!(open, left_out.then(|| vec![ids["b.png"]]), "{case}");
+		}
+	}
+
+	/// Only tiles of regular files are served, and only when they were made
+	/// from the file that is there now.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn sidecars_follow_the_regular_file_at_their_path() {
+		use crate::ops::files::fixture::{Fixture, T};
+		use crate::ops::indexing::state::EntryKind;
+		use crate::service::thumbs::{GenerationOutcome, ThumbnailGenerationMode};
+		use std::os::unix::fs::symlink;
+
+		let fixture = Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let index = context.volume_index();
+		let root = &fixture.source;
+		let source_id = index.source_id_for(root).expect("source");
+		let (handler, node) = paired_handler(&context).await;
+
+		let image = |path: &Path, side: u32| {
+			std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+			image::RgbaImage::new(side, side).save(path).expect("image");
+		};
+		let bake = |name: &'static str| {
+			let (thumbs, path) = (context.thumbs.clone(), root.join(name));
+			async move {
+				let made = thumbs
+					.generate_one(&path, ThumbnailGenerationMode::Force)
+					.await;
+				assert_eq!(made, GenerationOutcome::Generated, "{name}");
+			}
+		};
+		let store = index.store_for(root).await.expect("store");
+		let recorded = |name: &'static str| {
+			let store = store.clone();
+			async move {
+				let uuid = store.db().resolve_path(name).await.expect("lookup");
+				uuid.expect("recorded")
+			}
+		};
+
+		let own = context.data_dir.join("own");
+		image(&own.join("b.png"), 4);
+		for name in ["a.png", "unrecorded.png", "z.png"] {
+			image(&root.join(name), 4);
+		}
+		for name in ["link.png", "unrecorded link.png", "replaced.png"] {
+			symlink(own.join("b.png"), root.join(name)).expect("link");
+		}
+		symlink(&own, root.join("folder")).expect("link");
+
+		// The two unrecorded entries are only in the drive's map.
+		let file = |name| (name, FileKind::File, 1, T, None, None, None);
+		let link = |name| (name, FileKind::Symlink, 1, T, None, None, Some("own"));
+		let entries = [
+			file("a.png"),
+			link("link.png"),
+			link("replaced.png"),
+			file("folder/b.png"),
+			file("z.png"),
+		];
+		fixture.index(root, &entries).await;
+		let mut ids = HashMap::new();
+		for (name, kind) in [
+			("a.png", EntryKind::File),
+			("link.png", EntryKind::Symlink),
+			("unrecorded link.png", EntryKind::Symlink),
+			("unrecorded.png", EntryKind::File),
+			("replaced.png", EntryKind::Symlink),
+			("folder/b.png", EntryKind::File),
+			("z.png", EntryKind::File),
+		] {
+			let uuid = match name.starts_with("unrecorded") {
+				true => Uuid::now_v7(),
+				false => recorded(name).await,
+			};
+			map_entry(&context, &root.join(name), kind, uuid).await;
+			ids.insert(name, uuid);
+			if name == "z.png" {
+				// More rows with no file left than one lookup takes.
+				let file = crate::infra::source_dirs::SourceDirs::under_data_dir(&context.data_dir)
+					.expect("dirs")
+					.sidecars_file(source_id);
+				let tiles = context.thumbs.sidecar_store(&file).await.expect("tiles");
+				let tile = tiles.read(ids["a.png"]).await.expect("read").expect("held");
+				let gone = (0..MAX_UNRECORDED + 100).map(|_| (Uuid::now_v7(), tile.clone()));
+				tiles.record(gone.collect()).await.expect("recorded");
+			}
+			bake(name).await;
+		}
+
+		let serves = |names: &'static [&'static str], when: &'static str| {
+			let expected: Vec<Uuid> = names.iter().map(|name| ids[name]).collect();
+			let handler = &handler;
+			async move {
+				for limit in [1, 2, MAX_SIDECAR_PAGE] {
+					let got = fetched_sidecars(handler, node, source_id, limit).await;
+					assert_eq!(got, expected, "{when}, pages of {limit}");
+				}
+			}
+		};
+		let ordinary = &["a.png", "unrecorded.png", "z.png"];
+		serves(ordinary, "links in place").await;
+
+		// The links go and their records stay.
+		for name in ["link.png", "unrecorded link.png", "replaced.png", "folder"] {
+			std::fs::remove_file(root.join(name)).expect("removed");
+		}
+		assert_eq!(recorded("link.png").await, ids["link.png"]);
+		serves(ordinary, "links removed").await;
+
+		// Regular files take their places. The records keep their ids, so the
+		// old tiles are still filed under them.
+		image(&root.join("replaced.png"), 64);
+		image(&root.join("folder/b.png"), 64);
+		let mut replaced = file("replaced.png");
+		replaced.2 = 2;
+		fixture.index(root, &[replaced]).await;
+		assert_eq!(recorded("replaced.png").await, ids["replaced.png"]);
+		let path = root.join("replaced.png");
+		map_entry(&context, &path, EntryKind::File, ids["replaced.png"]).await;
+		serves(ordinary, "links replaced").await;
+
+		// Their own tiles are served once made.
+		bake("replaced.png").await;
+		bake("folder/b.png").await;
+		serves(
+			&[
+				"a.png",
+				"unrecorded.png",
+				"z.png",
+				"replaced.png",
+				"folder/b.png",
+			],
+			"tiles remade",
+		)
+		.await;
 	}
 
 	/// A peer built before the header carried artifact identity sends only a

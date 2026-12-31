@@ -17,7 +17,7 @@ use crate::service::network::protocol::{
 	},
 	RemoteSourceInfo,
 };
-use crate::service::thumbs::sidecars::{SidecarRow, StoredTile};
+use crate::service::thumbs::sidecars::{SidecarRow, SidecarStore, StoredTile};
 use bytes::Bytes;
 use futures::Stream;
 use sd_pvcache::Frame;
@@ -721,6 +721,24 @@ async fn pull_sidecars(
 	if held == info.sidecar_store && cursor >= info.sidecar_cursor {
 		return Ok(0);
 	}
+	copy_pages(&copy, info, |after| {
+		fetch_sidecars(context, device_id, info.id, after, MAX_SIDECAR_PAGE)
+	})
+	.await
+}
+
+/// Copy the pages `fetch` returns, given the position to read after. A page
+/// that cannot be fetched ends the copy with its position at the last page
+/// kept, and the next refresh goes on from there.
+async fn copy_pages<F>(
+	copy: &SidecarStore,
+	info: &RemoteSourceInfo,
+	fetch: impl Fn(u64) -> F,
+) -> anyhow::Result<usize>
+where
+	F: std::future::Future<Output = anyhow::Result<(Uuid, Vec<SidecarRow>)>>,
+{
+	let (held, cursor) = copy.mark().await?;
 	// A copy of some other store starts over from the beginning of this one.
 	let mut after = if held == info.sidecar_store {
 		cursor
@@ -732,13 +750,16 @@ async fn pull_sidecars(
 		if super::replication::paused() {
 			anyhow::bail!("replication paused after {copied} sidecars");
 		}
-		let (store, rows) =
-			fetch_sidecars(context, device_id, info.id, after, MAX_SIDECAR_PAGE).await?;
+		let (store, rows) = fetch(after).await?;
 		let count = rows.len();
 		after = rows.last().map_or(after, |row| row.seq);
 		copy.apply(store, rows).await?;
 		copied += count;
 		if count < MAX_SIDECAR_PAGE as usize {
+			// Everything up to the listed cursor was written before the page
+			// was read. The owner may have left the last of it out.
+			copy.read_to(info.sidecar_store, info.sidecar_cursor)
+				.await?;
 			return Ok(copied);
 		}
 	}
@@ -2198,6 +2219,70 @@ mod tests {
 	/// The pause switch is process-wide, so tests that transfer run one at
 	/// a time; a pause flipped by one must not stop another's stream.
 	static TRANSFER_TESTS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+	/// A page the owner cannot send leaves the copy at the last page it kept,
+	/// and the next copy goes on from there to the end.
+	#[tokio::test]
+	async fn a_refused_sidecar_page_keeps_the_position() {
+		let _serial = TRANSFER_TESTS.lock().await;
+		let base = tempfile::tempdir().expect("dir");
+		let copy = SidecarStore::open(&base.path().join("copy.db"))
+			.await
+			.expect("copy");
+		let page = u64::from(MAX_SIDECAR_PAGE);
+		let mut source = info(Uuid::now_v7(), "/mnt/pool/kept", 1);
+		source.sidecar_store = Uuid::now_v7();
+		source.sidecar_cursor = page + 5;
+		let store = source.sidecar_store;
+		let last = source.sidecar_cursor;
+		let rows = move |after: u64| -> Vec<SidecarRow> {
+			(after + 1..=last)
+				.take(page as usize)
+				.map(|seq| SidecarRow {
+					seq,
+					uuid: Uuid::now_v7(),
+					tile: StoredTile {
+						version: seq,
+						frame: Frame {
+							content_width: 1,
+							content_height: 1,
+							source_width: 1,
+							source_height: 1,
+						},
+						webp: vec![1],
+					},
+				})
+				.collect()
+		};
+
+		let asked = std::sync::Mutex::new(Vec::new());
+		let stopped = copy_pages(&copy, &source, |after| {
+			asked.lock().unwrap().push(after);
+			async move {
+				anyhow::ensure!(after == 0, "peer refused: the source is unavailable");
+				Ok((store, rows(after)))
+			}
+		})
+		.await;
+		assert!(stopped.is_err());
+		assert_eq!(*asked.lock().unwrap(), [0, page], "it is not asked again");
+		assert_eq!(copy.mark().await.expect("mark"), (store, page));
+
+		// Still refused, the position stays.
+		let refused = |_| async { Err(anyhow::anyhow!("peer refused")) };
+		assert!(copy_pages(&copy, &source, refused).await.is_err());
+		assert_eq!(copy.mark().await.expect("mark"), (store, page));
+
+		let copied = copy_pages(
+			&copy,
+			&source,
+			|after| async move { Ok((store, rows(after))) },
+		)
+		.await
+		.expect("copied");
+		assert_eq!(copied, 5);
+		assert_eq!(copy.mark().await.expect("mark"), (store, last));
+	}
 
 	/// A stream that flips the pause switch after a prefix, the way a
 	/// person's `sd sources replication pause` lands mid-transfer.

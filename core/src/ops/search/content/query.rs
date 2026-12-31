@@ -53,6 +53,7 @@ impl LibraryQuery for ContentSearchQuery {
 			not_under,
 			except_under,
 			space,
+			closed,
 		} = resolve_index_scope(
 			&context,
 			&session,
@@ -108,6 +109,12 @@ impl LibraryQuery for ContentSearchQuery {
 			.map_err(|e| QueryError::InvalidInput(e.to_string()))?;
 		let more = found.len() > limit;
 		found.truncate(limit);
+		if let Some(closed) = closed {
+			found = closed
+				.keep_open(registered_root, found, |hit| &hit.external_id)
+				.await
+				.map_err(QueryError::Internal)?;
+		}
 
 		let hits = found
 			.into_iter()

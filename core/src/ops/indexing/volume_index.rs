@@ -467,7 +467,7 @@ async fn has_rows(db: &sd_store::SourceDb) -> bool {
 /// machine's mount table, nothing `Path::exists` can answer for, and never
 /// something an unmount leaves a directory behind for. It is reachable as
 /// long as its row says so.
-fn is_cloud_root(root: &Path) -> bool {
+pub(crate) fn is_cloud_root(root: &Path) -> bool {
 	root.to_string_lossy().contains("://")
 }
 

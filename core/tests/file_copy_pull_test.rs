@@ -61,7 +61,8 @@ async fn alice_pull_source_scenario() {
 
 	// Create test files that Bob will pull (directory must exist before adding as allowed path)
 	println!("Alice: Creating test files for Bob to PULL...");
-	let test_files_dir = data_dir.join("files_for_bob");
+	// Outside the data directory, which is not served to paired devices.
+	let test_files_dir = PathBuf::from("/tmp/spacedrive-pull-test/files_for_bob");
 	std::fs::create_dir_all(&test_files_dir).unwrap();
 
 	let test_files = vec![

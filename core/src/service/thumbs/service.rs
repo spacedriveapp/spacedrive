@@ -1042,12 +1042,7 @@ impl ThumbService {
 		} else {
 			false
 		};
-		let recipe = if sd_images::is_raw(path) {
-			RAW_THUMBNAIL_RECIPE
-		} else {
-			THUMBNAIL_RECIPE
-		};
-		identity.version = thumbnail_version(identity.version, recipe, ffmpeg);
+		identity.version = thumbnail_version(identity.version, recipe_for(path), ffmpeg);
 		Some(identity)
 	}
 
@@ -1378,6 +1373,38 @@ fn restored(stored: StoredTile, version: u64) -> Option<TilePixels> {
 	})
 }
 
+fn recipe_for(path: &Path) -> u64 {
+	if sd_images::is_raw(path) {
+		RAW_THUMBNAIL_RECIPE
+	} else {
+		THUMBNAIL_RECIPE
+	}
+}
+
+/// Whether a tile of `version` was made from the regular file now at `path`,
+/// by any recipe so far. A record keeps its id when something else takes its
+/// path, so the id alone does not say what the tile shows. Reads the disk, and
+/// fails when it cannot tell what is there.
+pub(crate) fn made_from(path: &Path, version: u64) -> std::io::Result<bool> {
+	use std::io::ErrorKind::{NotADirectory, NotFound};
+	let metadata = match std::fs::symlink_metadata(path) {
+		Ok(metadata) => metadata,
+		// A file has taken a parent folder's place, so this one is gone too.
+		Err(error) if matches!(error.kind(), NotFound | NotADirectory) => return Ok(false),
+		Err(error) => return Err(error),
+	};
+	if !metadata.is_file() {
+		return Ok(false);
+	}
+	let modified = metadata.modified()?;
+	let source = source_version(metadata.len(), modified);
+	Ok((1..=recipe_for(path)).any(|recipe| {
+		[false, true]
+			.into_iter()
+			.any(|ffmpeg| thumbnail_version(source, recipe, ffmpeg) == version)
+	}))
+}
+
 fn thumbnail_version(source: u64, recipe: u64, ffmpeg: bool) -> u64 {
 	let mut hash = blake3::Hasher::new();
 	hash.update(b"spacedrive.thumbnail");
@@ -1637,6 +1664,56 @@ pub(super) mod tests {
 		tokio::time::timeout(Duration::from_secs(5), service.generate_one(path, mode))
 			.await
 			.unwrap()
+	}
+
+	/// A tile matches the file it was made from under every recipe its kind has
+	/// had, with and without ffmpeg, and nothing else.
+	#[test]
+	fn a_tile_matches_only_the_file_it_was_made_from() {
+		let temp = tempfile::tempdir().unwrap();
+		for (name, recipes) in [
+			("a.png", THUMBNAIL_RECIPE),
+			("a.mp4", THUMBNAIL_RECIPE),
+			("a.cr2", RAW_THUMBNAIL_RECIPE),
+		] {
+			let path = temp.path().join(name);
+			std::fs::write(&path, b"fake").unwrap();
+			let metadata = std::fs::metadata(&path).unwrap();
+			let source = source_version(metadata.len(), metadata.modified().unwrap());
+			assert_eq!(recipe_for(&path), recipes, "{name}");
+			for ffmpeg in [false, true] {
+				for recipe in 1..=recipes {
+					let version = thumbnail_version(source, recipe, ffmpeg);
+					assert!(made_from(&path, version).unwrap(), "{name}, {recipe}");
+				}
+				for recipe in [0, recipes + 1] {
+					let version = thumbnail_version(source, recipe, ffmpeg);
+					assert!(!made_from(&path, version).unwrap(), "{name}, {recipe}");
+				}
+			}
+
+			let version = thumbnail_version(source, recipes, false);
+			std::fs::write(&path, b"another").unwrap();
+			assert!(!made_from(&path, version).unwrap(), "{name} changed");
+			assert!(!made_from(&path.join("beneath"), version).unwrap());
+			std::fs::remove_file(&path).unwrap();
+			assert!(!made_from(&path, version).unwrap(), "{name} removed");
+		}
+		assert!(!made_from(temp.path(), 1).unwrap(), "a folder");
+
+		#[cfg(unix)]
+		{
+			let (file, link) = (temp.path().join("b.png"), temp.path().join("link.png"));
+			std::fs::write(&file, b"fake").unwrap();
+			std::os::unix::fs::symlink(&file, &link).unwrap();
+			let metadata = std::fs::metadata(&file).unwrap();
+			let source = source_version(metadata.len(), metadata.modified().unwrap());
+			let version = thumbnail_version(source, THUMBNAIL_RECIPE, false);
+			assert!(made_from(&file, version).unwrap());
+			assert!(!made_from(&link, version).unwrap(), "a link");
+			// Any other failure says nothing about the file.
+			assert!(made_from(&temp.path().join("n".repeat(4096)), version).is_err());
+		}
 	}
 
 	/// A file no producer here can draw is skipped before it reaches the
