@@ -1472,6 +1472,7 @@ async fn revoking_a_device_drops_its_queued_vouches() {
 		registry.revoke_device(vouchee.id()).await.unwrap()
 	};
 	voucher.handler.forget_devices(&ids).await.unwrap();
+	assert_eq!(queued(&voucher).await.len(), 1);
 	let handler = &voucher.handler;
 	assert!(handler.get_vouching_session(revoked).await.is_none());
 	assert!(handler.get_vouching_session(kept).await.is_some());
