@@ -97,7 +97,6 @@ impl LibraryAction for IndexVolumeAction {
 		let library_clone = library.clone();
 		let context_clone = context.clone();
 		let fingerprint_clone = fingerprint.clone();
-		let mount_point_clone = volume.mount_point.clone();
 		let volume_name = volume.name.clone();
 		let job_id_str = job_id.to_string();
 
@@ -132,12 +131,8 @@ impl LibraryAction for IndexVolumeAction {
 									error!("Failed to save volume stats: {}", e);
 								}
 
-								// The walk settled its own claim before its job
-								// completed. The root may be in progress for a newer
-								// walk by now, so only the watch is registered here.
-								let volume_index = context_clone.volume_index();
-								let _ =
-									volume_index.register_for_watching(mount_point_clone.clone());
+								// The walk settled its own claim and set up its own
+								// watch before its job completed.
 
 								// Emit Refresh so frontend invalidates directory listing cache
 								context_clone
@@ -222,7 +217,7 @@ impl IndexVolumeAction {
 mod tests {
 	use super::*;
 	use crate::{
-		infra::event::Event,
+		infra::event::{Event, EventSubscriber},
 		ops::{
 			files::fixture::Fixture,
 			indexing::job::{
@@ -244,6 +239,23 @@ mod tests {
 			.expect("dispatched")
 			.job_id
 			.to_string()
+	}
+
+	/// Wait until the action has handled `job`'s completion. It sends a refresh
+	/// as its last step, and nothing else in this test sends one.
+	async fn handled(events: &mut EventSubscriber, job: &str) {
+		tokio::time::timeout(std::time::Duration::from_secs(60), async {
+			let mut completed = false;
+			loop {
+				match events.recv().await.expect("event") {
+					Event::JobCompleted { job_id, .. } if job_id == job => completed = true,
+					Event::Refresh if completed => break,
+					_ => {}
+				}
+			}
+		})
+		.await
+		.expect("the completion was handled");
 	}
 
 	/// The completion of one index of a volume arrives while a second is
@@ -291,21 +303,9 @@ mod tests {
 		assert_ne!(first, second, "a settled walk is not joined");
 		landed.reached().await;
 
-		// The action sends a refresh once it has handled the completion.
 		let mut events = context.events.subscribe();
 		finishing.release();
-		tokio::time::timeout(std::time::Duration::from_secs(60), async {
-			let mut completed = false;
-			loop {
-				match events.recv().await.expect("event") {
-					Event::JobCompleted { job_id, .. } if job_id == first => completed = true,
-					Event::Refresh if completed => break,
-					_ => {}
-				}
-			}
-		})
-		.await
-		.expect("the first completion was handled");
+		handled(&mut events, &first).await;
 		assert!(
 			cache.is_indexing(root) && !cache.is_indexed(root),
 			"the second walk is still running"
@@ -315,6 +315,12 @@ mod tests {
 		settled.reached().await;
 		assert!(cache.is_indexed(root) && !cache.is_indexing(root));
 		assert_eq!(held::walks(root), 2);
+
+		// A bucket has no events to watch, so its index leaves no watch behind.
+		let mut events = context.events.subscribe();
 		settled.release();
+		handled(&mut events, &second).await;
+		assert!(cache.is_indexed(root), "a watch could be registered");
+		assert!(!cache.is_watched(root), "a bucket is not watched");
 	}
 }

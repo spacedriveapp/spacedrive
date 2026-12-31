@@ -58,7 +58,8 @@ pub struct Partition {
 	indexed_paths: RwLock<HashSet<PathBuf>>,
 	/// Folders being walked or filled, each with whose work it is. A claimed
 	/// walk or a store fill takes out only its own entry. A settle that names
-	/// no owner, as for a job without a claim, takes out whatever is there.
+	/// no owner takes out whatever is there, so a job without a claim checks
+	/// that nothing is in progress first.
 	indexing_in_progress: RwLock<HashMap<PathBuf, InProgress>>,
 	/// Source roots whose arena is being filled from their stores. A fill
 	/// covers everything beneath its root and the store answers for all of
