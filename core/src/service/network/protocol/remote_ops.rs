@@ -605,7 +605,7 @@ impl RemoteOpsProtocolHandler {
 		lease: Option<&PairingLease>,
 		method: String,
 		library_id: Option<Uuid>,
-		payload: serde_json::Value,
+		mut payload: serde_json::Value,
 	) -> RemoteOpResponse {
 		if !self.peer_may_call(device_id, &method).await {
 			tracing::info!(%device_id, method, "remote_ops: refused a call from a paired device");
@@ -626,6 +626,13 @@ impl RemoteOpsProtocolHandler {
 				.first()
 				.map(|library| library.id()),
 		};
+
+		// Before the path check, so that it sees the paths the call will use.
+		if let Some(id) = library_id {
+			if let Some(library) = self.context.get_library(id).await {
+				library.name_this_device(&mut payload).await;
+			}
+		}
 
 		if peer_access(&method) == PeerAccess::Limited {
 			let name = op_name(&method);

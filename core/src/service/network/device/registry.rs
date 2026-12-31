@@ -162,12 +162,13 @@ impl DeviceRegistry {
 		let event_bus = event_bus.clone();
 		let info = info.clone();
 		let library_manager_weak = self.library_manager.clone();
+		let device_manager = self.device_manager.clone();
 
 		// Spawn a background task to query database and emit event
 		// This avoids blocking the current thread with database I/O
 		tokio::spawn(async move {
 			// Try to query the full device from database to get hardware_model
-			let device = if let Some(library_manager_weak) = library_manager_weak {
+			let mut device = if let Some(library_manager_weak) = library_manager_weak {
 				if let Some(library_manager) = library_manager_weak.upgrade() {
 					// Try to get device from first available library
 					// (device data should be consistent across libraries since it's synced)
@@ -210,6 +211,9 @@ impl DeviceRegistry {
 			} else {
 				crate::domain::Device::from_network_info(&info, is_connected, None)
 			};
+
+			// Clients put this slug in paths.
+			device.slug = device_manager.path_name(device.id, &device.slug);
 
 			use crate::domain::resource::EventEmitter;
 			if let Err(e) = device.emit_changed(&event_bus) {

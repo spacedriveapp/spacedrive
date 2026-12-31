@@ -129,6 +129,8 @@ impl LibraryQuery for ListLibraryDevicesQuery {
 					} else {
 						device.is_online = false; // Will be set to true if connected via network
 					}
+					// Clients put this slug in paths.
+					device.slug = context.device_manager.path_name(device.id, &device.slug);
 
 					result.push(device);
 				}
@@ -235,6 +237,7 @@ impl LibraryQuery for ListLibraryDevicesQuery {
 					// Convert network DeviceInfo to domain Device
 					let mut device =
 						Device::from_network_info(&info, is_actually_connected, connection_method);
+					device.slug = context.device_manager.path_name(device.id, &device.slug);
 					if let Some(observed) = published.get(&device_id) {
 						observed.facts.hardware.apply_to(&mut device);
 					}
