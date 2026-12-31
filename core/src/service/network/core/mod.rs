@@ -1048,6 +1048,26 @@ impl NetworkingService {
 		if let Some(node_id) = node_id {
 			close_tracked(&self.active_connections, node_id).await;
 		}
+
+		let mut device_ids = match &revoked {
+			Ok(ids) => ids.clone(),
+			Err(e) => e.device_ids.clone(),
+		};
+		if !device_ids.contains(&device_id) {
+			device_ids.push(device_id);
+		}
+		let handler = self.protocol_registry.read().await.get_handler("pairing");
+		if let Some(pairing) = handler
+			.as_ref()
+			.and_then(|handler| handler.as_any().downcast_ref::<PairingProtocolHandler>())
+		{
+			// What stays behind is refused when it would be sent.
+			if let Err(e) = pairing.forget_devices(&device_ids).await {
+				self.logger
+					.warn(&format!("Failed to drop vouches of a revoked device: {e}"))
+					.await;
+			}
+		}
 		revoked
 	}
 

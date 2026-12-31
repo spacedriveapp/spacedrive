@@ -731,7 +731,7 @@ async fn advertising_stops_with_the_session() {
 }
 
 /// An endpoint on loopback, without discovery or a relay.
-async fn loopback_endpoint(node: &Node, bidi_streams: u32) -> Endpoint {
+pub(super) async fn loopback_endpoint(node: &Node, bidi_streams: u32) -> Endpoint {
 	use std::net::{Ipv4Addr, Ipv6Addr, SocketAddrV4, SocketAddrV6};
 	let mut transport = iroh::endpoint::TransportConfig::default();
 	transport.max_concurrent_bidi_streams(bidi_streams.into());
@@ -748,7 +748,7 @@ async fn loopback_endpoint(node: &Node, bidi_streams: u32) -> Endpoint {
 
 /// Connect `joiner` to `endpoint`, as discovery does, and return the
 /// accepted side.
-async fn connect(joiner: &Node, endpoint: &Endpoint) -> Connection {
+pub(super) async fn connect(joiner: &Node, endpoint: &Endpoint) -> Connection {
 	let alpn = crate::service::network::core::PAIRING_ALPN;
 	let sockets = endpoint.bound_sockets();
 	let socket = sockets.into_iter().find(|s| s.is_ipv4()).unwrap();

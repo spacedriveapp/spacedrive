@@ -91,7 +91,9 @@ impl Node {
 	/// The next pairing message this node sent, with its destination.
 	fn sent(&mut self) -> Option<(EndpointId, PairingMessage)> {
 		while let Ok(command) = self.commands.try_recv() {
-			if let EventLoopCommand::SendMessageToNode { node_id, data, .. } = command {
+			if let EventLoopCommand::SendMessageToNode { node_id, data, .. }
+			| EventLoopCommand::SendVouch { node_id, data, .. } = command
+			{
 				return Some((node_id, serde_json::from_slice(&data).unwrap()));
 			}
 		}
@@ -1419,5 +1421,143 @@ async fn another_round_starts_with_fresh_statuses() {
 		vouchee.receive(message, voucher.node()).await;
 		assert_paired_by_vouch(&vouchee, &first, voucher.id()).await;
 		assert_paired_by_vouch(&vouchee, &second, voucher.id()).await;
+	}
+}
+
+/// Connect `node` to `target` over loopback, until `node` counts it as
+/// connected. The connection lasts as long as what is returned.
+async fn reach(node: &mut Node, target: &Node) -> (Endpoint, Connection) {
+	let remote = confirmation_tests::loopback_endpoint(target, 8).await;
+	node.handler.endpoint = Some(confirmation_tests::loopback_endpoint(node, 8).await);
+	let far = confirmation_tests::connect(node, &remote).await;
+	let local = node.handler.endpoint.as_ref().unwrap();
+	let mut path = local.conn_type(target.node()).unwrap();
+	let connected = async {
+		while local.latency(target.node()).is_none() {
+			path.updated().await.unwrap();
+		}
+	};
+	tokio::time::timeout(std::time::Duration::from_secs(30), connected)
+		.await
+		.expect("the target is connected");
+	(remote, far)
+}
+
+async fn queued(node: &Node) -> Vec<VouchingQueueEntry> {
+	let queue = node.handler.vouching_queue.read().await.clone().unwrap();
+	queue.list_entries().await.unwrap()
+}
+
+#[tokio::test]
+async fn revoking_a_device_drops_its_queued_vouches() {
+	let mut voucher = Node::new("voucher").await;
+	let vouchee = Node::new("vouchee").await;
+	let other = Node::new("other").await;
+	let target = Node::new("target").await;
+	pair(&voucher, &target).await;
+	let revoked = pair(&voucher, &vouchee).await;
+	let kept = pair(&voucher, &other).await;
+	for session_id in [revoked, kept] {
+		let targets = vec![target.id()];
+		let handler = &voucher.handler;
+		handler
+			.start_proxy_vouching(session_id, targets)
+			.await
+			.unwrap();
+	}
+	assert_eq!(queued(&voucher).await.len(), 2);
+
+	let ids = {
+		let mut registry = voucher.registry.write().await;
+		registry.revoke_device(vouchee.id()).await.unwrap()
+	};
+	voucher.handler.forget_devices(&ids).await.unwrap();
+	let handler = &voucher.handler;
+	assert!(handler.get_vouching_session(revoked).await.is_none());
+	assert!(handler.get_vouching_session(kept).await.is_some());
+	assert!(!handler.active_sessions.read().await.contains_key(&revoked));
+	let keys: Vec<_> = handler.vouching_keys.read().await.keys().copied().collect();
+	assert_eq!(keys, [(kept, target.id())]);
+
+	// Only the other device's vouch goes out.
+	let _connection = reach(&mut voucher, &target).await;
+	voucher.handler.process_vouching_queue().await.unwrap();
+	let (_, message) = voucher.sent().expect("the other vouch is sent");
+	assert!(matches!(
+		message,
+		PairingMessage::ProxyPairingRequest { session_id, .. } if session_id == kept
+	));
+	assert!(voucher.sent().is_none());
+
+	voucher.restart().await;
+	let left = queued(&voucher).await;
+	assert_eq!(left.len(), 1);
+	assert_eq!(left[0].session_id, kept);
+}
+
+#[tokio::test]
+async fn a_vouch_left_in_the_queue_is_not_sent_for_an_unpaired_device() {
+	let mut voucher = Node::new("voucher").await;
+	let vouchee = Node::new("vouchee").await;
+	let target = Node::new("target").await;
+	pair(&voucher, &target).await;
+	let session_id = pair(&voucher, &vouchee).await;
+	let targets = vec![target.id()];
+	voucher
+		.handler
+		.start_proxy_vouching(session_id, targets.clone())
+		.await
+		.unwrap();
+	let _connection = reach(&mut voucher, &target).await;
+
+	// Revoked without the cleanup, as when that fails.
+	{
+		let mut registry = voucher.registry.write().await;
+		registry.revoke_device(vouchee.id()).await.unwrap();
+	}
+	let left = queued(&voucher).await;
+	assert_eq!(left.len(), 1);
+	let sent = voucher.handler.send_vouch(target.node(), &left[0]).await;
+	assert!(!sent.unwrap());
+	voucher.handler.process_vouching_queue().await.unwrap();
+	assert!(voucher.sent().is_none());
+	assert!(queued(&voucher).await.is_empty());
+
+	let again = voucher
+		.handler
+		.start_proxy_vouching(session_id, targets)
+		.await;
+	assert!(again.is_err());
+	assert!(voucher.sent().is_none());
+}
+
+#[tokio::test]
+async fn a_vouch_for_a_paired_device_is_sent() {
+	// Queued while the target is away, or sent at once.
+	for at_once in [false, true] {
+		let mut voucher = Node::new("voucher").await;
+		let vouchee = Node::new("vouchee").await;
+		let target = Node::new("target").await;
+		pair(&voucher, &target).await;
+		let session_id = pair(&voucher, &vouchee).await;
+		let mut connection = None;
+		if at_once {
+			connection = Some(reach(&mut voucher, &target).await);
+		}
+		voucher
+			.handler
+			.start_proxy_vouching(session_id, vec![target.id()])
+			.await
+			.unwrap();
+		if !at_once {
+			assert!(voucher.sent().is_none());
+			connection = Some(reach(&mut voucher, &target).await);
+			voucher.handler.process_vouching_queue().await.unwrap();
+		}
+		let (node, request) = voucher.sent().expect("the vouch is sent");
+		assert_eq!(node, target.node());
+		target.receive(request, voucher.node()).await;
+		assert!(target.keys_for(vouchee.id()).await.is_some());
+		drop(connection);
 	}
 }

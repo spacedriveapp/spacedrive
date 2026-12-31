@@ -30,6 +30,30 @@ fn address(endpoint: &Endpoint) -> EndpointAddr {
 	EndpointAddr::new(endpoint.id()).with_ip_addr(socket)
 }
 
+fn peer_info(device_id: Uuid, peer: &NetworkIdentity) -> DeviceInfo {
+	DeviceInfo {
+		device_id,
+		device_name: "peer".to_string(),
+		device_slug: "peer".to_string(),
+		device_type: Default::default(),
+		os_version: "test".to_string(),
+		app_version: "test".to_string(),
+		network_fingerprint: peer.network_fingerprint(),
+		last_seen: chrono::Utc::now(),
+	}
+}
+
+async fn pair_in(registry: &RwLock<DeviceRegistry>, device_id: Uuid, peer: &NetworkIdentity) {
+	let info = peer_info(device_id, peer);
+	let keys = crate::service::network::device::SessionKeys::from_shared_secret(vec![9; 32]);
+	registry
+		.write()
+		.await
+		.complete_pairing(device_id, info, keys, None, Default::default(), None, None)
+		.await
+		.unwrap();
+}
+
 /// A running event loop with its own registry.
 struct Local {
 	endpoint: Endpoint,
@@ -67,23 +91,7 @@ impl Local {
 	}
 
 	async fn pair(&self, device_id: Uuid, peer: &NetworkIdentity) {
-		let info = DeviceInfo {
-			device_id,
-			device_name: "peer".to_string(),
-			device_slug: "peer".to_string(),
-			device_type: Default::default(),
-			os_version: "test".to_string(),
-			app_version: "test".to_string(),
-			network_fingerprint: peer.network_fingerprint(),
-			last_seen: chrono::Utc::now(),
-		};
-		let keys = crate::service::network::device::SessionKeys::from_shared_secret(vec![9; 32]);
-		self.registry
-			.write()
-			.await
-			.complete_pairing(device_id, info, keys, None, Default::default(), None, None)
-			.await
-			.unwrap();
+		pair_in(&self.registry, device_id, peer).await;
 	}
 
 	async fn revoke(&self, device_id: Uuid) {
@@ -178,4 +186,91 @@ async fn a_dial_that_outlasts_the_pairing_is_closed() {
 	assert_eq!(local.connected().await, other_id);
 	let registry = local.registry.read().await;
 	assert_eq!(registry.get_device_by_node(node_id), None);
+}
+
+/// A service that is not started, on scratch data.
+async fn service() -> (NetworkingService, tempfile::TempDir) {
+	use crate::crypto::key_manager::KeyManager;
+	let dir = tempfile::tempdir().unwrap();
+	let path = dir.path().to_path_buf();
+	let keys = KeyManager::new_with_fallback(path.clone(), Some(path.join("device_key")));
+	let keys = Arc::new(keys.unwrap());
+	let devices = DeviceManager::init(&path, keys.clone(), Some("local".to_string()));
+	let devices = Arc::new(devices.unwrap());
+	let service = NetworkingService::new(devices, keys, &path, Arc::new(SilentLogger));
+	(service.await.unwrap(), dir)
+}
+
+#[tokio::test]
+async fn revoking_through_the_service_ends_the_vouching_session() {
+	let (service, _dir) = service().await;
+	let (commands, _receiver) = mpsc::unbounded_channel();
+	let pairing = Arc::new(PairingProtocolHandler::new(
+		service.identity().clone(),
+		service.device_registry(),
+		Arc::new(SilentLogger),
+		commands,
+		None,
+		service.active_connections(),
+	));
+	let protocols = service.protocol_registry();
+	protocols
+		.write()
+		.await
+		.register_handler(pairing.clone())
+		.unwrap();
+	let peer = NetworkIdentity::new().await.unwrap();
+	let device_id = Uuid::new_v4();
+	pair_in(&service.device_registry(), device_id, &peer).await;
+	let session_id = Uuid::new_v4();
+	pairing
+		.create_vouching_session(session_id, &peer_info(device_id, &peer))
+		.await
+		.unwrap();
+
+	assert_eq!(service.revoke_device(device_id).await.unwrap(), [device_id]);
+	assert!(pairing.get_vouching_session(session_id).await.is_none());
+}
+
+#[tokio::test]
+async fn a_vouch_is_dropped_if_its_device_is_unpaired_before_it_is_written() {
+	let local = Local::new().await;
+	let [vouchee, other, target] = [
+		NetworkIdentity::new().await.unwrap(),
+		NetworkIdentity::new().await.unwrap(),
+		NetworkIdentity::new().await.unwrap(),
+	];
+	let [device_id, other_id] = [Uuid::new_v4(), Uuid::new_v4()];
+	local.pair(device_id, &vouchee).await;
+	local.pair(other_id, &other).await;
+	let leases = {
+		let registry = local.registry.read().await;
+		[device_id, other_id].map(|id| registry.lease_for_device(id).unwrap().1)
+	};
+	let remote = endpoint(&target).await;
+	let accept = || async { remote.accept().await.unwrap().await.unwrap() };
+	// The event loop dials by node ID, so make the address known.
+	let known = tokio::join!(
+		local.endpoint.connect(address(&remote), MESSAGING_ALPN),
+		accept()
+	);
+
+	local.revoke(device_id).await;
+	for vouchee in leases {
+		let command = EventLoopCommand::SendVouch {
+			node_id: target.node_id(),
+			data: b"vouch".to_vec(),
+			vouchee,
+		};
+		local.commands.send(command).unwrap();
+	}
+	let mut open = Vec::new();
+	for expected in [&b""[..], &b"\0\0\0\x05vouch"[..]] {
+		let conn = soon("a connection", accept()).await;
+		let (_, mut recv) = soon("a stream", conn.accept_bi()).await.unwrap();
+		let data = soon("the message", recv.read_to_end(64)).await.unwrap();
+		assert_eq!(data, expected);
+		open.push(conn);
+	}
+	drop(known);
 }

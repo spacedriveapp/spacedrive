@@ -5,7 +5,7 @@ use crate::service::network::{
 		NetworkEvent, BYTERANGE_ALPN, FILE_TRANSFER_ALPN, JOB_ACTIVITY_ALPN, MESSAGING_ALPN,
 		PAIRING_ALPN, REMOTE_OPS_ALPN, SYNC_ALPN,
 	},
-	device::DeviceRegistry,
+	device::{DeviceRegistry, PairingLease},
 	protocol::ProtocolRegistry,
 	utils::{logging::NetworkLogger, NetworkIdentity},
 	NetworkingError, Result,
@@ -46,6 +46,13 @@ pub enum EventLoopCommand {
 		node_id: EndpointId,
 		protocol: String,
 		data: Vec<u8>,
+	},
+	/// A pairing message that introduces a device. It is dropped if that
+	/// device is unpaired before the message is written.
+	SendVouch {
+		node_id: EndpointId,
+		data: Vec<u8>,
+		vouchee: PairingLease,
 	},
 
 	// Shutdown
@@ -549,7 +556,7 @@ impl NetworkingEventLoop {
 
 				if let Some(node_id) = node_id {
 					// Send to node
-					self.send_to_node(node_id, &protocol, data).await;
+					self.send_to_node(node_id, &protocol, data, None).await;
 				} else {
 					self.logger
 						.warn(&format!("No node ID found for device {}", device_id))
@@ -562,7 +569,16 @@ impl NetworkingEventLoop {
 				protocol,
 				data,
 			} => {
-				self.send_to_node(node_id, &protocol, data).await;
+				self.send_to_node(node_id, &protocol, data, None).await;
+			}
+
+			EventLoopCommand::SendVouch {
+				node_id,
+				data,
+				vouchee,
+			} => {
+				self.send_to_node(node_id, "pairing", data, Some(&vouchee))
+					.await;
 			}
 
 			EventLoopCommand::ConnectionLost {
@@ -767,8 +783,15 @@ impl NetworkingEventLoop {
 		}
 	}
 
-	/// Send a message to a specific node
-	async fn send_to_node(&self, node_id: EndpointId, protocol: &str, data: Vec<u8>) {
+	/// Send a message to a specific node, unless `lease` has ended by the time
+	/// it can be written
+	async fn send_to_node(
+		&self,
+		node_id: EndpointId,
+		protocol: &str,
+		data: Vec<u8>,
+		lease: Option<&PairingLease>,
+	) {
 		self.logger
 			.debug(&format!(
 				"Sending {} message to {} ({} bytes)",
@@ -835,6 +858,13 @@ impl NetworkingEventLoop {
 						// Bidirectional stream
 						match conn.open_bi().await {
 							Ok((mut send, _recv)) => {
+								if lease.is_some_and(|lease| !lease.is_active()) {
+									self.logger
+.info("Dropped a message about a device that is no longer paired")
+.await;
+									return;
+								}
+
 								// Both handlers read a length before the message
 								let len = data.len() as u32;
 								if let Err(e) = send.write_all(&len.to_be_bytes()).await {
