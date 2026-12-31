@@ -2152,6 +2152,13 @@ impl VolumeIndex {
 		self.find_source(id).map(|located| located.record.root)
 	}
 
+	/// The durable half of a source's root, which stays known while its drive
+	/// is away: relative to the volume, or absolute when it has none.
+	pub fn recorded_root(&self, id: Uuid) -> Option<PathBuf> {
+		self.find_source(id)
+			.map(|located| PathBuf::from(located.record.relative_root))
+	}
+
 	/// The durable store that should hold `path`, opened on first use.
 	///
 	/// The innermost registered source wins, which is what makes a source

@@ -20,12 +20,17 @@ use crate::domain::device::{parse_device_form_factor_from_string, Device};
 use crate::domain::volume::{
 	DiskType, FileSystem, Volume, VolumeFingerprint, VolumeState, VolumeType,
 };
+use crate::ops::indexing::volume_index::SourceStatus;
 use crate::service::network::device::registry::DeviceRegistry;
+use crate::service::network::protocol::peer_paths::{self, Protected};
+use crate::service::thumbs::sidecars::SidecarRow;
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::stream::{FuturesUnordered, StreamExt};
 use iroh::EndpointId;
+use sd_store::file::FileKind;
 use serde::{Deserialize, Serialize};
+use std::collections::{HashMap, HashSet};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
@@ -515,7 +520,108 @@ impl ByteRangeProtocolHandler {
 		Ok(())
 	}
 
-	/// One page of a registered source's sidecars, as its WebP is stored.
+	/// The next `limit` sidecars of `source` a paired device may have, with the
+	/// id of their store. A replica takes a short page for the last one and
+	/// resumes after the last row it was given, so rows left out are made up
+	/// for with later ones and a short page still means the end.
+	async fn sidecar_page(
+		&self,
+		source: &SourceStatus,
+		mut after: u64,
+		limit: u32,
+	) -> anyhow::Result<(Uuid, Vec<SidecarRow>)> {
+		let protected = Arc::new(Protected::of(&self.context).await);
+		let mut page: Option<(Uuid, Vec<SidecarRow>)> = None;
+		loop {
+			let (store, rows) = self
+				.context
+				.thumbs
+				.sidecar_rows(source.id, after, MAX_SIDECAR_PAGE)
+				.await?;
+			let (first, kept) = page.get_or_insert_with(|| (store, Vec::new()));
+			anyhow::ensure!(*first == store, "the sidecars were replaced");
+			let exhausted = rows.len() < MAX_SIDECAR_PAGE as usize;
+			if let Some(last) = rows.last() {
+				after = last.seq;
+				kept.extend(self.open_sidecars(&protected, source, rows).await?);
+			}
+			if exhausted || kept.len() >= limit as usize {
+				kept.truncate(limit as usize);
+				return Ok((store, std::mem::take(kept)));
+			}
+		}
+	}
+
+	/// The rows whose file is outside Spacedrive's own folders. A sidecar names
+	/// its record, and the record gives the path.
+	///
+	/// A row with no record has no path to check and is left out. Its file is
+	/// gone, so no replica lists it, or is not recorded yet, and then a replica
+	/// asks for the tile by path when it shows the file. While the source's
+	/// drive is away its files are judged by their recorded paths, and links
+	/// are left out because where they lead cannot be read.
+	async fn open_sidecars(
+		&self,
+		protected: &Arc<Protected>,
+		source: &SourceStatus,
+		rows: Vec<SidecarRow>,
+	) -> anyhow::Result<Vec<SidecarRow>> {
+		let index = self.context.volume_index();
+		// An error rather than an empty page, which a replica would take for
+		// having read everything.
+		let db = index
+			.read_store(source.id)
+			.await
+			.ok_or_else(|| anyhow::anyhow!("the source's records cannot be read"))?;
+		let uuids: Vec<Uuid> = rows.iter().map(|row| row.uuid).collect();
+		let entries = sd_store::read::entries_by_uuids(db.pool(), &uuids).await?;
+		let mut missing: HashSet<Uuid> = uuids.into_iter().collect();
+		let mut paths: HashMap<Uuid, PathBuf> = HashMap::new();
+		for entry in entries {
+			missing.remove(&entry.uuid);
+			if source.attached || entry.kind != FileKind::Symlink {
+				paths.insert(entry.uuid, PathBuf::from(entry.relative_path));
+			}
+		}
+
+		// A source whose drive is away can have no root here. Only the names in
+		// its recorded paths are left to go by.
+		if source.root.as_os_str().is_empty() {
+			let recorded = index.recorded_root(source.id).unwrap_or_default();
+			return Ok(rows
+				.into_iter()
+				.filter(|row| {
+					paths
+						.get(&row.uuid)
+						.is_some_and(|path| !peer_paths::is_named_own(&recorded.join(path)))
+				})
+				.collect());
+		}
+		for path in paths.values_mut() {
+			*path = source.root.join(&*path);
+		}
+
+		// The drive's map can be ahead of the store. It is only asked for what
+		// the store lacks, since finding a record in it is a scan.
+		if source.attached && !missing.is_empty() {
+			let arena = index.resolve_index(&source.root).read_owned().await;
+			let found = tokio::task::spawn_blocking(move || arena.paths_by_uuids(&missing)).await?;
+			paths.extend(found);
+		}
+		let located = rows
+			.into_iter()
+			.filter_map(|row| Some((paths.remove(&row.uuid)?, row)))
+			.collect();
+		let open = protected
+			.clone()
+			.keep_open_paths(located, |(path, _)| path)
+			.await
+			.map_err(anyhow::Error::msg)?;
+		Ok(open.into_iter().map(|(_, row)| row).collect())
+	}
+
+	/// One page of a registered source's sidecars, as its WebP is stored,
+	/// without the files a paired device may not read.
 	async fn serve_sidecars<W: AsyncWrite + Send + Unpin>(
 		&self,
 		source_id: Uuid,
@@ -523,19 +629,12 @@ impl ByteRangeProtocolHandler {
 		limit: u32,
 		send: &mut W,
 	) -> anyhow::Result<()> {
-		let registered = self
-			.context
-			.volume_index()
-			.sources()
-			.iter()
-			.any(|source| source.id == source_id);
-		if !registered {
+		let sources = self.context.volume_index().sources();
+		let Some(source) = sources.iter().find(|source| source.id == source_id) else {
 			return write_frame(send, &ByteRangeResponse::Error("no such source".into())).await;
-		}
+		};
 		let (store, rows) = match self
-			.context
-			.thumbs
-			.sidecar_rows(source_id, after, limit.min(MAX_SIDECAR_PAGE))
+			.sidecar_page(source, after, limit.min(MAX_SIDECAR_PAGE))
 			.await
 		{
 			Ok(page) => page,
@@ -1181,6 +1280,203 @@ mod tests {
 		assert_eq!(
 			handler.locate_path(&root.join("libraries")).await,
 			Err("path is not served to paired devices".to_string())
+		);
+	}
+
+	/// Every row a paired device gets for `source_id`, read page by page the
+	/// way a replica reads them.
+	async fn fetched_sidecars(
+		handler: &ByteRangeProtocolHandler,
+		node: EndpointId,
+		source_id: Uuid,
+		limit: u32,
+	) -> Vec<Uuid> {
+		use crate::service::network::protocol::ProtocolHandler;
+		let mut all = Vec::new();
+		let mut after = 0;
+		loop {
+			let mut request = Vec::new();
+			let fetch = ByteRangeRequest::FetchSidecars {
+				source_id,
+				after,
+				limit,
+			};
+			write_frame(&mut request, &fetch).await.expect("request");
+			let (send, mut answer) = tokio::io::duplex(1024 * 1024);
+			let recv = Box::new(std::io::Cursor::new(request));
+			let serve = handler.handle_stream(Box::new(send), recv, node);
+			let read = async {
+				let page = read_frame(&mut answer).await.expect("page");
+				let ByteRangeResponse::SidecarPage { rows, .. } = page else {
+					panic!("expected a page, got {page:?}");
+				};
+				let mut got = Vec::new();
+				for _ in 0..rows {
+					let row = read_frame(&mut answer).await.expect("row");
+					let ByteRangeResponse::Sidecar { seq, uuid, len, .. } = row else {
+						panic!("expected a sidecar, got {row:?}");
+					};
+					let mut webp = vec![0; len as usize];
+					answer.read_exact(&mut webp).await.expect("bytes");
+					got.push((seq, uuid));
+				}
+				got
+			};
+			let ((), got) = tokio::join!(serve, read);
+			after = got.last().map_or(after, |(seq, _)| *seq);
+			let short = got.len() < limit as usize;
+			all.extend(got.into_iter().map(|(_, uuid)| uuid));
+			if short {
+				return all;
+			}
+		}
+	}
+
+	/// Tiles this device made for files in Spacedrive's own folders stay here;
+	/// the rest of the source's are served, also while its folder is away.
+	#[tokio::test]
+	async fn sidecars_of_spacedrives_own_folders_are_left_out() {
+		use crate::ops::files::fixture::{Fixture, T};
+		use crate::ops::indexing::{metadata::EntryMetadata, state::EntryKind};
+		use crate::service::thumbs::{GenerationOutcome, ThumbnailGenerationMode};
+
+		let fixture = Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let index = context.volume_index();
+		let data_id = index
+			.register_source_in(Some(fixture.library.id()), &context.data_dir, None)
+			.await
+			.expect("registered");
+		let data = index.source_root(data_id).expect("root");
+		let source_id = index.source_id_for(&fixture.source).expect("source");
+
+		let node = iroh::SecretKey::from_bytes(&[7; 32]).public();
+		let mut registry = DeviceRegistry::new(
+			context.device_manager.clone(),
+			context.key_manager.clone(),
+			Arc::new(crate::service::network::utils::logging::SilentLogger),
+		);
+		registry
+			.update_device_from_connection(Uuid::now_v7(), node, true, None)
+			.await
+			.expect("paired");
+		let handler =
+			ByteRangeProtocolHandler::new(context.clone(), Arc::new(RwLock::new(registry)));
+
+		// Each source starts and ends with files that are left out.
+		let cases = [
+			(
+				source_id,
+				fixture.source.clone(),
+				[
+					("Old.sdlibrary/a.png", false),
+					("drive/.spacedrive/sources/one/b.png", false),
+					("c.png", true),
+					("photos/d.png", true),
+					("Old.sdlibrary/e.png", false),
+				],
+			),
+			(
+				data_id,
+				data,
+				[
+					("own/a.png", false),
+					("b.png", false),
+					("spaces/one/c.png", true),
+					("spaces/one/d.png", true),
+					("own/e.png", false),
+				],
+			),
+		];
+		let mut expected = Vec::new();
+		for (id, root, files) in &cases {
+			let entries = files.map(|(path, _)| (path, FileKind::File, 1, T, None, None, None));
+			fixture.index(root, &entries).await;
+			let db = index.store_for(root).await.expect("store");
+			let mut open = Vec::new();
+			for (name, served) in files {
+				let path = root.join(name);
+				std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+				image::RgbaImage::new(4, 4).save(&path).expect("image");
+				let uuid = db
+					.db()
+					.resolve_path(name)
+					.await
+					.expect("lookup")
+					.expect("recorded");
+				let metadata = EntryMetadata {
+					path: path.clone(),
+					kind: EntryKind::File,
+					size: 1,
+					modified: None,
+					accessed: None,
+					created: None,
+					inode: None,
+					permissions: None,
+					uid: None,
+					gid: None,
+					link_target: None,
+					is_hidden: false,
+				};
+				let arena = index.resolve_index(&path);
+				arena
+					.write()
+					.await
+					.add_entry(path.clone(), uuid, metadata)
+					.expect("entry");
+				arena.write().await.set_uuid(&path, uuid);
+				let made = context
+					.thumbs
+					.generate_one(&path, ThumbnailGenerationMode::Force)
+					.await;
+				assert_eq!(made, GenerationOutcome::Generated, "{name}");
+				if *served {
+					open.push(uuid);
+				}
+			}
+			let (_, held) = context
+				.thumbs
+				.sidecar_rows(*id, 0, MAX_SIDECAR_PAGE)
+				.await
+				.expect("rows");
+			assert_eq!(held.len(), files.len(), "this device holds every tile");
+			for limit in [1, 2, MAX_SIDECAR_PAGE] {
+				let got = fetched_sidecars(&handler, node, *id, limit).await;
+				assert_eq!(got, open, "pages of {limit}");
+			}
+			expected.push(open);
+		}
+
+		// A tile with no record left has no path to check.
+		let store = index.store_for(&fixture.source).await.expect("store");
+		let file = crate::infra::source_dirs::SourceDirs::under_data_dir(&context.data_dir)
+			.expect("dirs")
+			.sidecars_file(source_id);
+		let tiles = context.thumbs.sidecar_store(&file).await.expect("tiles");
+		let tile = tiles
+			.read(expected[0][0])
+			.await
+			.expect("read")
+			.expect("held");
+		tiles
+			.record(vec![(Uuid::now_v7(), tile)])
+			.await
+			.expect("recorded");
+		assert_eq!(
+			fetched_sidecars(&handler, node, source_id, MAX_SIDECAR_PAGE).await,
+			expected[0]
+		);
+		drop(store);
+
+		// With the folder away the recorded paths decide.
+		std::fs::remove_dir_all(&fixture.source).expect("removed");
+		assert!(index
+			.sources()
+			.iter()
+			.any(|source| source.id == source_id && !source.attached));
+		assert_eq!(
+			fetched_sidecars(&handler, node, source_id, MAX_SIDECAR_PAGE).await,
+			expected[0]
 		);
 	}
 

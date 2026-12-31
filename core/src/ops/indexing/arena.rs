@@ -832,6 +832,17 @@ impl Arena {
 			.map(|(path, _)| path.clone())
 	}
 
+	/// The paths of the entries with these UUIDs, in one pass over the map.
+	pub fn paths_by_uuids(&self, uuids: &HashSet<Uuid>) -> HashMap<Uuid, PathBuf> {
+		self.path_index
+			.iter()
+			.filter_map(|(path, id)| {
+				let uuid = self.entry_uuids.get(id)?;
+				uuids.contains(uuid).then(|| (*uuid, path.clone()))
+			})
+			.collect()
+	}
+
 	pub fn get_content_kind(&self, path: &PathBuf) -> ContentKind {
 		let entry_id = match self.path_index.get(path) {
 			Some(&id) => id,

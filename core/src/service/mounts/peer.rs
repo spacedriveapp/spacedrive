@@ -726,6 +726,10 @@ async fn pull_sidecars(
 		copy.apply(store, rows).await?;
 		copied += count;
 		if count < MAX_SIDECAR_PAGE as usize {
+			// Everything up to the listed cursor was written before the page
+			// was read. The owner may have left the last of it out.
+			copy.read_to(info.sidecar_store, info.sidecar_cursor)
+				.await?;
 			return Ok(copied);
 		}
 	}

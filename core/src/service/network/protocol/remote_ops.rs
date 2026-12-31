@@ -302,7 +302,6 @@ pub const PEER_LIMITED: &[&str] = &[
 	"files.link",
 	"files.createFolder",
 	"files.trash_empty",
-	"libraries.backup",
 	"media.timeline.export",
 	"media.footage.export",
 	"sources.track",
@@ -334,6 +333,7 @@ pub const PEER_REFUSED: &[&str] = &[
 	"libraries.create",
 	"libraries.open",
 	"libraries.rename",
+	"libraries.backup",
 	"libraries.restore",
 	"libraries.delete",
 	"core.reset",
@@ -462,15 +462,17 @@ pub const PEER_READS: &[&str] = &[
 	"processes.leases",
 ];
 
-/// Queries that open a file their input names. Each needs an arm in
-/// `peer_paths`, as [`PEER_LIMITED`] does. The searches are not listed: they
-/// check the folder they resolve and what they find in it.
+/// Queries that open a file their input names, or answer with what was
+/// derived from it. Each needs an arm in `peer_paths`, as [`PEER_LIMITED`]
+/// does. The searches are not listed: they check the folder they resolve and
+/// what they find in it.
 pub const PEER_LIMITED_READS: &[&str] = &[
 	"files.sidecars",
 	"media.sidecars",
 	"media.shots.list",
 	"media.footage.read",
 	"media.footage.status",
+	"decisions.get",
 ];
 
 /// Queries a peer may never make. Verifying a backup opens the files its
@@ -814,7 +816,12 @@ mod tests {
 
 	#[test]
 	fn host_administration_is_closed_to_peers() {
-		for name in ["libraries.restore", "libraries.delete", "core.reset"] {
+		for name in [
+			"libraries.backup",
+			"libraries.restore",
+			"libraries.delete",
+			"core.reset",
+		] {
 			let method = format!("action:{name}.input");
 			assert_eq!(peer_access(&method), PeerAccess::Refused, "{method}");
 			assert_eq!(

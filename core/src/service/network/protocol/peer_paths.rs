@@ -36,6 +36,7 @@ use same_file::Handle;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
 use tokio::sync::Semaphore;
+use uuid::Uuid;
 
 use crate::{
 	config::{default_data_dir_path, path_spellings, MANAGED_DIR, WORKSPACES_DIR},
@@ -56,11 +57,10 @@ use crate::{
 			CreateFolderInput, FileRenameBatchInput, FileRenameInput,
 		},
 		grants::{bucket::BucketUrl, scope::split_existing},
-		libraries::backup::LibraryBackupInput,
 		media::footage::FootageExportInput,
 		search::grep::query::CancelOnDrop,
 		sources::{DeleteSourceInput, RelocateSourceInput, TrackSourceInput},
-		spaces::{SpaceCreateInput, SpaceExportInput, SpaceImportInput},
+		spaces::{self, SpaceCreateInput, SpaceExportInput, SpaceImportInput},
 	},
 };
 
@@ -405,9 +405,20 @@ async fn checks(context: &CoreContext, name: &str, payload: &Value) -> Result<Ve
 				}
 			}
 		}
-		"libraries.backup" => checks.push(Check::Entry(parse!(LibraryBackupInput).destination)),
 		"sources.track" => checks.extend(on_disk(parse!(TrackSourceInput).path)),
-		"sources.relocate" => checks.push(Check::Entry(parse!(RelocateSourceInput).root)),
+		"sources.relocate" => {
+			let input = parse!(RelocateSourceInput);
+			checks.push(Check::Entry(input.root));
+			// What the catalog holds is checked by its path under the root, so
+			// a root that holds one of these folders stays where it is. A
+			// source whose drive is away has no root to look at.
+			let id = Uuid::parse_str(input.source_id.trim()).ok();
+			let root = id.and_then(|id| context.volume_index().source_root(id));
+			checks.extend(
+				root.filter(|root| !root.as_os_str().is_empty())
+					.map(Check::read),
+			);
+		}
 		"sources.delete" => {
 			if parse!(DeleteSourceInput).delete_catalog {
 				return Err(" with delete_catalog; run it on that device".to_string());
@@ -422,9 +433,14 @@ async fn checks(context: &CoreContext, name: &str, payload: &Value) -> Result<Ve
 		| "media.sidecars"
 		| "media.shots.list"
 		| "media.footage.read"
-		| "media.footage.status" => add!(&parse!(NamedFile).path, Check::Entry),
+		| "media.footage.status"
+		| "decisions.get" => add!(&parse!(NamedFile).path, Check::Entry),
 		"spaces.create" => checks.extend(parse!(SpaceCreateInput).path.and_then(on_disk)),
-		"spaces.export" => checks.push(Check::Entry(parse!(SpaceExportInput).path)),
+		"spaces.export" => {
+			let input = parse!(SpaceExportInput);
+			checks.push(Check::Entry(input.path));
+			checks.extend(space_folder(context, input.id).await?.map(Check::indexed));
+		}
 		"spaces.import" => {
 			let input = parse!(SpaceImportInput);
 			checks.push(Check::Entry(input.path));
@@ -432,9 +448,11 @@ async fn checks(context: &CoreContext, name: &str, payload: &Value) -> Result<Ve
 		}
 		"media.footage.export" => {
 			let input = parse!(FootageExportInput);
-			for path in input.paths.iter().chain([&input.destination]) {
-				add!(path, Check::Entry);
+			// A folder stands for every video in it.
+			for path in &input.paths {
+				add!(path, Check::indexed);
 			}
+			add!(&input.destination, Check::Entry);
 		}
 		#[cfg(feature = "footage-clips")]
 		"media.timeline.export" => {
@@ -449,11 +467,31 @@ async fn checks(context: &CoreContext, name: &str, payload: &Value) -> Result<Ve
 	Ok(checks)
 }
 
+/// The folder of the space `id`, whose files an export copies. `None` when no
+/// open library has the space, which the export then reports.
+async fn space_folder(context: &CoreContext, id: Uuid) -> Result<Option<PathBuf>, String> {
+	for library in context.libraries().await.get_open_libraries().await {
+		let spaces = spaces::store::all(&library, context)
+			.await
+			.map_err(|error| format!(": its paths could not be checked: {error}"))?;
+		if let Some(space) = spaces.into_iter().find(|space| space.id == id) {
+			return match space.path {
+				Some(path) => Ok(on_this_disk(path)),
+				None => Err(" while the space's drive is away".to_string()),
+			};
+		}
+	}
+	Ok(None)
+}
+
+/// `path`, unless it is a bucket URL.
+fn on_this_disk(path: PathBuf) -> Option<PathBuf> {
+	BucketUrl::parse(&path).is_none().then_some(path)
+}
+
 /// A path field that may also be a bucket URL, which is not on this disk.
 fn on_disk(path: PathBuf) -> Option<Check> {
-	BucketUrl::parse(&path)
-		.is_none()
-		.then_some(Check::Entry(path))
+	on_this_disk(path).map(Check::Entry)
 }
 
 /// Where `path` is on this device: nowhere for another device or a bucket,
@@ -514,6 +552,21 @@ impl Protected {
 		.map_err(|error| format!("the results could not be checked: {error}"))
 	}
 
+	/// The entries of `found` whose absolute path, given by `path`, is outside
+	/// these folders.
+	pub(super) async fn keep_open_paths<T: Send + 'static>(
+		self: Arc<Self>,
+		mut found: Vec<T>,
+		path: fn(&T) -> &Path,
+	) -> Result<Vec<T>, String> {
+		tokio::task::spawn_blocking(move || {
+			found.retain(|entry| resolve(path(entry)).is_ok_and(|real| !self.holds(&real)));
+			found
+		})
+		.await
+		.map_err(|error| format!("the results could not be checked: {error}"))
+	}
+
 	/// Which entries a walk that follows no links leaves out, given each
 	/// one's path and whether it is a folder. The walk must start at a scope
 	/// that was admitted and ask about a folder before what is in it. The way
@@ -551,7 +604,7 @@ impl Protected {
 		}
 	}
 
-	async fn of(context: &CoreContext) -> Self {
+	pub(super) async fn of(context: &CoreContext) -> Self {
 		let data = data_dirs(&context.data_dir);
 		let mut libraries = Vec::new();
 		let manager = context.library_manager.read().await.clone();
@@ -795,7 +848,7 @@ fn beneath<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
 }
 
 /// Whether `path` is in a library or a catalogs folder, by name.
-fn is_named_own(path: &Path) -> bool {
+pub(super) fn is_named_own(path: &Path) -> bool {
 	catalog_of(path).is_some()
 		|| path
 			.components()

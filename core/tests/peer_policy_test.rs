@@ -375,8 +375,26 @@ impl Host {
 			"config.app.update" => json!({ "theme": "dark" }),
 			"device.update" => json!({ "name": "Renamed" }),
 			"libraries.create" => json!({ "name": "Another" }),
+			"libraries.backup" => json!({
+				"library_id": self.library.id(),
+				"destination": self.temp.path().join("files/second backup"),
+			}),
 			other => panic!("no input for {other}"),
 		}
+	}
+
+	/// Run `method` as the person at this device.
+	async fn local(&self, method: &str, input: Value) -> anyhow::Result<Value> {
+		execute_json_operation_with_context(
+			method,
+			Some(self.library.id()),
+			input,
+			&self.core.context,
+			Caller::Local,
+			None,
+		)
+		.await
+		.map_err(anyhow::Error::msg)
 	}
 
 	/// The serving side of remote ops, with one device paired directly and
@@ -486,6 +504,23 @@ async fn assert_closed_to_peers(name: &str) -> anyhow::Result<()> {
 		.get_library(host.library.id())
 		.await
 		.is_some());
+	Ok(())
+}
+
+#[tokio::test]
+async fn peers_cannot_back_up_a_library() -> anyhow::Result<()> {
+	assert_closed_to_peers("libraries.backup").await?;
+
+	// The person at this device still can.
+	let host = Host::new().await?;
+	host.local(
+		"action:libraries.backup.input",
+		host.input("libraries.backup"),
+	)
+	.await?;
+	let backup = host.temp.path().join("files/second backup");
+	assert!(backup.join("manifest.json").is_file());
+	assert!(backup.join("library/library.db").is_file());
 	Ok(())
 }
 
@@ -732,10 +767,6 @@ async fn peers_cannot_name_spacedrives_own_folders() -> anyhow::Result<()> {
 			"files.createFolder",
 			json!({ "parent": physical(&into), "name": "new", "items": [physical(&owned)] }),
 		),
-		(
-			"libraries.backup",
-			json!({ "library_id": host.library.id(), "destination": data.join("backup") }),
-		),
 		("sources.track", json!({ "path": data.join("adapters") })),
 		("sources.relocate", json!({ "source_id": id, "root": data })),
 		(
@@ -965,6 +996,7 @@ async fn a_peers_reads_of_a_named_path_are_checked() -> anyhow::Result<()> {
 		("query:files.sidecars", json!({ "path": physical(&own) })),
 		("query:media.sidecars", json!({ "path": physical(&own) })),
 		("query:media.shots.list", json!({ "path": physical(&own) })),
+		("query:decisions.get", json!({ "path": physical(&own) })),
 		(
 			"query:media.footage.status",
 			json!({ "path": physical(&own) }),
@@ -984,6 +1016,10 @@ async fn a_peers_reads_of_a_named_path_are_checked() -> anyhow::Result<()> {
 			"query:files.sidecars",
 			json!({ "path": physical(&ordinary) }),
 		),
+		(
+			"query:decisions.get",
+			json!({ "path": physical(&ordinary) }),
+		),
 	] {
 		let response = call(method, input).await;
 		assert!(
@@ -991,6 +1027,65 @@ async fn a_peers_reads_of_a_named_path_are_checked() -> anyhow::Result<()> {
 			"{method}: {response:?}"
 		);
 	}
+	Ok(())
+}
+
+/// An export copies a space's files, so a peer cannot export a space that
+/// holds one of Spacedrive's own folders.
+#[tokio::test]
+async fn a_peers_export_checks_what_the_space_holds() -> anyhow::Result<()> {
+	let host = Host::new().await?;
+	let (handler, peers) = host.peers().await?;
+	let files = host.temp.path().join("files");
+	std::fs::create_dir_all(files.join("holds/Old.sdlibrary"))?;
+	std::fs::write(files.join("holds/Old.sdlibrary/file"), "fake")?;
+	std::fs::create_dir(files.join("plain"))?;
+	std::fs::write(files.join("plain/note.txt"), "note")?;
+	for (name, open) in [("holds", false), ("plain", true)] {
+		let created = host
+			.local(
+				"action:spaces.create.input",
+				json!({ "kind": "folder", "path": files.join(name) }),
+			)
+			.await?;
+		let export = |path: &Path| json!({ "id": created["space"]["id"], "path": path });
+		let out = files.join(format!("{name}.sdspace"));
+		let response = handler
+			.respond_call(
+				peers[0].1,
+				"action:spaces.export.input".into(),
+				Some(host.library.id()),
+				export(&out),
+			)
+			.await;
+		assert_eq!(refused(&response), !open, "{name}: {response:?}");
+		assert_eq!(out.exists(), open, "{name}: {response:?}");
+		let local = files.join(format!("{name} local.sdspace"));
+		host.local("action:spaces.export.input", export(&local))
+			.await?;
+		assert!(local.exists(), "{name}");
+	}
+	Ok(())
+}
+
+/// A source whose root holds the data directory is not moved by a peer.
+#[tokio::test]
+async fn a_peers_relocation_checks_the_current_root() -> anyhow::Result<()> {
+	let host = Host::new().await?;
+	let (handler, peers) = host.peers().await?;
+	let temp = host.temp.path().canonicalize()?;
+	let tracked = host
+		.local("action:sources.track.input", json!({ "path": temp }))
+		.await?;
+	let response = handler
+		.respond_call(
+			peers[0].1,
+			"action:sources.relocate.input".into(),
+			Some(host.library.id()),
+			json!({ "source_id": tracked["id"], "root": temp.join("files/into") }),
+		)
+		.await;
+	assert!(refused(&response), "{response:?}");
 	Ok(())
 }
 
