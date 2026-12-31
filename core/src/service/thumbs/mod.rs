@@ -31,6 +31,7 @@ pub mod sidecars;
 mod thumbstrip;
 
 pub(crate) use ffmpeg::is_video;
+pub(crate) use service::made_from;
 pub use service::{
 	GenerationOutcome, MadeArtifact, MadeThumbs, ThumbService, Thumbnail, ThumbnailGenerationMode,
 	Thumbstrip, ThumbstripIdentity, TileIdentity, TILE,

@@ -1042,12 +1042,7 @@ impl ThumbService {
 		} else {
 			false
 		};
-		let recipe = if sd_images::is_raw(path) {
-			RAW_THUMBNAIL_RECIPE
-		} else {
-			THUMBNAIL_RECIPE
-		};
-		identity.version = thumbnail_version(identity.version, recipe, ffmpeg);
+		identity.version = thumbnail_version(identity.version, recipe_for(path), ffmpeg);
 		Some(identity)
 	}
 
@@ -1375,6 +1370,32 @@ fn restored(stored: StoredTile, version: u64) -> Option<TilePixels> {
 		version: stored.version,
 		frame: stored.frame,
 		bgra,
+	})
+}
+
+fn recipe_for(path: &Path) -> u64 {
+	if sd_images::is_raw(path) {
+		RAW_THUMBNAIL_RECIPE
+	} else {
+		THUMBNAIL_RECIPE
+	}
+}
+
+/// Whether a tile of `version` was made from the regular file now at `path`,
+/// by any recipe so far. A record keeps its id when something else takes its
+/// path, so the id alone does not say what the tile shows. Reads the disk.
+pub(crate) fn made_from(path: &Path, version: u64) -> bool {
+	let Ok(metadata) = std::fs::symlink_metadata(path) else {
+		return false;
+	};
+	let Some(modified) = metadata.modified().ok().filter(|_| metadata.is_file()) else {
+		return false;
+	};
+	let source = source_version(metadata.len(), modified);
+	(1..=recipe_for(path)).any(|recipe| {
+		[false, true]
+			.into_iter()
+			.any(|ffmpeg| thumbnail_version(source, recipe, ffmpeg) == version)
 	})
 }
 

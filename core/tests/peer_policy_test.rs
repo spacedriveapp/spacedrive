@@ -1068,6 +1068,65 @@ async fn a_peers_export_checks_what_the_space_holds() -> anyhow::Result<()> {
 	Ok(())
 }
 
+/// Two libraries can hold a space with the same id. An export is checked
+/// against the one it runs in.
+#[tokio::test]
+async fn a_peers_export_checks_the_library_it_names() -> anyhow::Result<()> {
+	let host = Host::new().await?;
+	let (handler, peers) = host.peers().await?;
+	let context = &host.core.context;
+	let other = host
+		.core
+		.libraries
+		.create_library("Other", None, context.clone())
+		.await?;
+	let files = host.temp.path().join("files");
+	std::fs::create_dir_all(files.join("holds/Old.sdlibrary"))?;
+	std::fs::create_dir(files.join("plain"))?;
+	std::fs::write(files.join("plain/note.txt"), "note")?;
+
+	let mut spaces = Vec::new();
+	for (library, name) in [(host.library.id(), "plain"), (other.id(), "holds")] {
+		let created = execute_json_operation_with_context(
+			"action:spaces.create.input",
+			Some(library),
+			json!({ "kind": "folder", "path": files.join(name) }),
+			context,
+			Caller::Local,
+			None,
+		)
+		.await
+		.map_err(anyhow::Error::msg)?;
+		let id = |key: &str| Uuid::parse_str(created["space"][key].as_str().unwrap_or_default());
+		spaces.push((id("id")?, id("source_id")?));
+	}
+	let shared = spaces[0].0;
+	let index = context.volume_index();
+	let root = index.source_root(spaces[1].1).expect("root");
+	let store = index.store_for(&root).await.expect("store");
+	let mut row = store.db().space(spaces[1].0).await?.expect("space");
+	row.uuid = shared;
+	assert!(store.db().put_space(&row).await?);
+
+	for (library, name, open) in [
+		(host.library.id(), "plain", true),
+		(other.id(), "holds", false),
+	] {
+		let out = files.join(format!("{name}.sdspace"));
+		let response = handler
+			.respond_call(
+				peers[0].1,
+				"action:spaces.export.input".into(),
+				Some(library),
+				json!({ "id": shared, "path": out }),
+			)
+			.await;
+		assert_eq!(refused(&response), !open, "{name}: {response:?}");
+		assert_eq!(out.exists(), open, "{name}: {response:?}");
+	}
+	Ok(())
+}
+
 /// A source whose root holds the data directory is not moved by a peer.
 #[tokio::test]
 async fn a_peers_relocation_checks_the_current_root() -> anyhow::Result<()> {

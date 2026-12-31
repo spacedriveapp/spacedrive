@@ -580,17 +580,10 @@ impl RemoteOpsProtocolHandler {
 			tracing::info!(%device_id, method, "remote_ops: refused a call from a paired device");
 			return RemoteOpResponse::Err(refusal(&method));
 		}
-		if peer_access(&method) == PeerAccess::Limited {
-			let name = op_name(&method);
-			if let Err(reason) = peer_paths::check(&self.context, name, &payload).await {
-				tracing::info!(%device_id, method, "remote_ops: refused a path from a paired device");
-				return RemoteOpResponse::Err(format!("{name}{NOT_FROM_A_PEER}{reason}"));
-			}
-		}
-
 		// A caller that names no library means "your library": resolve the
 		// first open one so library ops work without the caller learning the
 		// serving device's library ids first. Core ops ignore the value.
+		// The path check reads the same library the call then runs in.
 		let library_id = match library_id {
 			Some(id) => Some(id),
 			None => self
@@ -602,6 +595,15 @@ impl RemoteOpsProtocolHandler {
 				.first()
 				.map(|library| library.id()),
 		};
+
+		if peer_access(&method) == PeerAccess::Limited {
+			let name = op_name(&method);
+			if let Err(reason) = peer_paths::check(&self.context, library_id, name, &payload).await
+			{
+				tracing::info!(%device_id, method, "remote_ops: refused a path from a paired device");
+				return RemoteOpResponse::Err(format!("{name}{NOT_FROM_A_PEER}{reason}"));
+			}
+		}
 
 		match crate::infra::daemon::rpc::execute_json_operation_with_context(
 			&method,

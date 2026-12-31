@@ -169,13 +169,15 @@ struct NamedFile {
 }
 
 /// Refuse a peer's call to `name` when its input names a path it may not
-/// touch. The error is what follows the refusal's fixed wording.
+/// touch. The error is what follows the refusal's fixed wording. `library` is
+/// the one the call will run in.
 pub(super) async fn check(
 	context: &Arc<CoreContext>,
+	library: Option<Uuid>,
 	name: &str,
 	payload: &Value,
 ) -> Result<(), String> {
-	let checks = checks(context, name, payload).await?;
+	let checks = checks(context, library, name, payload).await?;
 	run(&SCANS, Protected::of(context).await, checks).await
 }
 
@@ -231,7 +233,12 @@ fn input<T: DeserializeOwned>(payload: &Value) -> Option<T> {
 
 /// Every path the operation `name` would touch on this device. An operation
 /// limited by path with no arm here is refused.
-async fn checks(context: &CoreContext, name: &str, payload: &Value) -> Result<Vec<Check>, String> {
+async fn checks(
+	context: &CoreContext,
+	library: Option<Uuid>,
+	name: &str,
+	payload: &Value,
+) -> Result<Vec<Check>, String> {
 	macro_rules! parse {
 		($input:ty) => {
 			match input::<$input>(payload) {
@@ -439,7 +446,11 @@ async fn checks(context: &CoreContext, name: &str, payload: &Value) -> Result<Ve
 		"spaces.export" => {
 			let input = parse!(SpaceExportInput);
 			checks.push(Check::Entry(input.path));
-			checks.extend(space_folder(context, input.id).await?.map(Check::indexed));
+			checks.extend(
+				space_folder(context, library, input.id)
+					.await?
+					.map(Check::indexed),
+			);
 		}
 		"spaces.import" => {
 			let input = parse!(SpaceImportInput);
@@ -467,21 +478,30 @@ async fn checks(context: &CoreContext, name: &str, payload: &Value) -> Result<Ve
 	Ok(checks)
 }
 
-/// The folder of the space `id`, whose files an export copies. `None` when no
-/// open library has the space, which the export then reports.
-async fn space_folder(context: &CoreContext, id: Uuid) -> Result<Option<PathBuf>, String> {
-	for library in context.libraries().await.get_open_libraries().await {
-		let spaces = spaces::store::all(&library, context)
-			.await
-			.map_err(|error| format!(": its paths could not be checked: {error}"))?;
-		if let Some(space) = spaces.into_iter().find(|space| space.id == id) {
-			return match space.path {
-				Some(path) => Ok(on_this_disk(path)),
-				None => Err(" while the space's drive is away".to_string()),
-			};
-		}
+/// The folder of the space `id` in `library`, whose files an export copies.
+/// `None` when that library is not open or has no such space, which the export
+/// then reports.
+async fn space_folder(
+	context: &CoreContext,
+	library: Option<Uuid>,
+	id: Uuid,
+) -> Result<Option<PathBuf>, String> {
+	let Some(library) = library else {
+		return Ok(None);
+	};
+	let Some(library) = context.libraries().await.get_library(library).await else {
+		return Ok(None);
+	};
+	let spaces = spaces::store::all(&library, context)
+		.await
+		.map_err(|error| format!(": its paths could not be checked: {error}"))?;
+	match spaces.into_iter().find(|space| space.id == id) {
+		Some(space) => match space.path {
+			Some(path) => Ok(on_this_disk(path)),
+			None => Err(" while the space's drive is away".to_string()),
+		},
+		None => Ok(None),
 	}
-	Ok(None)
 }
 
 /// `path`, unless it is a bucket URL.
