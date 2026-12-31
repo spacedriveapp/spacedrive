@@ -531,14 +531,7 @@ pub(crate) async fn dispatch_source_walk(
 	let source_config = context.volume_index().source_config(id).unwrap_or_default();
 	let unfiltered = source_config.unfiltered;
 
-	let index = context.volume_index().prepare_walk(&root).await;
-
-	// Entries from a previous pass that this one will not revisit would
-	// otherwise linger in the arena as files that no longer exist.
-	let cleared = context.volume_index().clear_for_reindex(&root).await;
-	if cleared > 0 {
-		tracing::debug!(source = %id, cleared, "cleared stale entries before re-indexing");
-	}
+	let walk = context.volume_index().prepare_walk(&root).await;
 
 	let sd_path = SdPath::indexed(&crate::device::get_current_device_slug(), root.clone());
 
@@ -558,7 +551,9 @@ pub(crate) async fn dispatch_source_walk(
 	config.retention = crate::ops::indexing::summary::Retention::source();
 
 	let mut job = IndexerJob::new(config);
-	job.set_arena(index);
+	// Entries from a previous pass that this one will not revisit would
+	// otherwise linger in the arena as files that no longer exist.
+	job.set_walk(walk, true);
 	if let Some(store) = store {
 		job.set_source_store(store);
 	}
@@ -568,9 +563,8 @@ pub(crate) async fn dispatch_source_walk(
 	let handle = match library.jobs().dispatch(job).await {
 		Ok(handle) => handle,
 		Err(e) => {
-			// Nothing will finish this walk, so the root must not read as being
-			// indexed, or the heal passes it over.
-			context.volume_index().mark_indexing_failed(&root);
+			// The claim went with the job, so the root does not read as being
+			// indexed and the heal does not pass it over.
 			tracing::error!(source = %id, %e, "could not start the source's walk");
 			return Err(e.into());
 		}
