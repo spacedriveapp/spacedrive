@@ -10,6 +10,7 @@ mod link;
 mod merged;
 pub mod metadata;
 pub mod output;
+mod own;
 mod paths;
 mod place;
 pub mod preflight;
@@ -18,12 +19,13 @@ pub mod strategy;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use carry::special_file;
+pub(crate) use carry::{remove_settled, special_file, Stamp};
 pub(crate) use itself::refuse_folder_in_itself;
 pub use job::{CopyError, CopyOptions, CopyProgress, FileCopyJob, MoveMode};
 pub(crate) use link::{recreate as recreate_link, remove as remove_link};
 pub use metadata::{CopyFileEntry, CopyFileStatus, CopyJobMetadata};
 pub use output::FileCopyActionOutput;
+pub(crate) use own::OwnItems;
 pub(crate) use place::before_unlinking;
 #[cfg(test)]
 pub(crate) use place::{assert_unlink_hook_ran, when_unlinking};

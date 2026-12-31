@@ -1,7 +1,7 @@
 //! What merging a folder into one already there came to, for the copy job.
 //!
-//! The merge says what it did with each item, but only logs a source it could
-//! not remove. A move is judged by what is still at the source instead.
+//! The merge says what it did with each item. A move is also judged by what is
+//! still at the source, which may have gained something since.
 
 use std::{
 	collections::HashSet,
@@ -12,7 +12,7 @@ use std::{
 use super::job::CopyError;
 use crate::ops::files::{
 	merge::{job::MergeOutcome, MergeResult},
-	plan::SkipReason,
+	plan::{ConflictKind, SkipReason},
 };
 
 #[derive(Default)]
@@ -79,6 +79,9 @@ impl MergedFolder {
 				| MergeResult::Replaced { .. }
 				| MergeResult::Skipped { .. } => "it is still at the source".to_string(),
 				MergeResult::Failed { error } => error.clone(),
+				MergeResult::Conflict {
+					kind: ConflictKind::Sources,
+				} => super::own::taken_by_own(&to).to_string(),
 				MergeResult::Conflict { .. } => {
 					"something of another kind has its name at the destination".to_string()
 				}
