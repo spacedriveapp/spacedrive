@@ -43,12 +43,19 @@ use crate::{
 
 pub const REMOTE_ROOT: &str = "delete.remote_root";
 pub const MISSING: &str = "delete.missing";
-pub const TRASH_UNSUPPORTED: &str = "delete.trash_unsupported";
+pub const CLOUD_UNSUPPORTED: &str = "delete.cloud_unsupported";
 pub const UNTRACKED: &str = "delete.untracked";
 pub const LAST_COPY: &str = "delete.last_copy";
 pub const NO_SCOPE: &str = "delete.no_scope";
 pub const UNHASHED: &str = "delete.unhashed";
 pub const UNVERIFIED: &str = "delete.unverified";
+
+const FILE_ELSEWHERE: &str = "a file is on another device; delete it there with --device";
+const FOLDER_ELSEWHERE: &str = "a folder is on another device; delete there with --device";
+const SCOPE_ELSEWHERE: &str = "the folder is on another device; delete there with --device";
+const KEEPER_ELSEWHERE: &str = "a file to keep is on another device; delete there with --device";
+const CLOUD_FILE: &str =
+	"a cloud file cannot be deleted here yet; delete it with its cloud service";
 
 /// How many files a comparison preview records per last-copy lookup.
 const BATCH: usize = 1000;
@@ -96,25 +103,11 @@ async fn validate(
 			let mut named = Vec::new();
 			for path in paths {
 				if path.is_cloud() {
-					if !input.permanent {
-						findings.push(
-							Finding::error(
-								TRASH_UNSUPPORTED,
-								"a cloud file has no trash; delete it permanently",
-							)
-							.at(path.clone()),
-						);
-					}
+					findings.push(Finding::error(CLOUD_UNSUPPORTED, CLOUD_FILE).at(path.clone()));
 					continue;
 				}
 				let Some(local) = path.as_local_path() else {
-					findings.push(
-						Finding::error(
-							REMOTE_ROOT,
-							"a file is on another device; delete it there with --device",
-						)
-						.at(path.clone()),
-					);
+					findings.push(Finding::error(REMOTE_ROOT, FILE_ELSEWHERE).at(path.clone()));
 					continue;
 				};
 				if tokio::fs::symlink_metadata(local).await.is_err() {
@@ -154,13 +147,7 @@ async fn validate(
 		DeleteTargets::Comparison { comparison } => {
 			for folder in [&comparison.a, &comparison.b] {
 				if folder.as_local_path().is_none() {
-					findings.push(
-						Finding::error(
-							REMOTE_ROOT,
-							"a folder is on another device; delete there with --device",
-						)
-						.at(folder.clone()),
-					);
+					findings.push(Finding::error(REMOTE_ROOT, FOLDER_ELSEWHERE).at(folder.clone()));
 				} else if ctx.reach(folder).await.is_empty() {
 					findings.push(
 						Finding::error(
@@ -180,6 +167,56 @@ async fn validate(
 	Ok(Validation { findings, facts })
 }
 
+/// The first target this device cannot delete from, found from the paths
+/// alone. The action and the job refuse on it, since only a dispatch over
+/// the wire is validated first.
+pub(super) fn out_of_reach(targets: &DeleteTargets) -> Option<Finding> {
+	let elsewhere = |path: &SdPath, message: &str| {
+		path.as_local_path()
+			.is_none()
+			.then(|| Finding::error(REMOTE_ROOT, message).at(path.clone()))
+	};
+	match targets {
+		DeleteTargets::Paths { paths } => file_out_of_reach(paths),
+		DeleteTargets::Comparison { comparison } => [&comparison.a, &comparison.b]
+			.into_iter()
+			.find_map(|folder| elsewhere(folder, FOLDER_ELSEWHERE)),
+		DeleteTargets::Duplicates { duplicates } => duplicates
+			.scope
+			.as_ref()
+			.and_then(|scope| elsewhere(scope, SCOPE_ELSEWHERE))
+			.or_else(|| match &duplicates.keep {
+				Keep::First => None,
+				Keep::These { paths } => paths
+					.iter()
+					.find_map(|path| elsewhere(path, KEEPER_ELSEWHERE)),
+			}),
+	}
+}
+
+/// The first of the named files that is in the cloud or on another device. A
+/// content path passes: the job resolves it, then asks again.
+pub(super) fn file_out_of_reach(paths: &[SdPath]) -> Option<Finding> {
+	paths.iter().find_map(|path| {
+		let finding = match path {
+			SdPath::Cloud { .. } => Finding::error(CLOUD_UNSUPPORTED, CLOUD_FILE),
+			SdPath::Physical { .. } if !path.is_local() => {
+				Finding::error(REMOTE_ROOT, FILE_ELSEWHERE)
+			}
+			_ => return None,
+		};
+		Some(finding.at(path.clone()))
+	})
+}
+
+/// A finding as an error message, with the path it is about.
+pub(super) fn describe(finding: Finding) -> String {
+	match finding.path {
+		Some(path) => format!("{}: {path}", finding.message),
+		None => finding.message,
+	}
+}
+
 /// A scope that is tracked, chosen copies that are there and hashed, and
 /// for chosen copies the count of what would go and how many pairs rest
 /// on a sampled hash alone.
@@ -191,13 +228,7 @@ async fn validate_duplicates(
 ) -> Result<(), ActionError> {
 	if let Some(scope) = &duplicates.scope {
 		if scope.as_local_path().is_none() {
-			findings.push(
-				Finding::error(
-					REMOTE_ROOT,
-					"the folder is on another device; delete there with --device",
-				)
-				.at(scope.clone()),
-			);
+			findings.push(Finding::error(REMOTE_ROOT, SCOPE_ELSEWHERE).at(scope.clone()));
 		} else if ctx.reach(scope).await.is_empty() {
 			findings.push(
 				Finding::error(
@@ -221,13 +252,7 @@ async fn validate_duplicates(
 			let mut kept = Vec::new();
 			for path in paths {
 				let Some(local) = path.as_local_path() else {
-					findings.push(
-						Finding::error(
-							REMOTE_ROOT,
-							"a file to keep is on another device; delete there with --device",
-						)
-						.at(path.clone()),
-					);
+					findings.push(Finding::error(REMOTE_ROOT, KEEPER_ELSEWHERE).at(path.clone()));
 					continue;
 				};
 				if tokio::fs::symlink_metadata(local).await.is_err() {

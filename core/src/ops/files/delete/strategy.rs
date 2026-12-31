@@ -1,8 +1,4 @@
-//! Delete strategy implementations for different deletion scenarios
-//!
-//! This module implements 2 distinct delete strategies:
-//! 1. **LocalDeleteStrategy** - Local file deletion (trash, permanent, secure)
-//! 2. **RemoteDeleteStrategy** - Cross-device deletion via network
+//! How the delete job removes files: to the trash, permanently or securely.
 
 use crate::{
 	domain::addressing::SdPath,
@@ -12,7 +8,6 @@ use crate::{
 use anyhow::Result;
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use tokio::fs;
 use uuid::Uuid;
@@ -27,7 +22,7 @@ pub struct DeleteResult {
 	pub bytes_freed: u64,
 	pub error: Option<String>,
 	/// What the deletion did, for the journal: trashed with where it went,
-	/// or removed for good. Absent where it happened on another device.
+	/// or removed for good. Absent where nothing was deleted.
 	pub effect: Option<Effect>,
 }
 
@@ -277,10 +272,10 @@ impl LocalDeleteStrategy {
 	pub async fn permanent_delete(&self, path: &Path) -> Result<(), std::io::Error> {
 		let metadata = fs::metadata(path).await?;
 
-		if metadata.is_file() {
-			fs::remove_file(path).await?;
-		} else if metadata.is_dir() {
+		if metadata.is_dir() {
 			fs::remove_dir_all(path).await?;
+		} else {
+			fs::remove_file(path).await?;
 		}
 
 		Ok(())
@@ -296,6 +291,9 @@ impl LocalDeleteStrategy {
 		} else if metadata.is_dir() {
 			self.secure_delete_directory(path).await?;
 			fs::remove_dir_all(path).await?;
+		} else {
+			// A pipe, socket or device has no bytes of its own to overwrite.
+			fs::remove_file(path).await?;
 		}
 
 		Ok(())
@@ -361,99 +359,6 @@ impl LocalDeleteStrategy {
 		}
 
 		Ok(())
-	}
-}
-
-/// Remote deletion strategy for cross-device operations
-pub struct RemoteDeleteStrategy;
-
-#[async_trait]
-impl DeleteStrategy for RemoteDeleteStrategy {
-	async fn execute(
-		&self,
-		ctx: &JobContext<'_>,
-		paths: &[SdPath],
-		mode: DeleteMode,
-	) -> Result<Vec<DeleteResult>> {
-		// Group paths by target device
-		let mut by_device: HashMap<Uuid, Vec<SdPath>> = HashMap::new();
-		for path in paths {
-			if let Some(device_id) = path.device_id() {
-				by_device.entry(device_id).or_default().push(path.clone());
-			}
-		}
-
-		let mut all_results = Vec::new();
-
-		// Send delete request to each device
-		for (device_id, device_paths) in by_device {
-			let results = self
-				.delete_on_device(ctx, device_id, &device_paths, mode.clone())
-				.await?;
-			all_results.extend(results);
-		}
-
-		Ok(all_results)
-	}
-}
-
-impl RemoteDeleteStrategy {
-	async fn delete_on_device(
-		&self,
-		ctx: &JobContext<'_>,
-		device_id: Uuid,
-		paths: &[SdPath],
-		mode: DeleteMode,
-	) -> Result<Vec<DeleteResult>> {
-		let networking = ctx
-			.networking_service()
-			.ok_or_else(|| anyhow::anyhow!("Networking service not available"))?;
-
-		let request_id = Uuid::new_v4();
-
-		// Create delete request
-		let request = FileDeleteMessage::Request {
-			paths: paths.to_vec(),
-			mode,
-			request_id,
-		};
-
-		// Serialize request
-		let request_data = rmp_serde::to_vec(&request)?;
-
-		ctx.log(format!(
-			"Sending delete request to device {} for {} paths",
-			device_id,
-			paths.len()
-		));
-
-		// Send request via networking service
-		let networking_guard = &*networking;
-		networking_guard
-			.send_message(device_id, "file_delete", request_data)
-			.await?;
-
-		// TODO: Implement proper request/response pattern
-		// For now, return optimistic results
-		// In production, we need to wait for response from remote device
-		let results = paths
-			.iter()
-			.map(|path| DeleteResult {
-				path: path.clone(),
-				success: true,
-				bytes_freed: 0,
-				error: None,
-				effect: None,
-			})
-			.collect();
-
-		ctx.log(format!(
-			"Delete request sent to device {}, {} paths",
-			device_id,
-			paths.len()
-		));
-
-		Ok(results)
 	}
 }
 
