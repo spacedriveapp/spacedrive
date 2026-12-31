@@ -313,6 +313,17 @@ impl DirectoryListingQuery {
 		// apart from one that finished and left nothing to serve.
 		let was_walked = cache.is_indexed(&local_path);
 
+		// Read here for the same reason: only rows that were there when this
+		// looked can be stale. What arrives before the walk starts, such as the
+		// startup reconcile filling a source restored empty, is newer than this
+		// look and reaches below the one level the walk would put back.
+		let had_rows = cache
+			.resolve_index(&local_path)
+			.read()
+			.await
+			.child_count(&local_path)
+			.is_some_and(|children| children > 0);
+
 		// Check if we have a cached index that covers this path (or a parent path)
 		if let Some(index) = cache.get_for_search(&local_path) {
 			tracing::debug!("Found an arena covering path: {}", local_path.display());
@@ -493,7 +504,7 @@ impl DirectoryListingQuery {
 			let mut indexer_job = IndexerJob::new(config);
 
 			// The walk clears what an earlier one left (prevents ghost files)
-			indexer_job.set_walk(walk, true);
+			indexer_job.set_walk(walk, had_rows);
 			if let Some(store) = cache.store_for(&local_path).await {
 				indexer_job.set_source_store(store);
 			}
@@ -3944,6 +3955,72 @@ mod tests {
 		assert_eq!(look(&fixture, &dir).await, 3);
 		assert_eq!(held::walks(&dir), 1);
 		finishing.release();
+	}
+
+	/// SD-276: a browse that found a source empty goes on to dispatch after the
+	/// startup reconcile has filled it. Its walk reads one level, so clearing
+	/// first dropped every file below that and nothing read them again.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_browse_racing_a_reconcile_keeps_what_it_found_below() {
+		use crate::ops::indexing::{
+			job::held::{self, Stage},
+			reconcile::reconcile_source,
+		};
+
+		let fixture = Fixture::new().await;
+		let root = fixture.other.clone();
+		let nested = root.join("tango/uniform.txt");
+		let index = fixture.core.context.volume_index();
+		let late = held::hold(&root, Stage::Claim);
+		let settled = held::hold(&root, Stage::Settled);
+
+		tokio::join!(look(&fixture, &root), async {
+			late.reached().await;
+			std::fs::write(root.join("sierra.txt"), "x").expect("write");
+			std::fs::create_dir(root.join("tango")).expect("mkdir");
+			std::fs::write(&nested, "x").expect("write");
+			reconcile_source(
+				&fixture.core.context,
+				Some(fixture.library.id()),
+				&root,
+				true,
+			)
+			.await
+			.expect("reconciled");
+			assert!(
+				index.resolve_index(&root).read().await.has_entry(&nested),
+				"the reconcile reached the nested file"
+			);
+			late.release();
+		});
+		settled.reached().await;
+		assert_eq!(held::walks(&root), 1, "the late browse walked the root");
+		assert!(
+			index.resolve_index(&root).read().await.has_entry(&nested),
+			"the browse walk keeps what the reconcile found below the root"
+		);
+		assert_eq!(look(&fixture, &root).await, 2);
+		assert_eq!(look(&fixture, &root.join("tango")).await, 1);
+		settled.release();
+	}
+
+	/// Rows a failed walk left are still cleared by the browse that walks the
+	/// folder again, or a file deleted in between would stay listed.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_browse_after_a_failed_walk_drops_what_is_gone() {
+		use crate::ops::indexing::job::held::{self, Stage};
+
+		let fixture = Fixture::new().await;
+		let dir = unwalked_folder(&fixture);
+		held::fail(&dir);
+		let failing = held::hold(&dir, Stage::Settled);
+		assert_eq!(look(&fixture, &dir).await, 0);
+		failing.reached().await;
+		assert_eq!(delivered(&fixture, &dir).await, Some(3));
+
+		std::fs::remove_file(dir.join("a.txt")).expect("remove");
+		walk(&fixture, &dir, 2).await;
+		failing.release();
 	}
 
 	/// Two browses that both found the folder unwalked start one walk.
