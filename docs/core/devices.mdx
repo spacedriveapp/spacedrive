@@ -92,7 +92,9 @@ Revoking a device closes its connections, stops transfers and subscriptions in
 progress, and prevents new authenticated sessions. An unfinished incoming file
 is removed and the file it would have replaced stays. An operation that is
 already running finishes, but its result is not sent. If the saved pairing
-cannot be removed, the revocation reports an error, and you should repeat it.
+cannot be removed or the revocation cannot be saved, it reports an error, and you
+should repeat it. A revoked device returns only by pairing directly again or by
+confirming another device's vouch for it here.
 
 Other devices retain:
 
