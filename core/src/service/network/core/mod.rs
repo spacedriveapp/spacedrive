@@ -766,6 +766,8 @@ impl NetworkingService {
 							.iter()
 							.find(|((nid, _alpn), _conn)| *nid == node_id)
 							.map(|(_key, conn)| conn.clone());
+						// The ping can take a while, and unpairing needs this lock.
+						drop(connections);
 						let ping_result = if let Some(conn) = conn_opt {
 							tokio::time::timeout(tokio::time::Duration::from_secs(10), async {
 								match conn.open_bi().await {
@@ -804,7 +806,6 @@ impl NetworkingService {
 								.await;
 							Ok(false)
 						};
-						drop(connections);
 
 						match ping_result {
 							Ok(true) => {
@@ -1044,10 +1045,12 @@ impl NetworkingService {
 		let mut registry = self.device_registry.write().await;
 		let node_id = registry.get_node_by_device(device_id);
 		let revoked = registry.revoke_device(device_id).await;
-		drop(registry);
+		// The registry stays locked, so the node cannot pair again before the
+		// connections of this pairing are closed.
 		if let Some(node_id) = node_id {
 			close_tracked(&self.active_connections, node_id).await;
 		}
+		drop(registry);
 
 		let mut device_ids = match &revoked {
 			Ok(ids) => ids.clone(),
@@ -1726,27 +1729,33 @@ async fn close_tracked(connections: &event_loop::ActiveConnections, node_id: End
 }
 
 /// Close the tracked connections of each node whose pairing ends.
+///
+/// The report can come late, when the node is pairing or paired again. Its
+/// pairing connections stay then, and so does everything once it is paired:
+/// `revoke_device` has closed the old connections by that time, and
+/// `close_when_unpaired` closes each one it watches.
 async fn close_tracked_when_unpaired(
 	mut unpaired: broadcast::Receiver<EndpointId>,
 	device_registry: Arc<RwLock<DeviceRegistry>>,
 	connections: event_loop::ActiveConnections,
 ) {
 	loop {
-		match unpaired.recv().await {
-			Ok(node_id) => close_tracked(&connections, node_id).await,
-			Err(broadcast::error::RecvError::Lagged(_)) => {
-				let registry = device_registry.read().await;
-				connections.write().await.retain(|(node, alpn), conn| {
-					let keep =
-						alpn == PAIRING_ALPN || registry.get_paired_device_by_node(*node).is_some();
-					if !keep {
-						close_unpaired(conn);
-					}
-					keep
-				});
-			}
+		// After missing reports, look at every node.
+		let ended = match unpaired.recv().await {
+			Ok(node_id) => Some(node_id),
+			Err(broadcast::error::RecvError::Lagged(_)) => None,
 			Err(broadcast::error::RecvError::Closed) => return,
-		}
+		};
+		let registry = device_registry.read().await;
+		connections.write().await.retain(|(node, alpn), conn| {
+			let keep = ended.is_some_and(|ended| ended != *node)
+				|| alpn == PAIRING_ALPN
+				|| registry.get_paired_device_by_node(*node).is_some();
+			if !keep {
+				close_unpaired(conn);
+			}
+			keep
+		});
 	}
 }
 

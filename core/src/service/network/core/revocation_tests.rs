@@ -274,3 +274,79 @@ async fn a_vouch_is_dropped_if_its_device_is_unpaired_before_it_is_written() {
 	}
 	drop(known);
 }
+
+/// Connect two new endpoints, once per protocol. Returns the near sides, and
+/// what keeps them open.
+async fn connections(
+	peer: &NetworkIdentity,
+) -> ([Connection; 2], (Endpoint, Endpoint, Vec<Connection>)) {
+	let near = endpoint(&NetworkIdentity::new().await.unwrap()).await;
+	let far = endpoint(peer).await;
+	let (mut ours, mut theirs) = (Vec::new(), Vec::new());
+	for alpn in [MESSAGING_ALPN, PAIRING_ALPN] {
+		let (conn, accepted) = tokio::join!(near.connect(address(&far), alpn), async {
+			far.accept().await.unwrap().await.unwrap()
+		});
+		ours.push(conn.unwrap());
+		theirs.push(accepted);
+	}
+	(ours.try_into().unwrap(), (near, far, theirs))
+}
+
+#[tokio::test]
+async fn a_late_report_keeps_the_connections_of_a_new_pairing() {
+	for paired_again in [true, false] {
+		let (registry, _dir) = registry();
+		let peer = NetworkIdentity::new().await.unwrap();
+		let device_id = Uuid::new_v4();
+		let reports = registry.read().await.subscribe_unpaired();
+		pair_in(&registry, device_id, &peer).await;
+		{
+			let mut registry = registry.write().await;
+			registry.revoke_device(device_id).await.unwrap();
+		}
+		if paired_again {
+			pair_in(&registry, device_id, &peer).await;
+		}
+
+		// These open before the report of the revocation is handled.
+		let ([messaging, pairing], _open) = connections(&peer).await;
+		let tracked: event_loop::ActiveConnections = Default::default();
+		for conn in [&messaging, &pairing] {
+			let key = (peer.node_id(), conn.alpn().to_vec());
+			tracked.write().await.insert(key, conn.clone());
+		}
+		let mut closer = Box::pin(close_tracked_when_unpaired(
+			reports,
+			registry.clone(),
+			tracked.clone(),
+		));
+		// It handles the one report without waiting, then waits for the next.
+		tokio::select! {
+			biased;
+			_ = &mut closer => panic!("the registry is still there"),
+			_ = std::future::ready(()) => {}
+		}
+		assert_eq!(messaging.close_reason().is_none(), paired_again);
+		assert!(pairing.close_reason().is_none());
+		let expected = if paired_again { 2 } else { 1 };
+		assert_eq!(tracked.read().await.len(), expected);
+	}
+}
+
+#[tokio::test]
+async fn revoking_through_the_service_closes_tracked_connections_before_it_returns() {
+	let (service, _dir) = service().await;
+	let peer = NetworkIdentity::new().await.unwrap();
+	let device_id = Uuid::new_v4();
+	pair_in(&service.device_registry(), device_id, &peer).await;
+	let (ours, _open) = connections(&peer).await;
+	for conn in &ours {
+		let key = (peer.node_id(), conn.alpn().to_vec());
+		let mut tracked = service.active_connections.write().await;
+		tracked.insert(key, conn.clone());
+	}
+	service.revoke_device(device_id).await.unwrap();
+	assert!(ours.iter().all(|conn| conn.close_reason().is_some()));
+	assert!(service.active_connections.read().await.is_empty());
+}
