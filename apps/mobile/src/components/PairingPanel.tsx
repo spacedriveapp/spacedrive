@@ -1,4 +1,4 @@
-import React, { useState, useEffect } from "react";
+import React, { useState, useEffect, useRef } from "react";
 import {
   View,
   Text,
@@ -13,6 +13,22 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import QRCode from "react-native-qrcode-svg";
 import Clipboard from "@react-native-clipboard/clipboard";
+import {
+  findJoinSession,
+  joinSessionsToCancel,
+  openJoinIds,
+  pairingFailure,
+  unreportedCodeSessions,
+  type JoinAttempt,
+  type PairCancelInput,
+  type PairCancelOutput,
+  type PairGenerateInput,
+  type PairGenerateOutput,
+  type PairJoinInput,
+  type PairJoinOutput,
+  type PairStatusOutput,
+  type PairingSessionSummary,
+} from "@sd/ts-client";
 import { useCoreAction, useCoreQuery } from "../client";
 
 interface PairingPanelProps {
@@ -30,17 +46,30 @@ export function PairingPanel({
   const [mode, setMode] = useState<"generate" | "join">(initialMode);
   const [joinCode, setJoinCode] = useState("");
   const [joinNodeId, setJoinNodeId] = useState("");
+  const [generateFailure, setGenerateFailure] = useState<string | null>(null);
+  // State for rendering, and a ref for code that runs after an await
+  const [joinAttempt, setJoinAttempt] = useState<JoinAttempt | null>(null);
+  const currentJoin = useRef<JoinAttempt | null>(null);
+  const cancelQueue = useRef<Promise<PairingSessionSummary[]>>(
+    Promise.resolve([]),
+  );
+  const sessionsBeforeCode = useRef<string[] | null>(null);
   const [showScanner, setShowScanner] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
 
-  const generatePairing = useCoreAction("network.pair.generate");
-  const joinPairing = useCoreAction("network.pair.join");
-  const cancelPairing = useCoreAction("network.pair.cancel");
-
-  const { data: pairingStatus, refetch: refetchStatus } = useCoreQuery(
-    "network.pair.status",
-    null,
+  const generatePairing = useCoreAction<
+    PairGenerateInput,
+    PairGenerateOutput
+  >("network.pair.generate");
+  const joinPairing = useCoreAction<PairJoinInput, PairJoinOutput>(
+    "network.pair.join",
   );
+  const cancelPairing = useCoreAction<PairCancelInput, PairCancelOutput>(
+    "network.pair.cancel",
+  );
+
+  const { data: pairingStatus, refetch: refetchStatus } =
+    useCoreQuery<PairStatusOutput>("network.pair.status", null);
 
   // Poll status when in active pairing
   useEffect(() => {
@@ -53,25 +82,104 @@ export function PairingPanel({
     return () => clearInterval(interval);
   }, [isOpen, refetchStatus]);
 
-  const currentSession = pairingStatus?.sessions?.[0];
+  const sessions = pairingStatus?.sessions ?? [];
+  const generatedId = generatePairing.data?.session_id;
+  const generatedSession = sessions.find(({ id }) => id === generatedId);
+  const joinSession = findJoinSession(sessions, joinAttempt, generatedId);
+
+  // Kept here because the core drops old sessions, and the code stays unusable
+  const sessionFailure = pairingFailure(generatedSession?.state);
+  useEffect(() => {
+    if (sessionFailure !== null) setGenerateFailure(sessionFailure);
+  }, [sessionFailure]);
+
+  const trackJoin = (attempt: JoinAttempt | null) => {
+    currentJoin.current = attempt;
+    setJoinAttempt(attempt);
+  };
+
+  // Cancels the sessions `pick` finds in a fresh list. Runs one at a time, and
+  // a join waits for it: the same code gets the same session ID, so a late
+  // cancel would end the new attempt. A failed cancel is passed over, since the
+  // core lets a join replace a failed session.
+  const cancelSessions = (
+    pick: (sessions: PairingSessionSummary[]) => string[],
+  ) => {
+    const run = cancelQueue.current.then(async () => {
+      const before = await refetchStatus();
+      const ids = pick(before.data?.sessions ?? []);
+      if (ids.length === 0) return before.data?.sessions ?? [];
+      await Promise.allSettled(
+        ids.map((id) => cancelPairing.mutateAsync({ session_id: id })),
+      );
+      const after = await refetchStatus();
+      return after.data?.sessions ?? [];
+    });
+    cancelQueue.current = run.catch(() => []);
+    return cancelQueue.current;
+  };
 
   const handleGenerate = () => {
+    if (generatedId) cancelSessions(() => [generatedId]);
+    setGenerateFailure(null);
+    sessionsBeforeCode.current = sessions.map(({ id }) => id);
     generatePairing.mutate({});
+  };
+
+  const startJoin = async (input: PairJoinInput) => {
+    if (currentJoin.current || joinPairing.isSuccess) return;
+    const preparing: JoinAttempt = {};
+    trackJoin(preparing);
+    joinPairing.reset();
+    const remaining = await cancelSessions((current) =>
+      joinSessionsToCancel(current, null, generatedId),
+    );
+    // Cleared or closed in the meantime
+    if (currentJoin.current !== preparing) return;
+
+    const attempt: JoinAttempt = { earlierIds: openJoinIds(remaining) };
+    trackJoin(attempt);
+    try {
+      await joinPairing.mutateAsync(input);
+    } catch {
+      // Shown from joinPairing.error
+    }
+    if (currentJoin.current === attempt) trackJoin(null);
   };
 
   const handleJoin = () => {
     if (!joinCode.trim()) return;
-    joinPairing.mutate({
+    startJoin({
       code: joinCode,
       node_id: joinNodeId.trim() || null,
     });
   };
 
-  const handleCancel = () => {
-    if (currentSession) {
-      cancelPairing.mutate({ session_id: currentSession.id });
+  const cancelGenerate = () => {
+    const earlierIds = sessionsBeforeCode.current;
+    sessionsBeforeCode.current = null;
+    if (generatedId) {
+      cancelSessions(() => [generatedId]);
+    } else if (generatePairing.isPending && earlierIds) {
+      // The session is open before its ID is reported. If another code was
+      // requested since, the two cannot be told apart, so leave both.
+      cancelSessions((current) =>
+        sessionsBeforeCode.current
+          ? []
+          : unreportedCodeSessions(current, earlierIds),
+      );
     }
+    setGenerateFailure(null);
     generatePairing.reset();
+  };
+
+  const cancelJoin = () => {
+    const attempt = currentJoin.current;
+    const pairedDeviceId = joinPairing.data?.paired_device_id;
+    trackJoin(null);
+    cancelSessions((current) =>
+      joinSessionsToCancel(current, attempt, generatedId, pairedDeviceId),
+    );
     joinPairing.reset();
     setJoinCode("");
     setJoinNodeId("");
@@ -79,9 +187,16 @@ export function PairingPanel({
   };
 
   const handleClose = () => {
-    handleCancel();
+    cancelGenerate();
+    cancelJoin();
     onClose();
   };
+
+  // The timer below outlives the render that starts it
+  const latestClose = useRef(handleClose);
+  useEffect(() => {
+    latestClose.current = handleClose;
+  });
 
   const copyCode = () => {
     if (generatePairing.data?.code) {
@@ -102,21 +217,18 @@ export function PairingPanel({
         setJoinCode(words);
         setShowScanner(false);
         // Pass the ENTIRE QR JSON as the code for internet pairing
-        joinPairing.mutate({
+        startJoin({
           code: data, // Full QR JSON string
           node_id: parsed.node_id || null,
         });
       }
     } catch {
       // If not JSON, treat as plain word code (local pairing)
-      console.log(
-        "[PairingPanel] QR scanned, auto-joining with plain code:",
-        data,
-      );
+      console.log("[PairingPanel] QR scanned, auto-joining with plain code");
       setJoinCode(data);
       setShowScanner(false);
       // Just the words for local pairing
-      joinPairing.mutate({
+      startJoin({
         code: data,
         node_id: null,
       });
@@ -138,12 +250,12 @@ export function PairingPanel({
   };
 
   const isCompleted =
-    currentSession?.state === "Completed" || joinPairing.isSuccess;
+    generatedSession?.state === "Completed" || joinPairing.isSuccess;
 
   useEffect(() => {
     if (isCompleted) {
       const timer = setTimeout(() => {
-        handleClose();
+        latestClose.current();
       }, 2000);
       return () => clearTimeout(timer);
     }
@@ -226,9 +338,11 @@ export function PairingPanel({
             {mode === "generate" ? (
               <GenerateMode
                 generatePairing={generatePairing}
-                currentSession={currentSession}
+                currentSession={generatedSession}
+                failure={generateFailure}
                 onGenerate={handleGenerate}
-                onCancel={handleCancel}
+                isCompleted={isCompleted}
+                onCancel={cancelGenerate}
                 onCopyCode={copyCode}
               />
             ) : showScanner ? (
@@ -243,9 +357,11 @@ export function PairingPanel({
                 joinNodeId={joinNodeId}
                 setJoinNodeId={setJoinNodeId}
                 joinPairing={joinPairing}
-                currentSession={currentSession}
+                currentSession={joinSession}
+                isLoading={joinAttempt !== null}
+                isCompleted={isCompleted}
                 onJoin={handleJoin}
-                onCancel={handleCancel}
+                onCancel={cancelJoin}
                 onOpenScanner={openScanner}
               />
             )}
@@ -276,11 +392,14 @@ export function PairingPanel({
 function GenerateMode({
   generatePairing,
   currentSession,
+  failure,
+  isCompleted,
   onGenerate,
   onCancel,
   onCopyCode,
 }: any) {
-  const hasCode = generatePairing.data?.code;
+  // A failed session cannot be used again, so its code is no longer shown
+  const hasCode = generatePairing.data?.code && failure === null;
   const isLoading = generatePairing.isPending;
   const state = currentSession?.state;
 
@@ -376,8 +495,21 @@ function GenerateMode({
         </>
       )}
 
+      {/* Pairing failure */}
+      {failure !== null && !isCompleted && (
+        <View className="flex-row gap-2 p-3 bg-red-500/10 border border-red-500/30 rounded-lg">
+          <Text className="text-red-500 text-xl">⚠</Text>
+          <View className="flex-1">
+            <Text className="text-sm font-medium text-red-500">
+              Pairing failed
+            </Text>
+            <Text className="text-xs text-ink-dull mt-0.5">{failure}</Text>
+          </View>
+        </View>
+      )}
+
       {/* Error */}
-      {generatePairing.isError && (
+      {generatePairing.isError && !isCompleted && (
         <View className="flex-row gap-2 p-3 bg-red-500/10 border border-red-500/30 rounded-lg">
           <Text className="text-red-500 text-xl">⚠</Text>
           <View className="flex-1">
@@ -401,12 +533,15 @@ function JoinMode({
   setJoinNodeId,
   joinPairing,
   currentSession,
+  isLoading,
+  isCompleted,
   onJoin,
   onCancel,
   onOpenScanner,
 }: any) {
-  const isLoading = joinPairing.isPending;
   const state = currentSession?.state;
+  // Also after a success, until the screen closes itself
+  const isLocked = isLoading || isCompleted || !!state;
 
   return (
     <View className="gap-6">
@@ -428,23 +563,23 @@ function JoinMode({
       {/* QR Scanner Button */}
       <Pressable
         onPress={onOpenScanner}
-        disabled={isLoading || !!state}
+        disabled={isLocked}
         className={`flex-row items-center justify-center gap-2 px-4 py-3 rounded-lg border-2 border-dashed ${
-          isLoading || state
+          isLocked
             ? "border-app-line bg-app-box/50"
             : "border-accent bg-accent/10 active:bg-accent/20"
         }`}
       >
         <Text
           className={`text-xl ${
-            isLoading || state ? "text-ink-faint" : "text-accent"
+            isLocked ? "text-ink-faint" : "text-accent"
           }`}
         >
           📷
         </Text>
         <Text
           className={`font-medium ${
-            isLoading || state ? "text-ink-faint" : "text-accent"
+            isLocked ? "text-ink-faint" : "text-accent"
           }`}
         >
           Scan QR Code
@@ -461,7 +596,7 @@ function JoinMode({
           onChangeText={setJoinCode}
           placeholder="brave-lion-sunset-river-eagle-mountain..."
           placeholderTextColor="hsl(235, 10%, 55%)"
-          editable={!isLoading && !state}
+          editable={!isLocked}
           multiline
           numberOfLines={3}
           className="px-4 py-3 bg-sidebar-box border border-sidebar-line rounded-lg text-sm text-ink"
@@ -482,7 +617,7 @@ function JoinMode({
           onChangeText={setJoinNodeId}
           placeholder="For cross-network pairing"
           placeholderTextColor="hsl(235, 10%, 55%)"
-          editable={!isLoading && !state}
+          editable={!isLocked}
           className="px-4 py-2.5 bg-sidebar-box border border-sidebar-line rounded-lg text-xs text-ink font-mono"
         />
       </View>
@@ -528,9 +663,9 @@ function JoinMode({
             </Pressable>
             <Pressable
               onPress={onJoin}
-              disabled={isLoading || !joinCode.trim()}
+              disabled={isLocked || !joinCode.trim()}
               className={`flex-1 flex-row items-center justify-center gap-2 px-4 py-2.5 rounded-lg ${
-                isLoading || !joinCode.trim()
+                isLocked || !joinCode.trim()
                   ? "bg-accent/50"
                   : "bg-accent active:bg-accent/90"
               }`}
@@ -545,7 +680,7 @@ function JoinMode({
       </View>
 
       {/* Error */}
-      {joinPairing.isError && (
+      {joinPairing.isError && !isCompleted && (
         <View className="flex-row gap-2 p-3 bg-red-500/10 border border-red-500/30 rounded-lg">
           <Text className="text-red-500 text-xl">⚠</Text>
           <View className="flex-1">
@@ -573,7 +708,7 @@ function ScannerMode({
 
   const handleBarCodeScanned = ({ data }: { data: string }) => {
     if (scanned) return;
-    console.log("[Scanner] QR code scanned:", data.substring(0, 50));
+    console.log("[Scanner] QR code scanned");
     setScanned(true);
     onScan(data);
   };

@@ -12,6 +12,16 @@ import {
 import { motion, AnimatePresence } from "framer-motion";
 import clsx from "clsx";
 import QRCode from "qrcode";
+import {
+  findJoinSession,
+  joinSessionsToCancel,
+  openJoinIds,
+  pairingFailure,
+  unreportedCodeSessions,
+  type JoinAttempt,
+  type PairJoinInput,
+  type PairingSessionSummary,
+} from "@sd/ts-client";
 import { useCoreMutation, useCoreQuery } from "../../contexts/SpacedriveContext";
 import { sounds } from "@sd/assets/sounds";
 
@@ -25,6 +35,14 @@ export function PairingModal({ isOpen, onClose, mode: initialMode = "generate" }
   const [mode, setMode] = useState<"generate" | "join">(initialMode);
   const [joinCode, setJoinCode] = useState("");
   const [joinNodeId, setJoinNodeId] = useState("");
+  const [generateFailure, setGenerateFailure] = useState<string | null>(null);
+  // State for rendering, and a ref for code that runs after an await
+  const [joinAttempt, setJoinAttempt] = useState<JoinAttempt | null>(null);
+  const currentJoin = useRef<JoinAttempt | null>(null);
+  const cancelQueue = useRef<Promise<PairingSessionSummary[]>>(
+    Promise.resolve([]),
+  );
+  const sessionsBeforeCode = useRef<string[] | null>(null);
 
   const generatePairing = useCoreMutation("network.pair.generate");
   const joinPairing = useCoreMutation("network.pair.join");
@@ -46,34 +64,120 @@ export function PairingModal({ isOpen, onClose, mode: initialMode = "generate" }
     return () => clearInterval(interval);
   }, [isOpen, refetchStatus]);
 
-  const currentSession = pairingStatus?.sessions?.[0];
+  const sessions = pairingStatus?.sessions ?? [];
+  const generatedId = generatePairing.data?.session_id;
+  const generatedSession = sessions.find(({ id }) => id === generatedId);
+  const joinSession = findJoinSession(sessions, joinAttempt, generatedId);
+
+  // Kept here because the core drops old sessions, and the code stays unusable
+  const sessionFailure = pairingFailure(generatedSession?.state);
+  useEffect(() => {
+    if (sessionFailure !== null) setGenerateFailure(sessionFailure);
+  }, [sessionFailure]);
+
+  const trackJoin = (attempt: JoinAttempt | null) => {
+    currentJoin.current = attempt;
+    setJoinAttempt(attempt);
+  };
+
+  // Cancels the sessions `pick` finds in a fresh list. Runs one at a time, and
+  // a join waits for it: the same code gets the same session ID, so a late
+  // cancel would end the new attempt. A failed cancel is passed over, since the
+  // core lets a join replace a failed session.
+  const cancelSessions = (
+    pick: (sessions: PairingSessionSummary[]) => string[],
+  ) => {
+    const run = cancelQueue.current.then(async () => {
+      const before = await refetchStatus();
+      const ids = pick(before.data?.sessions ?? []);
+      if (ids.length === 0) return before.data?.sessions ?? [];
+      await Promise.allSettled(
+        ids.map((id) => cancelPairing.mutateAsync({ session_id: id })),
+      );
+      const after = await refetchStatus();
+      return after.data?.sessions ?? [];
+    });
+    cancelQueue.current = run.catch(() => []);
+    return cancelQueue.current;
+  };
 
   const handleGenerate = () => {
+    if (generatedId) cancelSessions(() => [generatedId]);
+    setGenerateFailure(null);
+    sessionsBeforeCode.current = sessions.map(({ id }) => id);
     generatePairing.mutate({});
+  };
+
+  const startJoin = async (input: PairJoinInput) => {
+    if (currentJoin.current || joinPairing.isSuccess) return;
+    const preparing: JoinAttempt = {};
+    trackJoin(preparing);
+    joinPairing.reset();
+    const remaining = await cancelSessions((current) =>
+      joinSessionsToCancel(current, null, generatedId),
+    );
+    // Cleared or closed in the meantime
+    if (currentJoin.current !== preparing) return;
+
+    const attempt: JoinAttempt = { earlierIds: openJoinIds(remaining) };
+    trackJoin(attempt);
+    try {
+      await joinPairing.mutateAsync(input);
+    } catch {
+      // Shown from joinPairing.error
+    }
+    if (currentJoin.current === attempt) trackJoin(null);
   };
 
   const handleJoin = () => {
     if (!joinCode.trim()) return;
-    joinPairing.mutate({
+    startJoin({
       code: joinCode,
       node_id: joinNodeId.trim() || null,
     });
   };
 
-  const handleCancel = () => {
-    if (currentSession) {
-      cancelPairing.mutate({ session_id: currentSession.id });
+  const cancelGenerate = () => {
+    const earlierIds = sessionsBeforeCode.current;
+    sessionsBeforeCode.current = null;
+    if (generatedId) {
+      cancelSessions(() => [generatedId]);
+    } else if (generatePairing.isPending && earlierIds) {
+      // The session is open before its ID is reported. If another code was
+      // requested since, the two cannot be told apart, so leave both.
+      cancelSessions((current) =>
+        sessionsBeforeCode.current
+          ? []
+          : unreportedCodeSessions(current, earlierIds),
+      );
     }
+    setGenerateFailure(null);
     generatePairing.reset();
+  };
+
+  const cancelJoin = () => {
+    const attempt = currentJoin.current;
+    const pairedDeviceId = joinPairing.data?.paired_device_id;
+    trackJoin(null);
+    cancelSessions((current) =>
+      joinSessionsToCancel(current, attempt, generatedId, pairedDeviceId),
+    );
     joinPairing.reset();
     setJoinCode("");
     setJoinNodeId("");
   };
 
   const handleClose = () => {
-    handleCancel();
+    cancelGenerate();
+    cancelJoin();
     onClose();
   };
+
+  // The timer below outlives the render that starts it
+  const latestClose = useRef(handleClose);
+  useEffect(() => {
+    latestClose.current = handleClose;
+  });
 
   const copyCode = () => {
     if (generatePairing.data?.code) {
@@ -82,13 +186,13 @@ export function PairingModal({ isOpen, onClose, mode: initialMode = "generate" }
   };
 
   // Check if pairing completed
-  const isCompleted = currentSession?.state === "Completed" || joinPairing.isSuccess;
+  const isCompleted = generatedSession?.state === "Completed" || joinPairing.isSuccess;
 
   useEffect(() => {
     if (isCompleted) {
       sounds.pairing();
       const timer = setTimeout(() => {
-        handleClose();
+        latestClose.current();
       }, 2000);
       return () => clearTimeout(timer);
     }
@@ -164,9 +268,11 @@ export function PairingModal({ isOpen, onClose, mode: initialMode = "generate" }
             {mode === "generate" ? (
               <GenerateMode
                 generatePairing={generatePairing}
-                currentSession={currentSession}
+                currentSession={generatedSession}
+                failure={generateFailure}
                 onGenerate={handleGenerate}
-                onCancel={handleCancel}
+                isCompleted={isCompleted}
+                onCancel={cancelGenerate}
                 onCopyCode={copyCode}
               />
             ) : (
@@ -176,9 +282,11 @@ export function PairingModal({ isOpen, onClose, mode: initialMode = "generate" }
                 joinNodeId={joinNodeId}
                 setJoinNodeId={setJoinNodeId}
                 joinPairing={joinPairing}
-                currentSession={currentSession}
+                currentSession={joinSession}
+                isLoading={joinAttempt !== null}
+                isCompleted={isCompleted}
                 onJoin={handleJoin}
-                onCancel={handleCancel}
+                onCancel={cancelJoin}
               />
             )}
 
@@ -208,12 +316,15 @@ export function PairingModal({ isOpen, onClose, mode: initialMode = "generate" }
 function GenerateMode({
   generatePairing,
   currentSession,
+  failure,
+  isCompleted,
   onGenerate,
   onCancel,
   onCopyCode,
 }: any) {
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const hasCode = generatePairing.data?.code;
+  // A failed session cannot be used again, so its code is no longer shown
+  const hasCode = generatePairing.data?.code && failure === null;
   const isLoading = generatePairing.isPending;
   const state = currentSession?.state;
 
@@ -401,8 +512,19 @@ function GenerateMode({
         </>
       )}
 
+      {/* Pairing failure */}
+      {failure !== null && !isCompleted && (
+        <div className="flex items-start gap-2 p-3 bg-red-500/10 border border-red-500/30 rounded-lg">
+          <Warning className="size-5 text-red-500 shrink-0 mt-0.5" weight="bold" />
+          <div className="flex-1">
+            <p className="text-sm font-medium text-red-500">Pairing failed</p>
+            <p className="text-xs text-ink-dull mt-0.5">{failure}</p>
+          </div>
+        </div>
+      )}
+
       {/* Error */}
-      {generatePairing.isError && (
+      {generatePairing.isError && !isCompleted && (
         <div className="flex items-start gap-2 p-3 bg-red-500/10 border border-red-500/30 rounded-lg">
           <Warning className="size-5 text-red-500 shrink-0 mt-0.5" weight="bold" />
           <div className="flex-1">
@@ -422,11 +544,14 @@ function JoinMode({
   setJoinNodeId,
   joinPairing,
   currentSession,
+  isLoading,
+  isCompleted,
   onJoin,
   onCancel,
 }: any) {
-  const isLoading = joinPairing.isPending;
   const state = currentSession?.state;
+  // Also after a success, until the screen closes itself
+  const isLocked = isLoading || isCompleted || !!state;
 
   return (
     <>
@@ -454,7 +579,7 @@ function JoinMode({
             onChange={(e) => setJoinCode(e.target.value)}
             placeholder="brave-lion-sunset-river-eagle-mountain-forest-ocean-thunder-crystal-diamond-phoenix"
             rows={3}
-            disabled={isLoading || !!state}
+            disabled={isLocked}
             className="w-full px-4 py-3 bg-sidebar-box border border-sidebar-line rounded-lg text-sm text-ink placeholder:text-ink-faint resize-none focus:outline-none focus:ring-2 focus:ring-accent/50 disabled:opacity-50"
           />
           <p className="text-xs text-ink-dull mt-2">
@@ -472,7 +597,7 @@ function JoinMode({
             value={joinNodeId}
             onChange={(e) => setJoinNodeId(e.target.value)}
             placeholder="Enter Node ID for cross-network pairing"
-            disabled={isLoading || !!state}
+            disabled={isLocked}
             className="w-full px-4 py-2.5 bg-sidebar-box border border-sidebar-line rounded-lg text-xs text-ink font-mono placeholder:text-ink-faint focus:outline-none focus:ring-2 focus:ring-accent/50 disabled:opacity-50"
           />
           <p className="text-xs text-ink-dull mt-1.5">
@@ -518,10 +643,10 @@ function JoinMode({
             </button>
             <button
               onClick={onJoin}
-              disabled={isLoading || !joinCode.trim()}
+              disabled={isLocked || !joinCode.trim()}
               className={clsx(
                 "flex-1 flex items-center justify-center gap-2 px-4 py-2.5 rounded-lg font-medium transition-colors",
-                isLoading || !joinCode.trim()
+                isLocked || !joinCode.trim()
                   ? "bg-accent/50 text-white/70 cursor-not-allowed"
                   : "bg-accent hover:bg-accent/90 text-white"
               )}
@@ -534,7 +659,7 @@ function JoinMode({
       </div>
 
       {/* Error */}
-      {joinPairing.isError && (
+      {joinPairing.isError && !isCompleted && (
         <div className="flex items-start gap-2 p-3 bg-red-500/10 border border-red-500/30 rounded-lg">
           <Warning className="size-5 text-red-500 shrink-0 mt-0.5" weight="bold" />
           <div className="flex-1">

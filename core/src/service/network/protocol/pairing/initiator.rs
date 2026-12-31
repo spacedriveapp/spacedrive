@@ -1,351 +1,228 @@
 //! Initiator-specific pairing logic
 
 use super::{
-	messages::PairingMessage, security::PairingSecurity, types::PairingState,
-	PairingProtocolHandler,
+	messages::{JoinerConfirmation, PairingMessage},
+	security::{HandshakeTranscript, PairingSecurity},
+	types::{PairingCode, PairingRole, PairingSession, PairingState},
+	PairingProtocolHandler, UPDATE_BOTH_DEVICES,
 };
 use crate::service::network::{
 	device::{DeviceInfo, SessionKeys},
 	NetworkingError, Result,
 };
-use iroh::{EndpointId, Watcher};
+use iroh::EndpointId;
+use std::collections::HashMap;
 use uuid::Uuid;
+
+/// Nodes tracked per session. The least recent one is dropped for a new one.
+pub(super) const MAX_REQUESTERS: usize = 1024;
+
+/// Wrong proofs a node may send before its requests are refused.
+pub(super) const MAX_WRONG_PROOFS: u32 = 5;
+
+/// A node that asked to join a session. Requests are kept apart, so one node
+/// cannot change another's, and none of them changes the session.
+pub(super) struct Requester {
+	node: EndpointId,
+	/// Taken by the first response, so each challenge is answered once
+	challenge: Option<Vec<u8>>,
+	wrong_proofs: u32,
+}
+
+/// The unexpired code of a session that still waits for a joiner.
+fn open_code<'a>(
+	sessions: &HashMap<Uuid, PairingSession>,
+	codes: &'a HashMap<Uuid, PairingCode>,
+	session_id: Uuid,
+) -> Result<&'a PairingCode> {
+	let waiting = sessions
+		.get(&session_id)
+		.is_some_and(|session| matches!(session.state, PairingState::WaitingForConnection));
+	codes
+		.get(&session_id)
+		.filter(|code| waiting && !code.is_expired())
+		.ok_or_else(|| {
+			NetworkingError::Protocol(format!("No pairing session {} is open", session_id))
+		})
+}
+
+fn refusal(session_id: Uuid, reason: String) -> PairingMessage {
+	PairingMessage::Complete {
+		session_id,
+		success: false,
+		reason: Some(reason),
+		confirmation: None,
+	}
+}
 
 impl PairingProtocolHandler {
 	/// Handle an incoming pairing request (Initiator receives this from Joiner)
 	pub(crate) async fn handle_pairing_request(
 		&self,
-		from_device: Uuid,
 		session_id: Uuid,
-		device_info: DeviceInfo,
-		public_key: Vec<u8>,
-	) -> Result<Vec<u8>> {
-		// Validate the public key format first
-		super::security::PairingSecurity::validate_public_key(&public_key)?;
-		self.log_info(&format!(
-			"Received pairing request from device {} for session {}",
-			from_device, session_id
-		))
-		.await;
-
-		// Generate challenge
+		from_node: EndpointId,
+	) -> Result<PairingMessage> {
 		let challenge = self.generate_challenge()?;
-		self.log_debug(&format!(
-			"Generated challenge of {} bytes for session {}",
-			challenge.len(),
-			session_id
-		))
-		.await;
+		let device_info = self.get_device_info().await?;
 
-		// Hold the write lock for the entire duration to prevent any scoping issues
-		let mut sessions = self.active_sessions.write().await;
-		self.log_debug(&format!(
-			"INITIATOR_HANDLER_DEBUG: Looking for session {} in {} total sessions",
-			session_id,
-			sessions.len()
-		))
-		.await;
+		{
+			let sessions = self.active_sessions.read().await;
+			let codes = self.pairing_codes.read().await;
+			open_code(&sessions, &codes, session_id)?;
 
-		if let Some(existing_session) = sessions.get_mut(&session_id) {
-			// A finished session, or one this device joined, takes no request.
-			if matches!(
-				existing_session.state,
-				PairingState::Completed
-					| PairingState::Scanning
-					| PairingState::ResponseSent
-					| PairingState::ResponsePending { .. }
-			) {
+			let mut requesters = self.requesters.write().await;
+			let known = requesters.entry(session_id).or_default();
+			let at = known.iter().position(|known| known.node == from_node);
+			let wrong_proofs = at.map_or(0, |at| known[at].wrong_proofs);
+			if wrong_proofs >= MAX_WRONG_PROOFS {
 				return Err(NetworkingError::Protocol(format!(
-					"Session {} is not waiting for a request",
-					session_id
+					"Too many failed attempts for session {} from {}",
+					session_id, from_node
 				)));
 			}
-			self.log_debug(&format!(
-				"INITIATOR_HANDLER_DEBUG: Found existing session {} in state {:?}",
-				session_id, existing_session.state
-			))
-			.await;
-			self.log_debug(&format!(
-				"Transitioning existing session {} to ChallengeReceived",
-				session_id
-			))
-			.await;
-
-			// Update the existing session in place
-			existing_session.state = PairingState::ChallengeReceived {
-				challenge: challenge.clone(),
-			};
-			existing_session.remote_device_id = Some(from_device);
-			existing_session.remote_device_info = Some(device_info.clone());
-			existing_session.remote_public_key = Some(public_key.clone());
-		} else {
-			return Err(NetworkingError::Protocol(format!(
-				"No pairing session {} is open",
-				session_id
-			)));
+			if let Some(at) = at {
+				known.remove(at);
+			} else if known.len() >= MAX_REQUESTERS {
+				known.remove(0);
+			}
+			known.push(Requester {
+				node: from_node,
+				challenge: Some(challenge.clone()),
+				wrong_proofs,
+			});
 		}
-		// Write lock is automatically released here
-
-		// Send challenge response with proper network fingerprint
-		let local_device_info = self.get_device_info().await.map_err(|e| {
-			NetworkingError::Protocol(format!("Failed to get initiator device info: {}", e))
-		})?;
-
-		let response = PairingMessage::Challenge {
-			session_id,
-			challenge: challenge.clone(),
-			device_info: local_device_info,
-		};
 
 		self.log_info(&format!(
-			"Sending Challenge response for session {} with {} byte challenge",
-			session_id,
-			challenge.len()
+			"Sending challenge for session {} to {}",
+			session_id, from_node
 		))
 		.await;
-		serde_json::to_vec(&response).map_err(|e| NetworkingError::Serialization(e))
+		Ok(PairingMessage::Challenge {
+			session_id,
+			challenge,
+			device_info,
+			confirms_code: true,
+		})
 	}
 
 	/// Handle a pairing response (Initiator receives this from Joiner)
-	/// Initiator verifies joiner's signature and sends Complete message
+	///
+	/// The joiner is registered only after it proves that it holds the code.
+	/// The first valid proof claims the session. Any other answer is refused
+	/// and leaves the session open for the right device.
 	pub(crate) async fn handle_pairing_response(
 		&self,
-		from_device: Uuid,
 		session_id: Uuid,
-		response: Vec<u8>,
+		from_node: EndpointId,
+		signature: Vec<u8>,
 		device_info: DeviceInfo,
-	) -> Result<Vec<u8>> {
-		// Get session and validate state
-		let session = self
-			.active_sessions
-			.read()
-			.await
-			.get(&session_id)
-			.cloned()
-			.ok_or_else(|| NetworkingError::Protocol("Session not found".to_string()))?;
+		confirmation: Option<JoinerConfirmation>,
+	) -> Result<PairingMessage> {
+		let local_device_id = self.get_device_info().await?.device_id;
 
-		let challenge = match &session.state {
-			PairingState::ChallengeReceived { challenge } => challenge.clone(),
-			_ => {
+		let claim = {
+			let mut sessions = self.active_sessions.write().await;
+			let codes = self.pairing_codes.read().await;
+			let secret = *open_code(&sessions, &codes, session_id)?.secret();
+
+			let mut requesters = self.requesters.write().await;
+			let requester = requesters
+				.get_mut(&session_id)
+				.and_then(|known| known.iter_mut().find(|known| known.node == from_node));
+			let Some((requester, challenge)) = requester.and_then(|requester| {
+				let challenge = requester.challenge.take()?;
+				Some((requester, challenge))
+			}) else {
 				return Err(NetworkingError::Protocol(format!(
-					"Invalid session state: expected ChallengeReceived, got {:?}",
-					session.state
-				)))
+					"Session {} has no open challenge for {}",
+					session_id, from_node
+				)));
+			};
+
+			if let Some(confirmation) = confirmation {
+				let transcript = HandshakeTranscript {
+					session_id,
+					initiator_node: self.identity.node_id(),
+					initiator_device: local_device_id,
+					joiner_node: from_node,
+					joiner_device: device_info.device_id,
+					challenge: &challenge,
+					nonce: &confirmation.nonce,
+					signature: &signature,
+				};
+				let signed = PairingSecurity::verify_challenge_response(
+					from_node.as_bytes(),
+					&challenge,
+					&signature,
+				)
+				.unwrap_or(false);
+				let proven = transcript.proof(&secret, PairingRole::Joiner)
+					== blake3::Hash::from_bytes(confirmation.proof);
+
+				match sessions.get_mut(&session_id) {
+					Some(session) if signed && proven => {
+						session.state = PairingState::EstablishingSession;
+						session.remote_device_id = Some(device_info.device_id);
+						session.remote_device_info = Some(device_info.clone());
+						session.remote_public_key = Some(from_node.as_bytes().to_vec());
+						session.shared_secret = Some(secret.to_vec());
+						Ok((secret, transcript.proof(&secret, PairingRole::Initiator)))
+					}
+					_ => {
+						requester.wrong_proofs += 1;
+						Err("The pairing code could not be confirmed")
+					}
+				}
+			} else {
+				Err(UPDATE_BOTH_DEVICES)
 			}
 		};
 
-		// Get joiner's public key (stored during pairing request)
-		let device_public_key = session
-			.remote_public_key
-			.as_ref()
-			.ok_or_else(|| {
-				NetworkingError::Protocol(
-					"Device public key not found in session for signature verification".to_string(),
-				)
-			})?
-			.clone();
-
-		// Validate inputs
-		PairingSecurity::validate_challenge(&challenge)?;
-		PairingSecurity::validate_signature(&response)?;
-		PairingSecurity::validate_public_key(&device_public_key)?;
-
-		// Verify joiner's signature on the challenge
-		let signature_valid =
-			PairingSecurity::verify_challenge_response(&device_public_key, &challenge, &response)?;
-
-		if !signature_valid {
-			self.log_error(&format!(
-				"Invalid signature for session {} from device {}",
-				session_id, from_device
-			))
-			.await;
-
-			// Mark session as failed
-			{
-				let mut sessions = self.active_sessions.write().await;
-				if let Some(session) = sessions.get_mut(&session_id) {
-					session.state = PairingState::Failed {
-						reason: "Invalid challenge signature".to_string(),
-					};
-				}
+		let (secret, proof) = match claim {
+			Ok(claim) => claim,
+			Err(reason) => {
+				self.log_warn(&format!(
+					"Refused {} for session {}: {}",
+					from_node, session_id, reason
+				))
+				.await;
+				return Ok(refusal(session_id, reason.to_string()));
 			}
+		};
+		self.retire_code(session_id).await;
 
-			// Send failure Complete message to joiner
-			let failure_response = PairingMessage::Complete {
-				session_id,
-				success: false,
-				reason: Some("Challenge signature verification failed".to_string()),
-			};
-
-			return serde_json::to_vec(&failure_response)
-				.map_err(|e| NetworkingError::Serialization(e));
+		let session_keys = SessionKeys::from_shared_secret(secret.to_vec());
+		if let Err(e) = self
+			.register_direct_device(&device_info, from_node, session_keys)
+			.await
+		{
+			self.fail_session(session_id, &e.to_string()).await;
+			return Ok(refusal(session_id, e.to_string()));
 		}
 
+		if let Some(session) = self.active_sessions.write().await.get_mut(&session_id) {
+			session.state = PairingState::Completed;
+		}
 		self.log_info(&format!(
-			"Signature verified successfully for session {} from device {}",
-			session_id, from_device
+			"Session {} completed on Initiator's side for device {}",
+			session_id, device_info.device_id
 		))
 		.await;
 
-		// Update session with the final device_info from Response (has correct node_id)
-		// This ensures vouching uses the joiner's authoritative device info
-		{
-			let mut sessions = self.active_sessions.write().await;
-			if let Some(session) = sessions.get_mut(&session_id) {
-				session.remote_device_info = Some(device_info.clone());
-				self.log_debug(&format!(
-					"Updated session {} with joiner's device info (node_id: {})",
-					session_id, device_info.network_fingerprint.node_id
-				))
-				.await;
-			}
-		}
-
-		// Signature is valid - complete pairing on Initiator's side
-		let shared_secret = self.generate_shared_secret(session_id).await?;
-		let session_keys = SessionKeys::from_shared_secret(shared_secret.clone());
-
-		let actual_device_id = device_info.device_id;
-		let node_id = match device_info
-			.network_fingerprint
-			.node_id
-			.parse::<EndpointId>()
-		{
-			Ok(id) => id,
-			Err(_) => {
-				self.log_warn("Failed to parse node ID from device info, using fallback")
-					.await;
-				EndpointId::from_bytes(&[0u8; 32]).unwrap()
-			}
-		};
-
-		// Register joiner's device in Pairing state
-		{
-			let mut registry = self.device_registry.write().await;
-			let node_addr = iroh::EndpointAddr::new(node_id);
-
-			registry
-				.start_pairing(actual_device_id, node_id, session_id, node_addr)
-				.map_err(|e| {
-					self.log_warn(&format!(
-						"Warning: Could not register device in Pairing state: {}",
-						e
-					));
-					e
-				})
-				.ok();
-		}
-
-		// Get relay URL from endpoint for caching (enables reconnection via relay)
-		let relay_url = self
-			.endpoint
-			.as_ref()
-			.and_then(|ep| ep.addr().relay_urls().next().map(|r| r.to_string()));
-
-		// Complete pairing in device registry
-		{
-			let mut registry = self.device_registry.write().await;
-			registry
-				.complete_pairing(
-					actual_device_id,
-					device_info.clone(),
-					session_keys,
-					relay_url,
-					crate::service::network::device::PairingType::Direct,
-					None,
-					None,
-				)
-				.await?;
-		}
-
-		// Mark joiner as connected
-		{
-			let simple_connection = crate::service::network::device::ConnectionInfo {
-				latency_ms: None,
-				rx_bytes: 0,
-				tx_bytes: 0,
-			};
-
-			let mut registry = self.device_registry.write().await;
-			if let Err(e) = registry
-				.mark_connected(actual_device_id, simple_connection)
-				.await
-			{
-				self.log_warn(&format!(
-					"Warning: Failed to mark device as connected: {}",
-					e
-				))
-				.await;
-			} else {
-				self.log_info(&format!(
-					"Successfully marked device {} as connected",
-					actual_device_id
-				))
-				.await;
-			}
-		}
-
-		// Broadcast the connection so services that follow connections —
-		// peer mounts, job activity — start syncing now rather than on
-		// the next reconnect.
-		let _ = self.command_sender.send(
-			crate::service::network::core::event_loop::EventLoopCommand::ConnectionEstablished {
-				device_id: actual_device_id,
-				node_id,
-			},
-		);
-
-		// Update session to Completed
-		{
-			let mut sessions = self.active_sessions.write().await;
-			if let Some(session) = sessions.get_mut(&session_id) {
-				session.state = PairingState::Completed;
-				session.shared_secret = Some(shared_secret);
-				session.remote_device_id = Some(actual_device_id);
-				self.log_info(&format!(
-					"Session {} completed on Initiator's side for device {}",
-					session_id, actual_device_id
-				))
-				.await;
-			}
-		}
-
 		// Initialize proxy pairing session for vouching UI (best-effort, don't break pairing if it fails)
-		match self.create_vouching_session(session_id, &device_info).await {
-			Ok(()) => {
-				self.log_info(&format!(
-					"Created vouching session for pairing {}",
-					session_id
-				))
-				.await;
-			}
-			Err(e) => {
-				self.log_warn(&format!(
-					"Failed to create vouching session for {}: {} (continuing with pairing)",
-					session_id, e
-				))
-				.await;
-			}
+		if let Err(e) = self.create_vouching_session(session_id, &device_info).await {
+			self.log_warn(&format!(
+				"Failed to create vouching session for {}: {} (continuing with pairing)",
+				session_id, e
+			))
+			.await;
 		}
 
-		// Send success Complete message to joiner
-		// If this fails to serialize, the error propagates and joiner never receives confirmation
-		let success_response = PairingMessage::Complete {
+		Ok(PairingMessage::Complete {
 			session_id,
 			success: true,
 			reason: None,
-		};
-
-		self.log_info(&format!(
-			"Sending success Complete message for session {}",
-			session_id
-		))
-		.await;
-
-		serde_json::to_vec(&success_response).map_err(|e| {
-			self.log_error(&format!("Failed to serialize Complete message: {}", e));
-			NetworkingError::Serialization(e)
+			confirmation: Some(*proof.as_bytes()),
 		})
 	}
 }
