@@ -2,14 +2,13 @@
 //!
 //! The copies are derived from the index as the job runs. Keeping the first
 //! copy streams the scope in the order the compare query pages it, and the
-//! first file holding each duplicated content is the one that stays; every
-//! later holder is read in full, as is the keeper once, and removed only
-//! when the integrity hashes agree, the rule the comparison delete follows.
-//! Chosen keepers are looked up in their stores, and every other holder of
-//! their content in the scope is settled the same way. What a read learns is
-//! written back to the store. The stream's cursor is checkpointed after each
-//! batch; a resumed job rebuilds the keepers before the cursor from the index
-//! alone, which by then holds what their reads learned.
+//! first file holding each duplicated content is the one that stays. Chosen
+//! keepers are looked up in their stores, and every other holder of their
+//! content in the scope is a copy. Either way a copy goes only once it and its
+//! keeper have been checked on disk ([`super::verify`]), the rule the
+//! comparison delete follows. What a read learns is written back to the store.
+//! The stream's cursor is checkpointed after each batch; a resumed job rebuilds
+//! the keepers before the cursor from the index and checks them on disk again.
 
 use std::{
 	collections::{HashMap, HashSet},
@@ -18,14 +17,13 @@ use std::{
 	time::Instant,
 };
 
-use futures::StreamExt;
 use sd_store::FsEntry;
 
 use super::{
-	compared::{integrity, record_learned, Learned, READS},
+	compared::record_learned,
 	input::{Duplicates, Keep},
 	job::{DeleteMode, DeleteOutput, SkipReason, Tally},
-	strategy::{DeleteStrategy, LocalDeleteStrategy},
+	verify::{remove, Kept},
 };
 use crate::{
 	context::CoreContext,
@@ -62,32 +60,6 @@ pub(super) async fn delete(
 	}
 }
 
-/// The copy of a content that stays, and its integrity hash once known.
-struct Keeper {
-	file: Keyed,
-	integrity: Option<Result<String, String>>,
-}
-
-impl Keeper {
-	fn new(file: Keyed) -> Self {
-		Self {
-			file,
-			integrity: None,
-		}
-	}
-
-	/// The keeper's integrity hash: the store's, or read now, once.
-	async fn integrity(&mut self, learned: &mut Vec<Learned>) -> Result<String, String> {
-		if let Some(known) = &self.integrity {
-			return known.clone();
-		}
-		let (hash, learnt) = integrity(&self.file).await;
-		learned.extend(learnt);
-		self.integrity = Some(hash.clone());
-		hash
-	}
-}
-
 /// Remove every copy of a duplicated content beneath the scope but the
 /// first in walk order.
 async fn keep_first(
@@ -118,7 +90,7 @@ async fn keep_first(
 	));
 
 	let after: Option<CompareCursor> = ctx.load_state().await?;
-	let mut keepers: HashMap<String, Keeper> = HashMap::new();
+	let mut keepers: HashMap<String, Kept> = HashMap::new();
 	if let Some(cursor) = &after {
 		ctx.log("Resuming from the last checkpoint");
 		let cursor: Key = (cursor.directory.clone(), cursor.name.clone());
@@ -131,7 +103,7 @@ async fn keep_first(
 			}
 			if let Some(sampled) = file.entry.sampled_hash.clone() {
 				if duplicated.contains(&sampled) {
-					keepers.entry(sampled).or_insert_with(|| Keeper::new(file));
+					keepers.entry(sampled).or_insert_with(|| Kept::new(file));
 				}
 			}
 		}
@@ -176,7 +148,7 @@ async fn keep_first(
 			if keepers.contains_key(&sampled) {
 				batch.push(file);
 			} else {
-				keepers.insert(sampled, Keeper::new(file));
+				keepers.insert(sampled, Kept::new(file));
 			}
 		}
 		if !batch.is_empty() {
@@ -214,12 +186,12 @@ async fn keep_these(
 ) -> JobResult<DeleteOutput> {
 	let index = context.volume_index();
 	let mut tally = Tally::default();
-	let mut keepers: HashMap<String, Keeper> = HashMap::new();
+	let mut keepers: HashMap<String, Kept> = HashMap::new();
 	for path in paths {
 		match keeper_at(&context.volume_manager, index, path).await {
 			Some(file) => match file.entry.sampled_hash.clone() {
 				Some(sampled) => {
-					keepers.entry(sampled).or_insert_with(|| Keeper::new(file));
+					keepers.entry(sampled).or_insert_with(|| Kept::new(file));
 				}
 				None => tally.skip(file.path.clone(), SkipReason::Unhashed),
 			},
@@ -287,79 +259,28 @@ async fn keep_these(
 	Ok(tally.into_output(mode, started_at))
 }
 
-/// Settle a batch of surplus copies against their keepers, remove those
-/// that may go, and record what the reads learned.
+/// Remove those of a batch of surplus copies whose keeper holds the same bytes
+/// on disk, and record what the reads learned.
 async fn settle_and_remove(
 	ctx: &JobContext<'_>,
 	context: &CoreContext,
-	keepers: &mut HashMap<String, Keeper>,
+	keepers: &mut HashMap<String, Kept>,
 	batch: Vec<Keyed>,
 	mode: &DeleteMode,
 	tally: &mut Tally,
 ) -> JobResult<()> {
 	let mut learned = Vec::new();
-	let skipped_before = tally.skipped.len();
-	let removable = settle(keepers, batch, tally, &mut learned).await;
-	for skip in &tally.skipped[skipped_before..] {
-		ctx.log(format!("Left {}: {}", skip.path.display(), skip.reason));
-	}
-
-	let paths: Vec<SdPath> = removable
-		.iter()
-		.map(|file| SdPath::local(file.path.clone()))
-		.collect();
-	if !paths.is_empty() {
-		let results = LocalDeleteStrategy
-			.execute(ctx, &paths, mode.clone())
-			.await
-			.map_err(|e| JobError::execution(format!("Strategy execution failed: {e}")))?;
-		let effects = tally.record(results);
-		ctx.record(effects).await;
-	}
-	record_learned(ctx, context, learned).await;
-	Ok(())
-}
-
-/// Which of a batch of surplus copies may go: those whose bytes, read in
-/// full, match their keeper's. The rest are skipped with why.
-async fn settle(
-	keepers: &mut HashMap<String, Keeper>,
-	batch: Vec<Keyed>,
-	tally: &mut Tally,
-	learned: &mut Vec<Learned>,
-) -> Vec<Keyed> {
-	let mut removable = Vec::new();
-	let mut reads = futures::stream::iter(batch)
-		.map(|file| async move {
-			let (hash, learnt) = integrity(&file).await;
-			(file, hash, learnt)
-		})
-		.buffered(READS);
-	while let Some((file, hash, learnt)) = reads.next().await {
-		let keeper = file
+	for copy in batch {
+		let kept = copy
 			.entry
 			.sampled_hash
 			.as_ref()
-			.and_then(|sampled| keepers.get_mut(sampled));
-		let Some(keeper) = keeper else {
-			tally.skip(file.path.clone(), SkipReason::NoCopy);
-			continue;
-		};
-		let verdict = match (keeper.integrity(learned).await, hash) {
-			(Ok(theirs), Ok(ours)) if theirs == ours => Ok(()),
-			(Ok(_), Ok(_)) => Err(SkipReason::Differs),
-			(Err(error), _) | (_, Err(error)) => Err(SkipReason::Unreadable(error)),
-		};
-		match verdict {
-			Ok(()) => removable.push(file),
-			Err(reason) => {
-				// The file stays, so what was read of it is worth keeping.
-				learned.extend(learnt);
-				tally.skip(file.path.clone(), reason);
-			}
-		}
+			.and_then(|sampled| keepers.get_mut(sampled))
+			.map_or(&mut [][..], std::slice::from_mut);
+		remove(ctx, &copy, kept, mode, tally, &mut learned).await?;
 	}
-	removable
+	record_learned(ctx, context, learned).await;
+	Ok(())
 }
 
 /// The sampled hashes of contents held more than once beneath the reaches,
@@ -408,12 +329,19 @@ pub(super) async fn surplus(
 	Ok(files)
 }
 
-/// The file at `path` as its store holds it, for a copy chosen to stay.
+/// The file at `path` as its store holds it, for a copy chosen to stay. A link
+/// is looked up under its own name, never as the file it leads to.
 pub(super) async fn keeper_at(
 	volumes: &VolumeManager,
 	index: &VolumeIndex,
 	path: &SdPath,
 ) -> Option<Keyed> {
+	if let Some(local) = path.as_local_path() {
+		let metadata = tokio::fs::symlink_metadata(local).await;
+		if metadata.is_ok_and(|metadata| metadata.is_symlink()) {
+			return link_at(volumes, index, local).await;
+		}
+	}
 	for reach in stores_beneath_in(volumes, index, path).await {
 		if !reach.prefix.is_empty() {
 			continue;
@@ -422,6 +350,28 @@ pub(super) async fn keeper_at(
 			continue;
 		};
 		if let Ok(Some(entry)) = sd_store::read::entry_by_path(db.pool(), &reach.scope).await {
+			return Some(Keyed::in_source(entry, Arc::new(reach.source.root.clone())));
+		}
+	}
+	None
+}
+
+/// The record at the place of a link, found through the folder it is in.
+async fn link_at(volumes: &VolumeManager, index: &VolumeIndex, link: &Path) -> Option<Keyed> {
+	let name = link.file_name()?.to_str()?;
+	let folder = SdPath::local(link.parent()?);
+	for reach in stores_beneath_in(volumes, index, &folder).await {
+		if !reach.prefix.is_empty() {
+			continue;
+		}
+		let Some(db) = index.read_store(reach.source.id).await else {
+			continue;
+		};
+		let at = match reach.scope.as_str() {
+			"" => name.to_string(),
+			scope => format!("{scope}/{name}"),
+		};
+		if let Ok(Some(entry)) = sd_store::read::entry_by_path(db.pool(), &at).await {
 			return Some(Keyed::in_source(entry, Arc::new(reach.source.root.clone())));
 		}
 	}

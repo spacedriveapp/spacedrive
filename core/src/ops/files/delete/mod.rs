@@ -11,6 +11,7 @@ pub(crate) use preflight::last_copies;
 pub mod strategy;
 #[cfg(test)]
 mod tests;
+mod verify;
 
 pub use action::FileDeleteAction;
 pub use input::{DeleteTargets, Duplicates, FileDeleteInput, Keep};
