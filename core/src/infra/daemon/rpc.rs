@@ -799,7 +799,7 @@ fn client_may_see(event: &Event, client: Option<Uuid>) -> bool {
 pub async fn execute_json_operation_with_context(
 	method: &str,
 	library_id: Option<uuid::Uuid>,
-	json_payload: serde_json::Value,
+	mut json_payload: serde_json::Value,
 	context: &Arc<crate::context::CoreContext>,
 	caller: crate::infra::api::Caller,
 	client: Option<crate::ops::clients::ClientIdentity>,
@@ -813,6 +813,15 @@ pub async fn execute_json_operation_with_context(
 		library_id,
 		caller
 	);
+	// A peer's paths were renamed before they were checked. Renaming them here
+	// would let one past that check.
+	if caller == crate::infra::api::Caller::Local {
+		if let Some(id) = library_id {
+			if let Some(library) = context.get_library(id).await {
+				library.name_this_device(&mut json_payload).await;
+			}
+		}
+	}
 	let device_id = context
 		.device_manager
 		.device_id()

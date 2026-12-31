@@ -31,12 +31,12 @@ impl CoreAction for ThumbstripRequestAction {
 	type Output = ThumbstripRequestOutput;
 
 	fn from_input(input: Self::Input) -> Result<Self, String> {
+		if let Some(path) = input.path.as_local_path() {
+			return Ok(Self {
+				path: path.to_path_buf(),
+			});
+		}
 		match input.path {
-			SdPath::Physical { device_slug, path }
-				if device_slug == crate::device::get_current_device_slug() =>
-			{
-				Ok(Self { path })
-			}
 			SdPath::Physical { device_slug, .. } => {
 				Err(format!("{device_slug} does not name this device"))
 			}

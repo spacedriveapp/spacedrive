@@ -1,10 +1,15 @@
-//! What the delete job refuses, and that it counts only what it removed.
+//! What the delete job refuses, that it counts only what it removed, and that a
+//! copy goes only while the file that stays still holds its content on disk.
 //!
 //! Every deletion here is permanent and beneath a temporary directory, so
 //! nothing reaches the trash.
 
-use std::{path::PathBuf, time::Duration};
+use std::{
+	path::{Path, PathBuf},
+	time::Duration,
+};
 
+use futures::future::join_all;
 use sd_store::file::FileKind;
 use serde_json::json;
 use uuid::Uuid;
@@ -19,11 +24,16 @@ use crate::{
 		action::{preflight::Validation, LibraryAction},
 		api::Caller,
 		daemon::rpc::execute_json_operation_with_context,
-		job::output::JobOutput,
+		job::{
+			database::{checkpoint, jobs},
+			output::JobOutput,
+			traits::Job,
+			types::{JobId, JobStatus},
+		},
 	},
 	ops::{
 		files::fixture::{Entry, Fixture, T},
-		paths::compare::{CompareBy, CompareSet, Comparison},
+		paths::compare::{CompareBy, CompareCursor, CompareSet, Comparison},
 	},
 	volume::backend::CloudServiceType,
 };
@@ -356,7 +366,7 @@ async fn local_files_are_deleted_and_counted() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_named_pipe_counted_as_deleted_is_gone() {
-	use std::{os::unix::ffi::OsStrExt, path::Path};
+	use std::os::unix::ffi::OsStrExt;
 
 	fn make_pipe(at: &Path) {
 		let at = std::ffi::CString::new(at.as_os_str().as_bytes()).expect("path");
@@ -374,4 +384,276 @@ async fn a_named_pipe_counted_as_deleted_is_gone() {
 		);
 		assert!(!pipe.exists());
 	}
+}
+
+/// Each way a job removes copies because another file holds their content.
+#[derive(Debug, Clone, Copy, PartialEq)]
+enum Way {
+	KeepFirst,
+	KeepThese,
+	ByPath,
+	ByContent,
+}
+
+const WAYS: [Way; 4] = [Way::KeepFirst, Way::KeepThese, Way::ByPath, Way::ByContent];
+
+/// One file that stays and the copies that rely on it, on disk and indexed.
+struct Copies {
+	fixture: Fixture,
+	targets: DeleteTargets,
+	kept: PathBuf,
+	copies: Vec<PathBuf>,
+}
+
+impl Copies {
+	/// `read` says whether the index holds integrity hashes for the files.
+	async fn new(way: Way, read: bool) -> Self {
+		let fixture = Fixture::new().await;
+		let hash = blake3::hash(b"xxxx").to_hex().to_string();
+		let integrity = read.then_some(hash.as_str());
+		let entry = |name: &'static str| (name, FileKind::File, 4, T, Some("h"), integrity, None);
+		let (kept_in, copies_in) = match way {
+			Way::KeepFirst | Way::KeepThese => (&fixture.source, &fixture.source),
+			Way::ByPath | Way::ByContent => (&fixture.destination, &fixture.other),
+		};
+		let (kept, copies): (Vec<Entry<'_>>, Vec<Entry<'_>>) = match way {
+			Way::ByPath => (vec![entry("a.txt")], vec![entry("a.txt")]),
+			_ => (vec![entry("a.txt")], vec![entry("b.txt"), entry("c.txt")]),
+		};
+		fixture.materialize(kept_in, &kept);
+		fixture.materialize(copies_in, &copies);
+		if kept_in == copies_in {
+			fixture
+				.index(kept_in, &[kept.clone(), copies.clone()].concat())
+				.await;
+		} else {
+			fixture.index(kept_in, &kept).await;
+			fixture.index(copies_in, &copies).await;
+		}
+
+		let kept = kept_in.join("a.txt");
+		let duplicates = |keep| DeleteTargets::Duplicates {
+			duplicates: Duplicates {
+				scope: Some(local(&fixture.source)),
+				keep,
+				min_size: None,
+			},
+		};
+		let comparison = |by| DeleteTargets::Comparison {
+			comparison: Comparison {
+				a: local(&fixture.other),
+				b: local(&fixture.destination),
+				by,
+				show: CompareSet::Both,
+				include_hidden: false,
+			},
+		};
+		let targets = match way {
+			Way::KeepFirst => duplicates(Keep::First),
+			Way::KeepThese => duplicates(Keep::These {
+				paths: vec![local(&kept)],
+			}),
+			Way::ByPath => comparison(CompareBy::Path),
+			Way::ByContent => comparison(CompareBy::Content),
+		};
+		let copies = copies.iter().map(|copy| copies_in.join(copy.0)).collect();
+		Self {
+			fixture,
+			targets,
+			kept,
+			copies,
+		}
+	}
+
+	async fn run(&self, mode: DeleteMode) -> (usize, usize) {
+		run(&self.fixture, self.targets.clone(), mode)
+			.await
+			.expect("completed")
+	}
+}
+
+/// Break the file that stays, then check that every copy survives a job that
+/// reports each one as failed.
+async fn copies_survive(damage: impl Fn(&Copies)) {
+	let damage = &damage;
+	join_all(WAYS.map(|way| async move {
+		let set = Copies::new(way, true).await;
+		damage(&set);
+		let counts = set.run(DeleteMode::Permanent).await;
+		for copy in &set.copies {
+			assert!(
+				std::fs::symlink_metadata(copy).is_ok(),
+				"{way:?}: {} is gone",
+				copy.display()
+			);
+		}
+		assert_eq!(counts, (0, set.copies.len()), "{way:?}");
+	}))
+	.await;
+}
+
+#[tokio::test]
+async fn unchanged_copies_are_deleted_and_counted() {
+	let cases = WAYS.into_iter().flat_map(|way| {
+		[
+			(way, true, DeleteMode::Permanent),
+			(way, false, DeleteMode::Permanent),
+			(way, true, DeleteMode::Secure),
+		]
+	});
+	join_all(cases.map(|(way, read, mode)| async move {
+		let case = format!("{way:?} read={read} {mode:?}");
+		let set = Copies::new(way, read).await;
+		assert_eq!(set.run(mode).await, (set.copies.len(), 0), "{case}");
+		assert_eq!(std::fs::read(&set.kept).expect("kept"), b"xxxx", "{case}");
+		assert!(set.copies.iter().all(|copy| !copy.exists()), "{case}");
+	}))
+	.await;
+}
+
+#[tokio::test]
+async fn copies_survive_when_the_kept_file_is_missing() {
+	copies_survive(|set| std::fs::remove_file(&set.kept).expect("removed")).await;
+}
+
+#[tokio::test]
+async fn copies_survive_when_the_kept_file_was_overwritten() {
+	copies_survive(|set| std::fs::write(&set.kept, b"yyyy").expect("written")).await;
+}
+
+#[tokio::test]
+async fn copies_survive_when_the_kept_file_became_a_folder() {
+	copies_survive(|set| {
+		std::fs::remove_file(&set.kept).expect("removed");
+		std::fs::create_dir(&set.kept).expect("folder");
+	})
+	.await;
+}
+
+/// The link leads to a separate file with the right content, so only its being
+/// a link is wrong.
+#[cfg(unix)]
+#[tokio::test]
+async fn copies_survive_when_the_kept_file_became_a_link() {
+	copies_survive(|set| {
+		let elsewhere = set.fixture.source.parent().expect("root").join("elsewhere");
+		std::fs::rename(&set.kept, &elsewhere).expect("moved");
+		std::os::unix::fs::symlink(&elsewhere, &set.kept).expect("link");
+	})
+	.await;
+}
+
+#[tokio::test]
+async fn copies_survive_when_they_are_hard_links_to_the_kept_file() {
+	copies_survive(|set| {
+		for copy in &set.copies {
+			std::fs::remove_file(copy).expect("removed");
+			std::fs::hard_link(&set.kept, copy).expect("hard link");
+		}
+	})
+	.await;
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn copies_survive_when_the_kept_file_cannot_be_read() {
+	use std::os::unix::fs::PermissionsExt;
+
+	// SAFETY: `geteuid` has no preconditions.
+	if unsafe { libc::geteuid() } == 0 {
+		eprintln!("skipped: root reads every file");
+		return;
+	}
+	copies_survive(|set| {
+		std::fs::set_permissions(&set.kept, std::fs::Permissions::from_mode(0o000))
+			.expect("permissions");
+	})
+	.await;
+}
+
+/// The changed copy stays and the others still go.
+#[tokio::test]
+async fn a_changed_copy_survives() {
+	join_all(WAYS.map(|way| async move {
+		let set = Copies::new(way, true).await;
+		std::fs::write(&set.copies[0], b"yyyy").expect("written");
+		let counts = set.run(DeleteMode::Permanent).await;
+		let left = std::fs::read(&set.copies[0]).expect("copy");
+		assert_eq!(left, b"yyyy", "{way:?}");
+		assert_eq!(counts, (set.copies.len() - 1, 1), "{way:?}");
+		assert!(set.copies[1..].iter().all(|copy| !copy.exists()), "{way:?}");
+		assert!(set.kept.exists(), "{way:?}");
+	}))
+	.await;
+}
+
+/// Resume a job whose checkpoint is past `b.txt`, as after a restart.
+async fn resume_past_b(set: &Copies) {
+	use sea_orm::{ActiveModelTrait, Set};
+
+	let manager = set.fixture.library.jobs();
+	let database = manager.database();
+	let id = JobId::new();
+	let job = DeleteJob::new(set.targets.clone(), DeleteMode::Permanent);
+	jobs::ActiveModel {
+		id: Set(id.to_string()),
+		name: Set(DeleteJob::NAME.to_string()),
+		state: Set(rmp_serde::to_vec(&job).expect("state")),
+		status: Set(JobStatus::Paused.to_string()),
+		priority: Set(0),
+		created_at: Set(chrono::Utc::now()),
+		..Default::default()
+	}
+	.insert(database.conn())
+	.await
+	.expect("job");
+	checkpoint::ActiveModel {
+		job_id: Set(id.to_string()),
+		checkpoint_data: Set(rmp_serde::to_vec(&CompareCursor {
+			directory: String::new(),
+			name: "b.txt".to_string(),
+		})
+		.expect("cursor")),
+		created_at: Set(chrono::Utc::now()),
+	}
+	.insert(database.conn())
+	.await
+	.expect("checkpoint");
+
+	manager.resume_job(id).await.expect("resumed");
+	let status = tokio::time::timeout(Duration::from_secs(30), async {
+		loop {
+			let info = manager.get_job_info(id.0).await.expect("job info");
+			if let Some(info) = info.filter(|info| info.status.is_terminal()) {
+				break info.status;
+			}
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("in time");
+	assert_eq!(status, JobStatus::Completed);
+}
+
+/// A resumed job checks the file that stays again, though its earlier run may
+/// have read it.
+#[tokio::test]
+async fn a_resumed_job_checks_the_kept_file() {
+	let cases = [Way::KeepFirst, Way::ByContent]
+		.into_iter()
+		.flat_map(|way| [(way, false), (way, true)]);
+	join_all(cases.map(|(way, changed)| async move {
+		let set = Copies::new(way, true).await;
+		if changed {
+			std::fs::write(&set.kept, b"yyyy").expect("written");
+		}
+		resume_past_b(&set).await;
+		let case = format!("{way:?} changed={changed}");
+		assert!(
+			set.copies[0].exists(),
+			"{case}: b.txt was before the cursor"
+		);
+		assert_eq!(set.copies[1].exists(), changed, "{case}");
+	}))
+	.await;
 }

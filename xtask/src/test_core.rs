@@ -129,6 +129,11 @@ pub const CORE_TESTS: &[TestSuite] = &[
 	core("RPC security test", &["--test", "rpc_security_test"]),
 	// What a paired device may call over remote ops.
 	core("Peer policy test", &["--test", "peer_policy_test"]),
+	// Paths while a paired device has this device's slug.
+	core(
+		"Device slug collision test",
+		&["--test", "device_slug_collision_test"],
+	),
 	// A registered client's credential and the folder consent it needs.
 	core("Client auth test", &["--test", "client_auth_test"]),
 	core("Client consent test", &["--test", "client_consent_test"]),
@@ -217,6 +222,12 @@ pub const CORE_TESTS: &[TestSuite] = &[
 	),
 	// A walk running when the core shuts down is paused, not run out.
 	core("Job shutdown test", &["--test", "job_shutdown_test"]),
+	// A folder moved into its own parent, under each name of this device. In
+	// a process of its own, since those names are process-wide.
+	core(
+		"Copy into own parent test",
+		&["--test", "copy_own_parent_test"],
+	),
 	core("Copy progress test", &["--test", "copy_progress_test"]),
 	core(
 		"Browse streaming bridge test",

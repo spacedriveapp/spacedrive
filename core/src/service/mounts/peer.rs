@@ -71,8 +71,7 @@ pub async fn share_for(
 			path.starts_with(&share.info.root)
 				&& context
 					.device_manager
-					.get_device_slug(share.device_id)
-					.is_some_and(|slug| slug == device_slug)
+					.names_device(device_slug, share.device_id)
 		})
 		.max_by_key(|share| share.info.root.components().count())
 }

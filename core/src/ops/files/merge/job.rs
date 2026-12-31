@@ -46,7 +46,7 @@ use crate::{
 		files::{
 			copy::{
 				input::CopyMethod,
-				recreate_link, remove_link, remove_settled,
+				recreate_link, refuse_folder_in_itself, remove_link, remove_settled,
 				routing::CopyStrategyRouter,
 				special_file,
 				strategy::{partial_path, was_interrupted},
@@ -217,6 +217,12 @@ impl JobHandler for FolderMergeJob {
 			.iter()
 			.filter_map(|source| source.as_local_path().map(Path::to_path_buf))
 			.collect();
+		// All of them before the first is touched.
+		for source in &sources {
+			refuse_folder_in_itself(source, &destination)
+				.await
+				.map_err(JobError::execution)?;
+		}
 		// A consuming merge on one volume renames each leaf into place.
 		let moving = self.input.consume_sources
 			&& match ctx.volume_manager() {
@@ -504,6 +510,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 		from: &Path,
 		destination: &Path,
 	) -> JobResult<()> {
+		refuse_folder_in_itself(from, destination)
+			.await
+			.map_err(JobError::execution)?;
 		let names = names_in(from)
 			.await
 			.map_err(|e| JobError::execution(format!("read {}: {e}", from.display())))?;

@@ -400,7 +400,8 @@ async fn checks(
 		}
 		"files.createFolder" => {
 			let input = parse!(CreateFolderInput);
-			// The folder is made here whichever device the parent names.
+			// Checked whichever device the parent names. The action refuses
+			// a parent on another one.
 			let folder = input.parent.path().map(|parent| parent.join(&input.name));
 			checks.extend(folder.clone().map(Check::Entry));
 			for item in &input.items {

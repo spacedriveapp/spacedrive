@@ -4,6 +4,7 @@ pub mod action;
 mod carry;
 pub mod database;
 pub mod input;
+mod itself;
 pub mod job;
 mod link;
 mod merged;
@@ -19,6 +20,7 @@ pub mod strategy;
 mod tests;
 
 pub(crate) use carry::{remove_settled, special_file, Stamp};
+pub(crate) use itself::refuse_folder_in_itself;
 pub use job::{CopyError, CopyOptions, CopyProgress, FileCopyJob, MoveMode};
 pub(crate) use link::{recreate as recreate_link, remove as remove_link};
 pub use metadata::{CopyFileEntry, CopyFileStatus, CopyJobMetadata};

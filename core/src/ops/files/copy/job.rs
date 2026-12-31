@@ -8,6 +8,7 @@ use super::{
 	carry,
 	database::CopyDatabaseQuery,
 	input::CopyMethod,
+	itself::{refuse_file_on_itself, refuse_folder_in_itself},
 	link,
 	merged::MergedFolder,
 	own::{taken_by_own, OwnItems},
@@ -664,6 +665,47 @@ impl JobHandler for FileCopyJob {
 				None => false,
 			};
 
+			// Nothing may land on or inside itself. A folder is checked at the
+			// name it will take; a file matters only where it would be set
+			// aside to make room for itself.
+			let refused = match (&source_path, &dest_path) {
+				(Some(source_path), Some(dest_path)) if source_is_dir => {
+					let numbered = match resolution {
+						FileConflictResolution::AutoModifyName if existing.is_some() => {
+							Some(self.generate_unique_name(dest_path).await?)
+						}
+						_ => None,
+					};
+					let landing = numbered.as_ref().unwrap_or(dest_path);
+					refuse_folder_in_itself(source_path, landing).await
+				}
+				(Some(source_path), Some(dest_path))
+					if existing.is_some() && resolution == FileConflictResolution::Overwrite =>
+				{
+					refuse_file_on_itself(source_path, dest_path).await
+				}
+				_ => Ok(()),
+			};
+			if let Err(error) = refused {
+				failed_copies.push(CopyError {
+					source: source_path.unwrap_or_default(),
+					destination: dest_path.unwrap_or_default(),
+					error: error.clone(),
+				});
+				ctx.add_non_critical_error(error.clone());
+				self.job_metadata.set_error(&resolved_source, error);
+				since
+					.until(
+						copied_count,
+						skipped_count,
+						failed_copies.len(),
+						total_bytes,
+					)
+					.save(&mut self.tallies);
+				self.persist_job_state_to_db(&ctx).await?;
+				continue;
+			}
+
 			// Held until this source is done, so the watcher sees this copy as
 			// the person's own even when it outlasts a claim's few seconds. A
 			// copy only reads its source, so only a move holds it, and a folder
@@ -986,10 +1028,7 @@ impl JobHandler for FileCopyJob {
 					// skipped the delete after a streaming copy and left the
 					// file in both places). After a rename or a link's own move,
 					// anything at the source's name is someone else's.
-					if is_move
-						&& !renames && !moving_link
-						&& resolved_source.device_slug() == final_destination.device_slug()
-					{
+					if is_move && !renames && !moving_link {
 						if let (Some(source_path), Some(dest_path)) = (
 							resolved_source.as_local_path(),
 							final_destination.as_local_path(),
