@@ -41,7 +41,7 @@
 use super::{
 	carry::{special_file, Stamp},
 	link,
-	place::{before_verifying, Placing},
+	place::{before_reading, before_verifying, Placing},
 };
 use crate::{
 	domain::addressing::SdPath, infra::job::prelude::*, ops::files::copy::job::CopyPhase,
@@ -1032,6 +1032,7 @@ async fn stream_into<'a>(
 	file_size: u64,
 	progress_callback: Option<&ProgressCallback<'a>>,
 ) -> Result<u64, std::io::Error> {
+	before_reading(source);
 	let mut source_file = fs::File::open(source).await?;
 	let mut dest_file = fs::OpenOptions::new()
 		.write(true)
@@ -1212,7 +1213,7 @@ fn is_cancelled(error: &std::io::Error) -> bool {
 
 /// Whether a strategy stopped because the job was paused or cancelled. The
 /// check that saw the request also consumed it, so nothing else will.
-pub(super) fn was_interrupted(error: &anyhow::Error) -> bool {
+pub(crate) fn was_interrupted(error: &anyhow::Error) -> bool {
 	error
 		.downcast_ref::<JobError>()
 		.is_some_and(JobError::is_interrupted)

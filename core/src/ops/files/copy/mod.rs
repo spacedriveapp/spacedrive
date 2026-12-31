@@ -17,7 +17,7 @@ pub mod strategy;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use carry::special_file;
+pub(crate) use carry::{remove_settled, special_file, Stamp};
 pub use job::{CopyError, CopyOptions, CopyProgress, FileCopyJob, MoveMode};
 pub(crate) use link::{recreate as recreate_link, remove as remove_link};
 pub use metadata::{CopyFileEntry, CopyFileStatus, CopyJobMetadata};

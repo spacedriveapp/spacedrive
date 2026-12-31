@@ -1,7 +1,7 @@
 //! What merging a folder into one already there came to, for the copy job.
 //!
-//! The merge says what it did with each item, but only logs a source it could
-//! not remove. A move is judged by what is still at the source instead.
+//! The merge says what it did with each item. A move is also judged by what is
+//! still at the source, which may have gained something since.
 
 use std::{
 	collections::HashSet,

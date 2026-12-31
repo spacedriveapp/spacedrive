@@ -679,21 +679,24 @@ impl JobHandler for FileCopyJob {
 						FileConflictResolution::Overwrite => MergeConflictPolicy::Overwrite,
 						_ => MergeConflictPolicy::Skip,
 					};
+					let method = &self.options.copy_method;
 					let moving = is_move
+						&& *method != CopyMethod::Streaming
 						&& match volume_manager.as_deref() {
 							Some(vm) => vm.same_volume(source_path, dest_path).await,
 							None => false,
 						};
-					let mut merge = Merge::new(&ctx, policy, is_move, moving, HashMap::new());
-					let walked = match merge
-						.directory(index, source_path, source_path, dest_path, "")
-						.await
-					{
+					let mut merge = Merge::new(&ctx, policy, is_move, moving, HashMap::new())
+						.copying(method.clone());
+					let walked = match merge.folder(index, source_path, dest_path).await {
 						Ok(()) => ctx.check_interrupt().await,
 						stopped => stopped,
 					};
 					let interrupted = match walked {
-						Err(error) if !error.is_interrupted() => return Err(error),
+						Err(error) if !error.is_interrupted() => {
+							merge.journal().await;
+							return Err(error);
+						}
 						walked => walked.is_err(),
 					};
 					let run = merge.finish().await?;

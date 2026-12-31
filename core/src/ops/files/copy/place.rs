@@ -182,13 +182,18 @@ impl Placing {
 
 #[cfg(test)]
 pub(crate) use tests::{
-	assert_unlink_hook_ran, before_placing, before_unlinking, before_verifying, when_placing,
-	when_unlinking,
+	assert_unlink_hook_ran, before_placing, before_reading, before_unlinking, before_verifying,
+	when_placing, when_unlinking,
 };
 
 #[cfg(not(test))]
 #[inline(always)]
 fn before_placing(_to: &Path) {}
+
+/// Runs right before a streaming copy opens `from`.
+#[cfg(not(test))]
+#[inline(always)]
+pub(super) fn before_reading(_from: &Path) {}
 
 /// Runs between copying `from` and reading it again to verify the copy.
 #[cfg(not(test))]
