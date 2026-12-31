@@ -6,6 +6,7 @@ pub mod database;
 pub mod input;
 pub mod job;
 mod link;
+mod merged;
 pub mod metadata;
 pub mod output;
 mod paths;

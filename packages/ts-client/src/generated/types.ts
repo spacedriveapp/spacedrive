@@ -1518,7 +1518,7 @@ is_directory: boolean;
  */
 status: CopyFileStatus; 
 /**
- * Error message if status is Failed
+ * Error message if status is Failed, or what stayed behind if Skipped
  */
 error: string | null; 
 /**

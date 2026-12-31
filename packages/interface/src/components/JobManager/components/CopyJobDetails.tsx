@@ -169,7 +169,10 @@ export function CopyJobDetails({ job, speedHistory }: CopyJobDetailsProps) {
                       {formatPath(file.source_path)}
                     </div>
                     {file.error && (
-                      <div className="text-[10px] text-red-400 break-words">
+                      <div className={clsx(
+                        "text-[10px] break-words",
+                        file.status === "failed" ? "text-red-400" : "text-ink-faint"
+                      )}>
                         {file.error}
                       </div>
                     )}
