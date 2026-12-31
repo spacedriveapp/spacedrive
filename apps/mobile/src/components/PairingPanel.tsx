@@ -76,8 +76,7 @@ export function PairingPanel({
     if (!isOpen) return;
 
     const interval = setInterval(() => {
-      // Joins a running fetch, so a slow one is not restarted every second
-      refetchStatus({ cancelRefetch: false });
+      refetchStatus();
     }, 1000);
 
     return () => clearInterval(interval);

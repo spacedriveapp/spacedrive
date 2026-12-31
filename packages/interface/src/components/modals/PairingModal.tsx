@@ -58,8 +58,7 @@ export function PairingModal({ isOpen, onClose, mode: initialMode = "generate" }
     if (!isOpen) return;
 
     const interval = setInterval(() => {
-      // Joins a running fetch, so a slow one is not restarted every second
-      refetchStatus({ cancelRefetch: false });
+      refetchStatus();
     }, 1000);
 
     return () => clearInterval(interval);
