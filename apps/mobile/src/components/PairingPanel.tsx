@@ -109,10 +109,7 @@ export function PairingPanel({
       }
     } catch {
       // If not JSON, treat as plain word code (local pairing)
-      console.log(
-        "[PairingPanel] QR scanned, auto-joining with plain code:",
-        data,
-      );
+      console.log("[PairingPanel] QR scanned, auto-joining with plain code");
       setJoinCode(data);
       setShowScanner(false);
       // Just the words for local pairing
@@ -573,7 +570,7 @@ function ScannerMode({
 
   const handleBarCodeScanned = ({ data }: { data: string }) => {
     if (scanned) return;
-    console.log("[Scanner] QR code scanned:", data.substring(0, 50));
+    console.log("[Scanner] QR code scanned");
     setScanned(true);
     onScan(data);
   };

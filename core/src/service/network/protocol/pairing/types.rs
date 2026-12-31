@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
 /// Human-readable pairing code using BIP39 mnemonic words
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct PairingCode {
 	/// 256-bit cryptographic secret
 	secret: [u8; 32],
@@ -190,6 +190,16 @@ impl PairingCode {
 		Utc::now() > self.expires_at
 	}
 
+	/// When the code expires
+	pub fn expires_at(&self) -> DateTime<Utc> {
+		self.expires_at
+	}
+
+	#[cfg(test)]
+	pub(crate) fn expire(&mut self) {
+		self.expires_at = Utc::now() - chrono::Duration::seconds(1);
+	}
+
 	/// Encode bytes to BIP39 words using proper mnemonic generation
 	fn encode_to_bip39_words(secret: &[u8; 32]) -> crate::service::network::Result<[String; 12]> {
 		use bip39::{Language, Mnemonic};
@@ -286,6 +296,17 @@ impl PairingCode {
 		];
 
 		Uuid::from_bytes(uuid_bytes)
+	}
+}
+
+/// Leaves out the secret and the words, which reveal it.
+impl std::fmt::Debug for PairingCode {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.debug_struct("PairingCode")
+			.field("session_id", &self.session_id)
+			.field("expires_at", &self.expires_at)
+			.field("node_id", &self.node_id)
+			.finish_non_exhaustive()
 	}
 }
 

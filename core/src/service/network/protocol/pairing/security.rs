@@ -1,7 +1,56 @@
 //! Security utilities for pairing protocol
 
+use super::types::PairingRole;
 use crate::service::network::{NetworkingError, Result};
+use iroh::EndpointId;
+use uuid::Uuid;
 // We'll use our own signature verification
+
+/// Everything one direct handshake agrees on. Both devices build it from what
+/// they sent, received and saw on the authenticated connection.
+pub struct HandshakeTranscript<'a> {
+	pub session_id: Uuid,
+	pub initiator_node: EndpointId,
+	pub initiator_device: Uuid,
+	pub joiner_node: EndpointId,
+	pub joiner_device: Uuid,
+	/// Chosen by the initiator
+	pub challenge: &'a [u8],
+	/// Chosen by the joiner
+	pub nonce: &'a [u8; 32],
+	/// The joiner's signature of the challenge
+	pub signature: &'a [u8],
+}
+
+impl HandshakeTranscript<'_> {
+	/// The proof that `role` holds the pairing code with this secret. Compare
+	/// proofs as `blake3::Hash`, whose equality is constant time.
+	///
+	/// The secret has 128 random bits, so a proof does not help to guess it.
+	pub fn proof(&self, secret: &[u8; 32], role: PairingRole) -> blake3::Hash {
+		let key = blake3::derive_key("spacedrive pairing code confirmation v1", secret);
+		let role: &[u8] = match role {
+			PairingRole::Initiator => b"initiator",
+			PairingRole::Joiner => b"joiner",
+		};
+		let mut hasher = blake3::Hasher::new_keyed(&key);
+		for field in [
+			role,
+			self.session_id.as_bytes(),
+			self.initiator_node.as_bytes(),
+			self.initiator_device.as_bytes(),
+			self.joiner_node.as_bytes(),
+			self.joiner_device.as_bytes(),
+			self.challenge,
+			self.nonce,
+			self.signature,
+		] {
+			hasher.update(&(field.len() as u64).to_le_bytes());
+			hasher.update(field);
+		}
+		hasher.finalize()
+	}
+}
 
 /// Security operations for pairing protocol
 pub struct PairingSecurity;

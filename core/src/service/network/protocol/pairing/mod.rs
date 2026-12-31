@@ -1,5 +1,7 @@
 //! Pairing protocol handler
 
+#[cfg(test)]
+mod confirmation_tests;
 pub mod initiator;
 pub mod joiner;
 #[cfg(test)]
@@ -60,6 +62,51 @@ const COMPLETION_WINDOW: chrono::Duration = chrono::Duration::hours(7 * 24 + 1);
 /// travel on separate connections, so they can arrive in either order.
 const DIRECT_PAIRING_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
 
+/// How long the joiner waits for each step of the handshake.
+const HANDSHAKE_STEP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(15);
+
+/// Shown when the other device runs a version that cannot confirm the code.
+const UPDATE_BOTH_DEVICES: &str =
+	"The other device runs an older version of Spacedrive. Update both devices, then pair again.";
+
+/// Read one length-prefixed message.
+async fn read_message(recv: &mut (impl tokio::io::AsyncRead + Unpin)) -> Result<PairingMessage> {
+	use tokio::io::AsyncReadExt;
+	let read = async {
+		let len = recv.read_u32().await? as usize;
+		if len > MAX_MESSAGE_SIZE {
+			return Ok(None);
+		}
+		let mut data = vec![0u8; len];
+		recv.read_exact(&mut data).await?;
+		Ok::<_, std::io::Error>(Some(data))
+	};
+	let data = tokio::time::timeout(HANDSHAKE_STEP_TIMEOUT, read)
+		.await
+		.map_err(|_| NetworkingError::Timeout("The other device did not answer".to_string()))?
+		.map_err(|e| NetworkingError::Transport(format!("Failed to read message: {}", e)))?
+		.ok_or_else(|| NetworkingError::Protocol("Message too large".to_string()))?;
+	serde_json::from_slice(&data).map_err(NetworkingError::Serialization)
+}
+
+/// Write one length-prefixed message.
+async fn write_message(
+	send: &mut (impl tokio::io::AsyncWrite + Unpin),
+	message: &PairingMessage,
+) -> Result<()> {
+	use tokio::io::AsyncWriteExt;
+	let data = serde_json::to_vec(message).map_err(NetworkingError::Serialization)?;
+	let write = async {
+		send.write_u32(data.len() as u32).await?;
+		send.write_all(&data).await?;
+		send.flush().await
+	};
+	tokio::time::timeout(HANDSHAKE_STEP_TIMEOUT, write)
+		.await
+		.map_err(|_| NetworkingError::Timeout("The other device did not answer".to_string()))?
+		.map_err(|e| NetworkingError::Transport(format!("Failed to write message: {}", e)))
+}
+
 /// Whether `info` carries `node` as its network identity.
 fn names_node(info: &DeviceInfo, node: EndpointId) -> bool {
 	info.network_fingerprint
@@ -107,6 +154,14 @@ pub struct PairingProtocolHandler {
 
 	/// Pairing codes for active sessions (session_id -> pairing_code)
 	pairing_codes: Arc<RwLock<HashMap<Uuid, PairingCode>>>,
+
+	/// Nodes that asked to join each open session, least recent first. When
+	/// several are needed, lock `active_sessions`, then `pairing_codes`, then
+	/// this.
+	requesters: Arc<RwLock<HashMap<Uuid, Vec<initiator::Requester>>>>,
+
+	/// The session this device advertises through discovery
+	advertised: std::sync::Mutex<Option<Uuid>>,
 
 	/// Logger for structured logging
 	logger: Arc<dyn NetworkLogger>,
@@ -181,6 +236,8 @@ impl PairingProtocolHandler {
 			device_registry,
 			active_sessions: Arc::new(RwLock::new(HashMap::new())),
 			pairing_codes: Arc::new(RwLock::new(HashMap::new())),
+			requesters: Arc::new(RwLock::new(HashMap::new())),
+			advertised: std::sync::Mutex::new(None),
 			logger,
 			command_sender,
 			role: None,
@@ -215,6 +272,8 @@ impl PairingProtocolHandler {
 			device_registry,
 			active_sessions: Arc::new(RwLock::new(HashMap::new())),
 			pairing_codes: Arc::new(RwLock::new(HashMap::new())),
+			requesters: Arc::new(RwLock::new(HashMap::new())),
+			advertised: std::sync::Mutex::new(None),
 			logger,
 			command_sender,
 			role: None,
@@ -234,7 +293,9 @@ impl PairingProtocolHandler {
 	/// Initialize sessions from persistence (call after construction)
 	pub async fn load_persisted_sessions(&self) -> Result<usize> {
 		if let Some(persistence) = &self.persistence {
-			let sessions = persistence.load_sessions().await?;
+			let mut sessions = persistence.load_sessions().await?;
+			// Codes are not stored, so an unfinished session cannot continue.
+			sessions.retain(|_, session| matches!(session.state, PairingState::Completed));
 			let count = sessions.len();
 
 			if count > 0 {
@@ -385,8 +446,7 @@ impl PairingProtocolHandler {
 	/// Get the pairing code for the most recent session (for generating QR codes)
 	pub async fn get_current_pairing_code(&self) -> Option<PairingCode> {
 		let codes = self.pairing_codes.read().await;
-		// Get the most recent pairing code (last inserted)
-		codes.values().last().cloned()
+		codes.values().max_by_key(|code| code.expires_at()).cloned()
 	}
 
 	/// Join an existing pairing session with a specific session ID and pairing code
@@ -404,17 +464,6 @@ impl PairingProtocolHandler {
 			));
 		}
 
-		// Check if session already exists to prevent conflicts
-		{
-			let sessions = self.active_sessions.read().await;
-			if let Some(existing_session) = sessions.get(&session_id) {
-				return Err(NetworkingError::Protocol(format!(
-					"Session {} already exists in state {:?}",
-					session_id, existing_session.state
-				)));
-			}
-		}
-
 		// Create new scanning session for the joiner
 		let session = PairingSession {
 			id: session_id,
@@ -429,6 +478,16 @@ impl PairingProtocolHandler {
 		// Insert the session
 		{
 			let mut sessions = self.active_sessions.write().await;
+			// A failed attempt may be repeated while the code is valid.
+			if let Some(existing) = sessions
+				.get(&session_id)
+				.filter(|existing| !matches!(existing.state, PairingState::Failed { .. }))
+			{
+				return Err(NetworkingError::Protocol(format!(
+					"Session {} already exists in state {}",
+					session_id, existing.state
+				)));
+			}
 			sessions.insert(session_id, session);
 		}
 
@@ -487,9 +546,106 @@ impl PairingProtocolHandler {
 	/// Cancel a pairing session
 	pub async fn cancel_session(&self, session_id: Uuid) -> Result<()> {
 		self.active_sessions.write().await.remove(&session_id);
-		self.pairing_codes.write().await.remove(&session_id);
+		self.retire_code(session_id).await;
 		self.save_sessions_to_persistence().await?;
 		Ok(())
+	}
+
+	/// Advertise an open session through every discovery service of the
+	/// endpoint, until `retire_code`. The session ID is public.
+	pub(crate) async fn advertise_session(&self, session_id: Uuid) -> Result<()> {
+		let endpoint = self
+			.endpoint
+			.as_ref()
+			.ok_or_else(|| NetworkingError::Protocol("Networking not started".to_string()))?;
+		let user_data = iroh::endpoint_info::UserData::try_from(session_id.to_string())
+			.map_err(|e| NetworkingError::Protocol(format!("Failed to create user data: {}", e)))?;
+		// Held so that the session cannot end in between.
+		let codes = self.pairing_codes.read().await;
+		if !codes.contains_key(&session_id) {
+			return Err(NetworkingError::Protocol(
+				"The pairing session has ended".to_string(),
+			));
+		}
+		let mut advertised = self.advertised.lock().unwrap_or_else(|e| e.into_inner());
+		endpoint.set_user_data_for_discovery(Some(user_data));
+		*advertised = Some(session_id);
+		Ok(())
+	}
+
+	/// Forget a session's code and requests, and stop advertising it.
+	async fn retire_code(&self, session_id: Uuid) {
+		self.pairing_codes.write().await.remove(&session_id);
+		self.requesters.write().await.remove(&session_id);
+		let mut advertised = self.advertised.lock().unwrap_or_else(|e| e.into_inner());
+		if *advertised == Some(session_id) {
+			if let Some(endpoint) = &self.endpoint {
+				endpoint.set_user_data_for_discovery(None);
+			}
+			*advertised = None;
+		}
+	}
+
+	/// End a session that did not complete.
+	pub(crate) async fn fail_session(&self, session_id: Uuid, reason: &str) {
+		if let Some(session) = self.active_sessions.write().await.get_mut(&session_id) {
+			if !matches!(session.state, PairingState::Completed) {
+				session.state = PairingState::Failed {
+					reason: reason.to_string(),
+				};
+			}
+		}
+		self.retire_code(session_id).await;
+	}
+
+	/// Whether a session this device joined still looks for its initiator.
+	pub(crate) async fn is_scanning(&self, session_id: Uuid) -> bool {
+		self.active_sessions
+			.read()
+			.await
+			.get(&session_id)
+			.is_some_and(|session| matches!(session.state, PairingState::Scanning))
+	}
+
+	/// Fail sessions whose code expired before the handshake finished. One
+	/// that waits for the other device's last message is left to finish.
+	async fn expire_codes(&self) {
+		let expired: Vec<Uuid> = {
+			let sessions = self.active_sessions.read().await;
+			let codes = self.pairing_codes.read().await;
+			codes
+				.iter()
+				.filter(|(id, code)| {
+					code.is_expired()
+						&& sessions.get(id).is_none_or(|session| {
+							matches!(
+								session.state,
+								PairingState::WaitingForConnection
+									| PairingState::Scanning | PairingState::Failed { .. }
+							)
+						})
+				})
+				.map(|(id, _)| *id)
+				.collect()
+		};
+		for session_id in expired {
+			{
+				// The session may have moved on since it was listed.
+				let mut sessions = self.active_sessions.write().await;
+				if let Some(session) = sessions.get_mut(&session_id) {
+					match session.state {
+						PairingState::WaitingForConnection | PairingState::Scanning => {
+							session.state = PairingState::Failed {
+								reason: "The pairing code expired".to_string(),
+							};
+						}
+						PairingState::Failed { .. } => {}
+						_ => continue,
+					}
+				}
+			}
+			self.retire_code(session_id).await;
+		}
 	}
 
 	/// Get active pairing sessions
@@ -507,8 +663,6 @@ impl PairingProtocolHandler {
 		let timeout_duration = chrono::Duration::minutes(10); // 10 minute timeout
 
 		let mut sessions = self.active_sessions.write().await;
-		let mut pairing_codes = self.pairing_codes.write().await;
-		let initial_count = sessions.len();
 
 		// Collect session IDs to remove first
 		let mut sessions_to_remove = Vec::new();
@@ -522,7 +676,10 @@ impl PairingProtocolHandler {
 		// Remove expired sessions and their pairing codes
 		for session_id in &sessions_to_remove {
 			sessions.remove(session_id);
-			pairing_codes.remove(session_id);
+		}
+		drop(sessions);
+		for session_id in &sessions_to_remove {
+			self.retire_code(*session_id).await;
 		}
 
 		let cleaned_count = sessions_to_remove.len();
@@ -574,6 +731,8 @@ impl PairingProtocolHandler {
 
 	/// The core logic of the state machine - processes state transitions for all active sessions
 	async fn process_state_transitions(&self) -> Result<()> {
+		self.expire_codes().await;
+
 		// Get a write lock because we may need to modify session states
 		let mut sessions = self.active_sessions.write().await;
 
@@ -626,22 +785,6 @@ impl PairingProtocolHandler {
 					}
 				}
 
-				// Optional: Add logic to time out sessions stuck in scanning for too long
-				PairingState::Scanning => {
-					let age = chrono::Utc::now().signed_duration_since(session.created_at);
-					if age > chrono::Duration::minutes(5) {
-						// 5 minute timeout for scanning
-						self.log_warn(&format!(
-							"State Machine: Session {} timed out while scanning, marking as failed",
-							session.id
-						))
-						.await;
-						session.state = PairingState::Failed {
-							reason: "Scanning timeout".to_string(),
-						};
-					}
-				}
-
 				// No action needed for other states in this loop
 				_ => {
 					// Other states are handled elsewhere or don't need periodic processing
@@ -657,17 +800,6 @@ impl PairingProtocolHandler {
 		let mut challenge = vec![0u8; 32];
 		rand::thread_rng().fill_bytes(&mut challenge);
 		Ok(challenge)
-	}
-
-	/// Generate shared secret for a pairing session using the pairing code secret
-	async fn generate_shared_secret(&self, session_id: Uuid) -> Result<Vec<u8>> {
-		let pairing_codes = self.pairing_codes.read().await;
-		let pairing_code = pairing_codes.get(&session_id).ok_or_else(|| {
-			NetworkingError::Protocol(format!("No pairing code found for session {}", session_id))
-		})?;
-
-		// Use the pairing code secret as the shared secret
-		Ok(pairing_code.secret().to_vec())
 	}
 
 	fn build_vouch_payload(
@@ -1052,7 +1184,7 @@ impl PairingProtocolHandler {
 		session_id: Uuid,
 		target_device_ids: Vec<Uuid>,
 	) -> Result<VouchingSession> {
-		let (vouchee_device_info, vouchee_public_key, shared_secret) = {
+		let (vouchee_device_info, vouchee_public_key, base_secret) = {
 			let sessions = self.active_sessions.read().await;
 			let session = sessions.get(&session_id).ok_or_else(|| {
 				NetworkingError::Protocol(format!("Pairing session not found: {}", session_id))
@@ -1070,7 +1202,10 @@ impl PairingProtocolHandler {
 			let public_key = session.remote_public_key.clone().ok_or_else(|| {
 				NetworkingError::Protocol("Missing vouchee public key".to_string())
 			})?;
-			let secret = session.shared_secret.clone();
+			let secret = session
+				.shared_secret
+				.clone()
+				.ok_or_else(|| NetworkingError::Protocol("Missing pairing secret".to_string()))?;
 
 			self.log_debug(&format!(
 				"Vouching device {} with node_id: '{}'",
@@ -1082,10 +1217,6 @@ impl PairingProtocolHandler {
 		};
 
 		let voucher_device_id = self.get_device_info().await?.device_id;
-		let base_secret = match shared_secret {
-			Some(secret) => secret,
-			None => self.generate_shared_secret(session_id).await?,
-		};
 
 		let now = chrono::Utc::now();
 		let initial_vouches = {
@@ -1638,6 +1769,92 @@ impl PairingProtocolHandler {
 		))
 	}
 
+	/// Why `peer` on `node` may not be paired directly, if it may not. The
+	/// same device may pair again. The answer holds only while the caller
+	/// keeps its registry lock.
+	async fn direct_refusal(
+		&self,
+		registry: &DeviceRegistry,
+		peer: &DeviceInfo,
+		node: EndpointId,
+	) -> Result<Option<&'static str>> {
+		let id = peer.device_id;
+		if node == self.identity.node_id()
+			|| id == self.identity.device_id()
+			|| id == registry.get_local_device_info()?.device_id
+		{
+			return Ok(Some("A device cannot pair with itself"));
+		}
+		let stored = registry.persistence().load_paired_devices().await?;
+		let paired = registry.get_paired_devices();
+		let conflict = paired
+			.iter()
+			.map(|info| (info.device_id, info))
+			.chain(stored.iter().map(|(id, device)| (*id, &device.device_info)))
+			// A record of another device matches neither, one of this device both.
+			.any(|(known_id, info)| (known_id == id) != names_node(info, node));
+		Ok(conflict.then_some(
+			"This device conflicts with one that is already paired. Revoke the old device, then pair again.",
+		))
+	}
+
+	/// Register a device whose handshake is confirmed. One write lock covers
+	/// the check and the save, so nothing pairs in between.
+	async fn register_direct_device(
+		&self,
+		peer: &DeviceInfo,
+		node: EndpointId,
+		session_keys: SessionKeys,
+	) -> Result<()> {
+		// Cached so the device can be reached again through the relay.
+		let relay_url = self
+			.endpoint
+			.as_ref()
+			.and_then(|ep| ep.addr().relay_urls().next().map(|r| r.to_string()));
+
+		let connected = {
+			let mut registry = self.device_registry.write().await;
+			if let Some(reason) = self.direct_refusal(&registry, peer, node).await? {
+				return Err(NetworkingError::Protocol(reason.to_string()));
+			}
+			registry
+				.complete_pairing(
+					peer.device_id,
+					peer.clone(),
+					session_keys,
+					relay_url,
+					PairingType::Direct,
+					None,
+					None,
+				)
+				.await?;
+			let connection = crate::service::network::device::ConnectionInfo {
+				latency_ms: None,
+				rx_bytes: 0,
+				tx_bytes: 0,
+			};
+			registry.mark_connected(peer.device_id, connection).await
+		};
+		if let Err(e) = connected {
+			self.log_warn(&format!(
+				"Failed to mark device {} as connected: {}",
+				peer.device_id, e
+			))
+			.await;
+		}
+
+		// Broadcast the connection so services that follow connections —
+		// peer mounts, job activity — start syncing now rather than on
+		// the next reconnect.
+		let _ = self.command_sender.send(
+			crate::service::network::core::event_loop::EventLoopCommand::ConnectionEstablished {
+				device_id: peer.device_id,
+				node_id: node,
+			},
+		);
+		Ok(())
+	}
+
 	/// Register a vouched device, or return why not. One write lock covers the
 	/// checks and the save, so nothing pairs in between.
 	async fn register_vouched_device(
@@ -1774,11 +1991,13 @@ impl PairingProtocolHandler {
 			let finishing = {
 				let sessions = self.active_sessions.read().await;
 				sessions.get(&session_id).is_some_and(|session| {
-					matches!(session.state, PairingState::ResponseSent)
-						&& session
-							.remote_device_info
-							.as_ref()
-							.is_some_and(|info| names_node(info, node))
+					matches!(
+						session.state,
+						PairingState::ResponseSent | PairingState::EstablishingSession
+					) && session
+						.remote_device_info
+						.as_ref()
+						.is_some_and(|info| names_node(info, node))
 				})
 			};
 			if !finishing {
@@ -2115,20 +2334,20 @@ impl PairingProtocolHandler {
 		match message {
 			PairingMessage::PairingRequest {
 				session_id,
-				device_info,
 				public_key,
+				..
 			} => {
 				if public_key != remote_node_id.as_bytes() {
 					return Err(NetworkingError::Protocol(
 						"Pairing request key does not match its sender".to_string(),
 					));
 				}
-				// Generate a temporary device ID based on node ID
-				let from_device = self.get_device_id_for_node(remote_node_id).await;
 				let response = self
-					.handle_pairing_request(from_device, session_id, device_info, public_key)
+					.handle_pairing_request(session_id, remote_node_id)
 					.await?;
-				Ok(Some(response))
+				serde_json::to_vec(&response)
+					.map(Some)
+					.map_err(NetworkingError::Serialization)
 			}
 			// A joiner reads both of these on the stream it opened to the
 			// initiator, never on one opened to it.
@@ -2141,24 +2360,25 @@ impl PairingProtocolHandler {
 				session_id,
 				response,
 				device_info,
+				confirmation,
 			} => {
-				let from_requester = {
-					let sessions = self.active_sessions.read().await;
-					sessions
-						.get(&session_id)
-						.and_then(|session| session.remote_public_key.as_deref())
-						.is_some_and(|key| key == remote_node_id.as_bytes())
-				};
-				if !from_requester || !names_node(&device_info, remote_node_id) {
+				if !names_node(&device_info, remote_node_id) {
 					return Err(NetworkingError::Protocol(
 						"Pairing response does not match its sender".to_string(),
 					));
 				}
-				let from_device = self.get_device_id_for_node(remote_node_id).await;
 				let response = self
-					.handle_pairing_response(from_device, session_id, response, device_info)
+					.handle_pairing_response(
+						session_id,
+						remote_node_id,
+						response,
+						device_info,
+						confirmation,
+					)
 					.await?;
-				Ok(Some(response))
+				serde_json::to_vec(&response)
+					.map(Some)
+					.map_err(NetworkingError::Serialization)
 			}
 			PairingMessage::ProxyPairingRequest {
 				session_id,
@@ -2214,235 +2434,6 @@ impl PairingProtocolHandler {
 				.await?;
 				Ok(None)
 			}
-		}
-	}
-
-	/// Get or create a device ID for a node
-	async fn get_device_id_for_node(&self, node_id: EndpointId) -> Uuid {
-		let registry = self.device_registry.read().await;
-		registry.get_device_by_node(node_id).unwrap_or_else(|| {
-			// Generate a deterministic UUID from the node ID
-			let mut hasher = blake3::Hasher::new();
-			hasher.update(b"spacedrive-device-id");
-			hasher.update(node_id.as_bytes());
-			let hash = hasher.finalize();
-			let mut uuid_bytes = [0u8; 16];
-			uuid_bytes.copy_from_slice(&hash.as_bytes()[..16]);
-			Uuid::from_bytes(uuid_bytes)
-		})
-	}
-
-	/// Send a pairing message to a specific node using Iroh streams
-	/// This implementation follows Iroh best practices:
-	/// - Reuses persistent connections (cached in self.connections)
-	/// - Creates a new stream for each message exchange
-	/// - Keeps connections alive for future messages
-	pub async fn send_pairing_message_to_node(
-		&self,
-		endpoint: &Endpoint,
-		node_id: EndpointId,
-		message: &PairingMessage,
-	) -> Result<Option<PairingMessage>> {
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-		let conn = utils::get_or_create_connection(
-			self.connections.clone(),
-			endpoint,
-			node_id,
-			crate::service::network::core::PAIRING_ALPN,
-			None,
-			&self.logger,
-		)
-		.await?;
-
-		let (mut send, mut recv) = conn.open_bi().await.map_err(|e| {
-			NetworkingError::ConnectionFailed(format!("Failed to open stream: {}", e))
-		})?;
-
-		let msg_data =
-			serde_json::to_vec(message).map_err(|e| NetworkingError::Serialization(e))?;
-
-		let len = msg_data.len() as u32;
-		send.write_all(&len.to_be_bytes())
-			.await
-			.map_err(|e| NetworkingError::Transport(format!("Failed to write length: {}", e)))?;
-
-		send.write_all(&msg_data)
-			.await
-			.map_err(|e| NetworkingError::Transport(format!("Failed to write message: {}", e)))?;
-
-		// Flush to ensure message is sent, but DON'T call finish() to keep stream open for response
-		send.flush()
-			.await
-			.map_err(|e| NetworkingError::Transport(format!("Failed to flush stream: {}", e)))?;
-
-		// For PairingRequest from joiner, handle the full handshake on this stream
-		if matches!(message, PairingMessage::PairingRequest { .. }) {
-			return self.handle_joiner_pairing_stream(send, recv, node_id).await;
-		}
-
-		let mut len_buf = [0u8; 4];
-		match recv.read_exact(&mut len_buf).await {
-			Ok(_) => {
-				let resp_len = u32::from_be_bytes(len_buf) as usize;
-
-				if resp_len > MAX_MESSAGE_SIZE {
-					return Err(NetworkingError::Protocol(format!(
-						"Message too large: {} bytes (max: {} bytes)",
-						resp_len, MAX_MESSAGE_SIZE
-					)));
-				}
-
-				let mut resp_buf = vec![0u8; resp_len];
-				recv.read_exact(&mut resp_buf).await.map_err(|e| {
-					NetworkingError::Transport(format!("Failed to read response: {}", e))
-				})?;
-
-				let response: PairingMessage = serde_json::from_slice(&resp_buf)
-					.map_err(|e| NetworkingError::Serialization(e))?;
-
-				Ok(Some(response))
-			}
-			Err(_) => Ok(None),
-		}
-	}
-
-	/// Handle the joiner's full pairing handshake on a single stream
-	async fn handle_joiner_pairing_stream(
-		&self,
-		mut send: impl tokio::io::AsyncWrite + Unpin,
-		mut recv: impl tokio::io::AsyncRead + Unpin,
-		initiator_node_id: EndpointId,
-	) -> Result<Option<PairingMessage>> {
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
-
-		// Read Challenge from initiator
-		let mut len_buf = [0u8; 4];
-		recv.read_exact(&mut len_buf).await.map_err(|e| {
-			NetworkingError::Transport(format!("Failed to read challenge length: {}", e))
-		})?;
-		let challenge_len = u32::from_be_bytes(len_buf) as usize;
-
-		if challenge_len > MAX_MESSAGE_SIZE {
-			return Err(NetworkingError::Protocol(format!(
-				"Challenge too large: {} bytes",
-				challenge_len
-			)));
-		}
-
-		let mut challenge_buf = vec![0u8; challenge_len];
-		recv.read_exact(&mut challenge_buf)
-			.await
-			.map_err(|e| NetworkingError::Transport(format!("Failed to read challenge: {}", e)))?;
-
-		let challenge_msg: PairingMessage = serde_json::from_slice(&challenge_buf)
-			.map_err(|e| NetworkingError::Serialization(e))?;
-
-		// Process Challenge and generate Response
-		let (session_id, response_data) = match challenge_msg {
-			PairingMessage::Challenge {
-				session_id,
-				challenge,
-				device_info,
-			} => {
-				self.log_info(&format!(
-					"Received Challenge for session {} on stream",
-					session_id
-				))
-				.await;
-				let response = self
-					.handle_pairing_challenge(session_id, challenge, device_info, initiator_node_id)
-					.await?;
-				(session_id, response)
-			}
-			_ => {
-				return Err(NetworkingError::Protocol(
-					"Expected Challenge message".to_string(),
-				));
-			}
-		};
-
-		// Send Response back on same stream
-		let response_len = response_data.len() as u32;
-		send.write_all(&response_len.to_be_bytes())
-			.await
-			.map_err(|e| {
-				NetworkingError::Transport(format!("Failed to write response length: {}", e))
-			})?;
-
-		send.write_all(&response_data)
-			.await
-			.map_err(|e| NetworkingError::Transport(format!("Failed to write response: {}", e)))?;
-
-		send.flush()
-			.await
-			.map_err(|e| NetworkingError::Transport(format!("Failed to flush response: {}", e)))?;
-
-		self.log_info(&format!(
-			"Sent Response for session {} on stream, waiting for Complete",
-			session_id
-		))
-		.await;
-
-		// Read Complete message
-		recv.read_exact(&mut len_buf).await.map_err(|e| {
-			NetworkingError::Transport(format!("Failed to read complete length: {}", e))
-		})?;
-		let complete_len = u32::from_be_bytes(len_buf) as usize;
-
-		if complete_len > MAX_MESSAGE_SIZE {
-			return Err(NetworkingError::Protocol(format!(
-				"Complete message too large: {} bytes",
-				complete_len
-			)));
-		}
-
-		let mut complete_buf = vec![0u8; complete_len];
-		recv.read_exact(&mut complete_buf)
-			.await
-			.map_err(|e| NetworkingError::Transport(format!("Failed to read complete: {}", e)))?;
-
-		let complete_msg: PairingMessage =
-			serde_json::from_slice(&complete_buf).map_err(|e| NetworkingError::Serialization(e))?;
-
-		match complete_msg {
-			PairingMessage::Complete {
-				session_id: complete_session_id,
-				success,
-				reason,
-			} => {
-				self.log_info(&format!(
-					"Received Complete for session {} - success: {}",
-					complete_session_id, success
-				))
-				.await;
-
-				if complete_session_id != session_id {
-					return Err(NetworkingError::Protocol(
-						"Complete message names another session".to_string(),
-					));
-				}
-
-				// Process completion
-				let from_device = self.get_device_id_for_node(initiator_node_id).await;
-				self.handle_completion(
-					complete_session_id,
-					success,
-					reason,
-					from_device,
-					initiator_node_id,
-				)
-				.await?;
-
-				Ok(Some(PairingMessage::Complete {
-					session_id: complete_session_id,
-					success,
-					reason: None,
-				}))
-			}
-			_ => Err(NetworkingError::Protocol(
-				"Expected Complete message".to_string(),
-			)),
 		}
 	}
 
@@ -2621,330 +2612,17 @@ impl ProtocolHandler for PairingProtocolHandler {
 			.await;
 	}
 
-	async fn handle_request(&self, from_device: Uuid, request_data: Vec<u8>) -> Result<Vec<u8>> {
-		let message: PairingMessage =
-			serde_json::from_slice(&request_data).map_err(|e| NetworkingError::Serialization(e))?;
-
-		let result = match message {
-			// Initiator handles these messages
-			PairingMessage::PairingRequest {
-				session_id,
-				device_info,
-				public_key,
-			} => {
-				self.handle_pairing_request(from_device, session_id, device_info, public_key)
-					.await
-			}
-			PairingMessage::Response {
-				session_id,
-				response,
-				device_info,
-			} => {
-				self.handle_pairing_response(from_device, session_id, response, device_info)
-					.await
-			}
-			PairingMessage::ProxyPairingRequest { .. }
-			| PairingMessage::ProxyPairingResponse { .. }
-			| PairingMessage::ProxyPairingComplete { .. }
-			| PairingMessage::Challenge { .. }
-			| PairingMessage::Complete { .. } => {
-				self.log_warn(
-					"Received message in handle_request - this should be handled by stream",
-				)
-				.await;
-				Ok(Vec::new())
-			}
-		};
-
-		// Handle errors by marking session as failed
-		if let Err(ref error) = result {
-			// Try to extract session ID from the original message for error tracking
-			if let Ok(message) = serde_json::from_slice::<PairingMessage>(&request_data) {
-				let session_id = match message {
-					PairingMessage::PairingRequest { session_id, .. } => Some(session_id),
-					PairingMessage::Challenge { session_id, .. } => Some(session_id),
-					PairingMessage::Response { session_id, .. } => Some(session_id),
-					PairingMessage::Complete { session_id, .. } => Some(session_id),
-					PairingMessage::ProxyPairingRequest { session_id, .. } => Some(session_id),
-					PairingMessage::ProxyPairingResponse { session_id, .. } => Some(session_id),
-					PairingMessage::ProxyPairingComplete { session_id, .. } => Some(session_id),
-				};
-
-				if let Some(session_id) = session_id {
-					// Mark session as failed
-					if let Some(session) = self.active_sessions.write().await.get_mut(&session_id) {
-						session.state = PairingState::Failed {
-							reason: error.to_string(),
-						};
-						self.log_error(&format!(
-							"Marked pairing session {} as failed: {}",
-							session_id, error
-						))
-						.await;
-					}
-				}
-			}
-		}
-
-		result
+	/// Pairing messages need the sender's node ID, which only a stream has.
+	async fn handle_request(&self, _: Uuid, _: Vec<u8>) -> Result<Vec<u8>> {
+		Err(NetworkingError::Protocol(
+			"Pairing messages are only valid on a pairing stream".to_string(),
+		))
 	}
 
-	async fn handle_response(
-		&self,
-		from_device: Uuid,
-		from_node: EndpointId,
-		response_data: Vec<u8>,
-	) -> Result<()> {
-		self.log_debug(&format!(
-			"handle_response called with {} bytes from device {}",
-			response_data.len(),
-			from_device
+	async fn handle_response(&self, _: Uuid, _: EndpointId, _: Vec<u8>) -> Result<()> {
+		Err(NetworkingError::Protocol(
+			"Pairing messages are only valid on a pairing stream".to_string(),
 		))
-		.await;
-
-		// Parse the response message
-		let message: PairingMessage = serde_json::from_slice(&response_data)
-			.map_err(|e| NetworkingError::Serialization(e))?;
-
-		self.log_debug("Parsed message type successfully").await;
-
-		// Process the response based on the message type
-		match message {
-			// Joiner handles these messages
-			PairingMessage::Challenge {
-				session_id,
-				challenge,
-				device_info,
-			} => {
-				self.log_info(&format!(
-					"Received challenge for session {} with {} byte challenge",
-					session_id,
-					challenge.len()
-				))
-				.await;
-
-				// Check session state before processing
-				{
-					let sessions = self.active_sessions.read().await;
-					if let Some(session) = sessions.get(&session_id) {
-						self.log_debug(&format!(
-							"Session {} state before challenge processing: {}",
-							session_id, session.state
-						))
-						.await;
-					} else {
-						self.log_debug(&format!("No session found for {}", session_id))
-							.await;
-					}
-				}
-
-				self.log_debug("About to call handle_pairing_challenge...")
-					.await;
-
-				// Call the existing handle_pairing_challenge method
-				match self
-					.handle_pairing_challenge(session_id, challenge.clone(), device_info, from_node)
-					.await
-				{
-					Ok(response_data) => {
-						self.log_debug(&format!(
-							"handle_pairing_challenge succeeded, generated {} byte response",
-							response_data.len()
-						))
-						.await;
-
-						// Check session state after handle_pairing_challenge
-						{
-							let sessions = self.active_sessions.read().await;
-							if let Some(session) = sessions.get(&session_id) {
-								self.log_debug(&format!(
-									"Session {} state after handle_pairing_challenge: {}",
-									session_id, session.state
-								))
-								.await;
-							}
-						}
-
-						// Use the node ID directly from the method parameter (this is Initiator's node ID)
-						let remote_node_id = Some(from_node);
-						self.log_debug(&format!(
-							"Using node ID from method parameter: {:?}",
-							from_node
-						))
-						.await;
-
-						// Instead of using ResponsePending state (which relies on state machine),
-						// send the response directly via the command sender
-						{
-							let mut sessions = self.active_sessions.write().await;
-							if let Some(session) = sessions.get_mut(&session_id) {
-								// Only mark as ResponseSent if not already completed
-								// handle_pairing_challenge may have already set it to Completed
-								if !matches!(session.state, PairingState::Completed) {
-									session.state = PairingState::ResponseSent;
-									self.log_debug(&format!(
-										"Session {} marked as ResponseSent",
-										session_id
-									))
-									.await;
-								} else {
-									self.log_debug(&format!(
-										"Session {} already completed, keeping state",
-										session_id
-									))
-									.await;
-								}
-							} else {
-								self.log_error(&format!(
-									"ERROR: Session {} not found when trying to update state",
-									session_id
-								))
-								.await;
-							}
-						}
-
-						// Send Response and wait for Complete message
-						self.log_info(&format!(
-							"Sending Response to node {} and waiting for Complete message",
-							from_node
-						))
-						.await;
-
-						// Get endpoint
-						let endpoint = match &self.endpoint {
-							Some(ep) => ep,
-							None => {
-								self.log_error("No endpoint available to send Response")
-									.await;
-								let mut sessions = self.active_sessions.write().await;
-								if let Some(session) = sessions.get_mut(&session_id) {
-									session.state = PairingState::Failed {
-										reason: "No endpoint available".to_string(),
-									};
-								}
-								return Ok(());
-							}
-						};
-
-						// Deserialize the Response message
-						let response_message: PairingMessage =
-							match serde_json::from_slice(&response_data) {
-								Ok(msg) => msg,
-								Err(e) => {
-									self.log_error(&format!(
-										"Failed to deserialize Response message: {}",
-										e
-									))
-									.await;
-									let mut sessions = self.active_sessions.write().await;
-									if let Some(session) = sessions.get_mut(&session_id) {
-										session.state = PairingState::Failed {
-											reason: "Failed to deserialize Response".to_string(),
-										};
-									}
-									return Ok(());
-								}
-							};
-
-						// Send Response and wait for Complete
-						match self
-							.send_pairing_message_to_node(endpoint, from_node, &response_message)
-							.await
-						{
-							Ok(Some(PairingMessage::Complete {
-								session_id: complete_session_id,
-								success,
-								reason,
-							})) => {
-								self.log_info(&format!(
-									"Received Complete message for session {} - success: {}",
-									complete_session_id, success
-								))
-								.await;
-
-								// Process the Complete message
-								if let Err(e) = self
-									.handle_completion(
-										complete_session_id,
-										success,
-										reason,
-										from_device,
-										from_node,
-									)
-									.await
-								{
-									self.log_error(&format!(
-										"Failed to process Complete message: {}",
-										e
-									))
-									.await;
-								}
-							}
-							Ok(Some(_other_msg)) => {
-								self.log_error(
-									"Expected Complete message but received different message type",
-								)
-								.await;
-								let mut sessions = self.active_sessions.write().await;
-								if let Some(session) = sessions.get_mut(&session_id) {
-									session.state = PairingState::Failed {
-										reason: "Unexpected response type".to_string(),
-									};
-								}
-							}
-							Ok(None) => {
-								self.log_error("No Complete message received from initiator")
-									.await;
-								let mut sessions = self.active_sessions.write().await;
-								if let Some(session) = sessions.get_mut(&session_id) {
-									session.state = PairingState::Failed {
-										reason: "No Complete message received".to_string(),
-									};
-								}
-							}
-							Err(e) => {
-								self.log_error(&format!(
-									"Failed to send Response or receive Complete: {}",
-									e
-								))
-								.await;
-								let mut sessions = self.active_sessions.write().await;
-								if let Some(session) = sessions.get_mut(&session_id) {
-									session.state = PairingState::Failed {
-										reason: format!("Send failed: {}", e),
-									};
-								}
-							}
-						}
-					}
-					Err(e) => {
-						self.log_error(&format!(
-							"handle_pairing_challenge FAILED for session {}: {}",
-							session_id, e
-						))
-						.await;
-					}
-				}
-			}
-			PairingMessage::Complete {
-				session_id,
-				success,
-				reason,
-			} => {
-				self.handle_completion(session_id, success, reason, from_device, from_node)
-					.await?;
-			}
-			PairingMessage::ProxyPairingRequest { .. }
-			| PairingMessage::ProxyPairingResponse { .. }
-			| PairingMessage::ProxyPairingComplete { .. }
-			| PairingMessage::PairingRequest { .. }
-			| PairingMessage::Response { .. } => {
-				self.log_warn("Received message in handle_response - this should be handled by handle_request or stream").await;
-			}
-		}
-
-		self.log_debug("handle_response completed").await;
-		Ok(())
 	}
 
 	async fn handle_event(&self, event: ProtocolEvent) -> Result<()> {

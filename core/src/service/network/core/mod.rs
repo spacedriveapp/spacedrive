@@ -1057,12 +1057,6 @@ impl NetworkingService {
 		&self.sync_multiplexer
 	}
 
-	/// Publish a discovery record for pairing session
-	// Note: Discovery for pairing is now handled via mDNS user_data field
-	// - Initiator: Sets user_data to session_id via endpoint.set_user_data_for_discovery()
-	// - Joiner: Filters endpoint.discovery_stream() for matching session_id in user_data
-	// This leverages Iroh's native mDNS capabilities without needing custom key-value storage
-
 	/// Get currently connected nodes for direct pairing attempts
 	pub async fn get_connected_nodes(&self) -> Vec<EndpointId> {
 		// Get connected nodes from device registry
@@ -1205,8 +1199,13 @@ impl NetworkingService {
 		}
 	}
 
-	/// Try to discover the initiator via mDNS (fast for local networks)
-	async fn try_mdns_discovery(&self, session_id: Uuid, force_relay: bool) -> Result<()> {
+	/// Connect to a node that advertises the session over mDNS and passes
+	/// `accept`, and return its ID (fast for local networks)
+	async fn try_mdns_discovery(
+		&self,
+		session_id: Uuid,
+		accept: impl Fn(EndpointId) -> bool,
+	) -> Result<EndpointId> {
 		use futures::StreamExt;
 
 		let endpoint = self
@@ -1241,7 +1240,7 @@ impl NetworkingService {
 						iroh::discovery::mdns::DiscoveryEvent::Discovered { endpoint_info, .. } => {
 							// Check if this node is broadcasting our session_id
 							if let Some(user_data) = endpoint_info.data.user_data() {
-								if user_data.as_ref() == session_id_str {
+								if user_data.as_ref() == session_id_str && accept(endpoint_info.endpoint_id) {
 									let endpoint_id = endpoint_info.endpoint_id;
 									self.logger
 										.info(&format!(
@@ -1255,13 +1254,13 @@ impl NetworkingService {
 									let node_addr = endpoint_info.into_endpoint_addr();
 
 									// Try to connect to the initiator
-									if let Err(e) = self.connect_to_node(node_addr.clone(), force_relay).await {
+									if let Err(e) = self.connect_to_node(node_addr.clone(), false).await {
 										self.logger
 											.warn(&format!("[mDNS] Failed to connect to initiator: {}", e))
 											.await;
 									} else {
 										self.logger.info("[mDNS] Successfully connected to initiator!").await;
-										return Ok(());
+										return Ok(endpoint_id);
 									}
 								}
 							}
@@ -1437,22 +1436,16 @@ impl NetworkingService {
 			)?;
 		}
 
-		// Publish pairing session via mDNS using user_data field
+		// Publish the session ID in the discovery record, over mDNS and pkarr
 		// The joiner will filter discovered nodes by this session_id
 		let endpoint = self.endpoint.as_ref().ok_or(NetworkingError::Protocol(
 			"Networking not started".to_string(),
 		))?;
 
-		let user_data = iroh::endpoint_info::UserData::try_from(session_id.to_string())
-			.map_err(|e| NetworkingError::Protocol(format!("Failed to create user data: {}", e)))?;
-
-		endpoint.set_user_data_for_discovery(Some(user_data));
+		pairing_handler.advertise_session(session_id).await?;
 
 		self.logger
-			.info(&format!(
-				"Broadcasting pairing session {} via mDNS",
-				session_id
-			))
+			.info(&format!("Advertising pairing session {}", session_id))
 			.await;
 
 		// Wait for mDNS re-advertisement to propagate
@@ -1488,7 +1481,10 @@ impl NetworkingService {
 			))
 			.await;
 
-		let expires_in = 300; // 5 minutes
+		// The code has been valid since it was generated
+		let expires_in = (pairing_code.expires_at() - chrono::Utc::now())
+			.num_seconds()
+			.max(0) as u32;
 
 		Ok((pairing_code.to_string(), expires_in))
 	}
@@ -1535,270 +1531,134 @@ impl NetworkingService {
 				"Invalid pairing handler type".to_string(),
 			))?;
 
-		// Clone pairing code for relay discovery to avoid borrow issues
-		let pairing_code_clone = pairing_code.clone();
-
-		// Join pairing session
 		pairing_handler
-			.join_pairing_session(session_id, pairing_code_clone.clone())
+			.join_pairing_session(session_id, pairing_code.clone())
 			.await?;
 
-		// Implement dual-path discovery: try mDNS first (fast for local), then relay (for remote)
-		// If force_relay is true, skip mDNS and only use relay
-		// If pairing code has no node_id (text-based), only use mDNS (local network only)
-		let has_node_id = pairing_code_clone.node_id().is_some();
-
-		if force_relay {
-			self.logger
-				.info("Force relay mode: skipping mDNS, using relay only")
-				.await;
-		} else if !has_node_id {
-			self.logger
-				.info("Text-based pairing code detected - using mDNS only (local network)")
-				.await;
-		} else {
-			self.logger
-				.info("Starting dual-path discovery: mDNS (local) + Relay (remote)")
+		let result = match pairing_code.node_id() {
+			Some(node_id) => {
+				self.join_known_node(pairing_handler, &pairing_code, node_id, force_relay)
+					.await
+			}
+			None if force_relay => self.try_relay_discovery(&pairing_code).await,
+			None => self.join_discovered_node(pairing_handler, session_id).await,
+		};
+		if let Err(e) = &result {
+			self.logger.error(&format!("Pairing failed: {}", e)).await;
+			pairing_handler
+				.fail_session(session_id, &e.to_string())
 				.await;
 		}
+		result
+	}
 
-		let discovery_result = if force_relay {
-			// Force relay: only try relay discovery
-			match self.try_relay_discovery(&pairing_code_clone).await {
-				Ok(()) => {
-					self.logger
-						.info("Connected via relay (force relay mode)")
-						.await;
-					Ok(())
-				}
-				Err(e) => {
-					self.logger
-						.error(&format!("Relay discovery failed: {}", e))
-						.await;
-					Err(e)
-				}
-			}
-		} else if !has_node_id {
-			// Text-based pairing code: only use mDNS (local network only)
-			match self.try_mdns_discovery(session_id, force_relay).await {
-				Ok(()) => {
-					self.logger.info("Connected via mDNS (local network)").await;
-					Ok(())
-				}
-				Err(e) => {
-					self.logger
-						.warn(&format!("mDNS discovery failed: {}", e))
-						.await;
-					self.logger
-						.info("Text-based pairing codes only work on local networks. Use QR code for cross-network pairing.")
-						.await;
-					Err(e)
-				}
-			}
+	/// Join the initiator the code names, over the local network or a relay.
+	async fn join_known_node(
+		&self,
+		pairing_handler: &PairingProtocolHandler,
+		pairing_code: &crate::service::network::protocol::pairing::PairingCode,
+		node_id: EndpointId,
+		force_relay: bool,
+	) -> Result<()> {
+		let session_id = pairing_code.session_id();
+		if force_relay {
+			self.try_relay_discovery(pairing_code).await?;
 		} else {
-			// Normal mode with node_id: race mDNS and relay, but only fail if
-			// BOTH fail. `tokio::select!` resolves on the first completed branch
+			// Race mDNS and relay, but only fail if BOTH fail.
+			// `tokio::select!` resolves on the first completed branch
 			// including errors, which means a host that can't bind mDNS (e.g.
 			// where avahi owns :5353) would have its instant mDNS failure abort
 			// pairing before relay discovery gets a chance. `select_ok` picks
 			// the first Ok and only returns an error when every branch errors.
 			use futures::future::{select_ok, FutureExt};
-
-			let logger_mdns = self.logger.clone();
-			let logger_relay = self.logger.clone();
-			let mdns_fut = self
-				.try_mdns_discovery(session_id, force_relay)
-				.inspect(move |r| {
-					let logger = logger_mdns.clone();
-					if let Err(e) = r {
-						let msg = format!("mDNS discovery failed: {}", e);
-						tokio::spawn(async move { logger.warn(&msg).await });
-					}
-				})
-				.boxed();
-			let relay_fut = self
-				.try_relay_discovery(&pairing_code_clone)
-				.inspect(move |r| {
-					let logger = logger_relay.clone();
-					if let Err(e) = r {
-						let msg = format!("Relay discovery failed: {}", e);
-						tokio::spawn(async move { logger.warn(&msg).await });
-					}
-				})
-				.boxed();
-
-			match select_ok([mdns_fut, relay_fut]).await {
-				Ok(((), _)) => {
-					self.logger.info("Connected (dual-path discovery)").await;
-					Ok(())
-				}
-				Err(e) => Err(e),
-			}
-		};
-
-		// Handle the discovery result
-		match discovery_result {
-			Ok(()) => {
-				self.logger
-					.info("Successfully discovered and connected to initiator!")
+			let mdns = async {
+				let found = self
+					.try_mdns_discovery(session_id, |id| id == node_id)
 					.await;
-			}
-			Err(e) => {
-				self.logger
-					.error(&format!("Both mDNS and relay discovery failed: {}", e))
-					.await;
-				self.logger
-					.info("Ensure both devices are on the same network or try again")
-					.await;
-				return Err(e);
-			}
-		}
-
-		// Wait a moment for connections to be properly tracked
-		tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
-
-		// Send pairing request to any connected nodes
-		let connected_nodes = self.get_raw_connected_nodes().await;
-		self.logger
-			.debug(&format!(
-				"Found {} raw connected nodes",
-				connected_nodes.len()
-			))
-			.await;
-
-		// If no nodes are connected yet, try to discover all peers on the network
-		// and attempt to connect to each one - the initiator will respond to our pairing request
-		if connected_nodes.is_empty() {
-			self.logger
-				.info("No connected nodes found, attempting to discover all peers on local network...")
-				.await;
-
-			// Get all discovered peers through the endpoint's discovery service
-			if let Some(endpoint) = &self.endpoint {
-				// LocalSwarmDiscovery should have discovered peers by now
-				// We need to try connecting to all discovered nodes since we don't know which one is the initiator
-
-				// Get our own node address to broadcast it
-				let our_node_addr = endpoint.addr();
-
-				self.logger
-					.info(&format!(
-						"Our node address for pairing: {:?}",
-						our_node_addr
-					))
-					.await;
-
-				// Since we can't directly query discovered nodes from LocalSwarmDiscovery,
-				// we'll implement a broadcast approach where we try to connect to any node
-				// that might be listening with the pairing ALPN
-
-				// For now, let's wait a bit longer for discovery and connection attempts
-				self.logger
-					.info("Waiting additional time for local network discovery...")
-					.await;
-				tokio::time::sleep(tokio::time::Duration::from_secs(3)).await;
-
-				// Check again for connected nodes
-				let connected_nodes = self.get_raw_connected_nodes().await;
-				if connected_nodes.is_empty() {
+				if let Err(e) = &found {
 					self.logger
-						.warn("Still no connected nodes after extended discovery period")
+						.warn(&format!("mDNS discovery failed: {}", e))
 						.await;
+				}
+				found.map(|_| ())
+			}
+			.boxed();
+			let relay = async {
+				let found = self.try_relay_discovery(pairing_code).await;
+				if let Err(e) = &found {
 					self.logger
-						.info("Ensure both devices are on the same local network and the initiator is running")
+						.warn(&format!("Relay discovery failed: {}", e))
 						.await;
+				}
+				found
+			}
+			.boxed();
+			select_ok([mdns, relay]).await?;
+		}
+		self.pair_with_node(pairing_handler, session_id, node_id)
+			.await
+	}
 
-					return Err(NetworkingError::Protocol(
-						"Failed to discover initiator on local network. Ensure both devices are on the same network.".to_string()
-					));
+	/// Join the initiator found on the local network. The session ID is
+	/// public, so a node that advertises it may still be the wrong one: skip
+	/// a node that cannot confirm the code and keep looking.
+	async fn join_discovered_node(
+		&self,
+		pairing_handler: &PairingProtocolHandler,
+		session_id: Uuid,
+	) -> Result<()> {
+		let deadline = tokio::time::Instant::now() + tokio::time::Duration::from_secs(60);
+		let mut skipped = std::collections::HashSet::new();
+		let mut last_error = None;
+		while tokio::time::Instant::now() < deadline
+			&& pairing_handler.is_scanning(session_id).await
+		{
+			let node_id = match self
+				.try_mdns_discovery(session_id, |id| !skipped.contains(&id))
+				.await
+			{
+				Ok(node_id) => node_id,
+				Err(e) => return Err(last_error.unwrap_or(e)),
+			};
+			match self
+				.pair_with_node(pairing_handler, session_id, node_id)
+				.await
+			{
+				Ok(()) => return Ok(()),
+				Err(e) => {
+					self.logger
+						.warn(&format!("Could not pair with {}: {}", node_id, e))
+						.await;
+					skipped.insert(node_id);
+					last_error = Some(e);
 				}
 			}
 		}
+		Err(last_error.unwrap_or_else(|| {
+			NetworkingError::Protocol("The pairing session has ended".to_string())
+		}))
+	}
 
-		// Get the potentially updated list of connected nodes
-		let connected_nodes = self.get_raw_connected_nodes().await;
-
-		if !connected_nodes.is_empty() {
-			self.logger
-				.info(&format!(
-					"Found {} connected nodes, sending pairing requests...",
-					connected_nodes.len()
-				))
-				.await;
-			for node_id in connected_nodes {
-				// Get local device info
-				let local_device_info = {
-					let device_registry = self.device_registry();
-					let registry = device_registry.read().await;
-					registry.get_local_device_info().unwrap_or_else(|_| {
-						crate::service::network::device::DeviceInfo {
-							device_id: self.device_id(),
-							device_name: "Joiner Device".to_string(),
-							device_slug: crate::device::get_current_device_slug(),
-							device_type: crate::service::network::device::DeviceType::Desktop,
-							os_version: std::env::consts::OS.to_string(),
-							app_version: env!("CARGO_PKG_VERSION").to_string(),
-							network_fingerprint: self.identity().network_fingerprint(),
-							last_seen: chrono::Utc::now(),
-						}
-					})
-				};
-
-				let pairing_request =
-					crate::service::network::protocol::pairing::messages::PairingMessage::PairingRequest {
-						session_id,
-						device_info: local_device_info,
-						public_key: self.identity().public_key_bytes(),
-					};
-
-				// Send via Iroh stream using the pairing handler and wait for response
-				if let Some(endpoint) = &self.endpoint {
-					let registry = self.protocol_registry();
-					let guard = registry.read().await;
-					if let Some(handler) = guard.get_handler("pairing") {
-						if let Some(pairing_handler) =
-							handler.as_any().downcast_ref::<PairingProtocolHandler>()
-						{
-							self.logger
-								.info(&format!("Sending pairing request to node {}", node_id))
-								.await;
-							match pairing_handler
-								.send_pairing_message_to_node(endpoint, node_id, &pairing_request)
-								.await
-							{
-								Ok(Some(response)) => {
-									self.logger.info("Received response from Initiator!").await;
-									// Process the response via the trait's handle_response method
-									if let Ok(msg_bytes) = serde_json::to_vec(&response) {
-										let device_id = self.device_id(); // Joiner's own device ID
-										let _ = handler
-											.handle_response(device_id, node_id, msg_bytes)
-											.await;
-									}
-									// Stop sending more requests since we got a response
-									break;
-								}
-								Ok(None) => {
-									self.logger
-										.warn("No response received from Initiator")
-										.await;
-								}
-								Err(e) => {
-									self.logger
-										.error(&format!("Failed to send pairing request: {}", e))
-										.await;
-								}
-							}
-						}
-					}
+	/// Run the handshake with one node, again if the connection drops.
+	async fn pair_with_node(
+		&self,
+		pairing_handler: &PairingProtocolHandler,
+		session_id: Uuid,
+		node_id: EndpointId,
+	) -> Result<()> {
+		const ATTEMPTS: u32 = 3;
+		let mut attempt = 1;
+		loop {
+			match pairing_handler.request_pairing(session_id, node_id).await {
+				Err(NetworkingError::Transport(_) | NetworkingError::ConnectionFailed(_))
+					if attempt < ATTEMPTS =>
+				{
+					attempt += 1;
+					tokio::time::sleep(tokio::time::Duration::from_millis(500)).await;
 				}
+				result => return result,
 			}
 		}
-
-		// Ensure pairing requests are sent with polling
-		self.ensure_pairing_requests_sent(session_id).await?;
-
-		Ok(())
 	}
 
 	/// Get the PairingCode object for the current session (for generating QR codes)
@@ -1853,120 +1713,6 @@ impl NetworkingService {
 			Err(NetworkingError::Protocol(
 				"Failed to downcast pairing handler".to_string(),
 			))
-		}
-	}
-
-	/// Enhanced pairing request sending with robust active polling
-	async fn ensure_pairing_requests_sent(&self, session_id: uuid::Uuid) -> Result<()> {
-		const MAX_WAIT_TIME: u64 = 15000; // 15 seconds
-		const POLL_INTERVAL: u64 = 500; // Check every 500ms
-		let start_time = std::time::Instant::now();
-
-		loop {
-			// First, check if the session has already advanced
-			let registry = self.protocol_registry();
-			let registry_guard = registry.read().await;
-			if let Some(pairing_handler) = registry_guard.get_handler("pairing") {
-				if let Some(handler) = pairing_handler
-					.as_any()
-					.downcast_ref::<crate::service::network::protocol::PairingProtocolHandler>(
-				) {
-					let sessions = handler.get_active_sessions().await;
-					if let Some(session) = sessions.iter().find(|s| s.id == session_id) {
-						if !matches!(
-							session.state,
-							crate::service::network::protocol::pairing::PairingState::Scanning
-						) {
-							return Ok(());
-						}
-					}
-				}
-			}
-			drop(registry_guard);
-
-			// Check for connected nodes and send the request
-			let connected_nodes = self.get_raw_connected_nodes().await;
-			if !connected_nodes.is_empty() {
-				for node_id in &connected_nodes {
-					let local_device_info = {
-						let device_registry = self.device_registry();
-						let registry = device_registry.read().await;
-						registry.get_local_device_info().unwrap_or_else(|_| {
-							crate::service::network::device::DeviceInfo {
-								device_id: self.device_id(),
-								device_name: "Joiner's Test Device".to_string(),
-								device_slug: crate::device::get_current_device_slug(),
-								device_type: crate::service::network::device::DeviceType::Desktop,
-								os_version: std::env::consts::OS.to_string(),
-								app_version: env!("CARGO_PKG_VERSION").to_string(),
-								network_fingerprint: self.identity().network_fingerprint(),
-								last_seen: chrono::Utc::now(),
-							}
-						})
-					};
-
-					let pairing_request =
-						crate::service::network::protocol::pairing::messages::PairingMessage::PairingRequest {
-							session_id,
-							device_info: local_device_info,
-							public_key: self.identity().public_key_bytes(),
-						};
-
-					// Send via Iroh stream using the pairing handler and wait for response
-					if let Some(endpoint) = &self.endpoint {
-						let registry = self.protocol_registry();
-						let guard = registry.read().await;
-						if let Some(handler) = guard.get_handler("pairing") {
-							if let Some(pairing_handler) =
-								handler.as_any().downcast_ref::<PairingProtocolHandler>()
-							{
-								match pairing_handler
-									.send_pairing_message_to_node(
-										endpoint,
-										*node_id,
-										&pairing_request,
-									)
-									.await
-								{
-									Ok(Some(response)) => {
-										self.logger
-											.info("Received challenge response from Initiator!")
-											.await;
-										// Process the response via the trait's handle_response method
-										if let Ok(msg_bytes) = serde_json::to_vec(&response) {
-											let device_id = self.device_id(); // Joiner's own device ID
-											let _ = handler
-												.handle_response(device_id, *node_id, msg_bytes)
-												.await;
-										}
-										// Return early since we got a response
-										return Ok(());
-									}
-									Ok(None) => {
-										self.logger
-											.warn("No response received in ensure_pairing_requests_sent")
-											.await;
-									}
-									Err(e) => {
-										self.logger
-											.error(&format!("Failed to send pairing request in ensure_pairing_requests_sent: {}", e))
-											.await;
-									}
-								}
-							}
-						}
-					}
-				}
-			}
-
-			// Check for timeout
-			if start_time.elapsed().as_millis() > MAX_WAIT_TIME as u128 {
-				return Err(NetworkingError::Protocol(
-					"Pairing timeout: Did not receive challenge from Initiator.".to_string(),
-				));
-			}
-
-			tokio::time::sleep(tokio::time::Duration::from_millis(POLL_INTERVAL)).await;
 		}
 	}
 }

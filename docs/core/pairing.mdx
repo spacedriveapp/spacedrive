@@ -55,14 +55,24 @@ temporary password while it is visible.
 
 The pairing protocol:
 
-1. Creates a short-lived session on the initiator.
-2. Uses the entered secret to bind the join request to that session.
-3. Establishes an encrypted channel between node identities.
-4. Exchanges device descriptions and supported protocol versions.
+1. Creates a short-lived session on the initiator and advertises its session
+   ID, which is public, to local and internet discovery.
+2. Establishes an encrypted channel between node identities.
+3. Exchanges device descriptions and random challenges.
+4. Confirms on each side that the other device holds the code. The code itself
+   is never sent.
 5. Records the paired device on both sides.
-6. Invalidates the pairing secret.
+6. Invalidates the code and stops advertising the session.
 
-A failed or cancelled session creates no lasting trust.
+A failed or canceled session creates no lasting trust. A device that cannot
+confirm the code is refused, and the session stays open until it expires.
+
+Both devices need a version that confirms the code. If one is older, pairing
+stops with a message to update both devices. Devices that are already paired
+stay paired.
+
+A device that reuses the device ID or node ID of another paired device is
+refused. Revoke the old device first. The same device can pair again.
 
 ## Grants after pairing
 
