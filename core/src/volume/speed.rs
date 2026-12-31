@@ -360,6 +360,12 @@ impl TestLocation {
 		};
 		match mount_type {
 			MountType::System => location.base = seams.temp_dir.clone(),
+			_ if !crate::volume::write_guard::permits(volume_path) => {
+				return Err(VolumeError::PermissionDenied(format!(
+					"test build: {} is not a volume this test created",
+					volume_path.display()
+				)));
+			}
 			// Directory create is unbounded: no timeout covers it, and the caller
 			// holds the volumes write lock.
 			_ => match create_unique_dir(volume_path, &location.ledger, seams).await {

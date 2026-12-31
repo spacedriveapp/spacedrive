@@ -2331,7 +2331,10 @@ impl VolumeManager {
 		}
 
 		// Try to create new identifier file if volume is writable
-		if !volume.is_read_only && volume.mount_point.exists() {
+		if !volume.is_read_only
+			&& volume.mount_point.exists()
+			&& crate::volume::write_guard::permits(&volume.mount_point)
+		{
 			let spacedrive_id = SpacedriveVolumeId {
 				id: Uuid::new_v4(),
 				created: chrono::Utc::now(),

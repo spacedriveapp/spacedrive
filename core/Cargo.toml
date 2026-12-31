@@ -17,6 +17,9 @@ speech-to-text = ["ffmpeg", "whisper"]
 ai = ["speech-to-text"]
 # HEIF image support (extends sd-images with HEIF format)
 heif = ["sd-images/heif"]
+# For tests only: write ID files and speed-test files to none but the volumes a
+# test supplies (src/volume/write_guard.rs). The dev-dependencies turn it on.
+test-volume-guard = []
 # Mobile platform support (excludes wasm which doesn't work on iOS)
 mobile = []
 # CLI support (clap is now always available)
@@ -374,6 +377,8 @@ path = "src/bin/daemon.rs"
 
 
 [dev-dependencies]
+# Keeps every test from writing to the disks of the machine it runs on.
+sd-core           = { path = ".", features = ["test-volume-guard"] }
 # The relay pairing suite runs its own relay in-process so CI never depends
 # on the public n0 relays.
 iroh-relay        = { version = "0.95.1", features = ["server"] }

@@ -10219,6 +10219,7 @@ dependencies = [
  "sd-bake",
  "sd-build-stamp",
  "sd-client",
+ "sd-core",
  "sd-core-types",
  "sd-extension-ui",
  "sd-ffmpeg",
