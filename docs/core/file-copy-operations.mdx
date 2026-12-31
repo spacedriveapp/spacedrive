@@ -139,7 +139,20 @@ A move that copies removes a source item only when it is unchanged since before 
 
 A merge does not write through a link. If the destination has a link where the source has a folder, that folder is refused and stays at the source, even when the link was put there on purpose. To merge into the folder the link points at, choose that folder as the destination.
 
-With Overwrite, a job never replaces an item it put in place itself. If two source items come to the same name at the destination, the first one lands and the second is refused and stays at the source. This covers names that differ only in case on a volume that treats them as one.
+A mirror (`remove_extras` on `files.merge`) removes nothing from the destination if something in a source could not be read.
+
+With Overwrite or Keep newer, a job does not replace an item it put in place itself. If two source items come to the same name at the destination, the first one lands and the second is refused and stays at the source. This covers names that differ only in case on a volume that treats them as one.
+
+This protection does not fully survive a pause. A resumed copy or move job remembers the single files it finished, but not what it put into folders, and a resumed `files.merge` job remembers none of it. A later item with the same name can then replace one placed before the pause, which goes to the trash.
+
+## Items That Would Land on Themselves
+
+A folder cannot be moved, copied or merged onto itself or into its own contents. The paths are resolved first, so this also applies when a link or a second path to the same folder leads back to the source, including a chosen destination that is a link. Each source item is checked where it will land, before work on it starts. Folders deeper inside are not checked this way.
+
+- A copy or move job reports that item as failed and continues with the others. A `files.merge` job checks every source first and fails before it changes anything.
+- If a path or a folder's file number cannot be read, the item is refused.
+- A file is refused only when Overwrite would move it to the trash to make room for itself.
+- Keep both in the same folder still works: a copy makes `name (1)` beside the original. Moving a link into the folder it points at also works, because a move takes the link itself.
 
 <Callout type="warn">
 When using checksum verification, corrupted copies are automatically deleted to prevent partial or incorrect files from persisting.

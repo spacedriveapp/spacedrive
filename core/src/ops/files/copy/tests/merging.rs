@@ -304,6 +304,49 @@ async fn a_mirror_keeps_what_an_unsearchable_source_folder_holds() {
 	assert_eq!((output.failed, output.removed_extras), (1, 0));
 }
 
+/// The destination is a link back to the source, so each file would be its
+/// own duplicate and be removed as one.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_merge_into_a_link_to_its_source_is_refused() {
+	for policy in [MergeConflictPolicy::Skip, MergeConflictPolicy::KeepBoth] {
+		let fixture = Fixture::new().await;
+		let into = fixture.source.join("into");
+		std::fs::create_dir(&into).unwrap();
+		std::fs::write(into.join("b.txt"), b"12").unwrap();
+		let link = fixture.other.join("into");
+		symlink(&into, &link);
+		let mut input = consuming(&fixture);
+		input.sources = SdPathBatch::new(vec![here(&into)]);
+		input.destination = here(&link);
+		input.on_conflict = policy;
+
+		let job = FolderMergeJob::new(input);
+		let handle = fixture.library.jobs().dispatch(job).await.unwrap();
+		let ended = tokio::time::timeout(Duration::from_secs(60), handle.wait())
+			.await
+			.expect("in time");
+
+		assert_eq!(std::fs::read(into.join("b.txt")).expect("kept"), b"12");
+		// The job fails as a whole, so nothing is counted as a duplicate.
+		assert!(ended.is_err(), "{ended:?}");
+		// The reason is saved after the job ends, with nothing to wait on.
+		let database = fixture.library.jobs().database();
+		let error = tokio::time::timeout(Duration::from_secs(60), async {
+			loop {
+				let row = database.get_job(handle.id()).await.expect("jobs database");
+				if let Some(error) = row.expect("job row").error_message {
+					break error;
+				}
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("the reason is saved");
+		assert!(error.contains("into itself"), "{error}");
+	}
+}
+
 /// After a retry that worked the destination has the only copy, in a folder
 /// the first job made. Only planned: applying an undo can use the real trash.
 #[tokio::test]
