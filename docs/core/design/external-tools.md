@@ -35,7 +35,8 @@ available without restarting the daemon.
 ## Installation
 
 `tools.install` accepts a registered tool, a supported installer, and
-`confirm: true`. It rejects calls without the explicit confirmation bit. The
+`confirm: true`. It rejects calls without the explicit confirmation bit, and it
+runs only for a local caller, so a paired device cannot install software. The
 service runs only fixed recipes:
 
 - Homebrew installs `ffmpeg` on macOS.

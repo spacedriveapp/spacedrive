@@ -22,13 +22,22 @@ use std::{
 	time::{Duration, Instant},
 };
 use tokio::{
-	io::{AsyncReadExt, AsyncWriteExt},
+	io::AsyncWriteExt,
 	sync::{broadcast, Mutex, RwLock},
 };
 use tracing::{debug, error, info, warn};
 use uuid::Uuid;
 
 pub use super::super::core::JOB_ACTIVITY_ALPN;
+
+/// Largest request a subscriber may send. `Subscribe` carries one optional
+/// UUID and encodes to well under 100 bytes.
+const MAX_REQUEST_SIZE: usize = 4 * 1024;
+
+/// Largest event either side handles. Most take under a few KiB; a completed
+/// merge or archive lists an outcome per file. An event past this is sent
+/// without those details.
+pub const MAX_EVENT_SIZE: usize = 16 * 1024 * 1024;
 
 /// Messages exchanged in the job activity protocol
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -379,6 +388,46 @@ impl JobActivityProtocolHandler {
 		}
 	}
 
+	/// Encode an event to fit `max` bytes, leaving out its details if it must.
+	/// The subscriber still learns how the job ended.
+	fn encode_event(
+		message: &JobActivityMessage,
+		max: usize,
+	) -> std::result::Result<Vec<u8>, rmp_serde::encode::Error> {
+		// Named encoding: JobOutput is adjacently tagged, and serde's
+		// tagged enums only deserialize from self-describing maps. The
+		// compact array encoding sends completion events the receiver
+		// cannot read.
+		let data = rmp_serde::to_vec_named(message)?;
+		if data.len() <= max {
+			return Ok(data);
+		}
+		warn!(
+			"Job event of {} bytes exceeds the limit of {} bytes, sending it without details",
+			data.len(),
+			max
+		);
+		let mut brief = message.clone();
+		if let JobActivityMessage::JobEvent { event, .. } = &mut brief {
+			match event {
+				RemoteJobEvent::JobProgress {
+					message,
+					generic_progress,
+					..
+				} => {
+					*message = None;
+					*generic_progress = None;
+				}
+				RemoteJobEvent::JobCompleted { output, .. } => *output = JobOutput::Success,
+				RemoteJobEvent::JobFailed { error, .. } => {
+					*error = error.chars().take(1024).collect()
+				}
+				_ => {}
+			}
+		}
+		rmp_serde::to_vec_named(&brief)
+	}
+
 	/// Handle device disconnection
 	pub async fn handle_device_disconnect(&self, device_id: Uuid) {
 		let mut subs = self.subscriptions.write().await;
@@ -404,20 +453,31 @@ impl ProtocolHandler for JobActivityProtocolHandler {
 		mut recv: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
 		remote_node_id: EndpointId,
 	) {
+		// Only paired devices may subscribe. Returning drops both halves, which
+		// closes the stream before anything on it has been read.
+		let device_id = {
+			let registry = self.device_registry.read().await;
+			registry.get_paired_device_by_node(remote_node_id)
+		};
+		let Some(device_id) = device_id else {
+			warn!(
+				"Job activity refused: node {} is not a paired device",
+				remote_node_id
+			);
+			return;
+		};
+
 		// Create channel for receiving events to send
 		let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
 
 		// Read length-prefixed message to get subscription request
-		let mut len_buf = [0u8; 4];
-		if recv.read_exact(&mut len_buf).await.is_err() {
-			return;
-		}
-		let msg_len = u32::from_be_bytes(len_buf) as usize;
-
-		let mut msg_buf = vec![0u8; msg_len];
-		if recv.read_exact(&mut msg_buf).await.is_err() {
-			return;
-		}
+		let msg_buf = match utils::framing::read_message(&mut recv, MAX_REQUEST_SIZE).await {
+			Ok(data) => data,
+			Err(e) => {
+				warn!("Failed to read request from device {}: {}", device_id, e);
+				return;
+			}
+		};
 
 		// Deserialize subscribe message
 		let message: JobActivityMessage = match rmp_serde::from_slice(&msg_buf) {
@@ -428,26 +488,14 @@ impl ProtocolHandler for JobActivityProtocolHandler {
 			}
 		};
 
-		let (device_id, library_filter) = match message {
+		let library_filter = match message {
 			JobActivityMessage::Subscribe { library_id } => {
-				// Get device_id from node_id
-				let device_id = {
-					let registry = self.device_registry.read().await;
-					match registry.get_device_by_node(remote_node_id) {
-						Some(id) => id,
-						None => {
-							warn!("Unknown device for node {}", remote_node_id);
-							return;
-						}
-					}
-				};
-
 				info!(
 					"Device {} subscribed (library: {:?})",
 					device_id, library_id
 				);
 
-				(device_id, library_id)
+				library_id
 			}
 			_ => {
 				error!("Expected Subscribe message");
@@ -470,11 +518,7 @@ impl ProtocolHandler for JobActivityProtocolHandler {
 
 		// Loop: receive events from channel and write to stream
 		while let Some(message) = event_rx.recv().await {
-			// Named encoding: JobOutput is adjacently tagged, and serde's
-			// tagged enums only deserialize from self-describing maps. The
-			// compact array encoding sends completion events the receiver
-			// cannot read.
-			let data = match rmp_serde::to_vec_named(&message) {
+			let data = match Self::encode_event(&message, MAX_EVENT_SIZE) {
 				Ok(d) => d,
 				Err(e) => {
 					error!("Failed to serialize: {}", e);
@@ -508,5 +552,122 @@ impl ProtocolHandler for JobActivityProtocolHandler {
 
 	async fn handle_event(&self, _: ProtocolEvent) -> Result<()> {
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::service::network::utils::framing::testing::{
+		claim, frame, oversized, pair, pairing_node, registry, run_stream, unknown_node, Reads,
+		LENGTH_ONLY,
+	};
+
+	fn handler(registry: Arc<RwLock<DeviceRegistry>>) -> JobActivityProtocolHandler {
+		JobActivityProtocolHandler::new(
+			Arc::new(EventBus::default()),
+			registry,
+			None,
+			Default::default(),
+			Uuid::new_v4(),
+			None,
+		)
+	}
+
+	fn completed(output: JobOutput) -> JobActivityMessage {
+		JobActivityMessage::JobEvent {
+			library_id: Uuid::nil(),
+			device_id: Uuid::nil(),
+			event: RemoteJobEvent::JobCompleted {
+				job_id: "job".to_string(),
+				job_type: "merge".to_string(),
+				output,
+				timestamp: Utc::now(),
+			},
+		}
+	}
+
+	#[tokio::test]
+	async fn a_node_that_is_not_paired_is_not_read() {
+		let (registry, _dir) = registry();
+		let nodes = [unknown_node().await, pairing_node(&registry).await];
+		let handler = handler(registry);
+		for node in nodes {
+			let (reply, reads) = run_stream(&handler, node, claim(100)).await;
+			assert!(reply.is_empty());
+			assert_eq!(reads, Reads::default());
+		}
+	}
+
+	#[tokio::test]
+	async fn a_request_past_the_limit_is_refused() {
+		let (registry, _dir) = registry();
+		let (_, node) = pair(&registry).await;
+		let handler = handler(registry);
+		for len in oversized(MAX_REQUEST_SIZE) {
+			let (reply, reads) = run_stream(&handler, node, claim(len)).await;
+			assert!(reply.is_empty());
+			assert_eq!(reads, LENGTH_ONLY);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_paired_device_subscribes_and_receives_events() {
+		let (registry, _dir) = registry();
+		let (device_id, node) = pair(&registry).await;
+		let handler = handler(registry);
+		let request = rmp_serde::to_vec_named(&JobActivityMessage::Subscribe {
+			library_id: Some(Uuid::nil()),
+		})
+		.unwrap();
+		let (near, mut far) = tokio::io::duplex(64 * 1024);
+		let script = async {
+			while handler.subscriptions.read().await.is_empty() {
+				tokio::task::yield_now().await;
+			}
+			JobActivityProtocolHandler::broadcast_to_subscribers(
+				handler.subscriptions.clone(),
+				None,
+				completed(JobOutput::Success),
+			)
+			.await;
+			let data = utils::framing::read_message(&mut far, MAX_EVENT_SIZE)
+				.await
+				.unwrap();
+			handler.handle_device_disconnect(device_id).await;
+			data
+		};
+		let (_, data) = tokio::join!(
+			handler.handle_stream(
+				Box::new(near),
+				Box::new(std::io::Cursor::new(frame(&request))),
+				node
+			),
+			script,
+		);
+		assert!(matches!(
+			rmp_serde::from_slice(&data).unwrap(),
+			JobActivityMessage::JobEvent { .. }
+		));
+	}
+
+	#[test]
+	fn an_event_past_the_limit_is_sent_without_details() {
+		let message = completed(JobOutput::Custom(serde_json::json!("x".repeat(4096))));
+		let whole = JobActivityProtocolHandler::encode_event(&message, 8192).unwrap();
+		assert!(whole.len() > 4096);
+		let brief = JobActivityProtocolHandler::encode_event(&message, 4096).unwrap();
+		assert!(brief.len() <= 4096);
+		let JobActivityMessage::JobEvent { event, .. } = rmp_serde::from_slice(&brief).unwrap()
+		else {
+			panic!("not an event");
+		};
+		assert!(matches!(
+			event,
+			RemoteJobEvent::JobCompleted {
+				output: JobOutput::Success,
+				..
+			}
+		));
 	}
 }

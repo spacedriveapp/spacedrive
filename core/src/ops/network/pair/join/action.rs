@@ -46,18 +46,19 @@ impl CoreAction for PairJoinAction {
 			pairing_code = pairing_code.with_node_id(node_id);
 		}
 
+		let session_id = pairing_code.session_id();
 		net.start_pairing_as_joiner_with_code(pairing_code, false)
 			.await
 			.map_err(|e| ActionError::Internal(e.to_string()))?;
-		// Best-effort: fetch pairing sessions and find completed one
+		// Report the device this session paired with
 		let sessions = net
 			.get_pairing_status()
 			.await
 			.map_err(|e| ActionError::Internal(e.to_string()))?;
-		if let Some(s) = sessions
-			.into_iter()
-			.find(|s| matches!(s.state, crate::service::network::PairingState::Completed))
-		{
+		if let Some(s) = sessions.into_iter().find(|s| {
+			s.id == session_id
+				&& matches!(s.state, crate::service::network::PairingState::Completed)
+		}) {
 			let dev = s.remote_device_id.unwrap_or_default();
 			let name = s
 				.remote_device_info

@@ -12,17 +12,17 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
-struct Node {
-	handler: PairingProtocolHandler,
-	registry: Arc<RwLock<DeviceRegistry>>,
-	identity: NetworkIdentity,
+pub(super) struct Node {
+	pub(super) handler: PairingProtocolHandler,
+	pub(super) registry: Arc<RwLock<DeviceRegistry>>,
+	pub(super) identity: NetworkIdentity,
 	commands: UnboundedReceiver<EventLoopCommand>,
-	info: DeviceInfo,
-	dir: TempDir,
+	pub(super) info: DeviceInfo,
+	pub(super) dir: TempDir,
 }
 
 impl Node {
-	async fn new(name: &str) -> Self {
+	pub(super) async fn new(name: &str) -> Self {
 		let dir = TempDir::new().unwrap();
 		let path = dir.path().to_path_buf();
 		let keys = Arc::new(
@@ -76,15 +76,15 @@ impl Node {
 		self.commands = commands;
 	}
 
-	fn id(&self) -> Uuid {
+	pub(super) fn id(&self) -> Uuid {
 		self.info.device_id
 	}
 
-	fn node(&self) -> EndpointId {
+	pub(super) fn node(&self) -> EndpointId {
 		self.identity.node_id()
 	}
 
-	async fn receive(&self, message: PairingMessage, from: EndpointId) {
+	pub(super) async fn receive(&self, message: PairingMessage, from: EndpointId) {
 		let _ = self.handler.handle_pairing_message(message, from).await;
 	}
 
@@ -99,7 +99,7 @@ impl Node {
 	}
 
 	/// Everything the registry holds, in memory and on disk.
-	async fn paired(&self) -> (BTreeMap<Uuid, String>, BTreeMap<Uuid, String>) {
+	pub(super) async fn paired(&self) -> (BTreeMap<Uuid, String>, BTreeMap<Uuid, String>) {
 		let registry = self.registry.read().await;
 		let memory = registry
 			.get_all_devices()
@@ -117,11 +117,11 @@ impl Node {
 		(memory, stored)
 	}
 
-	async fn keys_for(&self, device: Uuid) -> Option<SessionKeys> {
+	pub(super) async fn keys_for(&self, device: Uuid) -> Option<SessionKeys> {
 		self.registry.read().await.get_session_keys(device)
 	}
 
-	async fn register(&self, info: &DeviceInfo, pairing_type: PairingType) {
+	pub(super) async fn register(&self, info: &DeviceInfo, pairing_type: PairingType) {
 		self.registry
 			.write()
 			.await
@@ -144,7 +144,7 @@ fn keys(seed: u8) -> SessionKeys {
 }
 
 /// Info for a device that exists only as an entry in a message.
-async fn other_device(name: &str) -> DeviceInfo {
+pub(super) async fn other_device(name: &str) -> DeviceInfo {
 	let identity = NetworkIdentity::new().await.unwrap();
 	DeviceInfo {
 		device_id: Uuid::new_v4(),
@@ -178,7 +178,7 @@ fn completion(
 	}
 }
 
-async fn open_session(initiator: &Node, joiner: &Node) -> Uuid {
+pub(super) async fn open_session(initiator: &Node, joiner: &Node) -> Uuid {
 	let code = PairingCode::generate().unwrap();
 	let session_id = code.session_id();
 	initiator
@@ -194,7 +194,7 @@ async fn open_session(initiator: &Node, joiner: &Node) -> Uuid {
 	session_id
 }
 
-fn pairing_request(session_id: Uuid, joiner: &Node) -> PairingMessage {
+pub(super) fn pairing_request(session_id: Uuid, joiner: &Node) -> PairingMessage {
 	PairingMessage::PairingRequest {
 		session_id,
 		device_info: joiner.info.clone(),
@@ -202,40 +202,69 @@ fn pairing_request(session_id: Uuid, joiner: &Node) -> PairingMessage {
 	}
 }
 
+/// What a node answers to `message`, if it answers.
+pub(super) async fn answer(
+	node: &Node,
+	message: PairingMessage,
+	from: EndpointId,
+) -> Option<PairingMessage> {
+	let answer = node.handler.handle_pairing_message(message, from).await;
+	let answer = answer.ok().flatten()?;
+	Some(serde_json::from_slice(&answer).unwrap())
+}
+
+/// Ask to join and return the challenge with the initiator's device info.
+pub(super) async fn challenge(
+	initiator: &Node,
+	joiner: &Node,
+	session_id: Uuid,
+) -> (Vec<u8>, DeviceInfo) {
+	let request = pairing_request(session_id, joiner);
+	match answer(initiator, request, joiner.node()).await {
+		Some(PairingMessage::Challenge {
+			challenge,
+			device_info,
+			confirms_code: true,
+			..
+		}) => (challenge, device_info),
+		_ => panic!("expected a challenge"),
+	}
+}
+
+/// Run the handshake up to the joiner's response.
+pub(super) async fn respond(
+	initiator: &Node,
+	joiner: &Node,
+	session_id: Uuid,
+) -> (PairingMessage, joiner::ExpectedCompletion) {
+	let (challenge, info) = challenge(initiator, joiner, session_id).await;
+	joiner
+		.handler
+		.handle_pairing_challenge(session_id, challenge, info, true, initiator.node())
+		.await
+		.unwrap()
+}
+
+pub(super) async fn state(node: &Node, session_id: Uuid) -> PairingState {
+	let sessions = node.handler.active_sessions.read().await;
+	sessions[&session_id].state.clone()
+}
+
 /// Pair two nodes directly, over an in-memory stream.
-async fn pair(initiator: &Node, joiner: &Node) -> Uuid {
+pub(super) async fn pair(initiator: &Node, joiner: &Node) -> Uuid {
 	let session_id = open_session(initiator, joiner).await;
 	let (near, far) = tokio::io::duplex(64 * 1024);
 	let (near_recv, near_send) = tokio::io::split(near);
-	let (far_recv, mut far_send) = tokio::io::split(far);
-
-	let request = serde_json::to_vec(&pairing_request(session_id, joiner)).unwrap();
-	far_send
-		.write_all(&(request.len() as u32).to_be_bytes())
-		.await
-		.unwrap();
-	far_send.write_all(&request).await.unwrap();
-
+	let (far_recv, far_send) = tokio::io::split(far);
 	let (_, joined) = tokio::join!(
 		initiator
 			.handler
 			.handle_stream(Box::new(near_send), Box::new(near_recv), joiner.node()),
 		joiner
 			.handler
-			.handle_joiner_pairing_stream(far_send, far_recv, initiator.node()),
+			.join_over_stream(session_id, far_send, far_recv, initiator.node()),
 	);
-	let done = joined.unwrap().unwrap();
-
-	// The joiner's caller hands the final message back to the handler.
-	joiner
-		.handler
-		.handle_response(
-			joiner.id(),
-			initiator.node(),
-			serde_json::to_vec(&done).unwrap(),
-		)
-		.await
-		.unwrap();
+	joined.unwrap();
 
 	assert!(initiator.keys_for(joiner.id()).await.is_some());
 	assert!(joiner.keys_for(initiator.id()).await.is_some());
@@ -461,7 +490,12 @@ async fn vouch(
 }
 
 /// Assert that `node` ignores `message` and its registry stays as it was.
-async fn assert_refused(node: &Node, message: PairingMessage, from: EndpointId, case: &str) {
+pub(super) async fn assert_refused(
+	node: &Node,
+	message: PairingMessage,
+	from: EndpointId,
+	case: &str,
+) {
 	let before = node.paired().await;
 	node.receive(message, from).await;
 	// Not assert_eq: the registry holds session keys.
@@ -506,37 +540,15 @@ async fn vouch_completion_may_arrive_before_the_direct_one() {
 
 	// Finish the direct pairing on the voucher's side only.
 	let session_id = open_session(&voucher, &vouchee).await;
-	let challenge = voucher
-		.handler
-		.handle_pairing_message(pairing_request(session_id, &vouchee), vouchee.node())
-		.await
-		.unwrap()
-		.unwrap();
-	let Ok(PairingMessage::Challenge {
-		challenge,
-		device_info,
-		..
-	}) = serde_json::from_slice(&challenge)
-	else {
-		panic!("expected a challenge");
-	};
-	let response = vouchee
-		.handler
-		.handle_pairing_challenge(session_id, challenge, device_info, voucher.node())
-		.await
-		.unwrap();
-	voucher
-		.handler
-		.handle_pairing_message(serde_json::from_slice(&response).unwrap(), vouchee.node())
-		.await
-		.unwrap();
+	let (response, expected) = respond(&voucher, &vouchee, session_id).await;
+	let completed = answer(&voucher, response, vouchee.node()).await.unwrap();
 
 	let complete = vouch(&mut voucher, &vouchee, &mut target, session_id, true).await;
 	tokio::join!(vouchee.receive(complete, voucher.node()), async {
 		tokio::time::sleep(std::time::Duration::from_millis(250)).await;
 		vouchee
 			.handler
-			.handle_completion(session_id, true, None, voucher.id(), voucher.node())
+			.handle_completion(expected, completed)
 			.await
 			.unwrap();
 	});
@@ -756,6 +768,7 @@ async fn joiner_ignores_direct_messages_on_other_streams() {
 		session_id,
 		challenge: vec![5; 32],
 		device_info: other,
+		confirms_code: true,
 	};
 	joiner.receive(challenge, from).await;
 	for success in [true, false] {
@@ -763,6 +776,7 @@ async fn joiner_ignores_direct_messages_on_other_streams() {
 			session_id,
 			success,
 			reason: None,
+			confirmation: None,
 		};
 		joiner.receive(complete, from).await;
 	}
@@ -787,27 +801,15 @@ async fn direct_messages_must_match_their_sender() {
 		.await;
 	assert!(answer.is_err());
 
-	let challenge = initiator
-		.handler
-		.handle_pairing_message(request, joiner.node())
-		.await
-		.unwrap()
-		.unwrap();
-	let Ok(PairingMessage::Challenge { challenge, .. }) = serde_json::from_slice(&challenge) else {
-		panic!("expected a challenge");
-	};
-	let response = |info: &DeviceInfo| PairingMessage::Response {
-		session_id,
-		response: joiner.identity.sign(&challenge).unwrap(),
-		device_info: info.clone(),
-	};
-	let from_second = response(&second.info);
+	let (response, _) = respond(&initiator, &joiner, session_id).await;
+	let mut from_second = response.clone();
+	if let PairingMessage::Response { device_info, .. } = &mut from_second {
+		*device_info = second.info.clone();
+	}
 	assert_refused(&initiator, from_second.clone(), second.node(), "sender").await;
 	assert_refused(&initiator, from_second, joiner.node(), "device info").await;
 
-	initiator
-		.receive(response(&joiner.info), joiner.node())
-		.await;
+	initiator.receive(response, joiner.node()).await;
 	assert!(initiator.keys_for(joiner.id()).await.is_some());
 }
 
@@ -859,11 +861,13 @@ async fn joiner_requires_the_initiators_own_device_info() {
 			session_id,
 			challenge: vec![5; 32],
 			device_info: other,
+			confirms_code: true,
 		},
 		PairingMessage::Complete {
 			session_id,
 			success: true,
 			reason: None,
+			confirmation: None,
 		},
 	] {
 		let data = serde_json::to_vec(&message).unwrap();
@@ -876,7 +880,7 @@ async fn joiner_requires_the_initiators_own_device_info() {
 	let before = joiner.paired().await;
 	let result = joiner
 		.handler
-		.handle_joiner_pairing_stream(send, recv, initiator.node())
+		.join_over_stream(session_id, send, recv, initiator.node())
 		.await;
 	assert!(result.is_err());
 	assert!(before == joiner.paired().await);

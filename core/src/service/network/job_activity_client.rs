@@ -3,15 +3,15 @@
 use crate::service::network::core::JOB_ACTIVITY_ALPN;
 use crate::service::network::{
 	device::DeviceRegistry,
-	protocol::job_activity::{JobActivityMessage, RemoteJobEvent},
+	protocol::job_activity::{JobActivityMessage, RemoteJobEvent, MAX_EVENT_SIZE},
 	remote_job_cache::RemoteJobCache,
-	utils::{get_or_create_connection, SilentLogger},
+	utils::{framing, get_or_create_connection, SilentLogger},
 	NetworkingError, Result,
 };
 use iroh::{endpoint::Connection, Endpoint, EndpointId};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
-use tokio::io::{AsyncReadExt, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWriteExt};
 use tokio::sync::RwLock;
 use tracing::{error, info};
 use uuid::Uuid;
@@ -135,9 +135,9 @@ impl JobActivityClient {
 	}
 
 	/// Background task to receive and cache events from a remote device
-	async fn receive_events(
+	async fn receive_events<R: AsyncRead + Unpin>(
 		device_id: Uuid,
-		mut recv: iroh::endpoint::RecvStream,
+		mut recv: R,
 		remote_cache: Arc<RemoteJobCache>,
 		device_registry: Arc<RwLock<DeviceRegistry>>,
 	) {
@@ -159,19 +159,19 @@ impl JobActivityClient {
 
 		loop {
 			// Read length
-			let mut len_buf = [0u8; 4];
-			if recv.read_exact(&mut len_buf).await.is_err() {
+			let Ok(msg_len) = framing::read_length(&mut recv).await else {
 				info!("Job activity stream closed for device {}", device_id);
 				break;
-			}
-			let msg_len = u32::from_be_bytes(len_buf) as usize;
+			};
 
 			// Read message
-			let mut msg_buf = vec![0u8; msg_len];
-			if recv.read_exact(&mut msg_buf).await.is_err() {
-				error!("Failed to read from device {}", device_id);
-				break;
-			}
+			let msg_buf = match framing::read_payload(&mut recv, msg_len, MAX_EVENT_SIZE).await {
+				Ok(data) => data,
+				Err(e) => {
+					error!("Failed to read from device {}: {}", device_id, e);
+					break;
+				}
+			};
 
 			// Deserialize
 			let message: JobActivityMessage = match rmp_serde::from_slice(&msg_buf) {
@@ -195,5 +195,58 @@ impl JobActivityClient {
 
 		// Clean up cache when stream closes
 		remote_cache.remove_device_jobs(device_id).await;
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::service::network::utils::framing::testing::{claim, frame, oversized, registry};
+
+	fn progress(message: String) -> Vec<u8> {
+		rmp_serde::to_vec_named(&JobActivityMessage::JobEvent {
+			library_id: Uuid::nil(),
+			device_id: Uuid::nil(),
+			event: RemoteJobEvent::JobProgress {
+				job_id: "job".to_string(),
+				job_type: "copy".to_string(),
+				progress: 0.5,
+				message: Some(message),
+				generic_progress: None,
+				timestamp: chrono::DateTime::UNIX_EPOCH,
+			},
+		})
+		.unwrap()
+	}
+
+	/// The largest event is applied, then a longer one ends the subscription
+	/// although the peer keeps its side open.
+	#[tokio::test]
+	async fn events_are_read_up_to_the_limit() {
+		// Both texts are past 64 KiB, so their own lengths encode alike.
+		let overhead = progress("x".repeat(100_000)).len() - 100_000;
+		let largest = progress("x".repeat(MAX_EVENT_SIZE - overhead));
+		assert_eq!(largest.len(), MAX_EVENT_SIZE);
+
+		for len in oversized(MAX_EVENT_SIZE) {
+			let (registry, _dir) = registry();
+			let cache = Arc::new(RemoteJobCache::new());
+			let device_id = Uuid::new_v4();
+			let (near, mut far) = tokio::io::duplex(1024 * 1024);
+			let script = async {
+				far.write_all(&frame(&largest)).await.unwrap();
+				while cache.get_device_jobs(device_id).await.is_empty() {
+					tokio::task::yield_now().await;
+				}
+				// The reader may close before it takes the trailing bytes.
+				let _ = far.write_all(&claim(len)).await;
+				far
+			};
+			let (_, _open) = tokio::join!(
+				JobActivityClient::receive_events(device_id, near, cache.clone(), registry),
+				script,
+			);
+			assert!(cache.get_device_jobs(device_id).await.is_empty());
+		}
 	}
 }

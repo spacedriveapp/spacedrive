@@ -50,6 +50,19 @@ use tokio::fs;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tracing::{debug, error, info};
 
+/// Largest file transfer message a peer may answer with. The largest valid one
+/// is a 64 KiB chunk, which MessagePack writes as an integer array of up to
+/// 128 KiB.
+const MAX_TRANSFER_MESSAGE_SIZE: usize = 1024 * 1024;
+
+/// Read one file transfer message, after its type byte.
+async fn read_transfer_message<R>(recv: &mut R) -> std::io::Result<Vec<u8>>
+where
+	R: tokio::io::AsyncRead + Unpin,
+{
+	crate::service::network::utils::framing::read_message(recv, MAX_TRANSFER_MESSAGE_SIZE).await
+}
+
 /// Progress callback for strategy implementations to report granular progress
 /// Parameters: bytes_copied_for_current_file, total_bytes_for_current_file
 pub type ProgressCallback<'a> = Box<dyn Fn(u64, u64) + Send + Sync + 'a>;
@@ -575,12 +588,7 @@ impl RemoteTransferStrategy {
 		let mut msg_type = [0u8; 1];
 		recv_stream.read_exact(&mut msg_type).await?;
 
-		let mut len_buf = [0u8; 4];
-		recv_stream.read_exact(&mut len_buf).await?;
-		let msg_len = u32::from_be_bytes(len_buf) as usize;
-
-		let mut msg_buf = vec![0u8; msg_len];
-		recv_stream.read_exact(&mut msg_buf).await?;
+		let msg_buf = read_transfer_message(&mut recv_stream).await?;
 
 		let response: crate::service::network::protocol::file_transfer::FileTransferMessage =
 			rmp_serde::from_slice(&msg_buf)?;
@@ -687,12 +695,7 @@ impl RemoteTransferStrategy {
 				}
 			}
 
-			let mut len_buf = [0u8; 4];
-			recv_stream.read_exact(&mut len_buf).await?;
-			let msg_len = u32::from_be_bytes(len_buf) as usize;
-
-			let mut msg_buf = vec![0u8; msg_len];
-			recv_stream.read_exact(&mut msg_buf).await?;
+			let msg_buf = read_transfer_message(&mut recv_stream).await?;
 
 			let msg: crate::service::network::protocol::file_transfer::FileTransferMessage =
 				rmp_serde::from_slice(&msg_buf)?;
@@ -1422,12 +1425,7 @@ async fn stream_file_data<'a>(
 		return Err(anyhow::anyhow!("Unexpected response type: {}", msg_type[0]));
 	}
 
-	let mut len_buf = [0u8; 4];
-	recv_stream.read_exact(&mut len_buf).await?;
-	let msg_len = u32::from_be_bytes(len_buf) as usize;
-
-	let mut msg_buf = vec![0u8; msg_len];
-	recv_stream.read_exact(&mut msg_buf).await?;
+	let msg_buf = read_transfer_message(&mut recv_stream).await?;
 
 	let ack_message: crate::service::network::protocol::file_transfer::FileTransferMessage =
 		rmp_serde::from_slice(&msg_buf)?;
@@ -1461,4 +1459,39 @@ async fn stream_file_data<'a>(
 	}
 
 	Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::service::network::protocol::FileTransferMessage;
+	use crate::service::network::utils::framing::testing::{
+		claim, frame, oversized, RecordedReader, LENGTH_ONLY,
+	};
+
+	#[tokio::test]
+	async fn a_transfer_message_past_the_limit_is_refused() {
+		for len in oversized(MAX_TRANSFER_MESSAGE_SIZE) {
+			let mut reader = RecordedReader::new(claim(len));
+			let error = read_transfer_message(&mut reader).await.unwrap_err();
+			assert!(error.to_string().contains("exceeds the limit"));
+			assert_eq!(reader.reads(), LENGTH_ONLY);
+		}
+	}
+
+	#[tokio::test]
+	async fn the_largest_chunk_is_read() {
+		// 0xff takes two bytes in MessagePack, the most any byte does.
+		let chunk = rmp_serde::to_vec(&FileTransferMessage::FileChunk {
+			transfer_id: uuid::Uuid::new_v4(),
+			chunk_index: u32::MAX,
+			data: vec![0xff; 64 * 1024],
+			nonce: [0xff; 12],
+			chunk_checksum: [0xff; 32],
+		})
+		.unwrap();
+		assert!(chunk.len() > 128 * 1024);
+		let mut reader = RecordedReader::new(frame(&chunk));
+		assert_eq!(read_transfer_message(&mut reader).await.unwrap(), chunk);
+	}
 }

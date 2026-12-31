@@ -263,6 +263,18 @@ impl SidecarStore {
 		Ok(())
 	}
 
+	/// Note that this copy has read `store` up to `cursor`, for a last page that
+	/// ends before it because the owner left rows out. Without this the copy
+	/// would look behind and be asked for again on every refresh.
+	pub async fn read_to(&self, store: Uuid, cursor: u64) -> anyhow::Result<()> {
+		sqlx::query("UPDATE mark SET cursor = MAX(cursor, ?) WHERE id = 1 AND store = ?")
+			.bind(cursor as i64)
+			.bind(store.as_bytes().as_slice())
+			.execute(&self.pool)
+			.await?;
+		Ok(())
+	}
+
 	fn remember(&self, tiles: impl Iterator<Item = (Uuid, u64)>) {
 		self.versions
 			.lock()
@@ -520,6 +532,26 @@ mod tests {
 		copy.apply(recreated, Vec::new()).await.unwrap();
 		assert_eq!(copy.mark().await.unwrap(), (recreated, 0));
 		assert_eq!(copy.version_of(a), Some(1), "tiles already held stay");
+	}
+
+	#[tokio::test]
+	async fn a_copy_given_fewer_rows_than_the_owner_wrote_still_catches_up() {
+		let dir = tempfile::tempdir().unwrap();
+		let owner = store(&dir, "owner").await;
+		let copy = store(&dir, "copy").await;
+		let tiles = (0..3).map(|n| (Uuid::now_v7(), stored(1, n))).collect();
+		owner.record(tiles).await.unwrap();
+		let (id, cursor) = owner.mark().await.unwrap();
+
+		copy.apply(id, owner.rows_after(0, 1).await.unwrap())
+			.await
+			.unwrap();
+		copy.read_to(id, cursor).await.unwrap();
+		assert_eq!(copy.mark().await.unwrap(), (id, 3));
+		copy.read_to(id, 2).await.unwrap();
+		assert_eq!(copy.mark().await.unwrap(), (id, 3), "never moves back");
+		copy.read_to(Uuid::now_v7(), 9).await.unwrap();
+		assert_eq!(copy.mark().await.unwrap(), (id, 3), "another store");
 	}
 
 	#[tokio::test]

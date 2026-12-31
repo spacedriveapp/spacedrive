@@ -178,6 +178,21 @@ impl<'a> Page<'a> {
 	}
 }
 
+/// Which entries a walk leaves out, given each one's full path and whether it
+/// is a folder. A folder left out is not entered.
+pub type LeavesOut = Box<dyn Fn(&Path, bool) -> bool + Send + Sync>;
+
+/// [`grep_outside`] with nothing more to leave out.
+pub fn grep(
+	root: &Path,
+	scope: &Path,
+	options: &GrepOptions,
+	left_out: &LeftOut,
+	cancel: &AtomicBool,
+) -> Result<GrepOutput, GrepError> {
+	grep_outside(root, scope, options, left_out, None, cancel)
+}
+
 /// Search the files under `root.join(scope)` and return one page of matches.
 ///
 /// `root` is trusted as given: a source root, or the subtree a caller may
@@ -187,13 +202,15 @@ impl<'a> Page<'a> {
 /// symlink in its place at any point during the scan cannot redirect a read
 /// out of the scope. Files holding a NUL byte count as binary and are skipped,
 /// as are files larger than `max_file_bytes`. Files `left_out` names,
-/// relative to the scope, are never read. Setting `cancel` stops the search
-/// between files and between matches.
-pub fn grep(
+/// relative to the scope, are never read, nor is what `leaves_out` answers
+/// true for. The scope itself is the caller's to check. Setting `cancel` stops
+/// the search between files and between matches.
+pub fn grep_outside(
 	root: &Path,
 	scope: &Path,
 	options: &GrepOptions,
 	left_out: &LeftOut,
+	leaves_out: Option<LeavesOut>,
 	cancel: &AtomicBool,
 ) -> Result<GrepOutput, GrepError> {
 	let mut page = Page::new(options, cancel)?;
@@ -234,7 +251,7 @@ pub fn grep(
 		})?);
 	}
 	let resume = page.cursor.as_ref().map(|cursor| cursor.path.clone());
-	if resume.is_some() || !left_out.is_empty() {
+	if resume.is_some() || !left_out.is_empty() || leaves_out.is_some() {
 		let root = scope.to_path_buf();
 		let left_out = left_out.clone();
 		walk.filter_entry(move |entry| {
@@ -242,11 +259,17 @@ pub fn grep(
 			if left_out.prunes(rel) {
 				return false;
 			}
+			let is_dir = entry.file_type().is_some_and(|t| t.is_dir());
+			if leaves_out
+				.as_ref()
+				.is_some_and(|leaves_out| leaves_out(entry.path(), is_dir))
+			{
+				return false;
+			}
 			// Prune everything before the cursor, keeping the directories on
 			// the way down to it.
 			resume.as_ref().map_or(true, |resume| {
-				rel >= resume.as_path()
-					|| (entry.file_type().is_some_and(|t| t.is_dir()) && resume.starts_with(rel))
+				rel >= resume.as_path() || (is_dir && resume.starts_with(rel))
 			})
 		});
 	}

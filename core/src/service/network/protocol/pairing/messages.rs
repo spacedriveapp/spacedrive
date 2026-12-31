@@ -6,7 +6,18 @@ use uuid::Uuid;
 use super::proxy::{AcceptedDevice, RejectedDevice};
 use crate::service::network::device::{DeviceInfo, SessionKeys};
 
+/// The joiner's proof that it holds the pairing code
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct JoinerConfirmation {
+	/// Random value chosen by the joiner for this handshake
+	pub nonce: [u8; 32],
+	pub proof: [u8; 32],
+}
+
 /// Messages exchanged during the pairing protocol
+///
+/// Older versions leave out the fields marked `default`. A handshake without
+/// them parses, so it can be refused with a message, but never completes.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PairingMessage {
 	// Pairing request with device info
@@ -20,18 +31,26 @@ pub enum PairingMessage {
 		session_id: Uuid,
 		challenge: Vec<u8>,
 		device_info: DeviceInfo, // Initiator's device info
+		/// Whether the initiator confirms the pairing code
+		#[serde(default)]
+		confirms_code: bool,
 	},
 	// Pairing response with signed challenge
 	Response {
 		session_id: Uuid,
 		response: Vec<u8>,
 		device_info: DeviceInfo,
+		#[serde(default)]
+		confirmation: Option<JoinerConfirmation>,
 	},
 	// Pairing completion
 	Complete {
 		session_id: Uuid,
 		success: bool,
 		reason: Option<String>,
+		/// The initiator's proof that it holds the pairing code
+		#[serde(default)]
+		confirmation: Option<[u8; 32]>,
 	},
 	// Voucher -> Other device: "Trust this new device"
 	ProxyPairingRequest {
