@@ -23,6 +23,12 @@ use chacha20poly1305::{
 use hkdf::Hkdf;
 use sha2::Sha256;
 
+/// Largest message a stream may carry.
+///
+/// The largest valid one is a 64 KiB chunk. MessagePack writes `Vec<u8>` as an
+/// array of integers, up to two bytes each, so a chunk takes about 128 KiB.
+const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
+
 /// Session keys for device-to-device encryption
 #[derive(Debug, Clone)]
 pub struct SessionKeys {
@@ -347,6 +353,13 @@ impl FileTransferProtocolHandler {
 		device_registry: Arc<tokio::sync::RwLock<crate::service::network::device::DeviceRegistry>>,
 	) {
 		self.device_registry = Some(device_registry);
+	}
+
+	/// The paired device behind a node, or `None` when it is not paired or
+	/// there is no registry to ask.
+	async fn paired_device(&self, node_id: EndpointId) -> Option<Uuid> {
+		let registry = self.device_registry.as_ref()?.read().await;
+		registry.get_paired_device_by_node(node_id)
 	}
 
 	/// Set the allowed paths for file transfers.
@@ -1548,6 +1561,18 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 			))
 			.await;
 
+		// Only paired devices are served. Returning drops both halves, which
+		// closes the stream before anything on it has been read.
+		if self.paired_device(remote_node_id).await.is_none() {
+			self.logger
+				.warn(&format!(
+					"File transfer refused: node {} is not a paired device",
+					remote_node_id
+				))
+				.await;
+			return;
+		}
+
 		// Read transfer type (1 byte)
 		let mut transfer_type = [0u8; 1];
 		if let Err(e) = recv.read_exact(&mut transfer_type).await {
@@ -1615,6 +1640,16 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 					}
 					let msg_len = u32::from_be_bytes(len_buf) as usize;
 
+					if msg_len > MAX_MESSAGE_SIZE {
+						self.logger
+							.error(&format!(
+								"Rejecting oversized message: {} bytes (max: {} bytes)",
+								msg_len, MAX_MESSAGE_SIZE
+							))
+							.await;
+						break;
+					}
+
 					// Read message
 					let mut msg_buf = vec![0u8; msg_len];
 					if let Err(e) = recv.read_exact(&mut msg_buf).await {
@@ -1624,6 +1659,17 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 						break;
 					}
 
+					// A stream can outlive the pairing it was opened under.
+					let Some(device_id) = self.paired_device(remote_node_id).await else {
+						self.logger
+							.warn(&format!(
+								"File transfer stopped: node {} is no longer a paired device",
+								remote_node_id
+							))
+							.await;
+						break;
+					};
+
 					// Deserialize and handle
 					if let Ok(message) = rmp_serde::from_slice::<FileTransferMessage>(&msg_buf) {
 						self.logger
@@ -1632,25 +1678,6 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 								Self::truncate_message_for_logging(&message)
 							))
 							.await;
-
-						// Get device ID from node ID using device registry
-						let device_id = if let Some(device_registry) = &self.device_registry {
-							let registry = device_registry.read().await;
-							registry
-								.get_device_by_node(remote_node_id)
-								.unwrap_or_else(|| {
-									// Note: Can't use await in closure, this should be refactored
-									tracing::warn!(
-										"Could not find device ID for node {}, using random ID",
-										remote_node_id
-									);
-									uuid::Uuid::new_v4()
-								})
-						} else {
-							// Note: Need to await this call properly
-							tracing::warn!("Device registry not available, using random device ID");
-							uuid::Uuid::new_v4()
-						};
 
 						// Process the message based on type
 						match message {
@@ -2034,8 +2061,14 @@ impl NetworkingError {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::crypto::key_manager::KeyManager;
+	use crate::device::DeviceManager;
+	use crate::service::network::device::{
+		DeviceInfo, DeviceRegistry, DeviceType, DisconnectionReason, PairingType,
+	};
 	use crate::service::network::protocol::ProtocolHandler;
 	use crate::service::network::utils::logging::SilentLogger;
+	use crate::service::network::utils::NetworkIdentity;
 
 	#[tokio::test]
 	async fn test_file_transfer_handler_creation() {
@@ -2295,6 +2328,415 @@ mod tests {
 			handler.get_session(&transfer_id).unwrap().state,
 			TransferState::Failed(_)
 		));
+	}
+
+	/// A stream's receiving half that records how the handler reads it.
+	struct RecordedReader {
+		data: std::io::Cursor<Vec<u8>>,
+		reads: Arc<std::sync::Mutex<Reads>>,
+	}
+
+	#[derive(Debug, Default, Clone, Copy, PartialEq)]
+	struct Reads {
+		/// Bytes handed to the handler.
+		bytes: usize,
+		/// Largest buffer the handler asked to have filled.
+		largest_buffer: usize,
+	}
+
+	impl tokio::io::AsyncRead for RecordedReader {
+		fn poll_read(
+			mut self: std::pin::Pin<&mut Self>,
+			cx: &mut std::task::Context<'_>,
+			buf: &mut tokio::io::ReadBuf<'_>,
+		) -> std::task::Poll<std::io::Result<()>> {
+			let (asked, before) = (buf.remaining(), buf.filled().len());
+			let result = std::pin::Pin::new(&mut self.data).poll_read(cx, buf);
+			let mut reads = self.reads.lock().unwrap();
+			reads.bytes += buf.filled().len() - before;
+			reads.largest_buffer = reads.largest_buffer.max(asked);
+			result
+		}
+	}
+
+	/// Run one stream carrying `data` to its end. Returns the reply and what
+	/// the handler read.
+	async fn run_stream(
+		handler: &FileTransferProtocolHandler,
+		node: EndpointId,
+		data: Vec<u8>,
+	) -> (Vec<u8>, Reads) {
+		let reads = Arc::new(std::sync::Mutex::new(Reads::default()));
+		let reader = RecordedReader {
+			data: std::io::Cursor::new(data),
+			reads: reads.clone(),
+		};
+		let (near, mut far) = tokio::io::duplex(64 * 1024);
+		let mut reply = Vec::new();
+		let (_, read) = tokio::join!(
+			handler.handle_stream(Box::new(near), Box::new(reader), node),
+			far.read_to_end(&mut reply),
+		);
+		read.unwrap();
+		let reads = *reads.lock().unwrap();
+		(reply, reads)
+	}
+
+	fn frame(message: &FileTransferMessage) -> Vec<u8> {
+		let data = rmp_serde::to_vec(message).unwrap();
+		let mut framed = vec![0u8];
+		framed.extend((data.len() as u32).to_be_bytes());
+		framed.extend(data);
+		framed
+	}
+
+	fn messages(mut framed: &[u8]) -> Vec<FileTransferMessage> {
+		let mut messages = Vec::new();
+		while !framed.is_empty() {
+			let len = u32::from_be_bytes(framed[1..5].try_into().unwrap()) as usize;
+			messages.push(rmp_serde::from_slice(&framed[5..5 + len]).unwrap());
+			framed = &framed[5 + len..];
+		}
+		messages
+	}
+
+	fn pull_stream(source_path: &Path) -> Vec<u8> {
+		frame(&FileTransferMessage::PullRequest {
+			transfer_id: Uuid::new_v4(),
+			source_path: source_path.to_path_buf(),
+			requested_by: Uuid::new_v4(),
+		})
+	}
+
+	fn push_stream(transfer_id: Uuid, destination: &Path, payload: &[u8]) -> Vec<u8> {
+		let chunks = payload.chunks(64 * 1024);
+		let mut stream = frame(&FileTransferMessage::TransferRequest {
+			transfer_id,
+			file_metadata: FileMetadata {
+				name: "pushed.bin".to_string(),
+				size: payload.len() as u64,
+				modified: None,
+				is_directory: false,
+				checksum: None,
+				mime_type: None,
+			},
+			transfer_mode: TransferMode::TrustedCopy,
+			chunk_size: 64 * 1024,
+			total_chunks: chunks.len() as u32,
+			destination_path: destination.to_string_lossy().to_string(),
+		});
+		for (index, chunk) in chunks.enumerate() {
+			stream.extend(frame(&FileTransferMessage::FileChunk {
+				transfer_id,
+				chunk_index: index as u32,
+				data: chunk.to_vec(),
+				nonce: [0u8; 12],
+				chunk_checksum: *blake3::hash(chunk).as_bytes(),
+			}));
+		}
+		stream.extend(frame(&FileTransferMessage::TransferComplete {
+			transfer_id,
+			final_checksum: blake3::hash(payload).to_hex().to_string(),
+			total_bytes: payload.len() as u64,
+		}));
+		stream
+	}
+
+	/// A handler serving one scratch root, with its own empty registry.
+	struct Served {
+		handler: FileTransferProtocolHandler,
+		registry: Arc<tokio::sync::RwLock<DeviceRegistry>>,
+		root: PathBuf,
+		_dirs: [tempfile::TempDir; 2],
+	}
+
+	impl Served {
+		fn new() -> Self {
+			let config = tempfile::tempdir().unwrap();
+			let path = config.path().to_path_buf();
+			let keys = Arc::new(
+				KeyManager::new_with_fallback(path.clone(), Some(path.join("device_key"))).unwrap(),
+			);
+			let devices = Arc::new(
+				DeviceManager::init(&path, keys.clone(), Some("served".to_string())).unwrap(),
+			);
+			let registry = Arc::new(tokio::sync::RwLock::new(DeviceRegistry::new(
+				devices,
+				keys,
+				Arc::new(SilentLogger),
+			)));
+			let (dir, root) = temp_root();
+			let mut handler = FileTransferProtocolHandler::new_default(Arc::new(SilentLogger));
+			handler.set_device_registry(registry.clone());
+			handler.add_allowed_path(root.clone());
+			Self {
+				handler,
+				registry,
+				root,
+				_dirs: [config, dir],
+			}
+		}
+
+		async fn pair(&self, device_id: Uuid, identity: &NetworkIdentity) {
+			let info = DeviceInfo {
+				device_id,
+				device_name: "peer".to_string(),
+				device_slug: "peer".to_string(),
+				device_type: DeviceType::Desktop,
+				os_version: "test".to_string(),
+				app_version: "test".to_string(),
+				network_fingerprint: identity.network_fingerprint(),
+				last_seen: chrono::Utc::now(),
+			};
+			self.registry
+				.write()
+				.await
+				.complete_pairing(
+					device_id,
+					info,
+					crate::service::network::device::SessionKeys::from_shared_secret(vec![9; 32]),
+					None,
+					PairingType::Direct,
+					None,
+					None,
+				)
+				.await
+				.unwrap();
+		}
+
+		async fn unpair(&self, device_id: Uuid) {
+			let mut registry = self.registry.write().await;
+			registry.remove_device(device_id).unwrap();
+			assert!(registry.remove_paired_device(device_id).await.unwrap());
+		}
+
+		/// Neither direction is served to `node`, and nothing it sent is read.
+		async fn assert_refused(&self, node: EndpointId, case: &str) {
+			let existing = self.root.join("existing.bin");
+			std::fs::write(&existing, b"existing").unwrap();
+			let transfer_id = Uuid::new_v4();
+			for (direction, stream) in [
+				("pull", pull_stream(&existing)),
+				("push", push_stream(transfer_id, &existing, b"replaced")),
+				(
+					"new file",
+					push_stream(transfer_id, &self.root.join("new.bin"), b"new"),
+				),
+			] {
+				let (reply, reads) = run_stream(&self.handler, node, stream).await;
+				assert!(reply.is_empty(), "{case}: {direction} got a reply");
+				assert_eq!(reads, Reads::default(), "{case}: {direction} was read");
+			}
+			assert_eq!(std::fs::read(&existing).unwrap(), b"existing", "{case}");
+			assert_eq!(std::fs::read_dir(&self.root).unwrap().count(), 1, "{case}");
+			assert!(self.handler.sessions.read().unwrap().is_empty(), "{case}");
+			assert!(self.handler.staged.lock().unwrap().is_empty(), "{case}");
+		}
+
+		/// Both directions work for `node`, with bytes that encode largest.
+		async fn assert_served(&self, node: EndpointId, case: &str) {
+			let payload = vec![0xffu8; 150 * 1024];
+			let source = self.root.join("source.bin");
+			std::fs::write(&source, &payload).unwrap();
+
+			let (reply, _) = run_stream(&self.handler, node, pull_stream(&source)).await;
+			let mut pulled = Vec::new();
+			let mut completed = false;
+			for message in messages(&reply) {
+				match message {
+					FileTransferMessage::PullResponse { accepted, .. } => {
+						assert!(accepted, "{case}")
+					}
+					FileTransferMessage::FileChunk { data, .. } => pulled.extend(data),
+					FileTransferMessage::TransferComplete { total_bytes, .. } => {
+						assert_eq!(total_bytes, payload.len() as u64, "{case}");
+						completed = true;
+					}
+					other => panic!("{case}: unexpected {other:?}"),
+				}
+			}
+			assert!(completed, "{case}: pull did not complete");
+			assert_eq!(pulled, payload, "{case}");
+
+			let destination = self.root.join("pushed.bin");
+			let transfer_id = Uuid::new_v4();
+			let stream = push_stream(transfer_id, &destination, &payload);
+			let (reply, _) = run_stream(&self.handler, node, stream).await;
+			assert!(
+				matches!(
+					messages(&reply)[..],
+					[FileTransferMessage::TransferFinalAck { transfer_id: id }] if id == transfer_id
+				),
+				"{case}: push was not acknowledged"
+			);
+			assert_eq!(std::fs::read(&destination).unwrap(), payload, "{case}");
+			std::fs::remove_file(&destination).unwrap();
+		}
+	}
+
+	#[tokio::test]
+	async fn an_unknown_node_is_refused() {
+		let served = Served::new();
+		let peer = NetworkIdentity::new().await.unwrap();
+		served.assert_refused(peer.node_id(), "unknown").await;
+	}
+
+	#[tokio::test]
+	async fn a_handler_without_a_registry_refuses() {
+		let mut served = Served::new();
+		let peer = NetworkIdentity::new().await.unwrap();
+		served.pair(Uuid::new_v4(), &peer).await;
+		served.handler.device_registry = None;
+		served.assert_refused(peer.node_id(), "no registry").await;
+	}
+
+	#[tokio::test]
+	async fn a_device_that_has_not_finished_pairing_is_refused() {
+		let served = Served::new();
+		let peer = NetworkIdentity::new().await.unwrap();
+		let node = peer.node_id();
+		let device_id = Uuid::new_v4();
+
+		let address = iroh::EndpointAddr::new(node);
+		served
+			.registry
+			.write()
+			.await
+			.add_discovered_node(device_id, node, address.clone());
+		served.assert_refused(node, "discovered").await;
+
+		served
+			.registry
+			.write()
+			.await
+			.start_pairing(device_id, node, Uuid::new_v4(), address)
+			.unwrap();
+		served.assert_refused(node, "pairing").await;
+	}
+
+	#[tokio::test]
+	async fn an_unpaired_device_is_refused() {
+		let served = Served::new();
+		let peer = NetworkIdentity::new().await.unwrap();
+		let device_id = Uuid::new_v4();
+		served.pair(device_id, &peer).await;
+		served.unpair(device_id).await;
+		served.assert_refused(peer.node_id(), "unpaired").await;
+
+		// A connection report for a removed device does not pair it again.
+		let mut registry = served.registry.write().await;
+		assert!(registry
+			.set_device_connected(device_id, peer.node_id())
+			.await
+			.is_err());
+		drop(registry);
+		served.assert_refused(peer.node_id(), "late report").await;
+	}
+
+	#[tokio::test]
+	async fn a_node_its_device_no_longer_uses_is_refused() {
+		let served = Served::new();
+		let old = NetworkIdentity::new().await.unwrap();
+		let new = NetworkIdentity::new().await.unwrap();
+		let device_id = Uuid::new_v4();
+		served.pair(device_id, &old).await;
+		served.pair(device_id, &new).await;
+		served.assert_refused(old.node_id(), "replaced node").await;
+		served.assert_served(new.node_id(), "current node").await;
+	}
+
+	#[tokio::test]
+	async fn a_paired_device_pushes_and_pulls_in_every_paired_state() {
+		let served = Served::new();
+		let peer = NetworkIdentity::new().await.unwrap();
+		let node = peer.node_id();
+		let device_id = Uuid::new_v4();
+		served.pair(device_id, &peer).await;
+		served.assert_served(node, "paired").await;
+
+		let mut registry = served.registry.write().await;
+		registry
+			.set_device_connected(device_id, node)
+			.await
+			.unwrap();
+		drop(registry);
+		served.assert_served(node, "connected").await;
+
+		let mut registry = served.registry.write().await;
+		registry
+			.mark_disconnected(device_id, DisconnectionReason::ConnectionLost)
+			.await
+			.unwrap();
+		drop(registry);
+		served.assert_served(node, "disconnected").await;
+	}
+
+	#[tokio::test]
+	async fn unpairing_stops_an_open_stream() {
+		use tokio::io::AsyncWriteExt;
+
+		let served = Served::new();
+		let peer = NetworkIdentity::new().await.unwrap();
+		let device_id = Uuid::new_v4();
+		served.pair(device_id, &peer).await;
+		let source = served.root.join("source.bin");
+		std::fs::write(&source, b"").unwrap();
+
+		let (near, far) = tokio::io::duplex(64 * 1024);
+		let (near_recv, near_send) = tokio::io::split(near);
+		let (mut far_recv, mut far_send) = tokio::io::split(far);
+		let script = async {
+			far_send.write_all(&pull_stream(&source)).await.unwrap();
+			// An empty file answers with a response and a completion.
+			for _ in 0..2 {
+				let mut head = [0u8; 5];
+				far_recv.read_exact(&mut head).await.unwrap();
+				let len = u32::from_be_bytes(head[1..].try_into().unwrap());
+				far_recv
+					.read_exact(&mut vec![0u8; len as usize])
+					.await
+					.unwrap();
+			}
+
+			// The next message is already under way when the pairing ends.
+			let next = pull_stream(&source);
+			far_send.write_all(&next[..5]).await.unwrap();
+			served.unpair(device_id).await;
+			far_send.write_all(&next[5..]).await.unwrap();
+			far_send.shutdown().await.unwrap();
+			let mut rest = Vec::new();
+			far_recv.read_to_end(&mut rest).await.unwrap();
+			rest
+		};
+		let (_, rest) = tokio::join!(
+			served
+				.handler
+				.handle_stream(Box::new(near_send), Box::new(near_recv), peer.node_id()),
+			script,
+		);
+		assert!(rest.is_empty(), "a message was answered after unpairing");
+	}
+
+	#[tokio::test]
+	async fn an_oversized_message_is_refused_before_its_buffer_exists() {
+		let served = Served::new();
+		let peer = NetworkIdentity::new().await.unwrap();
+		served.pair(Uuid::new_v4(), &peer).await;
+		for len in [MAX_MESSAGE_SIZE as u32 + 1, u32::MAX] {
+			let mut stream = vec![0u8];
+			stream.extend(len.to_be_bytes());
+			stream.extend([0u8; 16]);
+			let (reply, reads) = run_stream(&served.handler, peer.node_id(), stream).await;
+			assert!(reply.is_empty());
+			assert_eq!(
+				reads,
+				Reads {
+					bytes: 5,
+					largest_buffer: 4
+				},
+				"only the type and length of a {len} byte message are read"
+			);
+		}
 	}
 
 	// Path validation security tests

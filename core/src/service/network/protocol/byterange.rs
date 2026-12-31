@@ -1290,7 +1290,7 @@ impl super::ProtocolHandler for ByteRangeProtocolHandler {
 		// Only paired devices are served; the registry is the trust set.
 		let paired = {
 			let registry = self.device_registry.read().await;
-			registry.get_device_by_node(remote_node_id).is_some()
+			registry.get_paired_device_by_node(remote_node_id).is_some()
 		};
 		if !paired {
 			let _ = write_frame(

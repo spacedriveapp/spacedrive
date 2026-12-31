@@ -64,7 +64,12 @@ pub async fn restore(location: &Path, original: &Path) -> io::Result<()> {
 		tokio::fs::create_dir_all(parent).await?;
 	}
 	if tokio::fs::symlink_metadata(location).await.is_ok() {
-		tokio::fs::rename(location, original).await?;
+		let (from, to) = (location.to_path_buf(), original.to_path_buf());
+		tokio::task::spawn_blocking(move || {
+			crate::service::network::protocol::staged_receive::rename_noreplace(&from, &to)
+		})
+		.await
+		.map_err(|error| io::Error::other(error.to_string()))??;
 		remove_trash_info(location).await;
 		return Ok(());
 	}

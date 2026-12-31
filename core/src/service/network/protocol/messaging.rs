@@ -10,6 +10,14 @@ use std::sync::Arc;
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
+/// Largest message exchanged with a paired device. The largest are library
+/// lists at a few hundred bytes per library; this holds over a thousand.
+const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
+
+/// Largest message from a node that is not a paired device. Pings, their answers
+/// and goodbyes take a few hundred bytes. Library messages need a paired device.
+const MAX_UNPAIRED_MESSAGE_SIZE: usize = 64 * 1024;
+
 /// Basic messaging protocol handler
 pub struct MessagingProtocolHandler {
 	/// Optional context for accessing libraries
@@ -64,6 +72,30 @@ pub enum Message {
 	},
 	/// Library-related message
 	Library(LibraryMessage),
+}
+
+/// Read the answer to a ping. False when it is anything but a pong.
+pub(crate) async fn read_pong<R>(recv: &mut R) -> bool
+where
+	R: tokio::io::AsyncRead + Unpin,
+{
+	match utils::framing::read_message(recv, MAX_MESSAGE_SIZE).await {
+		Ok(data) => matches!(serde_json::from_slice(&data), Ok(Message::Pong { .. })),
+		Err(e) => {
+			tracing::debug!("Failed to read ping response: {}", e);
+			false
+		}
+	}
+}
+
+/// Read the answer to a library message.
+async fn read_response<R>(recv: &mut R) -> Result<Vec<u8>>
+where
+	R: tokio::io::AsyncRead + Unpin,
+{
+	utils::framing::read_message(recv, MAX_MESSAGE_SIZE)
+		.await
+		.map_err(|e| NetworkingError::Transport(format!("Failed to read response: {}", e)))
 }
 
 impl MessagingProtocolHandler {
@@ -673,7 +705,7 @@ impl MessagingProtocolHandler {
 		node_id: EndpointId,
 		message: LibraryMessage,
 	) -> Result<LibraryMessage> {
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		use tokio::io::AsyncWriteExt;
 		use tokio::time::{timeout, Duration};
 
 		tracing::info!("Sending library message to node {}: {:?}", node_id, message);
@@ -720,22 +752,7 @@ impl MessagingProtocolHandler {
 		tracing::debug!("Message sent, waiting for response...");
 
 		// Read response with timeout
-		let result = timeout(Duration::from_secs(30), async {
-			let mut len_buf = [0u8; 4];
-			recv.read_exact(&mut len_buf).await.map_err(|e| {
-				NetworkingError::Transport(format!("Failed to read response length: {}", e))
-			})?;
-			let resp_len = u32::from_be_bytes(len_buf) as usize;
-
-			tracing::debug!("Receiving response of {} bytes", resp_len);
-
-			let mut resp_buf = vec![0u8; resp_len];
-			recv.read_exact(&mut resp_buf).await.map_err(|e| {
-				NetworkingError::Transport(format!("Failed to read response: {}", e))
-			})?;
-			Ok::<_, NetworkingError>(resp_buf)
-		})
-		.await;
+		let result = timeout(Duration::from_secs(30), read_response(&mut recv)).await;
 
 		let resp_buf = match result {
 			Ok(Ok(buf)) => buf,
@@ -779,24 +796,35 @@ impl ProtocolHandler for MessagingProtocolHandler {
 		mut recv: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
 		remote_node_id: EndpointId,
 	) {
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		use tokio::io::AsyncWriteExt;
 
 		// Simple request-response messaging over streams
 		loop {
 			// Read message length (4 bytes)
-			let mut len_buf = [0u8; 4];
-			match recv.read_exact(&mut len_buf).await {
-				Ok(_) => {}
-				Err(_) => break, // Connection closed
-			}
-			let msg_len = u32::from_be_bytes(len_buf) as usize;
+			let Ok(msg_len) = utils::framing::read_length(&mut recv).await else {
+				break; // Connection closed
+			};
+
+			// Nodes that are not paired here may still ping, for one when
+			// only the other side has finished pairing.
+			let paired = {
+				let registry = self.device_registry.read().await;
+				registry.get_paired_device_by_node(remote_node_id).is_some()
+			};
+			let max = if paired {
+				MAX_MESSAGE_SIZE
+			} else {
+				MAX_UNPAIRED_MESSAGE_SIZE
+			};
 
 			// Read message
-			let mut msg_buf = vec![0u8; msg_len];
-			if let Err(e) = recv.read_exact(&mut msg_buf).await {
-				eprintln!("Failed to read message: {}", e);
-				break;
-			}
+			let msg_buf = match utils::framing::read_payload(&mut recv, msg_len, max).await {
+				Ok(data) => data,
+				Err(e) => {
+					tracing::warn!("Failed to read message from node {}: {}", remote_node_id, e);
+					break;
+				}
+			};
 
 			// Deserialize and handle
 			match serde_json::from_slice::<Message>(&msg_buf) {
@@ -824,7 +852,7 @@ impl ProtocolHandler for MessagingProtocolHandler {
 							// Map node_id to device_id using registry
 							let device_id_opt = {
 								let registry = self.device_registry.read().await;
-								registry.get_device_by_node(remote_node_id)
+								registry.get_paired_device_by_node(remote_node_id)
 							};
 
 							let resp = match device_id_opt {
@@ -845,10 +873,10 @@ impl ProtocolHandler for MessagingProtocolHandler {
 								}
 								None => {
 									tracing::warn!(
-										"Received library message from unknown node {}",
+										"Library message refused: node {} is not a paired device",
 										remote_node_id
 									);
-									Vec::new()
+									break;
 								}
 							};
 							resp
@@ -938,5 +966,135 @@ impl ProtocolHandler for MessagingProtocolHandler {
 	async fn handle_event(&self, _event: ProtocolEvent) -> Result<()> {
 		// Basic messaging doesn't need special event handling
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::super::library_messages::LibraryDiscoveryInfo;
+	use super::*;
+	use crate::service::network::utils::framing::testing::{
+		claim, frame, oversized, pair, pairing_node, registry, run_stream, unknown_node,
+		RecordedReader, LENGTH_ONLY,
+	};
+
+	fn encode(message: &Message) -> Vec<u8> {
+		serde_json::to_vec(message).unwrap()
+	}
+
+	fn ping() -> Vec<u8> {
+		encode(&Message::Ping {
+			timestamp: chrono::Utc::now(),
+			payload: None,
+		})
+	}
+
+	fn pong() -> Vec<u8> {
+		encode(&Message::Pong {
+			timestamp: chrono::Utc::now(),
+			original_timestamp: chrono::Utc::now(),
+		})
+	}
+
+	/// The same JSON, made `len` bytes long with trailing spaces.
+	fn padded(mut json: Vec<u8>, len: usize) -> Vec<u8> {
+		json.resize(len, b' ');
+		json
+	}
+
+	#[tokio::test]
+	async fn messages_are_read_up_to_the_limit_of_their_sender() {
+		let (registry, _dir) = registry();
+		let (_, paired) = pair(&registry).await;
+		let pairing = pairing_node(&registry).await;
+		let handler = MessagingProtocolHandler::new(registry, None, Default::default(), None);
+		for (node, max) in [
+			(paired, MAX_MESSAGE_SIZE),
+			(pairing, MAX_UNPAIRED_MESSAGE_SIZE),
+			(unknown_node().await, MAX_UNPAIRED_MESSAGE_SIZE),
+		] {
+			let (reply, _) = run_stream(&handler, node, frame(&padded(ping(), max))).await;
+			assert!(read_pong(&mut reply.as_slice()).await);
+
+			for len in oversized(max) {
+				let (reply, reads) = run_stream(&handler, node, claim(len)).await;
+				assert!(reply.is_empty());
+				assert_eq!(reads, LENGTH_ONLY);
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn a_library_message_needs_a_paired_device() {
+		let (registry, _dir) = registry();
+		let nodes = [unknown_node().await, pairing_node(&registry).await];
+		let handler = MessagingProtocolHandler::new(registry, None, Default::default(), None);
+		let mut stream = frame(&encode(&Message::Library(
+			LibraryMessage::DiscoveryRequest {
+				request_id: Uuid::new_v4(),
+			},
+		)));
+		let first = stream.len();
+		stream.extend(frame(&ping()));
+		for node in nodes {
+			let (reply, reads) = run_stream(&handler, node, stream.clone()).await;
+			assert!(reply.is_empty());
+			assert_eq!(reads.bytes, first);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_goodbye_ends_the_stream() {
+		let (registry, _dir) = registry();
+		let (_, node) = pair(&registry).await;
+		let handler = MessagingProtocolHandler::new(registry, None, Default::default(), None);
+		let goodbye = encode(&Message::Goodbye {
+			reason: "Daemon shutting down".to_string(),
+			timestamp: chrono::Utc::now(),
+		});
+		let (_, reads) = run_stream(&handler, node, frame(&goodbye)).await;
+		assert_eq!(reads.bytes, goodbye.len() + 4);
+
+		// Older versions send it without a length.
+		let (_, reads) = run_stream(&handler, node, goodbye).await;
+		assert_eq!(reads, LENGTH_ONLY);
+	}
+
+	#[tokio::test]
+	async fn a_ping_answer_is_read_up_to_the_limit() {
+		let largest = frame(&padded(pong(), MAX_MESSAGE_SIZE));
+		assert!(read_pong(&mut largest.as_slice()).await);
+		for len in oversized(MAX_MESSAGE_SIZE) {
+			let mut reader = RecordedReader::new(claim(len));
+			assert!(!read_pong(&mut reader).await);
+			assert_eq!(reader.reads(), LENGTH_ONLY);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_library_answer_is_read_up_to_the_limit() {
+		let library = LibraryDiscoveryInfo {
+			id: Uuid::new_v4(),
+			name: "n".repeat(100),
+			description: Some("d".repeat(300)),
+			created_at: chrono::Utc::now(),
+			total_entries: u64::MAX,
+			total_sources: u64::MAX,
+			total_size_bytes: u64::MAX,
+			device_count: u64::MAX,
+		};
+		let answer = encode(&Message::Library(LibraryMessage::DiscoveryResponse {
+			request_id: Uuid::new_v4(),
+			libraries: vec![library; 1000],
+		}));
+		let framed = frame(&answer);
+		assert_eq!(read_response(&mut framed.as_slice()).await.unwrap(), answer);
+
+		for len in oversized(MAX_MESSAGE_SIZE) {
+			let mut reader = RecordedReader::new(claim(len));
+			let error = read_response(&mut reader).await.unwrap_err();
+			assert!(error.to_string().contains("exceeds the limit"));
+			assert_eq!(reader.reads(), LENGTH_ONLY);
+		}
 	}
 }
