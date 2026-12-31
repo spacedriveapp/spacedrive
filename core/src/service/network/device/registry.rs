@@ -1,5 +1,6 @@
 //! Device registry for centralized state management
 
+use super::lease::{Pairing, PairingLease};
 use super::{
 	ConnectionInfo, DeviceInfo, DevicePersistence, DeviceState, PersistedPairedDevice, SessionKeys,
 	TrustLevel,
@@ -12,7 +13,11 @@ use chrono::{DateTime, Utc};
 use iroh::{EndpointAddr, EndpointId};
 use std::collections::HashMap;
 use std::sync::Arc;
+use tokio::sync::broadcast;
 use uuid::Uuid;
+
+/// Unpaired nodes a slow listener may fall behind by before it misses one.
+const UNPAIRED_CAPACITY: usize = 64;
 
 /// Central registry for all device state and connections
 pub struct DeviceRegistry {
@@ -24,6 +29,12 @@ pub struct DeviceRegistry {
 
 	/// Map of node ID to device ID for quick lookup
 	node_to_device: HashMap<EndpointId, Uuid>,
+
+	/// The current pairing of each paired device. Removing one ends its leases.
+	pairings: HashMap<Uuid, Pairing>,
+
+	/// Announces each node whose pairing ends
+	unpaired: broadcast::Sender<EndpointId>,
 
 	/// Map of session ID to device ID for pairing lookup
 	session_to_device: HashMap<Uuid, Uuid>,
@@ -54,6 +65,8 @@ impl DeviceRegistry {
 			device_manager,
 			devices: HashMap::new(),
 			node_to_device: HashMap::new(),
+			pairings: HashMap::new(),
+			unpaired: broadcast::channel(UNPAIRED_CAPACITY).0,
 			session_to_device: HashMap::new(),
 			persistence,
 			logger,
@@ -225,6 +238,7 @@ impl DeviceRegistry {
 			};
 
 			self.devices.insert(device_id, state);
+			self.pairings.entry(device_id).or_insert_with(Pairing::new);
 			loaded_device_ids.push(device_id);
 
 			// Restore node-to-device mapping so incoming connections can find this device
@@ -285,6 +299,7 @@ impl DeviceRegistry {
 			discovered_at: Utc::now(),
 		};
 
+		self.end_pairing(device_id);
 		self.devices.insert(device_id, state);
 		self.node_to_device.insert(node_id, device_id);
 	}
@@ -304,6 +319,7 @@ impl DeviceRegistry {
 			started_at: Utc::now(),
 		};
 
+		self.end_pairing(device_id);
 		self.devices.insert(device_id, state);
 		self.node_to_device.insert(node_id, device_id);
 		self.session_to_device.insert(session_id, device_id);
@@ -338,8 +354,16 @@ impl DeviceRegistry {
 				NetworkingError::Protocol(format!("Invalid node ID in network fingerprint: {}", e))
 			})?;
 
-		// Add node-to-device mapping so device can be found for messaging
+		// The same device on a new node leaves the old node without access.
+		if self
+			.get_node_by_device(device_id)
+			.is_some_and(|old| old != node_id)
+		{
+			self.end_pairing(device_id);
+		}
+		self.node_to_device.retain(|_, mapped| *mapped != device_id);
 		self.node_to_device.insert(node_id, device_id);
+		self.pairings.entry(device_id).or_insert_with(Pairing::new);
 		self.logger
 			.debug(&format!(
 				"Added node-to-device mapping: {} -> {}",
@@ -553,14 +577,34 @@ impl DeviceRegistry {
 	/// Get the paired device whose recorded node is `node_id`.
 	pub fn get_paired_device_by_node(&self, node_id: EndpointId) -> Option<Uuid> {
 		let device_id = self.get_device_by_node(node_id)?;
-		match self.devices.get(&device_id)? {
-			DeviceState::Paired { info, .. }
-			| DeviceState::Connected { info, .. }
-			| DeviceState::Disconnected { info, .. } => {
-				let paired_node = info.network_fingerprint.node_id.parse::<EndpointId>();
-				(paired_node.ok() == Some(node_id)).then_some(device_id)
-			}
-			DeviceState::Discovered { .. } | DeviceState::Pairing { .. } => None,
+		(self.get_node_by_device(device_id) == Some(node_id)).then_some(device_id)
+	}
+
+	/// A lease on the pairing of the device behind `node_id`, if it is paired.
+	pub fn lease_for_node(&self, node_id: EndpointId) -> Option<PairingLease> {
+		self.lease(self.get_paired_device_by_node(node_id)?)
+	}
+
+	/// The node of a paired device to send a request to, and a lease on the
+	/// pairing.
+	pub fn lease_for_device(&self, device_id: Uuid) -> Option<(EndpointId, PairingLease)> {
+		Some((self.get_node_by_device(device_id)?, self.lease(device_id)?))
+	}
+
+	fn lease(&self, device_id: Uuid) -> Option<PairingLease> {
+		Some(self.pairings.get(&device_id)?.lease(device_id))
+	}
+
+	/// Receive each node whose pairing ends from now on.
+	pub fn subscribe_unpaired(&self) -> broadcast::Receiver<EndpointId> {
+		self.unpaired.subscribe()
+	}
+
+	/// End a device's leases and announce its node. Its state stays.
+	fn end_pairing(&mut self, device_id: Uuid) {
+		self.pairings.remove(&device_id);
+		if let Some(node_id) = self.get_node_by_device(device_id) {
+			let _ = self.unpaired.send(node_id);
 		}
 	}
 
@@ -603,36 +647,47 @@ impl DeviceRegistry {
 
 	/// Remove a device from the registry
 	pub fn remove_device(&mut self, device_id: Uuid) -> Result<()> {
-		if let Some(state) = self.devices.remove(&device_id) {
-			// Clean up node-to-device mappings for all states
-			match &state {
-				DeviceState::Discovered { node_id, .. } | DeviceState::Pairing { node_id, .. } => {
-					self.node_to_device.remove(node_id);
-				}
-				DeviceState::Paired { info, .. }
-				| DeviceState::Connected { info, .. }
-				| DeviceState::Disconnected { info, .. } => {
-					// Extract node ID from network fingerprint and clean up mapping
-					if let Ok(node_id) =
-						info.network_fingerprint.node_id.parse::<iroh::EndpointId>()
-					{
-						self.node_to_device.remove(&node_id);
-					}
-				}
-			}
-
-			// Clean up session-to-device mapping for pairing state
-			if let DeviceState::Pairing { session_id, .. } = &state {
-				self.session_to_device.remove(session_id);
-			}
+		self.end_pairing(device_id);
+		self.node_to_device.retain(|_, mapped| *mapped != device_id);
+		if let Some(DeviceState::Pairing { session_id, .. }) = self.devices.remove(&device_id) {
+			self.session_to_device.remove(&session_id);
 		}
 
 		Ok(())
 	}
 
-	/// Remove a paired device from persistence
-	pub async fn remove_paired_device(&self, device_id: Uuid) -> Result<bool> {
-		self.persistence.remove_paired_device(device_id).await
+	/// Unpair a device, here and in the saved pairings. Returns the IDs that
+	/// were unpaired.
+	///
+	/// A node keeps its key across device IDs, so any other ID paired with the
+	/// same node goes too: leaving one would leave the node its access. Access
+	/// ends before the saved pairings change. An error means a saved pairing
+	/// may remain and return with the next start.
+	pub async fn revoke_device(&mut self, device_id: Uuid) -> Result<Vec<Uuid>> {
+		let node_id = self.get_node_by_device(device_id);
+		let mut revoked: Vec<Uuid> = self
+			.devices
+			.keys()
+			.copied()
+			.filter(|id| {
+				*id == device_id || (node_id.is_some() && self.get_node_by_device(*id) == node_id)
+			})
+			.collect();
+		for id in &revoked {
+			self.remove_device(*id)?;
+		}
+
+		for id in self
+			.persistence
+			.remove_paired_device(device_id, node_id)
+			.await?
+		{
+			if !revoked.contains(&id) {
+				self.remove_device(id)?;
+				revoked.push(id);
+			}
+		}
+		Ok(revoked)
 	}
 
 	/// Get persisted paired device info
@@ -643,17 +698,14 @@ impl DeviceRegistry {
 		self.persistence.get_paired_device(device_id).await
 	}
 
-	/// Get peer ID for a device
+	/// Get the node in a paired device's record
 	pub fn get_node_by_device(&self, device_id: Uuid) -> Option<EndpointId> {
-		// Look through node_to_device map in reverse
-		for (node_id, &dev_id) in &self.node_to_device {
-			if dev_id == device_id {
-				// Found node for device
-				return Some(*node_id);
-			}
+		match self.devices.get(&device_id)? {
+			DeviceState::Paired { info, .. }
+			| DeviceState::Connected { info, .. }
+			| DeviceState::Disconnected { info, .. } => info.network_fingerprint.node_id.parse().ok(),
+			DeviceState::Discovered { .. } | DeviceState::Pairing { .. } => None,
 		}
-		// No peer found for device - check node_to_device mappings
-		None
 	}
 
 	/// Get node ID for a device (alias for get_node_by_device)
@@ -698,8 +750,10 @@ impl DeviceRegistry {
 		is_connected: bool,
 		latency: Option<std::time::Duration>,
 	) -> Result<()> {
-		// Update node-to-device mapping
-		self.node_to_device.insert(node_id, device_id);
+		// A report about a node the device no longer uses says nothing about it.
+		if self.get_node_by_device(device_id) != Some(node_id) {
+			return Ok(());
+		}
 
 		// Get current device state
 		let current_state = match self.devices.get(&device_id) {
@@ -910,8 +964,16 @@ impl DeviceRegistry {
 		device_id: Uuid,
 		node_id: EndpointId,
 	) -> Result<()> {
-		// Update the node_to_device mapping
-		self.node_to_device.insert(node_id, device_id);
+		// A report can arrive after the device was revoked or moved to another
+		// node. Pairing alone maps nodes, so a late one changes nothing.
+		if self
+			.get_node_by_device(device_id)
+			.is_some_and(|recorded| recorded != node_id)
+		{
+			return Err(NetworkingError::Protocol(format!(
+				"Device {device_id} no longer uses node {node_id}"
+			)));
+		}
 
 		// Extract info from current state for event emission
 		let info_for_event: Option<DeviceInfo> = {

@@ -29,46 +29,19 @@ impl CoreAction for DeviceRevokeAction {
 			.await
 			.ok_or_else(|| ActionError::Internal("Networking not initialized".to_string()))?;
 
-		// Remove from network registry state and persistence
-		{
-			let reg = net.device_registry();
-			let mut guard = reg.write().await;
-
-			tracing::info!(
-				"Removing device {} from network registry in-memory state",
-				self.device_id
-			);
-			if let Err(e) = guard.remove_device(self.device_id) {
-				tracing::warn!("Failed to remove device from network registry: {}", e);
-			}
-
-			tracing::info!(
-				"Removing device {} from network encrypted persistence",
-				self.device_id
-			);
-			match guard.remove_paired_device(self.device_id).await {
-				Ok(removed) => {
-					if removed {
-						tracing::info!(
-							"Device {} removed from network persistent storage",
-							self.device_id
-						);
-					} else {
-						tracing::warn!(
-							"Device {} not found in network persistent storage (already removed?)",
-							self.device_id
-						);
-					}
+		// Access ends here even when the saved pairing cannot be removed. The
+		// rest of the cleanup still runs then, and the failure is reported at
+		// the end, because the device could return with the next start.
+		let (device_ids, unsaved) = match net.revoke_device(self.device_id).await {
+			Ok(mut ids) => {
+				if !ids.contains(&self.device_id) {
+					tracing::warn!("Device {} was not paired", self.device_id);
+					ids.push(self.device_id);
 				}
-				Err(e) => {
-					tracing::error!("Failed to remove device from network persistence: {}", e);
-					return Err(ActionError::Internal(format!(
-						"Failed to remove device from network persistence: {}",
-						e
-					)));
-				}
+				(ids, None)
 			}
-		}
+			Err(e) => (vec![self.device_id], Some(e)),
+		};
 
 		// Remove from all library databases (if requested)
 		if self.remove_from_library {
@@ -87,7 +60,7 @@ impl CoreAction for DeviceRevokeAction {
 				use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 
 				match device::Entity::delete_many()
-					.filter(device::Column::Uuid.eq(self.device_id))
+					.filter(device::Column::Uuid.is_in(device_ids.iter().copied()))
 					.exec(db)
 					.await
 				{
@@ -130,37 +103,34 @@ impl CoreAction for DeviceRevokeAction {
 			);
 		}
 
-		// A revoked device's replicas stop being served and refreshed; their
-		// artifacts move aside rather than being deleted.
-		let dropped =
-			crate::service::mounts::peer::drop_device_replicas(&context, self.device_id).await;
-		if dropped > 0 {
-			tracing::info!(
-				"Unloaded {} replica(s) belonging to revoked device {}",
-				dropped,
-				self.device_id
-			);
+		for device_id in device_ids {
+			// A revoked device's replicas stop being served and refreshed; their
+			// artifacts move aside rather than being deleted.
+			let dropped =
+				crate::service::mounts::peer::drop_device_replicas(&context, device_id).await;
+			if dropped > 0 {
+				tracing::info!(
+					"Unloaded {dropped} replica(s) belonging to revoked device {device_id}"
+				);
+			}
+
+			if let Err(e) = context
+				.device_manager
+				.remove_paired_device_from_cache(device_id)
+			{
+				tracing::warn!("Failed to remove device from cache: {}", e);
+			}
+
+			use crate::domain::resource::EventEmitter;
+			crate::domain::device::Device::emit_deleted(device_id, &context.events);
 		}
 
-		// Remove from DeviceManager cache
-		tracing::info!(
-			"Removing device {} from DeviceManager cache",
-			self.device_id
-		);
-		if let Err(e) = context
-			.device_manager
-			.remove_paired_device_from_cache(self.device_id)
-		{
-			tracing::warn!("Failed to remove device from cache: {}", e);
+		if let Some(e) = unsaved {
+			tracing::error!("Failed to remove device from network persistence: {}", e);
+			return Err(ActionError::Internal(format!(
+				"The device is disconnected, but its saved pairing could not be removed, so it may return after a restart. Revoke it again. {e}"
+			)));
 		}
-
-		// Emit ResourceDeleted event
-		tracing::info!(
-			"Emitting ResourceDeleted event for device {}",
-			self.device_id
-		);
-		use crate::domain::resource::EventEmitter;
-		crate::domain::device::Device::emit_deleted(self.device_id, &context.events);
 
 		tracing::info!("Device {} successfully revoked", self.device_id);
 		Ok(DeviceRevokeOutput { revoked: true })

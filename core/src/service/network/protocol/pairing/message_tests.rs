@@ -1014,8 +1014,7 @@ async fn completion_keeps_devices_already_paired() {
 	// Only the vouchee still lists the first device.
 	{
 		let mut registry = first.registry.write().await;
-		registry.remove_device(vouchee.id()).unwrap();
-		registry.remove_paired_device(vouchee.id()).await.unwrap();
+		registry.revoke_device(vouchee.id()).await.unwrap();
 	}
 	let persistence = vouchee.registry.read().await.persistence();
 	persistence

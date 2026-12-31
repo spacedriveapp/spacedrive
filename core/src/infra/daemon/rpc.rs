@@ -662,11 +662,21 @@ impl RpcServer {
 								}
 							};
 						tokio::spawn(async move {
-							while let Some(log_msg) = stream.next().await {
-								if tx.send(DaemonResponse::LogMessage(log_msg)).is_err() {
-									break; // Connection closed
+							let error = loop {
+								match stream.next().await {
+									Ok(log_msg) => {
+										if tx.send(DaemonResponse::LogMessage(log_msg)).is_err() {
+											return; // Connection closed
+										}
+									}
+									Err(e) => break e.to_string(),
 								}
-							}
+							};
+							let _ = tx.send(DaemonResponse::Error(DaemonError::OperationFailed(
+								crate::service::network::protocol::remote_ops::forwarded_error(
+									&target, "logs", &error,
+								),
+							)));
 						});
 						return DaemonResponse::LogsSubscribed;
 					}

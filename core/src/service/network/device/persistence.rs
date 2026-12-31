@@ -1,9 +1,10 @@
 //! Persistence for paired devices and their connection info
 
 use super::{DeviceInfo, SessionKeys};
-use crate::crypto::key_manager::KeyManager;
+use crate::crypto::key_manager::{KeyManager, KeyManagerError};
 use crate::service::network::{NetworkingError, Result};
 use chrono::{DateTime, Utc};
+use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -265,46 +266,59 @@ impl DevicePersistence {
 		Ok(devices.remove(&device_id))
 	}
 
-	/// Remove a paired device
-	pub async fn remove_paired_device(&self, device_id: Uuid) -> Result<bool> {
-		let _writing = LIST_WRITES.lock().await;
-		tracing::debug!(
-			"Attempting to remove paired device {} from persistence",
-			device_id
-		);
-
-		let mut devices = self.load_paired_devices().await?;
-		let removed = devices.remove(&device_id).is_some();
-
-		if removed {
-			tracing::info!("Device {} found in paired devices, removing...", device_id);
-
-			// Delete the individual device key from KeyManager
-			let key = Self::device_key(device_id);
-			tracing::debug!("Deleting device key '{}' from KeyManager", key);
-
-			if let Err(e) = self.key_manager.delete_secret(&key).await {
-				tracing::warn!("Failed to delete device key {}: {}", key, e);
-			} else {
-				tracing::info!("Device key '{}' deleted from KeyManager", key);
-			}
-
-			// Update the device list (removes from paired_devices_list)
-			tracing::debug!(
-				"Updating paired devices list (now {} devices)",
-				devices.len()
-			);
-			self.save_paired_devices(&devices).await?;
-
-			tracing::info!(
-				"Device {} successfully removed from persistence ({} devices remaining)",
-				device_id,
-				devices.len()
-			);
-		} else {
-			tracing::warn!("Device {} not found in paired devices list", device_id);
+	/// The device list for a removal, which must not take a list it cannot
+	/// read for an empty one.
+	async fn readable_device_list(&self) -> Result<Vec<Uuid>> {
+		match self.key_manager.get_secret(Self::DEVICE_LIST_KEY).await {
+			Ok(data) => serde_json::from_slice(&data).map_err(NetworkingError::Serialization),
+			Err(
+				KeyManagerError::KeyNotFound(_)
+				| KeyManagerError::TableError(redb::TableError::TableDoesNotExist(_)),
+			) => Ok(Vec::new()),
+			Err(e) => Err(NetworkingError::Protocol(format!(
+				"Failed to read the paired devices: {e}"
+			))),
 		}
+	}
 
+	/// Remove a device and every other record of its node. Returns the IDs
+	/// that were saved.
+	///
+	/// `node_id` finds the other records when the device's own is unreadable.
+	/// The removal does not depend on reading any record.
+	pub async fn remove_paired_device(
+		&self,
+		device_id: Uuid,
+		node_id: Option<EndpointId>,
+	) -> Result<Vec<Uuid>> {
+		let _writing = LIST_WRITES.lock().await;
+		let listed = self.readable_device_list().await?;
+		let devices = self.load_paired_devices().await?;
+		let node_of = |id: &Uuid| {
+			let info = &devices.get(id)?.device_info;
+			info.network_fingerprint.node_id.parse::<EndpointId>().ok()
+		};
+		let node_id = node_id.or_else(|| node_of(&device_id));
+
+		let (removed, kept): (Vec<Uuid>, Vec<Uuid>) = listed
+			.into_iter()
+			.partition(|id| *id == device_id || (node_id.is_some() && node_of(id) == node_id));
+		if !removed.is_empty() {
+			self.save_device_list(&kept).await?;
+		}
+		for id in removed.iter().chain([&device_id]) {
+			self.key_manager
+				.delete_secret(&Self::device_key(*id))
+				.await
+				.map_err(|e| {
+					NetworkingError::Protocol(format!("Failed to delete the keys of {id}: {e}"))
+				})?;
+		}
+		info!(
+			"Removed {} of {} paired devices from persistence",
+			removed.len(),
+			removed.len() + kept.len()
+		);
 		Ok(removed)
 	}
 

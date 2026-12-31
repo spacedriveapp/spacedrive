@@ -2,6 +2,8 @@
 
 pub mod event_loop;
 pub mod reconnect;
+#[cfg(test)]
+mod revocation_tests;
 
 use crate::device::DeviceManager;
 use crate::service::network::{
@@ -375,6 +377,14 @@ impl NetworkingService {
 		*self.shutdown_sender.write().await = Some(shutdown_sender);
 		self.command_sender = Some(command_sender);
 
+		let unpaired = self.device_registry.read().await.subscribe_unpaired();
+		let closer = tokio::spawn(close_tracked_when_unpaired(
+			unpaired,
+			self.device_registry.clone(),
+			self.active_connections.clone(),
+		));
+		self.background_tasks.write().await.push(closer);
+
 		// Load and attempt to reconnect to paired devices
 		self.load_and_reconnect_devices().await?;
 
@@ -509,14 +519,20 @@ impl NetworkingService {
 		tokio::time::sleep(schedule.initial_delay()).await;
 
 		loop {
-			let already_connected = matches!(
-				device_registry.read().await.get_device_state(device_id),
-				Some(crate::service::network::device::DeviceState::Connected { .. })
-			);
-			if already_connected || endpoint.is_closed() {
+			let (already_connected, paired) = {
+				let registry = device_registry.read().await;
+				(
+					matches!(
+						registry.get_device_state(device_id),
+						Some(crate::service::network::device::DeviceState::Connected { .. })
+					),
+					registry.get_node_by_device(device_id) == Some(remote_node_id),
+				)
+			};
+			if already_connected || !paired || endpoint.is_closed() {
 				logger
 					.debug(&format!(
-						"Stopping reconnection loop for device {} (connected or endpoint closed)",
+						"Stopping reconnection loop for device {} (connected, unpaired or endpoint closed)",
 						device_id
 					))
 					.await;
@@ -1016,6 +1032,20 @@ impl NetworkingService {
 		messaging_handler
 			.send_library_message(node_id, request)
 			.await
+	}
+
+	/// Unpair a device: end its running streams, close its connections and
+	/// remove its saved pairing. Returns the device IDs that were unpaired, see
+	/// `DeviceRegistry::revoke_device`. Access has ended even when this fails.
+	pub async fn revoke_device(&self, device_id: Uuid) -> Result<Vec<Uuid>> {
+		let mut registry = self.device_registry.write().await;
+		let node_id = registry.get_node_by_device(device_id);
+		let revoked = registry.revoke_device(device_id).await;
+		drop(registry);
+		if let Some(node_id) = node_id {
+			close_tracked(&self.active_connections, node_id).await;
+		}
+		revoked
 	}
 
 	/// Get protocol registry for registering new protocols
@@ -1657,6 +1687,83 @@ impl NetworkingService {
 	}
 }
 
+/// Close a connection whose device is not paired.
+pub(crate) fn close_unpaired(conn: &Connection) {
+	conn.close(1u32.into(), b"device not paired");
+}
+
+/// Close every tracked connection to a node.
+async fn close_tracked(connections: &event_loop::ActiveConnections, node_id: EndpointId) {
+	connections.write().await.retain(|(node, _), conn| {
+		if *node == node_id {
+			close_unpaired(conn);
+		}
+		*node != node_id
+	});
+}
+
+/// Close the tracked connections of each node whose pairing ends.
+async fn close_tracked_when_unpaired(
+	mut unpaired: broadcast::Receiver<EndpointId>,
+	device_registry: Arc<RwLock<DeviceRegistry>>,
+	connections: event_loop::ActiveConnections,
+) {
+	loop {
+		match unpaired.recv().await {
+			Ok(node_id) => close_tracked(&connections, node_id).await,
+			Err(broadcast::error::RecvError::Lagged(_)) => {
+				let registry = device_registry.read().await;
+				connections.write().await.retain(|(node, alpn), conn| {
+					let keep =
+						alpn == PAIRING_ALPN || registry.get_paired_device_by_node(*node).is_some();
+					if !keep {
+						close_unpaired(conn);
+					}
+					keep
+				});
+			}
+			Err(broadcast::error::RecvError::Closed) => return,
+		}
+	}
+}
+
+/// Close `conn` when the pairing of its node ends.
+///
+/// Tracked connections are keyed by node and protocol, so a newer one hides an
+/// older one that is still open. The task keeps `conn` open, so use this only
+/// for a connection that something else holds until it closes.
+async fn close_when_unpaired(
+	conn: &Connection,
+	node_id: EndpointId,
+	device_registry: &Arc<RwLock<DeviceRegistry>>,
+) {
+	let mut unpaired = device_registry.read().await.subscribe_unpaired();
+	let device_registry = Arc::downgrade(device_registry);
+	let conn = conn.clone();
+	tokio::spawn(async move {
+		loop {
+			let node = tokio::select! {
+				_ = conn.closed() => return,
+				node = unpaired.recv() => node,
+			};
+			match node {
+				Ok(node) if node != node_id => {}
+				Ok(_) => return close_unpaired(&conn),
+				Err(broadcast::error::RecvError::Lagged(_)) => {
+					let Some(registry) = device_registry.upgrade() else {
+						return;
+					};
+					let registry = registry.read().await;
+					if registry.get_paired_device_by_node(node_id).is_none() {
+						return close_unpaired(&conn);
+					}
+				}
+				Err(broadcast::error::RecvError::Closed) => return,
+			}
+		}
+	});
+}
+
 /// Shared helper function to spawn a background task that watches for connection closure
 ///
 /// This provides instant reactivity when connections drop by waiting on
@@ -1679,6 +1786,7 @@ async fn spawn_connection_watcher_task(
 		}
 		watched.insert(node_id);
 	}
+	close_when_unpaired(&conn, node_id, &device_registry).await;
 
 	tokio::spawn(async move {
 		// Wait for the connection to close

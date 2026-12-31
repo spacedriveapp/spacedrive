@@ -1,7 +1,6 @@
 //! Protocol handling system for different message types
 
 pub mod byterange;
-pub mod file_delete;
 pub mod file_transfer;
 pub mod job_activity;
 pub mod library_messages;
@@ -15,6 +14,8 @@ pub mod sync;
 
 #[cfg(test)]
 mod paired_access_tests;
+#[cfg(test)]
+mod revocation_tests;
 
 use crate::service::network::{NetworkingError, Result};
 use async_trait::async_trait;
@@ -25,7 +26,6 @@ use uuid::Uuid;
 pub use byterange::{
 	ByteRangeProtocolHandler, ByteRangeRequest, ByteRangeResponse, RemoteSourceInfo,
 };
-pub use file_delete::FileDeleteProtocolHandler;
 pub use file_transfer::{
 	FileMetadata, FileTransferMessage, FileTransferProtocolHandler, TransferDirection,
 	TransferMode, TransferSession,

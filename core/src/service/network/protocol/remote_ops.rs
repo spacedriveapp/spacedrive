@@ -23,7 +23,7 @@ use crate::common::redact::redact_secrets;
 use crate::context::CoreContext;
 use crate::infra::wire::registry::op_name;
 use crate::service::network::core::REMOTE_OPS_ALPN;
-use crate::service::network::device::registry::DeviceRegistry;
+use crate::service::network::device::{registry::DeviceRegistry, Guarded, PairingLease};
 use crate::service::network::protocol::peer_paths;
 use async_trait::async_trait;
 use iroh::EndpointId;
@@ -109,11 +109,11 @@ pub async fn call(
 		.clone()
 		.ok_or_else(|| anyhow::anyhow!("networking service not available"))?;
 
-	let node_id = {
+	let (node_id, lease) = {
 		let registry = networking.device_registry();
 		let registry = registry.read().await;
 		registry
-			.get_node_by_device(device_id)
+			.lease_for_device(device_id)
 			.ok_or_else(|| anyhow::anyhow!("device {device_id} is not connected"))?
 	};
 	let endpoint = networking
@@ -125,7 +125,8 @@ pub async fn call(
 		.connect(iroh::EndpointAddr::new(node_id), REMOTE_OPS_ALPN)
 		.await
 		.map_err(|e| anyhow::anyhow!("connect failed: {e}"))?;
-	let (mut send, mut recv) = connection
+	anyhow::ensure!(lease.is_active(), "device {device_id} is no longer paired");
+	let (mut send, recv) = connection
 		.open_bi()
 		.await
 		.map_err(|e| anyhow::anyhow!("open_bi failed: {e}"))?;
@@ -141,7 +142,7 @@ pub async fn call(
 	.await?;
 	let _ = send.finish();
 
-	match read_frame(&mut recv).await? {
+	match read_frame(&mut lease.guard(recv)).await? {
 		RemoteOpResponse::Ok(value) => Ok(value),
 		RemoteOpResponse::Err(err) => Err(anyhow::anyhow!("{err}")),
 		RemoteOpResponse::Log(_) => Err(anyhow::anyhow!("unexpected log frame for a call")),
@@ -151,25 +152,29 @@ pub async fn call(
 /// A paired device's live log stream. Dropping it closes the stream and the
 /// serving side's forwarding task with it.
 pub struct RemoteLogStream {
-	recv: iroh::endpoint::RecvStream,
+	recv: Guarded<iroh::endpoint::RecvStream>,
 	// Keeps the connection and our half-closed send side alive for the
 	// stream's lifetime.
 	_connection: iroh::endpoint::Connection,
 }
 
 impl RemoteLogStream {
-	/// The next log message, or `None` once the serving side closes.
-	pub async fn next(&mut self) -> Option<crate::infra::event::log_emitter::LogMessage> {
-		loop {
-			match read_frame(&mut self.recv).await {
-				Ok(RemoteOpResponse::Log(msg)) => return Some(msg),
-				Ok(RemoteOpResponse::Err(err)) => {
-					tracing::warn!("remote log stream refused: {err}");
-					return None;
-				}
-				Ok(RemoteOpResponse::Ok(_)) => continue,
-				Err(_) => return None,
-			}
+	/// The next log message. The error says why the stream ended: a refusal
+	/// arrives here, since the serving side sends nothing on success.
+	pub async fn next(&mut self) -> anyhow::Result<crate::infra::event::log_emitter::LogMessage> {
+		next_log(&mut self.recv).await
+	}
+}
+
+async fn next_log<R: AsyncRead + Unpin>(
+	recv: &mut R,
+) -> anyhow::Result<crate::infra::event::log_emitter::LogMessage> {
+	loop {
+		match read_frame(recv).await {
+			Ok(RemoteOpResponse::Log(msg)) => return Ok(msg),
+			Ok(RemoteOpResponse::Err(err)) => anyhow::bail!("{err}"),
+			Ok(RemoteOpResponse::Ok(_)) => continue,
+			Err(err) => anyhow::bail!("the log stream ended: {err}"),
 		}
 	}
 }
@@ -187,11 +192,11 @@ pub async fn subscribe_logs(
 		.clone()
 		.ok_or_else(|| anyhow::anyhow!("networking service not available"))?;
 
-	let node_id = {
+	let (node_id, lease) = {
 		let registry = networking.device_registry();
 		let registry = registry.read().await;
 		registry
-			.get_node_by_device(device_id)
+			.lease_for_device(device_id)
 			.ok_or_else(|| anyhow::anyhow!("device {device_id} is not connected"))?
 	};
 	let endpoint = networking
@@ -203,6 +208,7 @@ pub async fn subscribe_logs(
 		.connect(iroh::EndpointAddr::new(node_id), REMOTE_OPS_ALPN)
 		.await
 		.map_err(|e| anyhow::anyhow!("connect failed: {e}"))?;
+	anyhow::ensure!(lease.is_active(), "device {device_id} is no longer paired");
 	let (mut send, recv) = connection
 		.open_bi()
 		.await
@@ -212,7 +218,7 @@ pub async fn subscribe_logs(
 	let _ = send.finish();
 
 	Ok(RemoteLogStream {
-		recv,
+		recv: lease.guard(recv),
 		_connection: connection,
 	})
 }
@@ -620,9 +626,11 @@ impl RemoteOpsProtocolHandler {
 		}
 	}
 
-	/// Forward the log bus onto the stream until the subscriber goes away.
+	/// Forward the log bus onto the stream until the subscriber goes away or
+	/// its pairing ends.
 	async fn stream_logs<W: AsyncWrite + Send + Unpin>(
 		&self,
+		lease: &PairingLease,
 		send: &mut W,
 		filter: Option<crate::infra::daemon::types::LogFilter>,
 	) -> anyhow::Result<()> {
@@ -632,8 +640,15 @@ impl RemoteOpsProtocolHandler {
 		};
 
 		let mut subscriber = bus.subscribe();
+		let ended = lease.ended();
+		tokio::pin!(ended);
 		loop {
-			match subscriber.recv().await {
+			let received = tokio::select! {
+				biased;
+				_ = &mut ended => return Ok(()),
+				received = subscriber.recv() => received,
+			};
+			match received {
 				Ok(msg) => {
 					if filter.as_ref().is_some_and(|f| !f.matches(&msg)) {
 						continue;
@@ -668,11 +683,11 @@ impl super::ProtocolHandler for RemoteOpsProtocolHandler {
 		remote_node_id: EndpointId,
 	) {
 		// Only paired devices are served; the registry is the trust set.
-		let device_id = {
+		let lease = {
 			let registry = self.device_registry.read().await;
-			registry.get_paired_device_by_node(remote_node_id)
+			registry.lease_for_node(remote_node_id)
 		};
-		let Some(device_id) = device_id else {
+		let Some(lease) = lease else {
 			let _ = write_frame(
 				&mut send,
 				&RemoteOpResponse::Err("device not paired".into()),
@@ -680,6 +695,9 @@ impl super::ProtocolHandler for RemoteOpsProtocolHandler {
 			.await;
 			return;
 		};
+		let device_id = lease.device_id();
+		let mut send = lease.guard(send);
+		let mut recv = lease.guard(recv);
 
 		let request: RemoteOpRequest = match read_frame(&mut recv).await {
 			Ok(request) => request,
@@ -706,7 +724,7 @@ impl super::ProtocolHandler for RemoteOpsProtocolHandler {
 			}
 			RemoteOpRequest::SubscribeLogs { filter } => {
 				tracing::info!("remote_ops: log subscription from device {device_id}");
-				if let Err(err) = self.stream_logs(&mut send, filter).await {
+				if let Err(err) = self.stream_logs(&lease, &mut send, filter).await {
 					tracing::debug!("remote_ops: log stream failed: {err}");
 				}
 			}
@@ -847,6 +865,15 @@ mod tests {
 			assert_eq!(peer_access(method), PeerAccess::Refused, "{method}");
 		}
 		assert_eq!(peer_access("query:processes.leases"), PeerAccess::Open);
+	}
+
+	#[tokio::test]
+	async fn a_refused_log_subscription_reports_the_reason() {
+		let mut stream = Vec::new();
+		let refusal = RemoteOpResponse::Err("device not paired".into());
+		write_frame(&mut stream, &refusal).await.unwrap();
+		let error = next_log(&mut stream.as_slice()).await.unwrap_err();
+		assert_eq!(error.to_string(), "device not paired");
 	}
 
 	#[test]
