@@ -36,6 +36,7 @@ use sd_core::{
 		},
 		sources::track::action::{TrackSourceAction, TrackSourceInput},
 	},
+	volume::spelling::index_spelling,
 	Core,
 };
 use tempfile::TempDir;
@@ -624,6 +625,78 @@ async fn an_empty_source_picks_up_files_added_while_stopped() {
 		vec!["tango/uniform.txt"],
 		"search finds a file added to an empty source"
 	);
+
+	drop(library);
+	core.shutdown().await.expect("shutdown");
+}
+
+/// A client's path takes the index's spelling as it arrives, so a source has
+/// to be walked under that spelling whichever one it was tracked with. These
+/// configurations detect no volumes, so nothing else respells the root. Only
+/// macOS has two spellings to tell apart.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_source_tracked_under_either_spelling_is_searched_under_both() {
+	let _ = tracing_subscriber::fmt::try_init();
+	let data_dir = tempfile::tempdir().expect("data dir");
+	let core = boot(data_dir.path()).await;
+	let library = core
+		.libraries
+		.list()
+		.await
+		.into_iter()
+		.next()
+		.expect("default library");
+
+	for track_long in [false, true] {
+		let root_dir = tempfile::tempdir().expect("root dir");
+		std::fs::write(root_dir.path().join("sierra.txt"), "sierra").expect("write");
+		// The default temp directory is behind the `/var` symlink. Its
+		// target is what has a second spelling.
+		let short = root_dir.path().canonicalize().expect("canonicalize");
+		let long = index_spelling(&short).into_owned();
+
+		let output = TrackSourceAction::from_input(TrackSourceInput {
+			path: if track_long {
+				long.clone()
+			} else {
+				short.clone()
+			},
+			name: None,
+			overrides: Default::default(),
+		})
+		.expect("input")
+		.execute(library.clone(), core.context.clone())
+		.await
+		.expect("track");
+		assert_eq!(output.root, long, "the source takes the index's spelling");
+		if let Some(walk) = library
+			.jobs()
+			.get_job(sd_core::infra::job::prelude::JobId(
+				output.job_id.expect("tracking dispatched a walk"),
+			))
+			.await
+		{
+			walk.wait().await.expect("walk");
+		}
+
+		for spelling in [&short, &long] {
+			let scope: SdPath = serde_json::from_value(serde_json::json!({
+				"Physical": {
+					"device_slug": sd_core::device::get_current_device_slug(),
+					"path": spelling,
+				}
+			}))
+			.expect("a path as a client sends it");
+			let scope = scope.as_local_path().expect("a local path");
+			assert_eq!(
+				search(&core, &library, scope, "sierra").await,
+				vec!["sierra.txt"],
+				"search under {}",
+				spelling.display()
+			);
+		}
+	}
 
 	drop(library);
 	core.shutdown().await.expect("shutdown");
