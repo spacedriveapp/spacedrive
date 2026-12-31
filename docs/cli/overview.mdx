@@ -170,9 +170,9 @@ them when the command would copy, move or delete it. A catalog that a source
 keeps on its own drive, in `.spacedrive/sources`, is closed too. A folder that
 contains one can be copied, but not moved, renamed or deleted from another
 device. `file dedupe --keep` needs a folder to look in. Content searches leave
-these folders out. A space that contains one cannot be exported, and a source
-that contains one cannot be relocated. Thumbnails of files in these folders are
-not sent.
+these folders out. A space or source that contains the data directory or a
+library folder cannot be exported or relocated from another device. Thumbnails
+of files in these folders are not sent.
 
 A paired device can change files this account can change, so pair only devices
 you trust.
