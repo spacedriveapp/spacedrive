@@ -2,6 +2,7 @@
 
 use super::input::{DeleteTargets, FileDeleteInput};
 use super::job::{DeleteJob, DeleteMode, DeleteOptions};
+use super::preflight::{describe, out_of_reach};
 use crate::{
 	context::CoreContext,
 	infra::action::{error::ActionError, LibraryAction},
@@ -35,6 +36,10 @@ impl LibraryAction for FileDeleteAction {
 		library: std::sync::Arc<crate::library::Library>,
 		_context: Arc<CoreContext>,
 	) -> Result<Self::Output, ActionError> {
+		if let Some(finding) = out_of_reach(&self.targets) {
+			return Err(ActionError::InvalidInput(describe(finding)));
+		}
+
 		let mode = if self.options.permanent {
 			DeleteMode::Permanent
 		} else {

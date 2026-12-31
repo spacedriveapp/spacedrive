@@ -8,12 +8,12 @@ pub mod job;
 pub mod output;
 mod preflight;
 pub(crate) use preflight::last_copies;
-pub mod routing;
 pub mod strategy;
+#[cfg(test)]
+mod tests;
 
 pub use action::FileDeleteAction;
 pub use input::{DeleteTargets, Duplicates, FileDeleteInput, Keep};
 pub use job::*;
 pub use output::FileDeleteOutput;
-pub use routing::DeleteStrategyRouter;
-pub use strategy::{DeleteResult, DeleteStrategy, LocalDeleteStrategy, RemoteDeleteStrategy};
+pub use strategy::{DeleteResult, DeleteStrategy, LocalDeleteStrategy};

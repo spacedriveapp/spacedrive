@@ -25,7 +25,7 @@ use super::{
 	compared::{integrity, record_learned, Learned, READS},
 	input::{Duplicates, Keep},
 	job::{DeleteMode, DeleteOutput, SkipReason, Tally},
-	routing::DeleteStrategyRouter,
+	strategy::{DeleteStrategy, LocalDeleteStrategy},
 };
 use crate::{
 	context::CoreContext,
@@ -309,9 +309,7 @@ async fn settle_and_remove(
 		.map(|file| SdPath::local(file.path.clone()))
 		.collect();
 	if !paths.is_empty() {
-		let strategy =
-			DeleteStrategyRouter::select_strategy(&paths, ctx.volume_manager().as_deref()).await;
-		let results = strategy
+		let results = LocalDeleteStrategy
 			.execute(ctx, &paths, mode.clone())
 			.await
 			.map_err(|e| JobError::execution(format!("Strategy execution failed: {e}")))?;

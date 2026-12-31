@@ -34,7 +34,7 @@ use crate::{
 };
 
 use super::job::{DeleteMode, DeleteOutput, SkipReason, Tally};
-use super::routing::DeleteStrategyRouter;
+use super::strategy::{DeleteStrategy, LocalDeleteStrategy};
 
 /// Files settled and removed between checkpoints.
 const BATCH: usize = 256;
@@ -110,10 +110,7 @@ pub(super) async fn delete(
 			.map(|file| SdPath::local(file.path.clone()))
 			.collect();
 		if !paths.is_empty() {
-			let strategy =
-				DeleteStrategyRouter::select_strategy(&paths, ctx.volume_manager().as_deref())
-					.await;
-			let results = strategy
+			let results = LocalDeleteStrategy
 				.execute(ctx, &paths, mode.clone())
 				.await
 				.map_err(|e| JobError::execution(format!("Strategy execution failed: {e}")))?;
