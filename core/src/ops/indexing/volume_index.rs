@@ -33,6 +33,17 @@ use tokio::sync::mpsc;
 use tokio::sync::RwLock as TokioRwLock;
 use uuid::Uuid;
 
+mod adopt;
+#[cfg(test)]
+pub(crate) use adopt::held as held_handoff;
+
+/// How long the scratch copy of what a new partition adopted outlives the
+/// handoff. See [`adopt::adopt`].
+#[cfg(not(test))]
+const SCRATCH_GRACE: Duration = Duration::from_secs(10);
+#[cfg(test)]
+const SCRATCH_GRACE: Duration = Duration::from_millis(300);
+
 /// One drive's index: the arena for it, plus the path state that
 /// belongs to the map rather than to any registration.
 ///
@@ -53,6 +64,26 @@ pub struct Partition {
 	/// Trees a walk cleared or stopped partway through. The arena holds part
 	/// of each one until a walk of it lands.
 	incomplete_trees: RwLock<HashSet<PathBuf>>,
+	/// Folders scratch browsed on this drive that this partition is still
+	/// taking over. Until each copy lands, paths under it resolve to scratch,
+	/// which answers them as it did before the partition existed. See
+	/// [`VolumeIndex::hand_over_from_scratch`].
+	adopting: RwLock<HashSet<PathBuf>>,
+	/// On scratch: folders a drive's partition is taking over, from the start
+	/// of the handoff until its grace period ends. Scratch is still read for
+	/// them, so nothing but the handoff itself may drop them.
+	handing_over: RwLock<HashSet<PathBuf>>,
+	/// False while a handoff from scratch is running, true otherwise.
+	handed_over: tokio::sync::watch::Sender<bool>,
+	/// Folders whose entries a handoff copied here. They carry the ids the
+	/// browse walk gave them, which no store knows.
+	copied: RwLock<HashSet<PathBuf>>,
+	/// Source roots already emptied of copied entries for a store refill.
+	/// What is under one since is the store's or a later walk's.
+	reclaimed: RwLock<HashSet<PathBuf>>,
+	/// Store refills that have yet to clear their source's folder. A walk
+	/// waits for them, so nothing it finds is cleared with the copy.
+	clearing: tokio::sync::watch::Sender<usize>,
 	watched_paths: RwLock<HashSet<PathBuf>>,
 	/// A detached source's root is not present on disk; its index is served
 	/// read-only from a restored snapshot and must never trigger indexing.
@@ -98,6 +129,12 @@ impl Partition {
 			indexing_in_progress: RwLock::new(HashSet::new()),
 			filling_from_store: RwLock::new(HashSet::new()),
 			incomplete_trees: RwLock::new(HashSet::new()),
+			adopting: RwLock::new(HashSet::new()),
+			handing_over: RwLock::new(HashSet::new()),
+			handed_over: tokio::sync::watch::Sender::new(true),
+			copied: RwLock::new(HashSet::new()),
+			reclaimed: RwLock::new(HashSet::new()),
+			clearing: tokio::sync::watch::Sender::new(0),
 			watched_paths: RwLock::new(HashSet::new()),
 			detached: AtomicBool::new(false),
 			restored: AtomicBool::new(false),
@@ -146,6 +183,98 @@ impl Partition {
 			.as_ref()
 			.map(|r| path.starts_with(r))
 			.unwrap_or(false)
+	}
+
+	/// Whether `path` lies under a folder this partition is still taking
+	/// over from scratch, and so is still answered by scratch.
+	fn serves_from_scratch(&self, path: &Path) -> bool {
+		let adopting = self.adopting.read();
+		if adopting.is_empty() {
+			return false;
+		}
+		let path = crate::volume::spelling::index_spelling(path);
+		adopting.iter().any(|root| path.starts_with(root))
+	}
+
+	/// Wait until whatever this partition takes over from scratch has
+	/// landed or been given up, and every store refill that waited for it has
+	/// cleared the copy out of its source.
+	pub(crate) async fn handed_over(&self) {
+		self.handoff_ended().await;
+		let mut clearing = self.clearing.subscribe();
+		let _ = clearing.wait_for(|clearing| *clearing == 0).await;
+	}
+
+	/// The first half of [`Self::handed_over`], for the refills themselves.
+	async fn handoff_ended(&self) {
+		let mut done = self.handed_over.subscribe();
+		let _ = done.wait_for(|done| *done).await;
+	}
+
+	/// Hold walks back until a refill has cleared its source's folder. Taken
+	/// before the refill waits for the handoff.
+	fn hold_walks(self: &Arc<Self>) -> Clearing {
+		self.clearing.send_modify(|clearing| *clearing += 1);
+		Clearing(self.clone())
+	}
+
+	/// Clear what a handoff copied under the source at `root`, once, before
+	/// its store fills it. `nested` are the sources inside it, each of which
+	/// answers for its own folder. Call it once the handoff has ended.
+	///
+	/// Under a walk already writing here nothing is cleared: the copy is that
+	/// walk's to replace, and the fill sets the store's ids either way.
+	async fn reclaim(self: &Arc<Self>, root: &Path, nested: &[PathBuf]) {
+		let overlaps = |path: &PathBuf| path.starts_with(root) || root.starts_with(path);
+		let copied = self.copied.read().iter().any(overlaps);
+		if !copied || !self.reclaimed.write().insert(root.to_path_buf()) {
+			return;
+		}
+		let filling = self.filling_from_store.read().clone();
+		let walking = self
+			.indexing_in_progress
+			.read()
+			.iter()
+			.any(|path| overlaps(path) && !filling.contains(path));
+		if !walking {
+			adopt::clear_source(self, root, nested.to_vec()).await;
+		}
+	}
+}
+
+/// Held by a store refill until it has cleared its source's folder. See
+/// [`Partition::hold_walks`].
+struct Clearing(Arc<Partition>);
+
+impl Drop for Clearing {
+	fn drop(&mut self) {
+		self.0.clearing.send_modify(|clearing| *clearing -= 1);
+	}
+}
+
+/// Marks a source root as being filled from its store until dropped, unless
+/// another fill of it has done so.
+struct Filling {
+	slot: Arc<Partition>,
+	root: PathBuf,
+	marked: bool,
+}
+
+impl Filling {
+	fn mark(slot: &Arc<Partition>, root: &Path) -> Self {
+		Self {
+			slot: slot.clone(),
+			root: root.to_path_buf(),
+			marked: slot.filling_from_store.write().insert(root.to_path_buf()),
+		}
+	}
+}
+
+impl Drop for Filling {
+	fn drop(&mut self) {
+		if self.marked {
+			self.slot.filling_from_store.write().remove(&self.root);
+		}
 	}
 }
 
@@ -229,6 +358,21 @@ pub(crate) async fn fill_arena_from_store(
 	db: &sd_store::SourceDb,
 	root: &Path,
 ) -> anyhow::Result<usize> {
+	fill_around_nested(index, db, root, &[]).await
+}
+
+/// [`fill_arena_from_store`] into an arena that may hold entries already.
+///
+/// The store's id replaces whatever id an entry carried. `nested` are the
+/// roots of sources inside this one: a row this store still has for something
+/// in one of them never overrides what the arena holds there, since the
+/// innermost source keeps it. The nested root itself is this store's record.
+async fn fill_around_nested(
+	index: &TokioRwLock<Arena>,
+	db: &sd_store::SourceDb,
+	root: &Path,
+	nested: &[PathBuf],
+) -> anyhow::Result<usize> {
 	use crate::ops::indexing::metadata::EntryMetadata;
 	use crate::ops::indexing::state::EntryKind;
 
@@ -263,8 +407,18 @@ pub(crate) async fn fill_arena_from_store(
 				link_target: entry.link_target.clone(),
 				is_hidden: entry.is_hidden,
 			};
-			index.add_entry(path, entry.uuid, metadata)?;
 			added += 1;
+			if nested
+				.iter()
+				.any(|inner| path.starts_with(inner) && path != *inner)
+				&& index.has_entry(&path)
+			{
+				continue;
+			}
+			let (_, held) = index.add_entry(path.clone(), entry.uuid, metadata)?;
+			if held != entry.uuid {
+				index.set_uuid(&path, entry.uuid);
+			}
 		}
 		drop(index);
 
@@ -283,8 +437,9 @@ async fn fill_source_from_store(
 	slot: &Partition,
 	db: &sd_store::SourceDb,
 	root: &Path,
+	nested: &[PathBuf],
 ) -> Option<usize> {
-	let loaded = match fill_arena_from_store(&slot.index, db, root).await {
+	let loaded = match fill_around_nested(&slot.index, db, root, nested).await {
 		Ok(loaded) => loaded,
 		Err(error) => {
 			tracing::warn!(root = %root.display(), %error, "could not rebuild the map from the store");
@@ -296,6 +451,14 @@ async fn fill_source_from_store(
 		slot.restored.store(true, Ordering::Release);
 	}
 	Some(loaded)
+}
+
+/// Whether a store has any row to rebuild a map from.
+async fn has_rows(db: &sd_store::SourceDb) -> bool {
+	sd_store::read::rebuild_entries_page(db.pool(), 0, 1)
+		.await
+		.map(|(rows, _, more)| !rows.is_empty() || more)
+		.unwrap_or(false)
 }
 
 /// Whether a volume root is a service prefix rather than a filesystem path.
@@ -477,6 +640,13 @@ pub struct VolumeIndex {
 	/// the new one, so two moves of a source never clean up after a root
 	/// the other already replaced.
 	relocating: tokio::sync::Mutex<()>,
+	/// One partition is created at a time, so two first looks at a drive do
+	/// not each take over what scratch holds. Held only on the slow path,
+	/// and only while path sets are read; the copy itself runs after it is
+	/// let go, on its own task.
+	creating: Mutex<()>,
+	/// Handoffs from scratch and discards of scratch copies still running.
+	adoptions: Arc<tokio::sync::watch::Sender<usize>>,
 	/// Fallback partition for paths on no tracked drive.
 	scratch: Arc<Partition>,
 	/// Drives this machine maps, whether or not anything is kept off them.
@@ -554,6 +724,8 @@ impl VolumeIndex {
 			read_stores: RwLock::new(HashMap::new()),
 			store_open_gates: Mutex::new(HashMap::new()),
 			relocating: tokio::sync::Mutex::new(()),
+			creating: Mutex::new(()),
+			adoptions: Arc::new(tokio::sync::watch::Sender::new(0)),
 			restored_roots: RwLock::new(None),
 			dirty_stubs: Mutex::new(HashSet::new()),
 			refused_watches: Mutex::new(HashMap::new()),
@@ -953,6 +1125,16 @@ impl VolumeIndex {
 			.collect()
 	}
 
+	/// The roots of the sources inside the one at `root` on the same drive.
+	fn sources_inside(&self, volume: &VolumeKey, root: &Path) -> Vec<PathBuf> {
+		self.all_sources()
+			.into_iter()
+			.filter(|(_, other)| other.volume == *volume)
+			.map(|(_, other)| other.record.root)
+			.filter(|other| other.starts_with(root) && other != root)
+			.collect()
+	}
+
 	/// Apply a change to the registry that holds a source, returning what
 	/// the registry returned.
 	fn update_registry<R>(
@@ -1059,6 +1241,11 @@ impl VolumeIndex {
 		});
 		*slot.root.write() = Some(volume_root.clone());
 		slot.set_detached(!self.root_attached(&slot.volume, &volume_root));
+		// The first source on a drive answers once what was browsed there
+		// has moved over, so a listing after it reads the partition. The
+		// wait is on a task that copies a piece at a time; listings on this
+		// drive and every other go on meanwhile.
+		slot.handed_over().await;
 		Ok((record.id, existed))
 	}
 
@@ -1309,6 +1496,7 @@ impl VolumeIndex {
 		let slot = self.slot_for(&resolved);
 		*slot.root.write() = Some(located.volume_root.clone());
 		slot.set_detached(!self.root_attached(&slot.volume, &located.volume_root));
+		let clearing = slot.hold_walks();
 
 		// A drive new to this session restores first, which refills the
 		// stores of the sources on it unless a snapshot answers. A snapshot,
@@ -1318,13 +1506,16 @@ impl VolumeIndex {
 			self.ensure_restored(&after.root).await;
 		}
 		// Whatever a browse already mapped at the new root carries ids the
-		// store does not know; the store's ids are the source's.
+		// store does not know; the store's ids are the source's. A handoff
+		// from scratch may still be adding such entries, so it ends first. A
+		// fill already running clears them itself.
+		slot.handoff_ended().await;
 		let filling = slot.filling_from_store.read().contains(&after.root);
 		if !filling && self.root_attached(&slot.volume, &after.root) {
-			slot.index()
-				.write()
-				.await
-				.remove_directory_tree(&after.root);
+			let _filling = Filling::mark(&slot, &after.root);
+			slot.reclaimed.write().insert(after.root.clone());
+			adopt::clear_source(&slot, &after.root, Vec::new()).await;
+			drop(clearing);
 			self.rebuild_from_store(id).await;
 		}
 
@@ -1622,27 +1813,166 @@ impl VolumeIndex {
 
 	/// Get (or lazily create) the live index for a drive. Two sources on
 	/// one drive get the same one, and so does a path with no source at all.
+	///
+	/// A drive's partition is created the first time anything routes a path
+	/// to it. Until then everything browsed on the drive sat in scratch; the
+	/// new partition takes that over without holding anyone up. See
+	/// [`Self::hand_over_from_scratch`].
 	fn slot_for(&self, resolved: &Resolved) -> Arc<Partition> {
 		if let Some(slot) = self.slots.read().get(&resolved.volume) {
 			return slot.clone();
 		}
-		let mut slots = self.slots.write();
-		slots
+		let creating = self.creating.lock();
+		let others = {
+			let slots = self.slots.read();
+			if let Some(slot) = slots.get(&resolved.volume) {
+				return slot.clone();
+			}
+			slots.clone()
+		};
+		let fresh = Partition::new(resolved.volume.clone(), Some(resolved.volume_root.clone()))
+			.expect("create arena for drive");
+		fresh.set_detached(!self.root_attached(&resolved.volume, &resolved.volume_root));
+		let handoff = self.hand_over_from_scratch(&fresh, &others);
+		let slot = self
+			.slots
+			.write()
 			.entry(resolved.volume.clone())
-			.or_insert_with(|| {
-				let slot =
-					Partition::new(resolved.volume.clone(), Some(resolved.volume_root.clone()))
-						.expect("create arena for drive");
-				slot.set_detached(!self.root_attached(&resolved.volume, &resolved.volume_root));
-				slot
-			})
-			.clone()
+			.or_insert_with(|| fresh.clone())
+			.clone();
+		drop(creating);
+		if let Some(handoff) = handoff.filter(|_| Arc::ptr_eq(&slot, &fresh)) {
+			adopt::spawn(adopt::adopt(handoff));
+		}
+		slot
+	}
+
+	/// Prepare a new partition to take over what scratch holds under its
+	/// drive, and answer what is left to do once it is published.
+	///
+	/// With no source on a drive, a browse indexes into scratch. The first
+	/// source (or tracked drive) creates the drive's partition, and from then
+	/// on every path under the drive resolves to it, so without this the
+	/// folders already browsed stay behind in scratch where nothing reaches
+	/// them, and listing one looks like an empty folder until a fresh walk
+	/// lands.
+	///
+	/// Only path sets are read here. The folders to take over are marked as
+	/// still adopting, so they keep resolving to scratch, and the copy runs
+	/// on its own task a piece at a time; each folder switches to the
+	/// partition once its copy is whole (see [`adopt`]). A folder whose copy
+	/// cannot land (a walk of it is still writing into scratch) is left to
+	/// what the partition restored for it, or walked afresh: never served
+	/// from a partition that lacks it, and never left behind in scratch. A
+	/// handoff never removes what the partition holds. A path is taken only
+	/// when it is this drive's: under its root, and not under a deeper
+	/// tracked drive or a longer partition, so entries of another volume are
+	/// neither copied here nor dropped from scratch.
+	///
+	/// A walk still writing into scratch is not moved. When it ends, its
+	/// completion knows the arena it wrote to and leaves the partition alone
+	/// (see [`Self::mark_walk_complete`]).
+	fn hand_over_from_scratch(
+		&self,
+		slot: &Arc<Partition>,
+		others: &HashMap<VolumeKey, Arc<Partition>>,
+	) -> Option<adopt::Handoff> {
+		let volume_root = slot.root()?;
+		if slot.is_detached() || matches!(slot.volume, VolumeKey::Scratch) {
+			return None;
+		}
+		let own_len = volume_root.as_os_str().len();
+		let mut boundaries: Vec<PathBuf> = self
+			.volumes
+			.lock()
+			.iter()
+			.filter(|tracked| tracked.mount_point.as_os_str().len() > own_len)
+			.map(|tracked| tracked.mount_point.clone())
+			.collect();
+		boundaries.extend(
+			others
+				.values()
+				.filter(|other| other.root_len() > own_len)
+				.filter_map(|other| other.root()),
+		);
+		let ours = |path: &Path| {
+			path.starts_with(&volume_root)
+				&& !boundaries.iter().any(|boundary| path.starts_with(boundary))
+		};
+
+		let mut roots: Vec<PathBuf> = self
+			.scratch
+			.indexed_paths
+			.read()
+			.iter()
+			.filter(|path| ours(path))
+			.cloned()
+			.collect();
+		if roots.is_empty() {
+			return None;
+		}
+		// Parents sort before what they hold, so a root inside another is
+		// taken over with the outer one.
+		roots.sort();
+		let mut outermost: Vec<PathBuf> = Vec::new();
+		for root in roots {
+			if !outermost
+				.last()
+				.is_some_and(|outer| root.starts_with(outer))
+			{
+				outermost.push(root);
+			}
+		}
+
+		self.scratch
+			.handing_over
+			.write()
+			.extend(outermost.iter().cloned());
+		slot.adopting.write().extend(outermost.iter().cloned());
+		slot.handed_over.send_replace(false);
+		Some(adopt::Handoff {
+			slot: slot.clone(),
+			scratch: self.scratch.clone(),
+			volume_root,
+			roots: outermost,
+			boundaries,
+			pending: adopt::Pending::new(&self.adoptions),
+		})
+	}
+
+	/// Where other drives begin: every tracked mount point and every
+	/// partition root. What scratch holds under one of them is that drive's.
+	fn boundaries(&self) -> Vec<PathBuf> {
+		let mut boundaries: Vec<PathBuf> = self
+			.volumes
+			.lock()
+			.iter()
+			.map(|tracked| tracked.mount_point.clone())
+			.collect();
+		boundaries.extend(self.slots.read().values().filter_map(|slot| slot.root()));
+		boundaries
+	}
+
+	/// Wait until every handoff from scratch, and every discard of a scratch
+	/// copy, has finished.
+	pub(crate) async fn handoffs_settled(&self) {
+		let mut pending = self.adoptions.subscribe();
+		let _ = pending.wait_for(|pending| *pending == 0).await;
 	}
 
 	/// Resolve the partition owning `path`: the drive it sits on, else scratch.
+	///
+	/// A folder the drive's new partition is still taking over from scratch
+	/// resolves to scratch until its copy lands.
 	pub fn resolve(&self, path: &Path) -> Arc<Partition> {
 		match self.locate(path) {
-			Some(resolved) => self.slot_for(&resolved),
+			Some(resolved) => {
+				let slot = self.slot_for(&resolved);
+				if slot.serves_from_scratch(path) {
+					return self.scratch.clone();
+				}
+				slot
+			}
 			None => self.scratch.clone(),
 		}
 	}
@@ -2350,7 +2680,23 @@ impl VolumeIndex {
 	/// (e.g. /Users → /System/Volumes/Data/Users).
 	pub fn get_for_search(&self, path: &Path) -> Option<Arc<TokioRwLock<Arena>>> {
 		let slot = self.resolve(path);
+		// A source partway through its fill is not covered by a walked folder
+		// around it; the store answers for it until the fill lands.
+		let filling = slot
+			.filling_from_store
+			.read()
+			.iter()
+			.filter(|root| path.starts_with(root))
+			.max_by_key(|root| root.as_os_str().len())
+			.cloned();
 		let indexed = slot.indexed_paths.read();
+		if filling.is_some_and(|root| {
+			!indexed
+				.iter()
+				.any(|walked| walked.starts_with(&root) && path.starts_with(walked))
+		}) {
+			return None;
+		}
 
 		if indexed.contains(path) {
 			return Some(slot.index());
@@ -2515,10 +2861,7 @@ impl VolumeIndex {
 			}
 			let db = self.read_store(located.record.id).await;
 			let first_row = match &db {
-				Some(db) => sd_store::read::rebuild_entries_page(db.pool(), 0, 1)
-					.await
-					.map(|(rows, _, more)| !rows.is_empty() || more)
-					.unwrap_or(false),
+				Some(db) => has_rows(db).await,
 				None => false,
 			};
 			let (Some(db), true) = (db, first_row) else {
@@ -2535,7 +2878,8 @@ impl VolumeIndex {
 			slot.filling_from_store
 				.write()
 				.insert(located.record.root.clone());
-			pending.push((located.record.id, located.record.root, db));
+			let nested = self.sources_inside(&slot.volume, &located.record.root);
+			pending.push((located.record.id, located.record.root, nested, db));
 		}
 		if pending.is_empty() {
 			return false;
@@ -2543,10 +2887,18 @@ impl VolumeIndex {
 
 		let slot = slot.clone();
 		let announce = self.restored_roots.read().clone();
+		let clearing = slot.hold_walks();
 		tokio::spawn(async move {
-			for (source_id, root, db) in pending {
+			// What the partition takes over from scratch carries the browse
+			// walk's ids, so it lands and is cleared before any store fills.
+			slot.handoff_ended().await;
+			for (_, root, nested, _) in &pending {
+				slot.reclaim(root, nested).await;
+			}
+			drop(clearing);
+			for (source_id, root, nested, db) in pending {
 				let started = Instant::now();
-				let filled = fill_source_from_store(&slot, &db, &root).await;
+				let filled = fill_source_from_store(&slot, &db, &root, &nested).await;
 				slot.indexing_in_progress.write().remove(&root);
 				slot.filling_from_store.write().remove(&root);
 				match filled {
@@ -2586,11 +2938,27 @@ impl VolumeIndex {
 	/// no readable store. A store with no records marks nothing: an empty
 	/// arena has no parent to file a change under, so the root is left for
 	/// a walk to claim.
+	///
+	/// A handoff from scratch ends first, and what it copied into the source
+	/// is cleared, so the store's ids are the ones the map carries. Sources
+	/// nested in this one keep what they hold.
 	pub async fn rebuild_from_store(&self, source_id: Uuid) -> Option<usize> {
 		let root = self.source_root(source_id)?;
 		let db = self.read_store(source_id).await?;
-		let slot = self.resolve(&root);
-		let loaded = fill_source_from_store(&slot, &db, &root).await?;
+		// Not `resolve`, which answers scratch while the handoff runs.
+		let slot = match self.locate(&root) {
+			Some(resolved) => self.slot_for(&resolved),
+			None => self.scratch.clone(),
+		};
+		let nested = self.sources_inside(&slot.volume, &root);
+		let clearing = slot.hold_walks();
+		slot.handoff_ended().await;
+		let _filling = Filling::mark(&slot, &root);
+		if has_rows(&db).await {
+			slot.reclaim(&root, &nested).await;
+		}
+		drop(clearing);
+		let loaded = fill_source_from_store(&slot, &db, &root, &nested).await?;
 		if loaded > 0 {
 			self.announce_restored(&root);
 		}
@@ -2759,12 +3127,22 @@ impl VolumeIndex {
 			// side's data is lost. add_entry keeps existing identities on
 			// duplicate paths, so snapshot entries win their uuids.
 			let mut fresh = std::mem::replace(&mut *index, loaded_index);
+			// A handoff from scratch may be partway into the arena this
+			// replaces. It may still take back what it added, and only that,
+			// so what the snapshot holds itself is no longer the copy's.
+			let adopted = fresh.adopted_paths().map(|(root, mut paths)| {
+				paths.retain(|path| !index.has_entry(path));
+				(root, paths)
+			});
 			let fresh_paths: Vec<PathBuf> = fresh.snapshot_data().3.keys().cloned().collect();
 			for path in fresh_paths {
 				let uuid = fresh.get_entry_uuid(&path).unwrap_or_else(Uuid::now_v7);
 				if let Some(entry_meta) = fresh.get_entry(&path) {
 					let _ = index.add_entry(path, uuid, entry_meta);
 				}
+			}
+			if let Some((root, paths)) = adopted {
+				index.resume_adoption(root, paths);
 			}
 		}
 		slot.indexed_paths.write().insert(meta.root_path.clone());
@@ -2856,6 +3234,13 @@ impl VolumeIndex {
 			return Ok(());
 		}
 
+		// A folder partway through its copy from scratch must not be written
+		// as the whole of it. The other modes skip such a save and are asked
+		// again; this one is asked for once, so it waits.
+		if mode == SaveMode::Any {
+			slot.handed_over().await;
+		}
+
 		let _save_guard = slot.save_lock.lock().await;
 		if mode == SaveMode::Paced {
 			let last_save = *slot.last_save.lock();
@@ -2880,7 +3265,8 @@ impl VolumeIndex {
 			if mode != SaveMode::Any
 				&& !(slot.indexing_in_progress.read().is_empty()
 					&& slot.filling_from_store.read().is_empty()
-					&& slot.incomplete_trees.read().is_empty())
+					&& slot.incomplete_trees.read().is_empty()
+					&& slot.adopting.read().is_empty())
 			{
 				tracing::debug!(
 					"Snapshot for {} held: a walk left the tree partway",
@@ -3013,6 +3399,45 @@ impl VolumeIndex {
 		Ok(())
 	}
 
+	/// Wait for the handoff `path` is part of, when a new partition is still
+	/// taking it over from scratch, or for a store refill that is about to
+	/// clear part of the drive, and say whether there was either.
+	pub async fn handed_over(&self, path: &Path) -> bool {
+		let Some(resolved) = self.locate(path) else {
+			return false;
+		};
+		let slot = self.slot_for(&resolved);
+		if !slot.serves_from_scratch(path) && *slot.clearing.borrow() == 0 {
+			return false;
+		}
+		slot.handed_over().await;
+		true
+	}
+
+	/// Prepare the drive under `path` for a walk that is to outlast this
+	/// session, and answer the arena the walk writes to.
+	///
+	/// The partition is seeded from its snapshot first: duplicate paths keep
+	/// their identities, and a partition that skipped restore is barred from
+	/// saving over an existing snapshot. Then everything it is taking over
+	/// from scratch lands. Until it has, `path` can resolve to scratch, and a
+	/// walk that started there would be dropped with the scratch copy.
+	pub async fn prepare_walk(&self, path: &Path) -> Arc<TokioRwLock<Arena>> {
+		self.ensure_restored(path).await;
+		if let Some(resolved) = self.locate(path) {
+			self.slot_for(&resolved).handed_over().await;
+		}
+		self.create_for_indexing(path.to_path_buf())
+	}
+
+	/// How many callers are waiting for the handoff on the drive of `path`.
+	#[cfg(test)]
+	pub(crate) fn handoff_waiters(&self, path: &Path) -> usize {
+		self.locate(path).map_or(0, |resolved| {
+			self.slot_for(&resolved).handed_over.receiver_count()
+		})
+	}
+
 	/// Prepare the owning partition for indexing a new path.
 	pub fn create_for_indexing(&self, path: PathBuf) -> Arc<TokioRwLock<Arena>> {
 		let slot = self.resolve(&path);
@@ -3024,11 +3449,23 @@ impl VolumeIndex {
 	}
 
 	/// Clear stale entries for a path before re-indexing.
+	///
+	/// A folder being handed over from scratch stays, on both sides, with the
+	/// directories leading down to it: the partition holds a copy still being
+	/// made, and scratch is still read for it.
 	pub async fn clear_for_reindex(&self, path: &Path) -> usize {
 		let slot = self.resolve(path);
-		let indexed = slot.indexed_paths.read().clone();
 		let mut index = slot.index.write().await;
-		let (cleared, deleted_browsed_dirs) = index.clear_directory_children(path, &indexed);
+		// Read under the arena's lock, which a handoff also holds when it
+		// lands, so a folder is always seen as being taken over or as walked.
+		let mut preserved = slot.indexed_paths.read().clone();
+		for handoff in [&slot.adopting, &slot.handing_over] {
+			preserved.extend(handoff.read().iter().filter_map(|root| {
+				let below = root.strip_prefix(path).ok()?;
+				Some(path.join(below.components().next()?))
+			}));
+		}
+		let (cleared, deleted_browsed_dirs) = index.clear_directory_children(path, &preserved);
 		if cleared > 0 {
 			slot.incomplete_trees.write().insert(path.to_path_buf());
 		}
@@ -3072,6 +3509,75 @@ impl VolumeIndex {
 			.write()
 			.insert(path.to_path_buf());
 		self.mark_indexing_failed(path);
+	}
+
+	/// A walk that wrote into `arena` finished. When `arena` is still the
+	/// one `path` resolves to, this is [`Self::mark_indexing_complete`].
+	///
+	/// Otherwise the folder moved while the walk ran: a drive's first
+	/// partition took it over from scratch, and the walk finished into the
+	/// arena that no longer answers for it. Its completion then belongs to
+	/// that arena alone. It clears its own flag there, and its output, now
+	/// unreachable, is dropped from scratch; the partition, its flags and
+	/// any walk of the same folder running in it are left as they are.
+	pub fn mark_walk_complete(&self, path: &Path, arena: Option<&Arc<TokioRwLock<Arena>>>) {
+		match self.orphaned_by(path, arena) {
+			Some(owner) => self.settle_orphan(&owner, path),
+			None => self.mark_indexing_complete(path),
+		}
+	}
+
+	/// [`Self::mark_walk_failed`] for a walk that wrote into `arena`, with
+	/// the same rule as [`Self::mark_walk_complete`].
+	pub fn mark_walk_failed_in(&self, path: &Path, arena: Option<&Arc<TokioRwLock<Arena>>>) {
+		match self.orphaned_by(path, arena) {
+			Some(owner) => self.settle_orphan(&owner, path),
+			None => self.mark_walk_failed(path),
+		}
+	}
+
+	/// The partition a walk into `arena` belongs to, when that is no longer
+	/// the one `path` resolves to. `None` for a walk that is current, or
+	/// whose arena no live partition holds.
+	fn orphaned_by(
+		&self,
+		path: &Path,
+		arena: Option<&Arc<TokioRwLock<Arena>>>,
+	) -> Option<Arc<Partition>> {
+		let arena = arena?;
+		if Arc::ptr_eq(&self.resolve(path).index, arena) {
+			return None;
+		}
+		if Arc::ptr_eq(&self.scratch.index, arena) {
+			return Some(self.scratch.clone());
+		}
+		self.slots
+			.read()
+			.values()
+			.find(|slot| Arc::ptr_eq(&slot.index, arena))
+			.cloned()
+	}
+
+	/// Close the books on a walk whose folder moved to another partition
+	/// while it ran.
+	fn settle_orphan(&self, owner: &Arc<Partition>, path: &Path) {
+		owner.indexing_in_progress.write().remove(path);
+		owner.indexed_paths.write().remove(path);
+		owner
+			.incomplete_trees
+			.write()
+			.retain(|cleared| !cleared.starts_with(path));
+		if !Arc::ptr_eq(owner, &self.scratch) {
+			return;
+		}
+		let scratch = self.scratch.clone();
+		let boundaries = self.boundaries();
+		let pending = adopt::Pending::new(&self.adoptions);
+		let root = path.to_path_buf();
+		adopt::spawn(async move {
+			let _pending = pending;
+			adopt::discard_orphan(&scratch, &root, &boundaries).await;
+		});
 	}
 
 	pub fn invalidate_path(&self, path: &Path) {
@@ -4079,6 +4585,286 @@ pub(crate) mod tests {
 				count
 			);
 			assert!(cache.sources().is_empty());
+		}
+
+		/// A listing of `dir` as `directory_listing` reaches it: the covering
+		/// arena by search, then its direct children.
+		async fn listed(cache: &VolumeIndex, dir: &Path) -> Option<usize> {
+			let index = cache.get_for_search(dir)?;
+			let index = index.read().await;
+			index.list_directory(dir).map(|children| children.len())
+		}
+
+		fn names(count: usize) -> Vec<String> {
+			(0..count).map(|i| format!("file-{i}")).collect()
+		}
+
+		async fn browse_all(cache: &VolumeIndex, dir: &Path, count: usize) {
+			let names = names(count);
+			let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+			browse(cache, dir, &refs).await;
+		}
+
+		/// With no source on a drive, a browse indexes into scratch. The first
+		/// source over the drive creates the drive's partition, and every path
+		/// under the drive resolves to it from then on. The folder browsed
+		/// before must come with it: left in scratch it resolved to nothing,
+		/// and listing it read as an empty folder until a fresh walk landed
+		/// (about 47s at a million entries).
+		#[tokio::test]
+		async fn the_first_source_on_a_drive_keeps_what_scratch_browsed() {
+			let data = tempfile::tempdir().unwrap();
+			let library = test_library(data.path()).await;
+			let drive = tempfile::tempdir().unwrap();
+			let big = drive.path().join("big");
+			let sibling = drive.path().join("sibling");
+			std::fs::create_dir_all(&big).unwrap();
+			std::fs::create_dir_all(&sibling).unwrap();
+
+			let cache =
+				VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache");
+			cache
+				.attach_library(LIBRARY, library.clone())
+				.await
+				.expect("attach");
+
+			browse_all(&cache, &big, 50).await;
+			assert_eq!(cache.resolve(&big).volume, VolumeKey::Scratch);
+			assert_eq!(listed(&cache, &big).await, Some(50));
+			let stamp_before = {
+				let index = cache.resolve_index(&big);
+				let index = index.read().await;
+				let (id, _) = index.child_ids(&big).expect("browsed");
+				(index.children_stamp(id), index.layout())
+			};
+
+			let anchor = tracked_volume(&library, drive.path()).await;
+			cache.track_volume(anchor.uuid, drive.path().to_path_buf());
+			cache
+				.register_source(&sibling, Some(anchor))
+				.await
+				.expect("register");
+
+			let slot = cache.resolve(&big);
+			assert_ne!(slot.volume, VolumeKey::Scratch, "the drive has a partition");
+			assert_eq!(
+				listed(&cache, &big).await,
+				Some(50),
+				"the folder browsed before the first source is still listed"
+			);
+			assert!(cache.is_indexed(&big), "and still counts as walked");
+
+			// The copy is the partition's own: its entries are there, with the
+			// uuids they had, and a stamp and layout nothing cached can match.
+			let index = slot.index();
+			let index = index.read().await;
+			assert_eq!(index.count_entries_under_path(&big), 51);
+			let (id, _) = index.child_ids(&big).expect("adopted");
+			let stamp_after = (index.children_stamp(id), index.layout());
+			assert_ne!(stamp_after.0, stamp_before.0, "a fresh directory stamp");
+			assert!(stamp_after.0.is_some_and(|stamp| stamp != 0));
+			assert_ne!(stamp_after.1, stamp_before.1, "a layout of its own");
+		}
+
+		/// Adopting is bounded by what the new partition owns: scratch entries
+		/// on no tracked drive stay in scratch, and a folder on a deeper
+		/// tracked drive goes to that drive's partition, not to the shallower
+		/// one that happens to be created first.
+		#[tokio::test]
+		async fn adoption_takes_only_the_new_drives_own_paths() {
+			let data = tempfile::tempdir().unwrap();
+			let library = test_library(data.path()).await;
+			let outer = tempfile::tempdir().unwrap();
+			let elsewhere = tempfile::tempdir().unwrap();
+			let inner_root = outer.path().join("inner");
+			let inner = inner_root.join("browsed");
+			let browsed = outer.path().join("browsed");
+			let sibling = outer.path().join("sibling");
+			for dir in [&inner, &browsed, &sibling] {
+				std::fs::create_dir_all(dir).unwrap();
+			}
+			let foreign = elsewhere.path().join("browsed");
+			std::fs::create_dir_all(&foreign).unwrap();
+
+			let cache =
+				VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache");
+			cache
+				.attach_library(LIBRARY, library.clone())
+				.await
+				.expect("attach");
+			browse_all(&cache, &browsed, 5).await;
+			browse_all(&cache, &inner, 7).await;
+			browse_all(&cache, &foreign, 9).await;
+
+			// A second drive sits inside the first and is tracked, but nothing
+			// has created its partition yet.
+			let inner_drive = Uuid::now_v7();
+			cache.track_volume(inner_drive, inner_root.clone());
+
+			let anchor = tracked_volume(&library, outer.path()).await;
+			cache.track_volume(anchor.uuid, outer.path().to_path_buf());
+			cache
+				.register_source(&sibling, Some(anchor))
+				.await
+				.expect("register");
+
+			let outer_slot = cache.resolve(&browsed);
+			assert_ne!(outer_slot.volume, VolumeKey::Scratch);
+			assert_eq!(listed(&cache, &browsed).await, Some(5));
+			{
+				let index = outer_slot.index();
+				let index = index.read().await;
+				assert!(
+					index.child_ids(&inner).is_none() && index.child_ids(&foreign).is_none(),
+					"another drive's folders are not served from this partition"
+				);
+			}
+
+			// A folder on no tracked drive is where it was, and is still
+			// answered from scratch.
+			assert_eq!(cache.resolve(&foreign).volume, VolumeKey::Scratch);
+			assert_eq!(listed(&cache, &foreign).await, Some(9));
+			assert!(Arc::ptr_eq(
+				&cache.get_for_search(&foreign).unwrap(),
+				&cache.scratch.index()
+			));
+
+			// The deeper drive takes what is under it when its own partition
+			// appears. Until the copy lands the folder is answered by scratch.
+			cache.resolve(&inner);
+			cache.handoffs_settled().await;
+			let inner_slot = cache.resolve(&inner);
+			assert_eq!(inner_slot.volume, VolumeKey::Id(inner_drive));
+			assert_eq!(listed(&cache, &inner).await, Some(7));
+		}
+
+		/// Registering the first source races the listings of a folder browsed
+		/// before it. A listing that runs during the handoff reads the folder
+		/// whole from the arena that answers it, never empty and never part of
+		/// it, and the copy left in scratch is dropped once nothing reads it.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_listing_during_the_first_registration_never_reads_empty() {
+			const COUNT: usize = 20_000;
+			let data = tempfile::tempdir().unwrap();
+			let library = test_library(data.path()).await;
+			let drive = tempfile::tempdir().unwrap();
+			let big = drive.path().join("big");
+			let sibling = drive.path().join("sibling");
+			std::fs::create_dir_all(&big).unwrap();
+			std::fs::create_dir_all(&sibling).unwrap();
+
+			let cache = Arc::new(
+				VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache"),
+			);
+			cache
+				.attach_library(LIBRARY, library.clone())
+				.await
+				.expect("attach");
+			browse_all(&cache, &big, COUNT).await;
+			let anchor = tracked_volume(&library, drive.path()).await;
+			cache.track_volume(anchor.uuid, drive.path().to_path_buf());
+
+			let done = Arc::new(AtomicBool::new(false));
+			let readers: Vec<_> = (0..3)
+				.map(|_| {
+					let (cache, big, done) = (cache.clone(), big.clone(), done.clone());
+					tokio::spawn(async move {
+						let mut reads = 0u64;
+						while !done.load(Ordering::Acquire) {
+							assert_eq!(
+								listed(&cache, &big).await,
+								Some(COUNT),
+								"a listing during the handoff read the folder empty or in part"
+							);
+							reads += 1;
+							tokio::task::yield_now().await;
+						}
+						reads
+					})
+				})
+				.collect();
+
+			tokio::time::sleep(Duration::from_millis(20)).await;
+			cache
+				.register_source(&sibling, Some(anchor))
+				.await
+				.expect("register");
+			// Let the readers cross the handoff and the discard of the copy.
+			tokio::time::sleep(SCRATCH_GRACE * 3).await;
+			done.store(true, Ordering::Release);
+			for reader in readers {
+				assert!(reader.await.expect("reader") > 0);
+			}
+
+			assert_eq!(
+				cache
+					.scratch
+					.index()
+					.read()
+					.await
+					.count_entries_under_path(&big),
+				0,
+				"the scratch copy is dropped once the partition holds the folder"
+			);
+			assert_eq!(listed(&cache, &big).await, Some(COUNT));
+		}
+
+		/// A walk still writing into scratch when the partition takes over
+		/// cannot be moved. When it ends it must not mark its root indexed in
+		/// the partition, which holds none of what it wrote.
+		#[tokio::test]
+		async fn a_walk_in_flight_at_the_handoff_does_not_claim_the_new_partition() {
+			let data = tempfile::tempdir().unwrap();
+			let library = test_library(data.path()).await;
+			let drive = tempfile::tempdir().unwrap();
+			let walking = drive.path().join("walking");
+			let sibling = drive.path().join("sibling");
+			std::fs::create_dir_all(&walking).unwrap();
+			std::fs::create_dir_all(&sibling).unwrap();
+
+			let cache =
+				VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache");
+			cache
+				.attach_library(LIBRARY, library.clone())
+				.await
+				.expect("attach");
+
+			let scratch_index = cache.create_for_indexing(walking.clone());
+			assert!(cache.is_indexing(&walking));
+			{
+				let mut index = scratch_index.write().await;
+				let path = walking.join("first");
+				index
+					.add_entry(path.clone(), Uuid::now_v7(), entry(&path))
+					.expect("add");
+			}
+
+			let anchor = tracked_volume(&library, drive.path()).await;
+			cache.track_volume(anchor.uuid, drive.path().to_path_buf());
+			cache
+				.register_source(&sibling, Some(anchor))
+				.await
+				.expect("register");
+			assert!(
+				!cache.is_indexing(&walking),
+				"the walk's flag is not carried over; the next listing walks afresh"
+			);
+
+			// The walk goes on writing into scratch, then ends.
+			{
+				let mut index = scratch_index.write().await;
+				let path = walking.join("second");
+				index
+					.add_entry(path.clone(), Uuid::now_v7(), entry(&path))
+					.expect("add");
+			}
+			// The job names the arena it wrote to, as `IndexerJob::run` does.
+			cache.mark_walk_complete(&walking, Some(&scratch_index));
+			assert!(
+				!cache.is_indexed(&walking),
+				"the partition holds none of what that walk wrote"
+			);
+			assert_eq!(listed(&cache, &walking).await, None);
 		}
 
 		/// A source inside another narrows what is kept, not which map a file
@@ -6344,5 +7130,1473 @@ pub(crate) mod tests {
 				.await,
 			Some((id, StorePlacement::InLibrary))
 		);
+	}
+
+	/// SD-180: the handoff of what scratch browsed to a drive's first
+	/// partition, the walks it orphans, and what it costs others while it
+	/// runs.
+	mod scratch_handoff {
+		use super::*;
+		use crate::ops::indexing::metadata::EntryMetadata;
+		use crate::ops::indexing::state::EntryKind;
+
+		fn entry(path: &Path) -> EntryMetadata {
+			EntryMetadata {
+				kind: EntryKind::File,
+				path: path.to_path_buf(),
+				size: 1,
+				modified: None,
+				accessed: None,
+				created: None,
+				inode: None,
+				permissions: None,
+				uid: None,
+				gid: None,
+				link_target: None,
+				is_hidden: false,
+			}
+		}
+
+		/// A completed browse walk of `dir`, as `directory_listing` runs it.
+		async fn browse(cache: &VolumeIndex, dir: &Path, names: &[&str]) {
+			let index = cache.create_for_indexing(dir.to_path_buf());
+			cache.clear_for_reindex(dir).await;
+			{
+				let mut index = index.write().await;
+				for name in names {
+					let path = dir.join(name);
+					index
+						.add_entry(path.clone(), Uuid::now_v7(), entry(&path))
+						.expect("add");
+				}
+			}
+			cache.mark_indexing_complete(dir);
+		}
+
+		async fn browse_all(cache: &VolumeIndex, dir: &Path, count: usize) {
+			let names: Vec<String> = (0..count).map(|i| format!("file-{i}")).collect();
+			let refs: Vec<&str> = names.iter().map(String::as_str).collect();
+			browse(cache, dir, &refs).await;
+		}
+
+		/// A listing of `dir` as `directory_listing` reaches it.
+		async fn listed(cache: &VolumeIndex, dir: &Path) -> Option<usize> {
+			let index = cache.get_for_search(dir)?;
+			let index = index.read().await;
+			index.list_directory(dir).map(|children| children.len())
+		}
+
+		/// What `IndexerJob::run` does when a walk into `arena` ends.
+		fn finish_walk(cache: &VolumeIndex, dir: &Path, arena: &Arc<TokioRwLock<Arena>>) {
+			cache.mark_walk_complete(dir, Some(arena));
+		}
+
+		async fn add_files(arena: &Arc<TokioRwLock<Arena>>, dir: &Path, names: &[&str]) {
+			let mut index = arena.write().await;
+			for name in names {
+				let path = dir.join(name);
+				index
+					.add_entry(path.clone(), Uuid::now_v7(), entry(&path))
+					.expect("add");
+			}
+		}
+
+		async fn scratch_count(cache: &VolumeIndex, dir: &Path) -> usize {
+			cache
+				.scratch
+				.index()
+				.read()
+				.await
+				.count_entries_under_path(dir)
+		}
+
+		/// A drive with a walk into scratch still running at `walking` when
+		/// its first source is registered, and a second walk of the same
+		/// folder dispatched into the new partition afterwards.
+		async fn two_walks_of_one_root() -> (
+			tempfile::TempDir,
+			tempfile::TempDir,
+			VolumeIndex,
+			PathBuf,
+			Arc<TokioRwLock<Arena>>,
+			Arc<TokioRwLock<Arena>>,
+		) {
+			let data = tempfile::tempdir().unwrap();
+			let library = test_library(data.path()).await;
+			let drive = tempfile::tempdir().unwrap();
+			let walking = drive.path().join("walking");
+			let sibling = drive.path().join("sibling");
+			std::fs::create_dir_all(&walking).unwrap();
+			std::fs::create_dir_all(&sibling).unwrap();
+			let cache =
+				VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache");
+			cache
+				.attach_library(LIBRARY, library.clone())
+				.await
+				.expect("attach");
+
+			let old = cache.create_for_indexing(walking.clone());
+			add_files(&old, &walking, &["old-1"]).await;
+
+			let anchor = tracked_volume(&library, drive.path()).await;
+			cache.track_volume(anchor.uuid, drive.path().to_path_buf());
+			cache
+				.register_source(&sibling, Some(anchor))
+				.await
+				.expect("register");
+
+			let new = cache.create_for_indexing(walking.clone());
+			assert!(
+				!Arc::ptr_eq(&old, &new),
+				"the second walk is the partition's"
+			);
+			add_files(&new, &walking, &["new-1", "new-2", "new-3"]).await;
+			assert!(cache.is_indexing(&walking));
+			(data, drive, cache, walking, old, new)
+		}
+
+		/// B1, the orphaned walk ending first: it must not clear the flag of
+		/// the walk of the same folder still running in the partition, nor
+		/// mark the folder walked there.
+		#[tokio::test]
+		async fn an_orphaned_walk_ending_first_leaves_the_new_walk_alone() {
+			let (_data, _drive, cache, walking, old, new) = two_walks_of_one_root().await;
+
+			finish_walk(&cache, &walking, &old);
+			assert!(
+				cache.is_indexing(&walking),
+				"the partition's walk of the folder is still running"
+			);
+			assert!(!cache.is_indexed(&walking));
+
+			finish_walk(&cache, &walking, &new);
+			assert!(cache.is_indexed(&walking));
+			assert!(!cache.is_indexing(&walking));
+			assert_eq!(listed(&cache, &walking).await, Some(3));
+
+			cache.handoffs_settled().await;
+			assert_eq!(
+				scratch_count(&cache, &walking).await,
+				0,
+				"the orphaned walk's output is dropped from scratch"
+			);
+		}
+
+		/// B1, the new walk ending first: it marks the folder walked in the
+		/// partition, and the orphaned walk ending later changes nothing
+		/// there. What the orphan wrote after the new walk ended is dropped
+		/// from scratch too.
+		#[tokio::test]
+		async fn a_new_walk_ending_first_is_not_taken_for_the_orphan() {
+			let (_data, _drive, cache, walking, old, new) = two_walks_of_one_root().await;
+
+			finish_walk(&cache, &walking, &new);
+			assert!(cache.is_indexed(&walking), "the partition's walk landed");
+			assert_eq!(listed(&cache, &walking).await, Some(3));
+
+			add_files(&old, &walking, &["old-2", "old-3"]).await;
+			finish_walk(&cache, &walking, &old);
+			assert!(cache.is_indexed(&walking));
+			assert!(!cache.is_indexing(&walking));
+			assert_eq!(listed(&cache, &walking).await, Some(3));
+
+			cache.handoffs_settled().await;
+			assert_eq!(
+				scratch_count(&cache, &walking).await,
+				0,
+				"everything the orphaned walk wrote is dropped from scratch"
+			);
+		}
+
+		/// B1, the orphaned walk failing: its failure is not recorded as an
+		/// unfinished tree of the partition, which would hold its snapshot.
+		#[tokio::test]
+		async fn an_orphaned_walk_failing_leaves_the_partition_alone() {
+			let (_data, _drive, cache, walking, old, new) = two_walks_of_one_root().await;
+
+			cache.mark_walk_failed_in(&walking, Some(&old));
+			let slot = cache.resolve(&walking);
+			assert!(!slot.incomplete_trees.read().contains(&walking));
+			assert!(cache.is_indexing(&walking));
+
+			finish_walk(&cache, &walking, &new);
+			assert!(cache.is_indexed(&walking));
+			cache.handoffs_settled().await;
+			assert_eq!(scratch_count(&cache, &walking).await, 0);
+		}
+
+		/// B2: a scratch writer holding the arena while the first source is
+		/// registered delays the handoff; it never drops it. The folder
+		/// browsed before is still adopted, the walk in flight still ends
+		/// without claiming the partition, and nothing of the drive is left
+		/// behind in scratch.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_busy_scratch_delays_the_handoff_without_losing_it() {
+			let data = tempfile::tempdir().unwrap();
+			let library = test_library(data.path()).await;
+			let drive = tempfile::tempdir().unwrap();
+			let browsed = drive.path().join("browsed");
+			let walking = drive.path().join("walking");
+			let sibling = drive.path().join("sibling");
+			for dir in [&browsed, &walking, &sibling] {
+				std::fs::create_dir_all(dir).unwrap();
+			}
+			let cache = Arc::new(
+				VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache"),
+			);
+			cache
+				.attach_library(LIBRARY, library.clone())
+				.await
+				.expect("attach");
+			browse_all(&cache, &browsed, 50).await;
+			let walk = cache.create_for_indexing(walking.clone());
+			add_files(&walk, &walking, &["first"]).await;
+			let anchor = tracked_volume(&library, drive.path()).await;
+			cache.track_volume(anchor.uuid, drive.path().to_path_buf());
+			let volume = VolumeKey::Id(anchor.uuid);
+
+			// A scratch writer holds the arena across the registration.
+			let writer = cache.scratch.index().write_owned().await;
+			let register = {
+				let (cache, sibling) = (cache.clone(), sibling.clone());
+				tokio::spawn(async move { cache.register_source(&sibling, Some(anchor)).await })
+			};
+			while !cache.slots.read().contains_key(&volume) {
+				tokio::task::yield_now().await;
+			}
+			drop(writer);
+			register.await.expect("task").expect("register");
+
+			assert_eq!(listed(&cache, &browsed).await, Some(50));
+			assert!(cache.is_indexed(&browsed));
+			let slot = cache.resolve(&browsed);
+			assert_ne!(slot.volume, VolumeKey::Scratch);
+			assert_eq!(
+				slot.index().read().await.stats.files,
+				50,
+				"the walk's counts come with the folder"
+			);
+
+			add_files(&walk, &walking, &["second"]).await;
+			finish_walk(&cache, &walking, &walk);
+			assert!(
+				!cache.is_indexed(&walking),
+				"the partition holds none of what that walk wrote"
+			);
+
+			cache.handoffs_settled().await;
+			assert!(
+				!cache
+					.scratch
+					.indexed_paths
+					.read()
+					.iter()
+					.any(|path| path.starts_with(drive.path())),
+				"no walked root of the drive is left in scratch"
+			);
+			// Only the drive root's own placeholder, an ancestor every browse
+			// under it creates, may stay.
+			assert!(
+				cache
+					.scratch
+					.index()
+					.read()
+					.await
+					.entries_beneath(drive.path())
+					.is_empty(),
+				"nothing of the drive is left behind in scratch"
+			);
+			assert_eq!(scratch_count(&cache, &browsed).await, 0);
+			assert_eq!(scratch_count(&cache, &walking).await, 0);
+		}
+
+		/// B3: a scratch folder that contains a deeper tracked drive gives
+		/// the shallower partition nothing of that drive, and dropping its
+		/// scratch copy keeps the deeper drive's entries for its own
+		/// partition. This is `/Volumes/*` under the data volume.
+		#[tokio::test]
+		async fn a_containing_root_leaves_a_deeper_drive_its_own() {
+			let data = tempfile::tempdir().unwrap();
+			let library = test_library(data.path()).await;
+			let outer = tempfile::tempdir().unwrap();
+			let mounts = outer.path().join("Volumes");
+			let x = mounts.join("X");
+			let sibling = outer.path().join("sibling");
+			for dir in [&x, &sibling] {
+				std::fs::create_dir_all(dir).unwrap();
+			}
+			let cache =
+				VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache");
+			cache
+				.attach_library(LIBRARY, library.clone())
+				.await
+				.expect("attach");
+			browse(&cache, &mounts, &["a", "b"]).await;
+			browse_all(&cache, &x, 7).await;
+
+			let inner_drive = Uuid::now_v7();
+			cache.track_volume(inner_drive, x.clone());
+			let anchor = tracked_volume(&library, outer.path()).await;
+			cache.track_volume(anchor.uuid, outer.path().to_path_buf());
+			cache
+				.register_source(&sibling, Some(anchor))
+				.await
+				.expect("register");
+			cache.handoffs_settled().await;
+
+			let outer_slot = cache.resolve(&mounts);
+			assert_ne!(outer_slot.volume, VolumeKey::Scratch);
+			assert!(cache.is_indexed(&mounts));
+			{
+				let index = outer_slot.index();
+				let index = index.read().await;
+				assert_eq!(
+					index
+						.list_directory(&x)
+						.map_or(0, |children| children.len()),
+					0,
+					"the outer partition holds nothing of the deeper drive"
+				);
+			}
+
+			cache.resolve(&x);
+			cache.handoffs_settled().await;
+			assert_eq!(cache.resolve(&x).volume, VolumeKey::Id(inner_drive));
+			assert_eq!(
+				listed(&cache, &x).await,
+				Some(7),
+				"the deeper drive's entries were kept for its own partition"
+			);
+			assert!(cache.is_indexed(&x));
+		}
+
+		/// B4: while the copy is partway (held between two of its pieces by
+		/// a hook, not by timing), the registration has not answered, no
+		/// lock a listing needs is held, and listings on the same drive and
+		/// on another untracked drive, and a scratch write, all go through.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn the_handoff_holds_no_lock_between_its_pieces() {
+			const COUNT: usize = 20_000;
+			let data = tempfile::tempdir().unwrap();
+			let library = test_library(data.path()).await;
+			let drive = tempfile::tempdir().unwrap();
+			let elsewhere = tempfile::tempdir().unwrap();
+			let big = drive.path().join("big");
+			let sibling = drive.path().join("sibling");
+			let other = elsewhere.path().join("other");
+			let written = elsewhere.path().join("written");
+			for dir in [&big, &sibling, &other, &written] {
+				std::fs::create_dir_all(dir).unwrap();
+			}
+			let cache = Arc::new(
+				VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache"),
+			);
+			cache
+				.attach_library(LIBRARY, library.clone())
+				.await
+				.expect("attach");
+			browse_all(&cache, &big, COUNT).await;
+			browse_all(&cache, &other, 9).await;
+			let anchor = tracked_volume(&library, drive.path()).await;
+			cache.track_volume(anchor.uuid, drive.path().to_path_buf());
+
+			use super::super::adopt::held;
+			held::hold(drive.path());
+			let register = {
+				let (cache, sibling) = (cache.clone(), sibling.clone());
+				tokio::spawn(async move { cache.register_source(&sibling, Some(anchor)).await })
+			};
+			// A failsafe so a broken hook fails the test instead of hanging it.
+			tokio::time::timeout(Duration::from_secs(120), held::reached(drive.path()))
+				.await
+				.expect("the copy reached its hold");
+
+			let scratch_writable = cache.scratch.index().try_write().is_ok();
+			let creating_free = cache.creating.try_lock().is_some();
+			let pending = !register.is_finished();
+			let mut served = None;
+			if scratch_writable && creating_free {
+				let limit = Duration::from_secs(30);
+				let same = tokio::time::timeout(limit, listed(&cache, &big)).await;
+				let elsewhere = tokio::time::timeout(limit, listed(&cache, &other)).await;
+				let write = tokio::time::timeout(limit, browse_all(&cache, &written, 3)).await;
+				served = Some((same.ok().flatten(), elsewhere.ok().flatten(), write.is_ok()));
+			}
+			held::release(drive.path());
+			register.await.expect("task").expect("register");
+
+			assert!(scratch_writable, "no scratch lock is held between pieces");
+			assert!(creating_free, "resolving a path never waits on the copy");
+			assert!(pending, "the registration answers once the folder moved");
+			assert_eq!(served, Some((Some(COUNT), Some(9), true)));
+
+			cache.handoffs_settled().await;
+			assert_ne!(cache.resolve(&big).volume, VolumeKey::Scratch);
+			assert_eq!(listed(&cache, &big).await, Some(COUNT));
+			assert_eq!(listed(&cache, &written).await, Some(3));
+		}
+
+		/// A drive whose copy of `parent/big` out of scratch is held after its
+		/// first piece, with the registration that started it still waiting.
+		struct HeldCopy {
+			_data: tempfile::TempDir,
+			drive: tempfile::TempDir,
+			cache: Arc<VolumeIndex>,
+			parent: PathBuf,
+			big: PathBuf,
+			/// The arena of a walk of `parent` that was writing into scratch
+			/// when the partition was created, when the test asked for one.
+			orphan: Option<Arc<TokioRwLock<Arena>>>,
+			register: tokio::task::JoinHandle<()>,
+		}
+
+		impl HeldCopy {
+			async fn start(count: usize, parent_walking: bool) -> Self {
+				use super::super::adopt::held;
+				let data = tempfile::tempdir().unwrap();
+				let library = test_library(data.path()).await;
+				let drive = tempfile::tempdir().unwrap();
+				let parent = drive.path().join("parent");
+				let big = parent.join("big");
+				let sibling = drive.path().join("sibling");
+				for dir in [&big, &sibling] {
+					std::fs::create_dir_all(dir).unwrap();
+				}
+				let cache = Arc::new(
+					VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache"),
+				);
+				cache
+					.attach_library(LIBRARY, library.clone())
+					.await
+					.expect("attach");
+				browse_all(&cache, &big, count).await;
+				let orphan = if parent_walking {
+					let arena = cache.create_for_indexing(parent.clone());
+					add_files(&arena, &parent, &["loose"]).await;
+					Some(arena)
+				} else {
+					None
+				};
+				let anchor = tracked_volume(&library, drive.path()).await;
+				cache.track_volume(anchor.uuid, drive.path().to_path_buf());
+
+				held::hold(drive.path());
+				let register = {
+					let cache = cache.clone();
+					tokio::spawn(async move {
+						cache
+							.register_source(&sibling, Some(anchor))
+							.await
+							.expect("register");
+					})
+				};
+				// A failsafe so a broken hook fails the test instead of hanging it.
+				tokio::time::timeout(Duration::from_secs(120), held::reached(drive.path()))
+					.await
+					.expect("the copy reached its hold");
+				assert_eq!(cache.resolve(&big).volume, VolumeKey::Scratch);
+				assert_ne!(cache.resolve(&parent).volume, VolumeKey::Scratch);
+				Self {
+					_data: data,
+					drive,
+					cache,
+					parent,
+					big,
+					orphan,
+					register,
+				}
+			}
+
+			/// List `parent` as `directory_listing` does when nothing covers
+			/// it: clear what is stale, then walk it one level.
+			async fn list_parent(&self) {
+				let arena = self.cache.create_for_indexing(self.parent.clone());
+				self.cache.clear_for_reindex(&self.parent).await;
+				{
+					let mut index = arena.write().await;
+					let mut dir = entry(&self.big);
+					dir.kind = EntryKind::Directory;
+					index
+						.add_entry(self.big.clone(), Uuid::now_v7(), dir)
+						.expect("add");
+				}
+				add_files(&arena, &self.parent, &["loose"]).await;
+				finish_walk(&self.cache, &self.parent, &arena);
+			}
+
+			async fn release(&mut self) {
+				super::super::adopt::held::release(self.drive.path());
+				(&mut self.register).await.expect("register task");
+			}
+		}
+
+		/// B5: a parent listed while a folder in it is being copied leaves the
+		/// copy whole, whether the folder is mid-copy or fully read.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn listing_the_parent_during_the_copy_keeps_every_entry() {
+			for count in [20_000, 10] {
+				let mut held = HeldCopy::start(count, false).await;
+				held.list_parent().await;
+				assert_eq!(listed(&held.cache, &held.big).await, Some(count));
+				held.release().await;
+
+				assert_ne!(held.cache.resolve(&held.big).volume, VolumeKey::Scratch);
+				assert_eq!(listed(&held.cache, &held.big).await, Some(count));
+				assert!(held.cache.is_indexed(&held.big));
+				assert_eq!(listed(&held.cache, &held.parent).await, Some(2));
+
+				held.cache.handoffs_settled().await;
+				assert_eq!(listed(&held.cache, &held.big).await, Some(count));
+			}
+		}
+
+		/// B5, any other writer: entries removed from the partition under the
+		/// copy are noticed before it lands, and the folder is copied again.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_copy_that_lost_entries_is_not_published_short() {
+			for count in [20_000, 10] {
+				let mut held = HeldCopy::start(count, false).await;
+				let slot = held.cache.resolve(&held.parent);
+				let removed = slot
+					.index()
+					.write()
+					.await
+					.remove_directory_tree(&held.parent);
+				assert!(removed > 0);
+				held.release().await;
+
+				assert_ne!(held.cache.resolve(&held.big).volume, VolumeKey::Scratch);
+				assert_eq!(listed(&held.cache, &held.big).await, Some(count));
+				assert!(held.cache.is_indexed(&held.big));
+			}
+		}
+
+		/// A copy given up after its parent was listed takes back what it
+		/// copied, not the folder's own row in the parent's listing.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn giving_up_a_copy_keeps_the_folder_in_its_parents_listing() {
+			let mut held = HeldCopy::start(20_000, false).await;
+			held.list_parent().await;
+			// A walk of the folder into scratch is what makes the copy give up.
+			held.cache.create_for_indexing(held.big.clone());
+			held.release().await;
+
+			assert_eq!(listed(&held.cache, &held.parent).await, Some(2));
+			assert!(!held.cache.is_indexed(&held.big), "it is walked afresh");
+			let slot = held.cache.resolve(&held.big);
+			assert_ne!(slot.volume, VolumeKey::Scratch);
+			assert_eq!(slot.index().read().await.child_count(&held.big), Some(0));
+		}
+
+		/// A snapshot asked for during the copy is written once the copy has
+		/// landed, never with the folder partway.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_snapshot_saved_during_the_copy_holds_the_whole_folder() {
+			const COUNT: usize = 20_000;
+			let mut held = HeldCopy::start(COUNT, false).await;
+			held.list_parent().await;
+			let slot = held.cache.resolve(&held.parent);
+			let save = {
+				let (cache, parent) = (held.cache.clone(), held.parent.clone());
+				tokio::spawn(async move { cache.save_snapshot(&parent).await })
+			};
+			held.release().await;
+			save.await.expect("task").expect("save");
+			let saved = slot.last_saved_entries.load(Ordering::Acquire);
+			assert_ne!(saved, u64::MAX, "the snapshot was written");
+			assert!(saved >= COUNT as u64, "saved {saved} entries");
+		}
+
+		/// B6: a walk of the parent that was writing into scratch when the
+		/// partition was created ends during the copy. What it wrote is
+		/// dropped; the folder scratch still serves is not.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn an_orphaned_parent_walk_ending_mid_copy_keeps_the_folder_served() {
+			const COUNT: usize = 20_000;
+			let mut held = HeldCopy::start(COUNT, true).await;
+			let orphan = held.orphan.take().expect("a walk of the parent");
+			finish_walk(&held.cache, &held.parent, &orphan);
+			// The held copy is the one still pending once the orphan's discard
+			// has run.
+			let mut pending = held.cache.adoptions.subscribe();
+			tokio::time::timeout(
+				Duration::from_secs(120),
+				pending.wait_for(|pending| *pending <= 1),
+			)
+			.await
+			.expect("the orphan's discard ran")
+			.expect("counter");
+			assert!(
+				!orphan.read().await.has_entry(&held.parent.join("loose")),
+				"the orphaned walk's own output is dropped"
+			);
+			assert_eq!(held.cache.resolve(&held.big).volume, VolumeKey::Scratch);
+			assert_eq!(listed(&held.cache, &held.big).await, Some(COUNT));
+			assert!(held.cache.is_indexed(&held.big));
+
+			held.release().await;
+			assert_ne!(held.cache.resolve(&held.big).volume, VolumeKey::Scratch);
+			assert_eq!(listed(&held.cache, &held.big).await, Some(COUNT));
+			assert!(held.cache.is_indexed(&held.big));
+
+			held.cache.handoffs_settled().await;
+			assert_eq!(listed(&held.cache, &held.big).await, Some(COUNT));
+			assert_eq!(scratch_count(&held.cache, &held.big).await, 0);
+		}
+
+		/// Files in `deep/` of the drive [`SnapshotDrive`] sets up.
+		const DEEP: usize = 5_000;
+
+		/// A drive with a saved snapshot: ten loose files, `deep/` with
+		/// [`DEEP`] files and `sub/` with three.
+		struct SnapshotDrive {
+			data: tempfile::TempDir,
+			drive: tempfile::TempDir,
+			uuid: Uuid,
+		}
+
+		impl SnapshotDrive {
+			async fn new() -> Self {
+				let this = Self {
+					data: tempfile::tempdir().unwrap(),
+					drive: tempfile::tempdir().unwrap(),
+					uuid: Uuid::now_v7(),
+				};
+				std::fs::create_dir(this.deep()).unwrap();
+				std::fs::create_dir(this.sub()).unwrap();
+				let cache = this.session();
+				cache.track_volume(this.uuid, this.root().to_path_buf());
+				let arena = cache.create_for_indexing(this.root().to_path_buf());
+				this.list_root_into(&arena).await;
+				let names: Vec<String> = (0..DEEP).map(|i| format!("file-{i}")).collect();
+				let names: Vec<&str> = names.iter().map(String::as_str).collect();
+				add_files(&arena, &this.deep(), &names).await;
+				add_files(&arena, &this.sub(), &["a", "b", "c"]).await;
+				finish_walk(&cache, this.root(), &arena);
+				cache.save_snapshot(this.root()).await.expect("save");
+				this
+			}
+
+			fn root(&self) -> &Path {
+				self.drive.path()
+			}
+
+			fn deep(&self) -> PathBuf {
+				self.root().join("deep")
+			}
+
+			fn sub(&self) -> PathBuf {
+				self.root().join("sub")
+			}
+
+			/// A new session over the same data directory, tracking nothing.
+			fn session(&self) -> Arc<VolumeIndex> {
+				Arc::new(
+					VolumeIndex::with_sources_dir(Some(self.data.path().to_path_buf()))
+						.expect("cache"),
+				)
+			}
+
+			/// What a one-level walk of the root finds.
+			async fn list_root_into(&self, arena: &Arc<TokioRwLock<Arena>>) {
+				let names: Vec<String> = (0..10).map(|i| format!("loose-{i}")).collect();
+				let names: Vec<&str> = names.iter().map(String::as_str).collect();
+				add_files(arena, self.root(), &names).await;
+				let mut index = arena.write().await;
+				for dir in [self.deep(), self.sub()] {
+					let mut dir = entry(&dir);
+					dir.kind = EntryKind::Directory;
+					index
+						.add_entry(dir.path.clone(), Uuid::now_v7(), dir)
+						.expect("add");
+				}
+			}
+
+			/// A session that browsed the root into scratch, then tracked the
+			/// drive and restored its snapshot with the copy held.
+			async fn restored_mid_copy(&self) -> (Arc<VolumeIndex>, Arc<Partition>) {
+				use super::super::adopt::held;
+				let cache = self.session();
+				let arena = cache.create_for_indexing(self.root().to_path_buf());
+				self.list_root_into(&arena).await;
+				finish_walk(&cache, self.root(), &arena);
+				assert_eq!(cache.resolve(self.root()).volume, VolumeKey::Scratch);
+
+				held::hold(self.root());
+				cache.track_volume(self.uuid, self.root().to_path_buf());
+				assert_eq!(cache.resolve(self.root()).volume, VolumeKey::Scratch);
+				// A failsafe so a broken hook fails the test instead of hanging it.
+				tokio::time::timeout(Duration::from_secs(120), held::reached(self.root()))
+					.await
+					.expect("the copy reached its hold");
+				assert!(cache.ensure_restored(self.root()).await);
+				assert!(cache.restored_from_snapshot(self.root()));
+				let slot = cache.slots.read()[&VolumeKey::Id(self.uuid)].clone();
+				(cache, slot)
+			}
+
+			async fn release(&self, slot: &Partition) {
+				super::super::adopt::held::release(self.root());
+				tokio::time::timeout(Duration::from_secs(120), slot.handed_over())
+					.await
+					.expect("the handoff ended");
+			}
+
+			/// What the root, `deep/` and `sub/` list.
+			async fn counts(&self, cache: &VolumeIndex) -> [Option<usize>; 3] {
+				[
+					listed(cache, self.root()).await,
+					listed(cache, &self.deep()).await,
+					listed(cache, &self.sub()).await,
+				]
+			}
+
+			/// Save the drive and list it from a new session.
+			async fn counts_next_session(&self, cache: &VolumeIndex) -> [Option<usize>; 3] {
+				cache.save_snapshot(self.root()).await.expect("save");
+				let next = self.session();
+				next.track_volume(self.uuid, self.root().to_path_buf());
+				assert!(next.ensure_restored(self.root()).await);
+				assert!(next.is_indexed(self.root()));
+				self.counts(&next).await
+			}
+		}
+
+		/// B7: a drive whose root was browsed is mapped, with the cache calls
+		/// `map_volume` makes. The walk belongs to the drive's partition, so
+		/// what it found is listed, and listed again in the next session.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn mapping_a_drive_whose_root_was_browsed_keeps_the_walk() {
+			use super::super::adopt::held;
+			const COUNT: usize = 5_000;
+			let data = tempfile::tempdir().unwrap();
+			let drive = tempfile::tempdir().unwrap();
+			let root = drive.path().to_path_buf();
+			let deep = root.join("deep");
+			std::fs::create_dir(&deep).unwrap();
+			let session = || {
+				Arc::new(
+					VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache"),
+				)
+			};
+			let uuid = Uuid::now_v7();
+			let cache = session();
+			browse_all(&cache, &root, 10).await;
+
+			held::hold(&root);
+			cache.track_volume(uuid, root.clone());
+			let prepare = {
+				let (cache, root) = (cache.clone(), root.clone());
+				tokio::spawn(async move { cache.prepare_walk(&root).await })
+			};
+			tokio::time::timeout(Duration::from_secs(120), held::reached(&root))
+				.await
+				.expect("the copy reached its hold");
+			// Held until the walk has its arena or is seen waiting for one.
+			while !prepare.is_finished() && cache.handoff_waiters(&root) == 0 {
+				tokio::task::yield_now().await;
+			}
+			held::release(&root);
+			let arena = prepare.await.expect("task");
+			let names: Vec<String> = (0..COUNT).map(|i| format!("file-{i}")).collect();
+			let names: Vec<&str> = names.iter().map(String::as_str).collect();
+			add_files(&arena, &deep, &names).await;
+			finish_walk(&cache, &root, &arena);
+			cache.save_snapshot(&root).await.expect("save");
+			cache.handoffs_settled().await;
+
+			let next = session();
+			next.track_volume(uuid, root.clone());
+			next.ensure_restored(&root).await;
+			assert_eq!(
+				[
+					listed(&cache, &root).await,
+					listed(&cache, &deep).await,
+					listed(&next, &root).await,
+					listed(&next, &deep).await,
+				],
+				[Some(11), Some(COUNT), Some(11), Some(COUNT)],
+				"root and deep, in this session and the next"
+			);
+			assert!(cache.is_indexed(&root));
+			assert!(next.is_indexed(&root));
+		}
+
+		/// B8: a file added to the folder during the copy has the copy made
+		/// again, which takes nothing the snapshot restored.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_file_added_during_the_copy_keeps_the_restored_snapshot() {
+			let drive = SnapshotDrive::new().await;
+			let (cache, slot) = drive.restored_mid_copy().await;
+			add_files(&cache.scratch.index(), drive.root(), &["late"]).await;
+			drive.release(&slot).await;
+
+			let whole = [Some(13), Some(DEEP), Some(3)];
+			assert_eq!(drive.counts(&cache).await, whole);
+			assert!(cache.is_indexed(drive.root()));
+			assert_eq!(drive.counts_next_session(&cache).await, whole);
+		}
+
+		/// B8: a folder inside the one being copied is opened during the copy.
+		/// Its walk is into scratch, so it is left out, and the rest lands over
+		/// what the snapshot restored.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_subfolder_opened_during_the_copy_keeps_the_restored_snapshot() {
+			let drive = SnapshotDrive::new().await;
+			let (cache, slot) = drive.restored_mid_copy().await;
+			let walk = cache.create_for_indexing(drive.sub());
+			cache.clear_for_reindex(&drive.sub()).await;
+			add_files(&walk, &drive.sub(), &["a"]).await;
+			drive.release(&slot).await;
+
+			let whole = [Some(12), Some(DEEP), Some(3)];
+			assert_eq!(drive.counts(&cache).await, whole);
+			assert!(cache.is_indexed(drive.root()));
+			finish_walk(&cache, &drive.sub(), &walk);
+			assert_eq!(drive.counts(&cache).await, whole);
+			assert_eq!(drive.counts_next_session(&cache).await, whole);
+		}
+
+		/// A copy given up over a restored snapshot takes back what it added
+		/// and nothing else.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn giving_up_a_copy_takes_back_only_what_it_added() {
+			let drive = SnapshotDrive::new().await;
+			let cache = drive.session();
+			let arena = cache.create_for_indexing(drive.root().to_path_buf());
+			drive.list_root_into(&arena).await;
+			add_files(&arena, &drive.root().join("new"), &["x", "y"]).await;
+			finish_walk(&cache, drive.root(), &arena);
+
+			use super::super::adopt::held;
+			held::hold(drive.root());
+			cache.track_volume(drive.uuid, drive.root().to_path_buf());
+			cache.resolve(drive.root());
+			tokio::time::timeout(Duration::from_secs(120), held::reached(drive.root()))
+				.await
+				.expect("the copy reached its hold");
+			assert!(cache.ensure_restored(drive.root()).await);
+			let slot = cache.slots.read()[&VolumeKey::Id(drive.uuid)].clone();
+			assert!(slot
+				.index()
+				.read()
+				.await
+				.has_entry(&drive.root().join("new/x")));
+			// A walk of the folder itself into scratch is what gives it up.
+			cache.create_for_indexing(drive.root().to_path_buf());
+			drive.release(&slot).await;
+
+			assert_eq!(drive.counts(&cache).await, [Some(12), Some(DEEP), Some(3)]);
+			let index = slot.index();
+			let index = index.read().await;
+			assert!(!index.has_entry(&drive.root().join("new")));
+			assert_eq!(
+				index.subtree_file_count(drive.root()),
+				Some(DEEP as u32 + 13),
+				"the totals went with what was taken back"
+			);
+		}
+
+		/// A folder that changes under every copy made a piece at a time still
+		/// lands whole, over what the snapshot restored.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_folder_that_keeps_changing_still_lands() {
+			use super::super::adopt::held;
+			let drive = SnapshotDrive::new().await;
+			let (cache, slot) = drive.restored_mid_copy().await;
+			let scratch = cache.scratch.index();
+			add_files(&scratch, drive.root(), &["late-1"]).await;
+			held::step(drive.root());
+			tokio::time::timeout(Duration::from_secs(120), held::reached(drive.root()))
+				.await
+				.expect("the copy is made again");
+			add_files(&scratch, drive.root(), &["late-2"]).await;
+			drive.release(&slot).await;
+
+			let whole = [Some(14), Some(DEEP), Some(3)];
+			assert_eq!(drive.counts(&cache).await, whole);
+			assert!(cache.is_indexed(drive.root()));
+			assert_eq!(drive.counts_next_session(&cache).await, whole);
+		}
+
+		/// With no snapshot, a folder walked into scratch during the copy is
+		/// not recorded as walked; the folder around it lands without it.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_subfolder_walked_during_the_copy_is_left_to_be_walked_afresh() {
+			let mut held = HeldCopy::start(20_000, false).await;
+			let sub = held.big.join("sub");
+			let walk = held.cache.create_for_indexing(sub.clone());
+			add_files(&walk, &sub, &["a"]).await;
+			held.release().await;
+
+			assert_eq!(listed(&held.cache, &held.big).await, Some(20_001));
+			assert!(held.cache.is_indexed(&held.big));
+			let slot = held.cache.resolve(&sub);
+			assert_ne!(slot.volume, VolumeKey::Scratch);
+			assert!(!held.cache.is_indexed(&sub));
+			assert_eq!(slot.index().read().await.child_count(&sub), Some(0));
+
+			finish_walk(&held.cache, &sub, &walk);
+			held.cache.handoffs_settled().await;
+			assert!(!held.cache.is_indexed(&sub));
+			assert_eq!(scratch_count(&held.cache, &held.big).await, 0);
+		}
+
+		/// A handoff that panics lets go of everything that waits on it, and
+		/// leaves nothing of a half-made copy to be served.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_handoff_that_panics_releases_the_drive() {
+			let data = tempfile::tempdir().unwrap();
+			let drive = tempfile::tempdir().unwrap();
+			let root = drive.path().to_path_buf();
+			let cache =
+				VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache");
+			browse_all(&cache, &root, 20_000).await;
+			super::super::adopt::held::fail(&root);
+			cache.track_volume(Uuid::now_v7(), root.clone());
+			cache.resolve(&root);
+
+			let limit = Duration::from_secs(60);
+			tokio::time::timeout(limit, cache.save_snapshot(&root))
+				.await
+				.expect("a save does not wait forever")
+				.expect("save");
+			tokio::time::timeout(limit, cache.handoffs_settled())
+				.await
+				.expect("settled");
+			assert!(cache.scratch.handing_over.read().is_empty());
+			let slot = cache.resolve(&root);
+			assert_ne!(slot.volume, VolumeKey::Scratch);
+			assert!(slot.adopting.read().is_empty());
+			assert!(!cache.is_indexed(&root), "it is walked afresh");
+			assert_eq!(slot.index().read().await.child_count(&root).unwrap_or(0), 0);
+		}
+
+		/// Files in each source of the B9 tests.
+		const STORED: usize = 200;
+
+		/// Every file under `root` in the partition of drive `volume`, with
+		/// the id it carries there.
+		async fn file_ids(
+			cache: &VolumeIndex,
+			volume: Uuid,
+			root: &Path,
+		) -> BTreeMap<PathBuf, Option<Uuid>> {
+			let slot = cache.slots.read()[&VolumeKey::Id(volume)].clone();
+			let index = slot.index();
+			let index = index.read().await;
+			index
+				.entries_beneath(root)
+				.into_iter()
+				.filter(|path| {
+					index
+						.get_entry_ref(path)
+						.is_some_and(|entry| entry.kind == EntryKind::File)
+				})
+				.map(|path| {
+					let uuid = index.get_entry_uuid(&path);
+					(path, uuid)
+				})
+				.collect()
+		}
+
+		/// How many of `stored`'s files carry their store's id, and how many
+		/// files `held` has that the store does not know.
+		fn kept(
+			held: &BTreeMap<PathBuf, Option<Uuid>>,
+			stored: &BTreeMap<PathBuf, Option<Uuid>>,
+		) -> (usize, usize) {
+			(
+				stored
+					.iter()
+					.filter(|(path, uuid)| held.get(*path) == Some(*uuid))
+					.count(),
+				held.keys()
+					.filter(|path| !stored.contains_key(*path))
+					.count(),
+			)
+		}
+
+		/// Write [`STORED`] files under the source at `root` to its store,
+		/// and record its counts the way a finished walk does. Answers the
+		/// store's id of each file.
+		async fn stored_source(
+			cache: &VolumeIndex,
+			root: &Path,
+		) -> BTreeMap<PathBuf, Option<Uuid>> {
+			let store = cache.store_for(root).await.expect("store");
+			assert_eq!(store.root(), root);
+			let mut ids = BTreeMap::new();
+			for i in 0..STORED {
+				let path = root.join(format!("file-{i}"));
+				let uuid = store.identify_one(&entry(&path), None).await;
+				ids.insert(path, Some(uuid.expect("identified")));
+			}
+			store.flush().await.expect("flush");
+			let arena = cache.create_for_indexing(root.to_path_buf());
+			add_files(&arena, root, &["walked"]).await;
+			finish_walk(cache, root, &arena);
+			cache.save_snapshot(root).await.expect("save");
+			ids
+		}
+
+		/// Browse `dir`, where the walk also finds a file no store knows.
+		async fn browse_stored(cache: &VolumeIndex, dir: &Path) {
+			let mut names: Vec<String> = (0..STORED).map(|i| format!("file-{i}")).collect();
+			names.push("unstored".to_string());
+			let names: Vec<&str> = names.iter().map(String::as_str).collect();
+			browse(cache, dir, &names).await;
+		}
+
+		/// Wait until the handoffs and the store fills of a drive are over.
+		async fn refilled(cache: &VolumeIndex, volume: Uuid) {
+			let slot = cache.slots.read()[&VolumeKey::Id(volume)].clone();
+			tokio::time::timeout(Duration::from_secs(120), async {
+				cache.handoffs_settled().await;
+				while !slot.filling_from_store.read().is_empty() {
+					tokio::task::yield_now().await;
+				}
+			})
+			.await
+			.expect("the handoff and the fill ended");
+		}
+
+		/// A library with an outer source, and one nested two folders down
+		/// when `nested`, both with records in their stores and a drive
+		/// snapshot that cannot be read.
+		struct StoredDrive {
+			data: tempfile::TempDir,
+			_drive: tempfile::TempDir,
+			library: Arc<Database>,
+			volume: Uuid,
+			outer: PathBuf,
+			inner: PathBuf,
+			outer_id: Uuid,
+			inner_id: Option<Uuid>,
+			outer_files: BTreeMap<PathBuf, Option<Uuid>>,
+			inner_files: BTreeMap<PathBuf, Option<Uuid>>,
+			/// The outer store's id of the inner source's own folder.
+			inner_folder: Option<Uuid>,
+		}
+
+		impl StoredDrive {
+			async fn new(nested: bool) -> Self {
+				let data = tempfile::tempdir().unwrap();
+				let library = test_library(data.path()).await;
+				let drive = tempfile::tempdir().unwrap();
+				let outer = drive.path().join("outer");
+				let inner = outer.join("deep").join("inner");
+				std::fs::create_dir_all(&inner).unwrap();
+				let cache =
+					VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache");
+				cache
+					.attach_library(LIBRARY, library.clone())
+					.await
+					.expect("attach");
+				let anchor = tracked_volume(&library, drive.path()).await;
+				let volume = anchor.uuid;
+				let outer_id = cache
+					.register_source(&outer, Some(anchor.clone()))
+					.await
+					.expect("outer");
+				let (mut inner_id, mut inner_folder) = (None, None);
+				let mut inner_files = BTreeMap::new();
+				if nested {
+					// The outer source was kept first, so its store has rows
+					// for what the inner one keeps now.
+					let store = cache.store_for(&outer).await.expect("store");
+					for dir in [outer.join("deep"), inner.clone()] {
+						let mut dir = entry(&dir);
+						dir.kind = EntryKind::Directory;
+						inner_folder = store.identify_one(&dir, None).await;
+					}
+					store
+						.identify_one(&entry(&inner.join("file-0")), None)
+						.await
+						.expect("identified");
+					store.flush().await.expect("flush");
+					inner_id = Some(
+						cache
+							.register_source(&inner, Some(anchor))
+							.await
+							.expect("inner"),
+					);
+					inner_files = stored_source(&cache, &inner).await;
+				}
+				let outer_files = stored_source(&cache, &outer).await;
+				let snapshot = cache.snapshot_path_for(&outer).expect("snapshot path");
+				assert!(snapshot.exists());
+				std::fs::write(&snapshot, b"this is not a snapshot").unwrap();
+				Self {
+					data,
+					_drive: drive,
+					library,
+					volume,
+					outer,
+					inner,
+					outer_id,
+					inner_id,
+					outer_files,
+					inner_files,
+					inner_folder,
+				}
+			}
+
+			/// A session that browsed both folders before the library opened,
+			/// with the copy out of scratch held after its first piece.
+			async fn browsed_then_attached(&self) -> Arc<VolumeIndex> {
+				use super::super::adopt::held;
+				let cache = Arc::new(
+					VolumeIndex::with_sources_dir(Some(self.data.path().to_path_buf()))
+						.expect("cache"),
+				);
+				browse_stored(&cache, &self.outer).await;
+				if self.inner_id.is_some() {
+					browse_stored(&cache, &self.inner).await;
+				}
+				held::hold(self._drive.path());
+				cache
+					.attach_library(LIBRARY, self.library.clone())
+					.await
+					.expect("attach");
+				tokio::time::timeout(Duration::from_secs(120), held::reached(self._drive.path()))
+					.await
+					.expect("the copy reached its hold");
+				cache
+			}
+
+			fn release(&self) {
+				super::super::adopt::held::release(self._drive.path());
+			}
+
+			/// [`kept`] for the outer source without the inner one, and for
+			/// the inner one.
+			async fn kept(&self, cache: &VolumeIndex) -> [(usize, usize); 2] {
+				let mut outer = file_ids(cache, self.volume, &self.outer).await;
+				let inner = file_ids(cache, self.volume, &self.inner).await;
+				outer.retain(|path, _| !path.starts_with(&self.inner));
+				[
+					kept(&outer, &self.outer_files),
+					kept(&inner, &self.inner_files),
+				]
+			}
+		}
+
+		/// B9: a source moved onto a folder that was browsed, on a drive with
+		/// no partition yet, keeps its store's ids there, in this session and
+		/// out of the snapshot in the next.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn relocating_onto_a_browsed_folder_keeps_the_stores_ids() {
+			use super::super::adopt::held;
+			let stored = StoredDrive::new(false).await;
+			let destination = tempfile::tempdir().unwrap();
+			let moved = destination.path().join("moved");
+			std::fs::create_dir(&moved).unwrap();
+			let session = || {
+				Arc::new(
+					VolumeIndex::with_sources_dir(Some(stored.data.path().to_path_buf()))
+						.expect("cache"),
+				)
+			};
+			let cache = session();
+			cache
+				.attach_library(LIBRARY, stored.library.clone())
+				.await
+				.expect("attach");
+			browse_stored(&cache, &moved).await;
+			assert_eq!(cache.resolve(&moved).volume, VolumeKey::Scratch);
+			let anchor = tracked_volume(&stored.library, destination.path()).await;
+			let volume = anchor.uuid;
+
+			held::hold(destination.path());
+			let relocate = {
+				let (cache, moved, id) = (cache.clone(), moved.clone(), stored.outer_id);
+				tokio::spawn(async move { cache.relocate_source(id, &moved, Some(anchor)).await })
+			};
+			tokio::time::timeout(Duration::from_secs(120), held::reached(destination.path()))
+				.await
+				.expect("the copy reached its hold");
+			// Held until the move is done or something waits for the copy.
+			while !relocate.is_finished() && cache.handoff_waiters(&moved) == 0 {
+				tokio::task::yield_now().await;
+			}
+			held::release(destination.path());
+			relocate.await.expect("task").expect("relocate");
+			refilled(&cache, volume).await;
+
+			let expected: BTreeMap<PathBuf, Option<Uuid>> = stored
+				.outer_files
+				.iter()
+				.map(|(path, uuid)| (moved.join(path.file_name().unwrap()), *uuid))
+				.collect();
+			let now = kept(&file_ids(&cache, volume, &moved).await, &expected);
+			cache.save_snapshot(&moved).await.expect("save");
+			let next = session();
+			next.attach_library(LIBRARY, stored.library.clone())
+				.await
+				.expect("attach");
+			assert!(next.ensure_restored(&moved).await);
+			assert!(next.restored_from_snapshot(&moved));
+			let later = kept(&file_ids(&next, volume, &moved).await, &expected);
+			assert_eq!(
+				[now, later],
+				[(STORED, 0); 2],
+				"(files with the store's id, files the store lacks), now and next session"
+			);
+			assert!(cache.is_indexed(&moved));
+		}
+
+		/// B9, on a drive whose partition exists and is mid-handoff when the
+		/// source moves: the store fills the partition, never scratch.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn relocating_during_a_handoff_fills_the_partition() {
+			use super::super::adopt::held;
+			let stored = StoredDrive::new(false).await;
+			let destination = tempfile::tempdir().unwrap();
+			let moved = destination.path().join("moved");
+			std::fs::create_dir(&moved).unwrap();
+			let cache = Arc::new(
+				VolumeIndex::with_sources_dir(Some(stored.data.path().to_path_buf()))
+					.expect("cache"),
+			);
+			cache
+				.attach_library(LIBRARY, stored.library.clone())
+				.await
+				.expect("attach");
+			browse_stored(&cache, &moved).await;
+			let anchor = tracked_volume(&stored.library, destination.path()).await;
+			let volume = anchor.uuid;
+			held::hold(destination.path());
+			cache.track_volume(volume, destination.path().to_path_buf());
+			cache.resolve(&moved);
+			tokio::time::timeout(Duration::from_secs(120), held::reached(destination.path()))
+				.await
+				.expect("the copy reached its hold");
+			let relocate = {
+				let (cache, moved, id) = (cache.clone(), moved.clone(), stored.outer_id);
+				tokio::spawn(async move { cache.relocate_source(id, &moved, Some(anchor)).await })
+			};
+			while !relocate.is_finished() && cache.handoff_waiters(&moved) == 0 {
+				tokio::task::yield_now().await;
+			}
+			held::release(destination.path());
+			relocate.await.expect("task").expect("relocate");
+			refilled(&cache, volume).await;
+			let expected: BTreeMap<PathBuf, Option<Uuid>> = stored
+				.outer_files
+				.iter()
+				.map(|(path, uuid)| (moved.join(path.file_name().unwrap()), *uuid))
+				.collect();
+			assert_eq!(
+				kept(&file_ids(&cache, volume, &moved).await, &expected),
+				(STORED, 0)
+			);
+		}
+
+		/// B9: a library opened over folders already browsed, with a drive
+		/// snapshot that cannot be read, rebuilds each source from its store
+		/// with the store's ids, one nested in another included.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_rebuild_over_browsed_folders_keeps_the_stores_ids() {
+			for nested in [false, true] {
+				let stored = StoredDrive::new(nested).await;
+				let cache = stored.browsed_then_attached().await;
+				assert!(cache.ensure_restored(&stored.outer).await);
+				stored.release();
+				refilled(&cache, stored.volume).await;
+				let inner = if nested { STORED } else { 0 };
+				assert_eq!(
+					stored.kept(&cache).await,
+					[(STORED, 0), (inner, 0)],
+					"outer and inner, nested: {nested}"
+				);
+				assert!(cache.is_indexed(&stored.outer));
+			}
+		}
+
+		/// B9: `rebuild_from_store`, which a backup restore uses, asked while
+		/// the folder is being handed over. The outer source is rebuilt after
+		/// the inner one was filled, and takes nothing from it.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn rebuilding_an_outer_source_keeps_the_filled_inner_one() {
+			for inner_first in [true, false] {
+				let stored = StoredDrive::new(true).await;
+				let cache = stored.browsed_then_attached().await;
+				let inner_id = stored.inner_id.expect("nested");
+				let order = if inner_first {
+					[inner_id, stored.outer_id]
+				} else {
+					[stored.outer_id, inner_id]
+				};
+				let rebuild = {
+					let cache = cache.clone();
+					tokio::spawn(async move {
+						for id in order {
+							cache.rebuild_from_store(id).await.expect("rebuilt");
+						}
+					})
+				};
+				while !rebuild.is_finished() && cache.handoff_waiters(&stored.outer) == 0 {
+					tokio::task::yield_now().await;
+				}
+				stored.release();
+				rebuild.await.expect("task");
+				refilled(&cache, stored.volume).await;
+				assert_eq!(
+					stored.kept(&cache).await,
+					[(STORED, 0), (STORED, 0)],
+					"outer and inner, inner first: {inner_first}"
+				);
+				assert!(cache.is_indexed(&stored.outer) && cache.is_indexed(&stored.inner));
+				let index = cache.resolve_index(&stored.inner);
+				assert_eq!(
+					index.read().await.get_entry_uuid(&stored.inner),
+					stored.inner_folder,
+					"the inner source's folder is a record of the outer one"
+				);
+			}
+		}
+
+		/// B9: a walk that waited for the same handoff as a refill starts
+		/// after the refill cleared the copy, so what it finds stays.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		async fn a_walk_waiting_on_the_handoff_outlives_the_refills_clear() {
+			let stored = StoredDrive::new(false).await;
+			let cache = stored.browsed_then_attached().await;
+			assert!(cache.ensure_restored(&stored.outer).await);
+			let mut walk = Box::pin(async {
+				let arena = cache.prepare_walk(&stored.outer).await;
+				add_files(&arena, &stored.outer, &["added"]).await;
+			});
+			assert!(
+				futures::poll!(&mut walk).is_pending(),
+				"the walk waits for the handoff"
+			);
+			stored.release();
+			walk.await;
+			refilled(&cache, stored.volume).await;
+			assert_eq!(
+				stored.kept(&cache).await[0],
+				(STORED, 1),
+				"the store's files, and the one the walk added"
+			);
+		}
+
+		/// B9: a source emptied for its fill is not served out of a walked
+		/// folder around it, where it would list as short or empty.
+		#[tokio::test]
+		async fn a_source_being_filled_is_not_served_by_a_walked_parent() {
+			let drive = tempfile::tempdir().unwrap();
+			let source = drive.path().join("source");
+			std::fs::create_dir(&source).unwrap();
+			let cache = isolated_cache();
+			cache.track_volume(Uuid::now_v7(), drive.path().to_path_buf());
+			browse(&cache, drive.path(), &["loose"]).await;
+			let slot = cache.resolve(&source);
+			slot.filling_from_store.write().insert(source.clone());
+			assert!(cache.get_for_search(&source).is_none());
+			assert!(cache.get_for_search(drive.path()).is_some());
+			slot.indexed_paths.write().insert(source.clone());
+			assert!(cache.get_for_search(&source).is_some());
+		}
+
+		/// Release-build timings for the handoff: how long `track` (the first
+		/// source's registration) takes at 200k and 1M browsed entries, and the
+		/// longest a listing waited on its arena's lock meanwhile, on the same
+		/// drive and on another untracked drive, with a scratch writer running.
+		/// Not part of the suite: `cargo test --release -- --ignored
+		/// handoff_timings --nocapture`.
+		#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+		#[ignore]
+		async fn handoff_timings() {
+			for count in [200_000usize, 1_000_000] {
+				let data = tempfile::tempdir().unwrap();
+				let library = test_library(data.path()).await;
+				let drive = tempfile::tempdir().unwrap();
+				let elsewhere = tempfile::tempdir().unwrap();
+				let big = drive.path().join("big");
+				let sibling = drive.path().join("sibling");
+				let other = elsewhere.path().join("other");
+				let written = elsewhere.path().join("written");
+				for dir in [&big, &sibling, &other, &written] {
+					std::fs::create_dir_all(dir).unwrap();
+				}
+				let cache = Arc::new(
+					VolumeIndex::with_sources_dir(Some(data.path().to_path_buf())).expect("cache"),
+				);
+				cache
+					.attach_library(LIBRARY, library.clone())
+					.await
+					.expect("attach");
+				browse_all(&cache, &big, count).await;
+				browse_all(&cache, &other, 100).await;
+				let anchor = tracked_volume(&library, drive.path()).await;
+				cache.track_volume(anchor.uuid, drive.path().to_path_buf());
+
+				let done = Arc::new(AtomicBool::new(false));
+				let probe = |dir: PathBuf| {
+					let (cache, done) = (cache.clone(), done.clone());
+					tokio::spawn(async move {
+						let mut worst = Duration::ZERO;
+						let mut reads = 0u64;
+						while !done.load(Ordering::Acquire) {
+							let started = Instant::now();
+							let index = cache.get_for_search(&dir).expect("covered");
+							let children = index.read().await.child_count(&dir);
+							worst = worst.max(started.elapsed());
+							assert!(children.is_some());
+							reads += 1;
+							tokio::task::yield_now().await;
+						}
+						(worst, reads)
+					})
+				};
+				let same = probe(big.clone());
+				let other_drive = probe(other.clone());
+				let writer = {
+					let (cache, done, written) = (cache.clone(), done.clone(), written.clone());
+					tokio::spawn(async move {
+						let mut worst = Duration::ZERO;
+						let mut round = 0usize;
+						while !done.load(Ordering::Acquire) {
+							let index = cache.resolve_index(&written);
+							let started = Instant::now();
+							let mut index = index.write().await;
+							worst = worst.max(started.elapsed());
+							let path = written.join(format!("w-{round}"));
+							index
+								.add_entry(path.clone(), Uuid::now_v7(), entry(&path))
+								.expect("add");
+							drop(index);
+							round += 1;
+							tokio::time::sleep(Duration::from_millis(1)).await;
+						}
+						worst
+					})
+				};
+				tokio::time::sleep(Duration::from_millis(50)).await;
+
+				let started = Instant::now();
+				cache
+					.register_source(&sibling, Some(anchor))
+					.await
+					.expect("register");
+				let track = started.elapsed();
+				cache.handoffs_settled().await;
+				let settled = started.elapsed();
+				done.store(true, Ordering::Release);
+				let (same_worst, same_reads) = same.await.unwrap();
+				let (other_worst, other_reads) = other_drive.await.unwrap();
+				let writer_worst = writer.await.unwrap();
+				assert_ne!(cache.resolve(&big).volume, VolumeKey::Scratch);
+				assert_eq!(listed(&cache, &big).await, Some(count));
+				println!(
+					"TIMINGS count={count} track={track:?} settled(copy+grace+discard)={settled:?} \
+					 same_drive_listing_max={same_worst:?} ({same_reads} reads) \
+					 other_drive_listing_max={other_worst:?} ({other_reads} reads) \
+					 scratch_writer_max={writer_worst:?}"
+				);
+			}
+		}
 	}
 }

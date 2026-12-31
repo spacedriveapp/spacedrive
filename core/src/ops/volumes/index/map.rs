@@ -110,11 +110,7 @@ pub async fn map_volume(
 		)));
 	}
 
-	// Seed the partition from its snapshot before walking over it: duplicate
-	// paths keep their identities, and a partition that skipped restore would
-	// be barred from saving over the existing snapshot.
-	cache.ensure_restored(&volume.mount_point).await;
-	let index = cache.create_for_indexing(volume.mount_point.clone());
+	let index = cache.prepare_walk(&volume.mount_point).await;
 
 	let mut config = IndexerJobConfig::new(sd_path, options.scope, true);
 	config.retention = options.retention;

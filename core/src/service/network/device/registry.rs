@@ -543,6 +543,20 @@ impl DeviceRegistry {
 		self.node_to_device.get(&node_id).copied()
 	}
 
+	/// Get the paired device whose recorded node is `node_id`.
+	pub fn get_paired_device_by_node(&self, node_id: EndpointId) -> Option<Uuid> {
+		let device_id = self.get_device_by_node(node_id)?;
+		match self.devices.get(&device_id)? {
+			DeviceState::Paired { info, .. }
+			| DeviceState::Connected { info, .. }
+			| DeviceState::Disconnected { info, .. } => {
+				let paired_node = info.network_fingerprint.node_id.parse::<EndpointId>();
+				(paired_node.ok() == Some(node_id)).then_some(device_id)
+			}
+			DeviceState::Discovered { .. } | DeviceState::Pairing { .. } => None,
+		}
+	}
+
 	/// Get device ID by session ID
 	pub fn get_device_by_session(&self, session_id: Uuid) -> Option<Uuid> {
 		self.session_to_device.get(&session_id).copied()

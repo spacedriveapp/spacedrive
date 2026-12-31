@@ -17,7 +17,8 @@
 //! here could write anything the grant gate is meant to bound. The agent
 //! write ops are allowed only for a device the owner opted in, and grant
 //! minting never is. Restoring or deleting a library and resetting all data
-//! administer this device, so they are refused too. See [`peer_access`].
+//! administer this device, so they are refused too, as are supervising its
+//! processes and installing software on it. See [`peer_access`].
 
 use crate::common::redact::redact_secrets;
 use crate::context::CoreContext;
@@ -242,7 +243,8 @@ pub const PEER_AGENT_WRITES: &[&str] = &[
 /// change path as the agent ops with no grant at all. The opt-in itself
 /// would let a peer grant itself writes. Restoring or deleting a library and
 /// resetting all data administer this device rather than its files, so they
-/// run only from this device.
+/// run only from this device. So do supervising its processes, reading
+/// their status and logs, and installing software on it.
 pub const PEER_REFUSED: &[&str] = &[
 	"grants.create",
 	"grants.extend",
@@ -253,6 +255,15 @@ pub const PEER_REFUSED: &[&str] = &[
 	"libraries.restore",
 	"libraries.delete",
 	"core.reset",
+	"processes.register",
+	"processes.start",
+	"processes.stop",
+	"processes.list",
+	"processes.logs",
+	"tools.install",
+	"adapters.update",
+	"cli.install",
+	"cli.uninstall",
 ];
 
 /// What follows the operation's name in every refusal. The calling daemon
@@ -305,17 +316,22 @@ pub fn forwarded_error(target: &str, method: &str, error: &str) -> String {
 }
 
 /// Reads under the guarded prefixes that a peer may make.
-pub const PEER_GRANT_READS: &[&str] =
-	&["agent.stat", "grants.list", "grants.audit", "grants.setup"];
+pub const PEER_READS: &[&str] = &[
+	"agent.stat",
+	"grants.list",
+	"grants.audit",
+	"grants.setup",
+	"processes.leases",
+];
 
 /// Ops under these prefixes act for a registered client on this device or
 /// manage those clients, so none of them runs for a peer.
 pub const PEER_CLOSED_PREFIXES: &[&str] = &["clients.", "bindings."];
 
 /// Every op under these prefixes must be listed above. One that is not is
-/// refused, so a new grant or agent op is closed to peers until someone
-/// decides otherwise.
-pub const PEER_GUARDED_PREFIXES: &[&str] = &["agent.", "grants."];
+/// refused, so a new grant, agent or process op is closed to peers until
+/// someone decides otherwise.
+pub const PEER_GUARDED_PREFIXES: &[&str] = &["agent.", "grants.", "processes."];
 
 /// Classify a wire method for a call from a paired device.
 ///
@@ -340,7 +356,7 @@ pub fn peer_access(method: &str) -> PeerAccess {
 		.iter()
 		.any(|prefix| name.starts_with(prefix));
 	let preflight = method.starts_with("validate:") || method.starts_with("preview:");
-	if guarded && !preflight && !PEER_GRANT_READS.contains(&name) {
+	if guarded && !preflight && !PEER_READS.contains(&name) {
 		return PeerAccess::Refused;
 	}
 	PeerAccess::Open
@@ -619,6 +635,22 @@ mod tests {
 	}
 
 	#[test]
+	fn process_supervision_runs_only_for_a_local_caller() {
+		for method in [
+			"action:processes.register.input",
+			"action:processes.start.input",
+			"action:processes.stop.input",
+			"action:processes.unlisted.input",
+			"query:processes.list",
+			"query:processes.logs",
+			"query:processes.unlisted",
+		] {
+			assert_eq!(peer_access(method), PeerAccess::Refused, "{method}");
+		}
+		assert_eq!(peer_access("query:processes.leases"), PeerAccess::Open);
+	}
+
+	#[test]
 	fn a_forwarded_refusal_does_not_read_as_a_failure() {
 		let method = "action:libraries.delete.input";
 		assert_eq!(
@@ -667,13 +699,14 @@ mod tests {
 	}
 
 	/// Fails when an op under a guarded prefix is registered without a
-	/// decision about peers, so a new grant or agent op cannot slip through.
+	/// decision about peers, so a new grant, agent or process op cannot slip
+	/// through.
 	#[test]
-	fn every_registered_grant_or_agent_op_is_classified() {
+	fn every_registered_op_under_a_guarded_prefix_is_classified() {
 		let classified: Vec<&str> = PEER_REFUSED
 			.iter()
 			.chain(PEER_AGENT_WRITES)
-			.chain(PEER_GRANT_READS)
+			.chain(PEER_READS)
 			.copied()
 			.collect();
 		for method in registered() {
@@ -696,7 +729,7 @@ mod tests {
 		for name in PEER_REFUSED
 			.iter()
 			.chain(PEER_AGENT_WRITES)
-			.chain(PEER_GRANT_READS)
+			.chain(PEER_READS)
 		{
 			assert!(names.contains(name), "{name} is listed but not registered");
 		}

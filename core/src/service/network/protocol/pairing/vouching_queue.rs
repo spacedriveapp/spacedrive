@@ -132,7 +132,92 @@ impl VouchingQueue {
 		.await
 		.map_err(|e| NetworkingError::Protocol(format!("Failed to index vouching queue: {}", e)))?;
 
+		// The vouchee's side: sessions whose voucher may still report who
+		// accepted this device. `expires_at` is in Unix seconds.
+		conn.execute(Statement::from_string(
+			DbBackend::Sqlite,
+			r#"
+			CREATE TABLE IF NOT EXISTS expected_completions (
+				session_id TEXT PRIMARY KEY,
+				voucher_device_id TEXT NOT NULL,
+				expires_at INTEGER NOT NULL
+			)
+			"#
+			.to_string(),
+		))
+		.await
+		.map_err(|e| {
+			NetworkingError::Protocol(format!("Failed to create expected completions: {}", e))
+		})?;
+
 		Ok(())
+	}
+
+	/// Record that `voucher_device_id` may complete `session_id` once, until
+	/// `expires_at`. Expired records are dropped on the way.
+	pub async fn expect_completion(
+		&self,
+		session_id: Uuid,
+		voucher_device_id: Uuid,
+		expires_at: DateTime<Utc>,
+	) -> Result<()> {
+		self.conn
+			.execute(Statement::from_sql_and_values(
+				DbBackend::Sqlite,
+				"DELETE FROM expected_completions WHERE expires_at <= ?",
+				vec![Utc::now().timestamp().into()],
+			))
+			.await
+			.map_err(|e| {
+				NetworkingError::Protocol(format!("Failed to drop expired completions: {}", e))
+			})?;
+		self.conn
+			.execute(Statement::from_sql_and_values(
+				DbBackend::Sqlite,
+				r#"
+				INSERT OR REPLACE INTO expected_completions
+					(session_id, voucher_device_id, expires_at)
+				VALUES (?, ?, ?)
+				"#,
+				vec![
+					session_id.to_string().into(),
+					voucher_device_id.to_string().into(),
+					expires_at.timestamp().into(),
+				],
+			))
+			.await
+			.map_err(|e| {
+				NetworkingError::Protocol(format!("Failed to record expected completion: {}", e))
+			})?;
+		Ok(())
+	}
+
+	/// Use up the record for `session_id`. False when there is none for this
+	/// voucher, or it has expired.
+	pub async fn take_expected_completion(
+		&self,
+		session_id: Uuid,
+		voucher_device_id: Uuid,
+	) -> Result<bool> {
+		let result = self
+			.conn
+			.execute(Statement::from_sql_and_values(
+				DbBackend::Sqlite,
+				r#"
+				DELETE FROM expected_completions
+				WHERE session_id = ? AND voucher_device_id = ? AND expires_at > ?
+				"#,
+				vec![
+					session_id.to_string().into(),
+					voucher_device_id.to_string().into(),
+					Utc::now().timestamp().into(),
+				],
+			))
+			.await
+			.map_err(|e| {
+				NetworkingError::Protocol(format!("Failed to use expected completion: {}", e))
+			})?;
+		Ok(result.rows_affected() == 1)
 	}
 
 	pub async fn upsert_entry(&self, entry: &VouchingQueueEntry) -> Result<()> {
