@@ -64,7 +64,7 @@ pub async fn search_arena(
 		crate::ops::search::tag_scope::TagScope::resolve_if_active(cache, filters.tags.as_ref())
 			.await;
 
-	if *device_slug != crate::device::get_current_device_slug() {
+	if !SdPath::same_device(device_slug, "local") {
 		// A replica's assertion state lives with its owner, so a tag filter
 		// removes replica hits rather than passing them through unfiltered.
 		if tag_scope.is_some() {
@@ -75,8 +75,7 @@ pub async fn search_arena(
 			local_path.starts_with(&share.info.root)
 				&& context
 					.device_manager
-					.get_device_slug(share.device_id)
-					.is_some_and(|slug| slug == *device_slug)
+					.names_device(device_slug, share.device_id)
 		}) else {
 			return Ok(SearchPage::empty());
 		};
@@ -99,6 +98,8 @@ pub async fn search_arena(
 		crate::ops::search::capture::retain_matching(&mut results, filters);
 		return Ok(SearchPage::single_partition(results, sort, pagination));
 	}
+
+	let device_slug = &crate::device::get_current_device_slug();
 
 	// The volume decides how the scope is written: the index holds the
 	// volume's spelling, so a scope reached through an alias such as
@@ -308,9 +309,10 @@ pub async fn search_every_index(
 		if tag_scope.is_some() {
 			break;
 		}
-		// A hit is addressed by its owning device's slug, which is what
-		// routes a listing or preview of it back through the replica.
-		let Some(slug) = context.device_manager.get_device_slug(share.device_id) else {
+		// A hit names its owning device, which is what routes a listing or
+		// preview of it back through the replica. An owner whose slug reads
+		// as this device is named by its UUID.
+		let Some(slug) = context.device_manager.path_name_of(share.device_id) else {
 			tracing::debug!(
 				"replica of {} has no slug for device {}; skipping in search",
 				share.info.root.display(),

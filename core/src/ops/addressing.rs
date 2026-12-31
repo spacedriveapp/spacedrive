@@ -245,7 +245,7 @@ impl PathResolver {
 	// 	let device_slug_map: HashMap<Uuid, String> = online_devices
 	// 		.iter()
 	// 		.filter_map(|&device_id| {
-	// 			context.device_manager.get_device_slug(device_id)
+	// 			context.device_manager.path_name_of(device_id)
 	// 				.map(|slug| (device_id, slug))
 	// 		})
 	// 		.collect();
@@ -283,7 +283,7 @@ impl PathResolver {
 	// 	let device_slug_map: HashMap<Uuid, String> = online_devices
 	// 		.iter()
 	// 		.filter_map(|&device_id| {
-	// 			context.device_manager.get_device_slug(device_id)
+	// 			context.device_manager.path_name_of(device_id)
 	// 				.map(|slug| (device_id, slug))
 	// 		})
 	// 		.collect();

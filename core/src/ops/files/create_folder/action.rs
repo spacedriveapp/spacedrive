@@ -77,6 +77,16 @@ impl LibraryAction for CreateFolderAction {
 		library: Arc<crate::library::Library>,
 		_context: Arc<CoreContext>,
 	) -> Result<Self::Output, ActionError> {
+		// The file operations read an empty device as this one.
+		if let Some(device) = self.parent.device_slug() {
+			if !device.is_empty() && !self.parent.is_local() {
+				return Err(ActionError::InvalidInput(format!(
+					"Cannot create a folder on another device: {}",
+					self.parent
+				)));
+			}
+		}
+
 		// Construct the destination folder path
 		let folder_path = self.parent.join(&self.name);
 
