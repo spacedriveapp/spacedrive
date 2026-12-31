@@ -120,10 +120,16 @@ impl LibraryQuery for MediaListingQuery {
 			.clone()
 			.unwrap_or_else(|| vec![ContentKind::Image, ContentKind::Video]);
 
+		// The index holds this device's files, so another device's folder has
+		// nothing in it.
 		let cache = context.volume_index();
-		cache.ensure_restored(path).await;
-
-		let Some(index) = cache.get_for_search(path) else {
+		let index = if self.input.path.is_local() {
+			cache.ensure_restored(path).await;
+			cache.get_for_search(path)
+		} else {
+			None
+		};
+		let Some(index) = index else {
 			return Ok(MediaListingOutput {
 				files: Vec::new(),
 				total_count: 0,

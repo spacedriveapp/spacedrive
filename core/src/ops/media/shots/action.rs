@@ -62,12 +62,10 @@ impl LibraryAction for ShotDetectAction {
 
 /// Shot detection reads the file on this device, so it has to be here.
 pub(super) fn local_path(path: &SdPath) -> Result<PathBuf, String> {
+	if let Some(path) = path.as_local_path() {
+		return Ok(path.to_path_buf());
+	}
 	match path {
-		SdPath::Physical { device_slug, path }
-			if *device_slug == crate::device::get_current_device_slug() =>
-		{
-			Ok(path.clone())
-		}
 		SdPath::Physical { device_slug, .. } => {
 			Err(format!("{device_slug} does not name this device"))
 		}

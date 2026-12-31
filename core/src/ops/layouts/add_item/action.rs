@@ -152,7 +152,7 @@ async fn resolve_sd_path_to_entry_uuid(
 	sd_path: &SdPath,
 	cache: &crate::ops::indexing::VolumeIndex,
 ) -> Option<uuid::Uuid> {
-	let SdPath::Physical { path, .. } = sd_path else {
+	let Some(path) = &sd_path.as_local_path().map(std::path::Path::to_path_buf) else {
 		return None;
 	};
 
