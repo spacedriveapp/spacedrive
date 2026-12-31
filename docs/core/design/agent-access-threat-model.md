@@ -207,7 +207,8 @@ agents.
   a catalog kept on a source's drive (`peer_paths.rs`). Their validate and
   preview handlers, and the queries that open a file they name, get the same
   check. Content searches refuse a scope in those folders and leave them out of
-  a wider one, and a source's thumbnail sidecars are sent without theirs. The agent write ops run only for a
+  a wider one, and a source's thumbnail sidecars are sent without theirs, and not at all while
+  the source is unavailable. The agent write ops run only for a
   device the owner
   opted in under Settings, Privacy, and still need a writable grant this
   node accepts: an opaque grant minted here, or a signed grant whose issuer

@@ -1127,6 +1127,36 @@ async fn a_peers_export_checks_the_library_it_names() -> anyhow::Result<()> {
 	Ok(())
 }
 
+/// An export is refused when the space it names cannot be looked up.
+#[tokio::test]
+async fn a_peers_export_needs_a_library_it_can_check() -> anyhow::Result<()> {
+	let host = Host::new().await?;
+	let (handler, peers) = host.peers().await?;
+	let files = host.temp.path().join("files");
+	let export = |library: Uuid| {
+		handler.respond_call(
+			peers[0].1,
+			"action:spaces.export.input".into(),
+			Some(library),
+			json!({ "id": Uuid::now_v7(), "path": files.join("out.sdspace") }),
+		)
+	};
+	let response = export(Uuid::now_v7()).await;
+	assert!(refused(&response), "not open: {response:?}");
+
+	// A source with no store yet has nothing to read.
+	let unread = files.join("unread");
+	std::fs::create_dir(&unread)?;
+	host.core
+		.context
+		.volume_index()
+		.register_source_in(Some(host.library.id()), &unread, None)
+		.await?;
+	let response = export(host.library.id()).await;
+	assert!(refused(&response), "unreadable: {response:?}");
+	Ok(())
+}
+
 /// A source whose root holds the data directory is not moved by a peer.
 #[tokio::test]
 async fn a_peers_relocation_checks_the_current_root() -> anyhow::Result<()> {

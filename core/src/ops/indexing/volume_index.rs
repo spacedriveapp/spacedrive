@@ -467,7 +467,7 @@ async fn has_rows(db: &sd_store::SourceDb) -> bool {
 /// machine's mount table, nothing `Path::exists` can answer for, and never
 /// something an unmount leaves a directory behind for. It is reachable as
 /// long as its row says so.
-fn is_cloud_root(root: &Path) -> bool {
+pub(crate) fn is_cloud_root(root: &Path) -> bool {
 	root.to_string_lossy().contains("://")
 }
 
@@ -2150,13 +2150,6 @@ impl VolumeIndex {
 	/// path to open must ask here rather than read the row.
 	pub fn source_root(&self, id: Uuid) -> Option<PathBuf> {
 		self.find_source(id).map(|located| located.record.root)
-	}
-
-	/// The durable half of a source's root, which stays known while its drive
-	/// is away: relative to the volume, or absolute when it has none.
-	pub fn recorded_root(&self, id: Uuid) -> Option<PathBuf> {
-		self.find_source(id)
-			.map(|located| PathBuf::from(located.record.relative_root))
 	}
 
 	/// The durable store that should hold `path`, opened on first use.

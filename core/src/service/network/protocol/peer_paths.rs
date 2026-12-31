@@ -479,19 +479,17 @@ async fn checks(
 }
 
 /// The folder of the space `id` in `library`, whose files an export copies.
-/// `None` when that library is not open or has no such space, which the export
-/// then reports.
+/// `None` when that library has no such space, which the export then reports.
+/// An error when it cannot be told, since the export looks again.
 async fn space_folder(
 	context: &CoreContext,
 	library: Option<Uuid>,
 	id: Uuid,
 ) -> Result<Option<PathBuf>, String> {
-	let Some(library) = library else {
-		return Ok(None);
-	};
-	let Some(library) = context.libraries().await.get_library(library).await else {
-		return Ok(None);
-	};
+	let closed = || " while its library is not open".to_string();
+	let library = library.ok_or_else(closed)?;
+	let library = context.libraries().await.get_library(library).await;
+	let library = library.ok_or_else(closed)?;
 	let spaces = spaces::store::all(&library, context)
 		.await
 		.map_err(|error| format!(": its paths could not be checked: {error}"))?;
@@ -500,7 +498,16 @@ async fn space_folder(
 			Some(path) => Ok(on_this_disk(path)),
 			None => Err(" while the space's drive is away".to_string()),
 		},
-		None => Ok(None),
+		None => {
+			// The list leaves out sources whose store cannot be read.
+			let index = context.volume_index();
+			for source in index.sources_of(library.id()) {
+				if index.read_store(source.id).await.is_none() {
+					return Err(" while a source of its library cannot be read".to_string());
+				}
+			}
+			Ok(None)
+		}
 	}
 }
 
@@ -868,7 +875,7 @@ fn beneath<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
 }
 
 /// Whether `path` is in a library or a catalogs folder, by name.
-pub(super) fn is_named_own(path: &Path) -> bool {
+fn is_named_own(path: &Path) -> bool {
 	catalog_of(path).is_some()
 		|| path
 			.components()
