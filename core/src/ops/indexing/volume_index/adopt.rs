@@ -280,7 +280,7 @@ async fn discard(scratch: &Partition, root: &Path, boundaries: &[PathBuf]) {
 		scratch
 			.indexing_in_progress
 			.read()
-			.iter()
+			.keys()
 			.filter(|walking| walking.starts_with(root))
 			.cloned(),
 	);
@@ -355,7 +355,7 @@ fn walks_under(scratch: &Partition, root: &Path) -> Vec<PathBuf> {
 	scratch
 		.indexing_in_progress
 		.read()
-		.iter()
+		.keys()
 		.filter(|walking| walking.starts_with(root))
 		.cloned()
 		.collect()

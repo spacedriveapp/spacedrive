@@ -97,13 +97,11 @@ impl LibraryAction for IndexVolumeAction {
 		let library_clone = library.clone();
 		let context_clone = context.clone();
 		let fingerprint_clone = fingerprint.clone();
-		let mount_point_clone = volume.mount_point.clone();
 		let volume_name = volume.name.clone();
 		let job_id_str = job_id.to_string();
 
+		let mut event_rx = context.events.subscribe();
 		tokio::spawn(async move {
-			let mut event_rx = context_clone.events.subscribe();
-
 			while let Ok(event) = event_rx.recv().await {
 				match event {
 					crate::infra::event::Event::JobCompleted {
@@ -133,11 +131,8 @@ impl LibraryAction for IndexVolumeAction {
 									error!("Failed to save volume stats: {}", e);
 								}
 
-								// Mark as indexed and register for watching
-								let volume_index = context_clone.volume_index();
-								volume_index.mark_indexing_complete(&mount_point_clone);
-								let _ =
-									volume_index.register_for_watching(mount_point_clone.clone());
+								// The walk settled its own claim and set up its own
+								// watch before its job completed.
 
 								// Emit Refresh so frontend invalidates directory listing cache
 								context_clone
@@ -215,5 +210,117 @@ impl IndexVolumeAction {
 		);
 
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{
+		infra::event::{Event, EventSubscriber},
+		ops::{
+			files::fixture::Fixture,
+			indexing::job::{
+				held::{self, Stage},
+				IndexScope,
+			},
+		},
+		volume::{backend::CloudServiceType, CloudBackend, Volume},
+	};
+
+	async fn index(fixture: &Fixture, volume: &Volume) -> String {
+		let action = IndexVolumeAction::new(IndexVolumeInput {
+			fingerprint: volume.fingerprint.0.clone(),
+			scope: IndexScope::Recursive,
+		});
+		action
+			.execute(fixture.library.clone(), fixture.core.context.clone())
+			.await
+			.expect("dispatched")
+			.job_id
+			.to_string()
+	}
+
+	/// Wait until the action has handled `job`'s completion. It sends a refresh
+	/// as its last step, and nothing else in this test sends one.
+	async fn handled(events: &mut EventSubscriber, job: &str) {
+		tokio::time::timeout(std::time::Duration::from_secs(60), async {
+			let mut completed = false;
+			loop {
+				match events.recv().await.expect("event") {
+					Event::JobCompleted { job_id, .. } if job_id == job => completed = true,
+					Event::Refresh if completed => break,
+					_ => {}
+				}
+			}
+		})
+		.await
+		.expect("the completion was handled");
+	}
+
+	/// The completion of one index of a volume arrives while a second is
+	/// running. It used to settle the second walk, so the root was served as
+	/// complete while its rows were still arriving.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_late_completion_leaves_a_newer_walk_in_progress() {
+		let fixture = Fixture::new().await;
+		let context = &fixture.core.context;
+
+		// A bucket in memory stands in for a drive, which would have to be a
+		// real mount point.
+		let operator = opendal::Operator::new(opendal::services::Memory::default())
+			.expect("operator")
+			.finish();
+		operator.write("a.txt", "x").await.expect("write");
+		let bucket = format!("bucket-{}", uuid::Uuid::now_v7().simple());
+		let mut volume = Volume::new(
+			context.device_manager.device_id().expect("device"),
+			VolumeFingerprint(bucket.clone()),
+			bucket.clone(),
+			format!("s3://{bucket}").into(),
+		);
+		volume.cloud_identifier = Some(bucket);
+		volume.backend = Some(Arc::new(CloudBackend::from_operator(
+			operator,
+			CloudServiceType::S3,
+		)));
+		context
+			.volume_manager
+			.register_cloud_volume(volume.clone())
+			.await;
+		let root = &volume.mount_point;
+		let cache = context.volume_index();
+
+		// The first walk has settled, and its job has yet to complete.
+		let finishing = held::hold(root, Stage::Settled);
+		let first = index(&fixture, &volume).await;
+		finishing.reached().await;
+		assert!(cache.is_indexed(root) && !cache.is_indexing(root));
+
+		let landed = held::hold(root, Stage::Landed);
+		let settled = held::hold(root, Stage::Settled);
+		let second = index(&fixture, &volume).await;
+		assert_ne!(first, second, "a settled walk is not joined");
+		landed.reached().await;
+
+		let mut events = context.events.subscribe();
+		finishing.release();
+		handled(&mut events, &first).await;
+		assert!(
+			cache.is_indexing(root) && !cache.is_indexed(root),
+			"the second walk is still running"
+		);
+
+		landed.release();
+		settled.reached().await;
+		assert!(cache.is_indexed(root) && !cache.is_indexing(root));
+		assert_eq!(held::walks(root), 2);
+
+		// A bucket has no events to watch, so its index leaves no watch behind.
+		let mut events = context.events.subscribe();
+		settled.release();
+		handled(&mut events, &second).await;
+		assert!(cache.is_indexed(root), "a watch could be registered");
+		assert!(!cache.is_watched(root), "a bucket is not watched");
 	}
 }

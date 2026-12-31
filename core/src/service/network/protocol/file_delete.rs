@@ -5,12 +5,16 @@ use crate::{
 		strategy::{DeleteStrategy, FileDeleteMessage, LocalDeleteStrategy},
 		DeleteMode,
 	},
-	service::network::{NetworkingError, Result},
+	service::network::{utils::framing, NetworkingError, Result},
 };
 use async_trait::async_trait;
 use iroh::EndpointId;
 use std::sync::Arc;
 use uuid::Uuid;
+
+/// Largest delete request. One message names every path, and this holds tens
+/// of thousands of them.
+const MAX_REQUEST_SIZE: usize = 16 * 1024 * 1024;
 
 /// File delete protocol handler
 pub struct FileDeleteProtocolHandler {
@@ -272,24 +276,23 @@ impl super::ProtocolHandler for FileDeleteProtocolHandler {
 		mut recv: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
 		_remote_node_id: EndpointId,
 	) {
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		use tokio::io::AsyncWriteExt;
 
 		// Simple request-response over streams
 		loop {
 			// Read message length (4 bytes)
-			let mut len_buf = [0u8; 4];
-			match recv.read_exact(&mut len_buf).await {
-				Ok(_) => {}
-				Err(_) => break, // Connection closed
-			}
-			let msg_len = u32::from_be_bytes(len_buf) as usize;
+			let Ok(msg_len) = framing::read_length(&mut recv).await else {
+				break; // Connection closed
+			};
 
 			// Read message
-			let mut msg_buf = vec![0u8; msg_len];
-			if let Err(e) = recv.read_exact(&mut msg_buf).await {
-				eprintln!("Failed to read delete message: {}", e);
-				break;
-			}
+			let msg_buf = match framing::read_payload(&mut recv, msg_len, MAX_REQUEST_SIZE).await {
+				Ok(data) => data,
+				Err(e) => {
+					tracing::warn!("Failed to read delete message: {}", e);
+					break;
+				}
+			};
 
 			// Deserialize and handle
 			match rmp_serde::from_slice::<FileDeleteMessage>(&msg_buf) {
@@ -427,5 +430,26 @@ mod tests {
 
 		// Clean up
 		std::fs::remove_dir_all(&temp_dir).ok();
+	}
+
+	#[tokio::test]
+	async fn requests_are_read_up_to_the_limit() {
+		use crate::service::network::protocol::ProtocolHandler;
+		use crate::service::network::utils::framing::testing::{
+			claim, frame, oversized, run_stream, unknown_node, LENGTH_ONLY,
+		};
+
+		let handler = FileDeleteProtocolHandler::new();
+		let node = unknown_node().await;
+		assert_eq!(handler.protocol_name(), "file_delete");
+		let largest = frame(&vec![0xc1; MAX_REQUEST_SIZE]);
+		let (_, reads) = run_stream(&handler, node, largest).await;
+		assert_eq!(reads.bytes, MAX_REQUEST_SIZE + 4);
+
+		for len in oversized(MAX_REQUEST_SIZE) {
+			let (reply, reads) = run_stream(&handler, node, claim(len)).await;
+			assert!(reply.is_empty());
+			assert_eq!(reads, LENGTH_ONLY);
+		}
 	}
 }

@@ -17,7 +17,15 @@ pub use app_config::{
 pub use migration::Migrate;
 
 /// Default data directory: `~/.spacedrive` on desktop, platform data dir on mobile.
+/// It is created when missing.
 pub fn default_data_dir() -> Result<PathBuf> {
+	let dir = default_data_dir_path()?;
+	fs::create_dir_all(&dir)?;
+	Ok(dir)
+}
+
+/// Where [`default_data_dir`] is, whether or not it exists.
+pub fn default_data_dir_path() -> Result<PathBuf> {
 	#[cfg(not(any(target_os = "ios", target_os = "android")))]
 	let dir = dirs::home_dir()
 		.ok_or_else(|| anyhow!("Could not determine home directory"))?
@@ -32,9 +40,6 @@ pub fn default_data_dir() -> Result<PathBuf> {
 	let dir = dirs::data_dir()
 		.ok_or_else(|| anyhow!("Could not determine data directory"))?
 		.join("spacedrive");
-
-	// Create directory if it doesn't exist
-	fs::create_dir_all(&dir)?;
 
 	Ok(dir)
 }

@@ -200,11 +200,10 @@ impl IndexingHarness {
 			None => path.to_path_buf(),
 		};
 
-		let index = cache.create_for_indexing(path.clone());
-		cache.clear_for_reindex(&path).await;
+		let claim = cache.claim_walk(&path);
 
 		let mut walk = IndexerJob::new(IndexerJobConfig::new(SdPath::local(path), scope, false));
-		walk.set_arena(index);
+		walk.set_walk(claim, true);
 		self.library.jobs().dispatch(walk).await?.wait().await?;
 		Ok(())
 	}

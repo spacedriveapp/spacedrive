@@ -14,8 +14,8 @@ use tokio::fs;
 use super::compared;
 use super::duplicates;
 use super::input::DeleteTargets;
-use super::routing::DeleteStrategyRouter;
-use super::strategy::DeleteResult;
+use super::preflight::{describe, file_out_of_reach, out_of_reach};
+use super::strategy::{DeleteResult, DeleteStrategy, LocalDeleteStrategy};
 
 /// Delete operation modes
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -83,6 +83,11 @@ impl JobHandler for DeleteJob {
 	type Output = DeleteOutput;
 
 	async fn run(&mut self, ctx: JobContext<'_>) -> JobResult<Self::Output> {
+		// A job may be dispatched without the action, or resumed.
+		if let Some(finding) = out_of_reach(&self.targets) {
+			return Err(JobError::execution(describe(finding)));
+		}
+
 		match &self.targets {
 			DeleteTargets::Paths { paths } => {
 				delete_paths(&ctx, paths.clone(), self.mode.clone(), self.started_at).await
@@ -132,7 +137,7 @@ async fn delete_paths(
 	// Phase: Resolving paths
 	ctx.progress(Progress::Indeterminate("Resolving paths".to_string()));
 
-	// Resolve Content paths to Physical paths before strategy selection
+	// Resolve every Content path before the first deletion
 	let mut resolved = Vec::with_capacity(paths.len());
 	for path in &paths {
 		resolved.push(
@@ -142,14 +147,9 @@ async fn delete_paths(
 		);
 	}
 
-	// Select strategy based on path topology
-	let volume_manager = ctx.volume_manager();
-	let strategy =
-		DeleteStrategyRouter::select_strategy(&resolved, volume_manager.as_deref()).await;
-	ctx.log(format!(
-		"Using strategy: {}",
-		DeleteStrategyRouter::describe_strategy(&resolved).await
-	));
+	if let Some(finding) = file_out_of_reach(&resolved) {
+		return Err(JobError::execution(describe(finding)));
+	}
 
 	// Phase: Deleting
 	ctx.progress(Progress::Indeterminate(format!(
@@ -158,7 +158,7 @@ async fn delete_paths(
 		mode.label()
 	)));
 
-	let results = strategy
+	let results = LocalDeleteStrategy
 		.execute(ctx, &resolved, mode.clone())
 		.await
 		.map_err(|e| JobError::execution(format!("Strategy execution failed: {}", e)))?;

@@ -206,7 +206,14 @@ impl DeviceRegistry {
 
 	/// Load paired devices from persistence on startup
 	pub async fn load_paired_devices(&mut self) -> Result<Vec<Uuid>> {
-		let paired_devices = self.persistence.load_paired_devices().await?;
+		// Oldest first, so a slug two devices share stays with the first.
+		let mut paired_devices: Vec<_> = self
+			.persistence
+			.load_paired_devices()
+			.await?
+			.into_iter()
+			.collect();
+		paired_devices.sort_by_key(|(_, device)| device.paired_at);
 		let mut loaded_device_ids = Vec::new();
 
 		for (device_id, persisted_device) in paired_devices {

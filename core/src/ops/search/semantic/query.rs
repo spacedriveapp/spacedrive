@@ -80,6 +80,7 @@ impl LibraryQuery for SemanticSearchQuery {
 			not_under,
 			except_under,
 			space,
+			closed,
 		} = resolve_index_scope(
 			&context,
 			&session,
@@ -135,6 +136,12 @@ impl LibraryQuery for SemanticSearchQuery {
 		.map_err(|e| QueryError::InvalidInput(e.to_string()))?;
 		let more = found.len() > limit && offset + limit < super::input::MAX_OFFSET;
 		found.truncate(limit);
+		if let Some(closed) = closed {
+			found = closed
+				.keep_open(registered_root, found, |hit| &hit.external_id)
+				.await
+				.map_err(QueryError::Internal)?;
+		}
 
 		let hits = found
 			.into_iter()

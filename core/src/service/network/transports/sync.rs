@@ -5,7 +5,11 @@
 
 use crate::{
 	infra::sync::NetworkTransport,
-	service::network::{protocol::sync::messages::SyncMessage, NetworkingError},
+	service::network::{
+		protocol::sync::messages::{SyncMessage, MAX_REQUEST_SIZE, MAX_RESPONSE_SIZE},
+		utils::framing,
+		NetworkingError,
+	},
 };
 use anyhow::Result;
 use std::sync::Arc;
@@ -14,6 +18,16 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::service::network::core::{NetworkingService, SYNC_ALPN};
+
+/// Read the answer to a sync request.
+async fn read_response<R>(recv: &mut R) -> Result<Vec<u8>>
+where
+	R: tokio::io::AsyncRead + Unpin,
+{
+	framing::read_message(recv, MAX_RESPONSE_SIZE)
+		.await
+		.map_err(|e| anyhow::anyhow!("Failed to read response: {}", e))
+}
 
 /// Implementation of NetworkTransport for NetworkingService
 ///
@@ -55,6 +69,12 @@ impl NetworkTransport for NetworkingService {
 		// 2. Serialize message to bytes
 		let bytes = serde_json::to_vec(&message)
 			.map_err(|e| anyhow::anyhow!("Failed to serialize sync message: {}", e))?;
+		anyhow::ensure!(
+			bytes.len() <= MAX_REQUEST_SIZE,
+			"sync message of {} bytes exceeds the limit of {} bytes",
+			bytes.len(),
+			MAX_REQUEST_SIZE
+		);
 
 		// 3. Get or create connection (with caching for massive performance improvement)
 		let endpoint = self
@@ -162,7 +182,7 @@ impl NetworkTransport for NetworkingService {
 		target_device: Uuid,
 		request: SyncMessage,
 	) -> Result<SyncMessage> {
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		use tokio::io::AsyncWriteExt;
 		use tokio::time::{timeout, Duration};
 
 		// Look up NodeId for device UUID
@@ -275,22 +295,7 @@ impl NetworkTransport for NetworkingService {
 		debug!("Sync request sent, waiting for response...");
 
 		// Read response with timeout
-		let result = timeout(Duration::from_secs(60), async {
-			let mut len_buf = [0u8; 4];
-			recv.read_exact(&mut len_buf)
-				.await
-				.map_err(|e| anyhow::anyhow!("Failed to read response length: {}", e))?;
-			let resp_len = u32::from_be_bytes(len_buf) as usize;
-
-			debug!("Receiving sync response of {} bytes", resp_len);
-
-			let mut resp_buf = vec![0u8; resp_len];
-			recv.read_exact(&mut resp_buf)
-				.await
-				.map_err(|e| anyhow::anyhow!("Failed to read response: {}", e))?;
-			Ok::<_, anyhow::Error>(resp_buf)
-		})
-		.await;
+		let result = timeout(Duration::from_secs(60), read_response(&mut recv)).await;
 
 		let resp_buf = match result {
 			Ok(Ok(buf)) => buf,
@@ -433,5 +438,62 @@ mod tests {
 		// Verify trait bound is satisfied
 		fn assert_network_transport<T: NetworkTransport>() {}
 		assert_network_transport::<NetworkingService>();
+	}
+
+	#[tokio::test]
+	async fn a_full_first_backfill_is_read() {
+		use crate::infra::sync::{ChangeType, SharedChangeEntry, HLC};
+		use crate::service::network::utils::framing::testing::frame;
+
+		let row = serde_json::json!({
+			"uuid": Uuid::new_v4(),
+			"action_type": "volumes.speed_test",
+			"actor_device_id": Uuid::new_v4(),
+			"targets": "{}",
+			"status": "Completed",
+			"completed_at": chrono::Utc::now(),
+			"error_message": "e".repeat(200),
+			"result_payload": "Action completed successfully",
+			"version": 2,
+		});
+		let entry = SharedChangeEntry {
+			hlc: HLC {
+				timestamp: u64::MAX,
+				counter: u64::MAX,
+				device_id: Uuid::new_v4(),
+			},
+			model_type: "audit_log".to_string(),
+			record_uuid: Uuid::new_v4(),
+			change_type: ChangeType::Insert,
+			data: row.clone(),
+		};
+		// The snapshot's row limit and the largest configured batch.
+		let rows = vec![serde_json::json!({ "uuid": Uuid::new_v4(), "data": row }); 100_000];
+		let answer = SyncMessage::SharedChangeResponse {
+			library_id: Uuid::new_v4(),
+			entries: vec![entry; 25_000],
+			current_state: Some(serde_json::json!({ "audit_log": rows })),
+			has_more: true,
+		}
+		.encode_response(MAX_RESPONSE_SIZE)
+		.unwrap();
+		assert!(answer.len() > MAX_REQUEST_SIZE);
+		assert!(answer.len() < MAX_RESPONSE_SIZE / 4, "{}", answer.len());
+		let framed = frame(&answer);
+		assert!(read_response(&mut framed.as_slice()).await.unwrap() == answer);
+	}
+
+	#[tokio::test]
+	async fn an_answer_past_the_limit_is_refused() {
+		use crate::service::network::utils::framing::testing::{
+			claim, oversized, RecordedReader, LENGTH_ONLY,
+		};
+
+		for len in oversized(MAX_RESPONSE_SIZE) {
+			let mut reader = RecordedReader::new(claim(len));
+			let error = read_response(&mut reader).await.unwrap_err();
+			assert!(error.to_string().contains("exceeds the limit"));
+			assert_eq!(reader.reads(), LENGTH_ONLY);
+		}
 	}
 }

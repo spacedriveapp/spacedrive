@@ -17,7 +17,9 @@ the HTTP endpoint described in [Agent access](/docs/cli/agent-access).
 
 The command is the `sd` binary with the `mcp` subcommand. Global flags go
 before it: `--data-dir` picks the CLI state (the selected library), `--instance`
-addresses a named daemon, and `--device` runs every call on a paired device.
+addresses a named daemon, and `--device` sends every call to a paired device.
+That device refuses the calls listed under
+[Run a command on a paired device](/docs/cli/overview#run-a-command-on-a-paired-device).
 
 Claude Code:
 

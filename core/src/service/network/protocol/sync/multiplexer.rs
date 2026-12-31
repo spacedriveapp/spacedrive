@@ -4,11 +4,15 @@
 //! Solves the problem of multiple libraries trying to register sync handlers
 //! when the protocol registry only allows one handler per protocol name.
 
-use super::{handler::SyncProtocolHandler, messages::SyncMessage};
+use super::{
+	handler::SyncProtocolHandler,
+	messages::{SyncMessage, MAX_REQUEST_SIZE, MAX_RESPONSE_SIZE},
+};
 use crate::service::{
 	network::{
 		device::{DeviceRegistry, DeviceState},
 		protocol::ProtocolEvent,
+		utils::framing,
 		NetworkingError, Result,
 	},
 	sync::{peer::PeerSync, BackfillManager},
@@ -149,12 +153,12 @@ impl crate::service::network::protocol::ProtocolHandler for SyncMultiplexer {
 		mut recv: Box<dyn tokio::io::AsyncRead + Send + Unpin>,
 		remote_node_id: iroh::EndpointId,
 	) {
-		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+		use tokio::io::AsyncWriteExt;
 
 		// Map node_id to device_id
 		let from_device = {
 			let registry = self.device_registry.read().await;
-			registry.get_device_by_node(remote_node_id)
+			registry.get_paired_device_by_node(remote_node_id)
 		};
 
 		let from_device = match from_device {
@@ -169,21 +173,24 @@ impl crate::service::network::protocol::ProtocolHandler for SyncMultiplexer {
 		};
 
 		// Read request with length prefix
-		let mut len_buf = [0u8; 4];
-		if let Err(e) = recv.read_exact(&mut len_buf).await {
-			tracing::debug!(
-				"SyncMultiplexer: Failed to read length (likely connection test): {}",
-				e
-			);
-			return;
-		}
-		let req_len = u32::from_be_bytes(len_buf) as usize;
+		let req_len = match framing::read_length(&mut recv).await {
+			Ok(len) => len,
+			Err(e) => {
+				tracing::debug!(
+					"SyncMultiplexer: Failed to read length (likely connection test): {}",
+					e
+				);
+				return;
+			}
+		};
 
-		let mut req_buf = vec![0u8; req_len];
-		if let Err(e) = recv.read_exact(&mut req_buf).await {
-			tracing::error!("SyncMultiplexer: Failed to read request: {}", e);
-			return;
-		}
+		let req_buf = match framing::read_payload(&mut recv, req_len, MAX_REQUEST_SIZE).await {
+			Ok(data) => data,
+			Err(e) => {
+				tracing::error!("SyncMultiplexer: Failed to read request: {}", e);
+				return;
+			}
+		};
 
 		// Deserialize to get library_id
 		let message: SyncMessage = match serde_json::from_slice(&req_buf) {
@@ -212,7 +219,7 @@ impl crate::service::network::protocol::ProtocolHandler for SyncMultiplexer {
 
 		// Send response if needed
 		if let Some(response) = response_opt {
-			let resp_bytes = match serde_json::to_vec(&response) {
+			let resp_bytes = match response.encode_response(MAX_RESPONSE_SIZE) {
 				Ok(bytes) => bytes,
 				Err(e) => {
 					tracing::error!("SyncMultiplexer: Failed to serialize response: {}", e);
@@ -266,5 +273,52 @@ impl crate::service::network::protocol::ProtocolHandler for SyncMultiplexer {
 
 	async fn handle_event(&self, _event: ProtocolEvent) -> Result<()> {
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::service::network::utils::framing::testing::{
+		claim, frame, oversized, pair, pairing_node, registry, run_stream, unknown_node, Reads,
+		LENGTH_ONLY,
+	};
+
+	#[tokio::test]
+	async fn requests_are_read_up_to_the_limit() {
+		let (registry, _dir) = registry();
+		let (_, node) = pair(&registry).await;
+		let multiplexer = SyncMultiplexer::new(registry);
+		let mut request = serde_json::to_vec(&SyncMessage::SharedChangeRequest {
+			library_id: Uuid::new_v4(),
+			since_hlc: None,
+			limit: 1,
+			include_snapshot: false,
+		})
+		.unwrap();
+		request.resize(MAX_REQUEST_SIZE, b' ');
+		let (reply, _) = run_stream(&multiplexer, node, frame(&request)).await;
+		assert!(matches!(
+			serde_json::from_slice(&reply[4..]).unwrap(),
+			SyncMessage::Error { .. }
+		));
+
+		for len in oversized(MAX_REQUEST_SIZE) {
+			let (reply, reads) = run_stream(&multiplexer, node, claim(len)).await;
+			assert!(reply.is_empty());
+			assert_eq!(reads, LENGTH_ONLY);
+		}
+	}
+
+	#[tokio::test]
+	async fn a_node_that_is_not_paired_is_not_read() {
+		let (registry, _dir) = registry();
+		let nodes = [unknown_node().await, pairing_node(&registry).await];
+		let multiplexer = SyncMultiplexer::new(registry);
+		for node in nodes {
+			let (reply, reads) = run_stream(&multiplexer, node, claim(100)).await;
+			assert!(reply.is_empty());
+			assert_eq!(reads, Reads::default());
+		}
 	}
 }

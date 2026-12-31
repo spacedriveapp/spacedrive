@@ -197,8 +197,6 @@ pub unsafe extern "C" fn handle_core_msg(
 ) {
 	let query_str = unsafe { CStr::from_ptr(query).to_string_lossy().to_string() };
 
-	println!("[RPC REQUEST]: {}", query_str);
-
 	// Get global state
 	let runtime = match RUNTIME.get() {
 		Some(rt) => rt,
@@ -222,8 +220,6 @@ pub unsafe extern "C" fn handle_core_msg(
 		let response_json = serde_json::to_string(&response).unwrap_or_else(|_|
 			r#"{"jsonrpc":"2.0","id":"","error":{"code":-32603,"message":"Response serialization failed"}}"#.to_string()
 		);
-
-		println!("[RPC RESPONSE]: {}", response_json);
 
 		let response_cstring = CString::new(response_json).unwrap();
 		let callback: extern "C" fn(*mut std::os::raw::c_void, *const std::os::raw::c_char) =

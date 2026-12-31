@@ -290,6 +290,16 @@ impl DeviceManager {
 			.paired_device_cache
 			.write()
 			.map_err(|_| DeviceError::LockPoisoned)?;
+		// Slugs are not unique. The device that holds one keeps it.
+		if let Some(holder) = cache.get(&slug).filter(|holder| **holder != device_id) {
+			tracing::warn!(
+				"Slug {} of device {} already names {}",
+				slug,
+				device_id,
+				holder
+			);
+			return Ok(());
+		}
 		cache.insert(slug.clone(), device_id);
 		tracing::debug!("Cached paired device: {} -> {}", slug, device_id);
 		Ok(())

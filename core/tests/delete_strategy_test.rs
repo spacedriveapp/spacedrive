@@ -1,16 +1,12 @@
 //! Integration test for delete strategies
 //!
 //! Tests the strategy pattern implementation for file deletion operations,
-//! including local deletion and strategy routing.
+//! including local and cloud backend deletion.
 
 use bytes::Bytes;
 use sd_core::{
-	domain::addressing::SdPath,
 	infra::job::types::JobId,
-	ops::files::{
-		delete::{routing::DeleteStrategyRouter, strategy::LocalDeleteStrategy},
-		trash,
-	},
+	ops::files::{delete::strategy::LocalDeleteStrategy, trash},
 	volume::backend::{CloudBackend, CloudServiceType, VolumeBackend},
 };
 use std::path::{Path, PathBuf};
@@ -131,42 +127,6 @@ async fn test_local_delete_strategy_directory() {
 	assert!(!test_dir.exists());
 
 	println!("test_local_delete_strategy_directory passed!");
-}
-
-#[tokio::test]
-async fn test_delete_strategy_router_local_paths() {
-	// Setup test environment
-	let temp_dir = TempDir::new().unwrap();
-	let test_file = temp_dir.path().join("test.txt");
-
-	// Create local paths
-	let paths = vec![
-		SdPath::local(test_file.clone()),
-		SdPath::local(temp_dir.path().join("test2.txt")),
-	];
-
-	// Select strategy - should return LocalDeleteStrategy for local paths
-	let _strategy = DeleteStrategyRouter::select_strategy(&paths, None).await;
-
-	// Verify description
-	let description = DeleteStrategyRouter::describe_strategy(&paths).await;
-	assert_eq!(description, "Local deletion");
-
-	println!("test_delete_strategy_router_local_paths passed!");
-}
-
-#[tokio::test]
-async fn test_delete_strategy_router_description() {
-	// Test local paths
-	let local_paths = vec![
-		SdPath::local(PathBuf::from("/tmp/test1.txt")),
-		SdPath::local(PathBuf::from("/tmp/test2.txt")),
-	];
-
-	let description = DeleteStrategyRouter::describe_strategy(&local_paths).await;
-	assert_eq!(description, "Local deletion");
-
-	println!("test_delete_strategy_router_description passed!");
 }
 
 #[tokio::test]
