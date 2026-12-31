@@ -1,6 +1,7 @@
 //! Shared utilities for the networking system
 
 pub mod connection;
+pub mod framing;
 pub mod identity;
 pub mod logging;
 

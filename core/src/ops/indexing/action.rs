@@ -80,7 +80,11 @@ impl LibraryAction for IndexingAction {
 
 			// TODO: Apply include_hidden via rule_toggles when available
 
-			let job = IndexerJob::new(config);
+			let mut job = IndexerJob::new(config);
+			// A folder already being walked is joined, which takes its claim.
+			if let Some(walk) = context.volume_index().running_walk(path) {
+				job.set_walk(walk, false);
+			}
 			let handle = library
 				.jobs()
 				.dispatch(job)

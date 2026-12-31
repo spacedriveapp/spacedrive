@@ -4,8 +4,13 @@
 //! progress tracking and transfer speed calculation. Supports resume on interruption.
 
 use super::{
-	action::FileConflictResolution, database::CopyDatabaseQuery, input::CopyMethod, paths,
+	action::FileConflictResolution,
+	database::CopyDatabaseQuery,
+	input::CopyMethod,
+	paths,
+	place::{before_unlinking, Placing, WhenTaken},
 	routing::CopyStrategyRouter,
+	strategy::partial_path,
 };
 use crate::{
 	domain::addressing::{SdPath, SdPathBatch},
@@ -16,6 +21,7 @@ use crate::{
 		merge::{job::Merge, MergeConflictPolicy},
 		trash,
 	},
+	service::network::protocol::staged_receive::identity,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -698,11 +704,21 @@ impl JobHandler for FileCopyJob {
 				}
 				_ => None,
 			};
+			let mut placing = Placing::new(
+				match resolution {
+					FileConflictResolution::Overwrite => WhenTaken::Trash,
+					FileConflictResolution::AutoModifyName => WhenTaken::Number,
+					_ => WhenTaken::Refuse,
+				},
+				dest_path.as_deref().unwrap_or(Path::new("")),
+			);
 			let result = match link_move {
-				Some((source_path, dest_path)) => move_link(&source_path, &dest_path)
-					.await
-					.map(|()| 0)
-					.map_err(anyhow::Error::from),
+				Some((source_path, dest_path)) => {
+					move_link(&ctx, &mut placing, &source_path, &dest_path)
+						.await
+						.map(|()| 0)
+						.map_err(anyhow::Error::from)
+				}
 				None => {
 					strategy
 						.execute(
@@ -710,12 +726,32 @@ impl JobHandler for FileCopyJob {
 							&resolved_source,
 							&final_destination,
 							self.options.verify_checksum,
+							&mut placing,
 							Some(&progress_aggregator.create_callback()),
 						)
 						.await
 				}
 			};
+			let final_destination = match (placing.landed(), final_destination) {
+				(Some(landed), SdPath::Physical { device_slug, .. }) => SdPath::Physical {
+					device_slug,
+					path: landed.to_path_buf(),
+				},
+				(_, asked) => asked,
+			};
 			match result {
+				Err(error)
+					if resolution == FileConflictResolution::Skip
+						&& dest_path.as_deref().is_some_and(|to| placing.refused(to)) =>
+				{
+					ctx.log(format!("Skipping: {error}"));
+					self.job_metadata
+						.update_status(&resolved_source, super::metadata::CopyFileStatus::Skipped);
+					progress_aggregator.complete_source();
+					skipped_count += files_in_source;
+					self.completed_indices.push(index);
+					self.skipped_indices.push(index);
+				}
 				Ok(bytes) => {
 					// Mark source as complete (bytes/files already updated by callback)
 					progress_aggregator.complete_source();
@@ -820,6 +856,13 @@ impl JobHandler for FileCopyJob {
 								"Could not put {} back after the copy failed: {error}",
 								dest_path.display()
 							));
+							// Journaled, so it can still be put back from the trash.
+							ctx.record(vec![Effect::trashed(
+								dest_path.clone(),
+								Some(previous),
+								None,
+							)])
+							.await;
 						}
 					}
 				}
@@ -1512,19 +1555,32 @@ impl FileCopyJob {
 /// Move a link as a link where a rename cannot: write a link with the same
 /// target at the destination, then remove the source link. The target is
 /// never read or touched.
-async fn move_link(source: &Path, destination: &Path) -> Result<(), std::io::Error> {
+///
+/// If the source link cannot be removed, the new one is taken back only while
+/// it is still the link made here and the source still points where it does.
+/// Otherwise it stays, because it may be the only link or another program's
+/// file. The check and the removal are two calls, so a change in the short
+/// window between them is missed.
+async fn move_link(
+	ctx: &JobContext<'_>,
+	placing: &mut Placing,
+	source: &Path,
+	destination: &Path,
+) -> Result<(), std::io::Error> {
 	if let Some(parent) = destination.parent() {
 		tokio::fs::create_dir_all(parent).await?;
 	}
+	// Beside the destination, so a relative target means the same there.
+	let partial = partial_path(destination);
 	#[cfg(unix)]
-	tokio::fs::symlink(tokio::fs::read_link(source).await?, destination).await?;
+	tokio::fs::symlink(tokio::fs::read_link(source).await?, &partial).await?;
 	#[cfg(windows)]
 	// The same kind of link: a junction stays a junction and a directory
 	// symlink a directory symlink. Any other reparse type is refused before
 	// anything is written.
 	super::link::Link::read(source.to_path_buf())
 		.await?
-		.create(destination.to_path_buf())
+		.create(partial.clone())
 		.await?;
 	#[cfg(not(any(unix, windows)))]
 	{
@@ -1533,12 +1589,47 @@ async fn move_link(source: &Path, destination: &Path) -> Result<(), std::io::Err
 			"links cannot be moved across volumes on this platform",
 		));
 	}
-	if let Err(error) = remove_link(source).await {
-		// Leave one link, not two.
-		let _ = remove_link(destination).await;
+	let ours = link_at(&partial).await;
+	if let Err(error) = placing.put(ctx, &partial, destination).await {
+		let _ = remove_link(&partial).await;
 		return Err(error);
 	}
-	Ok(())
+	let removed = match before_unlinking(source) {
+		Ok(()) => remove_link(source).await,
+		Err(error) => Err(error),
+	};
+	match removed {
+		// Something else removed it, and the new link is in place.
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+		Err(error) => {
+			let landed = placing.landed().unwrap_or(destination);
+			let source_target = link_at(source).await.map(|(_, target)| target);
+			let same_target =
+				ours.is_some() && source_target.as_ref() == ours.as_ref().map(|(_, target)| target);
+			if same_target && link_at(landed).await == ours {
+				let _ = remove_link(landed).await;
+			} else {
+				ctx.log(format!(
+					"Left {} in place after the move failed",
+					landed.display()
+				));
+			}
+			Err(error)
+		}
+		Ok(()) => Ok(()),
+	}
+}
+
+/// Which link is at `path` and where it points, if one is there. The number
+/// alone is not enough, since a filesystem can reuse it.
+async fn link_at(path: &Path) -> Option<((u64, u64), PathBuf)> {
+	let path = path.to_path_buf();
+	tokio::task::spawn_blocking(move || {
+		let target = std::fs::read_link(&path).ok()?;
+		Some((identity(&path)?, target))
+	})
+	.await
+	.ok()?
 }
 
 /// Remove a link and never what it points at. Windows removes a link to a
@@ -2111,14 +2202,17 @@ mod tests {
 	/// Moves `link` with the copy-and-delete path a move across volumes
 	/// takes: streaming forces it on a single test volume.
 	#[cfg(windows)]
-	async fn streamed_move(fixture: &crate::ops::files::fixture::Fixture, link: &Path) {
+	async fn streamed_move(
+		fixture: &crate::ops::files::fixture::Fixture,
+		link: &Path,
+	) -> JobOutput {
 		let mut job = FileCopyJob::new_move(
 			SdPathBatch::new(vec![SdPath::local(link)]),
 			SdPath::local(&fixture.destination),
 			MoveMode::Move,
 		);
 		job.options.copy_method = CopyMethod::Streaming;
-		run_job(fixture, job).await;
+		run_job(fixture, job).await
 	}
 
 	/// A junction moved across volumes lands as a junction, not as a
@@ -2207,10 +2301,20 @@ mod tests {
 		let landed = fixture.destination.join("shared");
 
 		let held = hold_link(&link);
-		let moved = move_link(&link, &landed).await;
+		let output = streamed_move(&fixture, &link).await;
 		drop(held);
 
-		assert!(moved.is_err(), "the source was removed while held");
+		assert!(
+			matches!(
+				output,
+				JobOutput::FileMove {
+					moved_count: 0,
+					failed_count: 1,
+					..
+				}
+			),
+			"the source was removed while held: {output:?}"
+		);
 		assert!(
 			std::fs::symlink_metadata(&landed).is_err(),
 			"the new link was left beside the source"
@@ -2238,10 +2342,20 @@ mod tests {
 		let landed = fixture.destination.join("shared");
 
 		let held = hold_link(&link);
-		let moved = move_link(&link, &landed).await;
+		let output = streamed_move(&fixture, &link).await;
 		drop(held);
 
-		assert!(moved.is_err(), "the source was removed while held");
+		assert!(
+			matches!(
+				output,
+				JobOutput::FileMove {
+					moved_count: 0,
+					failed_count: 1,
+					..
+				}
+			),
+			"the source was removed while held: {output:?}"
+		);
 		assert!(
 			std::fs::symlink_metadata(&landed).is_err(),
 			"the new link was left beside the source"

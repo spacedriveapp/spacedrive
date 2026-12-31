@@ -153,6 +153,12 @@ pub struct IndexerJob {
 	state: Option<IndexerState>,
 	#[serde(skip)]
 	arena: Option<Arc<RwLock<Arena>>>,
+	/// The claim the walk settles when it ends.
+	#[serde(skip)]
+	walk: Option<Arc<super::volume_index::Walk>>,
+	/// Whether the walk clears what an earlier one left before it starts.
+	#[serde(skip)]
+	clears_first: bool,
 	#[serde(skip)]
 	source_store: Option<Arc<crate::ops::indexing::SourceStore>>,
 	#[serde(skip)]
@@ -180,9 +186,15 @@ impl DynJob for IndexerJob {
 	}
 
 	/// One walk per root at a time. A second track of the same root while a
-	/// walk is running would race the sweep it is part of.
+	/// walk is running would race the sweep it is part of. The claim is part
+	/// of the key, so a dispatch only joins the walk that will settle it, not
+	/// one that has settled already or that writes into another partition.
 	fn dedup_key(&self) -> Option<String> {
-		Some(self.config.path.display())
+		let path = self.config.path.display();
+		Some(match &self.walk {
+			Some(walk) => format!("{path}#{}", walk.id()),
+			None => path,
+		})
 	}
 
 	fn should_persist(&self) -> bool {
@@ -426,6 +438,10 @@ impl JobHandler for IndexerJob {
 	type Output = IndexerOutput;
 
 	async fn run(&mut self, ctx: JobContext<'_>) -> JobResult<Self::Output> {
+		#[cfg(test)]
+		if let Some(root) = self.config.path.index_key() {
+			held::count(&root);
+		}
 		if self.timer.is_none() {
 			self.timer = Some(PhaseTimer::new());
 		}
@@ -435,9 +451,14 @@ impl JobHandler for IndexerJob {
 		if let Some(local_path) = self.config.path.as_local_path() {
 			let cache = ctx.library().core_context().volume_index();
 			if let Some(reason) = cache.dispatch_refusal(local_path) {
-				cache.mark_indexing_failed(local_path);
+				// Dropping the claim releases the folder.
+				self.walk = None;
 				return Err(JobError::execution(reason));
 			}
+		}
+
+		if let Some(walk) = &self.walk {
+			walk.begin(std::mem::take(&mut self.clears_first)).await;
 		}
 
 		if self.arena.is_none() {
@@ -479,6 +500,14 @@ impl JobHandler for IndexerJob {
 
 		let mut result = self.run_job_phases(&ctx).await;
 
+		#[cfg(test)]
+		if let Some(root) = self.config.path.index_key() {
+			if held::told_to_fail(&root) {
+				result = Err(JobError::execution("a walk told to fail"));
+			}
+			held::wait(&root, held::Stage::Landed).await;
+		}
+
 		// Settle the indexing flags either way: leaving a path in progress
 		// blocks every future attempt at it, and recording a failed run as
 		// indexed serves a partial arena as if it were complete.
@@ -491,10 +520,15 @@ impl JobHandler for IndexerJob {
 				// walk whose folder moved to a new partition while it ran
 				// settles there and leaves the new partition alone.
 				let arena = self.arena.as_ref();
-				match &result {
-					Ok(_) => cache.mark_walk_complete(local_path, arena),
-					Err(_) => cache.mark_walk_failed_in(local_path, arena),
+				match (&self.walk, &result) {
+					(Some(walk), _) => cache.settle_walk(walk, result.is_ok()),
+					// Without a claim, a folder in progress is another walk's.
+					(None, _) if cache.is_indexing(local_path) => {}
+					(None, Ok(_)) => cache.mark_walk_complete(local_path, arena),
+					(None, Err(_)) => cache.mark_walk_failed_in(local_path, arena),
 				}
+				#[cfg(test)]
+				held::wait(local_path, held::Stage::Settled).await;
 				match &result {
 					Ok(_) => {
 						ctx.log(format!(
@@ -605,6 +639,8 @@ impl IndexerJob {
 			config,
 			state: None,
 			arena: None,
+			walk: None,
+			clears_first: false,
 			source_store: None,
 			timer: None,
 			db_operations: (0, 0),
@@ -612,12 +648,16 @@ impl IndexerJob {
 		}
 	}
 
-	/// Sets the arena the walk writes into.
+	/// Sets the claim the job walks under, and whether it clears what an
+	/// earlier walk left before it starts.
 	///
-	/// The caller passes the partition's own arena, so the volume index serves what
-	/// the walk finds as it finds it, without the job handing results back.
-	pub fn set_arena(&mut self, index: Arc<RwLock<Arena>>) {
-		self.arena = Some(index);
+	/// The walk writes into the claimed partition's own arena, so the volume
+	/// index serves what it finds as it finds it, without the job handing
+	/// results back.
+	pub fn set_walk(&mut self, walk: Arc<super::volume_index::Walk>, clears_first: bool) {
+		self.arena = Some(walk.arena());
+		self.walk = Some(walk);
+		self.clears_first = clears_first;
 	}
 
 	/// Sets the durable store the walk writes alongside the arena.
@@ -873,6 +913,100 @@ impl From<IndexerOutput> for JobOutput {
 		JobOutput::Indexed {
 			stats: output.stats,
 			metrics: output.metrics.unwrap_or_default(),
+		}
+	}
+}
+
+/// Holds a walk, or the browse about to dispatch one, at a chosen point, so
+/// a test can put another browse exactly there.
+#[cfg(test)]
+pub(crate) mod held {
+	use std::{
+		collections::HashMap,
+		path::{Path, PathBuf},
+		sync::{Arc, LazyLock},
+		time::Duration,
+	};
+
+	use parking_lot::Mutex;
+	use tokio::sync::Semaphore;
+
+	#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+	pub enum Stage {
+		/// A browse found no finished index and is about to claim a walk.
+		Claim,
+		/// The walk has written its rows and not settled its flags.
+		Landed,
+		/// The walk has settled its flags and its job is still live.
+		Settled,
+	}
+
+	#[derive(Clone)]
+	pub struct Hold {
+		reached: Arc<Semaphore>,
+		gate: Arc<Semaphore>,
+	}
+
+	impl Hold {
+		/// Wait until something is held here.
+		pub async fn reached(&self) {
+			tokio::time::timeout(Duration::from_secs(60), self.reached.acquire())
+				.await
+				.expect("the hold was reached")
+				.expect("open")
+				.forget();
+		}
+
+		pub fn release(&self) {
+			self.gate.add_permits(1);
+		}
+	}
+
+	static HELD: Mutex<Vec<(PathBuf, Stage, Hold)>> = Mutex::new(Vec::new());
+	static FAILING: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+	static WALKS: LazyLock<Mutex<HashMap<PathBuf, usize>>> = LazyLock::new(Default::default);
+
+	/// Hold the next arrival at `stage` for `dir`. Later ones pass.
+	pub fn hold(dir: &Path, stage: Stage) -> Hold {
+		let hold = Hold {
+			reached: Arc::new(Semaphore::new(0)),
+			gate: Arc::new(Semaphore::new(0)),
+		};
+		HELD.lock().push((dir.to_path_buf(), stage, hold.clone()));
+		hold
+	}
+
+	/// Make the next walk of `dir` fail once it has written its rows.
+	pub fn fail(dir: &Path) {
+		FAILING.lock().push(dir.to_path_buf());
+	}
+
+	/// How many walks of `dir` have started.
+	pub fn walks(dir: &Path) -> usize {
+		WALKS.lock().get(dir).copied().unwrap_or_default()
+	}
+
+	pub(super) fn count(dir: &Path) {
+		*WALKS.lock().entry(dir.to_path_buf()).or_default() += 1;
+	}
+
+	pub(super) fn told_to_fail(dir: &Path) -> bool {
+		let mut failing = FAILING.lock();
+		let at = failing.iter().position(|path| path == dir);
+		at.map(|at| failing.remove(at)).is_some()
+	}
+
+	pub(crate) async fn wait(dir: &Path, stage: Stage) {
+		let hold = {
+			let mut held = HELD.lock();
+			let at = held
+				.iter()
+				.position(|(path, at, _)| path == dir && *at == stage);
+			at.map(|at| held.remove(at).2)
+		};
+		if let Some(hold) = hold {
+			hold.reached.add_permits(1);
+			hold.gate.acquire().await.expect("open").forget();
 		}
 	}
 }

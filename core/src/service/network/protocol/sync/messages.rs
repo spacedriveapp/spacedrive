@@ -9,6 +9,17 @@ use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
+/// Largest message a device sends unasked, or as a request. Broadcasts are the
+/// largest: one shared row, or a batch of at most 200 volume rows that take
+/// about 1 KiB each.
+pub const MAX_REQUEST_SIZE: usize = 16 * 1024 * 1024;
+
+/// Largest answer to a sync request. A first backfill gets up to 100,000 rows
+/// of each shared model in one message, plus up to 25,000 log entries. The
+/// audit log is the model that grows that far, at about 500 bytes a row, so
+/// this leaves several times the room a full one needs.
+pub const MAX_RESPONSE_SIZE: usize = 512 * 1024 * 1024;
+
 fn default_true() -> bool {
 	true
 }
@@ -179,6 +190,25 @@ impl SyncMessage {
 		}
 	}
 
+	/// Encode an answer to fit `max` bytes. One that does not fit becomes an
+	/// `Error`, so the peer that asked learns why and backs off.
+	pub fn encode_response(&self, max: usize) -> serde_json::Result<Vec<u8>> {
+		let data = serde_json::to_vec(self)?;
+		if data.len() <= max {
+			return Ok(data);
+		}
+		let message = format!(
+			"sync response of {} bytes exceeds the limit of {} bytes",
+			data.len(),
+			max
+		);
+		tracing::error!(library_id = %self.library_id(), "{}", message);
+		serde_json::to_vec(&SyncMessage::Error {
+			library_id: self.library_id(),
+			message,
+		})
+	}
+
 	/// Check if this is a request message (expects a response)
 	pub fn is_request(&self) -> bool {
 		matches!(
@@ -248,5 +278,30 @@ mod tests {
 		};
 		assert!(!change.is_request());
 		assert!(change.is_notification());
+	}
+
+	#[test]
+	fn an_answer_past_the_limit_becomes_an_error() {
+		let library_id = Uuid::new_v4();
+		let answer = SyncMessage::SharedChangeResponse {
+			library_id,
+			entries: Vec::new(),
+			current_state: Some(serde_json::json!("x".repeat(4096))),
+			has_more: false,
+		};
+		let whole = serde_json::to_vec(&answer).unwrap();
+		assert_eq!(answer.encode_response(whole.len()).unwrap(), whole);
+
+		let refused = answer.encode_response(whole.len() - 1).unwrap();
+		match serde_json::from_slice(&refused).unwrap() {
+			SyncMessage::Error {
+				library_id: id,
+				message,
+			} => {
+				assert_eq!(id, library_id);
+				assert!(message.contains("exceeds the limit"));
+			}
+			other => panic!("unexpected {other:?}"),
+		}
 	}
 }

@@ -252,7 +252,9 @@ impl DirectoryListingQuery {
 		library_id: Uuid,
 		after: Option<&RowKey>,
 	) -> QueryResult<DirectoryListingOutput> {
-		use crate::ops::indexing::{IndexScope, IndexerJob, IndexerJobConfig};
+		use crate::ops::indexing::{
+			volume_index::BrowseClaim, IndexScope, IndexerJob, IndexerJobConfig,
+		};
 
 		// A path on another device is served from its replica, kept current
 		// by the peer-mount plane. Indexing happens on the owner, so there is
@@ -306,6 +308,10 @@ impl DirectoryListingQuery {
 		// from its snapshot here — including detached drives, whose indexes
 		// serve read-only.
 		cache.ensure_restored(&local_path).await;
+
+		// Read before the arena, so a walk that finishes while this looks is told
+		// apart from one that finished and left nothing to serve.
+		let was_walked = cache.is_indexed(&local_path);
 
 		// Check if we have a cached index that covers this path (or a parent path)
 		if let Some(index) = cache.get_for_search(&local_path) {
@@ -443,20 +449,29 @@ impl DirectoryListingQuery {
 				.await;
 		}
 
+		#[cfg(test)]
+		crate::ops::indexing::job::held::wait(
+			&local_path,
+			crate::ops::indexing::job::held::Stage::Claim,
+		)
+		.await;
+
 		// Get library to dispatch indexer job
 		if let Some(library) = context.get_library(library_id).await {
-			// Create cache entry and get the index to share with the job
-			let arena = cache.create_for_indexing(local_path.clone());
-
-			// Clear any stale entries from previous indexing (prevents ghost files)
-			let cleared = cache.clear_for_reindex(&local_path).await;
-			if cleared > 0 {
-				tracing::debug!(
-					"Cleared {} stale entries for re-indexing: {}",
-					cleared,
-					local_path.display()
-				);
-			}
+			// Claim the walk, unless another browse got here first: its walk
+			// either still delivers the folder or has just finished it.
+			let walk = match cache.claim_browse(&local_path, was_walked) {
+				BrowseClaim::Walk(walk) => walk,
+				BrowseClaim::Walking => return Ok(DirectoryListingOutput::empty()),
+				BrowseClaim::Walked => {
+					return Box::pin(self.query_arena_directory_impl(
+						context.clone(),
+						library_id,
+						after,
+					))
+					.await;
+				}
+			};
 
 			// Walk this directory (current scope only). The job walks the
 			// volume's spelling of the path so every entry it inserts lands in
@@ -477,8 +492,8 @@ impl DirectoryListingQuery {
 
 			let mut indexer_job = IndexerJob::new(config);
 
-			// Share the cached index with the job
-			indexer_job.set_arena(arena);
+			// The walk clears what an earlier one left (prevents ghost files)
+			indexer_job.set_walk(walk, true);
 			if let Some(store) = cache.store_for(&local_path).await {
 				indexer_job.set_source_store(store);
 			}
@@ -495,9 +510,7 @@ impl DirectoryListingQuery {
 						self.input.path,
 						e
 					);
-					// Dispatch failed, so nothing was indexed — clear the flag
-					// without claiming a result.
-					cache.mark_indexing_failed(&local_path);
+					// The claim went with the job, so the next browse tries again.
 				}
 			}
 		}
@@ -3871,5 +3884,273 @@ mod tests {
 		assert!(!walked_into_scratch, "the walk waits for the handoff");
 		assert_ne!(index.resolve(&sub).volume, VolumeKey::Scratch);
 		walk(&fixture, &sub, 3).await;
+	}
+
+	/// A folder of three files under the fixture's source, not yet walked.
+	fn unwalked_folder(fixture: &Fixture) -> std::path::PathBuf {
+		let dir = fixture.source.join("raced");
+		three_files(&dir);
+		dir
+	}
+
+	fn three_files(dir: &std::path::Path) {
+		std::fs::create_dir_all(dir).expect("mkdir");
+		for name in ["a.txt", "b.txt", "c.txt"] {
+			std::fs::write(dir.join(name), "x").expect("write");
+		}
+	}
+
+	async fn look(fixture: &Fixture, dir: &std::path::Path) -> u32 {
+		page(fixture, dir, DirectorySortBy::Name, false, None, None, None)
+			.await
+			.expect("listed")
+			.total_count
+	}
+
+	/// How many rows the arena holds under `dir`. A listing serves them only
+	/// once the walk has settled, so a test looks here while one is running.
+	async fn delivered(fixture: &Fixture, dir: &std::path::Path) -> Option<usize> {
+		let arena = fixture.core.context.volume_index().resolve_index(dir);
+		let arena = arena.read().await;
+		arena.child_count(dir)
+	}
+
+	/// SD-257: a browse that found the folder unwalked goes on to dispatch
+	/// after another browse's walk has settled its flags, while that walk's
+	/// job is still live. It used to clear the rows, mark the folder in
+	/// progress and join the settled walk, which left the folder empty and in
+	/// progress for good.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_browse_racing_a_finishing_walk_lists_what_it_found() {
+		use crate::ops::indexing::job::held::{self, Stage};
+
+		let fixture = Fixture::new().await;
+		let dir = unwalked_folder(&fixture);
+		let late = held::hold(&dir, Stage::Claim);
+		let finishing = held::hold(&dir, Stage::Settled);
+
+		let (listed, ()) = tokio::join!(look(&fixture, &dir), async {
+			late.reached().await;
+			assert_eq!(look(&fixture, &dir).await, 0, "the walk has only begun");
+			finishing.reached().await;
+			late.release();
+		});
+		let index = fixture.core.context.volume_index();
+		assert!(
+			!index.is_indexing(&dir),
+			"no walk is left to settle the folder"
+		);
+		assert_eq!(listed, 3, "the late browse serves what the walk found");
+		assert_eq!(look(&fixture, &dir).await, 3);
+		assert_eq!(held::walks(&dir), 1);
+		finishing.release();
+	}
+
+	/// Two browses that both found the folder unwalked start one walk.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn two_browses_at_once_start_one_walk() {
+		use crate::ops::indexing::job::held::{self, Stage};
+
+		let fixture = Fixture::new().await;
+		let dir = unwalked_folder(&fixture);
+		let first = held::hold(&dir, Stage::Claim);
+		let second = held::hold(&dir, Stage::Claim);
+		let landed = held::hold(&dir, Stage::Landed);
+
+		tokio::join!(look(&fixture, &dir), look(&fixture, &dir), async {
+			first.reached().await;
+			second.reached().await;
+			first.release();
+			second.release();
+		});
+		landed.reached().await;
+		assert_eq!(delivered(&fixture, &dir).await, Some(3));
+		assert_eq!(look(&fixture, &dir).await, 0, "not served until it settles");
+		assert_eq!(
+			delivered(&fixture, &dir).await,
+			Some(3),
+			"a look keeps them"
+		);
+		landed.release();
+		walk(&fixture, &dir, 3).await;
+		assert_eq!(held::walks(&dir), 1);
+	}
+
+	/// A walk that failed can be tried again at once, even while its job is
+	/// still on its way out.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_failed_walk_is_retried_while_its_job_is_still_live() {
+		use crate::ops::indexing::job::held::{self, Stage};
+
+		let fixture = Fixture::new().await;
+		let dir = fixture.source.join("empty-then-filled");
+		std::fs::create_dir(&dir).expect("mkdir");
+		held::fail(&dir);
+		let failing = held::hold(&dir, Stage::Settled);
+		assert_eq!(look(&fixture, &dir).await, 0);
+		failing.reached().await;
+		let index = fixture.core.context.volume_index();
+		assert!(!index.is_indexing(&dir) && !index.is_indexed(&dir));
+
+		three_files(&dir);
+		walk(&fixture, &dir, 3).await;
+		assert_eq!(held::walks(&dir), 2, "the retry is a walk of its own");
+		failing.release();
+	}
+
+	/// The source at `root`, walked the way tracking it does.
+	async fn walk_source(
+		fixture: &Fixture,
+		root: &std::path::Path,
+	) -> crate::infra::job::types::JobId {
+		let context = &fixture.core.context;
+		let id = context
+			.volume_index()
+			.sources_of(fixture.library.id())
+			.into_iter()
+			.find(|source| source.root == root)
+			.expect("registered")
+			.id;
+		let job = crate::ops::sources::track::action::dispatch_source_walk(
+			&fixture.library,
+			context,
+			id,
+			root.to_path_buf(),
+			false,
+			false,
+		)
+		.await
+		.expect("dispatched");
+		crate::infra::job::types::JobId(job)
+	}
+
+	/// A dispatch that joins a walk still running takes nothing away from it:
+	/// the rows it has delivered stay, and it settles the folder.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn joining_a_running_walk_keeps_the_rows_it_delivered() {
+		use crate::ops::indexing::job::held::{self, Stage};
+
+		let fixture = Fixture::new().await;
+		let root = fixture.other.clone();
+		three_files(&root);
+		let landed = held::hold(&root, Stage::Landed);
+		let settled = held::hold(&root, Stage::Settled);
+		let running = walk_source(&fixture, &root).await;
+		landed.reached().await;
+		assert_eq!(delivered(&fixture, &root).await, Some(3));
+
+		assert_eq!(walk_source(&fixture, &root).await, running, "joined");
+		let index = fixture.core.context.volume_index();
+		assert!(index.is_indexing(&root));
+		assert_eq!(delivered(&fixture, &root).await, Some(3), "its rows stay");
+
+		landed.release();
+		settled.reached().await;
+		assert!(index.is_indexed(&root) && !index.is_indexing(&root));
+		assert_eq!(look(&fixture, &root).await, 3);
+		assert_eq!(held::walks(&root), 1);
+		settled.release();
+	}
+
+	/// Indexing a folder by hand while it is being walked joins that walk.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn indexing_by_hand_joins_a_running_walk() {
+		use crate::infra::action::LibraryAction;
+		use crate::ops::indexing::{
+			job::held::{self, Stage},
+			IndexInput, IndexingAction,
+		};
+
+		let fixture = Fixture::new().await;
+		let root = fixture.other.clone();
+		three_files(&root);
+		let landed = held::hold(&root, Stage::Landed);
+		let settled = held::hold(&root, Stage::Settled);
+		let running = walk_source(&fixture, &root).await;
+		landed.reached().await;
+
+		let input = IndexInput::single(fixture.library.id(), root.clone());
+		let by_hand = IndexingAction::from_input(input)
+			.expect("input")
+			.execute(fixture.library.clone(), fixture.core.context.clone())
+			.await
+			.expect("dispatched");
+		assert_eq!(by_hand.id, running, "joined");
+		assert_eq!(delivered(&fixture, &root).await, Some(3), "its rows stay");
+
+		landed.release();
+		settled.reached().await;
+		assert_eq!(look(&fixture, &root).await, 3);
+		assert_eq!(held::walks(&root), 1);
+		settled.release();
+	}
+
+	/// A source walked again while its last walk is on its way out gets a walk
+	/// of its own. A bucket's rescan waits for the flag and dispatches right
+	/// then, and used to leave the source in progress for good.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_source_walked_again_as_its_walk_finishes_is_settled() {
+		use crate::ops::indexing::job::held::{self, Stage};
+
+		let fixture = Fixture::new().await;
+		let root = fixture.other.clone();
+		three_files(&root);
+		let first = held::hold(&root, Stage::Settled);
+		let finishing = walk_source(&fixture, &root).await;
+		first.reached().await;
+
+		std::fs::write(root.join("d.txt"), "x").expect("write");
+		let second = held::hold(&root, Stage::Settled);
+		let again = walk_source(&fixture, &root).await;
+		assert_ne!(again, finishing, "a settled walk is not joined");
+		second.reached().await;
+		let index = fixture.core.context.volume_index();
+		assert!(index.is_indexed(&root) && !index.is_indexing(&root));
+		assert_eq!(look(&fixture, &root).await, 4);
+		first.release();
+		second.release();
+	}
+
+	/// A folder whose walk into scratch is still running when its drive gets a
+	/// partition is walked into the partition. Joining the scratch walk would
+	/// leave the partition's flag with nothing to settle it.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_partition_does_not_join_a_walk_into_scratch() {
+		use crate::ops::indexing::{
+			job::held::{self, Stage},
+			sources::VolumeKey,
+			volume_index::tests::tracked_volume,
+		};
+
+		let fixture = Fixture::new().await;
+		let drive = fixture.source.parent().expect("a root").to_path_buf();
+		let browsed = drive.join("browsed");
+		three_files(&browsed);
+		let scratch = held::hold(&browsed, Stage::Landed);
+		// The partition's walk settles first, while the one into scratch is held.
+		let partitioned = held::hold(&browsed, Stage::Settled);
+		let orphaned = held::hold(&browsed, Stage::Settled);
+		assert_eq!(look(&fixture, &browsed).await, 0);
+		scratch.reached().await;
+		let index = fixture.core.context.volume_index();
+		assert_eq!(index.resolve(&browsed).volume, VolumeKey::Scratch);
+
+		let anchor = tracked_volume(fixture.library.db(), &drive).await;
+		index.track_volume(anchor.uuid, drive.clone());
+		index.handed_over(&browsed).await;
+		assert_ne!(index.resolve(&browsed).volume, VolumeKey::Scratch);
+
+		walk(&fixture, &browsed, 3).await;
+		partitioned.reached().await;
+		assert_eq!(held::walks(&browsed), 2);
+		assert!(index.is_indexed(&browsed) && !index.is_indexing(&browsed));
+		partitioned.release();
+
+		scratch.release();
+		orphaned.reached().await;
+		index.handoffs_settled().await;
+		assert!(index.is_indexed(&browsed) && !index.is_indexing(&browsed));
+		assert_eq!(look(&fixture, &browsed).await, 3);
+		orphaned.release();
 	}
 }

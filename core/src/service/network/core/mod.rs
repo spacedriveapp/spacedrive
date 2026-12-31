@@ -754,7 +754,7 @@ impl NetworkingService {
 							tokio::time::timeout(tokio::time::Duration::from_secs(10), async {
 								match conn.open_bi().await {
 									Ok((mut send, mut recv)) => {
-										use tokio::io::{AsyncReadExt, AsyncWriteExt};
+										use tokio::io::AsyncWriteExt;
 
 										// Send ping with length prefix
 										let len = ping_data.len() as u32;
@@ -769,26 +769,10 @@ impl NetworkingService {
 										}
 
 										// Wait for pong response
-										let mut len_buf = [0u8; 4];
-										if recv.read_exact(&mut len_buf).await.is_err() {
-											return false;
-										}
-										let resp_len = u32::from_be_bytes(len_buf) as usize;
-
-										let mut resp_buf = vec![0u8; resp_len];
-										if recv.read_exact(&mut resp_buf).await.is_err() {
-											return false;
-										}
-
-										// Verify it's a pong
-										if let Ok(msg) = serde_json::from_slice::<
-											crate::service::network::protocol::messaging::Message,
-										>(&resp_buf)
-										{
-											matches!(msg, crate::service::network::protocol::messaging::Message::Pong { .. })
-										} else {
-											false
-										}
+										crate::service::network::protocol::messaging::read_pong(
+											&mut recv,
+										)
+										.await
 									}
 									Err(_) => false,
 								}
