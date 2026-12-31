@@ -56,6 +56,10 @@ const SCOPE_ELSEWHERE: &str = "the folder is on another device; delete there wit
 const KEEPER_ELSEWHERE: &str = "a file to keep is on another device; delete there with --device";
 const CLOUD_FILE: &str =
 	"a cloud file cannot be deleted here yet; delete it with its cloud service";
+const CLOUD_FOLDER: &str = "a cloud folder cannot be compared for deletion here yet";
+const CLOUD_SCOPE: &str =
+	"copies in a cloud folder cannot be deleted here yet; delete them with its cloud service";
+const CLOUD_KEEPER: &str = "a cloud file cannot be the copy to keep yet; keep one on this device";
 
 /// How many files a comparison preview records per last-copy lookup.
 const BATCH: usize = 1000;
@@ -146,8 +150,8 @@ async fn validate(
 		}
 		DeleteTargets::Comparison { comparison } => {
 			for folder in [&comparison.a, &comparison.b] {
-				if folder.as_local_path().is_none() {
-					findings.push(Finding::error(REMOTE_ROOT, FOLDER_ELSEWHERE).at(folder.clone()));
+				if let Some(finding) = not_here(folder, FOLDER_ELSEWHERE, CLOUD_FOLDER) {
+					findings.push(finding);
 				} else if ctx.reach(folder).await.is_empty() {
 					findings.push(
 						Finding::error(
@@ -171,27 +175,36 @@ async fn validate(
 /// alone. The action and the job refuse on it, since only a dispatch over
 /// the wire is validated first.
 pub(super) fn out_of_reach(targets: &DeleteTargets) -> Option<Finding> {
-	let elsewhere = |path: &SdPath, message: &str| {
-		path.as_local_path()
-			.is_none()
-			.then(|| Finding::error(REMOTE_ROOT, message).at(path.clone()))
-	};
 	match targets {
 		DeleteTargets::Paths { paths } => file_out_of_reach(paths),
 		DeleteTargets::Comparison { comparison } => [&comparison.a, &comparison.b]
 			.into_iter()
-			.find_map(|folder| elsewhere(folder, FOLDER_ELSEWHERE)),
+			.find_map(|folder| not_here(folder, FOLDER_ELSEWHERE, CLOUD_FOLDER)),
 		DeleteTargets::Duplicates { duplicates } => duplicates
 			.scope
 			.as_ref()
-			.and_then(|scope| elsewhere(scope, SCOPE_ELSEWHERE))
+			.and_then(|scope| not_here(scope, SCOPE_ELSEWHERE, CLOUD_SCOPE))
 			.or_else(|| match &duplicates.keep {
 				Keep::First => None,
 				Keep::These { paths } => paths
 					.iter()
-					.find_map(|path| elsewhere(path, KEEPER_ELSEWHERE)),
+					.find_map(|path| not_here(path, KEEPER_ELSEWHERE, CLOUD_KEEPER)),
 			}),
 	}
+}
+
+/// Why a folder or a file to keep cannot be used on this device, if it cannot:
+/// `cloud` for a cloud path, `elsewhere` for any other path that is not local.
+fn not_here(path: &SdPath, elsewhere: &str, cloud: &str) -> Option<Finding> {
+	if path.as_local_path().is_some() {
+		return None;
+	}
+	let finding = if path.is_cloud() {
+		Finding::error(CLOUD_UNSUPPORTED, cloud)
+	} else {
+		Finding::error(REMOTE_ROOT, elsewhere)
+	};
+	Some(finding.at(path.clone()))
 }
 
 /// The first of the named files that is in the cloud or on another device. A
@@ -227,8 +240,8 @@ async fn validate_duplicates(
 	facts: &mut ExecutionFacts,
 ) -> Result<(), ActionError> {
 	if let Some(scope) = &duplicates.scope {
-		if scope.as_local_path().is_none() {
-			findings.push(Finding::error(REMOTE_ROOT, SCOPE_ELSEWHERE).at(scope.clone()));
+		if let Some(finding) = not_here(scope, SCOPE_ELSEWHERE, CLOUD_SCOPE) {
+			findings.push(finding);
 		} else if ctx.reach(scope).await.is_empty() {
 			findings.push(
 				Finding::error(
@@ -252,7 +265,7 @@ async fn validate_duplicates(
 			let mut kept = Vec::new();
 			for path in paths {
 				let Some(local) = path.as_local_path() else {
-					findings.push(Finding::error(REMOTE_ROOT, KEEPER_ELSEWHERE).at(path.clone()));
+					findings.extend(not_here(path, KEEPER_ELSEWHERE, CLOUD_KEEPER));
 					continue;
 				};
 				if tokio::fs::symlink_metadata(local).await.is_err() {

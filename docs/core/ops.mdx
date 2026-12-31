@@ -155,8 +155,8 @@ of its comparison with folder B, and the surplus copies of duplicated content,
 keeping either the first copy in walk order beneath a folder or the copies the
 caller names. A copy and the copy that stands for it are read in full before
 it goes, and what the reads learn is written back to the stores. The action and
-the job both refuse a target on another device, and a named cloud file, before
-anything is removed. To delete on another device, run it there with `--device`.
+the job both refuse a target on another device or in the cloud before anything
+is removed. To delete on another device, run it there with `--device`.
 
 `files.rename` and `files.rename_batch` resolve their new names the way their
 job does (`core/src/ops/files/rename/resolve.rs`): against the live

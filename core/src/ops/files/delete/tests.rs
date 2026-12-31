@@ -3,14 +3,15 @@
 //! Every deletion here is permanent and beneath a temporary directory, so
 //! nothing reaches the trash.
 
-use std::time::Duration;
+use std::{path::PathBuf, time::Duration};
 
 use sd_store::file::FileKind;
 use serde_json::json;
 use uuid::Uuid;
 
 use super::{
-	DeleteJob, DeleteMode, DeleteTargets, Duplicates, FileDeleteAction, FileDeleteInput, Keep,
+	preflight::CLOUD_UNSUPPORTED, DeleteJob, DeleteMode, DeleteTargets, Duplicates,
+	FileDeleteAction, FileDeleteInput, Keep,
 };
 use crate::{
 	domain::SdPath,
@@ -28,6 +29,12 @@ use crate::{
 };
 
 const ELSEWHERE: &str = "on another device";
+
+/// A path on this device. `SdPath::local` stores the process-wide device slug,
+/// which other tests change.
+fn local(path: impl Into<PathBuf>) -> SdPath {
+	SdPath::physical("local".to_string(), path)
+}
 
 fn remote(path: &str) -> SdPath {
 	SdPath::physical("another-device".to_string(), path)
@@ -123,10 +130,10 @@ async fn a_path_on_another_device_fails_the_job() {
 #[tokio::test]
 async fn a_mixed_selection_is_refused_whole() {
 	let fixture = fixture().await;
-	let local = SdPath::local(fixture.source.join("a.txt"));
+	let file = local(fixture.source.join("a.txt"));
 	for selection in [
-		vec![local.clone(), remote("/a.txt")],
-		vec![remote("/a.txt"), local],
+		vec![file.clone(), remote("/a.txt")],
+		vec![remote("/a.txt"), file],
 	] {
 		refused(&fixture, paths(selection), ELSEWHERE).await;
 		both_survive(&fixture);
@@ -136,8 +143,8 @@ async fn a_mixed_selection_is_refused_whole() {
 #[tokio::test]
 async fn a_cloud_path_fails_the_job() {
 	let fixture = fixture().await;
-	let local = SdPath::local(fixture.source.join("a.txt"));
-	for selection in [vec![cloud()], vec![local, cloud()]] {
+	let file = local(fixture.source.join("a.txt"));
+	for selection in [vec![cloud()], vec![file, cloud()]] {
 		refused(&fixture, paths(selection), "cloud").await;
 		both_survive(&fixture);
 	}
@@ -148,9 +155,9 @@ async fn a_cloud_path_fails_the_job() {
 #[tokio::test]
 async fn the_action_refuses_without_validation() {
 	let fixture = fixture().await;
-	let local = SdPath::local(fixture.source.join("a.txt"));
+	let file = local(fixture.source.join("a.txt"));
 	for (path, why) in [(remote("/a.txt"), ELSEWHERE), (cloud(), "cloud")] {
-		let error = FileDeleteAction::from_input(permanent(paths(vec![local.clone(), path])))
+		let error = FileDeleteAction::from_input(permanent(paths(vec![file.clone(), path])))
 			.expect("an action")
 			.execute(fixture.library.clone(), fixture.core.context.clone())
 			.await
@@ -164,12 +171,12 @@ async fn the_action_refuses_without_validation() {
 #[tokio::test]
 async fn the_wire_refuses_with_findings() {
 	let fixture = fixture().await;
-	let local = SdPath::local(fixture.source.join("a.txt"));
+	let file = local(fixture.source.join("a.txt"));
 	for (path, why) in [(remote("/a.txt"), ELSEWHERE), (cloud(), "cloud")] {
 		let error = execute_json_operation_with_context(
 			"action:files.delete.input",
 			Some(fixture.library.id()),
-			json!(permanent(paths(vec![local.clone(), path.clone()]))),
+			json!(permanent(paths(vec![file.clone(), path.clone()]))),
 			&fixture.core.context,
 			Caller::Local,
 			None,
@@ -241,8 +248,8 @@ async fn a_content_path_is_checked_with_the_rest() {
 #[tokio::test]
 async fn derived_targets_on_another_device_are_refused() {
 	let fixture = fixture().await;
-	let source = SdPath::local(&fixture.source);
-	let keep = SdPath::local(fixture.source.join("a.txt"));
+	let source = local(&fixture.source);
+	let keep = local(fixture.source.join("a.txt"));
 	let duplicates = |scope, paths| DeleteTargets::Duplicates {
 		duplicates: Duplicates {
 			scope,
@@ -268,14 +275,74 @@ async fn derived_targets_on_another_device_are_refused() {
 	}
 }
 
-/// Every spelling of the device running the job is local to it, which is what
-/// a delete sent with `--device` relies on.
+/// A cloud folder or kept file is refused as a cloud path, not as one on
+/// another device, by the validation, the action and the job.
+#[tokio::test]
+async fn derived_targets_in_the_cloud_are_refused() {
+	let fixture = fixture().await;
+	let source = local(&fixture.source);
+	let keep = local(fixture.source.join("a.txt"));
+	let duplicates = |scope, paths| DeleteTargets::Duplicates {
+		duplicates: Duplicates {
+			scope,
+			keep: Keep::These { paths },
+			min_size: None,
+		},
+	};
+	let comparison = |a, b| DeleteTargets::Comparison {
+		comparison: Comparison {
+			a,
+			b,
+			by: CompareBy::Path,
+			show: CompareSet::OnlyA,
+			include_hidden: false,
+		},
+	};
+	for targets in [
+		comparison(source.clone(), cloud()),
+		comparison(cloud(), source),
+		duplicates(Some(cloud()), vec![keep.clone()]),
+		duplicates(None, vec![keep, cloud()]),
+	] {
+		let error = execute_json_operation_with_context(
+			"action:files.delete.input",
+			Some(fixture.library.id()),
+			json!(permanent(targets.clone())),
+			&fixture.core.context,
+			Caller::Local,
+			None,
+		)
+		.await
+		.expect_err("a job was queued");
+		let validation = Validation::from_refusal(&error).expect("findings");
+		let about: Vec<_> = validation
+			.errors()
+			.filter(|finding| finding.path.as_ref() == Some(&cloud()))
+			.collect();
+		assert_eq!(about.len(), 1, "{:?}", validation.findings);
+		assert_eq!(about[0].code, CLOUD_UNSUPPORTED);
+		assert!(about[0].message.contains("cloud"), "{}", about[0].message);
+
+		let error = FileDeleteAction::from_input(permanent(targets.clone()))
+			.expect("an action")
+			.execute(fixture.library.clone(), fixture.core.context.clone())
+			.await
+			.expect_err("a job was queued");
+		assert!(error.to_string().contains("cloud"), "{error}");
+
+		refused(&fixture, targets, "cloud").await;
+		both_survive(&fixture);
+	}
+}
+
+/// These paths use the "local" spelling of this device. The device slug is
+/// covered by the content path test, since the job resolves to it.
 #[tokio::test]
 async fn local_files_are_deleted_and_counted() {
 	let fixture = fixture().await;
 	let selection = vec![
-		SdPath::local(fixture.source.join("a.txt")),
-		SdPath::physical("local".to_string(), fixture.source.join("b.txt")),
+		local(fixture.source.join("a.txt")),
+		local(fixture.source.join("b.txt")),
 	];
 	assert_eq!(
 		run(&fixture, paths(selection), DeleteMode::Permanent).await,
@@ -302,7 +369,7 @@ async fn a_named_pipe_counted_as_deleted_is_gone() {
 	for mode in [DeleteMode::Permanent, DeleteMode::Secure] {
 		make_pipe(&pipe);
 		assert_eq!(
-			run(&fixture, paths(vec![SdPath::local(&pipe)]), mode).await,
+			run(&fixture, paths(vec![local(&pipe)]), mode).await,
 			Ok((1, 0))
 		);
 		assert!(!pipe.exists());
