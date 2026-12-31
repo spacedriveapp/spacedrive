@@ -48,6 +48,7 @@ use sd_core::{
 			utils::logging::SilentLogger,
 		},
 	},
+	volume::spelling::index_spelling_owned,
 	Core,
 };
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, EntityTrait, IntoActiveModel};
@@ -135,9 +136,9 @@ impl Host {
 		.await
 	}
 
-	async fn run<J: Job + JobHandler>(&self, job: J) -> Result<(), String>
+	async fn run<J>(&self, job: J) -> Result<(), String>
 	where
-		J: sd_core::infra::job::traits::DynJob,
+		J: Job + JobHandler + sd_core::infra::job::traits::DynJob,
 	{
 		let handle = self.library.jobs().dispatch(job).await.expect("dispatched");
 		tokio::time::timeout(Duration::from_secs(60), handle.wait())
@@ -335,7 +336,9 @@ async fn this_devices_paths_work_during_a_collision() {
 			.call("query:files.local_path", json!({ "path": ours("a.txt") }))
 			.await
 			.expect("this device's file");
-		assert_eq!(found["path"], json!(folder.join("a.txt")), "{device}");
+		// macOS has two spellings of one path; core answers with the index's.
+		let expected = index_spelling_owned(folder.join("a.txt"));
+		assert_eq!(found["path"], json!(expected), "{device}");
 
 		host.call(
 			"action:files.createFolder.input",
