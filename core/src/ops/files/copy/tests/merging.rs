@@ -276,6 +276,34 @@ async fn a_mirror_keeps_everything_when_a_source_folder_is_unreadable() {
 	assert!(there(&fixture.destination.join("locked/a.txt")));
 }
 
+/// A source folder that can be listed but not searched: what it holds cannot
+/// be looked up, so a mirror removes nothing.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_mirror_keeps_what_an_unsearchable_source_folder_holds() {
+	let fixture = Fixture::new().await;
+	let locked = fixture.source.join("locked");
+	for side in [&fixture.source, &fixture.destination] {
+		std::fs::create_dir(side.join("locked")).unwrap();
+		std::fs::write(side.join("locked/a.txt"), b"12").unwrap();
+	}
+	chmod(&locked, 0o600);
+	if std::fs::symlink_metadata(locked.join("a.txt")).is_ok() {
+		chmod(&locked, 0o755);
+		eprintln!("SKIPPED: this user can read everything");
+		return;
+	}
+	let mut input = consuming(&fixture);
+	input.consume_sources = false;
+	input.remove_extras = true;
+
+	let output = run_merge(&fixture, input).await;
+	chmod(&locked, 0o755);
+
+	assert!(there(&fixture.destination.join("locked/a.txt")));
+	assert_eq!((output.failed, output.removed_extras), (1, 0));
+}
+
 /// After a retry that worked the destination has the only copy, in a folder
 /// the first job made. Only planned: applying an undo can use the real trash.
 #[tokio::test]

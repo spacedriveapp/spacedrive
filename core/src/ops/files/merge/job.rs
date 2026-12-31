@@ -256,19 +256,20 @@ impl JobHandler for FolderMergeJob {
 		}
 		let run = merge.finish().await?;
 
-		let removed_extras = if self.input.remove_extras && run.unread {
-			// What such a folder holds is unknown, so nothing can be called
-			// an extra.
-			ctx.log("Nothing was removed from the destination: a source folder could not be read");
-			0
-		} else if self.input.remove_extras {
-			ctx.progress(Progress::Indeterminate(
-				"Removing what no source holds".to_string(),
-			));
-			remove_extras(&ctx, &sources, &destination).await?
-		} else {
-			0
-		};
+		let removed_extras =
+			if self.input.remove_extras && run.unread {
+				// What the sources hold is not fully known, so nothing can be called
+				// an extra.
+				ctx.log("Nothing was removed from the destination: something in a source could not be read");
+				0
+			} else if self.input.remove_extras {
+				ctx.progress(Progress::Indeterminate(
+					"Removing what no source holds".to_string(),
+				));
+				remove_extras(&ctx, &sources, &destination).await?
+			} else {
+				0
+			};
 
 		let assertions_left = if self.input.consume_sources {
 			assertions_left(&ctx, &self.input.sources.paths).await
@@ -369,7 +370,7 @@ pub(crate) struct MergeRun {
 	/// Leaves removed from their source: everything settled while
 	/// consuming.
 	pub(crate) consumed: u64,
-	/// Whether a folder in a source could not be read.
+	/// Whether something in a source could not be read.
 	pub(crate) unread: bool,
 }
 
@@ -546,6 +547,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 					// Named rather than passed over: the source still has it,
 					// for one when its name is not valid Unicode.
 					Err(error) => {
+						self.unread = true;
 						if !self.done(source, &relative) {
 							let result = MergeResult::Failed {
 								error: error.to_string(),
