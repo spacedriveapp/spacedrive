@@ -1797,7 +1797,7 @@ impl PairingProtocolHandler {
 		// Either device may show this, so name the one that holds the old entry.
 		Ok(conflict.then(|| {
 			format!(
-				"This pairing conflicts with an older one. Remove the old device with `sd network revoke` on {}, then pair again.",
+				"This pairing conflicts with an older one. On {}, find the old device with `sd network devices`, run `sd network revoke <ID>`, then pair again.",
 				local.device_name
 			)
 		}))
