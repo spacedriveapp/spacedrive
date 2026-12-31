@@ -1,6 +1,7 @@
 //! Modular file copy operations using the Strategy Pattern
 
 pub mod action;
+mod carry;
 pub mod database;
 pub mod input;
 pub mod job;
@@ -12,8 +13,12 @@ mod place;
 pub mod preflight;
 pub mod routing;
 pub mod strategy;
+#[cfg(test)]
+mod tests;
 
+pub(crate) use carry::special_file;
 pub use job::{CopyError, CopyOptions, CopyProgress, FileCopyJob, MoveMode};
+pub(crate) use link::{recreate as recreate_link, remove as remove_link};
 pub use metadata::{CopyFileEntry, CopyFileStatus, CopyJobMetadata};
 pub use output::FileCopyActionOutput;
 pub(crate) use place::before_unlinking;

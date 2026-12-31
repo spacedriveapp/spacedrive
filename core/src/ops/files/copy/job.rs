@@ -5,12 +5,13 @@
 
 use super::{
 	action::FileConflictResolution,
+	carry,
 	database::CopyDatabaseQuery,
 	input::CopyMethod,
-	paths,
+	link, paths,
 	place::{before_unlinking, Placing, WhenTaken},
 	routing::CopyStrategyRouter,
-	strategy::partial_path,
+	strategy::{measure, partial_path},
 };
 use crate::{
 	domain::addressing::{SdPath, SdPathBatch},
@@ -385,8 +386,8 @@ impl JobHandler for FileCopyJob {
 
 				// Update progress aggregator to account for already completed files
 				let files_in_source = if let Some(local_path) = resolved_source.as_local_path() {
-					let file_size = self.get_path_size(local_path).await.unwrap_or(0);
-					let file_count = self.count_files_in_path(local_path).await.unwrap_or(1);
+					let (file_count, file_size) =
+						measure(local_path, is_move).await.unwrap_or((1, 0));
 					progress_aggregator.skip_completed_file(file_size, file_count);
 					total_bytes += file_size;
 					file_count
@@ -432,8 +433,9 @@ impl JobHandler for FileCopyJob {
 
 			// Count files in this source path for accurate progress tracking
 			let files_in_source = match resolved_source.as_local_path() {
-				Some(_) if moving_link => 1,
-				Some(local_path) => self.count_files_in_path(local_path).await.unwrap_or(1),
+				Some(local_path) => measure(local_path, is_move)
+					.await
+					.map_or(1, |(count, _)| count),
 				None => 1,
 			};
 
@@ -588,32 +590,54 @@ impl JobHandler for FileCopyJob {
 					if is_move && tokio::fs::remove_dir(source_path).await.is_ok() {
 						ctx.record(vec![Effect::removed(source_path.clone())]).await;
 					}
+					let failed_before = failed_copies.len();
 					for outcome in &run.outcomes {
-						match &outcome.result {
+						let error = match &outcome.result {
 							crate::ops::files::merge::MergeResult::Copied { .. }
 							| crate::ops::files::merge::MergeResult::Replaced { .. } => {
 								copied_count += 1;
+								continue;
 							}
 							crate::ops::files::merge::MergeResult::Skipped { .. } => {
 								skipped_count += 1;
+								continue;
 							}
 							crate::ops::files::merge::MergeResult::Failed { error } => {
-								failed_copies.push(CopyError {
-									source: source_path.join(&outcome.path),
-									destination: dest_path.join(&outcome.path),
-									error: error.clone(),
-								});
+								error.clone()
 							}
-							_ => {}
-						}
+							crate::ops::files::merge::MergeResult::Conflict { .. } => {
+								"something of another kind has its name at the destination"
+									.to_string()
+							}
+							_ => continue,
+						};
+						ctx.add_non_critical_error(format!(
+							"Not copied: {}: {error}",
+							outcome.path
+						));
+						failed_copies.push(CopyError {
+							source: source_path.join(&outcome.path),
+							destination: dest_path.join(&outcome.path),
+							error,
+						});
 					}
 					total_bytes += run.bytes;
 					progress_aggregator.complete_source();
-					self.completed_indices.push(index);
-					self.job_metadata.update_status(
-						&resolved_source,
-						super::metadata::CopyFileStatus::Completed,
-					);
+					if let Some(first) = failed_copies.get(failed_before) {
+						let error = format!(
+							"{} of its items could not be copied, first {}: {}",
+							failed_copies.len() - failed_before,
+							first.source.display(),
+							first.error
+						);
+						self.job_metadata.set_error(&resolved_source, error);
+					} else {
+						self.completed_indices.push(index);
+						self.job_metadata.update_status(
+							&resolved_source,
+							super::metadata::CopyFileStatus::Completed,
+						);
+					}
 					self.persist_job_state_to_db(&ctx).await?;
 					continue;
 				}
@@ -712,6 +736,9 @@ impl JobHandler for FileCopyJob {
 				},
 				dest_path.as_deref().unwrap_or(Path::new("")),
 			);
+			if is_move {
+				placing = placing.for_move();
+			}
 			let result = match link_move {
 				Some((source_path, dest_path)) => {
 					move_link(&ctx, &mut placing, &source_path, &dest_path)
@@ -770,12 +797,17 @@ impl JobHandler for FileCopyJob {
 					);
 
 					// A move whose strategy copied rather than renamed still has
-					// its source. Whether the rename happened is read from the
-					// filesystem, not inferred from volume knowledge: the volume
-					// index can know less than the router did (it did on Windows,
-					// where a same-volume guess here skipped the delete after a
-					// streaming copy and left the file in both places).
-					if is_move && resolved_source.device_slug() == final_destination.device_slug() {
+					// its source. What the strategy did decides this, not volume
+					// knowledge: the volume index can know less than the router
+					// did (it did on Windows, where a same-volume guess here
+					// skipped the delete after a streaming copy and left the
+					// file in both places). After a rename or a link's own move,
+					// anything at the source's name is someone else's.
+					let mut undoable = true;
+					if is_move
+						&& !renames && !moving_link
+						&& resolved_source.device_slug() == final_destination.device_slug()
+					{
 						if let (Some(source_path), Some(dest_path)) = (
 							resolved_source.as_local_path(),
 							final_destination.as_local_path(),
@@ -783,7 +815,12 @@ impl JobHandler for FileCopyJob {
 							let still_there =
 								tokio::fs::symlink_metadata(source_path).await.is_ok();
 							if still_there && source_path != dest_path {
-								if let Err(e) = self.delete_source_file(source_path).await {
+								if let Err(carry::Kept { error: e, in_part }) =
+									carry::remove_source(source_path, placing.take_manifest()).await
+								{
+									undoable = !in_part;
+									copied_count -= files_in_source;
+									self.completed_indices.retain(|done| *done != index);
 									failed_copies.push(CopyError {
 										source: resolved_source.path().cloned().unwrap_or_default(),
 										destination: final_destination
@@ -791,8 +828,7 @@ impl JobHandler for FileCopyJob {
 											.cloned()
 											.unwrap_or_default(),
 										error: format!(
-											"Copy succeeded but failed to delete source: {}",
-											e
+											"copied, but the source was not removed: {e}"
 										),
 									});
 									ctx.add_non_critical_error(format!(
@@ -800,6 +836,10 @@ impl JobHandler for FileCopyJob {
 										resolved_source.display(),
 										e
 									));
+									self.job_metadata.set_error(
+										&resolved_source,
+										format!("copied, but the source was not removed: {e}"),
+									);
 								}
 							}
 						}
@@ -814,7 +854,7 @@ impl JobHandler for FileCopyJob {
 						let subject = tokio::fs::symlink_metadata(landed).await.ok();
 						let source_gone = tokio::fs::symlink_metadata(source_path).await.is_err();
 						let mut effects = Vec::new();
-						if previous.is_some() {
+						if previous.is_some() && undoable {
 							effects.push(Effect::replaced(
 								landed.to_path_buf(),
 								previous.take(),
@@ -827,7 +867,7 @@ impl JobHandler for FileCopyJob {
 								landed.to_path_buf(),
 								subject.as_ref(),
 							));
-						} else if effects.is_empty() {
+						} else if effects.is_empty() && undoable {
 							effects.push(Effect::created(landed.to_path_buf(), subject.as_ref()));
 						}
 						ctx.record(effects).await;
@@ -848,6 +888,16 @@ impl JobHandler for FileCopyJob {
 
 					// Mark as failed in metadata
 					self.job_metadata.set_error(&resolved_source, e.to_string());
+
+					// A folder copied in part is still there, so an undo can
+					// clear it away. The source has everything in it.
+					if let Some(landed) = placing.landed() {
+						let there = tokio::fs::symlink_metadata(landed).await.ok();
+						if there.as_ref().is_some_and(|there| there.is_dir()) {
+							ctx.record(vec![Effect::created(landed.to_path_buf(), there.as_ref())])
+								.await;
+						}
+					}
 
 					// The previous file comes back where it was.
 					if let (Some(previous), Some(dest_path)) = (previous.take(), &dest_path) {
@@ -1302,7 +1352,9 @@ impl FileCopyJob {
 				continue;
 			};
 
-			total += self.get_path_size(local_path).await.unwrap_or(0);
+			total += measure(local_path, self.options.delete_after_copy)
+				.await
+				.map_or(0, |(_, bytes)| bytes);
 		}
 
 		Ok(total)
@@ -1360,16 +1412,22 @@ impl FileCopyJob {
 				continue;
 			};
 
-			let metadata = tokio::fs::metadata(local_path)
+			// A move takes a link itself. A copy follows it, and one whose
+			// target is missing fails on its own turn, not the whole job.
+			let moving = self.options.delete_after_copy;
+			let mut metadata = tokio::fs::symlink_metadata(local_path)
 				.await
 				.map_err(|e| JobError::execution(format!("Failed to read metadata: {}", e)))?;
+			if metadata.is_symlink() && !moving {
+				if let Ok(target) = tokio::fs::metadata(local_path).await {
+					metadata = target;
+				}
+			}
 
 			let is_directory = metadata.is_dir();
-			let size_bytes = if is_directory {
-				self.get_path_size(local_path).await.unwrap_or(0)
-			} else {
-				metadata.len()
-			};
+			let size_bytes = measure(local_path, moving)
+				.await
+				.map_or(0, |(_, bytes)| bytes);
 
 			let owned = local_path.to_path_buf();
 			let cache = ctx.library.core_context().volume_index();
@@ -1415,7 +1473,9 @@ impl FileCopyJob {
 		for source in &self.sources.paths {
 			if let Some(local_path) = source.as_local_path() {
 				// Local path - count directly from filesystem
-				total_count += self.count_files_in_path(local_path).await.unwrap_or(0);
+				total_count += measure(local_path, self.options.delete_after_copy)
+					.await
+					.map_or(0, |(count, _)| count);
 			} else {
 				// Non-local path - use database estimate
 				// For now, count as 1 item (will be refined during actual transfer)
@@ -1424,27 +1484,6 @@ impl FileCopyJob {
 		}
 
 		Ok(total_count)
-	}
-
-	/// Count files in a path (recursive for directories)
-	async fn count_files_in_path(&self, path: &std::path::Path) -> Result<usize, std::io::Error> {
-		let mut count = 0;
-		let mut stack = vec![path.to_path_buf()];
-
-		while let Some(current_path) = stack.pop() {
-			let metadata = tokio::fs::metadata(&current_path).await?;
-
-			if metadata.is_file() {
-				count += 1;
-			} else if metadata.is_dir() {
-				let mut dir = tokio::fs::read_dir(&current_path).await?;
-				while let Some(entry) = dir.next_entry().await? {
-					stack.push(entry.path());
-				}
-			}
-		}
-
-		Ok(count)
 	}
 
 	/// List all files in a directory (recursive)
@@ -1474,33 +1513,12 @@ impl FileCopyJob {
 		Ok(files)
 	}
 
-	/// Get size of a path (file or directory) using iterative approach
-	async fn get_path_size(&self, path: &std::path::Path) -> Result<u64, std::io::Error> {
-		let mut total = 0u64;
-		let mut stack = vec![path.to_path_buf()];
-
-		while let Some(current_path) = stack.pop() {
-			let metadata = tokio::fs::metadata(&current_path).await?;
-
-			if metadata.is_file() {
-				total += metadata.len();
-			} else if metadata.is_dir() {
-				let mut dir = tokio::fs::read_dir(&current_path).await?;
-				while let Some(entry) = dir.next_entry().await? {
-					stack.push(entry.path());
-				}
-			}
-		}
-
-		Ok(total)
-	}
-
 	/// Generate a unique filename by appending (1), (2), etc.
 	async fn generate_unique_name(&self, dest_path: &std::path::Path) -> JobResult<PathBuf> {
 		let mut counter = 1;
 		let mut new_path = dest_path.to_path_buf();
 
-		while tokio::fs::metadata(&new_path).await.is_ok() {
+		while tokio::fs::symlink_metadata(&new_path).await.is_ok() {
 			if let Some(parent) = dest_path.parent() {
 				if let Some(file_name) = dest_path.file_name() {
 					let file_name_str = file_name.to_string_lossy();
@@ -1532,24 +1550,6 @@ impl FileCopyJob {
 
 		Ok(new_path)
 	}
-
-	/// Delete source file after successful cross-volume move
-	async fn delete_source_file(&self, source: &std::path::Path) -> Result<(), std::io::Error> {
-		// A link is removed, never what it points at.
-		let metadata = tokio::fs::symlink_metadata(source).await?;
-
-		if metadata.is_file() || metadata.is_symlink() {
-			if metadata.is_symlink() {
-				remove_link(source).await
-			} else {
-				tokio::fs::remove_file(source).await
-			}
-		} else if metadata.is_dir() {
-			tokio::fs::remove_dir_all(source).await
-		} else {
-			Ok(())
-		}
-	}
 }
 
 /// Move a link as a link where a rename cannot: write a link with the same
@@ -1572,30 +1572,14 @@ async fn move_link(
 	}
 	// Beside the destination, so a relative target means the same there.
 	let partial = partial_path(destination);
-	#[cfg(unix)]
-	tokio::fs::symlink(tokio::fs::read_link(source).await?, &partial).await?;
-	#[cfg(windows)]
-	// The same kind of link: a junction stays a junction and a directory
-	// symlink a directory symlink. Any other reparse type is refused before
-	// anything is written.
-	super::link::Link::read(source.to_path_buf())
-		.await?
-		.create(partial.clone())
-		.await?;
-	#[cfg(not(any(unix, windows)))]
-	{
-		return Err(std::io::Error::new(
-			std::io::ErrorKind::Unsupported,
-			"links cannot be moved across volumes on this platform",
-		));
-	}
+	link::recreate(source, &partial).await?;
 	let ours = link_at(&partial).await;
 	if let Err(error) = placing.put(ctx, &partial, destination).await {
-		let _ = remove_link(&partial).await;
+		let _ = link::remove(&partial).await;
 		return Err(error);
 	}
 	let removed = match before_unlinking(source) {
-		Ok(()) => remove_link(source).await,
+		Ok(()) => link::remove(source).await,
 		Err(error) => Err(error),
 	};
 	match removed {
@@ -1607,7 +1591,7 @@ async fn move_link(
 			let same_target =
 				ours.is_some() && source_target.as_ref() == ours.as_ref().map(|(_, target)| target);
 			if same_target && link_at(landed).await == ours {
-				let _ = remove_link(landed).await;
+				let _ = link::remove(landed).await;
 			} else {
 				ctx.log(format!(
 					"Left {} in place after the move failed",
@@ -1630,19 +1614,6 @@ async fn link_at(path: &Path) -> Option<((u64, u64), PathBuf)> {
 	})
 	.await
 	.ok()?
-}
-
-/// Remove a link and never what it points at. Windows removes a link to a
-/// folder as a directory, so a failed file removal is retried as one there;
-/// `remove_dir` on a link removes only the link.
-async fn remove_link(link: &Path) -> Result<(), std::io::Error> {
-	match tokio::fs::remove_file(link).await {
-		Ok(()) => Ok(()),
-		#[cfg(windows)]
-		Err(_) => tokio::fs::remove_dir(link).await,
-		#[cfg(not(windows))]
-		Err(error) => Err(error),
-	}
 }
 
 /// Output from file copy job
@@ -1671,6 +1642,7 @@ impl From<FileCopyOutput> for JobOutput {
 			JobOutput::FileCopy {
 				copied_count: output.copied_count,
 				total_bytes: output.total_bytes,
+				failed_count: output.failed_count,
 			}
 		}
 	}

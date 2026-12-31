@@ -1,0 +1,147 @@
+//! Removing the source of a move that copied.
+//!
+//! The copy notes every item it carried across. The source is removed only
+//! when everything in it was carried, has not changed since and has its copy
+//! in place, and then only the carried items are removed, one by one. An item
+//! the copy left out, or one that appeared meanwhile, keeps the source.
+
+use std::{
+	collections::HashMap,
+	io,
+	path::{Path, PathBuf},
+	time::SystemTime,
+};
+
+/// Every carried item, by its source path.
+pub(super) type Manifest = HashMap<PathBuf, Carried>;
+
+/// What an item was when it was copied, and where its copy went.
+pub(super) struct Carried {
+	pub(super) was: Stamp,
+	pub(super) to: PathBuf,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum Stamp {
+	Folder,
+	Link(PathBuf),
+	File {
+		size: u64,
+		modified: Option<SystemTime>,
+	},
+}
+
+/// The error for a pipe, socket or device, which has no contents to copy.
+/// Opening one can also wait forever.
+pub(crate) fn special_file() -> io::Error {
+	io::Error::new(
+		io::ErrorKind::Unsupported,
+		"a pipe, socket or device cannot be copied",
+	)
+}
+
+/// Why a source was kept, and whether some of it was already removed. Then
+/// the copy is the only whole one, so it must not be undone.
+pub(super) struct Kept {
+	pub(super) error: io::Error,
+	pub(super) in_part: bool,
+}
+
+impl From<io::Error> for Kept {
+	fn from(error: io::Error) -> Self {
+		Self {
+			error,
+			in_part: false,
+		}
+	}
+}
+
+impl Stamp {
+	/// [`Stamp::of`] on the blocking pool.
+	pub(super) async fn read(path: &Path) -> io::Result<Self> {
+		let path = path.to_path_buf();
+		tokio::task::spawn_blocking(move || Self::of(&path))
+			.await
+			.map_err(io::Error::other)?
+	}
+
+	/// What is at `path` itself, without following a link.
+	fn of(path: &Path) -> io::Result<Self> {
+		let meta = std::fs::symlink_metadata(path)?;
+		if meta.is_symlink() {
+			Ok(Self::Link(std::fs::read_link(path)?))
+		} else if meta.is_dir() {
+			Ok(Self::Folder)
+		} else if meta.is_file() {
+			Ok(Self::File {
+				size: meta.len(),
+				modified: meta.modified().ok(),
+			})
+		} else {
+			Err(special_file())
+		}
+	}
+
+	/// Whether `copy` is a copy of this. Times are not compared, since a
+	/// copy is newer than its source.
+	fn matches(&self, copy: &Self) -> bool {
+		match (self, copy) {
+			(Self::File { size, .. }, Self::File { size: copied, .. }) => size == copied,
+			_ => self == copy,
+		}
+	}
+}
+
+/// Remove `source` if `manifest` accounts for all of it. Nothing is removed
+/// when the check fails.
+pub(super) async fn remove_source(source: &Path, manifest: Manifest) -> Result<(), Kept> {
+	let source = source.to_path_buf();
+	tokio::task::spawn_blocking(move || {
+		let mut in_part = false;
+		for path in accounted_for(&source, &manifest)?.iter().rev() {
+			let removed = match &manifest[path].was {
+				Stamp::Folder => std::fs::remove_dir(path),
+				Stamp::Link(_) => super::link::remove_blocking(path),
+				Stamp::File { .. } => std::fs::remove_file(path),
+			};
+			match removed {
+				Err(error) if error.kind() != io::ErrorKind::NotFound => {
+					return Err(Kept {
+						error: io::Error::new(error.kind(), format!("{}: {error}", path.display())),
+						in_part,
+					});
+				}
+				_ => in_part = true,
+			}
+		}
+		Ok(())
+	})
+	.await
+	.map_err(io::Error::other)?
+}
+
+/// Everything at `source`, each folder before what it holds, or an error
+/// naming the first item that has no matching copy.
+fn accounted_for(source: &Path, manifest: &Manifest) -> io::Result<Vec<PathBuf>> {
+	let kept = |path: &Path, why: &str| io::Error::other(format!("{} {why}", path.display()));
+	let mut found = Vec::new();
+	let mut stack = vec![source.to_path_buf()];
+	while let Some(path) = stack.pop() {
+		let Some(carried) = manifest.get(&path) else {
+			return Err(kept(&path, "was not copied"));
+		};
+		if !Stamp::of(&path).is_ok_and(|now| now == carried.was) {
+			return Err(kept(&path, "changed after it was copied"));
+		}
+		if !Stamp::of(&carried.to).is_ok_and(|copy| carried.was.matches(&copy)) {
+			return Err(kept(&path, "has no matching copy at the destination"));
+		}
+		if carried.was == Stamp::Folder {
+			for entry in std::fs::read_dir(&path)? {
+				stack.push(entry?.path());
+			}
+		}
+		found.push(path);
+	}
+	Ok(found)
+}

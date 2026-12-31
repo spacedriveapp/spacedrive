@@ -38,7 +38,11 @@
 //! ).await?;
 //! ```
 
-use super::place::Placing;
+use super::{
+	carry::{special_file, Stamp},
+	link,
+	place::{before_verifying, Placing},
+};
 use crate::{
 	domain::addressing::SdPath, infra::job::prelude::*, ops::files::copy::job::CopyPhase,
 	volume::VolumeManager,
@@ -97,12 +101,11 @@ impl CopyStrategy for LocalMoveStrategy {
 			.ok_or_else(|| anyhow::anyhow!("Destination path is not local"))?;
 
 		// Read size before rename since source path becomes invalid after move.
-		let metadata = fs::metadata(source_path).await?;
-		let size = if metadata.is_file() {
-			metadata.len()
-		} else {
-			get_path_size(source_path).await?
-		};
+		// Only for progress: a rename moves whatever is there, so what cannot
+		// be measured does not stop it.
+		let size = measure(source_path, true)
+			.await
+			.map_or(0, |(_, bytes)| bytes);
 
 		// Send initial progress event so UI shows 0% before the instant rename.
 		if let Some(callback) = progress_callback {
@@ -231,6 +234,9 @@ impl CopyStrategy for FastCopyStrategy {
 				)
 				.await;
 		}
+		if !metadata.is_file() {
+			return Err(special_file().into());
+		}
 
 		if let Some(parent) = dest_path.parent() {
 			fs::create_dir_all(parent).await?;
@@ -259,11 +265,9 @@ impl CopyStrategy for FastCopyStrategy {
 
 		// Post-copy verification detects CoW bugs and hardware errors (bit flips, bad sectors).
 		if verify_checksum {
-			let source_checksum = calculate_file_checksum(source_path).await?;
-			let dest_checksum = calculate_file_checksum(&partial).await?;
-			if source_checksum != dest_checksum {
+			if let Err(error) = verify_copy(source_path, &partial).await {
 				let _ = fs::remove_file(&partial).await;
-				return Err(anyhow::anyhow!("Checksum verification failed"));
+				return Err(error);
 			}
 		}
 		if let Err(error) = placing.put(ctx, &partial, dest_path).await {
@@ -860,25 +864,58 @@ impl CopyStrategy for RemoteTransferStrategy {
 	}
 }
 
-/// Helper function to get size of a path (file or directory)
-async fn get_path_size(path: &Path) -> Result<u64, std::io::Error> {
-	let mut total = 0u64;
-	let mut stack = vec![path.to_path_buf()];
+/// What the streaming copy does with an item.
+enum Kind {
+	Folder,
+	File(u64),
+	Link,
+}
 
-	while let Some(current_path) = stack.pop() {
-		let metadata = fs::metadata(&current_path).await?;
+/// A move takes every link as a link. A copy follows a link and takes what it
+/// points at, or the link itself when its target cannot be reached.
+async fn kind_of(path: &Path, moving: bool) -> Result<Kind, std::io::Error> {
+	let mut metadata = fs::symlink_metadata(path).await?;
+	if metadata.is_symlink() {
+		match fs::metadata(path).await {
+			Ok(target) if !moving => metadata = target,
+			_ => return Ok(Kind::Link),
+		}
+	}
+	if metadata.is_dir() {
+		Ok(Kind::Folder)
+	} else if metadata.is_file() {
+		Ok(Kind::File(metadata.len()))
+	} else {
+		Err(special_file())
+	}
+}
 
-		if metadata.is_file() {
-			total += metadata.len();
-		} else if metadata.is_dir() {
-			let mut dir = fs::read_dir(&current_path).await?;
-			while let Some(entry) = dir.next_entry().await? {
-				stack.push(entry.path());
+/// How many files and links are at `path`, and their bytes. For progress and
+/// counts only: what cannot be read inside a folder is not counted.
+pub(super) async fn measure(path: &Path, moving: bool) -> Result<(usize, u64), std::io::Error> {
+	let (mut count, mut bytes) = (0, 0);
+	let mut stack = vec![(path.to_path_buf(), kind_of(path, moving).await?)];
+	while let Some((path, kind)) = stack.pop() {
+		match kind {
+			Kind::File(size) => {
+				count += 1;
+				bytes += size;
+			}
+			Kind::Link => count += 1,
+			Kind::Folder => {
+				let Ok(mut entries) = fs::read_dir(&path).await else {
+					continue;
+				};
+				while let Ok(Some(entry)) = entries.next_entry().await {
+					let path = entry.path();
+					if let Ok(kind) = kind_of(&path, moving).await {
+						stack.push((path, kind));
+					}
+				}
 			}
 		}
 	}
-
-	Ok(total)
+	Ok((count, bytes))
 }
 
 /// Copy a single file with streaming and progress tracking
@@ -929,6 +966,12 @@ async fn copy_single_file_with_offset<'a>(
 		fs::create_dir_all(parent).await?;
 	}
 
+	// Taken before the first read, so a later change shows.
+	let was = if placing.is_move() {
+		Some(Stamp::read(source).await?)
+	} else {
+		None
+	};
 	let partial = partial_path(destination);
 	let result = stream_into(
 		source,
@@ -944,13 +987,21 @@ async fn copy_single_file_with_offset<'a>(
 		Ok(total_copied) => placing
 			.put(ctx, &partial, destination)
 			.await
-			.map(|()| total_copied),
+			.map(|at| (total_copied, at)),
 		Err(error) => Err(error),
 	};
-	if placed.is_err() {
-		let _ = fs::remove_file(&partial).await;
+	match placed {
+		Ok((total_copied, at)) => {
+			if let Some(was) = was {
+				placing.carried(source, was, at);
+			}
+			Ok(total_copied)
+		}
+		Err(error) => {
+			let _ = fs::remove_file(&partial).await;
+			Err(error)
+		}
 	}
-	placed
 }
 
 /// Where a copy writes before it is complete: a hidden sibling of the
@@ -1012,10 +1063,7 @@ async fn stream_into<'a>(
 
 	loop {
 		if let Err(_) = ctx.check_interrupt().await {
-			return Err(std::io::Error::new(
-				std::io::ErrorKind::Interrupted,
-				"Operation cancelled",
-			));
+			return Err(cancelled());
 		}
 
 		let bytes_read = source_file.read(&mut buffer).await?;
@@ -1117,80 +1165,19 @@ async fn copy_file_streaming<'a>(
 
 	let metadata = fs::metadata(source).await?;
 	if metadata.is_dir() {
-		let destination = placing.folder(ctx, destination).await?;
-		let mut total_size = 0u64;
-
-		// Collect all files first to avoid holding directory handles during copy.
-		let mut files_to_copy = Vec::new();
-		let mut stack = vec![(source.to_path_buf(), destination)];
-
-		while let Some((src_path, dest_path)) = stack.pop() {
-			if src_path.is_file() {
-				files_to_copy.push((src_path, dest_path));
-			} else if src_path.is_dir() {
-				fs::create_dir_all(&dest_path).await?;
-				let mut dir = fs::read_dir(&src_path).await?;
-				while let Some(entry) = dir.next_entry().await? {
-					let entry_src = entry.path();
-					let entry_dest = dest_path.join(entry.file_name());
-					stack.push((entry_src, entry_dest));
-				}
-			}
-		}
-
-		let mut cumulative_bytes = 0u64;
-		let mut left = Vec::new();
-		for (src_path, dest_path) in files_to_copy {
-			if let Err(_) = ctx.check_interrupt().await {
-				return Err(std::io::Error::new(
-					std::io::ErrorKind::Interrupted,
-					"Operation cancelled",
-				));
-			}
-
-			let file_metadata = fs::metadata(&src_path).await?;
-			let file_size = file_metadata.len();
-
-			let copied = copy_single_file_with_offset(
-				&src_path,
-				&dest_path,
-				volume_info,
-				ctx,
-				verify_checksum,
-				file_size,
-				placing,
-				progress_callback,
-				0,
-			)
-			.await;
-			let bytes_copied = match copied {
-				Ok(bytes) => bytes,
-				Err(_) if placing.refused(&dest_path) => {
-					left.push(dest_path);
-					continue;
-				}
-				Err(error) => return Err(error),
-			};
-			cumulative_bytes += bytes_copied;
-			total_size += bytes_copied;
-
-			// Signal file completion with u64::MAX so aggregator advances to next file.
-			if let Some(callback) = progress_callback {
-				callback(bytes_copied, u64::MAX);
-			}
-		}
-
-		// An error, not a skip: a move deletes its source on success, and the
-		// source still holds the only copy of what was left out.
-		if let Some(first) = left.first() {
-			return Err(std::io::Error::other(format!(
-				"{} of its files were not copied because something else appeared at the destination, first {}",
-				left.len(),
-				first.display()
-			)));
-		}
-
-		return Ok(total_size);
+		return copy_folder(
+			source,
+			destination,
+			volume_info,
+			ctx,
+			verify_checksum,
+			placing,
+			progress_callback,
+		)
+		.await;
+	}
+	if !metadata.is_file() {
+		return Err(special_file());
 	}
 
 	let file_size = metadata.len();
@@ -1205,6 +1192,166 @@ async fn copy_file_streaming<'a>(
 		progress_callback,
 	)
 	.await
+}
+
+fn cancelled() -> std::io::Error {
+	std::io::Error::new(std::io::ErrorKind::Interrupted, "Operation cancelled")
+}
+
+/// Copy a folder and everything in it. An item that cannot be copied does not
+/// stop the rest, but the folder then fails with an error naming it: a move
+/// removes its source on success, and the source holds the only copy of what
+/// was left out.
+async fn copy_folder<'a>(
+	source: &Path,
+	destination: &Path,
+	volume_info: Option<(&crate::volume::Volume, &crate::volume::Volume)>,
+	ctx: &JobContext<'a>,
+	verify_checksum: bool,
+	placing: &mut Placing,
+	progress_callback: Option<&ProgressCallback<'a>>,
+) -> Result<u64, std::io::Error> {
+	let moving = placing.is_move();
+	let destination = placing.folder(ctx, destination).await?;
+	let mut left: Vec<(PathBuf, std::io::Error)> = Vec::new();
+
+	// Make the folders and list the rest first, to avoid holding directory
+	// handles during the copy.
+	let mut items = Vec::new();
+	let mut folders = vec![(source.to_path_buf(), destination)];
+	while let Some((from, to)) = folders.pop() {
+		if ctx.check_interrupt().await.is_err() {
+			return Err(cancelled());
+		}
+		if let Err(error) = fs::create_dir_all(&to).await {
+			left.push((from, error));
+			continue;
+		}
+		let mut entries = match fs::read_dir(&from).await {
+			Ok(entries) => entries,
+			Err(error) => {
+				left.push((from, error));
+				continue;
+			}
+		};
+		loop {
+			let entry = match entries.next_entry().await {
+				Ok(Some(entry)) => entry,
+				Ok(None) => break,
+				Err(error) => {
+					left.push((from.clone(), error));
+					break;
+				}
+			};
+			let (path, at) = (entry.path(), to.join(entry.file_name()));
+			match kind_of(&path, moving).await {
+				Ok(Kind::Folder) => folders.push((path, at)),
+				Ok(Kind::File(size)) => items.push((path, at, Some(size))),
+				Ok(Kind::Link) => items.push((path, at, None)),
+				Err(error) => left.push((path, error)),
+			}
+		}
+		placing.carried(&from, Stamp::Folder, to);
+	}
+
+	let mut total_size = 0u64;
+	for (from, to, size) in items {
+		if ctx.check_interrupt().await.is_err() {
+			return Err(cancelled());
+		}
+		let copied = match size {
+			Some(size) => {
+				copy_single_file_with_offset(
+					&from,
+					&to,
+					volume_info,
+					ctx,
+					verify_checksum,
+					size,
+					placing,
+					progress_callback,
+					0,
+				)
+				.await
+			}
+			None => copy_link(ctx, placing, &from, &to).await.map(|()| 0),
+		};
+		match copied {
+			Ok(bytes) => {
+				total_size += bytes;
+				// Signal file completion with u64::MAX so aggregator advances to next file.
+				if let Some(callback) = progress_callback {
+					callback(bytes, u64::MAX);
+				}
+			}
+			Err(error) if error.kind() == std::io::ErrorKind::Interrupted => return Err(error),
+			Err(error) => left.push((from, error)),
+		}
+	}
+
+	if left.is_empty() {
+		return Ok(total_size);
+	}
+	for (path, error) in &left {
+		ctx.log(format!("Not copied: {}: {error}", path.display()));
+	}
+	Err(not_copied(source, &left))
+}
+
+/// Names what was left out of a folder. The job log has the whole list.
+fn not_copied(source: &Path, left: &[(PathBuf, std::io::Error)]) -> std::io::Error {
+	const NAMED: usize = 20;
+
+	let mut names: Vec<String> = left
+		.iter()
+		.take(NAMED)
+		.map(|(path, error)| {
+			let name = match path.strip_prefix(source) {
+				Ok(name) if !name.as_os_str().is_empty() => name,
+				_ => path,
+			};
+			format!("{} ({error})", name.display())
+		})
+		.collect();
+	if left.len() > NAMED {
+		names.push(format!("and {} more", left.len() - NAMED));
+	}
+	std::io::Error::other(format!(
+		"{} of its items could not be copied: {}",
+		left.len(),
+		names.join(", ")
+	))
+}
+
+/// Write a link like `from` at `to`, never reading what it points at.
+async fn copy_link(
+	ctx: &JobContext<'_>,
+	placing: &mut Placing,
+	from: &Path,
+	to: &Path,
+) -> Result<(), std::io::Error> {
+	let was = Stamp::read(from).await?;
+	let partial = partial_path(to);
+	link::recreate(from, &partial).await?;
+	match placing.put(ctx, &partial, to).await {
+		Ok(at) => {
+			placing.carried(from, was, at);
+			Ok(())
+		}
+		Err(error) => {
+			let _ = link::remove(&partial).await;
+			Err(error)
+		}
+	}
+}
+
+/// Read both files again and compare them.
+async fn verify_copy(source: &Path, copy: &Path) -> Result<()> {
+	before_verifying(source)?;
+	if calculate_file_checksum(source).await? != calculate_file_checksum(copy).await? {
+		return Err(anyhow::anyhow!("Checksum verification failed"));
+	}
+	Ok(())
 }
 
 /// Calculate file checksum for integrity verification

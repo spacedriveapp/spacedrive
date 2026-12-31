@@ -4394,7 +4394,7 @@ export type JobOutput =
 /**
  * File copy job output
  */
-{ type: "FileCopy"; data: { copied_count: number; total_bytes: number } } | 
+{ type: "FileCopy"; data: { copied_count: number; total_bytes: number; failed_count?: number } } | 
 /**
  * Indexer job output
  */
