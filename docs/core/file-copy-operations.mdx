@@ -139,7 +139,7 @@ A move that copies removes a source item only when it is unchanged since before 
 
 A merge does not write through a link. If the destination has a link where the source has a folder, that folder is refused and stays at the source, even when the link was put there on purpose. To merge into the folder the link points at, choose that folder as the destination.
 
-A mirror (`remove_extras` on `files.merge`) removes nothing from the destination if something in a source could not be read.
+A mirror (`remove_extras` on `files.merge`) removes nothing from the destination if a source folder could not be listed or an entry in it could not be looked up.
 
 With Overwrite or Keep newer, a job does not replace an item it put in place itself. If two source items come to the same name at the destination, the first one lands and the second is refused and stays at the source. This covers names that differ only in case on a volume that treats them as one.
 
