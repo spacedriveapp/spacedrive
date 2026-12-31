@@ -93,12 +93,9 @@ impl LibraryQuery for MediaSidecarsQuery {
 			.ok_or(QueryError::LibraryNotFound(library_id))?;
 		// Sidecars are made on the device that holds the bytes, so another
 		// device's file has none here.
-		let SdPath::Physical { device_slug, path } = &self.input.path else {
+		let Some(path) = self.input.path.as_local_path() else {
 			return Ok(None);
 		};
-		if *device_slug != crate::device::get_current_device_slug() {
-			return Ok(None);
-		}
 		let content_uuid = content_uuid_of_video(path).await.map_err(|error| {
 			QueryError::InvalidInput(format!("could not read the file: {error}"))
 		})?;

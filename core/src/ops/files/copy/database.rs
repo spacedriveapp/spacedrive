@@ -33,7 +33,7 @@ impl<'a> CopyDatabaseQuery<'a> {
 		};
 
 		for source in sources {
-			let SdPath::Physical { path, .. } = source else {
+			let Some(path) = &source.as_local_path().map(std::path::Path::to_path_buf) else {
 				continue;
 			};
 

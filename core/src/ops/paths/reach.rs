@@ -190,9 +190,10 @@ async fn replicas_of(
 		.await
 		.into_iter()
 		.filter_map(|share| {
-			let slug = context.device_manager.get_device_slug(share.device_id)?;
+			let devices = &context.device_manager;
+			let slug = devices.path_name_of(share.device_id)?;
 			device_slug
-				.is_none_or(|wanted| wanted == slug)
+				.is_none_or(|wanted| devices.names_device(wanted, share.device_id))
 				.then_some((share, slug))
 		})
 		.collect();

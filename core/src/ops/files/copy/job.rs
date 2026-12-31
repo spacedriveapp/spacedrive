@@ -1000,10 +1000,7 @@ impl JobHandler for FileCopyJob {
 					// skipped the delete after a streaming copy and left the
 					// file in both places). After a rename or a link's own move,
 					// anything at the source's name is someone else's.
-					if is_move
-						&& !renames && !moving_link
-						&& resolved_source.device_slug() == final_destination.device_slug()
-					{
+					if is_move && !renames && !moving_link {
 						if let (Some(source_path), Some(dest_path)) = (
 							resolved_source.as_local_path(),
 							final_destination.as_local_path(),

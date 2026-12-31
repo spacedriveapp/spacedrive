@@ -2,7 +2,10 @@
 
 use super::config::DeviceConfig;
 use crate::crypto::key_manager::KeyManager;
-use crate::domain::device::{Device, OperatingSystem};
+use crate::domain::{
+	addressing::SdPath,
+	device::{Device, OperatingSystem},
+};
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{Arc, RwLock};
@@ -211,10 +214,10 @@ impl DeviceManager {
 		}
 	}
 
-	/// Resolve device slug from UUID (pre-library / paired devices)
-	/// Inverse of resolve_by_slug - checks current device config and paired device cache
-	/// For library operations, query the Library's device cache instead
-	pub fn get_device_slug(&self, device_id: Uuid) -> Option<String> {
+	/// What names a device in a path: this device's slug, or a paired
+	/// device's name from [`Self::path_name`]. `None` for a device that is
+	/// not in the paired cache.
+	pub fn path_name_of(&self, device_id: Uuid) -> Option<String> {
 		// Check if it's the current device first
 		if let Ok(config) = self.config.read() {
 			if config.id == device_id {
@@ -226,12 +229,48 @@ impl DeviceManager {
 		if let Ok(cache) = self.paired_device_cache.read() {
 			for (slug, &cached_id) in cache.iter() {
 				if cached_id == device_id {
-					return Some(slug.clone());
+					return Some(self.path_name(device_id, slug));
 				}
 			}
 		}
 
 		None
+	}
+
+	/// What names the device `device_id`, whose slug is `slug`, in a path.
+	///
+	/// Slugs come from device names, so another device can have one that
+	/// reads as this device. Such a device is named by its UUID instead,
+	/// which no path check takes for this device.
+	pub fn path_name(&self, device_id: Uuid, slug: &str) -> String {
+		let Ok(config) = self.config.read() else {
+			return device_id.to_string();
+		};
+		let taken = slug.is_empty()
+			|| Uuid::parse_str(slug).is_ok()
+			|| SdPath::same_device(slug, "local")
+			|| slug == config.slug
+			|| config
+				.library_slug_overrides
+				.values()
+				.any(|own| own == slug);
+		if config.id != device_id && taken {
+			device_id.to_string()
+		} else {
+			slug.to_string()
+		}
+	}
+
+	/// Whether `name`, from a path, names the device `device_id`.
+	pub fn names_device(&self, name: &str, device_id: Uuid) -> bool {
+		name == device_id.to_string() || self.path_name_of(device_id).is_some_and(|own| own == name)
+	}
+
+	/// Whether the paired device `device_id` is in the cache.
+	pub fn is_cached_device(&self, device_id: Uuid) -> bool {
+		self.paired_device_cache
+			.read()
+			.is_ok_and(|cache| cache.values().any(|id| *id == device_id))
 	}
 
 	/// Load devices from library database into paired device cache

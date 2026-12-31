@@ -237,6 +237,10 @@ impl Tally {
 		effects
 	}
 
+	pub(super) fn fail(&mut self, path: PathBuf, error: String) {
+		self.failed.push(DeleteError { path, error });
+	}
+
 	pub(super) fn skip(&mut self, path: PathBuf, reason: SkipReason) {
 		self.skipped.push(DeleteSkip { path, reason });
 	}
