@@ -1,5 +1,6 @@
 import React, {useState} from 'react';
 import {View, Text, FlatList, Pressable} from 'react-native';
+import {useCopyFailures} from '@sd/ts-client';
 import {useJobs, type ExtendedJobListItem} from '../hooks/useJobs';
 
 function formatBytes(bytes: number): string {
@@ -58,6 +59,7 @@ function JobCard({job, onPause, onResume, onCancel}: JobCardProps) {
 	const isRunning = job.status === 'running';
 	const isPaused = job.status === 'paused';
 	const canControl = isRunning || isPaused;
+	const hasFailures = useCopyFailures(job).length > 0;
 
 	return (
 		<View className="bg-app-box border border-app-line rounded-lg p-3 mb-2">
@@ -67,7 +69,7 @@ function JobCard({job, onPause, onResume, onCancel}: JobCardProps) {
 						{getJobDisplayName(job)}
 					</Text>
 					<Text className="text-ink-dull text-xs mt-0.5" numberOfLines={1}>
-						{getJobSubtext(job)}
+						{hasFailures ? 'Completed with errors' : getJobSubtext(job)}
 					</Text>
 				</View>
 

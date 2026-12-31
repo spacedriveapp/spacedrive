@@ -1,6 +1,7 @@
 import { Pause, Play, X } from "@phosphor-icons/react";
 import { useState } from "react";
 import clsx from "clsx";
+import { useCopyFailures } from "@sd/ts-client";
 import type { JobListItem } from "../types";
 import { getJobDisplayName, formatDuration, timeAgo } from "../types";
 import { JobStatusIndicator } from "../components/JobStatusIndicator";
@@ -16,6 +17,7 @@ export function JobRow({ job, onPause, onResume, onCancel }: JobRowProps) {
 	const [isHovered, setIsHovered] = useState(false);
 
 	const displayName = getJobDisplayName(job);
+	const hasFailures = useCopyFailures(job).length > 0;
 	const showActionButton =
 		job.status === "running" || job.status === "paused";
 	const canPause = job.status === "running" && onPause;
@@ -141,7 +143,7 @@ export function JobRow({ job, onPause, onResume, onCancel }: JobRowProps) {
 							job.status === "running" &&
 								"bg-accent/10 text-accent",
 							job.status === "completed" &&
-								"bg-app-line/30 text-ink-dull",
+								(hasFailures ? "bg-red-500/10 text-red-500" : "bg-app-line/30 text-ink-dull"),
 							job.status === "failed" &&
 								"bg-red-500/10 text-red-500",
 							job.status === "paused" &&
@@ -150,7 +152,7 @@ export function JobRow({ job, onPause, onResume, onCancel }: JobRowProps) {
 								"bg-app-line/20 text-ink-dull",
 						)}
 					>
-						{job.status}
+						{hasFailures ? "errors" : job.status}
 					</span>
 				</div>
 			</div>

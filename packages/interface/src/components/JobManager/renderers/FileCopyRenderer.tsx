@@ -4,7 +4,7 @@ import type { JobRenderer, JobRendererProps, JobDetailsRendererProps } from "./i
 import { CopyJobDetails } from "../components/CopyJobDetails";
 import { UndoButton } from "../components/UndoButton";
 import { useNormalizedQuery } from "../../../contexts/SpacedriveContext";
-import type { Device } from "@sd/ts-client";
+import { useCopyFailures, type Device } from "@sd/ts-client";
 
 /**
  * Map strategy name to display label (enables i18n in future)
@@ -118,6 +118,7 @@ function FileCopyCardContent({
 	onCancel,
 }: JobRendererProps) {
 	const generic = job.generic_progress;
+	const hasFailures = useCopyFailures(job).length > 0;
 	const metadata = (generic as any)?.metadata as any;
 	const strategyName = metadata?.strategy?.strategy_name;
 	const strategyLabel = getStrategyLabel(strategyName, job.action_context?.action_type === "files.move");
@@ -171,7 +172,9 @@ function FileCopyCardContent({
 			: job.status === "running"
 			? `${completed}/${fileCount} files`
 			: job.status === "completed"
-			? "Completed"
+			? hasFailures
+				? "Completed with errors"
+				: "Completed"
 			: job.status === "failed"
 			? "Failed"
 			: job.status === "paused"
@@ -195,7 +198,7 @@ function FileCopyCardContent({
 
 				{/* Status badge */}
 				<span className="flex-shrink-0 text-[11px] font-medium text-ink-dull max-w-[80px] truncate">
-					{statusBadge}
+					{hasFailures ? <span className="text-red-400">Errors</span> : statusBadge}
 				</span>
 
 				{/* Expansion caret */}

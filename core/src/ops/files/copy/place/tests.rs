@@ -40,7 +40,7 @@ type Hook = Box<dyn FnOnce(&Path) + Send>;
 static HOOKS: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
 
 /// Run `hook` once, right before something is put at `to`.
-fn when_placing(to: &Path, hook: impl FnOnce(&Path) + Send + 'static) {
+pub(crate) fn when_placing(to: &Path, hook: impl FnOnce(&Path) + Send + 'static) {
 	let to = strip_windows_extended_prefix(to.to_path_buf());
 	HOOKS.lock().unwrap().push((to, Box::new(hook)));
 }
@@ -83,6 +83,12 @@ pub(crate) fn before_unlinking(from: &Path) -> std::io::Result<()> {
 			.map(|at| hooks.remove(at).1)
 	};
 	hook.map_or(Ok(()), |hook| hook(from))
+}
+
+/// A copy never removes its source, so it shares the hooks set with
+/// [`when_unlinking`].
+pub(crate) fn before_verifying(from: &Path) -> std::io::Result<()> {
+	before_unlinking(from)
 }
 
 pub(crate) fn assert_unlink_hook_ran(from: &Path) {

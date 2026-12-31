@@ -7,6 +7,7 @@ use crate::ui::create_simple_progress;
 use crate::util::prelude::*;
 
 use crate::context::Context;
+use sd_core::infra::job::output::JobOutput;
 use sd_core::ops::{
 	jobs::{
 		control::{
@@ -354,17 +355,34 @@ async fn run_simple_job_monitor(ctx: &Context, args: JobMonitorArgs) -> Result<(
 					}
 
 					Event::JobCompleted {
-						job_id, job_type, ..
+						job_id,
+						job_type,
+						output,
+						..
 					} => {
+						let failures = failures(&output);
 						if let Some(pb) = progress_bars.get(&job_id) {
 							pb.finish_with_message(format!(
-								"{} [{}] - Completed",
+								"{} [{}] - Completed{}",
 								job_type,
-								&job_id[..8]
+								&job_id[..8],
+								if failures.is_some() {
+									" with errors"
+								} else {
+									""
+								}
 							));
 							progress_bars.remove(&job_id);
 						}
-						println!("Job completed: {} [{}]", job_type, &job_id[..8]);
+						match failures {
+							Some(failures) => println!(
+								"Job completed with errors: {} [{}] - {}",
+								job_type,
+								&job_id[..8],
+								failures
+							),
+							None => println!("Job completed: {} [{}]", job_type, &job_id[..8]),
+						}
 					}
 
 					Event::JobFailed {
@@ -425,6 +443,18 @@ async fn run_simple_job_monitor(ctx: &Context, args: JobMonitorArgs) -> Result<(
 	}
 
 	Ok(())
+}
+
+/// What a finished copy or move says about the items it could not take.
+fn failures(output: &JobOutput) -> Option<String> {
+	match output {
+		JobOutput::FileCopy { failed_count, .. } | JobOutput::FileMove { failed_count, .. }
+			if *failed_count > 0 =>
+		{
+			Some(output.to_string())
+		}
+		_ => None,
+	}
 }
 
 /// Fallback polling-based job monitoring

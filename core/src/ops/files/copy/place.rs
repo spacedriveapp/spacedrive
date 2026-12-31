@@ -10,6 +10,7 @@ use std::{
 	path::{Path, PathBuf},
 };
 
+use super::carry::{Carried, Manifest, Stamp};
 use crate::{
 	infra::job::{journal::Effect, prelude::*},
 	ops::{
@@ -42,6 +43,9 @@ pub struct Placing {
 	refused: Option<PathBuf>,
 	/// Names chosen here, which the watcher must see as the job's own.
 	held: Vec<Held>,
+	/// What a move has carried across so far. `None` for a copy, which keeps
+	/// its source.
+	manifest: Option<Manifest>,
 }
 
 impl Placing {
@@ -52,7 +56,30 @@ impl Placing {
 			landed: None,
 			refused: None,
 			held: Vec::new(),
+			manifest: None,
 		}
+	}
+
+	/// The source is removed afterward, so links are carried as links and
+	/// everything carried is noted.
+	pub(super) fn for_move(mut self) -> Self {
+		self.manifest = Some(Manifest::new());
+		self
+	}
+
+	pub(super) fn is_move(&self) -> bool {
+		self.manifest.is_some()
+	}
+
+	/// Note that `from`, which was `was` before it was copied, is now at `to`.
+	pub(super) fn carried(&mut self, from: &Path, was: Stamp, to: PathBuf) {
+		if let Some(manifest) = &mut self.manifest {
+			manifest.insert(from.to_path_buf(), Carried { was, to });
+		}
+	}
+
+	pub(super) fn take_manifest(&mut self) -> Manifest {
+		self.manifest.take().unwrap_or_default()
 	}
 
 	/// Where the source itself landed, once it has.
@@ -67,18 +94,18 @@ impl Placing {
 
 	/// Rename `from` to `to` without replacing anything where the filesystem
 	/// allows it; see `rename_noreplace` for the rest. There, a failure can
-	/// also leave the file at `to` as well as, or instead of, `from`.
+	/// also leave the file at `to` as well as, or instead of, `from`. Answers
+	/// with where it landed.
 	pub(crate) async fn put(
 		&mut self,
 		ctx: &JobContext<'_>,
 		from: &Path,
 		to: &Path,
-	) -> io::Result<()> {
+	) -> io::Result<PathBuf> {
 		let is_dir = tokio::fs::symlink_metadata(from).await?.is_dir();
 		let from = from.to_path_buf();
 		self.take(ctx, to, is_dir, move |to| rename_noreplace(&from, to))
-			.await?;
-		Ok(())
+			.await
 	}
 
 	/// Make a new folder at `to` and answer where it is, so a copy never
@@ -154,11 +181,21 @@ impl Placing {
 }
 
 #[cfg(test)]
-pub(crate) use tests::{assert_unlink_hook_ran, before_placing, before_unlinking, when_unlinking};
+pub(crate) use tests::{
+	assert_unlink_hook_ran, before_placing, before_unlinking, before_verifying, when_placing,
+	when_unlinking,
+};
 
 #[cfg(not(test))]
 #[inline(always)]
 fn before_placing(_to: &Path) {}
+
+/// Runs between copying `from` and reading it again to verify the copy.
+#[cfg(not(test))]
+#[inline(always)]
+pub(super) fn before_verifying(_from: &Path) -> io::Result<()> {
+	Ok(())
+}
 
 /// Runs between giving an item its new name and removing its old one, `from`.
 #[cfg(not(test))]

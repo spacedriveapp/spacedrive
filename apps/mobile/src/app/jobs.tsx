@@ -4,6 +4,7 @@ import { useRouter } from "expo-router";
 import { GlassButton } from "../components/GlassButton";
 import { useJobs, type ExtendedJobListItem } from "../hooks/useJobs";
 import { X } from "phosphor-react-native";
+import { useCopyFailures } from "@sd/ts-client";
 
 function formatBytes(bytes: number): string {
 	if (bytes === 0) return "0 B";
@@ -76,11 +77,15 @@ function JobCard({ job, onPause, onResume, onCancel }: JobCardProps) {
 	const isCompleted = job.status === "completed";
 	const isFailed = job.status === "failed";
 	const canControl = isRunning || isPaused;
+	const failures = useCopyFailures(job);
+	const hasFailures = failures.length > 0;
 
 	const statusColor = isRunning
 		? "text-accent"
 		: isPaused
 		? "text-yellow-500"
+		: hasFailures
+		? "text-red-500"
 		: isCompleted
 		? "text-green-500"
 		: isFailed
@@ -95,13 +100,13 @@ function JobCard({ job, onPause, onResume, onCancel }: JobCardProps) {
 						{getJobDisplayName(job)}
 					</Text>
 					<Text className="text-ink-dull text-sm mt-1" numberOfLines={2}>
-						{getJobSubtext(job)}
+						{failures[0]?.error ?? getJobSubtext(job)}
 					</Text>
 				</View>
 
 				<View className="items-end">
 					<Text className={`text-xs font-medium capitalize ${statusColor}`}>
-						{job.status}
+						{hasFailures ? "Completed with errors" : job.status}
 					</Text>
 					{job.started_at && (
 						<Text className="text-ink-faint text-xs mt-1">

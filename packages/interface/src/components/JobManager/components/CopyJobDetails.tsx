@@ -30,6 +30,11 @@ export function CopyJobDetails({ job, speedHistory }: CopyJobDetailsProps) {
   const files = metadata?.metadata?.files || [];
   const fileObjects = metadata?.metadata?.file_objects || [];
 
+  // The result of each file is final once the job stops running
+  useEffect(() => {
+    if (job.status !== "running") refetch();
+  }, [job.status, refetch]);
+
   // Refetch when completed count changes OR when current file changes
   useEffect(() => {
     const currentCompleted = generic?.completion?.completed || 0;
@@ -82,7 +87,8 @@ export function CopyJobDetails({ job, speedHistory }: CopyJobDetailsProps) {
     });
   }, [files, generic?.current_path]);
 
-  if (!generic) {
+  // A finished job has no progress left, but still has its file list
+  if (!generic && files.length === 0) {
     return (
       <div className="p-4 text-xs text-ink-faint">
         No progress data available
@@ -162,6 +168,14 @@ export function CopyJobDetails({ job, speedHistory }: CopyJobDetailsProps) {
                     <div className="text-[10px] text-ink-faint truncate font-mono">
                       {formatPath(file.source_path)}
                     </div>
+                    {file.error && (
+                      <div className={clsx(
+                        "text-[10px] break-words",
+                        file.status === "failed" ? "text-red-400" : "text-ink-faint"
+                      )}>
+                        {file.error}
+                      </div>
+                    )}
                   </div>
 
                   {/* File size */}
