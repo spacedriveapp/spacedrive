@@ -486,3 +486,44 @@ async fn revoking_again_after_a_failure_covers_every_id_of_the_node() {
 	let record = format!("paired_device_{second}");
 	assert!(keys.get_secret(&record).await.is_err());
 }
+
+#[tokio::test]
+async fn an_operation_does_not_start_once_the_pairing_has_ended() {
+	let (host, peer, device_id) = paired().await;
+	let persistence = host.registry.read().await.persistence();
+	assert!(persistence
+		.set_remote_agent_writes(device_id, true)
+		.await
+		.unwrap());
+	let call = |lease| {
+		let host = &host;
+		async move {
+			let method = "action:agent.make_dir.input".to_string();
+			let payload = serde_json::json!({});
+			let ops = &host.remote_ops;
+			match ops.respond_leased_call(&lease, method, None, payload).await {
+				RemoteOpResponse::Err(error) => error,
+				other => panic!("unexpected {other:?}"),
+			}
+		}
+	};
+	let lease = || async {
+		let registry = host.registry.read().await;
+		registry.lease_for_node(peer.node_id()).unwrap()
+	};
+
+	// While paired, the operation runs and finds its input incomplete.
+	assert_ne!(call(lease().await).await, "device not paired");
+
+	// The permission check waits for the registry while the pairing ends.
+	let mut waiting = Box::pin(call(lease().await));
+	let mut registry = host.registry.write().await;
+	tokio::select! {
+		biased;
+		_ = &mut waiting => panic!("the check did not wait"),
+		_ = std::future::ready(()) => {}
+	}
+	registry.remove_device(device_id).unwrap();
+	drop(registry);
+	assert_eq!(soon("the call", waiting).await, "device not paired");
+}

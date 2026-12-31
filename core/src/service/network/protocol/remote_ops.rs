@@ -582,6 +582,31 @@ impl RemoteOpsProtocolHandler {
 		library_id: Option<Uuid>,
 		payload: serde_json::Value,
 	) -> RemoteOpResponse {
+		self.respond(device_id, None, method, library_id, payload)
+			.await
+	}
+
+	/// Like [`Self::respond_call`], and refuse the call if the pairing ends
+	/// before the operation starts.
+	pub(super) async fn respond_leased_call(
+		&self,
+		lease: &PairingLease,
+		method: String,
+		library_id: Option<Uuid>,
+		payload: serde_json::Value,
+	) -> RemoteOpResponse {
+		self.respond(lease.device_id(), Some(lease), method, library_id, payload)
+			.await
+	}
+
+	async fn respond(
+		&self,
+		device_id: Uuid,
+		lease: Option<&PairingLease>,
+		method: String,
+		library_id: Option<Uuid>,
+		payload: serde_json::Value,
+	) -> RemoteOpResponse {
 		if !self.peer_may_call(device_id, &method).await {
 			tracing::info!(%device_id, method, "remote_ops: refused a call from a paired device");
 			return RemoteOpResponse::Err(refusal(&method));
@@ -609,6 +634,11 @@ impl RemoteOpsProtocolHandler {
 				tracing::info!(%device_id, method, "remote_ops: refused a path from a paired device");
 				return RemoteOpResponse::Err(format!("{name}{NOT_FROM_A_PEER}{reason}"));
 			}
+		}
+
+		// The checks above wait, and the pairing can end meanwhile.
+		if lease.is_some_and(|lease| !lease.is_active()) {
+			return RemoteOpResponse::Err("device not paired".into());
 		}
 
 		match crate::infra::daemon::rpc::execute_json_operation_with_context(
@@ -715,7 +745,7 @@ impl super::ProtocolHandler for RemoteOpsProtocolHandler {
 			} => {
 				tracing::info!("remote_ops: {method} from device {device_id}");
 				let response = self
-					.respond_call(device_id, method, library_id, payload)
+					.respond_leased_call(&lease, method, library_id, payload)
 					.await;
 				if let Err(err) = write_frame(&mut send, &response).await {
 					tracing::debug!("remote_ops: response failed: {err}");
