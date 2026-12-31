@@ -100,6 +100,9 @@ pub async fn stat(context: &CoreContext, input: StatInput) -> Result<PathState, 
 	if let Some(bucket) = Bucket::of(context, &scope).await? {
 		return bucket::state(&bucket, &AtomicBool::new(false)).await;
 	}
+	if Caller::current().peer().is_some() && !peer_paths::may_open(context, &scope.path).await {
+		return Err(GrantError::Protected(scope.relative.display().to_string()).into());
+	}
 	Ok(state::read(context, &scope.root, &scope.path).await?.0)
 }
 

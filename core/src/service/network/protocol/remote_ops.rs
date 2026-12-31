@@ -262,7 +262,6 @@ pub const PEER_OPEN: &[&str] = &[
 	"indexing.startup",
 	"search.content.rebuild",
 	"spaces.snapshot.create",
-	"files.trash_empty",
 	"media.transcribe",
 	"media.proxies.generate",
 	"media.footage.run",
@@ -287,7 +286,8 @@ pub const PEER_OPEN: &[&str] = &[
 ];
 
 /// Actions a peer may call on the user's files and folders. Each needs an
-/// arm in `peer_paths` that lists the paths its input names.
+/// arm in `peer_paths` that checks what its input names. The same check runs
+/// for their validate and preview handlers.
 pub const PEER_LIMITED: &[&str] = &[
 	"files.copy",
 	"files.delete",
@@ -301,6 +301,7 @@ pub const PEER_LIMITED: &[&str] = &[
 	"files.set_attributes",
 	"files.link",
 	"files.createFolder",
+	"files.trash_empty",
 	"libraries.backup",
 	"media.timeline.export",
 	"media.footage.export",
@@ -461,6 +462,21 @@ pub const PEER_READS: &[&str] = &[
 	"processes.leases",
 ];
 
+/// Queries that open a file their input names. Each needs an arm in
+/// `peer_paths`, as [`PEER_LIMITED`] does. The searches are not listed: they
+/// check the folder they resolve and what they find in it.
+pub const PEER_LIMITED_READS: &[&str] = &[
+	"files.sidecars",
+	"media.sidecars",
+	"media.shots.list",
+	"media.footage.read",
+	"media.footage.status",
+];
+
+/// Queries a peer may never make. Verifying a backup opens the files its
+/// manifest lists, which the input does not name.
+pub const PEER_REFUSED_READS: &[&str] = &["libraries.backup.verify"];
+
 /// Ops under these prefixes act for a registered client on this device or
 /// manage those clients, so none of them runs for a peer.
 pub const PEER_CLOSED_PREFIXES: &[&str] = &["clients.", "bindings."];
@@ -472,9 +488,10 @@ pub const PEER_GUARDED_PREFIXES: &[&str] = &["agent.", "grants.", "processes."];
 
 /// Classify a wire method for a call from a paired device.
 ///
-/// An action runs only when a list above says so. A query runs unless its
-/// prefix is closed or guarded. Validation and preview handlers read over an
-/// action's input and change nothing, so only the closed prefixes stop them.
+/// An action runs only when a list above says so. A query runs unless it is
+/// refused or its prefix is closed or guarded, and one that opens a file it
+/// names is limited. Validation and preview handlers change nothing, but they
+/// read what the action's input names, so they are limited where it is.
 pub fn peer_access(method: &str) -> PeerAccess {
 	let name = op_name(method);
 	let under = |prefixes: &[&str]| prefixes.iter().any(|prefix| name.starts_with(prefix));
@@ -498,7 +515,17 @@ pub fn peer_access(method: &str) -> PeerAccess {
 	if under(PEER_GUARDED_PREFIXES) && !preflight && !PEER_READS.contains(&name) {
 		return PeerAccess::Refused;
 	}
-	PeerAccess::Open
+	let (limited, refused) = match preflight {
+		true => (PEER_LIMITED, &[][..]),
+		false => (PEER_LIMITED_READS, PEER_REFUSED_READS),
+	};
+	if refused.contains(&name) {
+		PeerAccess::Refused
+	} else if limited.contains(&name) {
+		PeerAccess::Limited
+	} else {
+		PeerAccess::Open
+	}
 }
 
 pub struct RemoteOpsProtocolHandler {
@@ -770,6 +797,18 @@ mod tests {
 		for name in PEER_LIMITED {
 			let method = format!("action:{name}.input");
 			assert_eq!(peer_access(&method), PeerAccess::Limited, "{method}");
+			for kind in ["validate", "preview"] {
+				let method = format!("{kind}:{name}");
+				assert_eq!(peer_access(&method), PeerAccess::Limited, "{method}");
+			}
+		}
+		for name in PEER_LIMITED_READS {
+			let method = format!("query:{name}");
+			assert_eq!(peer_access(&method), PeerAccess::Limited, "{method}");
+		}
+		for name in PEER_REFUSED_READS {
+			let method = format!("query:{name}");
+			assert_eq!(peer_access(&method), PeerAccess::Refused, "{method}");
 		}
 	}
 
@@ -906,12 +945,13 @@ mod tests {
 	#[test]
 	fn every_listed_op_is_registered() {
 		let names: Vec<&str> = registered().into_iter().map(op_name).collect();
-		for name in decisions().chain(PEER_READS.iter().copied()) {
+		let reads = [PEER_READS, PEER_LIMITED_READS, PEER_REFUSED_READS];
+		for name in decisions().chain(reads.into_iter().flatten().copied()) {
 			// These are built only with their feature.
 			let left_out = match name {
-				"media.timeline.export" => !cfg!(feature = "footage-clips"),
+				"media.timeline.export" | "media.footage.read" => !cfg!(feature = "footage-clips"),
 				"media.proxies.generate" => !cfg!(feature = "video-proxies"),
-				"media.shots.detect" => !cfg!(feature = "video-shots"),
+				"media.shots.detect" | "media.shots.list" => !cfg!(feature = "video-shots"),
 				"media.transcribe" => !cfg!(feature = "speech-to-text"),
 				_ => false,
 			};

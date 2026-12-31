@@ -150,8 +150,8 @@ sd-cli --device <DEVICE_ID> devices list
 Library commands resolve against the target device's own current library.
 
 Another device can work with the files, tags, jobs and sources on this one. It
-cannot administer it. These are refused, so run them on the device itself, for
-example over SSH:
+cannot administer it. These commands are refused when sent with `--device`, so
+run them on the device itself, for example over SSH:
 
 - creating, opening, renaming, restoring or deleting a library, clearing the
   index, and resetting all data
@@ -159,6 +159,8 @@ example over SSH:
 - changing or deleting a space, copying into one, or deleting its snapshots or
   history
 - mounting and ejecting
+- emptying the system's own trash
+- verifying a library backup
 - creating or syncing adapter sources, running extension jobs, supervising
   processes, flushing worktree snapshots, and installing software or models
 
@@ -167,7 +169,8 @@ directory and library folders. That includes a folder that contains one of
 them when the command would copy, move or delete it. A catalog that a source
 keeps on its own drive, in `.spacedrive/sources`, is closed too. A folder that
 contains one can be copied, but not moved, renamed or deleted from another
-device. `file dedupe --keep` needs a folder to look in.
+device. `file dedupe --keep` needs a folder to look in. Content searches leave
+these folders out.
 
 A paired device can change files this account can change, so pair only devices
 you trust.

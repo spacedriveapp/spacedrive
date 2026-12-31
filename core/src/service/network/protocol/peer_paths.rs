@@ -18,21 +18,30 @@
 //! be resolved is refused.
 //!
 //! The check runs before the operation starts, so a refusal changes nothing.
-//! Only peers are checked; a local caller never reaches this module.
+//! A search also applies it to what it finds: its scope may hold one of these
+//! folders, and what is inside is left out. Only peers are checked.
 
 use std::{
 	collections::HashSet,
+	io::ErrorKind,
 	path::{Component, Path, PathBuf},
-	sync::Arc,
+	sync::{
+		atomic::{AtomicBool, Ordering},
+		Arc,
+	},
 };
 
-use serde::de::DeserializeOwned;
+use parking_lot::Mutex;
+use same_file::Handle;
+use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
+use tokio::sync::Semaphore;
 
 use crate::{
-	config::{default_data_dir, path_spellings, MANAGED_DIR, WORKSPACES_DIR},
+	config::{default_data_dir_path, path_spellings, MANAGED_DIR, WORKSPACES_DIR},
 	context::CoreContext,
 	domain::addressing::SdPath,
+	infra::api::Caller,
 	ops::{
 		files::{
 			archive::{directory, ArchiveFormat, FileArchiveInput, FileExtractInput},
@@ -43,11 +52,13 @@ use crate::{
 			merge::FileMergeInput,
 			organize::{FileFlattenInput, FileOrganizeInput},
 			rename::resolve::{resolve as resolve_names, RenameSet},
+			trash_view::FileTrashEmptyInput,
 			CreateFolderInput, FileRenameBatchInput, FileRenameInput,
 		},
 		grants::{bucket::BucketUrl, scope::split_existing},
 		libraries::backup::LibraryBackupInput,
 		media::footage::FootageExportInput,
+		search::grep::query::CancelOnDrop,
 		sources::{DeleteSourceInput, RelocateSourceInput, TrackSourceInput},
 		spaces::{SpaceCreateInput, SpaceExportInput, SpaceImportInput},
 	},
@@ -60,6 +71,10 @@ const OWN_DATA: &str = "Spacedrive keeps its own data there";
 
 /// The folder beneath `.spacedrive` that holds a drive's catalogs.
 const CATALOGS: &str = "sources";
+
+/// Checks that walk folders at once, across all peers. The rest wait, so
+/// peers cannot take every thread of the blocking pool.
+static SCANS: Semaphore = Semaphore::const_new(4);
 
 /// What an operation takes away from a folder it names.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -139,9 +154,18 @@ impl Check {
 }
 
 /// The folders a peer may not touch.
-struct Protected {
+pub(crate) struct Protected {
 	/// Each folder under every spelling, and whether it holds workspaces.
 	roots: Vec<(PathBuf, bool)>,
+	/// Set when nobody waits for the answer any more. A walk that sees it
+	/// fails, since it has not looked everywhere.
+	cancelled: Arc<AtomicBool>,
+}
+
+/// The input of a query that opens the one file it names.
+#[derive(Deserialize)]
+struct NamedFile {
+	path: SdPath,
 }
 
 /// Refuse a peer's call to `name` when its input names a path it may not
@@ -152,10 +176,35 @@ pub(super) async fn check(
 	payload: &Value,
 ) -> Result<(), String> {
 	let checks = checks(context, name, payload).await?;
-	let protected = Protected::of(context).await;
-	tokio::task::spawn_blocking(move || checks.iter().try_for_each(|check| protected.check(check)))
-		.await
-		.map_err(|error| format!(": its paths could not be checked: {error}"))?
+	run(&SCANS, Protected::of(context).await, checks).await
+}
+
+/// Run `checks` off the async threads. Dropping the future stops them.
+async fn run(
+	scans: &'static Semaphore,
+	protected: Protected,
+	checks: Vec<Check>,
+) -> Result<(), String> {
+	let unchecked = |error: String| format!(": its paths could not be checked: {error}");
+	let _stop = CancelOnDrop(protected.cancelled.clone());
+	// Reading one path is short, and byte reads do it for every request.
+	let walks = checks.iter().any(|check| !matches!(check, Check::Entry(_)));
+	let permit = match walks {
+		true => Some(
+			scans
+				.acquire()
+				.await
+				.map_err(|e| unchecked(e.to_string()))?,
+		),
+		false => None,
+	};
+	tokio::task::spawn_blocking(move || {
+		// Held until the walk ends, also when nobody waits for it.
+		let _permit = permit;
+		checks.iter().try_for_each(|check| protected.check(check))
+	})
+	.await
+	.map_err(|e| unchecked(e.to_string()))?
 }
 
 /// Whether a peer may read or write the single file at `path`.
@@ -169,10 +218,9 @@ pub(crate) async fn may_change(context: &CoreContext, path: &Path) -> bool {
 }
 
 async fn allowed(context: &CoreContext, check: Check) -> bool {
-	let protected = Protected::of(context).await;
-	tokio::task::spawn_blocking(move || protected.check(&check).is_ok())
+	run(&SCANS, Protected::of(context).await, vec![check])
 		.await
-		.unwrap_or(false)
+		.is_ok()
 }
 
 /// The input as the operation itself will read it. `None` when it does not
@@ -365,6 +413,16 @@ async fn checks(context: &CoreContext, name: &str, payload: &Value) -> Result<Ve
 				return Err(" with delete_catalog; run it on that device".to_string());
 			}
 		}
+		"files.trash_empty" => {
+			if parse!(FileTrashEmptyInput).os_trash {
+				return Err(" with os_trash; run it on that device".to_string());
+			}
+		}
+		"files.sidecars"
+		| "media.sidecars"
+		| "media.shots.list"
+		| "media.footage.read"
+		| "media.footage.status" => add!(&parse!(NamedFile).path, Check::Entry),
 		"spaces.create" => checks.extend(parse!(SpaceCreateInput).path.and_then(on_disk)),
 		"spaces.export" => checks.push(Check::Entry(parse!(SpaceExportInput).path)),
 		"spaces.import" => {
@@ -419,12 +477,82 @@ async fn paths_of(context: &CoreContext, path: &SdPath) -> Vec<PathBuf> {
 }
 
 impl Protected {
-	async fn of(context: &CoreContext) -> Self {
-		let mut data = vec![context.data_dir.clone()];
-		match default_data_dir() {
-			Ok(dir) => data.push(dir),
-			Err(error) => tracing::warn!("no default data directory to protect: {error}"),
+	/// The folders closed to `caller`: none for a local one.
+	pub(crate) async fn for_caller(context: &CoreContext, caller: Caller) -> Option<Arc<Self>> {
+		match caller {
+			Caller::Local => None,
+			Caller::Peer(_) => Some(Arc::new(Self::of(context).await)),
 		}
+	}
+
+	/// Refuse a scope that resolved to `path` when it is in one of these
+	/// folders. One that holds such a folder is allowed.
+	pub(crate) async fn admit(self: &Arc<Self>, what: &str, path: &Path) -> Result<(), String> {
+		let (protected, real) = (self.clone(), path.to_path_buf());
+		let held = tokio::task::spawn_blocking(move || protected.holds(&real))
+			.await
+			.unwrap_or(true);
+		self.refuse(path, held)
+			.map_err(|reason| format!("{what} is not allowed from a peer{reason}"))
+	}
+
+	/// The entries of `found` outside these folders. `name` gives where an
+	/// entry is beneath `root`.
+	pub(crate) async fn keep_open<T: Send + 'static>(
+		self: Arc<Self>,
+		root: PathBuf,
+		mut found: Vec<T>,
+		name: fn(&T) -> &str,
+	) -> Result<Vec<T>, String> {
+		tokio::task::spawn_blocking(move || {
+			found.retain(|entry| {
+				resolve(&root.join(name(entry))).is_ok_and(|real| !self.holds(&real))
+			});
+			found
+		})
+		.await
+		.map_err(|error| format!("the results could not be checked: {error}"))
+	}
+
+	/// Which entries a walk that follows no links leaves out, given each
+	/// one's path and whether it is a folder. The walk must start at a scope
+	/// that was admitted and ask about a folder before what is in it. The way
+	/// down to the workspaces is walked, but nothing beside them is read.
+	pub(crate) fn leaves_out(&self) -> impl Fn(&Path, bool) -> bool + Send + Sync {
+		let on_disk: Vec<(Handle, bool)> = self
+			.roots
+			.iter()
+			.filter(|(root, _)| root.is_dir())
+			.filter_map(|(root, workspaces)| Some((Handle::from_path(root).ok()?, *workspaces)))
+			.collect();
+		// A folder is identified on disk once, when the walk reaches it. The
+		// name it was found under then settles everything beneath it.
+		let named = Mutex::new(self.roots.clone());
+		move |path, is_dir| {
+			if is_named_own(path) {
+				return true;
+			}
+			let mut named = named.lock();
+			if !is_dir {
+				return path.parent().is_none_or(|parent| closed_in(&named, parent));
+			}
+			if let Ok(folder) = Handle::from_path(path) {
+				if let Some((_, workspaces)) = on_disk.iter().find(|(root, _)| *root == folder) {
+					let root = (path.to_path_buf(), *workspaces);
+					if !named.contains(&root) {
+						named.push(root);
+					}
+				}
+			}
+			let leads_to_workspaces = named.iter().any(|(root, workspaces)| {
+				*workspaces && (path == root || path == root.join(WORKSPACES_DIR))
+			});
+			closed_in(&named, path) && !leads_to_workspaces
+		}
+	}
+
+	async fn of(context: &CoreContext) -> Self {
+		let data = data_dirs(&context.data_dir);
 		let mut libraries = Vec::new();
 		let manager = context.library_manager.read().await.clone();
 		if let Some(manager) = manager {
@@ -447,7 +575,10 @@ impl Protected {
 		roots.extend(spelled(libraries, false));
 		roots.sort();
 		roots.dedup();
-		Self { roots }
+		Self {
+			roots,
+			cancelled: Arc::default(),
+		}
 	}
 
 	fn check(&self, check: &Check) -> Result<(), String> {
@@ -471,16 +602,24 @@ impl Protected {
 				};
 				self.check_tree(&landing, true, Removes::Nothing)?;
 				match from {
-					Some(from) => self.refuse(into, writes_a_catalog(from, &resolve(&landing)?)),
+					Some(from) => {
+						let writes = writes_a_catalog(from, &resolve(&landing)?, &self.cancelled)?;
+						self.refuse(into, writes)
+					}
 					None => Ok(()),
 				}
 			}
-			Check::Onto { from, to } => self.refuse(to, writes_a_catalog(from, &resolve(to)?)),
+			Check::Onto { from, to } => {
+				self.refuse(to, writes_a_catalog(from, &resolve(to)?, &self.cancelled)?)
+			}
 			Check::Extract {
 				archive,
 				into,
 				strip,
-			} => self.refuse(into, extracts_a_catalog(archive, &resolve(into)?, *strip)?),
+			} => {
+				let writes = extracts_a_catalog(archive, &resolve(into)?, *strip, &self.cancelled)?;
+				self.refuse(into, writes)
+			}
 		}
 	}
 
@@ -512,36 +651,17 @@ impl Protected {
 			path,
 			self.holds(&real)
 				|| self.is_above(&real)
-				|| self.found_beneath(&real, through_links, removes),
+				|| self.found_beneath(&real, through_links, removes)?,
 		)
 	}
 
 	/// Whether the resolved `path` is a protected folder or inside one.
 	fn holds(&self, path: &Path) -> bool {
-		if catalog_of(path).is_some() {
-			return true;
-		}
-		if path
-			.components()
-			.any(|part| names_a_library(&part.as_os_str().to_string_lossy()))
-		{
+		if is_named_own(path) {
 			return true;
 		}
 		self.roots.iter().any(|(root, workspaces)| {
-			let within = path.strip_prefix(root).ok().or_else(|| {
-				path.ancestors()
-					.find(|ancestor| same_folder(ancestor, root))
-					.and_then(|ancestor| path.strip_prefix(ancestor).ok())
-			});
-			within.is_some_and(|rest| {
-				let mut parts = rest.components();
-				let in_a_workspace = *workspaces
-					&& parts
-						.next()
-						.is_some_and(|part| part.as_os_str() == WORKSPACES_DIR)
-					&& parts.next().is_some();
-				!in_a_workspace
-			})
+			beneath(path, root).is_some_and(|rest| !(*workspaces && in_a_workspace(rest)))
 		})
 	}
 
@@ -555,29 +675,60 @@ impl Protected {
 	/// Whether walking the resolved `root` finds a library, a catalog the
 	/// operation would remove, or a link that leads to a protected folder. The
 	/// roots themselves are settled by [`Self::is_above`], so ordinary entries
-	/// need no lookup.
-	fn found_beneath(&self, root: &Path, through_links: bool, removes: Removes) -> bool {
+	/// need no lookup. An operation that removes something is refused when a
+	/// folder cannot be read, since what is in it is unknown.
+	fn found_beneath(
+		&self,
+		root: &Path,
+		through_links: bool,
+		removes: Removes,
+	) -> Result<bool, String> {
+		if !root.is_dir() {
+			return Ok(false);
+		}
+		let unread = |folder: &Path, error: std::io::Error| {
+			let gone = error.kind() == ErrorKind::NotFound;
+			match gone || removes == Removes::Nothing {
+				true => Ok(()),
+				false => Err(format!(
+					" for {}: {} cannot be read: {error}",
+					root.display(),
+					folder.display()
+				)),
+			}
+		};
 		let managed = root.join(MANAGED_DIR);
 		let mut seen = HashSet::from([root.to_path_buf()]);
 		// Each folder, and whether it is removed with the root. What a link
 		// leads to stays.
 		let mut folders = vec![(root.to_path_buf(), removes != Removes::Nothing)];
 		while let Some((folder, removed)) = folders.pop() {
-			let Ok(entries) = std::fs::read_dir(&folder) else {
-				continue;
-			};
-			for entry in entries.flatten() {
-				let Ok(kind) = entry.file_type() else {
+			go_on(&self.cancelled)?;
+			let entries = match std::fs::read_dir(&folder) {
+				Ok(entries) => entries,
+				Err(error) => {
+					unread(&folder, error)?;
 					continue;
+				}
+			};
+			for entry in entries {
+				go_on(&self.cancelled)?;
+				let read = entry.and_then(|entry| Ok((entry.file_type()?, entry)));
+				let (kind, entry) = match read {
+					Ok(read) => read,
+					Err(error) => {
+						unread(&folder, error)?;
+						continue;
+					}
 				};
 				let path = entry.path();
 				let kept = removes == Removes::AllButManaged && path.starts_with(&managed);
 				if removed && !kept && catalog_of(&path).is_some() {
-					return true;
+					return Ok(true);
 				}
 				if kind.is_dir() {
 					if names_a_library(&entry.file_name().to_string_lossy()) {
-						return true;
+						return Ok(true);
 					}
 					folders.push((path, removed));
 				} else if kind.is_symlink() && through_links {
@@ -585,7 +736,7 @@ impl Protected {
 						continue;
 					};
 					if self.holds(&target) || self.is_above(&target) {
-						return true;
+						return Ok(true);
 					}
 					if target.is_dir() && seen.insert(target.clone()) {
 						folders.push((target, false));
@@ -593,8 +744,62 @@ impl Protected {
 				}
 			}
 		}
-		false
+		Ok(false)
 	}
+}
+
+/// Fails once the check was cancelled, so that a walk cut short is never read
+/// as one that found nothing.
+fn go_on(cancelled: &AtomicBool) -> Result<(), String> {
+	match cancelled.load(Ordering::Relaxed) {
+		true => Err(": the check of its paths was cancelled".to_string()),
+		false => Ok(()),
+	}
+}
+
+/// Whether `rest`, a path below a data directory, is in a workspace.
+fn in_a_workspace(rest: &Path) -> bool {
+	let mut parts = rest.components();
+	parts
+		.next()
+		.is_some_and(|part| part.as_os_str() == WORKSPACES_DIR)
+		&& parts.next().is_some()
+}
+
+/// Whether `path` is in one of `roots` as they are spelled.
+fn closed_in(roots: &[(PathBuf, bool)], path: &Path) -> bool {
+	roots.iter().any(|(root, workspaces)| {
+		path.strip_prefix(root)
+			.is_ok_and(|rest| !(*workspaces && in_a_workspace(rest)))
+	})
+}
+
+/// Every data directory to protect: this device's and the default one, which
+/// a check must not create.
+fn data_dirs(own: &Path) -> Vec<PathBuf> {
+	let mut dirs = vec![own.to_path_buf()];
+	match default_data_dir_path() {
+		Ok(dir) => dirs.push(dir),
+		Err(error) => tracing::warn!("no default data directory to protect: {error}"),
+	}
+	dirs
+}
+
+/// What is left of the resolved `path` below `root`, when it is in it.
+fn beneath<'a>(path: &'a Path, root: &Path) -> Option<&'a Path> {
+	path.strip_prefix(root).ok().or_else(|| {
+		path.ancestors()
+			.find(|ancestor| same_folder(ancestor, root))
+			.and_then(|ancestor| path.strip_prefix(ancestor).ok())
+	})
+}
+
+/// Whether `path` is in a library or a catalogs folder, by name.
+fn is_named_own(path: &Path) -> bool {
+	catalog_of(path).is_some()
+		|| path
+			.components()
+			.any(|part| names_a_library(&part.as_os_str().to_string_lossy()))
 }
 
 /// The catalogs folder `path` is or sits in, by name.
@@ -619,10 +824,11 @@ fn in_a_catalog(path: &Path) -> bool {
 /// Whether placing the folder `from` over the resolved folder `to` reaches a
 /// catalog already there. Only folders on both sides can hold one, so the
 /// walk stops where `to` has nothing.
-fn writes_a_catalog(from: &Path, to: &Path) -> bool {
+fn writes_a_catalog(from: &Path, to: &Path, cancelled: &AtomicBool) -> Result<bool, String> {
 	let mut seen = HashSet::new();
 	let mut folders = vec![(from.to_path_buf(), to.to_path_buf())];
 	while let Some((from, to)) = folders.pop() {
+		go_on(cancelled)?;
 		let Ok(from) = from.canonicalize() else {
 			continue;
 		};
@@ -633,22 +839,28 @@ fn writes_a_catalog(from: &Path, to: &Path) -> bool {
 			continue;
 		};
 		for entry in entries.flatten() {
+			go_on(cancelled)?;
 			// What does not resolve cannot be written through either.
 			let Ok(landing) = resolve(&to.join(entry.file_name())) else {
 				continue;
 			};
 			if in_a_catalog(&landing) {
-				return true;
+				return Ok(true);
 			}
 			folders.push((entry.path(), landing));
 		}
 	}
-	false
+	Ok(false)
 }
 
 /// Whether extracting `archive` in the resolved folder `into` reaches a
 /// catalog already there. An archive that cannot be read is refused.
-fn extracts_a_catalog(archive: &Path, into: &Path, strip: u32) -> Result<bool, String> {
+fn extracts_a_catalog(
+	archive: &Path,
+	into: &Path,
+	strip: u32,
+	cancelled: &AtomicBool,
+) -> Result<bool, String> {
 	if !into.is_dir() {
 		return Ok(false);
 	}
@@ -658,11 +870,13 @@ fn extracts_a_catalog(archive: &Path, into: &Path, strip: u32) -> Result<bool, S
 		.ok_or_else(|| unread("only .zip and .tar.zst are read".to_string()))?;
 	let entries = directory::read(archive, format)
 		.map_err(|error| unread(format!("it cannot be read: {error}")))?;
-	Ok(entries
-		.iter()
-		.filter_map(|entry| entry.landing(strip))
-		.filter_map(|landing| resolve(&into.join(landing)).ok())
-		.any(|landing| in_a_catalog(&landing)))
+	for landing in entries.iter().filter_map(|entry| entry.landing(strip)) {
+		go_on(cancelled)?;
+		if resolve(&into.join(landing)).is_ok_and(|landing| in_a_catalog(&landing)) {
+			return Ok(true);
+		}
+	}
+	Ok(false)
 }
 
 fn names_a_library(name: &str) -> bool {
@@ -964,6 +1178,164 @@ mod tests {
 		let folder = tree.base.join("home/files/folder");
 		std::os::unix::fs::symlink(&folder, folder.join("again")).unwrap();
 		assert!(tree.reads("home/files/folder"));
+	}
+
+	/// Runs itself again with a home folder of its own, since the default
+	/// data directory follows the process's.
+	#[cfg(unix)]
+	#[test]
+	fn a_check_does_not_create_the_default_data_directory() {
+		const HOME_FOR_CHILD: &str = "SD_TEST_PEER_PATHS_HOME";
+		if let Some(home) = std::env::var_os(HOME_FOR_CHILD) {
+			let default = Path::new(&home).join(MANAGED_DIR);
+			assert!(data_dirs(Path::new("/elsewhere")).contains(&default));
+			assert!(!default.exists());
+			assert_eq!(crate::config::default_data_dir().unwrap(), default);
+			assert!(default.is_dir());
+			return;
+		}
+		let home = tempfile::tempdir().unwrap();
+		let (_, module) = module_path!().split_once("::").unwrap();
+		let name = format!("{module}::a_check_does_not_create_the_default_data_directory");
+		let child = std::process::Command::new(std::env::current_exe().unwrap())
+			.args(["--exact", &name])
+			.env("HOME", home.path())
+			.env(HOME_FOR_CHILD, home.path())
+			.output()
+			.unwrap();
+		assert!(child.status.success(), "{child:?}");
+		assert!(
+			home.path().join(MANAGED_DIR).is_dir(),
+			"the child ran nothing"
+		);
+	}
+
+	#[test]
+	fn a_cancelled_walk_is_not_an_answer() {
+		let tree = drives();
+		let at = |path: &str| tree.base.join(path);
+		let checks = [
+			Check::read(at("home/files")),
+			Check::removed(at("home/files")),
+			Check::Onto {
+				from: at("plain"),
+				to: at("drive"),
+			},
+		];
+		for check in &checks {
+			assert!(tree.protected.check(check).is_ok());
+		}
+		tree.protected.cancelled.store(true, Ordering::Relaxed);
+		for check in &checks {
+			let error = tree.protected.check(check).unwrap_err();
+			assert!(error.contains("cancelled"), "{error}");
+		}
+	}
+
+	#[tokio::test]
+	async fn walks_wait_for_a_turn_and_stop_when_dropped() {
+		static ONE: Semaphore = Semaphore::const_new(1);
+		let Tree {
+			_temp,
+			base,
+			protected,
+		} = tree();
+		let files = base.join("home/files");
+		let again = || Protected {
+			roots: protected.roots.clone(),
+			cancelled: Arc::default(),
+		};
+		let turn = ONE.acquire().await.unwrap();
+
+		let waiting = again();
+		let cancelled = waiting.cancelled.clone();
+		let mut dropped = Box::pin(run(&ONE, waiting, vec![Check::read(files.clone())]));
+		assert!(futures::poll!(dropped.as_mut()).is_pending());
+		assert!(!cancelled.load(Ordering::Relaxed));
+		drop(dropped);
+		assert!(cancelled.load(Ordering::Relaxed));
+
+		// One path is looked up without a turn.
+		let entry = vec![Check::Entry(files.clone())];
+		assert!(run(&ONE, again(), entry).await.is_ok());
+
+		let mut walk = Box::pin(run(&ONE, again(), vec![Check::read(files.clone())]));
+		assert!(futures::poll!(walk.as_mut()).is_pending());
+		drop(turn);
+		assert!(walk.await.is_ok());
+
+		// With no turns left to give, only a walk fails.
+		ONE.close();
+		let entry = vec![Check::Entry(files.clone())];
+		assert!(run(&ONE, again(), entry).await.is_ok());
+		assert!(run(&ONE, again(), vec![Check::read(files)]).await.is_err());
+	}
+
+	#[cfg(unix)]
+	#[test]
+	fn a_folder_that_cannot_be_read_is_not_removed() {
+		use std::os::unix::fs::PermissionsExt;
+		let tree = tree();
+		let shut = tree.base.join("home/files/folder/shut");
+		std::fs::create_dir(&shut).unwrap();
+		assert!(tree.removes("home/files/folder"));
+		let mode = |mode| std::fs::set_permissions(&shut, PermissionsExt::from_mode(mode)).unwrap();
+		mode(0o000);
+		// Root reads it anyway.
+		let unreadable = std::fs::read_dir(&shut).is_err();
+		let (removes, reads) = (
+			tree.removes("home/files/folder"),
+			tree.reads("home/files/folder"),
+		);
+		mode(0o700);
+		assert_eq!(removes, !unreadable);
+		assert!(reads);
+	}
+
+	#[tokio::test]
+	async fn results_in_own_folders_are_dropped() {
+		let tree = drives();
+		let found = [
+			"home/files/a.txt",
+			"home/data/adapters/x",
+			"home/data/spaces/one/note.md",
+			"elsewhere/Mine.sdlibrary/x",
+			"drive/.spacedrive/sources/one/x",
+			"drive/photos/x",
+		];
+		let kept = Arc::new(tree.protected)
+			.keep_open(tree.base.clone(), found.to_vec(), |name| name)
+			.await
+			.unwrap();
+		assert_eq!(
+			kept,
+			[
+				"home/files/a.txt",
+				"home/data/spaces/one/note.md",
+				"drive/photos/x"
+			]
+		);
+	}
+
+	/// A walk can meet a folder under a name the list does not have.
+	#[cfg(unix)]
+	#[test]
+	fn a_walk_knows_an_own_folder_by_what_it_is() {
+		let tree = tree();
+		let other = tree.base.join("other name");
+		std::os::unix::fs::symlink(tree.base.join("home/data"), &other).unwrap();
+		let leaves_out = tree.protected.leaves_out();
+		for (path, is_dir, left) in [
+			("", true, false),
+			("adapters", true, true),
+			("key", false, true),
+			("spaces", true, false),
+			("spaces/loose", false, true),
+			("spaces/one", true, false),
+			("spaces/one/note.md", false, false),
+		] {
+			assert_eq!(leaves_out(&other.join(path), is_dir), left, "{path}");
+		}
 	}
 
 	/// Skipped on a volume that keeps letter case apart.

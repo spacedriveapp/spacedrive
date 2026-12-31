@@ -212,6 +212,29 @@ async fn peers_cannot_mint_grants_or_write_without_opt_in() -> anyhow::Result<()
 		.await;
 	assert!(matches!(response, RemoteOpResponse::Err(_)), "{response:?}");
 	assert!(!project.join("Old.sdlibrary/note.md").exists());
+	std::fs::write(project.join("Old.sdlibrary/kept.md"), "kept")?;
+	let stat = |path: &str| json!({ "token": token, "path": path });
+	for (path, open) in [("peer.md", true), ("Old.sdlibrary/kept.md", false)] {
+		let method = "query:agent.stat";
+		let response = handler
+			.respond_call(peer, method.into(), library_id, stat(path))
+			.await;
+		assert_eq!(
+			matches!(response, RemoteOpResponse::Ok(_)),
+			open,
+			"{path}: {response:?}"
+		);
+		execute_json_operation_with_context(
+			method,
+			library_id,
+			stat(path),
+			&context,
+			Caller::Local,
+			None,
+		)
+		.await
+		.map_err(anyhow::Error::msg)?;
+	}
 	let response = handler
 		.respond_call(
 			peer,
@@ -783,6 +806,215 @@ async fn peers_cannot_name_spacedrives_own_folders() -> anyhow::Result<()> {
 	.await
 	.map_err(anyhow::Error::msg)?;
 	assert!(data.join("adapters/new").is_dir());
+	Ok(())
+}
+
+const NEEDLE: &str = "needle-for-peer-search";
+
+/// Track the folder that holds the data directory, and put the same text in
+/// user files, in Spacedrive's own folders and behind links.
+async fn searchable(host: &Host) -> anyhow::Result<PathBuf> {
+	let temp = host.temp.path().canonicalize()?;
+	for path in [
+		"files/note.txt",
+		"files/.hidden/note.txt",
+		"data/spaces/one/note.md",
+		"data/fake_key",
+		"data/adapters/one/file",
+		"data/spaces/loose.txt",
+		"files/Old.sdlibrary/file",
+		"files/drive/.spacedrive/sources/one/file",
+	] {
+		let path = temp.join(path);
+		std::fs::create_dir_all(path.parent().expect("parent"))?;
+		std::fs::write(path, NEEDLE)?;
+	}
+	std::fs::write(host.library.path().join("file"), NEEDLE)?;
+	std::os::unix::fs::symlink(temp.join("data"), temp.join("files/own"))?;
+	std::os::unix::fs::symlink(temp.join("data/fake_key"), temp.join("files/own_key"))?;
+	execute_json_operation_with_context(
+		"action:sources.track.input",
+		Some(host.library.id()),
+		json!({ "path": temp }),
+		&host.core.context,
+		Caller::Local,
+		None,
+	)
+	.await
+	.map_err(anyhow::Error::msg)?;
+	Ok(temp)
+}
+
+fn search_input(scope: &Path) -> Value {
+	json!({ "scope": physical(scope), "pattern": NEEDLE, "include_hidden": true })
+}
+
+fn matched(output: &Value) -> Vec<String> {
+	let matches = output["matches"].as_array().expect("matches");
+	let path = |found: &Value| found["path"].as_str().expect("path").to_string();
+	matches.iter().map(path).collect()
+}
+
+#[tokio::test]
+async fn a_peers_search_leaves_out_spacedrives_own_folders() -> anyhow::Result<()> {
+	let host = Host::new().await?;
+	let (handler, peers) = host.peers().await?;
+	let temp = searchable(&host).await?;
+	let library = Some(host.library.id());
+	let peer = |scope: PathBuf| {
+		handler.respond_call(
+			peers[0].1,
+			"query:search.grep".into(),
+			library,
+			search_input(&scope),
+		)
+	};
+	let local = |scope: PathBuf| {
+		let context = &host.core.context;
+		async move {
+			execute_json_operation_with_context(
+				"query:search.grep",
+				library,
+				search_input(&scope),
+				context,
+				Caller::Local,
+				None,
+			)
+			.await
+			.map_err(anyhow::Error::msg)
+		}
+	};
+
+	let mut allowed = Vec::new();
+	for scope in [
+		"data",
+		"data/fake_key",
+		"data/adapters",
+		"data/spaces",
+		"files/own",
+		"files/own_key",
+		"files/own/adapters",
+		"files/Old.sdlibrary",
+		"files/drive/.spacedrive/sources",
+	] {
+		let response = peer(temp.join(scope)).await;
+		if !refused(&response) {
+			allowed.push(format!("{scope}: {response:?}"));
+		}
+		let output = local(temp.join(scope)).await?;
+		assert!(!matched(&output).is_empty(), "{scope}: {output}");
+	}
+	assert!(allowed.is_empty(), "not refused: {allowed:#?}");
+
+	let expect = |response: RemoteOpResponse| match response {
+		RemoteOpResponse::Ok(output) => matched(&output),
+		other => panic!("{other:?}"),
+	};
+	assert_eq!(
+		expect(peer(temp.clone()).await),
+		[
+			"data/spaces/one/note.md",
+			"files/.hidden/note.txt",
+			"files/note.txt"
+		]
+	);
+	assert_eq!(
+		expect(peer(temp.join("data/spaces/one")).await),
+		["note.md"]
+	);
+
+	let everything = matched(&local(temp.clone()).await?);
+	for path in [
+		"data/fake_key",
+		"data/adapters/one/file",
+		"files/Old.sdlibrary/file",
+		"files/drive/.spacedrive/sources/one/file",
+		"files/note.txt",
+	] {
+		assert!(everything.iter().any(|found| found == path), "{path}");
+	}
+	Ok(())
+}
+
+/// Preflights and the queries that open a file check paths as actions do.
+#[tokio::test]
+async fn a_peers_reads_of_a_named_path_are_checked() -> anyhow::Result<()> {
+	let host = Host::new().await?;
+	let (handler, peers) = host.peers().await?;
+	let temp = host.temp.path().to_path_buf();
+	let (own, ordinary) = (temp.join("data/fake_key.zip"), temp.join("files/copied"));
+	std::fs::write(&own, "fake")?;
+	let into = temp.join("files/into");
+	let copy = |from: &Path| {
+		serde_json::to_value(FileCopyInput::single_file(from, &into)).expect("copy input")
+	};
+	let call = |method: &str, input: Value| {
+		handler.respond_call(peers[0].1, method.into(), Some(host.library.id()), input)
+	};
+	for (method, input) in [
+		("validate:files.copy", copy(&own)),
+		("preview:files.copy", copy(&own)),
+		(
+			"preview:files.extract",
+			json!({
+				"archive": physical(&own),
+				"destination": physical(&into),
+				"on_conflict": "overwrite",
+			}),
+		),
+		("query:files.sidecars", json!({ "path": physical(&own) })),
+		("query:media.sidecars", json!({ "path": physical(&own) })),
+		("query:media.shots.list", json!({ "path": physical(&own) })),
+		(
+			"query:media.footage.status",
+			json!({ "path": physical(&own) }),
+		),
+		(
+			"query:libraries.backup.verify",
+			json!({ "source": host.backup }),
+		),
+	] {
+		let response = call(method, input).await;
+		assert!(refused(&response), "{method}: {response:?}");
+	}
+	for (method, input) in [
+		("validate:files.copy", copy(&ordinary)),
+		("preview:files.copy", copy(&ordinary)),
+		(
+			"query:files.sidecars",
+			json!({ "path": physical(&ordinary) }),
+		),
+	] {
+		let response = call(method, input).await;
+		assert!(
+			matches!(response, RemoteOpResponse::Ok(_)),
+			"{method}: {response:?}"
+		);
+	}
+	Ok(())
+}
+
+/// The library does not exist, so a call that is not refused fails before it
+/// reaches any trash.
+#[tokio::test]
+async fn peers_cannot_empty_the_system_trash() -> anyhow::Result<()> {
+	let host = Host::new().await?;
+	let (handler, peers) = host.peers().await?;
+	let empty = |os_trash: bool| {
+		handler.respond_call(
+			peers[0].1,
+			"action:files.trash_empty.input".into(),
+			Some(Uuid::now_v7()),
+			json!({ "os_trash": os_trash }),
+		)
+	};
+	let response = empty(true).await;
+	assert!(refused(&response), "{response:?}");
+	let response = empty(false).await;
+	assert!(
+		matches!(response, RemoteOpResponse::Err(_)) && !refused(&response),
+		"{response:?}"
+	);
 	Ok(())
 }
 

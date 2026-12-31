@@ -204,7 +204,10 @@ agents.
   files: libraries, settings, pairing, backup drives, mounts, processes and
   installed software. Limited actions work on the user's files and are
   refused when a path they name is in the data directory, a library folder or
-  a catalog kept on a source's drive (`peer_paths.rs`). The agent write ops run only for a
+  a catalog kept on a source's drive (`peer_paths.rs`). Their validate and
+  preview handlers, and the queries that open a file they name, get the same
+  check. Content searches refuse a scope in those folders and leave them out of
+  a wider one. The agent write ops run only for a
   device the owner
   opted in under Settings, Privacy, and still need a writable grant this
   node accepts: an opaque grant minted here, or a signed grant whose issuer
