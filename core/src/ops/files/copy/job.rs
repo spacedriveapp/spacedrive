@@ -8,6 +8,7 @@ use super::{
 	carry,
 	database::CopyDatabaseQuery,
 	input::CopyMethod,
+	itself::{refuse_file_on_itself, refuse_folder_in_itself},
 	link,
 	merged::MergedFolder,
 	paths,
@@ -650,6 +651,47 @@ impl JobHandler for FileCopyJob {
 					.is_ok_and(|meta| meta.is_dir()),
 				None => false,
 			};
+
+			// Nothing may land on or inside itself. A folder is checked at the
+			// name it will take; a file matters only where it would be set
+			// aside to make room for itself.
+			let refused = match (&source_path, &dest_path) {
+				(Some(source_path), Some(dest_path)) if source_is_dir => {
+					let numbered = match resolution {
+						FileConflictResolution::AutoModifyName if existing.is_some() => {
+							Some(self.generate_unique_name(dest_path).await?)
+						}
+						_ => None,
+					};
+					let landing = numbered.as_ref().unwrap_or(dest_path);
+					refuse_folder_in_itself(source_path, landing).await
+				}
+				(Some(source_path), Some(dest_path))
+					if existing.is_some() && resolution == FileConflictResolution::Overwrite =>
+				{
+					refuse_file_on_itself(source_path, dest_path).await
+				}
+				_ => Ok(()),
+			};
+			if let Err(error) = refused {
+				failed_copies.push(CopyError {
+					source: source_path.unwrap_or_default(),
+					destination: dest_path.unwrap_or_default(),
+					error: error.clone(),
+				});
+				ctx.add_non_critical_error(error.clone());
+				self.job_metadata.set_error(&resolved_source, error);
+				since
+					.until(
+						copied_count,
+						skipped_count,
+						failed_copies.len(),
+						total_bytes,
+					)
+					.save(&mut self.tallies);
+				self.persist_job_state_to_db(&ctx).await?;
+				continue;
+			}
 
 			// Held until this source is done, so the watcher sees this copy as
 			// the person's own even when it outlasts a claim's few seconds. A

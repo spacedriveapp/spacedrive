@@ -41,8 +41,9 @@ use crate::{
 	ops::{
 		files::{
 			copy::{
-				input::CopyMethod, recreate_link, remove_link, routing::CopyStrategyRouter,
-				special_file, strategy::partial_path, Placing, WhenTaken,
+				input::CopyMethod, recreate_link, refuse_folder_in_itself, remove_link,
+				routing::CopyStrategyRouter, special_file, strategy::partial_path, Placing,
+				WhenTaken,
 			},
 			plan::{ChangeKind, ConflictKind, SkipReason},
 			planner::{is_junk, Planner},
@@ -209,6 +210,12 @@ impl JobHandler for FolderMergeJob {
 			.iter()
 			.filter_map(|source| source.as_local_path().map(Path::to_path_buf))
 			.collect();
+		// All of them before the first is touched.
+		for source in &sources {
+			refuse_folder_in_itself(source, &destination)
+				.await
+				.map_err(JobError::execution)?;
+		}
 		// A consuming merge on one volume renames each leaf into place.
 		let moving = self.input.consume_sources
 			&& match ctx.volume_manager() {
@@ -448,6 +455,11 @@ impl<'a, 'c> Merge<'a, 'c> {
 		relative: &'s str,
 	) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobResult<()>> + Send + 's>> {
 		Box::pin(async move {
+			if relative.is_empty() {
+				refuse_folder_in_itself(root, destination)
+					.await
+					.map_err(JobError::execution)?;
+			}
 			let mut names = Vec::new();
 			let mut entries = tokio::fs::read_dir(directory)
 				.await
