@@ -827,22 +827,28 @@ impl IndexerJob {
 		Ok(())
 	}
 
+	/// How long [`Self::drop_stale_rows`] may hold the arena's lock for its
+	/// read. Every listing on the drive waits for that lock.
+	const RECHECK_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+
 	/// Drop the rows a one-level walk found gone or changed in kind, with
 	/// everything beneath them. A folder that is still there keeps its
 	/// subtree, which this walk does not read.
 	///
-	/// Only the map changes, as when a walk clears it. The folder is read
-	/// again under the arena's lock: whatever puts a path back later also
-	/// writes its row later, so a row that returned is not dropped. A read
-	/// that fails, stalls or misses an entry drops nothing.
+	/// Only the map changes, as when a walk clears it, and a dropped folder
+	/// stops counting as walked along with every folder beneath it. The folder
+	/// is read again under the arena's lock: whatever puts a path back later
+	/// also writes its row later, so a row that returned is not dropped. A read
+	/// that fails or does not answer within [`Self::RECHECK_BOUND`] drops
+	/// nothing.
 	async fn drop_stale_rows(
 		cache: &super::VolumeIndex,
-		arena: &RwLock<Arena>,
+		arena: &Arc<RwLock<Arena>>,
 		root_path: &Path,
 		stale: Vec<PathBuf>,
 	) {
 		use super::metadata::map_spelling;
-		use super::reconcile::{bounded, Bounded, READ_BOUND};
+		use super::reconcile::{bounded, Bounded};
 		use super::state::EntryKind;
 
 		let mut index = arena.write().await;
@@ -865,17 +871,32 @@ impl IndexerJob {
 				})
 				.collect::<std::io::Result<std::collections::HashMap<_, _>>>()
 		});
-		let Bounded::Answered(Ok(Ok(on_disk))) = bounded(READ_BOUND, read).await else {
+		let Bounded::Answered(Ok(Ok(on_disk))) = bounded(Self::RECHECK_BOUND, read).await else {
 			return;
 		};
 		// A drive that went away leaves an empty directory that lists fine.
 		if cache.dispatch_refusal(root_path).is_some() {
 			return;
 		}
+		let mut dropped = Vec::new();
 		for path in stale {
 			let row = index.get_entry_ref(&path);
 			if row.is_some_and(|row| on_disk.get(&path) != Some(&row.kind)) {
 				index.remove_entry(&path);
+				dropped.push(path);
+			}
+		}
+		if dropped.is_empty() {
+			return;
+		}
+		// Still under the lock, which a handoff also needs before it moves a
+		// folder to another partition. A folder that came back while it still
+		// counted as walked would be served as empty.
+		for walked in cache.indexed_paths() {
+			if dropped.iter().any(|path| walked.starts_with(path))
+				&& Arc::ptr_eq(&cache.resolve_index(&walked), arena)
+			{
+				cache.invalidate_path(&walked);
 			}
 		}
 	}

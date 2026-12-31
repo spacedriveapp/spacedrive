@@ -4107,6 +4107,106 @@ mod tests {
 		settled.release();
 	}
 
+	/// A dropped folder stops counting as walked with everything beneath it,
+	/// or one that comes back is served as empty and never walked. Folders
+	/// that are still there, and those on another drive, keep their marks.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_browse_that_skips_the_clear_forgets_a_dropped_folder_was_walked() {
+		use crate::ops::indexing::{
+			change_detection::handler::ChangeHandler,
+			job::held::{self, Stage},
+			sources::VolumeAnchor,
+			ArenaWriter,
+		};
+
+		let fixture = Fixture::new().await;
+		let root = fixture.other.clone();
+		let index = fixture.core.context.volume_index();
+		let tango = root.join("tango");
+		let drive = tango.join("drive");
+		index
+			.register_source_in(
+				Some(fixture.library.id()),
+				&drive,
+				Some(VolumeAnchor {
+					uuid: Uuid::now_v7(),
+					mount_point: drive.clone(),
+				}),
+			)
+			.await
+			.expect("registered");
+		assert!(!Arc::ptr_eq(
+			&index.resolve_index(&drive),
+			&index.resolve_index(&root)
+		));
+		// Held while the root is still in progress, which keeps a startup
+		// reconcile from filling the folder that returns.
+		let root_landed = held::hold(&root, Stage::Landed);
+		let settled = fill_then_change(&fixture, |root| {
+			std::fs::create_dir(root.join("tango two")).expect("mkdir");
+			std::fs::create_dir(root.join("whiskey")).expect("mkdir");
+			for walked in [
+				"tango",
+				"tango/deep",
+				"tango/drive",
+				"tango two",
+				"victor",
+				"whiskey",
+			] {
+				index.mark_indexing_complete(&root.join(walked));
+			}
+			std::fs::remove_dir_all(root.join("tango")).expect("remove");
+			std::fs::remove_dir_all(root.join("victor")).expect("remove");
+			std::fs::write(root.join("victor"), "x").expect("write");
+		})
+		.await;
+		root_landed.reached().await;
+
+		// The folder returns with a file, and its own row lands first, as the
+		// watcher would write it.
+		std::fs::create_dir(&tango).expect("mkdir");
+		std::fs::write(tango.join("uniform.txt"), "x").expect("write");
+		ArenaWriter::new(
+			index.resolve_index(&root),
+			fixture.core.context.events.clone(),
+			index.store_for(&root).await,
+		)
+		.handle_new_entries(&[tango.clone()])
+		.await
+		.expect("written");
+		assert_eq!(delivered(&fixture, &tango).await, Some(0));
+
+		let landed = held::hold(&tango, Stage::Landed);
+		let walked = held::hold(&tango, Stage::Settled);
+		assert_eq!(look(&fixture, &tango).await, 0);
+		assert!(
+			index.is_indexing(&tango),
+			"the first listing of the returned folder starts a walk"
+		);
+		landed.release();
+		walked.reached().await;
+		assert_eq!(held::walks(&tango), 1);
+		assert_eq!(look(&fixture, &tango).await, 1);
+
+		assert!(
+			!index.is_indexed(&tango.join("deep")),
+			"beneath a dropped folder"
+		);
+		assert!(
+			!index.is_indexed(&root.join("victor")),
+			"replaced by a file"
+		);
+		assert!(
+			index.is_indexed(&root.join("tango two")),
+			"shares a name prefix"
+		);
+		assert!(index.is_indexed(&root.join("whiskey")), "still there");
+		assert!(index.is_indexed(&drive), "in another partition");
+		walked.release();
+		root_landed.release();
+		settled.release();
+	}
+
 	/// A case-only rename leaves one row, also where the old spelling still
 	/// opens the file.
 	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -4140,6 +4240,9 @@ mod tests {
 		let fixture = Fixture::new().await;
 		let root = fixture.other.clone();
 		let listed = held::hold(&root, Stage::Listed);
+		// The rows are checked while the root is still in progress. Once it has
+		// settled, a startup reconcile may put back a row the walk dropped.
+		let landed = held::hold(&root, Stage::Landed);
 		let settled = fill_then_change(&fixture, |root| {
 			std::fs::remove_file(root.join("sierra.txt")).expect("remove");
 		})
@@ -4159,7 +4262,7 @@ mod tests {
 		.await
 		.expect("written");
 		listed.release();
-		settled.reached().await;
+		landed.reached().await;
 		assert_eq!(
 			held_rows(&fixture, &root).await,
 			[
@@ -4171,6 +4274,7 @@ mod tests {
 				"victor/uniform.txt"
 			]
 		);
+		landed.release();
 		settled.release();
 	}
 
