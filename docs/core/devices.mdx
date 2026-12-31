@@ -88,8 +88,13 @@ root resolves against it, and authority transfers through a visible handoff.
 
 ## Revocation
 
-Revoking a device prevents new authenticated sessions and removes its active
-grants. Other devices retain:
+Revoking a device closes its connections, stops transfers and subscriptions in
+progress, and prevents new authenticated sessions. An unfinished incoming file
+is removed and the file it would have replaced stays. An operation that is
+already running finishes, but its result is not sent. If the saved pairing
+cannot be removed, the revocation reports an error, and you should repeat it.
+
+Other devices retain:
 
 - the device identity and audit history;
 - references needed for provenance;

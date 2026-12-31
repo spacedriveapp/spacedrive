@@ -67,6 +67,40 @@ where
 	crate::service::network::utils::framing::read_message(recv, MAX_TRANSFER_MESSAGE_SIZE).await
 }
 
+/// Send one encoded message of a push.
+///
+/// A device that refuses a push says why and stops reading, so a failed write
+/// is the first sign of it. The reason is then waiting on the other half.
+async fn send_transfer_message<W, R>(send: &mut W, recv: &mut R, data: &[u8]) -> Result<()>
+where
+	W: tokio::io::AsyncWrite + Unpin,
+	R: tokio::io::AsyncRead + Unpin,
+{
+	use crate::service::network::protocol::FileTransferMessage;
+
+	let sent = async {
+		send.write_u8(0).await?;
+		send.write_all(&(data.len() as u32).to_be_bytes()).await?;
+		send.write_all(data).await?;
+		send.flush().await
+	};
+	let Err(error) = sent.await else {
+		return Ok(());
+	};
+	let reason = async {
+		recv.read_u8().await.ok()?;
+		let answer = read_transfer_message(recv).await.ok()?;
+		match rmp_serde::from_slice(&answer).ok()? {
+			FileTransferMessage::TransferError { message, .. } => Some(message),
+			_ => None,
+		}
+	};
+	match tokio::time::timeout(std::time::Duration::from_secs(5), reason).await {
+		Ok(Some(reason)) => Err(anyhow::anyhow!("Transfer rejected: {reason}")),
+		_ => Err(anyhow::anyhow!("Failed to send to the device: {error}")),
+	}
+}
+
 /// Progress callback for strategy implementations to report granular progress
 /// Parameters: bytes_copied_for_current_file, total_bytes_for_current_file
 pub type ProgressCallback<'a> = Box<dyn Fn(u64, u64) + Send + Sync + 'a>;
@@ -525,15 +559,13 @@ impl RemoteTransferStrategy {
 		// Resolve device slug to node_id for network routing
 		let device_registry = networking_guard.device_registry();
 		let registry = device_registry.read().await;
-		let node_id = registry
-			.get_node_by_device(source_device_id)
-			.ok_or_else(|| {
-				anyhow::anyhow!(
-					"Could not find node_id for device {} (slug: {}). Device may be offline.",
-					source_device_id,
-					source_device_slug
-				)
-			})?;
+		let (node_id, lease) = registry.lease_for_device(source_device_id).ok_or_else(|| {
+			anyhow::anyhow!(
+				"Could not find node_id for device {} (slug: {}). Device may be offline.",
+				source_device_id,
+				source_device_slug
+			)
+		})?;
 		drop(registry);
 
 		let endpoint = networking_guard
@@ -552,10 +584,12 @@ impl RemoteTransferStrategy {
 			.await
 			.map_err(|e| anyhow::anyhow!("Failed to connect to device: {}", e))?;
 
-		let (mut send_stream, mut recv_stream) = connection
+		let (send_stream, recv_stream) = connection
 			.open_bi()
 			.await
 			.map_err(|e| anyhow::anyhow!("Failed to open bidirectional stream: {}", e))?;
+		let mut send_stream = lease.guard(send_stream);
+		let mut recv_stream = lease.guard(recv_stream);
 
 		// Send PullRequest
 		let transfer_id = uuid::Uuid::new_v4();
@@ -616,6 +650,12 @@ impl RemoteTransferStrategy {
 			} => {
 				let err_msg = error.unwrap_or_else(|| "Unknown error".to_string());
 				return Err(anyhow::anyhow!("Pull request rejected: {}", err_msg));
+			}
+			crate::service::network::protocol::file_transfer::FileTransferMessage::TransferError {
+				message,
+				..
+			} => {
+				return Err(anyhow::anyhow!("Pull request rejected: {}", message));
 			}
 			_ => {
 				return Err(anyhow::anyhow!(
@@ -690,8 +730,9 @@ impl RemoteTransferStrategy {
 				Ok(_) => {}
 				Err(e) => {
 					// Check if this is an expected EOF (connection closed cleanly)
-					let err_str = e.to_string();
-					if err_str.contains("finish") || err_str.contains("closed") {
+					if e.kind() == std::io::ErrorKind::UnexpectedEof
+						|| e.to_string().contains("closed")
+					{
 						// Connection closed - will check transfer_completed below
 						break;
 					}
@@ -1446,8 +1487,8 @@ async fn stream_file_data<'a>(
 	// Map device UUID to Iroh node_id for network routing.
 	let device_registry = networking_guard.device_registry();
 	let registry = device_registry.read().await;
-	let node_id = registry
-		.get_node_by_device(destination_device_id)
+	let (node_id, lease) = registry
+		.lease_for_device(destination_device_id)
 		.ok_or_else(|| {
 			anyhow::anyhow!(
 				"Could not find node_id for device {}",
@@ -1472,10 +1513,12 @@ async fn stream_file_data<'a>(
 		.map_err(|e| anyhow::anyhow!("Failed to connect to device: {}", e))?;
 
 	// Bidirectional stream allows receiving acknowledgment after transfer completion.
-	let (mut send_stream, mut recv_stream) = connection
+	let (send_stream, recv_stream) = connection
 		.open_bi()
 		.await
 		.map_err(|e| anyhow::anyhow!("Failed to open stream: {}", e))?;
+	let mut send_stream = lease.guard(send_stream);
+	let mut recv_stream = lease.guard(recv_stream);
 
 	let chunk_size = 64 * 1024u32;
 	let total_chunks = ((total_size + chunk_size as u64 - 1) / chunk_size as u64) as u32;
@@ -1497,12 +1540,7 @@ async fn stream_file_data<'a>(
 		total_size, total_chunks, destination_path
 	));
 
-	send_stream.write_u8(0).await?;
-	send_stream
-		.write_all(&(request_data.len() as u32).to_be_bytes())
-		.await?;
-	send_stream.write_all(&request_data).await?;
-	send_stream.flush().await?;
+	send_transfer_message(&mut send_stream, &mut recv_stream, &request_data).await?;
 
 	ctx.log("TransferRequest sent, now sending file chunks".to_string());
 
@@ -1548,19 +1586,7 @@ async fn stream_file_data<'a>(
 
 		let message_data = rmp_serde::to_vec(&chunk_message)?;
 
-		send_stream.write_u8(0).await?;
-		send_stream
-			.write_all(&(message_data.len() as u32).to_be_bytes())
-			.await
-			.map_err(|e| anyhow::anyhow!("Failed to write message length: {}", e))?;
-		send_stream
-			.write_all(&message_data)
-			.await
-			.map_err(|e| anyhow::anyhow!("Failed to write chunk data: {}", e))?;
-		send_stream
-			.flush()
-			.await
-			.map_err(|e| anyhow::anyhow!("Failed to flush stream: {}", e))?;
+		send_transfer_message(&mut send_stream, &mut recv_stream, &message_data).await?;
 
 		file_transfer_protocol.record_chunk_received(
 			&transfer_id,
@@ -1601,18 +1627,14 @@ async fn stream_file_data<'a>(
 
 	let completion_data = rmp_serde::to_vec(&completion_message)?;
 
-	send_stream.write_u8(0).await?;
-	send_stream
-		.write_all(&(completion_data.len() as u32).to_be_bytes())
-		.await?;
-	send_stream.write_all(&completion_data).await?;
-	send_stream.flush().await?;
+	send_transfer_message(&mut send_stream, &mut recv_stream, &completion_data).await?;
 
 	ctx.log(format!(
 		"Completion message sent, waiting for final acknowledgment from receiver"
 	));
 
 	send_stream
+		.get_mut()
 		.finish()
 		.map_err(|e| anyhow::anyhow!("Failed to finish stream: {}", e))?;
 
@@ -1636,6 +1658,9 @@ async fn stream_file_data<'a>(
 				return Err(anyhow::anyhow!("Received ack for wrong transfer: expected {}, got {}", transfer_id, ack_id));
 			}
 			ctx.log("Received TransferFinalAck from receiver - transfer confirmed!".to_string());
+		}
+		crate::service::network::protocol::file_transfer::FileTransferMessage::TransferError { message, .. } => {
+			return Err(anyhow::anyhow!("Transfer rejected: {}", message));
 		}
 		_ => {
 			return Err(anyhow::anyhow!("Expected TransferFinalAck, got different message type"));
@@ -1677,6 +1702,26 @@ mod tests {
 			assert!(error.to_string().contains("exceeds the limit"));
 			assert_eq!(reader.reads(), LENGTH_ONLY);
 		}
+	}
+
+	#[tokio::test]
+	async fn a_refused_push_reports_the_reason() {
+		let refusal = rmp_serde::to_vec(&FileTransferMessage::TransferError {
+			transfer_id: uuid::Uuid::nil(),
+			error_type:
+				crate::service::network::protocol::file_transfer::TransferErrorType::AccessDenied,
+			message: "device not paired".to_string(),
+			recoverable: false,
+		})
+		.unwrap();
+		let mut answer = vec![0u8];
+		answer.extend(frame(&refusal));
+		// The other side has stopped reading.
+		let (mut send, _) = tokio::io::duplex(16);
+		let error = send_transfer_message(&mut send, &mut answer.as_slice(), b"chunk")
+			.await
+			.unwrap_err();
+		assert_eq!(error.to_string(), "Transfer rejected: device not paired");
 	}
 
 	#[tokio::test]

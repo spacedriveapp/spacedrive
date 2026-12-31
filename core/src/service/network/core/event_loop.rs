@@ -5,7 +5,7 @@ use crate::service::network::{
 		NetworkEvent, BYTERANGE_ALPN, FILE_TRANSFER_ALPN, JOB_ACTIVITY_ALPN, MESSAGING_ALPN,
 		PAIRING_ALPN, REMOTE_OPS_ALPN, SYNC_ALPN,
 	},
-	device::DeviceRegistry,
+	device::{DeviceRegistry, PairingLease},
 	protocol::ProtocolRegistry,
 	utils::{logging::NetworkLogger, NetworkIdentity},
 	NetworkingError, Result,
@@ -46,6 +46,13 @@ pub enum EventLoopCommand {
 		node_id: EndpointId,
 		protocol: String,
 		data: Vec<u8>,
+	},
+	/// A pairing message that introduces a device. It is dropped if that
+	/// device is unpaired before the message is written.
+	SendVouch {
+		node_id: EndpointId,
+		data: Vec<u8>,
+		vouchee: PairingLease,
 	},
 
 	// Shutdown
@@ -236,6 +243,8 @@ impl NetworkingEventLoop {
 		// Extract the remote node ID from the connection (now infallible in v0.95+)
 		let remote_node_id = conn.remote_id();
 
+		super::close_when_unpaired(&conn, remote_node_id, &self.device_registry).await;
+
 		// Track the connection (keyed by node_id and alpn)
 		{
 			let alpn_bytes = conn.alpn().to_vec();
@@ -256,36 +265,23 @@ impl NetworkingEventLoop {
 			.await;
 
 		// Check if this is a paired device and mark as connected immediately
-		let (is_paired_device, paired_device_id) = {
+		let paired_device_id = {
 			let registry = self.device_registry.read().await;
-			if let Some(device_id) = registry.get_device_by_node(remote_node_id) {
-				let state = registry.get_device_state(device_id);
-				let is_paired = matches!(
-					state,
-					Some(crate::service::network::device::DeviceState::Paired { .. })
-						| Some(crate::service::network::device::DeviceState::Connected { .. })
-						| Some(crate::service::network::device::DeviceState::Disconnected { .. })
-				);
-				(is_paired, Some(device_id))
-			} else {
-				(false, None)
-			}
+			registry.get_paired_device_by_node(remote_node_id)
 		};
 
-		if is_paired_device {
+		if let Some(device_id) = paired_device_id {
 			self.logger
 				.info("Paired device connected - marking as connected")
 				.await;
 
 			// Mark device as connected immediately when connection arrives
-			if let Some(device_id) = paired_device_id {
-				let _ = self
-					.command_tx
-					.send(EventLoopCommand::ConnectionEstablished {
-						device_id,
-						node_id: remote_node_id,
-					});
-			}
+			let _ = self
+				.command_tx
+				.send(EventLoopCommand::ConnectionEstablished {
+					device_id,
+					node_id: remote_node_id,
+				});
 		}
 
 		self.logger
@@ -357,31 +353,16 @@ impl NetworkingEventLoop {
 				bi_result = conn.accept_bi() => {
 					match bi_result {
 						Ok((send, recv)) => {
-					// Check if this device is already paired
-					let (is_paired, paired_device_id) = {
-						let registry = device_registry.read().await;
-						if let Some(device_id) = registry.get_device_by_node(remote_node_id) {
-							let state = registry.get_device_state(device_id);
-							let paired = match state {
-								Some(crate::service::network::device::DeviceState::Paired { .. }) |
-								Some(crate::service::network::device::DeviceState::Connected { .. }) |
-								Some(crate::service::network::device::DeviceState::Disconnected { .. }) => true,
-								_ => false,
-							};
-							(paired, Some(device_id))
-						} else {
-							(false, None)
-						}
-					};
-
 					// If this is a paired device connecting to us, mark it as connected
-					if is_paired {
-						if let Some(device_id) = paired_device_id {
-							let _ = command_sender.send(EventLoopCommand::ConnectionEstablished {
-								device_id,
-								node_id: remote_node_id,
-							});
-						}
+					let paired_device_id = device_registry
+						.read()
+						.await
+						.get_paired_device_by_node(remote_node_id);
+					if let Some(device_id) = paired_device_id {
+						let _ = command_sender.send(EventLoopCommand::ConnectionEstablished {
+							device_id,
+							node_id: remote_node_id,
+						});
 					}
 
 					// Route to handler based on ALPN
@@ -464,7 +445,7 @@ impl NetworkingEventLoop {
 
 							// Fire ConnectionLost event if this was a paired device
 							let registry = device_registry.read().await;
-							if let Some(device_id) = registry.get_device_by_node(remote_node_id) {
+							if let Some(device_id) = registry.get_paired_device_by_node(remote_node_id) {
 								logger.info(&format!("Connection lost for device {} - connection closed", device_id)).await;
 								let _ = command_sender.send(EventLoopCommand::ConnectionLost {
 									device_id,
@@ -521,7 +502,7 @@ impl NetworkingEventLoop {
 
 							// Fire ConnectionLost event if this was a paired device
 							let registry = device_registry.read().await;
-							if let Some(device_id) = registry.get_device_by_node(remote_node_id) {
+							if let Some(device_id) = registry.get_paired_device_by_node(remote_node_id) {
 								logger.info(&format!("Connection lost for device {} - connection closed", device_id)).await;
 								let _ = command_sender.send(EventLoopCommand::ConnectionLost {
 									device_id,
@@ -550,9 +531,11 @@ impl NetworkingEventLoop {
 				let mut registry = self.device_registry.write().await;
 				if let Err(e) = registry.set_device_connected(device_id, node_id).await {
 					self.logger
-						.error(&format!("Failed to update device connection state: {}", e))
+						.warn(&format!("Ignoring a connection report: {}", e))
 						.await;
+					return;
 				}
+				drop(registry);
 
 				// Send connection event
 				let _ = self
@@ -573,7 +556,7 @@ impl NetworkingEventLoop {
 
 				if let Some(node_id) = node_id {
 					// Send to node
-					self.send_to_node(node_id, &protocol, data).await;
+					self.send_to_node(node_id, &protocol, data, None).await;
 				} else {
 					self.logger
 						.warn(&format!("No node ID found for device {}", device_id))
@@ -586,7 +569,16 @@ impl NetworkingEventLoop {
 				protocol,
 				data,
 			} => {
-				self.send_to_node(node_id, &protocol, data).await;
+				self.send_to_node(node_id, &protocol, data, None).await;
+			}
+
+			EventLoopCommand::SendVouch {
+				node_id,
+				data,
+				vouchee,
+			} => {
+				self.send_to_node(node_id, "pairing", data, Some(&vouchee))
+					.await;
 			}
 
 			EventLoopCommand::ConnectionLost {
@@ -597,7 +589,10 @@ impl NetworkingEventLoop {
 				// Check if device is already disconnected to prevent infinite loops
 				let should_process = {
 					let registry = self.device_registry.read().await;
-					if let Some(state) = registry.get_device_state(device_id) {
+					if registry.get_node_by_device(device_id) != Some(node_id) {
+						// The device was unpaired or uses another node now.
+						false
+					} else if let Some(state) = registry.get_device_state(device_id) {
 						// Only process if device is Connected or Paired (not already Disconnected)
 						matches!(
 							state,
@@ -612,7 +607,7 @@ impl NetworkingEventLoop {
 				if !should_process {
 					self.logger
 						.debug(&format!(
-						"Ignoring duplicate ConnectionLost for device {} (already disconnected)",
+						"Ignoring ConnectionLost for device {} (already disconnected or unpaired)",
 						device_id
 					))
 						.await;
@@ -709,8 +704,22 @@ impl NetworkingEventLoop {
 			}
 
 			EventLoopCommand::TrackOutboundConnection { node_id, conn } => {
-				// Add outbound connection to active connections map
 				let alpn_bytes = conn.alpn().to_vec();
+
+				// A dial can finish after its device was unpaired. Watch before
+				// checking, so an unpairing in between is not missed.
+				super::close_when_unpaired(&conn, node_id, &self.device_registry).await;
+				let paired = {
+					let registry = self.device_registry.read().await;
+					registry.get_paired_device_by_node(node_id).is_some()
+				};
+				if !paired && alpn_bytes != PAIRING_ALPN {
+					super::close_unpaired(&conn);
+					remove_closed_connection(&self.active_connections, node_id, &conn).await;
+					return;
+				}
+
+				// Add outbound connection to active connections map
 				{
 					let mut connections = self.active_connections.write().await;
 					connections.insert((node_id, alpn_bytes.clone()), conn.clone());
@@ -774,8 +783,15 @@ impl NetworkingEventLoop {
 		}
 	}
 
-	/// Send a message to a specific node
-	async fn send_to_node(&self, node_id: EndpointId, protocol: &str, data: Vec<u8>) {
+	/// Send a message to a specific node, unless `lease` has ended by the time
+	/// it can be written
+	async fn send_to_node(
+		&self,
+		node_id: EndpointId,
+		protocol: &str,
+		data: Vec<u8>,
+		lease: Option<&PairingLease>,
+	) {
 		self.logger
 			.debug(&format!(
 				"Sending {} message to {} ({} bytes)",
@@ -842,6 +858,13 @@ impl NetworkingEventLoop {
 						// Bidirectional stream
 						match conn.open_bi().await {
 							Ok((mut send, _recv)) => {
+								if lease.is_some_and(|lease| !lease.is_active()) {
+									self.logger
+.info("Dropped a message about a device that is no longer paired")
+.await;
+									return;
+								}
+
 								// Both handlers read a length before the message
 								let len = data.len() as u32;
 								if let Err(e) = send.write_all(&len.to_be_bytes()).await {

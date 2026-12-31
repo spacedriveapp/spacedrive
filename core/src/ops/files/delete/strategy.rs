@@ -10,7 +10,6 @@ use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tokio::fs;
-use uuid::Uuid;
 
 use super::job::DeleteMode;
 
@@ -360,18 +359,4 @@ impl LocalDeleteStrategy {
 
 		Ok(())
 	}
-}
-
-/// Network protocol message for remote deletion
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub enum FileDeleteMessage {
-	Request {
-		paths: Vec<SdPath>,
-		mode: DeleteMode,
-		request_id: Uuid,
-	},
-	Response {
-		request_id: Uuid,
-		results: Vec<DeleteResult>,
-	},
 }
