@@ -13,9 +13,23 @@ You can control strategy selection through three copy methods:
 
 **Auto** - Spacedrive analyzes your system and picks the optimal strategy. This is the default mode and works well for most operations.
 
-**Atomic** - Forces instant operations when possible. Moves use `fs::rename()` for metadata-only changes, while copies leverage Copy-on-Write features like APFS clones or Btrfs reflinks.
+**Atomic** - Forces instant operations when possible. Moves use a filesystem rename for metadata-only changes, while copies leverage Copy-on-Write features like APFS clones or Btrfs reflinks.
 
 **Streaming** - Ensures progress tracking and cancellation support by forcing chunked streaming copies, regardless of filesystem capabilities.
+
+## Files That Appear During a Copy
+
+A copy checks the destination before it starts, but another program can create a file there while it runs. The last step never replaces such a file. It takes the name with one call that fails if the name is in use, and then applies the conflict policy:
+
+- **Skip** leaves the new file alone and keeps the source. The item counts as skipped.
+- **Keep both** puts the finished copy under the next free number.
+- **Replace** moves the new file to the trash too, then takes its name.
+
+Inside a folder being copied, a file that cannot be placed under Skip fails that folder, so a move keeps its source.
+
+The call is `renamex_np(RENAME_EXCL)` on macOS, `renameat2(RENAME_NOREPLACE)` on Linux and `MoveFileExW` without the replace flag on Windows. Where a macOS or Linux filesystem does not support it, files are placed with a hard link, which also refuses a taken name. Folders on such a filesystem, and files where hard links do not work either, are checked and then renamed. A file created between those two steps can still be replaced, and the log says so once per run.
+
+This covers copies that land on the device running the job. A push to another device is put in place by that device, which replaces what is there.
 
 ## Available Strategies
 
@@ -24,8 +38,8 @@ You can control strategy selection through three copy methods:
 Moves files on the same volume using atomic filesystem renames. The operation completes in microseconds by updating metadata pointers rather than copying data. Works for any file size since no data actually moves.
 
 ```rust
-// Same-volume move: instant metadata update
-fs::rename(source_path, dest_path).await?;
+// Same-volume move: instant metadata update that refuses a taken name
+placing.put(ctx, source_path, dest_path).await?;
 ```
 
 <Callout>
