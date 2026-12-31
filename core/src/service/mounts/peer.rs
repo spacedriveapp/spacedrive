@@ -555,6 +555,19 @@ pub async fn read_range(
 		ByteRangeResponse::ReadHeader { len } => len,
 		other => anyhow::bail!("unexpected response: {other:?}"),
 	};
+	read_range_body(&mut body, expected, len).await
+}
+
+/// The bytes behind a range header. An owner answers with at most the length
+/// it was asked for.
+async fn read_range_body<R>(body: &mut R, expected: u64, asked: u64) -> anyhow::Result<Bytes>
+where
+	R: tokio::io::AsyncRead + Unpin + ?Sized,
+{
+	anyhow::ensure!(
+		expected <= asked,
+		"range of {expected} bytes exceeds the {asked} asked for"
+	);
 	let mut buf = vec![0u8; expected as usize];
 	body.read_exact(&mut buf).await?;
 	Ok(Bytes::from(buf))
@@ -1588,6 +1601,27 @@ mod tests {
 			sidecar_store: Uuid::nil(),
 			sidecar_cursor: 0,
 		}
+	}
+
+	#[tokio::test]
+	async fn a_range_longer_than_asked_for_is_refused() {
+		use crate::service::network::utils::framing::testing::{Reads, RecordedReader};
+
+		for expected in [MAX_READ_LEN + 1, u64::from(u32::MAX)] {
+			let mut body = RecordedReader::new(vec![0; 16]);
+			let error = read_range_body(&mut body, expected, MAX_READ_LEN)
+				.await
+				.unwrap_err();
+			assert!(error.to_string().contains("exceeds"));
+			assert_eq!(body.reads(), Reads::default());
+		}
+
+		let largest = vec![7u8; MAX_READ_LEN as usize];
+		let mut body = RecordedReader::new(largest.clone());
+		let read = read_range_body(&mut body, MAX_READ_LEN, MAX_READ_LEN)
+			.await
+			.unwrap();
+		assert_eq!(read, largest);
 	}
 
 	/// A restart with every owner offline restores the inventory from disk:
