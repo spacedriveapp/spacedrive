@@ -1194,9 +1194,55 @@ async fn copy_file_streaming<'a>(
 	.await
 }
 
+/// A pause or a cancel, told apart from a system call that was interrupted by
+/// the [`JobError`] it carries.
 fn cancelled() -> std::io::Error {
-	std::io::Error::new(std::io::ErrorKind::Interrupted, "Operation cancelled")
+	std::io::Error::new(std::io::ErrorKind::Interrupted, JobError::Interrupted)
 }
+
+fn is_cancelled(error: &std::io::Error) -> bool {
+	error
+		.get_ref()
+		.and_then(|inner| inner.downcast_ref::<JobError>())
+		.is_some_and(JobError::is_interrupted)
+}
+
+/// Whether a strategy stopped because the job was paused or cancelled. The
+/// check that saw the request also consumed it, so nothing else will.
+pub(super) fn was_interrupted(error: &anyhow::Error) -> bool {
+	error
+		.downcast_ref::<JobError>()
+		.is_some_and(JobError::is_interrupted)
+		|| error
+			.downcast_ref::<std::io::Error>()
+			.is_some_and(is_cancelled)
+}
+
+/// A folder copied in part: what landed, and each item left out with why.
+#[derive(Debug)]
+pub(super) struct CopiedInPart {
+	pub(super) copied: usize,
+	pub(super) bytes: u64,
+	pub(super) left: Vec<(PathBuf, std::io::Error)>,
+	message: String,
+}
+
+impl CopiedInPart {
+	pub(super) fn of(error: &anyhow::Error) -> Option<&Self> {
+		error
+			.downcast_ref::<std::io::Error>()?
+			.get_ref()?
+			.downcast_ref()
+	}
+}
+
+impl std::fmt::Display for CopiedInPart {
+	fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		f.write_str(&self.message)
+	}
+}
+
+impl std::error::Error for CopiedInPart {}
 
 /// Copy a folder and everything in it. An item that cannot be copied does not
 /// stop the rest, but the folder then fails with an error naming it: a move
@@ -1254,6 +1300,7 @@ async fn copy_folder<'a>(
 		placing.carried(&from, Stamp::Folder, to);
 	}
 
+	let mut copied_count = 0;
 	let mut total_size = 0u64;
 	for (from, to, size) in items {
 		if ctx.check_interrupt().await.is_err() {
@@ -1278,13 +1325,14 @@ async fn copy_folder<'a>(
 		};
 		match copied {
 			Ok(bytes) => {
+				copied_count += 1;
 				total_size += bytes;
 				// Signal file completion with u64::MAX so aggregator advances to next file.
 				if let Some(callback) = progress_callback {
 					callback(bytes, u64::MAX);
 				}
 			}
-			Err(error) if error.kind() == std::io::ErrorKind::Interrupted => return Err(error),
+			Err(error) if is_cancelled(&error) => return Err(error),
 			Err(error) => left.push((from, error)),
 		}
 	}
@@ -1295,11 +1343,16 @@ async fn copy_folder<'a>(
 	for (path, error) in &left {
 		ctx.log(format!("Not copied: {}: {error}", path.display()));
 	}
-	Err(not_copied(source, &left))
+	Err(std::io::Error::other(CopiedInPart {
+		message: not_copied(source, &left),
+		copied: copied_count,
+		bytes: total_size,
+		left,
+	}))
 }
 
 /// Names what was left out of a folder. The job log has the whole list.
-fn not_copied(source: &Path, left: &[(PathBuf, std::io::Error)]) -> std::io::Error {
+fn not_copied(source: &Path, left: &[(PathBuf, std::io::Error)]) -> String {
 	const NAMED: usize = 20;
 
 	let mut names: Vec<String> = left
@@ -1316,11 +1369,11 @@ fn not_copied(source: &Path, left: &[(PathBuf, std::io::Error)]) -> std::io::Err
 	if left.len() > NAMED {
 		names.push(format!("and {} more", left.len() - NAMED));
 	}
-	std::io::Error::other(format!(
+	format!(
 		"{} of its items could not be copied: {}",
 		left.len(),
 		names.join(", ")
-	))
+	)
 }
 
 /// Write a link like `from` at `to`, never reading what it points at.

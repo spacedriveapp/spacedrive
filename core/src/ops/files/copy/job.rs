@@ -11,7 +11,7 @@ use super::{
 	link, paths,
 	place::{before_unlinking, Placing, WhenTaken},
 	routing::CopyStrategyRouter,
-	strategy::{measure, partial_path},
+	strategy::{measure, partial_path, was_interrupted, CopiedInPart},
 };
 use crate::{
 	domain::addressing::{SdPath, SdPathBatch},
@@ -803,7 +803,6 @@ impl JobHandler for FileCopyJob {
 					// skipped the delete after a streaming copy and left the
 					// file in both places). After a rename or a link's own move,
 					// anything at the source's name is someone else's.
-					let mut undoable = true;
 					if is_move
 						&& !renames && !moving_link
 						&& resolved_source.device_slug() == final_destination.device_slug()
@@ -818,35 +817,37 @@ impl JobHandler for FileCopyJob {
 								if let Err(carry::Kept { error: e, in_part }) =
 									carry::remove_source(source_path, placing.take_manifest()).await
 								{
-									undoable = !in_part;
 									copied_count -= files_in_source;
+									total_bytes -= bytes;
 									self.completed_indices.retain(|done| *done != index);
+									let error = format!(
+										"copied, but the source was not {}removed: {e}",
+										if in_part { "fully " } else { "" }
+									);
 									failed_copies.push(CopyError {
 										source: resolved_source.path().cloned().unwrap_or_default(),
 										destination: final_destination
 											.path()
 											.cloned()
 											.unwrap_or_default(),
-										error: format!(
-											"copied, but the source was not removed: {e}"
-										),
+										error: error.clone(),
 									});
 									ctx.add_non_critical_error(format!(
 										"Failed to delete source after move {}: {}",
 										resolved_source.display(),
 										e
 									));
-									self.job_metadata.set_error(
-										&resolved_source,
-										format!("copied, but the source was not removed: {e}"),
-									);
+									self.job_metadata.set_error(&resolved_source, error);
 								}
 							}
 						}
 					}
 
 					// The journal: what now sits at the destination, and
-					// where it came from.
+					// where it came from. A move that kept its source records
+					// nothing that would trash the destination: once the
+					// source is gone, by a retry or by hand, that is the only
+					// copy.
 					if let (Some(source_path), Some(landed)) = (
 						resolved_source.as_local_path(),
 						final_destination.as_local_path(),
@@ -854,12 +855,17 @@ impl JobHandler for FileCopyJob {
 						let subject = tokio::fs::symlink_metadata(landed).await.ok();
 						let source_gone = tokio::fs::symlink_metadata(source_path).await.is_err();
 						let mut effects = Vec::new();
-						if previous.is_some() && undoable {
-							effects.push(Effect::replaced(
-								landed.to_path_buf(),
-								previous.take(),
-								subject.as_ref(),
-							));
+						if let Some(previous) = previous.take() {
+							effects.push(if is_move && !source_gone {
+								// Goes back only once its name is free.
+								Effect::trashed(landed.to_path_buf(), Some(previous), None)
+							} else {
+								Effect::replaced(
+									landed.to_path_buf(),
+									Some(previous),
+									subject.as_ref(),
+								)
+							});
 						}
 						if is_move && source_gone {
 							effects.push(Effect::moved(
@@ -867,36 +873,57 @@ impl JobHandler for FileCopyJob {
 								landed.to_path_buf(),
 								subject.as_ref(),
 							));
-						} else if effects.is_empty() && undoable {
+						} else if effects.is_empty() && !is_move {
 							effects.push(Effect::created(landed.to_path_buf(), subject.as_ref()));
 						}
 						ctx.record(effects).await;
 					}
 				}
 				Err(e) => {
-					failed_copies.push(CopyError {
-						source: resolved_source.path().cloned().unwrap_or_default(),
-						destination: final_destination.path().cloned().unwrap_or_default(),
-						error: e.to_string(),
-					});
-					ctx.add_non_critical_error(format!(
-						"Failed to {} {}: {}",
-						if is_move { "move" } else { "copy" },
-						resolved_source.display(),
-						e
-					));
-
-					// Mark as failed in metadata
-					self.job_metadata.set_error(&resolved_source, e.to_string());
-
-					// A folder copied in part is still there, so an undo can
-					// clear it away. The source has everything in it.
-					if let Some(landed) = placing.landed() {
-						let there = tokio::fs::symlink_metadata(landed).await.ok();
-						if there.as_ref().is_some_and(|there| there.is_dir()) {
-							ctx.record(vec![Effect::created(landed.to_path_buf(), there.as_ref())])
-								.await;
+					let interrupted = was_interrupted(&e);
+					let source = resolved_source.path().cloned().unwrap_or_default();
+					let destination = final_destination.path().cloned().unwrap_or_default();
+					if interrupted {
+						// Not done and not failed: a resumed job takes this
+						// source up again.
+						self.job_metadata.update_status(
+							&resolved_source,
+							super::metadata::CopyFileStatus::Pending,
+						);
+					} else {
+						if let Some(part) = CopiedInPart::of(&e) {
+							// The source of a move stays whole, so nothing
+							// in it counts as moved.
+							if !is_move {
+								copied_count += part.copied;
+								total_bytes += part.bytes;
+							}
+							failed_copies.extend(part.left.iter().map(|(path, error)| CopyError {
+								source: path.clone(),
+								destination: match path.strip_prefix(&source) {
+									Ok(name) if !name.as_os_str().is_empty() => {
+										destination.join(name)
+									}
+									_ => destination.clone(),
+								},
+								error: error.to_string(),
+							}));
+						} else {
+							failed_copies.push(CopyError {
+								source,
+								destination,
+								error: e.to_string(),
+							});
 						}
+						ctx.add_non_critical_error(format!(
+							"Failed to {} {}: {}",
+							if is_move { "move" } else { "copy" },
+							resolved_source.display(),
+							e
+						));
+
+						// Mark as failed in metadata
+						self.job_metadata.set_error(&resolved_source, e.to_string());
 					}
 
 					// The previous file comes back where it was.
@@ -914,6 +941,11 @@ impl JobHandler for FileCopyJob {
 							)])
 							.await;
 						}
+					}
+
+					// The executor saves the state for a pause.
+					if interrupted {
+						return Err(JobError::Interrupted);
 					}
 				}
 			}
@@ -1395,12 +1427,28 @@ impl FileCopyJob {
 	async fn collect_file_metadata(&mut self, ctx: &JobContext<'_>) -> JobResult<()> {
 		use super::metadata::{CopyFileEntry, CopyFileStatus};
 
-		self.job_metadata = super::metadata::CopyJobMetadata::new(self.options.delete_after_copy);
+		let before = std::mem::replace(
+			&mut self.job_metadata,
+			super::metadata::CopyJobMetadata::new(self.options.delete_after_copy),
+		);
 
-		for source in &self.sources.paths {
+		for (index, source) in self.sources.paths.iter().enumerate() {
 			let resolved_source = source.resolve_in_job(ctx).await.map_err(|e| {
 				JobError::execution(format!("Failed to resolve source path: {}", e))
 			})?;
+
+			// A resumed move no longer has the sources it finished, so they
+			// keep the entry they had.
+			if self.completed_indices.contains(&index) {
+				let entry = before
+					.files
+					.iter()
+					.find(|entry| entry.source_path == resolved_source);
+				if let Some(entry) = entry {
+					self.job_metadata.add_file(entry.clone());
+				}
+				continue;
+			}
 
 			// A path this machine cannot open cannot be measured or copied from
 			// here; it is skipped rather than guessed at.

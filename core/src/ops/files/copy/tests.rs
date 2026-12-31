@@ -2,34 +2,35 @@
 //! read: nothing may disappear from both sides, and nothing is left out
 //! without being named.
 
-use std::{path::Path, time::Duration};
+use std::{path::Path, sync::mpsc, time::Duration};
 
 use super::{
 	input::CopyMethod,
 	job::{FileCopyJob, MoveMode},
+	metadata::CopyFileStatus,
 	place::{assert_unlink_hook_ran, when_placing, when_unlinking},
 };
 use crate::{
 	domain::{SdPath, SdPathBatch},
-	infra::job::output::JobOutput,
+	infra::job::{error::JobError, handle::JobHandle, output::JobOutput, types::JobId},
 	ops::files::fixture::Fixture,
 };
 
+/// A path on this device. `SdPath::local` would take the device's current
+/// slug, which other tests in this process change.
+fn here(path: &Path) -> SdPath {
+	SdPath::physical("local".to_string(), path)
+}
+
 fn moving(from: &Path, to: &Path, method: CopyMethod) -> FileCopyJob {
-	let mut job = FileCopyJob::new_move(
-		SdPathBatch::new(vec![SdPath::local(from)]),
-		SdPath::local(to),
-		MoveMode::Move,
-	);
+	let mut job =
+		FileCopyJob::new_move(SdPathBatch::new(vec![here(from)]), here(to), MoveMode::Move);
 	job.options.copy_method = method;
 	job
 }
 
 fn copying(from: &Path, to: &Path, method: CopyMethod) -> FileCopyJob {
-	let mut job = FileCopyJob::new(
-		SdPathBatch::new(vec![SdPath::local(from)]),
-		SdPath::local(to),
-	);
+	let mut job = FileCopyJob::new(SdPathBatch::new(vec![here(from)]), here(to));
 	job.options.copy_method = method;
 	job
 }
@@ -224,6 +225,7 @@ async fn a_folder_copy_names_what_it_left_out() {
 		std::fs::write(folder.join("a.txt"), b"a").unwrap();
 		symlink("missing", &folder.join("broken"));
 		fifo(&folder.join("pipe"));
+		fifo(&folder.join("pipe2"));
 		let landed = fixture.destination.join("f");
 		if merging {
 			std::fs::create_dir_all(&landed).unwrap();
@@ -236,11 +238,12 @@ async fn a_folder_copy_names_what_it_left_out() {
 			matches!(
 				output,
 				JobOutput::FileCopy {
-					failed_count: 1,
-					..
+					copied_count: 2,
+					failed_count: 2,
+					total_bytes: 1,
 				}
 			),
-			"{output:?}"
+			"merging {merging}: {output:?}"
 		);
 		assert!(error.contains("pipe"), "not named: {error}");
 		assert_eq!(names(&landed), ["a.txt", "broken"]);
@@ -317,7 +320,7 @@ async fn a_source_that_changes_during_a_move_is_kept() {
 				JobOutput::FileMove {
 					moved_count: 0,
 					failed_count: 1,
-					..
+					total_bytes: 0,
 				}
 			),
 			"{output:?}"
@@ -366,7 +369,9 @@ fn a_broken_link_can_be_moved_but_not_copied() {
 	let to = root.join("to");
 	std::fs::create_dir(&to).unwrap();
 	for move_files in [true, false] {
-		let mut input = FileCopyInput::new(vec![link.clone()], &to);
+		let mut input = FileCopyInput::new(Vec::new(), &to);
+		input.sources = SdPathBatch::new(vec![here(&link)]);
+		input.destination = here(&to);
 		input.move_files = move_files;
 		let built = <FileCopyAction as LibraryAction>::from_input(input);
 		assert_eq!(built.is_ok(), move_files, "{built:?}");
@@ -407,4 +412,266 @@ async fn a_merging_move_keeps_a_folder_it_cannot_make() {
 		),
 		"{output:?}"
 	);
+}
+
+/// A file that changes after the whole source was checked, right before its
+/// own removal, is not removed.
+#[tokio::test]
+async fn a_file_that_changes_right_before_its_removal_is_kept() {
+	let fixture = Fixture::new().await;
+	let folder = fixture.source.join("f");
+	std::fs::create_dir_all(&folder).unwrap();
+	let file = folder.join("a.txt");
+	std::fs::write(&file, b"a").unwrap();
+	when_unlinking(&file, |file| std::fs::write(file, b"written later"));
+
+	let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
+	let (_, error) = run_reporting(&fixture, job).await;
+
+	assert_unlink_hook_ran(&file);
+	assert_eq!(std::fs::read(&file).expect("kept"), b"written later");
+	assert!(error.contains("the source was not removed"), "{error}");
+}
+
+/// The error does not claim the source is whole when part of it is gone.
+#[tokio::test]
+async fn a_source_removed_in_part_is_reported_as_such() {
+	let fixture = Fixture::new().await;
+	let folder = fixture.source.join("f");
+	let sub = folder.join("sub");
+	std::fs::create_dir_all(&sub).unwrap();
+	std::fs::write(sub.join("a.txt"), b"a").unwrap();
+	when_unlinking(&sub, |sub| std::fs::write(sub.join("late.txt"), b"late"));
+
+	let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
+	let (_, error) = run_reporting(&fixture, job).await;
+
+	assert_unlink_hook_ran(&sub);
+	assert_eq!(names(&sub), ["late.txt"]);
+	assert!(
+		error.contains("the source was not fully removed"),
+		"{error}"
+	);
+}
+
+/// Two names for one file: removing the first changes the inode of the
+/// second, which is not a change to the source.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_with_hard_links_moves() {
+	let fixture = Fixture::new().await;
+	let folder = fixture.source.join("f");
+	std::fs::create_dir_all(&folder).unwrap();
+	std::fs::write(folder.join("a.txt"), b"a").unwrap();
+	std::fs::hard_link(folder.join("a.txt"), folder.join("b.txt")).unwrap();
+
+	let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
+	let (_, error) = run_reporting(&fixture, job).await;
+
+	assert!(!there(&folder), "the source stays: {error}");
+	assert_eq!(names(&fixture.destination.join("f")), ["a.txt", "b.txt"]);
+}
+
+/// After a failed move and a retry that worked, the destination is the only
+/// copy, so undoing the failed one must not plan to touch it. Only planned:
+/// applying an undo can use the real trash.
+#[cfg(unix)]
+#[tokio::test]
+async fn undoing_a_failed_move_leaves_the_retried_one_alone() {
+	use crate::{
+		infra::action::preflight::PreviewableAction,
+		ops::files::undo::{FileUndoAction, FileUndoInput},
+	};
+
+	for left_out in [true, false] {
+		let fixture = Fixture::new().await;
+		let folder = fixture.source.join("f");
+		std::fs::create_dir_all(&folder).unwrap();
+		let file = folder.join("a.txt");
+		std::fs::write(&file, b"a").unwrap();
+		let pipe = folder.join("pipe");
+		if left_out {
+			fifo(&pipe);
+		} else {
+			when_unlinking(&file, |_| Err(std::io::ErrorKind::PermissionDenied.into()));
+		}
+
+		let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
+		let handle = fixture.library.jobs().dispatch(job).await.unwrap();
+		let first = handle.id();
+		let output = handle.wait().await.expect("completed");
+		assert!(
+			matches!(
+				output,
+				JobOutput::FileMove {
+					moved_count: 0,
+					failed_count: 1,
+					..
+				}
+			),
+			"{output:?}"
+		);
+		assert!(there(&file), "the first move kept its source");
+
+		if left_out {
+			std::fs::remove_file(&pipe).unwrap();
+		}
+		let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
+		run(&fixture, job).await;
+		assert!(!there(&folder), "the retry moved everything");
+
+		let input = FileUndoInput {
+			job: first.0,
+			effects: None,
+		};
+		let plan = FileUndoAction::preview(input, &fixture.preview())
+			.await
+			.expect("planned");
+		assert!(
+			plan.changes.is_empty(),
+			"left out {left_out}: {:?}",
+			plan.changes
+		);
+		assert!(there(&fixture.destination.join("f/a.txt")));
+	}
+}
+
+/// What to ask of a job while it is in the middle of a source.
+#[derive(Clone, Copy)]
+enum Ask {
+	Pause,
+	Cancel,
+}
+
+/// Move `one.txt`, the folder `two` and `three.txt`, with the request waiting
+/// at the first check after `two` was made at the destination.
+async fn interrupt_during_two(fixture: &Fixture, ask: Ask) -> JobHandle {
+	let names = ["one.txt", "two", "three.txt"];
+	std::fs::write(fixture.source.join("one.txt"), b"1").unwrap();
+	std::fs::create_dir(fixture.source.join("two")).unwrap();
+	std::fs::write(fixture.source.join("two/a.txt"), b"a").unwrap();
+	std::fs::write(fixture.source.join("three.txt"), b"3").unwrap();
+
+	let (id_tx, id_rx) = mpsc::channel::<JobId>();
+	let library = fixture.library.clone();
+	when_placing(&fixture.destination.join("two"), move |_| {
+		tokio::task::block_in_place(|| {
+			let id = id_rx.recv().expect("job id");
+			let (asked_tx, asked_rx) = mpsc::channel();
+			// The request is sent by a task of its own and answered only once
+			// the job sees it. On a runtime with nothing else to do, letting
+			// the tasks take turns gets it sent before the job goes on.
+			std::thread::spawn(move || {
+				tokio::runtime::Builder::new_current_thread()
+					.enable_all()
+					.build()
+					.expect("runtime")
+					.block_on(async move {
+						let asking = tokio::spawn(async move {
+							match ask {
+								Ask::Pause => library.jobs().pause_job(id).await,
+								Ask::Cancel => library.jobs().cancel_job(id).await,
+							}
+						});
+						for _ in 0..1000 {
+							tokio::task::yield_now().await;
+						}
+						asked_tx.send(()).expect("the job waits");
+						let _ = asking.await;
+					});
+			});
+			asked_rx.recv().expect("asked");
+		});
+	});
+
+	let mut job = moving(&fixture.source, &fixture.destination, CopyMethod::Streaming);
+	job.sources = SdPathBatch::new(
+		names
+			.iter()
+			.map(|name| here(&fixture.source.join(name)))
+			.collect(),
+	);
+	let handle = fixture.library.jobs().dispatch(job).await.unwrap();
+	id_tx.send(handle.id()).expect("the hook waits");
+	handle
+}
+
+fn assert_stopped_at_two(fixture: &Fixture) {
+	assert_eq!(names(&fixture.source), ["three.txt", "two"]);
+	assert_eq!(names(&fixture.source.join("two")), ["a.txt"]);
+	assert!(there(&fixture.destination.join("one.txt")));
+	assert!(!there(&fixture.destination.join("three.txt")));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_cancel_during_a_source_keeps_it_and_all_later_ones() {
+	let fixture = Fixture::new().await;
+	let handle = interrupt_during_two(&fixture, Ask::Cancel).await;
+	let ended = tokio::time::timeout(Duration::from_secs(60), handle.wait())
+		.await
+		.expect("in time");
+	assert!(matches!(ended, Err(JobError::Interrupted)), "{ended:?}");
+	assert_stopped_at_two(&fixture);
+}
+
+/// The state saved by a pause takes the interrupted source up again, as
+/// neither done nor failed, and does not trip over the source already moved.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_during_a_source_resumes_with_it() {
+	let fixture = Fixture::new().await;
+	let handle = interrupt_during_two(&fixture, Ask::Pause).await;
+
+	// The state is saved after the job stops, with nothing to wait on.
+	let saved = tokio::time::timeout(Duration::from_secs(60), async {
+		loop {
+			let row = fixture.library.jobs().database().get_job(handle.id()).await;
+			let state = row.expect("jobs database").expect("job row").state;
+			let job: FileCopyJob = rmp_serde::from_slice(&state).expect("job state");
+			let two = job.job_metadata.files.get(1).map(|file| &file.status);
+			if job.completed_indices == [0] && two == Some(&CopyFileStatus::Pending) {
+				let status = handle.status();
+				if status == crate::infra::job::types::JobStatus::Paused {
+					break job;
+				}
+			}
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("the interrupted source is saved as pending");
+	assert_stopped_at_two(&fixture);
+	assert!(saved.job_metadata.files[1].error.is_none());
+
+	let (output, _) = run_reporting(&fixture, saved).await;
+	assert!(
+		matches!(
+			output,
+			JobOutput::FileMove {
+				failed_count: 0,
+				..
+			}
+		),
+		"{output:?}"
+	);
+	assert!(names(&fixture.source).is_empty());
+	assert_eq!(names(&fixture.destination), ["one.txt", "three.txt", "two"]);
+	assert_eq!(names(&fixture.destination.join("two")), ["a.txt"]);
+}
+
+/// The message a finished job leaves names its failures, for both outputs.
+#[test]
+fn a_finished_job_says_how_many_failed() {
+	let message = |output: JobOutput| output.as_progress().expect("progress").to_string();
+	let moved = message(JobOutput::FileMove {
+		moved_count: 3,
+		failed_count: 2,
+		total_bytes: 0,
+	});
+	assert!(moved.contains("Moved 3 files, 2 failed"), "{moved}");
+	let copied = message(JobOutput::FileCopy {
+		copied_count: 3,
+		failed_count: 2,
+		total_bytes: 0,
+	});
+	assert!(copied.contains("Copied 3 files, 2 failed"), "{copied}");
 }

@@ -159,7 +159,21 @@ impl JobOutput {
 					format!("Generated {} thumbnails", generated_count),
 				),
 			)),
-			Self::FileMove { moved_count, .. } => Some(Progress::percentage(1.0)),
+			Self::FileMove {
+				moved_count,
+				failed_count,
+				total_bytes,
+			} => Some(Progress::generic(
+				crate::infra::job::generic_progress::GenericProgress::new(
+					1.0,
+					"Completed",
+					match failed_count {
+						0 => format!("Moved {} files", moved_count),
+						failed => format!("Moved {} files, {} failed", moved_count, failed),
+					},
+				)
+				.with_bytes(*total_bytes, *total_bytes),
+			)),
 			Self::FileDelete { deleted_count, .. } => Some(Progress::percentage(1.0)),
 			Self::DuplicateDetection {
 				duplicate_groups, ..

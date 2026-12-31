@@ -12,6 +12,8 @@ use std::{
 	time::SystemTime,
 };
 
+use super::place::before_unlinking;
+
 /// Every carried item, by its source path.
 pub(super) type Manifest = HashMap<PathBuf, Carried>;
 
@@ -21,6 +23,9 @@ pub(super) struct Carried {
 	pub(super) to: PathBuf,
 }
 
+/// The inode change time is left out on purpose: removing one hard link
+/// changes it on the others, so a folder holding two links to one file would
+/// be refused halfway through its own removal.
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum Stamp {
 	Folder,
@@ -40,8 +45,7 @@ pub(crate) fn special_file() -> io::Error {
 	)
 }
 
-/// Why a source was kept, and whether some of it was already removed. Then
-/// the copy is the only whole one, so it must not be undone.
+/// Why a source was kept, and whether some of it was already removed.
 pub(super) struct Kept {
 	pub(super) error: io::Error,
 	pub(super) in_part: bool,
@@ -93,18 +97,14 @@ impl Stamp {
 }
 
 /// Remove `source` if `manifest` accounts for all of it. Nothing is removed
-/// when the check fails.
+/// when that check fails. Each item is then checked again right before its own
+/// removal, which stops at the first one that changed meanwhile.
 pub(super) async fn remove_source(source: &Path, manifest: Manifest) -> Result<(), Kept> {
 	let source = source.to_path_buf();
 	tokio::task::spawn_blocking(move || {
 		let mut in_part = false;
 		for path in accounted_for(&source, &manifest)?.iter().rev() {
-			let removed = match &manifest[path].was {
-				Stamp::Folder => std::fs::remove_dir(path),
-				Stamp::Link(_) => super::link::remove_blocking(path),
-				Stamp::File { .. } => std::fs::remove_file(path),
-			};
-			match removed {
+			match remove(path, &manifest[path].was) {
 				Err(error) if error.kind() != io::ErrorKind::NotFound => {
 					return Err(Kept {
 						error: io::Error::new(error.kind(), format!("{}: {error}", path.display())),
@@ -118,6 +118,19 @@ pub(super) async fn remove_source(source: &Path, manifest: Manifest) -> Result<(
 	})
 	.await
 	.map_err(io::Error::other)?
+}
+
+/// Remove the item at `path` if it is still what it was.
+fn remove(path: &Path, was: &Stamp) -> io::Result<()> {
+	before_unlinking(path)?;
+	if Stamp::of(path)? != *was {
+		return Err(io::Error::other("changed after it was copied"));
+	}
+	match was {
+		Stamp::Folder => std::fs::remove_dir(path),
+		Stamp::Link(_) => super::link::remove_blocking(path),
+		Stamp::File { .. } => std::fs::remove_file(path),
+	}
 }
 
 /// Everything at `source`, each folder before what it holds, or an error
