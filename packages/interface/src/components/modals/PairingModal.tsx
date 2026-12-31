@@ -21,10 +21,18 @@ interface PairingModalProps {
   mode?: "generate" | "join";
 }
 
+/** The reason a pairing session failed, or null if it has not. */
+function failureReason(
+  state: string | { Failed: { reason: string } } | undefined,
+): string | null {
+  return typeof state === "object" ? state.Failed.reason : null;
+}
+
 export function PairingModal({ isOpen, onClose, mode: initialMode = "generate" }: PairingModalProps) {
   const [mode, setMode] = useState<"generate" | "join">(initialMode);
   const [joinCode, setJoinCode] = useState("");
   const [joinNodeId, setJoinNodeId] = useState("");
+  const [generateFailure, setGenerateFailure] = useState<string | null>(null);
 
   const generatePairing = useCoreMutation("network.pair.generate");
   const joinPairing = useCoreMutation("network.pair.join");
@@ -48,7 +56,22 @@ export function PairingModal({ isOpen, onClose, mode: initialMode = "generate" }
 
   const currentSession = pairingStatus?.sessions?.[0];
 
+  const sessionFailure = failureReason(currentSession?.state);
+  const isGeneratedSession =
+    !!currentSession && currentSession.id === generatePairing.data?.session_id;
+
+  // Kept here because the core drops old sessions, and the code stays unusable
+  useEffect(() => {
+    if (isGeneratedSession && sessionFailure !== null) {
+      setGenerateFailure(sessionFailure);
+    }
+  }, [isGeneratedSession, sessionFailure]);
+
   const handleGenerate = () => {
+    if (currentSession && sessionFailure !== null) {
+      cancelPairing.mutate({ session_id: currentSession.id });
+    }
+    setGenerateFailure(null);
     generatePairing.mutate({});
   };
 
@@ -64,6 +87,7 @@ export function PairingModal({ isOpen, onClose, mode: initialMode = "generate" }
     if (currentSession) {
       cancelPairing.mutate({ session_id: currentSession.id });
     }
+    setGenerateFailure(null);
     generatePairing.reset();
     joinPairing.reset();
     setJoinCode("");
@@ -165,6 +189,7 @@ export function PairingModal({ isOpen, onClose, mode: initialMode = "generate" }
               <GenerateMode
                 generatePairing={generatePairing}
                 currentSession={currentSession}
+                failure={generateFailure}
                 onGenerate={handleGenerate}
                 onCancel={handleCancel}
                 onCopyCode={copyCode}
@@ -177,6 +202,7 @@ export function PairingModal({ isOpen, onClose, mode: initialMode = "generate" }
                 setJoinNodeId={setJoinNodeId}
                 joinPairing={joinPairing}
                 currentSession={currentSession}
+                failure={isGeneratedSession ? null : sessionFailure}
                 onJoin={handleJoin}
                 onCancel={handleCancel}
               />
@@ -208,12 +234,14 @@ export function PairingModal({ isOpen, onClose, mode: initialMode = "generate" }
 function GenerateMode({
   generatePairing,
   currentSession,
+  failure,
   onGenerate,
   onCancel,
   onCopyCode,
 }: any) {
   const [showAdvanced, setShowAdvanced] = useState(false);
-  const hasCode = generatePairing.data?.code;
+  // A failed session cannot be used again, so its code is no longer shown
+  const hasCode = generatePairing.data?.code && failure === null;
   const isLoading = generatePairing.isPending;
   const state = currentSession?.state;
 
@@ -401,6 +429,17 @@ function GenerateMode({
         </>
       )}
 
+      {/* Pairing failure */}
+      {failure !== null && (
+        <div className="flex items-start gap-2 p-3 bg-red-500/10 border border-red-500/30 rounded-lg">
+          <Warning className="size-5 text-red-500 shrink-0 mt-0.5" weight="bold" />
+          <div className="flex-1">
+            <p className="text-sm font-medium text-red-500">Pairing failed</p>
+            <p className="text-xs text-ink-dull mt-0.5">{failure}</p>
+          </div>
+        </div>
+      )}
+
       {/* Error */}
       {generatePairing.isError && (
         <div className="flex items-start gap-2 p-3 bg-red-500/10 border border-red-500/30 rounded-lg">
@@ -422,11 +461,16 @@ function JoinMode({
   setJoinNodeId,
   joinPairing,
   currentSession,
+  failure,
   onJoin,
   onCancel,
 }: any) {
   const isLoading = joinPairing.isPending;
-  const state = currentSession?.state;
+  // A failed session is over, so the form is open for another try
+  const state =
+    failureReason(currentSession?.state) === null
+      ? currentSession?.state
+      : undefined;
 
   return (
     <>
@@ -532,6 +576,17 @@ function JoinMode({
           </>
         )}
       </div>
+
+      {/* Pairing failure */}
+      {failure !== null && !isLoading && !joinPairing.isError && (
+        <div className="flex items-start gap-2 p-3 bg-red-500/10 border border-red-500/30 rounded-lg">
+          <Warning className="size-5 text-red-500 shrink-0 mt-0.5" weight="bold" />
+          <div className="flex-1">
+            <p className="text-sm font-medium text-red-500">Pairing failed</p>
+            <p className="text-xs text-ink-dull mt-0.5">{failure}</p>
+          </div>
+        </div>
+      )}
 
       {/* Error */}
       {joinPairing.isError && (

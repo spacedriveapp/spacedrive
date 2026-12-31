@@ -13,12 +13,20 @@ import { useSafeAreaInsets } from "react-native-safe-area-context";
 import { CameraView, useCameraPermissions } from "expo-camera";
 import QRCode from "react-native-qrcode-svg";
 import Clipboard from "@react-native-clipboard/clipboard";
+import type { PairGenerateInput, PairGenerateOutput } from "@sd/ts-client";
 import { useCoreAction, useCoreQuery } from "../client";
 
 interface PairingPanelProps {
   isOpen: boolean;
   onClose: () => void;
   initialMode?: "generate" | "join";
+}
+
+/** The reason a pairing session failed, or null if it has not. */
+function failureReason(
+  state: string | { Failed: { reason: string } } | undefined,
+): string | null {
+  return typeof state === "object" ? state.Failed.reason : null;
 }
 
 export function PairingPanel({
@@ -30,10 +38,14 @@ export function PairingPanel({
   const [mode, setMode] = useState<"generate" | "join">(initialMode);
   const [joinCode, setJoinCode] = useState("");
   const [joinNodeId, setJoinNodeId] = useState("");
+  const [generateFailure, setGenerateFailure] = useState<string | null>(null);
   const [showScanner, setShowScanner] = useState(false);
   const [permission, requestPermission] = useCameraPermissions();
 
-  const generatePairing = useCoreAction("network.pair.generate");
+  const generatePairing = useCoreAction<
+    PairGenerateInput,
+    PairGenerateOutput
+  >("network.pair.generate");
   const joinPairing = useCoreAction("network.pair.join");
   const cancelPairing = useCoreAction("network.pair.cancel");
 
@@ -55,7 +67,22 @@ export function PairingPanel({
 
   const currentSession = pairingStatus?.sessions?.[0];
 
+  const sessionFailure = failureReason(currentSession?.state);
+  const isGeneratedSession =
+    !!currentSession && currentSession.id === generatePairing.data?.session_id;
+
+  // Kept here because the core drops old sessions, and the code stays unusable
+  useEffect(() => {
+    if (isGeneratedSession && sessionFailure !== null) {
+      setGenerateFailure(sessionFailure);
+    }
+  }, [isGeneratedSession, sessionFailure]);
+
   const handleGenerate = () => {
+    if (currentSession && sessionFailure !== null) {
+      cancelPairing.mutate({ session_id: currentSession.id });
+    }
+    setGenerateFailure(null);
     generatePairing.mutate({});
   };
 
@@ -71,6 +98,7 @@ export function PairingPanel({
     if (currentSession) {
       cancelPairing.mutate({ session_id: currentSession.id });
     }
+    setGenerateFailure(null);
     generatePairing.reset();
     joinPairing.reset();
     setJoinCode("");
@@ -224,6 +252,7 @@ export function PairingPanel({
               <GenerateMode
                 generatePairing={generatePairing}
                 currentSession={currentSession}
+                failure={generateFailure}
                 onGenerate={handleGenerate}
                 onCancel={handleCancel}
                 onCopyCode={copyCode}
@@ -241,6 +270,7 @@ export function PairingPanel({
                 setJoinNodeId={setJoinNodeId}
                 joinPairing={joinPairing}
                 currentSession={currentSession}
+                failure={isGeneratedSession ? null : sessionFailure}
                 onJoin={handleJoin}
                 onCancel={handleCancel}
                 onOpenScanner={openScanner}
@@ -273,11 +303,13 @@ export function PairingPanel({
 function GenerateMode({
   generatePairing,
   currentSession,
+  failure,
   onGenerate,
   onCancel,
   onCopyCode,
 }: any) {
-  const hasCode = generatePairing.data?.code;
+  // A failed session cannot be used again, so its code is no longer shown
+  const hasCode = generatePairing.data?.code && failure === null;
   const isLoading = generatePairing.isPending;
   const state = currentSession?.state;
 
@@ -373,6 +405,19 @@ function GenerateMode({
         </>
       )}
 
+      {/* Pairing failure */}
+      {failure !== null && (
+        <View className="flex-row gap-2 p-3 bg-red-500/10 border border-red-500/30 rounded-lg">
+          <Text className="text-red-500 text-xl">⚠</Text>
+          <View className="flex-1">
+            <Text className="text-sm font-medium text-red-500">
+              Pairing failed
+            </Text>
+            <Text className="text-xs text-ink-dull mt-0.5">{failure}</Text>
+          </View>
+        </View>
+      )}
+
       {/* Error */}
       {generatePairing.isError && (
         <View className="flex-row gap-2 p-3 bg-red-500/10 border border-red-500/30 rounded-lg">
@@ -398,12 +443,17 @@ function JoinMode({
   setJoinNodeId,
   joinPairing,
   currentSession,
+  failure,
   onJoin,
   onCancel,
   onOpenScanner,
 }: any) {
   const isLoading = joinPairing.isPending;
-  const state = currentSession?.state;
+  // A failed session is over, so the form is open for another try
+  const state =
+    failureReason(currentSession?.state) === null
+      ? currentSession?.state
+      : undefined;
 
   return (
     <View className="gap-6">
@@ -540,6 +590,19 @@ function JoinMode({
           </>
         )}
       </View>
+
+      {/* Pairing failure */}
+      {failure !== null && !isLoading && !joinPairing.isError && (
+        <View className="flex-row gap-2 p-3 bg-red-500/10 border border-red-500/30 rounded-lg">
+          <Text className="text-red-500 text-xl">⚠</Text>
+          <View className="flex-1">
+            <Text className="text-sm font-medium text-red-500">
+              Pairing failed
+            </Text>
+            <Text className="text-xs text-ink-dull mt-0.5">{failure}</Text>
+          </View>
+        </View>
+      )}
 
       {/* Error */}
       {joinPairing.isError && (
