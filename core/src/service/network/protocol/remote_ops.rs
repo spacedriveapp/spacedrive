@@ -492,7 +492,7 @@ impl super::ProtocolHandler for RemoteOpsProtocolHandler {
 		// Only paired devices are served; the registry is the trust set.
 		let device_id = {
 			let registry = self.device_registry.read().await;
-			registry.get_device_by_node(remote_node_id)
+			registry.get_paired_device_by_node(remote_node_id)
 		};
 		let Some(device_id) = device_id else {
 			let _ = write_frame(
