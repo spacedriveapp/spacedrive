@@ -1,4 +1,4 @@
-import { invoke } from "@tauri-apps/api/core";
+import {invoke} from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWebviewWindow } from "@tauri-apps/api/webviewWindow";
 import {
@@ -9,6 +9,7 @@ import {
 	JobsScreen,
 	Settings,
 	PlatformProvider,
+	LocaleBoundary,
 	SpacedriveProvider,
 	ServerProvider,
 	JobsProvider,
@@ -233,11 +234,11 @@ function App() {
 	if (route === "/settings") {
 		return (
 			<PlatformProvider platform={platform}>
-				<SpacedriveProvider client={client}>
+				<SpacedriveProvider client={client}><LocaleBoundary>
 					<ServerProvider>
 						<Settings />
 					</ServerProvider>
-				</SpacedriveProvider>
+				</LocaleBoundary></SpacedriveProvider>
 			</PlatformProvider>
 		);
 	}
@@ -245,7 +246,7 @@ function App() {
 	if (route === "/inspector") {
 		return (
 			<PlatformProvider platform={platform}>
-				<SpacedriveProvider client={client}>
+				<SpacedriveProvider client={client}><LocaleBoundary>
 					<ServerProvider>
 						<JobsProvider>
 							<div className="h-screen bg-app overflow-hidden pt-[52px]">
@@ -258,7 +259,7 @@ function App() {
 							</div>
 						</JobsProvider>
 					</ServerProvider>
-				</SpacedriveProvider>
+				</LocaleBoundary></SpacedriveProvider>
 			</PlatformProvider>
 		);
 	}
@@ -266,13 +267,13 @@ function App() {
 	if (route === "/quick-preview") {
 		return (
 			<PlatformProvider platform={platform}>
-				<SpacedriveProvider client={client}>
+				<SpacedriveProvider client={client}><LocaleBoundary>
 					<ServerProvider>
 						<div className="h-screen bg-app overflow-hidden">
 							<QuickPreview />
 						</div>
 					</ServerProvider>
-				</SpacedriveProvider>
+				</LocaleBoundary></SpacedriveProvider>
 			</PlatformProvider>
 		);
 	}
@@ -280,13 +281,13 @@ function App() {
 	if (route === "/job-manager") {
 		return (
 			<PlatformProvider platform={platform}>
-				<SpacedriveProvider client={client}>
+				<SpacedriveProvider client={client}><LocaleBoundary>
 					<ServerProvider>
 						<div className="h-screen bg-app overflow-hidden rounded-[10px] border border-transparent frame">
 							<JobsScreen />
 						</div>
 					</ServerProvider>
-				</SpacedriveProvider>
+				</LocaleBoundary></SpacedriveProvider>
 			</PlatformProvider>
 		);
 	}

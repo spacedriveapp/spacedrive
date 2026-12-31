@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 /**
  * Volume Comparison View
  *
@@ -130,7 +131,7 @@ export function CompareVolumes() {
 			<div className="flex items-center gap-2">
 				<CircleButton
 					icon={ArrowLeft}
-					title="Back to Protection"
+					title={translateMessage("Back to Protection")}
 					onClick={() => navigate('/redundancy')}
 				/>
 				<ArrowsLeftRight size={18} weight="bold" className="text-ink" />
@@ -146,7 +147,7 @@ export function CompareVolumes() {
 				center={
 					<TopBarItem
 						id="redundancy-compare-title"
-						label="Compare Volumes"
+						label={translateMessage("Compare Volumes")}
 						priority="high"
 					>
 						{titleItem}
@@ -163,7 +164,7 @@ export function CompareVolumes() {
 							onChange={(e) => setVolumeA(e.target.value || null)}
 							className="border-app-line bg-app-box/50 text-ink flex-1 rounded-lg border px-3 py-1.5 text-sm"
 						>
-							<option value="">Select Volume A</option>
+							<option value="">{translateMessage("Select Volume A")}</option>
 							{volumes.map((v) => (
 								<option
 									key={v.volume_uuid}
@@ -184,7 +185,7 @@ export function CompareVolumes() {
 							onChange={(e) => setVolumeB(e.target.value || null)}
 							className="border-app-line bg-app-box/50 text-ink flex-1 rounded-lg border px-3 py-1.5 text-sm"
 						>
-							<option value="">Select Volume B</option>
+							<option value="">{translateMessage("Select Volume B")}</option>
 							{volumes.map((v) => (
 								<option
 									key={v.volume_uuid}
@@ -208,7 +209,7 @@ export function CompareVolumes() {
 							<ModeButton
 								active={mode === 'shared'}
 								onClick={() => setMode('shared')}
-								label="Shared"
+								label={translateMessage("Shared")}
 							/>
 							<ModeButton
 								active={mode === 'unique_b'}
@@ -225,8 +226,7 @@ export function CompareVolumes() {
 						<div className="text-ink-dull flex flex-col items-center justify-center gap-2 py-16">
 							<ShieldCheck size={48} weight="thin" />
 							<span className="text-sm">
-								Select two volumes to compare their contents
-							</span>
+								{translateMessage("Select two volumes to compare their contents")}</span>
 						</div>
 					) : (
 						<ExplorerView />

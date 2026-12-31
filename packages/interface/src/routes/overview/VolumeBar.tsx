@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {
 	ArrowDown,
 	ArrowUp,
@@ -248,7 +249,7 @@ export function VolumeBar({volume, sources, isLocal, index}: VolumeBarProps) {
 						)}
 						{volume.locked ? (
 							<span
-								title="The encryption key is not loaded"
+								title={translateMessage("The encryption key is not loaded")}
 								className="bg-app-box border-app-line text-ink-dull flex items-center gap-1 rounded border px-1.5 py-0.5"
 							>
 								<Lock size={10} weight="bold" />
@@ -257,8 +258,7 @@ export function VolumeBar({volume, sources, isLocal, index}: VolumeBarProps) {
 						) : (
 							!volume.is_mounted && (
 								<span className="bg-app-box border-app-line text-ink-faint rounded border px-1.5 py-0.5">
-									unmounted
-								</span>
+									{translateMessage("unmounted")}</span>
 							)
 						)}
 						{indexingProgress ? (
@@ -321,7 +321,7 @@ export function VolumeBar({volume, sources, isLocal, index}: VolumeBarProps) {
 							e.stopPropagation();
 							contextMenu.show(e);
 						}}
-						title="Volume actions"
+						title={translateMessage("Volume actions")}
 					/>
 				)}
 			</div>

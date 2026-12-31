@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {
 	Play,
 	Pause,
@@ -186,7 +187,7 @@ export function VideoControls({
 									? "bg-accent/20 text-accent"
 									: "text-white hover:bg-white/10"
 							}`}
-							title="Loop (L)"
+							title={translateMessage("Loop (L)")}
 						>
 							<Repeat size={20} weight="bold" />
 						</button>
@@ -208,7 +209,7 @@ export function VideoControls({
 											? "bg-accent/20 text-accent"
 											: "text-white hover:bg-white/10"
 									}`}
-									title="Toggle subtitles (C)"
+									title={translateMessage("Toggle subtitles (C)")}
 								>
 									<ClosedCaptioning size={20} weight="fill" />
 								</button>
@@ -219,7 +220,7 @@ export function VideoControls({
 											? "bg-accent/20 text-accent"
 											: "text-white hover:bg-white/10"
 									}`}
-									title="Toggle transcript (T)"
+									title={translateMessage("Toggle transcript (T)")}
 								>
 									<Article size={20} weight="fill" />
 								</button>
@@ -227,7 +228,7 @@ export function VideoControls({
 									<button
 										onClick={callbacks.onSubtitleSettingsToggle}
 										className="rounded-md p-2 text-white transition-colors hover:bg-white/10"
-										title="Subtitle settings"
+										title={translateMessage("Subtitle settings")}
 									>
 										<Gear size={20} weight="fill" />
 									</button>
@@ -241,7 +242,7 @@ export function VideoControls({
 								onClick={callbacks.onZoomOut}
 								disabled={state.zoom <= 1}
 								className="rounded-md p-2 text-white transition-colors hover:bg-white/10 disabled:opacity-30"
-								title="Zoom out (-)"
+								title={translateMessage("Zoom out (-)")}
 							>
 								<MagnifyingGlassMinus size={18} weight="bold" />
 							</button>
@@ -249,7 +250,7 @@ export function VideoControls({
 								onClick={callbacks.onZoomIn}
 								disabled={state.zoom >= 5}
 								className="rounded-md p-2 text-white transition-colors hover:bg-white/10 disabled:opacity-30"
-								title="Zoom in (+)"
+								title={translateMessage("Zoom in (+)")}
 							>
 								<MagnifyingGlassPlus size={18} weight="bold" />
 							</button>
@@ -257,7 +258,7 @@ export function VideoControls({
 								<button
 									onClick={callbacks.onZoomReset}
 									className="rounded-md p-2 text-white transition-colors hover:bg-white/10"
-									title="Reset zoom (0)"
+									title={translateMessage("Reset zoom (0)")}
 								>
 									<ArrowCounterClockwise size={18} weight="bold" />
 								</button>

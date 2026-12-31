@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useParams, useNavigate } from "react-router-dom";
 import { SourceMediaView } from "./SourceMediaView";
 import { useState, useEffect, useMemo, useRef } from "react";
@@ -192,7 +193,7 @@ export function SourceDetail() {
 	if (isLoading) {
 		return (
 			<div className="flex items-center justify-center py-20">
-				<div className="text-ink-faint text-sm">Loading...</div>
+				<div className="text-ink-faint text-sm">{translateMessage("Loading...")}</div>
 			</div>
 		);
 	}
@@ -221,7 +222,7 @@ export function SourceDetail() {
 					<>
 						<TopBarItem
 							id="back"
-							label="Back"
+							label={translateMessage("Back")}
 							priority="high"
 						>
 							<CircleButton
@@ -231,7 +232,7 @@ export function SourceDetail() {
 						</TopBarItem>
 						<TopBarItem
 							id="source-path"
-							label="Path"
+							label={translateMessage("Path")}
 							priority="high"
 						>
 							<SourcePathBar
@@ -245,11 +246,11 @@ export function SourceDetail() {
 					<>
 						<TopBarItem
 							id="search"
-							label="Search"
+							label={translateMessage("Search")}
 							priority="high"
 						>
 							<ExpandableSearchButton
-								placeholder="Search items..."
+								placeholder={translateMessage("Search items...")}
 								value={searchValue}
 								onChange={setSearchValue}
 								onClear={() => setSearchValue("")}
@@ -257,7 +258,7 @@ export function SourceDetail() {
 						</TopBarItem>
 						<TopBarItem
 							id="sync"
-							label="Sync"
+							label={translateMessage("Sync")}
 							priority="high"
 						>
 							<CircleButton
@@ -267,7 +268,7 @@ export function SourceDetail() {
 										source_id: source.id,
 									})
 								}
-								title="Sync"
+								title={translateMessage("Sync")}
 								active={
 									syncMutation.isPending ||
 									source.status === "syncing"
@@ -276,7 +277,7 @@ export function SourceDetail() {
 						</TopBarItem>
 						<TopBarItem
 							id="more-actions"
-							label="More"
+							label={translateMessage("More")}
 							priority="normal"
 						>
 							<MoreActionsMenu
@@ -347,8 +348,7 @@ export function SourceDetail() {
 			<div ref={scrollRef} className="flex-1 overflow-y-auto">
 				{itemsLoading && (
 					<div className="text-ink-faint py-12 text-center text-sm">
-						Loading items...
-					</div>
+						{translateMessage("Loading items...")}</div>
 				)}
 
 				{!itemsLoading && filteredItems.length === 0 && (
@@ -394,8 +394,7 @@ export function SourceDetail() {
 
 				{loadingMore && (
 					<div className="text-ink-faint py-4 text-center text-xs">
-						Loading more...
-					</div>
+						{translateMessage("Loading more...")}</div>
 				)}
 			</div>
 
@@ -404,8 +403,7 @@ export function SourceDetail() {
 				<div className="fixed inset-0 z-50 flex items-center justify-center bg-black/40 backdrop-blur-sm">
 					<div className="border-app-line bg-app-box w-full max-w-sm rounded-xl border p-6 shadow-2xl">
 						<h3 className="text-ink text-base font-semibold">
-							Delete source
-						</h3>
+							{translateMessage("Delete source")}</h3>
 						<p className="text-ink-faint mt-2 text-sm">
 							This will permanently delete{" "}
 							<strong className="text-ink-dull">
@@ -424,8 +422,7 @@ export function SourceDetail() {
 								disabled={deleteMutation.isPending}
 								className="border-app-line text-ink-faint hover:text-ink rounded-lg border px-3.5 py-1.5 text-sm font-medium transition-colors"
 							>
-								Cancel
-							</button>
+								{translateMessage("Cancel")}</button>
 							<button
 								onClick={() =>
 									deleteMutation.mutate(
@@ -467,7 +464,7 @@ function MoreActionsMenu({
 	return (
 		<Popover.Root open={popover.open} onOpenChange={popover.setOpen}>
 			<Popover.Trigger asChild>
-				<CircleButton icon={DotsThree} title="More actions" />
+				<CircleButton icon={DotsThree} title={translateMessage("More actions")} />
 			</Popover.Trigger>
 			<Popover.Content
 				side="bottom"
@@ -496,8 +493,7 @@ function MoreActionsMenu({
 					className="hover:bg-app-hover flex w-full items-center gap-2 rounded-md px-2.5 py-1.5 text-left text-sm text-red-400"
 				>
 					<Trash size={16} />
-					Delete source
-				</button>
+					{translateMessage("Delete source")}</button>
 			</Popover.Content>
 		</Popover.Root>
 	);

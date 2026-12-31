@@ -27,6 +27,17 @@ pub fn daemon_socket_addr(instance: Option<&str>) -> SocketAddr {
 	SocketAddr::from((Ipv4Addr::LOCALHOST, port))
 }
 
+/// Parse an explicit RPC address without exposing the daemon on a network interface.
+pub fn parse_listen_addr(address: &str) -> Result<SocketAddr, String> {
+	let parsed: SocketAddr = address
+		.parse()
+		.map_err(|_| format!("Invalid socket address: {address}"))?;
+	if !parsed.ip().is_loopback() || parsed.port() == 0 {
+		return Err("RPC address must be loopback with a nonzero port".into());
+	}
+	Ok(parsed)
+}
+
 /// Resolve the data directory a daemon instance owns.
 ///
 /// Named instances live under `instances/<name>` so they never touch the
@@ -44,6 +55,22 @@ pub fn instance_data_dir(base: PathBuf, instance: Option<&str>) -> PathBuf {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn explicit_rpc_addresses_keep_the_listener_local() {
+		for address in ["127.0.0.1:6977", "[::1]:6977"] {
+			assert!(parse_listen_addr(address).is_ok());
+		}
+		for address in [
+			"0.0.0.0:6977",
+			"10.42.0.1:6977",
+			"localhost:6977",
+			"127.0.0.1:0",
+			"invalid",
+		] {
+			assert!(parse_listen_addr(address).is_err());
+		}
+	}
 
 	#[test]
 	fn instance_dirs_are_scoped() {

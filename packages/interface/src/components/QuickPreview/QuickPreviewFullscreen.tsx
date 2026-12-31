@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { createPortal } from "react-dom";
 import { motion, AnimatePresence } from "framer-motion";
 import { X, ArrowLeft, ArrowRight } from "@phosphor-icons/react";
@@ -174,20 +175,19 @@ export function QuickPreviewFullscreen({
 				>
 					{!file && isLoading ? (
 						<div className="flex h-full items-center justify-center text-ink">
-							<div className="animate-pulse">Loading...</div>
+							<div className="animate-pulse">{translateMessage("Loading...")}</div>
 						</div>
 					) : !file && error ? (
 						<div className="flex h-full items-center justify-center text-red-400">
 							<div>
 								<div className="mb-2 text-lg font-medium">
-									Error loading file
-								</div>
+									{translateMessage("Error loading file")}</div>
 								<div className="text-sm">{error.message}</div>
 							</div>
 						</div>
 					) : !file ? (
 						<div className="flex h-full items-center justify-center text-ink-dull">
-							<div>File not found</div>
+							<div>{translateMessage("File not found")}</div>
 						</div>
 					) : (
 						<>
@@ -198,7 +198,7 @@ export function QuickPreviewFullscreen({
 										{(hasPrevious || hasNext) && (
 											<TopBarItem
 												id="preview-navigation"
-												label="Navigation"
+												label={translateMessage("Navigation")}
 												priority="high"
 											>
 												{navigationButtons}
@@ -209,7 +209,7 @@ export function QuickPreviewFullscreen({
 								center={
 									<TopBarItem
 										id="preview-filename"
-										label="File Name"
+										label={translateMessage("File Name")}
 										priority="high"
 									>
 										{filenameDisplay}
@@ -218,7 +218,7 @@ export function QuickPreviewFullscreen({
 								right={
 									<TopBarItem
 										id="preview-close"
-										label="Close"
+										label={translateMessage("Close")}
 										priority="high"
 										onClick={onClose}
 									>
@@ -276,9 +276,9 @@ export function QuickPreviewFullscreen({
 							{/* Footer with keyboard hints */}
 							<div className="absolute bottom-0 z-10 px-6 py-3" style={{left: sidebarWidth, right: inspectorWidth}}>
 								<div className="text-center text-xs text-white/50">
-									<span className="text-white/70">ESC</span>{" "}
+									<span className="text-white/70">{translateMessage("ESC")}</span>{" "}
 									or{" "}
-									<span className="text-white/70">Space</span>{" "}
+									<span className="text-white/70">{translateMessage("Space")}</span>{" "}
 									to close
 									{(hasPrevious || hasNext) && (
 										<>

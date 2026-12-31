@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {
 	Books,
 	Check,
@@ -77,8 +78,7 @@ export function LibrarySwitcher({
 					<>
 						<DropdownMenu.Separator className="border-sidebar-line my-1" />
 						<div className="text-sidebar-ink-faint px-2 py-1 text-[10px] font-semibold uppercase tracking-wide">
-							Layouts
-						</div>
+							{translateMessage("Layouts")}</div>
 						{layouts?.map((layout) => (
 							<DropdownMenu.Item
 								key={layout.id}

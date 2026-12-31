@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {ArrowLeft, HardDrive, Plugs} from '@phosphor-icons/react';
 import type {IndexSourceInfo, SizeTreeOutput} from '@sd/ts-client';
 import {useState} from 'react';
@@ -43,20 +44,16 @@ function AnalyzerGrid({onOpen}: {onOpen: (path: string) => void}) {
 					onClick={() => navigate('/sources')}
 					className="text-ink-dull hover:bg-app-hover hover:text-ink rounded-md px-2 py-1 text-sm"
 				>
-					Storage
-				</button>
+					{translateMessage("Storage")}</button>
 				<span className="text-ink-faint">/</span>
-				<h1 className="text-ink text-xl font-semibold">Usage</h1>
+				<h1 className="text-ink text-xl font-semibold">{translateMessage("Usage")}</h1>
 			</div>
 			<p className="text-ink-faint mt-1 text-sm">
-				See what occupies each indexed source, including sources that
-				are offline.
-			</p>
+				{translateMessage("See what occupies each indexed source, including sources that are offline.")}</p>
 
 			{sources.length === 0 && (
 				<div className="text-ink-faint mt-16 text-center text-sm">
-					Nothing indexed yet. Track storage and it appears here.
-				</div>
+					{translateMessage("Nothing indexed yet. Track storage and it appears here.")}</div>
 			)}
 
 			<div className="mt-8 grid grid-cols-[repeat(auto-fill,minmax(220px,1fr))] gap-4">
@@ -107,7 +104,7 @@ function SourceCard({
 					{name}
 				</span>
 				{!source.attached && (
-					<span title="Not plugged in">
+					<span title={translateMessage("Not plugged in")}>
 						<Plugs className="text-ink-faint size-3.5 shrink-0" />
 					</span>
 				)}
@@ -159,8 +156,7 @@ function AnalyzerDetail({
 						onClick={() => onNavigate(parent)}
 						className="text-ink-dull hover:bg-app-hover hover:text-ink rounded-md px-2 py-1 text-sm"
 					>
-						Up
-					</button>
+						{translateMessage("Up")}</button>
 				)}
 				<span className="text-ink-faint min-w-0 flex-1 truncate text-sm">
 					{path}
@@ -232,8 +228,7 @@ function AnalyzerDetail({
 						{root.other_size > 0 && (
 							<div className="flex w-full items-center gap-2 px-2 py-1">
 								<span className="text-ink-faint min-w-0 flex-1 truncate text-sm">
-									everything else
-								</span>
+									{translateMessage("everything else")}</span>
 								<span className="text-ink-faint shrink-0 text-xs tabular-nums">
 									{formatBytes(root.other_size)}
 								</span>

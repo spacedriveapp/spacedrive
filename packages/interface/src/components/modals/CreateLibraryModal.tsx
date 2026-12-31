@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useState, useEffect, useRef } from "react";
 import { useForm } from "react-hook-form";
 import {
@@ -92,7 +93,7 @@ function CreateLibraryDialog(props: CreateLibraryDialogProps) {
 		}
 
 		const selected = await platform.openDirectoryPickerDialog({
-			title: "Choose library location",
+			get title(){return translateMessage("Choose library location");},
 			multiple: false,
 		});
 
@@ -209,7 +210,7 @@ function CreateLibraryDialog(props: CreateLibraryDialogProps) {
 			<Dialog
 				dialog={dialog}
 				form={form}
-				title="Creating Library"
+				title={translateMessage("Creating Library")}
 				icon={<Books size={20} weight="fill" />}
 				hideButtons
 			>
@@ -220,11 +221,9 @@ function CreateLibraryDialog(props: CreateLibraryDialogProps) {
 					/>
 					<div className="text-center">
 						<p className="text-sm font-medium text-ink">
-							Creating your library...
-						</p>
+							{translateMessage("Creating your library...")}</p>
 						<p className="text-xs text-ink-dull mt-1">
-							This may take a moment
-						</p>
+							{translateMessage("This may take a moment")}</p>
 					</div>
 				</div>
 			</Dialog>
@@ -237,7 +236,7 @@ function CreateLibraryDialog(props: CreateLibraryDialogProps) {
 			<Dialog
 				dialog={dialog}
 				form={form}
-				title="Library Created"
+				title={translateMessage("Library Created")}
 				icon={<Books size={20} weight="fill" />}
 				hideButtons
 			>
@@ -248,11 +247,9 @@ function CreateLibraryDialog(props: CreateLibraryDialogProps) {
 					/>
 					<div className="text-center">
 						<p className="text-sm font-medium text-ink">
-							Library created successfully!
-						</p>
+							{translateMessage("Library created successfully!")}</p>
 						<p className="text-xs text-ink-dull mt-1">
-							Initializing...
-						</p>
+							{translateMessage("Initializing...")}</p>
 					</div>
 				</div>
 			</Dialog>
@@ -265,7 +262,7 @@ function CreateLibraryDialog(props: CreateLibraryDialogProps) {
 			<Dialog
 				dialog={dialog}
 				form={form}
-				title="Error"
+				title={translateMessage("Error")}
 				icon={<Warning size={20} weight="fill" className="text-red-500" />}
 				ctaLabel="Try Again"
 				onSubmit={async () => {
@@ -281,8 +278,7 @@ function CreateLibraryDialog(props: CreateLibraryDialogProps) {
 					/>
 					<div className="text-center">
 						<p className="text-sm font-medium text-ink">
-							Failed to create library
-						</p>
+							{translateMessage("Failed to create library")}</p>
 						<p className="text-xs text-red-400 mt-1">
 							{errorMessage}
 						</p>
@@ -298,20 +294,20 @@ function CreateLibraryDialog(props: CreateLibraryDialogProps) {
 			dialog={dialog}
 			form={form}
 			onSubmit={onSubmit}
-			title="Create New Library"
+			title={translateMessage("Create New Library")}
 			icon={<Books size={20} weight="fill" />}
-			description="A library is a container for your files, tags, and organization"
+			description={translateMessage("A library is a container for your files, tags, and organization")}
 			ctaLabel="Create Library"
 			onCancelled={true}
 			loading={createLibrary.isPending}
 		>
 			<div className="space-y-4">
 				<div className="space-y-2">
-					<Label slug="name">Library Name</Label>
+					<Label slug="name">{translateMessage("Library Name")}</Label>
 					<Input
 						{...form.register("name", { required: "Name is required" })}
 						size="md"
-						placeholder="My Library"
+						placeholder={translateMessage("My Library")}
 						autoFocus
 						className="bg-app-input"
 					/>
@@ -324,7 +320,7 @@ function CreateLibraryDialog(props: CreateLibraryDialogProps) {
 
 				<div className="space-y-2">
 					<Label>
-						Location{" "}
+						{translateMessage("Location")}{" "}
 						<span className="text-ink-faint font-normal">(optional)</span>
 					</Label>
 					<div className="relative">
@@ -334,7 +330,7 @@ function CreateLibraryDialog(props: CreateLibraryDialogProps) {
 								form.setValue("path", e.target.value || null)
 							}
 							size="md"
-							placeholder="Default location"
+							placeholder={translateMessage("Default location")}
 							className="pr-12 bg-app-input"
 						/>
 						{platform.openDirectoryPickerDialog && (
@@ -350,8 +346,7 @@ function CreateLibraryDialog(props: CreateLibraryDialogProps) {
 						)}
 					</div>
 					<p className="text-xs text-ink-faint">
-						Leave empty to use the default location
-					</p>
+						{translateMessage("Leave empty to use the default location")}</p>
 				</div>
 			</div>
 		</Dialog>

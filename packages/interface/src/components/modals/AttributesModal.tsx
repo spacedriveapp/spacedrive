@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
 import { SlidersHorizontal } from "@phosphor-icons/react";
@@ -105,12 +106,11 @@ function AttributesDialog(props: AttributesDialogProps) {
 		>
 			<div className="space-y-4 py-1">
 				<div className="text-sm text-ink-dull">
-					Each field left empty stays as it is.
-				</div>
+					{translateMessage("Each field left empty stays as it is.")}</div>
 				<label className="flex items-center justify-between gap-3 rounded-md bg-app-box px-3 py-2 text-sm text-ink">
 					<div>
-						<div>Permission mode</div>
-						<div className="text-[11px] text-ink-dull">Octal, such as 644 or 755.</div>
+						<div>{translateMessage("Permission mode")}</div>
+						<div className="text-[11px] text-ink-dull">{translateMessage("Octal, such as 644 or 755.")}</div>
 					</div>
 					<Input
 						size="xs"
@@ -121,7 +121,7 @@ function AttributesDialog(props: AttributesDialogProps) {
 					/>
 				</label>
 				<label className="flex items-center justify-between gap-3 rounded-md bg-app-box px-3 py-2 text-sm text-ink">
-					<div>Modified</div>
+					<div>{translateMessage("Modified")}</div>
 					<Input
 						size="xs"
 						type="datetime-local"
@@ -131,11 +131,11 @@ function AttributesDialog(props: AttributesDialogProps) {
 					/>
 				</label>
 				<label className="flex items-center justify-between gap-3 rounded-md bg-app-box px-3 py-2 text-sm text-ink">
-					<div>Hidden</div>
+					<div>{translateMessage("Hidden")}</div>
 					<Select<Hidden> value={hidden} size="sm" onChange={setHidden}>
-						<SelectOption value="keep">as it is</SelectOption>
-						<SelectOption value="hidden">hidden</SelectOption>
-						<SelectOption value="visible">visible</SelectOption>
+						<SelectOption value="keep">{translateMessage("as it is")}</SelectOption>
+						<SelectOption value="hidden">{translateMessage("hidden")}</SelectOption>
+						<SelectOption value="visible">{translateMessage("visible")}</SelectOption>
 					</Select>
 				</label>
 

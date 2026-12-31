@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import type {Icon} from '@phosphor-icons/react';
 import {
 	Camera,
@@ -27,42 +28,42 @@ interface ViewOption {
 const viewOptions: ViewOption[] = [
 	{
 		id: 'grid',
-		label: 'Grid',
+		get label(){return translateMessage("Grid");},
 		icon: GridFour,
 		color: 'bg-accent',
 		keybind: '⌘1'
 	},
 	{
 		id: 'list',
-		label: 'List',
+		get label(){return translateMessage("List");},
 		icon: Rows,
 		color: 'bg-purple-500',
 		keybind: '⌘2'
 	},
 	{
 		id: 'media',
-		label: 'Media',
+		get label(){return translateMessage("Media");},
 		icon: Camera,
 		color: 'bg-pink-500',
 		keybind: '⌘3'
 	},
 	{
 		id: 'column',
-		label: 'Column',
+		get label(){return translateMessage("Column");},
 		icon: Columns,
 		color: 'bg-orange-500',
 		keybind: '⌘4'
 	},
 	{
 		id: 'size',
-		label: 'Size',
+		get label(){return translateMessage("Size");},
 		icon: ChartPieSlice,
 		color: 'bg-green-500',
 		keybind: '⌘5'
 	},
 	{
 		id: 'knowledge',
-		label: 'Knowledge',
+		get label(){return translateMessage("Knowledge");},
 		icon: Sparkle,
 		color: 'bg-purple-500',
 		keybind: '⌘6'
@@ -179,8 +180,7 @@ export function ViewModeMenu({viewMode, onViewModeChange}: ViewModeMenuProps) {
 				onClick={() => setIsOpen(!isOpen)}
 				active={isOpen}
 			>
-				Views
-			</CircleButton>
+				{translateMessage("Views")}</CircleButton>
 
 			{isOpen &&
 				createPortal(

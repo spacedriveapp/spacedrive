@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useState } from "react";
 import { useForm } from "react-hook-form";
 import {
@@ -331,8 +332,7 @@ function ChooseActionStep({
           </p>
         </div>
         <Button variant="outline" onClick={onBack}>
-          Back
-        </Button>
+          {translateMessage("Back")}</Button>
       </div>
     );
   }
@@ -409,8 +409,7 @@ function ChooseActionStep({
 
       <div className="flex justify-start">
         <Button variant="outline" onClick={onBack}>
-          Back
-        </Button>
+          {translateMessage("Back")}</Button>
       </div>
     </div>
   );
@@ -466,8 +465,7 @@ function ConfirmStep({
 
       <div className="flex gap-2">
         <Button variant="outline" onClick={onBack} className="flex-1">
-          Back
-        </Button>
+          {translateMessage("Back")}</Button>
         <Button variant="accent" onClick={onConfirm} className="flex-1">
           Confirm & Setup Sync
         </Button>

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useState } from "react";
 import {
 	ArrowClockwise,
@@ -132,7 +133,7 @@ function ExternalToolCard({
 
 			{!tool.available && installers.length === 0 && (
 				<p className="text-tiny leading-relaxed text-ink-faint">
-					Install {tool.name} through your system package manager, then check
+					{translateMessage("Install")}{tool.name} through your system package manager, then check
 					again. Spacedrive will discover it without changing the app bundle.
 				</p>
 			)}
@@ -189,8 +190,8 @@ export function ServicesSettings() {
 	return (
 		<SettingsPageContent>
 			<Section
-				title="External Tools"
-				description="Optional software installed on this device that adds media capabilities without increasing the Spacedrive download."
+				title={translateMessage("External Tools")}
+				description={translateMessage("Optional software installed on this device that adds media capabilities without increasing the Spacedrive download.")}
 				right={
 					<Button
 						variant="gray"
@@ -236,40 +237,40 @@ export function ServicesSettings() {
 					</SectionCard>
 				) : (
 					<SettingsEmptyState
-						title="No external tools registered"
-						description="This build does not currently use optional host software."
+						title={translateMessage("No external tools registered")}
+						description={translateMessage("This build does not currently use optional host software.")}
 					/>
 				)}
 			</Section>
 
 			<Section
-				title="Background Services"
-				description="Daemon subsystems that run while Spacedrive is open."
+				title={translateMessage("Background Services")}
+				description={translateMessage("Daemon subsystems that run while Spacedrive is open.")}
 			>
 				<SectionRows>
 					<ToggleSettingItem
-						label="Networking"
-						description="Discover and connect to other devices on your network"
+						label={translateMessage("Networking")}
+						description={translateMessage("Discover and connect to other devices on your network")}
 						value={services.networking_enabled}
 						onChange={(networking_enabled) => toggle({ networking_enabled })}
 					/>
 					<ToggleSettingItem
-						label="Volume Monitoring"
-						description="Detect drives as they are connected and removed"
+						label={translateMessage("Volume Monitoring")}
+						description={translateMessage("Detect drives as they are connected and removed")}
 						value={services.volume_monitoring_enabled}
 						onChange={(volume_monitoring_enabled) =>
 							toggle({ volume_monitoring_enabled })
 						}
 					/>
 					<ToggleSettingItem
-						label="Filesystem Watcher"
-						description="Keep indexed sources in sync as files change on disk"
+						label={translateMessage("Filesystem Watcher")}
+						description={translateMessage("Keep indexed sources in sync as files change on disk")}
 						value={services.fs_watcher_enabled}
 						onChange={(fs_watcher_enabled) => toggle({ fs_watcher_enabled })}
 					/>
 					<ToggleSettingItem
-						label="Statistics Listener"
-						description="Collect library size and count statistics in the background"
+						label={translateMessage("Statistics Listener")}
+						description={translateMessage("Collect library size and count statistics in the background")}
 						value={services.statistics_listener_enabled}
 						onChange={(statistics_listener_enabled) =>
 							toggle({ statistics_listener_enabled })
@@ -278,8 +279,7 @@ export function ServicesSettings() {
 				</SectionRows>
 				{requiresRestart && (
 					<SettingsNote>
-						Some of these changes take effect after the daemon restarts.
-					</SettingsNote>
+						{translateMessage("Some of these changes take effect after the daemon restarts.")}</SettingsNote>
 				)}
 			</Section>
 		</SettingsPageContent>

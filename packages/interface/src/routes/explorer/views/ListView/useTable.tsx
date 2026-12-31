@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../../i18n";
 import { useMemo } from "react";
 import {
   getCoreRowModel,
@@ -33,7 +34,7 @@ export function useTable(files: File[], video: VideoColumns) {
     () => [
       {
         id: "name",
-        header: "Name",
+        get header(){return translateMessage("Name");},
         minSize: 200,
         size: 300,
         maxSize: 800,
@@ -41,7 +42,7 @@ export function useTable(files: File[], video: VideoColumns) {
       },
       {
         id: "size",
-        header: "Size",
+        get header(){return translateMessage("Size");},
         size: 80,
         minSize: 60,
         maxSize: 120,
@@ -49,7 +50,7 @@ export function useTable(files: File[], video: VideoColumns) {
       },
       {
         id: "modified",
-        header: "Modified",
+        get header(){return translateMessage("Modified");},
         size: 120,
         minSize: 80,
         maxSize: 180,
@@ -57,7 +58,7 @@ export function useTable(files: File[], video: VideoColumns) {
       },
       {
         id: "type",
-        header: "Type",
+        get header(){return translateMessage("Type");},
         size: 80,
         minSize: 60,
         maxSize: 120,
@@ -66,14 +67,14 @@ export function useTable(files: File[], video: VideoColumns) {
       },
       ...(video.duration
         ? [
-            { id: "duration", header: "Duration", size: 80, minSize: 60, maxSize: 120 },
+            { id: "duration", get header(){return translateMessage("Duration");}, size: 80, minSize: 60, maxSize: 120 },
           ]
         : []),
       ...(video.shots
-        ? [{ id: "shots", header: "Shots", size: 64, minSize: 50, maxSize: 100 }]
+        ? [{ id: "shots", get header(){return translateMessage("Shots");}, size: 64, minSize: 50, maxSize: 100 }]
         : []),
       ...(video.transcript
-        ? [{ id: "transcript", header: "Transcript", size: 84, minSize: 60, maxSize: 120 }]
+        ? [{ id: "transcript", get header(){return translateMessage("Transcript");}, size: 84, minSize: 60, maxSize: 120 }]
         : []),
     ],
     [video.duration, video.shots, video.transcript]

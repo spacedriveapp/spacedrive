@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../../i18n";
 import { useEffect, useLayoutEffect, useRef, useState, useMemo } from "react";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { useExplorer } from "../../context";
@@ -68,10 +69,9 @@ export function GridView() {
 		return (
 			<div className="flex items-center justify-center h-full">
 				<div className="text-center">
-					<div className="text-ink-dull text-lg font-medium mb-1">No tagged files</div>
+					<div className="text-ink-dull text-lg font-medium mb-1">{translateMessage("No tagged files")}</div>
 					<div className="text-ink-dull text-sm">
-						Files tagged with this tag will appear here
-					</div>
+						{translateMessage("Files tagged with this tag will appear here")}</div>
 				</div>
 			</div>
 		);

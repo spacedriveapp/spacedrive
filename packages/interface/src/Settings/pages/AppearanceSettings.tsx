@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import clsx from 'clsx';
 import {applyTheme} from '../../hooks/useTheme';
 import {
@@ -38,17 +39,17 @@ const LAYOUTS: {id: ShellLayoutMode; name: string; description: string}[] = [
 	{
 		id: 'inset',
 		name: 'Inset content',
-		description: 'Keep files and their inspector together in one sheet.'
+		get description(){return translateMessage("Keep files and their inspector together in one sheet.");}
 	},
 	{
 		id: 'floating',
 		name: 'Floating panels',
-		description: 'Float navigation and the inspector over the window.'
+		get description(){return translateMessage("Float navigation and the inspector over the window.");}
 	}
 ];
 
 const LANGUAGES = [
-	{value: 'en', label: 'English'},
+	{value: 'en', get label(){return translateMessage("English");}},
 	{value: 'de', label: 'Deutsch'},
 	{value: 'es', label: 'Español'},
 	{value: 'fr', label: 'Français'},
@@ -57,7 +58,7 @@ const LANGUAGES = [
 	{value: 'ko', label: '한국어'},
 	{value: 'pt', label: 'Português'},
 	{value: 'ru', label: 'Русский'},
-	{value: 'zh', label: '中文'}
+	{value: 'zh', label: '简体中文'}
 ];
 
 export function AppearanceSettings() {
@@ -75,8 +76,8 @@ export function AppearanceSettings() {
 	return (
 		<SettingsPageContent>
 			<Section
-				title="Layout"
-				description="Choose how navigation and content share your window. Saved on this device."
+				title={translateMessage("Layout")}
+				description={translateMessage("Choose how navigation and content share your window. Saved on this device.")}
 			>
 				<SectionCard padded>
 					<div
@@ -153,10 +154,10 @@ export function AppearanceSettings() {
 									</div>
 								</div>
 								<span className="text-ink text-sm font-medium">
-									{option.name}
+									{translateMessage(option.name)}
 								</span>
 								<span className="text-ink-faint text-xs">
-									{option.description}
+									{translateMessage(option.description)}
 								</span>
 							</button>
 						))}
@@ -165,8 +166,8 @@ export function AppearanceSettings() {
 			</Section>
 
 			<Section
-				title="Theme"
-				description="Match Spacedrive to your system theme or pick a fixed look."
+				title={translateMessage("Theme")}
+				description={translateMessage("Match Spacedrive to your system theme or pick a fixed look.")}
 			>
 				<SectionCard padded>
 					<div className="grid grid-cols-4 gap-3">
@@ -178,7 +179,7 @@ export function AppearanceSettings() {
 									type="button"
 									role="radio"
 									aria-checked={isSelected}
-									aria-label={`Select theme: ${option.name}`}
+									aria-label={`Select theme: ${translateMessage(option.name)}`}
 									onClick={() => handleThemeChange(option.id)}
 									className="focus-visible:ring-accent focus-visible:ring-offset-app-box group flex flex-col items-center gap-2 rounded-xl focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-offset-2"
 								>
@@ -222,7 +223,7 @@ export function AppearanceSettings() {
 												: 'text-ink-faint'
 										)}
 									>
-										{option.name}
+										{translateMessage(option.name)}
 									</span>
 								</button>
 							);
@@ -232,13 +233,13 @@ export function AppearanceSettings() {
 			</Section>
 
 			<Section
-				title="Language"
-				description="Interface language for Spacedrive."
+				title={translateMessage("Language")}
+				description={translateMessage("Interface language for Spacedrive.")}
 			>
 				<SectionRows>
 					<SelectSettingItem
-						label="Language"
-						description="Select your preferred language"
+						label={translateMessage("Language")}
+						description={translateMessage("Select your preferred language")}
 						value={language}
 						onChange={(value) => update({language: value})}
 						options={LANGUAGES}

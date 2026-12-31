@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import type { TranscriptSegment } from "@sd/ts-client";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import clsx from "clsx";
@@ -100,8 +101,7 @@ export function TranscriptPanel({ segments, media }: TranscriptPanelProps) {
 			style={{ width: TRANSCRIPT_PANEL_WIDTH }}
 		>
 			<div className="px-4 pb-2 pt-3 text-xs font-semibold uppercase tracking-wide text-white/50">
-				Transcript
-			</div>
+				{translateMessage("Transcript")}</div>
 			<div
 				ref={listRef}
 				className="flex-1 overflow-y-auto px-2"

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {ArrowCounterClockwise, Camera, Trash} from '@phosphor-icons/react';
 import type {Space, SpaceSnapshot} from '@sd/ts-client';
 import {Button, Input, Switch, toast} from '@spacedrive/primitives';
@@ -43,7 +44,7 @@ export function SpaceVersioning({
 		<div className="bg-app-box space-y-3 rounded-md px-3 py-2">
 			<label className="flex cursor-pointer items-center justify-between gap-3">
 				<div>
-					<div className="text-ink text-sm">Versioning</div>
+					<div className="text-ink text-sm">{translateMessage("Versioning")}</div>
 					<div className="text-ink-dull text-[11px]">
 						Keep the bytes of every change, so you can restore a file
 						or the whole space.
@@ -276,8 +277,7 @@ function Purge({space, onPurged}: {space: Space; onPurged: () => void}) {
 			</span>
 			<div className="flex shrink-0 gap-1.5">
 				<Button type="button" size="sm" variant="gray" onClick={() => setConfirming(false)}>
-					Cancel
-				</Button>
+					{translateMessage("Cancel")}</Button>
 				<Button
 					type="button"
 					size="sm"

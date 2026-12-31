@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { motion } from "framer-motion";
 import { BallBlue } from "@sd/assets/images";
 import Orb from "../../components/Orb";
@@ -20,7 +21,7 @@ export function AboutSettings() {
         <div className="absolute inset-[8%] z-0">
           <img
             src={BallBlue}
-            alt="Spacedrive"
+            alt={translateMessage("Spacedrive")}
             className="w-full h-full object-contain select-none"
             draggable={false}
           />
@@ -44,10 +45,9 @@ export function AboutSettings() {
         transition={{ duration: 0.5, delay: 0.3 }}
         className="text-center mb-6"
       >
-        <h3 className="text-2xl font-bold text-white mb-2">Spacedrive</h3>
+        <h3 className="text-2xl font-bold text-white mb-2">{translateMessage("Spacedrive")}</h3>
         <p className="text-sm text-white/60">
-          A file explorer from the future.
-        </p>
+          {translateMessage("A file explorer from the future.")}</p>
       </motion.div>
 
       {/* Manifesto */}
@@ -58,8 +58,7 @@ export function AboutSettings() {
         className="max-w-md text-center mb-8 px-4"
       >
         <p className="text-sm text-white/70 leading-relaxed">
-          Infrastructure for the next era of computing. An architecture designed for multi-device environments from the ground up—not cloud services retrofitted with offline support, but local-first sync that scales to the cloud when you want it.
-        </p>
+          {translateMessage("Infrastructure for the next era of computing. An architecture designed for multi-device environments from the ground up—not cloud services retrofitted with offline support, but local-first sync that scales to the cloud when you want it.")}</p>
       </motion.div>
 
       {/* Links */}
@@ -75,8 +74,7 @@ export function AboutSettings() {
           rel="noopener noreferrer"
         >
           <CircleButton icon={GlobeHemisphereWest}>
-            Website
-          </CircleButton>
+            {translateMessage("Website")}</CircleButton>
         </a>
         <a
           href="https://github.com/spacedriveapp/spacedrive"
@@ -84,8 +82,7 @@ export function AboutSettings() {
           rel="noopener noreferrer"
         >
           <CircleButton icon={GithubLogo}>
-            GitHub
-          </CircleButton>
+            {translateMessage("GitHub")}</CircleButton>
         </a>
         <a
           href="https://discord.gg/spacedrive"
@@ -93,8 +90,7 @@ export function AboutSettings() {
           rel="noopener noreferrer"
         >
           <CircleButton icon={DiscordLogo}>
-            Discord
-          </CircleButton>
+            {translateMessage("Discord")}</CircleButton>
         </a>
       </motion.div>
 
@@ -136,8 +132,7 @@ export function AboutSettings() {
           rel="noopener noreferrer"
           className="text-sm text-white/40 hover:text-white/60 transition-colors"
         >
-          Apache-2.0
-        </a>
+          {translateMessage("Apache-2.0")}</a>
       </motion.div>
     </div>
   );

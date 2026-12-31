@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useEffect, useMemo, useState } from "react";
 import { useForm } from "react-hook-form";
 import { Eye, Stack, Trash } from "@phosphor-icons/react";
@@ -163,7 +164,7 @@ function DeleteDialog(props: DeleteDialogProps) {
 
 				<label className="flex cursor-pointer items-center justify-between gap-3 rounded-md bg-app-box px-3 py-2">
 					<div>
-						<div className="text-sm text-ink">Delete permanently</div>
+						<div className="text-sm text-ink">{translateMessage("Delete permanently")}</div>
 						<div className="text-[11px] text-ink-dull">
 							Off, the {many} go to the trash.
 						</div>

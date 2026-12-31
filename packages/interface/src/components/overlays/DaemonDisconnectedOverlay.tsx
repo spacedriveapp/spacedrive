@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useState, useEffect } from "react";
 import { motion, AnimatePresence } from "framer-motion";
 import { Copy } from "@phosphor-icons/react";
@@ -24,7 +25,7 @@ function CLICommand({
 			<button
 				onClick={copyToClipboard}
 				className="absolute right-2 top-2 rounded p-1 opacity-0 transition-opacity hover:bg-app-hover group-hover:opacity-100"
-				title="Copy to clipboard"
+				title={translateMessage("Copy to clipboard")}
 			>
 				<Copy className="size-3 text-ink-dull" weight="bold" />
 			</button>
@@ -121,8 +122,7 @@ export function DaemonDisconnectedOverlay({
 
 							<div className="flex flex-col items-center gap-2 text-center">
 								<h1 className="text-2xl font-bold text-ink">
-									Daemon Disconnected
-								</h1>
+									{translateMessage("Daemon Disconnected")}</h1>
 								<p className="max-w-xs text-sm leading-relaxed text-ink-dull">
 									The Spacedrive daemon is required for the
 									app to function. It runs in the background,
@@ -161,11 +161,11 @@ export function DaemonDisconnectedOverlay({
 										}}
 										className="size-4 cursor-pointer rounded border-app-line bg-app accent-accent"
 									/>
-									<span>Install as persistent service</span>
+									<span>{translateMessage("Install as persistent service")}</span>
 								</label>
 
 								<div className="flex items-center gap-2">
-									<Button variant="gray">Help</Button>
+									<Button variant="gray">{translateMessage("Help")}</Button>
 									<Button
 										onClick={startDaemon}
 										disabled={isChecking}
@@ -181,29 +181,28 @@ export function DaemonDisconnectedOverlay({
 
 						<div className="flex w-80 flex-col gap-3 rounded-lg border border-app-line p-4">
 							<span className="text-xs font-medium text-ink-dull">
-								CLI Commands
-							</span>
+								{translateMessage("CLI Commands")}</span>
 
 							<div className="space-y-2">
 								<CLICommand
 									command="sd start"
-									description="Start the daemon in background mode"
+									description={translateMessage("Start the daemon in background mode")}
 								/>
 								<CLICommand
 									command="sd start --foreground"
-									description="Start the daemon in foreground mode (see logs)"
+									description={translateMessage("Start the daemon in foreground mode (see logs)")}
 								/>
 								<CLICommand
 									command="sd stop"
-									description="Stop the daemon gracefully"
+									description={translateMessage("Stop the daemon gracefully")}
 								/>
 								<CLICommand
 									command="sd restart"
-									description="Restart the daemon"
+									description={translateMessage("Restart the daemon")}
 								/>
 								<CLICommand
 									command="sd daemon install"
-									description="Install daemon to start automatically on login (macOS/Linux)"
+									description={translateMessage("Install daemon to start automatically on login (macOS/Linux)")}
 								/>
 							</div>
 						</div>

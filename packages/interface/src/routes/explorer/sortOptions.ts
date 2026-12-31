@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import type { DirectorySortBy, MediaSortBy, SortField } from "@sd/ts-client";
 
 export type ExplorerSortBy = DirectorySortBy | MediaSortBy;
@@ -16,19 +17,19 @@ export interface SortOption {
 export function sortOptionsFor(viewMode: ExplorerViewMode): SortOption[] {
 	if (viewMode === "media") {
 		return [
-			{ value: "datetaken", label: "Date Taken" },
-			{ value: "modified", label: "Date Modified" },
-			{ value: "created", label: "Date Created" },
-			{ value: "name", label: "Name" },
-			{ value: "size", label: "Size" },
+			{ value: "datetaken", get label(){return translateMessage("Date Taken");} },
+			{ value: "modified", get label(){return translateMessage("Date Modified");} },
+			{ value: "created", get label(){return translateMessage("Date Created");} },
+			{ value: "name", get label(){return translateMessage("Name");} },
+			{ value: "size", get label(){return translateMessage("Size");} },
 		];
 	}
 	return [
-		{ value: "name", label: "Name" },
-		{ value: "modified", label: "Date Modified" },
-		{ value: "datetaken", label: "Date Taken" },
-		{ value: "size", label: "Size" },
-		{ value: "type", label: "Type" },
+		{ value: "name", get label(){return translateMessage("Name");} },
+		{ value: "modified", get label(){return translateMessage("Date Modified");} },
+		{ value: "datetaken", get label(){return translateMessage("Date Taken");} },
+		{ value: "size", get label(){return translateMessage("Size");} },
+		{ value: "type", get label(){return translateMessage("Type");} },
 	];
 }
 

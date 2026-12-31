@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {FilmStrip, Subtitles} from '@phosphor-icons/react';
 import type {File, FootageSummary} from '@sd/ts-client';
 import clsx from 'clsx';
@@ -33,7 +34,7 @@ export function VideoBadges({
 			)}
 		>
 			{transcript && (
-				<span className="flex items-center rounded bg-black/60 p-[3px]" title="Has a transcript">
+				<span className="flex items-center rounded bg-black/60 p-[3px]" title={translateMessage("Has a transcript")}>
 					<Subtitles size={10} weight="bold" />
 				</span>
 			)}

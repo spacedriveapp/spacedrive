@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {X} from '@phosphor-icons/react';
 import type {ContentKind, SearchFacets, SearchFilters} from '@sd/ts-client';
 import {useLibraryQuery} from '@sd/ts-client';
@@ -24,18 +25,18 @@ const SIZE_PRESETS: Array<{
 	min: number | null;
 	max: number | null;
 }> = [
-	{label: 'Any size', min: null, max: null},
+	{get label(){return translateMessage("Any size");}, min: null, max: null},
 	{label: '< 1 MB', min: null, max: 1_000_000},
 	{label: '1–100 MB', min: 1_000_000, max: 100_000_000},
 	{label: '> 100 MB', min: 100_000_000, max: null}
 ];
 
 const DATE_PRESETS: Array<{label: string; days: number | null}> = [
-	{label: 'Any time', days: null},
-	{label: 'Today', days: 1},
-	{label: 'Last 7 days', days: 7},
-	{label: 'Last 30 days', days: 30},
-	{label: 'This year', days: 365}
+	{get label(){return translateMessage("Any time");}, days: null},
+	{get label(){return translateMessage("Today");}, days: 1},
+	{get label(){return translateMessage("Last 7 days");}, days: 7},
+	{get label(){return translateMessage("Last 30 days");}, days: 30},
+	{get label(){return translateMessage("This year");}, days: 365}
 ];
 
 /** Kinds the pill always offers, so a search can start from a kind before
@@ -81,9 +82,9 @@ export function SearchToolbar({ref}: {ref: Ref<HTMLDivElement>}) {
 	const filters = explorer.searchFilters;
 
 	const scopeOptions = [
-		{value: 'folder', label: 'This Folder'},
+		{value: 'folder', get label(){return translateMessage("This Folder");}},
 		...(source ? [{value: 'source', label: source.name}] : []),
-		{value: 'library', label: 'Library'}
+		{value: 'library', get label(){return translateMessage("Library");}}
 	];
 
 	return (
@@ -131,8 +132,7 @@ export function SearchToolbar({ref}: {ref: Ref<HTMLDivElement>}) {
 						})
 					}
 				/>
-				Hidden
-			</label>
+				{translateMessage("Hidden")}</label>
 
 			<div className="flex-1" />
 
@@ -149,8 +149,7 @@ export function SearchToolbar({ref}: {ref: Ref<HTMLDivElement>}) {
 				onClick={explorer.exitSearchMode}
 			>
 				<X className="size-3" weight="bold" />
-				Close
-			</Button>
+				{translateMessage("Close")}</Button>
 		</div>
 	);
 }
@@ -215,8 +214,7 @@ function KindPill({
 							popover.setOpen(false);
 						}}
 					>
-						Any kind
-					</OptionListItem>
+						{translateMessage("Any kind")}</OptionListItem>
 					{options.map((kind) => {
 						const count: number | undefined = counts[kind];
 						return (
@@ -286,8 +284,7 @@ function TagsPill({filters, onChange}: PillProps) {
 							popover.setOpen(false);
 						}}
 					>
-						Any tag
-					</OptionListItem>
+						{translateMessage("Any tag")}</OptionListItem>
 					{tags.map((tag) => (
 						<OptionListItem
 							key={tag.id}

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {
 	horizontalListSortingStrategy,
 	SortableContext,
@@ -75,7 +76,7 @@ export function TabBar() {
 				<button
 					onClick={() => createTab()}
 					className="hover:bg-app-hover text-ink-dull hover:text-ink flex size-7 shrink-0 items-center justify-center rounded-full transition-colors"
-					title="New tab (⌘T)"
+					title={translateMessage("New tab (⌘T)")}
 				>
 					<Plus size={14} weight="bold" />
 				</button>

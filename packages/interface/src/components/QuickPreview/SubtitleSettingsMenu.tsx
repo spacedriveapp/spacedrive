@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { motion, AnimatePresence } from 'framer-motion';
 import type { SubtitleSettings } from './Subtitles';
 
@@ -33,13 +34,13 @@ export function SubtitleSettingsMenu({
 						className="absolute bottom-20 right-6 z-20 w-72 rounded-lg border border-app-line bg-sidebar-box/95 p-4 backdrop-blur-xl shadow-2xl"
 						onClick={(e) => e.stopPropagation()}
 					>
-						<h3 className="mb-4 text-sm font-semibold text-ink">Subtitle Settings</h3>
+						<h3 className="mb-4 text-sm font-semibold text-ink">{translateMessage("Subtitle Settings")}</h3>
 
 						<div className="space-y-4">
 							{/* Font Size */}
 							<div>
 								<label className="mb-2 flex items-center justify-between text-xs text-ink-dull">
-									<span>Font Size</span>
+									<span>{translateMessage("Font Size")}</span>
 									<span className="text-ink">{Math.round(settings.fontSize * 100)}%</span>
 								</label>
 								<input
@@ -61,7 +62,7 @@ export function SubtitleSettingsMenu({
 							{/* Background Opacity */}
 							<div>
 								<label className="mb-2 flex items-center justify-between text-xs text-ink-dull">
-									<span>Background Opacity</span>
+									<span>{translateMessage("Background Opacity")}</span>
 									<span className="text-ink">{Math.round(settings.backgroundOpacity * 100)}%</span>
 								</label>
 								<input
@@ -82,7 +83,7 @@ export function SubtitleSettingsMenu({
 
 							{/* Position */}
 							<div>
-								<label className="mb-2 block text-xs text-ink-dull">Position</label>
+								<label className="mb-2 block text-xs text-ink-dull">{translateMessage("Position")}</label>
 								<div className="flex gap-2">
 									<button
 										onClick={() =>
@@ -97,8 +98,7 @@ export function SubtitleSettingsMenu({
 												: 'bg-sidebar-line/50 text-ink-dull hover:bg-sidebar-line'
 										}`}
 									>
-										Bottom
-									</button>
+										{translateMessage("Bottom")}</button>
 									<button
 										onClick={() =>
 											onSettingsChange({
@@ -112,8 +112,7 @@ export function SubtitleSettingsMenu({
 												: 'bg-sidebar-line/50 text-ink-dull hover:bg-sidebar-line'
 										}`}
 									>
-										Top
-									</button>
+										{translateMessage("Top")}</button>
 								</div>
 							</div>
 						</div>

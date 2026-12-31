@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { HardDrive, Lock } from "@phosphor-icons/react";
 import { useNavigate } from "react-router-dom";
 import type { IndexSourceInfo } from "@sd/ts-client";
@@ -77,7 +78,7 @@ export function DriveSourceCard({
 					<h3 className="text-ink truncate text-sm font-medium">
 						{name}
 					</h3>
-					<p className="text-ink-faint text-xs">filesystem</p>
+					<p className="text-ink-faint text-xs">{translateMessage("filesystem")}</p>
 				</div>
 				{(badge || catalogHint) && (
 					<span className="bg-app-selected/40 text-ink-faint flex items-center gap-1 rounded-full px-2 py-0.5 text-[10px] font-medium">

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import type {Icon} from '@phosphor-icons/react';
 import {FilmSlate, FilmStrip, MagicWand, Subtitles} from '@phosphor-icons/react';
 import type {
@@ -20,10 +21,10 @@ import {
 } from '../../contexts/SpacedriveContext';
 
 export const FOOTAGE_JOBS: {job: FootageJob; label: string; icon: Icon}[] = [
-	{job: 'transcribe', label: 'Transcribe', icon: Subtitles},
-	{job: 'proxy', label: 'Make proxy', icon: FilmSlate},
-	{job: 'shots', label: 'Detect shots', icon: FilmStrip},
-	{job: 'analyze', label: 'Analyze', icon: MagicWand}
+	{job: 'transcribe', get label(){return translateMessage("Transcribe");}, icon: Subtitles},
+	{job: 'proxy', get label(){return translateMessage("Make proxy");}, icon: FilmSlate},
+	{job: 'shots', get label(){return translateMessage("Detect shots");}, icon: FilmStrip},
+	{job: 'analyze', get label(){return translateMessage("Analyze");}, icon: MagicWand}
 ];
 
 export function footageJobLabel(job: FootageJob) {
@@ -85,7 +86,7 @@ export function useFootageActions() {
 		const first = targets[0];
 		if (!first || !('Physical' in first.sd_path) || !platform.openDirectoryPickerDialog) return;
 		const picked = await platform.openDirectoryPickerDialog({
-			title: 'Choose where to save the timeline',
+			get title(){return translateMessage("Choose where to save the timeline");},
 			multiple: false
 		});
 		if (!picked || typeof picked !== 'string') return;
@@ -107,7 +108,7 @@ export function useFootageActions() {
 				body: [names, ...result.warnings].filter(Boolean).join('\n')
 			});
 		} catch (error) {
-			toast.error({title: 'Timeline export failed', body: String(error)});
+			toast.error({get title(){return translateMessage("Timeline export failed");}, body: String(error)});
 		}
 	};
 

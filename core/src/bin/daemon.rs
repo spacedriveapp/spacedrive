@@ -49,6 +49,11 @@ struct Args {
 	#[arg(long)]
 	instance: Option<String>,
 
+	/// Explicit loopback socket address to listen on; overrides the port
+	/// derived from the instance name
+	#[arg(long)]
+	socket: Option<String>,
+
 	/// Index only the sources added to this daemon's libraries, leaving out
 	/// the system volume, the home folder and whole-drive maps
 	#[arg(long)]
@@ -75,7 +80,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error + Send + Sync>> {
 
 	// Calculate instance-specific data directory and socket address;
 	// each named instance gets its own data directory and derived port
-	let socket_addr = daemon_socket_addr(args.instance.as_deref()).to_string();
+	// An explicit --socket wins over the port derived from the name.
+	let socket_addr = match &args.socket {
+		Some(addr) => sd_core::infra::daemon::addr::parse_listen_addr(addr)?,
+		None => daemon_socket_addr(args.instance.as_deref()),
+	}
+	.to_string();
 	let data_dir =
 		sd_core::infra::daemon::addr::instance_data_dir(base_data_dir, args.instance.as_deref());
 

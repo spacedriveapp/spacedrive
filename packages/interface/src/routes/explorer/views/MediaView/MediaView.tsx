@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../../i18n";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import {
 	useRef,
@@ -335,8 +336,7 @@ export function MediaView() {
 	if (!usesExplorerFiles && mediaQuery.isLoading) {
 		return (
 			<div className="flex items-center justify-center h-full text-ink-dull">
-				Loading media...
-			</div>
+				{translateMessage("Loading media...")}</div>
 		);
 	}
 
@@ -345,10 +345,9 @@ export function MediaView() {
 	if (!currentPath && !usesExplorerFiles) {
 		return (
 			<div className="flex flex-col items-center justify-center h-full text-ink-dull gap-2">
-				<div className="text-lg">No folder selected</div>
+				<div className="text-lg">{translateMessage("No folder selected")}</div>
 				<div className="text-sm">
-					Select a place from the sidebar to view media
-				</div>
+					{translateMessage("Select a place from the sidebar to view media")}</div>
 			</div>
 		);
 	}
@@ -356,7 +355,7 @@ export function MediaView() {
 	if (files.length === 0) {
 		return (
 			<div className="flex flex-col items-center justify-center h-full text-ink-dull gap-2">
-				<div className="text-lg">No media files found</div>
+				<div className="text-lg">{translateMessage("No media files found")}</div>
 				<div className="text-sm">
 					{isSearchMode
 						? "No images or videos match your search"

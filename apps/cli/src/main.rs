@@ -369,7 +369,12 @@ async fn main() -> Result<()> {
 	// the state that instance actually owns.
 	let data_dir =
 		sd_core::infra::daemon::addr::instance_data_dir(base_data_dir.clone(), instance.as_deref());
-	let socket_addr = daemon_socket_addr(instance.as_deref()).to_string();
+	// SD_DAEMON_SOCKET_ADDR pins the daemon address explicitly, the same
+	// override the desktop app applies; otherwise derive it from the instance.
+	let socket_addr = match std::env::var("SD_DAEMON_SOCKET_ADDR") {
+		Ok(addr) => addr,
+		Err(_) => daemon_socket_addr(instance.as_deref()).to_string(),
+	};
 
 	match cli.command {
 		Commands::Start {

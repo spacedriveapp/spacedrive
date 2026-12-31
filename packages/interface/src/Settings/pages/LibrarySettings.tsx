@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useState } from "react";
 import { Slider } from "@spacedrive/primitives";
 import {
@@ -27,8 +28,8 @@ function ThumbnailQualityItem({
 
 	return (
 		<SettingItem
-			label="Thumbnail Quality"
-			description="Quality setting for generated thumbnails (1-100)"
+			label={translateMessage("Thumbnail Quality")}
+			description={translateMessage("Quality setting for generated thumbnails (1-100)")}
 		>
 			<div className="flex w-44 items-center gap-3">
 				<Slider
@@ -55,12 +56,12 @@ export function LibrarySettings() {
 		return (
 			<SettingsPageContent>
 				<Section
-					title="Library"
-					description="Configure settings for the current library."
+					title={translateMessage("Library")}
+					description={translateMessage("Configure settings for the current library.")}
 				>
 					<SettingsEmptyState
-						title="No library selected"
-						description="Open or create a library to configure it."
+						title={translateMessage("No library selected")}
+						description={translateMessage("Open or create a library to configure it.")}
 					/>
 				</Section>
 			</SettingsPageContent>
@@ -74,13 +75,13 @@ export function LibrarySettings() {
 	return (
 		<SettingsPageContent>
 			<Section
-				title="Media"
-				description="How Spacedrive previews and understands your files."
+				title={translateMessage("Media")}
+				description={translateMessage("How Spacedrive previews and understands your files.")}
 			>
 				<SectionRows>
 					<ToggleSettingItem
-						label="Generate Thumbnails"
-						description="Create preview images for media files"
+						label={translateMessage("Generate Thumbnails")}
+						description={translateMessage("Create preview images for media files")}
 						value={config.generate_thumbnails}
 						onChange={(generate_thumbnails) => update({ generate_thumbnails })}
 					/>
@@ -89,8 +90,8 @@ export function LibrarySettings() {
 						onCommit={(thumbnail_quality) => update({ thumbnail_quality })}
 					/>
 					<ToggleSettingItem
-						label="AI Tagging"
-						description="Enable AI-powered automatic tagging"
+						label={translateMessage("AI Tagging")}
+						description={translateMessage("Enable AI-powered automatic tagging")}
 						value={config.enable_ai_tagging}
 						onChange={(enable_ai_tagging) => update({ enable_ai_tagging })}
 					/>
@@ -98,19 +99,19 @@ export function LibrarySettings() {
 			</Section>
 
 			<Section
-				title="Sync & Security"
-				description="How this library travels between your devices."
+				title={translateMessage("Sync & Security")}
+				description={translateMessage("How this library travels between your devices.")}
 			>
 				<SectionRows>
 					<ToggleSettingItem
-						label="Sync Enabled"
-						description="Sync this library across devices"
+						label={translateMessage("Sync Enabled")}
+						description={translateMessage("Sync this library across devices")}
 						value={config.sync_enabled}
 						onChange={(sync_enabled) => update({ sync_enabled })}
 					/>
 					<ToggleSettingItem
-						label="Encryption"
-						description="Encrypt library data at rest"
+						label={translateMessage("Encryption")}
+						description={translateMessage("Encrypt library data at rest")}
 						value={config.encryption_enabled}
 						onChange={(encryption_enabled) => update({ encryption_enabled })}
 					/>
@@ -118,35 +119,35 @@ export function LibrarySettings() {
 			</Section>
 
 			<Section
-				title="Adding content"
-				description="What Add to Library starts from. Each add can change these for itself; changing them here never moves an existing catalog."
+				title={translateMessage("Adding content")}
+				description={translateMessage("What Add to Library starts from. Each add can change these for itself; changing them here never moves an existing catalog.")}
 			>
 				<SectionRows>
 					<SelectSettingItem
-						label="Store catalog"
-						description="In the library keeps it under the Spacedrive data folder; on source writes it beside the files, in .spacedrive, so it travels with the drive."
+						label={translateMessage("Store catalog")}
+						description={translateMessage("In the library keeps it under the Spacedrive data folder; on source writes it beside the files, in .spacedrive, so it travels with the drive.")}
 						value={adding.placement}
 						onChange={(placement) => update({ adding: { placement } })}
 						options={[
-							{ value: "in_library", label: "In library" },
-							{ value: "on_source", label: "On source" },
+							{ value: "in_library", get label(){return translateMessage("In library");} },
+							{ value: "on_source", get label(){return translateMessage("On source");} },
 						]}
 					/>
 					<ToggleSettingItem
-						label="Keep an Offline Copy"
-						description="For an on-source catalog, keep a replica in the library so it answers while the drive is unplugged"
+						label={translateMessage("Keep an Offline Copy")}
+						description={translateMessage("For an on-source catalog, keep a replica in the library so it answers while the drive is unplugged")}
 						value={adding.keep_offline_copy}
 						onChange={(keep_offline_copy) => update({ adding: { keep_offline_copy } })}
 					/>
 					<ToggleSettingItem
-						label="Capture Everything"
-						description="Record system files, .git and dev directories instead of skipping them"
+						label={translateMessage("Capture Everything")}
+						description={translateMessage("Record system files, .git and dev directories instead of skipping them")}
 						value={adding.unfiltered}
 						onChange={(unfiltered) => update({ adding: { unfiltered } })}
 					/>
 					<ToggleSettingItem
-						label="Identify Content"
-						description="Hash each file once a walk lands, for duplicates and integrity checks"
+						label={translateMessage("Identify Content")}
+						description={translateMessage("Hash each file once a walk lands, for duplicates and integrity checks")}
 						value={adding.identify_content}
 						onChange={(identify_content) => update({ adding: { identify_content } })}
 					/>
@@ -154,21 +155,21 @@ export function LibrarySettings() {
 			</Section>
 
 			<Section
-				title="Auto-Tracking"
-				description="Which volumes are added to this library on sight."
+				title={translateMessage("Auto-Tracking")}
+				description={translateMessage("Which volumes are added to this library on sight.")}
 			>
 				<SectionRows>
 					<ToggleSettingItem
-						label="System Volumes"
-						description="Automatically track system drives"
+						label={translateMessage("System Volumes")}
+						description={translateMessage("Automatically track system drives")}
 						value={config.auto_track_system_volumes}
 						onChange={(auto_track_system_volumes) =>
 							update({ auto_track_system_volumes })
 						}
 					/>
 					<ToggleSettingItem
-						label="External Volumes"
-						description="Automatically track external drives when connected"
+						label={translateMessage("External Volumes")}
+						description={translateMessage("Automatically track external drives when connected")}
 						value={config.auto_track_external_volumes}
 						onChange={(auto_track_external_volumes) =>
 							update({ auto_track_external_volumes })

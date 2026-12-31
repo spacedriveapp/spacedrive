@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useState } from "react";
 import { useForm } from "react-hook-form";
 import { Trash } from "@phosphor-icons/react";
@@ -315,8 +316,7 @@ function ClientCard({ client }: { client: ClientInfo }) {
 									disabled={revokeRoot.isPending}
 									onClick={() => withdraw(root.path)}
 								>
-									Revoke
-								</Button>
+									{translateMessage("Revoke")}</Button>
 							)}
 						</div>
 					))

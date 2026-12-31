@@ -6,10 +6,16 @@
  */
 
 import {ArrowRight, ShieldCheck, Warning} from '@phosphor-icons/react';
+import {WIRE_METHODS, type LibraryQuery} from '@sd/ts-client';
 import {motion} from 'framer-motion';
-import {useMemo} from 'react';
+import {useMemo, useState} from 'react';
 import {useNavigate} from 'react-router-dom';
-import {useLibraryQuery} from '../../contexts/SpacedriveContext';
+import {
+	useLibraryMutation,
+	useLibraryQuery,
+	useSpacedriveClient
+} from '../../contexts/SpacedriveContext';
+import {t as translateMessage} from '../../i18n';
 import {TopBarItem, TopBarPortal} from '../../TopBar';
 import {RedundancyVolumeBar} from './components/RedundancyVolumeBar';
 
@@ -24,10 +30,75 @@ function formatBytes(bytes: number): string {
 export function RedundancyDashboard() {
 	const navigate = useNavigate();
 
-	const {data, isLoading} = useLibraryQuery({
-		type: 'redundancy.summary',
-		input: {}
+	const client = useSpacedriveClient();
+	const [updating, setUpdating] = useState(false);
+	const [refreshError, setRefreshError] = useState('');
+	const {mutateAsync: track} = useLibraryMutation('sources.track');
+	const sources = useLibraryQuery({
+		type: 'sources.list',
+		input: {data_type: 'filesystem', include_hidden: false}
 	});
+	const {data, isLoading, error, refetch} = useLibraryQuery(
+		{
+			type: 'redundancy.summary',
+			input: {}
+		},
+		{retry: 1}
+	);
+
+	async function refreshStatistics() {
+		if (updating) return;
+		setUpdating(true);
+		setRefreshError('');
+		try {
+			for (const source of sources.data ?? []) {
+				if (
+					!source.attached ||
+					source.device_id ||
+					!source.root ||
+					source.data_type !== 'filesystem'
+				)
+					continue;
+				const result = await track({
+					path: source.root,
+					name: source.name,
+					overrides: {}
+				});
+				if (!result.job_id) continue;
+				let complete = false;
+				for (let i = 0; i < 120; i++) {
+					await new Promise((resolve) => setTimeout(resolve, 500));
+					type Job = Extract<LibraryQuery, {type: 'jobs.info'}>;
+					const job = await client.execute<
+						Job['input'],
+						Job['output']
+					>(WIRE_METHODS.libraryQueries['jobs.info'], {
+						job_id: result.job_id
+					});
+					if (job?.status === 'completed') {
+						complete = true;
+						break;
+					}
+					if (job?.status === 'failed' || job?.status === 'cancelled')
+						throw new Error(
+							job.error_message ?? 'Indexing did not complete.'
+						);
+				}
+				if (!complete)
+					throw new Error(
+						'Indexing continues in Activity. Refresh statistics after it completes.'
+					);
+			}
+			const result = await refetch();
+			if (result.error) throw result.error;
+		} catch (error) {
+			setRefreshError(
+				error instanceof Error ? error.message : String(error)
+			);
+		} finally {
+			setUpdating(false);
+		}
+	}
 
 	const scorePercent = useMemo(() => {
 		if (!data) return 0;
@@ -45,7 +116,9 @@ export function RedundancyDashboard() {
 		() => (
 			<div className="flex items-center gap-2">
 				<ShieldCheck size={20} weight="bold" className="text-ink" />
-				<h1 className="text-ink text-xl font-bold">Protection</h1>
+				<h1 className="text-ink text-xl font-bold">
+					{translateMessage('Protection')}
+				</h1>
 			</div>
 		),
 		[]
@@ -58,7 +131,7 @@ export function RedundancyDashboard() {
 					left={
 						<TopBarItem
 							id="redundancy-title"
-							label="Protection"
+							label={translateMessage('Protection')}
 							priority="high"
 						>
 							{topBarTitle}
@@ -66,7 +139,18 @@ export function RedundancyDashboard() {
 					}
 				/>
 				<div className="text-ink-dull flex h-full items-center justify-center">
-					Loading protection data...
+					{isLoading ? (
+						translateMessage('Loading protection data...')
+					) : (
+						<button type="button" onClick={() => refetch()}>
+							{translateMessage(
+								'Unable to load protection statistics. Retry'
+							)}
+							<span className="block text-xs">
+								{error instanceof Error ? error.message : ''}
+							</span>
+						</button>
+					)}
 				</div>
 			</>
 		);
@@ -84,7 +168,7 @@ export function RedundancyDashboard() {
 				left={
 					<TopBarItem
 						id="redundancy-title"
-						label="Protection"
+						label={translateMessage('Protection')}
 						priority="high"
 					>
 						{topBarTitle}
@@ -94,6 +178,28 @@ export function RedundancyDashboard() {
 
 			<div className="flex h-full flex-col overflow-hidden">
 				<div className="flex-1 space-y-4 overflow-auto p-4">
+					<section className="border-app-line rounded-lg border p-3 text-sm">
+						<button
+							type="button"
+							className="text-accent float-right"
+							disabled={updating}
+							onClick={refreshStatistics}
+						>
+							{updating
+								? translateMessage('Updating indexes…')
+								: translateMessage('Refresh statistics')}
+						</button>
+						<p>
+							{translateMessage('Online volumes in this library')}
+						</p>
+						<p className="text-ink-dull text-xs">
+							{translateMessage(
+								'Copies on two partitions of the same disk do not protect against disk failure. Offline catalogs and remote indexes are excluded.'
+							)}
+						</p>
+						{refreshError && <p role="status">{refreshError}</p>}
+					</section>
+
 					{/* Replication Score + At-Risk Summary */}
 					<div className="grid grid-cols-1 gap-3 sm:grid-cols-2">
 						{/* Replication Score Card */}
@@ -108,7 +214,7 @@ export function RedundancyDashboard() {
 									{scorePercent}%
 								</motion.span>
 								<span className="text-ink-dull text-xs">
-									Replication Score
+									{translateMessage('Cross-volume coverage')}
 								</span>
 							</div>
 							<div className="text-ink-dull flex-1 space-y-1 text-xs">
@@ -171,7 +277,7 @@ export function RedundancyDashboard() {
 					{/* Per-Volume Redundancy Bars */}
 					<div>
 						<h2 className="text-ink-dull mb-2 text-sm font-medium">
-							Per-Volume Breakdown
+							{translateMessage('Per-Volume Breakdown')}
 						</h2>
 						<div className="space-y-2">
 							{volumes.length === 0 ? (
@@ -205,19 +311,19 @@ export function RedundancyDashboard() {
 							onClick={() => navigate('/redundancy/compare')}
 							className="border-app-line bg-app-box/50 text-ink hover:bg-app-hover rounded-lg border px-4 py-2 text-sm transition-colors"
 						>
-							Compare Volumes
+							{translateMessage('Compare Volumes')}
 						</button>
 						<button
 							onClick={() => navigate('/redundancy/at-risk')}
 							className="border-app-line bg-app-box/50 text-ink hover:bg-app-hover rounded-lg border px-4 py-2 text-sm transition-colors"
 						>
-							View At-Risk Files
+							{translateMessage('View At-Risk Files')}
 						</button>
 						<button
 							onClick={() => navigate('/redundancy/duplicates')}
 							className="border-app-line bg-app-box/50 text-ink hover:bg-app-hover rounded-lg border px-4 py-2 text-sm transition-colors"
 						>
-							Find Duplicates
+							{translateMessage('Find Duplicates')}
 						</button>
 					</div>
 				</div>

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 /**
  * The trash: what Spacedrive put there with a known location, newest
  * first, with restore through undo and emptying.
@@ -52,10 +53,10 @@ export function TrashView() {
 		<>
 			<TopBarPortal
 				center={
-					<TopBarItem id="trash-title" label="Trash" priority="high">
+					<TopBarItem id="trash-title" label={translateMessage("Trash")} priority="high">
 						<div className="flex items-center gap-2">
 							<Trash size={18} weight="bold" className="text-ink" />
-							<span className="text-sm font-semibold text-ink">Trash</span>
+							<span className="text-sm font-semibold text-ink">{translateMessage("Trash")}</span>
 						</div>
 					</TopBarItem>
 				}
@@ -76,8 +77,7 @@ export function TrashView() {
 								the platform's trash too
 							</label>
 							<Button type="button" size="sm" variant="outline" onClick={() => setConfirming(false)}>
-								Cancel
-							</Button>
+								{translateMessage("Cancel")}</Button>
 							<Button
 								type="button"
 								size="sm"
@@ -86,8 +86,7 @@ export function TrashView() {
 								disabled={empty.isPending}
 								onClick={() => void emptyTrash()}
 							>
-								Remove for good
-							</Button>
+								{translateMessage("Remove for good")}</Button>
 						</div>
 					) : (
 						<Button
@@ -97,8 +96,7 @@ export function TrashView() {
 							disabled={items.length === 0}
 							onClick={() => setConfirming(true)}
 						>
-							Empty the trash
-						</Button>
+							{translateMessage("Empty the trash")}</Button>
 					)}
 				</div>
 

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import {ArrowClockwise, Copy, FolderPlus} from '@phosphor-icons/react';
 import {toast} from '@spacedrive/primitives';
 import {useFileOperationDialog} from '../../../components/modals/FileOperationModal';
@@ -17,7 +18,7 @@ export function useEmptySpaceContextMenu() {
 		items: [
 			{
 				icon: ArrowClockwise,
-				label: 'Regenerate Thumbnails',
+				get label(){return translateMessage("Regenerate Thumbnails");},
 				condition: () => !!currentPath && 'Physical' in currentPath,
 				onClick: async () => {
 					if (!currentPath) return;
@@ -37,7 +38,7 @@ export function useEmptySpaceContextMenu() {
 			},
 			{
 				icon: FolderPlus,
-				label: 'New Folder',
+				get label(){return translateMessage("New Folder");},
 				onClick: async () => {
 					if (!currentPath) return;
 					try {
@@ -56,7 +57,7 @@ export function useEmptySpaceContextMenu() {
 			},
 			{
 				icon: Copy,
-				label: 'Paste',
+				get label(){return translateMessage("Paste");},
 				onClick: () => {
 					if (!clipboard.hasClipboard() || !currentPath) {
 						console.log(

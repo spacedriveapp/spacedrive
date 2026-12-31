@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {
 	ArrowsClockwise,
 	CircleNotch,
@@ -52,7 +53,7 @@ export function SyncMonitorPopover({ className }: SyncMonitorPopoverProps) {
 							<ArrowsClockwise weight="bold" size={16} />
 						)}
 					</div>
-					<span>Sync</span>
+					<span>{translateMessage("Sync")}</span>
 					{onlinePeerCount > 0 && (
 						<span className="flex items-center justify-center min-w-[18px] h-[18px] px-1 text-[10px] font-bold text-white bg-accent rounded-full">
 							{onlinePeerCount}

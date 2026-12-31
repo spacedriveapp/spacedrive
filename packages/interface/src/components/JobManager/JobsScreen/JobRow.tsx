@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import { Pause, Play, X } from "@phosphor-icons/react";
 import { useState } from "react";
 import clsx from "clsx";
@@ -112,8 +113,7 @@ export function JobRow({ job, onPause, onResume, onCancel }: JobRowProps) {
 					) : job.status === "queued" ? (
 						// Show waiting status for queued jobs
 						<span className="text-xs text-ink-dull">
-							Waiting...
-						</span>
+							{translateMessage("Waiting...")}</span>
 					) : (
 						// Show dash for failed/cancelled jobs
 						<span className="text-xs text-ink-dull">—</span>
@@ -175,7 +175,7 @@ export function JobRow({ job, onPause, onResume, onCancel }: JobRowProps) {
 						<button
 							onClick={handleCancel}
 							className="flex-shrink-0 flex items-center justify-center w-6 h-6 rounded-full bg-app-box hover:bg-red-500 transition-colors"
-							title="Cancel job"
+							title={translateMessage("Cancel job")}
 						>
 							<X size={12} weight="bold" className="text-ink hover:text-white" />
 						</button>

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import {FunnelSimple, X} from '@phosphor-icons/react';
 import {CircleButton} from '@spacedrive/primitives';
 import {useState} from 'react';
@@ -33,8 +34,7 @@ export function JobsScreen() {
 				<div className="flex items-center justify-between px-6 py-4">
 					<div className="flex items-center gap-4">
 						<h1 className="text-ink text-2xl font-bold">
-							Activity
-						</h1>
+							{translateMessage("Activity")}</h1>
 						<div className="text-ink-dull flex items-center gap-2 text-sm">
 							<span>{jobs.length} total</span>
 							{runningJobs.length > 0 && (
@@ -46,7 +46,7 @@ export function JobsScreen() {
 							{isSyncing && (
 								<>
 									<span>•</span>
-									<span>syncing</span>
+									<span>{translateMessage("syncing")}</span>
 								</>
 							)}
 							{onlinePeerCount > 0 && (
@@ -81,7 +81,7 @@ export function JobsScreen() {
 						<CircleButton
 							icon={X}
 							onClick={() => navigate(-1)}
-							title="Go back"
+							title={translateMessage("Go back")}
 						/>
 					</div>
 				</div>
@@ -90,14 +90,12 @@ export function JobsScreen() {
 				<div className="text-ink-dull bg-app-box/30 border-app-line/30 flex items-center gap-4 border-t px-4 py-2 text-xs font-medium uppercase tracking-wide">
 					<div className="w-10 flex-shrink-0" /> {/* Icon spacer */}
 					<div className="flex min-w-0 flex-1 items-center gap-6">
-						<div className="flex-1">Name</div>
-						<div className="w-32 flex-shrink-0">Duration</div>
+						<div className="flex-1">{translateMessage("Name")}</div>
+						<div className="w-32 flex-shrink-0">{translateMessage("Duration")}</div>
 						<div className="w-24 flex-shrink-0 text-right">
-							Time
-						</div>
+							{translateMessage("Time")}</div>
 						<div className="w-20 flex-shrink-0 text-right">
-							Status
-						</div>
+							{translateMessage("Status")}</div>
 					</div>
 					<div className="w-6 flex-shrink-0" />{' '}
 					{/* Action button spacer */}
@@ -110,8 +108,7 @@ export function JobsScreen() {
 					<div className="flex h-full items-center justify-center">
 						<div className="text-center">
 							<p className="text-ink-dull text-sm">
-								No jobs found
-							</p>
+								{translateMessage("No jobs found")}</p>
 						</div>
 					</div>
 				) : (
@@ -119,7 +116,7 @@ export function JobsScreen() {
 						{/* Running Jobs */}
 						{runningJobs.length > 0 && (
 							<JobSection
-								title="Running"
+								title={translateMessage("Running")}
 								count={runningJobs.length}
 							>
 								{runningJobs.map((job) => (
@@ -137,7 +134,7 @@ export function JobsScreen() {
 						{/* Paused Jobs */}
 						{pausedJobs.length > 0 && (
 							<JobSection
-								title="Paused"
+								title={translateMessage("Paused")}
 								count={pausedJobs.length}
 							>
 								{pausedJobs.map((job) => (
@@ -155,7 +152,7 @@ export function JobsScreen() {
 						{/* Queued Jobs */}
 						{queuedJobs.length > 0 && (
 							<JobSection
-								title="Queued"
+								title={translateMessage("Queued")}
 								count={queuedJobs.length}
 							>
 								{queuedJobs.map((job) => (
@@ -173,7 +170,7 @@ export function JobsScreen() {
 						{/* Completed Jobs */}
 						{completedJobs.length > 0 && (
 							<JobSection
-								title="Completed"
+								title={translateMessage("Completed")}
 								count={completedJobs.length}
 							>
 								{completedJobs.map((job) => (
@@ -191,7 +188,7 @@ export function JobsScreen() {
 						{/* Failed Jobs */}
 						{failedJobs.length > 0 && (
 							<JobSection
-								title="Failed"
+								title={translateMessage("Failed")}
 								count={failedJobs.length}
 							>
 								{failedJobs.map((job) => (

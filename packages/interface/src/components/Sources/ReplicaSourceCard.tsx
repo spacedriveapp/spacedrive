@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {HardDrive, Lock} from '@phosphor-icons/react';
 import {useNavigate} from 'react-router-dom';
 import type {SourceInfo} from '@sd/ts-client';
@@ -85,8 +86,7 @@ export function ReplicaSourceCard({
 					</span>
 				)}
 				<span className="bg-app-selected/40 text-ink-faint rounded-full px-2 py-0.5 text-[10px] font-medium">
-					replica
-				</span>
+					{translateMessage("replica")}</span>
 			</div>
 
 			<div className="text-ink-faint flex items-center justify-between text-xs">

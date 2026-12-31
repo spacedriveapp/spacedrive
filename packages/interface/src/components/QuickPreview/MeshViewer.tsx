@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 /// <reference types="@react-three/fiber" />
 
 import { Canvas } from "@react-three/fiber";
@@ -815,7 +816,7 @@ export function MeshViewerUI({
 				<CircleButton
 					icon={Sliders}
 					onClick={() => setShowSettings(!showSettings)}
-					title="Settings"
+					title={translateMessage("Settings")}
 					active={showSettings}
 					activeAccent={true}
 				/>

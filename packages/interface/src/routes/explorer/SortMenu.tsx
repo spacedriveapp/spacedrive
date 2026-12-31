@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useState, useRef, useEffect } from "react";
 import { createPortal } from "react-dom";
 import {
@@ -39,8 +40,7 @@ export function SortMenuPanel({ sortBy, onSortChange, viewMode }: SortMenuPanelP
   return (
     <div className="w-56 bg-app-box border border-app-line rounded-lg shadow-lg overflow-hidden">
       <div className="px-3 py-2 text-xs font-semibold text-sidebar-ink uppercase tracking-wider border-b border-app-line">
-        Sort By
-      </div>
+        {translateMessage("Sort By")}</div>
 
       <div className="py-1">
         {sortOptions.map((option) => {
@@ -120,7 +120,7 @@ export function SortMenu({ sortBy, onSortChange, viewMode, className }: SortMenu
           icon={SortAscending}
           onClick={() => setIsOpen(!isOpen)}
           active={isOpen}
-          title="Sort"
+          title={translateMessage("Sort")}
         />
       </div>
 

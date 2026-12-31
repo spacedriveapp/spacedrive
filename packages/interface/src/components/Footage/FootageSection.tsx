@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {Export, FilmReel} from '@phosphor-icons/react';
 import type {
 	Category,
@@ -87,7 +88,7 @@ function FootageSectionContent({file}: {file: File}) {
 		: [];
 
 	return (
-		<Section title="Footage" icon={FilmReel}>
+		<Section title={translateMessage("Footage")} icon={FilmReel}>
 			{isVideo && <FootageStatusRows status={status.data} loading={status.isLoading} error={status.error} />}
 			{isVideo && sidecars.data && <ShotStrip file={file} sidecars={sidecars.data} />}
 			{isVideo && sidecars.data?.transcript && <TranscriptExcerpt file={file} sidecars={sidecars.data} />}
@@ -128,7 +129,7 @@ function FootageSectionContent({file}: {file: File}) {
 					);
 				})}
 				<FootageButton
-					label="Export timeline"
+					label={translateMessage("Export timeline")}
 					icon={Export}
 					className="col-span-2"
 					disabled={!capabilities?.export.available || !canPickFolder || isBusy}
@@ -238,17 +239,16 @@ function TranscriptExcerpt({file, sidecars}: {file: File; sidecars: MediaSidecar
 					onClick={() => explorer.openQuickPreview(file.id)}
 					className="text-accent text-xs font-medium hover:underline"
 				>
-					Open transcript
-				</button>
+					{translateMessage("Open transcript")}</button>
 			)}
 		</div>
 	);
 }
 
 const ANALYSIS_CATEGORIES: {category: Category; label: string}[] = [
-	{category: 'image_caption', label: 'Captions'},
-	{category: 'scene_classification', label: 'Scene labels'},
-	{category: 'face_detection', label: 'Faces'}
+	{category: 'image_caption', get label(){return translateMessage("Captions");}},
+	{category: 'scene_classification', get label(){return translateMessage("Scene labels");}},
+	{category: 'face_detection', get label(){return translateMessage("Faces");}}
 ];
 
 /**
@@ -309,7 +309,7 @@ function FootageStatusRows({
 		return <p className="text-sidebar-inkDull text-xs">{String(error)}</p>;
 	}
 	if (!status) {
-		return loading ? <p className="text-sidebar-inkDull text-xs">Reading footage state…</p> : null;
+		return loading ? <p className="text-sidebar-inkDull text-xs">{translateMessage("Reading footage state…")}</p> : null;
 	}
 	const analysis =
 		status.analyzed_shots == null
@@ -319,10 +319,10 @@ function FootageStatusRows({
 				: `${status.analyzed_shots} shots`;
 	return (
 		<>
-			<InfoRow label="Transcript" value={status.transcript ? 'Yes' : 'None'} />
-			<InfoRow label="Proxy" value={status.proxy ? 'Yes' : 'None'} />
-			<InfoRow label="Shots" value={status.shots == null ? 'Not detected' : status.shots} />
-			<InfoRow label="Analysis" value={analysis} />
+			<InfoRow label={translateMessage("Transcript")} value={status.transcript ? 'Yes' : 'None'} />
+			<InfoRow label={translateMessage("Proxy")} value={status.proxy ? 'Yes' : 'None'} />
+			<InfoRow label={translateMessage("Shots")} value={status.shots == null ? 'Not detected' : status.shots} />
+			<InfoRow label={translateMessage("Analysis")} value={analysis} />
 		</>
 	);
 }

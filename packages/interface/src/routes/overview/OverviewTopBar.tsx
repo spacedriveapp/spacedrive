@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {Plus} from '@phosphor-icons/react';
 import {CircleButton} from '@spacedrive/primitives';
 import {useNavigate} from 'react-router-dom';
@@ -26,14 +27,14 @@ export function OverviewTopBar(_props: OverviewTopBarProps) {
 	return (
 		<TopBarPortal
 			left={
-				<TopBarItem id="home-title" label="Home" priority="high">
-					<h1 className="text-ink text-xl font-bold">Home</h1>
+				<TopBarItem id="home-title" label={translateMessage("Home")} priority="high">
+					<h1 className="text-ink text-xl font-bold">{translateMessage("Home")}</h1>
 				</TopBarItem>
 			}
 			right={
 				<TopBarItem
 					id="add-storage"
-					label="Add Storage"
+					label={translateMessage("Add Storage")}
 					priority="high"
 				>
 					<CircleButton
@@ -41,8 +42,7 @@ export function OverviewTopBar(_props: OverviewTopBarProps) {
 						className="!bg-accent hover:!bg-accent-deep !text-white"
 						onClick={addStorage}
 					>
-						Add Storage
-					</CircleButton>
+						{translateMessage("Add Storage")}</CircleButton>
 				</TopBarItem>
 			}
 		/>

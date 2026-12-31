@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { getContentKind } from "@sd/ts-client";
 import { File as FileComponent } from "../../routes/explorer/File";
 import { formatBytes } from "../../routes/explorer/utils";
@@ -210,7 +211,7 @@ function ImageRenderer({ file, onZoomChange }: ContentRendererProps) {
 								setShowSplat(false);
 								setSplatLoaded(false);
 							}}
-							title="Show Image"
+							title={translateMessage("Show Image")}
 							active={true}
 							activeAccent={true}
 						/>
@@ -271,7 +272,7 @@ function ImageRenderer({ file, onZoomChange }: ContentRendererProps) {
 							sounds.splatTrigger();
 							setShowSplat(true);
 						}}
-						title="Show 3D Splat"
+						title={translateMessage("Show 3D Splat")}
 					/>
 				</div>
 			)}
@@ -281,14 +282,14 @@ function ImageRenderer({ file, onZoomChange }: ContentRendererProps) {
 				<button
 					onClick={zoomIn}
 					className="rounded-lg bg-app-box/80 p-2 text-ink backdrop-blur-xl transition-colors hover:bg-app-hover"
-					title="Zoom in (+)"
+					title={translateMessage("Zoom in (+)")}
 				>
 					<MagnifyingGlassPlus size={20} weight="bold" />
 				</button>
 				<button
 					onClick={zoomOut}
 					className="rounded-lg bg-app-box/80 p-2 text-ink backdrop-blur-xl transition-colors hover:bg-app-hover"
-					title="Zoom out (-)"
+					title={translateMessage("Zoom out (-)")}
 				>
 					<MagnifyingGlassMinus size={20} weight="bold" />
 				</button>
@@ -296,7 +297,7 @@ function ImageRenderer({ file, onZoomChange }: ContentRendererProps) {
 					<button
 						onClick={reset}
 						className="rounded-lg bg-app-box/80 p-2 text-ink backdrop-blur-xl transition-colors hover:bg-app-hover"
-						title="Reset zoom (0)"
+						title={translateMessage("Reset zoom (0)")}
 					>
 						<ArrowCounterClockwise size={20} weight="bold" />
 					</button>
@@ -435,7 +436,7 @@ function TextRenderer({ file }: ContentRendererProps) {
 					<div className="mt-4 text-ink text-lg font-medium">
 						{file.name}
 					</div>
-					<div className="text-ink-dull text-sm mt-2">Loading...</div>
+					<div className="text-ink-dull text-sm mt-2">{translateMessage("Loading...")}</div>
 				</div>
 			</div>
 		);

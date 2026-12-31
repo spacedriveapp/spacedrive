@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {CaretLeft, CaretRight} from '@phosphor-icons/react';
 import DatabaseIcon from '@sd/assets/icons/Database.webp';
 import DevicesIcon from '@sd/assets/icons/Devices.webp';
@@ -111,12 +112,12 @@ export function HeroStats({
 					icon={
 						<img
 							src={DevicesIcon}
-							alt="Storage"
+							alt={translateMessage("Storage")}
 							className="size-10 opacity-80"
 							// style={{ filter: 'drop-shadow(0 0 4px rgba(217, 70, 239, 0.4))' }}
 						/>
 					}
-					label="Total Storage"
+					label={translateMessage("Total Storage")}
 					value={
 						<>
 							{storageFormatted.value}{' '}
@@ -149,11 +150,11 @@ export function HeroStats({
 							className="size-10 opacity-80"
 						/>
 					}
-					label="Files Indexed"
+					label={translateMessage("Files Indexed")}
 					value={totalFiles.toLocaleString()}
 					subtitle={
 						uniqueContentCount > 0
-							? `${uniqueContentCount.toLocaleString()} unique files`
+							? translateMessage('{count} unique files',{count:uniqueContentCount.toLocaleString()})
 							: "content hashing pending"
 					}
 					color="from-purple-500 to-pink-500"
@@ -164,11 +165,11 @@ export function HeroStats({
 					icon={
 						<img
 							src={MobileIcon}
-							alt="Devices"
+							alt={translateMessage("Devices")}
 							className="size-10 opacity-80"
 						/>
 					}
-					label="Connected Devices"
+					label={translateMessage("Connected Devices")}
 					value={deviceCount}
 					subtitle={`registered in library`}
 					color="from-green-500 to-emerald-500"
@@ -179,11 +180,11 @@ export function HeroStats({
 					icon={
 						<img
 							src={DatabaseIcon}
-							alt="Library"
+							alt={translateMessage("Library")}
 							className="size-10 opacity-80"
 						/>
 					}
-					label="Library Size"
+					label={translateMessage("Library Size")}
 					value={
 						<>
 							{databaseFormatted.value}{' '}
@@ -201,11 +202,11 @@ export function HeroStats({
 					icon={
 						<img
 							src={StorageIcon}
-							alt="Sidecars"
+							alt={translateMessage("Sidecars")}
 							className="size-10 opacity-80"
 						/>
 					}
-					label="Sidecar Storage"
+					label={translateMessage("Sidecar Storage")}
 					value={
 						<>
 							{sidecarFormatted.value}{' '}
@@ -223,11 +224,11 @@ export function HeroStats({
 					icon={
 						<img
 							src={DatabaseIcon}
-							alt="Sources"
+							alt={translateMessage("Sources")}
 							className="size-10 opacity-80"
 						/>
 					}
-					label="Sources"
+					label={translateMessage("Sources")}
 					value={sourceCount}
 					subtitle="kept in this library"
 					color="from-teal-500 to-green-500"
@@ -238,11 +239,11 @@ export function HeroStats({
 					icon={
 						<img
 							src={TagsIcon}
-							alt="Tags"
+							alt={translateMessage("Tags")}
 							className="size-10 opacity-80"
 						/>
 					}
-					label="Tags"
+					label={translateMessage("Tags")}
 					value={tagCount}
 					subtitle="organization labels"
 					color="from-pink-500 to-rose-500"

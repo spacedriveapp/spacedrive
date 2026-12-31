@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import { Pause, Play, X, CaretDown } from "@phosphor-icons/react";
 import { motion } from "framer-motion";
 import type { JobRenderer, JobRendererProps, JobDetailsRendererProps } from "./index";
@@ -230,7 +231,7 @@ function FileCopyCardContent({
 							<button
 								onClick={onCancel}
 								className="flex-shrink-0 flex items-center justify-center w-4 h-4 rounded-full bg-app-hover hover:bg-red-500 transition-colors"
-								title="Cancel job"
+								title={translateMessage("Cancel job")}
 							>
 								<X size={10} weight="bold" className="text-ink hover:text-white" />
 							</button>

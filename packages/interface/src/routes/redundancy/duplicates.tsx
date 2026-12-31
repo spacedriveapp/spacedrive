@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 /**
  * Duplicates: content this machine holds more than once, grouped by its
  * bytes, with a keeper chosen per group and one dialog to remove the rest.
@@ -15,7 +16,7 @@ import { TopBarItem, TopBarPortal } from "../../TopBar";
 import { formatBytes } from "../explorer/utils";
 
 const SIZES: { label: string; bytes: number }[] = [
-	{ label: "Any size", bytes: 0 },
+	{ get label(){return translateMessage("Any size");}, bytes: 0 },
 	{ label: "1 MB+", bytes: 1024 * 1024 },
 	{ label: "100 MB+", bytes: 100 * 1024 * 1024 },
 	{ label: "1 GB+", bytes: 1024 * 1024 * 1024 },
@@ -70,11 +71,11 @@ export function DuplicatesView() {
 		<div className="flex items-center gap-2">
 			<CircleButton
 				icon={ArrowLeft}
-				title="Back to Protection"
+				title={translateMessage("Back to Protection")}
 				onClick={() => navigate("/redundancy")}
 			/>
 			<Stack size={18} weight="bold" className="text-ink" />
-			<span className="text-sm font-semibold text-ink">Duplicates</span>
+			<span className="text-sm font-semibold text-ink">{translateMessage("Duplicates")}</span>
 		</div>
 	);
 
@@ -82,7 +83,7 @@ export function DuplicatesView() {
 		<>
 			<TopBarPortal
 				center={
-					<TopBarItem id="redundancy-duplicates-title" label="Duplicates" priority="high">
+					<TopBarItem id="redundancy-duplicates-title" label={translateMessage("Duplicates")} priority="high">
 						{titleItem}
 					</TopBarItem>
 				}
@@ -122,8 +123,7 @@ export function DuplicatesView() {
 						disabled={selected.length === 0}
 						onClick={remove}
 					>
-						Remove other copies
-					</Button>
+						{translateMessage("Remove other copies")}</Button>
 				</div>
 
 				<div className="flex-1 overflow-auto px-4 pb-4">

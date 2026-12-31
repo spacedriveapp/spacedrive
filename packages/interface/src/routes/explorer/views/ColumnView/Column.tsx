@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../../i18n";
 import { useRef, memo, useCallback } from "react";
 import { useVirtualizer, type VirtualItem } from "@tanstack/react-virtual";
 import clsx from "clsx";
@@ -163,7 +164,7 @@ export const Column = memo(function Column({
 				className="shrink-0 border-r border-app-line flex items-center justify-center"
 				style={{ width: `${viewSettings.columnWidth}px` }}
 			>
-				<div className="text-sm text-ink-dull">Loading...</div>
+				<div className="text-sm text-ink-dull">{translateMessage("Loading...")}</div>
 			</div>
 		);
 	}

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import {
 	ArrowClockwise,
 	CaretRight,
@@ -352,7 +353,7 @@ function PathStatusButton({path}: {path: SdPath}) {
 							context.watcher_state === 'active' &&
 							'!text-accent'
 					)}
-					title="Path status"
+					title={translateMessage("Path status")}
 				/>
 			</Popover.Trigger>
 			<Popover.Content
@@ -389,8 +390,7 @@ function PathStatusButton({path}: {path: SdPath}) {
 									{context.source.name}
 								</div>
 								<div className="text-ink-faint text-[9px] font-semibold uppercase tracking-wider">
-									Source
-								</div>
+									{translateMessage("Source")}</div>
 								<div className="mt-2 flex flex-wrap gap-2">
 									<StateChip
 										icon={Eye}
@@ -421,8 +421,7 @@ function PathStatusButton({path}: {path: SdPath}) {
 								onClick={() => void refetch()}
 								className="text-accent mt-1 font-medium hover:underline"
 							>
-								Try again
-							</button>
+								{translateMessage("Try again")}</button>
 						</div>
 					) : isLoading || !context ? (
 						<PathStatusSkeleton />
@@ -447,8 +446,7 @@ function PathStatusButton({path}: {path: SdPath}) {
 												{storageLabel}
 											</div>
 											<div className="text-ink-faint text-[10px]">
-												Not kept by a source
-											</div>
+												{translateMessage("Not kept by a source")}</div>
 										</div>
 									</div>
 								)}
@@ -465,8 +463,7 @@ function PathStatusButton({path}: {path: SdPath}) {
 												{context.volume.name}
 											</div>
 											<div className="text-ink-faint text-[9px] font-semibold uppercase tracking-wider">
-												Volume
-											</div>
+												{translateMessage("Volume")}</div>
 										</div>
 									</div>
 								)}
@@ -569,28 +566,28 @@ function PathStatusButton({path}: {path: SdPath}) {
 											/>
 										</Tooltip>
 										<Tooltip
-											label="Open source"
+											label={translateMessage("Open source")}
 											asChild
 											tooltipClassName="!z-[1000]"
 										>
 											<CircleButton
 												icon={Database}
 												size="lg"
-												title="Open source"
+												title={translateMessage("Open source")}
 												onClick={openSource}
 											/>
 										</Tooltip>
 									</>
 								) : canAddSource ? (
 									<Tooltip
-										label="Add as a source"
+										label={translateMessage("Add as a source")}
 										asChild
 										tooltipClassName="!z-[1000]"
 									>
 										<CircleButton
 											icon={Plus}
 											size="lg"
-											title="Add as a source"
+											title={translateMessage("Add as a source")}
 											onClick={addSource}
 										/>
 									</Tooltip>
@@ -598,14 +595,14 @@ function PathStatusButton({path}: {path: SdPath}) {
 
 								{context.volume && (
 									<Tooltip
-										label="Open volume in Storage"
+										label={translateMessage("Open volume in Storage")}
 										asChild
 										tooltipClassName="!z-[1000]"
 									>
 										<CircleButton
 											icon={HardDrive}
 											size="lg"
-											title="Open volume in Storage"
+											title={translateMessage("Open volume in Storage")}
 											onClick={openStorage}
 										/>
 									</Tooltip>
@@ -641,8 +638,7 @@ function PathStatusButton({path}: {path: SdPath}) {
 							{showDetails && (
 								<div className="border-app-line grid grid-cols-[88px_1fr] gap-x-3 gap-y-1.5 border-t px-4 py-3 text-[9px]">
 									<span className="text-ink-faint">
-										Source root
-									</span>
+										{translateMessage("Source root")}</span>
 									<span
 										className="text-ink-dull truncate text-right"
 										title={
@@ -652,16 +648,14 @@ function PathStatusButton({path}: {path: SdPath}) {
 										{context.source?.root ?? 'None'}
 									</span>
 									<span className="text-ink-faint">
-										Source record
-									</span>
+										{translateMessage("Source record")}</span>
 									<span className="text-ink-dull text-right">
 										{context.storage.source_record
 											? 'Committed'
 											: 'None'}
 									</span>
 									<span className="text-ink-faint">
-										Watch root
-									</span>
+										{translateMessage("Watch root")}</span>
 									<span
 										className="text-ink-dull truncate text-right"
 										title={
@@ -671,8 +665,7 @@ function PathStatusButton({path}: {path: SdPath}) {
 										{context.watcher_root ?? 'None'}
 									</span>
 									<span className="text-ink-faint">
-										Volume mount
-									</span>
+										{translateMessage("Volume mount")}</span>
 									<span
 										className="text-ink-dull truncate text-right"
 										title={
@@ -683,14 +676,12 @@ function PathStatusButton({path}: {path: SdPath}) {
 										{context.volume?.mount_point ?? 'None'}
 									</span>
 									<span className="text-ink-faint">
-										Arena
-									</span>
+										{translateMessage("Arena")}</span>
 									<span className="text-ink-dull text-right">
 										{statusLabel(context.map_state)}
 									</span>
 									<span className="text-ink-faint">
-										Restart cache
-									</span>
+										{translateMessage("Restart cache")}</span>
 									<span className="text-ink-dull text-right">
 										{context.storage.restart_cache
 											? 'Available'
@@ -885,7 +876,7 @@ export function PathBar({path, devices, onNavigate}: PathBarProps) {
 				>
 					<img
 						src={deviceInfo.icon}
-						alt="Device"
+						alt={translateMessage("Device")}
 						className="size-full"
 					/>
 				</button>
@@ -923,7 +914,7 @@ export function PathBar({path, devices, onNavigate}: PathBarProps) {
 							'cursor-text select-all',
 							'focus:outline-none focus:ring-0'
 						)}
-						placeholder="No path selected"
+						placeholder={translateMessage("No path selected")}
 					/>
 				) : isExpanded ? (
 					<div className="flex min-w-0 flex-1 items-center gap-1 overflow-hidden">
@@ -983,7 +974,7 @@ export function PathBar({path, devices, onNavigate}: PathBarProps) {
 							'cursor-text select-all',
 							'focus:outline-none focus:ring-0'
 						)}
-						placeholder="No path selected"
+						placeholder={translateMessage("No path selected")}
 					/>
 				)}
 			</motion.div>

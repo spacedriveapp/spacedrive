@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useState, useRef, useEffect } from "react";
 import { createPortal } from "react-dom";
 import { Sliders } from "@phosphor-icons/react";
@@ -22,16 +23,14 @@ export function ViewSettingsPanel({
 	return (
 		<div className="w-64 bg-app-box border border-app-line rounded-lg shadow-lg p-3 space-y-4">
 			<div className="text-xs font-semibold text-sidebar-ink uppercase tracking-wider">
-				View Settings
-			</div>
+				{translateMessage("View Settings")}</div>
 
 			{/* Column Width (Column View Only) */}
 			{viewMode === "column" && (
 				<div className="space-y-2">
 					<div className="flex items-center justify-between">
 						<label className="text-xs text-sidebar-inkDull">
-							Column Width
-						</label>
+							{translateMessage("Column Width")}</label>
 						<span className="text-xs text-sidebar-ink font-medium">
 							{viewSettings.columnWidth}px
 						</span>
@@ -83,7 +82,7 @@ export function ViewSettingsPanel({
 			{viewMode === "grid" && (
 				<div className="space-y-2">
 					<div className="flex items-center justify-between">
-						<label className="text-xs text-sidebar-inkDull">Gap Size</label>
+						<label className="text-xs text-sidebar-inkDull">{translateMessage("Gap Size")}</label>
 						<span className="text-xs text-sidebar-ink font-medium">
 							{viewSettings.gapSize}px
 						</span>
@@ -108,7 +107,7 @@ export function ViewSettingsPanel({
 			{viewMode === "size" && (
 				<div className="space-y-2">
 					<div className="flex items-center justify-between">
-						<label className="text-xs text-sidebar-inkDull">Items Shown</label>
+						<label className="text-xs text-sidebar-inkDull">{translateMessage("Items Shown")}</label>
 						<span className="text-xs text-sidebar-ink font-medium">
 							{Math.min(viewSettings.sizeViewItemLimit || 500, totalFileCount || 500)} / {totalFileCount || 0}
 						</span>
@@ -131,7 +130,7 @@ export function ViewSettingsPanel({
 
 			{/* Show File Size Toggle */}
 			<div className="flex items-center justify-between pt-1">
-				<label className="text-xs text-sidebar-inkDull">Show File Size</label>
+				<label className="text-xs text-sidebar-inkDull">{translateMessage("Show File Size")}</label>
 				<button
 					onClick={() =>
 						setViewSettings({ showFileSize: !viewSettings.showFileSize })
@@ -153,19 +152,19 @@ export function ViewSettingsPanel({
 
 			{(viewMode === "grid" || viewMode === "list") && (
 				<div className="space-y-1 pt-1">
-					<div className="text-[11px] font-medium text-sidebar-inkFaint">Video details</div>
+					<div className="text-[11px] font-medium text-sidebar-inkFaint">{translateMessage("Video details")}</div>
 					<ToggleRow
-						label="Duration"
+						label={translateMessage("Duration")}
 						value={viewSettings.showVideoDuration}
 						onChange={(showVideoDuration) => setViewSettings({ showVideoDuration })}
 					/>
 					<ToggleRow
-						label="Shot count"
+						label={translateMessage("Shot count")}
 						value={viewSettings.showShotCount}
 						onChange={(showShotCount) => setViewSettings({ showShotCount })}
 					/>
 					<ToggleRow
-						label="Transcript"
+						label={translateMessage("Transcript")}
 						value={viewSettings.showTranscriptMarker}
 						onChange={(showTranscriptMarker) => setViewSettings({ showTranscriptMarker })}
 					/>
@@ -174,7 +173,7 @@ export function ViewSettingsPanel({
 
 			{/* Folders First Toggle */}
 			<div className="flex items-center justify-between pt-1">
-				<label className="text-xs text-sidebar-inkDull">Folders First</label>
+				<label className="text-xs text-sidebar-inkDull">{translateMessage("Folders First")}</label>
 				<button
 					onClick={() =>
 						setViewSettings({ foldersFirst: !viewSettings.foldersFirst })
@@ -278,7 +277,7 @@ export function ViewSettings({ className, totalFileCount }: ViewSettingsProps) {
           icon={Sliders}
           onClick={() => setIsOpen(!isOpen)}
           active={isOpen}
-          title="View Settings"
+          title={translateMessage("View Settings")}
         />
       </div>
 

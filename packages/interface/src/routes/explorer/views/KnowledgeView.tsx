@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import type { Icon as PhosphorIcon } from "@phosphor-icons/react";
 import {
 	Sparkle,
@@ -157,8 +158,7 @@ export function KnowledgeView() {
 						<Sparkle className="size-8 text-accent" weight="fill" />
 						<div>
 							<h1 className="text-2xl font-semibold text-ink">
-								Knowledge View
-							</h1>
+								{translateMessage("Knowledge View")}</h1>
 							<p className="text-sm text-ink-dull">
 								AI-powered insights for {files.length} items
 							</p>
@@ -166,7 +166,7 @@ export function KnowledgeView() {
 					</div>
 
 					{/* Content Piles */}
-					<Section title="Content" icon={Folder}>
+					<Section title={translateMessage("Content")} icon={Folder}>
 						<div className="grid grid-cols-2 md:grid-cols-3 lg:grid-cols-6 gap-4">
 							{filesByKind.map(([kind, kindFiles]) => (
 								<ContentPile
@@ -181,7 +181,7 @@ export function KnowledgeView() {
 
 					{/* Tags */}
 					{allTags.length > 0 && (
-						<Section title="Tags" icon={TagIcon}>
+						<Section title={translateMessage("Tags")} icon={TagIcon}>
 							<div className="flex flex-wrap gap-2">
 								{allTags.map((tag) => (
 									<button
@@ -209,7 +209,7 @@ export function KnowledgeView() {
 					{/* Summary & Conversations */}
 					<div className="grid grid-cols-1 lg:grid-cols-2 gap-4">
 						{/* Summary */}
-						<Section title="Summary" icon={Sparkle}>
+						<Section title={translateMessage("Summary")} icon={Sparkle}>
 							<div className="space-y-2 text-sm text-ink-dull">
 								<p>
 									This directory contains {files.length} items
@@ -235,15 +235,15 @@ export function KnowledgeView() {
 						</Section>
 
 						{/* Conversations */}
-						<Section title="Conversations" icon={Chat}>
+						<Section title={translateMessage("Conversations")} icon={Chat}>
 							<div className="grid grid-cols-2 gap-2">
 								<ConversationCard
-									title="Organize photos"
+									title={translateMessage("Organize photos")}
 									preview="Can you help sort these by date?"
 									time="2h ago"
 								/>
 								<ConversationCard
-									title="Find duplicates"
+									title={translateMessage("Find duplicates")}
 									preview="Looking for duplicate files in..."
 									time="Yesterday"
 								/>
@@ -252,7 +252,7 @@ export function KnowledgeView() {
 					</div>
 
 					{/* Intelligence Sidecars */}
-					<Section title="Intelligence" icon={Database}>
+					<Section title={translateMessage("Intelligence")} icon={Database}>
 						<div className="grid grid-cols-1 md:grid-cols-2 gap-3">
 							<SidecarItem
 								kind="OCR Text"

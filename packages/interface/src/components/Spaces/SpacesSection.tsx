@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {FolderOpen, GearSix, Planet, Plus, Robot} from '@phosphor-icons/react';
 import type {Space} from '@sd/ts-client';
 import {useNavigate} from 'react-router-dom';
@@ -30,7 +31,7 @@ function SpaceItem({space, deviceSlug}: {space: Space; deviceSlug?: string}) {
 		items: [
 			{
 				icon: FolderOpen,
-				label: 'Open',
+				get label(){return translateMessage("Open");},
 				onClick: () => {
 					if (!href) return;
 					select();
@@ -40,14 +41,14 @@ function SpaceItem({space, deviceSlug}: {space: Space; deviceSlug?: string}) {
 			},
 			{
 				icon: Robot,
-				label: 'Give to an Agent…',
+				get label(){return translateMessage("Give to an Agent…");},
 				onClick: () => {
 					if (space.path) openGiveToAgent({path: space.path, name: space.name});
 				},
 				condition: () => !!space.path
 			},
 			{type: 'separator'},
-			{icon: GearSix, label: 'Space Settings…', onClick: () => openSettings(space)}
+			{icon: GearSix, get label(){return translateMessage("Space Settings…");}, onClick: () => openSettings(space)}
 		]
 	});
 
@@ -78,12 +79,12 @@ export function SpacesSection({deviceSlug}: {deviceSlug?: string}) {
 
 	return (
 		<SidebarSection
-			title="Spaces"
+			title={translateMessage("Spaces")}
 			action={
 				<button
 					type="button"
-					title="New workspace"
-					aria-label="New workspace"
+					title={translateMessage("New workspace")}
+					aria-label={translateMessage("New workspace")}
 					onClick={() =>
 						openCreate({
 							kind: 'workspace',

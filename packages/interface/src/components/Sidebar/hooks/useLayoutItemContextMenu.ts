@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import { useNavigate } from "react-router-dom";
 import {
 	FolderOpen,
@@ -45,7 +46,7 @@ export function useLayoutItemContextMenu({
 	const items: ContextMenuItem[] = [
 		{
 			icon: FolderOpen,
-			label: "Open",
+			get label(){return translateMessage("Open");},
 			onClick: () => {
 				if (path) {
 					// Extract pathname and search from the path
@@ -61,7 +62,7 @@ export function useLayoutItemContextMenu({
 		},
 		{
 			icon: Database,
-			label: "Index Volume",
+			get label(){return translateMessage("Index Volume");},
 			onClick: async () => {
 				if (isVolumeItem(item.item_type)) {
 					const fingerprint =
@@ -84,7 +85,7 @@ export function useLayoutItemContextMenu({
 		{ type: "separator" },
 		{
 			icon: MagnifyingGlass,
-			label: "Show in Finder",
+			get label(){return translateMessage("Show in Finder");},
 			onClick: async () => {
 				if (isPathItem(item.item_type)) {
 					const sdPath = item.item_type.Path.sd_path;
@@ -116,7 +117,7 @@ export function useLayoutItemContextMenu({
 		{ type: "separator" },
 		{
 			icon: Trash,
-			label: "Remove from Layout",
+			get label(){return translateMessage("Remove from Layout");},
 			onClick: async () => {
 				try {
 					await deleteItem.mutateAsync({ item_id: item.id });

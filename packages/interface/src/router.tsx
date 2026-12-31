@@ -1,3 +1,4 @@
+import {t as translateMessage} from "./i18n";
 import {createBrowserRouter, Navigate} from 'react-router-dom';
 import {JobsScreen} from './components/JobManager';
 import {AnalyzerView} from './routes/analyzer';
@@ -39,8 +40,7 @@ export const explorerRoutes = [
 				path: 'favorites',
 				element: (
 					<div className="text-ink flex h-full items-center justify-center">
-						Favorites (coming soon)
-					</div>
+						{translateMessage("Favorites (coming soon)")}</div>
 				)
 			},
 			{
@@ -108,8 +108,7 @@ export const explorerRoutes = [
 				path: 'search',
 				element: (
 					<div className="text-ink flex h-full items-center justify-center">
-						Search (coming soon)
-					</div>
+						{translateMessage("Search (coming soon)")}</div>
 				)
 			},
 			{

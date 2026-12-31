@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useNormalizedQuery } from "../../contexts/SpacedriveContext";
 import type { ContentKind } from "@sd/ts-client";
 import { getIcon } from "@sd/assets/util";
@@ -86,7 +87,7 @@ export function FileKindsView() {
 	if (isLoading) {
 		return (
 			<div className="flex items-center justify-center h-full">
-				<span className="text-ink-dull">Loading file kinds...</span>
+				<span className="text-ink-dull">{translateMessage("Loading file kinds...")}</span>
 			</div>
 		);
 	}
@@ -104,17 +105,15 @@ export function FileKindsView() {
 				<div className="flex items-center justify-between">
 					<div>
 						<h1 className="text-2xl font-bold text-ink">
-							File Kinds
-						</h1>
+							{translateMessage("File Kinds")}</h1>
 						<p className="text-sm text-ink-dull mt-1">
-							Browse your files by content type
-						</p>
+							{translateMessage("Browse your files by content type")}</p>
 					</div>
 					<div className="text-right">
 						<div className="text-2xl font-bold text-ink">
 							{formatFileCount(totalFiles)}
 						</div>
-						<div className="text-xs text-ink-dull">Total Files</div>
+						<div className="text-xs text-ink-dull">{translateMessage("Total Files")}</div>
 					</div>
 				</div>
 			</div>

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../i18n";
 import {toast} from '@spacedrive/primitives';
 import {useEffect} from 'react';
 import {usePlatform, type AvailableUpdate} from '../contexts/PlatformContext';
@@ -60,7 +61,7 @@ async function install(update: AvailableUpdate) {
 	} catch (error) {
 		toast.error(
 			{
-				title: 'Update failed',
+				get title(){return translateMessage("Update failed");},
 				body: error instanceof Error ? error.message : String(error)
 			},
 			{id}
@@ -92,7 +93,7 @@ export function useAutoUpdater() {
 					{
 						duration: Infinity,
 						action: {
-							label: 'Install and restart',
+							get label(){return translateMessage("Install and restart");},
 							onClick: () => void install(update)
 						},
 						cancel: 'Later'

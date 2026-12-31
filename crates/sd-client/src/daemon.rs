@@ -67,6 +67,10 @@ impl DaemonLaunchConfig {
 		if self.no_default_sources {
 			command.arg("--no-default-sources");
 		}
+		// The desktop coexistence override; unset keeps the derived port.
+		if let Ok(socket) = std::env::var("SD_DAEMON_SOCKET_ADDR") {
+			command.arg("--socket").arg(socket);
+		}
 		command.current_dir(std::env::current_dir()?);
 		Ok(command)
 	}

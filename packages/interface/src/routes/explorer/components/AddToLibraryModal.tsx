@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import { useState, type ReactNode } from "react";
 import { useForm } from "react-hook-form";
 import { useNavigate, type NavigateFunction } from "react-router-dom";
@@ -176,14 +177,14 @@ function AddToLibraryDialog(
 		{ title: string; description: string; icon: ReactNode; body: ReactNode; back?: Step }
 	> = {
 		pick: {
-			title: "Add to Library",
-			description: "Choose what to add",
+			get title(){return translateMessage("Add to Library");},
+			get description(){return translateMessage("Choose what to add");},
 			icon: <Books size={20} weight="fill" />,
 			body: <CategoryGrid onSelect={pickCategory} />,
 		},
 		folder: {
-			title: "Add a Folder",
-			description: "Choose a folder on this computer",
+			get title(){return translateMessage("Add a Folder");},
+			get description(){return translateMessage("Choose a folder on this computer");},
 			icon: <img src={FolderIcon} className="size-5" alt="" />,
 			body: (
 				<FolderPicker
@@ -195,8 +196,8 @@ function AddToLibraryDialog(
 			back: { kind: "pick" },
 		},
 		drive: {
-			title: "Add a Drive",
-			description: "Choose a connected drive to add whole",
+			get title(){return translateMessage("Add a Drive");},
+			get description(){return translateMessage("Choose a connected drive to add whole");},
 			icon: <HardDrive size={20} weight="fill" />,
 			body: (
 				<DrivePicker
@@ -208,15 +209,15 @@ function AddToLibraryDialog(
 			back: { kind: "pick" },
 		},
 		network: {
-			title: "Network Protocol",
-			description: "Choose a network file protocol",
+			get title(){return translateMessage("Network Protocol");},
+			get description(){return translateMessage("Choose a network file protocol");},
 			icon: <img src={ServerIcon} className="size-5" alt="" />,
 			body: <NetworkComingSoon />,
 			back: { kind: "pick" },
 		},
 		"cloud-provider": {
-			title: "Cloud Storage",
-			description: "Choose your cloud storage service",
+			get title(){return translateMessage("Cloud Storage");},
+			get description(){return translateMessage("Choose your cloud storage service");},
 			icon: cloudStepIcon,
 			body: (
 				<CloudProviderGrid
@@ -285,8 +286,7 @@ function Shell({
 					<div className="flex items-center gap-2">
 						{onBack && (
 							<Button type="button" variant="gray" size="sm" onClick={onBack}>
-								Back
-							</Button>
+								{translateMessage("Back")}</Button>
 						)}
 						{buttonsSideContent}
 					</div>
@@ -318,15 +318,14 @@ function CloudDialog({
 			onSubmit={submit}
 			title={`Connect ${provider.name}`}
 			icon={<img src={provider.icon} className="size-5" alt="" />}
-			description="Configure your cloud storage connection"
+			description={translateMessage("Configure your cloud storage connection")}
 			ctaLabel="Connect"
 			loading={pending}
 			onCancelled={true}
 			formClassName="!min-w-[520px] !max-w-[520px] max-h-[85vh] flex flex-col"
 			buttonsSideContent={
 				<Button type="button" variant="gray" size="sm" onClick={onBack}>
-					Back
-				</Button>
+					{translateMessage("Back")}</Button>
 			}
 		>
 			<CloudConnectionFields provider={provider} form={form} />
@@ -480,7 +479,7 @@ function SetupDialog({
 
 				{refusal && (
 					<Notice tone="warning">
-						<span className="font-medium text-ink">Cannot add this now.</span>{" "}
+						<span className="font-medium text-ink">{translateMessage("Cannot add this now.")}</span>{" "}
 						{refusal}
 					</Notice>
 				)}
@@ -530,8 +529,7 @@ function SetupDialog({
 
 				<div className="space-y-1.5">
 					<label className="text-xs font-medium text-ink-dull" htmlFor="add-name">
-						Name
-					</label>
+						{translateMessage("Name")}</label>
 					<Input
 						id="add-name"
 						size="sm"
@@ -543,7 +541,7 @@ function SetupDialog({
 
 				<div className="space-y-1.5">
 					<div className="flex items-center justify-between">
-						<div className="text-xs font-medium text-ink-dull">Settings for this add</div>
+						<div className="text-xs font-medium text-ink-dull">{translateMessage("Settings for this add")}</div>
 						{changed.length > 0 ? (
 							<button
 								type="button"
@@ -561,7 +559,7 @@ function SetupDialog({
 					</div>
 					<div className="divide-y divide-app-line overflow-hidden rounded-lg border border-app-line bg-app-box">
 						<Row
-							label="Store catalog"
+							label={translateMessage("Store catalog")}
 							changed={changed.includes("placement")}
 							description={
 								chosen.placement === "on_source"
@@ -576,7 +574,7 @@ function SetupDialog({
 							/>
 						</Row>
 						<Row
-							label="Keep an offline copy"
+							label={translateMessage("Keep an offline copy")}
 							changed={changed.includes("keep_offline_copy")}
 							muted={chosen.placement !== "on_source"}
 							description={
@@ -593,7 +591,7 @@ function SetupDialog({
 							/>
 						</Row>
 						<Row
-							label="Capture everything"
+							label={translateMessage("Capture everything")}
 							changed={changed.includes("unfiltered")}
 							description={
 								chosen.unfiltered
@@ -609,9 +607,9 @@ function SetupDialog({
 							/>
 						</Row>
 						<Row
-							label="Identify content"
+							label={translateMessage("Identify content")}
 							changed={changed.includes("identify_content")}
-							description="Hashes each file once the walk lands, so duplicates and integrity checks work."
+							description={translateMessage("Hashes each file once the walk lands, so duplicates and integrity checks work.")}
 						>
 							<Switch
 								size="sm"
@@ -626,7 +624,7 @@ function SetupDialog({
 					<RadixCheckbox
 						checked={saveAsDefaults}
 						onCheckedChange={(value) => setSaveAsDefaults(value === true)}
-						label="Use these changes as the library's defaults for later adds"
+						label={translateMessage("Use these changes as the library's defaults for later adds")}
 						labelClassName="text-xs text-ink-dull"
 					/>
 				)}
@@ -681,8 +679,7 @@ function Row({
 					<span className="text-sm text-ink">{label}</span>
 					{changed && (
 						<span className="rounded-full bg-accent/15 px-1.5 py-px text-[10px] font-medium text-accent">
-							changed
-						</span>
+							{translateMessage("changed")}</span>
 					)}
 				</div>
 				<span className="text-tiny leading-snug text-ink-faint">{description}</span>
@@ -693,8 +690,8 @@ function Row({
 }
 
 const PLACEMENTS: { value: StorePlacement; label: string }[] = [
-	{ value: "in_library", label: "In library" },
-	{ value: "on_source", label: "On source" },
+	{ value: "in_library", get label(){return translateMessage("In library");} },
+	{ value: "on_source", get label(){return translateMessage("On source");} },
 ];
 
 function PlacementPicker({
@@ -820,9 +817,9 @@ function DoneDialog({
 	const settings = result?.settings;
 	const facts: { label: string; value: string }[] = result
 		? [
-				{ label: "Root", value: result.root },
+				{ get label(){return translateMessage("Root");}, value: result.root },
 				{
-					label: "Catalog",
+					get label(){return translateMessage("Catalog");},
 					value: result.store_path
 						? result.store_path
 						: settings?.placement === "on_source"
@@ -830,24 +827,24 @@ function DoneDialog({
 							: "In the library",
 				},
 				{
-					label: "Identity",
+					get label(){return translateMessage("Identity");},
 					value: result.catalog_reused
 						? "Catalog reused; continuing where it left off"
 						: "New catalog",
 				},
 				{
-					label: "Capture",
+					get label(){return translateMessage("Capture");},
 					value: settings?.unfiltered ? "Everything" : "Filtered",
 				},
 				{
-					label: "Identify content",
+					get label(){return translateMessage("Identify content");},
 					value: settings?.identify_content === false ? "Off" : "On",
 				},
 			]
 		: [];
 	if (result && settings?.placement === "on_source") {
 		facts.push({
-			label: "Offline copy",
+			get label(){return translateMessage("Offline copy");},
 			value: settings.keep_offline_copy === false ? "Off" : "On",
 		});
 	}
@@ -864,8 +861,7 @@ function DoneDialog({
 			buttonsSideContent={
 				onOpen ? (
 					<Button type="button" variant="gray" size="sm" onClick={onOpen}>
-						Open
-					</Button>
+						{translateMessage("Open")}</Button>
 				) : undefined
 			}
 		>

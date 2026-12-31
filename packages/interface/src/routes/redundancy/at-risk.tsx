@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 /**
  * At-Risk / Redundant Files View
  *
@@ -75,7 +76,7 @@ export function AtRiskFiles() {
 			<div className="flex items-center gap-2">
 				<CircleButton
 					icon={ArrowLeft}
-					title="Back to Protection"
+					title={translateMessage("Back to Protection")}
 					onClick={() => navigate('/redundancy')}
 				/>
 				<ShieldWarning

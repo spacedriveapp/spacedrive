@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../../i18n";
 import { memo, useCallback } from "react";
 import { flexRender, type Row } from "@tanstack/react-table";
 import clsx from "clsx";
@@ -227,7 +228,7 @@ function FootageCell({
 		return <span className="tabular-nums">{footage?.shots ?? ""}</span>;
 	}
 	return footage?.transcript ? (
-		<Subtitles size={14} weight="bold" aria-label="Has a transcript" />
+		<Subtitles size={14} weight="bold" aria-label={translateMessage("Has a transcript")} />
 	) : null;
 }
 

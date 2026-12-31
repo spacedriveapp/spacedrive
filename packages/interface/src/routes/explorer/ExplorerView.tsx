@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import {
 	ArrowLeft,
 	ArrowRight,
@@ -261,7 +262,7 @@ export function ExplorerView({
 						<>
 							<TopBarItem
 								id="sidebar-toggle"
-								label="Sidebar"
+								label={translateMessage("Sidebar")}
 								priority="normal"
 								onClick={() =>
 									setSidebarVisible(!sidebarVisible)
@@ -277,7 +278,7 @@ export function ExplorerView({
 							</TopBarItem>
 							<TopBarItem
 								id="navigation"
-								label="Navigation"
+								label={translateMessage("Navigation")}
 								priority="high"
 							>
 								<CircleButtonGroup>
@@ -296,7 +297,7 @@ export function ExplorerView({
 							{pathBarPath && (
 								<TopBarItem
 									id="path-bar"
-									label="Path"
+									label={translateMessage("Path")}
 									priority="high"
 								>
 									<PathBar
@@ -309,7 +310,7 @@ export function ExplorerView({
 							{currentView && (
 								<TopBarItem
 									id="virtual-path-bar"
-									label="Path"
+									label={translateMessage("Path")}
 									priority="high"
 								>
 									<VirtualPathBar
@@ -324,7 +325,7 @@ export function ExplorerView({
 						<>
 							<TopBarItem
 								id="search"
-								label="Search"
+								label={translateMessage("Search")}
 								priority="high"
 							>
 								<div ref={searchFieldRef}>
@@ -350,7 +351,7 @@ export function ExplorerView({
 							</TopBarItem>
 							<TopBarItem
 								id="tag-mode"
-								label="Tags"
+								label={translateMessage("Tags")}
 								priority="low"
 								onClick={() => setTagModeActive(!tagModeActive)}
 							>
@@ -364,7 +365,7 @@ export function ExplorerView({
 							</TopBarItem>
 							<TopBarItem
 								id="view-mode"
-								label="Views"
+								label={translateMessage("Views")}
 								priority="normal"
 								submenuContent={viewModeSubmenu}
 							>
@@ -375,7 +376,7 @@ export function ExplorerView({
 							</TopBarItem>
 							<TopBarItem
 								id="view-settings"
-								label="View Settings"
+								label={translateMessage("View Settings")}
 								priority="low"
 								submenuContent={viewSettingsSubmenu}
 							>
@@ -385,7 +386,7 @@ export function ExplorerView({
 							</TopBarItem>
 							<TopBarItem
 								id="sort"
-								label="Sort"
+								label={translateMessage("Sort")}
 								priority="low"
 								submenuContent={sortSubmenu}
 							>
@@ -397,7 +398,7 @@ export function ExplorerView({
 							</TopBarItem>
 							<TopBarItem
 								id="inspector-toggle"
-								label="Inspector"
+								label={translateMessage("Inspector")}
 								priority="high"
 								onClick={() =>
 									setInspectorVisible(!inspectorVisible)

@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 import { useEffect, useState } from 'react';
 import { Power, Check, Warning, CircleNotch } from '@phosphor-icons/react';
 import { usePlatform } from '../../contexts/PlatformContext';
@@ -97,17 +98,16 @@ export function DaemonManager() {
 			{/* Header */}
 			<div className="flex items-center justify-between">
 				<div>
-					<h1 className="text-2xl font-semibold text-ink">Daemon Manager</h1>
+					<h1 className="text-2xl font-semibold text-ink">{translateMessage("Daemon Manager")}</h1>
 					<p className="text-sm text-ink-dull mt-1">
-						Control the Spacedrive daemon process
-					</p>
+						{translateMessage("Control the Spacedrive daemon process")}</p>
 				</div>
 			</div>
 
 			{/* Status Card */}
 			<div className="bg-app-box border border-app-line rounded-lg p-4">
 				<div className="flex items-center justify-between mb-4">
-					<h2 className="text-lg font-medium text-ink">Status</h2>
+					<h2 className="text-lg font-medium text-ink">{translateMessage("Status")}</h2>
 					<div className="flex items-center gap-2">
 						<StatusIcon
 							className={`size-5 ${getStatusColor()} ${
@@ -129,19 +129,19 @@ export function DaemonManager() {
 
 				<div className="space-y-2 text-sm">
 					<div className="flex justify-between">
-						<span className="text-ink-dull">Socket Path:</span>
+						<span className="text-ink-dull">{translateMessage("Socket Path:")}</span>
 						<span className="text-ink font-mono text-xs">
 							{status?.socket_path || 'N/A'}
 						</span>
 					</div>
 					<div className="flex justify-between">
-						<span className="text-ink-dull">Server URL:</span>
+						<span className="text-ink-dull">{translateMessage("Server URL:")}</span>
 						<span className="text-ink font-mono text-xs">
 							{status?.server_url || 'N/A'}
 						</span>
 					</div>
 					<div className="flex justify-between">
-						<span className="text-ink-dull">Started by App:</span>
+						<span className="text-ink-dull">{translateMessage("Started by App:")}</span>
 						<span className="text-ink">
 							{status?.started_by_us ? 'Yes' : 'No'}
 						</span>
@@ -152,22 +152,20 @@ export function DaemonManager() {
 					onClick={checkDaemonStatus}
 					className="mt-4 w-full px-4 py-2 bg-accent hover:bg-accent-deep text-white rounded-md text-sm font-medium transition-colors"
 				>
-					Refresh Status
-				</button>
+					{translateMessage("Refresh Status")}</button>
 			</div>
 
 			{/* Settings Card */}
 			<div className="bg-app-box border border-app-line rounded-lg p-4">
-				<h2 className="text-lg font-medium text-ink mb-4">Settings</h2>
+				<h2 className="text-lg font-medium text-ink mb-4">{translateMessage("Settings")}</h2>
 
 				<div className="space-y-4">
 					{/* Auto-start Toggle */}
 					<div className="flex items-center justify-between">
 						<div>
-							<h3 className="text-sm font-medium text-ink">Auto-start Daemon</h3>
+							<h3 className="text-sm font-medium text-ink">{translateMessage("Auto-start Daemon")}</h3>
 							<p className="text-xs text-ink-dull mt-1">
-								Start daemon automatically when app launches
-							</p>
+								{translateMessage("Start daemon automatically when app launches")}</p>
 						</div>
 						<button
 							onClick={() => setAutoStart(!autoStart)}
@@ -186,10 +184,9 @@ export function DaemonManager() {
 					{/* Run in Process Toggle */}
 					<div className="flex items-center justify-between">
 						<div>
-							<h3 className="text-sm font-medium text-ink">Run in Process</h3>
+							<h3 className="text-sm font-medium text-ink">{translateMessage("Run in Process")}</h3>
 							<p className="text-xs text-ink-dull mt-1">
-								Run daemon in the app process (fallback if background permission denied)
-							</p>
+								{translateMessage("Run daemon in the app process (fallback if background permission denied)")}</p>
 						</div>
 						<button
 							onClick={() => setRunInProcess(!runInProcess)}
@@ -212,7 +209,7 @@ export function DaemonManager() {
 				<div className="flex items-start gap-3">
 					<Warning className="size-5 text-yellow-500 flex-shrink-0 mt-0.5" weight="fill" />
 					<div>
-						<h3 className="text-sm font-medium text-ink">macOS Background Items</h3>
+						<h3 className="text-sm font-medium text-ink">{translateMessage("macOS Background Items")}</h3>
 						<p className="text-xs text-ink-dull mt-1">
 							On macOS, running background processes requires permission. If the daemon fails to
 							start automatically, check System Settings → General → Login Items & Extensions
@@ -222,8 +219,7 @@ export function DaemonManager() {
 							onClick={handleOpenSettings}
 							className="mt-2 text-xs text-accent hover:text-accent-deep font-medium"
 						>
-							Open System Settings →
-						</button>
+							{translateMessage("Open System Settings →")}</button>
 					</div>
 				</div>
 			</div>

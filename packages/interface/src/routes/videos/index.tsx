@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../i18n";
 /**
  * Videos: every video in the library, across every source, in the normal
  * explorer. It is a saved search (content kind = video) rather than a page of
@@ -22,8 +23,8 @@ const VIDEO_FILTERS: SearchFilters = {
 };
 
 const FOOTAGE_FILTERS = [
-	{param: 'transcript', label: 'Has transcript'},
-	{param: 'analyzed', label: 'Analyzed'}
+	{param: 'transcript', get label(){return translateMessage("Has transcript");}},
+	{param: 'analyzed', get label(){return translateMessage("Analyzed");}}
 ] as const;
 
 export function VideosView() {
@@ -61,7 +62,7 @@ export function VideosView() {
 		return (
 			<div className="flex items-center gap-2">
 				<FilmStrip size={18} weight="bold" className="text-ink-dull" />
-				<span className="text-ink text-sm font-semibold">Videos</span>
+				<span className="text-ink text-sm font-semibold">{translateMessage("Videos")}</span>
 				{FOOTAGE_FILTERS.map(({param, label}) => {
 					const active = searchParams.has(param);
 					return (
@@ -89,7 +90,7 @@ export function VideosView() {
 		<>
 			<TopBarPortal
 				center={
-					<TopBarItem id="videos-title" label="Videos" priority="high">
+					<TopBarItem id="videos-title" label={translateMessage("Videos")} priority="high">
 						{titleItem}
 					</TopBarItem>
 				}

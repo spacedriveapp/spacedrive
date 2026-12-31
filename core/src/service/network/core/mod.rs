@@ -56,6 +56,42 @@ fn configured_relay_url() -> Option<RelayUrl> {
 	}
 }
 
+/// Optional, fail-closed two-machine LAN profile. Addresses only replace
+/// discovery; authentication and the normal pairing handshake are unchanged.
+#[derive(Clone, Copy)]
+struct LanPeer {
+	local: std::net::SocketAddrV4,
+	remote: std::net::SocketAddrV4,
+	id: EndpointId,
+}
+
+fn lan_peer() -> Result<Option<LanPeer>> {
+	parse_lan_peer(["SD_LAN_BIND", "SD_LAN_REMOTE", "SD_LAN_ID"].map(|key| std::env::var(key).ok()))
+}
+
+fn parse_lan_peer(values: [Option<String>; 3]) -> Result<Option<LanPeer>> {
+	let invalid = || {
+		NetworkingError::ConnectionFailed("SD_LAN_BIND, SD_LAN_REMOTE and SD_LAN_ID must name two different private IPv4 hosts, nonzero ports and a valid endpoint ID".into())
+	};
+	if values.iter().all(Option::is_none) {
+		return Ok(None);
+	}
+	let [local, remote, id] = values;
+	let peer = LanPeer {
+		local: local.ok_or_else(invalid)?.parse().map_err(|_| invalid())?,
+		remote: remote.ok_or_else(invalid)?.parse().map_err(|_| invalid())?,
+		id: id.ok_or_else(invalid)?.parse().map_err(|_| invalid())?,
+	};
+	if peer.local.ip() == peer.remote.ip()
+		|| [peer.local, peer.remote]
+			.iter()
+			.any(|addr| !addr.ip().is_private() || addr.port() == 0)
+	{
+		return Err(invalid());
+	}
+	Ok(Some(peer))
+}
+
 /// Central networking event types
 #[derive(Debug, Clone)]
 pub enum NetworkEvent {
@@ -260,14 +296,19 @@ impl NetworkingService {
 		// service can't bind and endpoint creation fails wholesale. Fall back to
 		// pkarr + DNS-only discovery in that case — remote pairing via node ID
 		// continues to work, we just lose local-network auto-discovery.
-		let relay_mode = match configured_relay_url() {
-			Some(url) => {
-				self.logger
-					.info(&format!("Using relay {url} from {RELAY_URL_ENV}"))
-					.await;
-				RelayMode::Custom(iroh::RelayMap::from(url))
+		let lan = lan_peer()?;
+		let relay_mode = if lan.is_some() {
+			RelayMode::Disabled
+		} else {
+			match configured_relay_url() {
+				Some(url) => {
+					self.logger
+						.info(&format!("Using relay {url} from {RELAY_URL_ENV}"))
+						.await;
+					RelayMode::Custom(iroh::RelayMap::from(url))
+				}
+				None => RelayMode::Default,
 			}
-			None => RelayMode::Default,
 		};
 		let build_endpoint = |with_mdns: bool| {
 			let relay_mode = relay_mode.clone();
@@ -282,26 +323,43 @@ impl NetworkingService {
 					BYTERANGE_ALPN.to_vec(),
 					REMOTE_OPS_ALPN.to_vec(),
 				])
-				.relay_mode(relay_mode)
-				.discovery(PkarrPublisher::n0_dns())
-				.discovery(DnsDiscovery::n0_dns())
-				.bind_addr_v4(std::net::SocketAddrV4::new(
-					std::net::Ipv4Addr::UNSPECIFIED,
-					0,
-				))
-				.bind_addr_v6(std::net::SocketAddrV6::new(
-					std::net::Ipv6Addr::UNSPECIFIED,
-					0,
-					0,
-					0,
-				));
-			if with_mdns {
-				builder = builder.discovery(MdnsDiscovery::builder());
+				.relay_mode(relay_mode);
+			if let Some(peer) = lan {
+				let peers = iroh::discovery::static_provider::StaticProvider::new();
+				peers
+					.add_endpoint_info(EndpointAddr::new(peer.id).with_ip_addr(peer.remote.into()));
+				builder = builder
+					.clear_discovery()
+					.discovery(peers)
+					.bind_addr_v4(peer.local)
+					.bind_addr_v6(std::net::SocketAddrV6::new(
+						std::net::Ipv6Addr::LOCALHOST,
+						0,
+						0,
+						0,
+					));
+			} else {
+				builder = builder
+					.discovery(PkarrPublisher::n0_dns())
+					.discovery(DnsDiscovery::n0_dns())
+					.bind_addr_v4(std::net::SocketAddrV4::new(
+						std::net::Ipv4Addr::UNSPECIFIED,
+						0,
+					))
+					.bind_addr_v6(std::net::SocketAddrV6::new(
+						std::net::Ipv6Addr::UNSPECIFIED,
+						0,
+						0,
+						0,
+					));
+				if with_mdns {
+					builder = builder.discovery(MdnsDiscovery::builder());
+				}
 			}
 			builder.bind()
 		};
 
-		let mdns_disabled = std::env::var_os(DISABLE_MDNS_ENV).is_some();
+		let mdns_disabled = lan.is_some() || std::env::var_os(DISABLE_MDNS_ENV).is_some();
 		if mdns_disabled {
 			self.logger
 				.info(&format!("mDNS discovery disabled by {DISABLE_MDNS_ENV}"))
@@ -310,7 +368,9 @@ impl NetworkingService {
 		let endpoint = match build_endpoint(!mdns_disabled).await {
 			Ok(ep) => {
 				self.logger
-					.info(if mdns_disabled {
+					.info(if lan.is_some() {
+						"Direct LAN endpoint: static peer only, relay and public discovery disabled"
+					} else if mdns_disabled {
 						"Endpoint bound successfully with pkarr + DNS discovery"
 					} else {
 						"Endpoint bound successfully with mDNS + pkarr discovery enabled"
@@ -345,6 +405,16 @@ impl NetworkingService {
 			}
 		};
 
+		if let Some(peer) = lan {
+			if !endpoint
+				.bound_sockets()
+				.contains(&std::net::SocketAddr::V4(peer.local))
+			{
+				return Err(NetworkingError::ConnectionFailed(
+					"LAN port unavailable".into(),
+				));
+			}
+		}
 		// Store endpoint reference for other methods
 		self.endpoint = Some(endpoint.clone());
 
@@ -1040,7 +1110,35 @@ impl NetworkingService {
 		self.device_registry.clone()
 	}
 
-	/// Get the Iroh endpoint for network communication
+	/// Resolve the pinned endpoint to the device registered by the pairing handshake.
+	pub async fn lan_target(&self) -> Option<crate::ops::network::status::output::LanTarget> {
+		let peer = lan_peer().ok()??;
+		let registry = self.device_registry.read().await;
+		let device_id = registry.get_device_by_node(peer.id);
+		let info = registry
+			.get_paired_devices()
+			.into_iter()
+			.find(|info| Some(info.device_id) == device_id);
+		Some(crate::ops::network::status::output::LanTarget {
+			device_id,
+			device_slug: info.as_ref().map(|v| v.device_slug.clone()),
+			device_name: info.map(|v| v.device_name),
+			address: peer.remote.to_string(),
+		})
+	}
+
+	/// Actual transport for the configured LAN peer, if LAN mode is enabled.
+	pub fn lan_route(&self) -> Option<String> {
+		let peer = lan_peer().ok()??;
+		let ep = self.endpoint.as_ref()?;
+		Some(
+			ep.conn_type(peer.id)
+				.map(|mut w| w.get().to_string())
+				.unwrap_or_else(|| "none".into()),
+		)
+	}
+
+	/// Get the Iroh endpoint for network communication.
 	pub fn endpoint(&self) -> Option<&Endpoint> {
 		self.endpoint.as_ref()
 	}
@@ -1437,6 +1535,9 @@ impl NetworkingService {
 			)?;
 		}
 
+		if lan_peer()?.is_some() {
+			return Ok((pairing_code.to_string(), 300));
+		}
 		// Publish pairing session via mDNS using user_data field
 		// The joiner will filter discovered nodes by this session_id
 		let endpoint = self.endpoint.as_ref().ok_or(NetworkingError::Protocol(
@@ -1562,7 +1663,23 @@ impl NetworkingService {
 				.await;
 		}
 
-		let discovery_result = if force_relay {
+		let lan = lan_peer()?;
+		let discovery_result = if let Some(peer) = lan {
+			if force_relay || pairing_code_clone.node_id().is_some_and(|id| id != peer.id) {
+				return Err(NetworkingError::ConnectionFailed(
+					"Pairing target does not match the LAN profile".into(),
+				));
+			}
+			let addr = EndpointAddr::new(peer.id).with_ip_addr(peer.remote.into());
+			tokio::time::timeout(
+				std::time::Duration::from_secs(15),
+				self.connect_to_node(addr, false),
+			)
+			.await
+			.map_err(|_| {
+				NetworkingError::ConnectionFailed("Direct LAN connection timed out".into())
+			})?
+		} else if force_relay {
 			// Force relay: only try relay discovery
 			match self.try_relay_discovery(&pairing_code_clone).await {
 				Ok(()) => {
@@ -1715,8 +1832,10 @@ impl NetworkingService {
 			}
 		}
 
-		// Get the potentially updated list of connected nodes
-		let connected_nodes = self.get_raw_connected_nodes().await;
+		let mut connected_nodes = self.get_raw_connected_nodes().await;
+		if let Some(peer) = lan {
+			connected_nodes.retain(|id| *id == peer.id);
+		}
 
 		if !connected_nodes.is_empty() {
 			self.logger
@@ -2068,3 +2187,61 @@ async fn spawn_connection_watcher_task(
 // Ensure NetworkingService is Send + Sync for proper async usage
 unsafe impl Send for NetworkingService {}
 unsafe impl Sync for NetworkingService {}
+
+#[cfg(test)]
+mod lan_profile_tests {
+	use super::*;
+
+	fn profile() -> [Option<String>; 3] {
+		[
+			Some("10.42.0.10:47963".into()),
+			Some("10.42.0.11:47963".into()),
+			Some(iroh::SecretKey::from_bytes(&[7u8; 32]).public().to_string()),
+		]
+	}
+
+	#[test]
+	fn absent_profile_preserves_default_networking() {
+		assert!(parse_lan_peer([None, None, None]).unwrap().is_none());
+	}
+
+	#[test]
+	fn complete_profile_keeps_the_peer_identity() {
+		let values = profile();
+		let expected = values[2].clone().unwrap();
+		let peer = parse_lan_peer(values).unwrap().unwrap();
+		assert_eq!(peer.id.to_string(), expected);
+		assert_eq!(peer.remote.to_string(), "10.42.0.11:47963");
+	}
+
+	#[test]
+	fn partial_profile_is_an_error_instead_of_enabling_relays() {
+		for i in 0..3 {
+			let mut values = profile();
+			values[i] = None;
+			assert!(parse_lan_peer(values).is_err());
+		}
+	}
+
+	#[test]
+	fn unusable_or_non_lan_addresses_are_rejected() {
+		for address in [
+			"0.0.0.0:47963",
+			"127.0.0.1:47963",
+			"8.8.8.8:47963",
+			"10.42.0.11:0",
+			"[::1]:47963",
+			"bad",
+		] {
+			let mut values = profile();
+			values[1] = Some(address.into());
+			assert!(parse_lan_peer(values).is_err(), "{address}");
+		}
+		let mut values = profile();
+		values[1] = values[0].clone();
+		assert!(parse_lan_peer(values).is_err());
+		let mut values = profile();
+		values[2] = Some("invalid".into());
+		assert!(parse_lan_peer(values).is_err());
+	}
+}

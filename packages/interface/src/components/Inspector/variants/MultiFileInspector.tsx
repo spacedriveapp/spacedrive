@@ -1,3 +1,4 @@
+import {t as translateMessage} from "../../../i18n";
 import {
 	Files,
 	Tag as TagIcon,
@@ -134,14 +135,14 @@ export function MultiFileInspector({ files }: MultiFileInspectorProps) {
 			<Divider />
 
 			{/* Summary section */}
-			<Section title="Summary" icon={Files}>
-				<InfoRow label="Total Size" value={formatBytes(aggregatedData.totalSize)} />
-				<InfoRow label="Items" value={files.length} />
+			<Section title={translateMessage("Summary")} icon={Files}>
+				<InfoRow label={translateMessage("Total Size")} value={formatBytes(aggregatedData.totalSize)} />
+				<InfoRow label={translateMessage("Items")} value={files.length} />
 			</Section>
 
 			{/* File types breakdown */}
 			{aggregatedData.kindCounts.length > 0 && (
-				<Section title="Types" icon={Folder}>
+				<Section title={translateMessage("Types")} icon={Folder}>
 					{aggregatedData.kindCounts.slice(0, 5).map(([kind, count]) => (
 						<InfoRow
 							key={kind}
@@ -154,7 +155,7 @@ export function MultiFileInspector({ files }: MultiFileInspectorProps) {
 
 			{/* Tags with opacity based on coverage */}
 			{aggregatedData.tags.length > 0 && (
-				<Section title="Tags" icon={TagIcon}>
+				<Section title={translateMessage("Tags")} icon={TagIcon}>
 					<div className="flex flex-wrap gap-1.5">
 						{aggregatedData.tags.map((tag) => {
 							const coverage = tag.count / files.length;
@@ -184,10 +185,10 @@ export function MultiFileInspector({ files }: MultiFileInspectorProps) {
 			{/* Date ranges */}
 			{(aggregatedData.dateRanges.created ||
 				aggregatedData.dateRanges.modified) && (
-				<Section title="Dates" icon={Calendar}>
+				<Section title={translateMessage("Dates")} icon={Calendar}>
 					{aggregatedData.dateRanges.created && (
 						<InfoRow
-							label="Created"
+							label={translateMessage("Created")}
 							value={
 								aggregatedData.dateRanges.created.earliest ===
 								aggregatedData.dateRanges.created.latest
@@ -204,7 +205,7 @@ export function MultiFileInspector({ files }: MultiFileInspectorProps) {
 					)}
 					{aggregatedData.dateRanges.modified && (
 						<InfoRow
-							label="Modified"
+							label={translateMessage("Modified")}
 							value={
 								aggregatedData.dateRanges.modified.earliest ===
 								aggregatedData.dateRanges.modified.latest

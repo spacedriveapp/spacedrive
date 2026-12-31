@@ -1692,6 +1692,8 @@ async fn start_daemon(
 	let child = std::process::Command::new(daemon_path)
 		.arg("--data-dir")
 		.arg(data_dir)
+		.arg("--socket")
+		.arg(socket_addr)
 		.stdout(std::process::Stdio::null())
 		.stderr(std::process::Stdio::null())
 		.spawn()
@@ -2204,11 +2206,19 @@ fn main() {
 				tracing::info!("Drag ended callback registered");
 			}
 
-			// Get data directory (use default Spacedrive location)
-			let data_dir =
-				sd_tauri_core::default_data_dir().expect("Failed to get default data directory");
+			// Get data directory: SD_DATA_DIR overrides the default
+			// Spacedrive location; the daemon this app spawns is handed the
+			// same directory so both agree.
+			let data_dir = match std::env::var("SD_DATA_DIR") {
+				Ok(dir) => std::path::PathBuf::from(dir),
+				Err(_) => sd_tauri_core::default_data_dir().expect("Failed to get default data directory"),
+			};
 
-			let socket_addr = "127.0.0.1:6969".to_string();
+			// RPC socket: SD_DAEMON_SOCKET_ADDR overrides the default
+			// loopback address; without it the default instance keeps
+			// 127.0.0.1:6969.
+			let socket_addr = std::env::var("SD_DAEMON_SOCKET_ADDR")
+				.unwrap_or_else(|_| "127.0.0.1:6969".to_string());
 
 			// Initialize state immediately (before async operations)
 			let daemon_state = Arc::new(RwLock::new(DaemonState {
