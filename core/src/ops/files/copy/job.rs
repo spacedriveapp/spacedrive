@@ -700,7 +700,7 @@ impl JobHandler for FileCopyJob {
 							None => false,
 						};
 					let mut merge = Merge::new(&ctx, policy, is_move, moving, HashMap::new())
-						.copying(method.clone())
+						.copying(method.clone(), self.options.verify_checksum)
 						.sparing(&own);
 					let walked = match merge.folder(index, source_path, dest_path).await {
 						Ok(()) => ctx.check_interrupt().await,

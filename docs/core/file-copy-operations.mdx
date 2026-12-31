@@ -64,7 +64,7 @@ Performs chunked streaming copies for cross-volume operations or when you need p
 The implementation supports:
 
 - Volume-aware buffer sizing (queries VolumeManager for optimal chunk size)
-- Blake3 checksum verification during transfer
+- Blake3 checksum verification, which reads the finished copy back
 - Cancellation with automatic cleanup of partial files
 - Permission and timestamp preservation
 - Directory recursion with per-file progress
@@ -135,11 +135,23 @@ The job reports progress through five phases:
 
 Copy operations collect errors in a `failed_copies` vector rather than stopping execution. This lets you see which files succeeded and which failed in a single job run.
 
-For move operations, if the copy succeeds but source deletion fails, the operation logs the error but doesn't mark the file as failed. The file exists at the destination, which is the primary goal of the operation.
+A move that copies removes a source item only when it is unchanged since before the copy and its copy is in place. Otherwise the item stays at the source and counts as failed, with an error that names it. This also applies when a folder merges into one that is already at the destination.
+
+A merge does not write through a link. If the destination has a link where the source has a folder, that folder is refused and stays at the source, even when the link was put there on purpose. To merge into the folder the link points at, choose that folder as the destination.
+
+With Overwrite, a job never replaces an item it put in place itself. If two source items come to the same name at the destination, the first one lands and the second is refused and stays at the source. This covers names that differ only in case on a volume that treats them as one.
 
 <Callout type="warn">
 When using checksum verification, corrupted copies are automatically deleted to prevent partial or incorrect files from persisting.
 </Callout>
+
+## Checksum Verification
+
+With verification on, each copied file is read back in full and compared with what was read from the source, before it takes its final name. A file that does not match is reported as failed.
+
+- **Cost:** a streamed copy reads the whole destination file once more. A fast copy reads both files in full, so an instant clone takes as long as reading the file twice.
+- **What it shows:** the system is asked not to answer from its cache (`F_NOCACHE` on Apple platforms, `posix_fadvise` on Linux), but it may still do so, and drives have caches of their own. A match means the system returns the right bytes for the file. It does not prove that they are on the physical medium.
+- **What it skips:** a move on one volume is a rename and copies nothing, so there is nothing to verify.
 
 ## Job Resumption
 

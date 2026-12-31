@@ -3,6 +3,7 @@
 //! without being named.
 
 mod merging;
+mod verifying;
 
 use std::{path::Path, sync::mpsc, time::Duration};
 

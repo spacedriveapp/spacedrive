@@ -378,6 +378,8 @@ pub(crate) struct Merge<'a, 'c> {
 	moving: bool,
 	/// How a file that is not renamed is copied.
 	method: CopyMethod,
+	/// Whether each copied file is read back and compared.
+	verify: bool,
 	/// What the job has put in place so far, which it never replaces.
 	own: OwnItems,
 	plan: HashMap<String, ChangeKind>,
@@ -435,6 +437,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 			consume,
 			moving,
 			method: CopyMethod::Auto,
+			verify: false,
 			own: OwnItems::default(),
 			total: plan.len() as u64,
 			plan,
@@ -450,9 +453,10 @@ impl<'a, 'c> Merge<'a, 'c> {
 		}
 	}
 
-	/// Copy files with `method` where they are not renamed.
-	pub(crate) fn copying(mut self, method: CopyMethod) -> Self {
+	/// Copy files with `method` where they are not renamed, and `verify` them.
+	pub(crate) fn copying(mut self, method: CopyMethod, verify: bool) -> Self {
 		self.method = method;
+		self.verify = verify;
 		self
 	}
 
@@ -1066,7 +1070,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 		)
 		.await;
 		strategy
-			.execute(self.ctx, &source, &destination, false, placing, None)
+			.execute(self.ctx, &source, &destination, self.verify, placing, None)
 			.await
 	}
 

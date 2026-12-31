@@ -278,9 +278,9 @@ impl CopyStrategy for FastCopyStrategy {
 
 		// Post-copy verification detects CoW bugs and hardware errors (bit flips, bad sectors).
 		if verify_checksum {
-			if let Err(error) = verify_copy(source_path, &partial).await {
+			if let Err(error) = verify_copy(ctx, source_path, &partial).await {
 				let _ = fs::remove_file(&partial).await;
-				return Err(error);
+				return Err(error.into());
 			}
 		}
 		if let Err(error) = placing.put(ctx, &partial, dest_path).await {
@@ -673,6 +673,7 @@ impl RemoteTransferStrategy {
 		} else {
 			None
 		};
+		let mut received_hash = None;
 		let mut total_bytes_received = 0u64;
 
 		ctx.log(format!(
@@ -757,6 +758,7 @@ impl RemoteTransferStrategy {
 					if verify_checksum {
 						if let Some(h) = hasher.take() {
 							let calculated = h.finalize();
+							received_hash = Some(calculated);
 							let calculated_hex = calculated.to_hex().to_string();
 
 							if final_checksum.is_empty() {
@@ -801,6 +803,10 @@ impl RemoteTransferStrategy {
 		}
 
 		file.flush().await?;
+		if let Some(expected) = received_hash {
+			file.sync_all().await?;
+			verify_written(ctx, source_path, staged.path(), expected).await?;
+		}
 		drop(file);
 		staged.place(ctx, placing, &final_dest_path).await?;
 
@@ -1059,12 +1065,6 @@ async fn stream_into<'a>(
 		None
 	};
 
-	let mut dest_hasher = if verify_checksum {
-		Some(blake3::Hasher::new())
-	} else {
-		None
-	};
-
 	loop {
 		if let Err(_) = ctx.check_interrupt().await {
 			return Err(cancelled());
@@ -1080,9 +1080,6 @@ async fn stream_into<'a>(
 		total_copied += bytes_read as u64;
 
 		if let Some(hasher) = &mut source_hasher {
-			hasher.update(chunk);
-		}
-		if let Some(hasher) = &mut dest_hasher {
 			hasher.update(chunk);
 		}
 
@@ -1116,28 +1113,9 @@ async fn stream_into<'a>(
 		));
 	}
 
-	if verify_checksum {
-		if let (Some(source_hasher), Some(dest_hasher)) = (source_hasher, dest_hasher) {
-			let source_hash = source_hasher.finalize();
-			let dest_hash = dest_hasher.finalize();
-
-			if source_hash != dest_hash {
-				return Err(std::io::Error::new(
-					std::io::ErrorKind::InvalidData,
-					format!(
-						"Checksum verification failed: source={}, dest={}",
-						source_hash.to_hex(),
-						dest_hash.to_hex()
-					),
-				));
-			}
-
-			ctx.log(format!(
-				"Checksum verification passed for {}: {}",
-				destination.display(),
-				source_hash.to_hex()
-			));
-		}
+	if let Some(hasher) = source_hasher {
+		drop(dest_file);
+		verify_written(ctx, source, destination, hasher.finalize()).await?;
 	}
 
 	let source_metadata = fs::metadata(source).await?;
@@ -1402,13 +1380,84 @@ async fn copy_link(
 	}
 }
 
-/// Read both files again and compare them.
-async fn verify_copy(source: &Path, copy: &Path) -> Result<()> {
-	before_verifying(source)?;
-	if calculate_file_checksum(source).await? != calculate_file_checksum(copy).await? {
-		return Err(anyhow::anyhow!("Checksum verification failed"));
+/// Read a fast copy and its source in full and compare them.
+async fn verify_copy(ctx: &JobContext<'_>, source: &Path, copy: &Path) -> std::io::Result<()> {
+	// Unlike a streamed copy, this one has not been flushed yet. Windows
+	// flushes only through a handle that can write, which a read-only copy
+	// refuses.
+	#[cfg(unix)]
+	match fs::File::open(copy).await?.sync_all().await {
+		Err(error) if error.kind() != std::io::ErrorKind::Unsupported => return Err(error),
+		_ => {}
 	}
+	let expected = read_back(ctx, source).await?;
+	verify_written(ctx, source, copy, expected).await
+}
+
+/// Read the finished copy of `source` back and compare it with the hash of
+/// what was meant to be written.
+async fn verify_written(
+	ctx: &JobContext<'_>,
+	source: &Path,
+	copy: &Path,
+	expected: blake3::Hash,
+) -> std::io::Result<()> {
+	before_verifying(source)?;
+	let found = read_back(ctx, copy).await?;
+	if found != expected {
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::InvalidData,
+			format!(
+				"Checksum verification failed: source={}, copy={}",
+				expected.to_hex(),
+				found.to_hex()
+			),
+		));
+	}
+	ctx.log(format!(
+		"Checksum verification passed for {}: {}",
+		copy.display(),
+		expected.to_hex()
+	));
 	Ok(())
+}
+
+/// The hash of every byte of a file. The system is asked not to answer from
+/// its cache but may still do so, and a drive has a cache of its own, so this
+/// shows what the system holds for the file rather than what is on the medium.
+async fn read_back(ctx: &JobContext<'_>, path: &Path) -> std::io::Result<blake3::Hash> {
+	let mut file = fs::File::open(path).await?;
+	avoid_cache(&file);
+	let mut hasher = blake3::Hasher::new();
+	let mut buffer = vec![0u8; 1024 * 1024];
+	loop {
+		if ctx.check_interrupt().await.is_err() {
+			return Err(cancelled());
+		}
+		let read = file.read(&mut buffer).await?;
+		if read == 0 {
+			return Ok(hasher.finalize());
+		}
+		hasher.update(&buffer[..read]);
+	}
+}
+
+/// Best effort: a refusal only means the cache may answer.
+fn avoid_cache(file: &fs::File) {
+	#[cfg(target_vendor = "apple")]
+	{
+		use std::os::fd::AsRawFd;
+		// SAFETY: the descriptor is open for as long as `file` is borrowed.
+		unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+	}
+	#[cfg(target_os = "linux")]
+	{
+		use std::os::fd::AsRawFd;
+		// SAFETY: as above. A length of zero means the whole file.
+		unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+	}
+	#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+	let _ = file;
 }
 
 /// Calculate file checksum for integrity verification
