@@ -101,9 +101,8 @@ impl LibraryAction for IndexVolumeAction {
 		let volume_name = volume.name.clone();
 		let job_id_str = job_id.to_string();
 
+		let mut event_rx = context.events.subscribe();
 		tokio::spawn(async move {
-			let mut event_rx = context_clone.events.subscribe();
-
 			while let Ok(event) = event_rx.recv().await {
 				match event {
 					crate::infra::event::Event::JobCompleted {
@@ -133,9 +132,10 @@ impl LibraryAction for IndexVolumeAction {
 									error!("Failed to save volume stats: {}", e);
 								}
 
-								// Mark as indexed and register for watching
+								// The walk settled its own claim before its job
+								// completed. The root may be in progress for a newer
+								// walk by now, so only the watch is registered here.
 								let volume_index = context_clone.volume_index();
-								volume_index.mark_indexing_complete(&mount_point_clone);
 								let _ =
 									volume_index.register_for_watching(mount_point_clone.clone());
 
@@ -215,5 +215,106 @@ impl IndexVolumeAction {
 		);
 
 		Ok(())
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::{
+		infra::event::Event,
+		ops::{
+			files::fixture::Fixture,
+			indexing::job::{
+				held::{self, Stage},
+				IndexScope,
+			},
+		},
+		volume::{backend::CloudServiceType, CloudBackend, Volume},
+	};
+
+	async fn index(fixture: &Fixture, volume: &Volume) -> String {
+		let action = IndexVolumeAction::new(IndexVolumeInput {
+			fingerprint: volume.fingerprint.0.clone(),
+			scope: IndexScope::Recursive,
+		});
+		action
+			.execute(fixture.library.clone(), fixture.core.context.clone())
+			.await
+			.expect("dispatched")
+			.job_id
+			.to_string()
+	}
+
+	/// The completion of one index of a volume arrives while a second is
+	/// running. It used to settle the second walk, so the root was served as
+	/// complete while its rows were still arriving.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_late_completion_leaves_a_newer_walk_in_progress() {
+		let fixture = Fixture::new().await;
+		let context = &fixture.core.context;
+
+		// A bucket in memory stands in for a drive, which would have to be a
+		// real mount point.
+		let operator = opendal::Operator::new(opendal::services::Memory::default())
+			.expect("operator")
+			.finish();
+		operator.write("a.txt", "x").await.expect("write");
+		let bucket = format!("bucket-{}", uuid::Uuid::now_v7().simple());
+		let mut volume = Volume::new(
+			context.device_manager.device_id().expect("device"),
+			VolumeFingerprint(bucket.clone()),
+			bucket.clone(),
+			format!("s3://{bucket}").into(),
+		);
+		volume.cloud_identifier = Some(bucket);
+		volume.backend = Some(Arc::new(CloudBackend::from_operator(
+			operator,
+			CloudServiceType::S3,
+		)));
+		context
+			.volume_manager
+			.register_cloud_volume(volume.clone())
+			.await;
+		let root = &volume.mount_point;
+		let cache = context.volume_index();
+
+		// The first walk has settled, and its job has yet to complete.
+		let finishing = held::hold(root, Stage::Settled);
+		let first = index(&fixture, &volume).await;
+		finishing.reached().await;
+		assert!(cache.is_indexed(root) && !cache.is_indexing(root));
+
+		let landed = held::hold(root, Stage::Landed);
+		let settled = held::hold(root, Stage::Settled);
+		let second = index(&fixture, &volume).await;
+		assert_ne!(first, second, "a settled walk is not joined");
+		landed.reached().await;
+
+		// The action sends a refresh once it has handled the completion.
+		let mut events = context.events.subscribe();
+		finishing.release();
+		tokio::time::timeout(std::time::Duration::from_secs(60), async {
+			let mut completed = false;
+			loop {
+				match events.recv().await.expect("event") {
+					Event::JobCompleted { job_id, .. } if job_id == first => completed = true,
+					Event::Refresh if completed => break,
+					_ => {}
+				}
+			}
+		})
+		.await
+		.expect("the first completion was handled");
+		assert!(
+			cache.is_indexing(root) && !cache.is_indexed(root),
+			"the second walk is still running"
+		);
+
+		landed.release();
+		settled.reached().await;
+		assert!(cache.is_indexed(root) && !cache.is_indexing(root));
+		assert_eq!(held::walks(root), 2);
+		settled.release();
 	}
 }

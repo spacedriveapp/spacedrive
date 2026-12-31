@@ -56,8 +56,9 @@ pub struct Partition {
 	root: RwLock<Option<PathBuf>>,
 	index: Arc<TokioRwLock<Arena>>,
 	indexed_paths: RwLock<HashSet<PathBuf>>,
-	/// Folders being walked or filled, each with whose work it is. Only the
-	/// owner takes its entry out, so an entry is never left without one.
+	/// Folders being walked or filled, each with whose work it is. A claimed
+	/// walk or a store fill takes out only its own entry. A settle that names
+	/// no owner, as for a job without a claim, takes out whatever is there.
 	indexing_in_progress: RwLock<HashMap<PathBuf, InProgress>>,
 	/// Source roots whose arena is being filled from their stores. A fill
 	/// covers everything beneath its root and the store answers for all of
@@ -141,7 +142,7 @@ fn settles(in_progress: &HashMap<PathBuf, InProgress>, path: &Path, id: Option<u
 /// The folder is in progress from the claim until the walk settles it with
 /// [`VolumeIndex::settle_walk`]. Every dispatch of the walk shares the claim,
 /// and dropping the last of them releases the folder, so a walk that is
-/// refused, cancelled in the queue or panics leaves it free to walk again.
+/// refused, canceled in the queue or panics leaves it free to walk again.
 pub struct Walk {
 	id: u64,
 	path: PathBuf,
