@@ -11,6 +11,17 @@ use std::sync::Arc;
 use tracing::info;
 use uuid::Uuid;
 
+/// A revocation that ended access but may have left a saved pairing.
+#[derive(Debug, thiserror::Error)]
+#[error("{source}")]
+pub struct RevokeError {
+	/// Every device ID that was unpaired.
+	pub device_ids: Vec<Uuid>,
+	/// Their node, when it is known.
+	pub node_id: Option<EndpointId>,
+	pub source: NetworkingError,
+}
+
 /// Pairing type for a device relationship
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum PairingType {
@@ -281,32 +292,89 @@ impl DevicePersistence {
 		}
 	}
 
-	/// Remove a device and every other record of its node. Returns the IDs
-	/// that were saved.
+	/// The node in a saved record, or `None` when there is no usable record,
+	/// which cannot come back as a pairing. A record that could not be read
+	/// this time is an error, since it might.
+	async fn saved_node(&self, device_id: Uuid) -> Result<Option<EndpointId>> {
+		let data = match self
+			.key_manager
+			.get_secret(&Self::device_key(device_id))
+			.await
+		{
+			Ok(data) => data,
+			Err(
+				KeyManagerError::KeyNotFound(_)
+				| KeyManagerError::TableError(redb::TableError::TableDoesNotExist(_))
+				| KeyManagerError::Decryption(_)
+				| KeyManagerError::InvalidKeyFormat,
+			) => return Ok(None),
+			Err(e) => {
+				return Err(NetworkingError::Protocol(format!(
+					"Failed to read paired device {device_id}: {e}"
+				)))
+			}
+		};
+		Ok(serde_json::from_slice::<PersistedPairedDevice>(&data)
+			.ok()
+			.and_then(|device| {
+				let node_id = device.device_info.network_fingerprint.node_id;
+				node_id.parse().ok()
+			}))
+	}
+
+	/// Remove a device, the other `known` IDs of its node, and every other
+	/// record of that node. Returns the IDs that were saved.
 	///
 	/// `node_id` finds the other records when the device's own is unreadable.
-	/// The removal does not depend on reading any record.
-	pub async fn remove_paired_device(
+	/// The IDs that are given are removed without reading their records.
+	pub async fn remove_paired_devices(
 		&self,
 		device_id: Uuid,
-		node_id: Option<EndpointId>,
+		known: &[Uuid],
+		mut node_id: Option<EndpointId>,
+	) -> std::result::Result<Vec<Uuid>, RevokeError> {
+		let mut device_ids = known.to_vec();
+		if !device_ids.contains(&device_id) {
+			device_ids.push(device_id);
+		}
+		match self.remove_node(&mut device_ids, &mut node_id).await {
+			Ok(removed) => Ok(removed),
+			Err(source) => Err(RevokeError {
+				device_ids,
+				node_id,
+				source,
+			}),
+		}
+	}
+
+	/// Adds the node and the IDs it finds to its arguments, so a caller has
+	/// them when this fails.
+	async fn remove_node(
+		&self,
+		device_ids: &mut Vec<Uuid>,
+		node_id: &mut Option<EndpointId>,
 	) -> Result<Vec<Uuid>> {
 		let _writing = LIST_WRITES.lock().await;
 		let listed = self.readable_device_list().await?;
-		let devices = self.load_paired_devices().await?;
-		let node_of = |id: &Uuid| {
-			let info = &devices.get(id)?.device_info;
-			info.network_fingerprint.node_id.parse::<EndpointId>().ok()
-		};
-		let node_id = node_id.or_else(|| node_of(&device_id));
+		for id in device_ids.iter() {
+			if node_id.is_none() {
+				*node_id = self.saved_node(*id).await?;
+			}
+		}
+		if node_id.is_some() {
+			for id in &listed {
+				if !device_ids.contains(id) && self.saved_node(*id).await? == *node_id {
+					device_ids.push(*id);
+				}
+			}
+		}
 
-		let (removed, kept): (Vec<Uuid>, Vec<Uuid>) = listed
-			.into_iter()
-			.partition(|id| *id == device_id || (node_id.is_some() && node_of(id) == node_id));
+		let (removed, kept): (Vec<Uuid>, Vec<Uuid>) =
+			listed.into_iter().partition(|id| device_ids.contains(id));
 		if !removed.is_empty() {
 			self.save_device_list(&kept).await?;
 		}
-		for id in removed.iter().chain([&device_id]) {
+		for id in device_ids.iter() {
 			self.key_manager
 				.delete_secret(&Self::device_key(*id))
 				.await

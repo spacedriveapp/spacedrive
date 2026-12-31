@@ -2,8 +2,8 @@
 
 use super::lease::{Pairing, PairingLease};
 use super::{
-	ConnectionInfo, DeviceInfo, DevicePersistence, DeviceState, PersistedPairedDevice, SessionKeys,
-	TrustLevel,
+	ConnectionInfo, DeviceInfo, DevicePersistence, DeviceState, PersistedPairedDevice, RevokeError,
+	SessionKeys, TrustLevel,
 };
 use crate::crypto::key_manager::KeyManager;
 use crate::device::DeviceManager;
@@ -36,6 +36,10 @@ pub struct DeviceRegistry {
 	/// Announces each node whose pairing ends
 	unpaired: broadcast::Sender<EndpointId>,
 
+	/// Revoked devices whose saved pairing may remain, with their node, so that
+	/// revoking again still finds every ID of the node.
+	unsaved_revocations: HashMap<Uuid, EndpointId>,
+
 	/// Map of session ID to device ID for pairing lookup
 	session_to_device: HashMap<Uuid, Uuid>,
 
@@ -67,6 +71,7 @@ impl DeviceRegistry {
 			node_to_device: HashMap::new(),
 			pairings: HashMap::new(),
 			unpaired: broadcast::channel(UNPAIRED_CAPACITY).0,
+			unsaved_revocations: HashMap::new(),
 			session_to_device: HashMap::new(),
 			persistence,
 			logger,
@@ -364,6 +369,7 @@ impl DeviceRegistry {
 		self.node_to_device.retain(|_, mapped| *mapped != device_id);
 		self.node_to_device.insert(node_id, device_id);
 		self.pairings.entry(device_id).or_insert_with(Pairing::new);
+		self.unsaved_revocations.remove(&device_id);
 		self.logger
 			.debug(&format!(
 				"Added node-to-device mapping: {} -> {}",
@@ -662,32 +668,58 @@ impl DeviceRegistry {
 	/// A node keeps its key across device IDs, so any other ID paired with the
 	/// same node goes too: leaving one would leave the node its access. Access
 	/// ends before the saved pairings change. An error means a saved pairing
-	/// may remain and return with the next start.
-	pub async fn revoke_device(&mut self, device_id: Uuid) -> Result<Vec<Uuid>> {
-		let node_id = self.get_node_by_device(device_id);
+	/// may remain and return with the next start. It lists what was unpaired,
+	/// and the node is kept so that calling this again covers the same IDs.
+	pub async fn revoke_device(
+		&mut self,
+		device_id: Uuid,
+	) -> std::result::Result<Vec<Uuid>, RevokeError> {
+		let node_id = self
+			.get_node_by_device(device_id)
+			.or_else(|| self.unsaved_revocations.get(&device_id).copied());
+		let on_node = |node| node_id.is_some() && node == node_id;
 		let mut revoked: Vec<Uuid> = self
 			.devices
 			.keys()
 			.copied()
-			.filter(|id| {
-				*id == device_id || (node_id.is_some() && self.get_node_by_device(*id) == node_id)
-			})
+			.filter(|id| *id == device_id || on_node(self.get_node_by_device(*id)))
 			.collect();
-		for id in &revoked {
-			self.remove_device(*id)?;
-		}
-
-		for id in self
-			.persistence
-			.remove_paired_device(device_id, node_id)
-			.await?
-		{
-			if !revoked.contains(&id) {
-				self.remove_device(id)?;
-				revoked.push(id);
+		for (id, node) in &self.unsaved_revocations {
+			if on_node(Some(*node)) && !revoked.contains(id) {
+				revoked.push(*id);
 			}
 		}
+		for id in &revoked {
+			self.end_revoked(*id, node_id);
+		}
+
+		let removed = self
+			.persistence
+			.remove_paired_devices(device_id, &revoked, node_id)
+			.await;
+		let (saved, node_id) = match &removed {
+			Ok(ids) => (ids, None),
+			Err(e) => (&e.device_ids, e.node_id),
+		};
+		for id in saved {
+			self.end_revoked(*id, node_id);
+			if !revoked.contains(id) {
+				revoked.push(*id);
+			}
+		}
+		removed?;
+		self.unsaved_revocations
+			.retain(|id, _| !revoked.contains(id));
 		Ok(revoked)
+	}
+
+	/// Unpair a device in memory, and remember its node until its saved
+	/// pairing is known to be gone.
+	fn end_revoked(&mut self, device_id: Uuid, node_id: Option<EndpointId>) {
+		let _ = self.remove_device(device_id);
+		if let Some(node_id) = node_id {
+			self.unsaved_revocations.insert(device_id, node_id);
+		}
 	}
 
 	/// Get persisted paired device info

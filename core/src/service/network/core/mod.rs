@@ -7,7 +7,7 @@ mod revocation_tests;
 
 use crate::device::DeviceManager;
 use crate::service::network::{
-	device::{DeviceInfo, DeviceRegistry},
+	device::{DeviceInfo, DeviceRegistry, RevokeError},
 	protocol::{
 		pairing::{PairingProtocolHandler, HANDSHAKE_STEP_TIMEOUT},
 		sync::SyncMultiplexer,
@@ -1037,7 +1037,10 @@ impl NetworkingService {
 	/// Unpair a device: end its running streams, close its connections and
 	/// remove its saved pairing. Returns the device IDs that were unpaired, see
 	/// `DeviceRegistry::revoke_device`. Access has ended even when this fails.
-	pub async fn revoke_device(&self, device_id: Uuid) -> Result<Vec<Uuid>> {
+	pub async fn revoke_device(
+		&self,
+		device_id: Uuid,
+	) -> std::result::Result<Vec<Uuid>, RevokeError> {
 		let mut registry = self.device_registry.write().await;
 		let node_id = registry.get_node_by_device(device_id);
 		let revoked = registry.revoke_device(device_id).await;

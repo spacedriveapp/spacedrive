@@ -32,16 +32,14 @@ impl CoreAction for DeviceRevokeAction {
 		// Access ends here even when the saved pairing cannot be removed. The
 		// rest of the cleanup still runs then, and the failure is reported at
 		// the end, because the device could return with the next start.
-		let (device_ids, unsaved) = match net.revoke_device(self.device_id).await {
-			Ok(mut ids) => {
-				if !ids.contains(&self.device_id) {
-					tracing::warn!("Device {} was not paired", self.device_id);
-					ids.push(self.device_id);
-				}
-				(ids, None)
-			}
-			Err(e) => (vec![self.device_id], Some(e)),
+		let (mut device_ids, unsaved) = match net.revoke_device(self.device_id).await {
+			Ok(ids) => (ids, None),
+			Err(e) => (e.device_ids.clone(), Some(e)),
 		};
+		if !device_ids.contains(&self.device_id) {
+			tracing::warn!("Device {} was not paired", self.device_id);
+			device_ids.push(self.device_id);
+		}
 
 		// Remove from all library databases (if requested)
 		if self.remove_from_library {

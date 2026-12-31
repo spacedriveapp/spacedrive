@@ -20,7 +20,9 @@ pub struct ConnectionInfo {
 	pub tx_bytes: u64,
 }
 pub use lease::{Guarded, PairingLease};
-pub use persistence::{DevicePersistence, PairingType, PersistedPairedDevice, TrustLevel};
+pub use persistence::{
+	DevicePersistence, PairingType, PersistedPairedDevice, RevokeError, TrustLevel,
+};
 pub use registry::DeviceRegistry;
 
 /// Information about a device on the network

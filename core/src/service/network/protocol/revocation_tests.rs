@@ -8,10 +8,12 @@ use super::{
 	remote_ops::{RemoteOpRequest, RemoteOpResponse},
 	FileMetadata, FileTransferMessage, ProtocolHandler, TransferMode,
 };
-use crate::infra::action::CoreAction;
+use crate::context::CoreContext;
+use crate::infra::action::{error::ActionError, CoreAction};
 use crate::infra::event::log_emitter::{global_log_bus, set_global_log_bus, LogMessage};
-use crate::ops::network::revoke::{DeviceRevokeAction, DeviceRevokeInput};
-use crate::service::network::device::{DeviceState, PairingType};
+use crate::infra::event::Event;
+use crate::ops::network::revoke::{DeviceRevokeAction, DeviceRevokeInput, DeviceRevokeOutput};
+use crate::service::network::device::{DeviceRegistry, DeviceState, PairingType};
 use crate::service::network::utils::{
 	framing::{read_message, testing::frame},
 	NetworkIdentity, SilentLogger,
@@ -21,6 +23,7 @@ use std::future::Future;
 use std::path::Path;
 use std::sync::Arc;
 use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+use tokio::sync::RwLock;
 use uuid::Uuid;
 
 /// More than any buffer between a handler and its reader.
@@ -385,10 +388,8 @@ async fn a_revoked_device_can_pair_again() {
 	assert_eq!(host.answers(peer.node_id()).await, SERVED);
 }
 
-#[tokio::test]
-async fn revoking_reports_a_record_it_could_not_remove() {
-	let (host, peer, device_id) = paired().await;
-	let context = host.fixture.core.context.clone();
+/// A networking service that holds the saved pairings, set on `context`.
+async fn start_networking(context: &Arc<CoreContext>) -> Arc<RwLock<DeviceRegistry>> {
 	let networking = NetworkingService::new(
 		context.device_manager.clone(),
 		context.key_manager.clone(),
@@ -400,15 +401,27 @@ async fn revoking_reports_a_record_it_could_not_remove() {
 	let registry = networking.device_registry();
 	registry.write().await.load_paired_devices().await.unwrap();
 	context.set_networking(Arc::new(networking)).await;
-	let revoke = || {
-		let input = DeviceRevokeInput {
-			device_id,
-			remove_from_library: false,
-		};
-		DeviceRevokeAction::from_input(input)
-			.unwrap()
-			.execute(context.clone())
+	registry
+}
+
+async fn revoke_action(
+	context: &Arc<CoreContext>,
+	device_id: Uuid,
+) -> Result<DeviceRevokeOutput, ActionError> {
+	let input = DeviceRevokeInput {
+		device_id,
+		remove_from_library: false,
 	};
+	let action = DeviceRevokeAction::from_input(input).unwrap();
+	action.execute(context.clone()).await
+}
+
+#[tokio::test]
+async fn revoking_reports_a_record_it_could_not_remove() {
+	let (host, peer, device_id) = paired().await;
+	let context = host.fixture.core.context.clone();
+	let registry = start_networking(&context).await;
+	let revoke = || revoke_action(&context, device_id);
 
 	let keys = &context.key_manager;
 	let list = keys.get_secret("paired_devices_list").await.unwrap();
@@ -429,4 +442,47 @@ async fn revoking_reports_a_record_it_could_not_remove() {
 	keys.set_secret(&record, &saved).await.unwrap();
 	host.restart().await;
 	assert_eq!(host.answers(node).await, REFUSED);
+}
+
+#[tokio::test]
+async fn revoking_again_after_a_failure_covers_every_id_of_the_node() {
+	let (host, peer, first) = paired().await;
+	let second = Uuid::new_v4();
+	host.pair(second, &peer, PairingType::Direct).await;
+	let context = host.fixture.core.context.clone();
+	let registry = start_networking(&context).await;
+	let mut both = [first, second];
+	both.sort();
+
+	let keys = &context.key_manager;
+	let list = keys.get_secret("paired_devices_list").await.unwrap();
+	let damaged = b"damaged";
+	keys.set_secret("paired_devices_list", damaged)
+		.await
+		.unwrap();
+	let mut events = context.events.subscribe();
+	assert!(revoke_action(&context, first).await.is_err());
+	let mut deleted = Vec::new();
+	while let Ok(event) = events.try_recv() {
+		if let Event::ResourceDeleted { resource_id, .. } = event {
+			deleted.push(resource_id);
+		}
+	}
+	deleted.sort();
+	assert_eq!(deleted, both, "both were cleaned up");
+
+	// It still fails while the list does.
+	assert!(revoke_action(&context, first).await.is_err());
+
+	// The record of the ID that is asked for no longer names the node.
+	keys.set_secret("paired_devices_list", &list).await.unwrap();
+	let record = format!("paired_device_{first}");
+	keys.set_secret(&record, damaged).await.unwrap();
+	let mut revoked = registry.write().await.revoke_device(first).await.unwrap();
+	revoked.sort();
+	assert_eq!(revoked, both);
+	host.restart().await;
+	assert_eq!(host.answers(peer.node_id()).await, REFUSED);
+	let record = format!("paired_device_{second}");
+	assert!(keys.get_secret(&record).await.is_err());
 }
