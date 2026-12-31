@@ -503,7 +503,8 @@ impl DirectoryListingQuery {
 
 			let mut indexer_job = IndexerJob::new(config);
 
-			// The walk clears what an earlier one left (prevents ghost files)
+			// The walk clears what an earlier one left (prevents ghost files).
+			// Without the clear it drops only what its own read finds gone.
 			indexer_job.set_walk(walk, had_rows);
 			if let Some(store) = cache.store_for(&local_path).await {
 				indexer_job.set_source_store(store);
@@ -4001,6 +4002,190 @@ mod tests {
 		);
 		assert_eq!(look(&fixture, &root).await, 2);
 		assert_eq!(look(&fixture, &root.join("tango")).await, 1);
+		settled.release();
+	}
+
+	/// Look at an empty source, fill it through the startup reconcile before
+	/// that look claims its walk, make `change` on disk, and let the walk go.
+	/// The walk is held once it has settled.
+	async fn fill_then_change(
+		fixture: &Fixture,
+		change: impl FnOnce(&std::path::Path),
+	) -> crate::ops::indexing::job::held::Hold {
+		use crate::ops::indexing::{
+			job::held::{self, Stage},
+			reconcile::reconcile_source,
+		};
+
+		let root = fixture.other.clone();
+		let late = held::hold(&root, Stage::Claim);
+		let settled = held::hold(&root, Stage::Settled);
+		tokio::join!(look(fixture, &root), async {
+			late.reached().await;
+			std::fs::write(root.join("sierra.txt"), "x").expect("write");
+			for folder in ["tango", "victor"] {
+				std::fs::create_dir(root.join(folder)).expect("mkdir");
+				std::fs::write(root.join(folder).join("uniform.txt"), "x").expect("write");
+			}
+			reconcile_source(
+				&fixture.core.context,
+				Some(fixture.library.id()),
+				&root,
+				true,
+			)
+			.await
+			.expect("reconciled");
+			assert_eq!(
+				held_rows(fixture, &root).await,
+				[
+					"sierra.txt",
+					"tango",
+					"tango/uniform.txt",
+					"victor",
+					"victor/uniform.txt"
+				]
+			);
+			change(&root);
+			late.release();
+		});
+		settled
+	}
+
+	/// Which of the paths these tests use the map holds under `root`.
+	async fn held_rows(fixture: &Fixture, root: &std::path::Path) -> Vec<&'static str> {
+		let arena = fixture.core.context.volume_index().resolve_index(root);
+		let arena = arena.read().await;
+		[
+			"late.txt",
+			"sierra.txt",
+			"tango",
+			"tango/uniform.txt",
+			"victor",
+			"victor/uniform.txt",
+		]
+		.into_iter()
+		.filter(|path| arena.has_entry(&root.join(path)))
+		.collect()
+	}
+
+	/// A walk that keeps what the reconcile found still drops a file and a
+	/// folder deleted since, and keeps the folder that is still there.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_browse_that_skips_the_clear_drops_what_was_deleted() {
+		let fixture = Fixture::new().await;
+		let root = fixture.other.clone();
+		let settled = fill_then_change(&fixture, |root| {
+			std::fs::remove_file(root.join("sierra.txt")).expect("remove");
+			std::fs::remove_dir_all(root.join("tango")).expect("remove");
+		})
+		.await;
+		settled.reached().await;
+		assert_eq!(
+			held_rows(&fixture, &root).await,
+			["victor", "victor/uniform.txt"]
+		);
+		assert_eq!(look(&fixture, &root).await, 1);
+		settled.release();
+	}
+
+	/// A folder replaced by a file takes what was beneath it along.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_browse_that_skips_the_clear_drops_what_a_replaced_folder_held() {
+		let fixture = Fixture::new().await;
+		let root = fixture.other.clone();
+		let settled = fill_then_change(&fixture, |root| {
+			std::fs::remove_dir_all(root.join("tango")).expect("remove");
+			std::fs::write(root.join("tango"), "x").expect("write");
+		})
+		.await;
+		settled.reached().await;
+		assert_eq!(
+			held_rows(&fixture, &root).await,
+			["sierra.txt", "tango", "victor", "victor/uniform.txt"]
+		);
+		assert_eq!(look(&fixture, &root).await, 3);
+		settled.release();
+	}
+
+	/// A case-only rename leaves one row, also where the old spelling still
+	/// opens the file.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_browse_that_skips_the_clear_drops_an_old_spelling() {
+		let fixture = Fixture::new().await;
+		let root = fixture.other.clone();
+		let settled = fill_then_change(&fixture, |root| {
+			std::fs::rename(root.join("sierra.txt"), root.join("Sierra.txt")).expect("rename");
+		})
+		.await;
+		settled.reached().await;
+		assert_eq!(
+			held_rows(&fixture, &root).await,
+			["tango", "tango/uniform.txt", "victor", "victor/uniform.txt"]
+		);
+		assert_eq!(look(&fixture, &root).await, 3);
+		settled.release();
+	}
+
+	/// Rows that arrive after the walk read the folder are newer than its
+	/// listing and stay: a new file, and one deleted before the read and put
+	/// back after it.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_browse_keeps_rows_that_arrive_after_it_read_the_folder() {
+		use crate::ops::indexing::{
+			change_detection::handler::ChangeHandler,
+			job::held::{self, Stage},
+			ArenaWriter,
+		};
+
+		let fixture = Fixture::new().await;
+		let root = fixture.other.clone();
+		let listed = held::hold(&root, Stage::Listed);
+		let settled = fill_then_change(&fixture, |root| {
+			std::fs::remove_file(root.join("sierra.txt")).expect("remove");
+		})
+		.await;
+		listed.reached().await;
+		let arrived = [root.join("late.txt"), root.join("sierra.txt")];
+		for path in &arrived {
+			std::fs::write(path, "x").expect("write");
+		}
+		let index = fixture.core.context.volume_index();
+		ArenaWriter::new(
+			index.resolve_index(&root),
+			fixture.core.context.events.clone(),
+			index.store_for(&root).await,
+		)
+		.handle_new_entries(&arrived)
+		.await
+		.expect("written");
+		listed.release();
+		settled.reached().await;
+		assert_eq!(
+			held_rows(&fixture, &root).await,
+			[
+				"late.txt",
+				"sierra.txt",
+				"tango",
+				"tango/uniform.txt",
+				"victor",
+				"victor/uniform.txt"
+			]
+		);
+		settled.release();
+	}
+
+	/// A folder that could not be read says nothing about what is gone.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+	async fn a_browse_that_cannot_read_the_folder_drops_nothing() {
+		let fixture = Fixture::new().await;
+		let root = fixture.other.clone();
+		let settled = fill_then_change(&fixture, |root| {
+			std::fs::rename(root, root.with_extension("aside")).expect("rename");
+		})
+		.await;
+		settled.reached().await;
+		assert_eq!(held_rows(&fixture, &root).await.len(), 5);
+		assert!(!fixture.core.context.volume_index().is_indexed(&root));
 		settled.release();
 	}
 
