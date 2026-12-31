@@ -76,5 +76,8 @@ export * from "./virtualFiles";
 // File utilities
 export * from "./fileUtils";
 
+// Pairing session selection
+export * from "./pairingSessions";
+
 // All auto-generated types
 export * from "./generated/types";
