@@ -1459,14 +1459,32 @@ mod tests {
 
 	/// The serving side, with one paired device and the node it calls from.
 	async fn paired_handler(context: &Arc<CoreContext>) -> (ByteRangeProtocolHandler, EndpointId) {
+		use crate::service::network::device::{DeviceInfo, DeviceType, PairingType, SessionKeys};
+		use crate::service::network::utils::identity::NetworkFingerprint;
+
 		let node = iroh::SecretKey::from_bytes(&[7; 32]).public();
 		let mut registry = DeviceRegistry::new(
 			context.device_manager.clone(),
 			context.key_manager.clone(),
 			Arc::new(crate::service::network::utils::logging::SilentLogger),
 		);
+		let device_id = Uuid::now_v7();
+		let info = DeviceInfo {
+			device_id,
+			device_name: "peer".to_string(),
+			device_slug: "peer".to_string(),
+			device_type: DeviceType::Desktop,
+			os_version: "test".to_string(),
+			app_version: "test".to_string(),
+			network_fingerprint: NetworkFingerprint {
+				node_id: node.to_string(),
+				public_key_hash: "test".to_string(),
+			},
+			last_seen: Utc::now(),
+		};
+		let keys = SessionKeys::from_shared_secret(vec![7; 32]);
 		registry
-			.update_device_from_connection(Uuid::now_v7(), node, true, None)
+			.complete_pairing(device_id, info, keys, None, PairingType::Direct, None, None)
 			.await
 			.expect("paired");
 		let handler =
