@@ -12,6 +12,8 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
+mod disk_errors;
+
 pub(super) struct Node {
 	pub(super) handler: PairingProtocolHandler,
 	pub(super) registry: Arc<RwLock<DeviceRegistry>>,

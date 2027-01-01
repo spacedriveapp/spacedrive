@@ -681,9 +681,9 @@ impl DeviceRegistry {
 	/// ends before the saved pairings change. An error means a saved pairing
 	/// may remain, or that the revocation was not saved or covers only the ID
 	/// because the node is unknown. It lists what was unpaired, and a known
-	/// node is kept so that calling this again covers the same IDs. After a
-	/// storage I/O error that fails too, until the database is reopened. While
-	/// the node is unknown, calling this again can record only the ID.
+	/// node is kept so that calling this again covers the same IDs, and saves
+	/// the revocation once storage works. While the node is unknown, calling
+	/// this again can record only the ID.
 	pub async fn revoke_device(
 		&mut self,
 		device_id: Uuid,

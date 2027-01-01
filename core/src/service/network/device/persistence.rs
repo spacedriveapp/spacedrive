@@ -195,7 +195,13 @@ impl DevicePersistence {
 				}
 			};
 			if device.session_keys.is_expired() {
-				tracing::warn!("Device {} has expired session keys, skipping", device_id);
+				if device.session_keys.expires_at == Some(REVOKED_KEYS_EXPIRY) {
+					tracing::warn!(
+						"Device {device_id} was revoked, but its saved pairing could not be removed, skipping"
+					);
+				} else {
+					tracing::warn!("Device {} has expired session keys, skipping", device_id);
+				}
 				continue;
 			}
 			// Validate that send_key and receive_key are different
@@ -210,7 +216,11 @@ impl DevicePersistence {
 			match self.is_revoked_record(device_id, &device).await {
 				Ok(false) => {}
 				Ok(true) => {
-					tracing::warn!("Device {} was revoked, skipping", device_id);
+					// Never cleared here: an unfinished revocation looks
+					// the same as a record a new pairing left behind.
+					tracing::warn!(
+						"Device {device_id} has a saved pairing and a revocation record, so it is not loaded. Either revoking it did not finish, or an earlier build kept the record when it paired again. If it should be paired, pair with it directly again"
+					);
 					continue;
 				}
 				Err(e) => {
@@ -508,8 +518,8 @@ impl DevicePersistence {
 			))));
 			// The pairings are still saved, and lead to the node. Keep as
 			// much of the revocation as single writes allow. After an I/O
-			// error that is nothing: redb refuses every write until the
-			// database is reopened.
+			// error each write reopens the database first, so they are
+			// saved if the disk works again by then.
 			for (key, value) in &revocations {
 				if let Err(e) = self.key_manager.set_secret(key, value).await {
 					tracing::warn!("Failed to save the revocation: {e}");
