@@ -668,6 +668,11 @@ async fn different_files_named_in_two_unicode_forms_are_not_one() {
 	let mut targets = vec![other.join(DECOMPOSED)];
 	let beside = src.join(DECOMPOSED);
 	if beside.exists() {
+		// CI runs this on Linux, where the case below must not be skipped.
+		assert!(
+			!cfg!(target_os = "linux"),
+			"this volume takes both spellings for one name"
+		);
 		eprintln!("this volume takes both spellings for one name: tested across folders only");
 		assert_eq!(identity(&beside), identity(&landing));
 	} else {
