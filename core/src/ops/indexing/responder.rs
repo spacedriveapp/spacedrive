@@ -10,7 +10,7 @@ use crate::ops::indexing::metadata::{extract_metadata, map_spelling};
 use crate::ops::indexing::rules::RuleToggles;
 use anyhow::Result;
 use sd_fs_watcher::{FsEvent, FsEventKind};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -147,7 +147,9 @@ fn on_present_drives(
 /// A move onto the drive is dropped when a row is already at its destination,
 /// or when there is no old row for it to take away. It is also dropped when the
 /// file now at its destination is not the one recorded at its old path: the
-/// move would record that file under the identity of the one that moved.
+/// move would record that file under the identity of the one that moved. With
+/// nothing there, the file has moved on, and its row waits at the destination
+/// for the event that says where to.
 /// A move off it stays a move only for the file the row at its old path is
 /// about, and otherwise arrives as a new file.
 async fn settle_moves(
@@ -156,29 +158,39 @@ async fn settle_moves(
 	events: Vec<(FsEvent, Ends)>,
 ) -> Vec<FsEvent> {
 	let mut settled = Vec::with_capacity(events.len());
-	// Where moves kept from this batch end. Their rows are not written yet.
-	let mut carried: HashSet<PathBuf> = HashSet::new();
+	// Where moves kept from this batch end, and the path their file is still
+	// recorded at. Their rows are not written yet.
+	let mut carried: HashMap<PathBuf, PathBuf> = HashMap::new();
 	for (event, ends) in events {
 		match (&event.kind, ends) {
 			(FsEventKind::Rename { from, .. }, Ends::Left) => {
+				let recorded = carried.get(from).unwrap_or(from).clone();
 				// Without a store there is no record to hold the file to.
-				if store.is_some() && !is_recorded_at(store, from, &event.path).await {
+				if store.is_some()
+					&& !is_vacant(&event.path).await
+					&& !is_recorded_at(store, &recorded, &event.path).await
+				{
 					continue;
 				}
 				let index = index.read().await;
-				let held = carried.contains(from) || index.has_entry(&map_spelling(from));
+				let held = carried.contains_key(from) || index.has_entry(&map_spelling(from));
 				if !held || index.has_entry(&map_spelling(&event.path)) {
 					continue;
 				}
-				carried.insert(event.path.clone());
+				carried.insert(event.path.clone(), recorded);
 				settled.push(event);
 			}
-			(FsEventKind::Rename { .. }, Ends::Present) => {
-				carried.insert(event.path.clone());
+			(FsEventKind::Rename { from, .. }, Ends::Present) => {
+				let recorded = carried.get(from).unwrap_or(from).clone();
+				carried.insert(event.path.clone(), recorded);
 				settled.push(event);
 			}
 			(FsEventKind::Rename { from, .. }, Ends::Returned) => {
-				if carried.remove(from) || is_recorded_at(store, from, &event.path).await {
+				let moved = carried.remove(from);
+				let recorded = moved.as_ref().unwrap_or(from);
+				if (moved.is_some() && store.is_none())
+					|| is_recorded_at(store, recorded, &event.path).await
+				{
 					settled.push(event);
 				} else {
 					settled.push(FsEvent::create(event.path));
@@ -190,11 +202,20 @@ async fn settle_moves(
 	settled
 }
 
+/// Whether nothing is at `path`, not even a broken link. An error that leaves
+/// it open counts as something.
+async fn is_vacant(path: &Path) -> bool {
+	matches!(
+		tokio::fs::symlink_metadata(path).await,
+		Err(error) if error.kind() == std::io::ErrorKind::NotFound
+	)
+}
+
 /// Whether the file now at `to` is the one `store` recorded at `from`, by inode
 /// and creation time. Size and modification time may have changed since. A
-/// record moved after its file had already left has no inode, and matches
-/// nothing: two files can be made in the same second. Flushes the store and
-/// asks the filesystem, so never call it with the map locked.
+/// record without an inode matches nothing: two files can be made in the same
+/// second. Flushes the store and asks the filesystem, so never call it with the
+/// map locked.
 async fn is_recorded_at(store: Option<&SourceStore>, from: &Path, to: &Path) -> bool {
 	let Some(store) = store else {
 		return false;

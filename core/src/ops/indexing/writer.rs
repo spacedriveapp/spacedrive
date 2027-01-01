@@ -509,6 +509,50 @@ impl ArenaWriter {
 			.unwrap_or(true)
 	}
 
+	/// The store's row for `held`, an entry the arena holds as `uuid`. A row
+	/// with another creation time is about another file, or about one that was
+	/// replaced since, and is not returned.
+	///
+	/// The store is flushed only when its row is missing or differs from the
+	/// arena's: a flush also takes the count of failed writes, which a running
+	/// job asks for. Never call it with the arena locked.
+	async fn stored_row(
+		&self,
+		held: &EntryMetadata,
+		uuid: Option<Uuid>,
+	) -> Option<sd_store::FsEntry> {
+		let store = self.store.as_ref()?;
+		// Whole seconds, which is the precision the arena keeps.
+		let seconds = |time: Option<std::time::SystemTime>| {
+			let since = time?.duration_since(std::time::UNIX_EPOCH).ok()?;
+			Some(since.as_secs() as i64)
+		};
+		let created = seconds(held.created)?;
+		let same_file =
+			|row: &sd_store::FsEntry| row.created_ms.map(|ms| ms / 1000) == Some(created);
+
+		if let Some(uuid) = uuid {
+			let row = store.db().entry_by_uuid(uuid).await.ok().flatten();
+			let current = row.filter(|row| {
+				same_file(row)
+					&& row.size == Some(held.size as i64)
+					&& row.mtime_ms.map(|ms| ms / 1000) == seconds(held.modified)
+			});
+			if current.is_some() {
+				return current;
+			}
+		}
+		if let Err(error) = store.flush().await {
+			tracing::warn!(%error, path = %held.path.display(), "flush before a late rename");
+		}
+		// By path, as the store moves it: a folder can have another identity
+		// there than in the arena.
+		let key = store.external_id(&held.path)?;
+		let uuid = store.db().resolve_path(&key).await.ok().flatten()?;
+		let row = store.db().entry_by_uuid(uuid).await.ok().flatten();
+		row.filter(same_file)
+	}
+
 	/// A rename carries both ends, so the store rebinds rather than re-deriving
 	/// identity from an inode it would have to trust.
 	///
@@ -815,10 +859,28 @@ impl ChangeHandler for ArenaWriter {
 	}
 
 	async fn relocate(&mut self, from: &Path, to: &Path) -> Result<()> {
+		use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
 		let key = map_spelling(from).into_owned();
-		let Some(mut metadata) = self.index.read().await.get_entry_ref(&key) else {
+		let (held, uuid) = {
+			let index = self.index.read().await;
+			(index.get_entry_ref(&key), index.get_entry_uuid(&key))
+		};
+		let Some(mut metadata) = held else {
 			return Ok(());
 		};
+		// The arena keeps no inode and only whole seconds, and the store needs
+		// both as they were to match the record to its file again.
+		if let Some(row) = self.stored_row(&metadata, uuid).await {
+			metadata.inode = row.inode.map(|inode| inode as u64);
+			let exact = row.mtime_ms.and_then(|ms| u64::try_from(ms).ok());
+			let exact = exact.map(|ms| UNIX_EPOCH + Duration::from_millis(ms));
+			let seconds =
+				|time: SystemTime| time.duration_since(UNIX_EPOCH).ok().map(|t| t.as_secs());
+			if exact.and_then(seconds) == metadata.modified.and_then(seconds) {
+				metadata.modified = exact;
+			}
+		}
 		metadata.path = to.to_path_buf();
 		self.apply(Seen::Renamed {
 			from: from.to_path_buf(),

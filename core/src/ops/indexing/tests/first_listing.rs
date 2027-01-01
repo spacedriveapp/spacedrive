@@ -1846,3 +1846,205 @@ async fn a_file_moved_over_another_on_a_gone_drive_keeps_its_own_identity() {
 	assert_eq!(drive.around(&gone).await, without_rows(&gone));
 	assert_eq!(drive.rows().await, before, "back");
 }
+
+/// What `around` holds for `from` and beneath it, as it reads once `from` is
+/// at `to`.
+fn moved_to(around: &[OwnedRow], from: &str, to: &str) -> Vec<OwnedRow> {
+	let rows = around.iter().filter(|row| row.0.starts_with(from));
+	rows.cloned()
+		.map(|row| (row.0.replacen(from, to, 1), row.1, row.2, row.3))
+		.collect()
+}
+
+fn paths(rows: &[OwnedRow]) -> Vec<&str> {
+	rows.iter().map(|row| row.0.as_str()).collect()
+}
+
+/// Move `from` onto a gone drive, where `edited` is written to, and out again.
+/// It keeps its identity and tags, and so does what it holds. With `renamed` it
+/// is renamed first and no event is applied until it is on the drive. The
+/// events of the way there are applied before it moves out and, in another
+/// run, only after.
+async fn pass_over_a_gone_drive(from: &str, renamed: bool, edited: Option<&str>) {
+	// Without the rename, each event in its turn is covered by other tests.
+	let runs: &[bool] = if renamed { &[false, true] } else { &[true] };
+	for &late in runs {
+		let case = format!("{from}, renamed: {renamed}, late: {late}");
+		let drive = Drive::new(Mount::Answers).await;
+		let around = drive.surround().await;
+		let before = drive.rows().await;
+		drive.leave(true).await;
+		let root = drive.setup.root.clone();
+		let go = |from: &str, to: &str| {
+			let (from, to) = (root.join(from), root.join(to));
+			std::fs::rename(&from, &to).expect("rename");
+			FsEvent::rename(from, to)
+		};
+		let mut events = Vec::new();
+		if renamed {
+			events.push(go(from, "via"));
+			events.push(go("via", "drive/x"));
+		} else {
+			events.push(go(from, "drive/x"));
+		}
+		if !late {
+			drive.deliver(std::mem::take(&mut events)).await;
+		}
+		if let Some(edited) = edited {
+			std::fs::write(root.join(edited), "edited while away").expect("write");
+		}
+		events.push(go("drive/x", "out"));
+		drive.deliver(events).await;
+
+		let moved = moved_to(&around, from, "out");
+		assert_eq!(drive.around(&paths(&moved)).await, moved, "{case}");
+		drive.come_back().await;
+		reconcile(&drive.setup).await;
+		let case = format!("reconciled, {case}");
+		assert_eq!(drive.around(&paths(&moved)).await, moved, "{case}");
+		for left in [from, "via", "drive/x"] {
+			let left = moved_to(&around, from, left);
+			let left = paths(&left);
+			assert_eq!(drive.around(&left).await, without_rows(&left), "{case}");
+		}
+		assert_eq!(drive.rows().await, before, "{case}");
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_renamed_and_moved_over_a_gone_drive_keeps_its_identity() {
+	pass_over_a_gone_drive("loose.txt", true, None).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_renamed_and_moved_over_a_gone_drive_keeps_its_identity() {
+	pass_over_a_gone_drive("pack", true, Some("drive/x/in.txt")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_edited_on_a_gone_drive_before_events_apply_keeps_its_identity() {
+	pass_over_a_gone_drive("loose.txt", false, Some("drive/x")).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_edited_on_a_gone_drive_before_events_apply_keeps_its_identity() {
+	pass_over_a_gone_drive("pack", false, Some("drive/x/in.txt")).await;
+}
+
+/// A file moved over another one on a gone drive arrives as new also when every
+/// event is applied in one batch after it moved out. Its move within the drive
+/// is dropped, so the batch alone does not show that it is another file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_gives_a_replacement_from_a_gone_drive_no_identity() {
+	let drive = Drive::new(Mount::Answers).await;
+	let around = drive.surround().await;
+	drive.leave(true).await;
+	let root = &drive.setup.root;
+	let [here, stranger, there, out] =
+		["loose.txt", "drive/stranger", "drive/x", "out"].map(|path| root.join(path));
+	write(&drive.root, &["stranger"]);
+	std::fs::rename(&here, &there).expect("rename");
+	std::fs::rename(&stranger, &there).expect("rename");
+	std::fs::rename(&there, &out).expect("rename");
+	let events = vec![
+		FsEvent::rename(here, there.clone()),
+		FsEvent::rename(stranger, there.clone()),
+		FsEvent::rename(there, out),
+	];
+	let context = &drive.setup.core.context;
+	responder::apply_batch(context, root, events, RuleToggles::default())
+		.await
+		.expect("applied");
+	let (_, held, stored, tags) = drive.around(&["out"]).await.remove(0);
+	assert!(held.is_some() && held == stored && tags.is_empty());
+	assert!(around.iter().all(|old| old.1 != held));
+}
+
+/// On a drive that is there, a rename applied after its file went on keeps the
+/// identity, the tags and the recorded inode, also when the file was indexed
+/// just before and the store may not have written it yet.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_rename_on_a_drive_that_is_there_keeps_the_record() {
+	let drive = Drive::new(Mount::Answers).await;
+	let around = drive.surround().await;
+	let root = drive.setup.root.clone();
+	let inode = |path: PathBuf| async move {
+		let metadata = crate::ops::indexing::metadata::extract_metadata(&path, None).await;
+		metadata.expect("metadata").inode.map(|inode| inode as i64)
+	};
+	let store = drive
+		.setup
+		.core
+		.context
+		.volume_index()
+		.store_for(&root)
+		.await;
+	let store = store.expect("store");
+	for (from, edited) in [("loose.txt", "out"), ("pack", "out/in.txt")] {
+		let [here, via, out] = [from, "via", "out"].map(|path| root.join(path));
+		std::fs::rename(&here, &via).expect("rename");
+		std::fs::rename(&via, &out).expect("rename");
+		std::fs::write(root.join(edited), "edited meanwhile").expect("write");
+		drive
+			.deliver(vec![FsEvent::rename(here.clone(), via.clone())])
+			.await;
+		let carried = moved_to(&around, from, "via");
+		assert_eq!(drive.around(&paths(&carried)).await, carried, "{from}");
+		let uuid = carried[0].2.expect("stored");
+		let row = store.db().entry_by_uuid(uuid).await.expect("read");
+		let recorded = row.expect("row").inode;
+		assert!(recorded.is_some() && recorded == inode(out.clone()).await);
+
+		drive.deliver(vec![FsEvent::rename(via, out.clone())]).await;
+		let moved = moved_to(&around, from, "out");
+		assert_eq!(drive.around(&paths(&moved)).await, moved, "{from}");
+		reconcile(&drive.setup).await;
+		assert_eq!(
+			drive.around(&paths(&moved)).await,
+			moved,
+			"reconciled, {from}"
+		);
+		std::fs::rename(&out, &here).expect("rename");
+		drive.deliver(vec![FsEvent::rename(out, here)]).await;
+	}
+	assert_eq!(drive.around(&AROUND).await, around);
+
+	write(&root, &["fresh.txt"]);
+	let [here, via, out] = ["fresh.txt", "via", "out"].map(|path| root.join(path));
+	drive.deliver(vec![FsEvent::create(here.clone())]).await;
+	std::fs::rename(&here, &via).expect("rename");
+	std::fs::rename(&via, &out).expect("rename");
+	drive.deliver(vec![FsEvent::rename(here, via)]).await;
+	let (_, held, stored, _) = drive.around(&["via"]).await.remove(0);
+	assert!(held.is_some() && held == stored);
+	let row = store.db().entry_by_uuid(stored.expect("stored")).await;
+	let recorded = row.expect("read").expect("row").inode;
+	assert!(recorded.is_some() && recorded == inode(out).await);
+}
+
+/// A file and a folder that left a gone drive and were renamed again before any
+/// event is applied keep their identity and tags.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_rename_after_leaving_a_gone_drive_keeps_the_identity() {
+	for from in ["loose.txt", "pack"] {
+		let drive = Drive::new(Mount::Answers).await;
+		let around = drive.surround().await;
+		drive.leave(true).await;
+		let path = [from, "drive/x", "out", "last"].map(|path| drive.setup.root.join(path));
+		let mut events = Vec::new();
+		for step in path.windows(2) {
+			std::fs::rename(&step[0], &step[1]).expect("rename");
+			events.push(FsEvent::rename(step[0].clone(), step[1].clone()));
+		}
+		drive.deliver(events).await;
+		let moved = moved_to(&around, from, "last");
+		assert_eq!(drive.around(&paths(&moved)).await, moved, "{from}");
+		drive.come_back().await;
+		reconcile(&drive.setup).await;
+		assert_eq!(
+			drive.around(&paths(&moved)).await,
+			moved,
+			"reconciled, {from}"
+		);
+	}
+}
