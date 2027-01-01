@@ -38,6 +38,8 @@ use crate::{
 	volume::backend::CloudServiceType,
 };
 
+mod trashed;
+
 const ELSEWHERE: &str = "on another device";
 
 /// A path on this device. `SdPath::local` stores the process-wide device slug,
@@ -589,12 +591,17 @@ async fn a_changed_copy_survives() {
 
 /// Resume a job whose checkpoint is past `b.txt`, as after a restart.
 async fn resume_past_b(set: &Copies) {
+	resume_past(&set.fixture, &set.targets, "", "b.txt").await;
+}
+
+/// Resume a job whose checkpoint is past the file `name` in `directory`.
+async fn resume_past(fixture: &Fixture, targets: &DeleteTargets, directory: &str, name: &str) {
 	use sea_orm::{ActiveModelTrait, Set};
 
-	let manager = set.fixture.library.jobs();
+	let manager = fixture.library.jobs();
 	let database = manager.database();
 	let id = JobId::new();
-	let job = DeleteJob::new(set.targets.clone(), DeleteMode::Permanent);
+	let job = DeleteJob::new(targets.clone(), DeleteMode::Permanent);
 	jobs::ActiveModel {
 		id: Set(id.to_string()),
 		name: Set(DeleteJob::NAME.to_string()),
@@ -610,8 +617,8 @@ async fn resume_past_b(set: &Copies) {
 	checkpoint::ActiveModel {
 		job_id: Set(id.to_string()),
 		checkpoint_data: Set(rmp_serde::to_vec(&CompareCursor {
-			directory: String::new(),
-			name: "b.txt".to_string(),
+			directory: directory.to_string(),
+			name: name.to_string(),
 		})
 		.expect("cursor")),
 		created_at: Set(chrono::Utc::now()),

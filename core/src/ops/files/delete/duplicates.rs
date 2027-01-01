@@ -4,7 +4,8 @@
 //! copy streams the scope in the order the compare query pages it, and the
 //! first file holding each duplicated content is the one that stays. Chosen
 //! keepers are looked up in their stores, and every other holder of their
-//! content in the scope is a copy. Either way a copy goes only once it and its
+//! content in the scope is a copy. A file in a trash folder is neither
+//! ([`super::trashed`]). Either way a copy goes only once it and its
 //! keeper have been checked on disk ([`super::verify`]), the rule the
 //! comparison delete follows. What a read learns is written back to the store.
 //! The stream's cursor is checkpointed after each batch; a resumed job rebuilds
@@ -23,6 +24,8 @@ use super::{
 	compared::record_learned,
 	input::{Duplicates, Keep},
 	job::{DeleteMode, DeleteOutput, SkipReason, Tally},
+	preflight::describe,
+	trashed::{keeper_refused, set_aside, Role},
 	verify::{remove, Kept},
 };
 use crate::{
@@ -33,6 +36,7 @@ use crate::{
 		query::QueryError,
 	},
 	ops::{
+		files::trash::is_in_trash,
 		indexing::VolumeIndex,
 		paths::{
 			compare::{CompareCursor, Folder, Key, Keyed},
@@ -55,13 +59,17 @@ pub(super) async fn delete(
 	match &duplicates.keep {
 		Keep::First => keep_first(ctx, &context, duplicates, mode, started_at).await,
 		Keep::These { paths } => {
+			let (volumes, index) = (&context.volume_manager, context.volume_index());
+			if let Some(finding) = keeper_refused(volumes, index, paths).await {
+				return Err(JobError::execution(describe(finding)));
+			}
 			keep_these(ctx, &context, duplicates, paths, mode, started_at).await
 		}
 	}
 }
 
 /// Remove every copy of a duplicated content beneath the scope but the
-/// first in walk order.
+/// first in walk order, leaving alone what is in the trash.
 async fn keep_first(
 	ctx: &JobContext<'_>,
 	context: &CoreContext,
@@ -102,7 +110,7 @@ async fn keep_first(
 				break;
 			}
 			if let Some(sampled) = file.entry.sampled_hash.clone() {
-				if duplicated.contains(&sampled) {
+				if duplicated.contains(&sampled) && !is_in_trash(&file.path) {
 					keepers.entry(sampled).or_insert_with(|| Kept::new(file));
 				}
 			}
@@ -114,7 +122,7 @@ async fn keep_first(
 		.await
 		.map_err(failed)?
 		.into_iter()
-		.filter(|(_, keeper)| !keeper)
+		.filter(|(_, role)| *role == Role::Goes)
 		.fold((0u64, 0u64), |(files, bytes), (file, _)| {
 			(files + 1, bytes + size_of(&file.entry))
 		});
@@ -139,6 +147,18 @@ async fn keep_first(
 				break;
 			};
 			cursor = Some(file.key.clone());
+			if is_in_trash(&file.path) {
+				let sampled = file.entry.sampled_hash.as_ref();
+				if sampled.is_some_and(|sampled| duplicated.contains(sampled)) {
+					ctx.log(format!(
+						"Left {}: it {}",
+						file.path.display(),
+						SkipReason::InTrash
+					));
+					tally.skip(file.path, SkipReason::InTrash);
+				}
+				continue;
+			}
 			let Some(sampled) = file.entry.sampled_hash.clone() else {
 				continue;
 			};
@@ -229,6 +249,15 @@ async fn keep_these(
 	)
 	.await
 	.map_err(failed)?;
+	let (candidates, trashed) = set_aside(candidates);
+	for file in trashed {
+		ctx.log(format!(
+			"Left {}: it {}",
+			file.path.display(),
+			SkipReason::InTrash
+		));
+		tally.skip(file.path, SkipReason::InTrash);
+	}
 	let total = candidates.len() as u64;
 	let total_bytes: u64 = candidates.iter().map(|copy| size_of(&copy.entry)).sum();
 	ctx.log(format!(
@@ -306,13 +335,13 @@ pub(super) async fn duplicated_in(
 }
 
 /// Every file beneath the reaches holding a duplicated content, in walk
-/// order, flagged where it is the first holder of its content and so the
-/// copy that stays.
+/// order, with what becomes of it: the first holder of its content outside
+/// the trash is the copy that stays.
 pub(super) async fn surplus(
 	index: &VolumeIndex,
 	reaches: &[Reach],
 	duplicated: &HashSet<String>,
-) -> Result<Vec<(Keyed, bool)>, QueryError> {
+) -> Result<Vec<(Keyed, Role)>, QueryError> {
 	let mut folder = Folder::open(index, reaches.to_vec(), true, None).await?;
 	let mut seen: HashSet<String> = HashSet::new();
 	let mut files = Vec::new();
@@ -323,8 +352,14 @@ pub(super) async fn surplus(
 		if !duplicated.contains(sampled) {
 			continue;
 		}
-		let keeper = seen.insert(sampled.clone());
-		files.push((file, keeper));
+		let role = if is_in_trash(&file.path) {
+			Role::Trashed
+		} else if seen.insert(sampled.clone()) {
+			Role::Stays
+		} else {
+			Role::Goes
+		};
+		files.push((file, role));
 	}
 	Ok(files)
 }

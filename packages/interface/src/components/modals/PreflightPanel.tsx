@@ -263,6 +263,8 @@ export function changeLabel(change: ChangeKind): string {
 					return "junk";
 				case "policy":
 					return "kept";
+				case "in_trash":
+					return "left, copy in the trash";
 			}
 			return "skip";
 		case "move":

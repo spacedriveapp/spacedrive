@@ -16,6 +16,7 @@ use super::{
 	action::FileDeleteAction,
 	duplicates::{duplicated_in, keeper_at, other_copies, size_of, surplus},
 	input::{DeleteTargets, Duplicates, FileDeleteInput, Keep},
+	trashed::{self, Role},
 };
 use crate::{
 	domain::SdPath,
@@ -274,6 +275,13 @@ async fn validate_duplicates(
 					);
 					continue;
 				}
+				let chosen = std::slice::from_ref(path);
+				if let Some(finding) =
+					trashed::keeper_refused(ctx.volumes(), ctx.index(), chosen).await
+				{
+					findings.push(finding);
+					continue;
+				}
 				match keeper_at(ctx.volumes(), ctx.index(), path).await {
 					Some(file) if file.entry.sampled_hash.is_some() => kept.push(file),
 					_ => findings.push(
@@ -303,6 +311,16 @@ async fn validate_duplicates(
 			)
 			.await
 			.map_err(read_failed)?;
+			let (copies, left) = trashed::set_aside(copies);
+			if !left.is_empty() {
+				findings.push(Finding::info(
+					trashed::IN_TRASH,
+					format!(
+						"{} other copies are in the trash and are left there",
+						left.len()
+					),
+				));
+			}
 			facts.estimated_files = Some(copies.len() as u64);
 			facts.estimated_bytes = Some(copies.iter().map(|copy| size_of(&copy.entry)).sum());
 			let unverified = copies
@@ -376,25 +394,32 @@ async fn preview(input: &FileDeleteInput, ctx: &PreviewContext) -> Result<FsPlan
 			};
 			// The last-copy lookup is one query per batch across every
 			// store, so the stream is recorded in batches rather than per file.
-			let mut batch: Vec<Keyed> = Vec::new();
+			let mut batch = Vec::new();
 			loop {
 				let next = matcher.next().await.map_err(read_failed)?;
 				let drained = next.is_none();
-				if let Some(file) = next
-					.filter(|sorted| sorted.set == comparison.show)
-					.and_then(|sorted| sorted.a)
-				{
-					batch.push(file);
+				if let Some(sorted) = next.filter(|sorted| sorted.set == comparison.show) {
+					batch.push(sorted);
 				}
 				if batch.len() >= BATCH || (drained && !batch.is_empty()) {
-					record_batch(
-						ctx,
-						&device,
-						std::mem::take(&mut batch),
-						&mut summary,
-						&mut changes,
-					)
-					.await;
+					let (go, stay) =
+						trashed::split(&matcher, comparison, std::mem::take(&mut batch))
+							.await
+							.map_err(read_failed)?;
+					for file in stay {
+						let change = ChangeKind::Skip {
+							reason: SkipReason::InTrash,
+						};
+						summary.count(&change, size_of(&file.entry));
+						changes.push(PlannedChange {
+							path: SdPath::Physical {
+								device_slug: device.clone(),
+								path: file.path,
+							},
+							change,
+						});
+					}
+					record_batch(ctx, &device, go, &mut summary, &mut changes).await;
 				}
 				if drained {
 					break;
@@ -427,14 +452,16 @@ async fn preview(input: &FileDeleteInput, ctx: &PreviewContext) -> Result<FsPlan
 				}
 			}
 			let min_size = duplicates.min_size.unwrap_or(0);
-			let mut note = |file: Keyed, keeper: bool| {
+			let mut note = |file: Keyed, role: Role| {
 				let size = size_of(&file.entry);
-				let change = if keeper {
-					ChangeKind::Skip {
+				let change = match role {
+					Role::Stays => ChangeKind::Skip {
 						reason: SkipReason::Policy,
-					}
-				} else {
-					ChangeKind::Delete { last_copy: false }
+					},
+					Role::Goes => ChangeKind::Delete { last_copy: false },
+					Role::Trashed => ChangeKind::Skip {
+						reason: SkipReason::InTrash,
+					},
 				};
 				summary.count(&change, size);
 				changes.push(PlannedChange {
@@ -450,14 +477,19 @@ async fn preview(input: &FileDeleteInput, ctx: &PreviewContext) -> Result<FsPlan
 					let duplicated = duplicated_in(ctx.index(), &reaches, min_size)
 						.await
 						.map_err(read_failed)?;
-					for (file, keeper) in surplus(ctx.index(), &reaches, &duplicated)
+					for (file, role) in surplus(ctx.index(), &reaches, &duplicated)
 						.await
 						.map_err(read_failed)?
 					{
-						note(file, keeper);
+						note(file, role);
 					}
 				}
 				Keep::These { paths } => {
+					if let Some(finding) =
+						trashed::keeper_refused(ctx.volumes(), ctx.index(), paths).await
+					{
+						return Err(ActionError::InvalidInput(describe(finding)));
+					}
 					let mut kept = Vec::new();
 					for path in paths {
 						if let Some(file) = keeper_at(ctx.volumes(), ctx.index(), path).await {
@@ -477,10 +509,14 @@ async fn preview(input: &FileDeleteInput, ctx: &PreviewContext) -> Result<FsPlan
 							.await
 							.map_err(read_failed)?;
 					for file in kept {
-						note(file, true);
+						note(file, Role::Stays);
 					}
+					let (copies, left) = trashed::set_aside(copies);
 					for file in copies {
-						note(file, false);
+						note(file, Role::Goes);
+					}
+					for file in left {
+						note(file, Role::Trashed);
 					}
 				}
 			}

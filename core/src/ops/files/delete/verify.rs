@@ -5,7 +5,8 @@
 //! one copy at a time and just before its deletion: both files must be regular
 //! files, must not be the same file under two names, and must hold the same
 //! bytes, read in full by this job. Where the store has an integrity hash for
-//! a file, its bytes must still match that too.
+//! a file, its bytes must still match that too. A file in a trash folder
+//! stands for nothing, whoever chose it.
 //!
 //! A file that stays is read once and then used for its other copies for as
 //! long as its [`Stamp`] is unchanged. A stamp only vouches for a file on Unix,
@@ -32,7 +33,7 @@ use super::{
 use crate::{
 	domain::{content_identity::ContentHashGenerator, SdPath},
 	infra::job::prelude::*,
-	ops::paths::compare::Keyed,
+	ops::{files::trash::is_in_trash, paths::compare::Keyed},
 };
 
 /// How much older than a read a file's last change must be for its stamp to
@@ -82,6 +83,13 @@ pub(super) async fn remove(
 async fn check(copy: &Keyed, kept: &mut [Kept], learned: &mut Vec<Learned>) -> Result<(), Refusal> {
 	if kept.is_empty() {
 		return Err(Refusal::Skip(SkipReason::NoCopy));
+	}
+	let mut kept: Vec<&mut Kept> = kept
+		.iter_mut()
+		.filter(|kept| !is_in_trash(&kept.file.path))
+		.collect();
+	if kept.is_empty() {
+		return Err(Refusal::Skip(SkipReason::CopyInTrash));
 	}
 	// Nothing to read the copy for when no file is there to stand for it.
 	let mut failure = None;

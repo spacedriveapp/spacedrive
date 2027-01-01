@@ -223,6 +223,26 @@ async fn test_rule_toggles_basic() {
 			.await
 			.unwrap();
 		assert!(matches!(decision, RulerDecision::Reject));
+
+		// A walk never descends into a folder that is rejected.
+		for (folder, rejected) in [
+			(".Trash", true),
+			(".Trashes", true),
+			("Trash", false),
+			(".Trashcan", false),
+		] {
+			let path = root.join(folder);
+			std::fs::create_dir(&path).unwrap();
+			let decision = ruler
+				.evaluate_path(&path, &std::fs::metadata(&path).unwrap())
+				.await
+				.unwrap();
+			assert_eq!(
+				matches!(decision, RulerDecision::Reject),
+				rejected,
+				"{folder}"
+			);
+		}
 	}
 	#[cfg(target_os = "windows")]
 	{

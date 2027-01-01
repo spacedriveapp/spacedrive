@@ -79,6 +79,20 @@ async fn a_failure_names_the_file_and_what_is_wrong() {
 	assert_eq!(error, format!("it {CHANGED}"));
 }
 
+/// A trashed file stands for nothing, and the reason says so.
+#[tokio::test]
+async fn a_file_in_the_trash_does_not_stand_for_a_copy() {
+	let (fixture, mut a, b) = pair().await;
+	let trash = fixture.source.join(".Trash");
+	std::fs::create_dir(&trash).expect("folder");
+	std::fs::rename(&a.path, trash.join("a.txt")).expect("moved");
+	a.path = trash.join("a.txt");
+	match check(&b, &mut [Kept::new(a)], &mut Vec::new()).await {
+		Err(Refusal::Skip(SkipReason::CopyInTrash)) => {}
+		other => panic!("not left because of the trash: {other:?}"),
+	}
+}
+
 /// Two spellings of one file, through a linked folder, are not two copies.
 #[cfg(unix)]
 #[tokio::test]

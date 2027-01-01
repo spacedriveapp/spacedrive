@@ -286,6 +286,11 @@ pub enum SkipReason {
 	/// The index holds no content hash for the file, so its copies cannot
 	/// be found.
 	Unhashed,
+	/// The file is in a trash folder, so it is neither a copy that stays nor
+	/// one that goes.
+	InTrash,
+	/// Every file that could stand for it is in a trash folder.
+	CopyInTrash,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -295,6 +300,8 @@ impl std::fmt::Display for SkipReason {
 			Self::NoCopy => write!(f, "the copy that was to stay is gone"),
 			Self::Unreadable(error) => write!(f, "could not be read: {error}"),
 			Self::Unhashed => write!(f, "has not been hashed yet"),
+			Self::InTrash => write!(f, "is in the trash, which cannot hold the copy that stays"),
+			Self::CopyInTrash => write!(f, "its only other copy is in the trash"),
 		}
 	}
 }
