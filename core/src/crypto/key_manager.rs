@@ -11,7 +11,11 @@ use chacha20poly1305::{
 };
 use keyring::{Entry, Error as KeyringError};
 use rand::RngCore;
-use redb::{backends::InMemoryBackend, Database, ReadableTable, Table, TableDefinition};
+use redb::{
+	backends::{FileBackend, InMemoryBackend},
+	Database, ReadableTable, StorageBackend, Table, TableDefinition,
+};
+use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
@@ -30,6 +34,11 @@ const KEY_LENGTH: usize = 32; // 256 bits
 
 // redb table for encrypted secrets
 const SECRETS_TABLE: TableDefinition<&str, &[u8]> = TableDefinition::new("secrets");
+
+/// The size of redb's file header: `DB_HEADER_SIZE` in redb 2.6.3,
+/// `src/tree_store/page_store/header.rs` (64 + 2 * 128). Opening reads all of
+/// it, and on Windows redb's read loop does not end at the end of the file.
+const MIN_DATABASE_LEN: u64 = 320;
 
 #[derive(Error, Debug)]
 pub enum KeyManagerError {
@@ -410,7 +419,35 @@ impl KeyManager {
 	fn reopen(&self) -> Result<Database, KeyManagerError> {
 		#[cfg(test)]
 		self.check_disk()?;
-		Ok(Database::open(&self.db_path)?)
+		self.check_file()?;
+		// Another process can still change the file after the check
+		no_panic(|| Ok(Database::open(&self.db_path)?))
+	}
+
+	/// Refuse a file redb cannot open, leaving it as it is. redb panics on
+	/// some damaged files, and can rewrite the header before it fails, so a
+	/// copy in memory is opened first.
+	fn check_file(&self) -> Result<(), KeyManagerError> {
+		let file = std::fs::OpenOptions::new()
+			.read(true)
+			.write(true)
+			.open(&self.db_path)?;
+		// Takes the file lock, so that no other holder writes during the copy
+		let file = FileBackend::new(file)?;
+		let len = file.len()?;
+		if len < MIN_DATABASE_LEN {
+			return Err(damaged("it is too short"));
+		}
+		let bytes = file.read(0, usize::try_from(len).map_err(std::io::Error::other)?)?;
+		drop(file);
+
+		no_panic(|| {
+			let copy = InMemoryBackend::new();
+			copy.set_len(len)?;
+			copy.write(0, &bytes)?;
+			drop(Database::builder().create_with_backend(copy)?);
+			Ok(())
+		})
 	}
 
 	/// Remember an I/O error, so that the next access reopens the database.
@@ -502,6 +539,21 @@ impl KeyManager {
 
 		Ok(plaintext)
 	}
+}
+
+fn damaged(why: &str) -> KeyManagerError {
+	std::io::Error::new(
+		std::io::ErrorKind::InvalidData,
+		format!("the secrets database file is damaged: {why}"),
+	)
+	.into()
+}
+
+/// Turn a panic while redb opens a database into an error. Unwinding drops
+/// everything `open` created, including the file lock.
+fn no_panic<T>(open: impl FnOnce() -> Result<T, KeyManagerError>) -> Result<T, KeyManagerError> {
+	catch_unwind(AssertUnwindSafe(open))
+		.unwrap_or_else(|_| Err(damaged("its contents are not valid")))
 }
 
 #[cfg(test)]
@@ -656,6 +708,31 @@ mod tests {
 		disk.fail_next_read();
 		assert!(manager.get_library_key(library_id).await.is_err());
 		assert_eq!(manager.get_library_key(library_id).await.unwrap(), key);
+	}
+
+	/// Callers that all found no key get the one that was stored first.
+	#[tokio::test]
+	async fn simultaneous_first_uses_get_the_same_library_key() {
+		let dir = TempDir::new().unwrap();
+		let manager = manager_in(&dir);
+		manager.get_device_key().await.unwrap();
+		let library_id = Uuid::new_v4();
+
+		// Each caller looks for the key, then waits here for the device key.
+		let held = manager.device_key.write().await;
+		let mut callers: Vec<_> = (0..4)
+			.map(|_| Box::pin(manager.get_library_key(library_id)))
+			.collect();
+		for caller in &mut callers {
+			assert!(futures::poll!(caller.as_mut()).is_pending());
+		}
+		drop(held);
+
+		let keys = futures::future::join_all(callers).await;
+		let stored = manager.get_library_key(library_id).await.unwrap();
+		for key in keys {
+			assert_eq!(key.unwrap(), stored);
+		}
 	}
 
 	/// Reopening opens the database that is there. It never makes one.
