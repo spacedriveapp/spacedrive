@@ -36,6 +36,10 @@
 //! checked for a new modification time, so a change that keeps both its size
 //! and its time is missed, as is a folder swapped for a link and back while
 //! the two files are read.
+//!
+//! A mirror removes extras only after every item merged. It also knows each
+//! source folder by its file number, so one that was replaced, as when a
+//! drive is unmounted and leaves an empty mount point, stops the removal.
 
 use std::{
 	collections::HashMap,
@@ -79,6 +83,13 @@ use crate::{
 
 /// Leaves settled between checkpoints.
 const CHECKPOINT_EVERY: usize = 64;
+
+/// A volume and file number.
+type FileNumber = (u64, u64);
+
+/// The source folders a merge went into, by source and relative path, with
+/// the number each had right before it was listed.
+type Walked = HashMap<(usize, PathBuf), Option<FileNumber>>;
 
 #[derive(Debug, Serialize, Deserialize, Job)]
 pub struct FolderMergeJob {
@@ -251,7 +262,7 @@ impl JobHandler for FolderMergeJob {
 				)));
 			}
 		}
-		let mirror = match self.input.remove_extras {
+		let mut mirror = match self.input.remove_extras {
 			true => Some(
 				Mirror::read(&sources, &destination)
 					.await
@@ -296,16 +307,26 @@ impl JobHandler for FolderMergeJob {
 				return Err(error);
 			}
 		}
-		let run = merge.finish().await?;
+		let mut run = merge.finish().await?;
 
-		let removed_extras = match &mirror {
-			Some(_) if run.unread => {
-				// What the sources hold is not fully known, so nothing can be called
-				// an extra.
-				ctx.log("Nothing was removed from the destination: something in a source could not be read");
+		let kept = mirror.as_ref().and_then(|_| run.keeps_extras());
+		let removed_extras = match &mut mirror {
+			Some(_) if kept.is_some() => {
+				let why = kept.as_deref().unwrap_or_default();
+				ctx.log(format!(
+					"No extras were removed from the destination: {why}"
+				));
+				for outcome in &mut run.outcomes {
+					if let MergeResult::Failed { error } = &mut outcome.result {
+						error.push_str(
+							"; because of this, no extras were removed from the destination",
+						);
+					}
+				}
 				0
 			}
 			Some(mirror) => {
+				mirror.walked = std::mem::take(&mut run.walked);
 				ctx.progress(Progress::Indeterminate(
 					"Removing what no source holds".to_string(),
 				));
@@ -359,10 +380,12 @@ impl JobHandler for FolderMergeJob {
 				1.0,
 				"Complete",
 				format!(
-					"{} copied, {} skipped, {} conflicts",
+					"{} copied, {} skipped, {} conflicts{}",
 					output.copied,
 					output.skipped_duplicates + output.skipped_policy + output.junk,
-					output.conflicts
+					output.conflicts,
+					kept.map(|why| format!("; extras were kept because {why}"))
+						.unwrap_or_default()
 				),
 			)
 			.with_completion(total, total)
@@ -415,6 +438,30 @@ pub(crate) struct MergeRun {
 	pub(crate) consumed: u64,
 	/// Whether something in a source could not be read.
 	pub(crate) unread: bool,
+	/// Whether a resumed merge never came to the leaf it had stopped at.
+	lost_place: bool,
+	walked: Walked,
+}
+
+impl MergeRun {
+	/// Why a mirror must leave what only the destination holds: the merge did
+	/// not do all it should have, or what the sources hold is not known.
+	fn keeps_extras(&self) -> Option<String> {
+		let failed = self
+			.outcomes
+			.iter()
+			.filter(|outcome| matches!(outcome.result, MergeResult::Failed { .. }))
+			.count();
+		match failed {
+			_ if self.unread => Some("something in a source could not be read".to_string()),
+			_ if self.lost_place => {
+				Some("the item the merge had stopped at is no longer in its source".to_string())
+			}
+			0 => None,
+			1 => Some("1 item failed".to_string()),
+			_ => Some(format!("{failed} items failed")),
+		}
+	}
 }
 
 /// One run of the merge over the live filesystem. The copy job runs one too,
@@ -443,6 +490,7 @@ pub(crate) struct Merge<'a, 'c> {
 	bytes: u64,
 	consumed: u64,
 	unread: bool,
+	walked: Walked,
 	/// Effects not yet written to the journal.
 	effects: Vec<Effect>,
 }
@@ -513,6 +561,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 			bytes: 0,
 			consumed: 0,
 			unread: false,
+			walked: Walked::new(),
 			effects: Vec::new(),
 		}
 	}
@@ -553,6 +602,8 @@ impl<'a, 'c> Merge<'a, 'c> {
 			bytes: self.bytes,
 			consumed: self.consumed,
 			unread: self.unread,
+			lost_place: self.resuming.is_some(),
+			walked: self.walked,
 		})
 	}
 
@@ -628,6 +679,8 @@ impl<'a, 'c> Merge<'a, 'c> {
 				});
 				if meta.is_dir() {
 					let done = self.done(source, &relative);
+					self.walked
+						.insert((source, PathBuf::from(&relative)), identity(&from));
 					// Read before anything is made for it at the destination.
 					let names = match names_in(&from).await {
 						Ok(names) => names,
@@ -952,12 +1005,12 @@ impl<'a, 'c> Merge<'a, 'c> {
 		let _held = crate::ops::spaces::events::hold(&[at]);
 		let mut placing = self.placing(when_taken, asked);
 		let placed = if self.moving {
-			placing.put(self.ctx, from, at).await
+			placing.put(self.ctx, from, at, Some(from)).await
 		} else {
 			let partial = partial_path(at);
 			match recreate_link(from, &partial).await {
 				Ok(()) => {
-					let placed = placing.put(self.ctx, &partial, at).await;
+					let placed = placing.put(self.ctx, &partial, at, Some(from)).await;
 					if placed.is_err() {
 						let _ = remove_link(&partial).await;
 					}
@@ -1073,7 +1126,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 				.map(|meta| meta.len())
 				.unwrap_or(0);
 			placing
-				.put(self.ctx, from, to)
+				.put(self.ctx, from, to, Some(from))
 				.await
 				.map(|_| size)
 				.map_err(anyhow::Error::from)
@@ -1314,44 +1367,74 @@ fn agrees(planned: &ChangeKind, result: &MergeResult) -> bool {
 	}
 }
 
-/// A mirror's folders, and where each led when the job started. Before
-/// anything is removed from the destination they must lead there still.
+/// A source of a mirror, and the folder it was when the job started.
+struct MirrorSource {
+	path: PathBuf,
+	led: PathBuf,
+	number: FileNumber,
+}
+
+/// A mirror's folders, and what each was when the job started. Before
+/// anything is removed from the destination they must be the same still.
 struct Mirror {
-	sources: Vec<(PathBuf, PathBuf)>,
+	sources: Vec<MirrorSource>,
 	destination: PathBuf,
 	destination_led: PathBuf,
-	destination_number: Option<(u64, u64)>,
+	/// `None` where the filesystem does not number its folders. A folder put
+	/// in the destination's place is then not noticed.
+	destination_number: Option<FileNumber>,
+	/// The source folders the merge went into.
+	walked: Walked,
 }
 
 impl Mirror {
-	/// Refuses a destination that contains a source, and folders that cannot
-	/// be read.
+	/// Refuses a destination that contains a source, folders that cannot be
+	/// read, and a source that could be replaced without it showing.
 	async fn read(sources: &[PathBuf], destination: &Path) -> Result<Self, String> {
-		let mut led = Vec::with_capacity(sources.len());
+		let mut read = Vec::with_capacity(sources.len());
 		for source in sources {
 			refuse_mirror_over_source(source, destination).await?;
-			led.push((source.clone(), leads_to(source).await?));
+			let led = leads_to(source).await?;
+			// Of the folder itself, where the source is a link to it.
+			let number = numbered(source, identity(&led))?;
+			read.push(MirrorSource {
+				path: source.clone(),
+				led,
+				number,
+			});
 		}
+		let destination_led = leads_to(destination).await?;
 		Ok(Self {
-			sources: led,
+			sources: read,
 			destination: destination.to_path_buf(),
-			destination_led: leads_to(destination).await?,
-			destination_number: identity(destination),
+			destination_number: identity(&destination_led),
+			destination_led,
+			walked: Walked::new(),
 		})
 	}
 
 	/// The mirror check again, for an item in `folder`, a path beneath the
 	/// destination whose file number was `number` when it was listed.
-	/// Every folder on the way must still be a folder, not a link.
-	async fn check(&self, folder: &Path, number: Option<(u64, u64)>) -> Result<(), String> {
-		for (source, led) in &self.sources {
-			refuse_mirror_over_source(source, &self.destination).await?;
-			if leads_to(source).await? != *led {
-				return Err(format!("{} now leads somewhere else", source.display()));
+	/// Every folder on the way must still be a folder, not a link, and the
+	/// same folder in each source must be the one that was merged.
+	async fn check(&self, folder: &Path, number: Option<FileNumber>) -> Result<(), String> {
+		for (index, source) in self.sources.iter().enumerate() {
+			refuse_mirror_over_source(&source.path, &self.destination).await?;
+			if leads_to(&source.path).await? != source.led {
+				return Err(format!(
+					"{} now leads somewhere else",
+					source.path.display()
+				));
 			}
+			if identity(&source.led) != Some(source.number) {
+				return Err(replaced(&source.path));
+			}
+			self.check_walked(index, &source.path, folder).await?;
 		}
 		let changed = |at: &Path| format!("{} is not the folder that was listed", at.display());
-		if leads_to(&self.destination).await? != self.destination_led {
+		if leads_to(&self.destination).await? != self.destination_led
+			|| identity(&self.destination_led) != self.destination_number
+		{
 			return Err(changed(&self.destination));
 		}
 		let mut at = self.destination.clone();
@@ -1364,8 +1447,47 @@ impl Mirror {
 				return Err(changed(&at));
 			}
 		}
-		if identity(&at) != number {
+		if at != self.destination && identity(&at) != number {
 			return Err(changed(&at));
+		}
+		Ok(())
+	}
+
+	/// Whether each folder on the way to `folder` in a source is still the
+	/// one the merge went into. A mount can disappear there and leave an empty
+	/// folder, or none. A folder the source never had is no concern.
+	async fn check_walked(&self, index: usize, source: &Path, folder: &Path) -> Result<(), String> {
+		use std::io::ErrorKind::{NotADirectory, NotFound};
+
+		let mut key = (index, PathBuf::new());
+		for part in folder.components() {
+			key.1.push(part);
+			let at = source.join(&key.1);
+			let then = self.walked.get(&key);
+			let is_dir = match tokio::fs::symlink_metadata(&at).await {
+				Ok(meta) => meta.is_dir(),
+				Err(error) if matches!(error.kind(), NotFound | NotADirectory) => false,
+				Err(error) => return Err(format!("could not check {}: {error}", at.display())),
+			};
+			let same = match (is_dir, then) {
+				(false, None) => return Ok(()),
+				(false, Some(_)) => false,
+				(true, then) => {
+					let now = identity(&at);
+					now.is_some()
+						&& match then {
+							Some(then) => *then == now,
+							// The destination may spell the name another way.
+							None => self
+								.walked
+								.iter()
+								.any(|((source, _), then)| *source == index && *then == now),
+						}
+				}
+			};
+			if !same {
+				return Err(replaced(&at));
+			}
 		}
 		Ok(())
 	}
@@ -1375,8 +1497,8 @@ impl Mirror {
 	async fn holds(&self, relative: &Path) -> Result<bool, String> {
 		use std::io::ErrorKind::{NotADirectory, NotFound};
 
-		for (source, _) in &self.sources {
-			let at = source.join(relative);
+		for source in &self.sources {
+			let at = source.path.join(relative);
 			match tokio::fs::symlink_metadata(&at).await {
 				Ok(_) => return Ok(true),
 				Err(error) if matches!(error.kind(), NotFound | NotADirectory) => {}
@@ -1395,12 +1517,31 @@ async fn leads_to(folder: &Path) -> Result<PathBuf, String> {
 		.map_err(|error| format!("could not check {}: {error}", folder.display()))
 }
 
-/// Why a mirror stopped removing.
+/// The number of a mirror's source. Without one, an empty folder in its place
+/// would look like a source that holds nothing, so the mirror is refused.
+fn numbered(source: &Path, number: Option<FileNumber>) -> Result<FileNumber, String> {
+	number.ok_or_else(|| {
+		format!(
+			"{} has no usable file number, so a merge that removes extras could not tell if it was replaced",
+			source.display()
+		)
+	})
+}
+
+fn replaced(folder: &Path) -> String {
+	format!("{} is not the folder that was merged", folder.display())
+}
+
+/// Why a mirror stopped removing. What the merge replaced before that went to
+/// the trash, so only the extras are spoken for.
 fn stopped(why: String, removed: u64) -> JobError {
 	JobError::execution(match removed {
-		0 => format!("{why}, so nothing was removed from the destination"),
+		0 => format!(
+			"{why}, so no extras were removed from the destination; any files the merge replaced are in the trash"
+		),
 		_ => format!(
-			"{why}, so nothing more was removed from the destination; {removed} files already had been"
+			"{why}, so no more extras were removed from the destination; {removed} {} already had been, and any files the merge replaced are in the trash",
+			if removed == 1 { "file" } else { "files" }
 		),
 	})
 }
@@ -1541,6 +1682,23 @@ async fn assertions_left(ctx: &JobContext<'_>, sources: &[SdPath]) -> i64 {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// The refusal where a replaced source could not be noticed.
+	#[test]
+	fn a_source_without_a_file_number_is_not_mirrored() {
+		let source = Path::new("src");
+		assert_eq!(numbered(source, Some((1, 7))), Ok((1, 7)));
+		let error = numbered(source, None).unwrap_err();
+		assert!(error.contains("no usable file number"), "{error}");
+	}
+
+	#[test]
+	fn a_stopped_sweep_speaks_only_for_the_extras() {
+		let said = |removed| stopped("why".to_string(), removed).to_string();
+		assert!(said(0).contains("no extras were removed"), "{}", said(0));
+		assert!(said(1).contains("1 file already had been"), "{}", said(1));
+		assert!(said(2).contains("2 files already had been"), "{}", said(2));
+	}
 
 	/// The job agrees with a plan that said the same with less proof, and
 	/// disagrees where the filesystem changed.

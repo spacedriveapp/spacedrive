@@ -99,7 +99,7 @@ pub(crate) async fn refuse_mirror_over_source(
 			destination.display()
 		)),
 		Err(error) => Err(format!(
-			"could not check whether {} is inside {}, so nothing was touched: {error}",
+			"could not check whether {} is inside {}: {error}",
 			source.display(),
 			destination.display()
 		)),

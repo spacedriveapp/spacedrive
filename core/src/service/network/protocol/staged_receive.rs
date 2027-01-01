@@ -123,7 +123,8 @@ impl StagedReceive {
 			.await?
 			.sync_all()
 			.await?;
-		placing.put(ctx, &self.partial, destination).await?;
+		// The source is on another device, so it cannot be what is replaced.
+		placing.put(ctx, &self.partial, destination, None).await?;
 		self.settled = true;
 		if let Some(entry) = self.journal_entry.take() {
 			let _ = fs::remove_file(entry).await;
