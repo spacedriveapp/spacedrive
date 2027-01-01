@@ -16,14 +16,21 @@
 //! path still holds the other's old binding when the arrivals resolve, so
 //! the swapped entries get new records and are hashed again.
 //!
-//! Removals follow the sweep rules every walk follows. Nothing is removed
-//! unless the pass read every directory it needed to, a pass that would remove
-//! more than half of what it compared removes nothing, counting what the
-//! directories the rules now exclude hold, and each removal is
-//! checked against the disk once more before it is applied, since the watcher
-//! is live while this runs. That check reads the name the directory stores,
+//! Removals follow the sweep rules every walk follows. Nothing is removed for
+//! being absent unless the pass read every directory it needed to, a pass that
+//! would remove more than half of what it compared removes nothing absent,
+//! counting what the directories the rules now exclude hold, and each removal
+//! is checked against the disk once more before it is applied, since the
+//! watcher is live while this runs. That check reads the name the directory stores,
 //! because a case-insensitive volume answers a stat for the old spelling of a
 //! case-only rename.
+//!
+//! A path that is there as another kind is not an absence. An unmounted,
+//! unreadable or half-listed folder can hide entries, but cannot show a file
+//! where a folder was. So the old entry at such a path goes, with what it held,
+//! once a second look at the path agrees and its volume is still mounted,
+//! whatever the rules above decide. It still counts toward them, so they
+//! withhold absences exactly as they would without this.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -44,7 +51,9 @@ use crate::ops::indexing::rules::{
 	build_default_ruler, IndexerRuler, MetadataForIndexerRules, RuleToggles, RulerDecision,
 };
 use crate::ops::indexing::state::EntryKind;
+use crate::ops::indexing::writer::holds_source;
 use crate::ops::indexing::{ArenaWriter, Notify, Seen};
+use crate::volume::spelling::index_spelling;
 
 /// Observations per writer batch.
 const BATCH: usize = 1_000;
@@ -226,6 +235,51 @@ pub fn read_directory(dir: &Path) -> std::io::Result<Vec<OnDisk>> {
 		}
 	}
 	Ok(entries)
+}
+
+/// A path the map holds as one kind and the disk shows as another.
+struct Replaced {
+	/// As the map spells it.
+	path: PathBuf,
+	/// As the disk spells it.
+	on_disk: PathBuf,
+	held: EntryKind,
+}
+
+/// What a second look at a [`Replaced`] path says.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Evidence {
+	/// Still another kind, so the old entry is gone whatever else is unread.
+	Certain,
+	/// Not seen clearly enough, so the safeguards for absences decide.
+	Guarded,
+	/// The kind the map holds again, so nothing is replaced.
+	Reverted,
+}
+
+async fn kind_on_disk(path: &Path) -> Option<EntryKind> {
+	extract_metadata(path, None)
+		.await
+		.ok()
+		.map(|metadata| metadata.kind)
+}
+
+/// What stands where the folder `dir`, or one above it and below `root`, used
+/// to be, for a `dir` that is no longer a directory. A queued folder and its
+/// source's root can be spelled differently.
+async fn replacement_at_or_above(dir: &Path, root: &Path) -> Option<(PathBuf, EntryKind)> {
+	let root = &*index_spelling(root);
+	for path in dir.ancestors().take_while(|path| {
+		let path = index_spelling(path);
+		&*path != root && path.starts_with(root)
+	}) {
+		match kind_on_disk(path).await {
+			Some(EntryKind::Directory) => return None,
+			Some(kind) => return Some((path.to_path_buf(), kind)),
+			None => {}
+		}
+	}
+	None
 }
 
 /// How an old path's identities fared against what arrived.
@@ -634,7 +688,11 @@ pub async fn reconcile_source_with(
 	let mut changed: Vec<PathBuf> = Vec::new();
 	let mut added: Vec<PathBuf> = Vec::new();
 	let mut missing: Vec<(PathBuf, bool, u64)> = Vec::new();
-	let mut replaced: Vec<(PathBuf, bool, u64)> = Vec::new();
+	let mut replaced: Vec<Replaced> = Vec::new();
+	// Queued folders that were read, with the rows found gone or changed in
+	// kind. One leaves the queue when those are corrected, not when it is read:
+	// the safeguards below can still withhold them.
+	let mut correcting: Vec<(PathBuf, Vec<(PathBuf, EntryKind)>)> = Vec::new();
 	let mut excluded: Vec<PathBuf> = Vec::new();
 	let mut unreadable = false;
 	let mut known_entries: u64 = 0;
@@ -682,6 +740,7 @@ pub async fn reconcile_source_with(
 			unreadable = true;
 			continue;
 		}
+		let queued = cache.awaiting_access_under(&dir).contains(&dir);
 		let listing = {
 			let dir = dir.clone();
 			let read = pass.read;
@@ -689,7 +748,9 @@ pub async fn reconcile_source_with(
 		};
 		let on_disk = match bounded(pass.read_bound, listing).await {
 			Bounded::Answered(Ok(Ok(entries))) => {
-				cache.access_settled(&dir);
+				if !queued {
+					cache.access_settled(&dir);
+				}
 				entries
 			}
 			// Gone since its parent was read. Nothing under it was compared,
@@ -697,6 +758,44 @@ pub async fn reconcile_source_with(
 			Bounded::Answered(Ok(Err(error))) if error.kind() == std::io::ErrorKind::NotFound => {
 				debug!(dir = %dir.display(), "a directory went away during the reconcile");
 				cache.access_settled(&dir);
+				continue;
+			}
+			// The folder, or one above it, is something else now. That is an
+			// answer, and the parent that would show it may not be read here.
+			// A source whose own root is no folder keeps what it held.
+			Bounded::Answered(Ok(Err(error)))
+				if error.kind() == std::io::ErrorKind::NotADirectory
+					&& index_spelling(&dir) != index_spelling(root) =>
+			{
+				let Some((path, kind)) = replacement_at_or_above(&dir, root).await else {
+					unreadable = true;
+					continue;
+				};
+				let key = map_spelling(&path).into_owned();
+				let held = index.read().await.get_entry_ref(&key);
+				if !held.is_some_and(|held| held.kind == EntryKind::Directory) {
+					cache.access_settled(&dir);
+					continue;
+				}
+				correcting.push((dir, vec![(key.clone(), EntryKind::Directory)]));
+				if replaced.iter().any(|old| old.path == key) {
+					continue;
+				}
+				known_entries += 1;
+				let mut rules = DirectoryRules {
+					toggles: rule_toggles,
+					root,
+					dir: path.parent().unwrap_or(root),
+					ruler: None,
+				};
+				if !rules.reject(&path, kind).await {
+					added.push(path.clone());
+				}
+				replaced.push(Replaced {
+					path: key,
+					on_disk: path,
+					held: EntryKind::Directory,
+				});
 				continue;
 			}
 			// A directory already waiting on access keeps waiting: a refused
@@ -738,6 +837,7 @@ pub async fn reconcile_source_with(
 				.map(|child| (child.path.clone(), child))
 				.collect();
 		known_entries += known.len() as u64;
+		let mut stale: Vec<(PathBuf, EntryKind)> = Vec::new();
 
 		for entry in on_disk {
 			let key = map_spelling(&entry.path).into_owned();
@@ -776,9 +876,18 @@ pub async fn reconcile_source_with(
 				held => {
 					if let Some(held) = held {
 						// A file replaced by a directory, or the reverse. The
-						// path is there, so this is no absence for the fuse to
-						// weigh, but the old entry and anything under it go.
-						replaced.push((held.path, held.kind == EntryKind::Directory, held.entries));
+						// path is there, so this is no absence, but the old
+						// entry and anything under it go.
+						stale.push((held.path.clone(), held.kind));
+						// Found already, by reading a queued folder beneath it.
+						if replaced.iter().any(|old| old.path == held.path) {
+							continue;
+						}
+						replaced.push(Replaced {
+							path: held.path,
+							on_disk: entry.path.clone(),
+							held: held.kind,
+						});
 					}
 					if rules.reject(&entry.path, kind).await {
 						continue;
@@ -796,7 +905,11 @@ pub async fn reconcile_source_with(
 		}
 
 		for (path, held) in known {
+			stale.push((path.clone(), held.kind));
 			missing.push((path, held.kind == EntryKind::Directory, held.entries));
+		}
+		if queued {
+			correcting.push((dir, stale));
 		}
 	}
 
@@ -829,7 +942,7 @@ pub async fn reconcile_source_with(
 	let (after_replacement, added): (Vec<PathBuf>, Vec<PathBuf>) =
 		added.into_iter().partition(|path| {
 			let key = map_spelling(path);
-			replaced.iter().any(|(old, ..)| key.starts_with(old))
+			replaced.iter().any(|old| key.starts_with(&old.path))
 		});
 	let mut arrived: HashSet<Uuid> = HashSet::new();
 	report.added += arrive(&writer, &added, &mut arrived).await;
@@ -846,7 +959,7 @@ pub async fn reconcile_source_with(
 	// decide that rather than an absence, but a rule no earlier walk applied
 	// can take most of a source with it, such as a home folder walked before
 	// `Users/*/Library` and the dev-directory rules, so it is weighed too.
-	let (doomed, replacing, pruning) = {
+	let (doomed, absent, replacing, pruning) = {
 		let index = index.read().await;
 		let mut doomed = 0u64;
 		for (path, ..) in &missing {
@@ -854,12 +967,13 @@ pub async fn reconcile_source_with(
 			known_entries += weighed.held - 1;
 			doomed += weighed.beneath + u64::from(!weighed.own_arrived);
 		}
+		let mut absent = doomed;
 		let mut replacing = Vec::new();
-		for (path, is_directory, _) in replaced {
-			let weighed = weigh(&index, &path, &arrived);
+		for old in replaced {
+			let weighed = weigh(&index, &old.path, &arrived);
 			known_entries += weighed.held - 1;
 			doomed += weighed.beneath;
-			replacing.push((path, is_directory, weighed));
+			replacing.push((old, weighed));
 		}
 		// A child's `entries` counts only the files beneath it, so the
 		// subtree is walked to count the directories the prune takes too.
@@ -869,21 +983,42 @@ pub async fn reconcile_source_with(
 				let held = index.subtree_identities(&child.path).len().max(1) as u64;
 				known_entries += held;
 				doomed += held;
+				absent += held;
 				pruning.push((child, held));
 			}
 		}
-		(doomed, replacing, pruning)
+		(doomed, absent, replacing, pruning)
 	};
 
+	// Looked at again, since the read can be minutes old. A symlink a
+	// registered source is reached through still leads to what the map holds.
+	let mut evidence = Vec::with_capacity(replacing.len());
+	for (old, _) in &replacing {
+		evidence.push(match kind_on_disk(&old.on_disk).await {
+			Some(kind) if kind == old.held => Evidence::Reverted,
+			Some(kind)
+				if cache.dispatch_refusal(&old.path).is_none()
+					&& !(kind == EntryKind::Symlink && holds_source(cache, &old.path)) =>
+			{
+				Evidence::Certain
+			}
+			_ => Evidence::Guarded,
+		});
+	}
+
+	let guarded = evidence.contains(&Evidence::Guarded);
 	let destructive = doomed > 0;
 	let walk_owns_removals = cache.is_indexing(root);
 	let refused = if walk_owns_removals {
 		debug!(root = %root.display(), "a walk started under the reconcile; its sweep owns removals");
 		true
+	} else if absent == 0 && !guarded {
+		// Nothing leaves but what the disk shows as another kind.
+		false
 	} else if unreadable && destructive {
 		warn!(
 			root = %root.display(),
-			withheld = missing.len() + replacing.len(),
+			withheld = absent,
 			excluded = excluded.len(),
 			"reconcile left removals alone: part of the source could not be read"
 		);
@@ -906,17 +1041,31 @@ pub async fn reconcile_source_with(
 	// now a file. Missing paths are forgotten only after every arrival,
 	// including those under a replacement, so a file that moved into one
 	// keeps its record.
-	if !refused {
-		for (path, is_directory, weighed) in &replacing {
+	let mut cleared: Vec<&Path> = Vec::new();
+	if !walk_owns_removals {
+		for ((old, weighed), evidence) in replacing.iter().zip(evidence) {
+			match evidence {
+				Evidence::Certain => {}
+				Evidence::Guarded if !refused => {}
+				_ => continue,
+			}
 			let writer = if weighed.own_arrived { &quiet } else { &loud };
 			writer
 				.apply(Seen::Lost {
-					path: path.clone(),
-					is_directory: *is_directory,
+					path: old.path.clone(),
+					is_directory: old.held == EntryKind::Directory,
 				})
 				.await;
 			report.removed += 1;
+			cleared.push(&old.path);
 		}
+		let after_replacement: Vec<PathBuf> = after_replacement
+			.into_iter()
+			.filter(|path| {
+				let key = map_spelling(path);
+				cleared.iter().any(|old| key.starts_with(old))
+			})
+			.collect();
 		report.added += arrive(&writer, &after_replacement, &mut arrived).await;
 	}
 
@@ -1031,7 +1180,23 @@ pub async fn reconcile_source_with(
 		}
 	}
 	if refused {
-		report.removals_refused = destructive || !replacing.is_empty();
+		report.removals_refused = absent > 0 || cleared.len() < replacing.len();
+	}
+
+	// A queued folder with a row still to correct stays queued and is read
+	// again at the next retry, as is one a newer read is blocked on.
+	if !correcting.is_empty() {
+		let index = index.read().await;
+		for (dir, stale) in &correcting {
+			let corrected = stale.iter().all(|(path, held)| {
+				index
+					.get_entry_ref(path)
+					.is_none_or(|row| row.kind != *held)
+			});
+			if corrected && !cache.access_blocked(dir) {
+				cache.access_settled(dir);
+			}
+		}
 	}
 
 	if let Some(store) = &store {

@@ -6,7 +6,7 @@ use std::{
 	sync::Arc,
 };
 
-use sd_fs_watcher::FsEvent;
+use sd_fs_watcher::{FsEvent, FsEventKind};
 
 use crate::{
 	config::AppConfig,
@@ -480,7 +480,7 @@ async fn a_folder_the_watcher_removed_is_walked_when_it_returns() {
 	responder::apply(
 		&core.context,
 		root,
-		FsEvent::new(tango.clone(), sd_fs_watcher::FsEventKind::Create),
+		FsEvent::new(tango.clone(), FsEventKind::Create),
 		RuleToggles::default(),
 	)
 	.await
@@ -697,4 +697,228 @@ async fn a_folder_moved_onto_a_walked_path_is_walked() {
 	assert!(!index.is_indexed(&deep), "beneath it");
 	browse(core, library, &whiskey).await;
 	assert_eq!(list(core, library, &whiskey).await, ["uniform"]);
+}
+
+/// Reconcile, and let search answer from the map, which it does only under a
+/// walked folder. Checks that it finds `november` before anything changes.
+async fn reconcile_searchable(setup: &Setup) {
+	reconcile(setup).await;
+	let (core, root) = (&setup.core, &setup.root);
+	core.context.volume_index().mark_indexing_complete(root);
+	assert_eq!(
+		search(core, &setup.library, root, "november").await.len(),
+		1
+	);
+}
+
+/// Queue folders to be read again, as a read that failed does.
+fn queue(core: &Core, dirs: &[&Path]) {
+	for dir in dirs {
+		core.context.volume_index().await_access(
+			dir.to_path_buf(),
+			std::time::Duration::ZERO,
+			tokio::spawn(async {}),
+		);
+	}
+}
+
+/// Read every one of `dirs` again in one pass.
+async fn retry_all(core: &Core, dirs: &[&Path]) {
+	let index = core.context.volume_index();
+	tokio::time::timeout(std::time::Duration::from_secs(60), async {
+		while dirs.iter().any(|dir| index.access_blocked(dir)) {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("the reads returned");
+	revisit_awaiting_access(&core.context).await;
+}
+
+fn queued(core: &Core, root: &Path) -> Vec<PathBuf> {
+	core.context.volume_index().awaiting_access_under(root)
+}
+
+/// A folder that cannot be read does not hold up a kind change in another one
+/// read in the same pass. What is only absent waits, and so does its folder's
+/// place in the queue.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_unreadable_neighbor_does_not_hold_up_a_kind_change() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let setup = setup().await;
+	let (core, library, root) = (&setup.core, &setup.library, &setup.root);
+	let [tango, sierra] = ["tango", "sierra"].map(|path| root.join(path));
+	write(&tango, &["victor/november.txt", "xray", "gone.txt"]);
+	write(&sierra, &["kept.txt"]);
+	reconcile_searchable(&setup).await;
+	swap_kinds(&tango);
+	std::fs::remove_file(tango.join("gone.txt")).expect("remove");
+
+	let mode = |mode| std::fs::set_permissions(&sierra, std::fs::Permissions::from_mode(mode));
+	mode(0o000).expect("chmod");
+	queue(core, &[&tango, &sierra]);
+	retry_all(core, &[&tango, &sierra]).await;
+	mode(0o755).expect("chmod");
+	assert_swapped(core, library, &tango).await;
+	assert_eq!(
+		held_rows(core, root, &["tango/gone.txt", "sierra/kept.txt"]).await,
+		["tango/gone.txt", "sierra/kept.txt"]
+	);
+	assert_eq!(queued(core, root), [sierra.clone(), tango.clone()]);
+
+	retry_all(core, &[&tango, &sierra]).await;
+	assert_eq!(
+		held_rows(core, root, &["tango/gone.txt", "sierra/kept.txt"]).await,
+		["sierra/kept.txt"]
+	);
+	assert!(queued(core, root).is_empty());
+}
+
+/// The retry sees only the queued folder, so a large folder that became a file
+/// is more than half of it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_large_folder_replaced_by_a_file_is_corrected_by_the_retry() {
+	let setup = setup().await;
+	let (core, library, root) = (&setup.core, &setup.library, &setup.root);
+	let tango = root.join("tango");
+	write(&tango, &["victor/november.txt", "xray"]);
+	for n in 0..150 {
+		write(&tango, &[&format!("victor/{n}.txt")]);
+	}
+	for n in 0..400 {
+		write(root, &[&format!("rest/{n}.txt")]);
+	}
+	reconcile_searchable(&setup).await;
+	swap_kinds(&tango);
+
+	queue(core, &[&tango]);
+	retry_all(core, &[&tango]).await;
+	assert_swapped(core, library, &tango).await;
+	assert_eq!(
+		held_rows(core, root, &["tango/victor/149.txt", "rest/399.txt"]).await,
+		["rest/399.txt"]
+	);
+	assert!(queued(core, root).is_empty());
+}
+
+/// Entries that are only missing from a read are still withheld when they are
+/// most of it, also beside a kind change that is applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_that_finds_most_entries_missing_keeps_them() {
+	let setup = setup().await;
+	let (core, library, root) = (&setup.core, &setup.library, &setup.root);
+	let tango = root.join("tango");
+	let files: Vec<String> = (0..150).map(|n| format!("{n}.txt")).collect();
+	let files: Vec<&str> = files.iter().map(String::as_str).collect();
+	write(&tango, &files);
+	write(&tango, &["victor/november.txt", "xray"]);
+	reconcile_searchable(&setup).await;
+	swap_kinds(&tango);
+	for file in &files[..120] {
+		std::fs::remove_file(tango.join(file)).expect("remove");
+	}
+
+	queue(core, &[&tango]);
+	retry_all(core, &[&tango]).await;
+	assert_eq!(held_rows(core, &tango, &files).await, files);
+	assert_swapped(core, library, &tango).await;
+	assert_eq!(queued(core, root), [tango]);
+}
+
+/// The new file can be edited before the folder is read again, and the watcher
+/// then writes it over the folder's row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edit_before_the_retry_takes_the_old_children_along() {
+	let setup = setup().await;
+	let (core, library, root) = (&setup.core, &setup.library, &setup.root);
+	write(root, &["victor/november.txt", "xray"]);
+	reconcile(&setup).await;
+	let index = core.context.volume_index();
+	let victor = root.join("victor");
+	index.mark_indexing_complete(&victor);
+	swap_kinds(root);
+
+	let recheck = held::hold(root, Stage::Recheck);
+	browse(core, library, root).await;
+	recheck.reached().await;
+	let before = kind(core, &victor).await;
+	// The read stays held, so only the edit can have dropped anything.
+	std::fs::write(&victor, "edited").expect("write");
+	let applied = responder::apply(
+		&core.context,
+		root,
+		FsEvent::new(victor.clone(), FsEventKind::Modify),
+		RuleToggles::default(),
+	)
+	.await;
+	let after = held_rows(core, root, &["victor", "victor/november.txt"]).await;
+	let walked = index.is_indexed(&victor);
+	recheck.release();
+	applied.expect("applied");
+	assert_eq!(before, Some(EntryKind::Directory));
+	assert_eq!(after, ["victor"]);
+	assert!(!walked);
+	assert_eq!(search(core, library, root, "victor").await, [victor]);
+
+	retry(core, root).await;
+	assert_swapped(core, library, root).await;
+}
+
+/// A queued folder that became a file is corrected by its own read, and leaves
+/// the queue with what was queued beneath it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_queued_folder_replaced_by_a_file_leaves_the_queue() {
+	let setup = setup().await;
+	let (core, library, root) = (&setup.core, &setup.library, &setup.root);
+	let tango = root.join("tango");
+	let deep = tango.join("deep");
+	write(root, &["tango/deep/november.txt", "sierra.txt"]);
+	reconcile_searchable(&setup).await;
+	std::fs::remove_dir_all(&tango).expect("remove");
+	write(root, &["tango"]);
+
+	queue(core, &[&tango, &deep]);
+	retry_all(core, &[&tango, &deep]).await;
+	assert!(queued(core, root).is_empty());
+	assert_eq!(kind(core, &tango).await, Some(EntryKind::File));
+	assert_eq!(
+		held_rows(core, root, &["tango", "tango/deep", "sierra.txt"]).await,
+		["tango", "sierra.txt"]
+	);
+	assert!(search(core, library, root, "november").await.is_empty());
+	assert_eq!(search(core, library, root, "tango").await, [tango]);
+}
+
+/// A folder moved away and linked from its old path still leads to a source
+/// registered beneath it, so the link does not drop what the map holds.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_link_over_a_folder_holding_a_source_keeps_its_rows() {
+	let setup = setup().await;
+	let (core, library, root) = (&setup.core, &setup.library, &setup.root);
+	let victor = root.join("victor");
+	write(root, &["victor/source/november.txt"]);
+	reconcile(&setup).await;
+	core.context
+		.volume_index()
+		.register_source_in(Some(library.id()), &victor.join("source"), None)
+		.await
+		.expect("registered");
+	std::fs::rename(&victor, root.join("whiskey")).expect("rename");
+	std::os::unix::fs::symlink(root.join("whiskey"), &victor).expect("symlink");
+
+	responder::apply(
+		&core.context,
+		root,
+		FsEvent::new(victor.clone(), FsEventKind::Modify),
+		RuleToggles::default(),
+	)
+	.await
+	.expect("applied");
+	assert_eq!(
+		held_rows(core, root, &["victor/source/november.txt"]).await,
+		["victor/source/november.txt"]
+	);
 }

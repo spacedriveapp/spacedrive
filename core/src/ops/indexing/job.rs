@@ -1150,7 +1150,8 @@ impl IndexerJob {
 		} else {
 			Notify::Batched
 		})
-		.announcing_unchanged(is_browse);
+		.announcing_unchanged(is_browse)
+		.forgetting_walked(ctx.library().core_context().volume_index().clone());
 
 		let total_batches = state.entry_batches.len();
 		let mut batch_number = 0;

@@ -24,12 +24,14 @@ use crate::ops::indexing::change_detection::handler::{build_dir_entry, ChangeHan
 use crate::ops::indexing::change_detection::types::{ChangeType, EntryRef};
 use crate::ops::indexing::metadata::{is_hidden_path, map_spelling, EntryMetadata};
 use crate::ops::indexing::state::{DirEntry, EntryKind};
+use crate::volume::spelling::index_spelling;
 
 use super::store::SourceStore;
 use super::types::Rollup;
 use super::{Arena, VolumeIndex};
 
 use anyhow::Result;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -160,6 +162,16 @@ pub(crate) fn forget_walked(cache: &VolumeIndex, arena: &Arc<RwLock<Arena>>, gon
 	}
 }
 
+/// Whether a registered source is at or beneath `path`, however either is
+/// spelled.
+pub(crate) fn holds_source(cache: &VolumeIndex, path: &Path) -> bool {
+	let path = &*index_spelling(path);
+	cache
+		.sources()
+		.iter()
+		.any(|source| index_spelling(&source.root).starts_with(path))
+}
+
 /// Writes a filesystem change to the arena, the store and the clients.
 ///
 /// The arena is written inline because a browse is waiting on it. The store is
@@ -281,7 +293,13 @@ impl ArenaWriter {
 	/// arena already holds one the ledger is offered it and adopts it, which is
 	/// what keeps a source created over an already-mapped drive from minting a
 	/// second identity for every file on it.
+	///
+	/// A file or symlink written over a folder's row replaces the folder: what
+	/// the folder held goes in the same write, and the new entry gets its own
+	/// identity. Left under what is now a file, the old children would match
+	/// no later read and never be dropped.
 	async fn entries(&self, entries: Vec<EntryMetadata>) -> Vec<ArenaChange> {
+		let (entries, replaced) = self.replaced_folders(entries).await;
 		if entries.is_empty() {
 			return Vec::new();
 		}
@@ -293,6 +311,9 @@ impl ArenaWriter {
 			entries
 				.iter()
 				.map(|entry| {
+					if replaced.contains_key(&entry.path) {
+						return (None, None);
+					}
 					(
 						index.get_entry_uuid(&entry.path),
 						index.get_entry_ref(&entry.path),
@@ -302,7 +323,17 @@ impl ArenaWriter {
 		};
 
 		let identities = match &self.store {
-			Some(store) => store.identify(&entries, &known).await,
+			Some(store) => {
+				// The rest first, so a file that moved out of a replaced
+				// folder is rebound before the folder is forgotten.
+				let split = entries.partition_point(|entry| !replaced.contains_key(&entry.path));
+				let mut identities = store.identify(&entries[..split], &known[..split]).await;
+				for path in replaced.keys() {
+					store.lost(path, true).await;
+				}
+				identities.extend(store.identify(&entries[split..], &known[split..]).await);
+				identities
+			}
 			// No ledger to ask. A writer nobody is listening to leaves the uuid
 			// to be assigned when something first refers to the entry, which is
 			// what keeps a whole-drive map from carrying one per file. Anything
@@ -323,6 +354,30 @@ impl ArenaWriter {
 			.collect();
 
 		let mut index = self.index.write().await;
+		if !replaced.is_empty() {
+			for path in replaced.keys() {
+				index.remove_entry(path);
+			}
+			if let Some(cache) = &self.walked {
+				let gone: Vec<PathBuf> = replaced.keys().cloned().collect();
+				forget_walked(cache, &self.index, &gone);
+			}
+		}
+		// A batch announces no deletions, so the folders are named here, ahead
+		// of what took their place.
+		if self.notify != Notify::Silent {
+			for (path, uuid) in replaced {
+				if let Some(uuid) = uuid {
+					self.emit_one(&ArenaChange {
+						mutation: Mutation::Deleted,
+						uuid,
+						path,
+						metadata: None,
+						content_kind: ContentKind::Unknown,
+					});
+				}
+			}
+		}
 		let Ok(added) = index.add_entries_batch(batch) else {
 			return Vec::new();
 		};
@@ -347,6 +402,61 @@ impl ArenaWriter {
 			.collect()
 	}
 
+	/// Which of `entries` are a file or symlink where the arena holds a folder,
+	/// with the folder's identity. Those entries are moved to the end.
+	///
+	/// An entry can be older than the folder, when a folder was made at the
+	/// path after the entry was read, so the disk is asked again and an entry
+	/// that is a folder now is left out: whatever made it writes its row. A
+	/// symlink with a registered source at or beneath it replaces nothing,
+	/// since the source is still reached through it.
+	async fn replaced_folders(
+		&self,
+		mut entries: Vec<EntryMetadata>,
+	) -> (Vec<EntryMetadata>, HashMap<PathBuf, Option<Uuid>>) {
+		let mut replaced: HashMap<PathBuf, Option<Uuid>> = {
+			let index = self.index.read().await;
+			entries
+				.iter()
+				.filter(|entry| entry.kind != EntryKind::Directory)
+				.filter(|entry| {
+					index
+						.get_entry_ref(&entry.path)
+						.is_some_and(|held| held.kind == EntryKind::Directory)
+				})
+				.map(|entry| (entry.path.clone(), index.get_entry_uuid(&entry.path)))
+				.collect()
+		};
+		if replaced.is_empty() {
+			return (entries, replaced);
+		}
+
+		let mut folders = Vec::new();
+		for path in replaced.keys() {
+			if tokio::fs::symlink_metadata(path)
+				.await
+				.is_ok_and(|metadata| metadata.is_dir())
+			{
+				folders.push(path.clone());
+			}
+		}
+		entries
+			.retain(|entry| entry.kind == EntryKind::Directory || !folders.contains(&entry.path));
+		replaced.retain(|path, _| !folders.contains(path));
+		if let Some(cache) = &self.walked {
+			for entry in &entries {
+				if entry.kind == EntryKind::Symlink
+					&& replaced.contains_key(&entry.path)
+					&& holds_source(cache, &entry.path)
+				{
+					replaced.remove(&entry.path);
+				}
+			}
+		}
+		entries.sort_by_key(|entry| replaced.contains_key(&entry.path));
+		(entries, replaced)
+	}
+
 	/// A rename carries both ends, so the store rebinds rather than re-deriving
 	/// identity from an inode it would have to trust.
 	async fn renamed(&self, from: PathBuf, to: EntryMetadata) -> Vec<ArenaChange> {
@@ -365,6 +475,14 @@ impl ArenaWriter {
 		// A path the arena never held is a plain arrival at the destination.
 		let content_kind = {
 			let mut index = self.index.write().await;
+			let replaces_folder = index
+				.get_entry_ref(&path)
+				.is_some_and(|held| held.kind == EntryKind::Directory);
+			// Ahead of the rename, which leaves the destination alone when
+			// `from` is not indexed.
+			if from != path && replaces_folder && to.kind != EntryKind::Directory {
+				index.remove_entry(&path);
+			}
 			if index.rename(&from, to.clone(), uuid).is_none()
 				&& index.add_entry(path.clone(), uuid, to.clone()).is_err()
 			{
@@ -373,10 +491,11 @@ impl ArenaWriter {
 			// Nothing is at the old path now, and what was walked at the new
 			// one is not what is there now. A rename onto the same path moves
 			// nothing.
+			let moves_folder = to.kind == EntryKind::Directory || replaces_folder;
 			if let Some(cache) = self
 				.walked
 				.as_ref()
-				.filter(|_| from != path && to.kind == EntryKind::Directory)
+				.filter(|_| from != path && moves_folder)
 			{
 				forget_walked(cache, &self.index, &[from.clone(), path.clone()]);
 			}
@@ -743,6 +862,56 @@ mod tests {
 			.await
 			.ok()
 			.and_then(|event| event.ok())
+	}
+
+	/// A file or symlink written over a folder's row takes what the folder held
+	/// along. A folder seen again, and an entry older than the folder now on
+	/// disk, leave it alone.
+	#[tokio::test]
+	async fn only_what_replaced_a_folder_drops_what_it_held() {
+		for (kind, folder_on_disk, kept) in [
+			(EntryKind::File, false, false),
+			(EntryKind::Symlink, false, false),
+			(EntryKind::Directory, true, true),
+			(EntryKind::File, true, true),
+		] {
+			let root = TempDir::new().unwrap();
+			let folder = root.path().join("Photos.app");
+			let child = folder.join("deep/inner.txt");
+			let (writer, bus) = writer(root.path(), Notify::Batched);
+			let mut entry = file(&folder, 0);
+			entry.kind = EntryKind::Directory;
+			let old = writer.apply(Seen::Entries(vec![entry.clone()])).await[0].uuid;
+			writer.apply(Seen::Entries(vec![file(&child, 1)])).await;
+			if folder_on_disk {
+				std::fs::create_dir(&folder).unwrap();
+			}
+
+			let mut events = bus.subscribe();
+			entry.kind = kind;
+			let beside = root.path().join("beside.txt");
+			writer
+				.apply(Seen::Entries(vec![entry, file(&beside, 2)]))
+				.await;
+			let mut deleted = Vec::new();
+			while let Ok(event) = events.try_recv() {
+				if let Event::ResourceDeleted { resource_id, .. } = event {
+					deleted.push(resource_id);
+				}
+			}
+
+			let index = writer.index.read().await;
+			let case = format!("{kind:?}, folder on disk: {folder_on_disk}");
+			assert_eq!(index.has_entry(&child), kept, "{case}");
+			let expected = if kept { EntryKind::Directory } else { kind };
+			assert_eq!(
+				index.get_entry_ref(&folder).unwrap().kind,
+				expected,
+				"{case}"
+			);
+			assert!(index.has_entry(&beside), "{case}");
+			assert_eq!(deleted, if kept { vec![] } else { vec![old] }, "{case}");
+		}
 	}
 
 	#[tokio::test]
