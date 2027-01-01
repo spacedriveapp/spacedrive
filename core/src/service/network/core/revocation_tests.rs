@@ -1,6 +1,8 @@
 //! Connections of an unpaired device close. Two endpoints on loopback, with no
 //! discovery and no relay. The time limit only turns a hang into a failure.
 
+mod sends;
+
 use super::*;
 use crate::service::network::utils::framing::testing::registry;
 use crate::service::network::utils::SilentLogger;
