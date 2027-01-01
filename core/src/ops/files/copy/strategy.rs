@@ -386,6 +386,7 @@ impl RemoteTransferStrategy {
 		source: &SdPath,
 		destination: &SdPath,
 		_verify_checksum: bool,
+		replace: bool,
 		progress_callback: Option<&ProgressCallback<'a>>,
 	) -> Result<u64> {
 		let dest_device_slug = destination.device_slug().ok_or_else(|| {
@@ -486,6 +487,7 @@ impl RemoteTransferStrategy {
 				.map(|p| p.to_string_lossy().to_string())
 				.unwrap_or_default(),
 			file_metadata,
+			replace,
 			ctx,
 			progress_callback,
 		)
@@ -902,8 +904,15 @@ impl CopyStrategy for RemoteTransferStrategy {
 
 		match direction {
 			TransferDirection::Push => {
-				self.execute_push(ctx, source, destination, verify_checksum, progress_callback)
-					.await
+				self.execute_push(
+					ctx,
+					source,
+					destination,
+					verify_checksum,
+					placing.replaces(),
+					progress_callback,
+				)
+				.await
 			}
 			TransferDirection::Pull => {
 				self.execute_pull(
@@ -1523,6 +1532,7 @@ async fn stream_file_data<'a>(
 	destination_device_id: uuid::Uuid,
 	destination_path: String,
 	file_metadata: crate::service::network::protocol::FileMetadata,
+	replace: bool,
 	ctx: &JobContext<'a>,
 	progress_callback: Option<&ProgressCallback<'a>>,
 ) -> Result<()> {
@@ -1588,6 +1598,22 @@ async fn stream_file_data<'a>(
 			total_chunks,
 			destination_path: destination_path.clone(),
 		};
+
+	// The receiver replaces what is at the destination only when told to.
+	// One that predates the message passes over it and replaces, as before.
+	if replace {
+		let policy =
+			crate::service::network::protocol::file_transfer::FileTransferMessage::TransferPolicy {
+				transfer_id,
+				replace: true,
+			};
+		send_transfer_message(
+			&mut send_stream,
+			&mut recv_stream,
+			&rmp_serde::to_vec(&policy)?,
+		)
+		.await?;
+	}
 
 	let request_data = rmp_serde::to_vec(&transfer_request)?;
 
