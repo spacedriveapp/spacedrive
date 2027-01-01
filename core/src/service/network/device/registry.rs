@@ -11,7 +11,7 @@ use crate::infra::event::EventBus;
 use crate::service::network::{utils::logging::NetworkLogger, NetworkingError, Result};
 use chrono::{DateTime, Utc};
 use iroh::{EndpointAddr, EndpointId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use tokio::sync::broadcast;
 use uuid::Uuid;
@@ -39,6 +39,9 @@ pub struct DeviceRegistry {
 	/// Devices whose revocation is not fully saved, with their node when it is
 	/// known, so that revoking again still finds every ID of the node.
 	unsaved_revocations: HashMap<Uuid, Option<EndpointId>>,
+
+	/// Revoked devices whose replicas have not been removed yet
+	revoked_replicas: HashSet<Uuid>,
 
 	/// Map of session ID to device ID for pairing lookup
 	session_to_device: HashMap<Uuid, Uuid>,
@@ -72,6 +75,7 @@ impl DeviceRegistry {
 			pairings: HashMap::new(),
 			unpaired: broadcast::channel(UNPAIRED_CAPACITY).0,
 			unsaved_revocations: HashMap::new(),
+			revoked_replicas: HashSet::new(),
 			session_to_device: HashMap::new(),
 			persistence,
 			logger,
@@ -292,7 +296,10 @@ impl DeviceRegistry {
 
 	/// Get devices that should auto-reconnect
 	pub async fn get_auto_reconnect_devices(&self) -> Result<Vec<(Uuid, PersistedPairedDevice)>> {
-		self.persistence.get_auto_reconnect_devices().await
+		let mut devices = self.persistence.get_auto_reconnect_devices().await?;
+		// A revocation that could not be saved ends the pairing all the same.
+		devices.retain(|(id, _)| !self.unsaved_revocations.contains_key(id));
+		Ok(devices)
 	}
 
 	/// Add a discovered node
@@ -672,9 +679,11 @@ impl DeviceRegistry {
 	/// A node keeps its key across device IDs, so any other ID paired with the
 	/// same node goes too: leaving one would leave the node its access. Access
 	/// ends before the saved pairings change. An error means a saved pairing
-	/// may remain and return with the next start, or that the revocation was
-	/// not saved. It lists what was unpaired, and the node is kept so that
-	/// calling this again covers the same IDs.
+	/// may remain, or that the revocation was not saved or covers only the ID
+	/// because the node is unknown. It lists what was unpaired, and a known
+	/// node is kept so that calling this again covers the same IDs. After a
+	/// storage I/O error that fails too, until the database is reopened. While
+	/// the node is unknown, calling this again can record only the ID.
 	pub async fn revoke_device(
 		&mut self,
 		device_id: Uuid,
@@ -697,6 +706,8 @@ impl DeviceRegistry {
 		for id in &revoked {
 			self.end_revoked(*id, node_id);
 		}
+		// Replicas can outlast the pairing, as after a restart.
+		self.revoked_replicas.insert(device_id);
 
 		let removed = self
 			.persistence
@@ -722,14 +733,28 @@ impl DeviceRegistry {
 	/// revocation is saved.
 	fn end_revoked(&mut self, device_id: Uuid, node_id: Option<EndpointId>) {
 		let _ = self.remove_device(device_id);
+		self.revoked_replicas.insert(device_id);
 		let node = self.unsaved_revocations.entry(device_id).or_default();
 		*node = node_id.or(*node);
+	}
+
+	/// Whether the replicas held for this device are from a pairing that was
+	/// revoked. True once for each revocation, so that whoever removes them
+	/// first is the only one to do it.
+	pub fn take_revoked_replicas(&mut self, device_id: Uuid) -> bool {
+		self.revoked_replicas.remove(&device_id)
 	}
 
 	/// Whether a vouch for this device may only be accepted by the user: it was
 	/// revoked here and has not paired since, or that cannot be ruled out. The
 	/// answer holds only while the caller keeps its registry lock.
 	pub async fn vouch_needs_confirmation(&self, info: &DeviceInfo) -> bool {
+		self.unpaired_here(info).await != Some(false)
+	}
+
+	/// Whether this device or its node was revoked here and has not paired
+	/// since, or `None` when that cannot be read.
+	pub async fn unpaired_here(&self, info: &DeviceInfo) -> Option<bool> {
 		let device_id = info.device_id;
 		let node_id = info.network_fingerprint.node_id.parse().ok();
 		let unsaved = self
@@ -737,13 +762,13 @@ impl DeviceRegistry {
 			.iter()
 			.any(|(id, node)| *id == device_id || (node_id.is_some() && *node == node_id));
 		if unsaved {
-			return true;
+			return Some(true);
 		}
 		match self.persistence.was_revoked(device_id, node_id).await {
-			Ok(revoked) => revoked,
+			Ok(revoked) => Some(revoked),
 			Err(e) => {
 				self.logger.warn(&e.to_string()).await;
-				true
+				None
 			}
 		}
 	}

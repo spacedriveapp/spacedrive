@@ -142,9 +142,11 @@ fit before December 5 alongside the other gates.
 
 ## Keeping the job honest
 
-- `Core Tests (windows unit)` runs on every push to `main` and every PR and
-  gates the merge since it was green twice on `main` (15d7df1, e4b4cb7). It
-  takes 40 min cold and 21 min warm (build 6, lib tests 8, sd-cli 5).
+- `Core Tests (windows unit)` (the `sd-core` lib tests) and
+  `Core Tests (windows cli and crates)` (the `sd-cli` and `sd-daemon` build,
+  and the other tests) run on every push to `main` and every PR. They have
+  gated the merge since the Windows job was green twice on `main` (15d7df1,
+  e4b4cb7). Neither has a Rust cache, so every run is a cold build.
 - A failing Windows test is a bug or a Unix-shaped test. Fix the test's shape
   only when what it asserts is platform-neutral; `cfg(windows)`-ignore only
   with the reason in the attribute, the way the FDA trash rows are.

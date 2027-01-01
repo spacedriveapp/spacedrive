@@ -12,6 +12,7 @@ use std::{
 
 use super::{
 	carry::{Carried, Manifest, Stamp},
+	itself::{refuse_renaming_onto_itself, refuse_replacing_own_target},
 	own::{taken_by_own, OwnItems},
 };
 use crate::{
@@ -108,16 +109,26 @@ impl Placing {
 	/// allows it; see `rename_noreplace` for the rest. There, a failure can
 	/// also leave the file at `to` as well as, or instead of, `from`. Answers
 	/// with where it landed.
+	///
+	/// `source` is the item on this device that `from` is or was copied from,
+	/// which is never set aside to make room for itself. `None` only for an
+	/// item that came from another device.
 	pub(crate) async fn put(
 		&mut self,
 		ctx: &JobContext<'_>,
 		from: &Path,
 		to: &Path,
+		source: Option<&Path>,
 	) -> io::Result<PathBuf> {
 		let is_dir = tokio::fs::symlink_metadata(from).await?.is_dir();
 		let from = from.to_path_buf();
 		let at = self
-			.take(ctx, to, is_dir, move |to| rename_noreplace(&from, to))
+			.take(ctx, to, is_dir, source, move |to| {
+				// A folder on the way may have become a link since the job
+				// looked, which would make this the item's own name.
+				refuse_renaming_onto_itself(&from, to)?;
+				rename_noreplace(&from, to)
+			})
 			.await?;
 		if let Some(own) = &self.own {
 			own.add(&at).await;
@@ -128,7 +139,9 @@ impl Placing {
 	/// Make a new folder at `to` and answer where it is, so a copy never
 	/// mixes its files into a folder that appeared.
 	pub(crate) async fn folder(&mut self, ctx: &JobContext<'_>, to: &Path) -> io::Result<PathBuf> {
-		self.take(ctx, to, true, |to| std::fs::create_dir(to)).await
+		// A folder replaces nothing, so there is no source to spare.
+		self.take(ctx, to, true, None, |to| std::fs::create_dir(to))
+			.await
 	}
 
 	async fn take(
@@ -136,6 +149,7 @@ impl Placing {
 		ctx: &JobContext<'_>,
 		to: &Path,
 		is_dir: bool,
+		source: Option<&Path>,
 		attempt: impl Fn(&Path) -> io::Result<()> + Clone + Send + 'static,
 	) -> io::Result<PathBuf> {
 		// Files inside a folder being copied number from their own names.
@@ -181,6 +195,13 @@ impl Placing {
 							return Err(taken_by_own(&target));
 						}
 					}
+					// Last before the trash: a folder on the way may have
+					// become a link, and what is there is then the source.
+					if let Some(source) = source {
+						refuse_replacing_own_target(source, &target)
+							.await
+							.map_err(io::Error::other)?;
+					}
 					let location =
 						trash::trash(&target, ctx.volume_manager().as_deref(), ctx.id()).await?;
 					ctx.record(vec![Effect::trashed(
@@ -216,7 +237,7 @@ fn before_placing(_to: &Path) {}
 /// Runs right before a streaming copy opens `from`.
 #[cfg(not(test))]
 #[inline(always)]
-pub(super) fn before_reading(_from: &Path) {}
+pub(crate) fn before_reading(_from: &Path) {}
 
 /// Runs between copying `from` and reading it again to verify the copy.
 #[cfg(not(test))]

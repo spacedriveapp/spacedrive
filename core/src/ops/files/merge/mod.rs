@@ -11,6 +11,8 @@ pub mod action;
 pub mod input;
 pub mod job;
 #[cfg(test)]
+mod removal_tests;
+#[cfg(test)]
 mod tests;
 mod validate;
 
