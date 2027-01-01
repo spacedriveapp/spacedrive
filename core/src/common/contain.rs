@@ -871,8 +871,8 @@ mod imp {
 	}
 
 	/// Windows cannot list or describe relative to a directory handle, so the
-	/// handle is held open, which keeps the directory from being renamed or
-	/// replaced, and its final path is used.
+	/// final path the handle had when it was opened is used. The handle stays
+	/// open, but Rust's default sharing mode does not pin that path.
 	pub struct Directory {
 		path: PathBuf,
 		_handle: File,

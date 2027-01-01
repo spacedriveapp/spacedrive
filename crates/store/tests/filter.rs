@@ -7,8 +7,8 @@ use sd_store::{
 	filesystem_schema,
 	filter::{filter_copy, LeftOut},
 	record::ContentIdentity,
-	ContentSidecarRow, OverlayEvidence, ProvenanceRow, SourceDb, SourceManager, SpaceRow, Stamp,
-	TagAssertion,
+	ContentSidecarRow, GrantRow, OverlayEvidence, ProvenanceRow, SourceDb, SourceManager, SpaceRow,
+	Stamp, TagAssertion,
 };
 use uuid::Uuid;
 
@@ -141,6 +141,26 @@ fn holds(file: &Path, text: &str) -> bool {
 	bytes.windows(text.len()).any(|at| at == text.as_bytes())
 }
 
+fn space(id: u128, name: &str, root: &str) -> SpaceRow {
+	SpaceRow {
+		uuid: Uuid::from_u128(id),
+		name: name.into(),
+		kind: "folder".into(),
+		root: root.into(),
+		content_indexing: true,
+		versioning: false,
+		protected: "[]".into(),
+		authority_epoch: 0,
+		retention_days: 30,
+		origin: "user".into(),
+		visibility: "visible".into(),
+		created_at: "2026-11-27T00:00:00Z".into(),
+		deleted: false,
+		updated_hlc: "0001".into(),
+		origin_device: Uuid::from_u128(9),
+	}
+}
+
 #[tokio::test]
 async fn a_copy_holds_nothing_of_what_is_left_out() {
 	let dir = tempfile::tempdir().unwrap();
@@ -209,23 +229,6 @@ async fn a_copy_holds_nothing_of_what_is_left_out() {
 		.await
 		.unwrap();
 	}
-	let space = |id: u128, name: &str, root: &str| SpaceRow {
-		uuid: Uuid::from_u128(id),
-		name: name.into(),
-		kind: "folder".into(),
-		root: root.into(),
-		content_indexing: true,
-		versioning: false,
-		protected: "[]".into(),
-		authority_epoch: 0,
-		retention_days: 30,
-		origin: "user".into(),
-		visibility: "visible".into(),
-		created_at: "2026-11-27T00:00:00Z".into(),
-		deleted: false,
-		updated_hlc: "0001".into(),
-		origin_device: Uuid::from_u128(9),
-	};
 	db.put_space(&space(1, "Docs", "docs")).await.unwrap();
 	db.put_space(&space(2, "Logs space", "own/logs"))
 		.await
@@ -345,4 +348,57 @@ async fn a_copy_with_nothing_to_leave_out_is_as_it_was() {
 	let before = std::fs::read(&whole).unwrap();
 	assert!(!filter_copy(&whole, &Nothing).await.unwrap());
 	assert!(std::fs::read(&whole).unwrap() == before);
+}
+
+/// A grant on a folder that is left out goes, and the others in its space stay.
+#[tokio::test]
+async fn a_copy_keeps_only_grants_on_what_stays() {
+	let dir = tempfile::tempdir().unwrap();
+	let db = store(dir.path()).await;
+	db.put_space(&space(1, "All", "")).await.unwrap();
+	db.put_space(&space(2, "Docs", "docs")).await.unwrap();
+	for (id, space, subtree, label) in [
+		(21, 1, "own/granted-name", "closed-label"),
+		(22, 1, "docs", "docs-label"),
+		(23, 1, "own/spaces/one", "workspace-label"),
+		(24, 1, "", "whole-label"),
+		// In the folder `docs`, which has an `own` of its own.
+		(25, 2, "own/other-name", "nested-label"),
+	] {
+		db.put_grant(&GrantRow {
+			uuid: Uuid::from_u128(id),
+			space_uuid: Uuid::from_u128(space),
+			actor_uuid: None,
+			kind: "standing".into(),
+			token_format: "signed".into(),
+			subtree: subtree.into(),
+			caps: "read".into(),
+			label: Some(label.into()),
+			issuer: Uuid::from_u128(9),
+			epoch: 0,
+			created_at: "2026-11-27T00:00:00Z".into(),
+			expires_at: "2026-11-28T00:00:00Z".into(),
+			updated_hlc: "0001".into(),
+			origin_device: Uuid::from_u128(9),
+		})
+		.await
+		.unwrap();
+	}
+
+	let whole = copy(&db, dir.path().join("whole.db")).await;
+	let sent = copy(&db, dir.path().join("sent.db")).await;
+	assert!(filter_copy(&sent, &Own).await.unwrap());
+	for text in ["granted-name", "closed-label"] {
+		assert!(holds(&whole, text), "{text}");
+		assert!(!holds(&sent, text), "{text}");
+	}
+	let left = SourceManager::open_file_read_only(&sent).await.unwrap();
+	for (space, kept) in [(1, vec![22, 23, 24]), (2, vec![25])] {
+		let space = Uuid::from_u128(space);
+		let mut expected = db.grants_on_space(space).await.unwrap();
+		expected.retain(|grant| kept.contains(&grant.uuid.as_u128()));
+		assert_eq!(expected.len(), kept.len());
+		assert_eq!(left.grants_on_space(space).await.unwrap(), expected);
+	}
+	left.pool().close().await;
 }

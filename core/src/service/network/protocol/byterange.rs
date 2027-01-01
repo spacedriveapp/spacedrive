@@ -474,13 +474,18 @@ struct Failure {
 	last: Instant,
 }
 
+impl Failure {
+	/// Whether the last failure still counts at `now`.
+	fn recent(&self, now: Instant) -> bool {
+		now.saturating_duration_since(self.last) < FAILURE_FORGOTTEN
+	}
+}
+
 impl Failures {
 	/// Count a failure of `file`.
 	fn note(&mut self, file: (Uuid, Uuid), now: Instant) {
-		let recent =
-			|failure: &Failure| now.saturating_duration_since(failure.last) < FAILURE_FORGOTTEN;
 		if self.0.len() >= MAX_FAILURES && !self.0.contains_key(&file) {
-			self.0.retain(|_, failure| recent(failure));
+			self.0.retain(|_, failure| failure.recent(now));
 			if self.0.len() >= MAX_FAILURES {
 				return;
 			}
@@ -489,7 +494,7 @@ impl Failures {
 			.0
 			.entry(file)
 			.and_modify(|failure| {
-				if !recent(failure) {
+				if !failure.recent(now) {
 					(failure.times, failure.first) = (0, now);
 				}
 			})
@@ -507,7 +512,9 @@ impl Failures {
 	fn lasting(&self, file: (Uuid, Uuid), now: Instant) -> bool {
 		let (times, span) = GIVE_UP_AFTER;
 		self.0.get(&file).is_some_and(|failure| {
-			failure.times >= times && now.saturating_duration_since(failure.first) >= span
+			failure.recent(now)
+				&& failure.times >= times
+				&& now.saturating_duration_since(failure.first) >= span
 		})
 	}
 }
@@ -833,29 +840,28 @@ impl ByteRangeProtocolHandler {
 		made_from: impl Fn(&Directory, &OsStr, u64) -> std::io::Result<bool> + Send + 'static,
 	) -> anyhow::Result<Vec<SidecarRow>> {
 		let id = source.id;
-		let (ids, lasting) = {
+		let lasting: HashSet<Uuid> = {
 			let failures = self.failures.lock();
-			let ids: Vec<Uuid> = located.iter().map(|(_, row)| row.uuid).collect();
-			let lasting: HashSet<Uuid> = ids
+			located
 				.iter()
-				.copied()
+				.map(|(_, row)| row.uuid)
 				.filter(|uuid| failures.lasting((id, *uuid), now))
-				.collect();
-			(ids, lasting)
+				.collect()
 		};
 		let (protected, root, known) = (protected.clone(), source.root.clone(), lasting.clone());
-		let (open, failed, answers) = tokio::task::spawn_blocking(move || {
-			let (open, failed) = open_rows(&protected, located, &known, made_from);
+		let (open, failed, checked, answers) = tokio::task::spawn_blocking(move || {
+			let (open, failed, checked) = open_rows(&protected, located, &known, made_from);
 			let answers = failed.is_empty() || answers(&root);
-			(open, failed, answers)
+			(open, failed, checked, answers)
 		})
 		.await?;
 
 		let mut failures = self.failures.lock();
+		// Whatever else failed, these were checked without an error.
+		for uuid in checked {
+			failures.0.remove(&(id, uuid));
+		}
 		if failed.is_empty() {
-			for uuid in ids {
-				failures.0.remove(&(id, uuid));
-			}
 			return Ok(open);
 		}
 		anyhow::ensure!(answers, SOURCE_AWAY);
@@ -1068,8 +1074,14 @@ impl ByteRangeProtocolHandler {
 	/// the source at `root`.
 	async fn filter_export(&self, export: &Path, root: PathBuf) -> anyhow::Result<()> {
 		let protected = Protected::of(&self.context).await;
-		let own = tokio::task::spawn_blocking(move || Own(protected.listed_under(&root))).await?;
-		sd_store::filter::filter_copy(export, &own).await?;
+		let export = export.to_path_buf();
+		let runtime = tokio::runtime::Handle::current();
+		// Matching every path of a large store would hold up the runtime.
+		tokio::task::spawn_blocking(move || {
+			let own = Own(protected.listed_under(&root));
+			runtime.block_on(sd_store::filter::filter_copy(&export, &own))
+		})
+		.await??;
 		Ok(())
 	}
 
@@ -1280,39 +1292,44 @@ fn locate(
 }
 
 /// The rows of `located` whose file is outside Spacedrive's own folders and is
-/// the one `made_from` finds the row's tile was made from, and the rows whose
-/// file could not be looked up. It stops once too many fail that are not in
-/// `known`.
+/// the one `made_from` finds the row's tile was made from, the rows whose file
+/// could not be looked up, and the rows checked without an error. It stops once
+/// too many fail that are not in `known`.
 fn open_rows(
 	protected: &Protected,
 	located: Vec<(PathBuf, SidecarRow)>,
 	known: &HashSet<Uuid>,
 	made_from: impl Fn(&Directory, &OsStr, u64) -> std::io::Result<bool>,
-) -> (Vec<SidecarRow>, Vec<(Uuid, std::io::Error)>) {
+) -> (Vec<SidecarRow>, Vec<(Uuid, std::io::Error)>, Vec<Uuid>) {
 	let mut open = Vec::with_capacity(located.len());
 	let mut failed = Vec::new();
+	let mut checked = Vec::with_capacity(located.len());
 	let mut unknown = 0;
 	for (path, row) in located {
-		let version = row.tile.version;
+		let (uuid, version) = (row.uuid, row.tile.version);
 		match protected.open_file(&path, |folder, name| made_from(folder, name, version)) {
-			Ok(true) => open.push(row),
-			Ok(false) => {}
+			Ok(made) => {
+				checked.push(uuid);
+				if made {
+					open.push(row);
+				}
+			}
 			// One closed folder must not hold up the rest of the source. A
 			// replica asks for the tile by path when it shows the file. A
 			// closed root fails the whole page.
 			Err(error) if never_readable(&error) => {
-				tracing::debug!(uuid = %row.uuid, %error, "left out a sidecar");
+				tracing::debug!(%uuid, %error, "left out a sidecar");
 			}
 			Err(error) => {
-				unknown += usize::from(!known.contains(&row.uuid));
-				failed.push((row.uuid, error));
+				unknown += usize::from(!known.contains(&uuid));
+				failed.push((uuid, error));
 				if unknown >= MAX_FAILING {
 					break;
 				}
 			}
 		}
 	}
-	(open, failed)
+	(open, failed, checked)
 }
 
 /// Whether the folder at `root` can be listed and something in it looked up,
@@ -2281,7 +2298,7 @@ mod tests {
 		let located = located(&context, root, source_id, &ids).await;
 		let protected = Protected::of(&context).await;
 		let none = HashSet::new();
-		let (open, failed) = open_rows(&protected, located, &none, |folder, file, version| {
+		let (open, failed, _) = open_rows(&protected, located, &none, |folder, file, version| {
 			let made = made_from(folder, file, version);
 			for (name, link) in [("b.png", "folder"), ("c.png", "linked")] {
 				if file == name {
@@ -2318,7 +2335,7 @@ mod tests {
 		let protected = Protected::of(&context).await;
 		let looked = std::cell::Cell::new(false);
 		let none = HashSet::new();
-		let (open, failed) = open_rows(&protected, located, &none, |opened, file, version| {
+		let (open, failed, _) = open_rows(&protected, located, &none, |opened, file, version| {
 			std::fs::remove_dir(&folder).expect("removed");
 			symlink(&own, &folder).expect("link");
 			looked.set(true);
@@ -2348,7 +2365,7 @@ mod tests {
 		for folder in ["gone", "a.png", "loop", long.as_str()] {
 			let mut located = located(&context, root, source_id, &ids).await;
 			located[0].0 = root.join(folder).join("a.png");
-			let (open, failed) = open_rows(&protected, located, &none, made_from);
+			let (open, failed, _) = open_rows(&protected, located, &none, made_from);
 			assert!(failed.is_empty(), "{folder:.10}");
 			let open: Vec<Uuid> = open.iter().map(|row| row.uuid).collect();
 			assert_eq!(open, [ids["b.png"]], "{folder:.10}");
@@ -2365,12 +2382,13 @@ mod tests {
 			let case = error.to_string();
 			let error = std::cell::Cell::new(Some(error));
 			let located = located(&context, root, source_id, &ids).await;
-			let (open, failed) = open_rows(&protected, located, &none, |folder, file, version| {
-				match file == "a.png" {
-					true => Err(error.take().expect("read once")),
-					false => made_from(folder, file, version),
-				}
-			});
+			let (open, failed, _) =
+				open_rows(&protected, located, &none, |folder, file, version| {
+					match file == "a.png" {
+						true => Err(error.take().expect("read once")),
+						false => made_from(folder, file, version),
+					}
+				});
 			let open: Vec<Uuid> = open.iter().map(|row| row.uuid).collect();
 			assert_eq!(open, [ids["b.png"]], "{case}");
 			let failed: Vec<Uuid> = failed.iter().map(|(uuid, _)| *uuid).collect();
@@ -2389,13 +2407,41 @@ mod tests {
 		assert!(!never_readable(&std::io::Error::from_raw_os_error(21)));
 	}
 
+	/// The rows of a page read at `now` while `failing` cannot be looked up, or
+	/// `None` when the page fails.
+	async fn page_at(
+		handler: &ByteRangeProtocolHandler,
+		context: &CoreContext,
+		protected: &Arc<Protected>,
+		source: &SourceStatus,
+		ids: &HashMap<&'static str, Uuid>,
+		now: Instant,
+		failing: &'static [&'static str],
+	) -> Option<Vec<Uuid>> {
+		use crate::service::thumbs::made_from;
+
+		let index = context.volume_index();
+		let root = index.source_root(source.id).expect("root");
+		let located = located(context, &root, source.id, ids).await;
+		let looks = move |folder: &Directory, file: &OsStr, version| match failing
+			.iter()
+			.any(|name| file == *name)
+		{
+			true => Err(std::io::ErrorKind::TimedOut.into()),
+			false => made_from(folder, file, version),
+		};
+		let open = handler
+			.open_sidecars_at(protected, source, located, now, looks)
+			.await;
+		open.ok()
+			.map(|rows| rows.iter().map(|row| row.uuid).collect())
+	}
+
 	/// A file that keeps failing is left out of the page once it has done so
 	/// for long enough. Until then, and while the source does not answer, the
 	/// page fails and a replica asks again.
 	#[tokio::test]
 	async fn a_file_that_keeps_failing_is_left_out() {
-		use crate::service::thumbs::made_from;
-
 		let fixture = crate::ops::files::fixture::Fixture::new().await;
 		let context = fixture.core.context.clone();
 		let root = &fixture.source;
@@ -2405,26 +2451,9 @@ mod tests {
 		let protected = Arc::new(Protected::of(&context).await);
 		let start = Instant::now();
 		let page = |after: u64, fails: bool| {
-			let (handler, protected, source) = (&handler, &protected, &source);
-			let (context, ids) = (&context, &ids);
-			async move {
-				let located = located(context, root, source_id, ids).await;
-				let now = start + Duration::from_secs(after);
-				let open = handler
-					.open_sidecars_at(
-						protected,
-						source,
-						located,
-						now,
-						move |folder, file, version| match fails && file == "a.png" {
-							true => Err(std::io::ErrorKind::TimedOut.into()),
-							false => made_from(folder, file, version),
-						},
-					)
-					.await;
-				open.ok()
-					.map(|rows| rows.iter().map(|row| row.uuid).collect::<Vec<_>>())
-			}
+			let failing: &[&str] = if fails { &["a.png"] } else { &[] };
+			let now = start + Duration::from_secs(after);
+			page_at(&handler, &context, &protected, &source, &ids, now, failing)
 		};
 		let (both, one) = (
 			Some(vec![ids["a.png"], ids["b.png"]]),
@@ -2458,6 +2487,70 @@ mod tests {
 		for after in [1_000, 1_000 + day, 1_000 + 2 * day, 1_000 + 3 * day] {
 			assert_eq!(page(after, true).await, None, "{after}");
 		}
+	}
+
+	/// A file that reads fine between errors stays in the page, even beside one
+	/// that always fails.
+	#[tokio::test]
+	async fn errors_between_good_reads_do_not_add_up() {
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let (handler, _) = paired_handler(&context).await;
+		let (source_id, ids) = tiled(&fixture, &["a.png", "b.png"]).await;
+		let (source, _) = handler.reach_source(source_id).await.expect("there");
+		let protected = Arc::new(Protected::of(&context).await);
+		let start = Instant::now();
+		let page = |source, after: u64, failing| {
+			let now = start + Duration::from_secs(after);
+			page_at(&handler, &context, &protected, source, &ids, now, failing)
+		};
+		let healthy = Some(vec![ids["b.png"]]);
+
+		for after in [0, 30, 60] {
+			assert_eq!(page(&source, after, &["a.png"]).await, None, "{after}");
+		}
+		assert_eq!(page(&source, 90, &["a.png"]).await, healthy);
+		for hour in 1..=6 {
+			let after = hour * 3600;
+			let both = page(&source, after, &["a.png", "b.png"]).await;
+			assert_eq!(both, None, "hour {hour}");
+			let one = page(&source, after + 30, &["a.png"]).await;
+			assert_eq!(one, healthy, "hour {hour}");
+		}
+
+		// A source that does not answer fails the page, whatever its files did.
+		let mut away = source.clone();
+		away.root = source.root.join("away");
+		assert_eq!(page(&away, 6 * 3600 + 60, &["a.png"]).await, None);
+	}
+
+	/// Errors from days ago do not make a new one lasting.
+	#[tokio::test]
+	async fn old_errors_are_forgotten() {
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let (handler, _) = paired_handler(&context).await;
+		let (source_id, ids) = tiled(&fixture, &["a.png", "b.png"]).await;
+		let (source, _) = handler.reach_source(source_id).await.expect("there");
+		let protected = Arc::new(Protected::of(&context).await);
+		let start = Instant::now();
+		let page = |after: u64| {
+			let now = start + Duration::from_secs(after);
+			page_at(
+				&handler,
+				&context,
+				&protected,
+				&source,
+				&ids,
+				now,
+				&["a.png"],
+			)
+		};
+		let later = 3 * FAILURE_FORGOTTEN.as_secs();
+		for after in [0, 30, 60, later, later + 30, later + 60] {
+			assert_eq!(page(after).await, None, "{after}");
+		}
+		assert_eq!(page(later + 90).await, Some(vec![ids["b.png"]]));
 	}
 
 	/// The files a tile may be made from, and when one is no longer the file
@@ -2666,6 +2759,59 @@ mod tests {
 		for name in own {
 			let found = store.db().resolve_path(name).await.expect("lookup");
 			assert_eq!(found, Some(ids[name]), "{name}");
+		}
+	}
+
+	/// A database export of a source that is itself one of Spacedrive's own
+	/// folders leaves out what is directly in it too, and keeps its workspaces.
+	#[tokio::test]
+	async fn an_export_of_an_own_folder_keeps_only_its_workspaces() {
+		use crate::ops::files::fixture::{Fixture, T};
+
+		let fixture = Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let index = context.volume_index();
+		let (handler, node) = paired_handler(&context).await;
+		let library = fixture.source.with_file_name("Old.sdlibrary");
+		std::fs::create_dir(&library).expect("folder");
+
+		let own = ["toplevel-name.db", "deep/inner-name.txt"];
+		let cases = [
+			(library, None),
+			(context.data_dir.clone(), Some("spaces/one/kept-note.md")),
+		];
+		for (folder, kept) in cases {
+			let source_id = index
+				.register_source_in(Some(fixture.library.id()), &folder, None)
+				.await
+				.expect("registered");
+			let root = index.source_root(source_id).expect("root");
+			let names: Vec<&str> = own.into_iter().chain(kept).collect();
+			let entries: Vec<_> = names
+				.iter()
+				.map(|name| (*name, FileKind::File, 1, T, None, None, None))
+				.collect();
+			fixture.index(&root, &entries).await;
+
+			let whole = ByteRangeRequest::FetchDatabase { source_id };
+			let (_, bytes) = artifact(&handler, node, whole).await;
+			for name in ["toplevel-name", "inner-name"] {
+				let held = bytes.windows(name.len()).any(|at| at == name.as_bytes());
+				assert!(!held, "{}: {name}", folder.display());
+			}
+			let got = fixture.other.join("received");
+			std::fs::write(&got, &bytes).expect("written");
+			let db = sd_store::SourceManager::open_file_read_only(&got)
+				.await
+				.expect("opens");
+			let store = index.store_for(&root).await.expect("store");
+			for name in &names {
+				let here = store.db().resolve_path(name).await.expect("lookup");
+				assert!(here.is_some(), "this device still has {name}");
+				let sent = db.resolve_path(name).await.expect("lookup");
+				assert_eq!(sent, here.filter(|_| kept == Some(*name)), "{name}");
+			}
+			db.pool().close().await;
 		}
 	}
 

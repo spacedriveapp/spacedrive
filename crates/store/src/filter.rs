@@ -119,6 +119,15 @@ async fn filter(db: &mut SqliteConnection, left_out: &dyn LeftOut) -> Result<boo
 	)
 	.execute(&mut *tx)
 	.await?;
+	// What is directly in the source root has no parent record.
+	if left_out.path("") {
+		sqlx::query(
+			"INSERT OR IGNORE INTO gone SELECT uuid FROM record WHERE parent_uuid IS NULL \
+			 AND uuid NOT IN (SELECT record_uuid FROM directory_path)",
+		)
+		.execute(&mut *tx)
+		.await?;
+	}
 	let named: Vec<(Uuid, Option<String>, String)> = sqlx::query_as(
 		"SELECT r.uuid, d.path, r.title FROM record r \
 		 LEFT JOIN directory_path d ON d.record_uuid = r.parent_uuid WHERE r.title LIKE ?",
@@ -238,8 +247,9 @@ async fn filter(db: &mut SqliteConnection, left_out: &dyn LeftOut) -> Result<boo
 	Ok(true)
 }
 
-/// Spaces in a folder that is left out, with their grants, and records of
-/// copies that came from one or went to one.
+/// Spaces in a folder that is left out, with their grants, grants on such a
+/// folder in any other space, and records of copies that came from one or went
+/// to one.
 async fn spaces(
 	tx: &mut SqliteConnection,
 	tables: &HashSet<String>,
@@ -271,6 +281,23 @@ async fn spaces(
 			}
 		}
 		changed = true;
+	}
+	if tables.contains("space_grant") {
+		// An empty subtree is the whole space, which was settled above.
+		let grants: Vec<(Uuid, Uuid, String)> =
+			sqlx::query_as("SELECT uuid, space_uuid, subtree FROM space_grant WHERE subtree <> ''")
+				.fetch_all(&mut *tx)
+				.await?;
+		for (uuid, space, subtree) in grants {
+			let root = roots.get(&space).map(String::as_str);
+			if left_out.path(&join(root, &subtree)) {
+				sqlx::query("DELETE FROM space_grant WHERE uuid = ?")
+					.bind(uuid)
+					.execute(&mut *tx)
+					.await?;
+				changed = true;
+			}
+		}
 	}
 	if tables.contains("space_provenance") {
 		let copies: Vec<(Uuid, Uuid, String, String)> =
