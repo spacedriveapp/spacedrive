@@ -472,7 +472,7 @@ impl ThumbService {
 	/// refills the cache from the sidecar when the tile is drawn.
 	///
 	/// A file with no sidecar store (unindexed, or owned by no registered
-	/// source) has nowhere durable to keep its tile, so it goes through the
+	/// source) has no sidecar to keep its tile in, so it goes through the
 	/// hot cache as before.
 	pub async fn generate_one(
 		self: &Arc<Self>,
@@ -502,7 +502,10 @@ impl ThumbService {
 	}
 
 	/// The sidecar-only half of [`Self::generate_one`]. `Generated` means the
-	/// row is committed.
+	/// sidecar row was committed (SQLite WAL, `synchronous=NORMAL`). The row
+	/// survives a process crash, but a power loss can roll back the most
+	/// recent commits, so it is not a guarantee against losing the last few
+	/// tiles; they are baked again on the next run.
 	async fn generate_to_sidecar(
 		self: &Arc<Self>,
 		path: &PathBuf,
@@ -520,7 +523,8 @@ impl ThumbService {
 			}
 			// A cache that predates sidecars may hold the tile. Encoding it is
 			// far cheaper than decoding the file. Only a cache already on disk
-			// is asked; a bulk run never creates one.
+			// is asked, and only by a read-only probe: a bulk run never
+			// creates, repairs or locks one.
 			if self.cache_exists(identity.source_id) {
 				self.keep_sidecar(path, identity).await;
 				if store.version_of(identity.uuid) == Some(identity.version) {
@@ -617,7 +621,8 @@ impl ThumbService {
 	/// Give a tile the hot cache already holds a sidecar, when its source has
 	/// none at this version. Tiles baked before sidecars existed only have
 	/// this way in, and encoding one from the cache is far cheaper than
-	/// decoding its file again.
+	/// decoding its file again. The cache is only read, through
+	/// [`Self::probe_cache`], and never opened for writing here.
 	async fn keep_sidecar(self: &Arc<Self>, path: &Path, identity: TileIdentity) {
 		let Some(store) = self.local_sidecar(path).await else {
 			return;
@@ -627,7 +632,7 @@ impl ThumbService {
 		}
 		let service = self.clone();
 		let encoded = tokio::task::spawn_blocking(move || {
-			let tile = service.read_fresh(identity)?;
+			let tile = service.probe_cache(identity)?;
 			Some(StoredTile {
 				version: tile.version,
 				webp: sidecars::encode(&tile)?,
@@ -662,6 +667,41 @@ impl ThumbService {
 		tokio::task::spawn_blocking(move || service.read_fresh(identity))
 			.await
 			.ok()?
+	}
+
+	/// The tile a cache already on disk holds for `identity`, read without
+	/// touching the cache. Used only by [`Self::keep_sidecar`].
+	///
+	/// Unlike [`Self::read_fresh`] this never goes through [`Self::writer_for`]:
+	/// it opens the file with [`sd_pvcache::PvcacheReader::open`], reads the
+	/// one tile and drops the reader. It does not create, recreate, truncate,
+	/// resize, lock or clean the file, and leaves nothing in `writers`, so a
+	/// corrupt or mismatched cache is left as it is for a viewport request to
+	/// deal with.
+	///
+	/// Fallback: when the read-only open fails for any reason (missing,
+	/// corrupt, unrecognized), the file's geometry is not `TILE`x`TILE` (the
+	/// reader accepts a valid file of any geometry, so this is checked here),
+	/// the read errors, or the tile is `Absent` or `Stale`, this returns
+	/// `None`. Nothing is migrated, and [`Self::generate_to_sidecar`] bakes
+	/// the tile fresh into the sidecar, exactly as when no cache exists.
+	fn probe_cache(&self, identity: TileIdentity) -> Option<TilePixels> {
+		let path = self.dirs.as_ref()?.thumbs_file(identity.source_id);
+		let mut reader = sd_pvcache::PvcacheReader::open(&path).ok()?;
+		if reader.tile_width() != TILE || reader.tile_height() != TILE {
+			return None;
+		}
+		let mut bgra = vec![0; reader.tile_len()];
+		let Ok(TileState::Fresh { frame }) = reader.get(identity.uuid, identity.version, &mut bgra)
+		else {
+			return None;
+		};
+		bgra.truncate(frame.len());
+		Some(TilePixels {
+			version: identity.version,
+			frame,
+			bgra,
+		})
 	}
 
 	fn read_fresh(&self, identity: TileIdentity) -> Option<TilePixels> {
@@ -2039,7 +2079,11 @@ pub(super) mod tests {
 			.unwrap()
 			.get(identity.uuid, identity.version, &mut pixels)
 			.unwrap();
-		assert!(matches!(state, TileState::Fresh { .. }));
+		let TileState::Fresh { frame } = state else {
+			panic!("the cache holds the current version again, got {state:?}");
+		};
+		assert_eq!((frame.content_width, frame.content_height), (2, 2));
+		assert!(pixels[0].abs_diff(1) < 8, "the baked pixels came back");
 		assert_eq!(calls.load(Ordering::SeqCst), 1, "restored, not baked");
 	}
 
@@ -2099,6 +2143,161 @@ pub(super) mod tests {
 			.await
 			.expect("the cached tile was kept");
 		assert_eq!(stored.frame, frame);
+	}
+
+	/// Names of the cache file and anything beside it made from its name, such
+	/// as a `.reinit-*` temp, sorted. Empty when the folder is not there.
+	fn cache_siblings(cache: &Path) -> Vec<String> {
+		let stem = cache.file_name().unwrap().to_string_lossy().into_owned();
+		let Ok(entries) = std::fs::read_dir(cache.parent().unwrap()) else {
+			return Vec::new();
+		};
+		let mut names: Vec<String> = entries
+			.map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+			.filter(|name| name.starts_with(&stem))
+			.collect();
+		names.sort();
+		names
+	}
+
+	/// Write one tile of `pixel` at `identity` into a cache of `side` by
+	/// `side` tiles at `cache`, with no service involved, and close it.
+	fn precache(cache: &Path, side: u32, identity: TileIdentity, frame: Frame, pixel: [u8; 4]) {
+		let mut writer = Pvcache::open_or_create_with_capacity(cache, side, side, 4).unwrap();
+		writer
+			.write(
+				identity.uuid,
+				identity.version,
+				frame,
+				&pixel.repeat(frame.len() / 4),
+			)
+			.unwrap();
+		writer.flush().unwrap();
+	}
+
+	/// A tile as the sidecar holds it, decoded.
+	async fn sidecar_pixels(
+		service: &Arc<ThumbService>,
+		path: &Path,
+		identity: TileIdentity,
+	) -> (Frame, Vec<u8>) {
+		let stored = service
+			.stored_tile(path, identity)
+			.await
+			.expect("the tile is in the sidecar");
+		let bgra = sidecars::decode(&stored.webp, stored.frame).expect("the sidecar tile decodes");
+		(stored.frame, bgra)
+	}
+
+	/// What the fixture's producer makes on its first call.
+	fn assert_baked(frame: Frame, bgra: &[u8]) {
+		assert_eq!((frame.content_width, frame.content_height), (2, 2));
+		assert!(bgra[0].abs_diff(1) < 8, "the producer's pixels");
+	}
+
+	#[tokio::test]
+	async fn a_bulk_run_with_no_cache_creates_none_and_bakes_into_the_sidecar() {
+		let (_temp, service, path, calls, _) = source_fixture().await;
+		let identity = service.thumbnail_identity(&path).await.unwrap();
+		let cache = service.cache_path(identity.source_id).unwrap();
+
+		assert_eq!(
+			generate(&service, &path, ThumbnailGenerationMode::Missing).await,
+			GenerationOutcome::Generated
+		);
+		assert!(!cache.exists());
+		assert!(cache_siblings(&cache).is_empty());
+		assert!(service.writers.lock().unwrap().is_empty());
+		assert_eq!(calls.load(Ordering::SeqCst), 1);
+		let (frame, bgra) = sidecar_pixels(&service, &path, identity).await;
+		assert_baked(frame, &bgra);
+	}
+
+	#[tokio::test]
+	async fn a_corrupt_cache_is_left_as_it_is_and_the_tile_is_baked_into_the_sidecar() {
+		let (_temp, service, path, calls, _) = source_fixture().await;
+		let identity = service.thumbnail_identity(&path).await.unwrap();
+		let cache = service.cache_path(identity.source_id).unwrap();
+		std::fs::create_dir_all(cache.parent().unwrap()).unwrap();
+		let garbage = vec![0xAB; 4096];
+		std::fs::write(&cache, &garbage).unwrap();
+		let siblings = cache_siblings(&cache);
+
+		assert_eq!(
+			generate(&service, &path, ThumbnailGenerationMode::Missing).await,
+			GenerationOutcome::Generated
+		);
+		assert_eq!(std::fs::read(&cache).unwrap(), garbage);
+		assert_eq!(cache_siblings(&cache), siblings);
+		assert!(siblings.iter().all(|name| !name.contains(".reinit-")));
+		assert!(service.writers.lock().unwrap().is_empty());
+		assert_eq!(calls.load(Ordering::SeqCst), 1, "baked, not migrated");
+		let (frame, bgra) = sidecar_pixels(&service, &path, identity).await;
+		assert_baked(frame, &bgra);
+	}
+
+	#[tokio::test]
+	async fn a_cache_of_another_geometry_is_not_migrated_and_is_left_as_it_is() {
+		let (_temp, service, path, calls, _) = source_fixture().await;
+		let identity = service.thumbnail_identity(&path).await.unwrap();
+		let cache = service.cache_path(identity.source_id).unwrap();
+		// Fresh for this very file, but in a cache of 8 by 8 tiles, with
+		// pixels and a frame the fixture's producer never makes.
+		let held = Frame {
+			content_width: 3,
+			content_height: 3,
+			source_width: 3,
+			source_height: 3,
+		};
+		precache(&cache, 8, identity, held, [200, 200, 200, 255]);
+		let bytes = std::fs::read(&cache).unwrap();
+		let siblings = cache_siblings(&cache);
+		assert!(matches!(
+			sd_pvcache::PvcacheReader::open(&cache)
+				.unwrap()
+				.lookup(identity.uuid, identity.version)
+				.unwrap(),
+			TileState::Fresh { .. }
+		));
+
+		assert_eq!(
+			generate(&service, &path, ThumbnailGenerationMode::Missing).await,
+			GenerationOutcome::Generated
+		);
+		assert_eq!(std::fs::read(&cache).unwrap(), bytes);
+		assert_eq!(cache_siblings(&cache), siblings);
+		assert!(service.writers.lock().unwrap().is_empty());
+		assert_eq!(calls.load(Ordering::SeqCst), 1, "baked, not migrated");
+		let (frame, bgra) = sidecar_pixels(&service, &path, identity).await;
+		assert_baked(frame, &bgra);
+	}
+
+	#[tokio::test]
+	async fn a_fresh_tile_in_a_cache_of_the_right_geometry_is_still_migrated() {
+		let (_temp, service, path, calls, _) = source_fixture().await;
+		let identity = service.thumbnail_identity(&path).await.unwrap();
+		let cache = service.cache_path(identity.source_id).unwrap();
+		let held = Frame {
+			content_width: 3,
+			content_height: 3,
+			source_width: 3,
+			source_height: 3,
+		};
+		precache(&cache, TILE, identity, held, [200, 200, 200, 255]);
+		let bytes = std::fs::read(&cache).unwrap();
+		let siblings = cache_siblings(&cache);
+
+		assert_eq!(
+			generate(&service, &path, ThumbnailGenerationMode::Missing).await,
+			GenerationOutcome::Skipped
+		);
+		assert_eq!(std::fs::read(&cache).unwrap(), bytes);
+		assert_eq!(cache_siblings(&cache), siblings);
+		assert!(service.writers.lock().unwrap().is_empty());
+		assert_eq!(calls.load(Ordering::SeqCst), 0, "migrated, not baked");
+		let (frame, bgra) = sidecar_pixels(&service, &path, identity).await;
+		assert_eq!(frame, held);
+		assert!(bgra[0].abs_diff(200) < 16, "the cached pixels");
 	}
 
 	#[tokio::test]
