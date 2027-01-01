@@ -407,9 +407,10 @@ impl ArenaWriter {
 	///
 	/// An entry can be older than the folder, when a folder was made at the
 	/// path after the entry was read, so the disk is asked again and an entry
-	/// that is a folder now is left out: whatever made it writes its row. A
-	/// symlink with a registered source at or beneath it replaces nothing,
-	/// since the source is still reached through it.
+	/// that is a folder now is left out: whatever made it writes its row. So is
+	/// one on a volume that is not mounted, where a file says nothing about the
+	/// folder the map holds. A symlink with a registered source at or beneath
+	/// it replaces nothing, since the source is still reached through it.
 	async fn replaced_folders(
 		&self,
 		mut entries: Vec<EntryMetadata>,
@@ -431,18 +432,17 @@ impl ArenaWriter {
 			return (entries, replaced);
 		}
 
-		let mut folders = Vec::new();
+		let mut kept = Vec::new();
 		for path in replaced.keys() {
-			if tokio::fs::symlink_metadata(path)
+			let is_folder = tokio::fs::symlink_metadata(path)
 				.await
-				.is_ok_and(|metadata| metadata.is_dir())
-			{
-				folders.push(path.clone());
+				.is_ok_and(|metadata| metadata.is_dir());
+			if is_folder || self.is_refused(path) {
+				kept.push(path.clone());
 			}
 		}
-		entries
-			.retain(|entry| entry.kind == EntryKind::Directory || !folders.contains(&entry.path));
-		replaced.retain(|path, _| !folders.contains(path));
+		entries.retain(|entry| entry.kind == EntryKind::Directory || !kept.contains(&entry.path));
+		replaced.retain(|path, _| !kept.contains(path));
 		if let Some(cache) = &self.walked {
 			for entry in &entries {
 				if entry.kind == EntryKind::Symlink
@@ -457,13 +457,32 @@ impl ArenaWriter {
 		(entries, replaced)
 	}
 
+	/// Whether `path` is on a volume that is not mounted. Asks the filesystem,
+	/// so never call it with the arena locked.
+	fn is_refused(&self, path: &Path) -> bool {
+		self.walked
+			.as_ref()
+			.is_some_and(|cache| cache.dispatch_refusal(path).is_some())
+	}
+
 	/// A rename carries both ends, so the store rebinds rather than re-deriving
 	/// identity from an inode it would have to trust.
+	///
+	/// A file moved onto a folder's row on a volume that is not mounted changes
+	/// nothing, for the reason [`Self::replaced_folders`] gives.
 	async fn renamed(&self, from: PathBuf, to: EntryMetadata) -> Vec<ArenaChange> {
-		let uuid = {
+		let (uuid, onto_folder) = {
 			let index = self.index.read().await;
-			index.get_entry_uuid(&from)
+			let onto_folder = from != to.path
+				&& to.kind != EntryKind::Directory
+				&& index
+					.get_entry_ref(&to.path)
+					.is_some_and(|held| held.kind == EntryKind::Directory);
+			(index.get_entry_uuid(&from), onto_folder)
 		};
+		if onto_folder && self.is_refused(&to.path) {
+			return Vec::new();
+		}
 
 		if let Some(store) = &self.store {
 			store.renamed(&from, &to).await;

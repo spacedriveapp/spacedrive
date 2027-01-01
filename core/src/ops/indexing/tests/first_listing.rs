@@ -10,7 +10,7 @@ use sd_fs_watcher::{FsEvent, FsEventKind};
 
 use crate::{
 	config::AppConfig,
-	domain::addressing::SdPath,
+	domain::{addressing::SdPath, volume::VolumeState},
 	infra::{action::LibraryAction, api::SessionContext, event::Event, query::LibraryQuery},
 	library::Library,
 	ops::{
@@ -22,6 +22,7 @@ use crate::{
 			reconcile::{reconcile_attached_sources, reconcile_source, revisit_awaiting_access},
 			responder,
 			state::EntryKind,
+			volume_index::tests::tracked_volume,
 			RuleToggles,
 		},
 		search::{
@@ -73,6 +74,8 @@ async fn setup() -> Setup {
 		.locate_path(&root)
 		.await
 		.map_or(root, |(_, spelled)| spelled);
+	// The map's own spelling, which is not the canonical one on macOS.
+	let root = crate::volume::spelling::index_spelling_owned(root);
 	core.context
 		.volume_index()
 		.register_source_in(Some(library.id()), &root, None)
@@ -920,5 +923,114 @@ async fn a_link_over_a_folder_holding_a_source_keeps_its_rows() {
 	assert_eq!(
 		held_rows(core, root, &["victor/source/november.txt"]).await,
 		["victor/source/november.txt"]
+	);
+}
+
+/// Put a file over three folders on a drive, each through its own watcher
+/// event: an edit, a save through a name that was never indexed, and a move of
+/// an indexed file. Returns what the map and the store then hold of
+/// `REPLACED`, and what the map says the three are, with the drive unmounted
+/// before the events if `away`.
+async fn replace_folders_on_a_drive(
+	away: bool,
+) -> ([Vec<&'static str>; 2], Vec<Option<EntryKind>>) {
+	let setup = setup().await;
+	let (core, library) = (&setup.core, &setup.library);
+	let index = core.context.volume_index();
+	let drive = setup.root.join("drive");
+	write(&drive, &REPLACED[..3]);
+	write(&drive, &["xray"]);
+	let anchor = tracked_volume(library.db(), &drive).await;
+	let volume = anchor.uuid;
+	index.track_volume(volume, drive.clone());
+	index
+		.register_source_in(Some(library.id()), &drive, Some(anchor))
+		.await
+		.expect("registered");
+	reconcile_source(&core.context, Some(library.id()), &drive, true)
+		.await
+		.expect("reconciled");
+	let store = index.store_for(&drive).await.expect("store");
+	store.flush().await.expect("flush");
+	assert_eq!(held_rows(core, &drive, &REPLACED).await, REPLACED);
+	for path in REPLACED {
+		assert!(store.contains_path(&drive.join(path)).await, "{path}");
+	}
+
+	if away {
+		index
+			.volume_state_changed(volume, &drive, VolumeState::Unmounted)
+			.await;
+	}
+	assert_eq!(index.dispatch_refusal(&drive).is_some(), away);
+
+	let [edited, saved, moved] = ["edited", "saved", "moved"].map(|path| drive.join(path));
+	let [draft, xray] = ["draft", "xray"].map(|path| drive.join(path));
+	// Written before the folders go, so no new file reuses an old one's inode.
+	write(&drive, &["edit", "draft"]);
+	for (from, to) in [
+		(&drive.join("edit"), &edited),
+		(&draft, &saved),
+		(&xray, &moved),
+	] {
+		std::fs::remove_dir_all(to).expect("remove");
+		std::fs::rename(from, to).expect("rename");
+	}
+	for event in [
+		FsEvent::new(edited, FsEventKind::Modify),
+		FsEvent::rename(draft, saved),
+		FsEvent::rename(xray, moved),
+	] {
+		responder::apply(&core.context, &drive, event, RuleToggles::default())
+			.await
+			.expect("applied");
+	}
+
+	store.flush().await.expect("flush");
+	let mut stored = Vec::new();
+	for path in REPLACED {
+		if store.contains_path(&drive.join(path)).await {
+			stored.push(path);
+		}
+	}
+	let mut kinds = Vec::new();
+	for path in &REPLACED[3..] {
+		kinds.push(kind(core, &drive.join(path)).await);
+	}
+	([held_rows(core, &drive, &REPLACED).await, stored], kinds)
+}
+
+const REPLACED: [&str; 6] = [
+	"edited/november.txt",
+	"saved/november.txt",
+	"moved/november.txt",
+	"edited",
+	"saved",
+	"moved",
+];
+
+/// What is at a folder's path while its volume is away is not on that volume,
+/// so it takes nothing from the map or the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_over_a_folder_on_an_unmounted_volume_drops_nothing() {
+	assert_eq!(
+		replace_folders_on_a_drive(true).await,
+		(
+			[REPLACED.to_vec(), REPLACED.to_vec()],
+			vec![Some(EntryKind::Directory); 3]
+		)
+	);
+}
+
+/// On a mounted volume the same events take the children along, in the map and
+/// the store.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_over_a_folder_drops_its_children_from_the_store() {
+	assert_eq!(
+		replace_folders_on_a_drive(false).await,
+		(
+			[REPLACED[3..].to_vec(), REPLACED[3..].to_vec()],
+			vec![Some(EntryKind::File); 3]
+		)
 	);
 }
