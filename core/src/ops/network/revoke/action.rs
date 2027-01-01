@@ -124,9 +124,9 @@ impl CoreAction for DeviceRevokeAction {
 		}
 
 		if let Some(e) = unsaved {
-			tracing::error!("Failed to save the revocation: {}", e);
+			tracing::error!("The revocation is incomplete: {}", e);
 			return Err(ActionError::Internal(format!(
-				"The device is disconnected, but the revocation could not be fully saved, so it may return. Revoke it again. {e}"
+				"The device is disconnected, but the revocation is incomplete. {e}"
 			)));
 		}
 

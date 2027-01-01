@@ -76,8 +76,16 @@ impl Default for TrustLevel {
 	}
 }
 
-/// Serializes every read-modify-write of the paired-device list in this
-/// process. Each mutation loads the whole list and saves it back, so two
+/// The key expiry of a pairing that was revoked but could not be removed.
+/// Only pairing again replaces the keys.
+const REVOKED_KEYS_EXPIRY: DateTime<Utc> = DateTime::<Utc>::UNIX_EPOCH;
+
+fn node_of(device: &PersistedPairedDevice) -> Option<EndpointId> {
+	device.device_info.network_fingerprint.node_id.parse().ok()
+}
+
+/// Serializes every read-modify-write of the saved pairings in this
+/// process. Each mutation reads what it changes and saves it back, so two
 /// running at once would let the later save undo the earlier one, such as a
 /// connection update restoring a remote write opt-in the owner just turned
 /// off.
@@ -115,82 +123,108 @@ impl DevicePersistence {
 		}
 	}
 
-	/// Save list of paired device IDs
-	async fn save_device_list(&self, device_ids: &[Uuid]) -> Result<()> {
-		let data = serde_json::to_vec(device_ids).map_err(|e| NetworkingError::Serialization(e))?;
+	/// Save one device's record. The list of paired devices stays as it is.
+	async fn save_device(&self, device_id: Uuid, device: &PersistedPairedDevice) -> Result<()> {
+		let data = serde_json::to_vec(device).map_err(NetworkingError::Serialization)?;
 		self.key_manager
-			.set_secret(Self::DEVICE_LIST_KEY, &data)
+			.set_secret(&Self::device_key(device_id), &data)
 			.await
-			.map_err(|e| NetworkingError::Protocol(format!("Failed to save device list: {}", e)))?;
-		Ok(())
+			.map_err(|e| {
+				NetworkingError::Protocol(format!("Failed to save device {device_id}: {e}"))
+			})
 	}
 
-	/// Save paired devices to key manager (encrypted)
-	pub async fn save_paired_devices(
-		&self,
-		devices: &HashMap<Uuid, PersistedPairedDevice>,
-	) -> Result<()> {
-		let device_ids: Vec<Uuid> = devices.keys().copied().collect();
-		self.save_device_list(&device_ids).await?;
-
-		for (device_id, device) in devices {
-			let key = Self::device_key(*device_id);
-			let data = serde_json::to_vec(device).map_err(|e| NetworkingError::Serialization(e))?;
-			self.key_manager
-				.set_secret(&key, &data)
-				.await
-				.map_err(|e| {
-					NetworkingError::Protocol(format!("Failed to save device {}: {}", device_id, e))
-				})?;
+	/// The saved record of a device, paired or not, or `None` when there is
+	/// no usable record, which cannot come back as a pairing. A record that
+	/// could not be read this time is an error, since it might.
+	async fn saved_record(&self, device_id: Uuid) -> Result<Option<PersistedPairedDevice>> {
+		let data = match self
+			.key_manager
+			.get_secret(&Self::device_key(device_id))
+			.await
+		{
+			Ok(data) => data,
+			Err(
+				KeyManagerError::KeyNotFound(_)
+				| KeyManagerError::TableError(redb::TableError::TableDoesNotExist(_))
+				| KeyManagerError::Decryption(_)
+				| KeyManagerError::InvalidKeyFormat,
+			) => return Ok(None),
+			Err(e) => {
+				return Err(NetworkingError::Protocol(format!(
+					"Failed to read paired device {device_id}: {e}"
+				)))
+			}
+		};
+		match serde_json::from_slice(&data) {
+			Ok(device) => Ok(Some(device)),
+			Err(e) => {
+				tracing::error!("Failed to deserialize device {}: {}", device_id, e);
+				Ok(None)
+			}
 		}
-
-		println!("Saved {} paired devices (encrypted)", devices.len());
-		Ok(())
 	}
 
-	/// Load paired devices from key manager (decrypt)
+	/// Whether a saved pairing was revoked, so that it does not count as one.
+	async fn is_revoked_record(
+		&self,
+		device_id: Uuid,
+		device: &PersistedPairedDevice,
+	) -> Result<bool> {
+		if device.session_keys.expires_at == Some(REVOKED_KEYS_EXPIRY) {
+			return Ok(true);
+		}
+		self.has_revocation(device_id, node_of(device)).await
+	}
+
+	/// Load paired devices from key manager (decrypt). A revoked device is
+	/// left out, also when its record is still there or it cannot be ruled
+	/// out.
 	pub async fn load_paired_devices(&self) -> Result<HashMap<Uuid, PersistedPairedDevice>> {
 		let device_ids = self.get_device_list().await?;
 		tracing::debug!("Loading {} device IDs from persistence", device_ids.len());
 		let mut devices = HashMap::new();
 
 		for device_id in device_ids {
-			let key = Self::device_key(device_id);
-			match self.key_manager.get_secret(&key).await {
-				Ok(data) => match serde_json::from_slice::<PersistedPairedDevice>(&data) {
-					Ok(device) => {
-						if !device.session_keys.is_expired() {
-							// Validate that send_key and receive_key are different
-							if device.session_keys.send_key == device.session_keys.receive_key {
-								tracing::error!(
-									"Device {} has IDENTICAL send_key and receive_key - corrupted pairing! Re-pair this device.",
-									device_id
-								);
-								// Skip loading this device - it's unusable
-								continue;
-							}
-
-							tracing::debug!(
-								"Loaded paired device: {} ({})",
-								device.device_info.device_name,
-								device_id
-							);
-							devices.insert(device_id, device);
-						} else {
-							tracing::warn!(
-								"Device {} has expired session keys, skipping",
-								device_id
-							);
-						}
-					}
-					Err(e) => {
-						tracing::error!("Failed to deserialize device {}: {}", device_id, e);
-					}
-				},
+			let device = match self.saved_record(device_id).await {
+				Ok(Some(device)) => device,
+				Ok(None) => continue,
 				Err(e) => {
-					tracing::error!("Failed to load device {}: {}", device_id, e);
+					tracing::error!("{e}");
+					continue;
+				}
+			};
+			if device.session_keys.is_expired() {
+				tracing::warn!("Device {} has expired session keys, skipping", device_id);
+				continue;
+			}
+			// Validate that send_key and receive_key are different
+			if device.session_keys.send_key == device.session_keys.receive_key {
+				tracing::error!(
+					"Device {} has IDENTICAL send_key and receive_key - corrupted pairing! Re-pair this device.",
+					device_id
+				);
+				// Skip loading this device - it's unusable
+				continue;
+			}
+			match self.is_revoked_record(device_id, &device).await {
+				Ok(false) => {}
+				Ok(true) => {
+					tracing::warn!("Device {} was revoked, skipping", device_id);
+					continue;
+				}
+				Err(e) => {
+					tracing::error!("{e}");
+					continue;
 				}
 			}
+
+			tracing::debug!(
+				"Loaded paired device: {} ({})",
+				device.device_info.device_name,
+				device_id
+			);
+			devices.insert(device_id, device);
 		}
 
 		tracing::debug!(
@@ -200,7 +234,8 @@ impl DevicePersistence {
 		Ok(devices)
 	}
 
-	/// Add a newly paired device. It no longer counts as revoked.
+	/// Add a newly paired device. It no longer counts as revoked, and the
+	/// same transaction that saves it forgets the revocation.
 	pub async fn add_paired_device(
 		&self,
 		device_id: Uuid,
@@ -212,9 +247,13 @@ impl DevicePersistence {
 		vouched_at: Option<DateTime<Utc>>,
 	) -> Result<()> {
 		let _writing = LIST_WRITES.lock().await;
-		let mut devices = self.load_paired_devices().await?;
+		// A list that can never be read again is replaced. Any other failure
+		// stops here, so that the list is not overwritten.
+		let mut listed = match self.key_manager.get_secret(Self::DEVICE_LIST_KEY).await {
+			Err(KeyManagerError::Decryption(_)) => Vec::new(),
+			_ => self.readable_device_list().await?,
+		};
 
-		let node_id = device_info.network_fingerprint.node_id.parse().ok();
 		let paired_device = PersistedPairedDevice {
 			device_info,
 			session_keys,
@@ -228,12 +267,59 @@ impl DevicePersistence {
 			vouched_at,
 			allow_remote_agent_writes: false,
 		};
+		let node_id = node_of(&paired_device);
+		let record = serde_json::to_vec(&paired_device).map_err(NetworkingError::Serialization)?;
+		let mut set = vec![(Self::device_key(device_id), record)];
+		let mut delete = Vec::new();
 
-		devices.insert(device_id, paired_device);
-		self.save_paired_devices(&devices).await?;
-		self.forget_revoked(device_id, node_id).await;
+		let revocations = [
+			Some(Self::revoked_device_key(device_id)),
+			node_id.map(Self::revoked_node_key),
+		];
+		for key in revocations.into_iter().flatten() {
+			if !matches!(
+				self.key_manager.get_secret(&key).await,
+				Err(KeyManagerError::KeyNotFound(_))
+			) {
+				delete.push(key);
+			}
+		}
 
-		Ok(())
+		// Records a failed revocation left for this node go now.
+		if let Some(node_id) = node_id {
+			let mut left = Vec::new();
+			for id in listed.iter().copied().filter(|id| *id != device_id) {
+				let Ok(Some(device)) = self.saved_record(id).await else {
+					continue;
+				};
+				if node_of(&device) == Some(node_id)
+					&& self.is_revoked_record(id, &device).await.unwrap_or(false)
+				{
+					left.push(id);
+				}
+			}
+			listed.retain(|id| !left.contains(id));
+			for id in left {
+				set.push((
+					Self::revoked_device_key(id),
+					node_id.to_string().into_bytes(),
+				));
+				delete.push(Self::device_key(id));
+			}
+		}
+
+		if !listed.contains(&device_id) {
+			listed.push(device_id);
+		}
+		let list = serde_json::to_vec(&listed).map_err(NetworkingError::Serialization)?;
+		set.push((Self::DEVICE_LIST_KEY.to_string(), list));
+
+		self.key_manager
+			.apply_secrets(&set, &delete)
+			.await
+			.map_err(|e| {
+				NetworkingError::Protocol(format!("Failed to save device {device_id}: {e}"))
+			})
 	}
 
 	/// Update connection info for a device
@@ -244,9 +330,8 @@ impl DevicePersistence {
 		addresses: Option<Vec<String>>,
 	) -> Result<()> {
 		let _writing = LIST_WRITES.lock().await;
-		let mut devices = self.load_paired_devices().await?;
 
-		if let Some(device) = devices.get_mut(&device_id) {
+		if let Some(mut device) = self.saved_record(device_id).await? {
 			if connected {
 				device.last_connected_at = Some(Utc::now());
 				device.connection_attempts = 0; // Reset on successful connection
@@ -264,7 +349,7 @@ impl DevicePersistence {
 				}
 			}
 
-			self.save_paired_devices(&devices).await?;
+			self.save_device(device_id, &device).await?;
 		}
 
 		Ok(())
@@ -294,34 +379,13 @@ impl DevicePersistence {
 		}
 	}
 
-	/// The node in a saved record, or `None` when there is no usable record,
-	/// which cannot come back as a pairing. A record that could not be read
-	/// this time is an error, since it might.
+	/// The node in a saved record, see `saved_record`.
 	async fn saved_node(&self, device_id: Uuid) -> Result<Option<EndpointId>> {
-		let data = match self
-			.key_manager
-			.get_secret(&Self::device_key(device_id))
-			.await
-		{
-			Ok(data) => data,
-			Err(
-				KeyManagerError::KeyNotFound(_)
-				| KeyManagerError::TableError(redb::TableError::TableDoesNotExist(_))
-				| KeyManagerError::Decryption(_)
-				| KeyManagerError::InvalidKeyFormat,
-			) => return Ok(None),
-			Err(e) => {
-				return Err(NetworkingError::Protocol(format!(
-					"Failed to read paired device {device_id}: {e}"
-				)))
-			}
-		};
-		Ok(serde_json::from_slice::<PersistedPairedDevice>(&data)
-			.ok()
-			.and_then(|device| {
-				let node_id = device.device_info.network_fingerprint.node_id;
-				node_id.parse().ok()
-			}))
+		Ok(self
+			.saved_record(device_id)
+			.await?
+			.as_ref()
+			.and_then(node_of))
 	}
 
 	/// Remove a device, the other `known` IDs of its node, and every other
@@ -329,7 +393,9 @@ impl DevicePersistence {
 	/// IDs that were saved.
 	///
 	/// `node_id` finds the other records when the device's own is unreadable.
-	/// One failure does not stop the rest, and the first one is returned.
+	/// One failure does not stop the rest, and the first one is returned. It
+	/// is also an error when the node stays unknown, since only the ID is
+	/// then remembered.
 	pub async fn remove_paired_devices(
 		&self,
 		device_id: Uuid,
@@ -359,7 +425,7 @@ impl DevicePersistence {
 	) -> Result<Vec<Uuid>> {
 		let _writing = LIST_WRITES.lock().await;
 		let mut result = Ok(());
-		let mut listed = match self.readable_device_list().await {
+		let listed = match self.readable_device_list().await {
 			Ok(listed) => Some(listed),
 			Err(e) => {
 				result = Err(e);
@@ -380,24 +446,18 @@ impl DevicePersistence {
 			}
 		}
 		// An earlier attempt may have removed the record and then failed.
+		let mut unread_revocations = Vec::new();
 		for id in device_ids.iter() {
 			if node_id.is_none() {
-				*node_id = self.revoked_node(*id).await;
+				match self.revoked_node(*id).await {
+					Ok(node) => *node_id = node,
+					Err(e) => {
+						unread_revocations.push(*id);
+						result = result.and(Err(e));
+					}
+				}
 			}
 		}
-
-		// The given IDs go first, whatever state the other records are in. A
-		// record that may still name the node stays until it can be read:
-		// nothing else would lead to the node's other IDs.
-		let mut removed = Vec::new();
-		let (first, kept): (Vec<Uuid>, Vec<Uuid>) = device_ids
-			.iter()
-			.partition(|id| node_id.is_some() || !unread.contains(id));
-		result = result.and(self.remember_revoked(&kept, *node_id).await);
-		result = result.and(
-			self.remove_records(&first, *node_id, &mut listed, &mut removed)
-				.await,
-		);
 
 		if node_id.is_some() {
 			let mut others = Vec::new();
@@ -409,44 +469,74 @@ impl DevicePersistence {
 				}
 			}
 			others.retain(|id| !device_ids.contains(id));
-			device_ids.extend(&others);
-			result = result.and(
-				self.remove_records(&others, *node_id, &mut listed, &mut removed)
-					.await,
-			);
+			device_ids.extend(others);
+		}
+
+		// A record that may still name the node stays until it can be read:
+		// nothing else would lead to the node's other IDs.
+		let gone: Vec<Uuid> = device_ids
+			.iter()
+			.copied()
+			.filter(|id| node_id.is_some() || !unread.contains(id))
+			.collect();
+		// An unknown node is never written over one that may be recorded.
+		let node = node_id.map(|node| node.to_string()).unwrap_or_default();
+		let revocations: Vec<(String, Vec<u8>)> = device_ids
+			.iter()
+			.filter(|id| node_id.is_some() || !unread_revocations.contains(id))
+			.map(|id| Self::revoked_device_key(*id))
+			.chain(node_id.map(Self::revoked_node_key))
+			.map(|key| (key, node.clone().into_bytes()))
+			.collect();
+
+		let mut set = revocations.clone();
+		let mut removed = Vec::new();
+		if let Some(listed) = listed {
+			let (listed_gone, kept): (Vec<Uuid>, Vec<Uuid>) =
+				listed.into_iter().partition(|id| gone.contains(id));
+			if !listed_gone.is_empty() {
+				let list = serde_json::to_vec(&kept).map_err(NetworkingError::Serialization)?;
+				set.push((Self::DEVICE_LIST_KEY.to_string(), list));
+				removed = listed_gone;
+			}
+		}
+		let delete: Vec<String> = gone.iter().map(|id| Self::device_key(*id)).collect();
+
+		if let Err(e) = self.key_manager.apply_secrets(&set, &delete).await {
+			result = result.and(Err(NetworkingError::Protocol(format!(
+				"Failed to save the revocation, so the device may return. Revoke it again: {e}"
+			))));
+			// The pairings are still saved, and lead to the node. Keep as
+			// much of the revocation as single writes allow.
+			for (key, value) in &revocations {
+				if let Err(e) = self.key_manager.set_secret(key, value).await {
+					tracing::warn!("Failed to save the revocation: {e}");
+				}
+			}
+			for id in &gone {
+				self.expire(*id).await;
+			}
+		}
+		if node_id.is_none() {
+			result = result.and(Err(NetworkingError::Protocol(
+				"The node of this device is unknown, so only its ID is recorded as revoked"
+					.to_string(),
+			)));
 		}
 
 		info!("Removed {} paired devices from persistence", removed.len());
 		result.map(|()| removed)
 	}
 
-	/// Remember these IDs as revoked, take them off `listed` and delete their
-	/// records. Adds those that were listed to `removed`. Every step runs even
-	/// when an earlier one fails.
-	async fn remove_records(
-		&self,
-		device_ids: &[Uuid],
-		node_id: Option<EndpointId>,
-		listed: &mut Option<Vec<Uuid>>,
-		removed: &mut Vec<Uuid>,
-	) -> Result<()> {
-		let mut result = self.remember_revoked(device_ids, node_id).await;
-		if let Some(listed) = listed {
-			let (gone, kept): (Vec<Uuid>, Vec<Uuid>) =
-				listed.iter().partition(|id| device_ids.contains(id));
-			if !gone.is_empty() {
-				result = result.and(self.save_device_list(&kept).await);
-				*listed = kept;
-				removed.extend(gone);
-			}
+	/// Expire the keys of a saved pairing, so that it does not load.
+	async fn expire(&self, device_id: Uuid) {
+		let Ok(Some(mut device)) = self.saved_record(device_id).await else {
+			return;
+		};
+		device.session_keys.expires_at = Some(REVOKED_KEYS_EXPIRY);
+		if let Err(e) = self.save_device(device_id, &device).await {
+			tracing::warn!("{e}");
 		}
-		for id in device_ids {
-			let deleted = self.key_manager.delete_secret(&Self::device_key(*id)).await;
-			result = result.and(deleted.map_err(|e| {
-				NetworkingError::Protocol(format!("Failed to delete the keys of {id}: {e}"))
-			}));
-		}
-		result
 	}
 
 	/// Key that exists while a node is revoked. Each revocation has its own,
@@ -461,33 +551,26 @@ impl DevicePersistence {
 		format!("revoked_device_{device_id}")
 	}
 
-	async fn remember_revoked(
-		&self,
-		device_ids: &[Uuid],
-		node_id: Option<EndpointId>,
-	) -> Result<()> {
-		let node = node_id.map(|node| node.to_string()).unwrap_or_default();
-		let keys = device_ids.iter().map(|id| Self::revoked_device_key(*id));
-		let mut result = Ok(());
-		for key in keys.chain(node_id.map(Self::revoked_node_key)) {
-			let saved = self.key_manager.set_secret(&key, node.as_bytes()).await;
-			result = result.and(saved.map_err(|e| {
-				NetworkingError::Protocol(format!("Failed to save the revocation: {e}"))
-			}));
-		}
-		result
-	}
-
 	/// The node of a revoked device ID, if it was known.
-	async fn revoked_node(&self, device_id: Uuid) -> Option<EndpointId> {
+	async fn revoked_node(&self, device_id: Uuid) -> Result<Option<EndpointId>> {
 		let key = Self::revoked_device_key(device_id);
-		let node = self.key_manager.get_secret(&key).await.ok()?;
-		std::str::from_utf8(&node).ok()?.parse().ok()
+		match self.key_manager.get_secret(&key).await {
+			Ok(node) => Ok(std::str::from_utf8(&node)
+				.ok()
+				.and_then(|node| node.parse().ok())),
+			Err(
+				KeyManagerError::KeyNotFound(_)
+				| KeyManagerError::TableError(redb::TableError::TableDoesNotExist(_)),
+			) => Ok(None),
+			Err(e) => Err(NetworkingError::Protocol(format!(
+				"Failed to read the revocation of {device_id}: {e}"
+			))),
+		}
 	}
 
-	/// Whether this device ID or node was revoked and has not paired since.
-	/// Only a missing entry means it was not: any failure to read is an error.
-	pub async fn was_revoked(&self, device_id: Uuid, node_id: Option<EndpointId>) -> Result<bool> {
+	/// Whether there is a revocation record for this device ID or node. Only
+	/// a missing entry means there is none: any failure to read is an error.
+	async fn has_revocation(&self, device_id: Uuid, node_id: Option<EndpointId>) -> Result<bool> {
 		let keys = [
 			Some(Self::revoked_device_key(device_id)),
 			node_id.map(Self::revoked_node_key),
@@ -506,21 +589,23 @@ impl DevicePersistence {
 		Ok(false)
 	}
 
-	/// Forget the revocation of a device that has paired again. One that
-	/// stays behind only makes a later vouch ask for confirmation.
-	async fn forget_revoked(&self, device_id: Uuid, node_id: Option<EndpointId>) {
-		let keys = [
-			Some(Self::revoked_device_key(device_id)),
-			node_id.map(Self::revoked_node_key),
-		];
-		for key in keys.into_iter().flatten() {
-			if let Err(KeyManagerError::KeyNotFound(_)) = self.key_manager.get_secret(&key).await {
+	/// Whether this device ID or node was revoked and has not paired since,
+	/// also when all that says so is a pairing a failed revocation left. Any
+	/// failure to read is an error.
+	pub async fn was_revoked(&self, device_id: Uuid, node_id: Option<EndpointId>) -> Result<bool> {
+		if self.has_revocation(device_id, node_id).await? {
+			return Ok(true);
+		}
+		for id in self.readable_device_list().await? {
+			let Some(device) = self.saved_record(id).await? else {
 				continue;
-			}
-			if let Err(e) = self.key_manager.delete_secret(&key).await {
-				tracing::warn!("Failed to forget the revocation of {device_id}: {e}");
+			};
+			let named = id == device_id || (node_id.is_some() && node_of(&device) == node_id);
+			if named && self.is_revoked_record(id, &device).await? {
+				return Ok(true);
 			}
 		}
+		Ok(false)
 	}
 
 	/// Whether a paired device may call the agent write ops over remote ops.
@@ -542,7 +627,7 @@ impl DevicePersistence {
 			return Ok(false);
 		};
 		device.allow_remote_agent_writes = allow;
-		self.save_paired_devices(&devices).await?;
+		self.save_device(device_id, device).await?;
 		Ok(true)
 	}
 
@@ -557,7 +642,7 @@ impl DevicePersistence {
 
 		if let Some(device) = devices.get_mut(&device_id) {
 			device.trust_level = trust_level;
-			self.save_paired_devices(&devices).await?;
+			self.save_device(device_id, device).await?;
 		}
 
 		Ok(())
@@ -592,19 +677,6 @@ impl DevicePersistence {
 			.collect();
 
 		Ok(auto_reconnect)
-	}
-
-	/// Clean up expired devices
-	pub async fn cleanup_expired_devices(&self) -> Result<usize> {
-		let _writing = LIST_WRITES.lock().await;
-		let initial_devices = self.load_paired_devices().await?;
-		let initial_count = initial_devices.len();
-
-		// The load_paired_devices method already filters out expired devices
-		// Just save the filtered result
-		self.save_paired_devices(&initial_devices).await?;
-
-		Ok(initial_count - initial_devices.len())
 	}
 
 	/// Clear all paired devices
@@ -789,6 +861,33 @@ mod tests {
 			loaded_device.session_keys.shared_secret,
 			session_keys.shared_secret
 		);
+	}
+
+	#[tokio::test]
+	async fn pairing_keeps_a_list_it_could_not_read() {
+		let (persistence, _temp_dir) = create_test_persistence().await;
+		let [first, second] = [Uuid::new_v4(), Uuid::new_v4()];
+		let pair = |device_id| {
+			let keys = SessionKeys::from_shared_secret(vec![1, 2, 3, 4]);
+			let info = create_test_device_info();
+			persistence.add_paired_device(
+				device_id,
+				info,
+				keys,
+				None,
+				PairingType::Direct,
+				None,
+				None,
+			)
+		};
+		pair(first).await.unwrap();
+		let list = DevicePersistence::DEVICE_LIST_KEY;
+
+		persistence.key_manager.set_fault(Access::Read, list, true);
+		assert!(pair(second).await.is_err());
+		persistence.key_manager.set_fault(Access::Read, list, false);
+		let left = persistence.load_paired_devices().await.unwrap();
+		assert_eq!(left.into_keys().collect::<Vec<_>>(), [first]);
 	}
 
 	#[tokio::test]
