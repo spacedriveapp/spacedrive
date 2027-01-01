@@ -38,6 +38,10 @@ pub async fn trash(
 	volumes: Option<&VolumeManager>,
 	job: JobId,
 ) -> io::Result<Option<PathBuf>> {
+	#[cfg(test)]
+	if let Some(diverted) = diverted::take(path) {
+		return diverted;
+	}
 	let owned = path.to_path_buf();
 	let os = tokio::task::spawn_blocking(move || trash_os(&owned))
 		.await
@@ -487,6 +491,34 @@ fn empty_os() -> io::Result<()> {
 		io::ErrorKind::Unsupported,
 		"this platform has no trash",
 	))
+}
+
+/// A test whose failure would trash files keeps them out of the real trash.
+#[cfg(test)]
+pub(crate) mod diverted {
+	use std::{
+		io,
+		path::{Path, PathBuf},
+		sync::Mutex,
+	};
+
+	static ROOTS: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
+
+	/// Send whatever is trashed from beneath `root` to the folder returned.
+	pub(crate) fn under(root: &Path) -> tempfile::TempDir {
+		let bin = tempfile::tempdir().expect("tempdir");
+		let root = root.canonicalize().expect("root");
+		ROOTS.lock().unwrap().push((root, bin.path().to_path_buf()));
+		bin
+	}
+
+	pub(super) fn take(path: &Path) -> Option<io::Result<Option<PathBuf>>> {
+		let parent = path.parent()?.canonicalize().ok()?;
+		let roots = ROOTS.lock().unwrap();
+		let (_, bin) = roots.iter().find(|(root, _)| parent.starts_with(root))?;
+		let at = bin.join(uuid::Uuid::new_v4().to_string());
+		Some(std::fs::rename(path, &at).map(|()| Some(at)))
+	}
 }
 
 #[cfg(test)]

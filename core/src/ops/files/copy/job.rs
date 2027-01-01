@@ -8,7 +8,7 @@ use super::{
 	carry,
 	database::CopyDatabaseQuery,
 	input::CopyMethod,
-	itself::{refuse_file_on_itself, refuse_folder_in_itself},
+	itself::{refuse_folder_in_itself, refuse_replacing_own_target},
 	link,
 	merged::MergedFolder,
 	own::{taken_by_own, OwnItems},
@@ -31,7 +31,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	path::{Path, PathBuf},
 	sync::{Arc, Mutex},
 	time::{Duration, Instant},
@@ -415,6 +415,10 @@ impl JobHandler for FileCopyJob {
 		// What this run has put in place, which a later source never replaces.
 		let own = OwnItems::default();
 
+		// Known before anything changes, so that neither of two such items
+		// replaces the file that is there.
+		let contested = contested(&self.sources.paths, &self.destination).await;
+
 		// Process each source using the appropriate strategy
 		for (index, source) in self.sources.paths.iter().enumerate() {
 			ctx.check_interrupt().await?;
@@ -682,7 +686,15 @@ impl JobHandler for FileCopyJob {
 				(Some(source_path), Some(dest_path))
 					if existing.is_some() && resolution == FileConflictResolution::Overwrite =>
 				{
-					refuse_file_on_itself(source_path, dest_path).await
+					match existing.as_ref() {
+						Some(there) if !there.is_dir() && contested.contains(dest_path) => {
+							Err(format!(
+								"another item of this job has the same name, so neither replaces {}",
+								dest_path.display()
+							))
+						}
+						_ => refuse_replacing_own_target(source_path, dest_path).await,
+					}
 				}
 				_ => Ok(()),
 			};
@@ -1958,6 +1970,34 @@ impl From<FileCopyOutput> for JobOutput {
 			}
 		}
 	}
+}
+
+/// The files already at the destination that more than one source is named
+/// for. Names that differ by case are only known to clash once one has landed.
+async fn contested(sources: &[SdPath], destination: &SdPath) -> HashSet<PathBuf> {
+	let mut named = HashMap::new();
+	let mut found = HashSet::new();
+	for source in sources {
+		let Some(name) = source.file_name() else {
+			continue;
+		};
+		// The same source listed twice is not two items.
+		if named
+			.insert(name, source)
+			.is_none_or(|first| first == source)
+		{
+			continue;
+		}
+		let at = landing(destination, name, sources.len()).await;
+		let Some(at) = at.as_local_path() else {
+			continue;
+		};
+		let there = tokio::fs::symlink_metadata(at).await;
+		if there.is_ok_and(|there| !there.is_dir()) {
+			found.insert(at.to_path_buf());
+		}
+	}
+	found
 }
 
 /// Where one source lands. A local destination is normalized before the

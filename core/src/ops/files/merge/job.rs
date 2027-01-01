@@ -19,7 +19,8 @@
 //! unsettled; on one volume a consumed leaf is renamed into place rather
 //! than copied and removed. A leaf that was copied is removed only when it is
 //! what it was before the copy and its copy is in place; otherwise it stays
-//! and counts as failed. Nothing is written through a link at the
+//! and counts as failed. A leaf whose destination is itself is left alone
+//! too. Nothing is written through a link at the
 //! destination, and a folder that cannot be read is named and left. A
 //! replaced file's previous bytes go to the trash, and every effect is
 //! journaled. The job writes no records; the watcher observes the results.
@@ -46,7 +47,9 @@ use crate::{
 		files::{
 			copy::{
 				input::CopyMethod,
-				recreate_link, refuse_folder_in_itself, remove_link, remove_settled,
+				recreate_link, refuse_file_on_itself, refuse_folder_in_itself,
+				refuse_mirror_over_source, refuse_replacing_own_target, remove_link,
+				remove_settled,
 				routing::CopyStrategyRouter,
 				special_file,
 				strategy::{partial_path, was_interrupted},
@@ -222,6 +225,11 @@ impl JobHandler for FolderMergeJob {
 			refuse_folder_in_itself(source, &destination)
 				.await
 				.map_err(JobError::execution)?;
+			if self.input.remove_extras {
+				refuse_mirror_over_source(source, &destination)
+					.await
+					.map_err(JobError::execution)?;
+			}
 		}
 		// A consuming merge on one volume renames each leaf into place.
 		let moving = self.input.consume_sources
@@ -637,7 +645,15 @@ impl<'a, 'c> Merge<'a, 'c> {
 				} else {
 					None
 				};
-				let mut settled = if meta.file_type().is_symlink() {
+				// A mount or a link may lead back to the source, and a file
+				// would then be its own duplicate and be removed as one.
+				let on_itself = match tokio::fs::symlink_metadata(&to).await {
+					Ok(_) => refuse_file_on_itself(&from, &to).await,
+					Err(_) => Ok(()),
+				};
+				let mut settled = if let Err(error) = on_itself {
+					Settled::of(MergeResult::Failed { error })
+				} else if meta.file_type().is_symlink() {
 					self.settle_link(&from, &to).await
 				} else if !meta.is_file()
 					&& (!self.moving || tokio::fs::symlink_metadata(&to).await.is_ok())
@@ -822,6 +838,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 				}
 				match self.resolve(from, to, None).await {
 					Resolution::Replace => {
+						if let Err(error) = refuse_replacing_own_target(from, to).await {
+							return Settled::of(MergeResult::Failed { error });
+						}
 						let previous = match self.stash(to).await {
 							Ok(previous) => previous,
 							Err(error) => {
