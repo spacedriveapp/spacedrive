@@ -100,10 +100,8 @@ revoking still fails, restart Spacedrive, including its daemon, and then revoke
 the device again. Closing and reopening only the app can leave the daemon
 running.
 
-<Warning>
-If the disk keeps failing until Spacedrive exits, the revocation cannot be
-saved. The device may then load as paired at the next start. Revoke it again.
-</Warning>
+**If the disk keeps failing until Spacedrive exits, the revocation cannot be
+saved.** The device may then load as paired at the next start. Revoke it again.
 
 Revoking also reports an error when it cannot tell which node the device used.
 Only the device ID is then remembered as revoked, and revoking it again does not
