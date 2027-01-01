@@ -12,7 +12,7 @@ use std::{
 	time::SystemTime,
 };
 
-use super::place::before_unlinking;
+use super::{itself::refuse_removing_itself, place::before_unlinking};
 
 /// Every carried item, by its source path.
 pub(super) type Manifest = HashMap<PathBuf, Carried>;
@@ -26,7 +26,7 @@ pub(super) struct Carried {
 /// The inode change time is left out on purpose: removing one hard link
 /// changes it on the others, so a folder holding two links to one file would
 /// be refused halfway through its own removal.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) enum Stamp {
 	Folder,
 	Link(PathBuf),
@@ -34,6 +34,26 @@ pub(crate) enum Stamp {
 		size: u64,
 		modified: Option<SystemTime>,
 	},
+}
+
+/// What stands at the destination for an item a merge is about to remove.
+pub(crate) enum Counterpart {
+	/// Nothing: junk goes without a copy.
+	None,
+	/// The copy the merge wrote.
+	Written(PathBuf),
+	/// What was there already, and what it was before the two were
+	/// compared.
+	Found(PathBuf, Stamp),
+}
+
+impl Counterpart {
+	fn path(&self) -> Option<&Path> {
+		match self {
+			Self::None => Option::None,
+			Self::Written(path) | Self::Found(path, _) => Some(path),
+		}
+	}
 }
 
 /// The error for a pipe, socket or device, which has no contents to copy.
@@ -69,6 +89,14 @@ impl Stamp {
 			.map_err(io::Error::other)?
 	}
 
+	/// The stamp of a regular file with this metadata.
+	pub(crate) fn of_file(meta: &std::fs::Metadata) -> Self {
+		Self::File {
+			size: meta.len(),
+			modified: meta.modified().ok(),
+		}
+	}
+
 	/// What is at `path` itself, without following a link.
 	fn of(path: &Path) -> io::Result<Self> {
 		let meta = std::fs::symlink_metadata(path)?;
@@ -77,10 +105,7 @@ impl Stamp {
 		} else if meta.is_dir() {
 			Ok(Self::Folder)
 		} else if meta.is_file() {
-			Ok(Self::File {
-				size: meta.len(),
-				modified: meta.modified().ok(),
-			})
+			Ok(Self::of_file(&meta))
 		} else {
 			Err(special_file())
 		}
@@ -104,7 +129,7 @@ pub(super) async fn remove_source(source: &Path, manifest: Manifest) -> Result<(
 	tokio::task::spawn_blocking(move || {
 		let mut in_part = false;
 		for path in accounted_for(&source, &manifest)?.iter().rev() {
-			match remove(path, &manifest[path].was, None) {
+			match remove(path, &manifest[path].was, &Counterpart::None) {
 				Err(error) if error.kind() != io::ErrorKind::NotFound => {
 					return Err(Kept {
 						error: io::Error::new(error.kind(), format!("{}: {error}", path.display())),
@@ -121,23 +146,33 @@ pub(super) async fn remove_source(source: &Path, manifest: Manifest) -> Result<(
 }
 
 /// Remove one item a merge has settled, if it is still what it `was` before
-/// that and `copy`, where there should be one, matches it.
-pub(crate) async fn remove_settled(from: &Path, was: Stamp, copy: Option<&Path>) -> io::Result<()> {
-	let (from, copy) = (from.to_path_buf(), copy.map(Path::to_path_buf));
-	tokio::task::spawn_blocking(move || remove(&from, &was, copy.as_deref()))
+/// that and what stands for it at the destination still does.
+pub(crate) async fn remove_settled(from: &Path, was: Stamp, there: Counterpart) -> io::Result<()> {
+	let from = from.to_path_buf();
+	tokio::task::spawn_blocking(move || remove(&from, &was, &there))
 		.await
 		.map_err(io::Error::other)?
 }
 
-/// Remove the item at `path` if it is still what it was and `copy`, when
-/// given, is a copy of it.
-fn remove(path: &Path, was: &Stamp, copy: Option<&Path>) -> io::Result<()> {
+/// Remove the item at `path` if it is still what it was and what stands for
+/// it, when anything does, matches it and is not the item itself.
+fn remove(path: &Path, was: &Stamp, there: &Counterpart) -> io::Result<()> {
 	before_unlinking(path)?;
 	if Stamp::of(path)? != *was {
 		return Err(io::Error::other("changed after it was copied"));
 	}
-	if copy.is_some_and(|copy| !Stamp::of(copy).is_ok_and(|copy| was.matches(&copy))) {
-		return Err(io::Error::other("has no matching copy at the destination"));
+	if let Some(copy) = there.path() {
+		let now = Stamp::of(copy).ok();
+		if !now.as_ref().is_some_and(|now| was.matches(now)) {
+			return Err(io::Error::other("has no matching copy at the destination"));
+		}
+		if matches!(there, Counterpart::Found(_, then) if now.as_ref() != Some(then)) {
+			return Err(io::Error::other(
+				"the file at the destination changed after the two were compared",
+			));
+		}
+		// Last, as close to the removal as it can be.
+		refuse_removing_itself(path, copy, matches!(there, Counterpart::Written(_)))?;
 	}
 	match was {
 		Stamp::Folder => std::fs::remove_dir(path),

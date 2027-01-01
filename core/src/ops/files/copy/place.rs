@@ -12,6 +12,7 @@ use std::{
 
 use super::{
 	carry::{Carried, Manifest, Stamp},
+	itself::refuse_renaming_onto_itself,
 	own::{taken_by_own, OwnItems},
 };
 use crate::{
@@ -117,7 +118,12 @@ impl Placing {
 		let is_dir = tokio::fs::symlink_metadata(from).await?.is_dir();
 		let from = from.to_path_buf();
 		let at = self
-			.take(ctx, to, is_dir, move |to| rename_noreplace(&from, to))
+			.take(ctx, to, is_dir, move |to| {
+				// A folder on the way may have become a link since the job
+				// looked, which would make this the item's own name.
+				refuse_renaming_onto_itself(&from, to)?;
+				rename_noreplace(&from, to)
+			})
 			.await?;
 		if let Some(own) = &self.own {
 			own.add(&at).await;
@@ -216,7 +222,7 @@ fn before_placing(_to: &Path) {}
 /// Runs right before a streaming copy opens `from`.
 #[cfg(not(test))]
 #[inline(always)]
-pub(super) fn before_reading(_from: &Path) {}
+pub(crate) fn before_reading(_from: &Path) {}
 
 /// Runs between copying `from` and reading it again to verify the copy.
 #[cfg(not(test))]
