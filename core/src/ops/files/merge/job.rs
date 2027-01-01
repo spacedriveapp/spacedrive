@@ -1965,9 +1965,11 @@ pub(super) mod hold {
 	pub(super) async fn reached(ctx: &JobContext<'_>, path: &Path) -> JobResult<()> {
 		// A resumed job can spell a temporary folder through the data
 		// volume's mount.
+		// Compared as paths: Windows takes either separator.
 		let plain = |path: &Path| {
-			let path = path.to_string_lossy();
-			path.trim_start_matches("/System/Volumes/Data").to_string()
+			path.strip_prefix("/System/Volumes/Data")
+				.map(|rest| Path::new("/").join(rest))
+				.unwrap_or_else(|_| path.to_path_buf())
 		};
 		let held = {
 			let mut held = HELD.lock().unwrap();
