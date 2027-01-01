@@ -504,10 +504,12 @@ impl DevicePersistence {
 
 		if let Err(e) = self.key_manager.apply_secrets(&set, &delete).await {
 			result = result.and(Err(NetworkingError::Protocol(format!(
-				"Failed to save the revocation, so the device may return. Revoke it again: {e}"
+				"Failed to save the revocation: {e}"
 			))));
 			// The pairings are still saved, and lead to the node. Keep as
-			// much of the revocation as single writes allow.
+			// much of the revocation as single writes allow. After an I/O
+			// error that is nothing: redb refuses every write until the
+			// database is reopened.
 			for (key, value) in &revocations {
 				if let Err(e) = self.key_manager.set_secret(key, value).await {
 					tracing::warn!("Failed to save the revocation: {e}");
@@ -519,7 +521,7 @@ impl DevicePersistence {
 		}
 		if node_id.is_none() {
 			result = result.and(Err(NetworkingError::Protocol(
-				"The node of this device is unknown, so only its ID is recorded as revoked"
+				"The node of this device is unknown, so only its ID is recorded as revoked. Revoking it again will not change that"
 					.to_string(),
 			)));
 		}
