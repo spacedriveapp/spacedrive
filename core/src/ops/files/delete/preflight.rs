@@ -220,15 +220,32 @@ pub(super) async fn overlapping(comparison: &Comparison) -> Option<Finding> {
 }
 
 fn folders_overlap(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
-	use crate::service::network::protocol::staged_receive::identity;
+	use crate::service::network::protocol::staged_receive::numbers;
 	let (a, b) = (std::fs::canonicalize(a)?, std::fs::canonicalize(b)?);
 	if a.starts_with(&b) || b.starts_with(&a) {
 		return Ok(true);
 	}
-	// One folder can have two canonical paths, such as through a macOS
-	// firmlink or a bind mount. Where a file number cannot tell two folders
-	// apart (none, zero, or one a filesystem does not keep), they are not
-	// assumed to be separate: the check fails and the comparison is refused.
+	aliased(&a, &b, &numbers)
+}
+
+/// Whether one of two canonical folders is the other, or inside it, under
+/// another spelling. One folder can have two canonical paths, such as through
+/// a macOS firmlink or a bind mount. `read` gives the `(volume, file)` numbers
+/// of a path.
+///
+/// An alias of the outer folder is on the outer folder's volume, so an
+/// ancestor on another volume cannot be it and is skipped, whatever file
+/// number it reports. Where a file number cannot tell two folders apart
+/// (zero, or all ones for an ID a filesystem does not keep) on the outer
+/// folder, or on an ancestor sharing its volume, they are not assumed to be
+/// separate: the check fails and the comparison is refused. So is a path
+/// whose numbers cannot be read, as its volume is not known.
+fn aliased(
+	a: &std::path::Path,
+	b: &std::path::Path,
+	read: &dyn Fn(&std::path::Path) -> std::io::Result<(u64, u64)>,
+) -> std::io::Result<bool> {
+	use crate::service::network::protocol::staged_receive::identifies;
 	let within = |inner: &std::path::Path, outer: &std::path::Path| -> std::io::Result<bool> {
 		let unknown = |path: &std::path::Path| {
 			std::io::Error::other(format!(
@@ -236,15 +253,25 @@ fn folders_overlap(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<
 				path.display()
 			))
 		};
-		let outer_identity = identity(outer).ok_or_else(|| unknown(outer))?;
+		let (outer_volume, outer_file) = read(outer)?;
+		if !identifies(outer_file) {
+			return Err(unknown(outer));
+		}
 		for ancestor in inner.ancestors() {
-			if identity(ancestor).ok_or_else(|| unknown(ancestor))? == outer_identity {
+			let (volume, file) = read(ancestor)?;
+			if volume != outer_volume {
+				continue;
+			}
+			if !identifies(file) {
+				return Err(unknown(ancestor));
+			}
+			if file == outer_file {
 				return Ok(true);
 			}
 		}
 		Ok(false)
 	};
-	Ok(within(&a, &b)? || within(&b, &a)?)
+	Ok(within(a, b)? || within(b, a)?)
 }
 
 /// Why a folder or a file to keep cannot be used on this device, if it cannot:
@@ -745,6 +772,118 @@ mod tests {
 			("c/z.jpg", file, 3, T, Some("h2"), None, None),
 			("d/only.jpg", file, 5, T, Some("u"), None, None),
 		]
+	}
+
+	/// A file-number reader over a table of paths. A path not in the table
+	/// cannot be read.
+	fn reader<'a>(
+		table: &'a [(&'a str, (u64, u64))],
+	) -> impl Fn(&std::path::Path) -> std::io::Result<(u64, u64)> + 'a {
+		move |path| {
+			table
+				.iter()
+				.find(|(name, _)| std::path::Path::new(name) == path)
+				.map(|&(_, numbers)| numbers)
+				.ok_or_else(|| std::io::Error::other("unreadable"))
+		}
+	}
+
+	fn aliased_with(table: &[(&str, (u64, u64))]) -> std::io::Result<bool> {
+		aliased(
+			std::path::Path::new("/keep/inner"),
+			std::path::Path::new("/delete"),
+			&reader(table),
+		)
+	}
+
+	/// An ancestor on another volume cannot be an alias of the outer folder,
+	/// so its file number, even one that tells nothing, does not refuse.
+	#[test]
+	fn an_unnumbered_ancestor_on_another_volume_passes() {
+		for file in [0, u64::MAX] {
+			let table = [
+				("/delete", (1, 50)),
+				("/keep/inner", (2, 70)),
+				("/keep", (2, file)),
+				("/", (2, 2)),
+			];
+			assert!(!aliased_with(&table).expect("checked"), "file {file}");
+		}
+	}
+
+	/// An ancestor on the outer folder's volume that has no usable number
+	/// could be the outer folder, so the check is refused.
+	#[test]
+	fn an_unnumbered_ancestor_on_the_same_volume_refuses() {
+		for file in [0, u64::MAX] {
+			let table = [
+				("/delete", (1, 50)),
+				("/keep/inner", (1, 70)),
+				("/keep", (1, file)),
+				("/", (1, 2)),
+			];
+			assert!(aliased_with(&table).is_err(), "file {file}");
+		}
+	}
+
+	/// An outer folder whose number tells nothing is refused, on whatever
+	/// volume the ancestors are.
+	#[test]
+	fn an_unnumbered_outer_folder_refuses() {
+		for file in [0, u64::MAX] {
+			let table = [
+				("/delete", (1, file)),
+				("/keep/inner", (2, 70)),
+				("/keep", (2, 60)),
+				("/", (2, 2)),
+			];
+			assert!(aliased_with(&table).is_err(), "file {file}");
+		}
+	}
+
+	/// A path whose numbers cannot be read has no known volume and is refused.
+	#[test]
+	fn an_unreadable_ancestor_refuses() {
+		let table = [
+			("/delete", (1, 50)),
+			("/keep/inner", (2, 70)),
+			("/", (2, 2)),
+		];
+		assert!(aliased_with(&table).is_err());
+	}
+
+	/// An ancestor with the outer folder's volume and file number is the
+	/// outer folder under another spelling.
+	#[test]
+	fn an_ancestor_with_the_outer_identity_overlaps() {
+		let table = [
+			("/delete", (1, 50)),
+			("/keep/inner", (1, 70)),
+			("/keep", (1, 50)),
+			("/", (1, 2)),
+		];
+		assert!(aliased_with(&table).expect("checked"));
+	}
+
+	/// The same file number on another volume is another folder.
+	#[test]
+	fn the_same_file_number_on_another_volume_is_not_the_folder() {
+		let table = [
+			("/delete", (1, 50)),
+			("/keep/inner", (2, 70)),
+			("/keep", (2, 50)),
+			("/", (2, 2)),
+		];
+		assert!(!aliased_with(&table).expect("checked"));
+	}
+
+	/// Two real folders still overlap when one is in the other.
+	#[test]
+	fn a_folder_inside_another_overlaps() {
+		let root = tempfile::tempdir().expect("tempdir");
+		let inner = root.path().join("inner");
+		std::fs::create_dir(&inner).expect("create");
+		assert!(folders_overlap(root.path(), &inner).expect("checked"));
 	}
 
 	fn change_at(plan: &FsPlan, path: &std::path::Path) -> Option<ChangeKind> {
