@@ -750,6 +750,12 @@ pub const CORE_TESTS: &[TestSuite] = &[
 pub enum Selection {
 	All,
 	Group(Group),
+	/// Half of the acceptance group: the suites with their own feature build,
+	/// or the rest. Each feature set compiles sd-core again, so CI gives the
+	/// two halves a runner each to stay under the job's time limit.
+	Acceptance {
+		feature_builds: bool,
+	},
 }
 
 impl Selection {
@@ -757,6 +763,9 @@ impl Selection {
 		match self {
 			Selection::All => true,
 			Selection::Group(group) => suite.group == group,
+			Selection::Acceptance { feature_builds } => {
+				suite.group == Group::Acceptance && suite.features.is_some() == feature_builds
+			}
 		}
 	}
 }
