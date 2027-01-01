@@ -445,6 +445,8 @@ mod tests {
 	fn settle_window(cx: &mut gpui::VisualTestContext, mut done: impl FnMut(&App) -> bool) {
 		let limit = Instant::now() + Duration::from_secs(5);
 		loop {
+			// Reloads after a file action wait on timers.
+			cx.executor().advance_clock(Duration::from_millis(100));
 			cx.run_until_parked();
 			if cx.update(|_, cx| done(cx)) {
 				break;
@@ -512,6 +514,76 @@ mod tests {
 		cx.simulate_input("my");
 		cx.simulate_keystrokes("space");
 		assert_eq!(previewing(&view, &mut cx), None);
+		cx.simulate_input("file");
+		cx.simulate_keystrokes("enter");
+		let shown = view.clone();
+		settle_window(&mut cx, move |cx| {
+			listed(&shown, cx).contains(&"my file.txt".to_owned())
+		});
+	}
+
+	fn listed(view: &Entity<LibraryWindow>, cx: &App) -> Vec<String> {
+		use sd_native_model::RowSource as _;
+		let session = view.read(cx).shell.read(cx).session().clone();
+		let Some(source) = session.read(cx).source().cloned() else {
+			return Vec::new();
+		};
+		let source = source.read(cx);
+		(0..source.len())
+			.filter_map(|index| source.row(index).map(|row| row.name.to_string()))
+			.collect()
+	}
+
+	#[gpui::test]
+	fn an_empty_folder_offers_new_folder(cx: &mut TestAppContext) {
+		use sd_native_model::ExplorerMode;
+		use sd_native_services::wire::SdPath;
+
+		let (memory, mut cx, view) = browsing(cx);
+		let empty = SdPath::Physical {
+			device_slug: "local".into(),
+			path: std::env::var_os("HOME")
+				.map_or_else(|| std::path::PathBuf::from("/"), Into::into)
+				.join("empty"),
+		};
+		memory.set_folder(empty.clone(), Vec::new());
+		cx.update(|_, cx| {
+			let session = view.read(cx).shell.read(cx).session().clone();
+			session.update(cx, |session, cx| {
+				session.navigate(ExplorerMode::Browse(empty.clone()), cx)
+			});
+		});
+		let shown = view.clone();
+		settle_window(&mut cx, move |cx| {
+			let session = shown.read(cx).shell.read(cx).session().clone();
+			let source = session.read(cx).source().cloned();
+			source.is_some_and(|source| source.read(cx).listing().answered())
+		});
+		let size = cx.update(|window, _| window.viewport_size());
+		let middle = gpui::point(size.width / 2.0, size.height / 2.0);
+		cx.simulate_mouse_down(middle, gpui::MouseButton::Right, Default::default());
+		cx.run_until_parked();
+		cx.simulate_keystrokes("end enter");
+		let shown = view.clone();
+		settle_window(&mut cx, move |cx| listed(&shown, cx) == ["Untitled Folder"]);
+	}
+
+	#[gpui::test]
+	fn command_i_and_the_top_bar_button_agree(cx: &mut TestAppContext) {
+		let (_memory, mut cx, view) = browsing(cx);
+		let shown = |cx: &mut gpui::VisualTestContext| {
+			cx.update(|_, cx| {
+				let shell = view.read(cx).shell.read(cx);
+				(
+					shell.inspector_panel().read(cx).is_open(),
+					shell.toolbar().read(cx).inspector_visible(),
+				)
+			})
+		};
+		assert_eq!(shown(&mut cx), (true, true));
+		cx.simulate_keystrokes("secondary-i");
+		cx.run_until_parked();
+		assert_eq!(shown(&mut cx), (false, false));
 	}
 
 	#[gpui::test]

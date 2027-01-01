@@ -707,6 +707,17 @@ impl Render for ExplorerPane {
 		} else if let Some(notice) = self.notice(cx) {
 			div()
 				.debug_selector(|| "explorer-notice".into())
+				.on_mouse_down(
+					MouseButton::Right,
+					cx.listener(|_, event: &MouseDownEvent, window, cx| {
+						// After the press, as the views' menus open: the press
+						// focuses the pane, which would take focus off the menu.
+						let position = event.position;
+						cx.defer_in(window, move |pane, window, cx| {
+							pane.show_menu(None, position, window, cx)
+						});
+					}),
+				)
 				.flex_1()
 				.flex()
 				.items_center()
@@ -746,7 +757,12 @@ impl Render for ExplorerPane {
 				pane.run_command(MenuCommand::Open, window, cx)
 			}))
 			.on_action(cx.listener(|pane, _: &Rename, window, cx| {
-				pane.run_command(MenuCommand::Rename, window, cx)
+				// Enter in an open menu chooses its row; it is not a rename.
+				if pane.focus.is_focused(window) {
+					pane.run_command(MenuCommand::Rename, window, cx)
+				} else {
+					cx.propagate();
+				}
 			}))
 			.on_action(cx.listener(|pane, _: &Trash, window, cx| {
 				pane.run_command(MenuCommand::Trash, window, cx)

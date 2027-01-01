@@ -105,8 +105,16 @@ impl Shell {
 				.update(cx, |inspector, cx| inspector.set_selection(rows, cx));
 		})
 		.detach();
-		cx.observe(&mounts.inspector, |_, _, cx| cx.notify())
-			.detach();
+		// The top bar draws its button by whether the panel is shown.
+		cx.observe(&mounts.inspector, |shell, inspector, cx| {
+			let open = inspector.read(cx).is_open();
+			shell
+				.mounts
+				.top_bar
+				.update(cx, |bar, cx| bar.set_inspector_visible(open, cx));
+			cx.notify();
+		})
+		.detach();
 		// The selection follows Quick Preview as it steps.
 		cx.subscribe(
 			&mounts.quick_preview,
@@ -168,6 +176,11 @@ impl Shell {
 	/// For the window's tests.
 	pub fn inspector_panel(&self) -> &Entity<InspectorPanel> {
 		&self.mounts.inspector
+	}
+
+	/// For the window's tests.
+	pub fn toolbar(&self) -> &Entity<TopBar> {
+		&self.mounts.top_bar
 	}
 
 	/// For the window's tests.
