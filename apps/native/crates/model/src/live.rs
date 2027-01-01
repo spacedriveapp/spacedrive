@@ -10,11 +10,12 @@
 //! not one the client can compute), the store asks for a refetch, which the
 //! source debounces as React debounces `Refresh`.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sd_native_services::wire::{DirectorySortBy, Event, File, SdPath};
 
+use crate::row::user_spelling;
 use crate::rowstore::RowStore;
 use crate::{Row, RowChange, RowId};
 
@@ -33,9 +34,7 @@ pub enum LiveEvent {
 	Refresh,
 }
 
-/// The file events in `event`. The wire mirror now carries `ResourceDeleted`
-/// and `Refresh` too, but only the two `ResourceChanged` variants decode to a
-/// [`LiveEvent`] here until a source acts on the others.
+/// The file events in `event`.
 pub fn decode(event: &Event) -> Option<LiveEvent> {
 	match event {
 		Event::ResourceChanged {
@@ -57,7 +56,41 @@ pub fn decode(event: &Event) -> Option<LiveEvent> {
 				.collect();
 			(!files.is_empty()).then_some(LiveEvent::Changed(files))
 		}
+		Event::ResourceDeleted {
+			resource_type,
+			resource_id,
+		} if resource_type == File::RESOURCE_TYPE => Some(LiveEvent::Removed(vec![*resource_id])),
+		Event::Refresh => Some(LiveEvent::Refresh),
 		_ => None,
+	}
+}
+
+/// Other names the folder of a listing goes by in the daemon's events.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Aliases {
+	/// This device's slug, which `"local"` stands for.
+	pub device: Option<String>,
+	/// The folder as the daemon's own rows spell it, which differs from the
+	/// path asked for behind a symlink.
+	pub daemon_dir: Option<PathBuf>,
+}
+
+/// The device slug every daemon reads as its own.
+pub const LOCAL_DEVICE: &str = "local";
+
+/// `path` for comparing two spellings of one folder: the data volume's mount
+/// point and macOS's `/private` links are left out.
+fn comparable(path: &Path) -> PathBuf {
+	let path = user_spelling(path);
+	match path.strip_prefix("/private") {
+		Ok(rest)
+			if ["tmp", "var", "etc"]
+				.iter()
+				.any(|first| rest.starts_with(first)) =>
+		{
+			Path::new("/").join(rest)
+		}
+		_ => path,
 	}
 }
 
@@ -84,6 +117,10 @@ pub enum Placement {
 /// Whether `path` sits directly in `folder`: the same device, and a parent
 /// equal to the folder's path, as React's `filterBatchResources` checks.
 pub fn placement(path: &SdPath, folder: &SdPath) -> Placement {
+	placement_with(path, folder, &Aliases::default())
+}
+
+fn placement_with(path: &SdPath, folder: &SdPath, aliases: &Aliases) -> Placement {
 	match (path, folder) {
 		(
 			SdPath::Physical {
@@ -95,7 +132,17 @@ pub fn placement(path: &SdPath, folder: &SdPath) -> Placement {
 				path: folder,
 			},
 		) => {
-			if device == folder_device && path.parent() == Some(folder.as_path()) {
+			let here = |slug: &str| slug == LOCAL_DEVICE || aliases.device.as_deref() == Some(slug);
+			let same_device = device == folder_device || (here(device) && here(folder_device));
+			let parent = path.parent().map(comparable);
+			let same_folder = parent.as_ref().is_some_and(|parent| {
+				*parent == comparable(folder)
+					|| aliases
+						.daemon_dir
+						.as_ref()
+						.is_some_and(|dir| *parent == comparable(dir))
+			});
+			if same_device && same_folder {
 				Placement::In
 			} else {
 				Placement::Out
@@ -166,6 +213,16 @@ pub struct Applied {
 
 /// Apply `event` to `store`, which holds the listing `shape` names.
 pub fn apply(store: &mut RowStore, shape: &ListingShape, event: &LiveEvent) -> Applied {
+	apply_with(store, shape, &Aliases::default(), event)
+}
+
+/// [`apply`], knowing the folder's other names.
+pub fn apply_with(
+	store: &mut RowStore,
+	shape: &ListingShape,
+	aliases: &Aliases,
+	event: &LiveEvent,
+) -> Applied {
 	let mut applied = Applied::default();
 	match event {
 		LiveEvent::Refresh => applied.refetch = true,
@@ -184,17 +241,23 @@ pub fn apply(store: &mut RowStore, shape: &ListingShape, event: &LiveEvent) -> A
 		}
 		LiveEvent::Changed(files) => {
 			for file in files {
-				changed(store, shape, file, &mut applied);
+				changed(store, shape, aliases, file, &mut applied);
 			}
 		}
 	}
 	applied
 }
 
-fn changed(store: &mut RowStore, shape: &ListingShape, file: &File, applied: &mut Applied) {
+fn changed(
+	store: &mut RowStore,
+	shape: &ListingShape,
+	aliases: &Aliases,
+	file: &File,
+	applied: &mut Applied,
+) {
 	let row = Row::from(file);
 	let held = store.locate(row.id);
-	let belongs = match placement(&file.sd_path, &shape.path) {
+	let belongs = match placement_with(&file.sd_path, &shape.path, aliases) {
 		Placement::In => shape.include_hidden || !row.name.starts_with('.'),
 		Placement::Out => false,
 		Placement::Unknown => return,
@@ -312,6 +375,40 @@ mod tests {
 			metadata: None,
 		};
 		assert_eq!(decode(&other), None);
+	}
+
+	#[test]
+	fn decodes_deletes_and_refresh() {
+		let id = RowId::from_u128(3);
+		let deleted = Event::ResourceDeleted {
+			resource_type: "file".into(),
+			resource_id: id,
+		};
+		assert_eq!(decode(&deleted), Some(LiveEvent::Removed(vec![id])));
+		let tag = Event::ResourceDeleted {
+			resource_type: "tag".into(),
+			resource_id: id,
+		};
+		assert_eq!(decode(&tag), None);
+		assert_eq!(decode(&Event::Refresh), Some(LiveEvent::Refresh));
+	}
+
+	#[test]
+	fn places_the_daemons_spelling_of_a_folder() {
+		let folder = SdPath::Physical {
+			device_slug: LOCAL_DEVICE.into(),
+			path: "/Users/me".into(),
+		};
+		let row = SdPath::Physical {
+			device_slug: "studio".into(),
+			path: "/System/Volumes/Data/Users/me/a".into(),
+		};
+		assert_eq!(placement(&row, &folder), Placement::Out);
+		let aliases = Aliases {
+			device: Some("studio".into()),
+			daemon_dir: None,
+		};
+		assert_eq!(placement_with(&row, &folder, &aliases), Placement::In);
 	}
 
 	#[test]

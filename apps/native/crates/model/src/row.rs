@@ -2,6 +2,8 @@
 //! needs, and nothing a single view alone reads. A view that needs more (the
 //! inspector, Quick Preview) asks the daemon for the file by id.
 
+use std::path::{Path, PathBuf};
+
 use gpui::SharedString;
 use uuid::Uuid;
 
@@ -25,12 +27,56 @@ pub struct Row {
 	pub tags: Vec<Tag>,
 }
 
+/// `path` as people write it. The daemon spells a folder on the macOS data
+/// volume by its mount point (`/System/Volumes/Data/Users/me`), which is the
+/// same folder as `/Users/me`.
+pub fn user_spelling(path: &Path) -> PathBuf {
+	const FIRMLINKED: [&str; 8] = [
+		"Applications",
+		"Library",
+		"Users",
+		"Volumes",
+		"cores",
+		"opt",
+		"private",
+		"usr",
+	];
+	match path.strip_prefix("/System/Volumes/Data") {
+		Ok(rest) if FIRMLINKED.iter().any(|first| rest.starts_with(first)) => {
+			Path::new("/").join(rest)
+		}
+		_ => path.to_path_buf(),
+	}
+}
+
+/// The name on disk. The daemon's `name` leaves the extension out, and file
+/// actions need the whole name.
+fn full_name(file: &File) -> String {
+	if let SdPath::Physical { path, .. } = &file.sd_path {
+		if let Some(name) = path.file_name() {
+			return name.to_string_lossy().into_owned();
+		}
+	}
+	match &file.extension {
+		Some(ext) if !file.is_dir() && !file.name.ends_with(&format!(".{ext}")) => {
+			format!("{}.{ext}", file.name)
+		}
+		_ => file.name.clone(),
+	}
+}
+
 impl From<&File> for Row {
 	fn from(file: &File) -> Self {
 		Row {
 			id: file.id,
-			sd_path: file.sd_path.clone(),
-			name: file.name.clone().into(),
+			sd_path: match &file.sd_path {
+				SdPath::Physical { device_slug, path } => SdPath::Physical {
+					device_slug: device_slug.clone(),
+					path: user_spelling(path),
+				},
+				other => other.clone(),
+			},
+			name: full_name(file).into(),
 			ext: file.extension.clone().map(Into::into),
 			kind: file.content_kind,
 			is_dir: file.is_dir(),
@@ -61,5 +107,20 @@ mod tests {
 		let folder = Row::from(&file(&dir, "Photos", EntryKind::Directory));
 		assert!(folder.is_dir);
 		assert_eq!(folder.ext, None);
+	}
+
+	#[test]
+	fn a_daemon_row_gets_its_disk_name_and_spelling() {
+		let dir = local("/System/Volumes/Data/Users/demo");
+		let mut photo = file(&dir, "beach.jpg", EntryKind::File);
+		// The daemon's name has no extension.
+		photo.name = "beach".into();
+		let row = Row::from(&photo);
+		assert_eq!(row.name, "beach.jpg");
+		assert_eq!(row.sd_path, local("/Users/demo/beach.jpg"));
+		assert_eq!(
+			user_spelling(Path::new("/System/Volumes/Data")),
+			Path::new("/System/Volumes/Data")
+		);
 	}
 }
