@@ -39,7 +39,8 @@ pub struct SourceDescriptor {
 	pub data_type: String,
 	pub name: String,
 	/// The volume the source is anchored to, and its path within that
-	/// volume; the absolute root when there is no volume.
+	/// volume; the absolute root when there is no volume. For a source still
+	/// registered by a symlink this is the folder the symlink led to.
 	pub volume_uuid: Option<Uuid>,
 	pub relative_root: String,
 	pub config: SourceConfig,
@@ -55,7 +56,10 @@ impl SourceDescriptor {
 			data_type: FILESYSTEM_DATA_TYPE.to_string(),
 			name: record.name.clone(),
 			volume_uuid: record.volume_uuid,
-			relative_root: record.relative_root.clone(),
+			relative_root: match &record.led_to {
+				Some(folder) => folder.to_string_lossy().into_owned(),
+				None => record.relative_root.clone(),
+			},
 			config: record.config.clone(),
 			created_at: record.created_at,
 		}
@@ -96,16 +100,26 @@ impl SourceDescriptor {
 		serde_json::from_slice(&bytes).ok()
 	}
 
-	/// Whether this descriptor names `root` of `library_id` by another path,
-	/// such as one through a symlink, with no volume on either side. Only
-	/// macOS resolves the roots it registers, so only there can a folder's
-	/// descriptor name it differently.
-	pub fn leads_to(&self, library_id: Uuid, root: &Path) -> bool {
+	/// Whether this descriptor names `root` of `library_id` in its other
+	/// spelling, or names the path `given` that `root` was reached by, with no
+	/// volume on either side. Only macOS resolves the roots it registers, so
+	/// only there can a folder's descriptor name it differently.
+	///
+	/// Where a stored symlink leads now is not evidence: it may have led to
+	/// another folder when the catalog was made. So paths are only compared,
+	/// and nothing on disk is read.
+	pub fn names(&self, library_id: Uuid, root: &Path, given: &Path) -> bool {
+		use crate::volume::spelling::index_spelling;
+
 		let stored = Path::new(&self.relative_root);
-		cfg!(target_os = "macos")
-			&& self.binds(library_id, None, &self.relative_root)
-			&& stored.is_absolute()
-			&& crate::volume::spelling::resolved_spelling(stored) == root
+		if !cfg!(target_os = "macos")
+			|| !stored.is_absolute()
+			|| !self.binds(library_id, None, &self.relative_root)
+		{
+			return false;
+		}
+		let stored = index_spelling(stored);
+		stored == index_spelling(root) || stored == index_spelling(given)
 	}
 
 	/// The source id of the store under `stores_dir` whose descriptor is
@@ -147,6 +161,7 @@ mod tests {
 			id: Uuid::from_u128(id),
 			name: "Photos".to_string(),
 			root: PathBuf::from("/Volumes/Archive").join(relative_root),
+			led_to: None,
 			relative_root: relative_root.to_string(),
 			volume_uuid: volume.map(Uuid::from_u128),
 			created_at: Utc::now(),

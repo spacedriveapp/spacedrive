@@ -1103,6 +1103,309 @@ async fn a_source_removed_behind_a_symlink_reopens_its_catalog() {
 	fixture.core.shutdown().await.expect("shutdown");
 }
 
+/// A second folder holding a file named like the first one's.
+#[cfg(target_os = "macos")]
+fn twin() -> (TempDir, PathBuf) {
+	let dir = tempfile::tempdir().expect("twin");
+	std::fs::create_dir(dir.path().join("sub")).expect("mkdir");
+	std::fs::write(dir.path().join("sub/sierra.txt"), "other").expect("write");
+	let short = dir.path().canonicalize().expect("canonicalize");
+	(dir, short)
+}
+
+#[cfg(target_os = "macos")]
+fn repoint(link: &Path, target: &Path) {
+	std::fs::remove_file(link).expect("remove symlink");
+	std::os::unix::fs::symlink(target, link).expect("symlink");
+}
+
+#[cfg(target_os = "macos")]
+async fn remove(core: &Arc<Core>, library: &Arc<Library>, source: Uuid) {
+	use sd_core::ops::sources::delete::action::{DeleteSourceAction, DeleteSourceInput};
+
+	DeleteSourceAction::from_input(DeleteSourceInput {
+		source_id: source.to_string(),
+		delete_catalog: false,
+	})
+	.expect("input")
+	.execute(library.clone(), core.context.clone())
+	.await
+	.expect("remove");
+}
+
+/// Track the twin by its own path, expecting a source and a record of its own
+/// with no tags, then tag its file.
+#[cfg(target_os = "macos")]
+async fn track_apart(
+	core: &Arc<Core>,
+	library: &Arc<Library>,
+	twin: &Path,
+	not: (Uuid, Uuid),
+) -> (Uuid, PathBuf, Uuid, Uuid) {
+	let root = track(core, library, twin).await;
+	let source = source_at(core, &root);
+	assert_ne!(source, not.0, "another folder's source");
+	let file = root.join("sub/sierra.txt");
+	let found = file_info(core, library, file.clone())
+		.await
+		.expect("indexed");
+	assert_ne!(found.id, not.1, "another folder's record");
+	assert!(found.tags.is_empty(), "another folder's tags");
+	let (record, tag_id) = tag(core, library, &file).await;
+	(source, file, record, tag_id)
+}
+
+/// A removed source keeps its catalog for its own folder when the symlink it
+/// was tracked through is pointed at another one. The descriptor names the
+/// symlink either because the source was removed by an older version, or
+/// because one wrote it and this one opened the library since.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_removed_catalog_stays_with_its_folder_when_its_symlink_moves() {
+	for removed_by_older in [true, false] {
+		let Unlocated {
+			core,
+			library,
+			short,
+			long,
+			_dirs: (data_dir, _root_dir),
+		} = unlocated().await;
+		let links = tempfile::tempdir().expect("links");
+		let alias = links.path().join("alias");
+		std::os::unix::fs::symlink(&short, &alias).expect("symlink");
+		track(&core, &library, &alias).await;
+		let source = source_at(&core, &long);
+		let file = long.join("sub/sierra.txt");
+		let (record, tag_id) = tag(&core, &library, &file).await;
+		let (core, library) =
+			reopened(core, library, &data_dir, &[(source, &alias, 0)], || {}).await;
+		let store = core
+			.context
+			.volume_index()
+			.store_dir(source)
+			.expect("store");
+		remove(&core, &library, source).await;
+		if removed_by_older {
+			describe_as(&store, &alias);
+		}
+
+		let (_twin_dir, twin) = twin();
+		repoint(&alias, &twin);
+		let (twin_source, twin_file, twin_record, twin_tag) =
+			track_apart(&core, &library, &twin, (source, record)).await;
+
+		repoint(&alias, &short);
+		// Only the symlink says which folder the older catalog is of.
+		let again = if removed_by_older { &alias } else { &short };
+		assert_eq!(track(&core, &library, again).await, long);
+		assert_eq!(source_at(&core, &long), source);
+		kept(&core, &library, &file, record, tag_id).await;
+		kept(&core, &library, &twin_file, twin_record, twin_tag).await;
+
+		let (core, library) = reopened(core, library, &data_dir, &[], || {}).await;
+		assert_eq!(source_at(&core, &file), source);
+		assert_eq!(source_at(&core, &twin_file), twin_source);
+		kept(&core, &library, &file, record, tag_id).await;
+		kept(&core, &library, &twin_file, twin_record, twin_tag).await;
+		drop(library);
+		core.shutdown().await.expect("shutdown");
+	}
+}
+
+/// A row behind a symlink, beside the row at its target, does not move to the
+/// folder the symlink is pointed at later, in this run, after a restart, or
+/// after a restart that found the symlink leading nowhere.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_row_behind_a_symlink_does_not_follow_it_to_another_folder() {
+	for how in ["running", "restarted", "dangling"] {
+		let Unlocated {
+			core,
+			library,
+			short,
+			long,
+			_dirs: (data_dir, _root_dir),
+		} = unlocated().await;
+		let links = tempfile::tempdir().expect("links");
+		let alias = links.path().join("alias");
+		std::os::unix::fs::symlink(&short, &alias).expect("symlink");
+		let (_first_dir, first) = twin();
+		let first = track(&core, &library, &first).await;
+		let linked = source_at(&core, &first);
+		let (linked_record, _) = tag(&core, &library, &first.join("sub/sierra.txt")).await;
+		track(&core, &library, &short).await;
+		let source = source_at(&core, &long);
+		let file = long.join("sub/sierra.txt");
+		let (record, tag_id) = tag(&core, &library, &file).await;
+		let (mut core, mut library) =
+			reopened(core, library, &data_dir, &[(linked, &alias, 1)], || {}).await;
+
+		let (_twin_dir, twin) = twin();
+		if how != "running" {
+			let missing = links.path().join("missing");
+			let target = if how == "dangling" { &missing } else { &twin };
+			(core, library) = reopened(core, library, &data_dir, &[], || {
+				repoint(&alias, target);
+			})
+			.await;
+		}
+		repoint(&alias, &twin);
+		// The row's folder is on record, so not even its own symlink hands it
+		// to another one.
+		let added = if how == "dangling" { &alias } else { &twin };
+		let (twin_source, twin_file, twin_record, twin_tag) =
+			track_apart(&core, &library, added, (linked, linked_record)).await;
+		kept(&core, &library, &file, record, tag_id).await;
+
+		repoint(&alias, &short);
+		assert_eq!(track(&core, &library, &short).await, long);
+		let (core, library) = reopened(core, library, &data_dir, &[], || {}).await;
+		assert_eq!(source_at(&core, &file), source);
+		assert_eq!(source_at(&core, &twin_file), twin_source);
+		kept(&core, &library, &file, record, tag_id).await;
+		kept(&core, &library, &twin_file, twin_record, twin_tag).await;
+		assert_eq!(core.context.volume_index().sources().len(), 3);
+		drop(library);
+		core.shutdown().await.expect("shutdown");
+	}
+}
+
+/// A source whose symlink led nowhere as the library opened is of no known
+/// folder, so a folder added by its own path does not take it.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_source_of_no_known_folder_is_not_given_to_another() {
+	let Unlocated {
+		core,
+		library,
+		short,
+		long,
+		_dirs: (data_dir, _root_dir),
+	} = unlocated().await;
+	let links = tempfile::tempdir().expect("links");
+	let alias = links.path().join("alias");
+	std::os::unix::fs::symlink(&short, &alias).expect("symlink");
+	track(&core, &library, &alias).await;
+	let source = source_at(&core, &long);
+	let file = long.join("sub/sierra.txt");
+	let (record, tag_id) = tag(&core, &library, &file).await;
+	let parked = links.path().join("parked");
+	let (core, library) = reopened(core, library, &data_dir, &[(source, &alias, 0)], || {
+		std::fs::rename(&short, &parked).expect("take the target away")
+	})
+	.await;
+
+	let (_twin_dir, twin) = twin();
+	repoint(&alias, &twin);
+	track_apart(&core, &library, &twin, (source, record)).await;
+
+	std::fs::rename(&parked, &short).expect("bring the target back");
+	repoint(&alias, &short);
+	assert_eq!(track(&core, &library, &alias).await, long);
+	assert_eq!(source_at(&core, &long), source);
+	kept(&core, &library, &file, record, tag_id).await;
+	drop(library);
+	core.shutdown().await.expect("shutdown");
+}
+
+/// A declare that fails removes only a source it registered itself, not one
+/// that already stood at the folder for another binding.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_failed_declare_keeps_a_source_another_binding_uses() {
+	use sd_core::{
+		infra::{api::Caller, daemon::rpc::execute_json_operation_with_context},
+		ops::clients::ClientIdentity,
+	};
+	use serde_json::json;
+
+	async fn call(
+		core: &Arc<Core>,
+		library: &Arc<Library>,
+		method: &str,
+		payload: serde_json::Value,
+		client: Option<ClientIdentity>,
+	) -> Result<serde_json::Value, String> {
+		execute_json_operation_with_context(
+			method,
+			Some(library.id()),
+			payload,
+			&core.context,
+			Caller::Local,
+			client,
+		)
+		.await
+	}
+
+	let Unlocated {
+		core,
+		library,
+		short,
+		long,
+		_dirs: (data_dir, _root_dir),
+	} = unlocated().await;
+	call(
+		&core,
+		&library,
+		"action:config.app.update.input",
+		json!({ "agent_bindings_enabled": true }),
+		None,
+	)
+	.await
+	.expect("enable bindings");
+	let registered = call(
+		&core,
+		&library,
+		"action:clients.register.input",
+		json!({ "name": "test", "preapprove": [short] }),
+		None,
+	)
+	.await
+	.expect("register");
+	let client = ClientIdentity {
+		id: serde_json::from_value(registered["client"]["id"].clone()).expect("id"),
+		name: "test".to_string(),
+		library_id: library.id(),
+	};
+	let declare = |key: &str| {
+		json!({
+			"key": key,
+			"entries": [{ "path": short, "mode": "read" }],
+			"actor": "agent:test",
+		})
+	};
+	let method = "action:bindings.declare.input";
+	call(
+		&core,
+		&library,
+		method,
+		declare("first"),
+		Some(client.clone()),
+	)
+	.await
+	.expect("declare");
+	let source = source_at(&core, &long);
+	let store = core
+		.context
+		.volume_index()
+		.store_dir(source)
+		.expect("store");
+
+	// A file where the store belongs: the folder has a source and no store, so
+	// the next declare tracks it again and fails.
+	let (core, library) = reopened(core, library, &data_dir, &[], || {
+		std::fs::remove_dir_all(&store).expect("remove store");
+		std::fs::write(&store, "not a store").expect("block store");
+	})
+	.await;
+	call(&core, &library, method, declare("second"), Some(client))
+		.await
+		.expect_err("the source has no store to hold a space");
+	assert_eq!(source_at(&core, &long), source);
+	drop(library);
+	core.shutdown().await.expect("shutdown");
+}
+
 /// Operations that take a file by path accept one through the symlink its
 /// source was tracked by, and one through a symlink inside another source.
 #[cfg(target_os = "macos")]

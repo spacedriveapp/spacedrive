@@ -106,7 +106,20 @@ impl LeftOut {
 			Self::of(&spaces, &given, searcher)
 		})
 		.await
-		.expect("comparing space folders does not panic")
+		.unwrap_or_else(|error| {
+			// Shutdown cancels the task. Without an answer, nothing below the
+			// folder is shown, since any of it could be hidden.
+			tracing::warn!(%error, "could not compare space folders; leaving all of them out");
+			Self::everything(folder)
+		})
+	}
+
+	/// The rule that leaves out all of `folder`.
+	fn everything(folder: &Path) -> Self {
+		Self {
+			hidden: vec![folder.to_path_buf()],
+			kept: Vec::new(),
+		}
 	}
 
 	/// The rule over spaces whose `path` is already resolved.
@@ -348,6 +361,17 @@ mod tests {
 		assert!(rule.excludes(&real.join("gone/x")));
 		assert!(rule.excludes(&real.join("gone/inner/x")));
 		assert!(!rule.excludes(&real.join("other/x")));
+	}
+
+	/// What a search falls back to when the folders could not be compared.
+	#[test]
+	fn leaving_out_everything_holds_for_absolute_and_relative_paths() {
+		let folder = Path::new("/home/work");
+		let rule = LeftOut::everything(folder);
+		assert!(!rule.is_empty());
+		assert!(rule.excludes(&folder.join("a/b")));
+		assert!(rule.prunes(&folder.join("a")));
+		assert!(rule.relative_to(folder).excludes(Path::new("a/b")));
 	}
 
 	/// A bucket's folders are on no filesystem, and compare as written.

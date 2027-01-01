@@ -184,10 +184,11 @@ pub(crate) async fn track_and_index_as(
 	// With no volume to ask, the path still resolves its symlinks and takes
 	// the index's spelling. The registry stores that one, so a walk under the caller's would fill a
 	// second tree that no search of the source reads.
-	let located = context.volume_manager.locate_path(&root).await;
+	let given = root;
+	let located = context.volume_manager.locate_path(&given).await;
 	let root = match &located {
 		Some((_, spelled)) => spelled.clone(),
-		None => crate::volume::spelling::resolved_spelling(&root),
+		None => crate::volume::spelling::resolved_spelling(&given),
 	};
 	let volume = located.map(|(volume, _)| volume);
 	let whole_volume = volume
@@ -261,12 +262,24 @@ pub(crate) async fn track_and_index_as(
 	// reopened where it is, whatever placement the add asked for.
 	let adopted = context
 		.volume_index()
-		.portable_identity(&root, anchor.as_ref(), settings.placement, library.id())
+		.portable_identity(
+			&root,
+			&given,
+			anchor.as_ref(),
+			settings.placement,
+			library.id(),
+		)
 		.await;
 
 	let (id, existed) = context
 		.volume_index()
-		.register_source_with(Some(library.id()), &root, anchor, adopted.map(|(id, _)| id))
+		.register_source_with(
+			Some(library.id()),
+			&root,
+			&given,
+			anchor,
+			adopted.map(|(id, _)| id),
+		)
 		.await
 		.map_err(|e| ActionError::Internal(format!("Failed to register source: {e}")))?;
 
@@ -419,7 +432,7 @@ async fn track_bucket(
 
 	let (id, existed) = context
 		.volume_index()
-		.register_source_with(Some(library.id()), &root, Some(anchor), None)
+		.register_source_with(Some(library.id()), &root, &root, Some(anchor), None)
 		.await
 		.map_err(|e| ActionError::Internal(format!("Failed to register source: {e}")))?;
 	let settings = match context.volume_index().source_config(id) {

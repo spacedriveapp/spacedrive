@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::infra::db::entities::source;
-use crate::volume::spelling::{index_spelling, resolved_spelling};
+use crate::volume::spelling::{index_spelling, index_spelling_owned};
 
 /// A source's capture policy: what its walk and its watcher record.
 ///
@@ -156,6 +156,12 @@ pub struct SourceRecord {
 	/// right now. Derived, so it changes across remounts while the record does
 	/// not. See [`SourceRecord::is_locatable`].
 	pub root: PathBuf,
+	/// The folder an unanchored root led to when this record was loaded or
+	/// registered, and so the folder its catalog is taken to be of. A symlink
+	/// can be pointed elsewhere later, so where it leads now does not say.
+	/// `None` when the root led nowhere, and for an anchored source. Held in
+	/// memory only, and only macOS resolves roots.
+	pub led_to: Option<PathBuf>,
 	/// The durable half of the root: a path within the volume, or the absolute
 	/// path when there is no volume. Empty for a whole-drive source.
 	pub relative_root: String,
@@ -232,11 +238,17 @@ impl SourceRecord {
 	/// respelled.
 	pub fn from_row(row: source::Model, mount_point: Option<&Path>) -> Self {
 		let mut relative_root = row.root.unwrap_or_default();
+		let mut led_to = None;
 		if row.volume_uuid.is_none() {
 			let stored = Path::new(&relative_root);
 			// A relative root would resolve against the working directory.
 			if stored.is_absolute() {
-				let spelled = resolved_spelling(stored);
+				if cfg!(target_os = "macos") {
+					led_to = stored.canonicalize().ok().map(index_spelling_owned);
+				}
+				let spelled = led_to
+					.clone()
+					.unwrap_or_else(|| index_spelling(stored).into_owned());
 				if spelled != stored {
 					relative_root = spelled.to_string_lossy().into_owned();
 				}
@@ -250,6 +262,7 @@ impl SourceRecord {
 			id: row.uuid,
 			name: row.name,
 			root,
+			led_to,
 			relative_root,
 			volume_uuid: row.volume_uuid,
 			created_at: row.created_at,
@@ -350,6 +363,17 @@ impl SourceRegistry {
 		rows: Vec<source::Model>,
 		mount_point_of: impl Fn(Uuid) -> Option<PathBuf>,
 	) -> Self {
+		Self::from_rows_of(rows, mount_point_of, |_| None)
+	}
+
+	/// [`Self::from_rows`], where `folder_of` answers the folder a source's
+	/// catalog is known to be of. For a root stored through a symlink that
+	/// folder is used instead of the one the symlink leads to now.
+	pub fn from_rows_of(
+		rows: Vec<source::Model>,
+		mount_point_of: impl Fn(Uuid) -> Option<PathBuf>,
+		folder_of: impl Fn(Uuid) -> Option<PathBuf>,
+	) -> Self {
 		let (stored, mut sources): (Vec<Option<PathBuf>>, Vec<SourceRecord>) = rows
 			.into_iter()
 			.map(|row| {
@@ -358,7 +382,23 @@ impl SourceRegistry {
 					_ => None,
 				};
 				let mount = row.volume_uuid.and_then(&mount_point_of);
-				(stored, SourceRecord::from_row(row, mount.as_deref()))
+				let mut record = SourceRecord::from_row(row, mount.as_deref());
+				if let Some(folder) = folder_of(record.id).filter(|_| stored.is_some()) {
+					if record.led_to.is_none() {
+						// A symlink that leads nowhere now keeps its stored path,
+						// and its folder is still known when it leads somewhere
+						// again. A plain path that is missing is its own folder,
+						// whatever an outdated descriptor says.
+						if record.root.ancestors().any(Path::is_symlink) {
+							record.led_to = Some(folder);
+						}
+					} else if record.led_to != stored {
+						record.relative_root = folder.to_string_lossy().into_owned();
+						record.root = folder.clone();
+						record.led_to = Some(folder);
+					}
+				}
+				(stored, record)
 			})
 			.unzip();
 
@@ -464,6 +504,7 @@ impl SourceRegistry {
 		if let Some(position) = self.registered(root, &key, volume_uuid) {
 			let record = &mut self.sources[position];
 			record.root = root.to_path_buf();
+			record.led_to = record.volume_uuid.is_none().then(|| root.to_path_buf());
 			record.last_seen_at = now;
 			return (record.clone(), true);
 		}
@@ -474,6 +515,7 @@ impl SourceRegistry {
 				.unwrap_or_else(Uuid::now_v7),
 			name: display_name(root),
 			root: root.to_path_buf(),
+			led_to: volume_uuid.is_none().then(|| root.to_path_buf()),
 			relative_root: key,
 			volume_uuid,
 			created_at: now,
@@ -596,6 +638,7 @@ impl SourceRegistry {
 		}
 		let record = self.sources.iter_mut().find(|source| source.id == id)?;
 		record.root = root.to_path_buf();
+		record.led_to = volume_uuid.is_none().then(|| root.to_path_buf());
 		record.relative_root = key;
 		record.volume_uuid = volume_uuid;
 		record.last_seen_at = Utc::now();
