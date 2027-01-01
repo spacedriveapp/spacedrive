@@ -323,6 +323,39 @@ impl KeyManager {
 		Ok(())
 	}
 
+	/// Store and delete several secrets in one transaction: all of it
+	/// happens, or none of it.
+	pub async fn apply_secrets(
+		&self,
+		set: &[(String, Vec<u8>)],
+		delete: &[String],
+	) -> Result<(), KeyManagerError> {
+		#[cfg(test)]
+		for key in set.iter().map(|(key, _)| key).chain(delete) {
+			self.check_fault(Access::Write, key)?;
+		}
+		let device_key = self.get_device_key().await?;
+		let mut encrypted = Vec::with_capacity(set.len());
+		for (key, value) in set {
+			encrypted.push((key, self.encrypt(value, &device_key)?));
+		}
+
+		let db = self.db.write().await;
+		let write_txn = db.begin_write()?;
+		{
+			let mut table = write_txn.open_table(SECRETS_TABLE)?;
+			for (key, value) in &encrypted {
+				table.insert(key.as_str(), value.as_slice())?;
+			}
+			for key in delete {
+				table.remove(key.as_str())?;
+			}
+		}
+		write_txn.commit()?;
+
+		Ok(())
+	}
+
 	/// Close the database and release its file lock, ahead of dropping the
 	/// manager.
 	///

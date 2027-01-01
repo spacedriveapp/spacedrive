@@ -1641,6 +1641,7 @@ async fn a_vouch_for_an_unpaired_device_asks_first() {
 	let (session_id, _) = deliver(&voucher, &mut target, &removed).await;
 	let confirmed = target.handler.confirm_proxy_pairing(session_id, true).await;
 	confirmed.unwrap();
+	target.restart_registry().await;
 	assert!(target.keys_for(removed.device_id).await.is_some());
 	let registry = target.registry.read().await;
 	assert!(!registry.vouch_needs_confirmation(&removed).await);
@@ -1688,6 +1689,139 @@ async fn unpairing_reports_a_record_it_could_not_write() {
 		assert!(target.revoke(info.device_id).await);
 		assert!(target.keys.get_secret(&key).await.is_ok());
 	}
+}
+
+/// The same device, as a vouch might name it after it got a new ID.
+fn under_new_id(info: &DeviceInfo) -> DeviceInfo {
+	let mut info = info.clone();
+	info.device_id = Uuid::new_v4();
+	info
+}
+
+#[tokio::test]
+async fn unpairing_survives_a_restart_when_its_record_could_not_be_written() {
+	let voucher = Node::new("voucher").await;
+	let mut target = Node::new("target").await;
+	pair(&voucher, &target).await;
+	let info = other_device("removed").await;
+	target.register(&info, PairingType::Direct).await;
+	let keys = [
+		format!("revoked_node_{}", info.network_fingerprint.node_id),
+		format!("revoked_device_{}", info.device_id),
+	];
+	for key in &keys {
+		target.keys.set_fault(Access::Write, key, true);
+	}
+	assert!(!target.revoke(info.device_id).await);
+
+	target.restart_registry().await;
+	assert!(target.keys_for(info.device_id).await.is_none());
+	let registry = target.registry.read().await;
+	assert!(registry.get_device_state(info.device_id).is_none());
+	drop(registry);
+	assert!(!deliver(&voucher, &mut target, &under_new_id(&info)).await.1);
+	let mut same_id = other_device("same id").await;
+	same_id.device_id = info.device_id;
+	assert!(!deliver(&voucher, &mut target, &same_id).await.1);
+	assert!(!target.revoke(info.device_id).await, "nothing is recorded");
+
+	// The saved pairing still leads to the node.
+	for key in &keys {
+		target.keys.set_fault(Access::Write, key, false);
+	}
+	assert!(target.revoke(info.device_id).await);
+	target.restart_registry().await;
+	assert!(!deliver(&voucher, &mut target, &under_new_id(&info)).await.1);
+}
+
+#[tokio::test]
+async fn pairing_again_under_a_new_id_clears_what_a_failed_removal_left() {
+	let target = Node::new("target").await;
+	let info = other_device("removed").await;
+	target.register(&info, PairingType::Direct).await;
+	let key = format!("revoked_node_{}", info.network_fingerprint.node_id);
+	target.keys.set_fault(Access::Write, &key, true);
+	assert!(!target.revoke(info.device_id).await);
+	target.keys.set_fault(Access::Write, &key, false);
+
+	let renamed = under_new_id(&info);
+	target.register(&renamed, PairingType::Direct).await;
+	target.restart_registry().await;
+	assert!(target.keys_for(renamed.device_id).await.is_some());
+	assert!(target.keys_for(info.device_id).await.is_none());
+	let record = format!("paired_device_{}", info.device_id);
+	assert!(target.keys.get_secret(&record).await.is_err());
+}
+
+#[tokio::test]
+async fn unpairing_ends_access_when_every_write_fails() {
+	let target = Node::new("target").await;
+	let info = other_device("removed").await;
+	target.register(&info, PairingType::Direct).await;
+	let node = info.network_fingerprint.node_id.parse().unwrap();
+	for key in [
+		format!("revoked_node_{node}"),
+		format!("revoked_device_{}", info.device_id),
+		format!("paired_device_{}", info.device_id),
+		"paired_devices_list".to_string(),
+	] {
+		target.keys.set_fault(Access::Write, &key, true);
+	}
+	let lease = target.registry.read().await.lease_for_node(node).unwrap();
+
+	assert!(!target.revoke(info.device_id).await);
+	assert!(!lease.is_active());
+	let registry = target.registry.read().await;
+	assert!(registry.lease_for_node(node).is_none());
+	let reconnect = registry.get_auto_reconnect_devices().await.unwrap();
+	assert!(reconnect.is_empty());
+}
+
+#[tokio::test]
+async fn a_saved_pairing_with_a_revocation_record_does_not_load() {
+	let target = Node::new("target").await;
+	let device = Node::new("device").await;
+	pair(&target, &device).await;
+	for key in [
+		format!("revoked_node_{}", device.node()),
+		format!("revoked_device_{}", device.id()),
+	] {
+		// As left by a stop between saving the record and removing the pairing.
+		let node = device.node().to_string();
+		target.keys.set_secret(&key, node.as_bytes()).await.unwrap();
+		target.restart_registry().await;
+		assert!(target.keys_for(device.id()).await.is_none(), "{key}");
+		let registry = target.registry.read().await;
+		assert!(registry.get_device_state(device.id()).is_none(), "{key}");
+		drop(registry);
+
+		pair(&target, &device).await;
+		target.restart_registry().await;
+		assert!(target.keys_for(device.id()).await.is_some(), "{key}");
+	}
+}
+
+#[tokio::test]
+async fn unpairing_again_keeps_the_node_when_its_record_cannot_be_read() {
+	let voucher = Node::new("voucher").await;
+	let (mut target, info) = target_without(&voucher).await;
+	target.restart_registry().await;
+	let key = format!("revoked_device_{}", info.device_id);
+
+	target.keys.set_fault(Access::Read, &key, true);
+	assert!(!target.revoke(info.device_id).await);
+	target.keys.set_fault(Access::Read, &key, false);
+
+	let node = target.keys.get_secret(&key).await.unwrap();
+	assert_eq!(node, info.network_fingerprint.node_id.as_bytes());
+	assert!(target.revoke(info.device_id).await);
+	assert!(!deliver(&voucher, &mut target, &under_new_id(&info)).await.1);
+}
+
+#[tokio::test]
+async fn unpairing_an_unknown_device_is_not_a_success() {
+	let target = Node::new("target").await;
+	assert!(!target.revoke(Uuid::new_v4()).await);
 }
 
 #[tokio::test]
