@@ -216,6 +216,7 @@ async fn test_relay_only_pairing() {
 	// The roles inherit the environment: both cores use only this relay and
 	// no mDNS, so direct addresses are unknown until the relay path is up.
 	env::set_var(RELAY_URL_ENV, &relay_url);
+	env::set_var(sd_network_guard::ALLOW_ENV, "1");
 	env::set_var(DISABLE_MDNS_ENV, "1");
 
 	let mut runner = CargoTestRunner::for_test_file("relay_only_pairing_test")

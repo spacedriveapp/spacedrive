@@ -710,35 +710,33 @@ impl MessagingProtocolHandler {
 
 		tracing::info!("Sending library message to node {}: {:?}", node_id, message);
 
+		// Everything below stops when the pairing ends.
+		let lease = self.device_registry.read().await.lease_for_node(node_id);
+		let lease = lease.ok_or_else(|| {
+			NetworkingError::Protocol(format!("Node {node_id} is not a paired device"))
+		})?;
+
 		// Get or create cached connection
 		let endpoint = self.endpoint.as_ref().ok_or_else(|| {
 			NetworkingError::ConnectionFailed("No endpoint available".to_string())
 		})?;
 
 		let logger: Arc<dyn utils::NetworkLogger> = Arc::new(utils::SilentLogger);
-		let conn = utils::get_or_create_connection(
+		let dial = utils::get_or_create_connection(
 			self.connections.clone(),
 			endpoint,
 			node_id,
 			crate::service::network::core::MESSAGING_ALPN,
 			self.command_sender.as_ref(),
 			&logger,
-		)
-		.await?;
-
-		// The dial can outlast the pairing.
-		let registry = self.device_registry.read().await;
-		if registry.get_paired_device_by_node(node_id).is_none() {
-			return Err(NetworkingError::Protocol(format!(
-				"Node {node_id} is not a paired device"
-			)));
-		}
-		drop(registry);
+		);
+		let conn = lease.while_paired(dial).await??;
 
 		// Create new stream on existing connection
-		let (mut send, mut recv) = conn.open_bi().await.map_err(|e| {
+		let (send, recv) = lease.while_paired(conn.open_bi()).await?.map_err(|e| {
 			NetworkingError::ConnectionFailed(format!("Failed to open stream: {}", e))
 		})?;
+		let (mut send, mut recv) = (lease.guard(send), lease.guard(recv));
 
 		// Wrap message in envelope
 		let envelope = Message::Library(message);
@@ -755,7 +753,8 @@ impl MessagingProtocolHandler {
 			.map_err(|e| NetworkingError::Transport(format!("Failed to send data: {}", e)))?;
 
 		// Properly close stream (Iroh best practice)
-		send.finish()
+		send.get_mut()
+			.finish()
 			.map_err(|e| NetworkingError::Transport(format!("Failed to finish stream: {}", e)))?;
 
 		tracing::debug!("Message sent, waiting for response...");

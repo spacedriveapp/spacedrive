@@ -77,3 +77,25 @@ pub async fn init_networking(
 	let logger = std::sync::Arc::new(utils::logging::ConsoleLogger);
 	NetworkingService::new(device_manager, key_manager, data_dir, logger).await
 }
+
+#[cfg(test)]
+mod tests {
+	/// A test that says nothing about networking gets a core with the default
+	/// config, which has it on. No test in this binary asks for networking.
+	#[tokio::test]
+	async fn a_default_config_core_starts_no_networking() {
+		let data = tempfile::tempdir().expect("data dir");
+		let mut core = crate::Core::new(data.path().to_path_buf())
+			.await
+			.expect("core");
+
+		assert!(core.config.read().await.services.networking_enabled);
+		assert!(core.networking().is_none());
+		assert!(core.context.get_networking().await.is_none());
+
+		// Asking the core directly does not start it either.
+		assert!(core.init_networking().await.is_err());
+
+		core.shutdown().await.expect("shutdown");
+	}
+}

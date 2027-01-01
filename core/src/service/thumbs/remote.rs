@@ -104,7 +104,7 @@ pub async fn request(
 		let held = held.next().flatten();
 		let copy = context
 			.thumbs
-			.sidecar_store(&peer::sidecar_copy_file(
+			.sidecar_copy_store(&peer::sidecar_copy_file(
 				context,
 				file.device_id,
 				file.source_id,

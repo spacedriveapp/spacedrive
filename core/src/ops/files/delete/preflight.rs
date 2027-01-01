@@ -16,6 +16,7 @@ use super::{
 	action::FileDeleteAction,
 	duplicates::{duplicated_in, keeper_at, other_copies, size_of, surplus},
 	input::{DeleteTargets, Duplicates, FileDeleteInput, Keep},
+	trashed::{self, Role},
 };
 use crate::{
 	domain::SdPath,
@@ -35,7 +36,7 @@ use crate::{
 			StoreRevision,
 		},
 		paths::{
-			compare::{CompareBy, Folder, Keyed, Matcher, Side},
+			compare::{CompareBy, Comparison, Folder, Keyed, Matcher, Side},
 			reach::{every_store_in, Reach},
 		},
 	},
@@ -49,6 +50,7 @@ pub const LAST_COPY: &str = "delete.last_copy";
 pub const NO_SCOPE: &str = "delete.no_scope";
 pub const UNHASHED: &str = "delete.unhashed";
 pub const UNVERIFIED: &str = "delete.unverified";
+pub const OVERLAP: &str = "delete.overlap";
 
 const FILE_ELSEWHERE: &str = "a file is on another device; delete it there with --device";
 const FOLDER_ELSEWHERE: &str = "a folder is on another device; delete there with --device";
@@ -162,6 +164,7 @@ async fn validate(
 					);
 				}
 			}
+			findings.extend(overlapping(comparison).await);
 		}
 		DeleteTargets::Duplicates { duplicates } => {
 			validate_duplicates(duplicates, ctx, &mut findings, &mut facts).await?;
@@ -191,6 +194,57 @@ pub(super) fn out_of_reach(targets: &DeleteTargets) -> Option<Finding> {
 					.find_map(|path| not_here(path, KEEPER_ELSEWHERE, CLOUD_KEEPER)),
 			}),
 	}
+}
+
+/// A refusal when the two folders of a comparison are one folder, or one is
+/// inside the other. A file would then be matched with itself and removed as
+/// its own copy. Folders are compared by canonical path and by file number,
+/// so a link or another spelling of one folder counts. A folder that cannot
+/// be checked is refused too.
+pub(super) async fn overlapping(comparison: &Comparison) -> Option<Finding> {
+	let (Some(a), Some(b)) = (comparison.a.as_local_path(), comparison.b.as_local_path()) else {
+		return None;
+	};
+	let (a, b) = (a.to_path_buf(), b.to_path_buf());
+	let checked = tokio::task::spawn_blocking(move || folders_overlap(&a, &b))
+		.await
+		.unwrap_or_else(|error| Err(std::io::Error::other(error)));
+	let message = match checked {
+		Ok(false) => return None,
+		Ok(true) => "the folder to delete from and the folder to keep overlap, so a file would be matched with itself; name two separate folders".to_string(),
+		Err(error) => format!(
+			"could not check whether the two folders overlap, so nothing was deleted: {error}"
+		),
+	};
+	Some(Finding::error(OVERLAP, message).at(comparison.a.clone()))
+}
+
+fn folders_overlap(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
+	use crate::service::network::protocol::staged_receive::identity;
+	let (a, b) = (std::fs::canonicalize(a)?, std::fs::canonicalize(b)?);
+	if a.starts_with(&b) || b.starts_with(&a) {
+		return Ok(true);
+	}
+	// One folder can have two canonical paths, such as through a macOS
+	// firmlink or a bind mount. Where a file number cannot tell two folders
+	// apart (none, zero, or one a filesystem does not keep), they are not
+	// assumed to be separate: the check fails and the comparison is refused.
+	let within = |inner: &std::path::Path, outer: &std::path::Path| -> std::io::Result<bool> {
+		let unknown = |path: &std::path::Path| {
+			std::io::Error::other(format!(
+				"{} has no file number that tells it from another folder",
+				path.display()
+			))
+		};
+		let outer_identity = identity(outer).ok_or_else(|| unknown(outer))?;
+		for ancestor in inner.ancestors() {
+			if identity(ancestor).ok_or_else(|| unknown(ancestor))? == outer_identity {
+				return Ok(true);
+			}
+		}
+		Ok(false)
+	};
+	Ok(within(&a, &b)? || within(&b, &a)?)
 }
 
 /// Why a folder or a file to keep cannot be used on this device, if it cannot:
@@ -274,6 +328,13 @@ async fn validate_duplicates(
 					);
 					continue;
 				}
+				let chosen = std::slice::from_ref(path);
+				if let Some(finding) =
+					trashed::keeper_refused(ctx.volumes(), ctx.index(), chosen).await
+				{
+					findings.push(finding);
+					continue;
+				}
 				match keeper_at(ctx.volumes(), ctx.index(), path).await {
 					Some(file) if file.entry.sampled_hash.is_some() => kept.push(file),
 					_ => findings.push(
@@ -303,6 +364,16 @@ async fn validate_duplicates(
 			)
 			.await
 			.map_err(read_failed)?;
+			let (copies, left) = trashed::set_aside(copies);
+			if !left.is_empty() {
+				findings.push(Finding::info(
+					trashed::IN_TRASH,
+					format!(
+						"{} other copies are in the trash and are left there",
+						left.len()
+					),
+				));
+			}
 			facts.estimated_files = Some(copies.len() as u64);
 			facts.estimated_bytes = Some(copies.iter().map(|copy| size_of(&copy.entry)).sum());
 			let unverified = copies
@@ -376,25 +447,32 @@ async fn preview(input: &FileDeleteInput, ctx: &PreviewContext) -> Result<FsPlan
 			};
 			// The last-copy lookup is one query per batch across every
 			// store, so the stream is recorded in batches rather than per file.
-			let mut batch: Vec<Keyed> = Vec::new();
+			let mut batch = Vec::new();
 			loop {
 				let next = matcher.next().await.map_err(read_failed)?;
 				let drained = next.is_none();
-				if let Some(file) = next
-					.filter(|sorted| sorted.set == comparison.show)
-					.and_then(|sorted| sorted.a)
-				{
-					batch.push(file);
+				if let Some(sorted) = next.filter(|sorted| sorted.set == comparison.show) {
+					batch.push(sorted);
 				}
 				if batch.len() >= BATCH || (drained && !batch.is_empty()) {
-					record_batch(
-						ctx,
-						&device,
-						std::mem::take(&mut batch),
-						&mut summary,
-						&mut changes,
-					)
-					.await;
+					let (go, stay) =
+						trashed::split(&matcher, comparison, std::mem::take(&mut batch))
+							.await
+							.map_err(read_failed)?;
+					for file in stay {
+						let change = ChangeKind::Skip {
+							reason: SkipReason::InTrash,
+						};
+						summary.count(&change, size_of(&file.entry));
+						changes.push(PlannedChange {
+							path: SdPath::Physical {
+								device_slug: device.clone(),
+								path: file.path,
+							},
+							change,
+						});
+					}
+					record_batch(ctx, &device, go, &mut summary, &mut changes).await;
 				}
 				if drained {
 					break;
@@ -427,14 +505,16 @@ async fn preview(input: &FileDeleteInput, ctx: &PreviewContext) -> Result<FsPlan
 				}
 			}
 			let min_size = duplicates.min_size.unwrap_or(0);
-			let mut note = |file: Keyed, keeper: bool| {
+			let mut note = |file: Keyed, role: Role| {
 				let size = size_of(&file.entry);
-				let change = if keeper {
-					ChangeKind::Skip {
+				let change = match role {
+					Role::Stays => ChangeKind::Skip {
 						reason: SkipReason::Policy,
-					}
-				} else {
-					ChangeKind::Delete { last_copy: false }
+					},
+					Role::Goes => ChangeKind::Delete { last_copy: false },
+					Role::Trashed => ChangeKind::Skip {
+						reason: SkipReason::InTrash,
+					},
 				};
 				summary.count(&change, size);
 				changes.push(PlannedChange {
@@ -450,14 +530,19 @@ async fn preview(input: &FileDeleteInput, ctx: &PreviewContext) -> Result<FsPlan
 					let duplicated = duplicated_in(ctx.index(), &reaches, min_size)
 						.await
 						.map_err(read_failed)?;
-					for (file, keeper) in surplus(ctx.index(), &reaches, &duplicated)
+					for (file, role) in surplus(ctx.index(), &reaches, &duplicated)
 						.await
 						.map_err(read_failed)?
 					{
-						note(file, keeper);
+						note(file, role);
 					}
 				}
 				Keep::These { paths } => {
+					if let Some(finding) =
+						trashed::keeper_refused(ctx.volumes(), ctx.index(), paths).await
+					{
+						return Err(ActionError::InvalidInput(describe(finding)));
+					}
 					let mut kept = Vec::new();
 					for path in paths {
 						if let Some(file) = keeper_at(ctx.volumes(), ctx.index(), path).await {
@@ -477,10 +562,14 @@ async fn preview(input: &FileDeleteInput, ctx: &PreviewContext) -> Result<FsPlan
 							.await
 							.map_err(read_failed)?;
 					for file in kept {
-						note(file, true);
+						note(file, Role::Stays);
 					}
+					let (copies, left) = trashed::set_aside(copies);
 					for file in copies {
-						note(file, false);
+						note(file, Role::Goes);
+					}
+					for file in left {
+						note(file, Role::Trashed);
 					}
 				}
 			}

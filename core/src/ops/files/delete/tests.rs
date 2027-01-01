@@ -38,6 +38,8 @@ use crate::{
 	volume::backend::CloudServiceType,
 };
 
+mod trashed;
+
 const ELSEWHERE: &str = "on another device";
 
 /// A path on this device. `SdPath::local` stores the process-wide device slug,
@@ -589,12 +591,17 @@ async fn a_changed_copy_survives() {
 
 /// Resume a job whose checkpoint is past `b.txt`, as after a restart.
 async fn resume_past_b(set: &Copies) {
+	resume_past(&set.fixture, &set.targets, "", "b.txt").await;
+}
+
+/// Resume a job whose checkpoint is past the file `name` in `directory`.
+async fn resume_past(fixture: &Fixture, targets: &DeleteTargets, directory: &str, name: &str) {
 	use sea_orm::{ActiveModelTrait, Set};
 
-	let manager = set.fixture.library.jobs();
+	let manager = fixture.library.jobs();
 	let database = manager.database();
 	let id = JobId::new();
-	let job = DeleteJob::new(set.targets.clone(), DeleteMode::Permanent);
+	let job = DeleteJob::new(targets.clone(), DeleteMode::Permanent);
 	jobs::ActiveModel {
 		id: Set(id.to_string()),
 		name: Set(DeleteJob::NAME.to_string()),
@@ -610,8 +617,8 @@ async fn resume_past_b(set: &Copies) {
 	checkpoint::ActiveModel {
 		job_id: Set(id.to_string()),
 		checkpoint_data: Set(rmp_serde::to_vec(&CompareCursor {
-			directory: String::new(),
-			name: "b.txt".to_string(),
+			directory: directory.to_string(),
+			name: name.to_string(),
 		})
 		.expect("cursor")),
 		created_at: Set(chrono::Utc::now()),
@@ -656,4 +663,194 @@ async fn a_resumed_job_checks_the_kept_file() {
 		assert_eq!(set.copies[1].exists(), changed, "{case}");
 	}))
 	.await;
+}
+
+/// Every file named to keep stays, even when two of them hold one content:
+/// of three identical files with two kept, in any order and whether the copy
+/// goes to the trash or for good, only the third goes, and the job removes
+/// nothing the preview did not show going.
+#[tokio::test]
+async fn every_file_named_to_keep_stays() {
+	use crate::infra::action::preflight::PreviewableAction;
+	use crate::ops::files::plan::ChangeKind;
+	use std::collections::HashSet;
+
+	let names = ["a.txt", "b.txt", "c.txt"];
+	let mut cases = Vec::new();
+	for first in names {
+		for second in names {
+			if first == second {
+				continue;
+			}
+			for trash in [false, true] {
+				cases.push((first, second, trash));
+			}
+		}
+	}
+	join_all(cases.into_iter().map(|(first, second, trash)| async move {
+		let case = format!("keep {first} {second} trash={trash}");
+		let third = names
+			.into_iter()
+			.find(|name| *name != first && *name != second)
+			.expect("a third");
+		let fixture = Fixture::new().await;
+		let file = FileKind::File;
+		let tree: Vec<Entry<'_>> = names
+			.iter()
+			.map(|name| (*name, file, 4, T, Some("h"), None, None))
+			.collect();
+		fixture.materialize(&fixture.source, &tree);
+		fixture.index(&fixture.source, &tree).await;
+		let _bin = trash.then(|| crate::ops::files::trash::diverted::under(&fixture.source));
+
+		let targets = DeleteTargets::Duplicates {
+			duplicates: Duplicates {
+				scope: Some(local(&fixture.source)),
+				keep: Keep::These {
+					paths: vec![
+						local(fixture.source.join(first)),
+						local(fixture.source.join(second)),
+					],
+				},
+				min_size: None,
+			},
+		};
+		let input = FileDeleteInput {
+			targets: targets.clone(),
+			permanent: !trash,
+			recursive: true,
+		};
+		let plan = <FileDeleteAction as PreviewableAction>::preview(input, &fixture.preview())
+			.await
+			.expect("planned");
+		let previewed: HashSet<PathBuf> = plan
+			.changes
+			.iter()
+			.filter(|change| matches!(change.change, ChangeKind::Delete { .. }))
+			.filter_map(|change| change.path.path().cloned())
+			.collect();
+		assert_eq!(
+			previewed,
+			HashSet::from([fixture.source.join(third)]),
+			"{case}"
+		);
+
+		let mode = if trash {
+			DeleteMode::Trash
+		} else {
+			DeleteMode::Permanent
+		};
+		let counts = run(&fixture, targets, mode).await.expect("completed");
+		let removed: HashSet<PathBuf> = names
+			.iter()
+			.map(|name| fixture.source.join(name))
+			.filter(|path| !path.exists())
+			.collect();
+		assert_eq!(
+			removed,
+			HashSet::from([fixture.source.join(third)]),
+			"{case}"
+		);
+		assert!(removed.is_subset(&previewed), "{case}");
+		assert_eq!(counts, (1, 0), "{case}");
+		for kept in [first, second] {
+			assert_eq!(
+				std::fs::read(fixture.source.join(kept)).expect("kept"),
+				b"xxxx",
+				"{case}: {kept}"
+			);
+		}
+	}))
+	.await;
+}
+
+/// A comparison whose two folders overlap would match each file with itself.
+/// Validation and the job dispatched without it both refuse it, whether the
+/// folders are one, one is inside the other, or one is a link to the other,
+/// and the only copy of a file survives.
+#[tokio::test]
+async fn overlapping_folders_are_refused() {
+	use super::preflight::OVERLAP;
+	use crate::infra::action::preflight::ValidatedAction;
+
+	let fixture = Fixture::new().await;
+	let file = FileKind::File;
+	let tree: [Entry<'_>; 2] = [
+		("keep/unique.txt", file, 6, T, Some("u"), None, None),
+		("loose.txt", file, 5, T, Some("l"), None, None),
+	];
+	fixture.materialize(&fixture.source, &tree);
+	fixture.index(&fixture.source, &tree).await;
+	let source = fixture.source.clone();
+	let keep = source.join("keep");
+	let link = fixture.other.join("alias");
+	#[cfg(unix)]
+	std::os::unix::fs::symlink(&source, &link).expect("link");
+
+	let mut pairs = vec![
+		("S with S/keep", source.clone(), keep.clone()),
+		("S with itself", source.clone(), source.clone()),
+		("S/keep with S", keep.clone(), source.clone()),
+	];
+	#[cfg(unix)]
+	pairs.push(("S with a link to S", source.clone(), link.clone()));
+	for (case, a, b) in pairs {
+		let targets = DeleteTargets::Comparison {
+			comparison: Comparison {
+				a: local(&a),
+				b: local(&b),
+				by: CompareBy::Content,
+				show: CompareSet::Both,
+				include_hidden: false,
+			},
+		};
+		let validation = <FileDeleteAction as ValidatedAction>::validate(
+			&permanent(targets.clone()),
+			&fixture.preview(),
+		)
+		.await
+		.expect("validated");
+		assert!(
+			validation.errors().any(|finding| finding.code == OVERLAP),
+			"{case}: {:?}",
+			validation.findings
+		);
+		refused(&fixture, targets, "overlap").await;
+		assert_eq!(
+			std::fs::read(keep.join("unique.txt")).expect(case),
+			b"xxxxxx",
+			"{case}"
+		);
+		assert!(source.join("loose.txt").exists(), "{case}");
+	}
+}
+
+/// Two separate folders still compare.
+#[tokio::test]
+async fn separate_folders_are_not_refused_as_overlapping() {
+	use super::preflight::OVERLAP;
+	use crate::infra::action::preflight::ValidatedAction;
+
+	let fixture = Fixture::new().await;
+	let targets = DeleteTargets::Comparison {
+		comparison: Comparison {
+			a: local(&fixture.source),
+			b: local(&fixture.destination),
+			by: CompareBy::Content,
+			show: CompareSet::Both,
+			include_hidden: false,
+		},
+	};
+	let validation =
+		<FileDeleteAction as ValidatedAction>::validate(&permanent(targets), &fixture.preview())
+			.await
+			.expect("validated");
+	assert!(
+		!validation
+			.findings
+			.iter()
+			.any(|finding| finding.code == OVERLAP),
+		"{:?}",
+		validation.findings
+	);
 }

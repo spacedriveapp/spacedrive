@@ -44,6 +44,8 @@ impl NetworkTransport for NetworkingService {
 	/// 3. Send via Iroh endpoint using the sync protocol ALPN
 	/// 4. Handle errors gracefully (device may be offline)
 	async fn send_sync_message(&self, target_device: Uuid, message: SyncMessage) -> Result<()> {
+		use tokio::io::AsyncWriteExt;
+
 		// 1. Look up NodeId for device UUID via public getter
 		let device_registry_arc = self.device_registry();
 		let (node_id, lease) = {
@@ -110,7 +112,8 @@ impl NetworkTransport for NetworkingService {
 				"Creating new connection (cache miss)"
 			);
 
-			let new_conn = endpoint.connect(node_id, SYNC_ALPN).await.map_err(|e| {
+			let dial = lease.while_paired(endpoint.connect(node_id, SYNC_ALPN));
+			let new_conn = dial.await?.map_err(|e| {
 				warn!(
 					device_uuid = %target_device,
 					node_id = %node_id,
@@ -138,16 +141,12 @@ impl NetworkTransport for NetworkingService {
 			new_conn
 		};
 
-		anyhow::ensure!(
-			lease.is_active(),
-			"device {target_device} is no longer paired"
-		);
-
 		// Open a unidirectional stream and send the message
-		let mut send = conn
-			.open_uni()
-			.await
+		let send = lease
+			.while_paired(conn.open_uni())
+			.await?
 			.map_err(|e| anyhow::anyhow!("Failed to open stream: {}", e))?;
+		let mut send = lease.guard(send);
 
 		// Write length prefix (required by multiplexer)
 		let len = bytes.len() as u32;
@@ -165,7 +164,8 @@ impl NetworkTransport for NetworkingService {
 			anyhow::anyhow!("Failed to write message: {}", e)
 		})?;
 
-		send.finish()
+		send.get_mut()
+			.finish()
 			.map_err(|e| anyhow::anyhow!("Failed to finish stream: {}", e))?;
 
 		tracing::info!(
@@ -243,7 +243,8 @@ impl NetworkTransport for NetworkingService {
 				"Creating new connection for request"
 			);
 
-			let new_conn = endpoint.connect(node_id, SYNC_ALPN).await.map_err(|e| {
+			let dial = lease.while_paired(endpoint.connect(node_id, SYNC_ALPN));
+			let new_conn = dial.await?.map_err(|e| {
 				warn!(
 					device_uuid = %target_device,
 					node_id = %node_id,
@@ -271,16 +272,12 @@ impl NetworkTransport for NetworkingService {
 			new_conn
 		};
 
-		anyhow::ensure!(
-			lease.is_active(),
-			"device {target_device} is no longer paired"
-		);
-
 		// Open bidirectional stream
-		let (mut send, mut recv) = conn
-			.open_bi()
-			.await
+		let (send, recv) = lease
+			.while_paired(conn.open_bi())
+			.await?
 			.map_err(|e| anyhow::anyhow!("Failed to open bidirectional stream: {}", e))?;
+		let (mut send, mut recv) = (lease.guard(send), lease.guard(recv));
 
 		// Serialize and send request
 		let req_bytes = serde_json::to_vec(&request)
@@ -295,7 +292,8 @@ impl NetworkTransport for NetworkingService {
 			.map_err(|e| anyhow::anyhow!("Failed to send request: {}", e))?;
 
 		// Properly close send stream
-		send.finish()
+		send.get_mut()
+			.finish()
 			.map_err(|e| anyhow::anyhow!("Failed to finish stream: {}", e))?;
 
 		debug!("Sync request sent, waiting for response...");

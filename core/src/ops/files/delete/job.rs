@@ -14,7 +14,7 @@ use tokio::fs;
 use super::compared;
 use super::duplicates;
 use super::input::DeleteTargets;
-use super::preflight::{describe, file_out_of_reach, out_of_reach};
+use super::preflight::{describe, file_out_of_reach, out_of_reach, overlapping};
 use super::strategy::{DeleteResult, DeleteStrategy, LocalDeleteStrategy};
 
 /// Delete operation modes
@@ -86,6 +86,13 @@ impl JobHandler for DeleteJob {
 		// A job may be dispatched without the action, or resumed.
 		if let Some(finding) = out_of_reach(&self.targets) {
 			return Err(JobError::execution(describe(finding)));
+		}
+		// A comparison of a folder with itself, or with a folder inside it,
+		// matches each file with itself.
+		if let DeleteTargets::Comparison { comparison } = &self.targets {
+			if let Some(finding) = overlapping(comparison).await {
+				return Err(JobError::execution(describe(finding)));
+			}
 		}
 
 		match &self.targets {
@@ -286,6 +293,11 @@ pub enum SkipReason {
 	/// The index holds no content hash for the file, so its copies cannot
 	/// be found.
 	Unhashed,
+	/// The file is in a trash folder, so it is neither a copy that stays nor
+	/// one that goes.
+	InTrash,
+	/// Every file that could stand for it is in a trash folder.
+	CopyInTrash,
 }
 
 impl std::fmt::Display for SkipReason {
@@ -295,6 +307,8 @@ impl std::fmt::Display for SkipReason {
 			Self::NoCopy => write!(f, "the copy that was to stay is gone"),
 			Self::Unreadable(error) => write!(f, "could not be read: {error}"),
 			Self::Unhashed => write!(f, "has not been hashed yet"),
+			Self::InTrash => write!(f, "is in the trash, which cannot hold the copy that stays"),
+			Self::CopyInTrash => write!(f, "its only other copy is in the trash"),
 		}
 	}
 }

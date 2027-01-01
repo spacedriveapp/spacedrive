@@ -931,11 +931,26 @@ impl ThumbService {
 	/// A sidecar file, opened on first use and kept open: one of this
 	/// device's, or its copy of a peer's.
 	pub(crate) async fn sidecar_store(&self, file: &Path) -> Option<Arc<SidecarStore>> {
+		self.open_sidecars(file, true).await
+	}
+
+	/// This device's copy of a peer's sidecars, without making its folder.
+	/// That is the peer's replica folder, which only a sync makes: a request
+	/// that finds it gone must not bring it back after the peer was unpaired.
+	pub(crate) async fn sidecar_copy_store(&self, file: &Path) -> Option<Arc<SidecarStore>> {
+		self.open_sidecars(file, false).await
+	}
+
+	async fn open_sidecars(&self, file: &Path, make_folder: bool) -> Option<Arc<SidecarStore>> {
 		let mut open = self.sidecars.lock().await;
 		if let Some(store) = open.get(file) {
 			return Some(store.clone());
 		}
-		match SidecarStore::open(file).await {
+		let opened = match make_folder {
+			true => SidecarStore::open(file).await,
+			false => SidecarStore::open_in_folder(file).await,
+		};
+		match opened {
 			Ok(store) => {
 				let store = Arc::new(store);
 				open.insert(file.to_path_buf(), store.clone());
