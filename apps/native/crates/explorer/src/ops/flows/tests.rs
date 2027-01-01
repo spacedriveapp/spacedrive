@@ -1971,40 +1971,50 @@ fn a_finished_rename_says_failures_are_not_reported(cx: &mut TestAppContext) {
 /// Only a permanent delete of a folder can leave it half gone.
 #[gpui::test]
 fn only_a_permanent_folder_delete_warns_of_lost_contents(cx: &mut TestAppContext) {
-	let mut f = fixture("partial-delete", cx);
 	let failed = serde_json::json!({"type": "FileDelete", "data":
 		{"deleted_count": 0, "failed_count": 1, "skipped_count": 0, "total_bytes": 0}});
-	let mut known: Vec<String> = Vec::new();
-	for (row, keys, confirm, warns) in [
-		("Docs", DELETE_KEYS, &["tab", "enter"][..], true),
-		("a.txt", DELETE_KEYS, &["tab", "enter"][..], false),
-		("Docs", TRASH_KEYS, &["enter"][..], false),
+	for (case, row, keys, confirm, warns) in [
+		(0, "Docs", DELETE_KEYS, &["tab", "enter"][..], true),
+		(1, "a.txt", DELETE_KEYS, &["tab", "enter"][..], false),
+		(2, "Docs", TRASH_KEYS, &["enter"][..], false),
 	] {
+		// A fresh daemon for each, so every request gets a receipt.
+		let mut f = fixture(&format!("partial-delete-{case}"), cx);
 		f.select(&[row]);
 		f.press(keys);
 		for key in confirm {
 			f.press(key);
 		}
 		f.cx.run_until_parked();
+		assert!(
+			f.titles()
+				.iter()
+				.any(|title| title.starts_with("Requested ")),
+			"{row} {keys}: {:?}",
+			f.titles()
+		);
 		// The id of a permanent folder delete is kept from its receipt.
-		let new: Vec<String> = f.pane.read_with(&f.cx, |pane, _| {
+		let kept: Vec<String> = f.pane.read_with(&f.cx, |pane, _| {
 			assert_eq!(pane.folder_deletes.unanswered, 0);
-			let jobs = pane.folder_deletes.jobs.iter();
-			jobs.filter(|job| !known.contains(job)).cloned().collect()
+			pane.folder_deletes.jobs.iter().cloned().collect()
 		});
-		assert_eq!(new.len(), usize::from(warns), "{row} {keys}");
-		known.extend(new.clone());
+		assert_eq!(kept.len(), usize::from(warns), "{row} {keys}");
 		f.hear(Event::JobCompleted {
-			job_id: new
-				.first()
-				.cloned()
-				.unwrap_or_else(|| format!("{row}{keys}")),
+			job_id: kept.first().cloned().unwrap_or_else(|| "other".into()),
 			job_type: "delete_files".into(),
 			output: Some(failed.clone()),
 		});
 		let toasts = f.toasts();
 		let body = toasts.last().and_then(|toast| toast.body.clone());
 		let body = body.expect("a failure says more");
-		assert_eq!(body.contains("may be gone"), warns, "{row} {keys}: {body}");
+		assert_eq!(
+			body.contains("may have lost"),
+			warns,
+			"{row} {keys}: {body}"
+		);
+		// A job that has ended is forgotten.
+		f.pane.read_with(&f.cx, |pane, _| {
+			assert!(pane.folder_deletes.jobs.is_empty())
+		});
 	}
 }

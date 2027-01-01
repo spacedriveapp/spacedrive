@@ -377,6 +377,9 @@ impl ExplorerPane {
 		let Some(toast) = job_toast(&job_type, end.as_ref(), folder_delete) else {
 			return;
 		};
+		if end.is_some() {
+			self.folder_deletes.jobs.remove(&job_id);
+		}
 		#[cfg(test)]
 		self.toast_log.borrow_mut().push(toast.clone());
 		let shown = running.remove(&job_id);
@@ -456,7 +459,7 @@ fn finished_toast(noun: &str, counts: Option<&ItemCounts>, folder_delete: bool) 
 	};
 	// A folder that failed to delete may have lost part of what it held.
 	if folder_delete {
-		body.push_str(" Some of its contents may be gone.");
+		body.push_str(" A folder that failed to delete may have lost some of its contents.");
 	}
 	for more in [counts.reason.as_ref().map(|why| format!("{why}.")), skipped]
 		.into_iter()
@@ -627,9 +630,9 @@ mod tests {
 			let toast = job_toast("delete_files", Some(&End::Finished(counts)), folder_delete);
 			toast.expect("a file job").body.unwrap_or_default()
 		};
-		assert!(body(1, true).contains("Some of its contents may be gone."));
-		assert!(!body(1, false).contains("may be gone"));
-		assert!(!body(0, true).contains("may be gone"));
+		assert!(body(1, true).contains("may have lost some of its contents."));
+		assert!(!body(1, false).contains("may have lost"));
+		assert!(!body(0, true).contains("may have lost"));
 	}
 
 	#[test]

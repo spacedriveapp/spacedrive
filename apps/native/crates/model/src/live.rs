@@ -10,6 +10,7 @@
 //! not one the client can compute), the store asks for a refetch, which the
 //! source debounces as React debounces `Refresh`.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
@@ -234,12 +235,22 @@ pub fn apply_with(
 			// A file now elsewhere costs no sort keys, so its row leaves at
 			// once. Anything else is read again, once. A row that left is no
 			// reason to read: core may not have dropped the old path yet.
+			let mut out = HashSet::new();
 			for file in files {
 				if placement_with(&file.sd_path, &shape.path, aliases) == Placement::Out {
-					changed(store, shape, aliases, file, &mut applied);
+					out.insert(file.id);
 				} else {
 					applied.refetch = true;
 				}
+			}
+			// One look over the held rows, not one for each file.
+			let held: HashSet<RowId> = (0..store.len())
+				.filter_map(|index| store.get(index))
+				.map(|row| row.id)
+				.filter(|id| out.contains(id))
+				.collect();
+			for file in files.iter().filter(|file| held.contains(&file.id)) {
+				changed(store, shape, aliases, file, &mut applied);
 			}
 			return applied;
 		}
@@ -458,6 +469,31 @@ mod tests {
 		assert_eq!(held.len(), 1);
 		assert_eq!(applied.changes, [RowChange::Removed(0..1)]);
 		assert!(applied.refetch);
+	}
+
+	#[test]
+	fn a_large_batch_removes_rows_that_are_not_neighbors() {
+		let names: Vec<(&str, EntryKind)> = ["a", "b", "c", "d", "e", "f"]
+			.map(|name| (name, EntryKind::File))
+			.to_vec();
+		let mut files: Vec<File> = (0..=MAX_APPLIED)
+			.map(|n| file(&local("/elsewhere"), &format!("m{n}"), EntryKind::File))
+			.collect();
+		for (at, name) in [(3, "b"), (90, "d"), (150, "f")] {
+			files[at].id = file(&local("/d"), name, EntryKind::File).id;
+		}
+		let mut held = store(&names);
+		let applied = apply(&mut held, &shape(), &LiveEvent::Changed(files));
+		let left: Vec<_> = (0..held.len())
+			.map(|index| held.get(index).unwrap().name.to_string())
+			.collect();
+		assert_eq!(left, ["a", "c", "e"]);
+		// Each index counts the removals before it.
+		assert_eq!(
+			applied.changes,
+			[1, 2, 3].map(|at| RowChange::Removed(at..at + 1))
+		);
+		assert!(applied.shifted && !applied.refetch);
 	}
 
 	#[test]
