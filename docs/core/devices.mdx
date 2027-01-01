@@ -93,8 +93,11 @@ progress, and prevents new authenticated sessions. An unfinished incoming file
 is removed and the file it would have replaced stays. An operation that is
 already running finishes, but its result is not sent. If the saved pairing
 cannot be removed or the revocation cannot be saved, it reports an error, and you
-should repeat it. A revoked device returns only by pairing directly again or by
-confirming another device's vouch for it here.
+should repeat it. A revoked device returns by pairing directly again. Another
+device's vouch for it must be confirmed here, but no app screen or CLI command
+offers that yet, so the vouch is rejected when it times out. Devices revoked
+before these records existed are not remembered, and a vouch for one is treated
+like a vouch for a new device.
 
 Other devices retain:
 
