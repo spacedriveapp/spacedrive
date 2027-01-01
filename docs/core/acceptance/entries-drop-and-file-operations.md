@@ -46,7 +46,8 @@ How the suites run:
 - `core/tests/dedupe_own_hash_test.rs` is SPAC-19's P1a test (#3112,
   merged); it is cited, not duplicated.
 - In `xtask test-core` the new suites sit in the `acceptance` group, which
-  `core_tests.yml` runs as its own job beside `unit` and `integration`.
+  `core_tests.yml` runs as two jobs beside `unit` and `integration`: suites
+  that declare cargo features, and the rest.
 
 Run an ignored row by name, for example:
 

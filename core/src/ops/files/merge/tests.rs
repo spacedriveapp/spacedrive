@@ -643,3 +643,221 @@ async fn a_mirror_removes_what_no_source_holds() {
 		"the source is untouched"
 	);
 }
+
+/// Every path beneath `folder`, with the bytes of files. Links are not
+/// followed.
+fn tree(folder: &Path) -> Vec<(std::path::PathBuf, Option<Vec<u8>>)> {
+	let mut found = Vec::new();
+	let mut folders = vec![folder.to_path_buf()];
+	while let Some(folder) = folders.pop() {
+		for entry in std::fs::read_dir(&folder).expect("folder") {
+			let entry = entry.expect("entry");
+			let kind = entry.file_type().expect("kind");
+			if kind.is_dir() {
+				folders.push(entry.path());
+			}
+			let bytes = kind
+				.is_file()
+				.then(|| std::fs::read(entry.path()).expect("file"));
+			found.push((entry.path(), bytes));
+		}
+	}
+	found.sort();
+	found
+}
+
+/// The job dispatched straight, without validation: its error, or its output.
+async fn run_direct(fixture: &Fixture, input: FileMergeInput) -> Result<MergeOutput, String> {
+	let jobs = fixture.library.jobs();
+	let handle = jobs
+		.dispatch(FolderMergeJob::new(input))
+		.await
+		.expect("dispatched");
+	let ended = tokio::time::timeout(Duration::from_secs(60), handle.wait())
+		.await
+		.expect("in time");
+	match ended {
+		Ok(JobOutput::Custom(value)) => Ok(serde_json::from_value(value).expect("merge output")),
+		Ok(other) => panic!("not a merge output: {other:?}"),
+		// The reason is saved after the job ends, with nothing to wait on.
+		Err(_) => tokio::time::timeout(Duration::from_secs(60), async {
+			loop {
+				let row = jobs
+					.database()
+					.get_job(handle.id())
+					.await
+					.expect("database");
+				if let Some(error) = row.expect("job row").error_message {
+					break Err(error);
+				}
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("the reason is saved"),
+	}
+}
+
+/// A mirror that also consumes its sources, under any policy, or that keeps
+/// both files, would trash what it just wrote. Validation refuses it, and so
+/// does the job dispatched without validation, before anything is touched.
+#[tokio::test]
+async fn a_mirror_that_consumes_or_keeps_both_is_refused() {
+	let cases = [
+		(MergeConflictPolicy::Skip, true, true),
+		(MergeConflictPolicy::KeepBoth, true, true),
+		(MergeConflictPolicy::KeepBoth, false, true),
+		// Every other policy is refused the same way. A failed job takes
+		// a while to report, so these are checked at validation only.
+		(MergeConflictPolicy::Overwrite, true, false),
+		(MergeConflictPolicy::KeepNewer, true, false),
+	];
+	for (policy, consume, dispatch) in cases {
+		let case = format!("{policy:?}, consume {consume}");
+		let fixture = Fixture::new().await;
+		let _bin = crate::ops::files::trash::diverted::under(fixture.source.parent().unwrap());
+		std::fs::write(fixture.source.join("only.txt"), b"the only copy").unwrap();
+		std::fs::create_dir(fixture.source.join("sub")).unwrap();
+		std::fs::write(fixture.source.join("sub/inner.txt"), b"inner").unwrap();
+		std::fs::write(fixture.destination.join("only.txt"), b"different").unwrap();
+		let mut input = fixture.input(policy);
+		input.consume_sources = consume;
+		input.remove_extras = true;
+
+		assert!(input.validate().is_err(), "{case}: input accepted");
+		let validation = validate::validate(&input, &fixture.preview())
+			.await
+			.expect("validated");
+		assert!(validation.refuses(), "{case}: {:?}", validation.findings);
+		assert!(
+			validation
+				.findings
+				.iter()
+				.any(|finding| finding.code == validate::MIRROR_REFUSED
+					&& finding.severity == Severity::Error),
+			"{case}: {:?}",
+			validation.findings
+		);
+
+		if !dispatch {
+			continue;
+		}
+		let (source, destination) = (tree(&fixture.source), tree(&fixture.destination));
+		let error = run_direct(&fixture, input)
+			.await
+			.expect_err("the job refuses");
+		assert!(error.contains("removes extras"), "{case}: {error}");
+		assert_eq!(tree(&fixture.source), source, "{case}: source changed");
+		assert_eq!(
+			tree(&fixture.destination),
+			destination,
+			"{case}: destination changed"
+		);
+	}
+}
+
+/// A mirror whose source holds a folder that cannot be read removes nothing
+/// from the destination, since what the source holds is not known.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_mirror_over_an_unreadable_source_folder_removes_nothing() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let fixture = Fixture::new().await;
+	let _bin = crate::ops::files::trash::diverted::under(fixture.destination.parent().unwrap());
+	let locked = fixture.source.join("locked");
+	std::fs::create_dir(&locked).unwrap();
+	std::fs::write(locked.join("kept.txt"), b"kept").unwrap();
+	std::fs::write(fixture.source.join("a.txt"), b"a").unwrap();
+	std::fs::create_dir(fixture.destination.join("locked")).unwrap();
+	std::fs::write(fixture.destination.join("locked/kept.txt"), b"kept").unwrap();
+	std::fs::write(fixture.destination.join("extra.txt"), b"extra").unwrap();
+	std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o600)).unwrap();
+	if std::fs::symlink_metadata(locked.join("kept.txt")).is_ok() {
+		// Root reads through any mode; there is nothing to test.
+		std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+		eprintln!("skipped: permissions are not enforced for this user");
+		return;
+	}
+
+	let mut input = fixture.input(MergeConflictPolicy::Skip);
+	input.remove_extras = true;
+	let output = run_direct(&fixture, input).await;
+	std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o755)).unwrap();
+	let output = output.expect("completed");
+
+	assert_eq!(output.removed_extras, 0);
+	assert_eq!(
+		std::fs::read(fixture.destination.join("extra.txt")).unwrap(),
+		b"extra"
+	);
+	assert_eq!(
+		std::fs::read(fixture.destination.join("locked/kept.txt")).unwrap(),
+		b"kept"
+	);
+	assert_eq!(std::fs::read(locked.join("kept.txt")).unwrap(), b"kept");
+}
+
+/// A destination that is a link to the source, or to a folder inside it, is
+/// refused by validation with the job's own check, not only warned about.
+#[cfg(unix)]
+#[tokio::test]
+async fn validation_refuses_a_destination_linked_to_the_source() {
+	let fixture = Fixture::new().await;
+	let photos = fixture.source.join("Photos");
+	std::fs::create_dir_all(photos.join("sub")).unwrap();
+	std::fs::write(photos.join("a.jpg"), b"a").unwrap();
+	std::fs::write(photos.join("sub/b.jpg"), b"b").unwrap();
+
+	for (name, target) in [
+		("to-photos", photos.clone()),
+		("to-sub", photos.join("sub")),
+	] {
+		let link = fixture.other.join(name);
+		std::os::unix::fs::symlink(&target, &link).unwrap();
+		let input = FileMergeInput {
+			sources: SdPathBatch {
+				paths: vec![SdPath::local(&photos)],
+			},
+			destination: SdPath::local(&link),
+			on_conflict: MergeConflictPolicy::Skip,
+			consume_sources: false,
+			remove_extras: false,
+		};
+		let validation = validate::validate(&input, &fixture.preview())
+			.await
+			.expect("validated");
+		assert!(validation.refuses(), "{name}: {:?}", validation.findings);
+		assert!(
+			validation
+				.findings
+				.iter()
+				.any(|finding| finding.code == NESTED && finding.severity == Severity::Error),
+			"{name}: {:?}",
+			validation.findings
+		);
+	}
+	// A separate folder is still accepted.
+	let apart = fixture.other.join("apart");
+	std::fs::create_dir(&apart).unwrap();
+	let input = FileMergeInput {
+		sources: SdPathBatch {
+			paths: vec![SdPath::local(&photos)],
+		},
+		destination: SdPath::local(&apart),
+		on_conflict: MergeConflictPolicy::Skip,
+		consume_sources: false,
+		remove_extras: false,
+	};
+	let validation = validate::validate(&input, &fixture.preview())
+		.await
+		.expect("validated");
+	assert!(
+		!validation
+			.findings
+			.iter()
+			.any(|finding| finding.code == NESTED),
+		"{:?}",
+		validation.findings
+	);
+}

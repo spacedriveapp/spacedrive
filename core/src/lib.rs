@@ -316,7 +316,9 @@ impl Core {
 		crate::ops::tags::outbox::start(context.clone());
 
 		// Initialize networking if enabled in config
-		let service_config = config.read().await.services.clone();
+		let mut service_config = config.read().await.services.clone();
+		// A test build starts none unless the test asked for it.
+		service_config.networking_enabled &= sd_network_guard::permits_networking();
 		if service_config.networking_enabled {
 			info!("Initializing networking service...");
 			match services

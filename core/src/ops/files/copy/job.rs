@@ -39,6 +39,11 @@ use std::{
 use tracing::info;
 use uuid::Uuid;
 
+/// Why a move across devices is refused: the transfer copies, and the
+/// source on the other end is never removed.
+pub(crate) const CROSS_DEVICE_MOVE: &str =
+	"a move to or from another device is not supported; copy it, then remove the source";
+
 /// Tracks transfer speed with exponential moving average for stable ETA calculation.
 #[derive(Debug)]
 pub struct SpeedTracker {
@@ -628,6 +633,7 @@ impl JobHandler for FileCopyJob {
 
 			// Store strategy metadata for progress updates
 			let renames = strategy_metadata.strategy_name == "LocalMove";
+			let crosses_devices = strategy_metadata.is_cross_device;
 			progress_aggregator.set_strategy_metadata(strategy_metadata);
 
 			info!(
@@ -673,6 +679,9 @@ impl JobHandler for FileCopyJob {
 			// name it will take; a file matters only where it would be set
 			// aside to make room for itself.
 			let refused = match (&source_path, &dest_path) {
+				// A transfer to or from another device never removes its
+				// source, so it would be a copy reported as a move.
+				_ if is_move && crosses_devices => Err(CROSS_DEVICE_MOVE.to_string()),
 				(Some(source_path), Some(dest_path)) if source_is_dir => {
 					let numbered = match resolution {
 						FileConflictResolution::AutoModifyName if existing.is_some() => {

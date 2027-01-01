@@ -15,6 +15,9 @@ use sd_core::{
 use std::{env, path::PathBuf, time::Duration};
 use tokio::time::timeout;
 
+#[path = "helpers/local_network.rs"]
+mod local_network;
+
 const TEST_DIR: &str = "/tmp/spacedrive-source-replication-test";
 
 fn marker(name: &str) -> PathBuf {
@@ -310,6 +313,7 @@ async fn bob_replication_scenario() {
 /// Orchestrator: spawns Alice and Bob and waits for both markers.
 #[tokio::test]
 async fn test_source_replication() {
+	local_network::allow_networking();
 	let _ = std::fs::remove_dir_all(TEST_DIR);
 	std::fs::create_dir_all(TEST_DIR).unwrap();
 

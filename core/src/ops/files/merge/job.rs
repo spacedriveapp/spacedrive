@@ -223,6 +223,11 @@ impl JobHandler for FolderMergeJob {
 	type Output = MergeOutput;
 
 	async fn run(&mut self, ctx: JobContext<'_>) -> JobResult<Self::Output> {
+		// The job can be dispatched without validation, so it refuses these
+		// itself, before anything is read or written.
+		if let Some(refusal) = self.input.mirror_refusal() {
+			return Err(JobError::execution(refusal));
+		}
 		if let Some(resume) = ctx.load_state::<Resume>().await? {
 			self.cursor = resume.cursor;
 			self.outcomes = resume.outcomes;

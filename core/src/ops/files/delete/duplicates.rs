@@ -165,10 +165,14 @@ async fn keep_first(
 			if !duplicated.contains(&sampled) {
 				continue;
 			}
-			if keepers.contains_key(&sampled) {
-				batch.push(file);
-			} else {
-				keepers.insert(sampled, Kept::new(file));
+			match keepers.get(&sampled) {
+				// A file reached twice, such as through a nested store, is
+				// never a copy of itself.
+				Some(keeper) if keeper.file.path == file.path => {}
+				Some(_) => batch.push(file),
+				None => {
+					keepers.insert(sampled, Kept::new(file));
+				}
 			}
 		}
 		if !batch.is_empty() {
@@ -206,15 +210,21 @@ async fn keep_these(
 ) -> JobResult<DeleteOutput> {
 	let index = context.volume_index();
 	let mut tally = Tally::default();
+	// One keeper per content stands for its copies, but every file named
+	// stays, including a second one of the same content.
 	let mut keepers: HashMap<String, Kept> = HashMap::new();
+	let mut kept: HashSet<PathBuf> = HashSet::new();
 	for path in paths {
 		match keeper_at(&context.volume_manager, index, path).await {
-			Some(file) => match file.entry.sampled_hash.clone() {
-				Some(sampled) => {
-					keepers.entry(sampled).or_insert_with(|| Kept::new(file));
+			Some(file) => {
+				kept.insert(file.path.clone());
+				match file.entry.sampled_hash.clone() {
+					Some(sampled) => {
+						keepers.entry(sampled).or_insert_with(|| Kept::new(file));
+					}
+					None => tally.skip(file.path.clone(), SkipReason::Unhashed),
 				}
-				None => tally.skip(file.path.clone(), SkipReason::Unhashed),
-			},
+			}
 			None => tally.skip(
 				path.as_local_path()
 					.map(Path::to_path_buf)
@@ -235,10 +245,6 @@ async fn keep_these(
 		Some(scope) => stores_beneath(context, scope).await,
 		None => every_store(context, ctx.library().id()),
 	};
-	let kept: HashSet<PathBuf> = keepers
-		.values()
-		.map(|keeper| keeper.file.path.clone())
-		.collect();
 	let hashes: Vec<String> = keepers.keys().cloned().collect();
 	let candidates = other_copies(
 		index,

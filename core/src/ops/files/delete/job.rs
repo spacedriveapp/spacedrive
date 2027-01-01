@@ -14,7 +14,7 @@ use tokio::fs;
 use super::compared;
 use super::duplicates;
 use super::input::DeleteTargets;
-use super::preflight::{describe, file_out_of_reach, out_of_reach};
+use super::preflight::{describe, file_out_of_reach, out_of_reach, overlapping};
 use super::strategy::{DeleteResult, DeleteStrategy, LocalDeleteStrategy};
 
 /// Delete operation modes
@@ -86,6 +86,13 @@ impl JobHandler for DeleteJob {
 		// A job may be dispatched without the action, or resumed.
 		if let Some(finding) = out_of_reach(&self.targets) {
 			return Err(JobError::execution(describe(finding)));
+		}
+		// A comparison of a folder with itself, or with a folder inside it,
+		// matches each file with itself.
+		if let DeleteTargets::Comparison { comparison } = &self.targets {
+			if let Some(finding) = overlapping(comparison).await {
+				return Err(JobError::execution(describe(finding)));
+			}
 		}
 
 		match &self.targets {

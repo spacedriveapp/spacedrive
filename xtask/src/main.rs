@@ -70,7 +70,7 @@ fn main() -> Result<()> {
 		eprintln!("                              the daemon with the ffmpeg and heif features");
 		eprintln!("  build-ios    Build sd-ios-core XCFramework for iOS devices and simulator");
 		eprintln!("  build-mobile Build sd-mobile-core for React Native iOS/Android");
-		eprintln!("  test-core    Run all core tests with progress tracking (--unit, --integration, --acceptance or --hosted to pick a group)");
+		eprintln!("  test-core    Run all core tests with progress tracking (--unit, --integration, --acceptance or --hosted to pick a group; --acceptance takes --default-features or --feature-builds for one half)");
 		eprintln!("  bump <ver>   Bump version across all packages (e.g. bump 2.0.0-alpha.2)");
 		eprintln!(
 			"  update-contributors  Fetch contributors from GitHub and update contributors.json"
@@ -98,7 +98,23 @@ fn main() -> Result<()> {
 			} else if flags.iter().any(|s| s == "--integration") {
 				test_core::Selection::Group(test_core::Group::Integration)
 			} else if flags.iter().any(|s| s == "--acceptance") {
-				test_core::Selection::Group(test_core::Group::Acceptance)
+				let default_features = flags.iter().any(|s| s == "--default-features");
+				let feature_builds = flags.iter().any(|s| s == "--feature-builds");
+				if default_features && feature_builds {
+					anyhow::bail!(
+						"--default-features and --feature-builds each pick one half of the acceptance suites; pass one, or neither to run both halves"
+					);
+				} else if default_features {
+					test_core::Selection::Acceptance {
+						feature_builds: false,
+					}
+				} else if feature_builds {
+					test_core::Selection::Acceptance {
+						feature_builds: true,
+					}
+				} else {
+					test_core::Selection::Group(test_core::Group::Acceptance)
+				}
 			} else if flags.iter().any(|s| s == "--hosted") {
 				test_core::Selection::Group(test_core::Group::Hosted)
 			} else {

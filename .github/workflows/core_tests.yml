@@ -58,10 +58,16 @@ jobs:
           - name: integration
             run: cargo run -p xtask -- test-core --integration --verbose
           # The R8 source runtime acceptance suites (docs/core/acceptance/
-          # source-runtime.md). Their own job because the integration job
-          # already sits at the hour on a cold cache.
+          # source-runtime.md). Their own jobs because the integration job
+          # already sits at the hour on a cold cache. Two of them, because one
+          # took up to 81 of its 90 minutes: suites that declare cargo
+          # features compile sd-core again for each set, so they run apart
+          # from the rest. Both halves get the same setup, and a new suite
+          # lands in one by whether it declares features.
           - name: acceptance
-            run: cargo run -p xtask -- test-core --acceptance --verbose
+            run: cargo run -p xtask -- test-core --acceptance --default-features --verbose
+          - name: acceptance features
+            run: cargo run -p xtask -- test-core --acceptance --feature-builds --verbose
     name: Core Tests (${{ matrix.suite.name }}, ubuntu-24.04)
     runs-on: ubuntu-24.04
     timeout-minutes: 90
@@ -101,13 +107,13 @@ jobs:
       # skips with a reason where the kernel has no zfs module; the zfs job
       # below requires the module and runs the suite for real.
       - name: Install ZFS
-        if: matrix.suite.name == 'acceptance'
+        if: startsWith(matrix.suite.name, 'acceptance')
         uses: ./.github/actions/install-zfs
 
       # The FUSE mount suite skips with a reason where the runner exposes no
       # /dev/fuse; the zfs job below runs it with SD_REQUIRE_FUSE set.
       - name: Install FUSE
-        if: matrix.suite.name == 'acceptance'
+        if: startsWith(matrix.suite.name, 'acceptance')
         run: sudo apt-get install -y fuse3 && ls -l /dev/fuse || true
 
       # The bucket suites run against SeaweedFS, an S3-compatible server that
@@ -116,7 +122,7 @@ jobs:
       # plain PUTs. The main bucket keeps versions, which bucket moves and
       # deletes need; the plain one does not, to prove they are refused there.
       - name: Start S3-compatible server
-        if: matrix.suite.name == 'acceptance'
+        if: startsWith(matrix.suite.name, 'acceptance')
         run: |
           docker run -d --name seaweedfs -p 8333:8333 chrislusf/seaweedfs:4.55 server -s3
           for _ in $(seq 1 60); do
