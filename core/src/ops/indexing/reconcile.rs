@@ -153,11 +153,11 @@ impl Default for Pass {
 }
 
 /// The rules the walk applies under one directory, built on first use.
-struct DirectoryRules<'a> {
-	toggles: RuleToggles,
-	root: &'a Path,
-	dir: &'a Path,
-	ruler: Option<IndexerRuler>,
+pub(crate) struct DirectoryRules<'a> {
+	pub(crate) toggles: RuleToggles,
+	pub(crate) root: &'a Path,
+	pub(crate) dir: &'a Path,
+	pub(crate) ruler: Option<IndexerRuler>,
 }
 
 struct IsDirectory(bool);
@@ -172,7 +172,7 @@ impl DirectoryRules<'_> {
 	/// Whether the walk would keep this entry out of the map. One ruler per
 	/// directory, as the walk builds it, because building one reads the
 	/// `.gitignore` files above the directory.
-	async fn reject(&mut self, path: &Path, kind: EntryKind) -> bool {
+	pub(crate) async fn reject(&mut self, path: &Path, kind: EntryKind) -> bool {
 		if self.ruler.is_none() {
 			self.ruler = Some(build_default_ruler(self.toggles, self.root, self.dir).await);
 		}
@@ -812,10 +812,13 @@ pub async fn reconcile_source_with(
 
 	let store = cache.store_for(root).await;
 	let writer = ArenaWriter::new(index.clone(), context.events.clone(), store.clone())
-		.notifying(Notify::Batched);
+		.notifying(Notify::Batched)
+		.forgetting_walked(cache.clone());
 	let quiet = ArenaWriter::new(index.clone(), context.events.clone(), store.clone())
-		.notifying(Notify::Silent);
-	let loud = ArenaWriter::new(index.clone(), context.events.clone(), store.clone());
+		.notifying(Notify::Silent)
+		.forgetting_walked(cache.clone());
+	let loud = ArenaWriter::new(index.clone(), context.events.clone(), store.clone())
+		.forgetting_walked(cache.clone());
 
 	// Parents come before their children in breadth-first order, so a new
 	// directory's record exists before the files under it resolve. Arrivals

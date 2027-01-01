@@ -27,7 +27,7 @@ use crate::ops::indexing::state::{DirEntry, EntryKind};
 
 use super::store::SourceStore;
 use super::types::Rollup;
-use super::Arena;
+use super::{Arena, VolumeIndex};
 
 use anyhow::Result;
 use std::path::{Path, PathBuf};
@@ -147,6 +147,19 @@ pub enum Notify {
 	Silent,
 }
 
+/// Stop every folder at or beneath `gone` from counting as walked, where
+/// `arena` is the one that answers for it. The caller holds the arena's write
+/// lock, so no handoff moves a folder in the meantime.
+pub(crate) fn forget_walked(cache: &VolumeIndex, arena: &Arc<RwLock<Arena>>, gone: &[PathBuf]) {
+	for walked in cache.indexed_paths() {
+		if gone.iter().any(|path| walked.starts_with(path))
+			&& Arc::ptr_eq(&cache.resolve_index(&walked), arena)
+		{
+			cache.invalidate_path(&walked);
+		}
+	}
+}
+
 /// Writes a filesystem change to the arena, the store and the clients.
 ///
 /// The arena is written inline because a browse is waiting on it. The store is
@@ -159,6 +172,11 @@ pub struct ArenaWriter {
 	event_bus: Arc<EventBus>,
 	store: Option<Arc<SourceStore>>,
 	notify: Notify,
+	/// Whether a batch also names the entries the arena already held as
+	/// they are.
+	announces_unchanged: bool,
+	/// Whose walked marks a removed folder takes with it.
+	walked: Option<Arc<VolumeIndex>>,
 }
 
 impl ArenaWriter {
@@ -173,7 +191,25 @@ impl ArenaWriter {
 			event_bus,
 			store,
 			notify: Notify::Each,
+			walked: None,
+			announces_unchanged: false,
 		}
+	}
+
+	/// Name unchanged entries in a batch too. A browse answers with nothing
+	/// and waits to hear what its folder holds, and rows can be in the
+	/// arena before its walk reads them.
+	pub fn announcing_unchanged(mut self, announces: bool) -> Self {
+		self.announces_unchanged = announces;
+		self
+	}
+
+	/// Stop a folder this writer removes, or moves away, from counting as
+	/// walked in `cache`. Otherwise one made again at the same path would be
+	/// listed as empty and never walked.
+	pub fn forgetting_walked(mut self, cache: Arc<VolumeIndex>) -> Self {
+		self.walked = Some(cache);
+		self
 	}
 
 	/// How much to tell clients. A walk sets this; the watcher keeps the
@@ -333,6 +369,15 @@ impl ArenaWriter {
 			{
 				return Vec::new();
 			}
+			// Nothing is at the old path now. A rename onto the same path
+			// moves nothing.
+			if let Some(cache) = self
+				.walked
+				.as_ref()
+				.filter(|_| from != path && to.kind == EntryKind::Directory)
+			{
+				forget_walked(cache, &self.index, std::slice::from_ref(&from));
+			}
 			index.get_content_kind(&path)
 		};
 
@@ -357,6 +402,9 @@ impl ArenaWriter {
 				index.remove_directory_tree(&path);
 			} else {
 				index.remove_entry(&path);
+			}
+			if let Some(cache) = self.walked.as_ref().filter(|_| is_directory) {
+				forget_walked(cache, &self.index, std::slice::from_ref(&path));
 			}
 		}
 
@@ -463,7 +511,8 @@ impl ArenaWriter {
 			.iter()
 			.filter(|change| {
 				!change.is_hidden()
-					&& !matches!(change.mutation, Mutation::Deleted | Mutation::Unchanged)
+					&& !matches!(change.mutation, Mutation::Deleted)
+					&& (self.announces_unchanged || !matches!(change.mutation, Mutation::Unchanged))
 			})
 			.collect();
 		if visible.is_empty() {

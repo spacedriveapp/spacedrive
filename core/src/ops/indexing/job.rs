@@ -159,6 +159,10 @@ pub struct IndexerJob {
 	/// Whether the walk clears what an earlier one left before it starts.
 	#[serde(skip)]
 	clears_first: bool,
+	/// Whether a one-level walk also reads again the folders beneath that
+	/// the map holds rows for.
+	#[serde(skip)]
+	refreshes_held: bool,
 	#[serde(skip)]
 	source_store: Option<Arc<crate::ops::indexing::SourceStore>>,
 	#[serde(skip)]
@@ -374,11 +378,12 @@ impl IndexerJob {
 					Self::run_arena_processing_static(
 						state,
 						&ctx,
-						arena,
+						arena.clone(),
 						self.source_store.clone(),
 						root_path,
 						volume_backend.as_ref(),
 						self.config.is_volume_indexing,
+						self.refreshes_held,
 					)
 					.await?;
 
@@ -594,6 +599,22 @@ impl JobHandler for IndexerJob {
 						local_path.display()
 					)),
 				}
+				// After the folder is settled and watched, so it lists its own rows and
+				// hears of changes while the ones held further down are read.
+				if result.is_ok() && self.refreshes_held {
+					if let Some(arena) = &self.arena {
+						let store = self.source_store.clone();
+						if let Err(error) = Self::refresh_held(&ctx, arena, store, local_path).await
+						{
+							// Not all of it was brought up to date, so the next
+							// listing walks again.
+							cache.invalidate_path(local_path);
+							result = Err(error);
+						}
+					}
+				}
+				#[cfg(test)]
+				held::wait(local_path, held::Stage::Refreshed).await;
 			}
 		}
 
@@ -647,6 +668,7 @@ impl IndexerJob {
 			arena: None,
 			walk: None,
 			clears_first: false,
+			refreshes_held: false,
 			source_store: None,
 			timer: None,
 			db_operations: (0, 0),
@@ -666,6 +688,13 @@ impl IndexerJob {
 		self.clears_first = clears_first;
 	}
 
+	/// Have a one-level walk bring the rows held below its folder up to
+	/// date, as a browse does. Their folders are listed from those rows once
+	/// the walked folder covers them, and nothing else reads them again.
+	pub fn refresh_held_folders(&mut self) {
+		self.refreshes_held = true;
+	}
+
 	/// Sets the durable store the walk writes alongside the arena.
 	///
 	/// Absent for a partition with no identity to key a store on, in which
@@ -674,13 +703,12 @@ impl IndexerJob {
 		self.source_store = Some(store);
 	}
 
-	async fn run_current_scope_discovery_static(
-		state: &mut IndexerState,
-		ctx: &JobContext<'_>,
+	/// Every entry directly in `root_path`. An error means the listing is
+	/// not whole, so nothing it lacks counts as gone.
+	async fn read_one_level(
+		cache: &Arc<super::VolumeIndex>,
 		root_path: &std::path::Path,
-		arena: Option<&Arc<RwLock<Arena>>>,
-	) -> JobResult<()> {
-		use super::metadata;
+	) -> JobResult<Vec<super::state::DirEntry>> {
 		use super::reconcile::{bounded, Bounded, READ_BOUND};
 		use super::state::{DirEntry, EntryKind};
 		use tokio::fs;
@@ -688,7 +716,6 @@ impl IndexerJob {
 		// The same bound as a walk: a folder behind an unanswered privacy
 		// prompt fails this browse and waits on access, rather than holding
 		// the job until someone answers.
-		let cache = ctx.library().core_context().volume_index();
 		let waits_on_permission = || {
 			JobError::execution(format!(
 				"{} did not open within {}s; it waits on permission",
@@ -699,16 +726,6 @@ impl IndexerJob {
 		if cache.access_blocked_needed(root_path) {
 			return Err(waits_on_permission());
 		}
-		// Taken before the read, so a row that arrives during it is never
-		// weighed against a listing that could not have seen it.
-		let known = match arena {
-			Some(arena) => arena
-				.read()
-				.await
-				.known_children(&metadata::map_spelling(root_path))
-				.unwrap_or_default(),
-			None => Vec::new(),
-		};
 		let open = {
 			let dir = root_path.to_path_buf();
 			tokio::spawn(async move { fs::read_dir(dir).await })
@@ -728,6 +745,7 @@ impl IndexerJob {
 			}
 		};
 
+		let mut found = Vec::new();
 		while let Some(entry) = entries
 			.next_entry()
 			.await
@@ -782,32 +800,68 @@ impl IndexerJob {
 				link_target,
 			};
 
-			state.pending_entries.push(dir_entry);
-			state.items_since_last_update += 1;
+			found.push(dir_entry);
+		}
 
-			match entry_kind {
+		Ok(found)
+	}
+
+	/// The rows in `known` that `listed`, a whole listing of their folder,
+	/// no longer has as they are.
+	fn stale_rows(
+		known: Vec<super::arena::KnownChild>,
+		listed: &[super::state::DirEntry],
+	) -> Vec<PathBuf> {
+		use super::metadata::map_spelling;
+
+		let listed: std::collections::HashMap<_, _> = listed
+			.iter()
+			.map(|entry| (map_spelling(&entry.path), entry.kind))
+			.collect();
+		known
+			.into_iter()
+			.filter(|row| listed.get(row.path.as_path()) != Some(&row.kind))
+			.map(|row| row.path)
+			.collect()
+	}
+
+	async fn run_current_scope_discovery_static(
+		state: &mut IndexerState,
+		ctx: &JobContext<'_>,
+		root_path: &std::path::Path,
+		arena: Option<&Arc<RwLock<Arena>>>,
+	) -> JobResult<()> {
+		use super::metadata;
+		use super::state::EntryKind;
+
+		let cache = ctx.library().core_context().volume_index();
+		// Taken before the read, so a row that arrives during it is never
+		// weighed against a listing that could not have seen it.
+		let known = match arena {
+			Some(arena) => arena
+				.read()
+				.await
+				.known_children(&metadata::map_spelling(root_path))
+				.unwrap_or_default(),
+			None => Vec::new(),
+		};
+		for entry in Self::read_one_level(cache, root_path).await? {
+			match entry.kind {
 				EntryKind::File => state.stats.files += 1,
 				EntryKind::Directory => state.stats.dirs += 1,
 				EntryKind::Symlink => state.stats.symlinks += 1,
 			}
+			state.items_since_last_update += 1;
+			state.pending_entries.push(entry);
 		}
 
 		#[cfg(test)]
 		held::wait(root_path, held::Stage::Listed).await;
 
-		// Every error above returns, so the listing is whole by here and a row
-		// it lacks is one that is gone.
+		// Every error above returns, so the listing is whole by here and a
+		// row it lacks is one that is gone.
 		if let Some(arena) = arena {
-			let listed: std::collections::HashMap<_, _> = state
-				.pending_entries
-				.iter()
-				.map(|entry| (metadata::map_spelling(&entry.path), entry.kind))
-				.collect();
-			let stale: Vec<PathBuf> = known
-				.into_iter()
-				.filter(|row| listed.get(row.path.as_path()) != Some(&row.kind))
-				.map(|row| row.path)
-				.collect();
+			let stale = Self::stale_rows(known, &state.pending_entries);
 			if !stale.is_empty() {
 				Self::drop_stale_rows(cache, arena, root_path, stale).await;
 			}
@@ -827,6 +881,127 @@ impl IndexerJob {
 		Ok(())
 	}
 
+	/// Read again every folder beneath `root_path` that the map holds rows
+	/// for, dropping what is gone and adding what is missing and the rules
+	/// keep. Rows are left there by a startup reconcile or a walk that stopped
+	/// partway, and once `root_path` counts as walked a listing below it
+	/// serves them as they are.
+	///
+	/// A folder that cannot be read keeps its rows. A folder with none is
+	/// walked when someone opens it, and a walked one is left as it is.
+	async fn refresh_held(
+		ctx: &JobContext<'_>,
+		arena: &Arc<RwLock<Arena>>,
+		source_store: Option<Arc<crate::ops::indexing::SourceStore>>,
+		root_path: &std::path::Path,
+	) -> JobResult<()> {
+		use super::metadata::{is_provider_placeholder, map_spelling, EntryMetadata};
+		use super::reconcile::DirectoryRules;
+		use super::state::EntryKind;
+
+		fn seconds(time: Option<std::time::SystemTime>) -> Option<u64> {
+			time.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+				.map(|since| since.as_secs())
+		}
+
+		async fn holding_rows(arena: &RwLock<Arena>, dir: &Path) -> Vec<PathBuf> {
+			let arena = arena.read().await;
+			arena
+				.known_children(dir)
+				.unwrap_or_default()
+				.into_iter()
+				.filter(|row| row.kind == EntryKind::Directory)
+				.filter(|row| arena.child_count(&row.path).is_some_and(|count| count > 0))
+				.map(|row| row.path)
+				.collect()
+		}
+
+		let cache = ctx.library().core_context().volume_index();
+		let writer = ArenaWriter::new(
+			arena.clone(),
+			ctx.library().event_bus().clone(),
+			source_store,
+		)
+		.notifying(Notify::Batched)
+		.forgetting_walked(cache.clone());
+		// The rules of the source the folder is in, as the reconcile applies
+		// them.
+		let source_root = cache
+			.sources()
+			.into_iter()
+			.map(|source| source.root)
+			.filter(|root| root_path.starts_with(root))
+			.max_by_key(|root| root.as_os_str().len())
+			.unwrap_or_else(|| root_path.to_path_buf());
+		let toggles = cache.rule_toggles_for(&source_root);
+		let mut pending = holding_rows(arena, &map_spelling(root_path)).await;
+
+		while let Some(dir) = pending.pop() {
+			ctx.check_interrupt().await?;
+			// A walked folder answers for itself, and another drive's folder
+			// is that partition's to answer for.
+			if cache.is_indexed(&dir)
+				|| !Arc::ptr_eq(&cache.resolve_index(&dir), arena)
+				|| cache.dispatch_refusal(&dir).is_some()
+			{
+				continue;
+			}
+			// Listing a folder a cloud provider has not downloaded fetches it.
+			if tokio::fs::symlink_metadata(&dir)
+				.await
+				.is_ok_and(|metadata| is_provider_placeholder(&metadata))
+			{
+				continue;
+			}
+			let known = arena.read().await.known_children(&dir).unwrap_or_default();
+			let entries = match Self::read_one_level(cache, &dir).await {
+				Ok(entries) => entries,
+				Err(error) => {
+					ctx.log(format!("Kept the rows of {}: {error}", dir.display()));
+					continue;
+				}
+			};
+			// What the map already has as it is stays untouched, and what a
+			// source walk would leave out is not added.
+			let held: std::collections::HashMap<_, _> = known
+				.iter()
+				.map(|row| (row.path.clone(), (row.kind, row.size, row.modified)))
+				.collect();
+			let stale = Self::stale_rows(known, &entries);
+			if !stale.is_empty() {
+				Self::drop_stale_rows(cache, arena, &dir, stale).await;
+			}
+			let mut rules = DirectoryRules {
+				toggles,
+				root: &source_root,
+				dir: &dir,
+				ruler: None,
+			};
+			let mut news = Vec::new();
+			for entry in entries {
+				match held.get(map_spelling(&entry.path).as_ref()) {
+					Some(&(kind, size, modified)) if kind == entry.kind => {
+						if kind != EntryKind::Directory
+							&& (size != entry.size || seconds(modified) != seconds(entry.modified))
+						{
+							news.push(EntryMetadata::from(entry));
+						}
+					}
+					_ => {
+						if !rules.reject(&entry.path, entry.kind).await {
+							news.push(EntryMetadata::from(entry));
+						}
+					}
+				}
+			}
+			if !news.is_empty() {
+				writer.apply(Seen::Entries(news)).await;
+			}
+			pending.extend(holding_rows(arena, &dir).await);
+		}
+		Ok(())
+	}
+
 	/// How long [`Self::drop_stale_rows`] may hold the arena's lock for its
 	/// read. Every listing on the drive waits for that lock.
 	const RECHECK_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
@@ -840,9 +1015,9 @@ impl IndexerJob {
 	/// is read again under the arena's lock: whatever puts a path back later
 	/// also writes its row later, so a row that returned is not dropped. A read
 	/// that fails or does not answer within [`Self::RECHECK_BOUND`] drops
-	/// nothing.
+	/// nothing; one that does not answer is queued to be read again.
 	async fn drop_stale_rows(
-		cache: &super::VolumeIndex,
+		cache: &Arc<super::VolumeIndex>,
 		arena: &Arc<RwLock<Arena>>,
 		root_path: &Path,
 		stale: Vec<PathBuf>,
@@ -856,6 +1031,8 @@ impl IndexerJob {
 		// Names as the folder stores them: a stat would still find the old
 		// spelling of a case-only rename on a case-insensitive volume.
 		let read = tokio::task::spawn_blocking(move || {
+			#[cfg(test)]
+			tokio::runtime::Handle::current().block_on(held::wait(&dir, held::Stage::Recheck));
 			std::fs::read_dir(dir)?
 				.map(|entry| {
 					let entry = entry?;
@@ -871,8 +1048,14 @@ impl IndexerJob {
 				})
 				.collect::<std::io::Result<std::collections::HashMap<_, _>>>()
 		});
-		let Bounded::Answered(Ok(Ok(on_disk))) = bounded(Self::RECHECK_BOUND, read).await else {
-			return;
+		let on_disk = match bounded(Self::RECHECK_BOUND, read).await {
+			Bounded::Answered(Ok(Ok(on_disk))) => on_disk,
+			Bounded::Answered(_) => return,
+			// Read again once this read returns, or the rows stay listed.
+			Bounded::Unanswered(read) => {
+				cache.await_access(root_path.to_path_buf(), Self::RECHECK_BOUND, read);
+				return;
+			}
 		};
 		// A drive that went away leaves an empty directory that lists fine.
 		if cache.dispatch_refusal(root_path).is_some() {
@@ -890,15 +1073,8 @@ impl IndexerJob {
 			return;
 		}
 		// Still under the lock, which a handoff also needs before it moves a
-		// folder to another partition. A folder that came back while it still
-		// counted as walked would be served as empty.
-		for walked in cache.indexed_paths() {
-			if dropped.iter().any(|path| walked.starts_with(path))
-				&& Arc::ptr_eq(&cache.resolve_index(&walked), arena)
-			{
-				cache.invalidate_path(&walked);
-			}
-		}
+		// folder to another partition.
+		super::writer::forget_walked(cache, arena, &dropped);
 	}
 
 	async fn run_arena_processing_static(
@@ -909,6 +1085,7 @@ impl IndexerJob {
 		root_path: &Path,
 		_volume_backend: Option<&Arc<dyn crate::volume::VolumeBackend>>,
 		is_volume_indexing: bool,
+		is_browse: bool,
 	) -> JobResult<()> {
 		use super::metadata::EntryMetadata;
 
@@ -926,7 +1103,8 @@ impl IndexerJob {
 			Notify::Silent
 		} else {
 			Notify::Batched
-		});
+		})
+		.announcing_unchanged(is_browse);
 
 		let total_batches = state.entry_batches.len();
 		let mut batch_number = 0;
@@ -1049,10 +1227,14 @@ pub(crate) mod held {
 		Claim,
 		/// A one-level walk has read its folder and changed no rows yet.
 		Listed,
+		/// The second read of a folder, before rows are dropped, has not begun.
+		Recheck,
 		/// The walk has written its rows and not settled its flags.
 		Landed,
 		/// The walk has settled its flags and its job is still live.
 		Settled,
+		/// A browse walk has also read the folders held beneath its own.
+		Refreshed,
 	}
 
 	#[derive(Clone)]
