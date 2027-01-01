@@ -246,6 +246,17 @@ impl NetworkingService {
 			return Ok(());
 		}
 
+		// Test builds only: see the `sd-network-guard` crate.
+		let public_services = sd_network_guard::permits_public_services();
+		let local_relay = configured_relay_url()
+			.is_some_and(|url| matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")));
+		if !sd_network_guard::permits_networking() || !(public_services || local_relay) {
+			return Err(NetworkingError::Transport(
+				"this is a test build: networking needs the test's permission and a local relay"
+					.to_string(),
+			));
+		}
+
 		// Create Iroh endpoint with discovery and relay configuration
 		let secret_key = self.identity.to_iroh_secret_key()?;
 
@@ -289,8 +300,6 @@ impl NetworkingService {
 					REMOTE_OPS_ALPN.to_vec(),
 				])
 				.relay_mode(relay_mode)
-				.discovery(PkarrPublisher::n0_dns())
-				.discovery(DnsDiscovery::n0_dns())
 				.bind_addr_v4(std::net::SocketAddrV4::new(
 					std::net::Ipv4Addr::UNSPECIFIED,
 					0,
@@ -301,6 +310,14 @@ impl NetworkingService {
 					0,
 					0,
 				));
+			builder = if public_services {
+				builder
+					.discovery(PkarrPublisher::n0_dns())
+					.discovery(DnsDiscovery::n0_dns())
+			} else {
+				// The builder's preset adds the public discovery services.
+				builder.clear_discovery()
+			};
 			if with_mdns {
 				builder = builder.discovery(MdnsDiscovery::builder());
 			}
