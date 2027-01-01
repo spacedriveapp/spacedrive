@@ -17,6 +17,9 @@ use tokio::time::timeout;
 mod wait;
 use wait::{wait_for_connected_device, wait_for_dir_files, wait_for_file, wait_for_file_matching};
 
+#[path = "helpers/local_network.rs"]
+mod local_network;
+
 /// Alice's cross-device copy scenario - sender role
 #[tokio::test]
 #[ignore] // Only run when explicitly called via subprocess
@@ -444,6 +447,7 @@ async fn bob_cross_device_copy_scenario() {
 /// Main test orchestrator - spawns cargo test subprocesses
 #[tokio::test]
 async fn test_cross_device_copy() {
+	local_network::allow_networking();
 	// Clean up any old test files
 	let _ = std::fs::remove_dir_all("/tmp/spacedrive-cross-device-copy-test");
 	let _ = std::fs::remove_dir_all("/tmp/received_files");

@@ -254,6 +254,16 @@ relay is the only path between the two cores. Both variables are read by the
 core itself (`service::network::core`), so a self-hosted relay works the same
 way outside tests.
 
+### `local_network.rs` - Networking Without Public Services
+
+Test builds start no networking, whatever the config says: a default-config
+core has none, and `init_networking` returns an error. A suite that needs it
+calls `local_network::allow_networking()` in its orchestrating test. That
+starts a relay on loopback and sets `SD_RELAY_URL` and `SD_TEST_NETWORK`,
+which the spawned roles inherit. Even then a test build publishes to and
+queries no public service. mDNS stays on, so these suites do announce
+themselves on the local network. The gate is the `sd-network-guard` crate.
+
 ### `sync_transport.rs` - Mock Network Transport
 
 Mock implementation of `NetworkTransport` for testing sync without real networking.

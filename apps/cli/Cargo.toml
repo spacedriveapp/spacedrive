@@ -42,6 +42,7 @@ uuid        = { version = "1", features = ["serde", "v4"] }
 [dev-dependencies]
 # Tests boot a core, which must not write to the disks of the machine.
 sd-volume-guard = { path = "../../crates/volume-guard", features = ["enforce"] }
+sd-network-guard = { path = "../../crates/network-guard", features = ["enforce"] }
 rmcp     = { version = "3", default-features = false, features = ["client", "transport-child-process"] }
 tempfile = "3.14"
 

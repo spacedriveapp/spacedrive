@@ -14,6 +14,9 @@ use tokio::time::timeout;
 mod wait;
 use wait::{wait_for_connected_device, wait_for_file};
 
+#[path = "helpers/local_network.rs"]
+mod local_network;
+
 /// Alice's pairing scenario - ALL logic stays in this test file!
 #[tokio::test]
 #[ignore] // Only run when explicitly called via subprocess
@@ -237,6 +240,7 @@ async fn bob_pairing_scenario() {
 /// Main test orchestrator - spawns cargo test subprocesses
 #[tokio::test]
 async fn test_device_pairing() {
+	local_network::allow_networking();
 	const PAIRING_CODE_PATH: &str = "/tmp/spacedrive-pairing-test/pairing_code.txt";
 
 	// Clean up stale pairing code file from previous test runs

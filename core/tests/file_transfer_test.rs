@@ -14,6 +14,9 @@ use wait::{
 	wait_for_transfer,
 };
 
+#[path = "helpers/local_network.rs"]
+mod local_network;
+
 /// Alice's file transfer scenario - sender role
 #[tokio::test]
 #[ignore] // Only run when explicitly called via subprocess
@@ -525,6 +528,7 @@ async fn bob_file_transfer_scenario() {
 /// Main test orchestrator - spawns cargo test subprocesses for file transfer
 #[tokio::test]
 async fn test_file_transfer() {
+	local_network::allow_networking();
 	// Clean up any old test files to avoid race conditions
 	let _ = std::fs::remove_dir_all("/tmp/spacedrive-file-transfer-test");
 	let _ = std::fs::remove_dir_all("/tmp/received_files");

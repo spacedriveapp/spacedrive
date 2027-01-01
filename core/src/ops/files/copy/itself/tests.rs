@@ -727,3 +727,21 @@ async fn different_files_named_in_two_unicode_forms_are_not_one() {
 		assert_eq!(allowed, Ok(()), "{}", target.display());
 	}
 }
+
+/// A move to another device is refused rather than run as a copy that
+/// reports a move: the source keeps every byte and the job says why.
+#[tokio::test]
+async fn a_move_to_another_device_is_refused() {
+	let fixture = Fixture::new().await;
+	let into = populate(&fixture.source);
+	let sources = SdPathBatch::new(vec![here(&into)]);
+	let remote = SdPath::physical("another-device".to_string(), "/remote/dst/");
+	let mut job = FileCopyJob::new_move(sources, remote, MoveMode::Move);
+	job.options.conflict_resolution = Some(FileConflictResolution::Skip);
+	let before = tree(&fixture.source);
+	let (done, failed, status, error) = run(&fixture, job).await;
+	assert_eq!(tree(&fixture.source), before, "files changed");
+	assert_eq!((done, failed), (0, 1), "{error}");
+	assert_eq!(status, CopyFileStatus::Failed);
+	assert_eq!(error, crate::ops::files::copy::job::CROSS_DEVICE_MOVE);
+}

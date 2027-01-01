@@ -44,6 +44,9 @@ pub struct FileTransferProtocolHandler {
 	/// Partials for pushes this device is receiving, keyed by transfer id.
 	/// Removing an entry without committing it deletes the partial.
 	staged: Arc<std::sync::Mutex<HashMap<Uuid, StagedReceive>>>,
+	/// Pushes whose sender asked to replace what is at the destination.
+	/// Every other push lands only where nothing is.
+	replacing: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
 	/// Protocol configuration
 	config: TransferConfig,
 	/// Device registry for session keys
@@ -212,6 +215,12 @@ pub enum FileTransferMessage {
 		/// Error message if rejected
 		error: Option<String>,
 	},
+
+	/// Sent before a `TransferRequest` whose file may replace what is at its
+	/// destination. Without it a push never replaces anything. A receiver
+	/// that predates it cannot read it and passes over it. Keep it last, so
+	/// the variants before it keep their numbers on the wire.
+	TransferPolicy { transfer_id: Uuid, replace: bool },
 }
 
 /// Types of transfer errors
@@ -244,6 +253,7 @@ impl FileTransferProtocolHandler {
 		Self {
 			sessions: Arc::new(RwLock::new(HashMap::new())),
 			staged: Arc::new(std::sync::Mutex::new(HashMap::new())),
+			replacing: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
 			config,
 			device_registry: None,
 			logger,
@@ -318,6 +328,15 @@ impl FileTransferProtocolHandler {
 			}
 			FileTransferMessage::TransferFinalAck { transfer_id } => {
 				format!("TransferFinalAck {{ transfer_id: {} }}", transfer_id)
+			}
+			FileTransferMessage::TransferPolicy {
+				transfer_id,
+				replace,
+			} => {
+				format!(
+					"TransferPolicy {{ transfer_id: {}, replace: {} }}",
+					transfer_id, replace
+				)
 			}
 			FileTransferMessage::PullRequest {
 				transfer_id,
@@ -457,6 +476,8 @@ impl FileTransferProtocolHandler {
 			.unwrap()
 			.remove(&transfer_id)
 			.ok_or_else(|| NetworkingError::transfer_not_found_error(transfer_id))?;
+		// Taken first, so a push that fails below leaves nothing behind.
+		let replace = self.replacing.lock().unwrap().remove(&transfer_id);
 
 		let landed = tokio::fs::metadata(staged.path())
 			.await
@@ -489,12 +510,30 @@ impl FileTransferProtocolHandler {
 			}
 		}
 
-		staged.commit(&destination).await.map_err(|e| {
-			NetworkingError::file_system_error(format!(
-				"Failed to move received file into place: {}",
-				e
-			))
+		let mut staged = staged;
+		let committed = if replace {
+			staged.commit(&destination).await
+		} else {
+			staged.commit_new(&destination).await
+		};
+		committed.map_err(|e| {
+			if e.kind() == std::io::ErrorKind::AlreadyExists {
+				NetworkingError::file_system_error(format!(
+					"{} already exists, so nothing was replaced",
+					destination.display()
+				))
+			} else {
+				NetworkingError::file_system_error(format!(
+					"Failed to move received file into place: {}",
+					e
+				))
+			}
 		})
+	}
+
+	/// Let the push `transfer_id` replace what is at its destination.
+	pub(crate) fn allow_replacing(&self, transfer_id: Uuid) {
+		self.replacing.lock().unwrap().insert(transfer_id);
 	}
 
 	/// Get all allowed paths by combining static allowed_paths with every
@@ -1719,6 +1758,14 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 										.await;
 								}
 							}
+							FileTransferMessage::TransferPolicy {
+								transfer_id,
+								replace,
+							} => {
+								if replace {
+									self.allow_replacing(transfer_id);
+								}
+							}
 							FileTransferMessage::FileChunk {
 								transfer_id,
 								chunk_index,
@@ -2207,6 +2254,7 @@ mod tests {
 		let payload = vec![2u8; 1024];
 		let (transfer_id, destination) =
 			accept_push(&handler, &root, "shrunk.bin", payload.len() as u64).await;
+		handler.allow_replacing(transfer_id);
 		tokio::fs::write(&destination, vec![1u8; 10 * 1024])
 			.await
 			.unwrap();
@@ -2230,6 +2278,7 @@ mod tests {
 			.unwrap();
 
 		let (transfer_id, destination) = accept_push(&handler, &root, "emptied.bin", 0).await;
+		handler.allow_replacing(transfer_id);
 		assert_eq!(
 			tokio::fs::metadata(&destination).await.unwrap().len(),
 			10 * 1024,
@@ -2243,6 +2292,99 @@ mod tests {
 			.expect("a zero-byte push verifies against the empty partial");
 		assert_eq!(tokio::fs::metadata(&destination).await.unwrap().len(), 0);
 		assert!(partials(&root).is_empty());
+	}
+
+	/// A push lands only where nothing is, unless its sender asked to
+	/// replace: a sender under Skip or Keep Both never asks, and neither does
+	/// one that predates the request. The old file keeps its bytes and the
+	/// partial goes.
+	#[tokio::test]
+	async fn a_push_replaces_an_existing_file_only_when_asked() {
+		for replace in [false, true] {
+			let handler = FileTransferProtocolHandler::new_default(Arc::new(SilentLogger));
+			let (_dir, root) = temp_root();
+			let destination = root.join("there.bin");
+			tokio::fs::write(&destination, b"the only copy")
+				.await
+				.unwrap();
+			let payload = vec![4u8; 100 * 1024];
+			let (transfer_id, destination) =
+				accept_push(&handler, &root, "there.bin", payload.len() as u64).await;
+			if replace {
+				handler.allow_replacing(transfer_id);
+			}
+			push_chunks(&handler, transfer_id, &payload).await;
+			let result = handler
+				.handle_incoming_transfer_complete(
+					transfer_id,
+					blake3::hash(&payload).to_hex().to_string(),
+					payload.len() as u64,
+				)
+				.await;
+			if replace {
+				result.expect("asked to replace");
+				assert_eq!(tokio::fs::read(&destination).await.unwrap(), payload);
+			} else {
+				let error = result.expect_err("nothing may be replaced");
+				assert!(error.to_string().contains("already exists"), "{error}");
+				assert_eq!(
+					tokio::fs::read(&destination).await.unwrap(),
+					b"the only copy"
+				);
+			}
+			crate::service::network::protocol::staged_receive::tests::eventually(
+				"the partial to be removed",
+				|| partials(&root).is_empty(),
+			)
+			.await;
+		}
+	}
+
+	/// Over a stream, the sender's `TransferPolicy` is what lets a push
+	/// replace; without it the receiver refuses and says why.
+	#[tokio::test]
+	async fn a_pushed_stream_replaces_only_after_a_replace_policy() {
+		let served = Served::new();
+		let peer = NetworkIdentity::new().await.unwrap();
+		let node = peer.node_id();
+		served.pair(Uuid::new_v4(), &peer).await;
+		let payload = vec![6u8; 70 * 1024];
+		let destination = served.root.join("pushed.bin");
+
+		std::fs::write(&destination, b"old").unwrap();
+		let transfer_id = Uuid::new_v4();
+		let (reply, _) = run_stream(
+			&served.handler,
+			node,
+			push_stream(transfer_id, &destination, &payload),
+		)
+		.await;
+		assert!(
+			matches!(
+				&messages(&reply)[..],
+				[FileTransferMessage::TransferError { message, .. }] if message.contains("already exists")
+			),
+			"{:?}",
+			messages(&reply)
+		);
+		assert_eq!(std::fs::read(&destination).unwrap(), b"old");
+
+		let transfer_id = Uuid::new_v4();
+		let mut stream = frame(&FileTransferMessage::TransferPolicy {
+			transfer_id,
+			replace: true,
+		});
+		stream.extend(push_stream(transfer_id, &destination, &payload));
+		let (reply, _) = run_stream(&served.handler, node, stream).await;
+		assert!(
+			matches!(
+				messages(&reply)[..],
+				[FileTransferMessage::TransferFinalAck { transfer_id: id }] if id == transfer_id
+			),
+			"{:?}",
+			messages(&reply)
+		);
+		assert_eq!(std::fs::read(&destination).unwrap(), payload);
 	}
 
 	#[tokio::test]
