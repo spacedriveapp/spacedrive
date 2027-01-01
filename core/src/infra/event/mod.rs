@@ -135,6 +135,11 @@ pub enum Event {
 	// Pairing events
 	ProxyPairingConfirmationRequired {
 		session_id: Uuid,
+		/// With `vouchee_node_id`, names the device an answer applies to.
+		/// The names below are the voucher's choice.
+		vouchee_device_id: Uuid,
+		vouchee_node_id: String,
+		reason: crate::service::network::protocol::pairing::VouchPromptReason,
 		vouchee_device_name: String,
 		vouchee_device_os: String,
 		voucher_device_name: String,

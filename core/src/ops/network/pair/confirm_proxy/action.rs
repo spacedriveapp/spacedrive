@@ -5,6 +5,8 @@ use crate::infra::action::{error::ActionError, CoreAction};
 
 pub struct PairConfirmProxyAction {
 	pub session_id: uuid::Uuid,
+	pub vouchee_device_id: uuid::Uuid,
+	pub vouchee_node_id: iroh::EndpointId,
 	pub accepted: bool,
 }
 
@@ -15,6 +17,11 @@ impl CoreAction for PairConfirmProxyAction {
 	fn from_input(input: Self::Input) -> std::result::Result<Self, String> {
 		Ok(Self {
 			session_id: input.session_id,
+			vouchee_device_id: input.vouchee_device_id,
+			vouchee_node_id: input
+				.vouchee_node_id
+				.parse()
+				.map_err(|_| "Invalid node ID".to_string())?,
 			accepted: input.accepted,
 		})
 	}
@@ -36,7 +43,12 @@ impl CoreAction for PairConfirmProxyAction {
 				.downcast_ref::<crate::service::network::protocol::PairingProtocolHandler>(
 			) {
 				let result = pairing
-					.confirm_proxy_pairing(self.session_id, self.accepted)
+					.confirm_proxy_pairing(
+						self.session_id,
+						self.vouchee_device_id,
+						self.vouchee_node_id,
+						self.accepted,
+					)
 					.await;
 
 				match result {

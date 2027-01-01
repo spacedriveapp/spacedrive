@@ -1,6 +1,7 @@
 use std::{path::Path, time::Duration};
 
 use super::*;
+use crate::service::network::protocol::staged_receive::identifies;
 use crate::{
 	domain::{SdPath, SdPathBatch},
 	infra::job::output::JobOutput,
@@ -629,29 +630,69 @@ const COMPOSED: &str = "\u{e9}.txt";
 #[cfg(unix)]
 const DECOMPOSED: &str = "e\u{301}.txt";
 
-/// A link may spell its target in another Unicode form than the volume holds
-/// it. Only the check is called, so nothing can reach the trash. No CI job
-/// runs this module on macOS, so the real case runs only on a developer's Mac.
+/// A link may spell its target in another Unicode form, or with the other
+/// sharp s, than the volume holds it. Only the check is called, so nothing
+/// can reach the trash. No CI job runs this module on macOS, so the real case
+/// runs only on a developer's Mac.
 #[cfg(unix)]
 #[tokio::test]
 async fn a_link_that_spells_its_target_in_another_unicode_form_is_followed() {
-	let dir = tempfile::tempdir().unwrap();
-	let (src, other) = (dir.path().join("src"), dir.path().join("other"));
-	std::fs::create_dir(&src).unwrap();
-	std::fs::create_dir(&other).unwrap();
-	let real = src.join(COMPOSED);
-	std::fs::write(&real, b"a").unwrap();
-	if src.join(DECOMPOSED).exists() {
-		eprintln!("this volume takes both spellings for one name");
-	} else {
-		eprintln!("this volume keeps both spellings: a hard link stands in");
-		std::fs::hard_link(&real, src.join(DECOMPOSED)).unwrap();
-	}
-	let link = other.join(COMPOSED);
-	symlink(&src.join(DECOMPOSED), &link);
+	for (held, spelled) in [(COMPOSED, DECOMPOSED), ("\u{df}.txt", "\u{1e9e}.txt")] {
+		let dir = tempfile::tempdir().unwrap();
+		let (src, other) = (dir.path().join("src"), dir.path().join("other"));
+		std::fs::create_dir(&src).unwrap();
+		std::fs::create_dir(&other).unwrap();
+		let real = src.join(held);
+		std::fs::write(&real, b"a").unwrap();
+		if src.join(spelled).exists() {
+			eprintln!("this volume takes {held} and {spelled} for one name");
+		} else {
+			eprintln!("this volume keeps {held} and {spelled}: a hard link stands in");
+			std::fs::hard_link(&real, src.join(spelled)).unwrap();
+		}
+		let link = other.join(held);
+		symlink(&src.join(spelled), &link);
 
-	let error = refuse_replacing_own_target(&link, &real).await.unwrap_err();
-	assert!(error.contains("into itself"), "{error}");
+		let error = refuse_replacing_own_target(&link, &real).await.unwrap_err();
+		assert!(error.contains("into itself"), "{error}");
+	}
+}
+
+/// Where files are not numbered, what the folder lists tells one entry under
+/// two spellings from two entries.
+#[test]
+fn without_file_numbers_the_folder_listing_tells_one_entry_from_two() {
+	let dir = tempfile::tempdir().unwrap();
+	let root = dir.path().canonicalize().unwrap();
+	let (held, spelled) = (root.join("a.txt"), root.join("A.TXT"));
+	std::fs::write(&held, b"a").unwrap();
+	if !spelled.exists() {
+		std::fs::write(&spelled, b"b").unwrap();
+	}
+	let unnumbered = |_: &Path| None;
+	let lists =
+		|names: &'static [&str]| move |_: &Path| Ok(names.iter().map(|name| name.into()).collect());
+	let ask =
+		|target: &Path, names| same_entry_on(target, &held, unnumbered, lists(names)).unwrap();
+
+	assert!(ask(&spelled, &["a.txt"]), "one name for the volume");
+	assert!(!ask(&spelled, &["a.txt", "A.TXT"]), "two entries");
+	assert!(ask(&held, &["a.txt"]), "the name as written");
+	assert!(!ask(&root.join("b.txt"), &["a.txt"]), "another name");
+	// A spelling that leads nowhere is not the entry.
+	std::fs::create_dir(root.join("sub")).unwrap();
+	assert!(!ask(&root.join("sub/A.TXT"), &["a.txt"]), "another folder");
+	// Numbers, where there are some, still decide without a listing.
+	let numbered = |path: &Path| Some((1, if path == held.as_path() { 7 } else { 8 }));
+	let listing = |_: &Path| -> io::Result<Vec<OsString>> { panic!("no listing needed") };
+	assert!(!same_entry_on(&spelled, &held, numbered, listing).unwrap());
+}
+
+#[test]
+fn a_file_number_of_zero_or_all_ones_identifies_nothing() {
+	assert!(identifies(7));
+	assert!(!identifies(0));
+	assert!(!identifies(u64::MAX));
 }
 
 /// Two files are not one because their names differ only in Unicode form.
