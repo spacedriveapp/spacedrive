@@ -377,12 +377,25 @@ async fn restore_artifact(replica_dir: &std::path::Path, info: &RemoteSourceInfo
 /// than being deleted, and re-pairing rebuilds replicas through an ordinary
 /// sync. Returns how many loaded shares were dropped.
 ///
-/// Call it once the pairing has ended. It waits for a sync that is finishing,
+/// Call it once the device was revoked. It waits for a sync that is finishing,
 /// which would otherwise put back what is dropped here; the end of the pairing
-/// stops one that waits for the device.
+/// stops one that waits for the device. A sync under a newer pairing that ran
+/// first has dropped them already, and what it holds now stays.
 pub async fn drop_device_replicas(context: &Arc<CoreContext>, device_id: Uuid) -> usize {
 	let lock = sync_lock(device_id);
 	let _guard = lock.lock().await;
+	let networking = context.networking.read().await.clone();
+	if let Some(networking) = networking {
+		let registry = networking.device_registry();
+		if !registry.write().await.take_revoked_replicas(device_id) {
+			return 0;
+		}
+	}
+	remove_replicas(context, device_id).await
+}
+
+/// Drop what is held of a device. The caller holds its sync lock.
+async fn remove_replicas(context: &Arc<CoreContext>, device_id: Uuid) -> usize {
 	let dropped = {
 		let mut shares = shares_map().write().await;
 		let ids: Vec<Uuid> = shares
@@ -1482,7 +1495,16 @@ pub async fn sync_device(
 	let _guard = lock.lock().await;
 	// What this pass learns is published only while the pairing it started
 	// under lasts.
-	let (_, _, lease) = paired_node(context, device_id).await?;
+	let (networking, _, lease) = paired_node(context, device_id).await?;
+	// Replicas from a revoked pairing go before this one adds its own.
+	let revoked = {
+		let registry = networking.device_registry();
+		let mut registry = registry.write().await;
+		registry.take_revoked_replicas(device_id)
+	};
+	if revoked {
+		remove_replicas(context, device_id).await;
+	}
 	let (response, _) = request(context, device_id, &ByteRangeRequest::ListSources).await?;
 	let sources = match response {
 		ByteRangeResponse::Sources(s) => s,
