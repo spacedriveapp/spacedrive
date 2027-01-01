@@ -3,8 +3,18 @@
 //! This test demonstrates that session keys survive a daemon restart.
 //! Alice and Bob pair, then Alice restarts her daemon, and finally transfers files.
 
-use sd_core::{domain::content_identity::ContentHashGenerator, testing::CargoTestRunner, Core};
-use std::{env, path::PathBuf, time::Duration};
+use sd_core::{
+	domain::content_identity::ContentHashGenerator,
+	ops::files::copy::{CopyFileStatus, FileCopyJob},
+	service::file_sharing::{SharingOptions, SharingTarget, TransferId},
+	testing::CargoTestRunner,
+	Core,
+};
+use std::{
+	env,
+	path::{Path, PathBuf},
+	time::Duration,
+};
 use tokio::time::timeout;
 
 #[path = "helpers/wait.rs"]
@@ -518,6 +528,10 @@ const KILL_TEST_DIR: &str = "/tmp/spacedrive-kill-receive-test";
 const KILL_RECEIVED_DIR: &str = "/tmp/received_files_kill";
 const KILL_FILE_NAME: &str = "big.bin";
 const KILL_OLD_CONTENTS: &[u8] = b"old contents, kept until the new file verifies";
+/// A small file already at the destination, for the push that is refused.
+const REFUSAL_FILE_NAME: &str = "keep.txt";
+const REFUSAL_OLD_CONTENTS: &[u8] = b"the file the receiver already had";
+const REFUSAL_NEW_CONTENTS: &[u8] = b"a different file, sent without asking to replace";
 /// Large enough that the receive is still in flight when the receiver dies.
 const KILL_FILE_SIZE: usize = 256 * 1024 * 1024;
 
@@ -532,9 +546,85 @@ fn received_entries() -> (Vec<String>, Vec<String>) {
 		.filter_map(|entry| entry.ok())
 		.map(|entry| entry.file_name().to_string_lossy().to_string())
 		.collect();
-	names
+	let (mut partials, mut others): (Vec<String>, Vec<String>) = names
 		.into_iter()
-		.partition(|name| name.ends_with(".sdpart"))
+		.partition(|name| name.ends_with(".sdpart"));
+	partials.sort();
+	others.sort();
+	(partials, others)
+}
+
+/// The files the receiver should hold once the scenario is over.
+fn expected_received() -> Vec<String> {
+	vec![KILL_FILE_NAME.to_string(), REFUSAL_FILE_NAME.to_string()]
+}
+
+/// A share that asks to replace what is at the destination. A share replaces
+/// nothing unless it says so, and the big file has an old copy to replace.
+fn replace_options() -> SharingOptions {
+	SharingOptions {
+		destination_path: PathBuf::from(KILL_RECEIVED_DIR),
+		overwrite: true,
+		..Default::default()
+	}
+}
+
+/// What a sender that does not ask to replace is told when the file is
+/// already there. The receiver refuses and the sender's job records it.
+async fn assert_default_push_is_refused(core: &Core, receiver_id: uuid::Uuid, data_dir: &Path) {
+	let source_dir = data_dir.join("test_files");
+	std::fs::create_dir_all(&source_dir).unwrap();
+	let source = source_dir.join(REFUSAL_FILE_NAME);
+	std::fs::write(&source, REFUSAL_NEW_CONTENTS).unwrap();
+
+	// `share_with_device` is the no-replace path: it must not overwrite.
+	let transfer_id = core
+		.services
+		.file_sharing
+		.share_with_device(
+			vec![source],
+			receiver_id,
+			Some(PathBuf::from(KILL_RECEIVED_DIR)),
+		)
+		.await
+		.expect("Alice: refused share failed to start");
+	// Whether the job ends as completed or failed is not what this checks:
+	// it is what the job says it did with the one file.
+	let _ = wait_for_transfer(core, &transfer_id, Duration::from_secs(60))
+		.await
+		.expect("Alice: the refused share never finished");
+
+	let TransferId::JobId { job_id, library_id } = transfer_id else {
+		panic!("Alice: a paired share is a job");
+	};
+	let library = core
+		.context
+		.get_library(library_id)
+		.await
+		.expect("Alice: library");
+	let row = library
+		.jobs()
+		.database()
+		.get_job(job_id.into())
+		.await
+		.expect("Alice: jobs database")
+		.expect("Alice: job row");
+	let saved: FileCopyJob = rmp_serde::from_slice(&row.state).expect("Alice: job state");
+	let copied: usize = saved.tallies.iter().map(|tally| tally.copied).sum();
+	let failed: usize = saved.tallies.iter().map(|tally| tally.failed).sum();
+	assert_eq!(
+		(copied, failed),
+		(0, 1),
+		"the refused file must count as one failure: {:?}",
+		saved.job_metadata.files
+	);
+	let entry = &saved.job_metadata.files[0];
+	assert_eq!(entry.status, CopyFileStatus::Failed);
+	let error = entry.error.clone().unwrap_or_default();
+	assert!(
+		error.contains("already exists"),
+		"the job must say why: {error}"
+	);
 }
 
 async fn allow_kill_received_dir(core: &Core) {
@@ -595,6 +685,9 @@ async fn alice_kill_receive_scenario() {
 		.await
 		.expect("Alice: Bob never confirmed pairing");
 
+	assert_default_push_is_refused(&core, receiver_id, &data_dir).await;
+	std::fs::write(kill_marker("refusal_checked.txt"), "checked").unwrap();
+
 	let source_dir = data_dir.join("test_files");
 	std::fs::create_dir_all(&source_dir).unwrap();
 	let source = source_dir.join(KILL_FILE_NAME);
@@ -612,10 +705,10 @@ async fn alice_kill_receive_scenario() {
 	tracing::info!("Alice: Sending the first copy, which Bob will not live to finish");
 	core.services
 		.file_sharing
-		.share_with_device(
+		.share_files(
 			vec![source.clone()],
-			receiver_id,
-			Some(PathBuf::from(KILL_RECEIVED_DIR)),
+			SharingTarget::PairedDevice(receiver_id),
+			replace_options(),
 		)
 		.await
 		.expect("Alice: first share failed to start");
@@ -634,13 +727,14 @@ async fn alice_kill_receive_scenario() {
 	let transfer_id = core
 		.services
 		.file_sharing
-		.share_with_device(
+		.share_files(
 			vec![source],
-			receiver_id,
-			Some(PathBuf::from(KILL_RECEIVED_DIR)),
+			SharingTarget::PairedDevice(receiver_id),
+			replace_options(),
 		)
 		.await
-		.expect("Alice: second share failed to start");
+		.expect("Alice: second share failed to start")
+		.remove(0);
 	let completed = wait_for_transfer(&core, &transfer_id, Duration::from_secs(180))
 		.await
 		.unwrap_or(false);
@@ -718,6 +812,8 @@ async fn test_file_transfer_kill_mid_receive() {
 	std::fs::create_dir_all(KILL_RECEIVED_DIR).unwrap();
 	let destination = PathBuf::from(KILL_RECEIVED_DIR).join(KILL_FILE_NAME);
 	std::fs::write(&destination, KILL_OLD_CONTENTS).unwrap();
+	let refusal_destination = PathBuf::from(KILL_RECEIVED_DIR).join(REFUSAL_FILE_NAME);
+	std::fs::write(&refusal_destination, REFUSAL_OLD_CONTENTS).unwrap();
 
 	let mut runner = CargoTestRunner::for_test_file("file_transfer_with_restart_test")
 		.with_timeout(Duration::from_secs(300))
@@ -726,6 +822,33 @@ async fn test_file_transfer_kill_mid_receive() {
 		.add_subprocess("bob_restarted", "bob_kill_receive_scenario");
 	runner.spawn_single_process("alice").await.unwrap();
 	runner.spawn_single_process("bob").await.unwrap();
+
+	// Alice's first send asks for no replacement, onto a file Bob has. It
+	// is refused, and neither the file nor a partial is left changed.
+	if wait_for_file(kill_marker("refusal_checked.txt"), Duration::from_secs(120))
+		.await
+		.is_err()
+	{
+		for (name, output) in runner.get_all_outputs() {
+			println!("\n{} output:\n{}", name, output);
+		}
+		runner.kill_all().await;
+		panic!("Alice never confirmed the refused push");
+	}
+	assert_eq!(
+		std::fs::read(&refusal_destination).unwrap(),
+		REFUSAL_OLD_CONTENTS,
+		"a push that did not ask to replace must leave the file as it was"
+	);
+	let cleared = std::time::Instant::now();
+	while !received_entries().0.is_empty() {
+		assert!(
+			cleared.elapsed() < Duration::from_secs(10),
+			"a refused push left a partial: {:?}",
+			received_entries().0
+		);
+		tokio::time::sleep(Duration::from_millis(50)).await;
+	}
 
 	// Kill Bob as soon as received bytes exist on disk.
 	let started = std::time::Instant::now();
@@ -758,7 +881,7 @@ async fn test_file_transfer_kill_mid_receive() {
 		"a killed receive must leave the old destination untouched"
 	);
 	let (partials, others) = received_entries();
-	assert_eq!(others, vec![KILL_FILE_NAME.to_string()]);
+	assert_eq!(others, expected_received());
 	assert_eq!(
 		partials.len(),
 		1,
@@ -793,5 +916,10 @@ async fn test_file_transfer_kill_mid_receive() {
 	);
 	let (partials, others) = received_entries();
 	assert!(partials.is_empty(), "no partial may remain: {:?}", partials);
-	assert_eq!(others, vec![KILL_FILE_NAME.to_string()]);
+	assert_eq!(others, expected_received());
+	assert_eq!(
+		std::fs::read(&refusal_destination).unwrap(),
+		REFUSAL_OLD_CONTENTS,
+		"the refused file must still be as it was"
+	);
 }
