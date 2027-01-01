@@ -1,0 +1,11 @@
+[package]
+name = "sd-network-guard"
+version = "0.1.0"
+edition = "2021"
+description = "Keeps test builds from announcing themselves on the network"
+
+[features]
+# For dev-dependencies only: cargo applies those when it builds tests, examples
+# and benches. It is a crate of its own because a package that turns on its own
+# feature that way gets compiled twice for `cargo test --lib`.
+enforce = []

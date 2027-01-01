@@ -14,14 +14,10 @@ mod tests {
 	use uuid::Uuid;
 
 	/// Most unit tests build their core with no config file, so with the
-	/// default one, which has detection on. This is that config with
-	/// networking off, so the test announces nothing.
+	/// default one, which has detection on.
 	#[tokio::test]
 	async fn a_default_config_core_leaves_other_disks_alone() {
 		let data = tempfile::tempdir().expect("data dir");
-		let mut config = crate::config::AppConfig::default_with_dir(data.path().to_path_buf());
-		config.services.networking_enabled = false;
-		config.save().expect("config");
 		let core = crate::Core::new(data.path().to_path_buf())
 			.await
 			.expect("core");

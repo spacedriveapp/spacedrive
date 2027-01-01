@@ -246,12 +246,30 @@ impl NetworkingService {
 			return Ok(());
 		}
 
+		// Test builds only: see the `sd-network-guard` crate.
+		let public_services = sd_network_guard::permits_public_services();
+		let relay_url = configured_relay_url();
+		let local_relay = relay_url
+			.as_ref()
+			.is_some_and(|url| matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")));
+		if !sd_network_guard::permits_networking() || !(public_services || local_relay) {
+			return Err(NetworkingError::Transport(
+				"this is a test build: networking needs the test's permission and a local relay"
+					.to_string(),
+			));
+		}
+
 		// Create Iroh endpoint with discovery and relay configuration
 		let secret_key = self.identity.to_iroh_secret_key()?;
 
 		self.logger
 			.info(&format!(
-				"Creating endpoint with mDNS + pkarr discovery for node {}",
+				"Creating endpoint with {} discovery for node {}",
+				if public_services {
+					"mDNS + pkarr"
+				} else {
+					"no public"
+				},
 				self.node_id
 			))
 			.await;
@@ -266,7 +284,7 @@ impl NetworkingService {
 		// service can't bind and endpoint creation fails wholesale. Fall back to
 		// pkarr + DNS-only discovery in that case — remote pairing via node ID
 		// continues to work, we just lose local-network auto-discovery.
-		let relay_mode = match configured_relay_url() {
+		let relay_mode = match relay_url {
 			Some(url) => {
 				self.logger
 					.info(&format!("Using relay {url} from {RELAY_URL_ENV}"))
@@ -289,8 +307,6 @@ impl NetworkingService {
 					REMOTE_OPS_ALPN.to_vec(),
 				])
 				.relay_mode(relay_mode)
-				.discovery(PkarrPublisher::n0_dns())
-				.discovery(DnsDiscovery::n0_dns())
 				.bind_addr_v4(std::net::SocketAddrV4::new(
 					std::net::Ipv4Addr::UNSPECIFIED,
 					0,
@@ -301,6 +317,14 @@ impl NetworkingService {
 					0,
 					0,
 				));
+			builder = if public_services {
+				builder
+					.discovery(PkarrPublisher::n0_dns())
+					.discovery(DnsDiscovery::n0_dns())
+			} else {
+				// The builder's preset adds the public discovery services.
+				builder.clear_discovery()
+			};
 			if with_mdns {
 				builder = builder.discovery(MdnsDiscovery::builder());
 			}
@@ -316,7 +340,9 @@ impl NetworkingService {
 		let endpoint = match build_endpoint(!mdns_disabled).await {
 			Ok(ep) => {
 				self.logger
-					.info(if mdns_disabled {
+					.info(if !public_services {
+						"Endpoint bound successfully without pkarr or DNS discovery"
+					} else if mdns_disabled {
 						"Endpoint bound successfully with pkarr + DNS discovery"
 					} else {
 						"Endpoint bound successfully with mDNS + pkarr discovery enabled"
@@ -1521,15 +1547,23 @@ impl NetworkingService {
 
 		// Give pkarr sufficient time to publish our node address to dns.iroh.link
 		// Pkarr publishing to DHT can take 3-10 seconds to propagate
-		self.logger
-			.info("Waiting for pkarr to publish node address to dns.iroh.link...")
-			.await;
+		let public_services = sd_network_guard::permits_public_services();
+		if public_services {
+			self.logger
+				.info("Waiting for pkarr to publish node address to dns.iroh.link...")
+				.await;
+		}
 		tokio::time::sleep(tokio::time::Duration::from_secs(5)).await;
 
 		self.logger
 			.info(&format!(
-				"Pairing session {} ready for cross-network discovery via pkarr",
-				session_id
+				"Pairing session {} ready for {}",
+				session_id,
+				if public_services {
+					"cross-network discovery via pkarr"
+				} else {
+					"pairing, without pkarr"
+				}
 			))
 			.await;
 
