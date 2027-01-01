@@ -1472,6 +1472,7 @@ fn dispatch_steal_request<E: RunError>(
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::task::{InterruptionKind, TaskRemoteController, BEFORE_START};
 
 	#[derive(Debug, thiserror::Error)]
 	#[error("test error")]
@@ -1508,6 +1509,7 @@ mod tests {
 		assert!(matches!(done_rx.try_recv(), Ok(Ok(TaskStatus::Canceled))));
 	}
 
+	/// Runs until it is interrupted.
 	#[derive(Debug)]
 	struct StuckTask(TaskId);
 
@@ -1517,8 +1519,11 @@ mod tests {
 			self.0
 		}
 
-		async fn run(&mut self, _: &Interrupter) -> Result<ExecStatus, TestError> {
-			pending().await
+		async fn run(&mut self, interrupter: &Interrupter) -> Result<ExecStatus, TestError> {
+			Ok(match interrupter.await {
+				InterruptionKind::Pause => ExecStatus::Paused,
+				InterruptionKind::Cancel => ExecStatus::Canceled,
+			})
 		}
 	}
 
@@ -1556,6 +1561,40 @@ mod tests {
 		// Nothing is left in the queue to trip the lost-result check.
 		runner.tasks.drain(..).for_each(send_cancel_task_response);
 		assert!(matches!(ended, Ok(Ok(TaskStatus::Canceled))), "{ended:?}");
+	}
+
+	/// A pause made while the worker starts a task waits for the start, then
+	/// interrupts the task. Let in before it, the pause would only set a flag
+	/// that the worker has already read.
+	#[tokio::test]
+	async fn a_pause_waits_for_the_worker_to_start_the_task() {
+		let task_id = TaskId::new_v4();
+		let (interrupt_tx, interrupt_rx) = chan::bounded(1);
+		let controller = TaskRemoteController {
+			worktable: Arc::new(TaskWorktable::new(0, interrupt_tx)),
+			system_comm: SystemComm::detached(),
+			task_id,
+		};
+		BEFORE_START.set(Some(|worktable| {
+			assert!(worktable.start_is_locked(), "a pause could get in here");
+		}));
+		let run = handle_run_task_attempt::<TestError>(
+			task_id,
+			Box::new(StuckTask(task_id)),
+			&controller.worktable,
+			Arc::new(Interrupter::new(interrupt_rx)),
+		);
+		assert!(BEFORE_START.take().is_none(), "the task did not start");
+
+		timeout(ONE_MINUTE, controller.pause())
+			.await
+			.expect("in time")
+			.expect("paused");
+		let (_, ended) = timeout(ONE_MINUTE, run)
+			.await
+			.expect("the pause reached the task")
+			.expect("joined");
+		assert!(matches!(ended, Ok(Ok(ExecStatus::Paused))), "{ended:?}");
 	}
 
 	/// A channel lost any other way is still loud in debug builds.

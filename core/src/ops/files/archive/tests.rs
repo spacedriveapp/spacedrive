@@ -11,6 +11,7 @@ use std::{
 };
 
 use sd_store::file::FileKind;
+use tokio::sync::mpsc::UnboundedReceiver;
 
 use super::{
 	input::{ArchiveFormat, FileArchiveInput, FileExtractInput},
@@ -24,6 +25,7 @@ use crate::{
 		action::preflight::{PreviewableAction, ValidatedAction},
 		job::{
 			journal::Effect,
+			manager::JobManager,
 			output::JobOutput,
 			resume_tests::expect_interrupt,
 			types::{JobId, JobStatus},
@@ -35,6 +37,7 @@ use crate::{
 		plan::{ChangeKind, ConflictKind, PlanBasis},
 		trash::diverted,
 	},
+	volume::spelling::index_spelling,
 };
 
 const BOUND: Duration = Duration::from_secs(120);
@@ -45,9 +48,14 @@ type EntryHook = Box<dyn FnOnce(&AtomicBool) + Send>;
 static CHECKPOINT_HOOKS: Mutex<Vec<(PathBuf, CheckpointHook)>> = Mutex::new(Vec::new());
 static ENTRY_HOOKS: Mutex<Vec<(PathBuf, EntryHook)>> = Mutex::new(Vec::new());
 
+/// A resumed job's paths come back from its saved state in the index's
+/// spelling, so the spelling does not count.
 fn take_hook<H>(hooks: &Mutex<Vec<(PathBuf, H)>>, path: &Path) -> Option<H> {
 	let mut hooks = hooks.lock().unwrap();
-	let at = hooks.iter().position(|(wanted, _)| wanted == path)?;
+	let path = index_spelling(path);
+	let at = hooks
+		.iter()
+		.position(|(wanted, _)| index_spelling(wanted) == path)?;
 	Some(hooks.swap_remove(at).1)
 }
 
@@ -376,9 +384,9 @@ struct HeldExtract {
 }
 
 impl HeldExtract {
-	/// Every name in the archive is already at the destination. The held
-	/// entry cannot be written if it `fails`.
-	async fn new(on_conflict: MergeConflictPolicy, fails: bool) -> Self {
+	/// Every name in the archive is already at the destination. The last
+	/// `failing` entries up to the held one cannot be written.
+	async fn new(on_conflict: MergeConflictPolicy, failing: usize) -> Self {
 		let fixture = Fixture::new().await;
 		let bin = diverted::under(fixture.destination.parent().unwrap());
 		let input = FileExtractInput {
@@ -400,6 +408,9 @@ impl HeldExtract {
 		}
 		writer.finish().expect("finished");
 
+		for index in HELD + 1 - failing.max(1)..HELD {
+			fail_entry(&fixture, index);
+		}
 		let held = match on_conflict {
 			MergeConflictPolicy::KeepBoth => format!("{HELD:03} (1).txt"),
 			_ => format!("{HELD:03}.txt"),
@@ -412,7 +423,7 @@ impl HeldExtract {
 			let (stopped, let_go) = (stopped.clone(), let_go.clone());
 			let held = held.clone();
 			move |cancel: &AtomicBool| {
-				if fails {
+				if failing > 0 {
 					std::fs::create_dir(&held).expect("in the way");
 				}
 				let _ = held_tx.send(());
@@ -439,9 +450,69 @@ impl HeldExtract {
 	}
 }
 
+/// Put a folder in the way of a Keep both entry as it is about to be written.
+fn fail_entry(fixture: &Fixture, index: usize) {
+	let path = fixture.destination.join(format!("{index:03} (1).txt"));
+	let at = path.clone();
+	let hook = move |_: &AtomicBool| std::fs::create_dir(at).expect("in the way");
+	ENTRY_HOOKS.lock().unwrap().push((path, Box::new(hook)));
+}
+
+/// The names of the entries an extract reports as failed, in order.
+fn failed_names(output: &serde_json::Value) -> Vec<String> {
+	let failed = output["failed"].as_array().expect("failures");
+	failed
+		.iter()
+		.map(|problem| {
+			let path = Path::new(problem["path"].as_str().expect("path"));
+			path.file_name().unwrap().to_string_lossy().into_owned()
+		})
+		.collect()
+}
+
+/// Have the extract wait for a pause after its next checkpoint, which it
+/// reaches once the writer is `held`, if it is to be.
+fn interrupt_at_checkpoint(
+	archive: &Path,
+	held: Option<std::sync::mpsc::Receiver<()>>,
+) -> UnboundedReceiver<()> {
+	let (reached_tx, reached_rx) = tokio::sync::mpsc::unbounded_channel();
+	let hook = move |job| {
+		if let Some(held) = held {
+			tokio::task::block_in_place(|| held.recv_timeout(BOUND)).expect("held");
+		}
+		expect_interrupt(job);
+		let _ = reached_tx.send(());
+	};
+	CHECKPOINT_HOOKS
+		.lock()
+		.unwrap()
+		.push((archive.to_path_buf(), Box::new(hook)));
+	reached_rx
+}
+
+async fn pause_once_reached(jobs: &JobManager, job: JobId, reached: &mut UnboundedReceiver<()>) {
+	tokio::time::timeout(BOUND, reached.recv())
+		.await
+		.expect("in time")
+		.expect("reached the checkpoint");
+	tokio::time::timeout(BOUND, jobs.pause_job(job))
+		.await
+		.expect("in time")
+		.expect("paused");
+}
+
+async fn resume(jobs: &JobManager, job: JobId) {
+	tokio::time::timeout(BOUND, jobs.resume_job(job))
+		.await
+		.expect("in time")
+		.expect("resumed");
+}
+
 /// Pause an extract between an entry and the checkpoint after it, resume it,
-/// and check that every entry was written once.
-async fn pause_at_the_checkpoint(on_conflict: MergeConflictPolicy, fails: bool) {
+/// and check that every entry was written once, or reported if it is one of
+/// the `failing` last ones before the pause.
+async fn pause_at_the_checkpoint(on_conflict: MergeConflictPolicy, failing: usize) {
 	let HeldExtract {
 		fixture,
 		bin,
@@ -450,34 +521,14 @@ async fn pause_at_the_checkpoint(on_conflict: MergeConflictPolicy, fails: bool) 
 		held,
 		stopped,
 		let_go,
-	} = HeldExtract::new(on_conflict, fails).await;
-	let (reached_tx, mut reached_rx) = tokio::sync::mpsc::unbounded_channel();
-	CHECKPOINT_HOOKS.lock().unwrap().push((
-		archive,
-		Box::new(move |job| {
-			tokio::task::block_in_place(|| held.recv_timeout(BOUND)).expect("held");
-			expect_interrupt(job);
-			let _ = reached_tx.send(());
-		}),
-	));
-
+	} = HeldExtract::new(on_conflict, failing).await;
+	let mut reached = interrupt_at_checkpoint(&archive, Some(held));
 	let jobs = fixture.library.jobs();
 	let handle = jobs.dispatch(job).await.expect("dispatched");
-	tokio::time::timeout(BOUND, reached_rx.recv())
-		.await
-		.expect("in time")
-		.expect("reached the checkpoint");
-	tokio::time::timeout(BOUND, jobs.pause_job(handle.id()))
-		.await
-		.expect("in time")
-		.expect("paused");
+	pause_once_reached(jobs, handle.id(), &mut reached).await;
 	let writer_stopped = stopped.load(Ordering::SeqCst);
 	let_go.store(true, Ordering::SeqCst);
-
-	tokio::time::timeout(BOUND, jobs.resume_job(handle.id()))
-		.await
-		.expect("in time")
-		.expect("resumed");
+	resume(jobs, handle.id()).await;
 	let output = wait(handle.clone()).await;
 
 	let read = |name: String| std::fs::read_to_string(fixture.destination.join(name));
@@ -492,7 +543,7 @@ async fn pause_at_the_checkpoint(on_conflict: MergeConflictPolicy, fails: bool) 
 	assert_eq!(count(bin.path()), in_trash);
 	for index in 0..ENTRIES {
 		let name = format!("{index:03}.txt");
-		if fails && index == HELD {
+		if (HELD + 1 - failing..=HELD).contains(&index) {
 			continue;
 		}
 		if keeps_both {
@@ -509,9 +560,13 @@ async fn pause_at_the_checkpoint(on_conflict: MergeConflictPolicy, fails: bool) 
 	let journal = jobs.database().journal(handle.id()).await.expect("journal");
 	assert_eq!(
 		journal.len(),
-		ENTRIES - usize::from(fails),
+		ENTRIES - failing,
 		"each entry is recorded once"
 	);
+	let expected: Vec<String> = (HELD + 1 - failing..=HELD)
+		.map(|index| format!("{index:03} (1).txt"))
+		.collect();
+	assert_eq!(failed_names(&output), expected, "{output}");
 	// The held entry was dealt with before the writer stopped.
 	assert_eq!(output["extracted"], ENTRIES - HELD - 1, "{output}");
 	assert!(writer_stopped, "the writer outlived the paused run");
@@ -519,19 +574,49 @@ async fn pause_at_the_checkpoint(on_conflict: MergeConflictPolicy, fails: bool) 
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_extract_paused_at_a_checkpoint_keeps_both_once() {
-	pause_at_the_checkpoint(MergeConflictPolicy::KeepBoth, false).await;
+	pause_at_the_checkpoint(MergeConflictPolicy::KeepBoth, 0).await;
 }
 
 #[tokio::test(flavor = "multi_thread")]
 async fn an_extract_paused_at_a_checkpoint_overwrites_once() {
-	pause_at_the_checkpoint(MergeConflictPolicy::Overwrite, false).await;
+	pause_at_the_checkpoint(MergeConflictPolicy::Overwrite, 0).await;
 }
 
 /// An entry that failed right before the pause is not tried again under
-/// another name.
+/// another name, and is still reported.
 #[tokio::test(flavor = "multi_thread")]
 async fn an_extract_paused_after_a_failed_entry_moves_past_it() {
-	pause_at_the_checkpoint(MergeConflictPolicy::KeepBoth, true).await;
+	pause_at_the_checkpoint(MergeConflictPolicy::KeepBoth, 1).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extract_paused_after_several_failed_entries_reports_them_all() {
+	pause_at_the_checkpoint(MergeConflictPolicy::KeepBoth, 5).await;
+}
+
+/// Entries that failed in different runs are each reported once.
+#[tokio::test(flavor = "multi_thread")]
+async fn an_extract_paused_twice_reports_each_failed_entry_once() {
+	// Written by the second run, before its first checkpoint.
+	const LATER: usize = HELD + 20;
+
+	let extract = HeldExtract::new(MergeConflictPolicy::KeepBoth, 1).await;
+	fail_entry(&extract.fixture, LATER);
+	let jobs = extract.fixture.library.jobs();
+
+	let mut reached = interrupt_at_checkpoint(&extract.archive, Some(extract.held));
+	let handle = jobs.dispatch(extract.job).await.expect("dispatched");
+	pause_once_reached(jobs, handle.id(), &mut reached).await;
+	let mut reached = interrupt_at_checkpoint(&extract.archive, None);
+	resume(jobs, handle.id()).await;
+	pause_once_reached(jobs, handle.id(), &mut reached).await;
+	resume(jobs, handle.id()).await;
+	let output = wait(handle.clone()).await;
+
+	let expected = [HELD, LATER].map(|index| format!("{index:03} (1).txt"));
+	assert_eq!(failed_names(&output), expected, "{output}");
+	let journal = jobs.database().journal(handle.id()).await.expect("journal");
+	assert_eq!(journal.len(), ENTRIES - expected.len());
 }
 
 /// A checkpoint that cannot be saved fails the job, after its writer stops.
@@ -539,7 +624,7 @@ async fn an_extract_paused_after_a_failed_entry_moves_past_it() {
 async fn an_extract_that_cannot_save_its_checkpoint_stops_its_writer() {
 	use sea_orm::ConnectionTrait;
 
-	let held = HeldExtract::new(MergeConflictPolicy::KeepBoth, false).await;
+	let held = HeldExtract::new(MergeConflictPolicy::KeepBoth, 0).await;
 	let library = held.fixture.library.clone();
 	let runtime = tokio::runtime::Handle::current();
 	let writer_held = held.held;

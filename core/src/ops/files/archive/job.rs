@@ -9,7 +9,7 @@
 //! goes to the trash first, so the replacement can be undone.
 
 use std::{
-	collections::HashSet,
+	collections::{BTreeMap, HashSet},
 	io,
 	path::{Path, PathBuf},
 	sync::{
@@ -486,6 +486,11 @@ pub struct ExtractJob {
 	/// extract asked for by a paired device does.
 	#[serde(default)]
 	pub leave_links: bool,
+	/// What failed so far, by entry index, so that a resumed job still
+	/// reports it. State is saved by position: this stays the last field
+	/// saved, and is left out while empty, as older builds expect.
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	failed: BTreeMap<usize, ArchiveProblem>,
 	#[serde(skip, default = "Instant::now")]
 	started_at: Instant,
 }
@@ -496,7 +501,26 @@ impl ExtractJob {
 			input,
 			next: 0,
 			leave_links: false,
+			failed: BTreeMap::new(),
 			started_at: Instant::now(),
+		}
+	}
+
+	/// The position to save, with the failures behind it.
+	fn reached(&self) -> Resume {
+		Resume {
+			next: self.next,
+			failed: self.failed.clone(),
+		}
+	}
+
+	/// Take the position and failures from whichever of the job's own state
+	/// and its checkpoint is further on. The job's own state is, if the last
+	/// checkpoint was not saved.
+	fn continue_from(&mut self, checkpoint: Resume) {
+		if checkpoint.next > self.next {
+			self.next = checkpoint.next;
+			self.failed = checkpoint.failed;
 		}
 	}
 }
@@ -539,6 +563,9 @@ impl From<ExtractOutput> for JobOutput {
 #[derive(Debug, Serialize, Deserialize)]
 struct Resume {
 	next: usize,
+	/// As [`ExtractJob::failed`].
+	#[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+	failed: BTreeMap<usize, ArchiveProblem>,
 }
 
 /// One entry the worker writes, at its final path.
@@ -554,10 +581,12 @@ impl JobHandler for ExtractJob {
 
 	async fn run(&mut self, ctx: JobContext<'_>) -> JobResult<Self::Output> {
 		if let Some(resume) = ctx.load_state::<Resume>().await? {
-			// The job's own state is newer if the last checkpoint was not saved.
-			self.next = self.next.max(resume.next);
+			self.continue_from(resume);
 			ctx.log(format!("Resuming at entry {}", self.next));
 		}
+		// A failure at or past the position belongs to an entry that is
+		// about to be tried again.
+		self.failed.split_off(&self.next);
 		let (Some(archive), Some(destination)) = (
 			self.input.archive.as_local_path().map(Path::to_path_buf),
 			self.input
@@ -633,12 +662,15 @@ impl JobHandler for ExtractJob {
 								previous.insert(decision.entry.index, location);
 							}
 							Err(error) => {
-								output.failed.push(ArchiveProblem {
-									path: path.clone(),
-									reason: format!(
-										"could not set the previous file aside: {error}"
-									),
-								});
+								self.failed.insert(
+									decision.entry.index,
+									ArchiveProblem {
+										path: path.clone(),
+										reason: format!(
+											"could not set the previous file aside: {error}"
+										),
+									},
+								);
 								continue;
 							}
 						}
@@ -719,7 +751,7 @@ impl JobHandler for ExtractJob {
 					if since_checkpoint >= CHECKPOINT_EVERY {
 						since_checkpoint = 0;
 						before_checkpoint(&archive, ctx.id());
-						if let Err(error) = ctx.save_state(&Resume { next: self.next }).await {
+						if let Err(error) = ctx.save_state(&self.reached()).await {
 							not_saved = Some(error);
 							cancel.store(true, Ordering::Relaxed);
 						}
@@ -751,10 +783,13 @@ impl JobHandler for ExtractJob {
 							));
 						}
 					}
-					output.failed.push(ArchiveProblem {
-						path,
-						reason: error,
-					});
+					self.failed.insert(
+						index,
+						ArchiveProblem {
+							path,
+							reason: error,
+						},
+					);
 				}
 				Report::Done(result) => {
 					outcome = Some(result);
@@ -765,7 +800,7 @@ impl JobHandler for ExtractJob {
 		let _ = worker.await;
 		if cancel.load(Ordering::Relaxed) {
 			// Every entry the writer finished has been counted by now.
-			if let Err(error) = ctx.save_state(&Resume { next: self.next }).await {
+			if let Err(error) = ctx.save_state(&self.reached()).await {
 				ctx.log(format!("Could not save the position reached: {error}"));
 			}
 			return Err(match not_saved {
@@ -778,6 +813,7 @@ impl JobHandler for ExtractJob {
 				"could not read the archive: {error}"
 			)));
 		}
+		output.failed = std::mem::take(&mut self.failed).into_values().collect();
 
 		ctx.progress(Progress::generic(
 			GenericProgress::new(
@@ -911,4 +947,117 @@ fn zip_system_time(time: zip::DateTime) -> Option<std::time::SystemTime> {
 	)?;
 	let local = when.and_local_timezone(chrono::Local).single()?;
 	Some(local.into())
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::domain::SdPath;
+
+	/// The job's saved state before it kept failures.
+	#[derive(Debug, Serialize, Deserialize)]
+	struct OlderJob {
+		input: FileExtractInput,
+		next: usize,
+		#[serde(default)]
+		leave_links: bool,
+	}
+
+	/// The checkpoint before it kept failures.
+	#[derive(Debug, Serialize, Deserialize)]
+	struct OlderResume {
+		next: usize,
+	}
+
+	fn input() -> FileExtractInput {
+		FileExtractInput {
+			archive: SdPath::local("/a.zip"),
+			destination: SdPath::local("/to"),
+			on_conflict: MergeConflictPolicy::KeepBoth,
+			strip_components: 0,
+		}
+	}
+
+	fn failed(indexes: &[usize]) -> BTreeMap<usize, ArchiveProblem> {
+		let problem = |index: &usize| ArchiveProblem {
+			path: PathBuf::from(format!("/to/{index}")),
+			reason: "no space".to_string(),
+		};
+		indexes
+			.iter()
+			.map(|index| (*index, problem(index)))
+			.collect()
+	}
+
+	fn indexes(failed: &BTreeMap<usize, ArchiveProblem>) -> Vec<usize> {
+		failed.keys().copied().collect()
+	}
+
+	// The executor and the checkpoints both save with `rmp_serde::to_vec`.
+
+	#[test]
+	fn state_saved_by_an_older_build_loads() {
+		let state = rmp_serde::to_vec(&OlderJob {
+			input: input(),
+			next: 7,
+			leave_links: true,
+		})
+		.unwrap();
+		let job: ExtractJob = rmp_serde::from_slice(&state).unwrap();
+		assert_eq!((job.next, job.leave_links), (7, true));
+		assert_eq!(job.input, input());
+		assert!(job.failed.is_empty());
+
+		let checkpoint = rmp_serde::to_vec(&OlderResume { next: 9 }).unwrap();
+		let checkpoint: Resume = rmp_serde::from_slice(&checkpoint).unwrap();
+		assert_eq!(checkpoint.next, 9);
+		assert!(checkpoint.failed.is_empty());
+	}
+
+	/// An older build loads state that holds no failure, and refuses state
+	/// that does rather than dropping the failures.
+	#[test]
+	fn an_older_build_never_drops_a_saved_failure() {
+		let mut job = ExtractJob::new(input());
+		job.next = 7;
+		let state = rmp_serde::to_vec(&job).unwrap();
+		assert_eq!(rmp_serde::from_slice::<OlderJob>(&state).unwrap().next, 7);
+		let checkpoint = rmp_serde::to_vec(&job.reached()).unwrap();
+		let checkpoint: OlderResume = rmp_serde::from_slice(&checkpoint).unwrap();
+		assert_eq!(checkpoint.next, 7);
+
+		job.failed = failed(&[3]);
+		let state = rmp_serde::to_vec(&job).unwrap();
+		assert!(rmp_serde::from_slice::<OlderJob>(&state).is_err());
+		let checkpoint = rmp_serde::to_vec(&job.reached()).unwrap();
+		assert!(rmp_serde::from_slice::<OlderResume>(&checkpoint).is_err());
+	}
+
+	/// The position and the failures come from the same save, whichever of
+	/// the two is further on.
+	#[test]
+	fn the_failures_follow_the_position() {
+		for (checkpoint_at, next, expected) in [
+			(20, 20, vec![3, 15]),
+			(10, 10, vec![3, 8]),
+			(5, 10, vec![3, 8]),
+		] {
+			let mut job = ExtractJob::new(input());
+			job.next = 10;
+			job.failed = failed(&[3, 8]);
+			let checkpoint = Resume {
+				next: checkpoint_at,
+				failed: match checkpoint_at {
+					20 => failed(&[3, 15]),
+					10 => failed(&[3, 8]),
+					_ => failed(&[3]),
+				},
+			};
+			let state = rmp_serde::to_vec(&job).unwrap();
+			let mut job: ExtractJob = rmp_serde::from_slice(&state).unwrap();
+			let checkpoint = rmp_serde::to_vec(&checkpoint).unwrap();
+			job.continue_from(rmp_serde::from_slice(&checkpoint).unwrap());
+			assert_eq!((job.next, indexes(&job.failed)), (next, expected));
+		}
+	}
 }

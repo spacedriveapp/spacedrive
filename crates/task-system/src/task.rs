@@ -644,6 +644,13 @@ impl<E: RunError> Drop for CancelTaskOnDrop<E> {
 	}
 }
 
+#[cfg(test)]
+thread_local! {
+	/// Runs once, on the thread that marks a task started, just before it does.
+	pub(crate) static BEFORE_START: std::cell::Cell<Option<fn(&TaskWorktable)>> =
+		const { std::cell::Cell::new(None) };
+}
+
 #[derive(Debug)]
 pub struct TaskWorktable {
 	started: AtomicBool,
@@ -720,7 +727,20 @@ impl TaskWorktable {
 			.store(new_worker_id, Ordering::Release);
 	}
 
+	/// Whether someone holds [`TaskWorktable::lock_start`].
+	#[cfg(test)]
+	pub(crate) fn start_is_locked(&self) -> bool {
+		matches!(
+			self.start_lock.try_lock(),
+			Err(std::sync::TryLockError::WouldBlock)
+		)
+	}
+
 	pub fn set_started(&self) {
+		#[cfg(test)]
+		if let Some(check) = BEFORE_START.take() {
+			check(self);
+		}
 		self.started.store(true, Ordering::Relaxed);
 		self.is_running.store(true, Ordering::Relaxed);
 	}
