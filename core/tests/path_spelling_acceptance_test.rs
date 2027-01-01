@@ -906,6 +906,19 @@ async fn reopened(
 	roots: &[(Uuid, &Path, i64)],
 	away: impl FnOnce(),
 ) -> (Arc<Core>, Arc<Library>) {
+	reopened_on(core, library, data_dir, roots, None, away).await
+}
+
+/// [`reopened`], with the rows in `roots` saved on `volume` when there is one.
+#[cfg(target_os = "macos")]
+async fn reopened_on(
+	core: Arc<Core>,
+	library: Arc<Library>,
+	data_dir: &TempDir,
+	roots: &[(Uuid, &Path, i64)],
+	volume: Option<Uuid>,
+	away: impl FnOnce(),
+) -> (Arc<Core>, Arc<Library>) {
 	use sd_core::infra::db::entities::source;
 	use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
 
@@ -946,8 +959,14 @@ async fn reopened(
 		let mut row: source::ActiveModel = row.into();
 		row.root = Set(Some(root.to_string_lossy().into_owned()));
 		row.last_seen_at = Set(chrono::Utc::now() + chrono::Duration::hours(*seen));
+		if volume.is_some() {
+			row.volume_uuid = Set(volume);
+		}
 		row.update(&db).await.expect("write row");
 		describe_as(&store, root);
+		if let Some(volume) = volume {
+			describe(&store, "volume_uuid", serde_json::json!(volume));
+		}
 	}
 	db.close().await.expect("close");
 	away();
@@ -960,10 +979,15 @@ async fn reopened(
 /// Make a store's descriptor name `root`.
 #[cfg(target_os = "macos")]
 fn describe_as(store: &Path, root: &Path) {
+	describe(store, "relative_root", serde_json::json!(root));
+}
+
+#[cfg(target_os = "macos")]
+fn describe(store: &Path, field: &str, value: serde_json::Value) {
 	let path = store.join("source.json");
 	let mut descriptor: serde_json::Value =
 		serde_json::from_slice(&std::fs::read(&path).expect("descriptor")).expect("json");
-	descriptor["relative_root"] = serde_json::json!(root);
+	descriptor[field] = value;
 	std::fs::write(&path, descriptor.to_string()).expect("write descriptor");
 }
 
@@ -1544,6 +1568,360 @@ async fn a_catalog_removed_beside_its_folders_own_returns_with_its_symlink() {
 	core.shutdown().await.expect("shutdown");
 }
 
+/// Have the core find a made-up volume at `mount_point` until it stops. None of
+/// these tests detects a real one.
+#[cfg(target_os = "macos")]
+async fn find_volume(core: &Arc<Core>, mount_point: &Path) -> Uuid {
+	use sd_core::volume::{Volume, VolumeFingerprint};
+
+	let volume = Volume::new(
+		sd_core::device::get_current_device_id(),
+		VolumeFingerprint(format!("made up, at {}", mount_point.display())),
+		"Made up".to_string(),
+		mount_point.to_path_buf(),
+	);
+	let id = volume.id;
+	core.context
+		.volume_manager
+		.register_cloud_volume(volume)
+		.await;
+	id
+}
+
+#[cfg(target_os = "macos")]
+const DATA_VOLUME: &str = "/System/Volumes/Data";
+
+/// A folder on the startup data volume is one source with its tags, by either
+/// spelling, when the volume is found for only one of two adds.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_folder_added_with_and_without_the_data_volume_is_one_source() {
+	for found_first in [false, true] {
+		let Unlocated {
+			core,
+			library,
+			short,
+			long,
+			_dirs: (data_dir, _root_dir),
+		} = unlocated().await;
+		if found_first {
+			find_volume(&core, Path::new(DATA_VOLUME)).await;
+		}
+		track(&core, &library, &short).await;
+		let source = source_at(&core, &long);
+		let file = long.join("sub/sierra.txt");
+		let (record, tag_id) = tag(&core, &library, &file).await;
+
+		let (core, library) = reopened(core, library, &data_dir, &[], || {}).await;
+		if !found_first {
+			find_volume(&core, Path::new(DATA_VOLUME)).await;
+		}
+		for path in [&short, &long] {
+			assert_eq!(track(&core, &library, path).await, long);
+			assert_eq!(
+				source_at(&core, &long),
+				source,
+				"found first: {found_first}"
+			);
+			assert_eq!(core.context.volume_index().sources().len(), 1);
+			kept(&core, &library, &file, record, tag_id).await;
+		}
+		drop(library);
+		core.shutdown().await.expect("shutdown");
+	}
+}
+
+/// An older version left two rows for one folder, one on its volume and one
+/// without. Added the way it first was, the folder is the first row with its
+/// tags, although the other was seen later, and after a restart too.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_row_that_matches_exactly_answers_beside_a_later_duplicate() {
+	for original_on_volume in [false, true] {
+		let Unlocated {
+			core,
+			library,
+			short,
+			long,
+			_dirs: (data_dir, _root_dir),
+		} = unlocated().await;
+		let data_volume = Path::new(DATA_VOLUME);
+		let (_twin_dir, twin) = twin();
+		let file = long.join("sub/sierra.txt");
+		let add = if original_on_volume {
+			[&twin, &short]
+		} else {
+			[&short, &twin]
+		};
+		let first = track(&core, &library, add[0]).await;
+		find_volume(&core, data_volume).await;
+		let second = track(&core, &library, add[1]).await;
+		let (first, second) = (source_at(&core, &first), source_at(&core, &second));
+		let (original, duplicate) = if original_on_volume {
+			(second, first)
+		} else {
+			(first, second)
+		};
+		let (record, tag_id) = tag(&core, &library, &file).await;
+		let saved = if original_on_volume {
+			long.clone()
+		} else {
+			long.strip_prefix(data_volume)
+				.expect("on the data volume")
+				.to_path_buf()
+		};
+		let (mut core, mut library) =
+			reopened(core, library, &data_dir, &[(duplicate, &saved, 0)], || {}).await;
+		assert_eq!(source_at(&core, &long), duplicate, "the one seen last");
+
+		for _ in 0..2 {
+			if original_on_volume {
+				find_volume(&core, data_volume).await;
+			}
+			assert_eq!(track(&core, &library, &short).await, long);
+			assert_eq!(
+				source_at(&core, &long),
+				original,
+				"original on its volume: {original_on_volume}"
+			);
+			kept(&core, &library, &file, record, tag_id).await;
+			assert_eq!(core.context.volume_index().sources().len(), 2);
+			(core, library) = reopened(core, library, &data_dir, &[], || {}).await;
+		}
+		kept(&core, &library, &file, record, tag_id).await;
+		drop(library);
+		core.shutdown().await.expect("shutdown");
+	}
+}
+
+/// Another drive at the same path, with a volume found for only one of the two,
+/// is a source of its own: nothing shows it is the first drive.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn another_drive_at_the_same_path_is_another_source() {
+	for first_on_volume in [false, true] {
+		let Unlocated {
+			core,
+			library,
+			_dirs: (data_dir, _root_dir),
+			..
+		} = unlocated().await;
+		let dir = tempfile::tempdir().expect("dir");
+		let base = index_spelling(&dir.path().canonicalize().expect("canonicalize")).into_owned();
+		let (drive, other) = (base.join("drive"), base.join("other"));
+		for (mount, content) in [(&drive, "sierra"), (&other, "other")] {
+			std::fs::create_dir_all(mount.join("folder/sub")).expect("mkdir");
+			std::fs::write(mount.join("folder/sub/sierra.txt"), content).expect("write");
+		}
+		let folder = drive.join("folder");
+		let file = folder.join("sub/sierra.txt");
+		track(&core, &library, &folder).await;
+		let source = source_at(&core, &folder);
+		let (record, tag_id) = tag(&core, &library, &file).await;
+
+		let swap = || {
+			let parked = base.join("parked");
+			std::fs::rename(&drive, &parked).expect("take the drive away");
+			std::fs::rename(&other, &drive).expect("put the other there");
+			std::fs::rename(&parked, &other).expect("keep the first");
+		};
+		let (core, library) = if first_on_volume {
+			// A made-up volume is no mount point, so nothing can be walked on
+			// it. The row is moved onto it once its files are in the catalog.
+			std::fs::create_dir(drive.join("empty")).expect("mkdir");
+			let volume = find_volume(&core, &drive).await;
+			add_refused(&core, &library, &drive.join("empty")).await;
+			reopened_on(
+				core,
+				library,
+				&data_dir,
+				&[(source, Path::new("folder"), 0)],
+				Some(volume),
+				swap,
+			)
+			.await
+		} else {
+			reopened(core, library, &data_dir, &[], swap).await
+		};
+		assert_eq!(source_at(&core, &folder), source);
+
+		if first_on_volume {
+			track(&core, &library, &folder).await;
+			let found = file_info(&core, &library, file.clone())
+				.await
+				.expect("indexed");
+			assert_ne!(found.id, record, "the first drive's record");
+			assert!(found.tags.is_empty(), "the first drive's tags");
+		} else {
+			find_volume(&core, &drive).await;
+			add_refused(&core, &library, &folder).await;
+			if let Some(found) = file_info(&core, &library, file.clone()).await {
+				assert_ne!(found.id, record, "the first drive's record");
+				assert!(found.tags.is_empty(), "the first drive's tags");
+			}
+		}
+		let second = source_at(&core, &folder);
+		assert_ne!(second, source, "first on a volume: {first_on_volume}");
+
+		// Each drive is found again the way it was added.
+		if !first_on_volume {
+			let (core, library) = reopened(core, library, &data_dir, &[], swap).await;
+			track(&core, &library, &folder).await;
+			assert_eq!(source_at(&core, &folder), source);
+			kept(&core, &library, &file, record, tag_id).await;
+			drop(library);
+			core.shutdown().await.expect("shutdown");
+			continue;
+		}
+		drop(library);
+		core.shutdown().await.expect("shutdown");
+	}
+}
+
+/// Add a folder on a made-up volume. It is registered, and its walk refused.
+#[cfg(target_os = "macos")]
+async fn add_refused(core: &Arc<Core>, library: &Arc<Library>, path: &Path) {
+	let refused = TrackSourceAction::from_input(TrackSourceInput {
+		path: path.to_path_buf(),
+		name: None,
+		overrides: Default::default(),
+	})
+	.expect("input")
+	.execute(library.clone(), core.context.clone())
+	.await
+	.expect_err("a made-up volume is not walked")
+	.to_string();
+	assert!(refused.contains("is not a mount point"), "{refused}");
+}
+
+/// A catalog an older version described by the short path is reopened when its
+/// folder is added again.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_catalog_saved_in_the_short_spelling_is_reopened() {
+	let Unlocated {
+		core,
+		library,
+		short,
+		long,
+		_dirs,
+	} = unlocated().await;
+	track(&core, &library, &short).await;
+	let source = source_at(&core, &long);
+	let file = long.join("sub/sierra.txt");
+	let (record, tag_id) = tag(&core, &library, &file).await;
+	let store = core
+		.context
+		.volume_index()
+		.store_dir(source)
+		.expect("store");
+	remove(&core, &library, source).await;
+	describe_as(&store, &short);
+
+	assert_eq!(track(&core, &library, &short).await, long);
+	assert_eq!(source_at(&core, &long), source);
+	kept(&core, &library, &file, record, tag_id).await;
+	drop(library);
+	core.shutdown().await.expect("shutdown");
+}
+
+/// An older version saved one folder twice, under two symlinks. Each row is
+/// found through its own, and the folder's own path is a third source.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn two_symlinks_to_one_folder_keep_a_source_each() {
+	let Unlocated {
+		core,
+		library,
+		short,
+		_dirs: (data_dir, _root_dir),
+		..
+	} = unlocated().await;
+	let links = tempfile::tempdir().expect("links");
+	let mut rows = Vec::new();
+	let mut twins = Vec::new();
+	for name in ["one", "two"] {
+		let alias = links.path().join(name);
+		std::os::unix::fs::symlink(&short, &alias).expect("symlink");
+		let (dir, path) = twin();
+		twins.push(dir);
+		let root = track(&core, &library, &path).await;
+		let (record, tag_id) = tag(&core, &library, &root.join("sub/sierra.txt")).await;
+		rows.push((source_at(&core, &root), alias, record, tag_id));
+	}
+	let (core, library) = reopened(
+		core,
+		library,
+		&data_dir,
+		&[(rows[0].0, &rows[0].1, 0), (rows[1].0, &rows[1].1, 1)],
+		|| {},
+	)
+	.await;
+
+	for (source, alias, record, tag_id) in &rows {
+		let saved = index_spelling(alias).into_owned();
+		assert_eq!(track(&core, &library, alias).await, saved);
+		assert_eq!(source_at(&core, &saved), *source);
+		kept(
+			&core,
+			&library,
+			&saved.join("sub/sierra.txt"),
+			*record,
+			*tag_id,
+		)
+		.await;
+	}
+	assert_eq!(core.context.volume_index().sources().len(), 2);
+	let own = track(&core, &library, &short).await;
+	let own = source_at(&core, &own);
+	assert!(rows.iter().all(|(source, ..)| *source != own));
+	assert_eq!(core.context.volume_index().sources().len(), 3);
+	drop(library);
+	core.shutdown().await.expect("shutdown");
+}
+
+/// A folder one library saved under a symlink is refused to another library
+/// through that symlink.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_second_library_cannot_add_a_folder_through_the_firsts_symlink() {
+	let Unlocated {
+		core,
+		library,
+		short,
+		_dirs: (data_dir, _root_dir),
+		..
+	} = unlocated().await;
+	let links = tempfile::tempdir().expect("links");
+	let alias = links.path().join("alias");
+	std::os::unix::fs::symlink(&short, &alias).expect("symlink");
+	let root = track(&core, &library, &alias).await;
+	let source = source_at(&core, &root);
+	let (core, library) = reopened(core, library, &data_dir, &[(source, &alias, 0)], || {}).await;
+	let second = core
+		.libraries
+		.create_library_no_sync("Second", None, core.context.clone())
+		.await
+		.expect("second library");
+
+	for path in [alias.clone(), alias.join("sub")] {
+		let refused = TrackSourceAction::from_input(TrackSourceInput {
+			path,
+			name: None,
+			overrides: Default::default(),
+		})
+		.expect("input")
+		.execute(second.clone(), core.context.clone())
+		.await
+		.expect_err("the first library keeps it")
+		.to_string();
+		assert!(refused.contains("kept by one library"), "{refused}");
+	}
+	assert_eq!(core.context.volume_index().sources().len(), 1);
+	drop((library, second));
+	core.shutdown().await.expect("shutdown");
+}
+
 /// A declare that fails removes only a source it registered itself, not one
 /// that already stood at the folder for another binding.
 #[cfg(target_os = "macos")]
@@ -1714,8 +2092,10 @@ fn reached_by(how: &str, links: &Path) -> (TempDir, PathBuf) {
 			alias
 		}
 		"system link" => {
-			assert_ne!(dir.path(), short, "the temp directory is behind a symlink");
-			dir.path().to_path_buf()
+			// `/var` and `/tmp` lead into `/private`. Spelled out here, since
+			// `TMPDIR` can name either.
+			let inside = short.strip_prefix("/private").expect("a system symlink");
+			Path::new("/").join(inside)
 		}
 		_ => short,
 	};

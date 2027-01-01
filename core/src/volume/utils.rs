@@ -567,6 +567,22 @@ fn is_mount_point_by_statfs(
 	mount == path || std::fs::canonicalize(path).is_ok_and(|resolved| mount == resolved)
 }
 
+/// Whether `path` is on the startup data volume right now, by asking the
+/// system. A drive mounted somewhere inside that volume is not on it, whatever
+/// its path says. Always false off macOS. Blocks.
+pub fn on_data_volume(path: &Path) -> bool {
+	#[cfg(target_os = "macos")]
+	{
+		statfs_mounted_on(path)
+			.is_ok_and(|mount| mount == Path::new(crate::volume::spelling::DATA_VOLUME))
+	}
+	#[cfg(not(target_os = "macos"))]
+	{
+		let _ = path;
+		false
+	}
+}
+
 /// The mount point of the filesystem holding `path`, from `statfs`'s
 /// `f_mntonname`.
 #[cfg(any(target_os = "macos", target_os = "ios"))]

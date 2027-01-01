@@ -74,6 +74,15 @@ impl SourceDescriptor {
 			&& self.relative_root == relative_root
 	}
 
+	/// [`Self::binds`] for a store with no volume that an older version wrote
+	/// under the short spelling of `relative_root`, which is the index's. Both
+	/// spellings are one path, and only the paths are compared.
+	pub fn binds_in_short_spelling(&self, library_id: Uuid, relative_root: &str) -> bool {
+		let stored = crate::volume::spelling::index_spelling(Path::new(&self.relative_root));
+		matches!(&stored, std::borrow::Cow::Owned(long) if long == Path::new(relative_root))
+			&& self.binds(library_id, None, &self.relative_root)
+	}
+
 	/// Write the descriptor beside the store, replacing it atomically so a
 	/// crash mid-write leaves the previous descriptor rather than half of
 	/// this one.
@@ -94,15 +103,6 @@ impl SourceDescriptor {
 			.await
 			.ok()?;
 		serde_json::from_slice(&bytes).ok()
-	}
-
-	/// Whether the catalog is stored under `path`, in either spelling, with no
-	/// volume. Paths are only compared: where a stored symlink leads now does
-	/// not say where it led when the catalog was made.
-	pub fn is_stored_under(&self, path: &Path) -> bool {
-		use crate::volume::spelling::index_spelling;
-		self.volume_uuid.is_none()
-			&& index_spelling(Path::new(&self.relative_root)) == index_spelling(path)
 	}
 
 	/// The source id of the store under `stores_dir` whose descriptor is
@@ -177,6 +177,23 @@ mod tests {
 		assert!(!read.binds(library, Some(Uuid::from_u128(8)), "Photos"));
 		assert!(!read.binds(library, None, "Photos"));
 		assert!(!read.binds(library, Some(Uuid::from_u128(7)), "Photos/2024"));
+	}
+
+	/// A store an older version described by the short path is the one of the
+	/// long path, for its own library and with no volume only.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_short_spelling_binds_to_the_long_one() {
+		let library = Uuid::from_u128(100);
+		let long = "/System/Volumes/Data/Users/someone/Photos";
+		let short = record(1, None, "/Users/someone/Photos");
+		let short = SourceDescriptor::for_record(&short, library);
+		assert!(short.binds_in_short_spelling(library, long));
+		assert!(!short.binds_in_short_spelling(Uuid::from_u128(101), long));
+		assert!(!short.binds_in_short_spelling(library, "/System/Volumes/Data/Users/someone"));
+		let anchored = record(1, Some(7), "/Users/someone/Photos");
+		assert!(!SourceDescriptor::for_record(&anchored, library)
+			.binds_in_short_spelling(library, long));
 	}
 
 	/// Scanning a stores directory finds the bound store among unrelated

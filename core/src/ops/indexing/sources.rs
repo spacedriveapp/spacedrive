@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::infra::db::entities::source;
-use crate::volume::spelling::index_spelling;
+use crate::volume::spelling::{index_spelling, DATA_VOLUME};
 
 /// A source's capture policy: what its walk and its watcher record.
 ///
@@ -355,10 +355,10 @@ impl SourceRegistry {
 	/// is the same volume and the same path within it, whatever the mount point
 	/// happens to be today. An unanchored source matches on its absolute root.
 	///
-	/// On macOS a volume can be found for one registration of a folder and
-	/// not for another, so when only one side is anchored the absolute root
-	/// decides, and the record keeps the anchor it has. When several records
-	/// match, the most recently seen one answers, as in [`Self::resolve`].
+	/// A path alone is never a match here: another drive can be at the same
+	/// path. See [`Self::registered_otherwise`] for a folder whose volume was
+	/// found one time and not the other. When several records have one key, the
+	/// most recently seen one answers, as in [`Self::resolve`].
 	pub fn register(&mut self, root: &Path, volume: Option<&VolumeAnchor>) -> SourceRecord {
 		self.register_with(root, volume, None).0
 	}
@@ -382,28 +382,60 @@ impl SourceRegistry {
 		(key, anchor)
 	}
 
-	/// The record a root registers as, if it is registered.
-	fn registered(&self, root: &Path, key: &str, volume_uuid: Option<Uuid>) -> Option<usize> {
+	/// The record with exactly this key and volume, if there is one.
+	fn registered(&self, key: &str, volume_uuid: Option<Uuid>) -> Option<usize> {
 		self.sources
 			.iter()
 			.enumerate()
-			.filter(|(_, source)| {
-				(source.volume_uuid == volume_uuid && source.relative_root == key)
-					|| (cfg!(target_os = "macos")
-						&& source.root == root
-						&& (source.volume_uuid.is_none() || volume_uuid.is_none()))
-			})
-			.max_by_key(|(_, source)| source.last_seen_at)
+			.filter(|(_, source)| source.volume_uuid == volume_uuid && source.relative_root == key)
+			.max_by_key(|(_, source)| (source.last_seen_at, source.id))
 			.map(|(position, _)| position)
+	}
+
+	/// The records at `root` that may be this folder saved while its volume was
+	/// not found, when it is found now, or the other way round. Most recently
+	/// seen first, and empty when a record matches exactly.
+	///
+	/// Only the startup data volume qualifies. Any other path can hold one
+	/// drive today and another tomorrow, and a record without a volume does
+	/// not say which it was. Even here another drive can have been mounted
+	/// inside the data volume, so the caller has to check each record's catalog
+	/// against the folder before it offers one to [`Self::register_with`].
+	pub fn registered_otherwise(
+		&self,
+		root: &Path,
+		volume: Option<&VolumeAnchor>,
+	) -> Vec<SourceRecord> {
+		let root = &*index_spelling(root);
+		let (key, anchor) = Self::key_for(root, volume);
+		if self.registered(&key, anchor.map(|a| a.uuid)).is_some() {
+			return Vec::new();
+		}
+		let data_volume = Path::new(DATA_VOLUME);
+		let mut found: Vec<SourceRecord> = self
+			.sources
+			.iter()
+			.filter(|source| source.root == root)
+			.filter(|source| match (anchor, source.volume_uuid) {
+				(None, Some(_)) => source.anchored_mount_point().as_deref() == Some(data_volume),
+				(Some(anchor), None) => anchor.mount_point == data_volume,
+				_ => false,
+			})
+			.cloned()
+			.collect();
+		found.sort_by_key(|source| std::cmp::Reverse((source.last_seen_at, source.id)));
+		found
 	}
 
 	/// [`Self::register`], minting the new record under `adopt` when a store
 	/// already carries that identity for this root. An existing registration
 	/// still wins: the id a library already holds is the one its policies
-	/// and bookmarks point at. An identity another record already holds is
-	/// not adopted, since two records with one id are one row. The flag says
-	/// whether the record was already registered, so the caller can tell a
-	/// refresh from a first add.
+	/// and bookmarks point at. An identity held by a record at this same root,
+	/// with a volume where this add has none or the reverse, is that source
+	/// found by [`Self::registered_otherwise`]: it is refreshed and keeps its
+	/// anchor. One held by any other record is not adopted, since two records
+	/// with one id are one row. The flag says whether the record was already
+	/// registered, so the caller can tell a refresh from a first add.
 	pub fn register_with(
 		&mut self,
 		root: &Path,
@@ -415,7 +447,14 @@ impl SourceRegistry {
 		let (key, anchor) = Self::key_for(root, volume);
 
 		let volume_uuid = anchor.map(|a| a.uuid);
-		if let Some(position) = self.registered(root, &key, volume_uuid) {
+		let offered = || {
+			self.sources.iter().position(|source| {
+				Some(source.id) == adopt
+					&& source.root == root
+					&& source.volume_uuid.is_some() != volume_uuid.is_some()
+			})
+		};
+		if let Some(position) = self.registered(&key, volume_uuid).or_else(offered) {
 			let record = &mut self.sources[position];
 			record.root = root.to_path_buf();
 			record.last_seen_at = now;
@@ -616,23 +655,60 @@ mod tests {
 		}
 	}
 
-	/// A volume can be found for one add of a folder and not for the next.
-	/// Either order is the same source, and the record keeps its anchor.
+	/// The startup data volume can be found for one add of a folder and not for
+	/// the next. Either order offers the record, and it keeps its anchor.
 	#[cfg(target_os = "macos")]
 	#[test]
 	fn a_folder_added_with_and_without_its_volume_is_one_source() {
-		let drive = anchor("/Volumes/Archive");
-		let root = Path::new("/Volumes/Archive/Photos");
+		let drive = anchor(DATA_VOLUME);
+		let root = Path::new("/System/Volumes/Data/Users/someone/Photos");
 		for (first, second) in [(None, Some(&drive)), (Some(&drive), None)] {
 			let mut registry = SourceRegistry::default();
-			let (added, _) = registry.register_with(root, first, None);
-			let (again, existed) = registry.register_with(root, second, None);
+			let added = registry.register(root, first);
+			let offered = registry.registered_otherwise(Path::new("/Users/someone/Photos"), second);
+			assert_eq!(offered.len(), 1);
+			let (again, existed) = registry.register_with(root, second, Some(offered[0].id));
 
 			assert!(existed);
 			assert_eq!(again.id, added.id);
 			assert_eq!(again.volume_uuid, added.volume_uuid);
 			assert_eq!(again.relative_root, added.relative_root);
 			assert_eq!(registry.all().len(), 1);
+		}
+	}
+
+	/// Another drive can be at the same path, so a volume found for only one of
+	/// two adds there makes two sources.
+	#[test]
+	fn a_path_alone_does_not_make_two_drives_one_source() {
+		let drive = anchor("/Volumes/Archive");
+		let root = Path::new("/Volumes/Archive/Photos");
+		for (first, second) in [(None, Some(&drive)), (Some(&drive), None)] {
+			let mut registry = SourceRegistry::default();
+			let added = registry.register(root, first);
+			assert!(registry.registered_otherwise(root, second).is_empty());
+			let (again, existed) = registry.register_with(root, second, None);
+			assert!(!existed);
+			assert_ne!(again.id, added.id);
+		}
+	}
+
+	/// With a row for each, the one that matches exactly answers, whichever was
+	/// seen last.
+	#[test]
+	fn an_exact_match_wins_over_a_row_seen_later() {
+		let drive = anchor("/System/Volumes/Data");
+		let root = Path::new("/System/Volumes/Data/Users/someone/Photos");
+		for (first, second) in [(None, Some(&drive)), (Some(&drive), None)] {
+			let mut donor = SourceRegistry::default();
+			let mut later = donor.register(root, second);
+			let mut registry = SourceRegistry::default();
+			let original = registry.register(root, first);
+			later.last_seen_at = original.last_seen_at + chrono::Duration::hours(1);
+			registry.sources.push(later.clone());
+
+			assert_eq!(registry.register(root, first).id, original.id);
+			assert_eq!(registry.register(root, second).id, later.id);
 		}
 	}
 

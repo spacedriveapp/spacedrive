@@ -186,6 +186,7 @@ pub(crate) async fn track_and_index_as(
 	// caller's would fill a second tree that no search of the source reads. A
 	// source an older version saved under a symlink goes on at that path.
 	let located = context.volume_manager.locate_path(&root).await;
+	let given = crate::volume::spelling::index_spelling(&root).into_owned();
 	let root = match &located {
 		Some((_, spelled)) => spelled.clone(),
 		None => match context
@@ -197,7 +198,7 @@ pub(crate) async fn track_and_index_as(
 			None => crate::volume::spelling::resolved_spelling(&root),
 		},
 	};
-	let volume = located.map(|(volume, _)| volume);
+	let volume = located.as_ref().map(|(volume, _)| volume.clone());
 	let whole_volume = volume
 		.as_ref()
 		.is_some_and(|volume| volume.mount_point == root);
@@ -209,11 +210,18 @@ pub(crate) async fn track_and_index_as(
 	// A path is kept by one library on this machine. The index resolves a
 	// path to one source whatever library asks, so a root another open
 	// library already covers, above or below, would walk into that
-	// library's store and read its capture policy.
-	if let Some(other) = context
-		.volume_index()
+	// library's store and read its capture policy. With no volume the path as
+	// given counts too: that library can have saved it through a symlink.
+	let index = context.volume_index();
+	let overlapping = index
 		.overlapping_source_of_another_library(library.id(), &root)
-	{
+		.or_else(|| {
+			if located.is_some() {
+				return None;
+			}
+			index.overlapping_source_of_another_library(library.id(), &given)
+		});
+	if let Some(other) = overlapping {
 		return Err(ActionError::Internal(format!(
 			"{} overlaps {}, a source of library {}; a path is kept by one library on this device",
 			root.display(),
@@ -271,10 +279,21 @@ pub(crate) async fn track_and_index_as(
 		.volume_index()
 		.portable_identity(&root, anchor.as_ref(), settings.placement, library.id())
 		.await;
+	// The folder can also be registered from a time its volume was not found,
+	// or was. A catalog that matches exactly comes before that.
+	let offered = match adopted {
+		Some((id, _)) => Some(id),
+		None => {
+			context
+				.volume_index()
+				.source_found_otherwise(library.id(), &root, anchor.as_ref())
+				.await
+		}
+	};
 
 	let (id, existed) = context
 		.volume_index()
-		.register_source_with(Some(library.id()), &root, anchor, adopted.map(|(id, _)| id))
+		.register_source_with(Some(library.id()), &root, anchor, offered)
 		.await
 		.map_err(|e| ActionError::Internal(format!("Failed to register source: {e}")))?;
 

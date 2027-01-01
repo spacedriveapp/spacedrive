@@ -38,6 +38,9 @@ pub struct Alias {
 	pub long: PathBuf,
 }
 
+/// Where macOS mounts the volume it starts from, the writable half of it.
+pub const DATA_VOLUME: &str = "/System/Volumes/Data";
+
 static ALIASES: OnceLock<Vec<Alias>> = OnceLock::new();
 
 /// `path` as the index spells it.
@@ -126,7 +129,6 @@ fn rewrite<'a>(aliases: &[Alias], path: &'a Path) -> Cow<'a, Path> {
 
 #[cfg(target_os = "macos")]
 fn discover() -> Vec<Alias> {
-	const DATA_VOLUME: &str = "/System/Volumes/Data";
 	let listed = std::fs::read_to_string("/usr/share/firmlinks").unwrap_or_default();
 	parse_firmlinks(&listed, Path::new(DATA_VOLUME))
 		.into_iter()

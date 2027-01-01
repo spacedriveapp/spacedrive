@@ -141,7 +141,7 @@ impl Protection {
 			let runtime = tokio::runtime::Handle::current();
 			let owned = path.to_path_buf();
 			tokio::task::spawn_blocking(move || {
-				runtime.block_on(index.spelled_path(&manager, &owned))
+				runtime.block_on(index.spelled_path_blocking(&manager, &owned))
 			})
 			.await
 			.ok()

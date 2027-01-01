@@ -278,7 +278,7 @@ jobs:
       - name: Test path containment and spelling
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
         run: |
-          cargo test --locked -p sd-core --lib -- common::contain volume::spelling:: ops::indexing::sources:: volume::manager::tests::a_
+          cargo test --locked -p sd-core --lib -- common::contain volume::spelling:: ops::indexing::sources:: ops::indexing::descriptor:: ops::indexing::volume_index::tests::a_source_saved_without_its_volume volume::manager::tests::a_
 
   # The backup format vectors must regenerate byte for byte on every
   # platform; this is the macOS half (Windows runs them in core_tests.yml).
