@@ -315,7 +315,13 @@ impl IndexerJob {
 						};
 
 					if self.config.is_current_scope() {
-						Self::run_current_scope_discovery_static(state, &ctx, root_path).await?;
+						Self::run_current_scope_discovery_static(
+							state,
+							&ctx,
+							root_path,
+							self.arena.as_ref(),
+						)
+						.await?;
 					} else {
 						phases::run_discovery_phase(
 							state,
@@ -672,6 +678,7 @@ impl IndexerJob {
 		state: &mut IndexerState,
 		ctx: &JobContext<'_>,
 		root_path: &std::path::Path,
+		arena: Option<&Arc<RwLock<Arena>>>,
 	) -> JobResult<()> {
 		use super::metadata;
 		use super::reconcile::{bounded, Bounded, READ_BOUND};
@@ -692,6 +699,16 @@ impl IndexerJob {
 		if cache.access_blocked_needed(root_path) {
 			return Err(waits_on_permission());
 		}
+		// Taken before the read, so a row that arrives during it is never
+		// weighed against a listing that could not have seen it.
+		let known = match arena {
+			Some(arena) => arena
+				.read()
+				.await
+				.known_children(&metadata::map_spelling(root_path))
+				.unwrap_or_default(),
+			None => Vec::new(),
+		};
 		let open = {
 			let dir = root_path.to_path_buf();
 			tokio::spawn(async move { fs::read_dir(dir).await })
@@ -775,6 +792,27 @@ impl IndexerJob {
 			}
 		}
 
+		#[cfg(test)]
+		held::wait(root_path, held::Stage::Listed).await;
+
+		// Every error above returns, so the listing is whole by here and a row
+		// it lacks is one that is gone.
+		if let Some(arena) = arena {
+			let listed: std::collections::HashMap<_, _> = state
+				.pending_entries
+				.iter()
+				.map(|entry| (metadata::map_spelling(&entry.path), entry.kind))
+				.collect();
+			let stale: Vec<PathBuf> = known
+				.into_iter()
+				.filter(|row| listed.get(row.path.as_path()) != Some(&row.kind))
+				.map(|row| row.path)
+				.collect();
+			if !stale.is_empty() {
+				Self::drop_stale_rows(cache, arena, root_path, stale).await;
+			}
+		}
+
 		if !state.pending_entries.is_empty() {
 			let batch = state.create_batch();
 			state.entry_batches.push_back(batch);
@@ -787,6 +825,80 @@ impl IndexerJob {
 		));
 
 		Ok(())
+	}
+
+	/// How long [`Self::drop_stale_rows`] may hold the arena's lock for its
+	/// read. Every listing on the drive waits for that lock.
+	const RECHECK_BOUND: std::time::Duration = std::time::Duration::from_secs(1);
+
+	/// Drop the rows a one-level walk found gone or changed in kind, with
+	/// everything beneath them. A folder that is still there keeps its
+	/// subtree, which this walk does not read.
+	///
+	/// Only the map changes, as when a walk clears it, and a dropped folder
+	/// stops counting as walked along with every folder beneath it. The folder
+	/// is read again under the arena's lock: whatever puts a path back later
+	/// also writes its row later, so a row that returned is not dropped. A read
+	/// that fails or does not answer within [`Self::RECHECK_BOUND`] drops
+	/// nothing.
+	async fn drop_stale_rows(
+		cache: &super::VolumeIndex,
+		arena: &Arc<RwLock<Arena>>,
+		root_path: &Path,
+		stale: Vec<PathBuf>,
+	) {
+		use super::metadata::map_spelling;
+		use super::reconcile::{bounded, Bounded};
+		use super::state::EntryKind;
+
+		let mut index = arena.write().await;
+		let dir = root_path.to_path_buf();
+		// Names as the folder stores them: a stat would still find the old
+		// spelling of a case-only rename on a case-insensitive volume.
+		let read = tokio::task::spawn_blocking(move || {
+			std::fs::read_dir(dir)?
+				.map(|entry| {
+					let entry = entry?;
+					let kind = entry.file_type()?;
+					let kind = if kind.is_dir() {
+						EntryKind::Directory
+					} else if kind.is_symlink() {
+						EntryKind::Symlink
+					} else {
+						EntryKind::File
+					};
+					Ok((map_spelling(&entry.path()).into_owned(), kind))
+				})
+				.collect::<std::io::Result<std::collections::HashMap<_, _>>>()
+		});
+		let Bounded::Answered(Ok(Ok(on_disk))) = bounded(Self::RECHECK_BOUND, read).await else {
+			return;
+		};
+		// A drive that went away leaves an empty directory that lists fine.
+		if cache.dispatch_refusal(root_path).is_some() {
+			return;
+		}
+		let mut dropped = Vec::new();
+		for path in stale {
+			let row = index.get_entry_ref(&path);
+			if row.is_some_and(|row| on_disk.get(&path) != Some(&row.kind)) {
+				index.remove_entry(&path);
+				dropped.push(path);
+			}
+		}
+		if dropped.is_empty() {
+			return;
+		}
+		// Still under the lock, which a handoff also needs before it moves a
+		// folder to another partition. A folder that came back while it still
+		// counted as walked would be served as empty.
+		for walked in cache.indexed_paths() {
+			if dropped.iter().any(|path| walked.starts_with(path))
+				&& Arc::ptr_eq(&cache.resolve_index(&walked), arena)
+			{
+				cache.invalidate_path(&walked);
+			}
+		}
 	}
 
 	async fn run_arena_processing_static(
@@ -935,6 +1047,8 @@ pub(crate) mod held {
 	pub enum Stage {
 		/// A browse found no finished index and is about to claim a walk.
 		Claim,
+		/// A one-level walk has read its folder and changed no rows yet.
+		Listed,
 		/// The walk has written its rows and not settled its flags.
 		Landed,
 		/// The walk has settled its flags and its job is still live.
