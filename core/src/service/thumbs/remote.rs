@@ -20,7 +20,7 @@
 use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use futures::StreamExt;
 use sd_pvcache::Frame;
@@ -389,6 +389,16 @@ fn chunks(pending: Vec<Pending>) -> Vec<Vec<Pending>> {
 	chunks
 }
 
+/// The file a peer asked about, as it was when it was opened and checked.
+pub struct OpenedFile {
+	/// Its path with every link resolved.
+	pub path: PathBuf,
+	pub len: u64,
+	pub modified: SystemTime,
+	/// Whether `path` still leads to that file, as it was.
+	pub unchanged: Box<dyn FnOnce() -> bool + Send>,
+}
+
 /// What to send a peer for `ask`, the `rank`-th of `total` in one request:
 /// nothing when it already holds this device's version, the tile when this
 /// device has one or can bake one, and `Missing` otherwise. A tile the
@@ -397,10 +407,14 @@ fn chunks(pending: Vec<Pending>) -> Vec<Vec<Pending>> {
 pub async fn answer(
 	thumbs: &Arc<ThumbService>,
 	ask: TileAsk,
+	file: OpenedFile,
 	rank: usize,
 	total: usize,
 ) -> (TileAnswer, Vec<u8>) {
-	let Some(identity) = thumbs.thumbnail_identity(&ask.path).await else {
+	let Some(identity) = thumbs
+		.opened_identity(&ask.path, file.len, file.modified)
+		.await
+	else {
 		return (TileAnswer::Missing, Vec::new());
 	};
 	if identity.version == ask.held {
@@ -410,7 +424,13 @@ pub async fn answer(
 		return tile_answer(stored);
 	}
 	let Some(tile) = thumbs
-		.fresh_tile(&ask.path, identity, priority_for(rank, total))
+		.checked_tile(
+			&ask.path,
+			file.path,
+			identity,
+			priority_for(rank, total),
+			file.unchanged,
+		)
 		.await
 	else {
 		return (TileAnswer::Missing, Vec::new());
@@ -451,6 +471,43 @@ mod tests {
 	use super::super::ThumbnailGenerationMode;
 	use super::*;
 
+	/// `path` as a request opens it, with nothing changing it meanwhile.
+	fn opened(path: &std::path::Path) -> OpenedFile {
+		let metadata = std::fs::metadata(path).unwrap();
+		OpenedFile {
+			path: path.to_path_buf(),
+			len: metadata.len(),
+			modified: metadata.modified().unwrap(),
+			unchanged: Box::new(|| true),
+		}
+	}
+
+	/// A tile made while its file's path led elsewhere is not sent, and is not
+	/// kept for the next request.
+	#[tokio::test]
+	async fn a_tile_of_a_file_that_moved_is_dropped() {
+		let (_temp, service, path, calls, _) = source_fixture().await;
+		let ask = || TileAsk {
+			path: path.clone(),
+			held: 0,
+		};
+		for made in 1..=2 {
+			let mut file = opened(&path);
+			file.unchanged = Box::new(|| false);
+			assert_eq!(
+				answer(&service, ask(), file, 0, 1).await,
+				(TileAnswer::Missing, Vec::new())
+			);
+			assert_eq!(calls.load(Ordering::SeqCst), made, "made again each time");
+		}
+		let identity = service.thumbnail_identity(&path).await.unwrap();
+		assert!(service.stored_tile(&path, identity).await.is_none());
+
+		let (sent, _) = answer(&service, ask(), opened(&path), 0, 1).await;
+		assert!(matches!(sent, TileAnswer::Tile { .. }));
+		assert_eq!(calls.load(Ordering::SeqCst), 3);
+	}
+
 	#[tokio::test]
 	async fn an_owner_sends_a_tile_then_confirms_it_without_rebaking() {
 		let (_temp, service, path, calls, _) = fixture().await;
@@ -459,7 +516,7 @@ mod tests {
 			held,
 		};
 
-		let (sent, bytes) = answer(&service, ask(0), 0, 1).await;
+		let (sent, bytes) = answer(&service, ask(0), opened(&path), 0, 1).await;
 		let TileAnswer::Tile {
 			version,
 			content_width,
@@ -482,11 +539,12 @@ mod tests {
 		assert_eq!(calls.load(Ordering::SeqCst), 1);
 
 		assert_eq!(
-			answer(&service, ask(version), 0, 1).await,
+			answer(&service, ask(version), opened(&path), 0, 1).await,
 			(TileAnswer::Current, Vec::new()),
 			"a peer holding this version is told so"
 		);
-		let (resent, _) = answer(&service, ask(version.wrapping_add(1)), 0, 1).await;
+		let old = ask(version.wrapping_add(1));
+		let (resent, _) = answer(&service, old, opened(&path), 0, 1).await;
 		assert!(
 			matches!(resent, TileAnswer::Tile { .. }),
 			"an old version is replaced"
@@ -522,6 +580,7 @@ mod tests {
 				path: path.clone(),
 				held: 0,
 			},
+			opened(&path),
 			0,
 			1,
 		)
@@ -535,13 +594,13 @@ mod tests {
 
 	#[tokio::test]
 	async fn an_owner_without_the_file_answers_missing() {
-		let (temp, service, _, _, _) = fixture().await;
+		let (temp, service, path, _, _) = fixture().await;
 		let ask = TileAsk {
 			path: temp.path().join("never-indexed.png"),
 			held: 0,
 		};
 		assert_eq!(
-			answer(&service, ask, 0, 1).await,
+			answer(&service, ask, opened(&path), 0, 1).await,
 			(TileAnswer::Missing, Vec::new())
 		);
 	}

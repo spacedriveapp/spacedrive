@@ -35,7 +35,7 @@
 
 use std::fs::File;
 use std::io;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 const MAX_COMPONENT_BYTES: usize = 255;
@@ -77,16 +77,25 @@ pub fn reach_beneath(root: &Path, relative: &Path) -> io::Result<()> {
 }
 
 /// Describes what `relative` beneath `root` resolves to, following links
-/// that stay beneath it, without opening it for reading.
+/// that stay beneath it, without opening it for reading, and gives its real
+/// path. Both come from one resolution, so a check on the path holds for the
+/// description.
 ///
 /// It answers what [`open_beneath`] would open, refused the same way, but
 /// a cloud placeholder is not downloaded and a FIFO cannot block. An empty
 /// `relative` describes the root itself.
-pub fn metadata_beneath(root: &Path, relative: &Path) -> io::Result<Stat> {
+pub fn locate_beneath(root: &Path, relative: &Path) -> io::Result<(Stat, PathBuf)> {
 	if relative.as_os_str().is_empty() {
-		return Ok(Stat::from(&open_root(root)?.metadata()?));
+		let root = open_root(root)?;
+		return Ok((Stat::from(&root.metadata()?), real_path(&root)?));
 	}
-	imp::metadata_beneath(root, &validate(relative)?)
+	imp::locate_beneath(root, &validate(relative)?)
+}
+
+/// Where an open file is, asked of the handle rather than of the name it was
+/// opened by. `NotFound` when it is no longer anywhere.
+pub fn real_path(file: &File) -> io::Result<PathBuf> {
+	imp::real_path(file)
 }
 
 /// Describes `relative` beneath `root` without following a final symlink.
@@ -185,6 +194,17 @@ impl Directory {
 
 	fn open_components(root: &Path, components: &[std::ffi::OsString]) -> io::Result<Self> {
 		imp::Directory::open(root, components).map(Self)
+	}
+
+	/// Opens the directory at `path`, following links, only to describe what
+	/// is in it. That needs search permission and not read permission.
+	pub fn follow(path: &Path) -> io::Result<Self> {
+		imp::Directory::open_search(path, &[]).map(Self)
+	}
+
+	/// Where the directory is; see [`real_path`].
+	pub fn real_path(&self) -> io::Result<PathBuf> {
+		self.0.real_path()
 	}
 
 	/// The names in the directory, unsorted, without `.` and `..`.
@@ -334,10 +354,44 @@ mod imp {
 		resolve(root, components, Leaf::Probe).map(drop)
 	}
 
-	pub fn metadata_beneath(root: &Path, components: &[OsString]) -> io::Result<Stat> {
+	pub fn locate_beneath(root: &Path, components: &[OsString]) -> io::Result<(Stat, PathBuf)> {
 		match resolve(root, components, Leaf::Probe)? {
-			Reached::Opened(file) => Ok(Stat::from(&file.metadata()?)),
-			Reached::Probed(dir, name) => Directory(dir).stat(&name),
+			Reached::Opened(file) => Ok((Stat::from(&file.metadata()?), real_path(&file)?)),
+			Reached::Probed(dir, name) => {
+				let dir = Directory(dir);
+				let folder = dir.real_path()?;
+				// Links that end at a directory leave it as its own entry.
+				let path = match name == "." {
+					true => folder,
+					false => folder.join(&name),
+				};
+				Ok((dir.stat(&name)?, path))
+			}
+		}
+	}
+
+	pub fn real_path(file: &impl AsRawFd) -> io::Result<PathBuf> {
+		#[cfg(any(target_os = "macos", target_os = "ios"))]
+		return kernel_path(file.as_raw_fd());
+		#[cfg(any(target_os = "linux", target_os = "android"))]
+		{
+			// Not `NotFound` when `/proc` is missing: that says nothing about
+			// the file.
+			let path = std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd()))
+				.map_err(|error| io::Error::other(format!("no path for an open file: {error}")))?;
+			// A removed file reads as a name that is not there.
+			std::fs::symlink_metadata(&path)?;
+			Ok(path)
+		}
+		#[cfg(not(any(
+			target_os = "macos",
+			target_os = "ios",
+			target_os = "linux",
+			target_os = "android"
+		)))]
+		{
+			let _ = file;
+			Err(io::ErrorKind::Unsupported.into())
 		}
 	}
 
@@ -608,7 +662,7 @@ mod imp {
 	}
 
 	/// The kernel's own path for an open descriptor.
-	#[cfg(target_os = "macos")]
+	#[cfg(any(target_os = "macos", target_os = "ios"))]
 	pub(super) fn kernel_path(fd: libc::c_int) -> io::Result<PathBuf> {
 		let mut buf = vec![0u8; libc::MAXPATHLEN as usize];
 		if unsafe { libc::fcntl(fd, libc::F_GETPATH, buf.as_mut_ptr()) } < 0 {
@@ -670,6 +724,10 @@ mod imp {
 				Reached::Opened(file) => Ok(Self(file.into())),
 				Reached::Probed(..) => unreachable!("only a probe stops short of opening"),
 			}
+		}
+
+		pub fn real_path(&self) -> io::Result<PathBuf> {
+			real_path(&self.0)
 		}
 
 		pub fn names(&self) -> io::Result<Vec<OsString>> {
@@ -788,10 +846,16 @@ mod imp {
 		open_beneath(root, components).map(drop)
 	}
 
-	pub fn metadata_beneath(root: &Path, components: &[OsString]) -> io::Result<super::Stat> {
-		Ok(super::Stat::from(
-			&open_beneath(root, components)?.metadata()?,
-		))
+	pub fn locate_beneath(
+		root: &Path,
+		components: &[OsString],
+	) -> io::Result<(super::Stat, PathBuf)> {
+		let file = open_beneath(root, components)?;
+		Ok((super::Stat::from(&file.metadata()?), final_path(&file)?))
+	}
+
+	pub fn real_path(file: &File) -> io::Result<PathBuf> {
+		final_path(file)
 	}
 
 	pub fn open_beneath(root: &Path, components: &[OsString]) -> io::Result<File> {
@@ -832,6 +896,10 @@ mod imp {
 
 		pub fn open_search(root: &Path, components: &[OsString]) -> io::Result<Self> {
 			Self::open(root, components)
+		}
+
+		pub fn real_path(&self) -> io::Result<PathBuf> {
+			Ok(self.path.clone())
 		}
 
 		pub fn names(&self) -> io::Result<Vec<OsString>> {
@@ -886,6 +954,10 @@ mod tests {
 		std::fs::write(temp.path().join("outside/secret.txt"), b"secret").unwrap();
 		std::fs::write(temp.path().join("outside/sub/deep.txt"), b"deep").unwrap();
 		(temp, root)
+	}
+
+	fn metadata_beneath(root: &Path, relative: &Path) -> io::Result<Stat> {
+		locate_beneath(root, relative).map(|(stat, _)| stat)
 	}
 
 	fn read(root: &Path, relative: &str) -> io::Result<String> {
@@ -1037,6 +1109,31 @@ mod tests {
 		assert_eq!(err.kind(), io::ErrorKind::NotFound);
 		let err = reach_beneath(&root, Path::new("../outside")).unwrap_err();
 		assert_eq!(err.kind(), io::ErrorKind::InvalidInput);
+	}
+
+	/// The path comes from what was opened, whatever takes its name later.
+	#[test]
+	fn an_open_handle_knows_where_it_is() {
+		let (temp, root) = tree();
+		let real = std::fs::canonicalize(&root).unwrap();
+		symlink("b", root.join("a/dir_link")).unwrap();
+
+		let linked = Path::new("a/dir_link/inner.txt");
+		let file = open_beneath(&root, linked).unwrap();
+		assert_eq!(real_path(&file).unwrap(), real.join("a/b/inner.txt"));
+		let (stat, path) = locate_beneath(&root, linked).unwrap();
+		assert_eq!((stat.kind, path), (Kind::File, real.join("a/b/inner.txt")));
+		let (stat, path) = locate_beneath(&root, Path::new("a/dir_link")).unwrap();
+		assert_eq!((stat.kind, path), (Kind::Dir, real.join("a/b")));
+		let (_, path) = locate_beneath(&root, Path::new("")).unwrap();
+		assert_eq!(path, real);
+
+		let folder = Directory::follow(&root.join("a/dir_link")).unwrap();
+		std::fs::rename(root.join("a/b"), root.join("a/moved")).unwrap();
+		symlink(temp.path().join("outside"), root.join("a/b")).unwrap();
+		assert_eq!(folder.real_path().unwrap(), real.join("a/moved"));
+		assert_eq!(real_path(&file).unwrap(), real.join("a/moved/inner.txt"));
+		assert!(folder.stat("inner.txt".as_ref()).is_ok());
 	}
 
 	#[test]

@@ -67,7 +67,9 @@ pub struct IndexSnapshot {
 	pub content_kinds: HashMap<EntryId, ContentKind>,
 	/// Indexer statistics
 	pub stats: IndexerStats,
-	/// Name cache (string interning pool)
+	/// Written empty. Earlier builds wrote every name the session had
+	/// interned, those of entries since removed among them; the loader takes
+	/// each name from its node.
 	pub name_cache_strings: Vec<String>,
 	/// Name registry (name → entry ID mappings)
 	pub name_registry_map: Vec<(String, Vec<EntryId>)>,
@@ -107,7 +109,6 @@ struct SnapshotWriter<'a, P, U, K, R, N, S> {
 	entry_uuids: Counted<U>,
 	content_kinds: Counted<K>,
 	stats: &'a IndexerStats,
-	cache: &'a NameCache,
 	registry: Counted<R>,
 	arena: Counted<N>,
 	stubs: Counted<S>,
@@ -137,7 +138,7 @@ where
 		out.serialize_field("entry_uuids", &AsMap(&self.entry_uuids))?;
 		out.serialize_field("content_kinds", &AsMap(&self.content_kinds))?;
 		out.serialize_field("stats", self.stats)?;
-		out.serialize_field("name_cache_strings", self.cache)?;
+		out.serialize_field("name_cache_strings", &[(); 0][..])?;
 		out.serialize_field("name_registry_map", &self.registry)?;
 		out.serialize_field("arena_entries", &self.arena)?;
 		out.serialize_field("stubs", &self.stubs)?;
@@ -255,7 +256,7 @@ pub(super) fn save_snapshot_impl(
 		fs::create_dir_all(parent).context("Failed to create snapshot directory")?;
 	}
 
-	let (arena, cache, registry, path_index, entry_uuids, content_kinds, stats, stubs) =
+	let (arena, _, registry, path_index, entry_uuids, content_kinds, stats, stubs) =
 		index.snapshot_data();
 
 	// Every id is written through the live projection, so the file is the
@@ -281,7 +282,6 @@ pub(super) fn save_snapshot_impl(
 				.filter_map(|(&id, kind)| renumber(id).map(|new| (new, kind)))
 		}),
 		stats,
-		cache,
 		registry: Counted::new(|| {
 			registry.iter().filter_map(|(name, ids)| {
 				let ids = Counted::new(move || ids.iter().copied().filter_map(renumber));
@@ -529,6 +529,18 @@ pub(super) fn load_snapshot_impl(
 		return Ok(None);
 	}
 
+	let (index, meta) = rebuild(snapshot)?;
+	tracing::info!(
+		"Loaded snapshot: {} entries, took {:?}",
+		index.snapshot_data().0.live(),
+		start.elapsed()
+	);
+
+	Ok(Some((index, meta)))
+}
+
+/// The arena a decoded snapshot holds.
+fn rebuild(snapshot: IndexSnapshot) -> Result<(super::Arena, SnapshotMeta)> {
 	let meta = SnapshotMeta {
 		source_id: snapshot.source_id,
 		root_path: snapshot.root_path.clone(),
@@ -591,11 +603,258 @@ pub(super) fn load_snapshot_impl(
 			.collect(),
 	);
 
-	tracing::info!(
-		"Loaded snapshot: {} entries, took {:?}",
-		index.snapshot_data().0.live(),
-		start.elapsed()
-	);
+	Ok((index, meta))
+}
 
-	Ok(Some((index, meta)))
+/// Reads the front of a snapshot an element at a time, for a question about
+/// its paths that should not cost an arena.
+struct Elements<R> {
+	reader: R,
+	buffer: Vec<u8>,
+	at: usize,
+	ended: bool,
+}
+
+/// Longest single element read, far past any path.
+const MAX_ELEMENT: usize = 16 * 1024 * 1024;
+
+impl<R: std::io::Read> Elements<R> {
+	fn next<T: serde::de::DeserializeOwned>(&mut self) -> Result<T> {
+		loop {
+			match postcard::take_from_bytes(&self.buffer[self.at..]) {
+				Ok((value, rest)) => {
+					self.at = self.buffer.len() - rest.len();
+					return Ok(value);
+				}
+				Err(postcard::Error::DeserializeUnexpectedEnd) if !self.ended => self.fill()?,
+				Err(error) => return Err(error).context("Failed to read snapshot"),
+			}
+		}
+	}
+
+	fn fill(&mut self) -> Result<()> {
+		use std::io::Read;
+		self.buffer.drain(..self.at);
+		self.at = 0;
+		anyhow::ensure!(
+			self.buffer.len() <= MAX_ELEMENT,
+			"a snapshot element is too long"
+		);
+		let read = (&mut self.reader)
+			.take(256 * 1024)
+			.read_to_end(&mut self.buffer)?;
+		self.ended = read == 0;
+		Ok(())
+	}
+}
+
+/// The root of the drive `snapshot` maps, and whether the file holds a path
+/// `closed` picks or names that no entry has. `closed` is made from the root.
+pub(crate) fn needs_filter<C: Fn(&Path) -> bool>(
+	snapshot: &File,
+	closed: impl FnOnce(&Path) -> C,
+) -> Result<bool> {
+	let mut elements = Elements {
+		reader: zstd::Decoder::new(snapshot).context("Failed to create zstd decoder")?,
+		buffer: Vec::new(),
+		at: 0,
+		ended: false,
+	};
+	// The fields of an `IndexSnapshot`, in order. postcard writes a map as
+	// its length and then each key beside its value.
+	let version: u32 = elements.next()?;
+	anyhow::ensure!(
+		version == SNAPSHOT_VERSION,
+		"snapshot version {version} is not {SNAPSHOT_VERSION}"
+	);
+	elements.next::<Uuid>()?;
+	let closed = closed(&elements.next::<PathBuf>()?);
+	elements.next::<u64>()?;
+	for _ in 0..elements.next::<usize>()? {
+		let (path, _) = elements.next::<(PathBuf, EntryId)>()?;
+		if closed(&path) {
+			return Ok(true);
+		}
+	}
+	for _ in 0..elements.next::<usize>()? {
+		elements.next::<(EntryId, Uuid)>()?;
+	}
+	for _ in 0..elements.next::<usize>()? {
+		elements.next::<(EntryId, ContentKind)>()?;
+	}
+	elements.next::<IndexerStats>()?;
+	Ok(elements.next::<usize>()? > 0)
+}
+
+/// Write `snapshot` to `target` without the entries `closed` picks, or any
+/// name that is left of them. A folder it picks is kept, alone, when it leads
+/// to an entry that stays.
+pub(crate) fn write_filtered<C: Fn(&Path) -> bool>(
+	snapshot: &File,
+	target: &Path,
+	closed: impl FnOnce(&Path) -> C,
+) -> Result<()> {
+	let bytes = zstd::decode_all(snapshot).context("Failed to read snapshot")?;
+	let snapshot = postcard::from_bytes(&bytes).context("Failed to decode snapshot")?;
+	drop(bytes);
+	let (mut index, meta) = rebuild(snapshot)?;
+	let closed = closed(&meta.root_path);
+
+	let (mut left_out, mut stay) = (std::collections::HashSet::new(), Vec::new());
+	for path in index.snapshot_data().3.keys() {
+		match closed(path) {
+			true => {
+				left_out.insert(path.clone());
+			}
+			false => stay.push(path.clone()),
+		}
+	}
+	for path in stay {
+		for above in path.ancestors().skip(1) {
+			left_out.remove(above);
+		}
+	}
+	// A folder takes what is in it along, so the highest go first.
+	let mut left_out: Vec<PathBuf> = left_out.into_iter().collect();
+	left_out.sort_by_key(|path| path.components().count());
+	for path in left_out {
+		index.remove_entry(&path);
+	}
+	save_snapshot_impl(&index, target, meta.source_id, &meta.root_path)
+}
+
+#[cfg(test)]
+mod tests {
+	use super::*;
+	use crate::ops::indexing::{metadata::EntryMetadata, state::EntryKind, Arena};
+
+	fn arena(root: &Path, files: &[&str]) -> Arena {
+		let mut index = Arena::new().unwrap();
+		for file in files {
+			let path = root.join(file);
+			let metadata = EntryMetadata {
+				path: path.clone(),
+				kind: EntryKind::File,
+				size: 3,
+				modified: None,
+				accessed: None,
+				created: None,
+				inode: None,
+				permissions: None,
+				uid: None,
+				gid: None,
+				link_target: None,
+				is_hidden: false,
+			};
+			index.add_entry(path, Uuid::now_v7(), metadata).unwrap();
+		}
+		index
+	}
+
+	fn decoded(path: &Path) -> Vec<u8> {
+		zstd::decode_all(File::open(path).unwrap()).unwrap()
+	}
+
+	fn holds(bytes: &[u8], text: &str) -> bool {
+		bytes.windows(text.len()).any(|at| at == text.as_bytes())
+	}
+
+	#[test]
+	fn a_filtered_snapshot_keeps_the_rest() {
+		let temp = tempfile::tempdir().unwrap();
+		let (whole, filtered) = (temp.path().join("whole"), temp.path().join("filtered"));
+		let root = Path::new("/drive");
+		let files = [
+			"a.txt",
+			"data/key",
+			"data/logs/old.log",
+			"data/spaces/one/note.md",
+		];
+		let index = arena(root, &files);
+		let id = Uuid::now_v7();
+		index.save_snapshot(&whole, id, root).unwrap();
+		let closed = |root: &Path| {
+			let data = root.join("data");
+			move |path: &Path| path.starts_with(&data) && !path.starts_with(data.join("spaces/one"))
+		};
+
+		let file = || File::open(&whole).unwrap();
+		assert!(needs_filter(&file(), closed).unwrap());
+		assert!(!needs_filter(&file(), |_| |_: &Path| false).unwrap());
+
+		write_filtered(&file(), &filtered, closed).unwrap();
+		let bytes = decoded(&filtered);
+		for (name, there) in [
+			("a.txt", true),
+			("note.md", true),
+			("key", false),
+			("logs", false),
+			("old.log", false),
+		] {
+			assert!(holds(&decoded(&whole), name), "{name}");
+			assert_eq!(holds(&bytes, name), there, "{name}");
+		}
+		let (left, meta) = Arena::load_snapshot(&filtered).unwrap().unwrap();
+		assert_eq!((meta.source_id, meta.root_path.as_path()), (id, root));
+		for file in ["a.txt", "data/spaces/one/note.md"] {
+			let path = root.join(file);
+			assert_eq!(left.get_entry_uuid(&path), index.get_entry_uuid(&path));
+			assert!(left.get_entry_uuid(&path).is_some(), "{file}");
+		}
+		assert_eq!(left.subtree_file_count(&root.join("data")), Some(1));
+
+		// Everything can be left out.
+		write_filtered(&file(), &filtered, |_| |_: &Path| true).unwrap();
+		let (left, _) = Arena::load_snapshot(&filtered).unwrap().unwrap();
+		assert!(left.is_empty());
+	}
+
+	/// Names of removed entries are not written, and a file an earlier build
+	/// wrote them to is filtered.
+	#[test]
+	fn a_snapshot_has_no_names_of_removed_entries() {
+		let temp = tempfile::tempdir().unwrap();
+		let (path, filtered) = (temp.path().join("one"), temp.path().join("two"));
+		let root = Path::new("/drive");
+		let mut index = arena(root, &["a.txt", "folder/removed.txt"]);
+		assert!(index.remove_entry(&root.join("folder")));
+		index.save_snapshot(&path, Uuid::now_v7(), root).unwrap();
+		assert!(holds(&decoded(&path), "a.txt"));
+		assert!(!holds(&decoded(&path), "removed.txt"));
+		let open = |_: &Path| |_: &Path| false;
+		assert!(!needs_filter(&File::open(&path).unwrap(), open).unwrap());
+
+		let mut earlier: IndexSnapshot = postcard::from_bytes(&decoded(&path)).unwrap();
+		earlier.name_cache_strings = vec!["a.txt".into(), "removed.txt".into()];
+		let bytes = postcard::to_allocvec(&earlier).unwrap();
+		fs::write(&path, zstd::encode_all(bytes.as_slice(), 6).unwrap()).unwrap();
+		assert!(needs_filter(&File::open(&path).unwrap(), open).unwrap());
+		write_filtered(&File::open(&path).unwrap(), &filtered, open).unwrap();
+		assert!(!holds(&decoded(&filtered), "removed.txt"));
+		let (left, _) = Arena::load_snapshot(&filtered).unwrap().unwrap();
+		assert!(left.has_entry(&root.join("a.txt")));
+	}
+
+	/// Elements that straddle two reads come out whole.
+	#[test]
+	fn a_large_snapshot_is_read_in_parts() {
+		let temp = tempfile::tempdir().unwrap();
+		let path = temp.path().join("large");
+		let root = Path::new("/drive");
+		let names: Vec<String> = (0..8000).map(|n| format!("{n:0>64}.txt")).collect();
+		let names: Vec<&str> = names.iter().map(String::as_str).collect();
+		arena(root, &names)
+			.save_snapshot(&path, Uuid::now_v7(), root)
+			.unwrap();
+		assert!(decoded(&path).len() > 2 * 256 * 1024);
+		let seen = std::cell::Cell::new(0);
+		let count = |_: &Path| {
+			|path: &Path| {
+				seen.set(seen.get() + usize::from(path.extension().is_some()));
+				false
+			}
+		};
+		assert!(!needs_filter(&File::open(&path).unwrap(), count).unwrap());
+		assert_eq!(seen.get(), names.len());
+	}
 }

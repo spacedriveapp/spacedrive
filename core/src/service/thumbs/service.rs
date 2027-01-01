@@ -1,7 +1,8 @@
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use sd_bake::{BakePool, BakeRequest, ImageProducer, Producer, ScaleMode, Tile, WorkItem};
 use sd_pvcache::{Frame, Pvcache, TileState, DEFAULT_INITIAL_CAPACITY};
@@ -11,6 +12,7 @@ use tokio::sync::{mpsc, oneshot, watch};
 use tracing::{debug, warn};
 use uuid::Uuid;
 
+use crate::common::contain::{Directory, Kind};
 use crate::domain::resource::Identifiable;
 use crate::domain::ContentKind;
 use crate::infra::event::{Event, EventBus, ResourceMetadata};
@@ -529,14 +531,19 @@ impl ThumbService {
 			}
 		}
 
+		let Some(source) = self.volume_index.source_id_for(path) else {
+			return GenerationOutcome::Failed;
+		};
 		let service = self.clone();
 		let file = path.clone();
-		let submitted =
-			tokio::task::spawn_blocking(move || service.submit_direct(file, identity)).await;
+		let submitted = tokio::task::spawn_blocking(move || {
+			service.submit_direct(file, identity, Some(source), 0)
+		})
+		.await;
 		let receiver = match submitted {
-			Ok(Some(DirectSubmission::Skipped)) => return GenerationOutcome::Skipped,
-			Ok(Some(DirectSubmission::Pending(receiver))) => receiver,
-			_ => return GenerationOutcome::Failed,
+			Ok(DirectSubmission::Skipped) => return GenerationOutcome::Skipped,
+			Ok(DirectSubmission::Pending(receiver)) => receiver,
+			Err(_) => return GenerationOutcome::Failed,
 		};
 		let Ok(Ok(tile)) = receiver.await else {
 			return GenerationOutcome::Failed;
@@ -575,11 +582,16 @@ impl ThumbService {
 	}
 
 	/// Queue a bake whose tile comes back to the caller instead of the cache.
-	fn submit_direct(&self, path: PathBuf, identity: TileIdentity) -> Option<DirectSubmission> {
+	fn submit_direct(
+		&self,
+		path: PathBuf,
+		identity: TileIdentity,
+		sidecar: Option<Uuid>,
+		priority: u32,
+	) -> DirectSubmission {
 		if crate::ops::indexing::metadata::refuse_dataless_blocking(&path).is_err() {
-			return Some(DirectSubmission::Skipped);
+			return DirectSubmission::Skipped;
 		}
-		let sidecar = self.volume_index.source_id_for(&path)?;
 		let attempt = Uuid::new_v4();
 		let (sender, receiver) = oneshot::channel();
 		self.direct
@@ -592,13 +604,13 @@ impl ThumbService {
 				uuid: identity.uuid,
 				version: identity.version,
 				attempt,
-				sidecar: Some(sidecar),
+				sidecar,
 				direct: true,
 			},
 			item: WorkItem::file(path),
-			priority: 0,
+			priority,
 		});
-		Some(DirectSubmission::Pending(receiver))
+		DirectSubmission::Pending(receiver)
 	}
 
 	/// Whether a cache for `source_id` is open or on disk, without creating
@@ -646,22 +658,64 @@ impl ThumbService {
 
 	/// `path`'s tile at `identity`, baked first when the cache holds none, for
 	/// a peer that cannot read the file to bake its own.
-	pub(super) async fn fresh_tile(
+	///
+	/// Producers open files by name, so the bake reads `file`, the checked
+	/// path of the one `identity` came from. Its tile is dropped, rather than
+	/// kept for a later request, when `unchanged` says that path no longer
+	/// leads to the same file.
+	pub(super) async fn checked_tile(
 		self: &Arc<Self>,
-		path: &PathBuf,
+		path: &Path,
+		file: PathBuf,
 		identity: TileIdentity,
 		priority: u32,
+		unchanged: impl FnOnce() -> bool + Send + 'static,
 	) -> Option<TilePixels> {
-		if self
-			.bake(path, identity, priority, ThumbnailGenerationMode::Stale)
-			.await == GenerationOutcome::Failed
-		{
-			return None;
-		}
+		let source = self.volume_index.source_id_for(path);
 		let service = self.clone();
-		tokio::task::spawn_blocking(move || service.read_fresh(identity))
-			.await
-			.ok()?
+		let submitted = tokio::task::spawn_blocking(move || {
+			if let Some(tile) = service.read_fresh(identity) {
+				return Ok(tile);
+			}
+			Err(service.submit_direct(file, identity, source, priority))
+		})
+		.await
+		.ok()?;
+		let receiver = match submitted {
+			Ok(tile) => return Some(tile),
+			Err(DirectSubmission::Pending(receiver)) => receiver,
+			Err(DirectSubmission::Skipped) => return None,
+		};
+		let tile = receiver.await.ok()?.ok()?;
+		let service = self.clone();
+		tokio::task::spawn_blocking(move || {
+			if !unchanged() {
+				return None;
+			}
+			let frame = Frame {
+				content_width: tile.width(),
+				content_height: tile.height(),
+				source_width: tile.source_width(),
+				source_height: tile.source_height(),
+			};
+			let bgra = tile.into_bgra();
+			let pixels = || TilePixels {
+				version: identity.version,
+				frame,
+				bgra: bgra.clone(),
+			};
+			service.write_tiles(vec![(identity.source_id, identity.uuid, pixels())]);
+			if let (Some(source), Some(queue)) = (source, &service.sidecar_tx) {
+				let _ = queue.send(SidecarWrite {
+					source,
+					uuid: identity.uuid,
+					tile: pixels(),
+				});
+			}
+			Some(pixels())
+		})
+		.await
+		.ok()?
 	}
 
 	fn read_fresh(&self, identity: TileIdentity) -> Option<TilePixels> {
@@ -1032,7 +1086,23 @@ impl ThumbService {
 	}
 
 	pub(super) async fn thumbnail_identity(&self, path: &PathBuf) -> Option<TileIdentity> {
-		let mut identity = self.resolve_identity(path).await?;
+		let identity = self.resolve_identity(path).await?;
+		self.thumbnail_of(path, identity).await
+	}
+
+	/// [`Self::thumbnail_identity`] for a file the caller has open, from the
+	/// size and time its handle gave.
+	pub(super) async fn opened_identity(
+		&self,
+		path: &PathBuf,
+		len: u64,
+		modified: SystemTime,
+	) -> Option<TileIdentity> {
+		let identity = self.identify(path, source_version(len, modified)).await?;
+		self.thumbnail_of(path, identity).await
+	}
+
+	async fn thumbnail_of(&self, path: &Path, mut identity: TileIdentity) -> Option<TileIdentity> {
 		let video = is_video(path);
 		let tools = self.external_tools.clone();
 		let ffmpeg = if video {
@@ -1171,6 +1241,15 @@ impl ThumbService {
 	}
 
 	async fn resolve_identity(&self, path: &PathBuf) -> Option<TileIdentity> {
+		let metadata = tokio::fs::metadata(path).await.ok()?;
+		if !metadata.is_file() {
+			return None;
+		}
+		let version = source_version(metadata.len(), metadata.modified().ok()?);
+		self.identify(path, version).await
+	}
+
+	async fn identify(&self, path: &PathBuf, version: u64) -> Option<TileIdentity> {
 		let slot = self.volume_index.resolve(path);
 		// The hot tier follows the arena, so it is keyed by the drive rather
 		// than by whatever is persisted off it.
@@ -1180,11 +1259,6 @@ impl ThumbService {
 		if slot.is_detached() {
 			return None;
 		}
-		let metadata = tokio::fs::metadata(path).await.ok()?;
-		if !metadata.is_file() {
-			return None;
-		}
-		let version = source_version(metadata.len(), metadata.modified().ok()?);
 		let uuid = {
 			let index = slot.index();
 			let mut index = index.write().await;
@@ -1381,24 +1455,24 @@ fn recipe_for(path: &Path) -> u64 {
 	}
 }
 
-/// Whether a tile of `version` was made from the regular file now at `path`,
-/// by any recipe so far. A record keeps its id when something else takes its
+/// Whether a tile of `version` was made from the regular file now named `name`
+/// in `folder`, by any recipe so far. A record keeps its id when something else takes its
 /// path, so the id alone does not say what the tile shows. Reads the disk, and
 /// fails when it cannot tell what is there.
-pub(crate) fn made_from(path: &Path, version: u64) -> std::io::Result<bool> {
+pub(crate) fn made_from(folder: &Directory, name: &OsStr, version: u64) -> std::io::Result<bool> {
 	use std::io::ErrorKind::{NotADirectory, NotFound};
-	let metadata = match std::fs::symlink_metadata(path) {
-		Ok(metadata) => metadata,
+	let stat = match folder.stat(name) {
+		Ok(stat) => stat,
 		// A file has taken a parent folder's place, so this one is gone too.
 		Err(error) if matches!(error.kind(), NotFound | NotADirectory) => return Ok(false),
 		Err(error) => return Err(error),
 	};
-	if !metadata.is_file() {
+	if stat.kind != Kind::File {
 		return Ok(false);
 	}
-	let modified = metadata.modified()?;
-	let source = source_version(metadata.len(), modified);
-	Ok((1..=recipe_for(path)).any(|recipe| {
+	let modified = stat.modified.ok_or(std::io::ErrorKind::Unsupported)?;
+	let source = source_version(stat.len, modified);
+	Ok((1..=recipe_for(Path::new(name))).any(|recipe| {
 		[false, true]
 			.into_iter()
 			.any(|ffmpeg| thumbnail_version(source, recipe, ffmpeg) == version)
@@ -1671,6 +1745,10 @@ pub(super) mod tests {
 	#[test]
 	fn a_tile_matches_only_the_file_it_was_made_from() {
 		let temp = tempfile::tempdir().unwrap();
+		let made_from = |path: &Path, version| {
+			let folder = Directory::follow(path.parent().unwrap())?;
+			super::made_from(&folder, path.file_name().unwrap(), version)
+		};
 		for (name, recipes) in [
 			("a.png", THUMBNAIL_RECIPE),
 			("a.mp4", THUMBNAIL_RECIPE),
@@ -1695,7 +1773,8 @@ pub(super) mod tests {
 			let version = thumbnail_version(source, recipes, false);
 			std::fs::write(&path, b"another").unwrap();
 			assert!(!made_from(&path, version).unwrap(), "{name} changed");
-			assert!(!made_from(&path.join("beneath"), version).unwrap());
+			let beneath = made_from(&path.join("beneath"), version).unwrap_err();
+			assert_eq!(beneath.kind(), std::io::ErrorKind::NotADirectory);
 			std::fs::remove_file(&path).unwrap();
 			assert!(!made_from(&path, version).unwrap(), "{name} removed");
 		}
