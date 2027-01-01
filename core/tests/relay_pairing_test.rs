@@ -6,8 +6,12 @@ use std::time::Duration;
 use tempfile::TempDir;
 use tokio::time::timeout;
 
+#[path = "helpers/local_network.rs"]
+mod local_network;
+
 #[tokio::test]
 async fn test_enhanced_pairing_code_with_relay_info() {
+	local_network::allow_networking();
 	let temp_dir = TempDir::new().unwrap();
 	let mut core = timeout(
 		Duration::from_secs(10),
@@ -60,6 +64,7 @@ async fn test_enhanced_pairing_code_with_relay_info() {
 
 #[tokio::test]
 async fn test_enhanced_pairing_codes_always_have_relay_info() {
+	local_network::allow_networking();
 	// Since this is a rewrite with no existing users, all pairing codes should have relay info
 	let temp_dir = TempDir::new().unwrap();
 	let mut core = timeout(
@@ -104,6 +109,7 @@ async fn test_enhanced_pairing_codes_always_have_relay_info() {
 
 #[tokio::test]
 async fn test_relay_discovery_flow() {
+	local_network::allow_networking();
 	let temp_dir = TempDir::new().unwrap();
 	let mut core = timeout(
 		Duration::from_secs(10),
@@ -146,6 +152,7 @@ async fn test_relay_discovery_flow() {
 
 #[tokio::test]
 async fn test_pairing_code_with_qr_json_and_relay_info() {
+	local_network::allow_networking();
 	use iroh::SecretKey;
 	use rand::RngCore;
 

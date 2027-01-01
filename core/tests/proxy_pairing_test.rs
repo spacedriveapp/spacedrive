@@ -29,6 +29,9 @@ use tokio::time::timeout;
 mod wait;
 use wait::{wait_for_file, wait_until};
 
+#[path = "helpers/local_network.rs"]
+mod local_network;
+
 const TEST_DIR: &str = "/tmp/spacedrive-proxy-pairing-test";
 
 fn marker(name: &str) -> String {
@@ -305,6 +308,7 @@ async fn bob_proxy_pairing_scenario() {
 /// Main test orchestrator - spawns three devices
 #[tokio::test]
 async fn test_proxy_pairing() {
+	local_network::allow_networking();
 	println!("Testing proxy/vouching pairing with three devices");
 
 	let _ = std::fs::remove_dir_all(TEST_DIR);

@@ -20,6 +20,9 @@ use tokio::time::timeout;
 mod wait;
 use wait::{wait_for_file, wait_for_peer, wait_until};
 
+#[path = "helpers/local_network.rs"]
+mod local_network;
+
 const TEST_DIR: &str = "/tmp/spacedrive-library-join-test";
 
 fn marker(name: &str) -> PathBuf {
@@ -353,6 +356,7 @@ async fn bob_join_scenario() {
 
 #[tokio::test]
 async fn test_join_remote_library_backfills_joiner() {
+	local_network::allow_networking();
 	let _ = std::fs::remove_dir_all(TEST_DIR);
 	std::fs::create_dir_all(TEST_DIR).unwrap();
 
