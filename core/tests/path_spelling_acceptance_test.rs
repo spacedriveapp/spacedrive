@@ -41,6 +41,7 @@ use sd_core::{
 			create::{action::CreateTagAction, input::CreateTagInput},
 		},
 	},
+	volume::spelling::index_spelling,
 	Core,
 };
 use tempfile::TempDir;
@@ -625,4 +626,69 @@ async fn another_spelling_of_a_tracked_folder_finds_the_record() {
 
 	drop((core, library));
 	stop(source).await;
+}
+
+/// Both spellings of a firmlinked path find one record, whichever one the
+/// source was tracked with. These configurations detect no volumes, so the
+/// lookup has only the firmlink table to go by. Only macOS has two spellings
+/// to tell apart.
+#[cfg(unix)]
+#[tokio::test]
+async fn both_firmlink_spellings_find_the_record_with_no_volume() {
+	let _ = tracing_subscriber::fmt::try_init();
+	let data_dir = tempfile::tempdir().expect("data dir");
+	let core = boot(data_dir.path()).await;
+	let library = only_library(&core).await;
+	assert!(
+		core.context
+			.volume_manager
+			.get_all_volumes()
+			.await
+			.is_empty(),
+		"no volume is detected, which is the case under test"
+	);
+
+	for track_long in [false, true] {
+		let root_dir = tempfile::tempdir().expect("root dir");
+		std::fs::create_dir(root_dir.path().join("sub")).expect("mkdir");
+		std::fs::write(root_dir.path().join("sub/a.txt"), "a").expect("write");
+		// The default temp directory is behind the `/var` symlink. Its
+		// target is what has a second spelling.
+		let short = root_dir.path().canonicalize().expect("canonicalize");
+		let long = index_spelling(&short).into_owned();
+		track(&core, &library, if track_long { &long } else { &short }).await;
+
+		let mut records = Vec::new();
+		for path in [long.join("sub/a.txt"), short.join("sub/a.txt")] {
+			let file = file_info(&core, &library, path.clone())
+				.await
+				.unwrap_or_else(|| {
+					panic!(
+						"{} finds the record (tracked long: {track_long})",
+						path.display()
+					)
+				});
+			assert_eq!(
+				file.sd_path.as_local_path(),
+				Some(path.as_path()),
+				"answered in the spelling it was asked in"
+			);
+			records.push(file.id);
+		}
+		assert_eq!(records[0], records[1], "one record under both spellings");
+	}
+
+	// A firmlink's own parent is not under any firmlink, so the whole path
+	// has to be respelled rather than its directory alone.
+	#[cfg(target_os = "macos")]
+	assert_eq!(
+		core.context
+			.volume_manager
+			.index_spelling(Path::new("/Users"))
+			.await,
+		Path::new("/System/Volumes/Data/Users")
+	);
+
+	drop(library);
+	core.shutdown().await.expect("shutdown");
 }

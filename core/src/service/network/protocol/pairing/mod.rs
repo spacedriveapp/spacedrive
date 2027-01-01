@@ -132,6 +132,15 @@ fn vouchee_lease(registry: &DeviceRegistry, vouchee: &DeviceInfo) -> Option<Pair
 	names_node(vouchee, node).then_some(lease)
 }
 
+/// What came of registering a vouched device.
+enum VouchOutcome {
+	Registered,
+	/// Why it may not be registered
+	Refused(&'static str),
+	/// It was revoked here, or might have been, so the user has to decide.
+	NeedsConfirmation,
+}
+
 /// Whether any device has accepted a vouch in the session's current round.
 fn has_accepted(session: &VouchingSession) -> bool {
 	session
@@ -1003,27 +1012,16 @@ impl PairingProtocolHandler {
 
 		let mut accepted = Vec::new();
 		let mut rejected = Vec::new();
+		let mut leases = Vec::new();
 
 		for vouch in &session.vouches {
 			match vouch.status {
 				VouchStatus::Accepted => {
-					let device_info = {
+					let paired = {
 						let registry = self.device_registry.read().await;
-						match registry.get_device_state(vouch.device_id) {
-							Some(crate::service::network::device::DeviceState::Paired {
-								info,
-								..
-							})
-							| Some(crate::service::network::device::DeviceState::Connected {
-								info,
-								..
-							})
-							| Some(crate::service::network::device::DeviceState::Disconnected {
-								info,
-								..
-							}) => Some(info.clone()),
-							_ => None,
-						}
+						paired_info(&registry, vouch.device_id)
+							.cloned()
+							.zip(registry.lease_for_device(vouch.device_id))
 					};
 
 					let session_keys = {
@@ -1031,7 +1029,8 @@ impl PairingProtocolHandler {
 						keys.get(&(session_id, vouch.device_id)).cloned()
 					};
 
-					if let (Some(info), Some(keys)) = (device_info, session_keys) {
+					if let (Some((info, (_, lease))), Some(keys)) = (paired, session_keys) {
+						leases.push(lease);
 						accepted.push(proxy::AcceptedDevice {
 							device_info: info,
 							session_keys: keys,
@@ -1059,20 +1058,20 @@ impl PairingProtocolHandler {
 			}
 		}
 
-		let vouchee_node_id = {
+		let vouchee = {
 			let registry = self.device_registry.read().await;
-			registry.get_node_id_for_device(session.vouchee_device_id)
+			registry.lease_for_device(session.vouchee_device_id)
 		};
 
-		if let Some(node_id) = vouchee_node_id {
+		if let Some((node_id, lease)) = vouchee {
+			leases.push(lease);
 			let message = PairingMessage::ProxyPairingComplete {
 				session_id,
 				voucher_device_id: session.voucher_device_id,
 				accepted_by: accepted,
 				rejected_by: rejected,
 			};
-			self.send_pairing_message_fire_and_forget(node_id, &message)
-				.await?;
+			self.send_while_paired(node_id, &message, leases)?;
 		} else {
 			self.log_warn(&format!(
 				"No node ID for vouchee device {}, cannot send completion",
@@ -1462,15 +1461,16 @@ impl PairingProtocolHandler {
 
 		if accepted {
 			// The prompt may have been open for a while, so check again.
-			let refusal = self
+			let outcome = self
 				.register_vouched_device(
 					pending.voucher_device_id,
 					pending.voucher_node_id,
 					pending.vouchee_device_info,
 					pending.proxied_session_keys,
+					true,
 				)
 				.await?;
-			if let Some(reason) = refusal {
+			if let VouchOutcome::Refused(reason) = outcome {
 				if let Some(node_id) = voucher_node_id {
 					self.send_proxy_pairing_rejection(node_id, session_id, reason.to_string())
 						.await?;
@@ -1609,36 +1609,51 @@ impl PairingProtocolHandler {
 		}
 
 		if proxy_config.auto_accept_vouched {
-			self.log_info(&format!(
-				"Auto-accepting proxy pairing for device {} with node_id: '{}'",
-				vouchee_device_info.device_id, vouchee_device_info.network_fingerprint.node_id
-			))
-			.await;
-
-			let refusal = self
+			let outcome = self
 				.register_vouched_device(
 					voucher_device_id,
 					remote_node_id,
-					vouchee_device_info,
-					proxied_session_keys,
+					vouchee_device_info.clone(),
+					proxied_session_keys.clone(),
+					false,
 				)
 				.await?;
-			if let Some(reason) = refusal {
-				self.send_proxy_pairing_rejection(remote_node_id, session_id, reason.to_string())
+			match outcome {
+				VouchOutcome::Registered => {
+					self.log_info(&format!(
+						"Automatically accepted proxy pairing for device {} with node_id: '{}'",
+						vouchee_device_info.device_id,
+						vouchee_device_info.network_fingerprint.node_id
+					))
+					.await;
+					let accepting_device_id = self.get_device_info().await?.device_id;
+					let response = PairingMessage::ProxyPairingResponse {
+						session_id,
+						accepting_device_id,
+						accepted: true,
+						reason: None,
+					};
+					self.send_pairing_message_fire_and_forget(remote_node_id, &response)
+						.await?;
+					return Ok(());
+				}
+				VouchOutcome::Refused(reason) => {
+					self.send_proxy_pairing_rejection(
+						remote_node_id,
+						session_id,
+						reason.to_string(),
+					)
 					.await?;
-				return Ok(());
+					return Ok(());
+				}
+				VouchOutcome::NeedsConfirmation => {
+					self.log_info(&format!(
+						"Proxy pairing for device {} needs confirmation on this device",
+						vouchee_device_info.device_id
+					))
+					.await;
+				}
 			}
-
-			let accepting_device_id = self.get_device_info().await?.device_id;
-			let response = PairingMessage::ProxyPairingResponse {
-				session_id,
-				accepting_device_id,
-				accepted: true,
-				reason: None,
-			};
-			self.send_pairing_message_fire_and_forget(remote_node_id, &response)
-				.await?;
-			return Ok(());
 		}
 
 		let pending = PendingProxyConfirmation {
@@ -1862,21 +1877,26 @@ impl PairingProtocolHandler {
 		Ok(())
 	}
 
-	/// Register a vouched device, or return why not. One write lock covers the
-	/// checks and the save, so nothing pairs in between.
+	/// Register a vouched device, or return why not. `confirmed` is whether the
+	/// user accepted this vouch. One write lock covers the checks and the save,
+	/// so nothing pairs in between.
 	async fn register_vouched_device(
 		&self,
 		voucher_device_id: Uuid,
 		voucher_node: EndpointId,
 		vouchee: DeviceInfo,
 		session_keys: SessionKeys,
-	) -> Result<Option<&'static str>> {
+		confirmed: bool,
+	) -> Result<VouchOutcome> {
 		let mut registry = self.device_registry.write().await;
 		let refusal = self
 			.vouch_refusal(&registry, voucher_device_id, voucher_node, &vouchee)
 			.await?;
-		if refusal.is_some() {
-			return Ok(refusal);
+		if let Some(reason) = refusal {
+			return Ok(VouchOutcome::Refused(reason));
+		}
+		if !confirmed && registry.vouch_needs_confirmation(&vouchee).await {
+			return Ok(VouchOutcome::NeedsConfirmation);
 		}
 		registry
 			.complete_pairing(
@@ -1889,7 +1909,7 @@ impl PairingProtocolHandler {
 				Some(chrono::Utc::now()),
 			)
 			.await?;
-		Ok(None)
+		Ok(VouchOutcome::Registered)
 	}
 
 	async fn send_proxy_pairing_rejection(
@@ -2042,6 +2062,24 @@ impl PairingProtocolHandler {
 			remote_node_id,
 		);
 
+		// Nobody is asked about a completion, so a device that needs the user's
+		// confirmation is left out.
+		let mut withheld = 0;
+		if let Ok(added) = &mut checked {
+			let mut allowed = Vec::new();
+			for accepted in std::mem::take(added) {
+				if registry
+					.vouch_needs_confirmation(&accepted.device_info)
+					.await
+				{
+					withheld += 1;
+				} else {
+					allowed.push(accepted);
+				}
+			}
+			*added = allowed;
+		}
+
 		// A completion that adds no device, because it lists none or only
 		// ones already paired, changes nothing and leaves the session open.
 		if checked.as_ref().is_ok_and(|added| !added.is_empty()) {
@@ -2071,7 +2109,7 @@ impl PairingProtocolHandler {
 			}
 		};
 
-		let skipped = listed - added.len();
+		let skipped = listed - added.len() - withheld;
 		for accepted in added {
 			registry
 				.complete_pairing(
@@ -2091,6 +2129,14 @@ impl PairingProtocolHandler {
 			self.log_info(&format!(
 				"Proxy pairing completion kept {} already paired devices as they were",
 				skipped
+			))
+			.await;
+		}
+
+		if withheld > 0 {
+			self.log_warn(&format!(
+				"Proxy pairing completion left out {} devices that were revoked here; pair them directly to add them",
+				withheld
 			))
 			.await;
 		}
@@ -2180,9 +2226,9 @@ impl PairingProtocolHandler {
 		Ok(added)
 	}
 
-	/// Send a vouch to `node_id`, signed now, if the device it introduces is
-	/// still paired on the node it names. Returns whether it was sent. The
-	/// event loop checks the pairing again when it writes the message.
+	/// Send a vouch to its target on `node_id`, signed now, if the target and
+	/// the device it introduces are still paired on those nodes. Returns
+	/// whether it was sent.
 	async fn send_vouch(&self, node_id: EndpointId, vouch: &VouchingQueueEntry) -> Result<bool> {
 		let timestamp = chrono::Utc::now();
 		let payload = self.build_vouch_payload(
@@ -2200,22 +2246,40 @@ impl PairingProtocolHandler {
 			timestamp,
 			proxied_session_keys: vouch.proxied_session_keys.clone(),
 		};
-		let data = serde_json::to_vec(&request).map_err(NetworkingError::Serialization)?;
 
 		let registry = self.device_registry.read().await;
 		let Some(vouchee) = vouchee_lease(&registry, &vouch.vouchee_device_info) else {
 			return Ok(false);
 		};
+		let Some((_, target)) = registry
+			.lease_for_device(vouch.target_device_id)
+			.filter(|(node, _)| *node == node_id)
+		else {
+			return Ok(false);
+		};
+		self.send_while_paired(node_id, &request, vec![target, vouchee])?;
+		Ok(true)
+	}
+
+	/// Queue a message for `node_id` that the event loop writes only while all
+	/// `leases` are active: the recipient's and those of the devices it
+	/// introduces.
+	fn send_while_paired(
+		&self,
+		node_id: EndpointId,
+		message: &PairingMessage,
+		leases: Vec<PairingLease>,
+	) -> Result<()> {
+		let data = serde_json::to_vec(message).map_err(NetworkingError::Serialization)?;
 		self.command_sender
 			.send(
 				crate::service::network::core::event_loop::EventLoopCommand::SendVouch {
 					node_id,
 					data,
-					vouchee,
+					leases,
 				},
 			)
-			.map_err(|_| NetworkingError::Protocol("Pairing command channel closed".to_string()))?;
-		Ok(true)
+			.map_err(|_| NetworkingError::Protocol("Pairing command channel closed".to_string()))
 	}
 
 	/// Drop the sessions, keys and queued vouches that name a revoked device.
