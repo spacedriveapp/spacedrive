@@ -30,6 +30,7 @@
 set -u
 
 here=$(cd "$(dirname "$0")" && pwd)
+. "$here/tmp-names.sh"
 : "${GH_REPO:?GH_REPO is required}"
 TAG=${NIGHTLY_TAG:-nightly}
 sha=${SHA:-}
@@ -146,9 +147,10 @@ verify_record() {
   done < <(jq -r '.artifacts[] | "\(.id) \(.digest)"' "$rec")
 
   # The release assets must equal the recorded set exactly (the record itself
-  # is validated through GitHub above and never lists its own hash).
+  # is validated through GitHub above and never lists its own hash). The one
+  # thing set aside is what a failed upload leaves under a temporary name.
   exp=$(jq -c '[(.artifacts[].files[], .metadata[]) | {name, d: ("sha256:" + .sha256)}] | sort_by(.name)' "$rec")
-  act=$(jq -c '[.assets[] | select(.name != "'"$RECORD"'") | {name, d: (.digest // "")}] | sort_by(.name)' <<<"$rel")
+  act=$(jq -c --arg tmp "$NIGHTLY_TMP_RE" '[.assets[] | select(.name != "'"$RECORD"'" and (.name | test($tmp) | not)) | {name, d: (.digest // "")}] | sort_by(.name)' <<<"$rel")
   if jq -e 'any(.[]; .d == "")' <<<"$act" >/dev/null; then
     unavail "the release API returned no digest for some asset"; return 1
   fi

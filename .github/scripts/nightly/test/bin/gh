@@ -2,21 +2,49 @@
 # Mock gh. Records every call to $MOCK_LOG. State lives in $MOCK_S/api: a GET of
 # repos/o/r/<path> returns api/<path with / as __> (query ignored); a file named
 # <key>.<n> overrides the n-th call of that key; a body of __FAIL__ or a missing
-# file is an API error. Nothing ever reaches the network.
+# file is an API error. Release writes (upload, edit, create, delete, asset
+# DELETE and PATCH) change that state. $MOCK_S/fail/<op>.<asset name> holds
+# "<times> <error message>" and fails that many calls. Nothing ever reaches the
+# network.
 echo "gh $*" >> "$MOCK_LOG"
+R=$MOCK_S/api/releases__tags__nightly
+sha256f() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
+edit_rel() { jq "$@" "$R" > "$R.new" && mv "$R.new" "$R"; }
+inject() {  # <op.name>: exit 1 with the configured message while its count lasts
+  local f=$MOCK_S/fail/$1 left msg
+  [ -e "$f" ] || return 0
+  read -r left msg < "$f"
+  [ "$left" -gt 0 ] || return 0
+  echo "$((left - 1)) $msg" > "$f"
+  echo "$msg" >&2
+  exit 1
+}
 case ${1:-} in
   api)
-    shift; jqf=""; method=GET; path=""
+    shift; jqf=""; method=GET; path=""; field=""
     while [ $# -gt 0 ]; do
       case $1 in
         -H | --header) shift 2 ;;
         --jq | -q) jqf=$2; shift 2 ;;
         -X | --method) method=$2; shift 2 ;;
-        -f | -F | --field | --raw-field | --input) method=POST; shift 2 ;;
+        -f | -F | --field | --raw-field | --input) field=$2; [ "$method" != GET ] || method=POST; shift 2 ;;
         *) path=$1; shift ;;
       esac
     done
-    [ "$method" = GET ] || exit 0
+    if [ "$method" != GET ]; then
+      id=${path##*/}
+      name=$(jq -r --argjson id "$id" '.assets[] | select(.id == $id) | .name' "$R")
+      case $method in
+        DELETE) inject "delete.${name%.tmp-*}"; edit_rel --argjson id "$id" '.assets |= map(select(.id != $id))' ;;
+        PATCH)
+          inject "patch.${field#name=}"
+          jq -e --arg n "${field#name=}" 'any(.assets[]; .name == $n) | not' "$R" >/dev/null \
+            || { echo "HTTP 422: Validation Failed (already_exists)" >&2; exit 1; }
+          edit_rel --argjson id "$id" --arg n "${field#name=}" '(.assets[] | select(.id == $id)).name = $n'
+          ;;
+      esac
+      exit 0
+    fi
     key=${path#repos/o/r/}; key=${key%%\?*}; key=${key//\//__}
     echo "$key" >> "$MOCK_S/readkeys"
     mkdir -p "$MOCK_S/cnt"
@@ -34,13 +62,41 @@ case ${1:-} in
         [ -e "$f" ] || { echo "release not found" >&2; exit 1; }
         jq '{body, assets: [.assets[] | {name}]}' "$f"
         ;;
-      delete) rm -f "$MOCK_S/api/releases__tags__nightly" ;;
+      delete) rm -f "$R" ;;
+      upload)
+        file=$4; name=${file##*/}
+        jq -r .name "$R" >> "$MOCK_S/titles_at_upload"
+        inject "upload.${name%.tmp-*}"
+        jq -e --arg n "$name" 'any(.assets[]; .name == $n) | not' "$R" >/dev/null \
+          || { echo "HTTP 422: Validation Failed (already_exists)" >&2; exit 1; }
+        id=$(($(cat "$MOCK_S/next_id" 2>/dev/null || echo 2000) + 1)); echo "$id" > "$MOCK_S/next_id"
+        cp "$file" "$MOCK_S/api/releases__assets__$id"
+        edit_rel --argjson id "$id" --arg n "$name" --arg d "sha256:$(sha256f "$file")" '.assets += [{id: $id, name: $n, digest: $d}]'
+        ;;
+      edit)
+        inject edit.release
+        while [ $# -gt 0 ]; do
+          case $1 in
+            --title) edit_rel --arg t "$2" '.name = $t'; shift ;;
+            --notes-file) edit_rel --rawfile b "$2" '.body = $b'; shift ;;
+          esac
+          shift
+        done
+        ;;
       create)
         left=$(cat "$MOCK_S/create_fail" 2>/dev/null || echo 0)
         if [ "$left" -gt 0 ]; then
           echo $((left - 1)) > "$MOCK_S/create_fail"
           echo "HTTP 403" >&2; exit 1
         fi
+        echo '{"id": 1, "name": "", "body": "", "assets": []}' > "$R"
+        while [ $# -gt 0 ]; do
+          case $1 in
+            --title) edit_rel --arg t "$2" '.name = $t'; shift ;;
+            --notes-file) edit_rel --rawfile b "$2" '.body = $b'; shift ;;
+          esac
+          shift
+        done
         ;;
     esac
     ;;
