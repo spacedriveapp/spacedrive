@@ -11,6 +11,7 @@ pub(crate) use preflight::last_copies;
 pub mod strategy;
 #[cfg(test)]
 mod tests;
+mod trashed;
 mod verify;
 
 pub use action::FileDeleteAction;

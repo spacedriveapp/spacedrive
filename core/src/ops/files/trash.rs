@@ -115,6 +115,40 @@ pub fn is_spacedrive_trash(location: &Path) -> bool {
 		.any(|pair| pair[0].as_os_str() == ".spacedrive" && pair[1].as_os_str() == "trash")
 }
 
+/// Whether `path` is inside a trash folder of any platform, told from the
+/// names of the folders above it, since a drive carries its trash between
+/// systems:
+///
+/// - macOS: `~/.Trash`, `.Trashes` on other volumes, and `Network Trash Folder`
+/// - Linux: `Trash` in the data directory, `.Trash` and `.Trash-<uid>` at the
+///   top of a mount
+/// - Windows: `$RECYCLE.BIN`, which NTFS volumes also spell `$Recycle.Bin`
+/// - Spacedrive's own trash directory
+pub fn is_in_trash(path: &Path) -> bool {
+	let Some(folder) = path.parent() else {
+		return false;
+	};
+	let names: Vec<_> = folder
+		.components()
+		.map(|component| component.as_os_str().to_string_lossy())
+		.collect();
+	let named = names.iter().any(|name| {
+		let name = name.to_ascii_lowercase();
+		matches!(
+			name.as_str(),
+			".trash" | ".trashes" | "$recycle.bin" | "network trash folder"
+		) || name.starts_with(".trash-")
+	});
+	// "Trash" alone is a name a person may give a folder, so the home trash
+	// is told by where it is, or by the folder the specification puts items in.
+	named
+		|| is_spacedrive_trash(folder)
+		|| names.windows(2).any(|pair| pair == ["Trash", "files"])
+		|| names
+			.windows(3)
+			.any(|three| three == [".local", "share", "Trash"])
+}
+
 /// Remove every Spacedrive trash directory on the mounted volumes, and
 /// answer with how many items went.
 pub async fn empty_spacedrive_trash(volumes: &VolumeManager) -> io::Result<u64> {
@@ -541,6 +575,37 @@ mod tests {
 			"/Volumes/NAS/.spacedrive/trash/abc/file.txt"
 		)));
 		assert!(!is_spacedrive_trash(Path::new("/Users/me/.Trash/file.txt")));
+	}
+
+	#[test]
+	fn a_file_in_any_trash_folder_is_told_apart() {
+		for path in [
+			"/Users/me/.Trash/x.jpg",
+			"/System/Volumes/Data/Users/me/.Trash/folder/x.jpg",
+			"/Volumes/USB/.Trashes/501/x.jpg",
+			"/Volumes/Share/Network Trash Folder/x.jpg",
+			"/home/me/.local/share/Trash/files/x.jpg",
+			"/home/me/.local/share/Trash/x.jpg",
+			"/home/me/.var/app/org.app/data/Trash/files/x.jpg",
+			"/mnt/usb/.Trash-1000/files/x.jpg",
+			"/mnt/usb/.Trash/1000/files/x.jpg",
+			"/mnt/c/$RECYCLE.BIN/S-1-5-21/$R1.jpg",
+			"/mnt/c/$Recycle.Bin/S-1-5-21/$R1.jpg",
+			"/Volumes/NAS/.spacedrive/trash/abc/x.jpg",
+		] {
+			assert!(is_in_trash(Path::new(path)), "{path}");
+		}
+		for path in [
+			"/Users/me/Pictures/x.jpg",
+			"/Users/me/Trash/x.jpg",
+			"/Users/me/.Trashcan/x.jpg",
+			"/Users/me/Pictures/.Trash",
+			"/home/me/.local/share/app/x.jpg",
+			"x.jpg",
+			"/",
+		] {
+			assert!(!is_in_trash(Path::new(path)), "{path}");
+		}
 	}
 
 	/// The trash reports where the item went, and the item comes back from
