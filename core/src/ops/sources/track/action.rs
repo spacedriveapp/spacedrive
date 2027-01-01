@@ -393,7 +393,9 @@ pub(crate) async fn track_and_index_as(
 		id,
 		root,
 		name,
-		volume_uuid: volume.map(|volume| volume.id),
+		// An add that continues a source keeps the volume it is saved on,
+		// whatever was found now.
+		volume_uuid: context.volume_index().source_volume(id),
 		whole_volume,
 		settings,
 		store_path,

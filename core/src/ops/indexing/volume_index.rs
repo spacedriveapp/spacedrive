@@ -2625,6 +2625,11 @@ impl VolumeIndex {
 		self.find_source(id).map(|located| located.record.root)
 	}
 
+	/// The volume a registered source is saved on, when it is saved on one.
+	pub fn source_volume(&self, id: Uuid) -> Option<Uuid> {
+		self.find_source(id)?.record.volume_uuid
+	}
+
 	/// The durable store that should hold `path`, opened on first use.
 	///
 	/// The innermost registered source wins, which is what makes a source

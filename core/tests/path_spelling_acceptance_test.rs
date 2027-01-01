@@ -54,7 +54,7 @@ use sd_core::{
 			directory_listing::{DirectoryListingInput, DirectoryListingQuery, DirectorySortBy},
 			FileByPathQuery,
 		},
-		sources::track::action::{TrackSourceAction, TrackSourceInput},
+		sources::track::action::{TrackSourceAction, TrackSourceInput, TrackSourceOutput},
 		tags::{
 			apply::{action::ApplyTagsAction, input::ApplyTagsInput, input::TagTargets},
 			create::{action::CreateTagAction, input::CreateTagInput},
@@ -67,12 +67,52 @@ use tempfile::TempDir;
 use uuid::Uuid;
 
 async fn boot(data_dir: &Path) -> Arc<Core> {
+	boot_with(data_dir, true).await
+}
+
+async fn boot_with(data_dir: &Path, watcher: bool) -> Arc<Core> {
 	let mut config = TestConfigBuilder::new(data_dir.to_path_buf())
 		.build()
 		.expect("config");
-	config.services.fs_watcher_enabled = true;
+	config.services.fs_watcher_enabled = watcher;
 	config.save().expect("save config");
 	Arc::new(Core::new(data_dir.to_path_buf()).await.expect("core"))
+}
+
+/// Start a core with no watcher, so a made-up volume at a real mount point is
+/// never watched, and wait for what a start leaves running.
+///
+/// The startup reconcile runs without the watcher too. It, and the hashing it
+/// queues for what changed, mark a source as just seen when they finish, which
+/// would change the row that answers for a folder with two in mid-test.
+/// Hashing resumed from before a stop is not waited for, so a test with two such
+/// rows also uses [`without_hashing`].
+#[cfg(target_os = "macos")]
+async fn boot_settled(data_dir: &Path) -> (Arc<Core>, Arc<Library>) {
+	use sd_core::ops::indexing::content_identity::ContentIdentityJob;
+
+	let core = boot_with(data_dir, false).await;
+	let library = only_library(&core).await;
+	core.services.fs_watcher.startup_reconciled().await;
+	for source in core.context.volume_index().sources() {
+		let hashing = ContentIdentityJob::background(source.root);
+		if library.jobs().has_live(&hashing).await {
+			// Joins the live job. How it ends does not matter here.
+			let hashing = library.jobs().dispatch(hashing).await.expect("join");
+			hashing.wait().await.ok();
+		}
+	}
+	(core, library)
+}
+
+/// Leave out the hashing that follows an add. It marks the source as just seen
+/// whenever it finishes, so a test with two rows for one folder goes without.
+#[cfg(target_os = "macos")]
+async fn without_hashing(library: &Library) {
+	library
+		.update_config(|config| config.settings.adding.identify_content = false)
+		.await
+		.expect("config");
 }
 
 async fn only_library(core: &Core) -> Arc<Library> {
@@ -145,6 +185,11 @@ async fn file_info(core: &Arc<Core>, library: &Arc<Library>, path: PathBuf) -> O
 /// Track a root and wait for its first walk. Returns the root the source
 /// holds, which is the volume's spelling of it.
 async fn track(core: &Arc<Core>, library: &Arc<Library>, root: &Path) -> PathBuf {
+	add(core, library, root).await.root
+}
+
+/// [`track`], returning the whole reply.
+async fn add(core: &Arc<Core>, library: &Arc<Library>, root: &Path) -> TrackSourceOutput {
 	let output = TrackSourceAction::from_input(TrackSourceInput {
 		path: root.to_path_buf(),
 		name: None,
@@ -163,7 +208,7 @@ async fn track(core: &Arc<Core>, library: &Arc<Library>, root: &Path) -> PathBuf
 	{
 		walk.wait().await.expect("walk");
 	}
-	output.root
+	output
 }
 
 /// Tag the file at `path` and return its record and the tag.
@@ -728,8 +773,7 @@ struct Unlocated {
 async fn unlocated() -> Unlocated {
 	let _ = tracing_subscriber::fmt::try_init();
 	let data_dir = tempfile::tempdir().expect("data dir");
-	let core = boot(data_dir.path()).await;
-	let library = only_library(&core).await;
+	let (core, library) = boot_settled(data_dir.path()).await;
 	assert!(core
 		.context
 		.volume_manager
@@ -971,9 +1015,7 @@ async fn reopened_on(
 	db.close().await.expect("close");
 	away();
 
-	let core = boot(data_dir.path()).await;
-	let library = only_library(&core).await;
-	(core, library)
+	boot_settled(data_dir.path()).await
 }
 
 /// Make a store's descriptor name `root`.
@@ -1604,10 +1646,11 @@ async fn a_folder_added_with_and_without_the_data_volume_is_one_source() {
 			long,
 			_dirs: (data_dir, _root_dir),
 		} = unlocated().await;
+		let mut saved_on = None;
 		if found_first {
-			find_volume(&core, Path::new(DATA_VOLUME)).await;
+			saved_on = Some(find_volume(&core, Path::new(DATA_VOLUME)).await);
 		}
-		track(&core, &library, &short).await;
+		assert_eq!(add(&core, &library, &short).await.volume_uuid, saved_on);
 		let source = source_at(&core, &long);
 		let file = long.join("sub/sierra.txt");
 		let (record, tag_id) = tag(&core, &library, &file).await;
@@ -1617,12 +1660,14 @@ async fn a_folder_added_with_and_without_the_data_volume_is_one_source() {
 			find_volume(&core, Path::new(DATA_VOLUME)).await;
 		}
 		for path in [&short, &long] {
-			assert_eq!(track(&core, &library, path).await, long);
+			let added = add(&core, &library, path).await;
+			assert_eq!(added.root, long);
 			assert_eq!(
 				source_at(&core, &long),
 				source,
 				"found first: {found_first}"
 			);
+			assert_eq!(added.volume_uuid, saved_on, "the source keeps its volume");
 			assert_eq!(core.context.volume_index().sources().len(), 1);
 			kept(&core, &library, &file, record, tag_id).await;
 		}
@@ -1645,6 +1690,7 @@ async fn a_row_that_matches_exactly_answers_beside_a_later_duplicate() {
 			long,
 			_dirs: (data_dir, _root_dir),
 		} = unlocated().await;
+		without_hashing(&library).await;
 		let data_volume = Path::new(DATA_VOLUME);
 		let (_twin_dir, twin) = twin();
 		let file = long.join("sub/sierra.txt");
@@ -1706,6 +1752,7 @@ async fn another_drive_at_the_same_path_is_another_source() {
 			_dirs: (data_dir, _root_dir),
 			..
 		} = unlocated().await;
+		without_hashing(&library).await;
 		let dir = tempfile::tempdir().expect("dir");
 		let base = index_spelling(&dir.path().canonicalize().expect("canonicalize")).into_owned();
 		let (drive, other) = (base.join("drive"), base.join("other"));
