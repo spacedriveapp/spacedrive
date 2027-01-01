@@ -1,5 +1,7 @@
 //! Sources.
 
+use std::path::PathBuf;
+
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
@@ -35,6 +37,59 @@ pub struct SourceInfo {
 	/// device.
 	#[serde(deserialize_with = "Option::deserialize")]
 	pub device_id: Option<Uuid>,
+}
+
+/// Mirrors `sd_core::ops::sources::track::action::TrackSourceInput`. Answers
+/// [`TrackSourceOutput`] once the source is registered; indexing goes on as a
+/// job.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TrackSourceInput {
+	pub path: PathBuf,
+	pub name: Option<String>,
+	pub overrides: AddOverrides,
+}
+
+impl Op for TrackSourceInput {
+	const METHOD: &'static str = "action:sources.track.input";
+}
+
+impl TrackSourceInput {
+	/// Index the folder at `path` with the catalog kept in the library, so
+	/// that nothing is written into the folder whatever the library's
+	/// default says.
+	pub fn in_library(path: PathBuf) -> Self {
+		TrackSourceInput {
+			path,
+			name: None,
+			overrides: AddOverrides {
+				placement: Some(StorePlacement::InLibrary),
+			},
+		}
+	}
+}
+
+/// Mirrors the part of `sd_core::library::config::AddOverrides` this app
+/// sets.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AddOverrides {
+	#[serde(skip_serializing_if = "Option::is_none")]
+	pub placement: Option<StorePlacement>,
+}
+
+/// Mirrors `sd_core::ops::indexing::sources::StorePlacement`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StorePlacement {
+	InLibrary,
+	OnSource,
+}
+
+/// Mirrors the part of `sd_core::ops::sources::track::action::TrackSourceOutput`
+/// this app reads.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct TrackSourceOutput {
+	pub id: Uuid,
+	pub name: String,
 }
 
 #[cfg(test)]

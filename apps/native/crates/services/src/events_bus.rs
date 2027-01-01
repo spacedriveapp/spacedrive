@@ -30,6 +30,10 @@ use crate::wire::Event;
 
 /// The daemon event variants the app subscribes to.
 pub const EVENT_TYPES: &[&str] = &[
+	"JobCancelled",
+	"JobCompleted",
+	"JobFailed",
+	"JobStarted",
 	"LibraryClosed",
 	"LibraryCreated",
 	"LibraryDeleted",
@@ -176,6 +180,15 @@ fn classify(event: &Value) -> Option<Envelope> {
 			library: None,
 			signal: Signal::Resource {
 				resource_type: body.get("resource_type")?.as_str()?.to_owned(),
+				event: event.clone(),
+			},
+		}),
+		// Delivered like a change to a "job": every window hears it, and
+		// nothing lists that type.
+		"JobStarted" | "JobCompleted" | "JobFailed" | "JobCancelled" => Some(Envelope {
+			library: None,
+			signal: Signal::Resource {
+				resource_type: "job".to_owned(),
 				event: event.clone(),
 			},
 		}),
@@ -352,6 +365,22 @@ mod tests {
 		}
 		.wire_event()
 		.is_none());
+	}
+
+	#[test]
+	fn a_job_ending_reaches_the_windows_as_its_own_event() {
+		let bus = EventsBus::default();
+		let mut window = bus.window(Uuid::from_u128(1));
+		bus.publish(&json!({"JobCompleted": {
+			"job_id": "j", "job_type": "file_copy",
+			"device_id": Uuid::from_u128(2), "output": {"type": "Success"},
+		}}));
+		let signal = window.recv_now().expect("delivered");
+		assert!(matches!(
+			signal.wire_event(),
+			Some(Event::JobCompleted { job_type, .. }) if job_type == "file_copy"
+		));
+		assert!(EVENT_TYPES.contains(&"JobCompleted"));
 	}
 
 	#[test]

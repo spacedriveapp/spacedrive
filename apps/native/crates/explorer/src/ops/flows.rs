@@ -6,8 +6,9 @@
 //! not" toast with its message. One that gets no answer may have been taken,
 //! so its toast says the result is unknown and the folder reloads.
 //!
-//! No client trait reads a job's outcome yet, so the folder reloads twice on
-//! a short timer to show whatever the job did.
+//! The folder reloads twice on a short timer after a job is queued, and again
+//! when the daemon says the job ended ([`crate::ops::basics`], which also
+//! says how it ended). "Finished" is not "succeeded" there either.
 //!
 //! Every op here reads the folder's selection, which a search hides, so none
 //! runs while the session searches, nor while the pane's rows are not those
@@ -138,7 +139,7 @@ impl ExplorerPane {
 		})
 	}
 
-	fn toast(&self, toast: Toast, cx: &mut App) {
+	pub(super) fn toast(&self, toast: Toast, cx: &mut App) {
 		#[cfg(test)]
 		self.toast_log.borrow_mut().push(toast.clone());
 		self.toasts.update(cx, |host, cx| host.show(toast, cx));
@@ -148,7 +149,9 @@ impl ExplorerPane {
 		self.toast(Toast::error(title.into()).body(body.into()), cx);
 	}
 
-	pub(super) fn target(&self, window: &Window, cx: &mut App) -> Option<OpTarget> {
+	/// Where to send a file command. The job it starts is watched from here.
+	pub(super) fn target(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<OpTarget> {
+		self.watch_jobs(window, cx);
 		match OpTarget::of(window, cx) {
 			Ok(target) => Some(target),
 			Err(why) => {
@@ -308,6 +311,7 @@ impl ExplorerPane {
 			MenuCommand::QuickLook => window.dispatch_action(Box::new(QuickPreview), cx),
 			MenuCommand::GetInfo => super::basics::toggle_inspector(window, cx),
 			MenuCommand::NewFolder => self.new_folder(window, cx),
+			MenuCommand::AddToLocations => self.add_to_locations(window, cx),
 			MenuCommand::OpenWithDefault => {
 				if let Some(path) = self
 					.selected_rows(cx)
@@ -359,6 +363,7 @@ impl ExplorerPane {
 				is_dir: clicked.is_dir,
 				physical: is_physical(&clicked),
 				can_paste,
+				can_add: clicked.is_dir && self.local_path(&clicked).is_some(),
 			}),
 			None => empty_space_menu(
 				self.current_folder(cx).is_some() && !self.cannot_change(cx),
