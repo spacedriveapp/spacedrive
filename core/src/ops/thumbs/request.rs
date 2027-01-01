@@ -97,6 +97,12 @@ impl CoreAction for ThumbRequestAction {
 				}
 			})
 			.collect();
+		for path in &mut local {
+			*path = context
+				.volume_index()
+				.path_in_source(std::mem::take(path))
+				.await;
+		}
 		let mut local = context.thumbs.request(&local).await.into_iter();
 		let mut remote = thumbs::remote::request(&context, &remote).await.into_iter();
 		let tiles: Vec<Option<TileIdentity>> = order

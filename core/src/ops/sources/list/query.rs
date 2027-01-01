@@ -138,6 +138,9 @@ impl LibraryQuery for ListSourcesQuery {
 			// from a mount point left behind as an empty directory.
 			if let Some(live) = live_sources.get(&info.id) {
 				info.attached = live.attached;
+				if info.volume_uuid.is_none() {
+					info.root = Some(live.root.to_string_lossy().into_owned());
+				}
 				info.volume_state = live.volume_state;
 				info.store_path = live
 					.directory

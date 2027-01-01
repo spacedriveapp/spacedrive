@@ -340,17 +340,50 @@ impl SourceRegistry {
 	/// Seed from stored rows. `mount_point_of` resolves a volume uuid to where
 	/// that volume is mounted now, and returns `None` for a volume that is not
 	/// attached.
+	///
+	/// A root stored through a symlink is read as its target, unless another
+	/// row already stands there. That row keeps answering for the folder, and
+	/// the one behind the symlink keeps the path it was stored with. Of several
+	/// symlinks to one folder no row stands at, the most recently seen row
+	/// takes it.
 	pub fn from_rows(
 		rows: Vec<source::Model>,
 		mount_point_of: impl Fn(Uuid) -> Option<PathBuf>,
 	) -> Self {
-		let sources = rows
+		let (stored, mut sources): (Vec<Option<PathBuf>>, Vec<SourceRecord>) = rows
 			.into_iter()
 			.map(|row| {
+				let stored = match (&row.root, row.volume_uuid) {
+					(Some(root), None) => Some(index_spelling(Path::new(root)).into_owned()),
+					_ => None,
+				};
 				let mount = row.volume_uuid.and_then(&mount_point_of);
-				SourceRecord::from_row(row, mount.as_deref())
+				(stored, SourceRecord::from_row(row, mount.as_deref()))
 			})
+			.unzip();
+
+		// The stored path of each row that was read as another one.
+		let linked = |index: usize| {
+			stored[index]
+				.as_ref()
+				.filter(|stored| **stored != sources[index].root)
+		};
+		let kept: Vec<(usize, PathBuf)> = (0..sources.len())
+			.filter_map(|index| Some((index, linked(index)?)))
+			.filter(|(index, _)| {
+				let seen = |index: usize| (sources[index].last_seen_at, index);
+				(0..sources.len()).any(|other| {
+					other != *index
+						&& sources[other].root == sources[*index].root
+						&& (linked(other).is_none() || seen(other) > seen(*index))
+				})
+			})
+			.map(|(index, stored)| (index, stored.clone()))
 			.collect();
+		for (index, stored) in kept {
+			sources[index].relative_root = stored.to_string_lossy().into_owned();
+			sources[index].root = stored;
+		}
 		Self { sources }
 	}
 
@@ -362,7 +395,8 @@ impl SourceRegistry {
 	///
 	/// On macOS a volume can be found for one registration of a folder and
 	/// not for another, so when only one side is anchored the absolute root
-	/// decides, and the record keeps the anchor it has.
+	/// decides, and the record keeps the anchor it has. When several records
+	/// match, the most recently seen one answers, as in [`Self::resolve`].
 	pub fn register(&mut self, root: &Path, volume: Option<&VolumeAnchor>) -> SourceRecord {
 		self.register_with(root, volume, None).0
 	}
@@ -386,11 +420,36 @@ impl SourceRegistry {
 		(key, anchor)
 	}
 
+	/// The record a root registers as, if it is registered.
+	fn registered(&self, root: &Path, key: &str, volume_uuid: Option<Uuid>) -> Option<usize> {
+		self.sources
+			.iter()
+			.enumerate()
+			.filter(|(_, source)| {
+				(source.volume_uuid == volume_uuid && source.relative_root == key)
+					|| (cfg!(target_os = "macos")
+						&& source.root == root
+						&& (source.volume_uuid.is_none() || volume_uuid.is_none()))
+			})
+			.max_by_key(|(_, source)| source.last_seen_at)
+			.map(|(position, _)| position)
+	}
+
+	/// Whether [`Self::register`] would refresh a record rather than add one.
+	pub fn holds(&self, root: &Path, volume: Option<&VolumeAnchor>) -> bool {
+		let root = &*index_spelling(root);
+		let (key, anchor) = Self::key_for(root, volume);
+		self.registered(root, &key, anchor.map(|a| a.uuid))
+			.is_some()
+	}
+
 	/// [`Self::register`], minting the new record under `adopt` when a store
 	/// already carries that identity for this root. An existing registration
 	/// still wins: the id a library already holds is the one its policies
-	/// and bookmarks point at. The flag says whether the record was already
-	/// registered, so the caller can tell a refresh from a first add.
+	/// and bookmarks point at. An identity another record already holds is
+	/// not adopted, since two records with one id are one row. The flag says
+	/// whether the record was already registered, so the caller can tell a
+	/// refresh from a first add.
 	pub fn register_with(
 		&mut self,
 		root: &Path,
@@ -402,26 +461,7 @@ impl SourceRegistry {
 		let (key, anchor) = Self::key_for(root, volume);
 
 		let volume_uuid = anchor.map(|a| a.uuid);
-		let existing = self
-			.sources
-			.iter()
-			.position(|source| source.volume_uuid == volume_uuid && source.relative_root == key)
-			.or_else(|| {
-				if !cfg!(target_os = "macos") {
-					return None;
-				}
-				self.sources
-					.iter()
-					.enumerate()
-					.filter(|(_, source)| {
-						source.root == root
-							&& (source.volume_uuid.is_none() || volume_uuid.is_none())
-					})
-					.max_by_key(|(_, source)| source.last_seen_at)
-					.map(|(position, _)| position)
-			});
-
-		if let Some(position) = existing {
+		if let Some(position) = self.registered(root, &key, volume_uuid) {
 			let record = &mut self.sources[position];
 			record.root = root.to_path_buf();
 			record.last_seen_at = now;
@@ -429,7 +469,9 @@ impl SourceRegistry {
 		}
 
 		let record = SourceRecord {
-			id: adopt.unwrap_or_else(Uuid::now_v7),
+			id: adopt
+				.filter(|id| self.by_id(*id).is_none())
+				.unwrap_or_else(Uuid::now_v7),
 			name: display_name(root),
 			root: root.to_path_buf(),
 			relative_root: key,
@@ -682,6 +724,67 @@ mod tests {
 		assert!(existed);
 		assert_eq!(again.id, stored.id);
 		assert_eq!(again.root, stored.root);
+	}
+
+	/// Rows read as one folder: the row that stands there answers for it
+	/// whichever was seen last, and every row stays. With only symlinks to
+	/// the folder, the one seen last answers.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn rows_that_resolve_to_one_folder_keep_one_answer() {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let real = dir.path().join("real");
+		std::fs::create_dir(&real).expect("mkdir");
+		let real = real.canonicalize().expect("canonicalize");
+		let row = |id: u128, root: &Path, seen: i64| source::Model {
+			id: id as i32,
+			uuid: Uuid::from_u128(id),
+			name: "Photos".to_string(),
+			data_type: source::FILESYSTEM_DATA_TYPE.to_string(),
+			adapter_id: None,
+			config: "{}".to_string(),
+			root: Some(root.to_string_lossy().into_owned()),
+			volume_uuid: None,
+			record_count: None,
+			directory_count: None,
+			total_bytes: None,
+			content_count: None,
+			unique_bytes: None,
+			last_indexed_at: None,
+			status: "idle".to_string(),
+			trust_tier: "authored".to_string(),
+			created_at: Utc::now(),
+			last_seen_at: DateTime::from_timestamp(seen, 0).expect("time"),
+		};
+		let link = |name: &str| {
+			let link = dir.path().join(name);
+			std::os::unix::fs::symlink(&real, &link).expect("symlink");
+			link
+		};
+		let (a, b) = (link("a"), link("b"));
+		for (rows, answers) in [
+			(vec![row(1, &a, 10), row(2, &real, 20)], 2),
+			(vec![row(1, &a, 20), row(2, &real, 10)], 2),
+			(vec![row(1, &a, 20), row(2, &b, 10)], 1),
+		] {
+			let mut registry = SourceRegistry::from_rows(rows, |_| None);
+			let answer = registry.resolve(&real.join("x")).expect("owned").id;
+			assert_eq!(answer, Uuid::from_u128(answers));
+			let (again, existed) = registry.register_with(&real, None, None);
+			assert!(existed);
+			assert_eq!(again.id, answer, "one rule for both lookups");
+			assert_eq!(registry.all().len(), 2);
+		}
+	}
+
+	/// Two records with one id would share one row and one store.
+	#[test]
+	fn an_identity_registered_at_another_root_is_not_adopted() {
+		let mut registry = SourceRegistry::default();
+		let first = registry.register(Path::new("/srv/a"), None);
+		let (second, existed) = registry.register_with(Path::new("/srv/b"), None, Some(first.id));
+		assert!(!existed);
+		assert_ne!(second.id, first.id);
 	}
 
 	/// The config column predates the struct, so rows holding `{}` or later

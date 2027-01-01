@@ -96,15 +96,25 @@ impl SourceDescriptor {
 		serde_json::from_slice(&bytes).ok()
 	}
 
-	/// The source id of the store under `stores_dir` whose descriptor binds
-	/// to this library, volume and path, and the directory it was found in.
+	/// Whether this descriptor names `root` of `library_id` by another path,
+	/// such as one through a symlink, with no volume on either side. Only
+	/// macOS resolves the roots it registers, so only there can a folder's
+	/// descriptor name it differently.
+	pub fn leads_to(&self, library_id: Uuid, root: &Path) -> bool {
+		let stored = Path::new(&self.relative_root);
+		cfg!(target_os = "macos")
+			&& self.binds(library_id, None, &self.relative_root)
+			&& stored.is_absolute()
+			&& crate::volume::spelling::resolved_spelling(stored) == root
+	}
+
+	/// The source id of the store under `stores_dir` whose descriptor is
+	/// accepted, normally by [`Self::binds`], and the directory it is in.
 	/// The newest registration wins when several bind, which happens when a
 	/// source was removed and re-added with its catalog deleted in between.
 	pub async fn find_bound(
 		stores_dir: &Path,
-		library_id: Uuid,
-		volume_uuid: Option<Uuid>,
-		relative_root: &str,
+		accepts: impl Fn(&Self) -> bool,
 	) -> Option<(Uuid, PathBuf)> {
 		let mut entries = tokio::fs::read_dir(stores_dir).await.ok()?;
 		let mut best: Option<(Self, PathBuf)> = None;
@@ -113,7 +123,7 @@ impl SourceDescriptor {
 			let Some(descriptor) = Self::read(&dir).await else {
 				continue;
 			};
-			if !descriptor.binds(library_id, volume_uuid, relative_root) {
+			if !accepts(&descriptor) {
 				continue;
 			}
 			if best
@@ -189,27 +199,23 @@ mod tests {
 		std::fs::create_dir_all(dir.path().join("three")).unwrap();
 		std::fs::write(dir.path().join("three").join(DESCRIPTOR_FILE), b"{").unwrap();
 
-		let found =
-			SourceDescriptor::find_bound(dir.path(), library, Some(Uuid::from_u128(7)), "Video")
-				.await
-				.unwrap();
+		let volume = Some(Uuid::from_u128(7));
+		let found = SourceDescriptor::find_bound(dir.path(), |descriptor| {
+			descriptor.binds(library, volume, "Video")
+		})
+		.await
+		.unwrap();
 		assert_eq!(found.0, Uuid::from_u128(2));
 		assert_eq!(found.1, dir.path().join("two"));
-		assert!(SourceDescriptor::find_bound(
-			dir.path(),
-			library,
-			Some(Uuid::from_u128(7)),
-			"Music"
-		)
+		assert!(SourceDescriptor::find_bound(dir.path(), |descriptor| {
+			descriptor.binds(library, volume, "Music")
+		})
 		.await
 		.is_none());
-		assert!(SourceDescriptor::find_bound(
-			dir.path().join("missing").as_path(),
-			library,
-			None,
-			""
-		)
-		.await
-		.is_none());
+		assert!(
+			SourceDescriptor::find_bound(&dir.path().join("missing"), |_| true)
+				.await
+				.is_none()
+		);
 	}
 }

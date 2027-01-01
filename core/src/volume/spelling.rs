@@ -71,6 +71,23 @@ pub fn resolved_spelling(path: &Path) -> PathBuf {
 	index_spelling_owned(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
 }
 
+/// [`resolved_spelling`] for a path that may be gone: the part of it that
+/// exists is resolved and the rest is kept as given. Resolves on every
+/// platform.
+pub fn existing_spelling(path: &Path) -> PathBuf {
+	let resolved = path.ancestors().find_map(|ancestor| {
+		let resolved = ancestor.canonicalize().ok()?;
+		let rest = path.strip_prefix(ancestor).ok()?;
+		// Joining an empty path would add a trailing separator.
+		Some(if rest.as_os_str().is_empty() {
+			resolved
+		} else {
+			resolved.join(rest)
+		})
+	});
+	index_spelling_owned(resolved.unwrap_or_else(|| path.to_path_buf()))
+}
+
 /// Read the alias table now. Core startup calls this on a blocking thread,
 /// so no request pays for the file read and stats on the async runtime.
 pub fn load() {

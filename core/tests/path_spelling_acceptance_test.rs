@@ -28,6 +28,12 @@ use std::time::Duration;
 use helpers::TestConfigBuilder;
 #[cfg(target_os = "macos")]
 use sd_core::ops::{
+	decisions::get::{DecisionGetInput, DecisionGetQuery},
+	grants::{
+		create::{CreateGrantAction, CreateGrantInput},
+		protect::Protection,
+		GrantCap,
+	},
 	indexing::{action::IndexingAction, IndexInput},
 	paths::{reach, PathContextInput, PathContextQuery},
 	search::{
@@ -883,6 +889,461 @@ async fn a_folder_tracked_through_a_symlink_is_one_source_under_its_target() {
 		let reached =
 			reach::stores_beneath(&fixture.core.context, &SdPath::local(path.join("sub"))).await;
 		assert_eq!(reached.len(), 1, "{} reaches the source", path.display());
+	}
+
+	drop(fixture.library);
+	fixture.core.shutdown().await.expect("shutdown");
+}
+
+/// Stop the core, point the stored rows and descriptors in `roots` somewhere
+/// else as an older version would have written them, run `away` while nothing
+/// is running, and start again.
+#[cfg(target_os = "macos")]
+async fn reopened(
+	core: Arc<Core>,
+	library: Arc<Library>,
+	data_dir: &TempDir,
+	roots: &[(Uuid, &Path, i64)],
+	away: impl FnOnce(),
+) -> (Arc<Core>, Arc<Library>) {
+	use sd_core::infra::db::entities::source;
+	use sea_orm::{ActiveModelTrait, ColumnTrait, EntityTrait, QueryFilter, Set};
+
+	let index = core.context.volume_index();
+	for source in index.sources() {
+		if let Some(store) = index.store_for(&source.root).await {
+			store.flush().await.expect("flush");
+		}
+	}
+	let stores: Vec<PathBuf> = roots
+		.iter()
+		.map(|(id, ..)| index.store_dir(*id).expect("store"))
+		.collect();
+	let database = library.path().join("library.db");
+	drop(library);
+	core.shutdown().await.expect("shutdown");
+	drop(core);
+
+	let db = sea_orm::Database::connect(format!("sqlite://{}", database.display()))
+		.await
+		.expect("library database");
+	for ((id, root, seen), store) in roots.iter().zip(stores) {
+		let row = source::Entity::find()
+			.filter(source::Column::Uuid.eq(*id))
+			.one(&db)
+			.await
+			.expect("read row")
+			.expect("row");
+		let mut row: source::ActiveModel = row.into();
+		row.root = Set(Some(root.to_string_lossy().into_owned()));
+		row.last_seen_at = Set(chrono::Utc::now() + chrono::Duration::hours(*seen));
+		row.update(&db).await.expect("write row");
+		describe_as(&store, root);
+	}
+	db.close().await.expect("close");
+	away();
+
+	let core = boot(data_dir.path()).await;
+	let library = only_library(&core).await;
+	(core, library)
+}
+
+/// Make a store's descriptor name `root`.
+#[cfg(target_os = "macos")]
+fn describe_as(store: &Path, root: &Path) {
+	let path = store.join("source.json");
+	let mut descriptor: serde_json::Value =
+		serde_json::from_slice(&std::fs::read(&path).expect("descriptor")).expect("json");
+	descriptor["relative_root"] = serde_json::json!(root);
+	std::fs::write(&path, descriptor.to_string()).expect("write descriptor");
+}
+
+#[cfg(target_os = "macos")]
+fn source_at(core: &Core, path: &Path) -> Uuid {
+	core.context
+		.volume_index()
+		.source_id_for(path)
+		.unwrap_or_else(|| panic!("{} is tracked", path.display()))
+}
+
+/// Two stored rows lead to one folder, one of them through a symlink. The row
+/// standing at the folder keeps answering for it, with its tags, whichever row
+/// was seen last.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn adding_a_folder_again_keeps_its_tags_beside_a_row_behind_a_symlink() {
+	for link_seen in [-1, 1] {
+		let Unlocated {
+			core,
+			library,
+			short,
+			long,
+			_dirs: (data_dir, _root_dir),
+		} = unlocated().await;
+		let links = tempfile::tempdir().expect("links");
+		let alias = links.path().join("alias");
+		std::os::unix::fs::symlink(&short, &alias).expect("symlink");
+		let elsewhere = tempfile::tempdir().expect("elsewhere");
+		let other_root = track(&core, &library, elsewhere.path()).await;
+		let other = source_at(&core, &other_root);
+		track(&core, &library, &short).await;
+		let tagged = source_at(&core, &long);
+		let file = long.join("sub/sierra.txt");
+		let (record, tag_id) = tag(&core, &library, &file).await;
+
+		let (core, library) = reopened(
+			core,
+			library,
+			&data_dir,
+			&[(other, &alias, link_seen)],
+			|| {},
+		)
+		.await;
+		kept(&core, &library, &file, record, tag_id).await;
+		for path in [&alias, &short] {
+			assert_eq!(track(&core, &library, path).await, long);
+			assert_eq!(source_at(&core, &long), tagged);
+			kept(&core, &library, &file, record, tag_id).await;
+		}
+
+		let (core, library) = reopened(core, library, &data_dir, &[], || {}).await;
+		kept(&core, &library, &file, record, tag_id).await;
+		let mut ids: Vec<Uuid> = core
+			.context
+			.volume_index()
+			.sources()
+			.iter()
+			.map(|source| source.id)
+			.collect();
+		ids.sort();
+		let mut expected = vec![other, tagged];
+		expected.sort();
+		assert_eq!(ids, expected, "no row is dropped or added");
+		drop(library);
+		core.shutdown().await.expect("shutdown");
+	}
+}
+
+/// A symlink that leads nowhere as the library opens is the same source once
+/// its target is back.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn adding_a_folder_again_finds_a_source_whose_target_was_away() {
+	let Unlocated {
+		core,
+		library,
+		short,
+		long,
+		_dirs: (data_dir, _root_dir),
+	} = unlocated().await;
+	let links = tempfile::tempdir().expect("links");
+	let alias = links.path().join("alias");
+	std::os::unix::fs::symlink(&short, &alias).expect("symlink");
+	track(&core, &library, &alias).await;
+	let source = source_at(&core, &long);
+	let file = long.join("sub/sierra.txt");
+	let (record, tag_id) = tag(&core, &library, &file).await;
+
+	let parked = links.path().join("parked");
+	let (core, library) = reopened(core, library, &data_dir, &[(source, &alias, 0)], || {
+		std::fs::rename(&short, &parked).expect("take the target away")
+	})
+	.await;
+	std::fs::rename(&parked, &short).expect("bring the target back");
+
+	assert_eq!(track(&core, &library, &alias).await, long);
+	assert_eq!(source_at(&core, &long), source);
+	kept(&core, &library, &file, record, tag_id).await;
+
+	let (core, library) = reopened(core, library, &data_dir, &[], || {}).await;
+	let sources = core.context.volume_index().sources();
+	assert_eq!(sources.len(), 1);
+	assert_eq!((sources[0].id, &sources[0].root), (source, &long));
+	kept(&core, &library, &file, record, tag_id).await;
+	drop(library);
+	core.shutdown().await.expect("shutdown");
+}
+
+/// A removed source whose descriptor names a symlink reopens its catalog.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_source_removed_behind_a_symlink_reopens_its_catalog() {
+	use sd_core::ops::sources::delete::action::{DeleteSourceAction, DeleteSourceInput};
+
+	let fixture = unlocated().await;
+	let (core, library) = (&fixture.core, &fixture.library);
+	let links = tempfile::tempdir().expect("links");
+	let alias = links.path().join("alias");
+	std::os::unix::fs::symlink(&fixture.short, &alias).expect("symlink");
+	track(core, library, &alias).await;
+	let source = source_at(core, &fixture.long);
+	let file = fixture.long.join("sub/sierra.txt");
+	let (record, tag_id) = tag(core, library, &file).await;
+	let store = core
+		.context
+		.volume_index()
+		.store_dir(source)
+		.expect("store");
+
+	DeleteSourceAction::from_input(DeleteSourceInput {
+		source_id: source.to_string(),
+		delete_catalog: false,
+	})
+	.expect("input")
+	.execute(library.clone(), core.context.clone())
+	.await
+	.expect("remove");
+	describe_as(&store, &alias);
+
+	track(core, library, &alias).await;
+	assert_eq!(source_at(core, &fixture.long), source);
+	kept(core, library, &file, record, tag_id).await;
+
+	drop(fixture.library);
+	fixture.core.shutdown().await.expect("shutdown");
+}
+
+/// Operations that take a file by path accept one through the symlink its
+/// source was tracked by, and one through a symlink inside another source.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn operations_find_a_source_by_its_symlink() {
+	use sd_core::{
+		infra::action::CoreAction,
+		ops::{
+			search::content::{RebuildContentIndexAction, RebuildContentIndexInput},
+			thumbs::request::{ThumbRequestAction, ThumbRequestInput},
+		},
+	};
+
+	let fixture = unlocated().await;
+	let (core, library) = (&fixture.core, &fixture.library);
+	let outer = tempfile::tempdir().expect("outer");
+	let inside = outer.path().join("inside");
+	std::os::unix::fs::symlink(&fixture.short, &inside).expect("symlink");
+	let links = tempfile::tempdir().expect("links");
+	let alias = links.path().join("alias");
+	std::os::unix::fs::symlink(&fixture.short, &alias).expect("symlink");
+	track(core, library, &alias).await;
+	track(core, library, outer.path()).await;
+	let record = file_info(core, library, fixture.long.join("sub/sierra.txt"))
+		.await
+		.expect("indexed")
+		.id;
+
+	for folder in [&alias, &inside] {
+		let found = DecisionGetQuery::from_input(DecisionGetInput {
+			path: SdPath::local(folder.join("sub/sierra.txt")),
+		})
+		.expect("input")
+		.execute(core.context.clone(), session(library))
+		.await
+		.expect("decisions");
+		assert_eq!(found.record_uuid, Some(record), "{}", folder.display());
+	}
+	RebuildContentIndexAction::from_input(RebuildContentIndexInput {
+		path: alias.join("sub"),
+	})
+	.expect("input")
+	.execute(library.clone(), core.context.clone())
+	.await
+	.expect("the source is found by its symlink");
+	let tiles = ThumbRequestAction::from_input(ThumbRequestInput {
+		paths: vec![SdPath::local(alias.join("sub/sierra.txt"))],
+	})
+	.expect("input")
+	.execute(core.context.clone())
+	.await
+	.expect("thumbnails")
+	.tiles;
+	assert_eq!(tiles[0].as_ref().map(|tile| tile.uuid), Some(record));
+
+	drop(fixture.library);
+	fixture.core.shutdown().await.expect("shutdown");
+}
+
+/// A folder to track, by each path that reaches it: a symlink of its own, the
+/// system's symlink (`/var`), and the ordinary short path.
+#[cfg(target_os = "macos")]
+fn reached_by(how: &str, links: &Path) -> (TempDir, PathBuf) {
+	let dir = tempfile::tempdir().expect("folder");
+	let short = dir.path().canonicalize().expect("canonicalize");
+	let path = match how {
+		"link" => {
+			let alias = links.join("alias");
+			std::os::unix::fs::symlink(&short, &alias).expect("symlink");
+			alias
+		}
+		"system link" => {
+			assert_ne!(dir.path(), short, "the temp directory is behind a symlink");
+			dir.path().to_path_buf()
+		}
+		_ => short,
+	};
+	(dir, path)
+}
+
+/// An agent's listings and searches leave out a hidden space, whichever path
+/// its source was tracked by.
+#[cfg(target_os = "macos")]
+#[tokio::test(flavor = "multi_thread")]
+async fn agents_do_not_see_hidden_spaces_of_a_source_tracked_by_another_path() {
+	use sd_core::{
+		infra::{api::Caller, daemon::rpc::execute_json_operation_with_context},
+		ops::clients::ClientIdentity,
+		service::agent_mcp::{self, Limits},
+	};
+	use serde_json::{json, Value};
+
+	let fixture = unlocated().await;
+	let (core, library) = (&fixture.core, &fixture.library);
+	let links = tempfile::tempdir().expect("links");
+	let call = |method: &'static str, payload: Value, client: Option<ClientIdentity>| async move {
+		execute_json_operation_with_context(
+			method,
+			Some(library.id()),
+			payload,
+			&core.context,
+			Caller::Local,
+			client,
+		)
+		.await
+		.unwrap_or_else(|e| panic!("{method}: {e}"))
+	};
+	call(
+		"action:config.app.update.input",
+		json!({ "agent_bindings_enabled": true }),
+		None,
+	)
+	.await;
+	let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+		.await
+		.expect("bind");
+	let bound = agent_mcp::serve(core.context.clone(), listener, Limits::default()).expect("serve");
+
+	for how in ["link", "system link", "short"] {
+		let (_dir, root) = reached_by(how, links.path());
+		for folder in ["private", "open"] {
+			std::fs::create_dir(root.join(folder)).expect("mkdir");
+			std::fs::write(root.join(folder).join("note.txt"), "kestrel").expect("write");
+		}
+		track(core, library, &root).await;
+		let registered = call(
+			"action:clients.register.input",
+			json!({ "name": how, "preapprove": [root] }),
+			None,
+		)
+		.await;
+		let client = ClientIdentity {
+			id: serde_json::from_value(registered["client"]["id"].clone()).expect("id"),
+			name: how.to_string(),
+			library_id: library.id(),
+		};
+		call(
+			"action:bindings.declare.input",
+			json!({
+				"key": "private",
+				"entries": [{ "path": root.join("private"), "mode": "read" }],
+				"actor": "agent:test",
+			}),
+			Some(client),
+		)
+		.await;
+
+		let grant = CreateGrantAction::from_input(CreateGrantInput {
+			path: root.clone(),
+			caps: Some(GrantCap::Read),
+			ttl_seconds: None,
+			label: None,
+			kind: None,
+			token_format: None,
+		})
+		.expect("input")
+		.execute(library.clone(), core.context.clone())
+		.await
+		.expect("grant");
+		for (tool, arguments, field, expected) in [
+			("list_dir", json!({ "path": "" }), "entries", "open"),
+			(
+				"glob",
+				json!({ "pattern": "**/*.txt" }),
+				"matches",
+				"open/note.txt",
+			),
+			(
+				"grep",
+				json!({ "pattern": "kestrel" }),
+				"matches",
+				"open/note.txt",
+			),
+		] {
+			let reply = reqwest::Client::new()
+				.post(format!(
+					"http://{bound}/v1/spaces/{}/tools/{tool}",
+					grant.grant.id
+				))
+				.bearer_auth(&grant.token)
+				.header("content-type", "application/json")
+				.body(arguments.to_string())
+				.send()
+				.await
+				.expect("request")
+				.bytes()
+				.await
+				.expect("body");
+			let reply: Value = serde_json::from_slice(&reply).expect("json");
+			let found: Vec<&str> = reply[field]
+				.as_array()
+				.unwrap_or_else(|| panic!("{how}, {tool}: {reply}"))
+				.iter()
+				.map(|item| item["path"].as_str().expect("path"))
+				.collect();
+			assert_eq!(found, [expected], "{how}, {tool}");
+		}
+	}
+
+	drop(fixture.library);
+	fixture.core.shutdown().await.expect("shutdown");
+}
+
+/// A space's protected patterns hold for a grant on its folder, whichever path
+/// its source was tracked by.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_space_protects_its_files_in_a_source_tracked_by_another_path() {
+	use sd_core::{
+		domain::SpaceKind,
+		ops::spaces::{SpaceCreateAction, SpaceCreateInput},
+	};
+
+	let fixture = unlocated().await;
+	let (core, library) = (&fixture.core, &fixture.library);
+	let links = tempfile::tempdir().expect("links");
+	for how in ["link", "system link", "short"] {
+		let (_dir, root) = reached_by(how, links.path());
+		std::fs::write(root.join("id.pem"), "key").expect("write");
+		track(core, library, &root).await;
+		SpaceCreateAction::from_input(SpaceCreateInput {
+			name: None,
+			kind: SpaceKind::Folder,
+			path: Some(root.clone()),
+			content_indexing: None,
+			protected: Some(vec!["*.pem".to_string()]),
+		})
+		.expect("input")
+		.execute(library.clone(), core.context.clone())
+		.await
+		.expect("space");
+
+		// A grant resolves its path, which leaves the short spelling.
+		let granted = root.canonicalize().expect("canonicalize");
+		let protection = Protection::of(&core.context, &granted, library.id()).await;
+		assert_eq!(
+			protection.find_below(Path::new("id.pem")),
+			Some("id.pem".to_string()),
+			"{how}"
+		);
+		assert_eq!(protection.find_below(Path::new("note.txt")), None, "{how}");
 	}
 
 	drop(fixture.library);

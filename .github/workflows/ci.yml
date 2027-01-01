@@ -228,9 +228,11 @@ jobs:
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
         run: cargo check --locked -p sd-core --features wasm
 
-  # The macOS containment walk, F_GETPATH check, firmlink and case alias
-  # tests and path spelling unit tests run only here. Building sd-core's lib tests is a separate compile
-  # from check-macos's cargo check, so it gets its own job and budget.
+  # The macOS containment walk, F_GETPATH check and firmlink and case alias
+  # tests run only here. Most path spelling unit tests also run on Linux;
+  # the ones that need two spellings or a resolved symlink run only here.
+  # Building sd-core's lib tests is a separate compile from check-macos's
+  # cargo check, so it gets its own job and budget.
   contain-macos:
     name: Path containment (macos)
     needs: changes

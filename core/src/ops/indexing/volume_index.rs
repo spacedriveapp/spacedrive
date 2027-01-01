@@ -10,6 +10,7 @@
 //! Paths on no tracked drive land in the **scratch** partition, which serves
 //! ad-hoc browsing and never snapshots.
 
+use super::descriptor::SourceDescriptor;
 use super::sources::{SourceRecord, SourceRegistry, StorePlacement, VolumeAnchor, VolumeKey};
 use super::store::{DuplicateCopy, SourceStore};
 use super::Arena;
@@ -1397,8 +1398,9 @@ impl VolumeIndex {
 
 	/// [`Self::register_source_in`], adopting `adopt` as the new source's id
 	/// when a store on disk already carries that identity for this root. See
-	/// [`Self::portable_identity`]. The flag says whether the source was
-	/// already registered.
+	/// [`Self::portable_identity`]. When that identity is a registered source
+	/// whose path leads to `root`, the source moves to `root` and keeps its
+	/// store. The flag says whether the source was already registered.
 	pub async fn register_source_with(
 		&self,
 		library: Option<Uuid>,
@@ -1406,6 +1408,31 @@ impl VolumeIndex {
 		volume: Option<VolumeAnchor>,
 		adopt: Option<Uuid>,
 	) -> anyhow::Result<(Uuid, bool)> {
+		let moving = match adopt {
+			Some(id) if self.find_source(id).is_some() => self
+				.source_leading_to(library, root, volume.as_ref())
+				.await
+				.map(|(leading, _)| leading)
+				.filter(|leading| *leading == id),
+			_ => None,
+		};
+		let left = moving.and_then(|id| self.source_root(id));
+		// An open store is bound to the root it was opened under, so it is
+		// closed first, and no other opens until the root has changed.
+		let closed_store = match moving {
+			Some(id) => {
+				let gate = self
+					.store_open_gates
+					.lock()
+					.entry(id)
+					.or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
+					.clone();
+				let closed = gate.lock_owned().await;
+				self.close_store_handles(id).await;
+				Some(closed)
+			}
+			None => None,
+		};
 		let (record, existed, volume, volume_root) = {
 			let mut libraries = self.libraries.lock();
 			let position = libraries
@@ -1425,12 +1452,21 @@ impl VolumeIndex {
 					libraries.last_mut().expect("just pushed")
 				}
 			};
-			let (record, existed) = attached
-				.registry
-				.register_with(root, volume.as_ref(), adopt);
+			let registry = &mut attached.registry;
+			let moved = moving
+				.filter(|_| !registry.holds(root, volume.as_ref()))
+				.and_then(|id| registry.relocate(id, root, None));
+			let (record, existed) = match moved {
+				Some(record) => (record, true),
+				None => registry.register_with(root, volume.as_ref(), adopt),
+			};
 			let (volume, volume_root) = attached.registry.volume_of(&record);
 			(record, existed, volume, volume_root)
 		};
+		drop(closed_store);
+		if let Some(left) = left.filter(|left| *left != record.root) {
+			self.announce(RootAnnouncement::Unavailable(left));
+		}
 		self.persist(&record).await?;
 
 		// The partition belongs to the drive, so registering a source over an
@@ -1471,7 +1507,12 @@ impl VolumeIndex {
 	/// default placement is, and the catalog is the one to reopen whichever
 	/// placement the add asked for. When both exist the one under `placement`
 	/// wins. `None` when no store binds, which includes a store from another
-	/// library or another drive.
+	/// library or another drive, and one whose identity is registered at
+	/// another root.
+	///
+	/// On macOS the folder can also be known by a path through a symlink. A
+	/// store that names the folder itself comes first, then a registered
+	/// source whose path leads here, then a store whose path does.
 	pub async fn portable_identity(
 		&self,
 		root: &Path,
@@ -1486,23 +1527,92 @@ impl VolumeIndex {
 		if placement == StorePlacement::OnSource {
 			candidates.reverse();
 		}
-		for candidate in candidates {
-			let stores_dir = match candidate {
+		// A store whose identity is registered at another root is that source's.
+		let free = |descriptor: &SourceDescriptor| {
+			self.find_source(descriptor.source_id).is_none_or(|held| {
+				held.record.volume_uuid == volume_uuid && held.record.relative_root == key
+			})
+		};
+
+		let bound = Self::find_store(dirs, root, candidates, |descriptor| {
+			descriptor.binds(library_id, volume_uuid, &key) && free(descriptor)
+		})
+		.await;
+		if bound.is_some() {
+			return bound;
+		}
+		let leading = self.source_leading_to(Some(library_id), root, volume).await;
+		if leading.is_some() || volume_uuid.is_some() || !cfg!(target_os = "macos") {
+			return leading;
+		}
+		Self::find_store(dirs, root, candidates, |descriptor| {
+			descriptor.leads_to(library_id, root) && free(descriptor)
+		})
+		.await
+	}
+
+	/// The first store, in the order of `placements`, whose descriptor is
+	/// accepted, and where it is placed.
+	async fn find_store(
+		dirs: &SourceDirs,
+		root: &Path,
+		placements: [StorePlacement; 2],
+		accepts: impl Fn(&SourceDescriptor) -> bool,
+	) -> Option<(Uuid, StorePlacement)> {
+		for placement in placements {
+			let stores_dir = match placement {
 				StorePlacement::InLibrary => dirs.root().to_path_buf(),
 				StorePlacement::OnSource => super::sources::on_source_stores_dir(root),
 			};
-			if let Some((id, _)) = super::descriptor::SourceDescriptor::find_bound(
-				&stores_dir,
-				library_id,
-				volume_uuid,
-				&key,
-			)
-			.await
-			{
-				return Some((id, candidate));
+			if let Some((id, _)) = SourceDescriptor::find_bound(&stores_dir, &accepts).await {
+				return Some((id, placement));
 			}
 		}
 		None
+	}
+
+	/// The source of `library` whose registered path resolves to `root` by
+	/// now, with its placement, when none is registered at `root` itself.
+	///
+	/// Roots are resolved as a library opens, so this is a source whose
+	/// symlink led nowhere then, or to a folder another source stood at. The
+	/// most recently seen one answers. Only macOS resolves roots.
+	async fn source_leading_to(
+		&self,
+		library: Option<Uuid>,
+		root: &Path,
+		volume: Option<&VolumeAnchor>,
+	) -> Option<(Uuid, StorePlacement)> {
+		if !cfg!(target_os = "macos") {
+			return None;
+		}
+		let root = crate::volume::spelling::index_spelling(root).into_owned();
+		let candidates: Vec<SourceRecord> = {
+			let libraries = self.libraries.lock();
+			let attached = libraries
+				.iter()
+				.find(|attached| attached.library == library)?;
+			if attached.registry.holds(&root, volume) {
+				return None;
+			}
+			attached
+				.registry
+				.all()
+				.iter()
+				.filter(|source| source.volume_uuid.is_none() && source.root.is_absolute())
+				.cloned()
+				.collect()
+		};
+		tokio::task::spawn_blocking(move || {
+			candidates
+				.into_iter()
+				.filter(|source| crate::volume::spelling::resolved_spelling(&source.root) == root)
+				.max_by_key(|source| source.last_seen_at)
+				.map(|source| (source.id, source.config.placement))
+		})
+		.await
+		.ok()
+		.flatten()
 	}
 
 	/// Write the source's descriptor beside its store, so the store can say
@@ -1516,7 +1626,7 @@ impl VolumeIndex {
 		let Some(dir) = self.store_dir_of(&record) else {
 			return Ok(());
 		};
-		super::descriptor::SourceDescriptor::for_record(&record, library_id)
+		SourceDescriptor::for_record(&record, library_id)
 			.write(&dir)
 			.await
 			.map_err(|e| anyhow::anyhow!("write descriptor for {id}: {e}"))
@@ -2326,6 +2436,42 @@ impl VolumeIndex {
 	/// registered source wins, as it does for [`Self::store_for`].
 	pub fn source_id_for(&self, path: &Path) -> Option<Uuid> {
 		self.resolve_source(path).map(|located| located.record.id)
+	}
+
+	/// The source owning the file or folder `path` leads to, and `path` as
+	/// that source spells it.
+	///
+	/// On macOS a source is rooted at the folder itself, whatever symlink it
+	/// was tracked through, so the path is resolved before it is looked up. A
+	/// symlink inside one source can lead into another, so the path as given
+	/// is only the fallback. Elsewhere a source keeps the path it was tracked
+	/// by and the path as given is the only one tried.
+	pub async fn source_reached_by(&self, path: &Path) -> Option<(Uuid, PathBuf)> {
+		if cfg!(target_os = "macos") {
+			let given = path.to_path_buf();
+			let resolved = tokio::task::spawn_blocking(move || {
+				crate::volume::spelling::existing_spelling(&given)
+			})
+			.await
+			.ok();
+			if let Some(found) = resolved.and_then(|path| Some((self.source_id_for(&path)?, path)))
+			{
+				return Some(found);
+			}
+		}
+		Some((self.source_id_for(path)?, path.to_path_buf()))
+	}
+
+	/// `path`, or where it leads when no source owns it as given and one owns
+	/// that. A symlink inside a source stays itself.
+	pub async fn path_in_source(&self, path: PathBuf) -> PathBuf {
+		if self.source_id_for(&path).is_some() {
+			return path;
+		}
+		match self.source_reached_by(&path).await {
+			Some((_, spelled)) => spelled,
+			None => path,
+		}
 	}
 
 	/// The library that registered the source owning `path`, when one did.

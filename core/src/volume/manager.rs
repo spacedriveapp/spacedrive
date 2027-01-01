@@ -546,6 +546,7 @@ impl VolumeManager {
 		let library_manager = self.library_manager.clone();
 		let device_id = self.device_id;
 		let is_monitoring = self.is_monitoring.clone();
+		let detected = self.detected.clone();
 
 		// Create the watcher
 		let (tx, mut rx) = tokio::sync::mpsc::channel(100);
@@ -607,6 +608,7 @@ impl VolumeManager {
 							.await
 							{
 								Ok(()) => {
+									detected.store(true, std::sync::atomic::Ordering::Release);
 									let elapsed = start_time.elapsed();
 									info!(
 										"Event-triggered volume refresh completed in {:?}",
@@ -1146,12 +1148,18 @@ impl VolumeManager {
 	///
 	/// Comparing inodes settles it without a platform-specific table.
 	pub async fn locate_path(&self, path: &Path) -> Option<(Volume, PathBuf)> {
-		// Mount points are written without the `\\?\` prefix Windows'
-		// canonicalize adds, so a verbatim path would never sit under one.
-		let canonical = crate::common::utils::strip_windows_extended_prefix(
-			path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
-		);
+		self.locate_canonical(Self::canonical(path)).await
+	}
 
+	/// Mount points are written without the `\\?\` prefix Windows'
+	/// canonicalize adds, so a verbatim path would never sit under one.
+	fn canonical(path: &Path) -> PathBuf {
+		crate::common::utils::strip_windows_extended_prefix(
+			path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+		)
+	}
+
+	async fn locate_canonical(&self, canonical: PathBuf) -> Option<(Volume, PathBuf)> {
 		// Finding the volume is not the same as being able to strip its mount
 		// point off. `contains_path` knows about firmlinks and answers yes for
 		// `/Users/me` on the Data volume, which is correct and still leaves a
@@ -1180,9 +1188,13 @@ impl VolumeManager {
 
 	/// `path` as the index spells it, whether or not a volume answers for it.
 	pub async fn spelled_path(&self, path: &Path) -> PathBuf {
-		match self.locate_path(path).await {
+		let canonical = Self::canonical(path);
+		match self.locate_canonical(canonical.clone()).await {
 			Some((_, spelled)) => spelled,
-			None => crate::volume::spelling::resolved_spelling(path),
+			None if cfg!(target_os = "macos") => {
+				crate::volume::spelling::index_spelling_owned(canonical)
+			}
+			None => path.to_path_buf(),
 		}
 	}
 
