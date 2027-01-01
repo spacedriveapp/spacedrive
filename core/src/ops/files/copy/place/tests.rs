@@ -59,6 +59,12 @@ pub(crate) fn before_placing(to: &Path) {
 	}
 }
 
+/// Nothing is ever put at a source, so it shares the hooks set with
+/// [`when_placing`].
+pub(crate) fn before_reading(from: &Path) {
+	before_placing(from);
+}
+
 type UnlinkHook = Box<dyn FnOnce(&Path) -> std::io::Result<()> + Send>;
 
 static UNLINK_HOOKS: Mutex<Vec<(PathBuf, UnlinkHook)>> = Mutex::new(Vec::new());

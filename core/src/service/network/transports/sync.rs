@@ -46,16 +46,14 @@ impl NetworkTransport for NetworkingService {
 	async fn send_sync_message(&self, target_device: Uuid, message: SyncMessage) -> Result<()> {
 		// 1. Look up NodeId for device UUID via public getter
 		let device_registry_arc = self.device_registry();
-		let node_id = {
+		let (node_id, lease) = {
 			let registry = device_registry_arc.read().await;
-			registry
-				.get_node_id_for_device(target_device)
-				.ok_or_else(|| {
-					anyhow::anyhow!(
-						"Device {} not found in registry (not paired or offline)",
-						target_device
-					)
-				})?
+			registry.lease_for_device(target_device).ok_or_else(|| {
+				anyhow::anyhow!(
+					"Device {} not found in registry (not paired or offline)",
+					target_device
+				)
+			})?
 		};
 
 		tracing::info!(
@@ -140,6 +138,11 @@ impl NetworkTransport for NetworkingService {
 			new_conn
 		};
 
+		anyhow::ensure!(
+			lease.is_active(),
+			"device {target_device} is no longer paired"
+		);
+
 		// Open a unidirectional stream and send the message
 		let mut send = conn
 			.open_uni()
@@ -187,16 +190,14 @@ impl NetworkTransport for NetworkingService {
 
 		// Look up NodeId for device UUID
 		let device_registry_arc = self.device_registry();
-		let node_id = {
+		let (node_id, lease) = {
 			let registry = device_registry_arc.read().await;
-			registry
-				.get_node_id_for_device(target_device)
-				.ok_or_else(|| {
-					anyhow::anyhow!(
-						"Device {} not found in registry (not paired or offline)",
-						target_device
-					)
-				})?
+			registry.lease_for_device(target_device).ok_or_else(|| {
+				anyhow::anyhow!(
+					"Device {} not found in registry (not paired or offline)",
+					target_device
+				)
+			})?
 		};
 
 		debug!(
@@ -269,6 +270,11 @@ impl NetworkTransport for NetworkingService {
 
 			new_conn
 		};
+
+		anyhow::ensure!(
+			lease.is_active(),
+			"device {target_device} is no longer paired"
+		);
 
 		// Open bidirectional stream
 		let (mut send, mut recv) = conn

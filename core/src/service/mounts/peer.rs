@@ -482,11 +482,11 @@ async fn request(
 		.clone()
 		.ok_or_else(|| anyhow::anyhow!("networking service not available"))?;
 
-	let node_id = {
+	let (node_id, lease) = {
 		let registry = networking.device_registry();
 		let registry = registry.read().await;
 		registry
-			.get_node_by_device(device_id)
+			.lease_for_device(device_id)
 			.ok_or_else(|| anyhow::anyhow!("device {device_id} is not connected"))?
 	};
 	let endpoint = networking
@@ -498,7 +498,8 @@ async fn request(
 		.connect(iroh::EndpointAddr::new(node_id), BYTERANGE_ALPN)
 		.await
 		.map_err(|e| anyhow::anyhow!("connect failed: {e}"))?;
-	let (mut send, mut recv) = connection
+	anyhow::ensure!(lease.is_active(), "device {device_id} is no longer paired");
+	let (mut send, recv) = connection
 		.open_bi()
 		.await
 		.map_err(|e| anyhow::anyhow!("open_bi failed: {e}"))?;
@@ -507,6 +508,7 @@ async fn request(
 	// Half-close tells the server the request is complete.
 	let _ = send.finish();
 
+	let mut recv = lease.guard(recv);
 	let response: ByteRangeResponse = read_frame(&mut recv).await?;
 	if let ByteRangeResponse::Error(err) = response {
 		anyhow::bail!("peer refused: {err}");

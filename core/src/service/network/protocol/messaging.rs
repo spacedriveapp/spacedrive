@@ -726,6 +726,15 @@ impl MessagingProtocolHandler {
 		)
 		.await?;
 
+		// The dial can outlast the pairing.
+		let registry = self.device_registry.read().await;
+		if registry.get_paired_device_by_node(node_id).is_none() {
+			return Err(NetworkingError::Protocol(format!(
+				"Node {node_id} is not a paired device"
+			)));
+		}
+		drop(registry);
+
 		// Create new stream on existing connection
 		let (mut send, mut recv) = conn.open_bi().await.map_err(|e| {
 			NetworkingError::ConnectionFailed(format!("Failed to open stream: {}", e))
@@ -847,20 +856,20 @@ impl ProtocolHandler for MessagingProtocolHandler {
 							serde_json::to_vec(&ack).unwrap_or_default()
 						}
 						Message::Library(lib_msg) => {
-							// Handle library message - need to derive device_id from node_id
-							// For now, use a placeholder (TODO: proper mapping)
-							// Map node_id to device_id using registry
-							let device_id_opt = {
+							let lease = {
 								let registry = self.device_registry.read().await;
-								registry.get_paired_device_by_node(remote_node_id)
+								registry.lease_for_node(remote_node_id)
 							};
 
-							let resp = match device_id_opt {
-								Some(device_id) => {
-									match self
-										.handle_library_message(device_id, lib_msg.clone())
-										.await
-									{
+							let resp = match lease {
+								Some(lease) => {
+									let handled = self
+										.handle_library_message(lease.device_id(), lib_msg.clone())
+										.await;
+									if !lease.is_active() {
+										break;
+									}
+									match handled {
 										Ok(resp) => resp,
 										Err(e) => {
 											tracing::error!(

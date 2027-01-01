@@ -1,6 +1,7 @@
 //! Device registry and connection management
 
 pub mod connection;
+pub mod lease;
 pub mod persistence;
 pub mod registry;
 
@@ -18,7 +19,10 @@ pub struct ConnectionInfo {
 	pub rx_bytes: u64,
 	pub tx_bytes: u64,
 }
-pub use persistence::{DevicePersistence, PairingType, PersistedPairedDevice, TrustLevel};
+pub use lease::{Guarded, PairingLease};
+pub use persistence::{
+	DevicePersistence, PairingType, PersistedPairedDevice, RevokeError, TrustLevel,
+};
 pub use registry::DeviceRegistry;
 
 /// Information about a device on the network
