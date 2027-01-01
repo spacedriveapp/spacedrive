@@ -201,3 +201,55 @@ state '{}'; fails "patch.nightly.sha" 99 "gh: Not Found (HTTP 404)"; run_publish
 check "a 404 on a rename is still fatal" test "$rc" != 0 -a "$(tag_now)" = "$OLD"
 state '{}'; fails "upload.$WIN" 99 "gh: Not Found (HTTP 404)"; run_publish
 check "a 404 on an upload is still fatal" test "$rc" != 0 -a "$(calls | grep -c "^upload $WIN\$")" = 1
+
+# A rename keeps the asset id. After the last swap, reads that still show the
+# release as it was list the last payload file under this run's temporary name.
+# The stale-asset cleanup must not delete it (that id is now the live asset),
+# and the asset set is checked before nightly.sha, the record, title and tag move.
+LAST=sd-windows-x86_64.exe.sha256
+untouched() {  # the tag, title and live metadata are as before the run
+  test "$(tag_now) $(jq -r .name "$R")" = "$OLD $old_title" && ! grep -qE '^rename nightly(\.sha|-provenance\.json)$' "$MOCK_S/order"
+}
+for n in 1 2 3 4; do
+  state '{}'; fails "rlag.$LAST" $n lag; run_publish
+  check "$n stale reads after the last swap: the publish completes with every asset" published
+  check "$n stale reads after the last swap: $LAST is deleted once (the old copy), not again" \
+    test "$(grep -c "^delete $LAST\$" "$MOCK_S/order")" = 1
+  check "$n stale reads after the last swap: nothing was removed as stale" test "$(grep -c 'removing stale asset' <<<"$out")" = 0
+done
+# With 3 stale reads the cleanup read is stale, then the asset-set check reads 2
+# more stale copies: it retried (sleeps of 10 and 20 seconds).
+state '{}'; fails "rlag.$LAST" 3 lag; run_publish
+check "3 stale reads: the asset-set check retried with backoff" \
+  test "$(grep -E '^sleep (10|20)$' "$MOCK_LOG" | tr '\n' ' ')" = "sleep 10 sleep 20 "
+# A release that stays stale for every read the check makes fails the publish.
+state '{}'; fails "rlag.$LAST" 99 lag; run_publish
+check "stale on every read: the publish fails, retrying at most 5 times" \
+  test "$rc" != 0 -a "$(grep -c 'check the asset set: attempt' <<<"$out")" = 5
+check "stale on every read: nightly.sha, the record, title and tag did not move" untouched
+
+# An asset that is missing from the release at the check fails the publish.
+state '{}'; fails "vanish.$LAST" 1 x; run_publish
+check "asset missing at the check: the publish fails" test "$rc" != 0
+check "asset missing at the check: says which one" grep -qF "missing [$LAST]" <<<"$out"
+check "asset missing at the check: nightly.sha, the record, title and tag did not move" untouched
+check "asset missing at the check: the error is red" grep -qF "::error::the release assets do not match dist" <<<"$out"
+
+# A stale-platform asset (one the record lists and this dist no longer builds)
+# whose delete answered a false 404 is still on the release: extra, so the
+# publish fails before the metadata moves. publish-assets.sh runs by itself here.
+stale_platform() {  # <fail the delete with a 404: 0|1>
+  state '{}'
+  echo "$NEW" > "$tmp/w/dist/nightly.sha"; echo '{}' > "$tmp/w/dist/nightly-provenance.json"
+  jq '.assets += [{id: 999, name: "sd-linux-riscv64", digest: ("sha256:" + ("5" * 64))}]' "$R" > "$R.new" && mv "$R.new" "$R"
+  [ "$1" = 0 ] || fails "delete.sd-linux-riscv64" 99 "gh: Not Found (HTTP 404)"
+  out=$(in_w bash "$nd/publish-assets.sh" dist); rc=$?
+}
+stale_platform 1
+check "stale asset left in place by a false 404: the publish fails" test "$rc" != 0
+check "stale asset left in place by a false 404: says which one" grep -qF "extra [sd-linux-riscv64]" <<<"$out"
+check "stale asset left in place by a false 404: nightly.sha and the record did not move" \
+  test "$(grep -cE '^rename nightly(\.sha|-provenance\.json)$' "$MOCK_S/order")" = 0
+stale_platform 0
+check "stale platform asset is removed and the publish completes" \
+  test "$rc" = 0 -a "$(jq '.assets | length' "$R")" = "$(ls "$tmp/w/dist" | wc -l | tr -d ' ')" && ! jq -e 'any(.assets[]; .name == "sd-linux-riscv64")' "$R" >/dev/null

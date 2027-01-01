@@ -42,15 +42,49 @@ done
 
 # Assets whose platform no longer builds would otherwise stay on the release
 # forever at an old commit; so would what earlier failed uploads left behind.
+# This run's own temporary names are never stale: a rename keeps the asset id,
+# so a read that lags behind the last swap still lists <name>$TMP_SUFFIX, and
+# deleting that id would delete the live asset. Every staged file has been
+# swapped in by now (or the run has already exited), so nothing of it is left
+# to clean up. The name is skipped only when it is a file of this dist.
 read_rel || { cat "$ERR"; exit 1; }
 while read -r name; do
   [ -e "$dist/$name" ] && continue
-  case $name in "nightly.sha$TMP_SUFFIX" | "nightly-provenance.json$TMP_SUFFIX") continue ;; esac
+  case $name in *"$TMP_SUFFIX") [ -e "$dist/${name%"$TMP_SUFFIX"}" ] && continue ;; esac
   echo "removing stale asset $name"
   remove_asset "$name" || exit 1
 done < <(jq -r '.assets[].name' <<<"$rel")
 
+# Nothing above reads the release back after the last change, and a delete that
+# answered 404 may have left an asset in place. Before nightly.sha and the
+# record move (and with them the title and the tag), the binaries and checksums
+# on the release must be exactly this dist's: none missing, none extra, no
+# leftover temporary copy of them. The two metadata files are not compared by
+# name here: their live copies are the previous build's, and their staged
+# copies are checked by their swap. A read that lags is retried like every
+# other call: up to 5 reads, 10, 20, 40 and 80 seconds apart.
+expected=$(for f in "${payload[@]}"; do echo "${f##*/}"; done | LC_ALL=C sort)
+_verify_once() {
+  local got missing extra m
+  read_rel || return 1
+  got=$(jq -r --arg s "$TMP_SUFFIX" '.assets[].name
+    | select(. != "nightly.sha" and . != "nightly-provenance.json"
+             and . != "nightly.sha" + $s and . != "nightly-provenance.json" + $s)' <<<"$rel" | LC_ALL=C sort)
+  missing=$(comm -13 <(echo "$got") <(echo "$expected") | tr '\n' ' ')
+  extra=$(comm -23 <(echo "$got") <(echo "$expected") | tr '\n' ' ')
+  for m in "${meta[@]}"; do
+    [ -n "$(rel_id "${m##*/}$TMP_SUFFIX")" ] || missing="$missing ${m##*/}$TMP_SUFFIX"
+  done
+  [ -z "$missing$extra" ] && return 0
+  echo "release assets do not match $dist: missing [${missing% }] extra [${extra% }]" > "$ERR"
+  return 75
+}
+with_retry "check the asset set" _verify_once || {
+  echo "::error::the release assets do not match $dist; nightly.sha, the record, the title and the tag are not moved"
+  exit 1
+}
+
 for f in "${meta[@]}"; do
   swap_asset "$f" || exit 1
 done
-echo "publish-assets: every asset matches $dist"
+echo "publish-assets: every binary and checksum matches $dist; metadata swapped"

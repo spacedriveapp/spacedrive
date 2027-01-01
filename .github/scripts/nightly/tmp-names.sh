@@ -1,5 +1,6 @@
 # shellcheck shell=bash
-# Sourced by gate.sh and assets.sh. An asset is uploaded under
+# Sourced by gate.sh and restore.sh (publish-assets.sh does not source it; its
+# own temporary names come from TMP_SUFFIX in assets.sh). An asset is uploaded under
 # `<asset name>.tmp-<run id>-<run attempt>` and renamed once its digest checks
 # out, so a run that died can leave such a file behind. No updater looks an
 # asset up by such a name. This regex (jq syntax) matches those leftovers and
