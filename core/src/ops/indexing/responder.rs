@@ -6,11 +6,11 @@
 
 use crate::context::CoreContext;
 use crate::ops::indexing::change_detection::{self, ChangeConfig};
-use crate::ops::indexing::metadata::{extract_metadata, map_spelling};
+use crate::ops::indexing::metadata::{extract_metadata, map_spelling, EntryMetadata};
 use crate::ops::indexing::rules::RuleToggles;
 use anyhow::Result;
 use sd_fs_watcher::{FsEvent, FsEventKind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -57,7 +57,7 @@ pub async fn apply_batch(
 	// finishes meanwhile changes which map answers.
 	let index = context.volume_index().resolve_index(root_path);
 	let store = context.volume_index().store_for(root_path).await;
-	let events = settle_moves(&index, store.as_deref(), events).await;
+	let (events, parked) = settle_moves(&index, store.as_deref(), events).await;
 	if events.len() < received {
 		tracing::warn!(
 			root = %root_path.display(),
@@ -71,8 +71,9 @@ pub async fn apply_batch(
 
 	let event_bus = context.events.clone();
 
-	let mut writer =
-		ArenaWriter::new(index, event_bus, store).forgetting_walked(context.volume_index().clone());
+	let mut writer = ArenaWriter::new(index, event_bus, store)
+		.forgetting_walked(context.volume_index().clone())
+		.parking_at(parked);
 
 	let config = ChangeConfig {
 		rule_toggles,
@@ -145,18 +146,25 @@ fn on_present_drives(
 /// lend their identity.
 ///
 /// A move onto the drive is dropped when a row is already at its destination,
-/// or when there is no old row for it to take away. It is also dropped when the
-/// file now at its destination is not the one recorded at its old path: the
-/// move would record that file under the identity of the one that moved. With
-/// nothing there, the file has moved on, and its row waits at the destination
-/// for the event that says where to.
+/// or when there is no old row for it to take away. With nothing at its
+/// destination, the file has moved on, and its row waits there for the event
+/// that says where to.
+///
+/// When another file is at its destination, recording that one would give it the
+/// identity of the one that moved. The move is dropped and the row stays at the
+/// old path, unless another file is there too and would take it over. Then the
+/// row waits at the destination as it is. Those destinations are returned.
+///
 /// A move off it stays a move only for the file the row at its old path is
-/// about, and otherwise arrives as a new file.
+/// about. Any other file is looked for among the records: the move that took it
+/// there may have been dropped because another file had its place by then, and
+/// its row is still where it came from. One with no record arrives as new.
 async fn settle_moves(
 	index: &RwLock<Arena>,
 	store: Option<&SourceStore>,
 	events: Vec<(FsEvent, Ends)>,
-) -> Vec<FsEvent> {
+) -> (Vec<FsEvent>, HashSet<PathBuf>) {
+	let mut parked = HashSet::new();
 	let mut settled = Vec::with_capacity(events.len());
 	// Where moves kept from this batch end, and the path their file is still
 	// recorded at. Their rows are not written yet.
@@ -166,10 +174,10 @@ async fn settle_moves(
 			(FsEventKind::Rename { from, .. }, Ends::Left) => {
 				let recorded = carried.get(from).unwrap_or(from).clone();
 				// Without a store there is no record to hold the file to.
-				if store.is_some()
+				let taken = store.is_some()
 					&& !is_vacant(&event.path).await
-					&& !is_recorded_at(store, &recorded, &event.path).await
-				{
+					&& !is_recorded_at(store, &recorded, &event.path).await;
+				if taken && is_vacant(from).await {
 					continue;
 				}
 				let index = index.read().await;
@@ -177,11 +185,17 @@ async fn settle_moves(
 				if !held || index.has_entry(&map_spelling(&event.path)) {
 					continue;
 				}
+				if taken {
+					parked.insert(event.path.clone());
+				} else {
+					parked.remove(&event.path);
+				}
+				carried.remove(from);
 				carried.insert(event.path.clone(), recorded);
 				settled.push(event);
 			}
 			(FsEventKind::Rename { from, .. }, Ends::Present) => {
-				let recorded = carried.get(from).unwrap_or(from).clone();
+				let recorded = carried.remove(from).unwrap_or_else(|| from.clone());
 				carried.insert(event.path.clone(), recorded);
 				settled.push(event);
 			}
@@ -192,14 +206,34 @@ async fn settle_moves(
 					|| is_recorded_at(store, recorded, &event.path).await
 				{
 					settled.push(event);
-				} else {
-					settled.push(FsEvent::create(event.path));
+					continue;
 				}
+				let Some(recorded) = left_behind(index, store, &event.path).await else {
+					settled.push(FsEvent::create(event.path));
+					continue;
+				};
+				// An earlier move in this batch may take its row along first, or
+				// put another file's row where it was.
+				let earlier = carried
+					.iter()
+					.find(|(_, from)| **from == recorded)
+					.map(|(to, _)| to.clone());
+				let from = match earlier {
+					Some(to) => to,
+					None if carried.contains_key(&recorded) => {
+						settled.push(FsEvent::create(event.path));
+						continue;
+					}
+					None => recorded.clone(),
+				};
+				carried.remove(&from);
+				carried.insert(event.path.clone(), recorded);
+				settled.push(FsEvent::rename(from, event.path));
 			}
 			_ => settled.push(event),
 		}
 	}
-	settled
+	(settled, parked)
 }
 
 /// Whether nothing is at `path`, not even a broken link. An error that leaves
@@ -214,8 +248,8 @@ async fn is_vacant(path: &Path) -> bool {
 /// Whether the file now at `to` is the one `store` recorded at `from`, by inode
 /// and creation time. Size and modification time may have changed since. A
 /// record without an inode matches nothing: two files can be made in the same
-/// second. Flushes the store and asks the filesystem, so never call it with the
-/// map locked.
+/// second. Waits for the store and asks the filesystem, so never call it with
+/// the map locked.
 async fn is_recorded_at(store: Option<&SourceStore>, from: &Path, to: &Path) -> bool {
 	let Some(store) = store else {
 		return false;
@@ -224,7 +258,7 @@ async fn is_recorded_at(store: Option<&SourceStore>, from: &Path, to: &Path) -> 
 		return false;
 	};
 	// The move that wrote the record may still be queued.
-	if store.flush().await.is_err() {
+	if store.settle().await.is_err() {
 		return false;
 	}
 	let Ok(Some(uuid)) = store.db().resolve_path(&key).await else {
@@ -236,12 +270,46 @@ async fn is_recorded_at(store: Option<&SourceStore>, from: &Path, to: &Path) -> 
 	let Ok(now) = extract_metadata(to, None).await else {
 		return false;
 	};
-	let created = now
-		.created
-		.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
-		.map(|since| since.as_secs() as i64);
+	let created = created_second(&now);
 	let same_inode = held.inode.is_some() && held.inode == now.inode.map(|now| now as i64);
 	same_inode && created.is_some() && created == held.created_ms.map(|ms| ms / 1000)
+}
+
+fn created_second(metadata: &EntryMetadata) -> Option<i64> {
+	let since = metadata
+		.created?
+		.duration_since(std::time::UNIX_EPOCH)
+		.ok()?;
+	Some(since.as_secs() as i64)
+}
+
+/// The path `index` and `store` still hold the file now at `to` under, by inode
+/// and creation time, when it is no longer there. A file that is there too is a
+/// hard link and keeps its row, and two such rows name no one file. Waits for
+/// the store and asks the filesystem, so never call it with the map locked.
+async fn left_behind(
+	index: &RwLock<Arena>,
+	store: Option<&SourceStore>,
+	to: &Path,
+) -> Option<PathBuf> {
+	let store = store?;
+	let now = extract_metadata(to, None).await.ok()?;
+	let (inode, created) = (now.inode?, created_second(&now)?);
+	store.settle().await.ok()?;
+	let mut left = None;
+	for path in store.paths_of_file(inode, created).await.ok()? {
+		if !is_vacant(&path).await {
+			let there = extract_metadata(&path, None).await.ok()?;
+			if there.inode == Some(inode) {
+				return None;
+			}
+		}
+		if left.replace(path).is_some() {
+			return None;
+		}
+	}
+	let left = left?;
+	index.read().await.has_entry(&left).then_some(left)
 }
 
 /// Process a single filesystem event against the volume index.

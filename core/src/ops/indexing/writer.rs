@@ -32,7 +32,7 @@ use super::types::Rollup;
 use super::{Arena, VolumeIndex};
 
 use anyhow::Result;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use tokio::sync::RwLock;
@@ -228,6 +228,8 @@ pub struct ArenaWriter {
 	announces_unchanged: bool,
 	/// Whose walked marks a removed folder takes with it.
 	walked: Option<Arc<VolumeIndex>>,
+	/// Destinations of moves where another file is now.
+	parked: HashSet<PathBuf>,
 }
 
 impl ArenaWriter {
@@ -243,6 +245,7 @@ impl ArenaWriter {
 			store,
 			notify: Notify::Each,
 			walked: None,
+			parked: HashSet::new(),
 			announces_unchanged: false,
 		}
 	}
@@ -261,6 +264,13 @@ impl ArenaWriter {
 	/// empty and never walked.
 	pub fn forgetting_walked(mut self, cache: Arc<VolumeIndex>) -> Self {
 		self.walked = Some(cache);
+		self
+	}
+
+	/// Move an entry to any of `paths` as it is recorded, without reading what
+	/// is there: that is another file.
+	pub fn parking_at(mut self, paths: HashSet<PathBuf>) -> Self {
+		self.parked = paths;
 		self
 	}
 
@@ -513,9 +523,8 @@ impl ArenaWriter {
 	/// with another creation time is about another file, or about one that was
 	/// replaced since, and is not returned.
 	///
-	/// The store is flushed only when its row is missing or differs from the
-	/// arena's: a flush also takes the count of failed writes, which a running
-	/// job asks for. Never call it with the arena locked.
+	/// Waits for the store's queue only when its row is missing or differs from
+	/// the arena's. Never call it with the arena locked.
 	async fn stored_row(
 		&self,
 		held: &EntryMetadata,
@@ -542,8 +551,8 @@ impl ArenaWriter {
 				return current;
 			}
 		}
-		if let Err(error) = store.flush().await {
-			tracing::warn!(%error, path = %held.path.display(), "flush before a late rename");
+		if let Err(error) = store.settle().await {
+			tracing::warn!(%error, path = %held.path.display(), "no store to ask for a late rename");
 		}
 		// By path, as the store moves it: a folder can have another identity
 		// there than in the arena.
@@ -849,6 +858,9 @@ impl ChangeHandler for ArenaWriter {
 		new_path: &Path,
 		_new_parent_path: &Path,
 	) -> Result<()> {
+		if self.parked.contains(new_path) {
+			return self.relocate(old_path, new_path).await;
+		}
 		let metadata = build_dir_entry(new_path, None).await?;
 		self.apply(Seen::Renamed {
 			from: old_path.to_path_buf(),

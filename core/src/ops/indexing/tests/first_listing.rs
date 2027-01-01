@@ -155,15 +155,12 @@ async fn held_rows<'a>(core: &Core, root: &Path, paths: &[&'a str]) -> Vec<&'a s
 		.collect()
 }
 
+/// Names no library, so no hashing job is queued. One would read whatever a
+/// test has put at a recorded path by then, and tags follow equal bytes.
 async fn reconcile(setup: &Setup) {
-	reconcile_source(
-		&setup.core.context,
-		Some(setup.library.id()),
-		&setup.root,
-		true,
-	)
-	.await
-	.expect("reconciled");
+	reconcile_source(&setup.core.context, None, &setup.root, true)
+		.await
+		.expect("reconciled");
 }
 
 /// Wait until no read of `dir` is under way, then read again what is queued.
@@ -1145,7 +1142,7 @@ impl Drive {
 
 	async fn reconcile(&self) {
 		let context = &self.setup.core.context;
-		reconcile_source(context, Some(self.setup.library.id()), &self.root, true)
+		reconcile_source(context, None, &self.root, true)
 			.await
 			.expect("reconciled");
 	}
@@ -2047,4 +2044,170 @@ async fn a_rename_after_leaving_a_gone_drive_keeps_the_identity() {
 			"reconciled, {from}"
 		);
 	}
+}
+
+/// Move `from` onto a gone drive, edit it, move it out and put another file in
+/// the place it left, and `taken` also at its old path, before any event is
+/// applied. What moved keeps its identity and tags, and nothing else gets them.
+async fn lose_its_place_on_a_gone_drive(from: &str, held: &str, taken: bool) {
+	for together in [false, true] {
+		let case = format!("{from}, old path taken: {taken}, together: {together}");
+		let drive = Drive::new(Mount::Answers).await;
+		let around = drive.surround().await;
+		let before = drive.rows().await;
+		drive.leave(true).await;
+		let root = drive.setup.root.clone();
+		let [here, there, out] = [from, "drive/x", "out"].map(|path| root.join(path));
+		std::fs::rename(&here, &there).expect("rename");
+		std::fs::write(root.join(format!("drive/x{held}")), "edited while away").expect("write");
+		std::fs::rename(&there, &out).expect("rename");
+		write(&root, &[&format!("drive/x{held}")]);
+		let mut events = vec![FsEvent::rename(here.clone(), there.clone())];
+		if taken {
+			write(&root, &[&format!("{from}{held}")]);
+			events.push(FsEvent::create(here));
+		}
+		events.push(FsEvent::rename(there.clone(), out));
+		events.push(FsEvent::create(there));
+		if together {
+			let context = &drive.setup.core.context;
+			responder::apply_batch(context, &root, events, RuleToggles::default())
+				.await
+				.expect("applied");
+		} else {
+			drive.deliver(events).await;
+		}
+
+		let moved = moved_to(&around, from, "out");
+		let old = moved_to(&around, from, from);
+		for step in ["applied", "reconciled", "reconciled twice"] {
+			if step == "reconciled" {
+				drive.come_back().await;
+			}
+			if step != "applied" {
+				reconcile(&drive.setup).await;
+			}
+			assert_eq!(drive.around(&paths(&moved)).await, moved, "{step}, {case}");
+			for (path, held, stored, tags) in drive.around(&paths(&old)).await {
+				assert_eq!(held, stored, "{path}, {step}, {case}");
+				assert_eq!(held.is_some(), taken, "{path}, {step}, {case}");
+				assert!(around.iter().all(|row| held.is_none() || row.1 != held));
+				assert!(tags.is_empty(), "{path}, {step}, {case}: {tags:?}");
+			}
+			let place = moved_to(&around, from, "drive/x");
+			for (path, held, _, tags) in drive.around(&paths(&place)).await {
+				assert!(around.iter().all(|row| held.is_none() || row.1 != held));
+				assert!(tags.is_empty(), "{path}, {step}, {case}: {tags:?}");
+			}
+		}
+		assert_eq!(drive.rows().await, before, "{case}");
+	}
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_whose_place_on_a_gone_drive_was_taken_keeps_its_identity() {
+	lose_its_place_on_a_gone_drive("loose.txt", "", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_whose_place_on_a_gone_drive_was_taken_keeps_its_identity() {
+	lose_its_place_on_a_gone_drive("pack", "/in.txt", false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_whose_old_path_was_taken_too_keeps_its_identity() {
+	lose_its_place_on_a_gone_drive("loose.txt", "", true).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_whose_old_path_was_taken_too_keeps_its_identity() {
+	lose_its_place_on_a_gone_drive("pack", "/in.txt", true).await;
+}
+
+/// A file moved over another on a gone drive, then edited and moved out, keeps
+/// its own identity whenever the events are applied.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_edited_file_moved_over_another_on_a_gone_drive_keeps_its_identity() {
+	for late in [false, true] {
+		let drive = Drive::new(Mount::Answers).await;
+		let around = drive.surround().await;
+		let root = drive.setup.root.clone();
+		write(&root, &["first.txt"]);
+		drive
+			.deliver(vec![FsEvent::create(root.join("first.txt"))])
+			.await;
+		drive.leave(true).await;
+		let [first, here, there, out] =
+			["first.txt", "loose.txt", "drive/x", "out"].map(|path| root.join(path));
+		std::fs::rename(&first, &there).expect("rename");
+		std::fs::rename(&here, &there).expect("rename");
+		let mut events = vec![
+			FsEvent::rename(first, there.clone()),
+			FsEvent::rename(here, there.clone()),
+		];
+		if !late {
+			drive.deliver(std::mem::take(&mut events)).await;
+		}
+		std::fs::write(&there, "edited while away").expect("write");
+		std::fs::rename(&there, &out).expect("rename");
+		events.push(FsEvent::rename(there, out));
+		drive.deliver(events).await;
+		let moved = moved_to(&around, "loose.txt", "out");
+		assert_eq!(drive.around(&["out"]).await, moved, "late: {late}");
+		drive.come_back().await;
+		reconcile(&drive.setup).await;
+		assert_eq!(drive.around(&["out"]).await, moved, "reconciled: {late}");
+	}
+}
+
+/// A hard link made on a gone drive, written to and moved out is not the file
+/// moving: the file still at the recorded path keeps its row.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_hard_link_from_a_gone_drive_leaves_the_file_its_row() {
+	let drive = Drive::new(Mount::Answers).await;
+	let around = drive.surround().await;
+	drive.leave(true).await;
+	let [here, there, out] =
+		["loose.txt", "drive/x", "out"].map(|path| drive.setup.root.join(path));
+	std::fs::hard_link(here, &there).expect("link");
+	std::fs::write(&there, "edited while away").expect("write");
+	std::fs::rename(&there, &out).expect("rename");
+	drive.deliver(vec![FsEvent::rename(there, out)]).await;
+	assert_eq!(drive.around(&AROUND).await, around);
+}
+
+/// A late rename and a move off a gone drive both wait for the store. A write
+/// that failed before is still there for the job whose write it was.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_late_rename_leaves_a_failed_write_to_its_job() {
+	let drive = Drive::new(Mount::Answers).await;
+	drive.surround().await;
+	let root = drive.setup.root.clone();
+	let index = drive.setup.core.context.volume_index();
+	let store = index.store_for(&root).await.expect("store");
+	sqlx::raw_sql(
+		"CREATE TRIGGER refuse BEFORE INSERT ON record WHEN NEW.title = 'bad.txt'
+		 BEGIN SELECT RAISE(ABORT, 'refused'); END;",
+	)
+	.execute(store.db().pool())
+	.await
+	.expect("trigger");
+	store.flush().await.expect("clean");
+
+	// The refused row is the one the late rename asks for.
+	let [bad, via, out] = ["bad.txt", "via", "out"].map(|path| root.join(path));
+	write(&root, &["bad.txt"]);
+	drive.deliver(vec![FsEvent::create(bad.clone())]).await;
+	std::fs::rename(&bad, &via).expect("rename");
+	std::fs::rename(&via, &out).expect("rename");
+	drive.deliver(vec![FsEvent::rename(bad.clone(), via)]).await;
+	assert!(store.flush().await.is_err(), "after a late rename");
+
+	drive.leave(true).await;
+	drive.carry("loose.txt", "drive/x").await;
+	store.flush().await.expect("clean");
+	write(&root, &["bad.txt"]);
+	drive.deliver(vec![FsEvent::create(bad)]).await;
+	drive.carry("drive/x", "loose.txt").await;
+	assert!(store.flush().await.is_err(), "after a move off the drive");
 }
