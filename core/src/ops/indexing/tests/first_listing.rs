@@ -7,6 +7,7 @@ use std::{
 };
 
 use sd_fs_watcher::{FsEvent, FsEventKind};
+use uuid::Uuid;
 
 use crate::{
 	config::AppConfig,
@@ -22,6 +23,8 @@ use crate::{
 			reconcile::{reconcile_attached_sources, reconcile_source, revisit_awaiting_access},
 			responder,
 			state::EntryKind,
+			store::SourceStore,
+			types::Rollup,
 			volume_index::tests::tracked_volume,
 			RuleToggles,
 		},
@@ -33,7 +36,12 @@ use crate::{
 			query::FileSearchQuery,
 		},
 		sources::track::action::{TrackSourceAction, TrackSourceInput},
+		tags::{
+			apply::{ApplyTagsAction, ApplyTagsInput, TagTargets},
+			create::{CreateTagAction, CreateTagInput},
+		},
 	},
+	volume::utils::stand_in::{self, Mount},
 	Core,
 };
 
@@ -1033,4 +1041,348 @@ async fn a_file_over_a_folder_drops_its_children_from_the_store() {
 			vec![Some(EntryKind::File); 3]
 		)
 	);
+}
+
+/// What a drive of its own holds, each row tagged with its own path.
+const DRIVE: [&str; 8] = [
+	"fold",
+	"fold/a.txt",
+	"fold/sub",
+	"fold/sub/b.txt",
+	"other",
+	"other/c.txt",
+	"plain.txt",
+	"xray",
+];
+
+/// A path, its identity in the map and in the store, and the tags on it.
+type Row = (&'static str, Option<Uuid>, Option<Uuid>, Vec<String>);
+
+/// A source on a drive that can leave and come back. While it is away, the
+/// folder left at its mount point is another one.
+struct Drive {
+	setup: Setup,
+	root: PathBuf,
+	volume: Uuid,
+	store: Arc<SourceStore>,
+}
+
+impl Drive {
+	async fn new(mount: Mount) -> Self {
+		let setup = setup().await;
+		let (core, library) = (&setup.core, &setup.library);
+		let index = core.context.volume_index();
+		let root = setup.root.join("drive");
+		write(
+			&root,
+			&[
+				"fold/a.txt",
+				"fold/sub/b.txt",
+				"other/c.txt",
+				"plain.txt",
+				"xray",
+			],
+		);
+		// A tag reaches every copy of the same bytes, so each file has its own.
+		for path in DRIVE.map(|path| root.join(path)) {
+			if path.is_file() {
+				std::fs::write(&path, path.to_string_lossy().as_bytes()).expect("write");
+			}
+		}
+		stand_in::mount(&root, Mount::Answers);
+		let anchor = tracked_volume(library.db(), &root).await;
+		let volume = anchor.uuid;
+		index.track_volume(volume, root.clone());
+		// Held to being a mount point, as a detected drive is.
+		index
+			.volume_state_changed(volume, &root, VolumeState::Mounted)
+			.await;
+		index
+			.register_source_in(Some(library.id()), &root, Some(anchor))
+			.await
+			.expect("registered");
+		let store = index.store_for(&root).await.expect("store");
+		let drive = Self {
+			root,
+			volume,
+			store,
+			setup,
+		};
+		drive.reconcile().await;
+		for (path, held, stored, _) in drive.rows().await {
+			assert!(held.is_some() && held == stored, "{path}");
+			drive.tag(path, held.expect("held")).await;
+		}
+		for (path, _, _, tags) in drive.rows().await {
+			assert_eq!(tags, [path.replace('/', "-")]);
+		}
+		stand_in::mount(&drive.root, mount);
+		drive
+	}
+
+	async fn tag(&self, path: &str, record: Uuid) {
+		let (library, context) = (&self.setup.library, &self.setup.core.context);
+		let tag = CreateTagAction::from_input(CreateTagInput {
+			path: path.replace('/', "-"),
+			color: None,
+			icon: None,
+		})
+		.expect("input")
+		.execute(library.clone(), context.clone())
+		.await
+		.expect("created")
+		.tag;
+		ApplyTagsAction::from_input(ApplyTagsInput {
+			targets: TagTargets::File(vec![record]),
+			tag_ids: vec![tag.id],
+		})
+		.expect("input")
+		.execute(library.clone(), context.clone())
+		.await
+		.expect("tagged");
+	}
+
+	async fn reconcile(&self) {
+		let context = &self.setup.core.context;
+		reconcile_source(context, Some(self.setup.library.id()), &self.root, true)
+			.await
+			.expect("reconciled");
+	}
+
+	async fn rows(&self) -> Vec<Row> {
+		self.store.flush().await.expect("flush");
+		let arena = self.setup.core.context.volume_index();
+		let arena = arena.resolve_index(&self.root);
+		let mut rows = Vec::new();
+		for path in DRIVE {
+			let held = arena.read().await.get_entry_uuid(&self.root.join(path));
+			let db = self.store.db();
+			let stored = db.resolve_path(path).await.expect("resolved");
+			let mut tags = Vec::new();
+			if let Some(uuid) = stored {
+				let state = db.tags_for_records(&[uuid]).await.expect("tags");
+				tags.extend(state.into_values().flatten().map(|tag| tag.path));
+			}
+			rows.push((path, held, stored, tags));
+		}
+		rows
+	}
+
+	/// Unmount it, and have that recorded or not.
+	async fn leave(&self, recorded: bool) {
+		stand_in::unmount(&self.root);
+		std::fs::rename(&self.root, self.setup.root.join("away")).expect("rename");
+		std::fs::create_dir(&self.root).expect("mkdir");
+		let index = self.setup.core.context.volume_index();
+		if recorded {
+			index
+				.volume_state_changed(self.volume, &self.root, VolumeState::Unmounted)
+				.await;
+		}
+		assert_eq!(index.volume_mounted(self.volume), Some(!recorded));
+		assert!(index.dispatch_refusal(&self.root).is_some());
+	}
+
+	/// Mount it again and compare it with the disk.
+	async fn come_back(&self) {
+		std::fs::remove_dir_all(&self.root).expect("remove");
+		std::fs::rename(self.setup.root.join("away"), &self.root).expect("rename");
+		stand_in::mount(&self.root, Mount::Answers);
+		let index = self.setup.core.context.volume_index();
+		index
+			.volume_state_changed(self.volume, &self.root, VolumeState::Mounted)
+			.await;
+		self.reconcile().await;
+	}
+
+	async fn apply(&self, event: FsEvent) {
+		let context = &self.setup.core.context;
+		responder::apply(context, &self.root, event, RuleToggles::default())
+			.await
+			.expect("applied");
+	}
+
+	async fn create(&self, path: &str) {
+		write(&self.root, &[path]);
+		self.apply(FsEvent::create(self.root.join(path))).await;
+	}
+
+	async fn remove(&self, path: &str) {
+		let path = self.root.join(path);
+		if path.is_dir() {
+			std::fs::remove_dir_all(&path).expect("remove");
+		} else {
+			std::fs::remove_file(&path).expect("remove");
+		}
+		self.apply(FsEvent::remove(path)).await;
+	}
+
+	async fn rename(&self, from: &str, to: &str) {
+		let (from, to) = (self.root.join(from), self.root.join(to));
+		std::fs::rename(&from, &to).expect("rename");
+		self.apply(FsEvent::rename(from, to)).await;
+	}
+}
+
+/// Creating a file over a folder's path and removing it, in the folder a drive
+/// left behind, leaves the drive's own rows alone.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_made_and_removed_over_a_folder_of_a_gone_drive_changes_nothing() {
+	for recorded in [true, false] {
+		let drive = Drive::new(Mount::Answers).await;
+		let before = drive.rows().await;
+		drive.leave(recorded).await;
+		drive.create("fold").await;
+		drive.remove("fold").await;
+		assert_eq!(drive.rows().await, before, "away, recorded: {recorded}");
+		drive.come_back().await;
+		assert_eq!(drive.rows().await, before, "back, recorded: {recorded}");
+	}
+}
+
+/// So does moving an indexed file onto a folder's path and back again.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_moved_over_a_folder_of_a_gone_drive_and_back_keeps_its_identity() {
+	for recorded in [true, false] {
+		let drive = Drive::new(Mount::Answers).await;
+		let before = drive.rows().await;
+		drive.leave(recorded).await;
+		write(&drive.root, &["xray"]);
+		drive.rename("xray", "fold").await;
+		drive.rename("fold", "xray").await;
+		assert_eq!(drive.rows().await, before, "away, recorded: {recorded}");
+		assert!(held_rows(&drive.setup.core, &drive.root, &["xray/a.txt"])
+			.await
+			.is_empty());
+		drive.come_back().await;
+		assert_eq!(drive.rows().await, before, "back, recorded: {recorded}");
+	}
+}
+
+/// A plain removal and a folder moved onto a folder say as little.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn removals_and_folder_moves_on_a_gone_drive_change_nothing() {
+	for recorded in [true, false] {
+		for removes in [true, false] {
+			let case = format!("recorded: {recorded}, removes: {removes}");
+			let drive = Drive::new(Mount::Answers).await;
+			let before = drive.rows().await;
+			drive.leave(recorded).await;
+			write(&drive.root, &["fold/a.txt", "plain.txt"]);
+			std::fs::create_dir(drive.root.join("other")).expect("mkdir");
+			if removes {
+				drive.remove("fold").await;
+				drive.remove("plain.txt").await;
+			} else {
+				std::fs::remove_dir_all(drive.root.join("fold")).expect("remove");
+				drive.rename("other", "fold").await;
+			}
+			assert_eq!(drive.rows().await, before, "away, {case}");
+			drive.come_back().await;
+			assert_eq!(drive.rows().await, before, "back, {case}");
+		}
+	}
+}
+
+/// A mounted drive takes every kind of change, also when only the mount table
+/// lists it, as for a bind mount.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_mounted_drive_takes_every_change() {
+	for mount in [Mount::Answers, Mount::ListedOnly] {
+		let drive = Drive::new(mount).await;
+		let core = &drive.setup.core;
+		let index = core.context.volume_index();
+		assert_eq!(
+			index.dispatch_refusal(&drive.root).is_some(),
+			mount == Mount::ListedOnly
+		);
+		let before = drive.rows().await;
+		let identity = |rows: &[Row], path: &str| {
+			let row = rows.iter().find(|row| row.0 == path).expect("row");
+			(row.1, row.2, row.3.clone())
+		};
+
+		drive.create("new.txt").await;
+		drive.remove("plain.txt").await;
+		// An indexed file moved onto a folder's path, and back.
+		std::fs::remove_dir_all(drive.root.join("fold")).expect("remove");
+		drive.rename("xray", "fold").await;
+		let paths = ["new.txt", "plain.txt", "xray", "fold", "fold/a.txt"];
+		assert_eq!(
+			held_rows(core, &drive.root, &paths).await,
+			["new.txt", "fold"],
+			"{mount:?}"
+		);
+		assert_eq!(
+			kind(core, &drive.root.join("fold")).await,
+			Some(EntryKind::File)
+		);
+		let after = drive.rows().await;
+		assert_eq!(identity(&after, "fold"), identity(&before, "xray"));
+		assert_eq!(identity(&after, "fold/sub/b.txt"), (None, None, vec![]));
+		assert_eq!(identity(&after, "plain.txt"), (None, None, vec![]));
+		drive.rename("fold", "xray").await;
+		assert_eq!(
+			identity(&drive.rows().await, "xray"),
+			identity(&before, "xray")
+		);
+
+		// A file created over a folder takes the folder's place.
+		std::fs::remove_dir_all(drive.root.join("other")).expect("remove");
+		drive.create("other").await;
+		assert_eq!(
+			held_rows(core, &drive.root, &["other", "other/c.txt"]).await,
+			["other"],
+			"{mount:?}"
+		);
+	}
+}
+
+/// A batch under one root loses only the events on the drive that is gone. A
+/// file moved off it arrives as a new one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_batch_keeps_the_events_of_drives_that_are_there() {
+	let drive = Drive::new(Mount::Answers).await;
+	let (core, root) = (&drive.setup.core, &drive.setup.root);
+	let before = drive.rows().await;
+	drive.leave(false).await;
+	write(root, &["here.txt", "moved.txt", "drive/stray.txt"]);
+	let events = vec![
+		FsEvent::create(root.join("drive/stray.txt")),
+		FsEvent::create(root.join("here.txt")),
+		FsEvent::rename(root.join("drive/plain.txt"), root.join("moved.txt")),
+	];
+	responder::apply_batch(&core.context, root, events, RuleToggles::default())
+		.await
+		.expect("applied");
+	assert_eq!(
+		held_rows(core, root, &["here.txt", "moved.txt", "drive/stray.txt"]).await,
+		["here.txt", "moved.txt"]
+	);
+	assert_eq!(drive.rows().await, before);
+}
+
+/// Counting a summarized folder again does not read a gone drive's folder as
+/// deleted.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_recount_on_a_gone_drive_removes_nothing() {
+	for recorded in [true, false] {
+		let drive = Drive::new(Mount::Answers).await;
+		let context = &drive.setup.core.context;
+		let index = context.volume_index();
+		let other = drive.root.join("other");
+		index.register_for_watching(drive.root.clone());
+		index
+			.resolve_index(&other)
+			.write()
+			.await
+			.summarise(&other, Rollup { bytes: 1, files: 1 });
+		let before = drive.rows().await;
+		let change = other.join("c.txt");
+		assert_eq!(index.watched_root_for_change(&change).await, None);
+
+		drive.leave(recorded).await;
+		assert_eq!(responder::recount_summaries(context).await, 0);
+		assert_eq!(drive.rows().await, before, "recorded: {recorded}");
+	}
 }

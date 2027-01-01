@@ -26,6 +26,7 @@ use crate::ops::indexing::metadata::{is_hidden_path, map_spelling, EntryMetadata
 use crate::ops::indexing::state::{DirEntry, EntryKind};
 use crate::volume::spelling::index_spelling;
 
+use super::sources::VolumeKey;
 use super::store::SourceStore;
 use super::types::Rollup;
 use super::{Arena, VolumeIndex};
@@ -170,6 +171,35 @@ pub(crate) fn holds_source(cache: &VolumeIndex, path: &Path) -> bool {
 		.sources()
 		.iter()
 		.any(|source| index_spelling(&source.root).starts_with(path))
+}
+
+/// Whether the drive holding `path` is gone, so that what is seen at `path`
+/// says nothing about what the map holds there.
+///
+/// Narrower than [`VolumeIndex::dispatch_refusal`], which may turn a healthy
+/// drive away: it also refuses a bind mount on its parent's device and a
+/// network mount whose status call fails. Dropping a walk there costs little,
+/// but dropping its events would end live updates. So a drive recorded as
+/// mounted is gone only once the kernel no longer lists it. Asks the
+/// filesystem, so call it on a blocking thread with no lock held.
+pub(crate) fn drive_is_gone(cache: &VolumeIndex, path: &Path) -> bool {
+	if cache.dispatch_refusal(path).is_none() {
+		return false;
+	}
+	let drive = cache.resolve(path);
+	let recorded = match &drive.volume {
+		VolumeKey::Id(uuid) => cache.volume_mounted(*uuid),
+		VolumeKey::Path(_) => None,
+		// Still being handed over from scratch: keep what is there.
+		VolumeKey::Scratch => return true,
+	};
+	match (recorded, drive.root()) {
+		(Some(true), Some(root)) => !crate::volume::utils::is_still_mounted(&root),
+		// No record of this drive: it was refused for a root that was
+		// missing, which may be back.
+		(None, Some(root)) => !root.exists(),
+		_ => true,
+	}
 }
 
 /// Writes a filesystem change to the arena, the store and the clients.
@@ -437,7 +467,7 @@ impl ArenaWriter {
 			let is_folder = tokio::fs::symlink_metadata(path)
 				.await
 				.is_ok_and(|metadata| metadata.is_dir());
-			if is_folder || self.is_refused(path) {
+			if is_folder || self.drive_is_gone(path).await {
 				kept.push(path.clone());
 			}
 		}
@@ -457,12 +487,17 @@ impl ArenaWriter {
 		(entries, replaced)
 	}
 
-	/// Whether `path` is on a volume that is not mounted. Asks the filesystem,
-	/// so never call it with the arena locked.
-	fn is_refused(&self, path: &Path) -> bool {
-		self.walked
-			.as_ref()
-			.is_some_and(|cache| cache.dispatch_refusal(path).is_some())
+	/// [`drive_is_gone`] for a path this writer is about to write, asked on a
+	/// blocking thread. Never call it with the arena locked. No answer counts
+	/// as gone, which keeps what the map holds.
+	async fn drive_is_gone(&self, path: &Path) -> bool {
+		let Some(cache) = self.walked.clone() else {
+			return false;
+		};
+		let path = path.to_path_buf();
+		tokio::task::spawn_blocking(move || drive_is_gone(&cache, &path))
+			.await
+			.unwrap_or(true)
 	}
 
 	/// A rename carries both ends, so the store rebinds rather than re-deriving
@@ -480,7 +515,7 @@ impl ArenaWriter {
 					.is_some_and(|held| held.kind == EntryKind::Directory);
 			(index.get_entry_uuid(&from), onto_folder)
 		};
-		if onto_folder && self.is_refused(&to.path) {
+		if onto_folder && self.drive_is_gone(&to.path).await {
 			return Vec::new();
 		}
 
