@@ -12,6 +12,10 @@
 //! shape of a locked ZFS dataset or an unplugged drive. The helper skips with
 //! a reason where there is no passwordless sudo or no loop device.
 
+// The fixtures are ext4 images, unmounted and remounted with `sudo`. On other
+// systems they would stop at the first of those and could leave images attached.
+#![cfg(target_os = "linux")]
+
 mod helpers;
 
 use std::{path::Path, sync::Arc};

@@ -118,6 +118,9 @@ impl Pool {
 		file.set_len(256 * 1024 * 1024).expect("size the image");
 		drop(file);
 		let pool_mount = PathBuf::from("/mnt").join(&name);
+		// The pool is this test's own, outside the temporary directory.
+		sd_core::volume::write_guard::allow(&pool_mount);
+		sd_core::volume::write_guard::allow(&pool_mount.join("vault"));
 		sudo(&[
 			"zpool",
 			"create",
@@ -128,8 +131,15 @@ impl Pool {
 		])
 		.await
 		.expect("zpool create");
-		let dataset = format!("{name}/vault");
-		let key_location = format!("file://{}", key_file.display());
+		// Built as soon as the pool exists, so a failure below destroys it.
+		let pool = Pool {
+			dataset: format!("{name}/vault"),
+			mount_point: pool_mount.join("vault"),
+			name,
+			image,
+			key_file,
+		};
+		let key_location = format!("file://{}", pool.key_file.display());
 		sudo(&[
 			"zfs",
 			"create",
@@ -139,26 +149,19 @@ impl Pool {
 			"keyformat=passphrase",
 			"-o",
 			&format!("keylocation={key_location}"),
-			&dataset,
+			&pool.dataset,
 		])
 		.await
 		.expect("zfs create");
-		let mount_point = pool_mount.join("vault");
 		sudo(&[
 			"chown",
 			"-R",
 			&whoami::username(),
-			mount_point.to_str().unwrap(),
+			pool.mount_point.to_str().unwrap(),
 		])
 		.await
 		.expect("chown");
-		Pool {
-			name,
-			image,
-			key_file,
-			dataset,
-			mount_point,
-		}
+		pool
 	}
 
 	async fn lock(&self) {
