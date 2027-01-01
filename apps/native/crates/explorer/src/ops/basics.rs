@@ -15,7 +15,8 @@ use tokio::sync::broadcast::error::RecvError;
 use sd_native_model::adapters::dir::{on_daemon, DaemonRuntime, DirSource};
 use sd_native_model::{RowId, RowSource as _, Selection, WindowCx};
 use sd_native_services::wire::{
-	CreateFolderInput, DirectoryListingInput, Event, SdPath, TrackSourceInput,
+	item_counts, CreateFolderInput, DirectoryListingInput, Event, ItemCounts, SdPath,
+	TrackSourceInput,
 };
 use sd_native_services::{CommandError, FileOpsClient};
 use sd_native_ui::{Toast, ToastId};
@@ -349,7 +350,14 @@ impl ExplorerPane {
 	) {
 		let (job_id, job_type, end) = match event {
 			Event::JobStarted { job_id, job_type } => (job_id, job_type, None),
-			Event::JobCompleted { job_id, job_type } => (job_id, job_type, Some(End::Finished)),
+			Event::JobCompleted {
+				job_id,
+				job_type,
+				output,
+			} => {
+				let counts = output.and_then(|output| item_counts(&job_type, &output));
+				(job_id, job_type, Some(End::Finished(counts)))
+			}
 			Event::JobFailed {
 				job_id,
 				job_type,
@@ -384,7 +392,8 @@ impl ExplorerPane {
 }
 
 enum End {
-	Finished,
+	/// With what the job said it did, if it said.
+	Finished(Option<ItemCounts>),
 	Failed(String),
 	Canceled,
 }
@@ -401,16 +410,57 @@ fn job_toast(job_type: &str, end: Option<&End>) -> Option<Toast> {
 		"rename_files" => ("Renaming", "Rename"),
 		_ => return None,
 	};
-	const CHECK: &str = "Skipped or failed items are not reported. Check the folder.";
 	Some(match end {
 		None => Toast::info(format!("{running}\u{2026}")).sticky(),
-		Some(End::Finished) => Toast::info(format!("{noun} finished")).body(CHECK),
+		Some(End::Finished(counts)) => finished_toast(noun, counts.as_ref()),
 		Some(End::Failed(why)) => Toast::error(format!("{noun} failed"))
 			.body(format!("{why}. Some items may have changed.")),
 		Some(End::Canceled) => {
 			Toast::info(format!("{noun} canceled")).body("Some items may have changed.")
 		}
 	})
+}
+
+/// Core ends a job as completed when items in it failed, so the counts say
+/// how it went. Without them nothing is claimed.
+fn finished_toast(noun: &str, counts: Option<&ItemCounts>) -> Toast {
+	let Some(counts) = counts else {
+		return Toast::info(format!("{noun} finished"))
+			.body("Skipped or failed items are not reported. Check the folder.");
+	};
+	let items = |n: u64| match n {
+		1 => "1 item".to_string(),
+		n => format!("{n} items"),
+	};
+	let skipped = match counts.skipped {
+		None => Some("Skipped items are not reported. Check the folder.".to_string()),
+		Some(0) => None,
+		Some(n) => Some(format!("{} skipped.", items(n))),
+	};
+	if counts.failed == 0 {
+		let toast = Toast::info(format!("{noun} finished"));
+		return match skipped {
+			Some(skipped) => toast.body(skipped),
+			None => toast,
+		};
+	}
+	let failed = items(counts.failed);
+	let (title, mut body) = if counts.succeeded == 0 {
+		(format!("{noun} failed"), format!("{failed} failed."))
+	} else {
+		(
+			format!("{noun}: {failed} failed"),
+			"The rest finished.".to_string(),
+		)
+	};
+	for more in [counts.reason.as_ref().map(|why| format!("{why}.")), skipped]
+		.into_iter()
+		.flatten()
+	{
+		body.push(' ');
+		body.push_str(&more);
+	}
+	Toast::error(title).body(body)
 }
 
 /// Where the user was when they asked for a new folder.
@@ -530,7 +580,58 @@ fn is_name_taken(why: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
+	use sd_native_ui::ToastKind;
+	use serde_json::{json, Value};
+
 	use super::*;
+
+	fn output(job_type: &str, succeeded: u64, failed: u64) -> Value {
+		match job_type {
+			"file_copy" => json!({"type": "FileCopy", "data":
+				{"copied_count": succeeded, "total_bytes": 0, "failed_count": failed}}),
+			"move_files" => json!({"type": "FileMove", "data":
+				{"moved_count": succeeded, "failed_count": failed, "total_bytes": 0}}),
+			"delete_files" => json!({"type": "FileDelete", "data": {"deleted_count": succeeded,
+				"failed_count": failed, "skipped_count": 0, "total_bytes": 0}}),
+			_ => json!({"type": "Custom", "data": {"renamed": succeeded, "unchanged": 0,
+				"refused": [], "failed": (0..failed)
+					.map(|_| json!({"path": "/d/a", "reason": "Permission denied"}))
+					.collect::<Vec<_>>()}}),
+		}
+	}
+
+	#[test]
+	fn a_finished_job_with_failures_never_reads_as_finished() {
+		for (job, noun) in [
+			("file_copy", "Copy or move"),
+			("move_files", "Move"),
+			("delete_files", "Removal"),
+			("rename_files", "Rename"),
+		] {
+			let told = |output: Option<Value>| {
+				let counts = output.and_then(|output| item_counts(job, &output));
+				job_toast(job, Some(&End::Finished(counts))).expect("a file job")
+			};
+			let none = told(Some(output(job, 0, 2)));
+			assert_eq!(none.kind, ToastKind::Error, "{job}");
+			assert_eq!(none.title.as_ref(), format!("{noun} failed"));
+			let some = told(Some(output(job, 1, 1)));
+			assert_eq!(some.kind, ToastKind::Error, "{job}");
+			assert_eq!(some.title.as_ref(), format!("{noun}: 1 item failed"));
+			let all = told(Some(output(job, 2, 0)));
+			assert_eq!(all.kind, ToastKind::Info, "{job}");
+			assert_eq!(all.title.as_ref(), format!("{noun} finished"));
+			// Only delete and rename count what they skipped.
+			let counts_skips = matches!(job, "delete_files" | "rename_files");
+			assert_eq!(all.body.is_none(), counts_skips, "{job}");
+			for unknown in [None, Some(json!({"type": "Success"})), Some(json!(7))] {
+				let toast = told(unknown);
+				assert_eq!(toast.title.as_ref(), format!("{noun} finished"));
+				let body = toast.body.expect("the caveat");
+				assert!(body.contains("failed items are not reported"), "{body}");
+			}
+		}
+	}
 
 	#[test]
 	fn names_count_up_and_skip_those_on_screen() {

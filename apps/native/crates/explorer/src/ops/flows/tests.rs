@@ -1867,7 +1867,11 @@ fn a_file_job_says_how_it_ends_and_keeps_the_cut(cx: &mut TestAppContext) {
 	// What the job made shows once it ends.
 	std::fs::write(f.scratch.0.join("Docs/a.txt"), "a").unwrap();
 	let (job_id, job_type) = job();
-	f.hear(Event::JobCompleted { job_id, job_type });
+	f.hear(Event::JobCompleted {
+		job_id,
+		job_type,
+		output: None,
+	});
 	assert_eq!(f.names(), ["a.txt"]);
 	assert_eq!(f.clip(), cut, "finished is not proof of success");
 	let titles = f.titles();
@@ -1953,6 +1957,7 @@ fn a_finished_rename_says_failures_are_not_reported(cx: &mut TestAppContext) {
 	f.hear(Event::JobCompleted {
 		job_id: "r".into(),
 		job_type: "rename_files".into(),
+		output: None,
 	});
 	let toasts = f.toasts();
 	let last = toasts.last().expect("a toast");

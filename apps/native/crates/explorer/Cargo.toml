@@ -29,6 +29,8 @@ sd-native-ui       = { path = "../ui" }
 tokio              = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+# Job outputs in the shapes core sends.
+serde_json         = { workspace = true }
 # TestAppContext and the in-memory client, for the search field and
 # file-op (SD-123) tests.
 gpui               = { workspace = true, features = ["test-support"] }
