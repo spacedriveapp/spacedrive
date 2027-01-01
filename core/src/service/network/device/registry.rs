@@ -749,6 +749,12 @@ impl DeviceRegistry {
 	/// revoked here and has not paired since, or that cannot be ruled out. The
 	/// answer holds only while the caller keeps its registry lock.
 	pub async fn vouch_needs_confirmation(&self, info: &DeviceInfo) -> bool {
+		self.unpaired_here(info).await != Some(false)
+	}
+
+	/// Whether this device or its node was revoked here and has not paired
+	/// since, or `None` when that cannot be read.
+	pub async fn unpaired_here(&self, info: &DeviceInfo) -> Option<bool> {
 		let device_id = info.device_id;
 		let node_id = info.network_fingerprint.node_id.parse().ok();
 		let unsaved = self
@@ -756,13 +762,13 @@ impl DeviceRegistry {
 			.iter()
 			.any(|(id, node)| *id == device_id || (node_id.is_some() && *node == node_id));
 		if unsaved {
-			return true;
+			return Some(true);
 		}
 		match self.persistence.was_revoked(device_id, node_id).await {
-			Ok(revoked) => revoked,
+			Ok(revoked) => Some(revoked),
 			Err(e) => {
 				self.logger.warn(&e.to_string()).await;
-				true
+				None
 			}
 		}
 	}

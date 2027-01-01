@@ -20,14 +20,15 @@ const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 // Re-export main types
 pub use messages::PairingMessage;
 pub use proxy::{
-	AcceptedDevice, RejectedDevice, VouchPayload, VouchState, VouchStatus, VouchingSession,
-	VouchingSessionState,
+	AcceptedDevice, PendingCompletion, RejectedDevice, VouchPayload, VouchPromptReason, VouchState,
+	VouchStatus, VouchingSession, VouchingSessionState,
 };
 pub use types::{PairingAdvertisement, PairingCode, PairingRole, PairingSession, PairingState};
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{hash_map::Entry, HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
 
 use async_trait::async_trait;
 use blake3;
@@ -106,6 +107,80 @@ async fn write_message(
 		.map_err(|_| NetworkingError::Timeout("The other device did not answer".to_string()))?
 		.map_err(|e| NetworkingError::Transport(format!("Failed to write message: {}", e)))
 }
+
+/// The longest a vouch prompt stays open here, whatever the setting. A voucher
+/// waits at least this long for an answer, so no setting on either side lets
+/// the user accept after the voucher has given up.
+const VOUCH_PROMPT_LIMIT: u64 = 300;
+
+/// How much longer than a prompt a voucher waits, for the request to arrive and
+/// the answer to come back
+const VOUCH_ANSWER_GRACE: u64 = 30;
+
+/// How long a prompt for a vouch signed at `signed_at` may stay open, or `None`
+/// if it is already too late. Counting from the signature as well as from now
+/// keeps a request that was slow to arrive from outlasting the voucher's wait.
+fn prompt_window(timeout: u64, signed_at: chrono::DateTime<chrono::Utc>) -> Option<Duration> {
+	let timeout = chrono::Duration::seconds(timeout.min(VOUCH_PROMPT_LIMIT) as i64);
+	let from_signing = timeout + chrono::Duration::seconds(VOUCH_ANSWER_GRACE as i64 / 2)
+		- chrono::Utc::now().signed_duration_since(signed_at);
+	from_signing
+		.min(timeout)
+		.to_std()
+		.ok()
+		.filter(|window| !window.is_zero())
+}
+
+/// How long a voucher waits for a target it has sent a vouch to
+fn vouch_answer_wait(timeout: u64) -> chrono::Duration {
+	let prompt = timeout.clamp(VOUCH_PROMPT_LIMIT, u64::from(u32::MAX));
+	chrono::Duration::seconds((prompt + VOUCH_ANSWER_GRACE) as i64)
+}
+
+/// Close the prompt `prompt_id` if it is still open, and tell the voucher. A
+/// later prompt for the same session is left alone.
+async fn expire_prompt(
+	pending: &RwLock<HashMap<Uuid, PendingProxyConfirmation>>,
+	registry: &RwLock<DeviceRegistry>,
+	command_sender: &tokio::sync::mpsc::UnboundedSender<
+		crate::service::network::core::event_loop::EventLoopCommand,
+	>,
+	session_id: Uuid,
+	prompt_id: Uuid,
+	accepting_device_id: Uuid,
+) {
+	let expired = {
+		let mut pending = pending.write().await;
+		match pending.get(&session_id) {
+			Some(open) if open.prompt_id == prompt_id => pending.remove(&session_id),
+			_ => None,
+		}
+	};
+	let Some(expired) = expired else {
+		return;
+	};
+	let node_id = registry
+		.read()
+		.await
+		.get_node_id_for_device(expired.voucher_device_id);
+	let response = PairingMessage::ProxyPairingResponse {
+		session_id,
+		accepting_device_id,
+		accepted: false,
+		reason: Some(PROMPT_TIMED_OUT.to_string()),
+	};
+	if let (Some(node_id), Ok(data)) = (node_id, serde_json::to_vec(&response)) {
+		let _ = command_sender.send(
+			crate::service::network::core::event_loop::EventLoopCommand::SendMessageToNode {
+				node_id,
+				protocol: "pairing".to_string(),
+				data,
+			},
+		);
+	}
+}
+
+const PROMPT_TIMED_OUT: &str = "Proxy confirmation timed out";
 
 /// Whether `info` carries `node` as its network identity.
 fn names_node(info: &DeviceInfo, node: EndpointId) -> bool {
@@ -226,6 +301,12 @@ pub struct PairingProtocolHandler {
 #[derive(Debug, Clone)]
 struct PendingProxyConfirmation {
 	session_id: Uuid,
+	/// Tells this prompt apart from a later one for the same session
+	prompt_id: Uuid,
+	/// When the prompt stops being answerable
+	deadline: tokio::time::Instant,
+	/// The node shown to the user
+	vouchee_node_id: EndpointId,
 	voucher_device_id: Uuid,
 	voucher_node_id: EndpointId,
 	voucher_device_name: String,
@@ -1012,7 +1093,6 @@ impl PairingProtocolHandler {
 
 		let mut accepted = Vec::new();
 		let mut rejected = Vec::new();
-		let mut leases = Vec::new();
 
 		for vouch in &session.vouches {
 			match vouch.status {
@@ -1030,11 +1110,11 @@ impl PairingProtocolHandler {
 					};
 
 					if let (Some((info, (_, lease))), Some(keys)) = (paired, session_keys) {
-						leases.push(lease);
-						accepted.push(proxy::AcceptedDevice {
+						let device = proxy::AcceptedDevice {
 							device_info: info,
 							session_keys: keys,
-						});
+						};
+						accepted.push((device, lease));
 					} else {
 						self.log_warn(&format!(
 							"Missing device info or keys for accepted device {}",
@@ -1064,14 +1144,23 @@ impl PairingProtocolHandler {
 		};
 
 		if let Some((node_id, lease)) = vouchee {
-			leases.push(lease);
-			let message = PairingMessage::ProxyPairingComplete {
+			let completion = PendingCompletion {
 				session_id,
 				voucher_device_id: session.voucher_device_id,
 				accepted_by: accepted,
 				rejected_by: rejected,
 			};
-			self.send_while_paired(node_id, &message, leases)?;
+			self.command_sender
+				.send(
+					crate::service::network::core::event_loop::EventLoopCommand::SendCompletion {
+						node_id,
+						completion: Box::new(completion),
+						lease,
+					},
+				)
+				.map_err(|_| {
+					NetworkingError::Protocol("Pairing command channel closed".to_string())
+				})?;
 		} else {
 			self.log_warn(&format!(
 				"No node ID for vouchee device {}, cannot send completion",
@@ -1441,9 +1530,28 @@ impl PairingProtocolHandler {
 		Ok(session_snapshot)
 	}
 
-	pub async fn confirm_proxy_pairing(&self, session_id: Uuid, accepted: bool) -> Result<()> {
+	/// Answer the open prompt of a session. `device_id` and `node_id` are the
+	/// ones the user was shown; an answer about any other device changes
+	/// nothing.
+	pub async fn confirm_proxy_pairing(
+		&self,
+		session_id: Uuid,
+		device_id: Uuid,
+		node_id: EndpointId,
+		accepted: bool,
+	) -> Result<()> {
 		let pending = {
 			let mut pending = self.pending_proxy_confirmations.write().await;
+			let Some(open) = pending.get(&session_id) else {
+				return Err(NetworkingError::Protocol(
+					"No pending proxy confirmation found".to_string(),
+				));
+			};
+			if open.vouchee_device_info.device_id != device_id || open.vouchee_node_id != node_id {
+				return Err(NetworkingError::Protocol(
+					"This session is asking about another device".to_string(),
+				));
+			}
 			pending.remove(&session_id)
 		};
 
@@ -1452,6 +1560,26 @@ impl PairingProtocolHandler {
 				"No pending proxy confirmation found".to_string(),
 			));
 		};
+
+		// The timer closes the prompt too, but may not have run yet.
+		if tokio::time::Instant::now() >= pending.deadline {
+			let voucher_node_id = self
+				.device_registry
+				.read()
+				.await
+				.get_node_id_for_device(pending.voucher_device_id);
+			if let Some(node_id) = voucher_node_id {
+				self.send_proxy_pairing_rejection(
+					node_id,
+					session_id,
+					PROMPT_TIMED_OUT.to_string(),
+				)
+				.await?;
+			}
+			return Err(NetworkingError::Protocol(
+				"This confirmation has expired".to_string(),
+			));
+		}
 
 		let accepting_device_id = self.get_device_info().await?.device_id;
 		let voucher_node_id = {
@@ -1551,6 +1679,19 @@ impl PairingProtocolHandler {
 			return Ok(());
 		}
 
+		// A second request must not change what an open prompt asks about.
+		let open_voucher = self
+			.pending_proxy_confirmations
+			.read()
+			.await
+			.get(&session_id)
+			.map(|open| open.voucher_node_id);
+		if let Some(open_voucher) = open_voucher {
+			return self
+				.refuse_second_request(session_id, open_voucher, remote_node_id)
+				.await;
+		}
+
 		let payload = self.build_vouch_payload(
 			session_id,
 			&vouchee_device_info,
@@ -1580,6 +1721,20 @@ impl PairingProtocolHandler {
 			.await?;
 			return Ok(());
 		}
+
+		let Ok(vouchee_node_id) = vouchee_device_info
+			.network_fingerprint
+			.node_id
+			.parse::<EndpointId>()
+		else {
+			self.send_proxy_pairing_rejection(
+				remote_node_id,
+				session_id,
+				"Invalid device node ID".to_string(),
+			)
+			.await?;
+			return Ok(());
+		};
 
 		// Sending the rejection reads the registry again, so release it first.
 		let refusal = {
@@ -1656,8 +1811,35 @@ impl PairingProtocolHandler {
 			}
 		}
 
+		let Some(window) = prompt_window(proxy_config.vouch_response_timeout, timestamp) else {
+			self.send_proxy_pairing_rejection(
+				remote_node_id,
+				session_id,
+				PROMPT_TIMED_OUT.to_string(),
+			)
+			.await?;
+			return Ok(());
+		};
+		let unpaired = self
+			.device_registry
+			.read()
+			.await
+			.unpaired_here(&vouchee_device_info)
+			.await;
+		let reason = match unpaired {
+			Some(true) => VouchPromptReason::UnpairedHere,
+			Some(false) => VouchPromptReason::ConfirmationRequired,
+			None => VouchPromptReason::UnpairingUnknown,
+		};
+		let accepting_device_id = self.get_device_info().await?.device_id;
+
+		let prompt_id = Uuid::new_v4();
+		let deadline = tokio::time::Instant::now() + window;
 		let pending = PendingProxyConfirmation {
 			session_id,
+			prompt_id,
+			deadline,
+			vouchee_node_id,
 			voucher_device_id,
 			voucher_node_id: remote_node_id,
 			voucher_device_name: voucher_info.device_name.clone(),
@@ -1667,18 +1849,35 @@ impl PairingProtocolHandler {
 			created_at: chrono::Utc::now(),
 		};
 
+		// Another request may have opened a prompt since the check above.
+		let open_voucher = match self
+			.pending_proxy_confirmations
+			.write()
+			.await
+			.entry(session_id)
 		{
-			let mut pending_map = self.pending_proxy_confirmations.write().await;
-			pending_map.insert(session_id, pending);
+			Entry::Occupied(open) => Some(open.get().voucher_node_id),
+			Entry::Vacant(slot) => {
+				slot.insert(pending);
+				None
+			}
+		};
+		if let Some(open_voucher) = open_voucher {
+			return self
+				.refuse_second_request(session_id, open_voucher, remote_node_id)
+				.await;
 		}
 
 		let event_bus = { self.event_bus.read().await.clone() };
 		if let Some(event_bus) = event_bus {
 			let expires_at = (chrono::Utc::now()
-				+ chrono::Duration::seconds(proxy_config.vouch_response_timeout as i64))
+				+ chrono::Duration::seconds(window.as_secs() as i64))
 			.to_rfc3339();
 			event_bus.emit(Event::ProxyPairingConfirmationRequired {
 				session_id,
+				vouchee_device_id: vouchee_device_info.device_id,
+				vouchee_node_id: vouchee_node_id.to_string(),
+				reason,
 				vouchee_device_name: vouchee_device_info.device_name.clone(),
 				vouchee_device_os: vouchee_device_info.os_version.clone(),
 				voucher_device_name: voucher_info.device_name,
@@ -1690,40 +1889,45 @@ impl PairingProtocolHandler {
 		let pending_map = self.pending_proxy_confirmations.clone();
 		let command_sender = self.command_sender.clone();
 		let registry = self.device_registry.clone();
-		let timeout = proxy_config.vouch_response_timeout;
-		let accepting_device_id = self.get_device_info().await?.device_id;
 
 		tokio::spawn(async move {
-			tokio::time::sleep(tokio::time::Duration::from_secs(timeout)).await;
-			let pending = {
-				let mut guard = pending_map.write().await;
-				guard.remove(&session_id)
-			};
-
-			if let Some(pending) = pending {
-				let node_id = {
-					let registry = registry.read().await;
-					registry.get_node_id_for_device(pending.voucher_device_id)
-				};
-				if let Some(node_id) = node_id {
-					if let Ok(data) = serde_json::to_vec(&PairingMessage::ProxyPairingResponse {
-						session_id,
-						accepting_device_id,
-						accepted: false,
-						reason: Some("Proxy confirmation timed out".to_string()),
-					}) {
-						let _ = command_sender.send(
-							crate::service::network::core::event_loop::EventLoopCommand::SendMessageToNode {
-								node_id,
-								protocol: "pairing".to_string(),
-								data,
-							},
-						);
-					}
-				}
-			}
+			tokio::time::sleep_until(deadline).await;
+			expire_prompt(
+				&pending_map,
+				&registry,
+				&command_sender,
+				session_id,
+				prompt_id,
+				accepting_device_id,
+			)
+			.await;
 		});
 
+		Ok(())
+	}
+
+	/// Turn away a request for a session that has an open prompt. The voucher
+	/// that opened it is not answered: any answer for this session would stand
+	/// for the prompt the user has not decided yet.
+	async fn refuse_second_request(
+		&self,
+		session_id: Uuid,
+		open_voucher: EndpointId,
+		remote_node_id: EndpointId,
+	) -> Result<()> {
+		self.log_warn(&format!(
+			"Ignoring a second proxy pairing request for session {}, which is waiting for confirmation",
+			session_id
+		))
+		.await;
+		if open_voucher != remote_node_id {
+			self.send_proxy_pairing_rejection(
+				remote_node_id,
+				session_id,
+				"This session is already waiting for confirmation".to_string(),
+			)
+			.await?;
+		}
 		Ok(())
 	}
 
@@ -2400,7 +2604,10 @@ impl PairingProtocolHandler {
 				continue;
 			}
 
-			if entry.retry_count >= config.vouch_queue_retry_limit {
+			// A vouch that was sent keeps its full wait, whatever it took to send.
+			if matches!(entry.status, VouchQueueStatus::Queued)
+				&& entry.retry_count >= config.vouch_queue_retry_limit
+			{
 				queue
 					.remove_entry(entry.session_id, entry.target_device_id)
 					.await?;
@@ -2416,8 +2623,8 @@ impl PairingProtocolHandler {
 
 			if matches!(entry.status, VouchQueueStatus::Waiting) {
 				if let Some(last_attempt_at) = entry.last_attempt_at {
-					let timeout = chrono::Duration::seconds(config.vouch_response_timeout as i64);
-					if now.signed_duration_since(last_attempt_at) > timeout {
+					let wait = vouch_answer_wait(config.vouch_response_timeout);
+					if now.signed_duration_since(last_attempt_at) > wait {
 						queue
 							.remove_entry(entry.session_id, entry.target_device_id)
 							.await?;
