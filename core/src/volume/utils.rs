@@ -560,7 +560,9 @@ pub fn is_mount_point(path: &Path) -> bool {
 /// That check also says no to a Linux bind mount on its parent's device and to
 /// a network mount whose status call fails. The kernel's mount table lists
 /// both, and no longer lists a drive that left. Reading the table asks no
-/// filesystem, so a server that stopped answering cannot hold it up. A table
+/// filesystem, so a server that stopped answering cannot hold that read up. It
+/// can still hang the status call [`is_mount_point`] makes before this, and
+/// `canonicalize` here, for a path the table does not list as spelled. A table
 /// that cannot be read lists nothing. Windows has no such table, so there only
 /// a status call that fails for another reason than a missing path counts.
 pub fn is_still_mounted(path: &Path) -> bool {

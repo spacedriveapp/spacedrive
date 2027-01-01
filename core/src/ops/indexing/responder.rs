@@ -6,14 +6,19 @@
 
 use crate::context::CoreContext;
 use crate::ops::indexing::change_detection::{self, ChangeConfig};
+use crate::ops::indexing::metadata::{extract_metadata, map_spelling};
 use crate::ops::indexing::rules::RuleToggles;
 use anyhow::Result;
 use sd_fs_watcher::{FsEvent, FsEventKind};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use tokio::sync::RwLock;
 
-use super::{sources::VolumeKey, writer::drive_is_gone, ArenaWriter, Seen, VolumeIndex};
+use super::{
+	sources::VolumeKey, store::SourceStore, writer::drive_is_gone, Arena, ArenaWriter, Seen,
+	VolumeIndex,
+};
 
 /// Process a batch of filesystem events against the volume index.
 ///
@@ -21,7 +26,8 @@ use super::{sources::VolumeKey, writer::drive_is_gone, ArenaWriter, Seen, Volume
 /// logic. The arena is updated in place, the source store hears the same
 /// change, and clients are told.
 ///
-/// An event on a drive that is gone is dropped whole. What happens in the
+/// An event on a drive that is gone is dropped whole, except a move from a
+/// drive that is there, which still takes the old row away. What happens in the
 /// directory the drive left behind is not about its files, and refusing only
 /// part of it would let the next event act on a row an earlier one left alone.
 pub async fn apply_batch(
@@ -41,12 +47,16 @@ pub async fn apply_batch(
 		root_path.display()
 	);
 
+	let index = context.volume_index().resolve_index(root_path);
+	let store = context.volume_index().store_for(root_path).await;
+
 	let received = events.len();
 	let events = {
 		let cache = context.volume_index().clone();
 		let root = root_path.to_path_buf();
 		tokio::task::spawn_blocking(move || on_present_drives(&cache, &root, events)).await?
 	};
+	let events = settle_moves(&index, store.as_deref(), events).await;
 	if events.len() < received {
 		tracing::warn!(
 			root = %root_path.display(),
@@ -58,8 +68,6 @@ pub async fn apply_batch(
 		return Ok(());
 	}
 
-	let index = context.volume_index().resolve_index(root_path);
-	let store = context.volume_index().store_for(root_path).await;
 	let event_bus = context.events.clone();
 
 	let mut writer =
@@ -74,10 +82,25 @@ pub async fn apply_batch(
 	change_detection::apply_batch(&mut writer, events, &config).await
 }
 
-/// The `events` whose drive is still there, in order. Every event is written to
+/// Where an event that is kept happened.
+enum Ends {
+	/// On drives that are there.
+	Present,
+	/// It moved from a drive that is there onto one that is gone.
+	Left,
+	/// It moved from a drive that is gone onto one that is there.
+	Returned,
+}
+
+/// The `events` that may be applied, in order: those whose drive is still
+/// there, and moves with one end on a drive that is. Every event is written to
 /// the map and store of `root`, so none is kept when its drive is gone. A drive
 /// inside `root` can also be gone on its own. Each drive is asked once.
-fn on_present_drives(cache: &VolumeIndex, root: &Path, events: Vec<FsEvent>) -> Vec<FsEvent> {
+fn on_present_drives(
+	cache: &VolumeIndex,
+	root: &Path,
+	events: Vec<FsEvent>,
+) -> Vec<(FsEvent, Ends)> {
 	let mut asked: HashMap<VolumeKey, bool> = HashMap::new();
 	let mut gone = |path: &Path| match cache.resolve(path).volume.clone() {
 		// Not one drive, so one answer does not speak for the rest.
@@ -89,20 +112,110 @@ fn on_present_drives(cache: &VolumeIndex, root: &Path, events: Vec<FsEvent>) -> 
 	if gone(root) {
 		return Vec::new();
 	}
+	// A drive inside `root` has a map of its own, which a move written to the
+	// map of `root` leaves alone. While scratch answers for both they share one.
+	let shares_map = |path: &Path| Arc::ptr_eq(&cache.resolve(root), &cache.resolve(path));
 	events
 		.into_iter()
 		.filter_map(|event| {
+			let from = match &event.kind {
+				FsEventKind::Rename { from, .. } => Some(from),
+				_ => None,
+			};
 			if gone(&event.path) {
-				return None;
+				let left = from.is_some_and(|from| !gone(from));
+				return (left && !shares_map(&event.path)).then_some((event, Ends::Left));
 			}
-			match &event.kind {
-				// The file is really here now, but it is not the one the map
-				// holds at the path it came from.
-				FsEventKind::Rename { from, .. } if gone(from) => Some(FsEvent::create(event.path)),
-				_ => Some(event),
+			match from {
+				Some(from) if gone(from) => Some(if shares_map(from) {
+					(FsEvent::create(event.path), Ends::Present)
+				} else {
+					(event, Ends::Returned)
+				}),
+				_ => Some((event, Ends::Present)),
 			}
 		})
 		.collect()
+}
+
+/// Decide the moves with one end on a gone drive. The map of the source around
+/// that drive can hold rows of the drive's own files, when a reconcile of the
+/// source read through the mount point, and those must not be overwritten or
+/// lend their identity.
+///
+/// A move onto the drive is dropped when a row is already at its destination,
+/// or when there is no old row for it to take away.
+/// A move off it stays a move only for the file the row at its old path is
+/// about, and otherwise arrives as a new file.
+async fn settle_moves(
+	index: &RwLock<Arena>,
+	store: Option<&SourceStore>,
+	events: Vec<(FsEvent, Ends)>,
+) -> Vec<FsEvent> {
+	let mut settled = Vec::with_capacity(events.len());
+	// Where moves kept from this batch end. Their rows are not written yet.
+	let mut carried: HashSet<PathBuf> = HashSet::new();
+	for (event, ends) in events {
+		match (&event.kind, ends) {
+			(FsEventKind::Rename { from, .. }, Ends::Left) => {
+				let index = index.read().await;
+				let held = carried.contains(from) || index.has_entry(&map_spelling(from));
+				if !held || index.has_entry(&map_spelling(&event.path)) {
+					continue;
+				}
+				carried.insert(event.path.clone());
+				settled.push(event);
+			}
+			(FsEventKind::Rename { .. }, Ends::Present) => {
+				carried.insert(event.path.clone());
+				settled.push(event);
+			}
+			(FsEventKind::Rename { from, .. }, Ends::Returned) => {
+				if carried.remove(from) || is_recorded_at(store, from, &event.path).await {
+					settled.push(event);
+				} else {
+					settled.push(FsEvent::create(event.path));
+				}
+			}
+			_ => settled.push(event),
+		}
+	}
+	settled
+}
+
+/// Whether the file now at `to` is the one `store` recorded at `from`, by inode
+/// and creation time. Size and modification time may have changed since. A
+/// record moved after its file had already left has no inode, and its creation
+/// time in whole seconds, so that is all it is held to.
+async fn is_recorded_at(store: Option<&SourceStore>, from: &Path, to: &Path) -> bool {
+	let Some(store) = store else {
+		return false;
+	};
+	let Some(key) = store.external_id(&map_spelling(from)) else {
+		return false;
+	};
+	// The move that wrote the record may still be queued.
+	if store.flush().await.is_err() {
+		return false;
+	}
+	let Ok(Some(uuid)) = store.db().resolve_path(&key).await else {
+		return false;
+	};
+	let Ok(Some(held)) = store.db().entry_by_uuid(uuid).await else {
+		return false;
+	};
+	let Ok(now) = extract_metadata(to, None).await else {
+		return false;
+	};
+	let created = now
+		.created
+		.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+		.map(|since| since.as_secs() as i64);
+	let same_inode = match held.inode {
+		Some(inode) => now.inode.map(|now| now as i64) == Some(inode),
+		None => now.inode.is_some(),
+	};
+	same_inode && created.is_some() && created == held.created_ms.map(|ms| ms / 1000)
 }
 
 /// Process a single filesystem event against the volume index.

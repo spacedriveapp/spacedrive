@@ -187,13 +187,22 @@ pub(crate) fn drive_is_gone(cache: &VolumeIndex, path: &Path) -> bool {
 		return false;
 	}
 	let drive = cache.resolve(path);
-	let recorded = match &drive.volume {
-		VolumeKey::Id(uuid) => cache.volume_mounted(*uuid),
-		VolumeKey::Path(_) => None,
-		// Still being handed over from scratch: keep what is there.
-		VolumeKey::Scratch => return true,
+	let (recorded, root) = match &drive.volume {
+		VolumeKey::Id(uuid) => (cache.volume_mounted(*uuid), drive.root()),
+		VolumeKey::Path(_) => (None, drive.root()),
+		// Still being handed over from scratch, which has no root of its own.
+		// Another drive may have been recorded at the same mount point before,
+		// so any that is mounted there answers.
+		VolumeKey::Scratch => {
+			let root = cache.volume_root_of(path);
+			let mounted = cache.mapped_volumes().into_iter().any(|(uuid, _)| {
+				cache.volume_mounted(uuid) == Some(true)
+					&& cache.volume_index_root(VolumeKey::Id(uuid).id()) == root
+			});
+			(Some(mounted), root)
+		}
 	};
-	match (recorded, drive.root()) {
+	match (recorded, root) {
 		(Some(true), Some(root)) => !crate::volume::utils::is_still_mounted(&root),
 		// No record of this drive: it was refused for a root that was
 		// missing, which may be back.

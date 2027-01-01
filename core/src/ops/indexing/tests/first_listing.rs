@@ -22,10 +22,11 @@ use crate::{
 			job::held::{self, Stage},
 			reconcile::{reconcile_attached_sources, reconcile_source, revisit_awaiting_access},
 			responder,
+			sources::VolumeKey,
 			state::EntryKind,
 			store::SourceStore,
 			types::Rollup,
-			volume_index::tests::tracked_volume,
+			volume_index::{held_handoff, tests::tracked_volume},
 			RuleToggles,
 		},
 		search::{
@@ -1384,5 +1385,341 @@ async fn a_recount_on_a_gone_drive_removes_nothing() {
 		drive.leave(recorded).await;
 		assert_eq!(responder::recount_summaries(context).await, 0);
 		assert_eq!(drive.rows().await, before, "recorded: {recorded}");
+	}
+}
+
+/// What the source around the drive holds of its own, each row tagged.
+const AROUND: [&str; 3] = ["loose.txt", "pack", "pack/in.txt"];
+
+/// A path, its identity in the map and in the store, and the tags on it.
+type OwnedRow = (String, Option<Uuid>, Option<Uuid>, Vec<String>);
+
+impl Drive {
+	/// Index and tag `AROUND` in the source around the drive, and watch both.
+	async fn surround(&self) -> Vec<OwnedRow> {
+		let (root, context) = (&self.setup.root, &self.setup.core.context);
+		write(root, &["loose.txt", "pack/in.txt"]);
+		for path in ["loose.txt", "pack/in.txt"] {
+			std::fs::write(root.join(path), format!("around {path}")).expect("write");
+		}
+		for path in ["loose.txt", "pack"] {
+			let event = FsEvent::create(root.join(path));
+			responder::apply(context, root, event, RuleToggles::default())
+				.await
+				.expect("applied");
+		}
+		for (path, held, stored, _) in self.around(&AROUND).await {
+			assert!(held.is_some() && held == stored, "{path}");
+			self.tag(&path, held.expect("held")).await;
+		}
+		let index = context.volume_index();
+		assert!(index.register_for_watching(root.clone()));
+		assert!(index.register_for_watching(self.root.clone()));
+		let rows = self.around(&AROUND).await;
+		for (path, _, _, tags) in &rows {
+			assert_eq!(*tags, [path.replace('/', "-")]);
+		}
+		rows
+	}
+
+	/// What the map and the store of the source around the drive hold.
+	async fn around(&self, paths: &[&str]) -> Vec<OwnedRow> {
+		let (root, index) = (&self.setup.root, self.setup.core.context.volume_index());
+		let store = index.store_for(root).await.expect("store");
+		store.flush().await.expect("flush");
+		let arena = index.resolve_index(root);
+		let mut rows = Vec::new();
+		for path in paths {
+			let held = arena.read().await.get_entry_uuid(&root.join(path));
+			let stored = store.db().resolve_path(path).await.expect("resolved");
+			let mut tags = Vec::new();
+			if let Some(uuid) = stored {
+				let state = store.db().tags_for_records(&[uuid]).await.expect("tags");
+				tags.extend(state.into_values().flatten().map(|tag| tag.path));
+			}
+			rows.push((path.to_string(), held, stored, tags));
+		}
+		rows
+	}
+
+	/// Move `from` to `to`, both relative to the source around the drive, and
+	/// apply it under the root the watcher would pick, which is returned.
+	async fn carry(&self, from: &str, to: &str) -> PathBuf {
+		let context = &self.setup.core.context;
+		let (from, to) = (self.setup.root.join(from), self.setup.root.join(to));
+		std::fs::rename(&from, &to).expect("rename");
+		let root = context.volume_index().watched_root_for_change(&to).await;
+		let root = root.expect("watched");
+		let event = FsEvent::rename(from, to);
+		responder::apply(context, &root, event, RuleToggles::default())
+			.await
+			.expect("applied");
+		root
+	}
+}
+
+fn without_rows(paths: &[&str]) -> Vec<OwnedRow> {
+	let row = |path: &&str| (path.to_string(), None, None, Vec::new());
+	paths.iter().map(row).collect()
+}
+
+/// A file and a folder moved from a drive that is there onto one that is gone
+/// leave no row behind, and keep identity and tags when moved back. While the
+/// unmount is not recorded the gone drive's own root takes the event, which is
+/// dropped, so the old rows wait for the move back or a reconcile.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_onto_a_gone_drive_leaves_no_row_behind() {
+	for recorded in [true, false] {
+		let drive = Drive::new(Mount::Answers).await;
+		let around = drive.surround().await;
+		let before = drive.rows().await;
+		drive.leave(recorded).await;
+		for path in ["loose.txt", "pack"] {
+			let root = drive.carry(path, &format!("drive/{path}")).await;
+			assert_eq!(root == drive.setup.root, recorded);
+		}
+		let away = drive.around(&AROUND).await;
+		if recorded {
+			assert_eq!(away, without_rows(&AROUND));
+		} else {
+			assert_eq!(away, around);
+		}
+		assert_eq!(drive.rows().await, before, "away, recorded: {recorded}");
+		// One the map never held has no row to take away, and gets none.
+		write(&drive.setup.root, &["fresh.txt"]);
+		drive.carry("fresh.txt", "drive/fresh.txt").await;
+		let fresh = ["fresh.txt", "drive/fresh.txt"];
+		assert_eq!(drive.around(&fresh).await, without_rows(&fresh));
+
+		// Touched while away, so only the move itself says it is the same file.
+		let touched = std::time::UNIX_EPOCH + std::time::Duration::from_secs(4_000_000_000);
+		std::fs::File::options()
+			.write(true)
+			.open(drive.root.join("loose.txt"))
+			.and_then(|file| file.set_modified(touched))
+			.expect("touched");
+		for path in ["loose.txt", "pack"] {
+			drive.carry(&format!("drive/{path}"), path).await;
+		}
+		let case = format!("moved back, recorded: {recorded}");
+		assert_eq!(drive.around(&AROUND).await, around, "{case}");
+		assert_eq!(drive.rows().await, before, "{case}");
+		let passed = ["drive/loose.txt", "drive/pack", "drive/pack/in.txt"];
+		assert_eq!(drive.around(&passed).await, without_rows(&passed), "{case}");
+		if recorded {
+			// On to another path that is there, its children come along.
+			drive.carry("pack", "drive/pack").await;
+			drive.carry("drive/pack", "crate").await;
+			let moved = drive.around(&["crate", "crate/in.txt"]).await;
+			for (moved, old) in moved.iter().zip(&around[1..]) {
+				assert_eq!((moved.1, moved.2, &moved.3), (old.1, old.2, &old.3));
+			}
+			drive.carry("crate", "pack").await;
+		}
+		drive.come_back().await;
+		assert_eq!(drive.rows().await, before, "back, recorded: {recorded}");
+		reconcile(&drive.setup).await;
+		assert_eq!(drive.around(&AROUND).await, around, "reconciled, {case}");
+	}
+}
+
+/// What the gone drive holds where the move ends is not touched, whether that
+/// is a file or a folder with children, nor is it after the drive returns.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_onto_a_row_of_a_gone_drive_keeps_that_row() {
+	for recorded in [true, false] {
+		for (from, to) in [
+			("loose.txt", "drive/plain.txt"),
+			("loose.txt", "drive/fold"),
+			("pack", "drive/fold"),
+			("pack", "drive/plain.txt"),
+		] {
+			let case = format!("{from} to {to}, recorded: {recorded}");
+			let drive = Drive::new(Mount::Answers).await;
+			let around = drive.surround().await;
+			let before = drive.rows().await;
+			drive.leave(recorded).await;
+			drive.carry(from, to).await;
+			assert_eq!(drive.rows().await, before, "away, {case}");
+			let moved: Vec<&str> = AROUND
+				.into_iter()
+				.filter(|path| path.starts_with(from))
+				.collect();
+			if recorded {
+				assert_eq!(drive.around(&moved).await, without_rows(&moved), "{case}");
+			}
+			drive.carry(to, from).await;
+			assert_eq!(drive.rows().await, before, "moved back, {case}");
+			assert_eq!(drive.around(&AROUND).await, around, "moved back, {case}");
+			drive.come_back().await;
+			assert_eq!(drive.rows().await, before, "back, {case}");
+		}
+	}
+}
+
+/// A drive whose folders are still being handed over from scratch keeps its
+/// events while the mount table lists it, and loses them once it is gone. A
+/// move from elsewhere in scratch then takes no row of the drive's.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_drive_still_in_scratch_follows_the_mount_table() {
+	let setup = setup().await;
+	let (context, library) = (&setup.core.context, &setup.library);
+	let index = context.volume_index();
+	let spelled = |dir: &tempfile::TempDir| {
+		let root = dir.path().canonicalize().expect("root");
+		crate::volume::spelling::index_spelling_owned(root)
+	};
+	let dirs = [(); 2].map(|()| tempfile::tempdir().expect("dir"));
+	let (drive, elsewhere) = (spelled(&dirs[0]), spelled(&dirs[1]));
+	let browsed = drive.join("browsed");
+	write(&browsed, &["kept.txt"]);
+	write(&elsewhere, &["loose.txt"]);
+	for (root, file) in [(&browsed, "kept.txt"), (&elsewhere, "loose.txt")] {
+		index.create_for_indexing(root.clone());
+		index.mark_indexing_complete(root);
+		let event = FsEvent::create(root.join(file));
+		responder::apply(context, root, event, RuleToggles::default())
+			.await
+			.expect("applied");
+	}
+
+	stand_in::mount(&drive, Mount::ListedOnly);
+	let anchor = tracked_volume(library.db(), &drive).await;
+	let volume = anchor.uuid;
+	held_handoff::hold(&drive);
+	index
+		.volume_state_changed(volume, &drive, VolumeState::Mounted)
+		.await;
+	let register = {
+		let (index, library, drive) = (index.clone(), library.id(), drive.clone());
+		tokio::spawn(async move {
+			index
+				.register_source_in(Some(library), &drive, Some(anchor))
+				.await
+				.expect("registered")
+		})
+	};
+	let limit = std::time::Duration::from_secs(120);
+	tokio::time::timeout(limit, held_handoff::reached(&drive))
+		.await
+		.expect("the copy reached its hold");
+	assert_eq!(index.resolve(&browsed).volume, VolumeKey::Scratch);
+	assert_eq!(index.resolve(&elsewhere).volume, VolumeKey::Scratch);
+	assert!(index.dispatch_refusal(&browsed).is_some());
+
+	let uuid = |path: PathBuf| async move {
+		let arena = index.resolve_index(&path);
+		let arena = arena.read().await;
+		arena.get_entry_uuid(&path)
+	};
+	let create = |file: &'static str| {
+		let browsed = browsed.clone();
+		async move {
+			write(&browsed, &[file]);
+			let event = FsEvent::create(browsed.join(file));
+			responder::apply(context, &browsed, event, RuleToggles::default())
+				.await
+				.expect("applied");
+		}
+	};
+	create("listed.txt").await;
+	assert!(uuid(browsed.join("listed.txt")).await.is_some());
+
+	let kept = uuid(browsed.join("kept.txt")).await;
+	assert!(kept.is_some());
+	stand_in::unmount(&drive);
+	create("unlisted.txt").await;
+	let (from, to) = (elsewhere.join("loose.txt"), browsed.join("kept.txt"));
+	std::fs::rename(&from, &to).expect("rename");
+	let event = FsEvent::rename(from, to.clone());
+	responder::apply(context, &elsewhere, event, RuleToggles::default())
+		.await
+		.expect("applied");
+	assert_eq!(uuid(to).await, kept);
+
+	// Recorded as unmounted, it is gone whatever the mount table lists.
+	stand_in::mount(&drive, Mount::ListedOnly);
+	index
+		.volume_state_changed(volume, &drive, VolumeState::Unmounted)
+		.await;
+	create("recorded.txt").await;
+	for file in ["unlisted.txt", "recorded.txt"] {
+		assert_eq!(uuid(browsed.join(file)).await, None, "{file}");
+	}
+
+	held_handoff::release(&drive);
+	register.await.expect("task");
+	stand_in::unmount(&drive);
+}
+
+/// A reconcile of the source around a drive reads through the mount point, so
+/// that source can hold rows of its own for the drive's files. A move onto one
+/// of them is dropped, and one back or of a stray file takes no identity from
+/// them.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_over_a_gone_drive_spares_the_rows_of_the_source_around_it() {
+	let inside = DRIVE.map(|path| format!("drive/{path}"));
+	let inside = inside.each_ref().map(String::as_str);
+	for (from, to) in [
+		("loose.txt", "drive/plain.txt"),
+		("loose.txt", "drive/fold"),
+		("pack", "drive/fold"),
+		("pack", "drive/plain.txt"),
+	] {
+		let drive = Drive::new(Mount::Answers).await;
+		let around = drive.surround().await;
+		reconcile(&drive.setup).await;
+		let copies = drive.around(&inside).await;
+		for (path, held, stored, _) in &copies {
+			assert!(held.is_some() && held == stored, "{path}");
+		}
+		let before = drive.rows().await;
+		drive.leave(true).await;
+		for (from, to) in [(from, to), (to, from)] {
+			let case = format!("{from} to {to}");
+			drive.carry(from, to).await;
+			assert_eq!(drive.around(&inside).await, copies, "{case}");
+			assert_eq!(drive.around(&AROUND).await, around, "{case}");
+			assert_eq!(drive.rows().await, before, "{case}");
+		}
+
+		// A file that was never the drive's own, moved out of what it left.
+		write(&drive.root, &["plain.txt"]);
+		drive.carry("drive/plain.txt", "stray.txt").await;
+		assert_eq!(drive.around(&inside).await, copies, "stray");
+		let (_, held, stored, tags) = drive.around(&["stray.txt"]).await.remove(0);
+		assert!(held.is_some() && held == stored && tags.is_empty());
+		assert!(copies.iter().all(|copy| copy.1 != held));
+	}
+}
+
+/// A file moved onto a gone drive and back before either event is applied
+/// keeps its identity and tags, whether the events come one by one or together.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_move_onto_a_gone_drive_undone_before_it_is_applied_changes_nothing() {
+	for together in [true, false] {
+		let drive = Drive::new(Mount::Answers).await;
+		let around = drive.surround().await;
+		drive.leave(true).await;
+		let (context, root) = (&drive.setup.core.context, &drive.setup.root);
+		let mut events = Vec::new();
+		for path in ["loose.txt", "pack"] {
+			let (here, there) = (root.join(path), drive.root.join(path));
+			events.push(FsEvent::rename(here.clone(), there.clone()));
+			events.push(FsEvent::rename(there, here));
+		}
+		let batches = if together {
+			vec![events]
+		} else {
+			events.into_iter().map(|event| vec![event]).collect()
+		};
+		for events in batches {
+			responder::apply_batch(context, root, events, RuleToggles::default())
+				.await
+				.expect("applied");
+		}
+		assert_eq!(drive.around(&AROUND).await, around, "together: {together}");
+		let passed = ["drive/loose.txt", "drive/pack", "drive/pack/in.txt"];
+		assert_eq!(drive.around(&passed).await, without_rows(&passed));
 	}
 }
