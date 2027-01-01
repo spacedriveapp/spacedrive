@@ -85,15 +85,21 @@ async fn boot_with(data_dir: &Path, watcher: bool) -> Arc<Core> {
 /// The startup reconcile runs without the watcher too. It, and the hashing it
 /// queues for what changed, mark a source as just seen when they finish, which
 /// would change the row that answers for a folder with two in mid-test.
-/// Hashing resumed from before a stop is not waited for, so a test with two such
-/// rows also uses [`without_hashing`].
+/// Walks and hashing resumed from before a stop are not waited for, so a test
+/// with two such rows lets its walks finish before a stop and also uses
+/// [`without_hashing`].
 #[cfg(target_os = "macos")]
 async fn boot_settled(data_dir: &Path) -> (Arc<Core>, Arc<Library>) {
 	use sd_core::ops::indexing::content_identity::ContentIdentityJob;
 
 	let core = boot_with(data_dir, false).await;
 	let library = only_library(&core).await;
-	core.services.fs_watcher.startup_reconciled().await;
+	tokio::time::timeout(
+		Duration::from_secs(300),
+		core.services.fs_watcher.startup_reconciled(),
+	)
+	.await
+	.expect("the startup reconcile did not finish within five minutes");
 	for source in core.context.volume_index().sources() {
 		let hashing = ContentIdentityJob::background(source.root);
 		if library.jobs().has_live(&hashing).await {
