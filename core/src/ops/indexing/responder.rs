@@ -47,15 +47,16 @@ pub async fn apply_batch(
 		root_path.display()
 	);
 
-	let index = context.volume_index().resolve_index(root_path);
-	let store = context.volume_index().store_for(root_path).await;
-
 	let received = events.len();
 	let events = {
 		let cache = context.volume_index().clone();
 		let root = root_path.to_path_buf();
 		tokio::task::spawn_blocking(move || on_present_drives(&cache, &root, events)).await?
 	};
+	// Picked after the check, which can be slow: a handoff from scratch that
+	// finishes meanwhile changes which map answers.
+	let index = context.volume_index().resolve_index(root_path);
+	let store = context.volume_index().store_for(root_path).await;
 	let events = settle_moves(&index, store.as_deref(), events).await;
 	if events.len() < received {
 		tracing::warn!(
@@ -144,7 +145,9 @@ fn on_present_drives(
 /// lend their identity.
 ///
 /// A move onto the drive is dropped when a row is already at its destination,
-/// or when there is no old row for it to take away.
+/// or when there is no old row for it to take away. It is also dropped when the
+/// file now at its destination is not the one recorded at its old path: the
+/// move would record that file under the identity of the one that moved.
 /// A move off it stays a move only for the file the row at its old path is
 /// about, and otherwise arrives as a new file.
 async fn settle_moves(
@@ -158,6 +161,10 @@ async fn settle_moves(
 	for (event, ends) in events {
 		match (&event.kind, ends) {
 			(FsEventKind::Rename { from, .. }, Ends::Left) => {
+				// Without a store there is no record to hold the file to.
+				if store.is_some() && !is_recorded_at(store, from, &event.path).await {
+					continue;
+				}
 				let index = index.read().await;
 				let held = carried.contains(from) || index.has_entry(&map_spelling(from));
 				if !held || index.has_entry(&map_spelling(&event.path)) {
@@ -185,8 +192,9 @@ async fn settle_moves(
 
 /// Whether the file now at `to` is the one `store` recorded at `from`, by inode
 /// and creation time. Size and modification time may have changed since. A
-/// record moved after its file had already left has no inode, and its creation
-/// time in whole seconds, so that is all it is held to.
+/// record moved after its file had already left has no inode, and matches
+/// nothing: two files can be made in the same second. Flushes the store and
+/// asks the filesystem, so never call it with the map locked.
 async fn is_recorded_at(store: Option<&SourceStore>, from: &Path, to: &Path) -> bool {
 	let Some(store) = store else {
 		return false;
@@ -211,10 +219,7 @@ async fn is_recorded_at(store: Option<&SourceStore>, from: &Path, to: &Path) -> 
 		.created
 		.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
 		.map(|since| since.as_secs() as i64);
-	let same_inode = match held.inode {
-		Some(inode) => now.inode.map(|now| now as i64) == Some(inode),
-		None => now.inode.is_some(),
-	};
+	let same_inode = held.inode.is_some() && held.inode == now.inode.map(|now| now as i64);
 	same_inode && created.is_some() && created == held.created_ms.map(|ms| ms / 1000)
 }
 
