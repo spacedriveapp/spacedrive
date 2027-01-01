@@ -27,22 +27,37 @@ use std::ops::Range;
 use std::pin::Pin;
 use std::rc::{Rc, Weak};
 use std::sync::{Arc, OnceLock};
+use std::time::Duration;
 
 use gpui::{App, AppContext as _, Context, Entity, Global, Subscription, Task};
 use tokio::sync::broadcast::error::RecvError;
 use tokio::sync::{broadcast, mpsc, oneshot};
 use uuid::Uuid;
 
-use sd_native_services::wire::{DirectoryListingInput, DirectoryListingOutput, Event};
+use sd_native_services::wire::{DirectoryListingInput, DirectoryListingOutput, Event, SdPath};
 use sd_native_services::ExplorerClient;
 
-use crate::live::{self, ListingShape, LiveEvent, REFRESH_SETTLE};
+use crate::live::{self, Aliases, ListingShape, LiveEvent, LOCAL_DEVICE, REFRESH_SETTLE};
 use crate::rowstore::{RowStore, MAX_LOADED_ROWS, PAGE_SIZE};
 use crate::{Row, RowChange, RowId, RowSource};
 
 /// The most pages a refetch asks for at once: the rows a view shows, which
 /// replace the listing in one answer.
 const MAX_RELOAD_PAGES: usize = 8;
+
+/// When an empty listing is asked for again. A folder the daemon has not read
+/// yet lists empty while it walks it; its events fill the listing, and these
+/// catch what the events did not.
+pub const EMPTY_RETRY: [Duration; 5] = [
+	Duration::from_millis(300),
+	Duration::from_millis(700),
+	Duration::from_millis(1500),
+	Duration::from_secs(3),
+	Duration::from_secs(5),
+];
+
+/// How often a folder that waits on the OS's permission prompt is asked again.
+const PERMISSION_RETRY: Duration = Duration::from_secs(2);
 
 /// How a listing asks the daemon for rows.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -93,6 +108,9 @@ pub struct DirListing {
 	visible: Range<usize>,
 	awaiting_permission: bool,
 	error: Option<String>,
+	aliases: Aliases,
+	/// An answer has arrived.
+	answered: bool,
 }
 
 impl DirListing {
@@ -107,6 +125,8 @@ impl DirListing {
 			visible: 0..0,
 			awaiting_permission: false,
 			error: None,
+			aliases: Aliases::default(),
+			answered: false,
 		}
 	}
 
@@ -116,6 +136,11 @@ impl DirListing {
 
 	pub fn paging(&self) -> Paging {
 		self.paging
+	}
+
+	/// Whether the daemon has answered this listing at all.
+	pub fn answered(&self) -> bool {
+		self.answered
 	}
 
 	pub fn store(&self) -> &RowStore {
@@ -228,6 +253,18 @@ impl DirListing {
 			}
 		};
 		self.awaiting_permission = output.awaiting_permission;
+		self.answered = true;
+		// The daemon's own spelling of the folder and of this device, which
+		// its events use.
+		if let Some(SdPath::Physical { device_slug, path }) =
+			output.files.first().map(|file| &file.sd_path)
+		{
+			self.aliases.daemon_dir = path.parent().map(Into::into);
+			if matches!(&self.shape.path, SdPath::Physical { device_slug: asked, .. } if asked == LOCAL_DEVICE)
+			{
+				self.aliases.device = Some(device_slug.clone());
+			}
+		}
 		let total = output.total_count as usize;
 		let rows: Vec<Row> = output.files.iter().map(Row::from).collect();
 		// A daemon without paging answers with every row whatever the limit.
@@ -264,7 +301,11 @@ impl DirListing {
 	/// Apply a daemon event. Rows that moved make every page on its way
 	/// stale, so they are asked for again.
 	pub fn apply(&mut self, event: &LiveEvent) -> live::Applied {
-		let applied = live::apply(&mut self.store, &self.shape, event);
+		let mut applied = live::apply_with(&mut self.store, &self.shape, &self.aliases, event);
+		// The refetch on its way may have been answered before this change.
+		if self.resetting && !applied.changes.is_empty() {
+			applied.refetch = true;
+		}
 		if applied.shifted && !self.inflight.is_empty() {
 			self.generation += 1;
 			self.inflight.clear();
@@ -355,6 +396,9 @@ pub struct DirSource {
 	last_request: Cell<(usize, usize)>,
 	callbacks: Callbacks,
 	refresh: Option<Task<()>>,
+	/// The next ask of an empty or permission-bound listing.
+	retry: Option<Task<()>>,
+	retries: usize,
 	_pump: Task<()>,
 	_events: Option<Task<()>>,
 }
@@ -413,6 +457,8 @@ impl DirSource {
 				last_request: Cell::new((0, 0)),
 				callbacks: Callbacks::default(),
 				refresh: None,
+				retry: None,
+				retries: 0,
 				_pump: pump,
 				_events: events,
 			};
@@ -423,6 +469,40 @@ impl DirSource {
 
 	pub fn listing(&self) -> &DirListing {
 		&self.listing
+	}
+
+	/// Whether the listing is empty only because the daemon may still be
+	/// reading the folder.
+	pub fn is_settling(&self) -> bool {
+		self.listing.store.is_empty()
+			&& self.listing.error.is_none()
+			&& (!self.listing.answered || self.retries < EMPTY_RETRY.len())
+	}
+
+	/// This device's slug, which events name it by.
+	pub fn set_device(&mut self, slug: String) {
+		self.listing.aliases.device = Some(slug);
+	}
+
+	fn retry_if_unread(&mut self, cx: &mut Context<Self>) {
+		let wait = if self.listing.error.is_some() {
+			None
+		} else if self.listing.awaiting_permission {
+			Some(PERMISSION_RETRY)
+		} else if self.listing.store.is_empty() {
+			let wait = EMPTY_RETRY.get(self.retries).copied();
+			self.retries += usize::from(wait.is_some());
+			wait
+		} else {
+			None
+		};
+		self.retry = wait.map(|wait| {
+			cx.spawn(async move |this, cx| {
+				cx.background_executor().timer(wait).await;
+				this.update(cx, |source: &mut DirSource, cx| source.reload(cx))
+					.ok();
+			})
+		});
 	}
 
 	/// Apply a daemon event to the listing.
@@ -497,6 +577,7 @@ impl DirSource {
 			Received::Failed => {}
 			Received::Changed(changes) => self.emit(&changes),
 		}
+		self.retry_if_unread(cx);
 		cx.notify();
 		let wanted = self.listing.wants(self.listing.visible.clone());
 		self.fetch(wanted, cx);
@@ -591,6 +672,40 @@ mod tests {
 			folders_first: true,
 			include_hidden: false,
 		}
+	}
+
+	/// A folder the daemon has not read lists empty, then arrives by events,
+	/// which spell the device and the data volume the daemon's way.
+	#[test]
+	fn events_fill_an_empty_listing() {
+		let folder = SdPath::Physical {
+			device_slug: LOCAL_DEVICE.into(),
+			path: "/Users/me/new".into(),
+		};
+		let mut listing = DirListing::new(
+			ListingShape {
+				path: folder,
+				..shape()
+			},
+			Paging::Whole,
+		);
+		let request = listing.reload();
+		listing.receive(
+			&request,
+			Ok(DirectoryListingOutput {
+				files: Vec::new(),
+				total_count: 0,
+				has_more: false,
+				awaiting_permission: false,
+				next: None,
+			}),
+		);
+		listing.aliases.device = Some("laptop".into());
+		let walked = local("/System/Volumes/Data/Users/me/new");
+		let rows = vec![file(&walked, "a.txt", EntryKind::File)];
+		listing.apply(&LiveEvent::Changed(rows));
+		assert_eq!(listing.store().len(), 1);
+		assert_eq!(listing.store().get(0).unwrap().name, "a.txt");
 	}
 
 	/// 100k rows: 100 folders, then files `f000000.txt` on.

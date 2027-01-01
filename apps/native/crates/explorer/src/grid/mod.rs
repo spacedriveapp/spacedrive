@@ -39,6 +39,8 @@ pub use layout::GridLayout;
 /// What the grid asks of the pane around it (SD-123).
 #[derive(Clone, Debug, PartialEq)]
 pub enum GridEvent {
+	/// A double-click on a file.
+	Open(RowId),
 	/// A right-click, after the cell was selected if it was not: the file
 	/// menu, or the empty-space menu when `row` is none.
 	ContextMenu {
@@ -102,6 +104,19 @@ impl<S: RowSource> GridView<S> {
 			name_editor: None,
 			_subscriptions: subscriptions,
 		}
+	}
+
+	/// Draw another source's rows, keeping the settings.
+	pub fn set_source(&mut self, source: Entity<S>, cx: &mut Context<Self>) {
+		self._subscriptions
+			.push(cx.observe(&source, |_, _, cx| cx.notify()));
+		self.source = source;
+		cx.notify();
+	}
+
+	/// Scroll back to the first row, as a folder change does.
+	pub fn scroll_to_top(&self) {
+		self.scroll.scroll_to_item(0, ScrollStrategy::Top);
 	}
 
 	/// Draw `editor` in place of row `row`'s name pill, or no editor.
@@ -257,6 +272,7 @@ impl<S: RowSource> Frame<S> {
 		let (selection, session) = (self.selection.clone(), self.session.clone());
 		let right_selection = self.selection.clone();
 		let view = self.view.clone();
+		let open_view = self.view.clone();
 		cell.on_click(move |event: &ClickEvent, _, cx| {
 			cx.stop_propagation();
 			let multi = event.modifiers().secondary();
@@ -272,6 +288,10 @@ impl<S: RowSource> Frame<S> {
 			if double && is_dir && !multi {
 				let mode = ExplorerMode::Browse(path.clone());
 				session.update(cx, |session, cx| session.navigate(mode, cx));
+			} else if double && !multi {
+				open_view
+					.update(cx, |_, cx| cx.emit(GridEvent::Open(id)))
+					.ok();
 			}
 		})
 		.on_mouse_down(MouseButton::Right, move |event, _, cx| {
@@ -333,10 +353,14 @@ impl<S: RowSource> Render for GridView<S> {
 		let list = uniform_list(
 			"explorer-grid",
 			self.layout.rows(),
-			move |lines, window, cx| {
-				// Once SD-120 adds `RowSource::request`, ask the source for
-				// the rows in view here:
-				// `frame.source.read(cx).request(first..last)`.
+			move |lines: std::ops::Range<usize>, window, cx| {
+				// A paged source loads what the view shows.
+				let cols = frame.layout.cols();
+				let len = frame.layout.len;
+				frame
+					.source
+					.read(cx)
+					.request((lines.start * cols).min(len)..(lines.end * cols).min(len));
 				lines.map(|line| frame.row(line, window, cx)).collect()
 			},
 		)

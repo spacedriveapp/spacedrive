@@ -7,6 +7,7 @@ use tracing_subscriber::EnvFilter;
 
 use sd_native::actions::{self, CloseWindow, NewWindow, OpenLibrary, Quit};
 use sd_native::appearance;
+use sd_native::daemon;
 use sd_native::shell;
 use sd_native::state::AppState;
 use sd_native_services::{Connection, DaemonHandle, Target, Uuid};
@@ -53,6 +54,7 @@ fn main() {
 		cx.bind_keys(actions::key_bindings());
 		shell::register(cx);
 		AppState::install(handle.clone(), cx);
+		daemon::install(&handle, cx);
 		menus::install(cx);
 
 		cx.on_action(|_: &Quit, cx| cx.quit());

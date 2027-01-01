@@ -16,6 +16,7 @@ mod status;
 #[cfg(feature = "preview")]
 pub mod scenes;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
 	div, App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
 	IntoElement, ParentElement as _, Render, Styled as _, Window,
@@ -67,6 +68,7 @@ struct Mounts {
 
 pub struct Shell {
 	connection: Entity<ConnectionState>,
+	session: Entity<ExplorerSession>,
 	mounts: Mounts,
 	focus: FocusHandle,
 }
@@ -88,14 +90,16 @@ impl Shell {
 			inspector: InspectorPanel::build(cx),
 			quick_preview: QuickPreviewLayer::build(cx),
 		};
+		cx.observe(&session, |_, _, cx| cx.notify()).detach();
 		mounts.sidebar.update(cx, |sidebar, cx| {
-			sidebar.set_session(session, cx);
+			sidebar.set_session(session.clone(), cx);
 			if sd_native_platform::chrome().transparent_titlebar {
 				sidebar.set_top_inset(layout::NAV_PADDING_TOP_UNDER_CHROME, cx);
 			}
 		});
 		Shell {
 			connection,
+			session,
 			mounts,
 			focus: cx.focus_handle(),
 		}
@@ -104,6 +108,12 @@ impl Shell {
 	/// A shell over `connection`, as its own entity.
 	pub fn build(connection: Entity<ConnectionState>, cx: &mut App) -> Entity<Shell> {
 		cx.new(|cx| Shell::new(connection, cx))
+	}
+
+	/// What the window's explorer browses. The window connects it to its
+	/// library.
+	pub fn session(&self) -> &Entity<ExplorerSession> {
+		&self.session
 	}
 
 	pub fn connection(&self) -> &Entity<ConnectionState> {
@@ -141,7 +151,7 @@ impl Render for Shell {
 					.flex()
 					.overflow_hidden()
 					.child(self.mounts.sidebar.clone())
-					.child(workspace(&state, &self.mounts, cx)),
+					.child(workspace(&state, &self.session, &self.mounts, cx)),
 			)
 			.child(self.mounts.quick_preview.clone())
 	}
@@ -151,8 +161,19 @@ impl Render for Shell {
 /// relative my-[10px] mr-[10px] overflow-hidden rounded-2xl border`
 /// (`ShellLayout.tsx:143-145`). The sidebar is always shown here, so
 /// `ml-[10px]` (`ShellLayout.tsx:146`) never applies.
-fn workspace(state: &ConnectionState, mounts: &Mounts, cx: &App) -> impl IntoElement {
+fn workspace(
+	state: &ConnectionState,
+	session: &Entity<ExplorerSession>,
+	mounts: &Mounts,
+	cx: &App,
+) -> impl IntoElement {
 	let theme = cx.theme();
+	// The pane once the window is on a library, and the daemon's state until
+	// then. Never both.
+	let listing = {
+		let session = session.read(cx);
+		session.source().is_some() || session.is_searching()
+	};
 	div()
 		.relative()
 		.flex_1()
@@ -193,9 +214,18 @@ fn workspace(state: &ConnectionState, mounts: &Mounts, cx: &App) -> impl IntoEle
 								.flex()
 								.items_center()
 								.justify_center()
-								.child(status::render(state))
-								// The explorer pane, over the status until its views land.
-								.child(div().absolute().inset_0().child(mounts.explorer.clone())),
+								.map(|content| {
+									if listing {
+										content.child(
+											div()
+												.absolute()
+												.inset_0()
+												.child(mounts.explorer.clone()),
+										)
+									} else {
+										content.child(status::render(state))
+									}
+								}),
 						)
 						.child(mounts.inspector.clone()),
 				),

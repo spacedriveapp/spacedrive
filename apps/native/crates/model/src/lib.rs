@@ -26,7 +26,7 @@ pub mod window;
 
 use gpui::App;
 
-pub use row::{Row, RowId};
+pub use row::{user_spelling, Row, RowId};
 pub use row_source::{RowChange, RowSource, VecRowSource};
 pub use selection::Selection;
 pub use session::{ExplorerMode, ExplorerSession, ViewMode};

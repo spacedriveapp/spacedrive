@@ -25,13 +25,11 @@ use sd_native::appearance;
 use sd_native::root::WindowRoot;
 use sd_native::shell::Shell;
 use sd_native::state::{self, AppState};
+use sd_native_model::session::SessionLink;
 use sd_native_model::WindowCx;
 use sd_native_services::wire::Event;
 use sd_native_services::{ConnectionState, Signal, Uuid};
 use sd_native_theme::ActiveTheme as _;
-
-/// How many recent events a window lists.
-const RECENT: usize = 5;
 
 /// Which library each open window is bound to.
 #[derive(Default)]
@@ -98,8 +96,6 @@ pub struct LibraryWindow {
 	shell: Entity<Shell>,
 	/// The app's connection state as this window shows it.
 	shown: Entity<ConnectionState>,
-	/// The latest events for this window's library, newest last.
-	recent: Vec<String>,
 	_listener: Option<Task<()>>,
 	/// Daemon events for the window's [`WindowCx`] readers.
 	events: tokio::sync::broadcast::Sender<Event>,
@@ -128,7 +124,6 @@ impl LibraryWindow {
 			closed: false,
 			shell,
 			shown,
-			recent: Vec::new(),
 			_listener: None,
 			events: tokio::sync::broadcast::channel(64).0,
 		};
@@ -169,7 +164,7 @@ impl LibraryWindow {
 	}
 
 	/// Give the window's readers (sidebar, inspector, Quick Look) the
-	/// handle's clients and `library`.
+	/// handle's clients and `library`, and connect the explorer to it.
 	fn install_context(&mut self, library: Option<Uuid>, window: &Window, cx: &mut App) {
 		self.installed = library;
 		WindowCx {
@@ -178,6 +173,13 @@ impl LibraryWindow {
 			events: self.events.clone(),
 		}
 		.install(window, cx);
+		let link = WindowCx::get(window, cx)
+			.and_then(|window_cx| SessionLink::from_window(window_cx, None));
+		let session = self.shell.read(cx).session().clone();
+		session.update(cx, |session, cx| match link {
+			Some(link) => session.connect(link, cx),
+			None => session.disconnect(cx),
+		});
 	}
 
 	/// Follow the app's connection and library list.
@@ -225,31 +227,21 @@ impl LibraryWindow {
 		if let Some(event) = signal.wire_event() {
 			let _ = self.events.send(event);
 		}
-		let line = match &signal {
-			Signal::Resource { resource_type, .. } => match signal.resource_name() {
-				Some(name) => format!("{resource_type} changed: {name}"),
-				None => format!("{resource_type} changed"),
-			},
+		match &signal {
+			Signal::Resource { .. } => {}
 			Signal::Library { kind } => {
 				// The bus hands a window only its own library's events.
 				if kind == "LibraryClosed" || kind == "LibraryDeleted" {
 					self.release(cx);
 				}
 				handle.connection().refetch();
-				kind.clone()
 			}
 			Signal::Resync => {
-				// A full refetch: drop what the window holds and reload. Each
-				// surface reloads its own data here as it lands.
-				self.recent.clear();
+				// The listing hears it as a `Refresh` and reads itself again.
 				handle.connection().refetch();
 				info!(library = ?self.library, "window refetched after a resync");
-				"Refetched everything".to_owned()
 			}
-		};
-		self.recent.push(line);
-		let excess = self.recent.len().saturating_sub(RECENT);
-		self.recent.drain(..excess);
+		}
 		cx.notify();
 	}
 
@@ -299,26 +291,6 @@ impl Render for LibraryWindow {
 								.text_size(theme.text_sm)
 								.child("Reconnecting to Spacedrive…"),
 						),
-				)
-			})
-			.when(!self.recent.is_empty(), |root| {
-				root.child(
-					div()
-						.absolute()
-						.bottom(px(22.0))
-						.right(px(22.0))
-						.flex()
-						.flex_col()
-						.gap(px(2.0))
-						.px(px(10.0))
-						.py(px(8.0))
-						.rounded(theme.radius_lg)
-						.border_1()
-						.border_color(theme.app_line)
-						.bg(theme.app_box)
-						.text_color(theme.ink_dull)
-						.text_size(theme.text_sm)
-						.children(self.recent.iter().cloned()),
 				)
 			})
 	}
@@ -392,6 +364,17 @@ mod tests {
 		window
 			.update(cx, |_, window, cx| {
 				WindowCx::get(window, cx).expect("a context").library_id
+			})
+			.expect("the window is open")
+	}
+
+	/// Whether the window's explorer is connected and listing.
+	fn listing(window: &WindowHandle<LibraryWindow>, cx: &mut TestAppContext) -> bool {
+		window
+			.update(cx, |this, _, cx| {
+				let session = this.shell.read(cx).session().clone();
+				let listing = session.read(cx).source().is_some();
+				listing
 			})
 			.expect("the window is open")
 	}
@@ -474,6 +457,7 @@ mod tests {
 		// Libraries menu no longer finds it on Beta.
 		cx.run_until_parked();
 		assert_eq!(installed(&window, cx), None);
+		assert!(!listing(&window, cx), "the explorer disconnected");
 		let (library, shown, registered) = window
 			.update(cx, |this, _, cx| {
 				(
@@ -545,8 +529,10 @@ mod tests {
 		let Fixture { memory, window, .. } = fixture(BETA, cx);
 		assert_eq!(installed(&window, cx), Some(BETA));
 
+		assert!(listing(&window, cx), "a bound window lists");
 		memory.set_libraries(Vec::new());
 		settle(cx, |cx| installed(&window, cx).is_none());
+		assert!(!listing(&window, cx), "the explorer disconnected");
 		let (bound, closed, shown) = window
 			.update(cx, |this, _, cx| {
 				(this.library, this.closed, this.shown.read(cx).clone())
@@ -559,6 +545,7 @@ mod tests {
 		// Alpha lists first, but the window waits for its own library.
 		memory.set_libraries(vec![library("Alpha", ALPHA), library("Beta", BETA)]);
 		settle(cx, |cx| installed(&window, cx) == Some(BETA));
+		assert!(listing(&window, cx), "the explorer reconnected");
 		let shown = window
 			.update(cx, |this, _, cx| this.shown.read(cx).clone())
 			.expect("the window is open");

@@ -1,8 +1,8 @@
 //! The explorer pane the shell mounts over its content area, and the focus
 //! target the explorer's key bindings apply in. It shows the list view (W1-3,
-//! SD-112) or the grid (W1-4, SD-113) over the folder the window's session
-//! browses, read from disk until the live row source (W1-2, SD-120) feeds it
-//! from the daemon, and the search results while the session searches.
+//! SD-112) or the grid (W1-4, SD-113) over the [`DirSource`] of the window's
+//! session, and the search results while the session searches. Every row
+//! comes from the daemon; the pane never reads the disk.
 //!
 //! The pane takes focus when it first renders and on every press inside it,
 //! so its `Explorer` key context is on the dispatch path (W1-10, SD-114). The
@@ -11,15 +11,10 @@
 //!
 //! File actions (W1-12, SD-123) run from here: the keys and both views'
 //! right-click menus go to the flows in [`crate::ops::flows`], which open the
-//! pane's dialogs and toasts. None of them runs while the session searches,
-//! since the folder's selection is out of sight then.
-//!
-//! The rows come from this device's disk, so the pane lists a folder only
-//! when the session's path names this device, by `"local"` or by the slug the
-//! daemon gives it. For any other folder, and for one that cannot be read, it
-//! shows why in place of the rows, and no file action runs.
+//! pane's dialogs and toasts. They act only on loaded rows of the folder on
+//! screen: none runs while the session searches, loads its first rows or
+//! shows why it has none.
 
-use std::path::Path;
 use std::time::Duration;
 
 use gpui::{
@@ -28,11 +23,11 @@ use gpui::{
 	Styled as _, Subscription, Task, Window,
 };
 
-use sd_native_model::adapters::dir::{on_daemon, DaemonRuntime};
+use sd_native_model::adapters::dir::{on_daemon, DaemonRuntime, DirSource};
 use sd_native_model::{
-	ExplorerMode, ExplorerSession, Row, RowId, Selection, VecRowSource, ViewMode, WindowCx,
+	ExplorerMode, ExplorerSession, RowId, RowSource as _, Selection, ViewMode, WindowCx,
 };
-use sd_native_services::wire::{DirectorySortBy, SdPath};
+use sd_native_services::wire::SdPath;
 use sd_native_theme::ActiveTheme as _;
 use sd_native_ui::{DialogHost, ToastHost};
 
@@ -55,31 +50,35 @@ pub(crate) const DEVICE_RETRY: [Duration; 5] = [
 	Duration::from_secs(8),
 ];
 
+/// The two views, made when the first listing arrives and then moved from
+/// one listing to the next, so column widths and grid settings stay.
+pub(crate) struct Views {
+	pub(crate) list: Entity<ListView<DirSource>>,
+	pub(crate) grid: Entity<GridView<DirSource>>,
+	_events: [Subscription; 2],
+}
+
 pub struct ExplorerPane {
 	pub(crate) focus: FocusHandle,
-	pub(crate) list: Entity<ListView<VecRowSource>>,
-	pub(crate) grid: Entity<GridView<VecRowSource>>,
-	pub(crate) source: Entity<VecRowSource>,
+	pub(crate) views: Option<Views>,
+	/// The session's listing, as last followed.
+	pub(crate) source: Option<Entity<DirSource>>,
+	source_changes: Option<Subscription>,
 	pub(crate) selection: Entity<Selection>,
 	pub(crate) session: Entity<ExplorerSession>,
 	/// What shows while the session searches.
 	search: Entity<SearchResults>,
 	pub(crate) dialogs: Entity<DialogHost>,
 	pub(crate) toasts: Entity<ToastHost>,
-	/// The session folder last followed, whether or not it could be shown.
-	place: Option<SdPath>,
-	/// The folder `rows` lists, as the session names it. None when the
-	/// session's folder is not on this device or cannot be read.
-	pub(crate) dir: Option<SdPath>,
-	pub(crate) rows: Vec<Row>,
-	/// Why there are no rows, shown in their place.
-	pub(crate) notice: Option<SharedString>,
+	/// The folder `source` lists, as the session names it.
+	pub(crate) place: Option<SdPath>,
 	/// The slug the daemon gives this device, once it has answered.
-	device: Option<String>,
+	pub(crate) device: Option<String>,
 	/// The library `device` was asked of.
 	device_library: Option<RowId>,
 	device_load: Option<Task<()>>,
-	sort: DirectorySortBy,
+	/// A paste is reading the folder it goes into.
+	pub(crate) preparing_paste: bool,
 	pub(crate) renaming: Option<(Entity<RenameField>, Subscription)>,
 	/// Every toast shown, for the tests.
 	#[cfg(test)]
@@ -89,110 +88,39 @@ pub struct ExplorerPane {
 	focused_once: bool,
 }
 
-/// `place` as a path on this disk, or none when it is not known to be on this
-/// device. `device` is this device's slug; until it is known only
-/// [`local::DEVICE`] counts, since another device's paths read as this one's.
-fn path_here<'a>(place: &'a SdPath, device: Option<&str>) -> Option<&'a Path> {
-	match place {
-		SdPath::Physical { device_slug, path }
-			if device_slug == local::DEVICE || Some(device_slug.as_str()) == device =>
-		{
-			Some(path)
-		}
-		_ => None,
-	}
-}
-
-/// The rows of `place`, or what to tell the user instead.
-fn read_place(
-	place: &SdPath,
-	device: Option<&str>,
-	sort: DirectorySortBy,
-) -> Result<Vec<Row>, SharedString> {
-	let Some(path) = path_here(place, device) else {
-		return Err(match place {
-			SdPath::Physical { .. } if device.is_none() => {
-				"Can't show this folder: Spacedrive doesn't know yet whether it is on this device"
-					.into()
-			}
-			SdPath::Physical { device_slug, .. } => format!(
-				"This folder is on another device ({device_slug}) and can't be shown here yet"
-			)
-			.into(),
-			_ => "This folder is not on this device and can't be shown here yet".into(),
-		});
-	};
-	let mut rows = local::read_dir(path)
-		.map_err(|error| format!("Could not open {}: {error}", path.display()))?;
-	local::sort_rows(&mut rows, sort);
-	Ok(rows)
-}
-
 impl ExplorerPane {
 	pub fn build(session: Entity<ExplorerSession>, cx: &mut App) -> Entity<ExplorerPane> {
 		flows::bind_keys(cx);
 		let search = SearchResults::build(session.clone(), cx);
-		cx.new(|cx| {
-			let sort = DirectorySortBy::Name;
-			let place = session.read(cx).path().cloned();
-			// The window, and so the daemon, comes with the first render.
-			// Until then only a `"local"` folder is known to be here.
-			let (dir, rows, notice) = match place.as_ref().map(|at| read_place(at, None, sort)) {
-				Some(Ok(rows)) => (place.clone(), rows, None),
-				Some(Err(notice)) => (None, Vec::new(), Some(notice)),
-				None => (None, Vec::new(), None),
-			};
-			let selection = cx.new(|_| Selection::default());
-			let source = cx.new(|_| VecRowSource::new(rows.clone()));
-			let list = cx.new(|cx| ListView::new(source.clone(), selection.clone(), cx));
-			let grid =
-				cx.new(|cx| GridView::new(source.clone(), session.clone(), selection.clone(), cx));
-			ExplorerPane {
-				search,
-				focus: cx.focus_handle(),
-				list,
-				grid,
-				source,
-				selection,
-				session,
-				dialogs: cx.new(DialogHost::new),
-				toasts: cx.new(ToastHost::new),
-				place,
-				dir,
-				rows,
-				notice,
-				device: None,
-				device_library: None,
-				device_load: None,
-				sort,
-				renaming: None,
-				#[cfg(test)]
-				toast_log: Default::default(),
-				subscriptions: Vec::new(),
-				focused_once: false,
-			}
+		cx.new(|cx| ExplorerPane {
+			search,
+			focus: cx.focus_handle(),
+			views: None,
+			source: None,
+			source_changes: None,
+			selection: cx.new(|_| Selection::default()),
+			session,
+			dialogs: cx.new(DialogHost::new),
+			toasts: cx.new(ToastHost::new),
+			place: None,
+			device: None,
+			device_library: None,
+			device_load: None,
+			preparing_paste: false,
+			renaming: None,
+			#[cfg(test)]
+			toast_log: Default::default(),
+			subscriptions: Vec::new(),
+			focused_once: false,
 		})
 	}
 
 	fn subscribe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		self.subscriptions = vec![
-			cx.subscribe_in(
-				&self.list,
-				window,
-				|pane, _, event: &ListEvent, window, cx| pane.list_event(event, window, cx),
-			),
-			cx.subscribe_in(
-				&self.grid,
-				window,
-				|pane, _, event: &GridEvent, window, cx| {
-					let GridEvent::ContextMenu { row, position } = event;
-					pane.show_menu(*row, *position, window, cx);
-				},
-			),
 			cx.observe_in(&self.selection, window, |pane, _, window, cx| {
 				pane.selection_changed(window, cx)
 			}),
-			// The grid opens folders through the session; follow it.
+			// The grid and the top bar move the session; follow it.
 			cx.observe_in(&self.session, window, |pane, session, window, cx| {
 				if session.read(cx).is_searching() {
 					pane.close_overlays(window, cx);
@@ -208,91 +136,219 @@ impl ExplorerPane {
 	fn list_event(&mut self, event: &ListEvent, window: &mut Window, cx: &mut Context<Self>) {
 		match event {
 			ListEvent::Sort(sort) => {
-				self.sort = *sort;
-				local::sort_rows(&mut self.rows, *sort);
-				self.show_rows(true, cx);
+				let sort = *sort;
+				self.session
+					.update(cx, |session, cx| session.set_sort(sort, cx));
 			}
-			ListEvent::Open(id) => {
-				let Some(row) = self.rows.iter().find(|row| row.id == *id) else {
-					return;
-				};
-				if row.is_dir {
-					let mode = ExplorerMode::Browse(row.sd_path.clone());
-					self.session
-						.update(cx, |session, cx| session.navigate(mode, cx));
-				} else if let SdPath::Physical { path, .. } = &row.sd_path {
-					cx.open_with_system(path);
-				}
-			}
+			ListEvent::Open(id) => self.open_row(*id, cx),
 			ListEvent::ContextMenu { row, position } => self.show_menu(*row, *position, window, cx),
+		}
+	}
+
+	fn grid_event(&mut self, event: &GridEvent, window: &mut Window, cx: &mut Context<Self>) {
+		match event {
+			GridEvent::Open(id) => self.open_row(*id, cx),
+			GridEvent::ContextMenu { row, position } => self.show_menu(*row, *position, window, cx),
+		}
+	}
+
+	/// Go into a folder, or open a file of this device with its app.
+	fn open_row(&mut self, id: RowId, cx: &mut Context<Self>) {
+		if !self.shows_session_folder(cx) {
+			return;
+		}
+		let Some(row) = self.row(id, cx) else { return };
+		if row.is_dir {
+			let mode = ExplorerMode::Browse(row.sd_path.clone());
+			self.session
+				.update(cx, |session, cx| session.navigate(mode, cx));
+		} else if let Some(path) = self.local_path(&row) {
+			cx.open_with_system(&path);
 		}
 	}
 
 	/// Go where the session has gone. A search has no folder and leaves the
 	/// pane on the one it covers.
 	fn follow_session(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-		let Some(place) = self.session.read(cx).path().cloned() else {
+		// A view setting may have been written straight to its field.
+		self.session
+			.update(cx, |session, cx| session.sync_listing(cx));
+		let session = self.session.read(cx);
+		if session.is_searching() {
+			return;
+		}
+		let (source, place, sort) = (
+			session.source().cloned(),
+			session.path().cloned(),
+			session.sort,
+		);
+		let moved = self.place != place || source.is_none();
+		if moved {
+			self.close_overlays(window, cx);
+			// This device may have been renamed since it was asked.
+			if matches!(&place, Some(SdPath::Physical { device_slug, .. }) if device_slug != local::DEVICE)
+			{
+				self.load_device(window, cx);
+			}
+			self.place = place;
+			self.selection.update(cx, |selection, cx| {
+				if !selection.is_empty() {
+					selection.clear();
+					cx.notify();
+				}
+			});
+		}
+		if self.source != source {
+			self.source = source.clone();
+			self.source_changes = source.as_ref().map(|source| {
+				cx.observe_in(source, window, |pane, _, window, cx| {
+					pane.source_changed(window, cx)
+				})
+			});
+			if let Some(source) = source {
+				self.show_source(source, moved, window, cx);
+			}
+		}
+		if let Some(views) = &self.views {
+			views.list.update(cx, |list, cx| list.set_sort(sort, cx));
+		}
+	}
+
+	fn show_source(
+		&mut self,
+		source: Entity<DirSource>,
+		to_top: bool,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) {
+		if let Some(device) = self.device.clone() {
+			source.update(cx, |source, _| source.set_device(device));
+		}
+		if let Some(views) = &self.views {
+			views.list.update(cx, |list, cx| {
+				list.set_source(source.clone(), cx);
+				if to_top {
+					list.scroll_to_top();
+				}
+			});
+			views.grid.update(cx, |grid, cx| {
+				grid.set_source(source, cx);
+				if to_top {
+					grid.scroll_to_top();
+				}
+			});
+			return;
+		}
+		let list = cx.new(|cx| ListView::new(source.clone(), self.selection.clone(), cx));
+		let grid =
+			cx.new(|cx| GridView::new(source, self.session.clone(), self.selection.clone(), cx));
+		let events = [
+			cx.subscribe_in(&list, window, |pane, _, event: &ListEvent, window, cx| {
+				pane.list_event(event, window, cx)
+			}),
+			cx.subscribe_in(&grid, window, |pane, _, event: &GridEvent, window, cx| {
+				pane.grid_event(event, window, cx)
+			}),
+		];
+		self.views = Some(Views {
+			list,
+			grid,
+			_events: events,
+		});
+	}
+
+	/// Rows arrived, moved or left: keep what is still selected, by id.
+	fn source_changed(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		let Some(source) = self.source.clone() else {
 			return;
 		};
-		if self.place.as_ref() == Some(&place) {
-			return;
-		}
-		let by_slug = path_here(&place, None).is_none();
-		self.open(place, window, cx);
-		// The slug may not have loaded, or may have changed since: another
-		// device can have the one this device had.
-		if by_slug {
-			self.load_device(window, cx);
-		}
-	}
-
-	/// Show `place` with nothing selected, or why it cannot be shown.
-	fn open(&mut self, place: SdPath, window: &mut Window, cx: &mut Context<Self>) {
-		self.close_overlays(window, cx);
-		self.place = Some(place);
-		self.selection.update(cx, |selection, cx| {
-			selection.clear();
-			cx.notify();
-		});
-		self.read(window, cx);
-		self.show_rows(true, cx);
-	}
-
-	/// Read `place` into `rows`. When that fails nothing of the old folder
-	/// stays for a file action to reach.
-	fn read(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-		let Some(place) = &self.place else { return };
-		match read_place(place, self.device.as_deref(), self.sort) {
-			Ok(rows) => {
-				self.rows = rows;
-				self.dir = Some(place.clone());
-				self.notice = None;
-			}
-			Err(notice) => {
-				self.rows.clear();
-				self.dir = None;
-				self.notice = Some(notice);
-				self.close_overlays(window, cx);
-			}
+		let (failed, settled) = {
+			let source = source.read(cx);
+			let listing = source.listing();
+			let settled = listing.answered()
+				&& !listing.is_loading()
+				&& !source.is_settling()
+				&& listing.store().is_complete();
+			(listing.error().is_some(), settled)
+		};
+		if failed {
+			self.close_overlays(window, cx);
+			self.selection.update(cx, |selection, cx| {
+				if !selection.is_empty() {
+					selection.clear();
+					cx.notify();
+				}
+			});
+		} else if settled {
+			self.selection.update(cx, |selection, cx| {
+				let before = selection.len();
+				selection.retain_present(source.read(cx));
+				if selection.len() != before {
+					cx.notify();
+				}
+			});
 		}
 		cx.notify();
 	}
 
-	/// Read the folder again, keeping the scroll position and what is still
-	/// selected.
-	pub(crate) fn reload(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-		self.read(window, cx);
-		self.show_rows(false, cx);
-		let source = self.source.clone();
-		self.selection.update(cx, |selection, cx| {
-			selection.retain_present(source.read(cx));
-			cx.notify();
-		});
+	/// Ask the daemon for the folder again. The rows on screen stay until it
+	/// answers.
+	pub(crate) fn reload(&mut self, cx: &mut Context<Self>) {
+		if let Some(source) = &self.source {
+			source.update(cx, |source, cx| source.reload(cx));
+		}
 	}
 
-	/// Whether the rows are those of the folder the session is on.
+	/// The loaded row with `id`.
+	pub(crate) fn row(&self, id: RowId, cx: &App) -> Option<sd_native_model::Row> {
+		let source = self.source.as_ref()?.read(cx);
+		source.row(source.locate(id)?).cloned()
+	}
+
+	/// Whether the rows on screen are those of the folder the session is on.
 	pub(crate) fn shows_session_folder(&self, cx: &App) -> bool {
-		self.dir.is_some() && self.dir.as_ref() == self.session.read(cx).path()
+		let session = self.session.read(cx);
+		let Some(source) = &self.source else {
+			return false;
+		};
+		session.source() == Some(source)
+			&& self.place.as_ref() == session.path()
+			&& source.read(cx).listing().answered()
+			&& source.read(cx).listing().error().is_none()
+	}
+
+	/// Why there are no rows, shown in their place.
+	pub(crate) fn notice(&self, cx: &App) -> Option<SharedString> {
+		let Some(source) = &self.source else {
+			return Some("No library is open".into());
+		};
+		let source = source.read(cx);
+		let listing = source.listing();
+		if let Some(error) = listing.error() {
+			let name = match &self.place {
+				Some(SdPath::Physical { path, .. }) => path.display().to_string(),
+				_ => "this folder".into(),
+			};
+			return Some(format!("Could not open {name}: {error}").into());
+		}
+		if !source.is_empty() {
+			None
+		} else if listing.awaiting_permission() {
+			Some("Waiting for permission to open this folder. Answer the system prompt.".into())
+		} else if source.is_settling() {
+			Some("Loading\u{2026}".into())
+		} else {
+			Some(
+				"No items to show. The folder is empty, or Spacedrive is not allowed to read it."
+					.into(),
+			)
+		}
+	}
+
+	/// Whether the folder on screen is on this device.
+	pub(crate) fn folder_is_here(&self) -> bool {
+		matches!(&self.place, Some(SdPath::Physical { device_slug, .. })
+			if device_slug == local::DEVICE || Some(device_slug) == self.device.as_ref())
 	}
 
 	/// Ask the daemon for this device's slug, which the sidebar's own folders
@@ -318,8 +374,7 @@ impl ExplorerPane {
 						.find(|device| device.is_current)
 						.map(|device| device.slug);
 					let known = slug.is_some();
-					let shown =
-						this.update_in(cx, |pane, window, cx| pane.set_device(slug, window, cx));
+					let shown = this.update(cx, |pane, cx| pane.set_device(slug, cx));
 					if known || shown.is_err() {
 						return;
 					}
@@ -330,19 +385,16 @@ impl ExplorerPane {
 		}));
 	}
 
-	/// This device's slug is now `slug`: look again at a folder named by one.
-	fn set_device(&mut self, slug: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+	/// This device's slug is now `slug`.
+	fn set_device(&mut self, slug: Option<String>, cx: &mut Context<Self>) {
 		if self.device == slug {
 			return;
 		}
-		self.device = slug;
-		if let Some(place) = self
-			.place
-			.clone()
-			.filter(|place| path_here(place, None).is_none())
-		{
-			self.open(place, window, cx);
+		self.device = slug.clone();
+		if let (Some(source), Some(slug)) = (&self.source, slug) {
+			source.update(cx, |source, _| source.set_device(slug));
 		}
+		cx.notify();
 	}
 
 	/// Ask for the slug again when the window's library changes. Another
@@ -355,23 +407,8 @@ impl ExplorerPane {
 		self.device_library = library;
 		cx.defer_in(window, |pane, window, cx| {
 			pane.device_load = None;
-			pane.set_device(None, window, cx);
+			pane.set_device(None, cx);
 			pane.load_device(window, cx);
-		});
-	}
-
-	fn show_rows(&mut self, to_top: bool, cx: &mut Context<Self>) {
-		let rows = self.rows.clone();
-		self.source.update(cx, |source, cx| {
-			source.set_rows(rows);
-			cx.notify();
-		});
-		let sort = self.sort;
-		self.list.update(cx, |list, cx| {
-			if to_top {
-				list.scroll_to_top();
-			}
-			list.set_sort(sort, cx);
 		});
 	}
 
@@ -402,7 +439,7 @@ impl Render for ExplorerPane {
 		let session = self.session.read(cx);
 		let view: AnyElement = if session.is_searching() {
 			self.search.clone().into_any_element()
-		} else if let Some(notice) = &self.notice {
+		} else if let Some(notice) = self.notice(cx) {
 			div()
 				.debug_selector(|| "explorer-notice".into())
 				.flex_1()
@@ -412,12 +449,13 @@ impl Render for ExplorerPane {
 				.p_4()
 				.text_size(text_size)
 				.text_color(text_color)
-				.child(notice.clone())
+				.child(notice)
 				.into_any_element()
 		} else {
-			match session.view_mode {
-				ViewMode::List => self.list.clone().into_any_element(),
-				ViewMode::Grid => self.grid.clone().into_any_element(),
+			match (&self.views, session.view_mode) {
+				(Some(views), ViewMode::List) => views.list.clone().into_any_element(),
+				(Some(views), ViewMode::Grid) => views.grid.clone().into_any_element(),
+				(None, _) => div().flex_1().into_any_element(),
 			}
 		};
 		div()
