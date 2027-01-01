@@ -104,7 +104,7 @@ impl CoreQuery for ListExtensionsQuery {
 		{
 			let Some(plugin_manager) = context.get_plugin_manager().await else {
 				return Ok(ListExtensionsOutput {
-					supported: true,
+					supported: crate::plugins::has("wasm"),
 					extensions: Vec::new(),
 					conflicts: Vec::new(),
 				});
@@ -185,11 +185,14 @@ impl CoreQuery for ListExtensionsQuery {
 					.to_vec(),
 			})
 		}
+		// `supported` is derived from the plugin registry rather than written as a literal, so
+		// this query and `plugins.list` cannot disagree about whether the extension host exists.
+		// The `#[cfg]` above is still what removes the code; this is what reports it.
 		#[cfg(not(feature = "wasm"))]
 		{
 			let _ = context;
 			Ok(ListExtensionsOutput {
-				supported: false,
+				supported: crate::plugins::has("wasm"),
 				extensions: Vec::new(),
 				conflicts: Vec::new(),
 			})

@@ -15,6 +15,7 @@ pub mod filetype;
 pub mod infra;
 pub mod library;
 pub mod ops;
+pub mod plugins;
 pub mod service;
 pub mod testing;
 pub mod volume;
