@@ -23,7 +23,8 @@ pub struct TestSuite {
 	pub group: Group,
 }
 
-/// The CI job a suite belongs to. Each group is one runner, so the split is
+/// The CI job a suite belongs to. Each group gets its own runner, and the
+/// acceptance group two (see `Selection::Acceptance`), so the split is
 /// about wall time: the integration group runs in about 10 minutes since
 /// #3149, the job's cap in `core_tests.yml` is 90, and the pull request
 /// loop wants it under 15, so a suite that takes seconds goes there and
@@ -744,12 +745,18 @@ pub const CORE_TESTS: &[TestSuite] = &[
 
 /// Which part of `CORE_TESTS` to run
 ///
-/// CI runs each group as its own job so they compile and run in parallel;
-/// locally the default runs everything.
+/// CI runs each group as its own job, and the acceptance group as two, so
+/// they compile and run in parallel; locally the default runs everything.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Selection {
 	All,
 	Group(Group),
+	/// Half of the acceptance group: the suites with their own feature build,
+	/// or the rest. Each feature set compiles sd-core again, so CI gives the
+	/// two halves a runner each to stay under the job's time limit.
+	Acceptance {
+		feature_builds: bool,
+	},
 }
 
 impl Selection {
@@ -757,6 +764,9 @@ impl Selection {
 		match self {
 			Selection::All => true,
 			Selection::Group(group) => suite.group == group,
+			Selection::Acceptance { feature_builds } => {
+				suite.group == Group::Acceptance && suite.features.is_some() == feature_builds
+			}
 		}
 	}
 }
