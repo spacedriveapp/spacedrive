@@ -19,7 +19,7 @@ use crate::{
 	domain::{SdPath, SdPathBatch},
 	infra::job::{database::checkpoint, handle::JobHandle, output::JobOutput, types::JobId},
 	library::Library,
-	ops::files::{fixture::Fixture, trash::diverted},
+	ops::files::{copy::when_placing, fixture::Fixture, plan::ConflictKind, trash::diverted},
 };
 
 async fn soon<T>(what: impl std::future::Future<Output = T>) -> T {
@@ -62,6 +62,12 @@ fn tree(entries: &[(&str, &str)]) -> BTreeMap<String, String> {
 		.collect()
 }
 
+fn set_modified(path: &Path, seconds: u64) {
+	let file = std::fs::File::options().write(true).open(path).unwrap();
+	let at = std::time::UNIX_EPOCH + Duration::from_secs(1_700_000_000 + seconds);
+	file.set_modified(at).unwrap();
+}
+
 /// More files than a checkpoint takes: `f00` on, each holding its name.
 fn numbered_files(count: usize) -> Vec<String> {
 	(0..count).map(|n| format!("f{n:02}.txt")).collect()
@@ -85,10 +91,14 @@ impl Merge {
 	async fn new() -> Self {
 		let fixture = Fixture::new().await;
 		let root = fixture.source.parent().unwrap();
-		let mut bins = vec![diverted::under(root)];
-		// On macOS a resumed job can spell its folders through the data
-		// volume's mount, which has to be diverted too.
-		let data = PathBuf::from(format!("/System/Volumes/Data{}", root.display()));
+		// On macOS the fixture and a resumed job can each spell a folder with
+		// or without the data volume's mount, so both are diverted.
+		let plain = match root.strip_prefix("/System/Volumes/Data") {
+			Ok(rest) => Path::new("/").join(rest),
+			Err(_) => root.to_path_buf(),
+		};
+		let mut bins = vec![diverted::under(&plain)];
+		let data = PathBuf::from(format!("/System/Volumes/Data{}", plain.display()));
 		if cfg!(target_os = "macos") && data.exists() {
 			bins.push(diverted::under(&data));
 		}
@@ -371,6 +381,147 @@ async fn a_keep_both_merge_resumed_from_an_old_checkpoint_makes_no_second_copies
 	}
 }
 
+/// Two sources hold different files of one name, and the merge is paused
+/// between them: what the first put there is not replaced by the second. Files
+/// that were there before the merge still are.
+async fn placed_before_the_pause_stays(policy: MergeConflictPolicy) {
+	// A copy may be dated when it was made, so the second source's files are
+	// dated after any test run.
+	const NEWEST: u64 = 2_000_000_000;
+	// The second pair is one file where the volume ignores case, the third
+	// where it ignores the Unicode form.
+	let names = [
+		("a.txt", "a.txt"),
+		("Case.txt", "case.txt"),
+		("\u{e9}.txt", "e\u{301}.txt"),
+		("replaced.txt", "replaced.txt"),
+	];
+	for consume in [true, false] {
+		let case = format!("{policy:?}, consume: {consume}");
+		let mut merge = Merge::new().await;
+		let (first, second) = (merge.source("first"), merge.source("second"));
+		let destination = merge.destination().to_path_buf();
+		let put = |path: PathBuf, bytes: &str, age: u64| {
+			write(&path, bytes);
+			set_modified(&path, age);
+		};
+		put(destination.join("replaced.txt"), "there before", 0);
+		put(destination.join("sub/theirs.txt"), "there before", 0);
+		put(first.join("sub/ours.txt"), "ours", 1);
+		put(second.join("sub/theirs.txt"), "second", NEWEST);
+		for (one, other) in names {
+			put(first.join(one), "first", 1);
+			put(second.join(other), "the second", NEWEST);
+		}
+		let mut job = merge.job(&["first", "second"]);
+		job.input.on_conflict = policy;
+		job.input.consume_sources = consume;
+
+		merge.pause_at(job, &second.join("a.txt")).await;
+		let clashing: Vec<&str> = (names.iter().map(|(_, other)| *other))
+			.filter(|other| destination.join(other).exists())
+			.collect();
+		let held = merge.restart(&second.join("a.txt"), || {}).await;
+		let output = merge.finish(held).await.expect("completed");
+
+		for (one, other) in names {
+			assert_eq!(read(&destination.join(one)), "first", "{case}: {one}");
+			let clashes = clashing.contains(&other);
+			if !clashes {
+				assert_eq!(read(&destination.join(other)), "the second", "{case}");
+			}
+			let left = second.join(other).exists();
+			assert_eq!(left, clashes || !consume, "{case}: {other}");
+		}
+		assert_eq!(read(&destination.join("sub/theirs.txt")), "second");
+		// Only the two files that were there before the merge.
+		assert_eq!(merge.trashed(), 2, "{case}");
+		let refused = (output.outcomes.iter())
+			.filter(|outcome| {
+				outcome.source == 1
+					&& outcome.result
+						== MergeResult::Conflict {
+							kind: ConflictKind::Sources,
+						}
+			})
+			.count();
+		assert_eq!(refused, clashing.len(), "{case}");
+		assert_eq!((output.replaced, output.failed), (2, 0), "{case}");
+		assert_once(&output);
+	}
+}
+
+#[tokio::test]
+async fn a_resumed_overwrite_does_not_replace_what_it_placed_before_the_pause() {
+	placed_before_the_pause_stays(MergeConflictPolicy::Overwrite).await;
+}
+
+#[tokio::test]
+async fn a_resumed_keep_newer_does_not_replace_what_it_placed_before_the_pause() {
+	placed_before_the_pause_stays(MergeConflictPolicy::KeepNewer).await;
+}
+
+/// A numbered copy fails, and the source has an item of its own by that
+/// number, which the resumed merge still takes.
+async fn failed_numbered_copy_stands_for_no_other(inside: &str) {
+	for consume in [true, false] {
+		let case = format!("{inside}, consume: {consume}");
+		let mut merge = Merge::new().await;
+		let from = merge.source("into");
+		write(&from.join("a"), "ours");
+		write(&from.join(inside), "its own");
+		write(&merge.destination().join("a"), "theirs");
+		let mut job = merge.job(&["into"]);
+		job.input.on_conflict = MergeConflictPolicy::KeepBoth;
+		job.input.consume_sources = consume;
+
+		// Whichever is about to be renamed into place is gone by then: the
+		// file itself when it is moved, its partial copy when it is not.
+		let (leaf, aside) = (from.join("a"), merge.fixture.other.join("a"));
+		let (gone, kept) = (leaf.clone(), aside.clone());
+		when_placing(&merge.destination().join("a (1)"), move |at| {
+			std::fs::rename(gone, kept).unwrap();
+			for entry in std::fs::read_dir(at.parent().unwrap()).unwrap() {
+				let path = entry.unwrap().path();
+				if path.extension().is_some_and(|end| end == "sdpart") {
+					std::fs::remove_file(path).unwrap();
+				}
+			}
+		});
+		merge.pause_at(job, &from.join("a (1)")).await;
+		std::fs::rename(aside, leaf).expect("the copy failed");
+		assert_eq!(files(merge.destination()), tree(&[("a", "theirs")]));
+		let held = merge.restart(&from.join("a (1)"), || {}).await;
+		let output = merge.finish(held).await.expect("completed");
+
+		assert_eq!(
+			files(merge.destination()),
+			tree(&[("a", "theirs"), (inside, "its own")]),
+			"{case}"
+		);
+		let left = match consume {
+			true => tree(&[("a", "ours")]),
+			false => tree(&[("a", "ours"), (inside, "its own")]),
+		};
+		assert_eq!(files(&from), left, "{case}");
+		assert_once(&output);
+		assert_eq!((output.copied, output.failed), (1, 1), "{case}");
+		let failed = (output.outcomes.iter())
+			.find(|outcome| matches!(outcome.result, MergeResult::Failed { .. }));
+		assert_eq!(failed.expect("failed").path, "a", "{case}");
+	}
+}
+
+#[tokio::test]
+async fn a_failed_numbered_copy_does_not_stand_for_another_file() {
+	failed_numbered_copy_stands_for_no_other("a (1)").await;
+}
+
+#[tokio::test]
+async fn a_failed_numbered_copy_does_not_stand_for_a_folder() {
+	failed_numbered_copy_stands_for_no_other("a (1)/in.txt").await;
+}
+
 /// The leaf a copy stopped after is removed while it is paused.
 #[tokio::test]
 async fn a_resumed_copy_does_not_need_the_leaf_it_stopped_after() {
@@ -506,13 +657,21 @@ async fn a_mirror_paused_while_removing_extras_removes_no_more() {
 	let next = merge.destination().join("old/deeper.txt");
 	merge.pause_at(job, &next).await;
 	assert_eq!(merge.trashed(), 1);
-	let held = merge.restart(&from.join("a.txt"), || {}).await;
+	let late = from.join("late.txt");
+	let held = merge.restart(&late, || write(&late, "late")).await;
+	// Listed but gone when its turn comes, so it fails.
+	std::fs::remove_file(&late).unwrap();
 	let output = merge.finish(held).await.expect("completed");
 
 	assert_eq!(merge.trashed(), 1);
 	assert_eq!(output.removed_extras, 1);
 	assert_eq!(read(&next), "deeper");
-	assert_eq!(output.copied, 1);
+	assert_eq!((output.copied, output.failed), (1, 1));
+	let result = &output.outcomes.last().expect("late.txt").result;
+	assert!(
+		matches!(result, MergeResult::Failed { error } if error.contains("no more extras were removed")),
+		"{result:?}"
+	);
 }
 
 #[tokio::test]

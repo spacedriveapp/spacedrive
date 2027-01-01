@@ -374,9 +374,10 @@ impl JobHandler for FolderMergeJob {
 				});
 				for outcome in &mut run.outcomes {
 					if let MergeResult::Failed { error } = &mut outcome.result {
-						error.push_str(
-							"; because of this, no extras were removed from the destination",
-						);
+						error.push_str(match removed_before {
+							0 => "; because of this, no extras were removed from the destination",
+							_ => "; because of this, no more extras were removed from the destination",
+						});
 					}
 				}
 				removed_before
@@ -682,6 +683,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 			if let MergeResult::Copied { bytes } | MergeResult::Replaced { bytes } = outcome.result
 			{
 				self.bytes += bytes;
+				// Not the folders: one stands for everything in it, and that
+				// can include files the merge did not put there.
+				self.own.add(&destination.join(&outcome.path)).await;
 			}
 			if !self.consume {
 				continue;
@@ -1359,6 +1363,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 	) -> Settled {
 		let landed = placing.landed().unwrap_or(to);
 		let moved = self.moving && placed.is_ok();
+		// A failure is recorded under the name in the source: a resumed merge
+		// would take a numbered one for another item there.
+		let written = (placed.is_ok() && landed != asked).then(|| landed.to_path_buf());
 		Settled {
 			result: match placed {
 				Ok(bytes) => MergeResult::Copied { bytes },
@@ -1371,7 +1378,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 					error: error.to_string(),
 				},
 			},
-			written: (landed != asked).then(|| landed.to_path_buf()),
+			written,
 			previous: None,
 			compared: None,
 			held: None,
