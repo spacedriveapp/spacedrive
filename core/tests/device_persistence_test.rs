@@ -24,6 +24,9 @@ use tokio::time::timeout;
 mod wait;
 use wait::{wait_for_connected_device, wait_for_file};
 
+#[path = "helpers/local_network.rs"]
+mod local_network;
+
 const TEST_DIR: &str = "/tmp/spacedrive-persistence-test";
 
 fn marker(name: &str) -> String {
@@ -293,6 +296,7 @@ async fn bob_persistence_scenario() {
 /// Main test orchestrator - tests device persistence and auto-reconnection
 #[tokio::test]
 async fn test_device_persistence() {
+	local_network::allow_networking();
 	println!("Testing device persistence and automatic reconnection");
 
 	let _ = std::fs::remove_dir_all(TEST_DIR);

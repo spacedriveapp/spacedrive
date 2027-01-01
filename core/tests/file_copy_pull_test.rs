@@ -17,6 +17,9 @@ use tokio::time::timeout;
 mod wait;
 use wait::{wait_for_connected_device, wait_for_dir_files, wait_for_file, wait_for_file_matching};
 
+#[path = "helpers/local_network.rs"]
+mod local_network;
+
 /// Alice's role in PULL test - file host (source device)
 #[tokio::test]
 #[ignore] // Only run when explicitly called via subprocess
@@ -450,6 +453,7 @@ async fn bob_pull_receiver_scenario() {
 /// Main test orchestrator for PULL operations
 #[tokio::test]
 async fn test_file_copy_pull() {
+	local_network::allow_networking();
 	// Clean up old test files
 	let _ = std::fs::remove_dir_all("/tmp/spacedrive-pull-test");
 	std::fs::create_dir_all("/tmp/spacedrive-pull-test").unwrap();

@@ -14,6 +14,9 @@ use wait::{
 	wait_for_paired_device, wait_for_peer, wait_for_transfer,
 };
 
+#[path = "helpers/local_network.rs"]
+mod local_network;
+
 /// Alice's scenario - pairs, restarts, then sends files
 #[tokio::test]
 #[ignore]
@@ -453,6 +456,7 @@ async fn bob_restart_scenario() {
 /// Test orchestrator
 #[tokio::test]
 async fn test_file_transfer_with_restart() {
+	local_network::allow_networking();
 	// Clean up
 	let _ = std::fs::remove_dir_all("/tmp/spacedrive-restart-test");
 	let _ = std::fs::remove_dir_all("/tmp/received_files_restart");
@@ -707,6 +711,7 @@ async fn bob_kill_receive_scenario() {
 /// partial the kill left and the second send starts from the first byte.
 #[tokio::test]
 async fn test_file_transfer_kill_mid_receive() {
+	local_network::allow_networking();
 	let _ = std::fs::remove_dir_all(KILL_TEST_DIR);
 	let _ = std::fs::remove_dir_all(KILL_RECEIVED_DIR);
 	std::fs::create_dir_all(KILL_TEST_DIR).unwrap();

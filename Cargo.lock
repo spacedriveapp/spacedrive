@@ -10097,6 +10097,7 @@ dependencies = [
  "sd-client",
  "sd-core",
  "sd-fs-watcher",
+ "sd-network-guard",
  "sd-volume-guard",
  "semver",
  "serde",
@@ -10227,6 +10228,7 @@ dependencies = [
  "sd-imageio",
  "sd-images",
  "sd-media-metadata",
+ "sd-network-guard",
  "sd-pvcache",
  "sd-sidecar-path",
  "sd-store",
@@ -10439,6 +10441,10 @@ dependencies = [
  "tracing-subscriber",
  "uuid",
 ]
+
+[[package]]
+name = "sd-network-guard"
+version = "0.1.0"
 
 [[package]]
 name = "sd-photos"
