@@ -28,7 +28,7 @@ use sd_native_services::wire::{Event, SdPath};
 use sd_native_services::Clients;
 use sd_native_theme::{ActiveTheme as _, Assets};
 
-use crate::data::{Mark, Row, Section, SidebarData, Target, Tone, NOT_YET};
+use crate::data::{Mark, Row, Section, SidebarData, Target, Tone};
 use crate::layout::*;
 
 /// How long events must stop before the sidebar refetches, so a burst costs
@@ -295,8 +295,7 @@ impl Render for Sidebar {
 							.px(NAV_PADDING)
 							.pt(self.top_inset)
 							.pb(NAV_PADDING_BOTTOM)
-							.child(list)
-							.child(footer(cx)),
+							.child(list),
 					),
 			)
 	}
@@ -457,41 +456,6 @@ impl Sidebar {
 				.into_any_element(),
 		}
 	}
-}
-
-/// The footer: Activity and Settings, `flex shrink-0 items-center
-/// justify-between pt-2` (`index.tsx:623`). Neither has a route in the native
-/// client yet, so both are disabled with a tooltip.
-fn footer(cx: &App) -> impl IntoElement {
-	div()
-		.flex_none()
-		.pt(FOOTER_PADDING_TOP)
-		.flex()
-		.items_center()
-		.justify_between()
-		.child(circle_button("sidebar-activity", "list-bullets", cx))
-		.child(circle_button("sidebar-settings", "gear-six", cx))
-}
-
-/// `CircleButton size="lg"`, default variant: `flex items-center
-/// justify-center border border-app-line/50 rounded-full h-9 w-9
-/// bg-app-overlay/80 text-sidebar-ink-dull` (`@spacedrive/primitives` 0.2.3).
-fn circle_button(id: &'static str, name: &'static str, cx: &App) -> impl IntoElement {
-	let theme = cx.theme();
-	div()
-		.id(id)
-		.size(CIRCLE_BUTTON)
-		.flex()
-		.items_center()
-		.justify_center()
-		.rounded_full()
-		.border_1()
-		.border_color(theme.app_line.opacity(0.5))
-		.bg(theme.app_overlay.opacity(0.8))
-		.opacity(ITEM_DISABLED_OPACITY)
-		.cursor_not_allowed()
-		.tooltip(tooltip(NOT_YET))
-		.child(glyph(name, CIRCLE_BUTTON_ICON, theme.sidebar_ink_dull))
 }
 
 /// A bold Phosphor glyph. The theme crate's `Icon` list carries the regular

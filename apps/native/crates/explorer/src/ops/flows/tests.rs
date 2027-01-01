@@ -16,8 +16,9 @@ use sd_native_model::session::SessionLink;
 use sd_native_model::{ExplorerSession, Row, RowId, RowSource as _, WindowCx};
 use sd_native_services::memory::{file, MemoryClient};
 use sd_native_services::wire::{
-	Device, DirectoryListingInput, DirectoryListingOutput, EntryKind, File, FileConflictResolution,
-	FileCopyInput, FileDeleteInput, FileRenameInput, JobReceipt, LibraryInfo, OperatingSystem,
+	CreateFolderInput, CreateFolderOutput, Device, DirectoryListingInput, DirectoryListingOutput,
+	EntryKind, File, FileConflictResolution, FileCopyInput, FileDeleteInput, FileRenameInput,
+	JobReceipt, LibraryInfo, OperatingSystem,
 };
 use sd_native_services::{Clients, ExplorerClient, FileOpsClient};
 use sd_native_ui::ToastKind;
@@ -38,6 +39,7 @@ enum Request {
 	Rename(FileRenameInput),
 	Delete(FileDeleteInput),
 	Copy(FileCopyInput),
+	CreateFolder(CreateFolderInput),
 }
 
 type Reply<'a> = Pin<Box<dyn Future<Output = gpui::Result<JobReceipt>> + Send + 'a>>;
@@ -50,6 +52,8 @@ struct Recorder {
 	copies_allowed: Mutex<Option<usize>>,
 	/// Lose the connection on a copy past `copies_allowed`, not refuse it.
 	lose_connection: Mutex<bool>,
+	/// Refuse every new folder with this message.
+	refuse_folders: Mutex<Option<String>>,
 }
 
 impl FileOpsClient for Recorder {
@@ -83,6 +87,26 @@ impl FileOpsClient for Recorder {
 			.unwrap()
 			.push(Request::Delete(input.clone()));
 		self.memory.delete(library, input)
+	}
+
+	fn create_folder<'life0, 'async_trait>(
+		&'life0 self,
+		library: RowId,
+		input: CreateFolderInput,
+	) -> Pin<Box<dyn Future<Output = gpui::Result<CreateFolderOutput>> + Send + 'async_trait>>
+	where
+		'life0: 'async_trait,
+		Self: 'async_trait,
+	{
+		self.sent
+			.lock()
+			.unwrap()
+			.push(Request::CreateFolder(input.clone()));
+		if let Some(why) = self.refuse_folders.lock().unwrap().clone() {
+			let refused = sd_native_services::Refused(why);
+			return Box::pin(async { Err(refused.into()) });
+		}
+		self.memory.create_folder(library, input)
 	}
 
 	fn copy<'life0, 'async_trait>(
@@ -310,6 +334,7 @@ fn fixture_on(device: &str, known: Vec<Device>, name: &str, cx: &mut TestAppCont
 		sent: Mutex::default(),
 		copies_allowed: Mutex::default(),
 		lose_connection: Mutex::default(),
+		refuse_folders: Mutex::default(),
 	});
 	let mut clients = Clients::from_one(memory.clone());
 	clients.file_ops = recorder.clone();
@@ -472,6 +497,7 @@ impl Fixture {
 			MenuCommand::Cut,
 			MenuCommand::Paste,
 			MenuCommand::Trash,
+			MenuCommand::NewFolder,
 		] {
 			self.run(command);
 			assert!(self.sent().is_empty(), "{} sent", command.id());
@@ -1452,4 +1478,253 @@ fn no_action_runs_on_part_of_a_selection(cx: &mut TestAppContext) {
 	f.press("secondary-c");
 	assert!(f.sent().is_empty());
 	assert_eq!(f.clip(), None);
+}
+
+gpui::actions!(native_inspector, [ToggleInspector]);
+
+impl Fixture {
+	fn folder_names(&self) -> Vec<String> {
+		self.sent()
+			.iter()
+			.filter_map(|request| match request {
+				Request::CreateFolder(input) => Some(input.name.clone()),
+				_ => None,
+			})
+			.collect()
+	}
+
+	/// The name of the row under the rename field.
+	fn renamed_row(&self) -> Option<String> {
+		self.pane.read_with(&self.cx, |pane, cx| {
+			let (field, _) = pane.renaming.as_ref()?;
+			Some(field.read(cx).row().name.to_string())
+		})
+	}
+
+	/// Let `seconds` pass in the steps the wait for a new row takes.
+	fn pass(&mut self, seconds: u64) {
+		for _ in 0..seconds * 10 {
+			self.advance(Duration::from_millis(100));
+		}
+	}
+
+	/// What the daemon would have done: the listing is read from disk.
+	fn make_dir(&self, name: &str) {
+		std::fs::create_dir(self.scratch.0.join(name)).unwrap();
+	}
+}
+
+#[gpui::test]
+fn new_folder_renames_the_folder_once_the_listing_has_it(cx: &mut TestAppContext) {
+	let mut f = fixture("new-folder", cx);
+	f.run(MenuCommand::NewFolder);
+	let sent = f.sent();
+	let [Request::CreateFolder(input)] = sent.as_slice() else {
+		panic!("one createFolder, not {sent:?}");
+	};
+	assert_eq!(input.name, "Untitled Folder");
+	assert_eq!(input.parent, local(f.scratch.0.clone()));
+	assert!(input.items.is_empty());
+	// Well after the reloads a file job gets.
+	f.pass(3);
+	assert!(!f.renaming(), "not listed yet");
+	f.make_dir("Untitled Folder");
+	f.pass(3);
+	assert_eq!(f.renamed_row().as_deref(), Some("Untitled Folder"));
+	assert_eq!(f.selected(), 1);
+}
+
+#[gpui::test]
+fn a_folder_listed_too_late_is_not_renamed(cx: &mut TestAppContext) {
+	let mut f = fixture("new-folder-late", cx);
+	f.run(MenuCommand::NewFolder);
+	f.pass(11);
+	f.make_dir("Untitled Folder");
+	f.pane.update(&mut f.cx, |pane, cx| pane.reload(cx));
+	f.pass(1);
+	assert!(!f.renaming());
+}
+
+#[gpui::test]
+fn a_new_folder_the_user_has_left_is_not_renamed(cx: &mut TestAppContext) {
+	let mut f = fixture("new-folder-left", cx);
+	f.run(MenuCommand::NewFolder);
+	let root = f.scratch.0.clone();
+	f.go(&root.join("Docs"));
+	f.make_dir("Untitled Folder");
+	f.go(&root);
+	f.pass(3);
+	assert!(!f.renaming());
+}
+
+#[gpui::test]
+fn a_selection_made_since_is_left_alone(cx: &mut TestAppContext) {
+	let mut f = fixture("new-folder-selected", cx);
+	f.run(MenuCommand::NewFolder);
+	f.select(&["b.txt"]);
+	f.make_dir("Untitled Folder");
+	f.pass(3);
+	assert!(!f.renaming());
+	assert_eq!(f.selected(), 1);
+}
+
+#[gpui::test]
+fn the_menu_bar_new_folder_skips_a_name_on_screen(cx: &mut TestAppContext) {
+	let mut f = fixture("new-folder-menu", cx);
+	f.make_dir("Untitled Folder");
+	f.pane.update(&mut f.cx, |pane, cx| pane.reload(cx));
+	f.cx.run_until_parked();
+	f.cx.update(|window, cx| window.dispatch_action(Box::new(crate::ops::basics::NewFolder), cx));
+	f.cx.run_until_parked();
+	assert_eq!(f.folder_names(), ["Untitled Folder 2"]);
+}
+
+#[gpui::test]
+fn a_name_taken_by_a_row_not_listed_moves_to_the_next(cx: &mut TestAppContext) {
+	let mut f = fixture("new-folder-taken", cx);
+	// The daemon has the name already, though the listing does not.
+	let dir = local(f.scratch.0.clone());
+	f.recorder.memory.set_folder(
+		dir.clone(),
+		vec![file(&dir, "Untitled Folder", EntryKind::Directory)],
+	);
+	f.run(MenuCommand::NewFolder);
+	assert_eq!(f.folder_names(), ["Untitled Folder", "Untitled Folder 2"]);
+	f.make_dir("Untitled Folder 2");
+	f.pass(1);
+	assert_eq!(f.renamed_row().as_deref(), Some("Untitled Folder 2"));
+}
+
+#[gpui::test]
+fn a_refused_new_folder_says_so(cx: &mut TestAppContext) {
+	let mut f = fixture("new-folder-refused", cx);
+	*f.recorder.refuse_folders.lock().unwrap() = Some("Permission denied (os error 13)".into());
+	f.run(MenuCommand::NewFolder);
+	assert_eq!(
+		f.folder_names(),
+		["Untitled Folder"],
+		"no other name is tried"
+	);
+	let toasts = f.toasts();
+	assert!(
+		toasts.iter().any(|toast| toast.kind == ToastKind::Error
+			&& toast.title.as_ref() == "Could not create 'Untitled Folder'"),
+		"{toasts:?}"
+	);
+	assert!(!f.renaming());
+}
+
+#[gpui::test]
+fn new_folder_is_off_on_another_device(cx: &mut TestAppContext) {
+	let mut f = fixture("new-folder-remote", cx);
+	f.go_to(on(OTHER, f.scratch.0.clone()));
+	f.run(MenuCommand::NewFolder);
+	assert!(f.sent().is_empty());
+}
+
+/// The scratch folder a page at a time, as a daemon with paging answers.
+struct PagedDisk;
+
+impl ExplorerClient for PagedDisk {
+	fn directory_listing<'life0, 'async_trait>(
+		&'life0 self,
+		_library: RowId,
+		input: DirectoryListingInput,
+	) -> Answer<'async_trait, DirectoryListingOutput>
+	where
+		'life0: 'async_trait,
+		Self: 'async_trait,
+	{
+		Box::pin(async move {
+			let start = input.offset.unwrap_or(0) as usize;
+			let limit = input.limit.map_or(usize::MAX, |limit| limit as usize);
+			let mut output = list_disk(input)?;
+			output.files = output.files.into_iter().skip(start).take(limit).collect();
+			Ok(output)
+		})
+	}
+
+	fn by_id<'life0, 'async_trait>(
+		&'life0 self,
+		_library: RowId,
+		_file_id: RowId,
+	) -> Answer<'async_trait, Option<File>>
+	where
+		'life0: 'async_trait,
+		Self: 'async_trait,
+	{
+		Box::pin(async { Ok(None) })
+	}
+
+	fn local_path<'life0, 'async_trait>(
+		&'life0 self,
+		_path: SdPath,
+	) -> Answer<'async_trait, PathBuf>
+	where
+		'life0: 'async_trait,
+		Self: 'async_trait,
+	{
+		Box::pin(async { Err(std::io::Error::other("not used").into()) })
+	}
+}
+
+#[gpui::test]
+fn a_new_folder_beyond_the_loaded_pages_is_found_and_renamed(cx: &mut TestAppContext) {
+	let mut f = fixture("new-folder-paged", cx);
+	for n in 0..600 {
+		std::fs::write(f.scratch.0.join(format!("c{n:03}")), "c").unwrap();
+	}
+	f.cx.update(|window, cx| {
+		let mut window_cx = WindowCx::get(window, cx).unwrap().clone();
+		window_cx.clients.explorer = Arc::new(PagedDisk);
+		window_cx.install(window, cx);
+	});
+	f.session
+		.update(&mut f.cx, |session, cx| session.disconnect(cx));
+	f.cx.run_until_parked();
+	f.session.update(&mut f.cx, |session, cx| {
+		session.connect(
+			SessionLink {
+				library: LIBRARY,
+				explorer: Arc::new(PagedDisk),
+				search: None,
+				events: None,
+				group: None,
+				paging: Paging::Paged,
+			},
+			cx,
+		)
+	});
+	f.cx.run_until_parked();
+	f.run(MenuCommand::NewFolder);
+	f.make_dir("Untitled Folder");
+	f.pass(5);
+	assert_eq!(f.renamed_row().as_deref(), Some("Untitled Folder"));
+}
+
+#[gpui::test]
+fn command_up_goes_to_the_parent(cx: &mut TestAppContext) {
+	let mut f = fixture("command-up", cx);
+	let root = f.scratch.0.clone();
+	f.go(&root.join("Docs"));
+	f.press("secondary-up");
+	f.cx.run_until_parked();
+	assert_eq!(
+		f.session
+			.read_with(&f.cx, |session, _| session.path().cloned()),
+		Some(local(root))
+	);
+}
+
+#[gpui::test]
+fn get_info_dispatches_the_inspectors_toggle(cx: &mut TestAppContext) {
+	let mut f = fixture("get-info", cx);
+	let toggles = std::rc::Rc::new(std::cell::Cell::new(0));
+	f.cx.update(|_, cx| {
+		let toggles = toggles.clone();
+		cx.on_action(move |_: &ToggleInspector, _| toggles.set(toggles.get() + 1));
+	});
+	f.select(&["a.txt"]);
+	f.run(MenuCommand::GetInfo);
+	assert_eq!(toggles.get(), 1);
 }

@@ -242,6 +242,14 @@ impl SidebarData {
 				rows: tags,
 			});
 		}
+		// A row that leads nowhere yet is not shown: it appears once it has a
+		// route. One that is only out of reach for now (offline, locked) stays.
+		for section in &mut sections {
+			section
+				.rows
+				.retain(|row| row.target != Target::Disabled(NOT_YET));
+		}
+		sections.retain(|section| !section.rows.is_empty());
 		sections
 	}
 
@@ -582,31 +590,23 @@ mod tests {
 	}
 
 	#[test]
-	fn an_empty_library_still_shows_the_destinations() {
-		let sections = SidebarData::default().sections();
-		assert_eq!(sections.len(), 1);
-		let labels: Vec<_> = sections[0]
+	fn rows_with_no_route_are_not_shown() {
+		assert!(SidebarData::default().sections().is_empty());
+		let sections = data().sections();
+		let labels: Vec<_> = section(&sections, "destinations")
 			.rows
 			.iter()
 			.map(|row| row.label.as_str())
 			.collect();
-		assert_eq!(
-			labels,
-			[
-				"Home",
-				"Recents",
-				"Screenshots",
-				"Videos",
-				"Storage",
-				"Protection",
-				"Trash"
-			]
-		);
-		assert!(sections[0].rows.iter().all(Row::is_disabled));
+		assert_eq!(labels, ["Home"]);
+		assert!(sections
+			.iter()
+			.flat_map(|section| &section.rows)
+			.all(|row| row.target != Target::Disabled(NOT_YET)));
 	}
 
 	#[test]
-	fn home_browses_the_home_folder_and_the_rest_wait_for_routes() {
+	fn home_browses_the_home_folder() {
 		let sections = data().sections();
 		let rows = &section(&sections, "destinations").rows;
 		assert_eq!(
@@ -616,9 +616,6 @@ mod tests {
 				path: "/Users/me".into()
 			})
 		);
-		assert!(rows[1..]
-			.iter()
-			.all(|row| row.target == Target::Disabled(NOT_YET)));
 	}
 
 	#[test]
@@ -626,14 +623,7 @@ mod tests {
 		let ids: Vec<_> = data().sections().iter().map(|section| section.id).collect();
 		assert_eq!(
 			ids,
-			[
-				"destinations",
-				"places",
-				"locations",
-				"devices",
-				"volumes",
-				"tags"
-			]
+			["destinations", "places", "locations", "devices", "volumes"]
 		);
 		let ids: Vec<_> = SidebarData {
 			tags: data().tags,
@@ -643,7 +633,7 @@ mod tests {
 		.iter()
 		.map(|section| section.id)
 		.collect();
-		assert_eq!(ids, ["destinations", "tags"]);
+		assert!(ids.is_empty());
 	}
 
 	#[test]
@@ -672,8 +662,8 @@ mod tests {
 		assert_eq!(rows[1].target, Target::Disabled("Offline"));
 		assert_eq!(rows[1].tone, Tone::Muted);
 		assert_eq!(rows[1].status.map(|status| status.glyph), Some("plugs"));
-		// No root: nowhere to go.
-		assert_eq!(rows[2].target, Target::Disabled(NOT_YET));
+		// No root: nowhere to go, so no row.
+		assert_eq!(rows.len(), 2);
 	}
 
 	#[test]
@@ -899,8 +889,7 @@ mod tests {
 
 	#[test]
 	fn tags_carry_their_color_or_the_fallback() {
-		let sections = data().sections();
-		let rows = &section(&sections, "tags").rows;
+		let rows = data().tag_rows();
 		assert_eq!(rows[0].mark, Mark::Dot(0xEF4444));
 		assert_eq!(rows[1].mark, Mark::Dot(0x3B82F6));
 		assert_eq!(tag_color(Some("not a color")), 0x3B82F6);
@@ -921,7 +910,7 @@ mod tests {
 		})));
 		assert!(!home.is_active(Some(&local("/Users/me"))));
 		assert!(!home.is_active(None));
-		let disabled = &section(&sections, "destinations").rows[1];
-		assert!(!disabled.is_active(Some(&local("/"))));
+		let offline = &section(&sections, "locations").rows[1];
+		assert!(!offline.is_active(Some(&local("/"))));
 	}
 }

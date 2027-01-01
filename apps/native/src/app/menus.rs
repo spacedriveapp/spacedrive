@@ -6,6 +6,7 @@ use gpui::{App, Menu, MenuItem};
 
 use sd_native::actions::{CloseWindow, NewWindow, OpenLibrary, Quit};
 use sd_native::state::AppState;
+use sd_native_explorer::ops::basics::NewFolder;
 use sd_native_services::wire::LibraryInfo;
 
 /// The menu bar for these libraries, already sorted by name.
@@ -29,6 +30,7 @@ pub fn menus(libraries: &[LibraryInfo]) -> Vec<Menu> {
 		Menu::new("Spacedrive").items([MenuItem::action("Quit Spacedrive", Quit)]),
 		Menu::new("File").items([
 			MenuItem::action("New Window", NewWindow),
+			MenuItem::action("New Folder", NewFolder),
 			MenuItem::separator(),
 			MenuItem::action("Close Window", CloseWindow),
 		]),

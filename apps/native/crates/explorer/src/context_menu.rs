@@ -26,10 +26,11 @@ pub enum MenuCommand {
 	CopyPath,
 	GetInfo,
 	Trash,
+	NewFolder,
 }
 
 impl MenuCommand {
-	const ALL: [MenuCommand; 11] = [
+	const ALL: [MenuCommand; 12] = [
 		MenuCommand::Open,
 		MenuCommand::QuickLook,
 		MenuCommand::OpenWithDefault,
@@ -41,6 +42,7 @@ impl MenuCommand {
 		MenuCommand::CopyPath,
 		MenuCommand::GetInfo,
 		MenuCommand::Trash,
+		MenuCommand::NewFolder,
 	];
 
 	pub fn id(self) -> &'static str {
@@ -56,6 +58,7 @@ impl MenuCommand {
 			MenuCommand::CopyPath => "copy-path",
 			MenuCommand::GetInfo => "get-info",
 			MenuCommand::Trash => "trash",
+			MenuCommand::NewFolder => "new-folder",
 		}
 	}
 
@@ -162,20 +165,22 @@ pub fn file_menu(state: FileMenuState) -> MenuDef {
 		)
 }
 
-/// The menu for a right-click on empty space: Paste when there is something
-/// to paste (R-MENU-5; Regenerate Thumbnails and New Folder belong to other
-/// cards).
-pub fn empty_space_menu(can_paste: bool) -> MenuDef {
-	let def = MenuDef::new();
+/// The menu for a right-click on empty space: New Folder when a folder is
+/// shown, then Paste when there is something to paste (R-MENU-5; Regenerate
+/// Thumbnails belongs to another card).
+pub fn empty_space_menu(has_folder: bool, can_paste: bool) -> MenuDef {
+	let mut def = MenuDef::new();
+	if has_folder {
+		def = def.item(action(MenuCommand::NewFolder, "New Folder").icon("folder-plus"));
+	}
 	if can_paste {
-		def.item(
+		def = def.item(
 			action(MenuCommand::Paste, "Paste")
 				.icon("copy")
 				.keybind("⌘V"),
-		)
-	} else {
-		def
+		);
 	}
+	def
 }
 
 #[cfg(test)]
@@ -265,8 +270,9 @@ mod tests {
 	}
 
 	#[test]
-	fn empty_space_offers_paste_only_with_a_clip() {
-		assert!(empty_space_menu(false).collapsed().items.is_empty());
-		assert_eq!(ids(&empty_space_menu(true)), ["paste"]);
+	fn empty_space_offers_new_folder_and_paste_with_a_clip() {
+		assert!(empty_space_menu(false, false).collapsed().items.is_empty());
+		assert_eq!(ids(&empty_space_menu(true, false)), ["new-folder"]);
+		assert_eq!(ids(&empty_space_menu(true, true)), ["new-folder", "paste"]);
 	}
 }

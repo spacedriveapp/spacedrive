@@ -18,6 +18,10 @@ sd-native-services = { path = "../services" }
 sd-native-theme    = { path = "../theme" }
 sd-native-ui       = { path = "../ui" }
 
+[dev-dependencies]
+# TestAppContext, for the button tests.
+gpui               = { workspace = true, features = ["test-support"] }
+
 # The workspace table plus `string_slice`, which panics on a multibyte
 # boundary. Keep it in step with [workspace.lints] in apps/native/Cargo.toml.
 [lints.rust]
