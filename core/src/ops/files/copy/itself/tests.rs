@@ -702,5 +702,5 @@ async fn a_move_to_another_device_is_refused() {
 	assert_eq!(tree(&fixture.source), before, "files changed");
 	assert_eq!((done, failed), (0, 1), "{error}");
 	assert_eq!(status, CopyFileStatus::Failed);
-	assert!(error.contains("another device"), "{error}");
+	assert_eq!(error, crate::ops::files::copy::job::CROSS_DEVICE_MOVE);
 }
