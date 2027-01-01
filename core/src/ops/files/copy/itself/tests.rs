@@ -621,3 +621,63 @@ async fn a_link_that_spells_its_target_in_another_case_is_followed() {
 	let refused = refuse_replacing_own_target(&link, &real).await;
 	assert_eq!(refused.is_err(), one_name, "{refused:?}");
 }
+
+/// One name in two Unicode forms, which APFS and HFS+ take for one name and
+/// most other filesystems for two.
+#[cfg(unix)]
+const COMPOSED: &str = "\u{e9}.txt";
+#[cfg(unix)]
+const DECOMPOSED: &str = "e\u{301}.txt";
+
+/// A link may spell its target in another Unicode form than the volume holds
+/// it. Only the check is called, so nothing can reach the trash. No CI job
+/// runs this module on macOS, so the real case runs only on a developer's Mac.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_that_spells_its_target_in_another_unicode_form_is_followed() {
+	let dir = tempfile::tempdir().unwrap();
+	let (src, other) = (dir.path().join("src"), dir.path().join("other"));
+	std::fs::create_dir(&src).unwrap();
+	std::fs::create_dir(&other).unwrap();
+	let real = src.join(COMPOSED);
+	std::fs::write(&real, b"a").unwrap();
+	if src.join(DECOMPOSED).exists() {
+		eprintln!("this volume takes both spellings for one name");
+	} else {
+		eprintln!("this volume keeps both spellings: a hard link stands in");
+		std::fs::hard_link(&real, src.join(DECOMPOSED)).unwrap();
+	}
+	let link = other.join(COMPOSED);
+	symlink(&src.join(DECOMPOSED), &link);
+
+	let error = refuse_replacing_own_target(&link, &real).await.unwrap_err();
+	assert!(error.contains("into itself"), "{error}");
+}
+
+/// Two files are not one because their names differ only in Unicode form.
+#[cfg(unix)]
+#[tokio::test]
+async fn different_files_named_in_two_unicode_forms_are_not_one() {
+	let dir = tempfile::tempdir().unwrap();
+	let (src, other) = (dir.path().join("src"), dir.path().join("other"));
+	std::fs::create_dir(&src).unwrap();
+	std::fs::create_dir(&other).unwrap();
+	let landing = src.join(COMPOSED);
+	std::fs::write(&landing, b"a").unwrap();
+
+	let mut targets = vec![other.join(DECOMPOSED)];
+	let beside = src.join(DECOMPOSED);
+	if beside.exists() {
+		eprintln!("this volume takes both spellings for one name: tested across folders only");
+		assert_eq!(identity(&beside), identity(&landing));
+	} else {
+		targets.push(beside);
+	}
+	for (at, target) in targets.iter().enumerate() {
+		std::fs::write(target, b"b").unwrap();
+		let link = dir.path().join(format!("link{at}"));
+		symlink(target, &link);
+		let allowed = refuse_replacing_own_target(&link, &landing).await;
+		assert_eq!(allowed, Ok(()), "{}", target.display());
+	}
+}

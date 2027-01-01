@@ -13,6 +13,8 @@ use std::{
 	path::{Component, Path, PathBuf, Prefix},
 };
 
+use unicode_normalization::UnicodeNormalization;
+
 use super::input::FileCopyInput;
 use crate::domain::addressing::SdPath;
 
@@ -154,6 +156,15 @@ fn same_name(a: &OsStr, b: &OsStr, fold_case: bool) -> bool {
 	}
 }
 
+/// A name or path without regard to case or Unicode form, to find names that
+/// a volume may take for one. Only the volume knows whether it does, so equal
+/// answers still need their file numbers compared. Upper case comes first
+/// because it joins what lower case keeps apart, such as `ß` and `SS`.
+pub(super) fn folded(name: &OsStr) -> String {
+	let name: String = name.to_string_lossy().nfd().collect();
+	name.to_uppercase().to_lowercase().nfd().collect()
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
@@ -225,6 +236,20 @@ mod tests {
 				"{written}"
 			);
 		}
+	}
+
+	#[test]
+	fn folding_joins_case_and_unicode_form_only() {
+		let fold = |name: &str| folded(OsStr::new(name));
+		for (a, b) in [
+			("\u{e9}.txt", "e\u{301}.txt"),
+			("\u{c9}.TXT", "e\u{301}.txt"),
+			("stra\u{df}e", "STRASSE"),
+			("\u{3b1}\u{3c2}", "\u{391}\u{3a3}"),
+		] {
+			assert_eq!(fold(a), fold(b), "{a} and {b}");
+		}
+		assert_ne!(fold("\u{e9}.txt"), fold("e.txt"));
 	}
 
 	#[test]

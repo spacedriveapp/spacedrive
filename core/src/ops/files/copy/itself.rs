@@ -29,8 +29,9 @@ pub(crate) async fn refuse_folder_in_itself(source: &Path, landing: &Path) -> Re
 
 /// Refuse a file or link whose landing path is its own directory entry. A
 /// hard link to it elsewhere is another entry. Names are compared as written,
-/// so `a.txt` landing on `A.txt` in the same folder is allowed, even on a
-/// volume that takes them for one name.
+/// so `a.txt` landing on `A.txt`, or on the same name in another Unicode form,
+/// is allowed in the same folder, even on a volume that takes them for one
+/// name.
 pub(crate) async fn refuse_file_on_itself(source: &Path, landing: &Path) -> Result<(), String> {
 	refuse(source, landing, "file", file_lands_on_itself).await
 }
@@ -159,14 +160,14 @@ fn file_leads_to_landing(source: &Path, landing: &Path) -> io::Result<bool> {
 }
 
 /// Whether a link's target is the directory entry at `landing`. A target may
-/// spell the name in another case than the volume holds it.
+/// spell the name in another case or Unicode form than the volume holds it, so
+/// names that differ only in those are told apart by file number.
 fn same_entry(target: &Path, landing: &Path) -> io::Result<bool> {
 	let (Some(ours), Some(theirs)) = (target.file_name(), landing.file_name()) else {
 		return Ok(false);
 	};
-	let folded = |name: &std::ffi::OsStr| name.to_string_lossy().to_lowercase();
 	if ours != theirs
-		&& (folded(ours) != folded(theirs)
+		&& (paths::folded(ours) != paths::folded(theirs)
 			|| identity(target).is_none()
 			|| identity(target) != identity(landing))
 	{
