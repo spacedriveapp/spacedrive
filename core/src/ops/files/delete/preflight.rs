@@ -35,7 +35,7 @@ use crate::{
 			StoreRevision,
 		},
 		paths::{
-			compare::{CompareBy, Folder, Keyed, Matcher, Side},
+			compare::{CompareBy, Comparison, Folder, Keyed, Matcher, Side},
 			reach::{every_store_in, Reach},
 		},
 	},
@@ -49,6 +49,7 @@ pub const LAST_COPY: &str = "delete.last_copy";
 pub const NO_SCOPE: &str = "delete.no_scope";
 pub const UNHASHED: &str = "delete.unhashed";
 pub const UNVERIFIED: &str = "delete.unverified";
+pub const OVERLAP: &str = "delete.overlap";
 
 const FILE_ELSEWHERE: &str = "a file is on another device; delete it there with --device";
 const FOLDER_ELSEWHERE: &str = "a folder is on another device; delete there with --device";
@@ -162,6 +163,7 @@ async fn validate(
 					);
 				}
 			}
+			findings.extend(overlapping(comparison).await);
 		}
 		DeleteTargets::Duplicates { duplicates } => {
 			validate_duplicates(duplicates, ctx, &mut findings, &mut facts).await?;
@@ -191,6 +193,48 @@ pub(super) fn out_of_reach(targets: &DeleteTargets) -> Option<Finding> {
 					.find_map(|path| not_here(path, KEEPER_ELSEWHERE, CLOUD_KEEPER)),
 			}),
 	}
+}
+
+/// A refusal when the two folders of a comparison are one folder, or one is
+/// inside the other. A file would then be matched with itself and removed as
+/// its own copy. Folders are compared by canonical path and by file number,
+/// so a link or another spelling of one folder counts. A folder that cannot
+/// be checked is refused too.
+pub(super) async fn overlapping(comparison: &Comparison) -> Option<Finding> {
+	let (Some(a), Some(b)) = (comparison.a.as_local_path(), comparison.b.as_local_path()) else {
+		return None;
+	};
+	let (a, b) = (a.to_path_buf(), b.to_path_buf());
+	let checked = tokio::task::spawn_blocking(move || folders_overlap(&a, &b))
+		.await
+		.unwrap_or_else(|error| Err(std::io::Error::other(error)));
+	let message = match checked {
+		Ok(false) => return None,
+		Ok(true) => "the folder to delete from and the folder to keep overlap, so a file would be matched with itself; name two separate folders".to_string(),
+		Err(error) => format!(
+			"could not check whether the two folders overlap, so nothing was deleted: {error}"
+		),
+	};
+	Some(Finding::error(OVERLAP, message).at(comparison.a.clone()))
+}
+
+fn folders_overlap(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
+	use crate::service::network::protocol::staged_receive::identity;
+	let (a, b) = (std::fs::canonicalize(a)?, std::fs::canonicalize(b)?);
+	if a.starts_with(&b) || b.starts_with(&a) {
+		return Ok(true);
+	}
+	// One folder can have two canonical paths, such as through a macOS
+	// firmlink or a bind mount.
+	let within = |inner: &std::path::Path, outer: &std::path::Path| {
+		let Some(outer) = identity(outer) else {
+			return false;
+		};
+		inner
+			.ancestors()
+			.any(|ancestor| identity(ancestor) == Some(outer))
+	};
+	Ok(within(&a, &b) || within(&b, &a))
 }
 
 /// Why a folder or a file to keep cannot be used on this device, if it cannot:
