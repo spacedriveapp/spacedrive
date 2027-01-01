@@ -4,9 +4,18 @@ mod args;
 
 pub use args::*;
 
-use crate::context::Context;
+use std::{
+	collections::VecDeque,
+	fs::File,
+	io::{self, BufRead, BufReader},
+	path::Path,
+};
+
 use anyhow::Result;
 use chrono::{DateTime, Utc};
+use sd_core::infra::daemon::logs::daemon_log_paths;
+
+use crate::context::Context;
 
 /// Run logs command
 pub async fn run(ctx: &Context, cmd: LogsCmd) -> Result<()> {
@@ -18,22 +27,16 @@ pub async fn run(ctx: &Context, cmd: LogsCmd) -> Result<()> {
 
 /// Show recent logs
 async fn run_logs_show(ctx: &Context, args: LogsShowArgs) -> Result<()> {
-	use std::fs::File;
-	use std::io::{BufRead, BufReader};
-
 	println!("Recent logs (last {} lines)", args.lines);
 
-	// Get the daemon log file path
-	let log_file_path = daemon_log_path(&ctx.data_dir);
-
-	if !log_file_path.exists() {
-		println!("No log file found at: {}", log_file_path.display());
+	let Some(lines) = read_recent_logs(&ctx.data_dir, args.lines)? else {
+		println!(
+			"No log file found in {}",
+			ctx.data_dir.join("logs").display()
+		);
 		println!("Start the daemon to begin logging");
 		return Ok(());
-	}
-
-	// Read the last N lines from the log file
-	let lines = read_last_lines(&log_file_path, args.lines)?;
+	};
 
 	for line in lines {
 		if let Some(formatted) = format_log_line(&line, &args) {
@@ -46,9 +49,6 @@ async fn run_logs_show(ctx: &Context, args: LogsShowArgs) -> Result<()> {
 
 /// Follow logs in real-time
 async fn run_logs_follow(ctx: &Context, args: LogsFollowArgs) -> Result<()> {
-	use sd_core::infra::daemon::types::EventFilter;
-	use sd_core::infra::event::Event;
-
 	println!("Following logs in real-time - Press Ctrl+C to exit");
 	if let Some(ref level) = args.level {
 		println!("Filtering by level: {}", level);
@@ -166,82 +166,43 @@ fn colorize_level(level: &str) -> String {
 	}
 }
 
-/// The daemon log to read under a data directory.
-///
-/// The daemon writes its logs to `<data dir>/logs`, and the CLI resolves the
-/// same data directory from `--data-dir` and `--instance` that it hands the
-/// daemon at launch, so it reads what that daemon wrote on every platform.
-fn daemon_log_path(data_dir: &std::path::Path) -> std::path::PathBuf {
-	let logs_dir = data_dir.join("logs");
-
-	// Check for today's log file first (with date suffix due to daily rotation)
-	let today = chrono::Utc::now().format("%Y-%m-%d").to_string();
-	let today_log = logs_dir.join(format!("daemon.log.{}", today));
-
-	if today_log.exists() {
-		return today_log;
-	}
-
-	// Fall back to the base log file name
-	let base_log = logs_dir.join("daemon.log");
-	if base_log.exists() {
-		return base_log;
-	}
-
-	// If neither exists, find the most recent log file
-	if let Ok(entries) = std::fs::read_dir(&logs_dir) {
-		let mut log_files: Vec<_> = entries
-			.filter_map(|entry| entry.ok())
-			.filter(|entry| {
-				entry
-					.file_name()
-					.to_string_lossy()
-					.starts_with("daemon.log")
-			})
-			.collect();
-
-		// Sort by modification time, most recent first
-		log_files.sort_by(|a, b| {
-			let a_time = a
-				.metadata()
-				.and_then(|m| m.modified())
-				.unwrap_or(std::time::UNIX_EPOCH);
-			let b_time = b
-				.metadata()
-				.and_then(|m| m.modified())
-				.unwrap_or(std::time::UNIX_EPOCH);
-			b_time.cmp(&a_time)
-		});
-
-		if let Some(most_recent) = log_files.first() {
-			return most_recent.path();
+/// Reads the most recent lines across size rotations in the resolved data directory.
+fn read_recent_logs(data_dir: &Path, limit: usize) -> Result<Option<Vec<String>>> {
+	let paths = daemon_log_paths(&data_dir.join("logs"))?;
+	let mut opened = false;
+	let mut lines = Vec::new();
+	for path in paths {
+		let file = match File::open(path) {
+			Ok(file) => file,
+			// Rollover can prune a segment after discovery.
+			Err(error) if error.kind() == io::ErrorKind::NotFound => continue,
+			Err(error) => return Err(error.into()),
+		};
+		opened = true;
+		let remaining = limit - lines.len();
+		if remaining == 0 {
+			break;
+		}
+		let mut tail = VecDeque::new();
+		for line in BufReader::new(file).lines() {
+			let line = match line {
+				Ok(line) => line,
+				// A failed file write can leave a partial UTF-8 record.
+				Err(error) if error.kind() == io::ErrorKind::InvalidData => continue,
+				Err(error) => return Err(error.into()),
+			};
+			if tail.len() == remaining {
+				tail.pop_front();
+			}
+			tail.push_back(line);
+		}
+		lines.extend(tail.into_iter().rev());
+		if lines.len() == limit {
+			break;
 		}
 	}
-
-	// Default to today's log file path even if it doesn't exist yet
-	today_log
-}
-
-/// Read the last N lines from a file efficiently
-fn read_last_lines(file_path: &std::path::Path, n: usize) -> Result<Vec<String>> {
-	use std::fs::File;
-	use std::io::{BufRead, BufReader, Seek, SeekFrom};
-
-	let file = File::open(file_path)?;
-	let mut reader = BufReader::new(file);
-
-	// For simplicity, read all lines and take the last N
-	// TODO: Optimize for large files by reading from the end
-	let lines: Result<Vec<String>, _> = reader.lines().collect();
-	let all_lines = lines?;
-
-	let start_idx = if all_lines.len() > n {
-		all_lines.len() - n
-	} else {
-		0
-	};
-
-	Ok(all_lines[start_idx..].to_vec())
+	lines.reverse();
+	Ok(opened.then_some(lines))
 }
 
 /// Format a log line based on user preferences
@@ -296,18 +257,13 @@ fn format_log_line(line: &str, args: &LogsShowArgs) -> Option<String> {
 
 /// Show recent historical logs before starting real-time streaming
 async fn show_recent_historical_logs(ctx: &Context, args: &LogsFollowArgs) -> Result<()> {
-	let log_file_path = daemon_log_path(&ctx.data_dir);
-
-	if !log_file_path.exists() {
+	let Some(lines) = read_recent_logs(&ctx.data_dir, 20)? else {
 		println!("No historical logs found");
 		return Ok(());
-	}
+	};
 
 	println!("Recent logs:");
 	println!("───────────────");
-
-	// Show last 2lines of historical logs
-	let lines = read_last_lines(&log_file_path, 20)?;
 
 	for line in lines {
 		// Convert LogsFollowArgs to LogsShowArgs for formatting
@@ -340,16 +296,71 @@ mod tests {
 		let data_dir = tempfile::tempdir().unwrap();
 		let logs_dir = data_dir.path().join("logs");
 		std::fs::create_dir_all(&logs_dir).unwrap();
-		let older = logs_dir.join("daemon.log.2020-01-01");
-		std::fs::write(&older, "line\n").unwrap();
+		let lines = || read_recent_logs(data_dir.path(), 20).unwrap();
+		assert_eq!(lines(), None);
+		std::fs::write(logs_dir.join("daemon.log.2020-01-01"), "previous\n").unwrap();
+		assert_eq!(lines().unwrap(), ["previous"]);
+		std::fs::write(logs_dir.join("daemon.log"), "undated\n").unwrap();
+		assert_eq!(lines().unwrap(), ["undated"]);
+		let today = Utc::now().date_naive();
+		std::fs::write(logs_dir.join(format!("daemon.log.{today}")), "daily\n").unwrap();
+		assert_eq!(lines().unwrap(), ["daily"]);
+	}
 
-		assert_eq!(daemon_log_path(data_dir.path()), older);
+	#[test]
+	fn reads_across_rotated_segments_in_numeric_order() {
+		let data_dir = tempfile::tempdir().unwrap();
+		let logs_dir = data_dir.path().join("logs");
+		std::fs::create_dir(&logs_dir).unwrap();
+		std::fs::write(logs_dir.join("daemon.log"), "legacy\n").unwrap();
+		std::fs::write(
+			logs_dir.join("daemon.log.2020-01-01.part-9"),
+			"eighth\nninth\n",
+		)
+		.unwrap();
+		std::fs::write(
+			logs_dir.join("daemon.log.2020-01-01.part-10"),
+			b"tenth\n\xff",
+		)
+		.unwrap();
+		std::fs::write(
+			logs_dir.join("daemon.log.2020-01-01.part-100.bak"),
+			"unrelated\n",
+		)
+		.unwrap();
 
-		let today = logs_dir.join(format!(
-			"daemon.log.{}",
-			chrono::Utc::now().format("%Y-%m-%d")
-		));
-		std::fs::write(&today, "line\n").unwrap();
-		assert_eq!(daemon_log_path(data_dir.path()), today);
+		assert_eq!(
+			read_recent_logs(data_dir.path(), 2).unwrap().unwrap(),
+			["ninth", "tenth"]
+		);
+		assert_eq!(
+			read_recent_logs(data_dir.path(), 20).unwrap().unwrap(),
+			["eighth", "ninth", "tenth"]
+		);
+	}
+
+	#[test]
+	fn reads_the_older_daemons_log_after_a_rollback() {
+		use std::io::Write;
+		use std::time::{Duration, SystemTime};
+
+		let data_dir = tempfile::tempdir().unwrap();
+		let logs_dir = data_dir.path().join("logs");
+		std::fs::create_dir(&logs_dir).unwrap();
+		let day = Utc::now().date_naive();
+		let written_first = SystemTime::UNIX_EPOCH + Duration::from_secs(60 * 60 * 24);
+		let mut segment = File::create(logs_dir.join(format!("daemon.log.{day}.part-1"))).unwrap();
+		writeln!(&mut segment, "new version").unwrap();
+		segment.set_modified(written_first).unwrap();
+		let mut legacy = File::create(logs_dir.join(format!("daemon.log.{day}"))).unwrap();
+		writeln!(&mut legacy, "rollback").unwrap();
+		legacy
+			.set_modified(written_first + Duration::from_secs(60))
+			.unwrap();
+
+		assert_eq!(
+			read_recent_logs(data_dir.path(), 20).unwrap().unwrap(),
+			["rollback"]
+		);
 	}
 }

@@ -10,5 +10,6 @@ pub mod client {
 pub mod dispatch;
 pub mod event_buffer;
 pub mod health;
+pub mod logs;
 pub mod rpc;
 pub mod types;
