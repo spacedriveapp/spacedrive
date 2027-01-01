@@ -168,3 +168,36 @@ for n in evil.bin.tmp-1-1 sd-linux-x86_64.tmp sd-linux-x86_64.tmp-1 sd-linux-x86
   state "{\"leftovers\":[\"$n\"]}"; out=$(run_gate); rc=$?
   check "gate still halts on $n" test "$rc" != 0
 done
+# Asset deletes and renames in order, as "<delete|rename> <name>", from the stub.
+# The live nightly.sha and provenance record are swapped only after every
+# binary has been swapped and the stale assets removed, so the updater's
+# fallback pointer never names binaries that are not there yet.
+meta_last() {
+  local payload=("$tmp/w/dist"/sd-*)
+  awk -v want="${#payload[@]}" '
+    $2 ~ /^nightly(\.sha|-provenance\.json)$/ { meta = 1; if ($1 == "rename") m[$2]++; next }
+    meta { late = 1; next }
+    $1 == "rename" { r++ }
+    $1 == "delete" { d++ }
+    END { exit !(!late && r >= want && d >= 1 && m["nightly.sha"] == 1 && m["nightly-provenance.json"] == 1) }
+  ' "$MOCK_S/order"
+}
+state "{\"leftovers\":[\"$WIN.tmp-1-1\"]}"; run_publish
+check "swap order: the publish succeeds" published
+check "swap order: nightly.sha and the record come after every binary and the stale removal" meta_last
+
+# A delete that answers 404 because the release read lagged is done, not fatal.
+# Here the rename after the delete fails once; the retry's read still lists the
+# deleted asset, so its second delete gets the 404.
+for n in nightly.sha nightly-provenance.json "$WIN"; do
+  state '{}'; fails "patch.$n" 1 "HTTP 500: boom"; fails "lag.$n" 1 lag; run_publish
+  check "lagged read, 404 on the delete of $n: the publish completes" published
+  check "lagged read, 404 on the delete of $n: the stub did answer a 404" test -e "$MOCK_S/answered404"
+done
+# Only a 404 on a delete is forgiven.
+state '{}'; before=$(live; meta); fails "delete.nightly.sha" 99 "HTTP 403: Resource not accessible by integration"; run_publish
+check "a 403 on a delete is still fatal" test "$rc" != 0 -a "$(tag_now)" = "$OLD"
+state '{}'; fails "patch.nightly.sha" 99 "gh: Not Found (HTTP 404)"; run_publish
+check "a 404 on a rename is still fatal" test "$rc" != 0 -a "$(tag_now)" = "$OLD"
+state '{}'; fails "upload.$WIN" 99 "gh: Not Found (HTTP 404)"; run_publish
+check "a 404 on an upload is still fatal" test "$rc" != 0 -a "$(calls | grep -c "^upload $WIN\$")" = 1

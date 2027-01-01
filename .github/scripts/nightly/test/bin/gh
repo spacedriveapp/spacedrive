@@ -5,7 +5,10 @@
 # file is an API error. Release writes (upload, edit, create, delete, asset
 # DELETE and PATCH) change that state. $MOCK_S/fail/<op>.<asset name> holds
 # "<times> <error message>" and fails that many calls. Nothing ever reaches the
-# network.
+# network. A DELETE of an asset id the release no longer holds answers 404.
+# $MOCK_S/fail/lag.<asset name> makes the next read of the release after that
+# asset's DELETE return the release as it was before the DELETE (a lagging
+# read). $MOCK_S/order lists asset deletes and renames by name.
 echo "gh $*" >> "$MOCK_LOG"
 R=$MOCK_S/api/releases__tags__nightly
 sha256f() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
@@ -35,11 +38,22 @@ case ${1:-} in
       id=${path##*/}
       name=$(jq -r --argjson id "$id" '.assets[] | select(.id == $id) | .name' "$R")
       case $method in
-        DELETE) inject "delete.${name%.tmp-*}"; edit_rel --argjson id "$id" '.assets |= map(select(.id != $id))' ;;
+        DELETE)
+          [ -n "$name" ] || { : > "$MOCK_S/answered404"; echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
+          inject "delete.${name%.tmp-*}"
+          echo "delete $name" >> "$MOCK_S/order"
+          lag=$MOCK_S/fail/lag.${name%.tmp-*}
+          if [ -e "$lag" ] && [ "$(cut -d' ' -f1 < "$lag")" -gt 0 ]; then
+            echo "$(($(cut -d' ' -f1 < "$lag") - 1)) lag" > "$lag"
+            cp "$R" "$R.stale"
+          fi
+          edit_rel --argjson id "$id" '.assets |= map(select(.id != $id))'
+          ;;
         PATCH)
           inject "patch.${field#name=}"
           jq -e --arg n "${field#name=}" 'any(.assets[]; .name == $n) | not' "$R" >/dev/null \
             || { echo "HTTP 422: Validation Failed (already_exists)" >&2; exit 1; }
+          echo "rename ${field#name=}" >> "$MOCK_S/order"
           edit_rel --argjson id "$id" --arg n "${field#name=}" '(.assets[] | select(.id == $id)).name = $n'
           ;;
       esac
@@ -50,6 +64,7 @@ case ${1:-} in
     mkdir -p "$MOCK_S/cnt"
     n=$(($(cat "$MOCK_S/cnt/$key" 2>/dev/null || echo 0) + 1)); echo "$n" > "$MOCK_S/cnt/$key"
     f=$MOCK_S/api/$key.$n; [ -e "$f" ] || f=$MOCK_S/api/$key
+    if [ "$key" = releases__tags__nightly ] && [ -e "$R.stale" ]; then f=$R.stale.served; mv "$R.stale" "$f"; fi
     [ -e "$f" ] || { echo "gh: Not Found (HTTP 404)" >&2; exit 1; }
     if [ "$(head -c 8 "$f")" = __FAIL__ ]; then echo "gh: HTTP 500" >&2; exit 1; fi
     if [ -n "$jqf" ]; then jq -r "$jqf" "$f"; else cat "$f"; fi

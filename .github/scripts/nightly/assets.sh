@@ -30,7 +30,14 @@ sha256_of() {
 read_rel() { rel=$(gh api "repos/$GH_REPO/releases/tags/$TAG" 2>"$ERR"); }
 rel_id() { jq -r --arg n "$1" '[.assets[] | select(.name == $n) | .id][0] // ""' <<<"$rel"; }
 rel_digest() { jq -r --arg n "$1" '[.assets[] | select(.name == $n) | .digest][0] // ""' <<<"$rel"; }
-delete_id() { gh api -X DELETE "repos/$GH_REPO/releases/assets/$1" >/dev/null 2>"$ERR"; }
+# An asset that is already gone is what a delete is after, so a 404 on a delete
+# counts as done: a re-read that lagged can name an asset an earlier attempt
+# removed. Nothing else does; every other error, and a 404 on any other call,
+# stays an error.
+delete_id() {
+  gh api -X DELETE "repos/$GH_REPO/releases/assets/$1" >/dev/null 2>"$ERR" && return 0
+  grep -qE 'HTTP 404' "$ERR"
+}
 
 # 408, 5xx and network errors are worth another attempt; so is "already
 # exists", which the next attempt resolves by reading the release. 75 is a

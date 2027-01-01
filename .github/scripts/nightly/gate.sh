@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Read-only, fail-closed gate that runs before the first mutating call of the
-# nightly publish step. It calls `gh api` GETs only (and provenance.sh map,
-# which is also GET only); it never repairs anything.
+# nightly publish. restore.sh runs before it and can change the release, so the
+# gate judges what restore.sh left. The gate itself calls `gh api` GETs only
+# (and provenance.sh map, which is also GET only); it never repairs anything.
 #
 # It checks that the release the previous run left behind is consistent:
 #
@@ -20,9 +21,10 @@
 # everything, reusing nothing, immediately before the caller's first mutation,
 # and only pass 2 decides. The concurrency group does not exclude manual or API
 # writers, and this gate does not make the multi-object release update atomic:
-# a run that halted or died midway leaves state that the next run's gate
-# detects and halts on. The gate does not predict whether a later tag push
-# will be accepted; the post-push tag check stays the detector for that.
+# a run that halted or died midway leaves state that restore.sh repairs when it
+# can (see restore.sh); what it does not repair, the next run's gate detects and
+# halts on. The gate does not predict whether a later tag push will be
+# accepted; the post-push tag check stays the detector for that.
 #
 # Inputs (environment): GH_REPO, SHA (this run's full commit), NIGHTLY_TAG
 # (default nightly), GITHUB_STEP_SUMMARY (optional); gh authenticated.

@@ -11,6 +11,12 @@
 # restore.sh repairs. One that dies after it, before the tag moves, is not
 # repaired by any run: the gate halts.
 #
+# A build that adds an asset name the previous record does not list (a new
+# platform) is not covered either. If the run dies after that asset is swapped
+# in, or while its temporary copy exists, restore.sh refuses (the release holds
+# a name the record does not list) and the gate halts on the extra asset. That
+# needs manual repair.
+#
 # Inputs (environment): see assets.sh.
 
 set -u
