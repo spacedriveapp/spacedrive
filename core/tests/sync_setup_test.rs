@@ -14,6 +14,9 @@ use tokio::time::timeout;
 mod wait;
 use wait::{wait_for_connected_device, wait_for_file, wait_until};
 
+#[path = "helpers/local_network.rs"]
+mod local_network;
+
 /// Alice's sync setup scenario
 #[tokio::test]
 #[ignore]
@@ -417,6 +420,7 @@ async fn carol_three_device_scenario() {
 /// Main test orchestrator
 #[tokio::test]
 async fn test_sync_setup_no_constraint_error() {
+	local_network::allow_networking();
 	println!("Testing sync setup with deterministic layouts...");
 
 	// Clean up
@@ -487,6 +491,7 @@ async fn test_sync_setup_no_constraint_error() {
 /// Three-device discovery test - verify shared resource sync enables automatic device discovery
 #[tokio::test]
 async fn test_three_device_discovery() {
+	local_network::allow_networking();
 	println!("Testing three-device automatic discovery via shared sync...");
 
 	// Clean up

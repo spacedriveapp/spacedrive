@@ -163,7 +163,9 @@ impl CopyStrategy for LocalMoveStrategy {
 			fs::create_dir_all(parent).await?;
 		}
 
-		placing.put(ctx, source_path, dest_path).await?;
+		placing
+			.put(ctx, source_path, dest_path, Some(source_path))
+			.await?;
 		let dest_path = placing.landed().unwrap_or(dest_path);
 
 		if let Some(callback) = progress_callback {
@@ -290,6 +292,7 @@ impl CopyStrategy for FastCopyStrategy {
 		}
 
 		let partial = partial_path(dest_path);
+		before_reading(source_path);
 		let copied = tokio::task::spawn_blocking({
 			let source_path = source_path.to_path_buf();
 			let partial = partial.clone();
@@ -317,7 +320,10 @@ impl CopyStrategy for FastCopyStrategy {
 				return Err(error.into());
 			}
 		}
-		if let Err(error) = placing.put(ctx, &partial, dest_path).await {
+		if let Err(error) = placing
+			.put(ctx, &partial, dest_path, Some(source_path))
+			.await
+		{
 			let _ = fs::remove_file(&partial).await;
 			return Err(error.into());
 		}
@@ -1035,7 +1041,7 @@ async fn copy_single_file_with_offset<'a>(
 	.await;
 	let placed = match result {
 		Ok(total_copied) => placing
-			.put(ctx, &partial, destination)
+			.put(ctx, &partial, destination, Some(source))
 			.await
 			.map(|at| (total_copied, at)),
 		Err(error) => Err(error),
@@ -1409,7 +1415,7 @@ async fn copy_link(
 	let was = Stamp::read(from).await?;
 	let partial = partial_path(to);
 	link::recreate(from, &partial).await?;
-	match placing.put(ctx, &partial, to).await {
+	match placing.put(ctx, &partial, to, Some(from)).await {
 		Ok(at) => {
 			placing.carried(from, was, at);
 			Ok(())

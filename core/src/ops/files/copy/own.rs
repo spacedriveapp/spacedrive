@@ -11,7 +11,14 @@ use std::{
 };
 
 use super::paths::folded;
-use crate::service::network::protocol::staged_receive::identity;
+use crate::service::network::protocol::staged_receive::numbers;
+
+/// Any file number but 0. An all-ones number is kept here, unlike in
+/// `identity`: two items that share it are then taken for one, which only
+/// leaves more in place.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+	numbers(path).ok().filter(|&(_, file)| file != 0)
+}
 
 /// Shared by everything one job run puts in place.
 #[derive(Debug, Clone, Default)]

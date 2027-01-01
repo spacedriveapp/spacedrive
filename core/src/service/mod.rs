@@ -127,6 +127,8 @@ impl Services {
 			} else {
 				info!("Networking enabled in config but not initialized - call init_networking() first");
 			}
+		} else if !sd_network_guard::permits_networking() {
+			info!("Networking not started: this is a test build and the test did not ask for it");
 		} else {
 			info!("Networking disabled in configuration");
 		}
