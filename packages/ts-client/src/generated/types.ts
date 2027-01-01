@@ -2617,7 +2617,12 @@ error_type: string } } | { LibraryStatisticsUpdated: { library_id: string; stati
  * Refresh event - signals that all frontend caches should be invalidated
  * Emitted after major data recalculations (e.g., volume unique_bytes refresh)
  */
-"Refresh" | { ProxyPairingConfirmationRequired: { session_id: string; vouchee_device_name: string; vouchee_device_os: string; voucher_device_name: string; voucher_device_id: string; expires_at: string } } | { ProxyPairingVouchingReady: { session_id: string; vouchee_device_id: string } } | { VolumeAdded: Volume } | { VolumeRemoved: { fingerprint: VolumeFingerprint } } | { VolumeUpdated: { fingerprint: VolumeFingerprint; old_info: VolumeInfo; new_info: VolumeInfo } } | { VolumeSpeedTested: { fingerprint: VolumeFingerprint; read_speed_mbps: number; write_speed_mbps: number } } | { VolumeMountChanged: { fingerprint: VolumeFingerprint; is_mounted: boolean; 
+"Refresh" | { ProxyPairingConfirmationRequired: { session_id: string; 
+/**
+ * With `vouchee_node_id`, names the device an answer applies to.
+ * The names below are the voucher's choice.
+ */
+vouchee_device_id: string; vouchee_node_id: string; reason: VouchPromptReason; vouchee_device_name: string; vouchee_device_os: string; voucher_device_name: string; voucher_device_id: string; expires_at: string } } | { ProxyPairingVouchingReady: { session_id: string; vouchee_device_id: string } } | { VolumeAdded: Volume } | { VolumeRemoved: { fingerprint: VolumeFingerprint } } | { VolumeUpdated: { fingerprint: VolumeFingerprint; old_info: VolumeInfo; new_info: VolumeInfo } } | { VolumeSpeedTested: { fingerprint: VolumeFingerprint; read_speed_mbps: number; write_speed_mbps: number } } | { VolumeMountChanged: { fingerprint: VolumeFingerprint; is_mounted: boolean; 
 /**
  * Mounted, unmounted, or locked: what the volume became. A dataset
  * whose key is unloaded after it was already unmounted changes
@@ -5917,7 +5922,11 @@ export type PairCancelInput = { session_id: string };
 
 export type PairCancelOutput = { cancelled: boolean };
 
-export type PairConfirmProxyInput = { session_id: string; accepted: boolean };
+export type PairConfirmProxyInput = { session_id: string; 
+/**
+ * The device and node the prompt showed
+ */
+vouchee_device_id: string; vouchee_node_id: string; accepted: boolean };
 
 export type PairConfirmProxyOutput = { success: boolean; error: string | null };
 
@@ -9341,6 +9350,23 @@ volume_id: string;
  * Whether the operation was successful
  */
 success: boolean };
+
+/**
+ * Why this device asks the user about a vouch
+ */
+export type VouchPromptReason = 
+/**
+ * Vouched devices are not accepted automatically here
+ */
+"ConfirmationRequired" | 
+/**
+ * The device, or its node, was unpaired here and has not paired since
+ */
+"UnpairedHere" | 
+/**
+ * Whether it was unpaired here could not be read
+ */
+"UnpairingUnknown";
 
 export type VouchState = { device_id: string; device_name: string; status: VouchStatus; updated_at: string; reason: string | null };
 

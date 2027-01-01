@@ -13,6 +13,8 @@ use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
 mod disk_errors;
+#[path = "prompt_tests.rs"]
+mod prompt_tests;
 
 pub(super) struct Node {
 	pub(super) handler: PairingProtocolHandler,
@@ -110,11 +112,17 @@ impl Node {
 	/// The next pairing message this node sent, with its destination.
 	fn sent(&mut self) -> Option<(EndpointId, PairingMessage)> {
 		while let Ok(command) = self.commands.try_recv() {
-			if let EventLoopCommand::SendMessageToNode { node_id, data, .. }
-			| EventLoopCommand::SendVouch { node_id, data, .. } = command
-			{
-				return Some((node_id, serde_json::from_slice(&data).unwrap()));
-			}
+			let (node_id, data) = match command {
+				EventLoopCommand::SendMessageToNode { node_id, data, .. }
+				| EventLoopCommand::SendVouch { node_id, data, .. } => (node_id, data),
+				EventLoopCommand::SendCompletion {
+					node_id,
+					completion,
+					..
+				} => (node_id, completion.encode().unwrap()),
+				_ => continue,
+			};
+			return Some((node_id, serde_json::from_slice(&data).unwrap()));
 		}
 		None
 	}
@@ -332,6 +340,18 @@ fn vouch_request(voucher: &Node, info: &DeviceInfo) -> PairingMessage {
 	}
 }
 
+/// Answer a session's prompt about the device and node it showed.
+async fn confirm(node: &Node, session_id: Uuid, accepted: bool) -> Result<()> {
+	let (device, vouchee_node) = {
+		let pending = node.handler.pending_proxy_confirmations.read().await;
+		let open = pending.get(&session_id).expect("a prompt is open");
+		(open.vouchee_device_info.device_id, open.vouchee_node_id)
+	};
+	node.handler
+		.confirm_proxy_pairing(session_id, device, vouchee_node, accepted)
+		.await
+}
+
 /// A registry change made while a message is being handled.
 enum Change<'a> {
 	Pair(&'a DeviceInfo),
@@ -496,11 +516,7 @@ async fn vouch(
 	target.receive(request, voucher.node()).await;
 	if !auto_accept {
 		assert!(target.keys_for(vouchee.id()).await.is_none());
-		target
-			.handler
-			.confirm_proxy_pairing(session_id, true)
-			.await
-			.unwrap();
+		confirm(&target, session_id, true).await.unwrap();
 	}
 	let (to, response) = target.sent().expect("target answers the voucher");
 	assert_eq!(to, voucher.node());
@@ -1058,11 +1074,7 @@ async fn completion_keeps_devices_already_paired() {
 		target.receive(request, voucher.node()).await;
 		if target.id() == first_id {
 			// It unpaired the vouchee, so it is asked.
-			let handler = &target.handler;
-			handler
-				.confirm_proxy_pairing(session_id, true)
-				.await
-				.unwrap();
+			confirm(target, session_id, true).await.unwrap();
 		}
 		let (_, response) = target.sent().unwrap();
 		voucher.receive(response, target.node()).await;
@@ -1120,7 +1132,7 @@ async fn confirmation_repeats_the_vouch_checks() {
 	target.receive(request, voucher.node()).await;
 	target.register(&vouchee, PairingType::Direct).await;
 	let before = target.paired().await;
-	let confirmed = target.handler.confirm_proxy_pairing(session_id, true).await;
+	let confirmed = confirm(&target, session_id, true).await;
 	assert!(before == target.paired().await);
 	assert!(confirmed.is_err());
 	assert_eq!(
@@ -1142,7 +1154,7 @@ async fn confirmation_repeats_the_vouch_checks() {
 		.await
 		.unwrap();
 	let before = target.paired().await;
-	let confirmed = target.handler.confirm_proxy_pairing(session_id, true).await;
+	let confirmed = confirm(&target, session_id, true).await;
 	assert!(before == target.paired().await);
 	assert!(confirmed.is_err());
 	assert_eq!(
@@ -1641,7 +1653,7 @@ async fn a_vouch_for_an_unpaired_device_asks_first() {
 
 	// Accepting it here pairs it, and settles the matter.
 	let (session_id, _) = deliver(&voucher, &mut target, &removed).await;
-	let confirmed = target.handler.confirm_proxy_pairing(session_id, true).await;
+	let confirmed = confirm(&target, session_id, true).await;
 	confirmed.unwrap();
 	target.restart_registry().await;
 	assert!(target.keys_for(removed.device_id).await.is_some());
@@ -1889,7 +1901,9 @@ async fn written(voucher: &mut Node, remote: &Endpoint) -> Vec<u8> {
 	while let Ok(command) = voucher.commands.try_recv() {
 		if matches!(
 			command,
-			EventLoopCommand::SendVouch { .. } | EventLoopCommand::SendMessageToNode { .. }
+			EventLoopCommand::SendVouch { .. }
+				| EventLoopCommand::SendCompletion { .. }
+				| EventLoopCommand::SendMessageToNode { .. }
 		) {
 			commands.send(command).unwrap();
 		}
@@ -1955,7 +1969,8 @@ async fn a_waiting_completion_is_written_only_while_its_devices_are_paired() {
 			}
 		}
 		let data = written(&mut voucher, &remote).await;
-		assert_eq!(data.is_empty(), unpaired.is_some(), "{unpaired:?}");
+		// Without the accepted device, the rest of the completion still goes.
+		assert_eq!(data.is_empty(), unpaired == Some("vouchee"), "{unpaired:?}");
 		if let Some(message) = data.get(4..) {
 			let message = serde_json::from_slice(message).unwrap();
 			vouchee.receive(message, voucher.node()).await;

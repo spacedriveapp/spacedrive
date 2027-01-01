@@ -6,7 +6,7 @@ use crate::service::network::{
 		PAIRING_ALPN, REMOTE_OPS_ALPN, SYNC_ALPN,
 	},
 	device::{DeviceRegistry, PairingLease},
-	protocol::ProtocolRegistry,
+	protocol::{pairing::PendingCompletion, ProtocolRegistry},
 	utils::{logging::NetworkLogger, NetworkIdentity},
 	NetworkingError, Result,
 };
@@ -54,6 +54,14 @@ pub enum EventLoopCommand {
 		node_id: EndpointId,
 		data: Vec<u8>,
 		leases: Vec<PairingLease>,
+	},
+	/// The end of a vouch, for the device that was vouched for. It is dropped
+	/// if that device is unpaired before it is written, and lists only the
+	/// accepted devices still paired then.
+	SendCompletion {
+		node_id: EndpointId,
+		completion: Box<PendingCompletion>,
+		lease: PairingLease,
 	},
 
 	// Shutdown
@@ -557,7 +565,8 @@ impl NetworkingEventLoop {
 
 				if let Some(node_id) = node_id {
 					// Send to node
-					self.send_to_node(node_id, &protocol, data, &[]).await;
+					self.send_to_node(node_id, &protocol, || Ok(data), &[])
+						.await;
 				} else {
 					self.logger
 						.warn(&format!("No node ID found for device {}", device_id))
@@ -570,7 +579,8 @@ impl NetworkingEventLoop {
 				protocol,
 				data,
 			} => {
-				self.send_to_node(node_id, &protocol, data, &[]).await;
+				self.send_to_node(node_id, &protocol, || Ok(data), &[])
+					.await;
 			}
 
 			EventLoopCommand::SendVouch {
@@ -578,7 +588,17 @@ impl NetworkingEventLoop {
 				data,
 				leases,
 			} => {
-				self.send_to_node(node_id, "pairing", data, &leases).await;
+				self.send_to_node(node_id, "pairing", || Ok(data), &leases)
+					.await;
+			}
+
+			EventLoopCommand::SendCompletion {
+				node_id,
+				completion,
+				lease,
+			} => {
+				self.send_to_node(node_id, "pairing", || completion.encode(), &[lease])
+					.await;
 			}
 
 			EventLoopCommand::ConnectionLost {
@@ -784,21 +804,16 @@ impl NetworkingEventLoop {
 	}
 
 	/// Send a message to a specific node, unless one of `leases` has ended by
-	/// the time it can be written
+	/// the time it can be written. `data` is called at that time.
 	async fn send_to_node(
 		&self,
 		node_id: EndpointId,
 		protocol: &str,
-		data: Vec<u8>,
+		data: impl FnOnce() -> serde_json::Result<Vec<u8>> + Send,
 		leases: &[PairingLease],
 	) {
 		self.logger
-			.debug(&format!(
-				"Sending {} message to {} ({} bytes)",
-				protocol,
-				node_id,
-				data.len()
-			))
+			.debug(&format!("Sending {} message to {}", protocol, node_id))
 			.await;
 
 		// Determine ALPN based on protocol
@@ -864,6 +879,19 @@ impl NetworkingEventLoop {
 .await;
 									return;
 								}
+
+								let data = match data() {
+									Ok(data) => data,
+									Err(e) => {
+										self.logger
+											.error(&format!(
+												"Failed to encode {} message: {}",
+												protocol, e
+											))
+											.await;
+										return;
+									}
+								};
 
 								// Both handlers read a length before the message
 								let len = data.len() as u32;
@@ -964,6 +992,16 @@ impl NetworkingEventLoop {
 										.await;
 									return;
 								}
+
+								let data = match data() {
+									Ok(data) => data,
+									Err(e) => {
+										self.logger
+											.error(&format!("Failed to encode message: {}", e))
+											.await;
+										return;
+									}
+								};
 
 								// Send message length (big-endian u32)
 								let len = data.len() as u32;
