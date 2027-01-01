@@ -168,7 +168,7 @@ impl ExplorerPane {
 			.await
 			.unwrap_or_else(|| (UNTITLED.to_owned(), Err(CommandError::dropped())));
 			match sent {
-				Ok(()) => rename_once_listed(this, parent, name, asked, runtime, cx).await,
+				Ok(()) => rename_once_listed(this, name, asked, runtime, cx).await,
 				Err(CommandError::Refused(why)) => {
 					let _ = this.update_in(cx, |pane, window, cx| {
 						pane.refused(format!("Could not create '{name}'"), why, window, cx)
@@ -444,7 +444,6 @@ const ELSEWHERE_TICKS: [u32; 3] = [8, 24, 60];
 /// Wait for `name` to arrive in the listing of `parent`, then rename it.
 async fn rename_once_listed(
 	this: WeakEntity<ExplorerPane>,
-	parent: SdPath,
 	name: String,
 	asked: Asked,
 	runtime: Option<DaemonRuntime>,
@@ -468,15 +467,11 @@ async fn rename_once_listed(
 				};
 				let call = async move { explorer.directory_listing(library, input).await };
 				let listing = on_daemon(runtime.clone(), call).await;
-				let index = listing.and_then(Result::ok).and_then(|listing| {
-					let wanted = parent.clone();
-					listing.files.iter().position(|file| {
-						file.name == name
-							&& matches!((&file.sd_path, &wanted),
-							(SdPath::Physical { path, .. }, SdPath::Physical { path: parent, .. })
-								if path.parent() == Some(parent.as_path()))
-					})
-				});
+				// By name alone: the daemon may spell the rows' paths
+				// differently from the folder that was asked for.
+				let index = listing
+					.and_then(Result::ok)
+					.and_then(|listing| listing.files.iter().position(|file| file.name == name));
 				// Scrolling there has the view ask for that page.
 				if let Some(index) = index {
 					let _ = this.update(cx, |pane, cx| {

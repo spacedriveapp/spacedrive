@@ -1640,6 +1640,12 @@ impl ExplorerClient for PagedDisk {
 			let limit = input.limit.map_or(usize::MAX, |limit| limit as usize);
 			let mut output = list_disk(input)?;
 			output.files = output.files.into_iter().skip(start).take(limit).collect();
+			// As core does on macOS, spell rows by the volume they are on.
+			for file in &mut output.files {
+				if let SdPath::Physical { path, .. } = &mut file.sd_path {
+					*path = Path::new("/System/Volumes/Data").join(path.strip_prefix("/").unwrap());
+				}
+			}
 			Ok(output)
 		})
 	}
