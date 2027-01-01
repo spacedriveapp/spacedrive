@@ -31,12 +31,26 @@ use sd_native_theme::{ActiveTheme as _, Icon};
 
 use crate::{Button, ButtonSize, ButtonVariant, Glyph};
 
-actions!(dialog, [Dismiss, Confirm, PressClose]);
+actions!(
+	dialog,
+	[
+		Dismiss,
+		Confirm,
+		PressClose,
+		PressCta,
+		FocusNext,
+		FocusPrevious,
+		FocusClose,
+		FocusCta
+	]
+);
 
 /// The key context of an open dialog's panel.
 pub const KEY_CONTEXT: &str = "Dialog";
 /// The key context of the focused Close button.
 pub const CLOSE_KEY_CONTEXT: &str = "DialogClose";
+/// The key context of the focused CTA.
+pub const CTA_KEY_CONTEXT: &str = "DialogCta";
 
 /// `rounded-xl` (Dialog.tsx:328, 347).
 const RADIUS_XL: Pixels = px(12.0);
@@ -60,6 +74,16 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 		// On the focused Close button, Enter and Space press it.
 		KeyBinding::new("enter", PressClose, Some(CLOSE_KEY_CONTEXT)),
 		KeyBinding::new("space", PressClose, Some(CLOSE_KEY_CONTEXT)),
+		// And on the focused CTA, which is the keyboard's way through a
+		// danger dialog: move to it, then press it.
+		KeyBinding::new("enter", PressCta, Some(CTA_KEY_CONTEXT)),
+		KeyBinding::new("space", PressCta, Some(CTA_KEY_CONTEXT)),
+		// Between the footer's buttons. A field inside binds the arrows
+		// itself, deeper, and keeps them.
+		KeyBinding::new("tab", FocusNext, Some(KEY_CONTEXT)),
+		KeyBinding::new("shift-tab", FocusPrevious, Some(KEY_CONTEXT)),
+		KeyBinding::new("left", FocusClose, Some(KEY_CONTEXT)),
+		KeyBinding::new("right", FocusCta, Some(KEY_CONTEXT)),
 	]
 }
 
@@ -187,8 +211,16 @@ struct Open {
 	focus: FocusHandle,
 	/// The Close button's handle; a danger dialog opens with it focused.
 	close_focus: FocusHandle,
+	cta_focus: FocusHandle,
 	previous_focus: Option<FocusHandle>,
 	_trap: Subscription,
+}
+
+/// A button of a dialog's footer.
+#[derive(Clone, Copy)]
+enum Footer {
+	Close,
+	Cta,
 }
 
 /// Holds a window's open dialogs and draws them over it. Render it anywhere
@@ -215,6 +247,7 @@ impl DialogHost {
 	) -> (DialogId, oneshot::Receiver<DialogResult>) {
 		let focus = cx.focus_handle();
 		let close_focus = cx.focus_handle();
+		let cta_focus = cx.focus_handle();
 		let previous_focus = window.focused(cx);
 		let initial = match &dialog.initial_focus {
 			Some(initial) => initial.clone(),
@@ -241,6 +274,7 @@ impl DialogHost {
 			dialog,
 			focus,
 			close_focus,
+			cta_focus,
 			previous_focus,
 			_trap: trap,
 		});
@@ -285,6 +319,44 @@ impl DialogHost {
 			.is_some_and(|open| open.close_focus.is_focused(window))
 	}
 
+	/// Whether the top dialog's CTA has focus.
+	pub fn is_cta_focused(&self, window: &Window) -> bool {
+		self.stack
+			.top()
+			.is_some_and(|open| open.cta_focus.is_focused(window))
+	}
+
+	/// Move focus between dialog `id`'s buttons. `to` picks one from
+	/// whether Close and the CTA have focus now; a dialog without an
+	/// enabled CTA only has Close.
+	fn move_focus(
+		&mut self,
+		id: DialogId,
+		to: impl FnOnce(bool, bool) -> Footer,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) {
+		let cta = self.cta_enabled(id);
+		let Some(open) = self.stack.get(id) else {
+			return;
+		};
+		let target = match to(
+			open.close_focus.is_focused(window),
+			open.cta_focus.is_focused(window),
+		) {
+			Footer::Cta if cta => open.cta_focus.clone(),
+			_ => open.close_focus.clone(),
+		};
+		window.focus(&target, cx);
+		cx.notify();
+	}
+
+	fn cta_enabled(&self, id: DialogId) -> bool {
+		self.stack
+			.get(id)
+			.is_some_and(|open| open.dialog.cta_label.is_some() && !open.dialog.cta_disabled)
+	}
+
 	/// Enable or disable dialog `id`'s CTA while it is open, as a field's
 	/// validity changes.
 	pub fn set_cta_disabled(&mut self, id: DialogId, disabled: bool, cx: &mut Context<Self>) {
@@ -296,8 +368,9 @@ impl DialogHost {
 		}
 	}
 
-	/// Whether Enter may confirm dialog `id`: it has an enabled CTA that is
-	/// not a danger CTA. A danger dialog confirms by mouse only.
+	/// Whether Enter may confirm dialog `id` without its CTA focused: it has
+	/// an enabled CTA that is not a danger CTA. A danger CTA takes a click,
+	/// or a move to it first.
 	fn keyboard_confirms(&self, id: DialogId) -> bool {
 		self.stack.get(id).is_some_and(|open| {
 			let dialog = &open.dialog;
@@ -383,8 +456,9 @@ impl DialogHost {
 				gpui::transparent_black()
 			})
 			.child(close_button);
+		let cta_focused = open.cta_focus.is_focused(window);
 		let cta = dialog.cta_label.clone().map(|label| {
-			Button::new(("dialog-cta", id.0), label)
+			let button = Button::new(("dialog-cta", id.0), label)
 				.variant(if dialog.cta_danger {
 					ButtonVariant::Colored
 				} else {
@@ -399,7 +473,24 @@ impl DialogHost {
 							host.resolve(id, DialogResult::Confirmed, window, cx)
 						});
 					}
+				});
+			div()
+				.key_context(CTA_KEY_CONTEXT)
+				.track_focus(&open.cta_focus)
+				.debug_selector(|| "dialog-cta".into())
+				.on_action(cx.listener(move |host, _: &PressCta, window, cx| {
+					if host.cta_enabled(id) {
+						host.resolve(id, DialogResult::Confirmed, window, cx)
+					}
+				}))
+				.rounded(px(8.0))
+				.border_2()
+				.border_color(if cta_focused {
+					theme.accent
+				} else {
+					gpui::transparent_black()
 				})
+				.child(button)
 		});
 		let footer = div()
 			.flex()
@@ -424,6 +515,20 @@ impl DialogHost {
 				if host.keyboard_confirms(id) {
 					host.resolve(id, DialogResult::Confirmed, window, cx)
 				}
+			}))
+			.on_action(cx.listener(move |host, _: &FocusNext, window, cx| {
+				let to = |close, _| if close { Footer::Cta } else { Footer::Close };
+				host.move_focus(id, to, window, cx)
+			}))
+			.on_action(cx.listener(move |host, _: &FocusPrevious, window, cx| {
+				let to = |_, cta| if cta { Footer::Close } else { Footer::Cta };
+				host.move_focus(id, to, window, cx)
+			}))
+			.on_action(cx.listener(move |host, _: &FocusClose, window, cx| {
+				host.move_focus(id, |_, _| Footer::Close, window, cx)
+			}))
+			.on_action(cx.listener(move |host, _: &FocusCta, window, cx| {
+				host.move_focus(id, |_, _| Footer::Cta, window, cx)
 			}))
 			// A click in the panel is not a click outside.
 			.on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())

@@ -653,6 +653,72 @@ fn cancel_escape_and_enter_in_the_real_dialog_delete_nothing(cx: &mut TestAppCon
 	assert!(matches!(f.sent().as_slice(), [Request::Delete(input)] if input.permanent));
 }
 
+impl Fixture {
+	fn cta_focused(&mut self) -> bool {
+		let pane = self.pane.clone();
+		self.cx
+			.update(|window, cx| pane.read(cx).dialogs.read(cx).is_cta_focused(window))
+	}
+}
+
+#[gpui::test]
+fn enter_as_the_delete_dialog_opens_deletes_nothing(cx: &mut TestAppContext) {
+	let mut f = fixture("enter-at-once", cx);
+	f.select(&["a.txt"]);
+	f.press(DELETE_KEYS);
+	assert!(!f.cta_focused());
+	f.press("enter");
+	assert!(!f.dialog_open());
+	assert!(f.sent().is_empty());
+}
+
+#[gpui::test]
+fn the_keyboard_reaches_delete_and_presses_it(cx: &mut TestAppContext) {
+	let mut f = fixture("keys-confirm", cx);
+	let mut sent = 0;
+	for (moves, press) in [
+		(&["tab"][..], "enter"),
+		(&["shift-tab"][..], "space"),
+		(&["right"][..], "enter"),
+		(&["tab", "tab", "tab"][..], "space"),
+	] {
+		f.select(&["a.txt"]);
+		f.press(DELETE_KEYS);
+		for key in moves {
+			f.press(key);
+		}
+		assert!(f.cta_focused(), "{moves:?}");
+		assert!(f.sent().len() == sent, "moving sends nothing");
+		f.press(press);
+		sent += 1;
+		assert!(!f.dialog_open(), "{moves:?} {press}");
+		assert_eq!(f.sent().len(), sent, "{moves:?} {press}");
+		f.cx.run_until_parked();
+	}
+}
+
+#[gpui::test]
+fn moving_back_to_cancel_or_escaping_deletes_nothing(cx: &mut TestAppContext) {
+	let mut f = fixture("keys-cancel", cx);
+	f.select(&["a.txt"]);
+	for keys in [
+		&["tab", "tab", "enter"][..],
+		&["shift-tab", "shift-tab", "space"][..],
+		&["right", "left", "enter"][..],
+		&["left", "space"][..],
+		&["tab", "escape"][..],
+		&["right", "escape"][..],
+	] {
+		f.press(DELETE_KEYS);
+		assert!(f.dialog_open(), "{keys:?}");
+		for key in keys {
+			f.press(key);
+		}
+		assert!(!f.dialog_open(), "{keys:?}");
+		assert!(f.sent().is_empty(), "{keys:?}");
+	}
+}
+
 #[gpui::test]
 fn no_file_command_acts_on_hidden_rows_during_a_search(cx: &mut TestAppContext) {
 	let mut f = fixture("hidden", cx);
