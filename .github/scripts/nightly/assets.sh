@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by publish-assets.sh and restore.sh: replaces release assets without
 # `gh release upload --clobber`, which deletes the old asset before it uploads
 # the new one and does not retry HTTP 408.

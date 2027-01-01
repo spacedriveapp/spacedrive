@@ -1,3 +1,4 @@
+# shellcheck shell=bash
 # Sourced by gate.sh and assets.sh. An asset is uploaded under
 # `<asset name>.tmp-<run id>-<run attempt>` and renamed once its digest checks
 # out, so a run that died can leave such a file behind. No updater looks an
