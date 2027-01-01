@@ -1967,3 +1967,44 @@ fn a_finished_rename_says_failures_are_not_reported(cx: &mut TestAppContext) {
 		.as_ref()
 		.is_some_and(|b| b.contains("not reported")));
 }
+
+/// Only a permanent delete of a folder can leave it half gone.
+#[gpui::test]
+fn only_a_permanent_folder_delete_warns_of_lost_contents(cx: &mut TestAppContext) {
+	let mut f = fixture("partial-delete", cx);
+	let failed = serde_json::json!({"type": "FileDelete", "data":
+		{"deleted_count": 0, "failed_count": 1, "skipped_count": 0, "total_bytes": 0}});
+	let mut known: Vec<String> = Vec::new();
+	for (row, keys, confirm, warns) in [
+		("Docs", DELETE_KEYS, &["tab", "enter"][..], true),
+		("a.txt", DELETE_KEYS, &["tab", "enter"][..], false),
+		("Docs", TRASH_KEYS, &["enter"][..], false),
+	] {
+		f.select(&[row]);
+		f.press(keys);
+		for key in confirm {
+			f.press(key);
+		}
+		f.cx.run_until_parked();
+		// The id of a permanent folder delete is kept from its receipt.
+		let new: Vec<String> = f.pane.read_with(&f.cx, |pane, _| {
+			assert_eq!(pane.folder_deletes.unanswered, 0);
+			let jobs = pane.folder_deletes.jobs.iter();
+			jobs.filter(|job| !known.contains(job)).cloned().collect()
+		});
+		assert_eq!(new.len(), usize::from(warns), "{row} {keys}");
+		known.extend(new.clone());
+		f.hear(Event::JobCompleted {
+			job_id: new
+				.first()
+				.cloned()
+				.unwrap_or_else(|| format!("{row}{keys}")),
+			job_type: "delete_files".into(),
+			output: Some(failed.clone()),
+		});
+		let toasts = f.toasts();
+		let body = toasts.last().and_then(|toast| toast.body.clone());
+		let body = body.expect("a failure says more");
+		assert_eq!(body.contains("may be gone"), warns, "{row} {keys}: {body}");
+	}
+}

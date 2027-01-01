@@ -45,6 +45,7 @@ use crate::grid::{GridEvent, GridView};
 use crate::keyboard::{explorer_has_focus, ExplorerKeyboard, KeyOutcome};
 use crate::list::{local, ListEvent, ListView};
 use crate::marquee::{auto_scroll, Marquee};
+use crate::ops::basics::FolderDeletes;
 use crate::ops::flows::{self, DeletePermanently, PasteMove};
 use crate::rename::RenameField;
 use crate::search::{CloseSearch, SearchResults};
@@ -90,6 +91,7 @@ pub struct ExplorerPane {
 	device_load: Option<Task<()>>,
 	/// A paste is reading the folder it goes into.
 	pub(crate) preparing_paste: bool,
+	pub(crate) folder_deletes: FolderDeletes,
 	pub(crate) renaming: Option<(Entity<RenameField>, Subscription)>,
 	keyboard: ExplorerKeyboard,
 	/// A press that may become a box selection, and where it started.
@@ -123,6 +125,7 @@ impl ExplorerPane {
 			device_library: None,
 			device_load: None,
 			preparing_paste: false,
+			folder_deletes: Default::default(),
 			renaming: None,
 			keyboard: ExplorerKeyboard::default(),
 			marquee: None,

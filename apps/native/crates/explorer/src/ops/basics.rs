@@ -373,7 +373,8 @@ impl ExplorerPane {
 			}
 			_ => return,
 		};
-		let Some(toast) = job_toast(&job_type, end.as_ref()) else {
+		let folder_delete = job_type == "delete_files" && self.folder_deletes.may_include(&job_id);
+		let Some(toast) = job_toast(&job_type, end.as_ref(), folder_delete) else {
 			return;
 		};
 		#[cfg(test)]
@@ -399,9 +400,9 @@ enum End {
 }
 
 /// The toast for a file job that started (`end` is none) or ended; none for
-/// other jobs. A finished job may still have skipped or failed some items, so
-/// no title says more than that it finished.
-fn job_toast(job_type: &str, end: Option<&End>) -> Option<Toast> {
+/// other jobs. `folder_delete` says the job may be a permanent delete of a
+/// folder.
+fn job_toast(job_type: &str, end: Option<&End>, folder_delete: bool) -> Option<Toast> {
 	// A move made with `files.copy` runs as a `file_copy` job.
 	let (running, noun) = match job_type {
 		"file_copy" => ("Copying or moving files", "Copy or move"),
@@ -412,7 +413,7 @@ fn job_toast(job_type: &str, end: Option<&End>) -> Option<Toast> {
 	};
 	Some(match end {
 		None => Toast::info(format!("{running}\u{2026}")).sticky(),
-		Some(End::Finished(counts)) => finished_toast(noun, counts.as_ref()),
+		Some(End::Finished(counts)) => finished_toast(noun, counts.as_ref(), folder_delete),
 		Some(End::Failed(why)) => Toast::error(format!("{noun} failed"))
 			.body(format!("{why}. Some items may have changed.")),
 		Some(End::Canceled) => {
@@ -423,7 +424,7 @@ fn job_toast(job_type: &str, end: Option<&End>) -> Option<Toast> {
 
 /// Core ends a job as completed when items in it failed, so the counts say
 /// how it went. Without them nothing is claimed.
-fn finished_toast(noun: &str, counts: Option<&ItemCounts>) -> Toast {
+fn finished_toast(noun: &str, counts: Option<&ItemCounts>, folder_delete: bool) -> Toast {
 	let Some(counts) = counts else {
 		return Toast::info(format!("{noun} finished"))
 			.body("Skipped or failed items are not reported. Check the folder.");
@@ -453,6 +454,10 @@ fn finished_toast(noun: &str, counts: Option<&ItemCounts>) -> Toast {
 			"The rest finished.".to_string(),
 		)
 	};
+	// A folder that failed to delete may have lost part of what it held.
+	if folder_delete {
+		body.push_str(" Some of its contents may be gone.");
+	}
 	for more in [counts.reason.as_ref().map(|why| format!("{why}.")), skipped]
 		.into_iter()
 		.flatten()
@@ -461,6 +466,21 @@ fn finished_toast(noun: &str, counts: Option<&ItemCounts>) -> Toast {
 		body.push_str(&more);
 	}
 	Toast::error(title).body(body)
+}
+
+/// The permanent deletes of folders a pane has sent. A job's output does not
+/// say how it deleted.
+#[derive(Default)]
+pub(crate) struct FolderDeletes {
+	/// Sent and not answered: the job may end before its receipt arrives.
+	pub(crate) unanswered: usize,
+	pub(crate) jobs: HashSet<String>,
+}
+
+impl FolderDeletes {
+	fn may_include(&self, job_id: &str) -> bool {
+		self.unanswered > 0 || self.jobs.contains(job_id)
+	}
 }
 
 /// Where the user was when they asked for a new folder.
@@ -601,6 +621,18 @@ mod tests {
 	}
 
 	#[test]
+	fn a_failed_folder_delete_says_contents_may_be_gone() {
+		let body = |failed, folder_delete| {
+			let counts = item_counts("delete_files", &output("delete_files", 0, failed));
+			let toast = job_toast("delete_files", Some(&End::Finished(counts)), folder_delete);
+			toast.expect("a file job").body.unwrap_or_default()
+		};
+		assert!(body(1, true).contains("Some of its contents may be gone."));
+		assert!(!body(1, false).contains("may be gone"));
+		assert!(!body(0, true).contains("may be gone"));
+	}
+
+	#[test]
 	fn a_finished_job_with_failures_never_reads_as_finished() {
 		for (job, noun) in [
 			("file_copy", "Copy or move"),
@@ -610,7 +642,7 @@ mod tests {
 		] {
 			let told = |output: Option<Value>| {
 				let counts = output.and_then(|output| item_counts(job, &output));
-				job_toast(job, Some(&End::Finished(counts))).expect("a file job")
+				job_toast(job, Some(&End::Finished(counts)), false).expect("a file job")
 			};
 			let none = told(Some(output(job, 0, 2)));
 			assert_eq!(none.kind, ToastKind::Error, "{job}");

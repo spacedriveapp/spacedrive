@@ -581,13 +581,32 @@ impl ExplorerPane {
 		} else {
 			("trash", format!("move of {what} to the Trash"))
 		};
+		let folder = permanent && rows.iter().any(|row| row.is_dir);
 		cx.spawn_in(window, async move |this, cx| {
+			let answer = answer.await;
+			let asked = folder && matches!(answer, Ok(DialogResult::Confirmed));
+			if asked {
+				let _ = this.update(cx, |pane, _| pane.folder_deletes.unanswered += 1);
+			}
 			let sent = on_daemon(
 				runtime,
-				delete_if_confirmed(target.client, target.library, input, answer),
+				delete_if_confirmed(
+					target.client,
+					target.library,
+					input,
+					std::future::ready(answer),
+				),
 			)
 			.await
 			.unwrap_or_else(|| Err(CommandError::dropped()));
+			if asked {
+				let _ = this.update(cx, |pane, _| {
+					pane.folder_deletes.unanswered -= 1;
+					if let Ok(Some(receipt)) = &sent {
+						pane.folder_deletes.jobs.insert(receipt.id.to_string());
+					}
+				});
+			}
 			let _ = this.update_in(cx, |pane, window, cx| match sent {
 				Ok(None) => {}
 				Ok(Some(_)) => {

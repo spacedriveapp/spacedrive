@@ -231,9 +231,16 @@ pub fn apply_with(
 	let mut applied = Applied::default();
 	if let LiveEvent::Changed(files) = event {
 		if files.len() > MAX_APPLIED {
-			applied.refetch = files
-				.iter()
-				.any(|file| placement_with(&file.sd_path, &shape.path, aliases) != Placement::Out);
+			// A file now elsewhere costs no sort keys, so its row leaves at
+			// once. Anything else is read again, once. A row that left is no
+			// reason to read: core may not have dropped the old path yet.
+			for file in files {
+				if placement_with(&file.sd_path, &shape.path, aliases) == Placement::Out {
+					changed(store, shape, aliases, file, &mut applied);
+				} else {
+					applied.refetch = true;
+				}
+			}
 			return applied;
 		}
 	}
@@ -422,6 +429,35 @@ mod tests {
 			daemon_dir: None,
 		};
 		assert_eq!(placement_with(&row, &folder, &aliases), Placement::In);
+	}
+
+	/// Files moved away while nothing watched arrive as one large batch.
+	#[test]
+	fn a_large_batch_removes_rows_that_moved_out() {
+		let elsewhere = |n: usize| file(&local("/elsewhere"), &format!("m{n}"), EntryKind::File);
+		let event = |held_id: RowId, extra: Option<File>| {
+			let mut files: Vec<File> = (0..=MAX_APPLIED).map(elsewhere).collect();
+			files[7].id = held_id;
+			files.extend(extra);
+			LiveEvent::Changed(files)
+		};
+		let names = [("a", EntryKind::File), ("b", EntryKind::File)];
+		let gone = file(&local("/d"), "a", EntryKind::File).id;
+
+		let mut held = store(&names);
+		let applied = apply(&mut held, &shape(), &event(gone, None));
+		assert_eq!(held.len(), 1);
+		assert_eq!(held.get(0).unwrap().name, "b");
+		assert_eq!(applied.changes, [RowChange::Removed(0..1)]);
+		// The old path may still be listed: reading now could bring it back.
+		assert!(!applied.refetch);
+
+		let mut held = store(&names);
+		let arrived = file(&local("/d"), "c", EntryKind::File);
+		let applied = apply(&mut held, &shape(), &event(gone, Some(arrived)));
+		assert_eq!(held.len(), 1);
+		assert_eq!(applied.changes, [RowChange::Removed(0..1)]);
+		assert!(applied.refetch);
 	}
 
 	#[test]
