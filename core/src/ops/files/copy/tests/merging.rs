@@ -31,10 +31,10 @@ fn merging(fixture: &Fixture, files: &[&str]) -> (std::path::PathBuf, std::path:
 async fn run_with_id(fixture: &Fixture, job: FileCopyJob) -> (JobId, JobOutput) {
 	let handle = fixture.library.jobs().dispatch(job).await.unwrap();
 	let id = handle.id();
-	let output = tokio::time::timeout(Duration::from_secs(60), handle.wait())
+	let waited = tokio::time::timeout(Duration::from_secs(60), handle.wait())
 		.await
-		.expect("in time")
-		.expect("completed");
+		.expect("in time");
+	let output = fixture.copy_output(id, waited).await;
 	(id, output)
 }
 
@@ -235,7 +235,7 @@ async fn an_unreadable_folder_does_not_stop_a_merging_move() {
 	let ended = tokio::time::timeout(Duration::from_secs(60), handle.wait()).await;
 	chmod(&locked, 0o755);
 
-	let output = ended.expect("in time").expect("completed");
+	let output = fixture.copy_output(id, ended.expect("in time")).await;
 	assert_moved(&output, 2, 1, 4);
 	assert_eq!(names(&folder), ["locked"]);
 	assert_eq!(names(&locked), ["b.txt"]);

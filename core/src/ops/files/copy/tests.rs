@@ -15,7 +15,9 @@ use super::{
 };
 use crate::{
 	domain::{SdPath, SdPathBatch},
-	infra::job::{error::JobError, handle::JobHandle, output::JobOutput, types::JobId},
+	infra::job::{
+		database::jobs, error::JobError, handle::JobHandle, output::JobOutput, types::JobId,
+	},
 	ops::files::fixture::Fixture,
 };
 
@@ -49,8 +51,8 @@ async fn run_reporting(fixture: &Fixture, job: FileCopyJob) -> (JobOutput, Strin
 	(output, error)
 }
 
-/// The output, and the job as it was saved when it finished.
-async fn run_saving(fixture: &Fixture, job: FileCopyJob) -> (JobOutput, FileCopyJob) {
+/// How the job ended, and its row in the jobs database.
+async fn ended(fixture: &Fixture, job: FileCopyJob) -> (Result<JobOutput, JobError>, jobs::Model) {
 	let handle = fixture
 		.library
 		.jobs()
@@ -58,11 +60,10 @@ async fn run_saving(fixture: &Fixture, job: FileCopyJob) -> (JobOutput, FileCopy
 		.await
 		.expect("dispatched");
 	let id = handle.id();
-	let output = tokio::time::timeout(Duration::from_secs(60), handle.wait())
+	let waited = tokio::time::timeout(Duration::from_secs(60), handle.wait())
 		.await
-		.expect("in time")
-		.expect("completed");
-	let saved = fixture
+		.expect("in time");
+	let row = fixture
 		.library
 		.jobs()
 		.database()
@@ -70,7 +71,15 @@ async fn run_saving(fixture: &Fixture, job: FileCopyJob) -> (JobOutput, FileCopy
 		.await
 		.expect("jobs database")
 		.expect("job row");
-	let job = rmp_serde::from_slice(&saved.state).expect("job state");
+	(waited, row)
+}
+
+/// The output, and the job as it was saved when it finished.
+async fn run_saving(fixture: &Fixture, job: FileCopyJob) -> (JobOutput, FileCopyJob) {
+	let (waited, row) = ended(fixture, job).await;
+	let id = row.id.parse::<uuid::Uuid>().map(JobId).expect("job id");
+	let output = fixture.copy_output(id, waited).await;
+	let job = rmp_serde::from_slice(&row.state).expect("job state");
 	(output, job)
 }
 
@@ -98,6 +107,121 @@ fn fifo(at: &Path) {
 
 	let path = std::ffi::CString::new(at.as_os_str().as_bytes()).expect("path");
 	assert_eq!(unsafe { libc::mkfifo(path.as_ptr(), 0o600) }, 0, "mkfifo");
+}
+
+/// A copy where every file fails did not copy anything: the job ends failed
+/// and says why on its row, and the per-file errors stay readable.
+#[tokio::test]
+async fn a_copy_where_every_file_fails_ends_failed() {
+	let fixture = Fixture::new().await;
+	let from = fixture.source.join("a.txt");
+	std::fs::write(&from, b"a").unwrap();
+	when_unlinking(&from, |_| Err(std::io::ErrorKind::PermissionDenied.into()));
+
+	let mut job = copying(&from, &fixture.destination, CopyMethod::Atomic);
+	job.options.verify_checksum = true;
+	let (waited, row) = ended(&fixture, job).await;
+
+	assert_unlink_hook_ran(&from);
+	assert!(waited.is_err(), "{waited:?}");
+	assert_eq!(row.status, "failed");
+	let error = row.error_message.clone().unwrap_or_default();
+	assert!(error.contains("All 1 item failed"), "{error}");
+	assert!(row.completed_at.is_some(), "no end time");
+	let saved: FileCopyJob = rmp_serde::from_slice(&row.state).expect("job state");
+	let entry = &saved.job_metadata.files[0];
+	assert_eq!(entry.status, CopyFileStatus::Failed);
+	assert!(
+		error.ends_with(&entry.error.clone().unwrap_or_default()),
+		"{error}"
+	);
+	assert!(there(&from), "a copy keeps its source");
+
+	// What the transfer monitors read says the same.
+	let id = row.id.parse::<uuid::Uuid>().expect("job id");
+	let transfer = crate::service::file_sharing::TransferId::JobId {
+		job_id: id,
+		library_id: fixture.library.id(),
+	};
+	let status = fixture
+		.core
+		.services
+		.file_sharing
+		.get_transfer_status(&transfer)
+		.await
+		.expect("transfer status");
+	assert!(
+		matches!(
+			status.state,
+			crate::service::file_sharing::TransferState::Failed
+		),
+		"{:?}",
+		status.state
+	);
+	assert_eq!(status.error.as_deref(), Some(error.as_str()));
+}
+
+/// A move where every source fails keeps every source, and ends failed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_move_where_every_source_fails_keeps_them_all() {
+	let fixture = Fixture::new().await;
+	let pipes = [fixture.source.join("one"), fixture.source.join("two")];
+	for pipe in &pipes {
+		fifo(pipe);
+	}
+	let mut job = FileCopyJob::new_move(
+		SdPathBatch::new(pipes.iter().map(|pipe| here(pipe)).collect()),
+		here(&fixture.destination),
+		MoveMode::Move,
+	);
+	job.options.copy_method = CopyMethod::Streaming;
+	let (waited, row) = ended(&fixture, job).await;
+
+	assert!(waited.is_err(), "{waited:?}");
+	assert_eq!(row.status, "failed");
+	let error = row.error_message.clone().unwrap_or_default();
+	assert!(error.contains("All 2 items failed"), "{error}");
+	for pipe in &pipes {
+		assert!(there(pipe), "{} is gone", pipe.display());
+	}
+	assert!(names(&fixture.destination).is_empty());
+	let saved: FileCopyJob = rmp_serde::from_slice(&row.state).expect("job state");
+	assert!(saved
+		.job_metadata
+		.files
+		.iter()
+		.all(|entry| entry.status == CopyFileStatus::Failed));
+}
+
+/// A job that took something and failed at the rest is still completed: it
+/// reports the failures in its output.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_copy_where_some_files_fail_still_completes() {
+	let fixture = Fixture::new().await;
+	let folder = fixture.source.join("f");
+	std::fs::create_dir_all(&folder).unwrap();
+	std::fs::write(folder.join("a.txt"), b"a").unwrap();
+	fifo(&folder.join("pipe"));
+
+	let job = copying(&folder, &fixture.destination, CopyMethod::Auto);
+	let (waited, row) = ended(&fixture, job).await;
+
+	let output = waited.expect("a partial failure completes");
+	assert!(
+		matches!(
+			output,
+			JobOutput::FileCopy {
+				copied_count: 1,
+				failed_count: 1,
+				..
+			}
+		),
+		"{output:?}"
+	);
+	assert_eq!(row.status, "completed");
+	assert_eq!(row.error_message, None);
 }
 
 /// A pipe cannot be copied, so the whole source folder stays and the move
@@ -514,7 +638,7 @@ async fn undoing_a_failed_move_leaves_the_retried_one_alone() {
 		let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
 		let handle = fixture.library.jobs().dispatch(job).await.unwrap();
 		let first = handle.id();
-		let output = handle.wait().await.expect("completed");
+		let output = fixture.copy_output(first, handle.wait().await).await;
 		assert!(
 			matches!(
 				output,
@@ -881,7 +1005,7 @@ async fn undoing_a_failed_replacing_move_waits_for_the_name() {
 	let job = moving(&file, &fixture.destination, CopyMethod::Streaming);
 	let handle = fixture.library.jobs().dispatch(job).await.unwrap();
 	let id = handle.id();
-	handle.wait().await.expect("completed");
+	let _ = fixture.copy_output(id, handle.wait().await).await;
 	let landed = fixture.destination.join("a.txt");
 	assert!(there(&file) && there(&landed), "the move kept its source");
 

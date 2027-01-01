@@ -481,10 +481,9 @@ impl<J: JobHandler> JobExecutor<J> {
 				} else {
 					error!("Job {} failed: {}", self.state.job_id, e);
 
-					// Update status with current progress
-					let _ = self.state.status_tx.send(JobStatus::Failed);
-
-					// Persist failure status with latest progress and error message
+					// Persist failure status with latest progress and error message,
+					// before anyone waiting on the job is told it failed, so that
+					// what they read next says why.
 					if self.state.should_persist {
 						let latest_progress = self.state.latest_progress.lock().await.clone();
 						if let Err(e_db) = self
@@ -502,6 +501,9 @@ impl<J: JobHandler> JobExecutor<J> {
 						}
 						self.prune_history().await;
 					}
+
+					// Update status with current progress
+					let _ = self.state.status_tx.send(JobStatus::Failed);
 
 					Err(e)
 				}

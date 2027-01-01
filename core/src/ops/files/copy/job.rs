@@ -1256,6 +1256,23 @@ impl JobHandler for FileCopyJob {
 			failed_copies.len()
 		));
 
+		// Nothing was copied, moved or skipped: the job did not do what it was
+		// asked to. It ends Failed, not Completed, so nothing that watches the
+		// job reads a refused transfer as done. The state is already saved
+		// above, so the per-file errors stay readable. A job with any success
+		// or skip stays Completed and reports its failures in the output.
+		if copied_count == 0 && skipped_count == 0 {
+			if let Some(first) = failed_copies.first() {
+				let count = failed_copies.len();
+				return Err(JobError::execution(format!(
+					"All {} {} failed: {}",
+					count,
+					if count == 1 { "item" } else { "items" },
+					first.error
+				)));
+			}
+		}
+
 		Ok(FileCopyOutput {
 			copied_count,
 			skipped_count,

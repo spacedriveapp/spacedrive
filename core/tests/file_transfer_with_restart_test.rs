@@ -6,7 +6,7 @@
 use sd_core::{
 	domain::content_identity::ContentHashGenerator,
 	ops::files::copy::{CopyFileStatus, FileCopyJob},
-	service::file_sharing::{SharingOptions, SharingTarget, TransferId},
+	service::file_sharing::{SharingOptions, SharingTarget, TransferId, TransferState},
 	testing::CargoTestRunner,
 	Core,
 };
@@ -588,11 +588,32 @@ async fn assert_default_push_is_refused(core: &Core, receiver_id: uuid::Uuid, da
 		)
 		.await
 		.expect("Alice: refused share failed to start");
-	// Whether the job ends as completed or failed is not what this checks:
-	// it is what the job says it did with the one file.
-	let _ = wait_for_transfer(core, &transfer_id, Duration::from_secs(60))
+	// A share where every file is refused did not transfer anything: the job
+	// ends failed, not completed.
+	let completed = wait_for_transfer(core, &transfer_id, Duration::from_secs(60))
 		.await
 		.expect("Alice: the refused share never finished");
+	assert!(
+		!completed,
+		"Alice: a share that was refused ended as completed"
+	);
+	// Failed is only reported once the job says why.
+	let status = core
+		.services
+		.file_sharing
+		.get_transfer_status(&transfer_id)
+		.await
+		.expect("Alice: the refused share has a status");
+	assert!(
+		matches!(status.state, TransferState::Failed),
+		"Alice: the refused share is {:?}",
+		status.state
+	);
+	let error = status.error.clone().unwrap_or_default();
+	assert!(
+		error.contains("already exists"),
+		"Alice: the transfer must say why: {error}"
+	);
 
 	let TransferId::JobId { job_id, library_id } = transfer_id else {
 		panic!("Alice: a paired share is a job");

@@ -136,10 +136,10 @@ where
 		.await
 		.expect("dispatched");
 	let id = handle.id();
-	let output = tokio::time::timeout(Duration::from_secs(60), handle.wait())
+	let waited = tokio::time::timeout(Duration::from_secs(60), handle.wait())
 		.await
-		.expect("in time")
-		.expect("completed");
+		.expect("in time");
+	let output = fixture.copy_output(id, waited).await;
 	assert_hooks_ran(&fixture.destination);
 	(id, output)
 }

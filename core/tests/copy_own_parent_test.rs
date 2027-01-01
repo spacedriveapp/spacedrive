@@ -7,7 +7,6 @@
 use sd_core::{
 	device::{get_current_device_id, get_current_device_slug},
 	domain::addressing::{SdPath, SdPathBatch},
-	infra::job::output::JobOutput,
 	ops::files::copy::job::{FileCopyJob, MoveMode},
 	Core,
 };
@@ -42,26 +41,31 @@ async fn a_folder_moved_to_its_own_parent_is_refused_under_every_device_name() {
 				MoveMode::Move,
 			);
 			let handle = library.jobs().dispatch(job).await.unwrap();
-			let output = tokio::time::timeout(Duration::from_secs(60), handle.wait())
+			let id = handle.id();
+			let waited = tokio::time::timeout(Duration::from_secs(60), handle.wait())
 				.await
-				.expect("in time")
-				.expect("completed");
+				.expect("in time");
 
 			assert_eq!(
 				std::fs::read(folder.join("a.txt")).ok().as_deref(),
 				Some(b"a".as_slice()),
 				"{from} to {to}: the file is gone"
 			);
+			// The one source is refused, so nothing was moved: the job ends
+			// failed and its row says so.
+			assert!(waited.is_err(), "{from} to {to}: {waited:?}");
+			let row = library
+				.jobs()
+				.database()
+				.get_job(id)
+				.await
+				.expect("jobs database")
+				.expect("job row");
+			assert_eq!(row.status, "failed", "{from} to {to}");
+			let error = row.error_message.unwrap_or_default();
 			assert!(
-				matches!(
-					output,
-					JobOutput::FileMove {
-						moved_count: 0,
-						failed_count: 1,
-						..
-					}
-				),
-				"{from} to {to}: {output:?}"
+				error.contains("All 1 item failed"),
+				"{from} to {to}: {error}"
 			);
 		}
 	}

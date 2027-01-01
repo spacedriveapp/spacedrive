@@ -40,10 +40,10 @@ async fn run(fixture: &Fixture, job: FileCopyJob) -> (usize, usize, CopyFileStat
 	let jobs = fixture.library.jobs();
 	let handle = jobs.dispatch(job).await.expect("dispatched");
 	let id = handle.id();
-	let output = tokio::time::timeout(Duration::from_secs(60), handle.wait())
+	let waited = tokio::time::timeout(Duration::from_secs(60), handle.wait())
 		.await
-		.expect("in time")
-		.expect("completed");
+		.expect("in time");
+	let output = fixture.copy_output(id, waited).await;
 	let (done, failed) = match output {
 		JobOutput::FileMove {
 			moved_count,

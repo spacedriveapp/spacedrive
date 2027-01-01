@@ -1359,13 +1359,15 @@ impl JobManager {
 				0.0
 			};
 
-			// For running jobs, we also need the job name from database
-			let job_name = match database::jobs::Entity::find_by_id(id.to_string())
+			// For running jobs, we also need the job name from database. A job
+			// that has just failed is still listed as running until its
+			// monitor removes it, so its error comes from the row too.
+			let (job_name, error_message) = match database::jobs::Entity::find_by_id(id.to_string())
 				.one(self.db.conn())
 				.await?
 			{
-				Some(db_job) => db_job.name,
-				None => format!("Job {}", id), // Fallback if not in DB
+				Some(db_job) => (db_job.name, db_job.error_message),
+				None => (format!("Job {}", id), None), // Fallback if not in DB
 			};
 
 			return Ok(Some(JobInfo {
@@ -1377,8 +1379,8 @@ impl JobManager {
 				created_at: chrono::Utc::now(), // Running jobs use current time as fallback
 				started_at: Some(chrono::Utc::now()), // Running jobs have started
 				completed_at: None,             // Running jobs aren't completed yet
-				error_message: None,            // TODO: Get from handle if failed
-				parent_job_id: None,            // TODO: Get from DB if needed
+				error_message,
+				parent_job_id: None, // TODO: Get from DB if needed
 				action_type: None,
 				action_context: None,
 			}));
