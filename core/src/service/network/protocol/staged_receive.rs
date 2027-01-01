@@ -123,7 +123,8 @@ impl StagedReceive {
 			.await?
 			.sync_all()
 			.await?;
-		placing.put(ctx, &self.partial, destination).await?;
+		// The source is on another device, so it cannot be what is replaced.
+		placing.put(ctx, &self.partial, destination, None).await?;
 		self.settled = true;
 		if let Some(entry) = self.journal_entry.take() {
 			let _ = fs::remove_file(entry).await;
@@ -229,7 +230,13 @@ fn rename_by_link(from: &Path, to: &Path) -> std::io::Result<()> {
 /// The volume and file number behind `path`, without following a link. `None`
 /// when they cannot be read or the filesystem does not number its files.
 pub(crate) fn identity(path: &Path) -> Option<(u64, u64)> {
-	numbers(path).ok().filter(|&(_, file)| file != 0)
+	numbers(path).ok().filter(|&(_, file)| identifies(file))
+}
+
+/// Whether a file number tells one file from another. Some filesystems report
+/// 0, and ReFS reports all ones for an ID that does not fit.
+pub(crate) fn identifies(file: u64) -> bool {
+	file != 0 && file != u64::MAX
 }
 
 /// [`identity`] as reported, where the file number may be one that does not
