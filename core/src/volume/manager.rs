@@ -1177,15 +1177,17 @@ impl VolumeManager {
 				None => path.to_path_buf(),
 			};
 		};
-		let parent = match self.locate_path(parent).await {
-			Some((_, spelled)) => spelled,
-			None => crate::common::utils::strip_windows_extended_prefix(
-				tokio::fs::canonicalize(parent)
-					.await
-					.unwrap_or_else(|_| parent.to_path_buf()),
-			),
-		};
-		parent.join(name)
+		if let Some((_, spelled)) = self.locate_path(parent).await {
+			return spelled.join(name);
+		}
+		// With no volume to ask, the firmlink table respells the whole path: a
+		// firmlink such as `/Users` has a parent that is under none.
+		let parent = crate::common::utils::strip_windows_extended_prefix(
+			tokio::fs::canonicalize(parent)
+				.await
+				.unwrap_or_else(|_| parent.to_path_buf()),
+		);
+		crate::volume::spelling::index_spelling_owned(parent.join(name))
 	}
 
 	/// Get all currently known volumes

@@ -277,6 +277,7 @@ parking_lot  = "0.12" # Fast mutex for name cache
 num_cpus     = "1.16" # CPU count for parallel walker
 postcard     = { version = "1", features = ["use-std"] } # Zero-copy binary serialization for snapshots
 zstd         = { version = "0.13", features = ["zstdmt"] } # Multithreaded compression for snapshots
+unicode-normalization = { workspace = true } # Comparing file names across Unicode forms
 whoami    = "1.5"
 
 # Secure storage

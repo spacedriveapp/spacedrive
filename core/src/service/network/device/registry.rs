@@ -36,9 +36,9 @@ pub struct DeviceRegistry {
 	/// Announces each node whose pairing ends
 	unpaired: broadcast::Sender<EndpointId>,
 
-	/// Revoked devices whose saved pairing may remain, with their node, so that
-	/// revoking again still finds every ID of the node.
-	unsaved_revocations: HashMap<Uuid, EndpointId>,
+	/// Devices whose revocation is not fully saved, with their node when it is
+	/// known, so that revoking again still finds every ID of the node.
+	unsaved_revocations: HashMap<Uuid, Option<EndpointId>>,
 
 	/// Map of session ID to device ID for pairing lookup
 	session_to_device: HashMap<Uuid, Uuid>,
@@ -672,15 +672,16 @@ impl DeviceRegistry {
 	/// A node keeps its key across device IDs, so any other ID paired with the
 	/// same node goes too: leaving one would leave the node its access. Access
 	/// ends before the saved pairings change. An error means a saved pairing
-	/// may remain and return with the next start. It lists what was unpaired,
-	/// and the node is kept so that calling this again covers the same IDs.
+	/// may remain and return with the next start, or that the revocation was
+	/// not saved. It lists what was unpaired, and the node is kept so that
+	/// calling this again covers the same IDs.
 	pub async fn revoke_device(
 		&mut self,
 		device_id: Uuid,
 	) -> std::result::Result<Vec<Uuid>, RevokeError> {
 		let node_id = self
 			.get_node_by_device(device_id)
-			.or_else(|| self.unsaved_revocations.get(&device_id).copied());
+			.or_else(|| self.unsaved_revocations.get(&device_id).copied().flatten());
 		let on_node = |node| node_id.is_some() && node == node_id;
 		let mut revoked: Vec<Uuid> = self
 			.devices
@@ -689,7 +690,7 @@ impl DeviceRegistry {
 			.filter(|id| *id == device_id || on_node(self.get_node_by_device(*id)))
 			.collect();
 		for (id, node) in &self.unsaved_revocations {
-			if on_node(Some(*node)) && !revoked.contains(id) {
+			if on_node(*node) && !revoked.contains(id) {
 				revoked.push(*id);
 			}
 		}
@@ -717,12 +718,33 @@ impl DeviceRegistry {
 		Ok(revoked)
 	}
 
-	/// Unpair a device in memory, and remember its node until its saved
-	/// pairing is known to be gone.
+	/// Unpair a device in memory, and remember it and its node until the
+	/// revocation is saved.
 	fn end_revoked(&mut self, device_id: Uuid, node_id: Option<EndpointId>) {
 		let _ = self.remove_device(device_id);
-		if let Some(node_id) = node_id {
-			self.unsaved_revocations.insert(device_id, node_id);
+		let node = self.unsaved_revocations.entry(device_id).or_default();
+		*node = node_id.or(*node);
+	}
+
+	/// Whether a vouch for this device may only be accepted by the user: it was
+	/// revoked here and has not paired since, or that cannot be ruled out. The
+	/// answer holds only while the caller keeps its registry lock.
+	pub async fn vouch_needs_confirmation(&self, info: &DeviceInfo) -> bool {
+		let device_id = info.device_id;
+		let node_id = info.network_fingerprint.node_id.parse().ok();
+		let unsaved = self
+			.unsaved_revocations
+			.iter()
+			.any(|(id, node)| *id == device_id || (node_id.is_some() && *node == node_id));
+		if unsaved {
+			return true;
+		}
+		match self.persistence.was_revoked(device_id, node_id).await {
+			Ok(revoked) => revoked,
+			Err(e) => {
+				self.logger.warn(&e.to_string()).await;
+				true
+			}
 		}
 	}
 

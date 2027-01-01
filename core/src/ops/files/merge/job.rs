@@ -17,12 +17,17 @@
 //! is removed from its source and emptied directories are pruned from the
 //! bottom up, so the source ends holding exactly what the merge left
 //! unsettled; on one volume a consumed leaf is renamed into place rather
-//! than copied and removed. A replaced file's previous bytes go to the
-//! trash, and every effect is journaled. The job writes no records; the
-//! watcher observes the results.
+//! than copied and removed. A leaf that was copied is removed only when it is
+//! what it was before the copy and its copy is in place; otherwise it stays
+//! and counts as failed. A leaf whose destination is itself is left alone
+//! too. Nothing is written through a link at the
+//! destination, and a folder that cannot be read is named and left. A
+//! replaced file's previous bytes go to the trash, and every effect is
+//! journaled. The job writes no records; the watcher observes the results.
 
 use std::{
 	collections::HashMap,
+	ffi::OsString,
 	path::{Path, PathBuf},
 	time::Instant,
 };
@@ -41,9 +46,14 @@ use crate::{
 	ops::{
 		files::{
 			copy::{
-				input::CopyMethod, recreate_link, refuse_folder_in_itself, remove_link,
-				routing::CopyStrategyRouter, special_file, strategy::partial_path, Placing,
-				WhenTaken,
+				input::CopyMethod,
+				recreate_link, refuse_file_on_itself, refuse_folder_in_itself,
+				refuse_mirror_over_source, refuse_replacing_own_target, remove_link,
+				remove_settled,
+				routing::CopyStrategyRouter,
+				special_file,
+				strategy::{partial_path, was_interrupted},
+				OwnItems, Placing, Stamp, WhenTaken,
 			},
 			plan::{ChangeKind, ConflictKind, SkipReason},
 			planner::{is_junk, Planner},
@@ -215,6 +225,11 @@ impl JobHandler for FolderMergeJob {
 			refuse_folder_in_itself(source, &destination)
 				.await
 				.map_err(JobError::execution)?;
+			if self.input.remove_extras {
+				refuse_mirror_over_source(source, &destination)
+					.await
+					.map_err(JobError::execution)?;
+			}
 		}
 		// A consuming merge on one volume renames each leaf into place.
 		let moving = self.input.consume_sources
@@ -242,20 +257,27 @@ impl JobHandler for FolderMergeJob {
 		merge.total = total;
 
 		for (index, source) in sources.iter().enumerate() {
-			merge
-				.directory(index, source, source, &destination, "")
-				.await?;
+			if let Err(error) = merge.folder(index, source, &destination).await {
+				merge.journal().await;
+				return Err(error);
+			}
 		}
 		let run = merge.finish().await?;
 
-		let removed_extras = if self.input.remove_extras {
-			ctx.progress(Progress::Indeterminate(
-				"Removing what no source holds".to_string(),
-			));
-			remove_extras(&ctx, &sources, &destination).await?
-		} else {
-			0
-		};
+		let removed_extras =
+			if self.input.remove_extras && run.unread {
+				// What the sources hold is not fully known, so nothing can be called
+				// an extra.
+				ctx.log("Nothing was removed from the destination: something in a source could not be read");
+				0
+			} else if self.input.remove_extras {
+				ctx.progress(Progress::Indeterminate(
+					"Removing what no source holds".to_string(),
+				));
+				remove_extras(&ctx, &sources, &destination).await?
+			} else {
+				0
+			};
 
 		let assertions_left = if self.input.consume_sources {
 			assertions_left(&ctx, &self.input.sources.paths).await
@@ -356,6 +378,8 @@ pub(crate) struct MergeRun {
 	/// Leaves removed from their source: everything settled while
 	/// consuming.
 	pub(crate) consumed: u64,
+	/// Whether something in a source could not be read.
+	pub(crate) unread: bool,
 }
 
 /// One run of the merge over the live filesystem. The copy job runs one too,
@@ -367,6 +391,12 @@ pub(crate) struct Merge<'a, 'c> {
 	/// Rename each leaf into place rather than copy and remove it; only on
 	/// one volume.
 	moving: bool,
+	/// How a file that is not renamed is copied.
+	method: CopyMethod,
+	/// Whether each copied file is read back and compared.
+	verify: bool,
+	/// What the job has put in place so far, which it never replaces.
+	own: OwnItems,
 	plan: HashMap<String, ChangeKind>,
 	total: u64,
 	/// The cursor a resumed job walks up to; leaves before it are done.
@@ -377,6 +407,7 @@ pub(crate) struct Merge<'a, 'c> {
 	pruned: u64,
 	bytes: u64,
 	consumed: u64,
+	unread: bool,
 	/// Effects not yet written to the journal.
 	effects: Vec<Effect>,
 }
@@ -391,6 +422,8 @@ struct Settled {
 	/// Whether the leaf was renamed into place, so nothing is left to
 	/// remove from the source.
 	moved: bool,
+	/// Whether a pause or a cancel stopped it, so it is not settled at all.
+	interrupted: bool,
 }
 
 impl Settled {
@@ -400,6 +433,7 @@ impl Settled {
 			written: None,
 			previous: None,
 			moved: false,
+			interrupted: false,
 		}
 	}
 }
@@ -417,6 +451,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 			policy,
 			consume,
 			moving,
+			method: CopyMethod::Auto,
+			verify: false,
+			own: OwnItems::default(),
 			total: plan.len() as u64,
 			plan,
 			resuming: None,
@@ -426,7 +463,33 @@ impl<'a, 'c> Merge<'a, 'c> {
 			pruned: 0,
 			bytes: 0,
 			consumed: 0,
+			unread: false,
 			effects: Vec::new(),
+		}
+	}
+
+	/// Copy files with `method` where they are not renamed, and `verify` them.
+	pub(crate) fn copying(mut self, method: CopyMethod, verify: bool) -> Self {
+		self.method = method;
+		self.verify = verify;
+		self
+	}
+
+	/// Share what the job has put in place outside this merge.
+	pub(crate) fn sparing(mut self, own: &OwnItems) -> Self {
+		self.own = own.clone();
+		self
+	}
+
+	/// How a leaf takes its place. Only a merge that replaces files has to
+	/// know which are its own.
+	fn placing(&self, when_taken: WhenTaken, asked: &Path) -> Placing {
+		let placing = Placing::new(when_taken, asked);
+		match self.policy {
+			MergeConflictPolicy::Overwrite | MergeConflictPolicy::KeepNewer => {
+				placing.sparing(&self.own)
+			}
+			MergeConflictPolicy::Skip | MergeConflictPolicy::KeepBoth => placing,
 		}
 	}
 
@@ -440,39 +503,43 @@ impl<'a, 'c> Merge<'a, 'c> {
 			pruned: self.pruned,
 			bytes: self.bytes,
 			consumed: self.consumed,
+			unread: self.unread,
 		})
 	}
 
-	/// Settle every entry of one source directory, children of a directory
-	/// before its next sibling, and prune the directory afterward when the
-	/// merge consumes.
-	pub(crate) fn directory<'s>(
+	/// Write the effects so far to the journal, for a run that stops early.
+	pub(crate) async fn journal(&mut self) {
+		self.ctx.record(std::mem::take(&mut self.effects)).await;
+	}
+
+	/// Merge one source folder into `destination`.
+	pub(crate) async fn folder(
+		&mut self,
+		source: usize,
+		from: &Path,
+		destination: &Path,
+	) -> JobResult<()> {
+		refuse_folder_in_itself(from, destination)
+			.await
+			.map_err(JobError::execution)?;
+		let names = names_in(from)
+			.await
+			.map_err(|e| JobError::execution(format!("read {}: {e}", from.display())))?;
+		self.directory(source, names, from, destination, "").await
+	}
+
+	/// Settle every entry of one source directory, which are `names`,
+	/// children of a directory before its next sibling, and prune the
+	/// directory afterward when the merge consumes.
+	fn directory<'s>(
 		&'s mut self,
 		source: usize,
-		root: &'s Path,
+		names: Vec<OsString>,
 		directory: &'s Path,
 		destination: &'s Path,
 		relative: &'s str,
 	) -> std::pin::Pin<Box<dyn std::future::Future<Output = JobResult<()>> + Send + 's>> {
 		Box::pin(async move {
-			if relative.is_empty() {
-				refuse_folder_in_itself(root, destination)
-					.await
-					.map_err(JobError::execution)?;
-			}
-			let mut names = Vec::new();
-			let mut entries = tokio::fs::read_dir(directory)
-				.await
-				.map_err(|e| JobError::execution(format!("read {}: {e}", directory.display())))?;
-			while let Some(entry) = entries
-				.next_entry()
-				.await
-				.map_err(|e| JobError::execution(format!("read {}: {e}", directory.display())))?
-			{
-				names.push(entry.file_name());
-			}
-			names.sort();
-
 			for name in names {
 				self.ctx.check_interrupt().await?;
 				let name = name.to_string_lossy().into_owned();
@@ -488,6 +555,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 					// Named rather than passed over: the source still has it,
 					// for one when its name is not valid Unicode.
 					Err(error) => {
+						self.unread = true;
 						if !self.done(source, &relative) {
 							let result = MergeResult::Failed {
 								error: error.to_string(),
@@ -510,9 +578,28 @@ impl<'a, 'c> Merge<'a, 'c> {
 					}
 				});
 				if meta.is_dir() {
+					let done = self.done(source, &relative);
+					// Read before anything is made for it at the destination.
+					let names = match names_in(&from).await {
+						Ok(names) => names,
+						Err(error) => {
+							self.unread = true;
+							if !done {
+								let result = MergeResult::Failed {
+									error: format!(
+										"the folder could not be read, so it was left as it is: {error}"
+									),
+								};
+								self.record(source, relative, result).await?;
+							}
+							continue;
+						}
+					};
 					crate::ops::spaces::events::claim_missing(&to).await;
-					let result = if self.done(source, &relative) {
-						None
+					// A resumed job does not settle a folder again, but still
+					// never follows a link there.
+					let result = if done {
+						link_in_the_way(&to).await
 					} else {
 						Some(self.settle_directory(&to).await)
 					};
@@ -523,15 +610,20 @@ impl<'a, 'c> Merge<'a, 'c> {
 						Some(MergeResult::Conflict { .. } | MergeResult::Failed { .. })
 					);
 					if let Some(result) = result {
-						if result == MergeResult::CreatedDirectory {
+						// A move does not journal the folder: undo would trash it
+						// with everything in it, and once a retry has moved what
+						// failed now, that is the only copy.
+						if result == MergeResult::CreatedDirectory && !self.consume {
 							let subject = tokio::fs::symlink_metadata(&to).await.ok();
 							self.effects
 								.push(Effect::created(to.clone(), subject.as_ref()));
 						}
-						self.record(source, relative.clone(), result).await?;
+						if !done || !self.failed_before(source, &relative) {
+							self.record(source, relative.clone(), result).await?;
+						}
 					}
 					if descend {
-						self.directory(source, root, &from, destination, &relative)
+						self.directory(source, names, &from, destination, &relative)
 							.await?;
 						if self.consume {
 							crate::ops::spaces::events::claim(&[&from]);
@@ -547,7 +639,21 @@ impl<'a, 'c> Merge<'a, 'c> {
 				if self.done(source, &relative) {
 					continue;
 				}
-				let settled = if meta.file_type().is_symlink() {
+				// Taken before the first read, so a later change shows.
+				let was = if self.consume {
+					Stamp::read(&from).await.ok()
+				} else {
+					None
+				};
+				// A mount or a link may lead back to the source, and a file
+				// would then be its own duplicate and be removed as one.
+				let on_itself = match tokio::fs::symlink_metadata(&to).await {
+					Ok(_) => refuse_file_on_itself(&from, &to).await,
+					Err(_) => Ok(()),
+				};
+				let mut settled = if let Err(error) = on_itself {
+					Settled::of(MergeResult::Failed { error })
+				} else if meta.file_type().is_symlink() {
 					self.settle_link(&from, &to).await
 				} else if !meta.is_file()
 					&& (!self.moving || tokio::fs::symlink_metadata(&to).await.is_ok())
@@ -559,6 +665,10 @@ impl<'a, 'c> Merge<'a, 'c> {
 				} else {
 					self.settle_file(&from, &to, meta.len()).await
 				};
+				if settled.interrupted {
+					self.put_back(settled.previous, &to).await;
+					return Err(JobError::Interrupted);
+				}
 				let landed = settled.written.clone().unwrap_or_else(|| to.clone());
 				let consumed = self.consume
 					&& matches!(
@@ -571,16 +681,34 @@ impl<'a, 'c> Merge<'a, 'c> {
 					);
 				let mut removed = settled.moved;
 				if consumed && !settled.moved {
-					let gone = if meta.is_symlink() {
-						remove_link(&from).await
-					} else {
-						tokio::fs::remove_file(&from).await
+					let junk = settled.result
+						== MergeResult::Skipped {
+							reason: SkipReason::Junk,
+						};
+					let copy = (!junk).then_some(landed.as_path());
+					let gone = match was {
+						Some(was) => remove_settled(&from, was, copy).await,
+						None => Err(std::io::Error::other("it could not be checked")),
 					};
-					match gone {
-						Ok(()) => removed = true,
-						Err(error) => self
-							.ctx
-							.log(format!("Could not remove {}: {error}", from.display())),
+					removed = match &gone {
+						Ok(()) => true,
+						// Something else removed it, or the removal worked and
+						// still answered with an error.
+						Err(_) => tokio::fs::symlink_metadata(&from)
+							.await
+							.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+					};
+					if let (Err(error), false) = (gone, removed) {
+						let done = match &settled.result {
+							MergeResult::Skipped { .. } => "",
+							_ => "copied, but ",
+						};
+						settled.result = MergeResult::Failed {
+							error: format!(
+								"{done}the source {} was not removed: {error}",
+								from.display()
+							),
+						};
 					}
 				}
 				if consumed && removed {
@@ -663,7 +791,19 @@ impl<'a, 'c> Merge<'a, 'c> {
 		true
 	}
 
+	/// Whether a run before this one already reported this leaf as failed.
+	fn failed_before(&self, source: usize, relative: &str) -> bool {
+		self.outcomes.iter().any(|outcome| {
+			outcome.source == source
+				&& outcome.path == relative
+				&& matches!(outcome.result, MergeResult::Failed { .. })
+		})
+	}
+
 	async fn settle_directory(&self, to: &Path) -> MergeResult {
+		if let Some(refused) = link_in_the_way(to).await {
+			return refused;
+		}
 		match tokio::fs::metadata(to).await {
 			Ok(meta) if meta.is_dir() => MergeResult::MergedInto,
 			Ok(_) => MergeResult::Conflict {
@@ -698,6 +838,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 				}
 				match self.resolve(from, to, None).await {
 					Resolution::Replace => {
+						if let Err(error) = refuse_replacing_own_target(from, to).await {
+							return Settled::of(MergeResult::Failed { error });
+						}
 						let previous = match self.stash(to).await {
 							Ok(previous) => previous,
 							Err(error) => {
@@ -713,6 +856,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 						settled.previous = previous;
 						settled
 					}
+					Resolution::Own => Settled::of(MergeResult::Conflict {
+						kind: ConflictKind::Sources,
+					}),
 					Resolution::KeepBoth(renamed) => {
 						self.place_link(from, &renamed, to, WhenTaken::Number).await
 					}
@@ -751,7 +897,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 		when_taken: WhenTaken,
 	) -> Settled {
 		let _held = crate::ops::spaces::events::hold(&[at]);
-		let mut placing = Placing::new(when_taken, asked);
+		let mut placing = self.placing(when_taken, asked);
 		let placed = if self.moving {
 			placing.put(self.ctx, from, at).await
 		} else {
@@ -818,6 +964,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 						settled.previous = previous;
 						settled
 					}
+					Resolution::Own => Settled::of(MergeResult::Conflict {
+						kind: ConflictKind::Sources,
+					}),
 					Resolution::KeepBoth(renamed) => {
 						self.place(from, &renamed, to, WhenTaken::Number).await
 					}
@@ -838,12 +987,28 @@ impl<'a, 'c> Merge<'a, 'c> {
 		Ok(location)
 	}
 
+	/// Return the file set aside for a copy that was then interrupted.
+	async fn put_back(&mut self, previous: Option<PathBuf>, to: &Path) {
+		let Some(previous) = previous else {
+			return;
+		};
+		if let Err(error) = trash::restore(&previous, to).await {
+			self.ctx.log(format!(
+				"Could not put {} back after the merge was interrupted: {error}",
+				to.display()
+			));
+			// Journaled, so it can still be put back from the trash.
+			self.effects
+				.push(Effect::trashed(to.to_path_buf(), Some(previous), None));
+		}
+	}
+
 	/// A file at `to`, which is `asked` or a numbered name beside it:
 	/// renamed from the source when moving, else copied with the strategy
 	/// the router picks.
 	async fn place(&self, from: &Path, to: &Path, asked: &Path, when_taken: WhenTaken) -> Settled {
 		let _held = crate::ops::spaces::events::hold(&[to]);
-		let mut placing = Placing::new(when_taken, asked);
+		let mut placing = self.placing(when_taken, asked);
 		let placed = if self.moving {
 			let size = tokio::fs::symlink_metadata(from)
 				.await
@@ -857,7 +1022,11 @@ impl<'a, 'c> Merge<'a, 'c> {
 		} else {
 			self.copy(from, to, &mut placing).await
 		};
-		self.placed(placed, &placing, to, asked)
+		let interrupted = placed.as_ref().is_err_and(was_interrupted);
+		Settled {
+			interrupted,
+			..self.placed(placed, &placing, to, asked)
+		}
 	}
 
 	/// What putting a leaf in place came to.
@@ -885,6 +1054,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 			written: (landed != asked).then(|| landed.to_path_buf()),
 			previous: None,
 			moved,
+			interrupted: false,
 		}
 	}
 
@@ -895,7 +1065,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 		to: &Path,
 		existing: Option<&std::fs::Metadata>,
 	) -> Resolution {
-		match self.policy {
+		let resolution = match self.policy {
 			MergeConflictPolicy::Skip => Resolution::Skip,
 			MergeConflictPolicy::Overwrite => Resolution::Replace,
 			MergeConflictPolicy::KeepBoth => Resolution::KeepBoth(unique_name(to).await),
@@ -910,22 +1080,27 @@ impl<'a, 'c> Merge<'a, 'c> {
 					_ => Resolution::Skip,
 				}
 			}
+		};
+		if matches!(resolution, Resolution::Replace) && self.own.has(to).await {
+			return Resolution::Own;
 		}
+		resolution
 	}
 
 	/// Copy one file with the strategy the router picks for it.
 	async fn copy(&self, from: &Path, to: &Path, placing: &mut Placing) -> anyhow::Result<u64> {
-		let (source, destination) = (SdPath::local(from), SdPath::local(to));
+		let here = |path: &Path| SdPath::physical("local".to_string(), path);
+		let (source, destination) = (here(from), here(to));
 		let (strategy, _) = CopyStrategyRouter::select_strategy_with_metadata(
 			&source,
 			&destination,
 			false,
-			&CopyMethod::Auto,
+			&self.method,
 			self.ctx.volume_manager().as_deref(),
 		)
 		.await;
 		strategy
-			.execute(self.ctx, &source, &destination, false, placing, None)
+			.execute(self.ctx, &source, &destination, self.verify, placing, None)
 			.await
 	}
 
@@ -960,7 +1135,11 @@ impl<'a, 'c> Merge<'a, 'c> {
 			planned,
 			diverged,
 		});
-		self.cursor = Some(Cursor { source, path });
+		// Until a resumed job is past the old cursor, that is still the last
+		// leaf settled.
+		if self.resuming.is_none() {
+			self.cursor = Some(Cursor { source, path });
+		}
 
 		let done = self.outcomes.len() as u64;
 		self.ctx.progress(Progress::generic(
@@ -984,7 +1163,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 	/// are not written.
 	async fn checkpoint(&mut self) -> JobResult<()> {
 		self.since_checkpoint = 0;
-		self.ctx.record(std::mem::take(&mut self.effects)).await;
+		self.journal().await;
 		self.ctx
 			.checkpoint_with_state(&Resume {
 				cursor: self.cursor.clone(),
@@ -994,8 +1173,33 @@ impl<'a, 'c> Merge<'a, 'c> {
 	}
 }
 
+/// The names in a folder, in the order the merge takes them.
+async fn names_in(folder: &Path) -> std::io::Result<Vec<OsString>> {
+	let mut names = Vec::new();
+	let mut entries = tokio::fs::read_dir(folder).await?;
+	while let Some(entry) = entries.next_entry().await? {
+		names.push(entry.file_name());
+	}
+	names.sort();
+	Ok(names)
+}
+
+/// The refusal of a folder whose name a link has at the destination. What the
+/// link points at may be outside the folder the person chose.
+async fn link_in_the_way(to: &Path) -> Option<MergeResult> {
+	let meta = tokio::fs::symlink_metadata(to).await.ok()?;
+	meta.is_symlink().then(|| MergeResult::Failed {
+		error: format!(
+			"{} is a link, and a merge does not write through links; merge into the folder it points at instead",
+			to.display()
+		),
+	})
+}
+
 enum Resolution {
 	Replace,
+	/// Another source item has the name, so there is nothing to choose.
+	Own,
 	KeepBoth(PathBuf),
 	Skip,
 }

@@ -10,7 +10,10 @@ use std::{
 	path::{Path, PathBuf},
 };
 
-use super::carry::{Carried, Manifest, Stamp};
+use super::{
+	carry::{Carried, Manifest, Stamp},
+	own::{taken_by_own, OwnItems},
+};
 use crate::{
 	infra::job::{journal::Effect, prelude::*},
 	ops::{
@@ -46,6 +49,8 @@ pub struct Placing {
 	/// What a move has carried across so far. `None` for a copy, which keeps
 	/// its source.
 	manifest: Option<Manifest>,
+	/// What the job has put in place so far, which it never replaces.
+	own: Option<OwnItems>,
 }
 
 impl Placing {
@@ -57,7 +62,14 @@ impl Placing {
 			refused: None,
 			held: Vec::new(),
 			manifest: None,
+			own: None,
 		}
+	}
+
+	/// Add what is put in place to `own`, and replace nothing in there.
+	pub(crate) fn sparing(mut self, own: &OwnItems) -> Self {
+		self.own = Some(own.clone());
+		self
 	}
 
 	/// The source is removed afterward, so links are carried as links and
@@ -104,8 +116,13 @@ impl Placing {
 	) -> io::Result<PathBuf> {
 		let is_dir = tokio::fs::symlink_metadata(from).await?.is_dir();
 		let from = from.to_path_buf();
-		self.take(ctx, to, is_dir, move |to| rename_noreplace(&from, to))
-			.await
+		let at = self
+			.take(ctx, to, is_dir, move |to| rename_noreplace(&from, to))
+			.await?;
+		if let Some(own) = &self.own {
+			own.add(&at).await;
+		}
+		Ok(at)
 	}
 
 	/// Make a new folder at `to` and answer where it is, so a copy never
@@ -158,6 +175,12 @@ impl Placing {
 					if is_dir || there.is_dir() {
 						break;
 					}
+					if let Some(own) = &self.own {
+						if own.has(&target).await {
+							self.refused = Some(to.to_path_buf());
+							return Err(taken_by_own(&target));
+						}
+					}
 					let location =
 						trash::trash(&target, ctx.volume_manager().as_deref(), ctx.id()).await?;
 					ctx.record(vec![Effect::trashed(
@@ -182,13 +205,18 @@ impl Placing {
 
 #[cfg(test)]
 pub(crate) use tests::{
-	assert_unlink_hook_ran, before_placing, before_unlinking, before_verifying, when_placing,
-	when_unlinking,
+	assert_unlink_hook_ran, before_placing, before_reading, before_unlinking, before_verifying,
+	when_placing, when_unlinking,
 };
 
 #[cfg(not(test))]
 #[inline(always)]
 fn before_placing(_to: &Path) {}
+
+/// Runs right before a streaming copy opens `from`.
+#[cfg(not(test))]
+#[inline(always)]
+pub(super) fn before_reading(_from: &Path) {}
 
 /// Runs between copying `from` and reading it again to verify the copy.
 #[cfg(not(test))]

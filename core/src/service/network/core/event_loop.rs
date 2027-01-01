@@ -47,12 +47,13 @@ pub enum EventLoopCommand {
 		protocol: String,
 		data: Vec<u8>,
 	},
-	/// A pairing message that introduces a device. It is dropped if that
-	/// device is unpaired before the message is written.
+	/// A pairing message that introduces devices. `leases` holds those of its
+	/// recipient and of every device it introduces. It is dropped if any of
+	/// them is unpaired before the message is written.
 	SendVouch {
 		node_id: EndpointId,
 		data: Vec<u8>,
-		vouchee: PairingLease,
+		leases: Vec<PairingLease>,
 	},
 
 	// Shutdown
@@ -556,7 +557,7 @@ impl NetworkingEventLoop {
 
 				if let Some(node_id) = node_id {
 					// Send to node
-					self.send_to_node(node_id, &protocol, data, None).await;
+					self.send_to_node(node_id, &protocol, data, &[]).await;
 				} else {
 					self.logger
 						.warn(&format!("No node ID found for device {}", device_id))
@@ -569,16 +570,15 @@ impl NetworkingEventLoop {
 				protocol,
 				data,
 			} => {
-				self.send_to_node(node_id, &protocol, data, None).await;
+				self.send_to_node(node_id, &protocol, data, &[]).await;
 			}
 
 			EventLoopCommand::SendVouch {
 				node_id,
 				data,
-				vouchee,
+				leases,
 			} => {
-				self.send_to_node(node_id, "pairing", data, Some(&vouchee))
-					.await;
+				self.send_to_node(node_id, "pairing", data, &leases).await;
 			}
 
 			EventLoopCommand::ConnectionLost {
@@ -783,14 +783,14 @@ impl NetworkingEventLoop {
 		}
 	}
 
-	/// Send a message to a specific node, unless `lease` has ended by the time
-	/// it can be written
+	/// Send a message to a specific node, unless one of `leases` has ended by
+	/// the time it can be written
 	async fn send_to_node(
 		&self,
 		node_id: EndpointId,
 		protocol: &str,
 		data: Vec<u8>,
-		lease: Option<&PairingLease>,
+		leases: &[PairingLease],
 	) {
 		self.logger
 			.debug(&format!(
@@ -858,9 +858,9 @@ impl NetworkingEventLoop {
 						// Bidirectional stream
 						match conn.open_bi().await {
 							Ok((mut send, _recv)) => {
-								if lease.is_some_and(|lease| !lease.is_active()) {
+								if !leases.iter().all(PairingLease::is_active) {
 									self.logger
-.info("Dropped a message about a device that is no longer paired")
+.info("Dropped a message to or about a device that is no longer paired")
 .await;
 									return;
 								}

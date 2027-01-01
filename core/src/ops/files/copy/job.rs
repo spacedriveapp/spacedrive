@@ -8,9 +8,10 @@ use super::{
 	carry,
 	database::CopyDatabaseQuery,
 	input::CopyMethod,
-	itself::{refuse_file_on_itself, refuse_folder_in_itself},
+	itself::{refuse_folder_in_itself, refuse_replacing_own_target},
 	link,
 	merged::MergedFolder,
+	own::{taken_by_own, OwnItems},
 	paths,
 	place::{before_unlinking, Placing, WhenTaken},
 	routing::CopyStrategyRouter,
@@ -30,7 +31,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	path::{Path, PathBuf},
 	sync::{Arc, Mutex},
 	time::{Duration, Instant},
@@ -411,6 +412,13 @@ impl JobHandler for FileCopyJob {
 		// Update destination to the resolved physical path
 		self.destination = resolved_destination;
 
+		// What this run has put in place, which a later source never replaces.
+		let own = OwnItems::default();
+
+		// Known before anything changes, so that neither of two such items
+		// replaces the file that is there.
+		let contested = contested(&self.sources.paths, &self.destination).await;
+
 		// Process each source using the appropriate strategy
 		for (index, source) in self.sources.paths.iter().enumerate() {
 			ctx.check_interrupt().await?;
@@ -433,6 +441,15 @@ impl JobHandler for FileCopyJob {
 					"Skipping already completed file: {}",
 					resolved_source.display()
 				));
+				let entry = (self.job_metadata.files.iter())
+					.find(|entry| entry.source_path == resolved_source);
+				if let Some(landed) = entry.and_then(|entry| entry.dest_path.as_local_path()) {
+					// A folder may have been there before, with files of its own.
+					let there = tokio::fs::symlink_metadata(landed).await;
+					if there.is_ok_and(|there| !there.is_dir()) {
+						own.add(landed).await;
+					}
+				}
 
 				if let Some(saved) = &saved {
 					progress_aggregator
@@ -669,7 +686,15 @@ impl JobHandler for FileCopyJob {
 				(Some(source_path), Some(dest_path))
 					if existing.is_some() && resolution == FileConflictResolution::Overwrite =>
 				{
-					refuse_file_on_itself(source_path, dest_path).await
+					match existing.as_ref() {
+						Some(there) if !there.is_dir() && contested.contains(dest_path) => {
+							Err(format!(
+								"another item of this job has the same name, so neither replaces {}",
+								dest_path.display()
+							))
+						}
+						_ => refuse_replacing_own_target(source_path, dest_path).await,
+					}
 				}
 				_ => Ok(()),
 			};
@@ -721,21 +746,25 @@ impl JobHandler for FileCopyJob {
 						FileConflictResolution::Overwrite => MergeConflictPolicy::Overwrite,
 						_ => MergeConflictPolicy::Skip,
 					};
+					let method = &self.options.copy_method;
 					let moving = is_move
+						&& *method != CopyMethod::Streaming
 						&& match volume_manager.as_deref() {
 							Some(vm) => vm.same_volume(source_path, dest_path).await,
 							None => false,
 						};
-					let mut merge = Merge::new(&ctx, policy, is_move, moving, HashMap::new());
-					let walked = match merge
-						.directory(index, source_path, source_path, dest_path, "")
-						.await
-					{
+					let mut merge = Merge::new(&ctx, policy, is_move, moving, HashMap::new())
+						.copying(method.clone(), self.options.verify_checksum)
+						.sparing(&own);
+					let walked = match merge.folder(index, source_path, dest_path).await {
 						Ok(()) => ctx.check_interrupt().await,
 						stopped => stopped,
 					};
 					let interrupted = match walked {
-						Err(error) if !error.is_interrupted() => return Err(error),
+						Err(error) if !error.is_interrupted() => {
+							merge.journal().await;
+							return Err(error);
+						}
 						walked => walked.is_err(),
 					};
 					let run = merge.finish().await?;
@@ -878,10 +907,18 @@ impl JobHandler for FileCopyJob {
 					}
 				}
 				(Some(_), Some(dest_path), FileConflictResolution::Overwrite) => {
-					match trash::trash(dest_path, volume_manager.as_deref(), ctx.id()).await {
+					let set_aside = if own.has(dest_path).await {
+						Err(taken_by_own(dest_path).to_string())
+					} else {
+						trash::trash(dest_path, volume_manager.as_deref(), ctx.id())
+							.await
+							.map_err(|error| {
+								format!("could not set the previous file aside: {error}")
+							})
+					};
+					match set_aside {
 						Ok(location) => previous = location,
 						Err(error) => {
-							let error = format!("could not set the previous file aside: {error}");
 							failed_copies.push(CopyError {
 								source: source_path.clone().unwrap_or_default(),
 								destination: dest_path.clone(),
@@ -933,6 +970,9 @@ impl JobHandler for FileCopyJob {
 				},
 				dest_path.as_deref().unwrap_or(Path::new("")),
 			);
+			if resolution == FileConflictResolution::Overwrite {
+				placing = placing.sparing(&own);
+			}
 			if is_move {
 				placing = placing.for_move();
 			}
@@ -1930,6 +1970,34 @@ impl From<FileCopyOutput> for JobOutput {
 			}
 		}
 	}
+}
+
+/// The files already at the destination that more than one source is named
+/// for. Names that differ by case are only known to clash once one has landed.
+async fn contested(sources: &[SdPath], destination: &SdPath) -> HashSet<PathBuf> {
+	let mut named = HashMap::new();
+	let mut found = HashSet::new();
+	for source in sources {
+		let Some(name) = source.file_name() else {
+			continue;
+		};
+		// The same source listed twice is not two items.
+		if named
+			.insert(name, source)
+			.is_none_or(|first| first == source)
+		{
+			continue;
+		}
+		let at = landing(destination, name, sources.len()).await;
+		let Some(at) = at.as_local_path() else {
+			continue;
+		};
+		let there = tokio::fs::symlink_metadata(at).await;
+		if there.is_ok_and(|there| !there.is_dir()) {
+			found.insert(at.to_path_buf());
+		}
+	}
+	found
 }
 
 /// Where one source lands. A local destination is normalized before the

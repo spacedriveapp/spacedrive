@@ -124,9 +124,9 @@ impl CoreAction for DeviceRevokeAction {
 		}
 
 		if let Some(e) = unsaved {
-			tracing::error!("Failed to remove device from network persistence: {}", e);
+			tracing::error!("Failed to save the revocation: {}", e);
 			return Err(ActionError::Internal(format!(
-				"The device is disconnected, but its saved pairing could not be removed, so it may return after a restart. Revoke it again. {e}"
+				"The device is disconnected, but the revocation could not be fully saved, so it may return. Revoke it again. {e}"
 			)));
 		}
 
