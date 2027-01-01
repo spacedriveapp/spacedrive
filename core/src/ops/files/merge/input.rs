@@ -46,6 +46,30 @@ impl FileMergeInput {
 		if self.sources.paths.is_empty() {
 			return Err(vec!["At least one source folder must be given".to_string()]);
 		}
+		if let Some(refusal) = self.mirror_refusal() {
+			return Err(vec![refusal.to_string()]);
+		}
 		Ok(())
+	}
+
+	/// Why a mirror cannot run with these options, if it cannot. A mirror
+	/// removes what no source holds when the merge ends. A consuming merge
+	/// has emptied its sources by then, and keep-both writes under names no
+	/// source has, so either would send what it just wrote to the trash.
+	pub(crate) fn mirror_refusal(&self) -> Option<&'static str> {
+		if !self.remove_extras {
+			return None;
+		}
+		if self.consume_sources {
+			return Some(
+				"a merge that removes extras cannot also remove its sources: every file it moved would then be an extra",
+			);
+		}
+		if self.on_conflict == MergeConflictPolicy::KeepBoth {
+			return Some(
+				"a merge that removes extras cannot keep both files: the numbered copy no source has would be an extra",
+			);
+		}
+		None
 	}
 }

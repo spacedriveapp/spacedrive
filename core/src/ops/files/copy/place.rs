@@ -94,6 +94,11 @@ impl Placing {
 		self.manifest.take().unwrap_or_default()
 	}
 
+	/// Whether what is at the destination may be replaced.
+	pub(crate) fn replaces(&self) -> bool {
+		self.when_taken == WhenTaken::Trash
+	}
+
 	/// Where the source itself landed, once it has.
 	pub fn landed(&self) -> Option<&Path> {
 		self.landed.as_deref()

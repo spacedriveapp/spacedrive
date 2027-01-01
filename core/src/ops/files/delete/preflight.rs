@@ -225,16 +225,25 @@ fn folders_overlap(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<
 		return Ok(true);
 	}
 	// One folder can have two canonical paths, such as through a macOS
-	// firmlink or a bind mount.
-	let within = |inner: &std::path::Path, outer: &std::path::Path| {
-		let Some(outer) = identity(outer) else {
-			return false;
+	// firmlink or a bind mount. Where a file number cannot tell two folders
+	// apart (none, zero, or one a filesystem does not keep), they are not
+	// assumed to be separate: the check fails and the comparison is refused.
+	let within = |inner: &std::path::Path, outer: &std::path::Path| -> std::io::Result<bool> {
+		let unknown = |path: &std::path::Path| {
+			std::io::Error::other(format!(
+				"{} has no file number that tells it from another folder",
+				path.display()
+			))
 		};
-		inner
-			.ancestors()
-			.any(|ancestor| identity(ancestor) == Some(outer))
+		let outer_identity = identity(outer).ok_or_else(|| unknown(outer))?;
+		for ancestor in inner.ancestors() {
+			if identity(ancestor).ok_or_else(|| unknown(ancestor))? == outer_identity {
+				return Ok(true);
+			}
+		}
+		Ok(false)
 	};
-	Ok(within(&a, &b) || within(&b, &a))
+	Ok(within(&a, &b)? || within(&b, &a)?)
 }
 
 /// Why a folder or a file to keep cannot be used on this device, if it cannot:

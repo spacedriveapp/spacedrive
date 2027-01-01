@@ -264,10 +264,6 @@ impl LocalDeleteStrategy {
 		path: &Path,
 		ctx: &JobContext<'_>,
 	) -> Result<Option<PathBuf>, std::io::Error> {
-		#[cfg(test)]
-		if let Some(diverted) = test_trash::take(path) {
-			return diverted;
-		}
 		trash::trash(path, ctx.volume_manager().as_deref(), ctx.id()).await
 	}
 
@@ -362,34 +358,5 @@ impl LocalDeleteStrategy {
 		}
 
 		Ok(())
-	}
-}
-
-/// A test that deletes to the trash sends what it trashes from beneath its
-/// folders to a temporary bin instead of the real trash.
-#[cfg(test)]
-pub(super) mod test_trash {
-	use std::{
-		io,
-		path::{Path, PathBuf},
-		sync::Mutex,
-	};
-
-	static ROOTS: Mutex<Vec<(PathBuf, PathBuf)>> = Mutex::new(Vec::new());
-
-	/// Send whatever is trashed from beneath `root` to the folder returned.
-	pub(in super::super) fn under(root: &Path) -> tempfile::TempDir {
-		let bin = tempfile::tempdir().expect("tempdir");
-		let root = root.canonicalize().expect("root");
-		ROOTS.lock().unwrap().push((root, bin.path().to_path_buf()));
-		bin
-	}
-
-	pub(super) fn take(path: &Path) -> Option<io::Result<Option<PathBuf>>> {
-		let parent = path.parent()?.canonicalize().ok()?;
-		let roots = ROOTS.lock().unwrap();
-		let (_, bin) = roots.iter().find(|(root, _)| parent.starts_with(root))?;
-		let at = bin.join(uuid::Uuid::new_v4().to_string());
-		Some(std::fs::rename(path, &at).map(|()| Some(at)))
 	}
 }

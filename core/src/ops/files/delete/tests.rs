@@ -694,7 +694,7 @@ async fn every_file_named_to_keep_stays() {
 			.collect();
 		fixture.materialize(&fixture.source, &tree);
 		fixture.index(&fixture.source, &tree).await;
-		let _bin = trash.then(|| super::strategy::test_trash::under(&fixture.source));
+		let _bin = trash.then(|| crate::ops::files::trash::diverted::under(&fixture.source));
 
 		let targets = DeleteTargets::Duplicates {
 			duplicates: Duplicates {
