@@ -10,8 +10,11 @@ use gpui::{App, AsyncWindowContext, Context, Entity, Global, WeakEntity, Window}
 
 use sd_native_model::adapters::dir::{on_daemon, DaemonRuntime, DirSource};
 use sd_native_model::{RowId, RowSource as _, Selection, WindowCx};
-use sd_native_services::wire::{CreateFolderInput, DirectoryListingInput, SdPath};
+use sd_native_services::wire::{
+	CreateFolderInput, DirectoryListingInput, Event, SdPath, TrackSourceInput,
+};
 use sd_native_services::{CommandError, FileOpsClient};
+use sd_native_ui::Toast;
 
 use crate::actions::OpenParent;
 use crate::context_menu::MenuCommand;
@@ -156,6 +159,60 @@ impl ExplorerPane {
 					});
 				}
 			}
+		})
+		.detach();
+	}
+
+	/// Add the selected folder to Locations through `sources.track`, which
+	/// indexes it and changes nothing in it.
+	pub(crate) fn add_to_locations(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		let rows = self.selected_rows(cx);
+		let [row] = rows.as_slice() else { return };
+		let Some(path) = self.local_path(row).filter(|_| row.is_dir) else {
+			return;
+		};
+		let Some(window_cx) = WindowCx::get(window, cx) else {
+			return;
+		};
+		let Some(library) = window_cx.library_id else {
+			return;
+		};
+		let client = window_cx.clients.sidebar.clone();
+		let events = window_cx.events.clone();
+		let runtime = cx.try_global::<DaemonRuntime>().cloned();
+		let name = row.name.to_string();
+		cx.spawn_in(window, async move |this, cx| {
+			let call = async move {
+				client
+					.track_source(library, TrackSourceInput::in_library(path))
+					.await
+					.map_err(CommandError::from)
+			};
+			let sent = on_daemon(runtime, call)
+				.await
+				.unwrap_or_else(|| Err(CommandError::dropped()));
+			// Core announces no change to its sources, so tell this window's
+			// sidebar to read them again. A refused or lost request may
+			// still have registered the folder.
+			let _ = events.send(Event::ResourceChanged {
+				resource_type: "source".into(),
+				resource: Default::default(),
+				metadata: None,
+			});
+			let _ = this.update_in(cx, |pane, window, cx| match sent {
+				Ok(_) => {
+					let title = format!("Added '{name}' to Locations");
+					pane.toast(Toast::info(title), cx);
+				}
+				Err(CommandError::Refused(why)) => {
+					let title = format!("Could not add '{name}' to Locations");
+					pane.refused(title, why, window, cx)
+				}
+				Err(CommandError::Unconfirmed(why)) => {
+					let what = format!("adding '{name}' to Locations");
+					pane.unconfirmed(&what, &why, window, cx)
+				}
+			});
 		})
 		.detach();
 	}

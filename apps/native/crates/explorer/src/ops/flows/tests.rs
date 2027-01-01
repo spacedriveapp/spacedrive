@@ -1728,3 +1728,38 @@ fn get_info_dispatches_the_inspectors_toggle(cx: &mut TestAppContext) {
 	f.run(MenuCommand::GetInfo);
 	assert_eq!(toggles.get(), 1);
 }
+
+#[gpui::test]
+fn add_to_locations_tracks_the_folder_and_tells_the_sidebar(cx: &mut TestAppContext) {
+	let mut f = fixture("add-location", cx);
+	let mut events =
+		f.cx.update(|window, cx| WindowCx::get(window, cx).unwrap().subscribe());
+	f.select(&["Docs"]);
+	f.run(MenuCommand::AddToLocations);
+	let sidebar =
+		f.cx.update(|window, cx| WindowCx::get(window, cx).unwrap().clients.sidebar.clone());
+	let sources = crate::ops::tests::block_on(sidebar.sources(LIBRARY)).unwrap();
+	let [source] = sources.as_slice() else {
+		panic!("one source, not {sources:?}");
+	};
+	let docs = f.scratch.0.join("Docs");
+	assert_eq!(source.root.as_deref(), docs.to_str());
+	assert!(matches!(
+		events.try_recv(),
+		Ok(sd_native_services::wire::Event::ResourceChanged { resource_type, .. })
+			if resource_type == "source"
+	));
+	assert!(docs.read_dir().unwrap().next().is_none(), "nothing written");
+	assert!(f
+		.toasts()
+		.iter()
+		.any(|t| t.title.as_ref() == "Added 'Docs' to Locations"));
+}
+
+#[gpui::test]
+fn a_file_is_not_added_to_locations(cx: &mut TestAppContext) {
+	let mut f = fixture("add-file", cx);
+	f.select(&["a.txt"]);
+	f.run(MenuCommand::AddToLocations);
+	assert!(f.toasts().is_empty());
+}

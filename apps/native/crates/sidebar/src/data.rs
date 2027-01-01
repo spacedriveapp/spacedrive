@@ -367,13 +367,14 @@ impl SidebarData {
 			.collect()
 	}
 
-	/// Tracked volumes browse their mount point on their device. One whose
+	/// Volumes browse their mount point on their device. One whose
 	/// device is not listed, or not singled out by its slug, is disabled until
 	/// a reload settles it: it must never carry this device's slug, which
 	/// would show this device's files as the volume's.
 	fn volume_rows(&self) -> Vec<Row> {
 		self.volumes
 			.iter()
+			.filter(|volume| is_users_volume(volume))
 			.map(|volume| {
 				let (target, status) = match self.device_slug(volume.device_id) {
 					_ if volume.locked => (
@@ -463,6 +464,22 @@ fn volume_art(volume: &Volume) -> &'static str {
 		DiskType::HDD => "HDD",
 		_ => "Drive",
 	}
+}
+
+/// A drive or share a person would look for: one the library tracks, or one
+/// mounted as external, a network share or under `/Volumes`. The system's own
+/// volumes and hidden mounts are left out.
+fn is_users_volume(volume: &Volume) -> bool {
+	let hidden = volume
+		.mount_point
+		.components()
+		.any(|part| part.as_os_str().to_string_lossy().starts_with('.'));
+	if hidden || volume.name.starts_with("com.apple.") {
+		return false;
+	}
+	volume.is_tracked
+		|| volume.mount_point.starts_with("/Volumes")
+		|| matches!(volume.mount_type, MountType::External | MountType::Network)
 }
 
 /// A tag's `#RRGGBB`, or React's fallback (`TagDot`, R-SB-19).
@@ -912,5 +929,28 @@ mod tests {
 		assert!(!home.is_active(None));
 		let offline = &section(&sections, "locations").rows[1];
 		assert!(!offline.is_active(Some(&local("/"))));
+	}
+
+	#[test]
+	fn mounted_drives_show_and_system_volumes_do_not() {
+		let drive = |n: u128, mount: &str, mount_type, is_tracked| Volume {
+			mount_point: mount.into(),
+			mount_type,
+			is_tracked,
+			..volume(n, true, false)
+		};
+		let mut data = data();
+		data.volumes = vec![
+			drive(40, "/Volumes/Stick", MountType::External, false),
+			drive(41, "/", MountType::System, false),
+			drive(42, "/private/var/vm", MountType::System, false),
+			drive(43, "/Volumes/.timemachine/x", MountType::External, false),
+			drive(44, "/mnt/share", MountType::Network, false),
+		];
+		let sections = data.sections();
+		let rows = &section(&sections, "volumes").rows;
+		let names: Vec<_> = rows.iter().map(|row| row.label.as_str()).collect();
+		assert_eq!(names, ["Volume 40", "Volume 44"]);
+		assert!(matches!(rows[0].target, Target::Browse(_)));
 	}
 }

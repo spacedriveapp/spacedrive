@@ -21,7 +21,8 @@ use crate::wire::{
 	CreateTagOutput, DeleteTargets, Device, DirectoryListingInput, DirectoryListingOutput,
 	EntryKind, File, FileCopyInput, FileDeleteInput, FileRenameInput, FileSearchOutput, JobReceipt,
 	Layout, LibraryInfo, PaginationInfo, SdPath, SearchFilesInput, SearchScope, SidebarLayout,
-	SourceInfo, SystemFolder, Tag, ThumbRequestOutput, UnapplyTagsOutput, Volume,
+	SourceInfo, SystemFolder, Tag, ThumbRequestOutput, TrackSourceInput, TrackSourceOutput,
+	UnapplyTagsOutput, Volume,
 };
 
 #[derive(Default)]
@@ -429,13 +430,34 @@ impl SidebarClient for MemoryClient {
 	}
 
 	async fn volumes(&self, _library: Uuid) -> anyhow::Result<Vec<Volume>> {
+		self.answer(|state| Ok(state.volumes.clone()))
+	}
+
+	async fn track_source(
+		&self,
+		_library: Uuid,
+		input: TrackSourceInput,
+	) -> anyhow::Result<TrackSourceOutput> {
 		self.answer(|state| {
-			Ok(state
-				.volumes
-				.iter()
-				.filter(|v| v.is_tracked)
-				.cloned()
-				.collect())
+			let id = state.id();
+			let name = input
+				.path
+				.file_name()
+				.map(|name| name.to_string_lossy().into_owned())
+				.unwrap_or_else(|| input.path.display().to_string());
+			state.sources.push(SourceInfo {
+				id,
+				name: name.clone(),
+				data_type: "filesystem".into(),
+				adapter_id: None,
+				item_count: 0,
+				status: "idle".into(),
+				root: Some(input.path.to_string_lossy().into_owned()),
+				volume_uuid: None,
+				attached: true,
+				device_id: None,
+			});
+			Ok(TrackSourceOutput { id, name })
 		})
 	}
 

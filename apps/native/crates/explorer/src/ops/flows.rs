@@ -138,7 +138,7 @@ impl ExplorerPane {
 		})
 	}
 
-	fn toast(&self, toast: Toast, cx: &mut App) {
+	pub(super) fn toast(&self, toast: Toast, cx: &mut App) {
 		#[cfg(test)]
 		self.toast_log.borrow_mut().push(toast.clone());
 		self.toasts.update(cx, |host, cx| host.show(toast, cx));
@@ -308,6 +308,7 @@ impl ExplorerPane {
 			MenuCommand::QuickLook => window.dispatch_action(Box::new(QuickPreview), cx),
 			MenuCommand::GetInfo => super::basics::toggle_inspector(window, cx),
 			MenuCommand::NewFolder => self.new_folder(window, cx),
+			MenuCommand::AddToLocations => self.add_to_locations(window, cx),
 			MenuCommand::OpenWithDefault => {
 				if let Some(path) = self
 					.selected_rows(cx)
@@ -359,6 +360,7 @@ impl ExplorerPane {
 				is_dir: clicked.is_dir,
 				physical: is_physical(&clicked),
 				can_paste,
+				can_add: clicked.is_dir && self.local_path(&clicked).is_some(),
 			}),
 			None => empty_space_menu(
 				self.current_folder(cx).is_some() && !self.cannot_change(cx),
