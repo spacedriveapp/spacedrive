@@ -224,45 +224,75 @@ async fn an_answer_after_the_pairing_is_not_returned() {
 	}
 }
 
+/// A context whose thumbnail requests resolve a file that `device_id` shares.
+struct Listing {
+	near: Reaching,
+	replicas: std::path::PathBuf,
+	file: [(String, std::path::PathBuf); 1],
+	/// Holds the artifact outside the replica folder, which stays free of
+	/// open files: Windows does not remove a folder that has one.
+	_artifacts: tempfile::TempDir,
+}
+
+impl Listing {
+	async fn new() -> Self {
+		use crate::service::mounts::peer::testing::publish;
+
+		let near = Reaching::new().await;
+		let device_id = near.device_id;
+		let registry = near.service.device_registry();
+		let (_, lease) = registry.read().await.lease_for_device(device_id).unwrap();
+		let artifacts = tempfile::tempdir().unwrap();
+		let root = format!("/{device_id}");
+		publish(artifacts.path(), &lease, &root).await;
+		let replicas = near.context.data_dir.join("mounts-remote");
+		Self {
+			replicas: replicas.join(device_id.simple().to_string()),
+			file: [(
+				device_id.to_string(),
+				std::path::PathBuf::from(root).join("file.txt"),
+			)],
+			near,
+			_artifacts: artifacts,
+		}
+	}
+
+	/// Ask for the file's tile, which must be one a replica lists.
+	async fn request(&self) {
+		let identities =
+			crate::service::thumbs::remote::request(&self.near.context, &self.file).await;
+		assert!(identities[0].is_some());
+	}
+
+	async fn unpair(&self) {
+		let device_id = self.near.device_id;
+		self.near.service.revoke_device(device_id).await.unwrap();
+	}
+}
+
 #[tokio::test]
 async fn a_thumbnail_request_does_not_bring_back_a_dropped_replica_folder() {
-	use crate::service::mounts::peer::{drop_device_replicas, sidecar_copy_file, testing::publish};
-	use crate::service::thumbs::remote::request;
-
-	let near = Reaching::new().await;
-	let (context, device_id) = (&near.context, near.device_id);
-	let replicas = context.data_dir.join("mounts-remote");
-	let replicas = replicas.join(device_id.simple().to_string());
-	std::fs::create_dir_all(&replicas).unwrap();
-	let registry = near.service.device_registry();
-	let (_, lease) = registry.read().await.lease_for_device(device_id).unwrap();
-	let roots = ["kept", "dropped"].map(|name| format!("/{device_id}/{name}"));
-	for root in &roots {
-		publish(&replicas, &lease, root).await;
-	}
-	let [kept, dropped] = roots.map(|root| {
-		let path = std::path::PathBuf::from(root).join("file.txt");
-		[(device_id.to_string(), path)]
-	});
+	use crate::service::mounts::peer::drop_device_replicas;
 
 	// While paired, a request makes its copy in the folder.
-	assert!(request(context, &kept).await[0].is_some());
-	let copies = || {
-		let files = std::fs::read_dir(&replicas).unwrap();
-		files
-			.filter(|file| {
-				let name = file.as_ref().unwrap().file_name();
-				name.to_string_lossy().ends_with(".sidecars.db")
-			})
-			.count()
-	};
-	assert_eq!(copies(), 1);
+	let paired = Listing::new().await;
+	std::fs::create_dir_all(&paired.replicas).unwrap();
+	paired.request().await;
+	let copied = std::fs::read_dir(&paired.replicas).unwrap().any(|file| {
+		let name = file.unwrap().file_name();
+		name.to_string_lossy().ends_with(".sidecars.db")
+	});
+	assert!(copied);
 
-	// A request that found its file just before the replicas were dropped.
-	near.service.revoke_device(device_id).await.unwrap();
-	std::fs::rename(&replicas, context.data_dir.join("aside")).unwrap();
-	assert!(request(context, &dropped).await[0].is_some());
-	assert!(!replicas.exists());
+	// A request that found its file just before the replicas were dropped:
+	// the share is still listed and the folder is already gone.
+	let dropped = Listing::new().await;
+	dropped.unpair().await;
+	dropped.request().await;
+	assert!(!dropped.replicas.exists());
 
-	drop_device_replicas(context, device_id).await;
+	paired.unpair().await;
+	for listing in [paired, dropped] {
+		drop_device_replicas(&listing.near.context, listing.near.device_id).await;
+	}
 }
