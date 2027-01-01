@@ -98,6 +98,12 @@ impl SidecarStore {
 		if let Some(parent) = path.parent() {
 			tokio::fs::create_dir_all(parent).await?;
 		}
+		Self::open_in_folder(path).await
+	}
+
+	/// Open a sidecar file, creating it when missing, in a folder that
+	/// already exists.
+	pub async fn open_in_folder(path: &Path) -> anyhow::Result<Self> {
 		// Every tile here can be made again from the hot cache or its file, so
 		// a commit need not wait for the disk: in WAL mode that risks only the
 		// last few commits on power loss, never the file.

@@ -1675,6 +1675,18 @@ pub(crate) mod testing {
 	pub(crate) async fn hold_sync(device_id: super::Uuid) -> tokio::sync::OwnedMutexGuard<()> {
 		super::sync_lock(device_id).lock_owned().await
 	}
+
+	/// Publish a source of the paired device that lists `file.txt` under
+	/// `root`, as a sync would, with its artifact in `dir`.
+	pub(crate) async fn publish(dir: &std::path::Path, lease: &super::PairingLease, root: &str) {
+		let source_id = super::Uuid::now_v7();
+		let incoming = dir.join(format!("{}.incoming", source_id.simple()));
+		super::tests::snapshot_bytes_for(source_id, root, &incoming);
+		let info = super::tests::info(source_id, root, 1);
+		super::validate_and_publish(dir, lease, "peer", &info, 7, &incoming)
+			.await
+			.expect("publish");
+	}
 }
 
 #[cfg(test)]
@@ -1684,7 +1696,7 @@ mod tests {
 	use crate::ops::indexing::state::EntryKind;
 	use crate::service::network::utils::framing::testing::{pair, registry};
 
-	fn info(id: Uuid, root: &str, count: u64) -> RemoteSourceInfo {
+	pub(super) fn info(id: Uuid, root: &str, count: u64) -> RemoteSourceInfo {
 		RemoteSourceInfo {
 			id,
 			root: PathBuf::from(root),
@@ -1888,7 +1900,7 @@ mod tests {
 		assert_eq!(listed.device_label.as_deref(), Some("nine-owner"));
 	}
 
-	fn snapshot_bytes_for(source_id: Uuid, root: &str, at: &std::path::Path) {
+	pub(super) fn snapshot_bytes_for(source_id: Uuid, root: &str, at: &std::path::Path) {
 		let mut index = Arena::new().expect("index");
 		let file = PathBuf::from(root).join("file.txt");
 		index
