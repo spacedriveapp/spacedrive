@@ -20,7 +20,9 @@ use crate::{
 		indexing::{
 			job::held::{self, Stage},
 			reconcile::{reconcile_attached_sources, reconcile_source, revisit_awaiting_access},
-			responder, RuleToggles,
+			responder,
+			state::EntryKind,
+			RuleToggles,
 		},
 		search::{
 			input::{
@@ -34,13 +36,14 @@ use crate::{
 	Core,
 };
 
-/// A core with the watcher and volume monitoring off. Startup still
+/// A core with the watcher, volume monitoring and networking off. Startup still
 /// reconciles the sources it knows, so a test's own pass may run beside that
 /// one.
 async fn boot(data: &Path) -> Core {
 	let mut config = AppConfig::load_or_create(&data.to_path_buf()).expect("config");
 	config.services.fs_watcher_enabled = false;
 	config.services.volume_monitoring_enabled = false;
+	config.services.networking_enabled = false;
 	config.save().expect("save config");
 	Core::new(data.to_path_buf()).await.expect("core")
 }
@@ -149,6 +152,69 @@ async fn reconcile(setup: &Setup) {
 	)
 	.await
 	.expect("reconciled");
+}
+
+/// Wait until no read of `dir` is under way, then read again what is queued.
+async fn retry(core: &Core, dir: &Path) {
+	let index = core.context.volume_index();
+	// The watcher service also listens for the answer, so wait on the state.
+	tokio::time::timeout(std::time::Duration::from_secs(60), async {
+		while index.access_blocked(dir) {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await
+	.expect("the read returned");
+	revisit_awaiting_access(&core.context).await;
+}
+
+/// What the map says `path` is.
+async fn kind(core: &Core, path: &Path) -> Option<EntryKind> {
+	let arena = core.context.volume_index().resolve_index(path);
+	let arena = arena.read().await;
+	arena
+		.get_entry_ref(&path.to_path_buf())
+		.map(|entry| entry.kind)
+}
+
+/// Turn the folder `victor` in `dir` into a file and the file `xray` into a
+/// folder.
+fn swap_kinds(dir: &Path) {
+	std::fs::remove_dir_all(dir.join("victor")).expect("remove");
+	std::fs::remove_file(dir.join("xray")).expect("remove");
+	write(dir, &["victor", "xray/yankee.txt"]);
+}
+
+/// The map after [`swap_kinds`], once the folder was read again.
+async fn assert_swapped(core: &Core, library: &Library, dir: &Path) {
+	assert_eq!(
+		held_rows(
+			core,
+			dir,
+			&["victor", "victor/november.txt", "xray", "xray/yankee.txt"]
+		)
+		.await,
+		["victor", "xray", "xray/yankee.txt"]
+	);
+	assert_eq!(kind(core, &dir.join("victor")).await, Some(EntryKind::File));
+	assert_eq!(
+		kind(core, &dir.join("xray")).await,
+		Some(EntryKind::Directory)
+	);
+	assert!(search(core, library, dir, "november").await.is_empty());
+	assert_eq!(
+		search(core, library, dir, "yankee").await,
+		[dir.join("xray/yankee.txt")]
+	);
+}
+
+/// How many times clients were told to read everything again.
+fn refreshes(events: &mut crate::infra::event::EventSubscriber) -> usize {
+	let mut count = 0;
+	while let Ok(event) = events.try_recv() {
+		count += usize::from(matches!(event, Event::Refresh));
+	}
+	count
 }
 
 /// Paths a search under `root` finds for a word.
@@ -446,17 +512,189 @@ async fn a_removal_not_confirmed_in_time_is_read_again() {
 	recheck.release();
 	assert!(queued, "queued to be read again");
 	assert_eq!(kept, ["sierra.txt"]);
-	// The watcher service also listens for the answer, so wait on the state.
-	tokio::time::timeout(std::time::Duration::from_secs(60), async {
-		while index.access_blocked(root) {
-			tokio::task::yield_now().await;
-		}
-	})
-	.await
-	.expect("the read returned");
-	revisit_awaiting_access(&core.context).await;
+	retry(core, root).await;
 	assert_eq!(
 		held_rows(core, root, &["sierra.txt", "tango.txt"]).await,
 		["tango.txt"]
 	);
+}
+
+/// A kind change the second read does not confirm in time is not written over
+/// the old row, or a folder's children would stay under what is now a file.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kind_change_not_confirmed_in_time_waits_for_the_next_read() {
+	let setup = setup().await;
+	let (core, library, root) = (&setup.core, &setup.library, &setup.root);
+	write(root, &["victor/november.txt", "xray"]);
+	reconcile(&setup).await;
+	swap_kinds(root);
+
+	let recheck = held::hold(root, Stage::Recheck);
+	browse(core, library, root).await;
+	recheck.reached().await;
+	recheck.release();
+	retry(core, root).await;
+	assert_swapped(core, library, root).await;
+}
+
+/// The same in a folder read again beneath the browsed one.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_nested_kind_change_not_confirmed_in_time_waits_for_the_next_read() {
+	let setup = setup().await;
+	let (core, library, root) = (&setup.core, &setup.library, &setup.root);
+	let tango = root.join("tango");
+	write(&tango, &["victor/november.txt", "xray"]);
+	reconcile(&setup).await;
+	swap_kinds(&tango);
+
+	let recheck = held::hold(&tango, Stage::Recheck);
+	browse(core, library, root).await;
+	recheck.reached().await;
+	recheck.release();
+	retry(core, &tango).await;
+	assert_swapped(core, library, &tango).await;
+}
+
+/// A second read that fails queues the folder as well. While it cannot be
+/// read it keeps its rows and its place in the queue.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_kind_change_whose_second_read_fails_waits_for_the_next_read() {
+	use std::os::unix::fs::PermissionsExt;
+
+	let setup = setup().await;
+	let (core, library, root) = (&setup.core, &setup.library, &setup.root);
+	write(root, &["victor/november.txt", "xray"]);
+	reconcile(&setup).await;
+	swap_kinds(root);
+
+	let mode = |mode| std::fs::set_permissions(root, std::fs::Permissions::from_mode(mode));
+	let listed = held::hold(root, Stage::Listed);
+	let done = held::hold(root, Stage::Refreshed);
+	list(core, library, root).await;
+	listed.reached().await;
+	mode(0o000).expect("chmod");
+	listed.release();
+	done.reached().await;
+	done.release();
+	retry(core, root).await;
+	let queued = core.context.volume_index().awaiting_access_under(root);
+	let kept = held_rows(core, root, &["victor/november.txt"]).await;
+	mode(0o755).expect("chmod");
+	assert_eq!(queued, [root.clone()]);
+	assert_eq!(kept, ["victor/november.txt"]);
+
+	retry(core, root).await;
+	assert_swapped(core, library, root).await;
+	assert!(core
+		.context
+		.volume_index()
+		.awaiting_access_under(root)
+		.is_empty());
+}
+
+/// A folder listed before it is read again can show a deleted file. Clients
+/// are told once when the pass drops rows, and not when it drops none.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn rows_dropped_below_a_browsed_folder_refresh_clients_once() {
+	let setup = setup().await;
+	let (core, library, root) = (&setup.core, &setup.library, &setup.root);
+	let tango = root.join("tango");
+	write(root, &["tango/kept.txt", "tango/old.txt", "victor/old.txt"]);
+	reconcile(&setup).await;
+	std::fs::remove_file(root.join("tango/old.txt")).expect("remove");
+	std::fs::remove_file(root.join("victor/old.txt")).expect("remove");
+
+	let mut events = core.context.events.subscribe();
+	let settled = held::hold(root, Stage::Settled);
+	let done = held::hold(root, Stage::Refreshed);
+	list(core, library, root).await;
+	settled.reached().await;
+	let early = list(core, library, &tango).await;
+	settled.release();
+	done.reached().await;
+	done.release();
+	assert_eq!(early, ["kept", "old"]);
+	assert_eq!(refreshes(&mut events), 1);
+	assert_eq!(list(core, library, &tango).await, ["kept"]);
+
+	core.context.volume_index().invalidate_path(root);
+	browse(core, library, root).await;
+	assert_eq!(refreshes(&mut events), 0);
+}
+
+/// A pass stopped partway still tells clients what it dropped, and leaves the
+/// browsed folder to be walked again, which corrects the rest.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn an_interrupted_pass_is_finished_by_the_next_listing() {
+	let setup = setup().await;
+	let (core, library, root) = (&setup.core, &setup.library, &setup.root);
+	let paths = ["tango/old.txt", "tango/deep/old.txt", "tango/deep/kept.txt"];
+	write(root, &paths);
+	reconcile(&setup).await;
+	std::fs::remove_file(root.join(paths[0])).expect("remove");
+	std::fs::remove_file(root.join(paths[1])).expect("remove");
+
+	let mut events = core.context.events.subscribe();
+	held::fail(&root.join("tango/deep"));
+	browse(core, library, root).await;
+	assert_eq!(held_rows(core, root, &paths).await, paths[1..]);
+	assert!(!core.context.volume_index().is_indexed(root));
+	assert_eq!(refreshes(&mut events), 1);
+
+	browse(core, library, root).await;
+	assert_eq!(held_rows(core, root, &paths).await, paths[2..]);
+	assert!(core.context.volume_index().is_indexed(root));
+}
+
+/// A folder the reconcile finds gone stops counting as walked, with everything
+/// beneath it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_the_reconcile_removed_is_not_walked() {
+	let setup = setup().await;
+	let (core, root) = (&setup.core, &setup.root);
+	write(root, &["tango/deep/x.txt", "victor/x.txt"]);
+	reconcile(&setup).await;
+	let index = core.context.volume_index();
+	let [tango, deep, victor] = ["tango", "tango/deep", "victor"].map(|path| root.join(path));
+	for dir in [&tango, &deep, &victor] {
+		index.mark_indexing_complete(dir);
+	}
+
+	std::fs::remove_dir_all(&tango).expect("remove");
+	reconcile(&setup).await;
+	assert!(!index.is_indexed(&tango), "removed");
+	assert!(!index.is_indexed(&deep), "beneath a removed folder");
+	assert!(index.is_indexed(&victor), "still there");
+}
+
+/// A folder moved onto a path walked earlier is not walked itself, nor is
+/// anything beneath it.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_folder_moved_onto_a_walked_path_is_walked() {
+	let setup = setup().await;
+	let (core, library, root) = (&setup.core, &setup.library, &setup.root);
+	std::fs::create_dir(root.join("tango")).expect("mkdir");
+	reconcile(&setup).await;
+	// Arrives unannounced, so only a walk of the folder can find it.
+	write(root, &["tango/uniform.txt"]);
+	let index = core.context.volume_index();
+	let [whiskey, deep] = ["whiskey", "whiskey/deep"].map(|path| root.join(path));
+	for dir in [&whiskey, &deep] {
+		index.mark_indexing_complete(dir);
+	}
+
+	std::fs::rename(root.join("tango"), &whiskey).expect("rename");
+	responder::apply(
+		&core.context,
+		root,
+		FsEvent::rename(root.join("tango"), whiskey.clone()),
+		RuleToggles::default(),
+	)
+	.await
+	.expect("applied");
+	assert!(!index.is_indexed(&whiskey), "moved onto");
+	assert!(!index.is_indexed(&deep), "beneath it");
+	browse(core, library, &whiskey).await;
+	assert_eq!(list(core, library, &whiskey).await, ["uniform"]);
 }

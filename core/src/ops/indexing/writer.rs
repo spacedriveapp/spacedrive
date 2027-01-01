@@ -204,9 +204,10 @@ impl ArenaWriter {
 		self
 	}
 
-	/// Stop a folder this writer removes, or moves away, from counting as
-	/// walked in `cache`. Otherwise one made again at the same path would be
-	/// listed as empty and never walked.
+	/// Stop a folder this writer removes or moves from counting as walked in
+	/// `cache`, at its old path and its new one. Otherwise one made again at
+	/// the old path, or moved onto a path walked earlier, would be listed as
+	/// empty and never walked.
 	pub fn forgetting_walked(mut self, cache: Arc<VolumeIndex>) -> Self {
 		self.walked = Some(cache);
 		self
@@ -369,14 +370,15 @@ impl ArenaWriter {
 			{
 				return Vec::new();
 			}
-			// Nothing is at the old path now. A rename onto the same path
-			// moves nothing.
+			// Nothing is at the old path now, and what was walked at the new
+			// one is not what is there now. A rename onto the same path moves
+			// nothing.
 			if let Some(cache) = self
 				.walked
 				.as_ref()
 				.filter(|_| from != path && to.kind == EntryKind::Directory)
 			{
-				forget_walked(cache, &self.index, std::slice::from_ref(&from));
+				forget_walked(cache, &self.index, &[from.clone(), path.clone()]);
 			}
 			index.get_content_kind(&path)
 		};

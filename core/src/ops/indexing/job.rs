@@ -15,6 +15,7 @@ use sea_orm::{ColumnTrait, ConnectionTrait, EntityTrait, QueryFilter, Statement}
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::{
+	collections::HashSet,
 	path::{Path, PathBuf},
 	sync::Arc,
 	time::Duration,
@@ -604,12 +605,22 @@ impl JobHandler for IndexerJob {
 				if result.is_ok() && self.refreshes_held {
 					if let Some(arena) = &self.arena {
 						let store = self.source_store.clone();
-						if let Err(error) = Self::refresh_held(&ctx, arena, store, local_path).await
-						{
+						let mut dropped = false;
+						let refreshed =
+							Self::refresh_held(&ctx, arena, store, local_path, &mut dropped).await;
+						if let Err(error) = refreshed {
 							// Not all of it was brought up to date, so the next
 							// listing walks again.
 							cache.invalidate_path(local_path);
 							result = Err(error);
+						}
+						// Dropped rows are announced by nothing else, and a folder
+						// beneath may have been listed before its turn came. Sent for
+						// a pass that stopped partway too.
+						if dropped {
+							ctx.library()
+								.event_bus()
+								.emit(crate::infra::event::Event::Refresh);
 						}
 					}
 				}
@@ -863,7 +874,12 @@ impl IndexerJob {
 		if let Some(arena) = arena {
 			let stale = Self::stale_rows(known, &state.pending_entries);
 			if !stale.is_empty() {
-				Self::drop_stale_rows(cache, arena, root_path, stale).await;
+				let kept = Self::drop_stale_rows(cache, arena, root_path, stale)
+					.await
+					.kept;
+				state
+					.pending_entries
+					.retain(|entry| !kept.contains(metadata::map_spelling(&entry.path).as_ref()));
 			}
 		}
 
@@ -889,11 +905,13 @@ impl IndexerJob {
 	///
 	/// A folder that cannot be read keeps its rows. A folder with none is
 	/// walked when someone opens it, and a walked one is left as it is.
+	/// `dropped` is set once any row is dropped, also when this stops partway.
 	async fn refresh_held(
 		ctx: &JobContext<'_>,
 		arena: &Arc<RwLock<Arena>>,
 		source_store: Option<Arc<crate::ops::indexing::SourceStore>>,
 		root_path: &std::path::Path,
+		dropped: &mut bool,
 	) -> JobResult<()> {
 		use super::metadata::{is_provider_placeholder, map_spelling, EntryMetadata};
 		use super::reconcile::DirectoryRules;
@@ -938,6 +956,10 @@ impl IndexerJob {
 
 		while let Some(dir) = pending.pop() {
 			ctx.check_interrupt().await?;
+			#[cfg(test)]
+			if held::told_to_fail(&dir) {
+				return Err(JobError::Interrupted);
+			}
 			// A walked folder answers for itself, and another drive's folder
 			// is that partition's to answer for.
 			if cache.is_indexed(&dir)
@@ -968,8 +990,11 @@ impl IndexerJob {
 				.map(|row| (row.path.clone(), (row.kind, row.size, row.modified)))
 				.collect();
 			let stale = Self::stale_rows(known, &entries);
+			let mut kept = HashSet::new();
 			if !stale.is_empty() {
-				Self::drop_stale_rows(cache, arena, &dir, stale).await;
+				let rechecked = Self::drop_stale_rows(cache, arena, &dir, stale).await;
+				*dropped |= rechecked.dropped;
+				kept = rechecked.kept;
 			}
 			let mut rules = DirectoryRules {
 				toggles,
@@ -979,6 +1004,9 @@ impl IndexerJob {
 			};
 			let mut news = Vec::new();
 			for entry in entries {
+				if kept.contains(map_spelling(&entry.path).as_ref()) {
+					continue;
+				}
 				match held.get(map_spelling(&entry.path).as_ref()) {
 					Some(&(kind, size, modified)) if kind == entry.kind => {
 						if kind != EntryKind::Directory
@@ -1015,13 +1043,19 @@ impl IndexerJob {
 	/// is read again under the arena's lock: whatever puts a path back later
 	/// also writes its row later, so a row that returned is not dropped. A read
 	/// that fails or does not answer within [`Self::RECHECK_BOUND`] drops
-	/// nothing; one that does not answer is queued to be read again.
+	/// nothing, and the folder is queued to be read again: once when that read
+	/// has returned, then every [`super::reconcile::ACCESS_RETRY`] until it can
+	/// be read or is gone.
+	///
+	/// The caller must not write its own listing over the rows that were kept.
+	/// A file written over a folder's row would keep the folder's children, and
+	/// the next read would find the kinds equal and never drop them.
 	async fn drop_stale_rows(
 		cache: &Arc<super::VolumeIndex>,
 		arena: &Arc<RwLock<Arena>>,
 		root_path: &Path,
 		stale: Vec<PathBuf>,
-	) {
+	) -> Rechecked {
 		use super::metadata::map_spelling;
 		use super::reconcile::{bounded, Bounded};
 		use super::state::EntryKind;
@@ -1050,31 +1084,43 @@ impl IndexerJob {
 		});
 		let on_disk = match bounded(Self::RECHECK_BOUND, read).await {
 			Bounded::Answered(Ok(Ok(on_disk))) => on_disk,
-			Bounded::Answered(_) => return,
-			// Read again once this read returns, or the rows stay listed.
+			// Read again later, or the rows stay listed.
+			Bounded::Answered(_) => {
+				let answered = tokio::spawn(async {});
+				cache.await_access(root_path.to_path_buf(), std::time::Duration::ZERO, answered);
+				return Rechecked::keeping(stale);
+			}
 			Bounded::Unanswered(read) => {
 				cache.await_access(root_path.to_path_buf(), Self::RECHECK_BOUND, read);
-				return;
+				return Rechecked::keeping(stale);
 			}
 		};
 		// A drive that went away leaves an empty directory that lists fine.
 		if cache.dispatch_refusal(root_path).is_some() {
-			return;
+			return Rechecked::keeping(stale);
 		}
 		let mut dropped = Vec::new();
+		let mut kept = HashSet::new();
 		for path in stale {
-			let row = index.get_entry_ref(&path);
-			if row.is_some_and(|row| on_disk.get(&path) != Some(&row.kind)) {
+			let Some(row) = index.get_entry_ref(&path) else {
+				continue;
+			};
+			if on_disk.get(&path) == Some(&row.kind) {
+				kept.insert(path);
+			} else {
 				index.remove_entry(&path);
 				dropped.push(path);
 			}
 		}
-		if dropped.is_empty() {
-			return;
+		if !dropped.is_empty() {
+			// Still under the lock, which a handoff also needs before it moves
+			// a folder to another partition.
+			super::writer::forget_walked(cache, arena, &dropped);
 		}
-		// Still under the lock, which a handoff also needs before it moves a
-		// folder to another partition.
-		super::writer::forget_walked(cache, arena, &dropped);
+		Rechecked {
+			dropped: !dropped.is_empty(),
+			kept,
+		}
 	}
 
 	async fn run_arena_processing_static(
@@ -1183,6 +1229,24 @@ impl IndexerJob {
 	}
 }
 
+/// What became of the rows [`IndexerJob::drop_stale_rows`] was given.
+struct Rechecked {
+	/// Whether any row was dropped.
+	dropped: bool,
+	/// The rows still there, which the listing that called them stale must not
+	/// be written over.
+	kept: HashSet<PathBuf>,
+}
+
+impl Rechecked {
+	fn keeping(stale: Vec<PathBuf>) -> Self {
+		Self {
+			dropped: false,
+			kept: stale.into_iter().collect(),
+		}
+	}
+}
+
 /// A store failure as the job reports it, with every cause in the chain, so a
 /// full disk reads as one and names the store.
 fn store_failure(error: anyhow::Error) -> JobError {
@@ -1272,7 +1336,9 @@ pub(crate) mod held {
 		hold
 	}
 
-	/// Make the next walk of `dir` fail once it has written its rows.
+	/// Make the next walk of `dir` fail once it has written its rows, or a
+	/// walk above it stop, as if interrupted, when it is about to read `dir`
+	/// again.
 	pub fn fail(dir: &Path) {
 		FAILING.lock().push(dir.to_path_buf());
 	}
