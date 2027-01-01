@@ -56,6 +56,21 @@ pub fn index_spelling_owned(path: PathBuf) -> PathBuf {
 	}
 }
 
+/// `path` with its symlinks resolved, as the index spells it, for a path
+/// that no volume answers for. [`VolumeManager::locate_path`] resolves the
+/// same way when it finds one.
+///
+/// Every platform but macOS gets the path back as given. It has one spelling
+/// per directory, and a root tracked through a symlink keeps that path.
+///
+/// [`VolumeManager::locate_path`]: crate::volume::VolumeManager::locate_path
+pub fn resolved_spelling(path: &Path) -> PathBuf {
+	if !cfg!(target_os = "macos") {
+		return path.to_path_buf();
+	}
+	index_spelling_owned(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+}
+
 /// Read the alias table now. Core startup calls this on a blocking thread,
 /// so no request pays for the file read and stats on the async runtime.
 pub fn load() {

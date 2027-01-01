@@ -30,7 +30,7 @@ use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
 use crate::infra::db::entities::source;
-use crate::volume::spelling::index_spelling;
+use crate::volume::spelling::{index_spelling, resolved_spelling};
 
 /// A source's capture policy: what its walk and its watcher record.
 ///
@@ -224,14 +224,22 @@ impl SourceRecord {
 	/// which is the drive-in-a-drawer case: the record stands, its snapshot
 	/// still restores, and nothing on disk answers.
 	///
-	/// An unanchored root is read in the index's spelling, so a row written
-	/// as `/Users/me` before the spelling was settled still matches the paths
-	/// callers hand in. The row takes that spelling the next time it is saved.
+	/// An unanchored root is read with its symlinks resolved and in the
+	/// index's spelling, so a row written as `/Users/me` or through a symlink
+	/// still matches the paths callers hand in, and tracking the folder again
+	/// finds it. The row takes that spelling the next time it is saved. A
+	/// root that cannot be resolved, on a drive that is away, is only
+	/// respelled.
 	pub fn from_row(row: source::Model, mount_point: Option<&Path>) -> Self {
 		let mut relative_root = row.root.unwrap_or_default();
 		if row.volume_uuid.is_none() {
-			if let Cow::Owned(spelled) = index_spelling(Path::new(&relative_root)) {
-				relative_root = spelled.to_string_lossy().into_owned();
+			let stored = Path::new(&relative_root);
+			// A relative root would resolve against the working directory.
+			if stored.is_absolute() {
+				let spelled = resolved_spelling(stored);
+				if spelled != stored {
+					relative_root = spelled.to_string_lossy().into_owned();
+				}
 			}
 		}
 		let root = match (row.volume_uuid, mount_point) {
@@ -351,6 +359,10 @@ impl SourceRegistry {
 	/// Matching is by anchor: a volume-backed source is the same source when it
 	/// is the same volume and the same path within it, whatever the mount point
 	/// happens to be today. An unanchored source matches on its absolute root.
+	///
+	/// On macOS a volume can be found for one registration of a folder and
+	/// not for another, so when only one side is anchored the absolute root
+	/// decides, and the record keeps the anchor it has.
 	pub fn register(&mut self, root: &Path, volume: Option<&VolumeAnchor>) -> SourceRecord {
 		self.register_with(root, volume, None).0
 	}
@@ -389,11 +401,28 @@ impl SourceRegistry {
 		let root = &*index_spelling(root);
 		let (key, anchor) = Self::key_for(root, volume);
 
-		let existing = self.sources.iter_mut().find(|source| {
-			source.volume_uuid == anchor.map(|a| a.uuid) && source.relative_root == key
-		});
+		let volume_uuid = anchor.map(|a| a.uuid);
+		let existing = self
+			.sources
+			.iter()
+			.position(|source| source.volume_uuid == volume_uuid && source.relative_root == key)
+			.or_else(|| {
+				if !cfg!(target_os = "macos") {
+					return None;
+				}
+				self.sources
+					.iter()
+					.enumerate()
+					.filter(|(_, source)| {
+						source.root == root
+							&& (source.volume_uuid.is_none() || volume_uuid.is_none())
+					})
+					.max_by_key(|(_, source)| source.last_seen_at)
+					.map(|(position, _)| position)
+			});
 
-		if let Some(record) = existing {
+		if let Some(position) = existing {
+			let record = &mut self.sources[position];
 			record.root = root.to_path_buf();
 			record.last_seen_at = now;
 			return (record.clone(), true);
@@ -404,7 +433,7 @@ impl SourceRegistry {
 			name: display_name(root),
 			root: root.to_path_buf(),
 			relative_root: key,
-			volume_uuid: anchor.map(|a| a.uuid),
+			volume_uuid,
 			created_at: now,
 			last_seen_at: now,
 			record_count: None,
@@ -589,6 +618,70 @@ mod tests {
 			uuid: Uuid::from_u128(1),
 			mount_point: PathBuf::from(mount),
 		}
+	}
+
+	/// A volume can be found for one add of a folder and not for the next.
+	/// Either order is the same source, and the record keeps its anchor.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_folder_added_with_and_without_its_volume_is_one_source() {
+		let drive = anchor("/Volumes/Archive");
+		let root = Path::new("/Volumes/Archive/Photos");
+		for (first, second) in [(None, Some(&drive)), (Some(&drive), None)] {
+			let mut registry = SourceRegistry::default();
+			let (added, _) = registry.register_with(root, first, None);
+			let (again, existed) = registry.register_with(root, second, None);
+
+			assert!(existed);
+			assert_eq!(again.id, added.id);
+			assert_eq!(again.volume_uuid, added.volume_uuid);
+			assert_eq!(again.relative_root, added.relative_root);
+			assert_eq!(registry.all().len(), 1);
+		}
+	}
+
+	/// A row stored through a symlink, with no volume, is read as the folder
+	/// it points at, so adding the folder again finds it.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn an_unanchored_row_stored_through_a_symlink_is_found_by_its_target() {
+		let dir = tempfile::tempdir().expect("temp dir");
+		let real = dir.path().join("real");
+		std::fs::create_dir(&real).expect("mkdir");
+		// As `sources.track` hands it over, with no symlink left in it.
+		let real = real.canonicalize().expect("canonicalize");
+		let alias = dir.path().join("alias");
+		std::os::unix::fs::symlink(&real, &alias).expect("symlink");
+		let stored = SourceRecord {
+			config: SourceConfig::default(),
+			..SourceRegistry::default().register(&real, None)
+		};
+		let row = source::Model {
+			id: 1,
+			uuid: stored.id,
+			name: "Photos".to_string(),
+			data_type: source::FILESYSTEM_DATA_TYPE.to_string(),
+			adapter_id: None,
+			config: "{}".to_string(),
+			root: Some(alias.to_string_lossy().into_owned()),
+			volume_uuid: None,
+			record_count: None,
+			directory_count: None,
+			total_bytes: None,
+			content_count: None,
+			unique_bytes: None,
+			last_indexed_at: None,
+			status: "idle".to_string(),
+			trust_tier: "authored".to_string(),
+			created_at: stored.created_at,
+			last_seen_at: stored.last_seen_at,
+		};
+		let mut registry = SourceRegistry::from_rows(vec![row], |_| None);
+
+		let (again, existed) = registry.register_with(&real, None, None);
+		assert!(existed);
+		assert_eq!(again.id, stored.id);
+		assert_eq!(again.root, stored.root);
 	}
 
 	/// The config column predates the struct, so rows holding `{}` or later
@@ -821,12 +914,12 @@ mod tests {
 		// Anchoring this would bind the source to a volume that cannot produce
 		// its path, so the record stands on its absolute root instead.
 		let record = registry.register(
-			Path::new("/Users/me/Notes"),
+			Path::new("/srv/me/Notes"),
 			Some(&anchor("/Volumes/Archive")),
 		);
 
 		assert!(record.volume_uuid.is_none());
-		assert_eq!(record.relative_root, "/Users/me/Notes");
+		assert_eq!(record.relative_root, "/srv/me/Notes");
 	}
 
 	#[test]

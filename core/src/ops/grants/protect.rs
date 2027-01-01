@@ -139,11 +139,9 @@ impl Protection {
 			let manager = context.volume_manager.clone();
 			let runtime = tokio::runtime::Handle::current();
 			let owned = path.to_path_buf();
-			tokio::task::spawn_blocking(move || runtime.block_on(manager.locate_path(&owned)))
+			tokio::task::spawn_blocking(move || runtime.block_on(manager.spelled_path(&owned)))
 				.await
 				.ok()
-				.flatten()
-				.map(|(_, spelled)| spelled)
 				.filter(|spelled| spelled != path)
 		};
 		Self {

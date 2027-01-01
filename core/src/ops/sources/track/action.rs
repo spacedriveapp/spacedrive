@@ -181,13 +181,13 @@ pub(crate) async fn track_and_index_as(
 	// point, so taking the caller's spelling would drop the anchor and start a
 	// second map of files the drive already holds.
 	//
-	// With no volume to ask, the path still takes the index's spelling. The
-	// registry stores that one, so a walk under the caller's would fill a
+	// With no volume to ask, the path still resolves its symlinks and takes
+	// the index's spelling. The registry stores that one, so a walk under the caller's would fill a
 	// second tree that no search of the source reads.
 	let located = context.volume_manager.locate_path(&root).await;
 	let root = match &located {
 		Some((_, spelled)) => spelled.clone(),
-		None => crate::volume::spelling::index_spelling_owned(root),
+		None => crate::volume::spelling::resolved_spelling(&root),
 	};
 	let volume = located.map(|(volume, _)| volume);
 	let whole_volume = volume

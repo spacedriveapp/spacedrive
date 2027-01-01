@@ -379,10 +379,7 @@ async fn estimate(ctx: &PreviewContext, sources: &[SdPath]) -> (u64, u64) {
 		let Some(path) = source.as_local_path() else {
 			continue;
 		};
-		spelled.push(match ctx.volumes().locate_path(path).await {
-			Some((_, path)) => SdPath::local(path),
-			None => source.clone(),
-		});
+		spelled.push(SdPath::local(ctx.volumes().spelled_path(path).await));
 	}
 	if let Ok(estimates) = CopyDatabaseQuery::new(ctx.index())
 		.get_estimates_for_paths(&spelled)

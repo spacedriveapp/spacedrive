@@ -334,10 +334,7 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 	// The arena keys its rollups by the volume's spelling of a path.
 	let mut spelled = Vec::with_capacity(local.len());
 	for (source, path, _) in &local {
-		spelled.push(match ctx.volumes().locate_path(path).await {
-			Some((_, path)) => SdPath::local(path),
-			None => source.clone(),
-		});
+		spelled.push(SdPath::local(ctx.volumes().spelled_path(path).await));
 	}
 	let estimates = CopyDatabaseQuery::new(ctx.index())
 		.get_estimates_for_paths(&spelled)

@@ -26,6 +26,19 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use helpers::TestConfigBuilder;
+#[cfg(target_os = "macos")]
+use sd_core::ops::{
+	indexing::{action::IndexingAction, IndexInput},
+	paths::{reach, PathContextInput, PathContextQuery},
+	search::{
+		input::{
+			FileSearchInput, PaginationOptions, SearchFilters, SearchMode, SearchScope,
+			SortDirection, SortField, SortOptions,
+		},
+		query::FileSearchQuery,
+	},
+	thumbs::generate::{ThumbnailGenerateAction, ThumbnailGenerateInput},
+};
 use sd_core::{
 	domain::{addressing::SdPath, File},
 	infra::{action::LibraryAction, api::SessionContext, query::LibraryQuery},
@@ -691,4 +704,187 @@ async fn both_firmlink_spellings_find_the_record_with_no_volume() {
 
 	drop(library);
 	core.shutdown().await.expect("shutdown");
+}
+
+/// A folder under the system temporary directory in both of its spellings,
+/// and a core that detects no volumes, so only the firmlink table can tell
+/// that the two name one directory.
+#[cfg(target_os = "macos")]
+struct Unlocated {
+	core: Arc<Core>,
+	library: Arc<Library>,
+	short: PathBuf,
+	long: PathBuf,
+	_dirs: (TempDir, TempDir),
+}
+
+#[cfg(target_os = "macos")]
+async fn unlocated() -> Unlocated {
+	let _ = tracing_subscriber::fmt::try_init();
+	let data_dir = tempfile::tempdir().expect("data dir");
+	let core = boot(data_dir.path()).await;
+	let library = only_library(&core).await;
+	assert!(core
+		.context
+		.volume_manager
+		.get_all_volumes()
+		.await
+		.is_empty());
+	let root_dir = tempfile::tempdir().expect("root dir");
+	std::fs::create_dir(root_dir.path().join("sub")).expect("mkdir");
+	std::fs::write(root_dir.path().join("sub/sierra.txt"), "sierra").expect("write");
+	let short = root_dir.path().canonicalize().expect("canonicalize");
+	let long = index_spelling(&short).into_owned();
+	assert_ne!(short, long, "the folder has two spellings");
+	Unlocated {
+		core,
+		library,
+		short,
+		long,
+		_dirs: (data_dir, root_dir),
+	}
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_folder_space_is_located_by_the_short_spelling_with_no_volume() {
+	let fixture = unlocated().await;
+	track(&fixture.core, &fixture.library, &fixture.short).await;
+
+	let located = sd_core::ops::spaces::store::locate(
+		&fixture.library,
+		&fixture.core.context,
+		&fixture.short.join("sub"),
+	)
+	.await
+	.expect("the source holds the folder");
+	assert_eq!(located.root, fixture.long);
+	assert_eq!(located.relative, "sub");
+
+	drop((located, fixture.library));
+	fixture.core.shutdown().await.expect("shutdown");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn indexing_a_short_spelling_walks_the_index_spelling() {
+	let fixture = unlocated().await;
+	let receipt = IndexingAction::from_input(IndexInput::new(
+		fixture.library.id(),
+		[fixture.short.clone()],
+	))
+	.expect("input")
+	.execute(fixture.library.clone(), fixture.core.context.clone())
+	.await
+	.expect("index");
+	let job = fixture.library.jobs().get_job(receipt.id).await;
+	if let Some(job) = job {
+		job.wait().await.expect("walk");
+	}
+
+	let walked = fixture.core.context.volume_index().indexed_paths();
+	assert!(walked.contains(&fixture.long), "walked: {walked:?}");
+	assert!(!walked.contains(&fixture.short), "walked: {walked:?}");
+
+	drop(fixture.library);
+	fixture.core.shutdown().await.expect("shutdown");
+}
+
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn path_context_answers_in_the_index_spelling_with_no_volume() {
+	let fixture = unlocated().await;
+
+	let output = PathContextQuery::from_input(PathContextInput {
+		path: SdPath::local(fixture.short.clone()),
+	})
+	.expect("input")
+	.execute(fixture.core.context.clone(), session(&fixture.library))
+	.await
+	.expect("path context");
+	assert_eq!(
+		output.canonical_path.as_local_path(),
+		Some(fixture.long.as_path())
+	);
+
+	drop(fixture.library);
+	fixture.core.shutdown().await.expect("shutdown");
+}
+
+/// A path built in-process is not respelled on the way in, as a path a
+/// client sends is.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn search_and_thumbnails_take_a_short_spelling_with_no_volume() {
+	let fixture = unlocated().await;
+	track(&fixture.core, &fixture.library, &fixture.short).await;
+
+	let found = FileSearchQuery::new(FileSearchInput {
+		query: "sierra".to_string(),
+		scope: SearchScope::Path {
+			path: SdPath::local(fixture.short.clone()),
+		},
+		mode: SearchMode::Normal,
+		filters: SearchFilters::default(),
+		sort: SortOptions {
+			field: SortField::Relevance,
+			direction: SortDirection::Desc,
+		},
+		pagination: PaginationOptions {
+			limit: 50,
+			offset: 0,
+		},
+	})
+	.execute(fixture.core.context.clone(), session(&fixture.library))
+	.await
+	.expect("search");
+	assert_eq!(found.results.len(), 1, "search under the short spelling");
+
+	ThumbnailGenerateAction::from_input(ThumbnailGenerateInput {
+		scope: SdPath::local(fixture.short.clone()),
+		recursive: false,
+		mode: Default::default(),
+	})
+	.expect("input")
+	.execute(fixture.library.clone(), fixture.core.context.clone())
+	.await
+	.expect("thumbnails are queued under the short spelling");
+
+	drop(fixture.library);
+	fixture.core.shutdown().await.expect("shutdown");
+}
+
+/// With no volume detected, a folder tracked through a symlink is the folder
+/// it points at, reached by either path.
+#[cfg(target_os = "macos")]
+#[tokio::test]
+async fn a_folder_tracked_through_a_symlink_is_one_source_under_its_target() {
+	let fixture = unlocated().await;
+	let links = tempfile::tempdir().expect("links");
+	let alias = links.path().join("alias");
+	std::os::unix::fs::symlink(&fixture.short, &alias).expect("symlink");
+
+	assert_eq!(
+		track(&fixture.core, &fixture.library, &alias).await,
+		fixture.long
+	);
+	let file = fixture.long.join("sub/sierra.txt");
+	let (record, tag_id) = tag(&fixture.core, &fixture.library, &file).await;
+	let source = fixture.core.context.volume_index().sources()[0].id;
+	assert_eq!(
+		track(&fixture.core, &fixture.library, &fixture.short).await,
+		fixture.long
+	);
+	let sources = fixture.core.context.volume_index().sources();
+	assert_eq!(sources.len(), 1);
+	assert_eq!(sources[0].id, source);
+	kept(&fixture.core, &fixture.library, &file, record, tag_id).await;
+	for path in [&alias, &fixture.short, &fixture.long] {
+		let reached =
+			reach::stores_beneath(&fixture.core.context, &SdPath::local(path.join("sub"))).await;
+		assert_eq!(reached.len(), 1, "{} reaches the source", path.display());
+	}
+
+	drop(fixture.library);
+	fixture.core.shutdown().await.expect("shutdown");
 }
