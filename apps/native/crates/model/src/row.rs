@@ -65,8 +65,21 @@ fn full_name(file: &File) -> String {
 	}
 }
 
+/// The extension as `name` writes it. The daemon lowercases its `extension`,
+/// and a rename puts the row's back on the new name.
+fn disk_extension(file: &File, name: &str) -> Option<String> {
+	let ext = file.extension.as_ref()?;
+	let written = Path::new(name)
+		.extension()
+		.and_then(|written| written.to_str())
+		.filter(|written| written.to_lowercase() == ext.to_lowercase());
+	Some(written.unwrap_or(ext).to_owned())
+}
+
 impl From<&File> for Row {
 	fn from(file: &File) -> Self {
+		let name = full_name(file);
+		let ext = disk_extension(file, &name);
 		Row {
 			id: file.id,
 			sd_path: match &file.sd_path {
@@ -76,8 +89,8 @@ impl From<&File> for Row {
 				},
 				other => other.clone(),
 			},
-			name: full_name(file).into(),
-			ext: file.extension.clone().map(Into::into),
+			name: name.into(),
+			ext: ext.map(Into::into),
 			kind: file.content_kind,
 			is_dir: file.is_dir(),
 			size: file.size,
@@ -107,6 +120,16 @@ mod tests {
 		let folder = Row::from(&file(&dir, "Photos", EntryKind::Directory));
 		assert!(folder.is_dir);
 		assert_eq!(folder.ext, None);
+	}
+
+	#[test]
+	fn an_extension_keeps_its_case_on_disk() {
+		let mut photo = file(&local("/d"), "IMG_1.JPG", EntryKind::File);
+		photo.extension = Some("jpg".into());
+		photo.name = "IMG_1".into();
+		let row = Row::from(&photo);
+		assert_eq!(row.name, "IMG_1.JPG");
+		assert_eq!(row.ext.as_deref(), Some("JPG"));
 	}
 
 	#[test]

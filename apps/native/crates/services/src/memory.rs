@@ -178,7 +178,7 @@ pub fn file(dir: &SdPath, name: &str, kind: EntryKind) -> File {
 	let extension = match kind {
 		EntryKind::File => Path::new(name)
 			.extension()
-			.map(|ext| ext.to_string_lossy().into_owned()),
+			.map(|ext| ext.to_string_lossy().to_lowercase()),
 		_ => None,
 	};
 	File {

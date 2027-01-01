@@ -1916,3 +1916,49 @@ fn reveal_is_bound_to_command_shift_r(cx: &mut TestAppContext) {
 	f.press("secondary-shift-r");
 	f.cx.run_until_parked();
 }
+
+/// The daemon lowercases `extension`; the name on disk keeps its case.
+#[gpui::test]
+fn renaming_keeps_an_uppercase_extension(cx: &mut TestAppContext) {
+	let mut f = fixture("uppercase", cx);
+	std::fs::write(f.scratch.0.join("IMG_1.JPG"), "x").unwrap();
+	f.go(&f.scratch.0.join("Docs"));
+	f.go(&f.scratch.0.clone());
+	f.select(&["IMG_1.JPG"]);
+	f.press("enter");
+	assert!(f.renaming());
+	// Nothing typed: nothing to send.
+	f.press("enter");
+	assert!(f.sent().is_empty(), "{:?}", f.sent());
+
+	f.select(&["IMG_1.JPG"]);
+	f.press("enter");
+	f.cx.simulate_input("beach");
+	f.press("enter");
+	let sent = f.sent();
+	assert!(
+		matches!(sent.as_slice(), [Request::Rename(input)] if input.new_name == "beach.JPG"),
+		"{sent:?}"
+	);
+}
+
+/// Core completes a rename it refused, so "finished" carries the caveat.
+#[gpui::test]
+fn a_finished_rename_says_failures_are_not_reported(cx: &mut TestAppContext) {
+	let mut f = fixture("rename-caveat", cx);
+	f.select(&["a.txt"]);
+	f.press("enter");
+	f.cx.simulate_input("changed");
+	f.press("enter");
+	f.hear(Event::JobCompleted {
+		job_id: "r".into(),
+		job_type: "rename_files".into(),
+	});
+	let toasts = f.toasts();
+	let last = toasts.last().expect("a toast");
+	assert_eq!(last.title.as_ref(), "Rename finished");
+	assert!(last
+		.body
+		.as_ref()
+		.is_some_and(|b| b.contains("not reported")));
+}

@@ -404,9 +404,6 @@ fn job_toast(job_type: &str, end: Option<&End>) -> Option<Toast> {
 	const CHECK: &str = "Skipped or failed items are not reported. Check the folder.";
 	Some(match end {
 		None => Toast::info(format!("{running}\u{2026}")).sticky(),
-		Some(End::Finished) if job_type == "rename_files" => {
-			Toast::info(format!("{noun} finished"))
-		}
 		Some(End::Finished) => Toast::info(format!("{noun} finished")).body(CHECK),
 		Some(End::Failed(why)) => Toast::error(format!("{noun} failed"))
 			.body(format!("{why}. Some items may have changed.")),

@@ -4,7 +4,8 @@
 //!
 //! - Trash: a confirmation for anything holding a folder, `Trash 'name'`.
 //! - Permanent delete: a danger dialog that names the item count and opens
-//!   with focus on Cancel; only a mouse click on its CTA confirms.
+//!   with focus on Cancel; its CTA takes a click, or a move to it with Tab or
+//!   the arrows first.
 //! - Paste with name collisions: Skip (default), Keep both or Replace.
 
 use gpui::prelude::*;

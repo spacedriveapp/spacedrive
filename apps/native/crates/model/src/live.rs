@@ -75,6 +75,11 @@ pub struct Aliases {
 	pub daemon_dir: Option<PathBuf>,
 }
 
+/// The most changed files applied one at a time. Each one is placed against
+/// every row held, so a first walk of a large folder, which arrives as one
+/// event, would hold the UI for seconds; the listing is read again instead.
+pub const MAX_APPLIED: usize = 200;
+
 /// The device slug every daemon reads as its own.
 pub const LOCAL_DEVICE: &str = "local";
 
@@ -224,6 +229,14 @@ pub fn apply_with(
 	event: &LiveEvent,
 ) -> Applied {
 	let mut applied = Applied::default();
+	if let LiveEvent::Changed(files) = event {
+		if files.len() > MAX_APPLIED {
+			applied.refetch = files
+				.iter()
+				.any(|file| placement_with(&file.sd_path, &shape.path, aliases) != Placement::Out);
+			return applied;
+		}
+	}
 	match event {
 		LiveEvent::Refresh => applied.refetch = true,
 		LiveEvent::Removed(ids) => {
@@ -409,6 +422,29 @@ mod tests {
 			daemon_dir: None,
 		};
 		assert_eq!(placement_with(&row, &folder, &aliases), Placement::In);
+	}
+
+	#[test]
+	fn a_large_batch_is_one_refetch() {
+		let files = |dir: &str, count: usize| {
+			(0..count)
+				.map(|n| file(&local(dir), &format!("f{n}"), EntryKind::File))
+				.collect::<Vec<_>>()
+		};
+		let mut held = store(&[]);
+		let event = LiveEvent::Changed(files("/d", MAX_APPLIED + 1));
+		let applied = apply(&mut held, &shape(), &event);
+		assert!(applied.refetch && applied.changes.is_empty());
+		assert_eq!(held.len(), 0);
+
+		// Another folder's walk is not this listing's business.
+		let event = LiveEvent::Changed(files("/elsewhere", MAX_APPLIED + 1));
+		assert!(!apply(&mut held, &shape(), &event).refetch);
+
+		let event = LiveEvent::Changed(files("/d", 3));
+		let applied = apply(&mut held, &shape(), &event);
+		assert!(!applied.refetch);
+		assert_eq!(held.len(), 3);
 	}
 
 	#[test]
