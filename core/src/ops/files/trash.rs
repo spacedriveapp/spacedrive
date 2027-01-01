@@ -304,7 +304,7 @@ fn trash_folders_for(path: &Path) -> (Vec<PathBuf>, PathBuf) {
 /// A mount point as `/proc/self/mounts` writes it, with space, tab, newline
 /// and backslash escaped as three octal digits.
 #[cfg(target_os = "linux")]
-pub(crate) fn unescape_mount_path(field: &str) -> PathBuf {
+fn unescape_mount_path(field: &str) -> PathBuf {
 	use std::os::unix::ffi::OsStringExt;
 	let bytes = field.as_bytes();
 	let mut out = Vec::with_capacity(bytes.len());

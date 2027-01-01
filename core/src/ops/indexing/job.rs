@@ -941,7 +941,8 @@ impl IndexerJob {
 			source_store,
 		)
 		.notifying(Notify::Batched)
-		.forgetting_walked(cache.clone());
+		.forgetting_walked(cache.clone())
+		.replacing_folders();
 		// The rules of the source the folder is in, as the reconcile applies
 		// them.
 		let source_root = cache
@@ -975,7 +976,16 @@ impl IndexerJob {
 			{
 				continue;
 			}
-			let known = arena.read().await.known_children(&dir).unwrap_or_default();
+			let (known, stranded) = {
+				let arena = arena.read().await;
+				let known = arena.known_children(&dir).unwrap_or_default();
+				let stranded: HashSet<PathBuf> = known
+					.iter()
+					.filter(|row| super::writer::is_file_with_children(&arena, &row.path))
+					.map(|row| row.path.clone())
+					.collect();
+				(known, stranded)
+			};
 			let entries = match Self::read_one_level(cache, &dir).await {
 				Ok(entries) => entries,
 				Err(error) => {
@@ -1010,7 +1020,9 @@ impl IndexerJob {
 				match held.get(map_spelling(&entry.path).as_ref()) {
 					Some(&(kind, size, modified)) if kind == entry.kind => {
 						if kind != EntryKind::Directory
-							&& (size != entry.size || seconds(modified) != seconds(entry.modified))
+							&& (size != entry.size
+								|| seconds(modified) != seconds(entry.modified)
+								|| stranded.contains(map_spelling(&entry.path).as_ref()))
 						{
 							news.push(EntryMetadata::from(entry));
 						}
@@ -1108,7 +1120,9 @@ impl IndexerJob {
 			if on_disk.get(&path) == Some(&row.kind) {
 				kept.insert(path);
 			} else {
-				index.remove_entry(&path);
+				// With all it holds, also where the watcher wrote a file over a
+				// folder's row and the row is no folder's now.
+				index.remove_directory_tree(&path);
 				dropped.push(path);
 			}
 		}
@@ -1151,7 +1165,8 @@ impl IndexerJob {
 			Notify::Batched
 		})
 		.announcing_unchanged(is_browse)
-		.forgetting_walked(ctx.library().core_context().volume_index().clone());
+		.forgetting_walked(ctx.library().core_context().volume_index().clone())
+		.replacing_folders();
 
 		let total_batches = state.entry_batches.len();
 		let mut batch_number = 0;

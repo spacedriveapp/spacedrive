@@ -77,9 +77,6 @@ enum Ingest {
 	/// Commit what is pending and answer with what has failed to land since
 	/// the previous flush barrier. Nothing is the only success.
 	Flush(oneshot::Sender<Failures>),
-	/// Commit what is pending and answer once that was tried. What has failed
-	/// to land stays counted for the next flush barrier.
-	Settle(oneshot::Sender<()>),
 }
 
 /// Writes that failed to land since the last flush barrier, and why the last
@@ -845,40 +842,6 @@ impl SourceStore {
 		}
 	}
 
-	/// Wait until everything queued so far was written or has failed to be.
-	///
-	/// For a reader that needs the rows but does not own the writes. Unlike
-	/// [`Self::flush`] it leaves the count of failed writes alone, so the job
-	/// those belong to still hears of them. Errs only when the writer is gone.
-	pub async fn settle(&self) -> Result<()> {
-		let (done, wait) = oneshot::channel();
-		self.send(Ingest::Settle(done)).await;
-		wait.await
-			.with_context(|| format!("source store {} writer is gone", self.id))
-	}
-
-	/// Where the records with this inode and creation time, in whole seconds,
-	/// say their files are. More than one means hard links. The inode has no
-	/// index, so this reads every row. Call [`Self::settle`] first.
-	pub(crate) async fn paths_of_file(&self, inode: u64, created: i64) -> Result<Vec<PathBuf>> {
-		let records: Vec<Uuid> = sqlx::query_scalar(
-			"SELECT r.uuid FROM facet_file f
-			   JOIN record r ON r.uuid = f.record_uuid
-			  WHERE f.inode = ? AND r.created_at / 1000 = ?",
-		)
-		.bind(inode as i64)
-		.bind(created)
-		.fetch_all(self.db.pool())
-		.await?;
-		let mut paths = Vec::with_capacity(records.len());
-		for uuid in records {
-			if let Some(entry) = self.db.entry_by_uuid(uuid).await? {
-				paths.push(self.root.join(entry.relative_path));
-			}
-		}
-		Ok(paths)
-	}
-
 	async fn send(&self, ingest: Ingest) {
 		if self.tx.send(ingest).await.is_err() {
 			tracing::warn!(source = %self.id, "source store writer is gone; observation dropped");
@@ -1281,18 +1244,6 @@ async fn write_loop(
 					.await;
 				let _ = done.send(std::mem::take(&mut failures));
 			}
-			Ingest::Settle(done) => {
-				store
-					.commit(
-						&mut ledger,
-						&mut writes,
-						&mut removals,
-						&mut renames,
-						&mut failures,
-					)
-					.await;
-				let _ = done.send(());
-			}
 		}
 
 		if writes.len() >= BATCH_SIZE {
@@ -1674,22 +1625,6 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 		// And the pending queries refuse rather than answering with emptiness.
 		assert!(fixture.store.files_needing_content(10).await.is_err());
 		assert!(fixture.store.files_needing_content_count().await.is_err());
-	}
-
-	/// A reader that only waits for the rows leaves a failed write to the job
-	/// it belongs to.
-	#[tokio::test]
-	async fn settling_leaves_a_failed_write_for_the_flush() {
-		let mut fixture = Fixture::new().await;
-		reject_title(fixture.store.db(), "bad.txt").await;
-		fixture.create("good.txt", b"good").await;
-		fixture.create("bad.txt", b"bad").await;
-
-		fixture.store.settle().await.expect("the writer answers");
-		assert_eq!(committed_paths(fixture.store.db()).await, ["good.txt"]);
-		let error = fixture.store.flush().await.expect_err("still counted");
-		assert!(error.to_string().contains("1 write(s) failed"), "{error}");
-		assert!(fixture.store.flush().await.is_ok(), "told once");
 	}
 
 	#[tokio::test]

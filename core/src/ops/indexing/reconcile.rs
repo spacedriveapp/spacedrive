@@ -51,7 +51,7 @@ use crate::ops::indexing::rules::{
 	build_default_ruler, IndexerRuler, MetadataForIndexerRules, RuleToggles, RulerDecision,
 };
 use crate::ops::indexing::state::EntryKind;
-use crate::ops::indexing::writer::holds_source;
+use crate::ops::indexing::writer::{holds_source, is_file_with_children};
 use crate::ops::indexing::{ArenaWriter, Notify, Seen};
 use crate::volume::spelling::index_spelling;
 
@@ -772,8 +772,19 @@ pub async fn reconcile_source_with(
 					continue;
 				};
 				let key = map_spelling(&path).into_owned();
-				let held = index.read().await.get_entry_ref(&key);
+				let (held, stranded) = {
+					let index = index.read().await;
+					(
+						index.get_entry_ref(&key),
+						is_file_with_children(&index, &key),
+					)
+				};
 				if !held.is_some_and(|held| held.kind == EntryKind::Directory) {
+					// The watcher wrote the file already. Its parent may not be read
+					// in this pass, so what the folder held is dropped from here.
+					if stranded && !changed.contains(&path) {
+						changed.push(path);
+					}
 					cache.access_settled(&dir);
 					continue;
 				}
@@ -829,7 +840,19 @@ pub async fn reconcile_source_with(
 			ruler: None,
 		};
 
-		let known = index.read().await.known_children(&map_spelling(&dir));
+		// Files the watcher wrote over a folder's row, which still has what the
+		// folder held beneath it. Writing them again drops that.
+		let (known, stranded) = {
+			let index = index.read().await;
+			let known = index.known_children(&map_spelling(&dir));
+			let stranded: HashSet<PathBuf> = known
+				.iter()
+				.flatten()
+				.filter(|child| is_file_with_children(&index, &child.path))
+				.map(|child| child.path.clone())
+				.collect();
+			(known, stranded)
+		};
 		let mut known: std::collections::HashMap<PathBuf, crate::ops::indexing::arena::KnownChild> =
 			known
 				.unwrap_or_default()
@@ -869,6 +892,8 @@ pub async fn reconcile_source_with(
 						}
 					} else if held.size != entry.size
 						|| seconds(held.modified) != seconds(entry.modified)
+						|| (stranded.contains(&key)
+							&& !(kind == EntryKind::Symlink && holds_source(cache, &key)))
 					{
 						changed.push(entry.path);
 					}
@@ -926,7 +951,8 @@ pub async fn reconcile_source_with(
 	let store = cache.store_for(root).await;
 	let writer = ArenaWriter::new(index.clone(), context.events.clone(), store.clone())
 		.notifying(Notify::Batched)
-		.forgetting_walked(cache.clone());
+		.forgetting_walked(cache.clone())
+		.replacing_folders();
 	let quiet = ArenaWriter::new(index.clone(), context.events.clone(), store.clone())
 		.notifying(Notify::Silent)
 		.forgetting_walked(cache.clone());
@@ -994,10 +1020,15 @@ pub async fn reconcile_source_with(
 	// registered source is reached through still leads to what the map holds.
 	let mut evidence = Vec::with_capacity(replacing.len());
 	for (old, _) in &replacing {
+		// The watcher wrote a file over this folder's row, maybe while the
+		// drive was away, and the folder is back. What is still held beneath
+		// it is the folder's own, so the safeguards decide.
+		let stranded = is_file_with_children(&*index.read().await, &old.path);
 		evidence.push(match kind_on_disk(&old.on_disk).await {
 			Some(kind) if kind == old.held => Evidence::Reverted,
 			Some(kind)
-				if cache.dispatch_refusal(&old.path).is_none()
+				if !stranded
+					&& cache.dispatch_refusal(&old.path).is_none()
 					&& !(kind == EntryKind::Symlink && holds_source(cache, &old.path)) =>
 			{
 				Evidence::Certain

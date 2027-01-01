@@ -496,7 +496,7 @@ mod tests {
 /// neither answer by existence, which is the check this replaces.
 pub fn is_mount_point(path: &Path) -> bool {
 	#[cfg(test)]
-	if stand_in::answer(path) == Some(stand_in::Mount::Answers) {
+	if stand_in::is_mounted(path) {
 		return true;
 	}
 	#[cfg(any(target_os = "macos", target_os = "ios"))]
@@ -554,83 +554,6 @@ pub fn is_mount_point(path: &Path) -> bool {
 	}
 }
 
-/// Whether something is still mounted at `path`, for a path
-/// [`is_mount_point`] says no to.
-///
-/// That check also says no to a Linux bind mount on its parent's device and to
-/// a network mount whose status call fails. The kernel's mount table lists
-/// both, and no longer lists a drive that left. Reading the table asks no
-/// filesystem, so a server that stopped answering cannot hold that read up. It
-/// can still hang the status call [`is_mount_point`] makes before this, and
-/// `canonicalize` here, for a path the table does not list as spelled. A table
-/// that cannot be read lists nothing. Windows has no such table, so there only
-/// a status call that fails for another reason than a missing path counts.
-pub fn is_still_mounted(path: &Path) -> bool {
-	#[cfg(test)]
-	if stand_in::answer(path).is_some() {
-		return true;
-	}
-	#[cfg(unix)]
-	{
-		use crate::volume::spelling::index_spelling;
-
-		let mounts = mount_table();
-		let listed = |path: &Path| {
-			let path = index_spelling(path);
-			mounts.iter().any(|mount| index_spelling(mount) == path)
-		};
-		listed(path) || std::fs::canonicalize(path).is_ok_and(|resolved| listed(&resolved))
-	}
-	#[cfg(not(unix))]
-	{
-		std::fs::metadata(path).is_err_and(|error| error.kind() != std::io::ErrorKind::NotFound)
-	}
-}
-
-/// Every mount point the kernel lists.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-fn mount_table() -> Vec<std::path::PathBuf> {
-	use std::os::unix::ffi::OsStringExt;
-
-	// `MNT_NOWAIT` answers from what the kernel holds, without asking any
-	// filesystem. Room is left for a mount that lands between the two calls.
-	let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
-	let Ok(count) = usize::try_from(count) else {
-		return Vec::new();
-	};
-	let mut stats: Vec<libc::statfs> = vec![unsafe { std::mem::zeroed() }; count + 16];
-	let bytes = std::mem::size_of_val(stats.as_slice()) as libc::c_int;
-	let count = unsafe { libc::getfsstat(stats.as_mut_ptr(), bytes, libc::MNT_NOWAIT) };
-	stats.truncate(usize::try_from(count).unwrap_or(0));
-	stats
-		.iter()
-		.map(|stat| {
-			let name = stat.f_mntonname.iter().take_while(|&&c| c != 0);
-			std::ffi::OsString::from_vec(name.map(|&c| c as u8).collect()).into()
-		})
-		.collect()
-}
-
-/// Every mount point the kernel lists.
-#[cfg(target_os = "linux")]
-fn mount_table() -> Vec<std::path::PathBuf> {
-	let table = std::fs::read("/proc/self/mounts").unwrap_or_default();
-	String::from_utf8_lossy(&table)
-		.lines()
-		.filter_map(|line| line.split(' ').nth(1))
-		.map(crate::ops::files::trash::unescape_mount_path)
-		.collect()
-}
-
-/// No table is read here, so only [`is_mount_point`] answers.
-#[cfg(all(
-	unix,
-	not(any(target_os = "macos", target_os = "ios", target_os = "linux"))
-))]
-fn mount_table() -> Vec<std::path::PathBuf> {
-	Vec::new()
-}
-
 /// Directories tests treat as mount points, since a test cannot mount one.
 #[cfg(test)]
 pub(crate) mod stand_in {
@@ -638,29 +561,18 @@ pub(crate) mod stand_in {
 
 	use parking_lot::Mutex;
 
-	#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-	pub enum Mount {
-		/// [`super::is_mount_point`] recognizes it.
-		Answers,
-		/// Only the mount table lists it, as for a bind mount.
-		ListedOnly,
-	}
+	static MOUNTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
 
-	static MOUNTS: Mutex<Vec<(PathBuf, Mount)>> = Mutex::new(Vec::new());
-
-	pub fn mount(path: &Path, mount: Mount) {
-		unmount(path);
-		MOUNTS.lock().push((path.to_path_buf(), mount));
+	pub fn mount(path: &Path) {
+		MOUNTS.lock().push(path.to_path_buf());
 	}
 
 	pub fn unmount(path: &Path) {
-		MOUNTS.lock().retain(|(mounted, _)| mounted != path);
+		MOUNTS.lock().retain(|mounted| mounted != path);
 	}
 
-	pub(super) fn answer(path: &Path) -> Option<Mount> {
-		let mounts = MOUNTS.lock();
-		let found = mounts.iter().find(|(mounted, _)| mounted == path)?;
-		Some(found.1)
+	pub(super) fn is_mounted(path: &Path) -> bool {
+		MOUNTS.lock().iter().any(|mounted| mounted == path)
 	}
 }
 
@@ -810,21 +722,6 @@ mod mount_point_tests {
 		std::fs::create_dir(&left_behind).unwrap();
 		assert!(!is_mount_point(&left_behind));
 		assert!(!is_mount_point(&dir.path().join("missing")));
-	}
-}
-
-#[cfg(all(test, any(target_os = "macos", target_os = "linux")))]
-mod mount_table_tests {
-	use super::is_still_mounted;
-	use std::path::Path;
-
-	/// The table lists the filesystem root, and not a plain or missing folder.
-	#[test]
-	fn only_a_listed_path_is_still_mounted() {
-		assert!(is_still_mounted(Path::new("/")));
-		let dir = tempfile::tempdir().unwrap();
-		assert!(!is_still_mounted(dir.path()));
-		assert!(!is_still_mounted(&dir.path().join("missing")));
 	}
 }
 
