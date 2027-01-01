@@ -832,6 +832,11 @@ mod tests {
 			peer_access("action:agent.new_write.input"),
 			PeerAccess::Refused
 		);
+		// A paired device must not answer the prompt about a vouch.
+		assert_eq!(
+			peer_access("action:network.pair.confirmProxy.input"),
+			PeerAccess::Refused
+		);
 		assert_eq!(peer_access("query:grants.unlisted"), PeerAccess::Refused);
 		assert_eq!(peer_access("query:clients.list"), PeerAccess::Refused);
 		assert_eq!(

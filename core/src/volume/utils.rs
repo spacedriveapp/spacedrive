@@ -216,7 +216,7 @@ pub async fn read_or_create_dotfile(
 	}
 
 	// Try to create new dotfile (if writable)
-	if !mount_point.exists() {
+	if !mount_point.exists() || !crate::volume::write_guard::permits(mount_point) {
 		return None;
 	}
 
@@ -278,7 +278,7 @@ pub fn read_or_create_dotfile_sync(
 	}
 
 	// Try to create new dotfile (if writable)
-	if !mount_point.exists() {
+	if !mount_point.exists() || !crate::volume::write_guard::permits(mount_point) {
 		return None;
 	}
 

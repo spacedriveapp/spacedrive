@@ -20,7 +20,10 @@ pub mod strategy;
 mod tests;
 
 pub(crate) use carry::{remove_settled, special_file, Stamp};
-pub(crate) use itself::refuse_folder_in_itself;
+pub(crate) use itself::{
+	refuse_file_on_itself, refuse_folder_in_itself, refuse_mirror_over_source,
+	refuse_replacing_own_target,
+};
 pub use job::{CopyError, CopyOptions, CopyProgress, FileCopyJob, MoveMode};
 pub(crate) use link::{recreate as recreate_link, remove as remove_link};
 pub use metadata::{CopyFileEntry, CopyFileStatus, CopyJobMetadata};

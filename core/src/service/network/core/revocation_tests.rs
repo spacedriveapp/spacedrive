@@ -506,6 +506,7 @@ async fn dropping_replicas_waits_for_a_sync_that_is_finishing() {
 	let near = Reaching::new().await;
 	let (context, device_id) = (&near.context, near.device_id);
 	let syncing = hold_sync(device_id).await;
+	near.service.revoke_device(device_id).await.unwrap();
 	let mut dropping = Box::pin(drop_device_replicas(context, device_id));
 	for _ in 0..100 {
 		assert!(futures::poll!(dropping.as_mut()).is_pending());
@@ -517,5 +518,75 @@ async fn dropping_replicas_waits_for_a_sync_that_is_finishing() {
 	std::fs::create_dir_all(&replicas).unwrap();
 	drop(syncing);
 	soon("dropping", dropping).await;
+	assert!(!replicas.exists());
+}
+
+#[tokio::test]
+async fn an_old_cleanup_keeps_what_a_newer_pairing_synced() {
+	use crate::service::mounts::peer::{drop_device_replicas, sync_device};
+	use crate::service::network::protocol::byterange::{
+		read_frame, write_frame, ByteRangeRequest, ByteRangeResponse,
+	};
+	let near = Reaching::new().await;
+	let (context, device_id) = (&near.context, near.device_id);
+	let replicas = context.data_dir.join("mounts-remote");
+	let replicas = replicas.join(device_id.simple().to_string());
+	std::fs::create_dir_all(&replicas).unwrap();
+	std::fs::write(replicas.join("old"), b"old").unwrap();
+
+	near.service.revoke_device(device_id).await.unwrap();
+	let peer = near.remote.secret_key().public();
+	let mut info = peer_info(device_id, &NetworkIdentity::new().await.unwrap());
+	info.network_fingerprint.node_id = peer.to_string();
+	let keys = crate::service::network::device::SessionKeys::from_shared_secret(vec![8; 32]);
+	near.service
+		.device_registry()
+		.write()
+		.await
+		.complete_pairing(device_id, info, keys, None, Default::default(), None, None)
+		.await
+		.unwrap();
+
+	// The new pairing's sync runs before the cleanup of the old one.
+	let owner = async {
+		let mut open = Vec::new();
+		loop {
+			let (conn, mut send, mut recv) = near.accept().await;
+			let response = match read_frame(&mut recv).await.unwrap() {
+				ByteRangeRequest::ListSources => ByteRangeResponse::Sources(Vec::new()),
+				_ => ByteRangeResponse::Error("not now".to_string()),
+			};
+			write_frame(&mut send, &response).await.unwrap();
+			open.push((conn, send));
+		}
+	};
+	soon("the sync", async {
+		tokio::select! {
+			synced = sync_device(context, device_id, "peer".to_string()) => synced.unwrap(),
+			_ = owner => unreachable!(),
+		}
+	})
+	.await;
+	assert!(!replicas.join("old").exists());
+	let synced: Vec<_> = std::fs::read_dir(&replicas).unwrap().collect();
+	assert!(!synced.is_empty());
+
+	assert_eq!(drop_device_replicas(context, device_id).await, 0);
+	assert!(replicas.exists());
+}
+
+#[tokio::test]
+async fn unpairing_again_removes_replicas_that_were_left_behind() {
+	use crate::service::mounts::peer::drop_device_replicas;
+	let near = Reaching::new().await;
+	let (context, device_id) = (&near.context, near.device_id);
+	near.service.revoke_device(device_id).await.unwrap();
+	drop_device_replicas(context, device_id).await;
+	let replicas = context.data_dir.join("mounts-remote");
+	let replicas = replicas.join(device_id.simple().to_string());
+	std::fs::create_dir_all(&replicas).unwrap();
+
+	near.service.revoke_device(device_id).await.unwrap();
+	drop_device_replicas(context, device_id).await;
 	assert!(!replicas.exists());
 }

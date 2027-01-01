@@ -385,8 +385,12 @@ jobs:
   # docs/core/releases.mdx. The sd-core lib tests and the sd-cli
   # tests are the cheap half; the integration and acceptance suites assume a
   # Linux filesystem and are tracked in docs/plans/2026-10-09-windows-gap.md.
-  # Gating since the job was green twice on main (15d7df1, e4b4cb7): 40 min
-  # cold, 21 min warm.
+  # Gating since it was green twice on main (15d7df1, e4b4cb7).
+  #
+  # Two jobs, run side by side: as one job it took up to 82 minutes and hit
+  # the 90 minute limit once. Every run is a cold build. There is no Rust
+  # cache, because the 2.1 GB it took pushed the repo past its 10 GB budget
+  # and evicted the macOS client caches.
   windows:
     name: Core Tests (windows unit)
     runs-on: windows-latest
@@ -412,26 +416,46 @@ jobs:
         with:
           restore-cache: "false"
 
-      - name: Cache Rust dependencies
-        uses: Swatinem/rust-cache@v2
+      - name: Run sd-core unit tests
+        run: cargo test --locked -p sd-core --lib
+
+  # The rest of the Windows tests, and the check that sd-cli and sd-daemon
+  # build without test features.
+  windows-cli:
+    name: Core Tests (windows cli and crates)
+    runs-on: windows-latest
+    timeout-minutes: 90
+    permissions:
+      contents: read
+    needs: changes
+    if: ${{ !cancelled() && (needs.changes.result != 'success' || needs.changes.outputs.core == 'true') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository) }}
+    env:
+      # PDBs for every test binary and their link time are most of a Windows
+      # debug build; the tests do not need symbols.
+      CARGO_PROFILE_DEV_DEBUG: 0
+      CARGO_PROFILE_TEST_DEBUG: 0
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # The hosted image has no rustup toolchain for the pinned channel, so
+      # setup-rust installs it from rust-toolchain.toml.
+      - name: Setup Rust
+        uses: ./.github/actions/setup-rust
         with:
-          # Restore only: this lane's cache was 2.1 GB and pushed the repo past its 10 GB budget, evicting the macOS client caches.
-          save-if: "false"
-          shared-key: core-tests-windows
+          restore-cache: "false"
 
       - name: Build sd-cli and sd-daemon
         run: cargo build --locked -p sd-cli -p sd-core --bin sd-cli --bin sd-daemon
 
-      - name: Run sd-core unit tests
-        run: cargo test --locked -p sd-core --lib
+      - name: Run sd-cli tests
+        run: cargo test --locked -p sd-cli
 
       # Reinit renames a new cache file over one a reader holds open and
       # mapped; whether Windows allows that is what these tests establish.
       - name: Run the sd-pvcache tests
         run: cargo test --locked -p sd-pvcache
-
-      - name: Run sd-cli tests
-        run: cargo test --locked -p sd-cli
 
       # The watcher crate's other tests assume a Unix home directory, so only
       # the Windows handler and the live rename tests run here. A rename seen
@@ -452,7 +476,7 @@ jobs:
   core-tests:
     name: Core Tests (required)
     if: ${{ always() }}
-    needs: [test, backup-s3, zfs, footage-clips, macos-nfs, windows]
+    needs: [test, backup-s3, zfs, footage-clips, macos-nfs, windows, windows-cli]
     runs-on: ubuntu-24.04
     timeout-minutes: 5
     steps:

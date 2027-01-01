@@ -182,6 +182,8 @@ rmp            = "0.8"                              # MessagePack core types
 rmp-serde      = "1.3"                              # MessagePack serialization for job state
 sd-task-system = { path = "../crates/task-system" }
 sd-utils       = { path = "../crates/utils" }
+# Which volumes may be written to; see the dev-dependency below.
+sd-volume-guard = { path = "../crates/volume-guard" }
 sd-core-types  = { path = "../crates/sd-core-types" }
 sd-client      = { path = "../crates/sd-client" }
 
@@ -275,6 +277,7 @@ parking_lot  = "0.12" # Fast mutex for name cache
 num_cpus     = "1.16" # CPU count for parallel walker
 postcard     = { version = "1", features = ["use-std"] } # Zero-copy binary serialization for snapshots
 zstd         = { version = "0.13", features = ["zstdmt"] } # Multithreaded compression for snapshots
+unicode-normalization = { workspace = true } # Comparing file names across Unicode forms
 whoami    = "1.5"
 
 # Secure storage
@@ -374,6 +377,8 @@ path = "src/bin/daemon.rs"
 
 
 [dev-dependencies]
+# Keeps every test from writing to the disks of the machine it runs on.
+sd-volume-guard   = { path = "../crates/volume-guard", features = ["enforce"] }
 # The relay pairing suite runs its own relay in-process so CI never depends
 # on the public n0 relays.
 iroh-relay        = { version = "0.95.1", features = ["server"] }
