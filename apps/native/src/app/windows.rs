@@ -566,6 +566,15 @@ mod tests {
 		cx.simulate_keystrokes("end enter");
 		let shown = view.clone();
 		settle_window(&mut cx, move |cx| listed(&shown, cx) == ["Untitled Folder"]);
+		// Its rename field opens and takes the typed name.
+		for _ in 0..5 {
+			cx.executor().advance_clock(Duration::from_millis(100));
+			cx.run_until_parked();
+		}
+		cx.simulate_input("Photos");
+		cx.simulate_keystrokes("enter");
+		let shown = view.clone();
+		settle_window(&mut cx, move |cx| listed(&shown, cx) == ["Photos"]);
 	}
 
 	#[gpui::test]
