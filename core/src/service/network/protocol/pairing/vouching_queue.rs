@@ -424,6 +424,22 @@ impl VouchingQueue {
 		Ok(())
 	}
 
+	/// Remove every vouch for or to a device.
+	pub async fn remove_device(&self, device_id: Uuid) -> Result<()> {
+		self.conn
+			.execute(Statement::from_sql_and_values(
+				DbBackend::Sqlite,
+				"DELETE FROM vouching_queue WHERE vouchee_device_id = ? OR target_device_id = ?",
+				vec![device_id.to_string().into(), device_id.to_string().into()],
+			))
+			.await
+			.map_err(|e| {
+				NetworkingError::Protocol(format!("Failed to delete a device's vouches: {}", e))
+			})?;
+
+		Ok(())
+	}
+
 	pub async fn remove_expired(&self, now: DateTime<Utc>) -> Result<u64> {
 		let result = self
 			.conn

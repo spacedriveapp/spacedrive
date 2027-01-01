@@ -455,17 +455,20 @@ impl ProtocolHandler for JobActivityProtocolHandler {
 	) {
 		// Only paired devices may subscribe. Returning drops both halves, which
 		// closes the stream before anything on it has been read.
-		let device_id = {
+		let lease = {
 			let registry = self.device_registry.read().await;
-			registry.get_paired_device_by_node(remote_node_id)
+			registry.lease_for_node(remote_node_id)
 		};
-		let Some(device_id) = device_id else {
+		let Some(lease) = lease else {
 			warn!(
 				"Job activity refused: node {} is not a paired device",
 				remote_node_id
 			);
 			return;
 		};
+		let device_id = lease.device_id();
+		let mut send = lease.guard(send);
+		let mut recv = lease.guard(recv);
 
 		// Create channel for receiving events to send
 		let (event_tx, mut event_rx) = tokio::sync::mpsc::unbounded_channel();
@@ -517,7 +520,17 @@ impl ProtocolHandler for JobActivityProtocolHandler {
 			.insert(device_id, subscription);
 
 		// Loop: receive events from channel and write to stream
-		while let Some(message) = event_rx.recv().await {
+		let ended = lease.ended();
+		tokio::pin!(ended);
+		loop {
+			let message = tokio::select! {
+				biased;
+				_ = &mut ended => break,
+				message = event_rx.recv() => match message {
+					Some(message) => message,
+					None => break,
+				},
+			};
 			let data = match Self::encode_event(&message, MAX_EVENT_SIZE) {
 				Ok(d) => d,
 				Err(e) => {
@@ -537,8 +550,16 @@ impl ProtocolHandler for JobActivityProtocolHandler {
 			}
 		}
 
-		// Clean up subscription on disconnect
-		self.subscriptions.write().await.remove(&device_id);
+		// Clean up on disconnect, unless the device has subscribed again since.
+		drop(event_rx);
+		let mut subscriptions = self.subscriptions.write().await;
+		if subscriptions
+			.get(&device_id)
+			.is_some_and(|current| current.event_tx.is_closed())
+		{
+			subscriptions.remove(&device_id);
+		}
+		drop(subscriptions);
 		info!("Device {} unsubscribed (stream closed)", device_id);
 	}
 

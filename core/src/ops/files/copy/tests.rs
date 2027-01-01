@@ -2,6 +2,9 @@
 //! read: nothing may disappear from both sides, and nothing is left out
 //! without being named.
 
+mod merging;
+mod verifying;
+
 use std::{path::Path, sync::mpsc, time::Duration};
 
 use super::{

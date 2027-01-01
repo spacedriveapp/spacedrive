@@ -1,6 +1,7 @@
 //! File transfer protocol for cross-device file operations
 
 use super::staged_receive::{self, StagedReceive};
+use crate::service::network::device::PairingLease;
 use crate::service::network::utils::logging::NetworkLogger;
 use crate::service::network::{NetworkingError, Result};
 use async_trait::async_trait;
@@ -355,11 +356,11 @@ impl FileTransferProtocolHandler {
 		self.device_registry = Some(device_registry);
 	}
 
-	/// The paired device behind a node, or `None` when it is not paired or
-	/// there is no registry to ask.
-	async fn paired_device(&self, node_id: EndpointId) -> Option<Uuid> {
+	/// A lease on the pairing behind a node, or `None` when it is not paired
+	/// or there is no registry to ask.
+	async fn lease(&self, node_id: EndpointId) -> Option<PairingLease> {
 		let registry = self.device_registry.as_ref()?.read().await;
-		registry.get_paired_device_by_node(node_id)
+		registry.lease_for_node(node_id)
 	}
 
 	/// Set the allowed paths for file transfers.
@@ -1561,17 +1562,34 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 			))
 			.await;
 
-		// Only paired devices are served. Returning drops both halves, which
-		// closes the stream before anything on it has been read.
-		if self.paired_device(remote_node_id).await.is_none() {
+		// Only paired devices are served. Others are told so and nothing they
+		// sent is read. Every version can decode this message, in place of a
+		// pull response, a chunk or a final acknowledgment.
+		let Some(lease) = self.lease(remote_node_id).await else {
 			self.logger
 				.warn(&format!(
 					"File transfer refused: node {} is not a paired device",
 					remote_node_id
 				))
 				.await;
+			let refusal = FileTransferMessage::TransferError {
+				transfer_id: Uuid::nil(),
+				error_type: TransferErrorType::AccessDenied,
+				message: "device not paired".to_string(),
+				recoverable: false,
+			};
+			if let Ok(data) = rmp_serde::to_vec(&refusal) {
+				let mut framed = vec![0u8];
+				framed.extend((data.len() as u32).to_be_bytes());
+				framed.extend(data);
+				let _ = send.write_all(&framed).await;
+				let _ = send.flush().await;
+			}
 			return;
-		}
+		};
+		// A stream can outlive the pairing it was opened under.
+		let mut send = lease.guard(send);
+		let mut recv = lease.guard(recv);
 
 		// Read transfer type (1 byte)
 		let mut transfer_type = [0u8; 1];
@@ -1659,8 +1677,7 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 						break;
 					}
 
-					// A stream can outlive the pairing it was opened under.
-					let Some(device_id) = self.paired_device(remote_node_id).await else {
+					if !lease.is_active() {
 						self.logger
 							.warn(&format!(
 								"File transfer stopped: node {} is no longer a paired device",
@@ -1668,7 +1685,7 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 							))
 							.await;
 						break;
-					};
+					}
 
 					// Deserialize and handle
 					if let Ok(message) = rmp_serde::from_slice::<FileTransferMessage>(&msg_buf) {
@@ -1690,7 +1707,7 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 								receives.transfer_ids.push(transfer_id);
 								if let Err(e) = self
 									.handle_incoming_transfer_request(
-										device_id,
+										lease.device_id(),
 										transfer_id,
 										file_metadata,
 										destination_path,
@@ -1731,14 +1748,24 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 								total_bytes,
 							} => {
 								// Handle transfer completion
-								if let Err(e) = self
-									.handle_incoming_transfer_complete(
+								// Hashing a large file takes a while. Dropping it
+								// partway removes the partial.
+								let landed = tokio::select! {
+									biased;
+									_ = lease.ended() => {
+										let _ = self.update_session_state(
+											&transfer_id,
+											TransferState::Failed("device no longer paired".into()),
+										);
+										break;
+									}
+									landed = self.handle_incoming_transfer_complete(
 										transfer_id,
 										final_checksum.clone(),
 										total_bytes,
-									)
-									.await
-								{
+									) => landed,
+								};
+								if let Err(e) = landed {
 									self.logger
 										.error(&format!(
 											"Failed to handle transfer completion: {}",
@@ -1809,7 +1836,7 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 										transfer_id,
 										source_path,
 										requested_by,
-										&mut *send,
+										&mut send,
 									)
 									.await
 								{
@@ -2506,8 +2533,10 @@ mod tests {
 
 		async fn unpair(&self, device_id: Uuid) {
 			let mut registry = self.registry.write().await;
-			registry.remove_device(device_id).unwrap();
-			assert!(registry.remove_paired_device(device_id).await.unwrap());
+			assert_eq!(
+				registry.revoke_device(device_id).await.unwrap(),
+				[device_id]
+			);
 		}
 
 		/// Neither direction is served to `node`, and nothing it sent is read.
@@ -2524,7 +2553,14 @@ mod tests {
 				),
 			] {
 				let (reply, reads) = run_stream(&self.handler, node, stream).await;
-				assert!(reply.is_empty(), "{case}: {direction} got a reply");
+				assert!(
+					matches!(
+						&messages(&reply)[..],
+						[FileTransferMessage::TransferError { message, .. }]
+							if message == "device not paired"
+					),
+					"{case}: {direction} was not refused"
+				);
 				assert_eq!(reads, Reads::default(), "{case}: {direction} was read");
 			}
 			assert_eq!(std::fs::read(&existing).unwrap(), b"existing", "{case}");
@@ -2702,8 +2738,9 @@ mod tests {
 			let next = pull_stream(&source);
 			far_send.write_all(&next[..5]).await.unwrap();
 			served.unpair(device_id).await;
-			far_send.write_all(&next[5..]).await.unwrap();
-			far_send.shutdown().await.unwrap();
+			// The handler may have closed the stream by now.
+			let _ = far_send.write_all(&next[5..]).await;
+			let _ = far_send.shutdown().await;
 			let mut rest = Vec::new();
 			far_recv.read_to_end(&mut rest).await.unwrap();
 			rest

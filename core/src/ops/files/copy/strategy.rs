@@ -41,7 +41,7 @@
 use super::{
 	carry::{special_file, Stamp},
 	link,
-	place::{before_verifying, Placing},
+	place::{before_reading, before_verifying, Placing},
 };
 use crate::{
 	domain::addressing::SdPath, infra::job::prelude::*, ops::files::copy::job::CopyPhase,
@@ -65,6 +65,40 @@ where
 	R: tokio::io::AsyncRead + Unpin,
 {
 	crate::service::network::utils::framing::read_message(recv, MAX_TRANSFER_MESSAGE_SIZE).await
+}
+
+/// Send one encoded message of a push.
+///
+/// A device that refuses a push says why and stops reading, so a failed write
+/// is the first sign of it. The reason is then waiting on the other half.
+async fn send_transfer_message<W, R>(send: &mut W, recv: &mut R, data: &[u8]) -> Result<()>
+where
+	W: tokio::io::AsyncWrite + Unpin,
+	R: tokio::io::AsyncRead + Unpin,
+{
+	use crate::service::network::protocol::FileTransferMessage;
+
+	let sent = async {
+		send.write_u8(0).await?;
+		send.write_all(&(data.len() as u32).to_be_bytes()).await?;
+		send.write_all(data).await?;
+		send.flush().await
+	};
+	let Err(error) = sent.await else {
+		return Ok(());
+	};
+	let reason = async {
+		recv.read_u8().await.ok()?;
+		let answer = read_transfer_message(recv).await.ok()?;
+		match rmp_serde::from_slice(&answer).ok()? {
+			FileTransferMessage::TransferError { message, .. } => Some(message),
+			_ => None,
+		}
+	};
+	match tokio::time::timeout(std::time::Duration::from_secs(5), reason).await {
+		Ok(Some(reason)) => Err(anyhow::anyhow!("Transfer rejected: {reason}")),
+		_ => Err(anyhow::anyhow!("Failed to send to the device: {error}")),
+	}
 }
 
 /// Progress callback for strategy implementations to report granular progress
@@ -278,9 +312,9 @@ impl CopyStrategy for FastCopyStrategy {
 
 		// Post-copy verification detects CoW bugs and hardware errors (bit flips, bad sectors).
 		if verify_checksum {
-			if let Err(error) = verify_copy(source_path, &partial).await {
+			if let Err(error) = verify_copy(ctx, source_path, &partial).await {
 				let _ = fs::remove_file(&partial).await;
-				return Err(error);
+				return Err(error.into());
 			}
 		}
 		if let Err(error) = placing.put(ctx, &partial, dest_path).await {
@@ -525,15 +559,13 @@ impl RemoteTransferStrategy {
 		// Resolve device slug to node_id for network routing
 		let device_registry = networking_guard.device_registry();
 		let registry = device_registry.read().await;
-		let node_id = registry
-			.get_node_by_device(source_device_id)
-			.ok_or_else(|| {
-				anyhow::anyhow!(
-					"Could not find node_id for device {} (slug: {}). Device may be offline.",
-					source_device_id,
-					source_device_slug
-				)
-			})?;
+		let (node_id, lease) = registry.lease_for_device(source_device_id).ok_or_else(|| {
+			anyhow::anyhow!(
+				"Could not find node_id for device {} (slug: {}). Device may be offline.",
+				source_device_id,
+				source_device_slug
+			)
+		})?;
 		drop(registry);
 
 		let endpoint = networking_guard
@@ -552,10 +584,12 @@ impl RemoteTransferStrategy {
 			.await
 			.map_err(|e| anyhow::anyhow!("Failed to connect to device: {}", e))?;
 
-		let (mut send_stream, mut recv_stream) = connection
+		let (send_stream, recv_stream) = connection
 			.open_bi()
 			.await
 			.map_err(|e| anyhow::anyhow!("Failed to open bidirectional stream: {}", e))?;
+		let mut send_stream = lease.guard(send_stream);
+		let mut recv_stream = lease.guard(recv_stream);
 
 		// Send PullRequest
 		let transfer_id = uuid::Uuid::new_v4();
@@ -617,6 +651,12 @@ impl RemoteTransferStrategy {
 				let err_msg = error.unwrap_or_else(|| "Unknown error".to_string());
 				return Err(anyhow::anyhow!("Pull request rejected: {}", err_msg));
 			}
+			crate::service::network::protocol::file_transfer::FileTransferMessage::TransferError {
+				message,
+				..
+			} => {
+				return Err(anyhow::anyhow!("Pull request rejected: {}", message));
+			}
 			_ => {
 				return Err(anyhow::anyhow!(
 					"Unexpected response to pull request"
@@ -673,6 +713,7 @@ impl RemoteTransferStrategy {
 		} else {
 			None
 		};
+		let mut received_hash = None;
 		let mut total_bytes_received = 0u64;
 
 		ctx.log(format!(
@@ -690,8 +731,9 @@ impl RemoteTransferStrategy {
 				Ok(_) => {}
 				Err(e) => {
 					// Check if this is an expected EOF (connection closed cleanly)
-					let err_str = e.to_string();
-					if err_str.contains("finish") || err_str.contains("closed") {
+					if e.kind() == std::io::ErrorKind::UnexpectedEof
+						|| e.to_string().contains("closed")
+					{
 						// Connection closed - will check transfer_completed below
 						break;
 					}
@@ -757,6 +799,7 @@ impl RemoteTransferStrategy {
 					if verify_checksum {
 						if let Some(h) = hasher.take() {
 							let calculated = h.finalize();
+							received_hash = Some(calculated);
 							let calculated_hex = calculated.to_hex().to_string();
 
 							if final_checksum.is_empty() {
@@ -801,6 +844,10 @@ impl RemoteTransferStrategy {
 		}
 
 		file.flush().await?;
+		if let Some(expected) = received_hash {
+			file.sync_all().await?;
+			verify_written(ctx, source_path, staged.path(), expected).await?;
+		}
 		drop(file);
 		staged.place(ctx, placing, &final_dest_path).await?;
 
@@ -1032,6 +1079,7 @@ async fn stream_into<'a>(
 	file_size: u64,
 	progress_callback: Option<&ProgressCallback<'a>>,
 ) -> Result<u64, std::io::Error> {
+	before_reading(source);
 	let mut source_file = fs::File::open(source).await?;
 	let mut dest_file = fs::OpenOptions::new()
 		.write(true)
@@ -1058,12 +1106,6 @@ async fn stream_into<'a>(
 		None
 	};
 
-	let mut dest_hasher = if verify_checksum {
-		Some(blake3::Hasher::new())
-	} else {
-		None
-	};
-
 	loop {
 		if let Err(_) = ctx.check_interrupt().await {
 			return Err(cancelled());
@@ -1079,9 +1121,6 @@ async fn stream_into<'a>(
 		total_copied += bytes_read as u64;
 
 		if let Some(hasher) = &mut source_hasher {
-			hasher.update(chunk);
-		}
-		if let Some(hasher) = &mut dest_hasher {
 			hasher.update(chunk);
 		}
 
@@ -1115,28 +1154,9 @@ async fn stream_into<'a>(
 		));
 	}
 
-	if verify_checksum {
-		if let (Some(source_hasher), Some(dest_hasher)) = (source_hasher, dest_hasher) {
-			let source_hash = source_hasher.finalize();
-			let dest_hash = dest_hasher.finalize();
-
-			if source_hash != dest_hash {
-				return Err(std::io::Error::new(
-					std::io::ErrorKind::InvalidData,
-					format!(
-						"Checksum verification failed: source={}, dest={}",
-						source_hash.to_hex(),
-						dest_hash.to_hex()
-					),
-				));
-			}
-
-			ctx.log(format!(
-				"Checksum verification passed for {}: {}",
-				destination.display(),
-				source_hash.to_hex()
-			));
-		}
+	if let Some(hasher) = source_hasher {
+		drop(dest_file);
+		verify_written(ctx, source, destination, hasher.finalize()).await?;
 	}
 
 	let source_metadata = fs::metadata(source).await?;
@@ -1212,7 +1232,7 @@ fn is_cancelled(error: &std::io::Error) -> bool {
 
 /// Whether a strategy stopped because the job was paused or cancelled. The
 /// check that saw the request also consumed it, so nothing else will.
-pub(super) fn was_interrupted(error: &anyhow::Error) -> bool {
+pub(crate) fn was_interrupted(error: &anyhow::Error) -> bool {
 	error
 		.downcast_ref::<JobError>()
 		.is_some_and(JobError::is_interrupted)
@@ -1401,13 +1421,84 @@ async fn copy_link(
 	}
 }
 
-/// Read both files again and compare them.
-async fn verify_copy(source: &Path, copy: &Path) -> Result<()> {
-	before_verifying(source)?;
-	if calculate_file_checksum(source).await? != calculate_file_checksum(copy).await? {
-		return Err(anyhow::anyhow!("Checksum verification failed"));
+/// Read a fast copy and its source in full and compare them.
+async fn verify_copy(ctx: &JobContext<'_>, source: &Path, copy: &Path) -> std::io::Result<()> {
+	// Unlike a streamed copy, this one has not been flushed yet. Windows
+	// flushes only through a handle that can write, which a read-only copy
+	// refuses.
+	#[cfg(unix)]
+	match fs::File::open(copy).await?.sync_all().await {
+		Err(error) if error.kind() != std::io::ErrorKind::Unsupported => return Err(error),
+		_ => {}
 	}
+	let expected = read_back(ctx, source).await?;
+	verify_written(ctx, source, copy, expected).await
+}
+
+/// Read the finished copy of `source` back and compare it with the hash of
+/// what was meant to be written.
+async fn verify_written(
+	ctx: &JobContext<'_>,
+	source: &Path,
+	copy: &Path,
+	expected: blake3::Hash,
+) -> std::io::Result<()> {
+	before_verifying(source)?;
+	let found = read_back(ctx, copy).await?;
+	if found != expected {
+		return Err(std::io::Error::new(
+			std::io::ErrorKind::InvalidData,
+			format!(
+				"Checksum verification failed: source={}, copy={}",
+				expected.to_hex(),
+				found.to_hex()
+			),
+		));
+	}
+	ctx.log(format!(
+		"Checksum verification passed for {}: {}",
+		copy.display(),
+		expected.to_hex()
+	));
 	Ok(())
+}
+
+/// The hash of every byte of a file. The system is asked not to answer from
+/// its cache but may still do so, and a drive has a cache of its own, so this
+/// shows what the system holds for the file rather than what is on the medium.
+async fn read_back(ctx: &JobContext<'_>, path: &Path) -> std::io::Result<blake3::Hash> {
+	let mut file = fs::File::open(path).await?;
+	avoid_cache(&file);
+	let mut hasher = blake3::Hasher::new();
+	let mut buffer = vec![0u8; 1024 * 1024];
+	loop {
+		if ctx.check_interrupt().await.is_err() {
+			return Err(cancelled());
+		}
+		let read = file.read(&mut buffer).await?;
+		if read == 0 {
+			return Ok(hasher.finalize());
+		}
+		hasher.update(&buffer[..read]);
+	}
+}
+
+/// Best effort: a refusal only means the cache may answer.
+fn avoid_cache(file: &fs::File) {
+	#[cfg(target_vendor = "apple")]
+	{
+		use std::os::fd::AsRawFd;
+		// SAFETY: the descriptor is open for as long as `file` is borrowed.
+		unsafe { libc::fcntl(file.as_raw_fd(), libc::F_NOCACHE, 1) };
+	}
+	#[cfg(target_os = "linux")]
+	{
+		use std::os::fd::AsRawFd;
+		// SAFETY: as above. A length of zero means the whole file.
+		unsafe { libc::posix_fadvise(file.as_raw_fd(), 0, 0, libc::POSIX_FADV_DONTNEED) };
+	}
+	#[cfg(not(any(target_vendor = "apple", target_os = "linux")))]
+	let _ = file;
 }
 
 /// Calculate file checksum for integrity verification
@@ -1446,8 +1537,8 @@ async fn stream_file_data<'a>(
 	// Map device UUID to Iroh node_id for network routing.
 	let device_registry = networking_guard.device_registry();
 	let registry = device_registry.read().await;
-	let node_id = registry
-		.get_node_by_device(destination_device_id)
+	let (node_id, lease) = registry
+		.lease_for_device(destination_device_id)
 		.ok_or_else(|| {
 			anyhow::anyhow!(
 				"Could not find node_id for device {}",
@@ -1472,10 +1563,12 @@ async fn stream_file_data<'a>(
 		.map_err(|e| anyhow::anyhow!("Failed to connect to device: {}", e))?;
 
 	// Bidirectional stream allows receiving acknowledgment after transfer completion.
-	let (mut send_stream, mut recv_stream) = connection
+	let (send_stream, recv_stream) = connection
 		.open_bi()
 		.await
 		.map_err(|e| anyhow::anyhow!("Failed to open stream: {}", e))?;
+	let mut send_stream = lease.guard(send_stream);
+	let mut recv_stream = lease.guard(recv_stream);
 
 	let chunk_size = 64 * 1024u32;
 	let total_chunks = ((total_size + chunk_size as u64 - 1) / chunk_size as u64) as u32;
@@ -1497,12 +1590,7 @@ async fn stream_file_data<'a>(
 		total_size, total_chunks, destination_path
 	));
 
-	send_stream.write_u8(0).await?;
-	send_stream
-		.write_all(&(request_data.len() as u32).to_be_bytes())
-		.await?;
-	send_stream.write_all(&request_data).await?;
-	send_stream.flush().await?;
+	send_transfer_message(&mut send_stream, &mut recv_stream, &request_data).await?;
 
 	ctx.log("TransferRequest sent, now sending file chunks".to_string());
 
@@ -1548,19 +1636,7 @@ async fn stream_file_data<'a>(
 
 		let message_data = rmp_serde::to_vec(&chunk_message)?;
 
-		send_stream.write_u8(0).await?;
-		send_stream
-			.write_all(&(message_data.len() as u32).to_be_bytes())
-			.await
-			.map_err(|e| anyhow::anyhow!("Failed to write message length: {}", e))?;
-		send_stream
-			.write_all(&message_data)
-			.await
-			.map_err(|e| anyhow::anyhow!("Failed to write chunk data: {}", e))?;
-		send_stream
-			.flush()
-			.await
-			.map_err(|e| anyhow::anyhow!("Failed to flush stream: {}", e))?;
+		send_transfer_message(&mut send_stream, &mut recv_stream, &message_data).await?;
 
 		file_transfer_protocol.record_chunk_received(
 			&transfer_id,
@@ -1601,18 +1677,14 @@ async fn stream_file_data<'a>(
 
 	let completion_data = rmp_serde::to_vec(&completion_message)?;
 
-	send_stream.write_u8(0).await?;
-	send_stream
-		.write_all(&(completion_data.len() as u32).to_be_bytes())
-		.await?;
-	send_stream.write_all(&completion_data).await?;
-	send_stream.flush().await?;
+	send_transfer_message(&mut send_stream, &mut recv_stream, &completion_data).await?;
 
 	ctx.log(format!(
 		"Completion message sent, waiting for final acknowledgment from receiver"
 	));
 
 	send_stream
+		.get_mut()
 		.finish()
 		.map_err(|e| anyhow::anyhow!("Failed to finish stream: {}", e))?;
 
@@ -1636,6 +1708,9 @@ async fn stream_file_data<'a>(
 				return Err(anyhow::anyhow!("Received ack for wrong transfer: expected {}, got {}", transfer_id, ack_id));
 			}
 			ctx.log("Received TransferFinalAck from receiver - transfer confirmed!".to_string());
+		}
+		crate::service::network::protocol::file_transfer::FileTransferMessage::TransferError { message, .. } => {
+			return Err(anyhow::anyhow!("Transfer rejected: {}", message));
 		}
 		_ => {
 			return Err(anyhow::anyhow!("Expected TransferFinalAck, got different message type"));
@@ -1677,6 +1752,26 @@ mod tests {
 			assert!(error.to_string().contains("exceeds the limit"));
 			assert_eq!(reader.reads(), LENGTH_ONLY);
 		}
+	}
+
+	#[tokio::test]
+	async fn a_refused_push_reports_the_reason() {
+		let refusal = rmp_serde::to_vec(&FileTransferMessage::TransferError {
+			transfer_id: uuid::Uuid::nil(),
+			error_type:
+				crate::service::network::protocol::file_transfer::TransferErrorType::AccessDenied,
+			message: "device not paired".to_string(),
+			recoverable: false,
+		})
+		.unwrap();
+		let mut answer = vec![0u8];
+		answer.extend(frame(&refusal));
+		// The other side has stopped reading.
+		let (mut send, _) = tokio::io::duplex(16);
+		let error = send_transfer_message(&mut send, &mut answer.as_slice(), b"chunk")
+			.await
+			.unwrap_err();
+		assert_eq!(error.to_string(), "Transfer rejected: device not paired");
 	}
 
 	#[tokio::test]

@@ -206,7 +206,7 @@ async fn pinned_file(
 	let ItemType::Path { sd_path } = item_type else {
 		return None;
 	};
-	let SdPath::Physical { path, .. } = sd_path else {
+	let Some(path) = &sd_path.as_local_path().map(std::path::Path::to_path_buf) else {
 		return None;
 	};
 

@@ -156,13 +156,13 @@ impl crate::service::network::protocol::ProtocolHandler for SyncMultiplexer {
 		use tokio::io::AsyncWriteExt;
 
 		// Map node_id to device_id
-		let from_device = {
+		let lease = {
 			let registry = self.device_registry.read().await;
-			registry.get_paired_device_by_node(remote_node_id)
+			registry.lease_for_node(remote_node_id)
 		};
 
-		let from_device = match from_device {
-			Some(id) => id,
+		let lease = match lease {
+			Some(lease) => lease,
 			None => {
 				warn!(
 					"SyncMultiplexer: Received stream from unknown node {}, closing",
@@ -171,6 +171,10 @@ impl crate::service::network::protocol::ProtocolHandler for SyncMultiplexer {
 				return;
 			}
 		};
+
+		let from_device = lease.device_id();
+		let mut send = lease.guard(send);
+		let mut recv = lease.guard(recv);
 
 		// Read request with length prefix
 		let req_len = match framing::read_length(&mut recv).await {

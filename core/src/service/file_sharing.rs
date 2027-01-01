@@ -170,7 +170,7 @@ impl FileSharingService {
 		let device_slug = self
 			.context
 			.device_manager
-			.get_device_slug(device_id)
+			.path_name_of(device_id)
 			.ok_or_else(|| SharingError::DeviceNotFound(device_id))?;
 		let destination = SdPath::new(device_slug, destination_path.unwrap_or_default());
 		let copy_job = FileCopyJob::from_paths(sources, destination);
@@ -211,8 +211,8 @@ impl FileSharingService {
 		let device_slug = self
 			.context
 			.device_manager
-			.get_device_slug(device_id)
-			.unwrap_or_else(|| format!("device-{}", device_id));
+			.path_name_of(device_id)
+			.unwrap_or_else(|| device_id.to_string());
 		let destination = SdPath::new(device_slug, options.destination_path);
 
 		// Create FileCopyJob for cross-device operation

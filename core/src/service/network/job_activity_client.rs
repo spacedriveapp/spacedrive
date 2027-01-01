@@ -78,10 +78,10 @@ impl JobActivityClient {
 
 	async fn open_subscription(&self, device_id: Uuid, library_id: Option<Uuid>) -> Result<()> {
 		// Get node_id from device registry
-		let node_id = {
+		let (node_id, lease) = {
 			let registry = self.device_registry.read().await;
 			registry
-				.get_node_by_device(device_id)
+				.lease_for_device(device_id)
 				.ok_or_else(|| NetworkingError::DeviceNotFound(device_id))?
 		};
 
@@ -96,6 +96,10 @@ impl JobActivityClient {
 			&logger,
 		)
 		.await?;
+
+		if !lease.is_active() {
+			return Err(NetworkingError::DeviceNotFound(device_id));
+		}
 
 		// Open stream
 		let (mut send, recv) = conn
@@ -125,6 +129,7 @@ impl JobActivityClient {
 		let remote_cache = self.remote_cache.clone();
 		let device_registry = self.device_registry.clone();
 		let subscribed = self.subscribed.clone();
+		let recv = lease.guard(recv);
 
 		tokio::spawn(async move {
 			Self::receive_events(device_id, recv, remote_cache, device_registry).await;

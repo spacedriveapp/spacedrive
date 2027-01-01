@@ -1357,7 +1357,16 @@ impl super::resource::Identifiable for Device {
 		let mut results = Vec::new();
 		for model in device_models {
 			match Device::try_from(model) {
-				Ok(device) => results.push(device),
+				Ok(mut device) => {
+					// Clients put this slug in paths, where another device's
+					// must not read as this one's.
+					if device.id != crate::device::get_current_device_id()
+						&& super::SdPath::same_device(&device.slug, "local")
+					{
+						device.slug = device.id.to_string();
+					}
+					results.push(device)
+				}
 				Err(e) => {
 					tracing::warn!("Failed to convert device model: {}", e);
 				}

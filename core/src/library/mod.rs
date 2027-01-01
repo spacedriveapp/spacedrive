@@ -85,6 +85,48 @@ pub struct Library {
 	sidecars_settled: tokio::sync::watch::Sender<bool>,
 }
 
+/// The devices the registry holds as paired, with what they said of themselves.
+fn paired_devices(
+	registry: &crate::service::network::device::DeviceRegistry,
+) -> impl Iterator<Item = (Uuid, crate::service::network::device::DeviceInfo)> {
+	use crate::service::network::device::DeviceState;
+	registry
+		.get_all_devices()
+		.into_iter()
+		.filter_map(|(id, state)| match state {
+			DeviceState::Paired { info, .. }
+			| DeviceState::Connected { info, .. }
+			| DeviceState::Disconnected { info, .. } => Some((id, info)),
+			_ => None,
+		})
+}
+
+/// Replace the device `from` with `to` in every physical path within `value`.
+fn rename_device(value: &mut serde_json::Value, from: &str, to: &str) {
+	use serde_json::Value;
+	match value {
+		Value::Object(fields) => {
+			if let Some(Value::String(slug)) = fields
+				.get_mut("Physical")
+				.and_then(|path| path.get_mut("device_slug"))
+			{
+				if slug == from {
+					*slug = to.to_string();
+				}
+			}
+			for field in fields.values_mut() {
+				rename_device(field, from, to);
+			}
+		}
+		Value::Array(items) => {
+			for item in items {
+				rename_device(item, from, to);
+			}
+		}
+		_ => {}
+	}
+}
+
 impl Library {
 	/// Get the library ID
 	pub fn id(&self) -> Uuid {
@@ -334,6 +376,14 @@ impl Library {
 			return Some(current_device_id);
 		}
 
+		// A UUID names its device, when that device is known.
+		if let Some(id) = Uuid::parse_str(slug)
+			.ok()
+			.filter(|id| id.to_string() == slug)
+		{
+			return self.knows_device(id).then_some(id);
+		}
+
 		// Priority 2: Check library's device cache
 		if let Ok(cache) = self.device_cache.read() {
 			if let Some(device_id) = cache.get(slug).copied() {
@@ -374,6 +424,56 @@ impl Library {
 		}
 
 		None
+	}
+
+	/// Whether `id` is this device, one in this library, or a paired one.
+	fn knows_device(&self, id: Uuid) -> bool {
+		let paired = || {
+			let networking = self.core_context.networking.try_read().ok()?;
+			let registry = networking.as_ref()?.device_registry();
+			let registry = registry.try_read().ok()?;
+			Some(paired_devices(&registry).any(|(paired, _)| paired == id))
+		};
+		id == crate::device::get_current_device_id()
+			|| self
+				.device_cache
+				.read()
+				.is_ok_and(|cache| cache.values().any(|known| *known == id))
+			|| self.core_context.device_manager.is_cached_device(id)
+			|| paired().unwrap_or(false)
+	}
+
+	/// The slug this library gives this device in place of its own, when it
+	/// can only mean this device: the library maps it here, and no paired
+	/// device has it.
+	async fn own_slug(&self) -> Option<String> {
+		let devices = &self.core_context.device_manager;
+		let slug = devices.slug_for_library(self.id()).ok()?;
+		let here = devices.device_id().ok()?;
+		let mapped = self.device_cache.read().ok()?.get(&slug).copied();
+		if mapped != Some(here) || devices.resolve_by_slug(&slug).is_some() {
+			return None;
+		}
+		if let Some(networking) = self.core_context.get_networking().await {
+			let registry = networking.device_registry();
+			let registry = registry.read().await;
+			if paired_devices(&registry).any(|(_, info)| info.device_slug == slug) {
+				return None;
+			}
+		}
+		Some(slug)
+	}
+
+	/// Name this device by its UUID in every path of `payload` that uses the
+	/// slug this library gives it. Path checks see no library, so they know
+	/// this device only by its own slug, its UUID and "local".
+	pub(crate) async fn name_this_device(&self, payload: &mut serde_json::Value) {
+		if let (Some(slug), Ok(here)) = (
+			self.own_slug().await,
+			self.core_context.device_manager.device_id(),
+		) {
+			rename_device(payload, &slug, &here.to_string());
+		}
 	}
 
 	/// Reload device cache from database

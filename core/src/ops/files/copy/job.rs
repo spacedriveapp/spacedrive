@@ -8,8 +8,10 @@ use super::{
 	carry,
 	database::CopyDatabaseQuery,
 	input::CopyMethod,
+	itself::{refuse_file_on_itself, refuse_folder_in_itself},
 	link,
 	merged::MergedFolder,
+	own::{taken_by_own, OwnItems},
 	paths,
 	place::{before_unlinking, Placing, WhenTaken},
 	routing::CopyStrategyRouter,
@@ -410,6 +412,9 @@ impl JobHandler for FileCopyJob {
 		// Update destination to the resolved physical path
 		self.destination = resolved_destination;
 
+		// What this run has put in place, which a later source never replaces.
+		let own = OwnItems::default();
+
 		// Process each source using the appropriate strategy
 		for (index, source) in self.sources.paths.iter().enumerate() {
 			ctx.check_interrupt().await?;
@@ -432,6 +437,15 @@ impl JobHandler for FileCopyJob {
 					"Skipping already completed file: {}",
 					resolved_source.display()
 				));
+				let entry = (self.job_metadata.files.iter())
+					.find(|entry| entry.source_path == resolved_source);
+				if let Some(landed) = entry.and_then(|entry| entry.dest_path.as_local_path()) {
+					// A folder may have been there before, with files of its own.
+					let there = tokio::fs::symlink_metadata(landed).await;
+					if there.is_ok_and(|there| !there.is_dir()) {
+						own.add(landed).await;
+					}
+				}
 
 				if let Some(saved) = &saved {
 					progress_aggregator
@@ -651,6 +665,47 @@ impl JobHandler for FileCopyJob {
 				None => false,
 			};
 
+			// Nothing may land on or inside itself. A folder is checked at the
+			// name it will take; a file matters only where it would be set
+			// aside to make room for itself.
+			let refused = match (&source_path, &dest_path) {
+				(Some(source_path), Some(dest_path)) if source_is_dir => {
+					let numbered = match resolution {
+						FileConflictResolution::AutoModifyName if existing.is_some() => {
+							Some(self.generate_unique_name(dest_path).await?)
+						}
+						_ => None,
+					};
+					let landing = numbered.as_ref().unwrap_or(dest_path);
+					refuse_folder_in_itself(source_path, landing).await
+				}
+				(Some(source_path), Some(dest_path))
+					if existing.is_some() && resolution == FileConflictResolution::Overwrite =>
+				{
+					refuse_file_on_itself(source_path, dest_path).await
+				}
+				_ => Ok(()),
+			};
+			if let Err(error) = refused {
+				failed_copies.push(CopyError {
+					source: source_path.unwrap_or_default(),
+					destination: dest_path.unwrap_or_default(),
+					error: error.clone(),
+				});
+				ctx.add_non_critical_error(error.clone());
+				self.job_metadata.set_error(&resolved_source, error);
+				since
+					.until(
+						copied_count,
+						skipped_count,
+						failed_copies.len(),
+						total_bytes,
+					)
+					.save(&mut self.tallies);
+				self.persist_job_state_to_db(&ctx).await?;
+				continue;
+			}
+
 			// Held until this source is done, so the watcher sees this copy as
 			// the person's own even when it outlasts a claim's few seconds. A
 			// copy only reads its source, so only a move holds it, and a folder
@@ -679,21 +734,25 @@ impl JobHandler for FileCopyJob {
 						FileConflictResolution::Overwrite => MergeConflictPolicy::Overwrite,
 						_ => MergeConflictPolicy::Skip,
 					};
+					let method = &self.options.copy_method;
 					let moving = is_move
+						&& *method != CopyMethod::Streaming
 						&& match volume_manager.as_deref() {
 							Some(vm) => vm.same_volume(source_path, dest_path).await,
 							None => false,
 						};
-					let mut merge = Merge::new(&ctx, policy, is_move, moving, HashMap::new());
-					let walked = match merge
-						.directory(index, source_path, source_path, dest_path, "")
-						.await
-					{
+					let mut merge = Merge::new(&ctx, policy, is_move, moving, HashMap::new())
+						.copying(method.clone(), self.options.verify_checksum)
+						.sparing(&own);
+					let walked = match merge.folder(index, source_path, dest_path).await {
 						Ok(()) => ctx.check_interrupt().await,
 						stopped => stopped,
 					};
 					let interrupted = match walked {
-						Err(error) if !error.is_interrupted() => return Err(error),
+						Err(error) if !error.is_interrupted() => {
+							merge.journal().await;
+							return Err(error);
+						}
 						walked => walked.is_err(),
 					};
 					let run = merge.finish().await?;
@@ -836,10 +895,18 @@ impl JobHandler for FileCopyJob {
 					}
 				}
 				(Some(_), Some(dest_path), FileConflictResolution::Overwrite) => {
-					match trash::trash(dest_path, volume_manager.as_deref(), ctx.id()).await {
+					let set_aside = if own.has(dest_path).await {
+						Err(taken_by_own(dest_path).to_string())
+					} else {
+						trash::trash(dest_path, volume_manager.as_deref(), ctx.id())
+							.await
+							.map_err(|error| {
+								format!("could not set the previous file aside: {error}")
+							})
+					};
+					match set_aside {
 						Ok(location) => previous = location,
 						Err(error) => {
-							let error = format!("could not set the previous file aside: {error}");
 							failed_copies.push(CopyError {
 								source: source_path.clone().unwrap_or_default(),
 								destination: dest_path.clone(),
@@ -891,6 +958,9 @@ impl JobHandler for FileCopyJob {
 				},
 				dest_path.as_deref().unwrap_or(Path::new("")),
 			);
+			if resolution == FileConflictResolution::Overwrite {
+				placing = placing.sparing(&own);
+			}
 			if is_move {
 				placing = placing.for_move();
 			}
@@ -958,10 +1028,7 @@ impl JobHandler for FileCopyJob {
 					// skipped the delete after a streaming copy and left the
 					// file in both places). After a rename or a link's own move,
 					// anything at the source's name is someone else's.
-					if is_move
-						&& !renames && !moving_link
-						&& resolved_source.device_slug() == final_destination.device_slug()
-					{
+					if is_move && !renames && !moving_link {
 						if let (Some(source_path), Some(dest_path)) = (
 							resolved_source.as_local_path(),
 							final_destination.as_local_path(),

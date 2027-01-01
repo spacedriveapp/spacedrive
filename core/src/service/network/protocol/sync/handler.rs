@@ -620,16 +620,13 @@ impl crate::service::network::protocol::ProtocolHandler for SyncProtocolHandler 
 		);
 
 		// Map node_id to device_id using device registry
-		let from_device = {
+		let lease = {
 			let registry = self.device_registry.read().await;
-			registry.get_paired_device_by_node(remote_node_id)
+			registry.lease_for_node(remote_node_id)
 		};
 
-		let from_device = match from_device {
-			Some(id) => {
-				tracing::info!("SyncProtocolHandler: Mapped to device_id {}", id);
-				id
-			}
+		let lease = match lease {
+			Some(lease) => lease,
 			None => {
 				tracing::warn!(
 					"SyncProtocolHandler: Received sync stream from unknown node {}, closing gracefully",
@@ -638,6 +635,10 @@ impl crate::service::network::protocol::ProtocolHandler for SyncProtocolHandler 
 				return;
 			}
 		};
+
+		let from_device = lease.device_id();
+		let mut send = lease.guard(send);
+		let mut recv = lease.guard(recv);
 
 		// Read request with length prefix
 		tracing::info!(

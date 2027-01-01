@@ -1288,18 +1288,20 @@ impl super::ProtocolHandler for ByteRangeProtocolHandler {
 		remote_node_id: EndpointId,
 	) {
 		// Only paired devices are served; the registry is the trust set.
-		let paired = {
+		let lease = {
 			let registry = self.device_registry.read().await;
-			registry.get_paired_device_by_node(remote_node_id).is_some()
+			registry.lease_for_node(remote_node_id)
 		};
-		if !paired {
+		let Some(lease) = lease else {
 			let _ = write_frame(
 				&mut send,
 				&ByteRangeResponse::Error("device not paired".into()),
 			)
 			.await;
 			return;
-		}
+		};
+		let mut send = lease.guard(send);
+		let mut recv = lease.guard(recv);
 
 		let request: ByteRangeRequest = match read_frame(&mut recv).await {
 			Ok(r) => r,
