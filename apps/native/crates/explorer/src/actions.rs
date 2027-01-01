@@ -63,8 +63,8 @@ pub fn key_bindings() -> Vec<KeyBinding> {
 		KeyBinding::new("secondary-v", Paste, explorer),
 		// `explorer.toggleQuickPreview`
 		KeyBinding::new("space", QuickPreview, explorer),
-		// `explorer.toggleMetadata`
-		KeyBinding::new("secondary-i", ToggleInspector, explorer),
+		// `explorer.toggleMetadata` (Command-I) is bound by the inspector,
+		// its one owner.
 		// `global.focusSearchBar`
 		KeyBinding::new("secondary-f", Find, None),
 	]
@@ -76,6 +76,6 @@ mod tests {
 
 	#[test]
 	fn every_binding_parses() {
-		assert_eq!(key_bindings().len(), 13);
+		assert_eq!(key_bindings().len(), 12);
 	}
 }

@@ -107,6 +107,11 @@ impl<S: RowSource> ListView<S> {
 		self.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
 	}
 
+	/// Where the rows scroll.
+	pub fn scroll_handle(&self) -> UniformListScrollHandle {
+		self.scroll.clone()
+	}
+
 	/// The sort the header shows.
 	pub fn set_sort(&mut self, sort: DirectorySortBy, cx: &mut Context<Self>) {
 		if self.sort != sort {

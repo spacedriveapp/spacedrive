@@ -15,8 +15,14 @@
 //! screen: none runs while the session searches, loads its first rows or
 //! shows why it has none.
 
-use std::time::Duration;
+use std::cell::Cell;
+use std::rc::Rc;
+use std::time::{Duration, Instant};
 
+use gpui::{
+	canvas, point, px, Bounds, KeyDownEvent, MouseDownEvent, MouseMoveEvent, Pixels, Point,
+	ScrollHandle,
+};
 use gpui::{
 	div, AnyElement, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
 	InteractiveElement as _, IntoElement, MouseButton, ParentElement as _, Render, SharedString,
@@ -25,19 +31,24 @@ use gpui::{
 
 use sd_native_model::adapters::dir::{on_daemon, DaemonRuntime, DirSource};
 use sd_native_model::{
-	ExplorerMode, ExplorerSession, RowId, RowSource as _, Selection, ViewMode, WindowCx,
+	ExplorerMode, ExplorerSession, Row, RowId, RowSource as _, Selection, ViewMode, WindowCx,
 };
 use sd_native_services::wire::SdPath;
 use sd_native_theme::ActiveTheme as _;
 use sd_native_ui::{DialogHost, ToastHost};
 
-use crate::actions::{Copy, Cut, Open, Paste, Rename, Trash, ViewGrid, ViewList};
+use crate::actions::{
+	Back, Copy, Cut, Forward, Open, Paste, Rename, SelectAll, Trash, ViewGrid, ViewList,
+};
 use crate::context_menu::MenuCommand;
 use crate::grid::{GridEvent, GridView};
+use crate::keyboard::{explorer_has_focus, ExplorerKeyboard, KeyOutcome};
 use crate::list::{local, ListEvent, ListView};
+use crate::marquee::{auto_scroll, Marquee};
 use crate::ops::flows::{self, DeletePermanently, PasteMove};
 use crate::rename::RenameField;
 use crate::search::{CloseSearch, SearchResults};
+use crate::surface::{Surface, SurfaceSource};
 use crate::KEY_CONTEXT;
 
 /// How long to wait before asking again for this device's slug, after each
@@ -80,6 +91,11 @@ pub struct ExplorerPane {
 	/// A paste is reading the folder it goes into.
 	pub(crate) preparing_paste: bool,
 	pub(crate) renaming: Option<(Entity<RenameField>, Subscription)>,
+	keyboard: ExplorerKeyboard,
+	/// A press that may become a box selection, and where it started.
+	marquee: Option<(Marquee, Point<Pixels>)>,
+	/// The view area's bounds from the last paint, which the box is drawn in.
+	area: Rc<Cell<Bounds<Pixels>>>,
 	/// Every toast shown, for the tests.
 	#[cfg(test)]
 	pub(crate) toast_log: std::cell::RefCell<Vec<sd_native_ui::Toast>>,
@@ -108,6 +124,9 @@ impl ExplorerPane {
 			device_load: None,
 			preparing_paste: false,
 			renaming: None,
+			keyboard: ExplorerKeyboard::default(),
+			marquee: None,
+			area: Rc::default(),
 			#[cfg(test)]
 			toast_log: Default::default(),
 			subscriptions: Vec::new(),
@@ -116,10 +135,14 @@ impl ExplorerPane {
 	}
 
 	fn subscribe(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		let found = self.search.read(cx).selection.clone();
 		self.subscriptions = vec![
+			// The shell reads the selection when the pane notifies.
 			cx.observe_in(&self.selection, window, |pane, _, window, cx| {
-				pane.selection_changed(window, cx)
+				pane.selection_changed(window, cx);
+				cx.notify();
 			}),
+			cx.observe_in(&found, window, |_, _, _, cx| cx.notify()),
 			// The grid and the top bar move the session; follow it.
 			cx.observe_in(&self.session, window, |pane, session, window, cx| {
 				if session.read(cx).is_searching() {
@@ -300,7 +323,7 @@ impl ExplorerPane {
 	}
 
 	/// The loaded row with `id`.
-	pub(crate) fn row(&self, id: RowId, cx: &App) -> Option<sd_native_model::Row> {
+	pub(crate) fn row(&self, id: RowId, cx: &App) -> Option<Row> {
 		let source = self.source.as_ref()?.read(cx);
 		source.row(source.locate(id)?).cloned()
 	}
@@ -412,9 +435,251 @@ impl ExplorerPane {
 		});
 	}
 
+	/// The rows on screen, a folder's or a search's.
+	fn surface(&self, cx: &App) -> Option<Surface> {
+		let session = self.session.read(cx);
+		let view = session.view_mode;
+		if session.is_searching() {
+			return self.search.read(cx).surface(view, cx);
+		}
+		if !self.shows_session_folder(cx) || self.notice(cx).is_some() {
+			return None;
+		}
+		let views = self.views.as_ref()?;
+		let (geometry, scroll): (Box<dyn crate::ViewGeometry>, _) = match view {
+			ViewMode::List => {
+				let list = views.list.read(cx);
+				(Box::new(list.geometry(cx)), list.scroll_handle())
+			}
+			ViewMode::Grid => {
+				let grid = views.grid.read(cx);
+				(Box::new(grid.geometry()), grid.scroll_handle())
+			}
+		};
+		Some(Surface {
+			source: SurfaceSource::Folder(self.source.clone()?),
+			selection: self.selection.clone(),
+			geometry,
+			scroll,
+		})
+	}
+
+	/// The selected rows on screen, the focused one last, for the inspector.
+	pub fn inspected_rows(&self, cx: &App) -> Vec<Row> {
+		let Some(surface) = self.surface(cx) else {
+			return Vec::new();
+		};
+		let source = surface.source.read(cx);
+		let selection = surface.selection.read(cx);
+		if selection.is_empty() {
+			return Vec::new();
+		}
+		let mut ids = selection.selected(source);
+		if let Some(focus) = selection.focus.filter(|id| ids.contains(id)) {
+			ids.retain(|id| *id != focus);
+			ids.push(focus);
+		}
+		ids.into_iter()
+			.filter_map(|id| source.row(source.locate(id)?).cloned())
+			.collect()
+	}
+
+	/// What Quick Preview opens on: the listing and where the one selected
+	/// row is in it. None unless exactly one row is selected and no rename
+	/// or dialog has the keys.
+	pub fn preview_rows(&self, cx: &App) -> Option<(Vec<Row>, usize)> {
+		if self.renaming.is_some() || self.dialogs.read(cx).has_open() {
+			return None;
+		}
+		let surface = self.surface(cx)?;
+		let source = surface.source.read(cx);
+		let selection = surface.selection.read(cx);
+		if selection.len() != 1 {
+			return None;
+		}
+		let id = *selection.selected(source).first()?;
+		let rows: Vec<Row> = (0..source.len())
+			.filter_map(|index| source.row(index).cloned())
+			.collect();
+		let index = rows.iter().position(|row| row.id == id)?;
+		Some((rows, index))
+	}
+
+	/// Select `id` alone and bring it into view, as Quick Preview steps.
+	pub fn select_shown(&mut self, id: RowId, cx: &mut Context<Self>) {
+		let Some(surface) = self.surface(cx) else {
+			return;
+		};
+		let Some(index) = surface.source.read(cx).locate(id) else {
+			return;
+		};
+		surface.selection.update(cx, |selection, cx| {
+			selection.select_only(id);
+			cx.notify();
+		});
+		surface.geometry.scroll_to(index);
+	}
+
+	/// Whether a rename field or a dialog has the keys.
+	fn has_overlay(&self, cx: &App) -> bool {
+		self.renaming.is_some() || self.dialogs.read(cx).has_open()
+	}
+
+	fn key_down(&mut self, event: &KeyDownEvent, window: &mut Window, cx: &mut Context<Self>) {
+		if !explorer_has_focus(&self.focus, window) || self.has_overlay(cx) {
+			return;
+		}
+		let Some(surface) = self.surface(cx) else {
+			return;
+		};
+		let mut selection = surface.selection.read(cx).clone();
+		let outcome = self.keyboard.key_down(
+			&event.keystroke,
+			Instant::now(),
+			surface.geometry.as_ref(),
+			surface.source.read(cx),
+			&mut selection,
+		);
+		match outcome {
+			KeyOutcome::Ignored => return,
+			KeyOutcome::Handled => set_selection(&surface.selection, selection, cx),
+			KeyOutcome::Dispatch(action) => window.dispatch_action(action, cx),
+		}
+		cx.stop_propagation();
+	}
+
+	/// Every row on screen, by id: a row that arrives later is not selected.
+	fn select_all(&mut self, cx: &mut Context<Self>) {
+		if self.has_overlay(cx) {
+			cx.propagate();
+			return;
+		}
+		let Some(surface) = self.surface(cx) else {
+			return;
+		};
+		let source = surface.source.read(cx);
+		let ids: Vec<RowId> = (0..source.len())
+			.filter_map(|index| source.row(index).map(|row| row.id))
+			.collect();
+		let mut selection = surface.selection.read(cx).clone();
+		selection.anchor = ids.last().copied();
+		selection.select_ids(ids);
+		set_selection(&surface.selection, selection, cx);
+	}
+
+	/// Move through history, unless a rename or dialog has the keys.
+	fn go(
+		&mut self,
+		step: fn(&mut ExplorerSession, &mut Context<ExplorerSession>),
+		cx: &mut Context<Self>,
+	) {
+		if self.has_overlay(cx) {
+			cx.propagate();
+			return;
+		}
+		self.session.update(cx, step);
+	}
+
+	fn press_box(&mut self, event: &MouseDownEvent, _: &mut Window, cx: &mut Context<Self>) {
+		self.marquee = None;
+		if self.has_overlay(cx) {
+			return;
+		}
+		let Some(surface) = self.surface(cx) else {
+			return;
+		};
+		let scroll = surface.scroll.0.borrow().base_handle.clone();
+		if !scroll.bounds().contains(&event.position) {
+			return;
+		}
+		self.marquee = Marquee::press(
+			content_point(&scroll, event.position),
+			&event.modifiers,
+			surface.geometry.as_ref(),
+			surface.source.read(cx),
+			surface.selection.read(cx),
+		)
+		.map(|marquee| (marquee, event.position));
+	}
+
+	fn drag_box(&mut self, event: &MouseMoveEvent, _: &mut Window, cx: &mut Context<Self>) {
+		if !event.dragging() {
+			if self.marquee.take().is_some() {
+				cx.notify();
+			}
+			return;
+		}
+		let Some(surface) = self.surface(cx) else {
+			return;
+		};
+		let Some((marquee, start)) = &mut self.marquee else {
+			return;
+		};
+		// A click that trembles is still a click.
+		let moved = event.position - *start;
+		if !marquee.has_moved() && moved.x.abs() < DRAG_SLOP && moved.y.abs() < DRAG_SLOP {
+			return;
+		}
+		let scroll = surface.scroll.0.borrow().base_handle.clone();
+		let step = auto_scroll(event.position, scroll.bounds());
+		let mut offset = scroll.offset();
+		offset.y = (offset.y - step.y).min(px(0.0));
+		scroll.set_offset(offset);
+		let mut selection = surface.selection.read(cx).clone();
+		marquee.drag_to(
+			content_point(&scroll, event.position),
+			surface.geometry.as_ref(),
+			surface.source.read(cx),
+			&mut selection,
+		);
+		set_selection(&surface.selection, selection, cx);
+		cx.notify();
+	}
+
+	/// End a box. A drag is not also a click, which would clear or narrow
+	/// what the box selected.
+	fn release_box(&mut self, cx: &mut Context<Self>) {
+		if let Some((marquee, _)) = self.marquee.take() {
+			if marquee.has_moved() {
+				cx.stop_propagation();
+				cx.notify();
+			}
+		}
+	}
+
+	/// The box being dragged, over the view area.
+	fn box_layer(&self, cx: &App) -> Option<gpui::Div> {
+		let (marquee, _) = self.marquee.as_ref()?;
+		if !marquee.has_moved() {
+			return None;
+		}
+		let surface = self.surface(cx)?;
+		let scroll = surface.scroll.0.borrow().base_handle.clone();
+		let area = self.area.get();
+		Some(marquee.render(content_point(&scroll, area.origin)))
+	}
+
 	fn set_view(&mut self, mode: ViewMode, cx: &mut Context<Self>) {
 		self.session.update(cx, |session, cx| {
 			session.view_mode = mode;
+			cx.notify();
+		});
+	}
+}
+
+/// How far a press moves before it draws a box.
+const DRAG_SLOP: Pixels = px(4.0);
+
+/// `at`, in window coordinates, as a point of the scrolled content.
+fn content_point(scroll: &ScrollHandle, at: Point<Pixels>) -> Point<Pixels> {
+	let (origin, offset) = (scroll.bounds().origin, scroll.offset());
+	point(at.x - origin.x - offset.x, at.y - origin.y - offset.y)
+}
+
+fn set_selection(entity: &Entity<Selection>, next: Selection, cx: &mut App) {
+	if *entity.read(cx) != next {
+		entity.update(cx, |selection, cx| {
+			*selection = next;
 			cx.notify();
 		});
 	}
@@ -461,11 +726,22 @@ impl Render for ExplorerPane {
 		div()
 			.key_context(KEY_CONTEXT)
 			.track_focus(&self.focus)
-			// Escape returns from a search to the folder.
+			// Escape returns from a search to the folder, and otherwise goes on
+			// to clear the selection.
 			.on_action(cx.listener(|pane, _: &CloseSearch, _, cx| {
-				pane.session
-					.update(cx, |session, cx| session.close_search(cx));
+				if pane.session.read(cx).is_searching() {
+					pane.session
+						.update(cx, |session, cx| session.close_search(cx));
+				} else {
+					cx.propagate();
+				}
 			}))
+			.on_key_down(cx.listener(Self::key_down))
+			.on_action(cx.listener(|pane, _: &SelectAll, _, cx| pane.select_all(cx)))
+			.on_action(cx.listener(|pane, _: &Back, _, cx| pane.go(ExplorerSession::go_back, cx)))
+			.on_action(
+				cx.listener(|pane, _: &Forward, _, cx| pane.go(ExplorerSession::go_forward, cx)),
+			)
 			.on_action(cx.listener(|pane, _: &Open, window, cx| {
 				pane.run_command(MenuCommand::Open, window, cx)
 			}))
@@ -503,7 +779,34 @@ impl Render for ExplorerPane {
 			.size_full()
 			.flex()
 			.flex_col()
-			.child(view)
+			.child(
+				div()
+					.relative()
+					.flex_1()
+					.min_h_0()
+					.flex()
+					.flex_col()
+					.on_mouse_down(MouseButton::Left, cx.listener(Self::press_box))
+					.on_mouse_move(cx.listener(Self::drag_box))
+					.capture_any_mouse_up(cx.listener(|pane, _, _, cx| pane.release_box(cx)))
+					.on_mouse_up_out(
+						MouseButton::Left,
+						cx.listener(|pane, _, _, cx| pane.release_box(cx)),
+					)
+					.child(
+						canvas(
+							{
+								let area = self.area.clone();
+								move |bounds, _, _| area.set(bounds)
+							},
+							|_, _, _, _| {},
+						)
+						.absolute()
+						.size_full(),
+					)
+					.child(view)
+					.children(self.box_layer(cx)),
+			)
 			.child(self.dialogs.clone())
 			.child(self.toasts.clone())
 			// The window's overlay slot for menus. `src/root.rs` hosts it once

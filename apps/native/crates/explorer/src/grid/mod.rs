@@ -51,6 +51,31 @@ pub enum GridEvent {
 
 impl<S: RowSource> EventEmitter<GridEvent> for GridView<S> {}
 
+/// The grid's cells as [`ViewGeometry`], held apart from the view.
+pub struct GridGeometry {
+	layout: GridLayout,
+	scroll: UniformListScrollHandle,
+}
+
+impl ViewGeometry for GridGeometry {
+	fn cols(&self) -> usize {
+		self.layout.cols()
+	}
+
+	fn index_at(&self, point: Point<Pixels>) -> Option<usize> {
+		self.layout.index_at(point)
+	}
+
+	fn rect_range(&self, rect: Bounds<Pixels>) -> Vec<usize> {
+		self.layout.rect_range(rect)
+	}
+
+	fn scroll_to(&self, index: usize) {
+		self.scroll
+			.scroll_to_item(index / self.layout.cols(), ScrollStrategy::Nearest);
+	}
+}
+
 pub struct GridView<S: RowSource> {
 	source: Entity<S>,
 	session: Entity<ExplorerSession>,
@@ -76,7 +101,7 @@ impl<S: RowSource> GridView<S> {
 		selection: Entity<Selection>,
 		cx: &mut Context<Self>,
 	) -> Self {
-		let subscriptions = vec![
+		let mut subscriptions = vec![
 			// Once W1-10 (SD-114) adds `Selection::retain_present`, drop ids
 			// the source no longer holds here, so `contains` and `len` stay
 			// right under select-all.
@@ -84,6 +109,10 @@ impl<S: RowSource> GridView<S> {
 			cx.observe(&session, |_, _, cx| cx.notify()),
 			cx.observe(&selection, |_, _, cx| cx.notify()),
 		];
+		// Thumbnails land after the cells that ask for them were drawn.
+		if let Some(changes) = Thumbs::get(cx).and_then(|thumbs| thumbs.changes()) {
+			subscriptions.push(cx.observe(&changes, |_, _, cx| cx.notify()));
+		}
 		let settings = GridSettings::default();
 		let layout = GridLayout::new(
 			f32::from(session.read(cx).grid_size),
@@ -112,6 +141,19 @@ impl<S: RowSource> GridView<S> {
 			.push(cx.observe(&source, |_, _, cx| cx.notify()));
 		self.source = source;
 		cx.notify();
+	}
+
+	/// Where the cells sit, from the last render.
+	pub fn geometry(&self) -> GridGeometry {
+		GridGeometry {
+			layout: self.layout,
+			scroll: self.scroll.clone(),
+		}
+	}
+
+	/// Where the cells scroll.
+	pub fn scroll_handle(&self) -> UniformListScrollHandle {
+		self.scroll.clone()
 	}
 
 	/// Scroll back to the first row, as a folder change does.
@@ -271,17 +313,18 @@ impl<S: RowSource> Frame<S> {
 		let (id, is_dir, path) = (row.id, row.is_dir, row.sd_path.clone());
 		let (selection, session) = (self.selection.clone(), self.session.clone());
 		let right_selection = self.selection.clone();
+		let source = self.source.clone();
 		let view = self.view.clone();
 		let open_view = self.view.clone();
 		cell.on_click(move |event: &ClickEvent, _, cx| {
 			cx.stop_propagation();
-			let multi = event.modifiers().secondary();
+			let modifiers = event.modifiers();
+			let multi = modifiers.secondary() || modifiers.shift;
 			let double = event.click_count() == 2;
 			selection.update(cx, |selection, cx| {
-				if multi {
-					selection.toggle(id);
-				} else if !(double && selection.contains(id)) {
-					selection.select_only(id);
+				// Shift ranges and Command toggles, as in the list.
+				if multi || !(double && selection.contains(id)) {
+					selection.click(id, &modifiers, source.read(cx));
 				}
 				cx.notify();
 			});

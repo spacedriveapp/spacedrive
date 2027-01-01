@@ -389,6 +389,178 @@ mod tests {
 		}
 	}
 
+	/// A window on a folder with three rows, focused and listed.
+	fn browsing(
+		cx: &mut TestAppContext,
+	) -> (
+		Arc<MemoryClient>,
+		gpui::VisualTestContext,
+		Entity<LibraryWindow>,
+	) {
+		use sd_native_services::memory::file;
+		use sd_native_services::wire::{EntryKind, SdPath};
+
+		let home = SdPath::Physical {
+			device_slug: "local".into(),
+			path: std::env::var_os("HOME").map_or_else(|| "/".into(), Into::into),
+		};
+		let Fixture { memory, window, .. } = fixture(ALPHA, cx);
+		memory.set_folder(
+			home.clone(),
+			vec![
+				file(&home, "a.txt", EntryKind::File),
+				file(&home, "b.txt", EntryKind::File),
+				file(&home, "c.txt", EntryKind::File),
+			],
+		);
+		// Not `shell::register`: its thumbnail provider would call a daemon
+		// on this machine.
+		cx.update(|cx| {
+			sd_native_model::register(cx);
+			sd_native_explorer::register(cx);
+			sd_native_inspector::register(cx);
+			sd_native_quickpreview::register(cx);
+		});
+		let view = window.root(cx).expect("the window is open");
+		let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+		vcx.update(|window, cx| {
+			window.activate_window();
+			let session = view.read(cx).shell.read(cx).session().clone();
+			// The folder was filled after the window first listed it.
+			session.update(cx, |session, cx| session.set_show_hidden(true, cx));
+			window.refresh();
+		});
+		let shown = view.clone();
+		settle_window(&mut vcx, move |cx| {
+			let session = shown.read(cx).shell.read(cx).session().clone();
+			let source = session.read(cx).source().cloned();
+			source.is_some_and(|source| {
+				use sd_native_model::RowSource as _;
+				source.read(cx).len() == 3
+			})
+		});
+		(memory, vcx, view)
+	}
+
+	fn settle_window(cx: &mut gpui::VisualTestContext, mut done: impl FnMut(&App) -> bool) {
+		let limit = Instant::now() + Duration::from_secs(5);
+		loop {
+			cx.run_until_parked();
+			if cx.update(|_, cx| done(cx)) {
+				break;
+			}
+			assert!(Instant::now() < limit, "the window did not settle");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+	}
+
+	fn inspected(view: &Entity<LibraryWindow>, cx: &mut gpui::VisualTestContext) -> usize {
+		use sd_native_inspector::content::Variant;
+		cx.update(|_, cx| {
+			let shell = view.read(cx).shell.read(cx);
+			match shell.inspector_panel().read(cx).variant() {
+				Variant::Empty => 0,
+				Variant::File => 1,
+				_ => 2,
+			}
+		})
+	}
+
+	fn previewing(
+		view: &Entity<LibraryWindow>,
+		cx: &mut gpui::VisualTestContext,
+	) -> Option<String> {
+		cx.update(|_, cx| {
+			let shell = view.read(cx).shell.read(cx);
+			let current = shell.preview_layer().read(cx).current();
+			current.map(|row| row.name.to_string())
+		})
+	}
+
+	#[gpui::test]
+	fn keys_select_preview_and_escape_clears(cx: &mut TestAppContext) {
+		let (_memory, mut cx, view) = browsing(cx);
+		assert_eq!(inspected(&view, &mut cx), 0);
+		cx.simulate_keystrokes("right");
+		assert_eq!(inspected(&view, &mut cx), 1);
+
+		cx.simulate_keystrokes("space");
+		assert_eq!(previewing(&view, &mut cx).as_deref(), Some("a.txt"));
+		cx.simulate_keystrokes("right space");
+		assert_eq!(previewing(&view, &mut cx), None);
+
+		// The selection followed the preview to the second file.
+		cx.simulate_keystrokes("space");
+		assert_eq!(previewing(&view, &mut cx).as_deref(), Some("b.txt"));
+		cx.simulate_keystrokes("escape");
+		assert_eq!(previewing(&view, &mut cx), None);
+
+		cx.simulate_keystrokes("shift-right");
+		assert_eq!(inspected(&view, &mut cx), 2);
+		// No search is open, so Escape goes on to clear the selection.
+		cx.simulate_keystrokes("escape");
+		assert_eq!(inspected(&view, &mut cx), 0);
+
+		cx.simulate_keystrokes("secondary-a");
+		assert_eq!(inspected(&view, &mut cx), 2);
+	}
+
+	#[gpui::test]
+	fn space_in_a_rename_field_opens_no_preview(cx: &mut TestAppContext) {
+		let (_memory, mut cx, view) = browsing(cx);
+		cx.simulate_keystrokes("right enter");
+		cx.simulate_input("my");
+		cx.simulate_keystrokes("space");
+		assert_eq!(previewing(&view, &mut cx), None);
+	}
+
+	#[gpui::test]
+	fn a_drag_selects_a_box_and_keeps_it(cx: &mut TestAppContext) {
+		let (_memory, mut cx, view) = browsing(cx);
+		let size = cx.update(|window, _| window.viewport_size());
+		// From the empty space under the first line of cells up across it.
+		let from = gpui::point(size.width - px(300.0), size.height - px(40.0));
+		let to = gpui::point(px(240.0), px(70.0));
+		cx.simulate_mouse_down(from, gpui::MouseButton::Left, Default::default());
+		cx.simulate_mouse_move(to, gpui::MouseButton::Left, Default::default());
+		cx.run_until_parked();
+		cx.simulate_mouse_up(to, gpui::MouseButton::Left, Default::default());
+		cx.run_until_parked();
+		assert_eq!(
+			inspected(&view, &mut cx),
+			2,
+			"the release kept the box's rows"
+		);
+	}
+
+	#[gpui::test]
+	fn search_results_select_and_preview_but_change_nothing(cx: &mut TestAppContext) {
+		let (memory, mut cx, view) = browsing(cx);
+		cx.simulate_keystrokes("right");
+		cx.update(|_, cx| {
+			let session = view.read(cx).shell.read(cx).session().clone();
+			session.update(cx, |session, cx| session.search("txt".into(), true, cx));
+		});
+		cx.run_until_parked();
+		let shown = view.clone();
+		settle_window(&mut cx, move |cx| {
+			use sd_native_model::RowSource as _;
+			let session = shown.read(cx).shell.read(cx).session().clone();
+			let results = session.read(cx).search_source().cloned();
+			results.is_some_and(|results| results.read(cx).len() == 3)
+		});
+		assert_eq!(
+			inspected(&view, &mut cx),
+			0,
+			"the folder's selection is hidden"
+		);
+		cx.simulate_keystrokes("right");
+		assert_eq!(inspected(&view, &mut cx), 1);
+		cx.simulate_keystrokes("secondary-backspace space");
+		assert!(memory.trash().is_empty());
+		assert!(previewing(&view, &mut cx).is_some());
+	}
+
 	#[gpui::test]
 	fn bus_signals_reach_the_windows_context_events(cx: &mut TestAppContext) {
 		let Fixture { send, window, .. } = fixture(ALPHA, cx);

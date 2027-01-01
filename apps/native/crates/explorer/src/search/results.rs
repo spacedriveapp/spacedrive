@@ -17,19 +17,25 @@ use sd_native_model::{ExplorerMode, ExplorerSession, RowId, RowSource as _, Sele
 use sd_native_services::wire::SdPath;
 use sd_native_theme::ActiveTheme as _;
 
-use crate::list::{ListEvent, ListView};
+use sd_native_model::ViewMode;
 
-/// The list for one [`SearchSource`], and what keeps it live.
+use crate::grid::{GridEvent, GridView};
+use crate::list::{ListEvent, ListView};
+use crate::surface::{Surface, SurfaceSource};
+
+/// The views of one [`SearchSource`], and what keeps them live.
 struct Shown {
 	source: Entity<SearchSource>,
 	list: Entity<ListView<SearchSource>>,
+	grid: Entity<GridView<SearchSource>>,
 	_list_events: Subscription,
+	_grid_events: Subscription,
 	_source: Subscription,
 }
 
 pub struct SearchResults {
 	session: Entity<ExplorerSession>,
-	selection: Entity<Selection>,
+	pub(crate) selection: Entity<Selection>,
 	shown: Option<Shown>,
 	_session: Subscription,
 }
@@ -72,16 +78,55 @@ impl SearchResults {
 					}
 				},
 			);
+			let grid = cx.new(|cx| {
+				GridView::new(
+					source.clone(),
+					self.session.clone(),
+					self.selection.clone(),
+					cx,
+				)
+			});
+			let _grid_events = cx.subscribe(
+				&grid,
+				|this: &mut SearchResults, _, event: &GridEvent, cx| {
+					if let GridEvent::Open(id) = event {
+						this.open(*id, cx);
+					}
+				},
+			);
 			// The header shows the count, which changes as pages answer.
 			let _source = cx.observe(&source, |_, _, cx| cx.notify());
 			Shown {
 				source,
 				list,
+				grid,
 				_list_events,
+				_grid_events,
 				_source,
 			}
 		});
 		cx.notify();
+	}
+
+	/// The results on screen in `view`, once there is a search.
+	pub(crate) fn surface(&self, view: ViewMode, cx: &App) -> Option<Surface> {
+		let shown = self.shown.as_ref()?;
+		let (geometry, scroll): (Box<dyn crate::ViewGeometry>, _) = match view {
+			ViewMode::List => {
+				let list = shown.list.read(cx);
+				(Box::new(list.geometry(cx)), list.scroll_handle())
+			}
+			ViewMode::Grid => {
+				let grid = shown.grid.read(cx);
+				(Box::new(grid.geometry()), grid.scroll_handle())
+			}
+		};
+		Some(Surface {
+			source: SurfaceSource::Search(shown.source.clone()),
+			selection: self.selection.clone(),
+			geometry,
+			scroll,
+		})
 	}
 
 	/// Go to a result: into a folder, or to the folder holding a file.
@@ -233,7 +278,13 @@ impl Render for SearchResults {
 			.child(div().text_size(text_xs).text_color(ink_faint).child(status));
 
 		let body = match &self.shown {
-			Some(shown) if !empty => div().flex_1().min_h_0().child(shown.list.clone()),
+			Some(shown) if !empty => {
+				let view = match self.session.read(cx).view_mode {
+					ViewMode::List => shown.list.clone().into_any_element(),
+					ViewMode::Grid => shown.grid.clone().into_any_element(),
+				};
+				div().flex_1().min_h_0().child(view)
+			}
 			_ => div()
 				.flex_1()
 				.flex()
