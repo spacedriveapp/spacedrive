@@ -308,3 +308,46 @@ async fn a_resumed_job_passes_over_the_trash() {
 	}))
 	.await;
 }
+
+/// The file that stays went to the trash after it was indexed, and a link in
+/// its place, or in its folder's, still leads to it. The other copy is the
+/// last one outside the trash, so it stays.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_into_the_trash_does_not_stand_for_a_copy() {
+	// What moves, and how the copy left in place is counted: skipped for the
+	// folder, failed for the file, which is no longer a regular one.
+	for (moved, failed) in [("Backup", 0), ("Backup/x.txt", 1)] {
+		for case in ["first", "chosen", "path", "content"] {
+			let fixture = Fixture::new().await;
+			let paths = named(&["Backup/x.txt", "Pictures/x.txt"]);
+			place(&fixture, &fixture.source, &paths).await;
+			let (backup, pictures) = (
+				fixture.source.join("Backup"),
+				fixture.source.join("Pictures"),
+			);
+			let targets = match case {
+				"first" => duplicates(&fixture, Keep::First),
+				"chosen" => duplicates(
+					&fixture,
+					Keep::These {
+						paths: vec![local(backup.join("x.txt"))],
+					},
+				),
+				"path" => both(&pictures, &backup, CompareBy::Path),
+				_ => both(&pictures, &backup, CompareBy::Content),
+			};
+
+			let trash = fixture.source.join(".Trash");
+			std::fs::create_dir(&trash).expect("trash");
+			let from = fixture.source.join(moved);
+			let to = trash.join(from.file_name().expect("name"));
+			std::fs::rename(&from, &to).expect("trashed");
+			std::os::unix::fs::symlink(&to, &from).expect("link");
+
+			let counts = run(&fixture, targets, DeleteMode::Permanent).await;
+			assert!(pictures.join("x.txt").exists(), "{moved}, {case}: removed");
+			assert_eq!(counts, Ok((0, failed)), "{moved}, {case}");
+		}
+	}
+}

@@ -710,7 +710,7 @@ fn print_plan(out: &mut impl Write, plan: &FsPlan) -> std::io::Result<()> {
 				ChangeKind::Replace { reason, .. } => format!("replace ({reason:?})"),
 				ChangeKind::Skip {
 					reason: SkipReason::InTrash,
-				} => "left, copy in the trash".to_string(),
+				} => "left because of the trash".to_string(),
 				ChangeKind::Skip { .. } => "kept by policy".to_string(),
 				ChangeKind::Delete { .. } => "delete, last copy anywhere".to_string(),
 				_ => unreachable!(),

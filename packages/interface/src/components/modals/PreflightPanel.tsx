@@ -127,7 +127,8 @@ function PlanSummaryView({ plan }: { plan: FsPlan }) {
 				? "from the job's journal"
 				: `from the archive's directory of ${plan.basis.entries} entries`;
 	// The rows a person reads a plan for: conflicts, the last copies a
-	// deletion would remove, replacements, then everything else that goes.
+	// deletion would remove, replacements, what stays because of the trash,
+	// then everything else that goes.
 	const attention = plan.changes
 		.filter((change) => attentionRank(change.change) > 0)
 		.sort((a, b) => attentionRank(b.change) - attentionRank(a.change));
@@ -159,11 +160,13 @@ function PlanSummaryView({ plan }: { plan: FsPlan }) {
 function attentionRank(change: ChangeKind): number {
 	switch (change.type) {
 		case "conflict":
-			return 4;
+			return 5;
 		case "delete":
-			return change.last_copy ? 3 : 1;
+			return change.last_copy ? 4 : 1;
 		case "replace":
-			return 2;
+			return 3;
+		case "skip":
+			return change.reason === "in_trash" ? 2 : 0;
 		default:
 			return 0;
 	}
@@ -264,7 +267,7 @@ export function changeLabel(change: ChangeKind): string {
 				case "policy":
 					return "kept";
 				case "in_trash":
-					return "left, copy in the trash";
+					return "left because of the trash";
 			}
 			return "skip";
 		case "move":

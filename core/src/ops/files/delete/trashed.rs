@@ -2,10 +2,10 @@
 //!
 //! Emptying the trash removes them, so one never stands for another file: it
 //! is not the copy that stays, whichever way that copy is chosen. A set of
-//! duplicates leaves them where they are, too. The index can hold them, since a
-//! source may keep everything its walk reads or have been walked before a rule
-//! kept a trash folder out, so this is decided from each file's path.
-//! [`super::verify`] asks again before it removes anything.
+//! duplicates leaves them where they are, too. The index can hold them, since
+//! not every trash folder is left out of a walk, so this is decided from each
+//! file's path. [`super::verify`] asks again before it removes anything, and
+//! follows links when it does.
 
 use std::collections::{HashMap, HashSet};
 
