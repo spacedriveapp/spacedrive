@@ -198,8 +198,11 @@ pub struct ArenaWriter {
 	announces_unchanged: bool,
 	/// Whose walked marks a removed folder takes with it.
 	walked: Option<Arc<VolumeIndex>>,
-	/// Whether a file written over a folder's row takes what the folder held.
+	/// Whether a file written over a folder's row takes what the folder held
+	/// out of the map.
 	replaces_folders: bool,
+	/// Whether the store also forgets what was held beneath a file.
+	forgets_stranded: bool,
 }
 
 impl ArenaWriter {
@@ -216,6 +219,7 @@ impl ArenaWriter {
 			notify: Notify::Each,
 			walked: None,
 			replaces_folders: false,
+			forgets_stranded: false,
 			announces_unchanged: false,
 		}
 	}
@@ -238,11 +242,22 @@ impl ArenaWriter {
 	}
 
 	/// Have a file or symlink written where the map holds a folder, or holds
-	/// entries beneath a file, drop what is held there. For a walk or a
-	/// reconcile, which read the disk. The watcher writes one event at a time
-	/// and leaves those entries to them.
+	/// entries beneath a file, drop what is held there from the map. For a walk
+	/// or a reconcile, which read the disk. The watcher writes one event at a
+	/// time and leaves those entries to them.
+	///
+	/// The store keeps its records: a file that left the folder may be
+	/// somewhere not read yet, and is known there by the record it had.
 	pub fn replacing_folders(mut self) -> Self {
 		self.replaces_folders = true;
+		self
+	}
+
+	/// With [`Self::replacing_folders`], have the store forget what was held
+	/// beneath a file too. Only for a reconcile that read the whole source and
+	/// has written what it found elsewhere.
+	pub fn forgetting_stranded(mut self) -> Self {
+		self.forgets_stranded = true;
 		self
 	}
 
@@ -316,9 +331,9 @@ impl ArenaWriter {
 	/// second identity for every file on it.
 	///
 	/// With [`Self::replacing_folders`], a file or symlink written over a
-	/// folder's row replaces the folder: what the folder held goes in the same
-	/// write, and the new entry gets its own identity. Where the watcher wrote
-	/// the file first, its row stays as it is and only what is beneath it goes.
+	/// folder's row replaces the folder: what the folder held leaves the map in
+	/// the same write. Where the watcher wrote the file first, its row stays as
+	/// it is and only what is beneath it goes.
 	/// Left under what is now a file, the old children would match no later
 	/// read and never be dropped.
 	async fn entries(&self, entries: Vec<EntryMetadata>) -> Vec<ArenaChange> {
@@ -348,16 +363,11 @@ impl ArenaWriter {
 
 		let identities = match &self.store {
 			Some(store) => {
-				// The rest first, so a file that moved out of a replaced
-				// folder is rebound before the folder is forgotten.
-				let split = entries.partition_point(|entry| !replaced.contains_key(&entry.path));
-				let mut identities = store.identify(&entries[..split], &known[..split]).await;
-				for path in replaced.keys() {
-					store.lost(path, true).await;
-				}
-				identities.extend(store.identify(&entries[split..], &known[split..]).await);
-				for child in stranded.values().flatten() {
-					store.lost(child, true).await;
+				let identities = store.identify(&entries, &known).await;
+				if self.forgets_stranded {
+					for child in stranded.values().flatten() {
+						store.lost(child, true).await;
+					}
 				}
 				identities
 			}
@@ -436,7 +446,7 @@ impl ArenaWriter {
 	}
 
 	/// Which of `entries` are a file or symlink where the arena holds a folder,
-	/// with the folder's identity. Those entries are moved to the end.
+	/// with the folder's identity.
 	///
 	/// An entry can be older than the folder, when a folder was made at the
 	/// path after the entry was read, so the disk is asked again and an entry
@@ -489,7 +499,6 @@ impl ArenaWriter {
 				}
 			}
 		}
-		entries.sort_by_key(|entry| replaced.contains_key(&entry.path));
 		(entries, replaced)
 	}
 

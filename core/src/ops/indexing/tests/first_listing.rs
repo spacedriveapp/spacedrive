@@ -19,7 +19,10 @@ use crate::{
 			DirectoryListingInput, DirectoryListingQuery, DirectorySortBy,
 		},
 		indexing::{
-			job::held::{self, Stage},
+			job::{
+				held::{self, Stage},
+				IndexScope, IndexerJob, IndexerJobConfig,
+			},
 			reconcile::{reconcile_attached_sources, reconcile_source, revisit_awaiting_access},
 			responder,
 			state::EntryKind,
@@ -746,12 +749,12 @@ fn queued(core: &Core, root: &Path) -> Vec<PathBuf> {
 	core.context.volume_index().awaiting_access_under(root)
 }
 
-/// A folder that cannot be read does not hold up a kind change in another one
-/// read in the same pass. What is only absent waits, and so does its folder's
-/// place in the queue.
+/// A kind change waits while another folder read in the same pass cannot be
+/// read, since what the old folder held may have moved there. So do entries
+/// that are only missing, and the folder keeps its place in the queue.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
-async fn an_unreadable_neighbor_does_not_hold_up_a_kind_change() {
+async fn an_unreadable_neighbor_holds_up_a_kind_change() {
 	use std::os::unix::fs::PermissionsExt;
 
 	let setup = setup().await;
@@ -768,18 +771,22 @@ async fn an_unreadable_neighbor_does_not_hold_up_a_kind_change() {
 	queue(core, &[&tango, &sierra]);
 	retry_all(core, &[&tango, &sierra]).await;
 	mode(0o755).expect("chmod");
-	assert_swapped(core, library, &tango).await;
+	let held = [
+		"tango/victor/november.txt",
+		"tango/gone.txt",
+		"sierra/kept.txt",
+	];
+	assert_eq!(held_rows(core, root, &held).await, held);
 	assert_eq!(
-		held_rows(core, root, &["tango/gone.txt", "sierra/kept.txt"]).await,
-		["tango/gone.txt", "sierra/kept.txt"]
+		kind(core, &tango.join("victor")).await,
+		Some(EntryKind::Directory)
 	);
+	assert_eq!(kind(core, &tango.join("xray")).await, Some(EntryKind::File));
 	assert_eq!(queued(core, root), [sierra.clone(), tango.clone()]);
 
 	retry_all(core, &[&tango, &sierra]).await;
-	assert_eq!(
-		held_rows(core, root, &["tango/gone.txt", "sierra/kept.txt"]).await,
-		["sierra/kept.txt"]
-	);
+	assert_swapped(core, library, &tango).await;
+	assert_eq!(held_rows(core, root, &held).await, ["sierra/kept.txt"]);
 	assert!(queued(core, root).is_empty());
 }
 
@@ -1418,4 +1425,294 @@ async fn a_folder_back_in_place_of_a_file_keeps_its_rows_beside_an_unreadable_on
 	drive.reconcile().await;
 	mode(0o755);
 	assert_eq!(drive.inside(&rows).await, before);
+}
+
+impl Drive {
+	/// Move `file` out of its folder into `other`, and put a file where the
+	/// folder was. Answers with the file's row as it should read from then on.
+	async fn replace_folder_of(&self, file: &str) -> Vec<Row> {
+		let to = format!("other/{}", file.rsplit('/').next().expect("name"));
+		let moved = moved_to(&self.inside(&[file]).await, file, &to);
+		assert!(!moved[0].3.is_empty(), "tagged");
+		std::fs::rename(self.root.join(file), self.root.join(&to)).expect("rename");
+		let folder = self.root.join(file);
+		let folder = folder.parent().expect("parent");
+		std::fs::remove_dir_all(folder).expect("remove");
+		std::fs::write(folder, "a file now").expect("write");
+		moved
+	}
+
+	/// Have the watcher write the file at `path` over the folder's row.
+	async fn strand(&self, path: &str) {
+		let path = self.root.join(path);
+		self.deliver([FsEvent::create(path.clone())]).await;
+		assert_eq!(kind(&self.setup.core, &path).await, Some(EntryKind::File));
+	}
+
+	/// Whether `other` can be read.
+	#[cfg(unix)]
+	fn open_other(&self, open: bool) {
+		use std::os::unix::fs::PermissionsExt;
+		let mode = std::fs::Permissions::from_mode(if open { 0o755 } else { 0o000 });
+		std::fs::set_permissions(self.root.join("other"), mode).expect("chmod");
+	}
+
+	/// Once everything can be read, `moved` has the identity and tags it had,
+	/// and nothing is left beneath the file at `folder`.
+	async fn assert_settles(&self, moved: &[Row], folder: &str) {
+		self.reconcile().await;
+		assert_eq!(self.inside(&paths(moved)).await, moved);
+		let folder = self.root.join(folder);
+		assert_eq!(kind(&self.setup.core, &folder).await, Some(EntryKind::File));
+		let arena = self.setup.core.context.volume_index();
+		let arena = arena.resolve_index(&folder);
+		assert_eq!(arena.read().await.child_count(&folder).unwrap_or(0), 0);
+	}
+}
+
+/// A file left a folder that a file then replaced, for a folder that cannot be
+/// read. It keeps its identity and tags once it can.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_moved_out_of_a_replaced_folder_into_an_unreadable_one_keeps_its_identity() {
+	let drive = Drive::new().await;
+	let moved = drive.replace_folder_of("fold/a.txt").await;
+	drive.open_other(false);
+	drive.reconcile().await;
+	drive.open_other(true);
+	drive.assert_settles(&moved, "fold").await;
+}
+
+/// The same where the watcher wrote the new file over the folder's row.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_file_moved_out_of_a_folder_the_watcher_replaced_keeps_its_identity() {
+	let drive = Drive::new().await;
+	let moved = drive.replace_folder_of("fold/a.txt").await;
+	drive.strand("fold").await;
+	drive.open_other(false);
+	drive.reconcile().await;
+	drive.open_other(true);
+	drive.assert_settles(&moved, "fold").await;
+}
+
+/// A browse writes its own folder before it reads the ones beneath, so the file
+/// that replaced a folder is written before the moved one is found.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_browse_keeps_the_identity_of_what_left_a_replaced_folder() {
+	let drive = Drive::new().await;
+	let moved = drive.replace_folder_of("fold/a.txt").await;
+	drive.strand("fold").await;
+	browse(&drive.setup.core, &drive.setup.library, &drive.root).await;
+	assert_eq!(
+		drive.inside(&["fold/a.txt"]).await[0].1,
+		None,
+		"out of the map"
+	);
+	assert_eq!(drive.inside(&paths(&moved)).await, moved);
+	drive.assert_settles(&moved, "fold").await;
+}
+
+/// A walk of the whole drive that clears nothing first, as the map of a drive
+/// starts one, with the folder the file moved to unreadable.
+#[cfg(unix)]
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_whole_walk_keeps_the_identity_of_what_left_a_replaced_folder() {
+	let drive = Drive::new().await;
+	let moved = drive.replace_folder_of("fold/a.txt").await;
+	let index = drive.setup.core.context.volume_index();
+	let config = IndexerJobConfig::new(
+		SdPath::local(drive.root.clone()),
+		IndexScope::Recursive,
+		true,
+	);
+	let mut job = IndexerJob::new(config);
+	job.set_walk(index.prepare_walk(&drive.root).await, false);
+	job.set_source_store(index.store_for(&drive.root).await.expect("store"));
+	drive.open_other(false);
+	let walk = drive.setup.library.jobs().dispatch(job).await;
+	let walked = walk.expect("dispatched").wait().await;
+	drive.open_other(true);
+	walked.expect("walked");
+	assert_eq!(drive.inside(&["fold/a.txt"]).await[0].1, None);
+	drive.assert_settles(&moved, "fold").await;
+}
+
+/// A retry reads only the folders that were queued. The store keeps what was
+/// held beneath a file until the folder it moved to is read too.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_retry_keeps_the_identity_of_what_left_a_replaced_folder() {
+	let drive = Drive::new().await;
+	let moved = drive.replace_folder_of("fold/sub/b.txt").await;
+	drive.strand("fold/sub").await;
+	let fold = drive.root.join("fold");
+	queue(&drive.setup.core, &[&fold]);
+	retry_all(&drive.setup.core, &[&fold]).await;
+	assert_eq!(drive.inside(&["fold/sub/b.txt"]).await[0].1, None);
+	assert_eq!(
+		drive.inside(&["other/b.txt"]).await[0].1,
+		None,
+		"not read yet"
+	);
+	drive.assert_settles(&moved, "fold/sub").await;
+}
+
+/// A listing around a nested source leaves what it holds to its own reconcile,
+/// and writes none of it to the store of the source that was listed.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listing_leaves_a_nested_source_to_its_own_store() {
+	let setup = setup().await;
+	let (core, library, root) = (&setup.core, &setup.library, &setup.root);
+	let index = core.context.volume_index();
+	let inner = root.join("inner");
+	write(&inner, &["deep/old.txt"]);
+	index
+		.register_source_in(Some(library.id()), &inner, None)
+		.await
+		.expect("registered");
+	let reconcile_inner = async || {
+		reconcile_source(&core.context, None, &inner, true)
+			.await
+			.expect("reconciled");
+	};
+	reconcile_inner().await;
+	write(&inner, &["deep/new.txt"]);
+	browse(core, library, root).await;
+
+	let stored = async |root: &Path, path: &str| {
+		let store = index.store_for(root).await.expect("store");
+		store.flush().await.expect("flush");
+		store.db().resolve_path(path).await.expect("resolved")
+	};
+	assert_eq!(stored(root, "inner/deep/new.txt").await, None);
+	reconcile_inner().await;
+	let held = index
+		.resolve_index(&inner)
+		.read()
+		.await
+		.get_entry_uuid(&inner.join("deep/new.txt"));
+	assert!(held.is_some());
+	assert_eq!(stored(&inner, "deep/new.txt").await, held);
+}
+
+/// A source three folders down in a home that is no source, its store filled
+/// and its snapshot gone after a restart. Listing home, with the refill over or
+/// held partway, leaves the source to its store and the folders on the way to
+/// it whole.
+async fn list_above_a_source_after_a_restart(while_filling: bool) {
+	let data = tempfile::tempdir().expect("data dir");
+	let files = tempfile::tempdir().expect("files dir");
+	let home = files.path().canonicalize().expect("home");
+	let home = crate::volume::spelling::index_spelling_owned(home);
+	let source = home.join("a/b/source");
+	let old = ["one.txt", "deep/two.txt"];
+	write(&source, &old);
+	stand_in::mount(&home);
+
+	let core = boot(data.path()).await;
+	let library = core
+		.libraries
+		.create_library("Home", None, core.context.clone())
+		.await
+		.expect("library");
+	let library_path = library.path().to_path_buf();
+	let anchor = tracked_volume(library.db(), &home).await;
+	let volume = anchor.uuid;
+	let index = core.context.volume_index();
+	index
+		.volume_state_changed(volume, &home, VolumeState::Mounted)
+		.await;
+	index
+		.register_source_in(Some(library.id()), &source, Some(anchor))
+		.await
+		.expect("registered");
+	reconcile_source(&core.context, None, &source, true)
+		.await
+		.expect("reconciled");
+	let store = index.store_for(&source).await.expect("store");
+	store.flush().await.expect("flush");
+	let mut before = Vec::new();
+	for path in old {
+		let uuid = store.db().resolve_path(path).await.expect("resolved");
+		before.push(Some(uuid.expect("stored")));
+	}
+	let snapshot = index.snapshot_path_for(&source).expect("snapshot path");
+	drop(store);
+	drop(library);
+	core.shutdown().await.expect("shutdown");
+	drop(core);
+
+	if snapshot.exists() {
+		std::fs::remove_file(&snapshot).expect("remove the snapshot");
+	}
+	write(&source, &["deep/new.txt"]);
+	write(&home, &["a/build/out.txt", "a/b/target/out.txt"]);
+
+	let core = boot(data.path()).await;
+	let libraries = core.libraries.list().await;
+	let library = libraries
+		.into_iter()
+		.find(|library| library.path() == library_path)
+		.expect("the library loads");
+	let index = core.context.volume_index();
+	let filling = while_filling.then(|| held::hold(&source, Stage::Filling));
+	index
+		.volume_state_changed(volume, &home, VolumeState::Mounted)
+		.await;
+	let filled = async || {
+		tokio::time::timeout(std::time::Duration::from_secs(60), async {
+			while index.is_filling_from_store(&source) {
+				tokio::task::yield_now().await;
+			}
+		})
+		.await
+		.expect("the refill ended");
+	};
+	match &filling {
+		Some(filling) => {
+			filling.reached().await;
+			assert!(!index.is_indexed(&source));
+		}
+		None => filled().await,
+	}
+	assert_eq!(held_rows(&core, &source, &old).await, old);
+	browse(&core, &library, &home).await;
+	if let Some(filling) = filling {
+		filling.release();
+	}
+	filled().await;
+	reconcile_source(&core.context, None, &source, false)
+		.await
+		.expect("reconciled");
+
+	let store = index.store_for(&source).await.expect("store");
+	store.flush().await.expect("flush");
+	let mut after = Vec::new();
+	for path in ["one.txt", "deep/two.txt", "deep/new.txt"] {
+		let arena = index.resolve_index(&source);
+		let held = arena.read().await.get_entry_uuid(&source.join(path));
+		let stored = store.db().resolve_path(path).await.expect("resolved");
+		assert!(
+			held.is_some() && held == stored,
+			"{path}: {held:?}, {stored:?}"
+		);
+		after.push(held);
+	}
+	assert_eq!(after[..2], before[..]);
+	assert_eq!(list(&core, &library, &home.join("a")).await, ["b", "build"]);
+	assert_eq!(
+		list(&core, &library, &home.join("a/b")).await,
+		["source", "target"]
+	);
+	stand_in::unmount(&home);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listing_above_a_refilled_source_lists_every_folder_on_the_way() {
+	list_above_a_source_after_a_restart(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_listing_above_a_source_being_refilled_leaves_it_to_its_store() {
+	list_above_a_source_after_a_restart(true).await;
 }

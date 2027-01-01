@@ -28,9 +28,11 @@
 //! A path that is there as another kind is not an absence. An unmounted,
 //! unreadable or half-listed folder can hide entries, but cannot show a file
 //! where a folder was. So the old entry at such a path goes, with what it held,
-//! once a second look at the path agrees and its volume is still mounted,
-//! whatever the rules above decide. It still counts toward them, so they
-//! withhold absences exactly as they would without this.
+//! once a second look at the path agrees and its volume is still mounted, even
+//! when it is more than half of what was compared. It still counts toward that
+//! rule, which withholds absences exactly as it would without this. What the
+//! folder held may have moved into a directory that could not be read, where
+//! only its old record can name it, so then the rules above decide.
 
 use std::collections::{HashSet, VecDeque};
 use std::path::{Path, PathBuf};
@@ -249,9 +251,10 @@ struct Replaced {
 /// What a second look at a [`Replaced`] path says.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Evidence {
-	/// Still another kind, so the old entry is gone whatever else is unread.
+	/// Still another kind, and everything was read, so the old entry is gone.
 	Certain,
-	/// Not seen clearly enough, so the safeguards for absences decide.
+	/// Not seen clearly enough, or what it held may be somewhere unread, so
+	/// the safeguards for absences decide.
 	Guarded,
 	/// The kind the map holds again, so nothing is replaced.
 	Reverted,
@@ -951,8 +954,15 @@ pub async fn reconcile_source_with(
 	let store = cache.store_for(root).await;
 	let writer = ArenaWriter::new(index.clone(), context.events.clone(), store.clone())
 		.notifying(Notify::Batched)
-		.forgetting_walked(cache.clone())
-		.replacing_folders();
+		.forgetting_walked(cache.clone());
+	// What is held beneath a file may have moved somewhere this pass could not
+	// read, and keeps its place until one can. A retry reads only the folders
+	// that were queued, so it leaves the records to a pass over the source.
+	let writer = match (unreadable, pass.within.is_empty()) {
+		(true, _) => writer,
+		(false, false) => writer.replacing_folders(),
+		(false, true) => writer.replacing_folders().forgetting_stranded(),
+	};
 	let quiet = ArenaWriter::new(index.clone(), context.events.clone(), store.clone())
 		.notifying(Notify::Silent)
 		.forgetting_walked(cache.clone());
@@ -1028,7 +1038,7 @@ pub async fn reconcile_source_with(
 			Some(kind) if kind == old.held => Evidence::Reverted,
 			Some(kind)
 				if !stranded
-					&& cache.dispatch_refusal(&old.path).is_none()
+					&& !unreadable && cache.dispatch_refusal(&old.path).is_none()
 					&& !(kind == EntryKind::Symlink && holds_source(cache, &old.path)) =>
 			{
 				Evidence::Certain

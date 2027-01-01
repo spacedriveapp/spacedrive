@@ -904,7 +904,8 @@ impl IndexerJob {
 	/// serves them as they are.
 	///
 	/// A folder that cannot be read keeps its rows. A folder with none is
-	/// walked when someone opens it, and a walked one is left as it is.
+	/// walked when someone opens it, and a walked one is left as it is. So is
+	/// one in another source than `root_path`.
 	/// `dropped` is set once any row is dropped, also when this stops partway.
 	async fn refresh_held(
 		ctx: &JobContext<'_>,
@@ -935,6 +936,23 @@ impl IndexerJob {
 		}
 
 		let cache = ctx.library().core_context().volume_index();
+		// A folder of another source, or one being filled from its store, is
+		// left to that source's reconcile. A row written here would not reach
+		// its store, and the reconcile would find the map equal to the disk and
+		// never write it.
+		let source = source_store
+			.as_ref()
+			.map(|store| store.root().to_path_buf());
+		let answers_for =
+			|dir: &Path| cache.source_root_for(dir) == source && !cache.is_filling_from_store(dir);
+		// The rules of the source the folder is in, as the reconcile applies
+		// them. Outside any source there are none, as for a browse: the folder is
+		// listed from these rows, and one left out would never be found.
+		let toggles = match &source {
+			Some(root) => cache.rule_toggles_for(root),
+			None => super::rules::RuleToggles::none(),
+		};
+		let source_root = source.as_deref().unwrap_or(root_path);
 		let writer = ArenaWriter::new(
 			arena.clone(),
 			ctx.library().event_bus().clone(),
@@ -943,16 +961,6 @@ impl IndexerJob {
 		.notifying(Notify::Batched)
 		.forgetting_walked(cache.clone())
 		.replacing_folders();
-		// The rules of the source the folder is in, as the reconcile applies
-		// them.
-		let source_root = cache
-			.sources()
-			.into_iter()
-			.map(|source| source.root)
-			.filter(|root| root_path.starts_with(root))
-			.max_by_key(|root| root.as_os_str().len())
-			.unwrap_or_else(|| root_path.to_path_buf());
-		let toggles = cache.rule_toggles_for(&source_root);
 		let mut pending = holding_rows(arena, &map_spelling(root_path)).await;
 
 		while let Some(dir) = pending.pop() {
@@ -964,6 +972,7 @@ impl IndexerJob {
 			// A walked folder answers for itself, and another drive's folder
 			// is that partition's to answer for.
 			if cache.is_indexed(&dir)
+				|| !answers_for(&dir)
 				|| !Arc::ptr_eq(&cache.resolve_index(&dir), arena)
 				|| cache.dispatch_refusal(&dir).is_some()
 			{
@@ -993,6 +1002,11 @@ impl IndexerJob {
 					continue;
 				}
 			};
+			// Asked again before each write: a source can be added, or its refill
+			// start, during the read.
+			if !answers_for(&dir) {
+				continue;
+			}
 			// What the map already has as it is stays untouched, and what a
 			// source walk would leave out is not added.
 			let held: std::collections::HashMap<_, _> = known
@@ -1008,7 +1022,7 @@ impl IndexerJob {
 			}
 			let mut rules = DirectoryRules {
 				toggles,
-				root: &source_root,
+				root: source_root,
 				dir: &dir,
 				ruler: None,
 			};
@@ -1034,7 +1048,7 @@ impl IndexerJob {
 					}
 				}
 			}
-			if !news.is_empty() {
+			if !news.is_empty() && answers_for(&dir) {
 				writer.apply(Seen::Entries(news)).await;
 			}
 			pending.extend(holding_rows(arena, &dir).await);
@@ -1315,6 +1329,8 @@ pub(crate) mod held {
 		Settled,
 		/// A browse walk has also read the folders held beneath its own.
 		Refreshed,
+		/// A source's store has put rows in the map and its refill is not over.
+		Filling,
 	}
 
 	#[derive(Clone)]
