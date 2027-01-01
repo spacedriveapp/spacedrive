@@ -23,7 +23,7 @@ use async_trait::async_trait;
 use chrono::Utc;
 use sd_task_system::{TaskDispatcher, TaskHandle, TaskSystem};
 use sea_orm::{ActiveModelTrait, ActiveValue::Set, DatabaseConnection, EntityTrait, QuerySelect};
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{broadcast, mpsc, watch, Mutex, RwLock};
 use tracing::{debug, error, info, warn};
 
@@ -37,14 +37,66 @@ pub struct JobManager {
 	library_id: uuid::Uuid,
 }
 
+type Run = Arc<Mutex<Option<TaskHandle<JobError>>>>;
+
+/// How long shutdown waits for a job that has taken a pause to return.
+const SHUTDOWN_STOP_LIMIT: Duration = Duration::from_secs(10);
+
+/// Pause a job's task and wait until its run has ended, or for `limit` if one
+/// is given. A run that pauses leaves the task system, so the next one starts
+/// from the saved state. Returns whether the run ended.
+async fn stop_run(task: &mut TaskHandle<JobError>, limit: Option<Duration>) -> bool {
+	if let Err(e) = task.pause().await {
+		debug!("Task {} could not be paused: {e}", task.task_id());
+	}
+	// A task still waiting for a worker would otherwise be parked for good.
+	if let Err(e) = task.cancel().await {
+		debug!("Task {} could not be removed: {e}", task.task_id());
+	}
+	let id = task.task_id();
+	let ended = match limit {
+		Some(limit) => tokio::time::timeout(limit, &mut *task).await.ok(),
+		None => Some((&mut *task).await),
+	};
+	match ended {
+		Some(Ok(_)) => true,
+		Some(Err(e)) => {
+			warn!("Task {id} ended without a result: {e}");
+			true
+		}
+		None => {
+			warn!("Task {id} is still stopping, not waiting for it");
+			false
+		}
+	}
+}
+
+/// Move `status` on only if it still reads `from`, so a late change never
+/// replaces what the job has reported since.
+fn advance(status: &watch::Sender<JobStatus>, from: JobStatus, to: JobStatus) -> bool {
+	status.send_if_modified(|current| {
+		let matches = *current == from;
+		if matches {
+			*current = to;
+		}
+		matches
+	})
+}
+
 struct RunningJob {
 	handle: JobHandle,
 	/// (name, dedup_key) identifies live work; a second dispatch of the same
 	/// pair reuses this job instead of duplicating it.
 	dedup_key: Option<String>,
-	task_handle: TaskHandle<JobError>,
+	/// The task running the job, `None` once a pause has seen it end.
+	/// Pause, resume and cancel hold this lock, so one of them acts on a job
+	/// at a time.
+	run: Run,
 	status_tx: watch::Sender<JobStatus>,
 	latest_progress: Arc<Mutex<Option<Progress>>>,
+	/// Held here so that a resumed run reports to the same subscribers.
+	progress_tx: mpsc::UnboundedSender<Progress>,
+	broadcast_tx: broadcast::Sender<Progress>,
 	persistence_complete_rx: Option<tokio::sync::oneshot::Receiver<()>>,
 	job_name: String,
 	action_context: Option<crate::infra::action::context::ActionContext>,
@@ -335,8 +387,8 @@ impl JobManager {
 			library.clone(),
 			self.db.clone(),
 			status_tx.clone(),
-			progress_tx,
-			broadcast_tx,
+			progress_tx.clone(),
+			broadcast_tx.clone(),
 			Arc::new(DbCheckpointHandler {
 				db: self.db.clone(),
 			}),
@@ -366,9 +418,11 @@ impl JobManager {
 					job_id,
 					RunningJob {
 						handle: handle.clone(),
-						task_handle: handle_result,
+						run: Arc::new(Mutex::new(Some(handle_result))),
 						status_tx: status_tx.clone(),
 						latest_progress,
+						progress_tx,
+						broadcast_tx,
 						persistence_complete_rx: Some(persistence_complete_rx),
 						job_name: job_name.to_string(),
 						dedup_key: None,
@@ -817,8 +871,8 @@ impl JobManager {
 			library.clone(),
 			self.db.clone(),
 			status_tx.clone(),
-			progress_tx,
-			broadcast_tx,
+			progress_tx.clone(),
+			broadcast_tx.clone(),
 			Arc::new(DbCheckpointHandler {
 				db: self.db.clone(),
 			}),
@@ -844,9 +898,11 @@ impl JobManager {
 					job_id,
 					RunningJob {
 						handle: handle.clone(),
-						task_handle: handle_result,
+						run: Arc::new(Mutex::new(Some(handle_result))),
 						status_tx: status_tx.clone(),
 						latest_progress: latest_progress.clone(),
+						progress_tx,
+						broadcast_tx,
 						persistence_complete_rx: Some(persistence_complete_rx),
 						job_name: J::NAME.to_string(),
 						dedup_key: dedup_key.clone(),
@@ -1489,7 +1545,10 @@ impl JobManager {
 							job_record.state.len()
 						);
 						// Create channels for the resumed job
-						let (status_tx, status_rx) = watch::channel(JobStatus::Paused);
+						let (status_tx, status_rx) = watch::channel(JobStatus::Queued);
+						// Taken before the dispatch, so that the monitor sees
+						// every change the run makes.
+						let mut status_monitor = status_rx.clone();
 						let (progress_tx, progress_rx) = mpsc::unbounded_channel::<Progress>();
 						let (broadcast_tx, broadcast_rx) = broadcast::channel::<Progress>(100);
 
@@ -1625,8 +1684,8 @@ impl JobManager {
 							library,
 							self.db.clone(),
 							status_tx.clone(),
-							progress_tx,
-							broadcast_tx,
+							progress_tx.clone(),
+							broadcast_tx.clone(),
 							Arc::new(DbCheckpointHandler {
 								db: self.db.clone(),
 							}),
@@ -1666,9 +1725,11 @@ impl JobManager {
 									job_id,
 									RunningJob {
 										handle: handle.clone(),
-										task_handle,
+										run: Arc::new(Mutex::new(Some(task_handle))),
 										status_tx: status_tx.clone(),
 										latest_progress,
+										progress_tx,
+										broadcast_tx,
 										persistence_complete_rx: Some(persistence_complete_rx),
 										job_name: job_record.name.clone(),
 										dedup_key: None,
@@ -1677,6 +1738,7 @@ impl JobManager {
 									},
 								);
 
+								let status_tx_resumed = status_tx.clone();
 								// Spawn a task to monitor resumed job completion and clean up
 								let running_jobs = self.running_jobs.clone();
 								let job_id_clone = job_id.clone();
@@ -1690,9 +1752,8 @@ impl JobManager {
 									.device_id()
 									.unwrap_or_else(|_| uuid::Uuid::nil());
 								tokio::spawn(async move {
-									let mut status_rx = status_tx.subscribe();
-									while status_rx.changed().await.is_ok() {
-										let status = *status_rx.borrow();
+									while status_monitor.changed().await.is_ok() {
+										let status = *status_monitor.borrow();
 										match status {
 											JobStatus::Running => {
 												// Emit JobStarted event for resumed jobs
@@ -1794,39 +1855,16 @@ impl JobManager {
 									}
 								});
 
-								// Update status to Running after successful dispatch
-								warn!(
-									"DEBUG: Attempting to update resumed job {} status to Running",
-									job_id
-								);
-								if let Some(running_job) =
-									self.running_jobs.read().await.get(&job_id)
+								advance(&status_tx_resumed, JobStatus::Queued, JobStatus::Running);
+								if let Err(e) = self
+									.set_row_status(
+										job_id,
+										&[JobStatus::Paused, JobStatus::Queued, JobStatus::Running],
+										JobStatus::Running,
+									)
+									.await
 								{
-									if let Err(e) = running_job.status_tx.send(JobStatus::Running) {
-										warn!("Failed to update resumed job status: {}", e);
-									} else {
-										warn!(
-											"DEBUG: Successfully sent Running status to job {}",
-											job_id
-										);
-									}
-								} else {
-									warn!("DEBUG: Job {} not found in running_jobs when trying to update status", job_id);
-								}
-
-								// Update database status
-								warn!("DEBUG: Attempting to update database status for job {} to Running", job_id);
-								use sea_orm::{ActiveModelTrait, ActiveValue::Set};
-								let mut job_model = database::jobs::ActiveModel {
-									id: Set(job_id.to_string()),
-									status: Set(JobStatus::Running.to_string()),
-									paused_at: Set(None),
-									..Default::default()
-								};
-								if let Err(e) = job_model.update(self.db.conn()).await {
 									warn!("Failed to update resumed job status in database: {}", e);
-								} else {
-									warn!("DEBUG: Successfully updated database status for job {} to Running", job_id);
 								}
 
 								info!("Successfully resumed job {}: {}", job_id, job_record.name);
@@ -1866,60 +1904,56 @@ impl JobManager {
 		}
 	}
 
-	/// Pause a running job
+	/// Pause a running job. Returns once its run has ended, with an error if
+	/// the job finished instead of pausing.
 	pub async fn pause_job(&self, job_id: JobId) -> JobResult<()> {
+		self.pause_job_within(job_id, None).await
+	}
+
+	async fn pause_job_within(&self, job_id: JobId, limit: Option<Duration>) -> JobResult<()> {
 		let device_id = self
 			.context
 			.device_manager
 			.device_id()
 			.unwrap_or_else(|_| uuid::Uuid::nil());
-		let task = {
+		let (run, status_tx) = {
 			let running_jobs = self.running_jobs.read().await;
 			let Some(running_job) = running_jobs.get(&job_id) else {
 				return Err(JobError::NotFound(format!("Job {} not found", job_id)));
 			};
-
-			// Check if job is in a pausable state
-			let current_status = running_job.handle.status();
-			if current_status != JobStatus::Running {
-				return Err(JobError::invalid_state(&format!(
-					"Cannot pause job in {:?} state",
-					current_status
-				)));
-			}
-
-			// Update status to Paused FIRST (before triggering interrupt)
-			running_job
-				.status_tx
-				.send(JobStatus::Paused)
-				.map_err(|e| JobError::Other(format!("Failed to update status: {}", e).into()))?;
-
-			running_job.task_handle.remote_controller()
+			(running_job.run.clone(), running_job.status_tx.clone())
 		};
 
-		// The pause waits for the job to reach an interrupt check, and a job
-		// that dispatches another on its way there needs this map's write
-		// lock, so holding the lock across the wait deadlocks both.
-		if let Err(e) = task.pause().await {
-			warn!("Failed to pause task for job {}: {}", job_id, e);
-			// Reset status back to Running if task pause failed
-			if let Some(running_job) = self.running_jobs.read().await.get(&job_id) {
-				let _ = running_job.status_tx.send(JobStatus::Running);
+		// The running-jobs lock is not held past this point: a job that
+		// dispatches another on its way to an interrupt check needs it.
+		let mut run = run.lock().await;
+
+		// Marked before the interrupt, which is how the run tells a pause
+		// from a cancel.
+		if !advance(&status_tx, JobStatus::Running, JobStatus::Paused) {
+			return Err(JobError::invalid_state(&format!(
+				"Cannot pause job in {:?} state",
+				*status_tx.borrow()
+			)));
+		}
+		if let Some(task) = run.as_mut() {
+			if stop_run(task, limit).await {
+				*run = None;
 			}
-			return Err(JobError::Other(
-				format!("Failed to pause task: {}", e).into(),
-			));
+		}
+		let status = *status_tx.borrow();
+		if status != JobStatus::Paused {
+			return Err(JobError::invalid_state(&format!(
+				"Job ended as {status:?} before it could be paused"
+			)));
 		}
 
-		// Update database
-		use sea_orm::{ActiveModelTrait, ActiveValue::Set};
-		let mut job_model = database::jobs::ActiveModel {
-			id: Set(job_id.to_string()),
-			status: Set(JobStatus::Paused.to_string()),
-			paused_at: Set(Some(Utc::now())),
-			..Default::default()
-		};
-		job_model.update(self.db.conn()).await?;
+		self.set_row_status(
+			job_id,
+			&[JobStatus::Queued, JobStatus::Running],
+			JobStatus::Paused,
+		)
+		.await?;
 
 		// Emit pause event
 		self.context.events.emit(Event::JobPaused {
@@ -1928,6 +1962,27 @@ impl JobManager {
 		});
 
 		info!("Job {} paused successfully", job_id);
+		Ok(())
+	}
+
+	/// Write `to` on a job's row if the row still holds one of `from`. A job
+	/// that has recorded how it ended is left as it is.
+	async fn set_row_status(
+		&self,
+		job_id: JobId,
+		from: &[JobStatus],
+		to: JobStatus,
+	) -> JobResult<()> {
+		use sea_orm::{sea_query::Expr, ColumnTrait, QueryFilter};
+
+		let paused_at = (to == JobStatus::Paused).then(Utc::now);
+		database::jobs::Entity::update_many()
+			.filter(database::jobs::Column::Id.eq(job_id.to_string()))
+			.filter(database::jobs::Column::Status.is_in(from.iter().map(ToString::to_string)))
+			.col_expr(database::jobs::Column::Status, Expr::value(to.to_string()))
+			.col_expr(database::jobs::Column::PausedAt, Expr::value(paused_at))
+			.exec(self.db.conn())
+			.await?;
 		Ok(())
 	}
 
@@ -1944,7 +1999,7 @@ impl JobManager {
 
 		// Cancel if in memory
 		if is_in_memory {
-			let task = {
+			let run = {
 				let running_jobs = self.running_jobs.read().await;
 				match running_jobs.get(&job_id) {
 					// Check if job is in a cancellable state
@@ -1954,13 +2009,18 @@ impl JobManager {
 							running_job.handle.status()
 						)));
 					}
-					Some(running_job) => Some(running_job.task_handle.remote_controller()),
+					Some(running_job) => Some(running_job.run.clone()),
 					None => None,
 				}
 			};
 
-			// Not under the lock, for the same reason as a pause.
-			if let Some(task) = task {
+			// Not under the map's lock, for the same reason as a pause. The
+			// run's own lock keeps a resume from starting a job being removed.
+			let mut guard = None;
+			if let Some(run) = &run {
+				guard = Some(run.lock().await);
+			}
+			if let Some(task) = guard.as_ref().and_then(|run| run.as_ref()) {
 				if let Err(e) = task.cancel().await {
 					warn!("Failed to send cancel signal to job {}: {}", job_id, e);
 				}
@@ -2006,345 +2066,323 @@ impl JobManager {
 		Ok(())
 	}
 
-	/// Resume a paused job
+	/// Resume a paused job from the state its pause saved.
+	///
+	/// `Ok` means a run has been dispatched. On an error the job stays paused.
 	pub async fn resume_job(&self, job_id: JobId) -> JobResult<()> {
-		// First check if job exists in running jobs
-		let job_info = {
-			let running_jobs = self.running_jobs.read().await;
-			if let Some(running_job) = running_jobs.get(&job_id) {
-				// Check if job is paused
-				let current_status = running_job.handle.status();
-				if current_status != JobStatus::Paused {
-					return Err(JobError::invalid_state(&format!(
-						"Cannot resume job in {:?} state",
-						current_status
-					)));
-				}
-				None // Job is already in memory, just needs status update
-			} else {
-				// Job might be in database but not in memory
-				drop(running_jobs);
-
-				// Load job from database
-				let job_record = database::jobs::Entity::find_by_id(job_id.to_string())
-					.one(self.db.conn())
-					.await?
-					.ok_or_else(|| JobError::NotFound(format!("Job {} not found", job_id)))?;
-
-				// Check if job is paused
-				if job_record.status != JobStatus::Paused.to_string() {
-					return Err(JobError::invalid_state(&format!(
-						"Cannot resume job in {} state",
-						job_record.status
-					)));
-				}
-
-				// Deserialize action context from database if available
-				let action_context = if let Some(context_data) = &job_record.action_context {
-					rmp_serde::from_slice::<crate::infra::action::context::ActionContext>(
-						context_data,
-					)
-					.ok()
-				} else {
-					None
-				};
-
-				Some((
-					job_record.name.clone(),
-					job_record.state.clone(),
-					action_context,
-				))
-			}
+		let known = self
+			.running_jobs
+			.read()
+			.await
+			.get(&job_id)
+			.map(|job| job.run.clone());
+		let run_lock = match known {
+			Some(run) => run,
+			None => self.load_paused_job(job_id).await?,
 		};
+		let mut run = run_lock.lock().await;
 
-		// If job was not in memory, recreate and dispatch it
-		if let Some((job_name, job_state, action_context)) = job_info {
-			// Deserialize job from binary data
-			info!(
-				"RESUME_STATE_LOAD: Job {} loading {} bytes of state from database (manual resume)",
-				job_id,
-				job_state.len()
-			);
-			let erased_job = REGISTRY.deserialize_job(&job_name, &job_state)?;
-			info!("RESUME_STATE_LOAD: Job {} successfully deserialized {} bytes of state (manual resume)",
-				job_id, job_state.len());
-
-			// Update database status to Running
-			use sea_orm::{ActiveModelTrait, ActiveValue::Set};
-			let mut job_model = database::jobs::ActiveModel {
-				id: Set(job_id.to_string()),
-				status: Set(JobStatus::Running.to_string()),
-				paused_at: Set(None),
-				..Default::default()
+		// Another resume or a cancel may have got here first.
+		let (status_tx, progress_tx, broadcast_tx, output) = {
+			let running_jobs = self.running_jobs.read().await;
+			let Some(job) = running_jobs
+				.get(&job_id)
+				.filter(|job| Arc::ptr_eq(&job.run, &run_lock))
+			else {
+				return Err(JobError::NotFound(format!("Job {} not found", job_id)));
 			};
-			job_model.update(self.db.conn()).await?;
-
-			// Create channels
-			let (status_tx, status_rx) = watch::channel(JobStatus::Running);
-			let (progress_tx, progress_rx) = mpsc::unbounded_channel::<Progress>();
-			let (broadcast_tx, broadcast_rx) = broadcast::channel::<Progress>(100);
-
-			let latest_progress = Arc::new(Mutex::new(None));
-
-			// Create progress forwarding task
-			let broadcast_tx_clone = broadcast_tx.clone();
-			let latest_progress_clone = latest_progress.clone();
-			let event_bus = self.context.events.clone();
-			let job_id_clone = job_id.clone();
-			let job_type_str = job_name.clone();
-			let device_id = self
-				.context
-				.device_manager
-				.device_id()
-				.unwrap_or_else(|_| uuid::Uuid::nil());
-			tokio::spawn(async move {
-				let mut progress_rx: mpsc::UnboundedReceiver<Progress> = progress_rx;
-				let mut last_emit = std::time::Instant::now();
-				let throttle_duration = std::time::Duration::from_millis(100);
-
-				while let Some(progress) = progress_rx.recv().await {
-					*latest_progress_clone.lock().await = Some(progress.clone());
-					let _ = broadcast_tx_clone.send(progress.clone());
-
-					// Throttle JobProgress events to prevent flooding the event bus
-					let now = std::time::Instant::now();
-					if now.duration_since(last_emit) < throttle_duration {
-						continue;
-					}
-					last_emit = now;
-
-					// Emit progress event
-					event_bus.emit(Event::JobProgress {
-						job_id: job_id_clone.to_string(),
-						job_type: job_type_str.to_string(),
-						device_id,
-						progress: progress.as_percentage().unwrap_or(0.0) as f64,
-						message: Some(progress.to_string()),
-						generic_progress: None,
-					});
-				}
-			});
-
-			// Get library from context
-			let library = self
-				.context
-				.libraries()
-				.await
-				.get_library(self.library_id)
-				.await
-				.ok_or_else(|| {
-					JobError::invalid_state(&format!("Library {} not found", self.library_id))
-				})?;
-
-			// Get services from context
-			let networking = self.context.get_networking().await;
-			let volume_manager = Some(self.context.volume_manager.clone());
-
-			// Create handle
-			let handle = JobHandle {
-				id: job_id,
-				job_name: job_name.clone(),
-				task_handle: Arc::new(Mutex::new(None)),
-				status_rx,
-				progress_rx: broadcast_rx,
-				output: Arc::new(Mutex::new(None)),
-			};
-
-			// Create persistence completion channel
-			let (persistence_complete_tx, persistence_complete_rx) =
-				tokio::sync::oneshot::channel();
-
-			// Create executor
-			// Resumed jobs are always persistent (loaded from database)
-			let executor = erased_job.create_executor(
-				job_id,
-				job_name.clone(),
-				library,
-				self.db.clone(),
-				status_tx.clone(),
-				progress_tx,
-				broadcast_tx,
-				Arc::new(DbCheckpointHandler {
-					db: self.db.clone(),
-				}),
-				handle.output.clone(),
-				networking,
-				volume_manager,
-				self.context.job_logging_config.clone(),
-				self.context.job_logs_dir.clone(),
-				Some(persistence_complete_tx),
-				true,
-			);
-
-			// Dispatch to task system
-			let task_handle = self
-				.dispatcher
-				.get_dispatcher()
-				.dispatch_boxed(executor)
-				.await
-				.map_err(|e| JobError::task_system(format!("Failed to dispatch: {:?}", e)))?;
-
-			// Track running job
-			self.running_jobs.write().await.insert(
-				job_id,
-				RunningJob {
-					handle: handle.clone(),
-					task_handle,
-					status_tx: status_tx.clone(),
-					latest_progress,
-					persistence_complete_rx: Some(persistence_complete_rx),
-					job_name: job_name.clone(),
-					dedup_key: None,
-					action_context,
-					should_emit_events: true, // Manually resumed jobs were persisted, so they should emit events
-				},
-			);
-
-			// Spawn cleanup monitor
-			let running_jobs = self.running_jobs.clone();
-			let job_id_clone = job_id.clone();
-			let event_bus = self.context.events.clone();
-			let job_type_str = job_name.clone();
-			let library_id_clone = self.library_id;
-			let context = self.context.clone();
-			let device_id = self
-				.context
-				.device_manager
-				.device_id()
-				.unwrap_or_else(|_| uuid::Uuid::nil());
-			tokio::spawn(async move {
-				let mut status_rx = status_tx.subscribe();
-				while status_rx.changed().await.is_ok() {
-					let status = *status_rx.borrow();
-					match status {
-						JobStatus::Completed => {
-							let output = {
-								let jobs = running_jobs.read().await;
-								if let Some(job) = jobs.get(&job_id_clone) {
-									job.handle
-										.output
-										.lock()
-										.await
-										.clone()
-										.unwrap_or(Ok(JobOutput::Success))
-								} else {
-									Ok(JobOutput::Success)
-								}
-							};
-							event_bus.emit(Event::JobCompleted {
-								job_id: job_id_clone.to_string(),
-								job_type: job_type_str.clone(),
-								device_id,
-								output: output.unwrap_or(JobOutput::Success),
-							});
-
-							// Trigger library statistics recalculation after job completion
-							let library_id_for_stats = library_id_clone;
-							let context_for_stats = context.clone();
-							tokio::spawn(async move {
-								if let Some(library) = context_for_stats
-									.libraries()
-									.await
-									.get_library(library_id_for_stats)
-									.await
-								{
-									if let Err(e) = library.recalculate_statistics().await {
-										warn!(
-											library_id = %library_id_for_stats,
-											job_id = %job_id_clone,
-											error = %e,
-											"Failed to trigger library statistics recalculation after resumed job completion"
-										);
-									} else {
-										debug!(
-											library_id = %library_id_for_stats,
-											job_id = %job_id_clone,
-											"Triggered library statistics recalculation after resumed job completion"
-										);
-									}
-								}
-							});
-
-							running_jobs.write().await.remove(&job_id_clone);
-							info!("Resumed job {} completed", job_id_clone);
-							break;
-						}
-						JobStatus::Failed => {
-							event_bus.emit(Event::JobFailed {
-								job_id: job_id_clone.to_string(),
-								job_type: job_type_str.clone(),
-								device_id,
-								error: "Job failed".to_string(),
-							});
-							running_jobs.write().await.remove(&job_id_clone);
-							info!("Resumed job {} failed", job_id_clone);
-							break;
-						}
-						JobStatus::Cancelled => {
-							event_bus.emit(Event::JobCancelled {
-								job_id: job_id_clone.to_string(),
-								job_type: job_type_str.clone(),
-								device_id,
-							});
-							running_jobs.write().await.remove(&job_id_clone);
-							info!("Resumed job {} cancelled", job_id_clone);
-							break;
-						}
-						_ => {}
-					}
-				}
-			});
-
-			// Emit resume event
-			let device_id = self
-				.context
-				.device_manager
-				.device_id()
-				.unwrap_or_else(|_| uuid::Uuid::nil());
-			self.context.events.emit(Event::JobResumed {
-				job_id: job_id.to_string(),
-				device_id,
-			});
-
-			info!("Job {} resumed from database", job_id);
-		} else {
-			// Job is already in memory, just update status
-			let device_id = self
-				.context
-				.device_manager
-				.device_id()
-				.unwrap_or_else(|_| uuid::Uuid::nil());
-			let mut running_jobs = self.running_jobs.write().await;
-			if let Some(running_job) = running_jobs.get_mut(&job_id) {
-				// Update status to Running
-				running_job
-					.status_tx
-					.send(JobStatus::Running)
-					.map_err(|e| {
-						JobError::Other(format!("Failed to update status: {}", e).into())
-					})?;
-
-				// Update database
-				use sea_orm::{ActiveModelTrait, ActiveValue::Set};
-				let mut job_model = database::jobs::ActiveModel {
-					id: Set(job_id.to_string()),
-					status: Set(JobStatus::Running.to_string()),
-					paused_at: Set(None),
-					..Default::default()
-				};
-				job_model.update(self.db.conn()).await?;
-
-				// Emit resume event
-				self.context.events.emit(Event::JobResumed {
-					job_id: job_id.to_string(),
-					device_id,
-				});
-
-				info!("Job {} resumed", job_id);
-			}
+			(
+				job.status_tx.clone(),
+				job.progress_tx.clone(),
+				job.broadcast_tx.clone(),
+				job.handle.output.clone(),
+			)
+		};
+		let check_paused = || match *status_tx.borrow() {
+			JobStatus::Paused => Ok(()),
+			status => Err(JobError::invalid_state(&format!(
+				"Cannot resume job in {status:?} state"
+			))),
+		};
+		check_paused()?;
+		// A pause whose caller went away leaves its run to be waited for.
+		if let Some(task) = run.as_mut() {
+			stop_run(task, None).await;
+			*run = None;
+			check_paused()?;
 		}
 
+		let row = self.db.get_job(job_id).await?.ok_or_else(|| {
+			JobError::invalid_state("Job has no saved state and cannot be resumed")
+		})?;
+		if REGISTRY.resumable(&row.name) == Some(false) {
+			return Err(JobError::invalid_state(&format!(
+				"Jobs of type '{}' cannot be resumed, cancel it and start it again",
+				row.name
+			)));
+		}
+		info!(
+			"RESUME_STATE_LOAD: Job {} loading {} bytes of state",
+			job_id,
+			row.state.len()
+		);
+		let erased_job = REGISTRY.deserialize_job(&row.name, &row.state)?;
+		let library = self
+			.context
+			.libraries()
+			.await
+			.get_library(self.library_id)
+			.await
+			.ok_or_else(|| {
+				JobError::invalid_state(&format!("Library {} not found", self.library_id))
+			})?;
+		let job_logs_dir = library.job_logs_dir();
+
+		// What the paused run left behind is not this run's result.
+		*output.lock().await = None;
+		let executor = erased_job.create_executor(
+			job_id,
+			row.name,
+			library,
+			self.db.clone(),
+			status_tx.clone(),
+			progress_tx,
+			broadcast_tx,
+			Arc::new(DbCheckpointHandler {
+				db: self.db.clone(),
+			}),
+			output,
+			self.context.get_networking().await,
+			Some(self.context.volume_manager.clone()),
+			self.context.job_logging_config.clone(),
+			Some(job_logs_dir),
+			None,
+			true,
+		);
+
+		advance(&status_tx, JobStatus::Paused, JobStatus::Queued);
+		match self
+			.dispatcher
+			.get_dispatcher()
+			.dispatch_boxed(executor)
+			.await
+		{
+			Ok(task) => *run = Some(task),
+			Err(e) => {
+				advance(&status_tx, JobStatus::Queued, JobStatus::Paused);
+				return Err(JobError::task_system(format!("Failed to dispatch: {e:?}")));
+			}
+		}
+		advance(&status_tx, JobStatus::Queued, JobStatus::Running);
+		// The run is under way whether or not this write lands, and the run
+		// records its own status too.
+		if let Err(e) = self
+			.set_row_status(
+				job_id,
+				&[JobStatus::Paused, JobStatus::Running],
+				JobStatus::Running,
+			)
+			.await
+		{
+			warn!("Failed to mark job {} as running: {}", job_id, e);
+		}
+
+		self.context.events.emit(Event::JobResumed {
+			job_id: job_id.to_string(),
+			device_id: self
+				.context
+				.device_manager
+				.device_id()
+				.unwrap_or_else(|_| uuid::Uuid::nil()),
+		});
+		info!("Job {} resumed", job_id);
 		Ok(())
+	}
+
+	/// Take a paused job that only its row knows about into memory, still
+	/// paused. Callers racing to load one job all get the same entry.
+	async fn load_paused_job(&self, job_id: JobId) -> JobResult<Run> {
+		let job_record = self
+			.db
+			.get_job(job_id)
+			.await?
+			.ok_or_else(|| JobError::NotFound(format!("Job {} not found", job_id)))?;
+		if job_record.status != JobStatus::Paused.to_string() {
+			return Err(JobError::invalid_state(&format!(
+				"Cannot resume job in {} state",
+				job_record.status
+			)));
+		}
+		let job_name = job_record.name;
+		let action_context = job_record.action_context.as_ref().and_then(|data| {
+			rmp_serde::from_slice::<crate::infra::action::context::ActionContext>(data).ok()
+		});
+
+		let mut jobs = self.running_jobs.write().await;
+		if let Some(job) = jobs.get(&job_id) {
+			return Ok(job.run.clone());
+		}
+
+		let (status_tx, status_rx) = watch::channel(JobStatus::Paused);
+		let (progress_tx, mut progress_rx) = mpsc::unbounded_channel::<Progress>();
+		let (broadcast_tx, broadcast_rx) = broadcast::channel::<Progress>(100);
+		let latest_progress = Arc::new(Mutex::new(None));
+		let device_id = self
+			.context
+			.device_manager
+			.device_id()
+			.unwrap_or_else(|_| uuid::Uuid::nil());
+		let mut status_monitor = status_rx.clone();
+		let handle = JobHandle {
+			id: job_id,
+			job_name: job_name.clone(),
+			task_handle: Arc::new(Mutex::new(None)),
+			status_rx,
+			progress_rx: broadcast_rx,
+			output: Arc::new(Mutex::new(None)),
+		};
+		let run: Run = Arc::new(Mutex::new(None));
+		jobs.insert(
+			job_id,
+			RunningJob {
+				handle,
+				run: run.clone(),
+				status_tx,
+				latest_progress: latest_progress.clone(),
+				progress_tx,
+				broadcast_tx: broadcast_tx.clone(),
+				persistence_complete_rx: None,
+				job_name: job_name.clone(),
+				dedup_key: None,
+				action_context,
+				should_emit_events: true, // Persisted jobs emit events
+			},
+		);
+		drop(jobs);
+
+		// Create progress forwarding task
+		let broadcast_tx_clone = broadcast_tx;
+		let latest_progress_clone = latest_progress;
+		let event_bus = self.context.events.clone();
+		let job_id_clone = job_id;
+		let job_type_str = job_name.clone();
+		tokio::spawn(async move {
+			let mut last_emit = std::time::Instant::now();
+			let throttle_duration = std::time::Duration::from_millis(100);
+
+			while let Some(progress) = progress_rx.recv().await {
+				*latest_progress_clone.lock().await = Some(progress.clone());
+				let _ = broadcast_tx_clone.send(progress.clone());
+
+				// Throttle JobProgress events to prevent flooding the event bus
+				let now = std::time::Instant::now();
+				if now.duration_since(last_emit) < throttle_duration {
+					continue;
+				}
+				last_emit = now;
+
+				// Emit progress event
+				event_bus.emit(Event::JobProgress {
+					job_id: job_id_clone.to_string(),
+					job_type: job_type_str.to_string(),
+					device_id,
+					progress: progress.as_percentage().unwrap_or(0.0) as f64,
+					message: Some(progress.to_string()),
+					generic_progress: None,
+				});
+			}
+		});
+
+		// Spawn cleanup monitor
+		let running_jobs = self.running_jobs.clone();
+		let job_id_clone = job_id;
+		let event_bus = self.context.events.clone();
+		let job_type_str = job_name;
+		let library_id_clone = self.library_id;
+		let context = self.context.clone();
+		tokio::spawn(async move {
+			while status_monitor.changed().await.is_ok() {
+				let status = *status_monitor.borrow();
+				match status {
+					JobStatus::Completed => {
+						let output = {
+							let jobs = running_jobs.read().await;
+							if let Some(job) = jobs.get(&job_id_clone) {
+								job.handle
+									.output
+									.lock()
+									.await
+									.clone()
+									.unwrap_or(Ok(JobOutput::Success))
+							} else {
+								Ok(JobOutput::Success)
+							}
+						};
+						event_bus.emit(Event::JobCompleted {
+							job_id: job_id_clone.to_string(),
+							job_type: job_type_str.clone(),
+							device_id,
+							output: output.unwrap_or(JobOutput::Success),
+						});
+
+						// Trigger library statistics recalculation after job completion
+						let library_id_for_stats = library_id_clone;
+						let context_for_stats = context.clone();
+						tokio::spawn(async move {
+							if let Some(library) = context_for_stats
+								.libraries()
+								.await
+								.get_library(library_id_for_stats)
+								.await
+							{
+								if let Err(e) = library.recalculate_statistics().await {
+									warn!(
+										library_id = %library_id_for_stats,
+										job_id = %job_id_clone,
+										error = %e,
+										"Failed to trigger library statistics recalculation after resumed job completion"
+									);
+								} else {
+									debug!(
+										library_id = %library_id_for_stats,
+										job_id = %job_id_clone,
+										"Triggered library statistics recalculation after resumed job completion"
+									);
+								}
+							}
+						});
+
+						running_jobs.write().await.remove(&job_id_clone);
+						info!("Resumed job {} completed", job_id_clone);
+						break;
+					}
+					JobStatus::Failed => {
+						event_bus.emit(Event::JobFailed {
+							job_id: job_id_clone.to_string(),
+							job_type: job_type_str.clone(),
+							device_id,
+							error: "Job failed".to_string(),
+						});
+						running_jobs.write().await.remove(&job_id_clone);
+						info!("Resumed job {} failed", job_id_clone);
+						break;
+					}
+					JobStatus::Cancelled => {
+						event_bus.emit(Event::JobCancelled {
+							job_id: job_id_clone.to_string(),
+							job_type: job_type_str.clone(),
+							device_id,
+						});
+						running_jobs.write().await.remove(&job_id_clone);
+						info!("Resumed job {} cancelled", job_id_clone);
+						break;
+					}
+					_ => {}
+				}
+			}
+		});
+
+		Ok(run)
 	}
 
 	/// Shutdown the job manager
@@ -2366,7 +2404,8 @@ impl JobManager {
 				.is_some_and(|running_job| running_job.handle.status() == JobStatus::Running);
 			if running {
 				info!("Pausing job {} for shutdown", job_id);
-				if let Err(e) = self.pause_job(*job_id).await {
+				let paused = self.pause_job_within(*job_id, Some(SHUTDOWN_STOP_LIMIT));
+				if let Err(e) = paused.await {
 					warn!("Failed to pause job {} during shutdown: {}", job_id, e);
 					// Continue with shutdown even if pause fails
 				}

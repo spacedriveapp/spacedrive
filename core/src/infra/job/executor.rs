@@ -208,7 +208,11 @@ impl<J: JobHandler> Task<JobError> for JobExecutor<J> {
 					);
 				}
 				Ok(ExecStatus::Canceled) => {
-					let _ = logger.log("INFO", &format!("Job {} was cancelled", self.state.job_id));
+					let ended = match *self.state.status_tx.borrow() {
+						JobStatus::Paused => "paused",
+						_ => "cancelled",
+					};
+					let _ = logger.log("INFO", &format!("Job {} was {ended}", self.state.job_id));
 				}
 				Ok(ExecStatus::Paused) => {
 					let _ = logger.log("INFO", &format!("Job {} was paused", self.state.job_id));
@@ -263,7 +267,14 @@ impl<J: JobHandler> JobExecutor<J> {
 			"JobExecutor setting status to Running for job {}",
 			self.state.job_id
 		);
-		let _ = self.state.status_tx.send(super::types::JobStatus::Running);
+		// A pause asked for before the run got here stays asked for.
+		self.state.status_tx.send_if_modified(|status| {
+			let queued = *status == JobStatus::Queued;
+			if queued {
+				*status = JobStatus::Running;
+			}
+			queued
+		});
 
 		// Also persist status to database
 		debug!(
@@ -450,7 +461,9 @@ impl<J: JobHandler> JobExecutor<J> {
 							);
 						}
 
-						Ok(ExecStatus::Paused)
+						// The task ends here. A resume dispatches a new one from
+						// the saved state, as a restart does.
+						Ok(ExecStatus::Canceled)
 					} else {
 						// Job was cancelled
 						let _ = self.state.status_tx.send(JobStatus::Cancelled);
