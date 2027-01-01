@@ -180,6 +180,9 @@ pub enum SkipReason {
 	Junk,
 	/// The policy leaves the existing file as it is.
 	Policy,
+	/// The file is in a trash folder, or its only other copy is, so a
+	/// deletion of copies leaves it in place. Counted with the policy's.
+	InTrash,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -244,7 +247,7 @@ impl FsPlanSummary {
 				SkipReason::DuplicateCandidate => self.skips.duplicate_candidates.add(bytes),
 				SkipReason::DuplicateConfirmed => self.skips.duplicates_confirmed.add(bytes),
 				SkipReason::Junk => self.skips.junk += 1,
-				SkipReason::Policy => self.skips.policy.add(bytes),
+				SkipReason::Policy | SkipReason::InTrash => self.skips.policy.add(bytes),
 			},
 			ChangeKind::Move { .. } => self.moves.add(bytes),
 			ChangeKind::Delete { .. } => self.deletes.add(bytes),
