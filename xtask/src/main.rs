@@ -98,11 +98,17 @@ fn main() -> Result<()> {
 			} else if flags.iter().any(|s| s == "--integration") {
 				test_core::Selection::Group(test_core::Group::Integration)
 			} else if flags.iter().any(|s| s == "--acceptance") {
-				if flags.iter().any(|s| s == "--default-features") {
+				let default_features = flags.iter().any(|s| s == "--default-features");
+				let feature_builds = flags.iter().any(|s| s == "--feature-builds");
+				if default_features && feature_builds {
+					anyhow::bail!(
+						"--default-features and --feature-builds each pick one half of the acceptance suites; pass one, or neither to run both halves"
+					);
+				} else if default_features {
 					test_core::Selection::Acceptance {
 						feature_builds: false,
 					}
-				} else if flags.iter().any(|s| s == "--feature-builds") {
+				} else if feature_builds {
 					test_core::Selection::Acceptance {
 						feature_builds: true,
 					}
