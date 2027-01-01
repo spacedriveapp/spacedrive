@@ -121,18 +121,17 @@ pub async fn call(
 		.ok_or_else(|| anyhow::anyhow!("networking endpoint not available"))?
 		.clone();
 
-	let connection = endpoint
-		.connect(iroh::EndpointAddr::new(node_id), REMOTE_OPS_ALPN)
-		.await
+	let connection = lease
+		.while_paired(endpoint.connect(iroh::EndpointAddr::new(node_id), REMOTE_OPS_ALPN))
+		.await?
 		.map_err(|e| anyhow::anyhow!("connect failed: {e}"))?;
-	anyhow::ensure!(lease.is_active(), "device {device_id} is no longer paired");
-	let (mut send, recv) = connection
-		.open_bi()
-		.await
+	let (mut send, recv) = lease
+		.while_paired(connection.open_bi())
+		.await?
 		.map_err(|e| anyhow::anyhow!("open_bi failed: {e}"))?;
 
 	write_frame(
-		&mut send,
+		&mut lease.guard(&mut send),
 		&RemoteOpRequest::Call {
 			method: method.to_string(),
 			library_id,
@@ -204,17 +203,20 @@ pub async fn subscribe_logs(
 		.ok_or_else(|| anyhow::anyhow!("networking endpoint not available"))?
 		.clone();
 
-	let connection = endpoint
-		.connect(iroh::EndpointAddr::new(node_id), REMOTE_OPS_ALPN)
-		.await
+	let connection = lease
+		.while_paired(endpoint.connect(iroh::EndpointAddr::new(node_id), REMOTE_OPS_ALPN))
+		.await?
 		.map_err(|e| anyhow::anyhow!("connect failed: {e}"))?;
-	anyhow::ensure!(lease.is_active(), "device {device_id} is no longer paired");
-	let (mut send, recv) = connection
-		.open_bi()
-		.await
+	let (mut send, recv) = lease
+		.while_paired(connection.open_bi())
+		.await?
 		.map_err(|e| anyhow::anyhow!("open_bi failed: {e}"))?;
 
-	write_frame(&mut send, &RemoteOpRequest::SubscribeLogs { filter }).await?;
+	write_frame(
+		&mut lease.guard(&mut send),
+		&RemoteOpRequest::SubscribeLogs { filter },
+	)
+	.await?;
 	let _ = send.finish();
 
 	Ok(RemoteLogStream {
@@ -828,6 +830,11 @@ mod tests {
 		}
 		assert_eq!(
 			peer_access("action:agent.new_write.input"),
+			PeerAccess::Refused
+		);
+		// A paired device must not answer the prompt about a vouch.
+		assert_eq!(
+			peer_access("action:network.pair.confirmProxy.input"),
 			PeerAccess::Refused
 		);
 		assert_eq!(peer_access("query:grants.unlisted"), PeerAccess::Refused);

@@ -4,6 +4,7 @@
 //! temporary volumes for testing purposes.
 
 use anyhow::{anyhow, Context, Result};
+use sd_core::volume::write_guard;
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::Mutex;
@@ -134,7 +135,21 @@ impl TestVolumeManager {
 
 	/// Create a test volume with the given configuration
 	pub async fn create_volume(&self, config: TestVolumeConfig) -> Result<TestVolume> {
-		self.inner.create_volume(config).await
+		let mut volume = self.inner.create_volume(config).await?;
+
+		// A test build writes only to volumes its test supplied, and this
+		// is one of them until it is destroyed.
+		let mount_point = volume.mount_point.clone();
+		write_guard::allow(&mount_point);
+		let cleanup = volume.cleanup.take();
+		volume.cleanup = Some(Box::new(move || {
+			write_guard::revoke(&mount_point);
+			if let Some(cleanup) = cleanup {
+				cleanup();
+			}
+		}));
+
+		Ok(volume)
 	}
 
 	/// Destroy a test volume
@@ -172,6 +187,16 @@ impl MacOSTestVolumeManager {
 
 		let _volume_name = config.name.clone();
 		let _size_mb = config.size_bytes / (1024 * 1024);
+
+		// macOS mounts a second volume of one name at "<name> 1", which would
+		// leave this helper naming, and writing to, the volume already there.
+		let mount_point = PathBuf::from("/Volumes").join(&config.name);
+		if mount_point.symlink_metadata().is_ok() {
+			return Err(anyhow!(
+				"{} already exists; refusing to create a test volume of that name",
+				mount_point.display()
+			));
+		}
 
 		if config.use_ram_disk {
 			// Create RAM disk
@@ -308,9 +333,17 @@ impl MacOSTestVolumeManager {
 		let disk_id = output_str
 			.lines()
 			.find(|line| line.contains("/dev/disk"))
-			.and_then(|line| line.split_whitespace().next())
-			.ok_or_else(|| anyhow!("Failed to parse disk identifier"))?
-			.to_string();
+			.and_then(|line| line.split_whitespace().next());
+		let Some(disk_id) = disk_id.map(str::to_string) else {
+			// The image is attached, so detach it before giving up.
+			tokio::process::Command::new("hdiutil")
+				.args(["detach", &format!("/Volumes/{}", config.name), "-force"])
+				.output()
+				.await
+				.ok();
+			tokio::fs::remove_file(&dmg_path).await.ok();
+			return Err(anyhow!("Failed to parse disk identifier"));
+		};
 
 		let mount_point = PathBuf::from(format!("/Volumes/{}", config.name));
 

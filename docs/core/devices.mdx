@@ -92,7 +92,22 @@ Revoking a device closes its connections, stops transfers and subscriptions in
 progress, and prevents new authenticated sessions. An unfinished incoming file
 is removed and the file it would have replaced stays. An operation that is
 already running finishes, but its result is not sent. If the saved pairing
-cannot be removed, the revocation reports an error, and you should repeat it.
+cannot be removed or the revocation cannot be saved, it reports an error. Access
+has then ended for now, but the device may come back as paired after a restart.
+One disk error can be enough, because the key database then refuses every write
+until it is reopened. Revoke the device again. If that fails, restart Spacedrive,
+including its daemon, and then revoke the device again. Closing and reopening
+only the app can leave the daemon running.
+
+Revoking also reports an error when it cannot tell which node the device used.
+Only the device ID is then remembered as revoked, and revoking it again does not
+change that.
+
+A revoked device returns by pairing directly again. Another device's vouch for
+it must be confirmed here, but no app screen or CLI command offers that yet, so
+the vouch is rejected when it times out. Devices revoked before these records
+existed are not remembered, and a vouch for one is treated like a vouch for a
+new device.
 
 Other devices retain:
 

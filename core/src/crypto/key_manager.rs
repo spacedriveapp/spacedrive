@@ -77,9 +77,46 @@ pub struct KeyManager {
 
 	/// File fallback path for device key (used in tests)
 	device_key_fallback: Option<PathBuf>,
+
+	/// Secrets whose storage fails, for tests
+	#[cfg(test)]
+	faults: std::sync::Mutex<std::collections::HashSet<(Access, String)>>,
+}
+
+/// A kind of access a test can make fail.
+#[cfg(test)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) enum Access {
+	Read,
+	Write,
 }
 
 impl KeyManager {
+	/// Make `access` to one secret fail with a storage error, or work again.
+	#[cfg(test)]
+	pub(crate) fn set_fault(&self, access: Access, key: &str, fails: bool) {
+		let mut faults = self.faults.lock().unwrap();
+		let fault = (access, key.to_string());
+		if fails {
+			faults.insert(fault);
+		} else {
+			faults.remove(&fault);
+		}
+	}
+
+	#[cfg(test)]
+	fn check_fault(&self, access: Access, key: &str) -> Result<(), KeyManagerError> {
+		if self
+			.faults
+			.lock()
+			.unwrap()
+			.contains(&(access, key.to_string()))
+		{
+			return Err(std::io::Error::other("injected fault").into());
+		}
+		Ok(())
+	}
+
 	/// Create a new KeyManager
 	pub fn new(data_dir: PathBuf) -> Result<Self, KeyManagerError> {
 		Self::new_with_fallback(data_dir, None)
@@ -101,6 +138,8 @@ impl KeyManager {
 			db,
 			device_key: Arc::new(RwLock::new(None)),
 			device_key_fallback,
+			#[cfg(test)]
+			faults: Default::default(),
 		})
 	}
 
@@ -235,6 +274,8 @@ impl KeyManager {
 
 	/// Store an encrypted secret in the KV store
 	pub async fn set_secret(&self, key: &str, value: &[u8]) -> Result<(), KeyManagerError> {
+		#[cfg(test)]
+		self.check_fault(Access::Write, key)?;
 		let device_key = self.get_device_key().await?;
 		let encrypted = self.encrypt(value, &device_key)?;
 
@@ -251,6 +292,8 @@ impl KeyManager {
 
 	/// Get a decrypted secret from the KV store
 	pub async fn get_secret(&self, key: &str) -> Result<Vec<u8>, KeyManagerError> {
+		#[cfg(test)]
+		self.check_fault(Access::Read, key)?;
 		let db = self.db.read().await;
 		let read_txn = db.begin_read()?;
 		let table = read_txn.open_table(SECRETS_TABLE)?;
@@ -267,11 +310,46 @@ impl KeyManager {
 
 	/// Delete a secret from the KV store
 	pub async fn delete_secret(&self, key: &str) -> Result<(), KeyManagerError> {
+		#[cfg(test)]
+		self.check_fault(Access::Write, key)?;
 		let db = self.db.write().await;
 		let write_txn = db.begin_write()?;
 		{
 			let mut table = write_txn.open_table(SECRETS_TABLE)?;
 			table.remove(key)?;
+		}
+		write_txn.commit()?;
+
+		Ok(())
+	}
+
+	/// Store and delete several secrets in one transaction: all of it
+	/// happens, or none of it.
+	pub async fn apply_secrets(
+		&self,
+		set: &[(String, Vec<u8>)],
+		delete: &[String],
+	) -> Result<(), KeyManagerError> {
+		#[cfg(test)]
+		for key in set.iter().map(|(key, _)| key).chain(delete) {
+			self.check_fault(Access::Write, key)?;
+		}
+		let device_key = self.get_device_key().await?;
+		let mut encrypted = Vec::with_capacity(set.len());
+		for (key, value) in set {
+			encrypted.push((key, self.encrypt(value, &device_key)?));
+		}
+
+		let db = self.db.write().await;
+		let write_txn = db.begin_write()?;
+		{
+			let mut table = write_txn.open_table(SECRETS_TABLE)?;
+			for (key, value) in &encrypted {
+				table.insert(key.as_str(), value.as_slice())?;
+			}
+			for key in delete {
+				table.remove(key.as_str())?;
+			}
 		}
 		write_txn.commit()?;
 

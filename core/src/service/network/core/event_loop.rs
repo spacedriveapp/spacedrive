@@ -6,7 +6,7 @@ use crate::service::network::{
 		PAIRING_ALPN, REMOTE_OPS_ALPN, SYNC_ALPN,
 	},
 	device::{DeviceRegistry, PairingLease},
-	protocol::ProtocolRegistry,
+	protocol::{pairing::PendingCompletion, ProtocolRegistry},
 	utils::{logging::NetworkLogger, NetworkIdentity},
 	NetworkingError, Result,
 };
@@ -47,12 +47,21 @@ pub enum EventLoopCommand {
 		protocol: String,
 		data: Vec<u8>,
 	},
-	/// A pairing message that introduces a device. It is dropped if that
-	/// device is unpaired before the message is written.
+	/// A pairing message that introduces devices. `leases` holds those of its
+	/// recipient and of every device it introduces. It is dropped if any of
+	/// them is unpaired before the message is written.
 	SendVouch {
 		node_id: EndpointId,
 		data: Vec<u8>,
-		vouchee: PairingLease,
+		leases: Vec<PairingLease>,
+	},
+	/// The end of a vouch, for the device that was vouched for. It is dropped
+	/// if that device is unpaired before it is written, and lists only the
+	/// accepted devices still paired then.
+	SendCompletion {
+		node_id: EndpointId,
+		completion: Box<PendingCompletion>,
+		lease: PairingLease,
 	},
 
 	// Shutdown
@@ -556,7 +565,8 @@ impl NetworkingEventLoop {
 
 				if let Some(node_id) = node_id {
 					// Send to node
-					self.send_to_node(node_id, &protocol, data, None).await;
+					self.send_to_node(node_id, &protocol, || Ok(data), &[])
+						.await;
 				} else {
 					self.logger
 						.warn(&format!("No node ID found for device {}", device_id))
@@ -569,15 +579,25 @@ impl NetworkingEventLoop {
 				protocol,
 				data,
 			} => {
-				self.send_to_node(node_id, &protocol, data, None).await;
+				self.send_to_node(node_id, &protocol, || Ok(data), &[])
+					.await;
 			}
 
 			EventLoopCommand::SendVouch {
 				node_id,
 				data,
-				vouchee,
+				leases,
 			} => {
-				self.send_to_node(node_id, "pairing", data, Some(&vouchee))
+				self.send_to_node(node_id, "pairing", || Ok(data), &leases)
+					.await;
+			}
+
+			EventLoopCommand::SendCompletion {
+				node_id,
+				completion,
+				lease,
+			} => {
+				self.send_to_node(node_id, "pairing", || completion.encode(), &[lease])
 					.await;
 			}
 
@@ -783,22 +803,17 @@ impl NetworkingEventLoop {
 		}
 	}
 
-	/// Send a message to a specific node, unless `lease` has ended by the time
-	/// it can be written
+	/// Send a message to a specific node, unless one of `leases` has ended by
+	/// the time it can be written. `data` is called at that time.
 	async fn send_to_node(
 		&self,
 		node_id: EndpointId,
 		protocol: &str,
-		data: Vec<u8>,
-		lease: Option<&PairingLease>,
+		data: impl FnOnce() -> serde_json::Result<Vec<u8>> + Send,
+		leases: &[PairingLease],
 	) {
 		self.logger
-			.debug(&format!(
-				"Sending {} message to {} ({} bytes)",
-				protocol,
-				node_id,
-				data.len()
-			))
+			.debug(&format!("Sending {} message to {}", protocol, node_id))
 			.await;
 
 		// Determine ALPN based on protocol
@@ -858,12 +873,25 @@ impl NetworkingEventLoop {
 						// Bidirectional stream
 						match conn.open_bi().await {
 							Ok((mut send, _recv)) => {
-								if lease.is_some_and(|lease| !lease.is_active()) {
+								if !leases.iter().all(PairingLease::is_active) {
 									self.logger
-.info("Dropped a message about a device that is no longer paired")
+.info("Dropped a message to or about a device that is no longer paired")
 .await;
 									return;
 								}
+
+								let data = match data() {
+									Ok(data) => data,
+									Err(e) => {
+										self.logger
+											.error(&format!(
+												"Failed to encode {} message: {}",
+												protocol, e
+											))
+											.await;
+										return;
+									}
+								};
 
 								// Both handlers read a length before the message
 								let len = data.len() as u32;
@@ -964,6 +992,16 @@ impl NetworkingEventLoop {
 										.await;
 									return;
 								}
+
+								let data = match data() {
+									Ok(data) => data,
+									Err(e) => {
+										self.logger
+											.error(&format!("Failed to encode message: {}", e))
+											.await;
+										return;
+									}
+								};
 
 								// Send message length (big-endian u32)
 								let len = data.len() as u32;

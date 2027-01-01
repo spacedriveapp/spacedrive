@@ -91,3 +91,20 @@ async fn an_intact_copy_passes_verification() {
 	}
 	assert!(refused.is_empty(), "refused: {refused:?}");
 }
+
+/// A streamed file is reported as completed only after it was read back. The
+/// job's log is written in order, so it shows which came first.
+#[tokio::test]
+async fn a_streamed_copy_is_completed_only_after_it_is_read_back() {
+	let fixture = Fixture::new().await;
+	verified(&fixture, CopyMethod::Streaming, false, b"a", None).await;
+
+	let log = std::fs::read_dir(fixture.library.job_logs_dir())
+		.expect("job logs")
+		.map(|entry| std::fs::read_to_string(entry.expect("entry").path()).expect("log"))
+		.find(|log| log.contains("Checksum verification passed"))
+		.expect("the copy was read back");
+	let read_back = log.find("Checksum verification passed");
+	let completed = log.find("File completed").expect("completion is logged");
+	assert!(read_back < Some(completed), "{log}");
+}

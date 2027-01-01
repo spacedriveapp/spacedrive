@@ -123,7 +123,8 @@ impl StagedReceive {
 			.await?
 			.sync_all()
 			.await?;
-		placing.put(ctx, &self.partial, destination).await?;
+		// The source is on another device, so it cannot be what is replaced.
+		placing.put(ctx, &self.partial, destination, None).await?;
 		self.settled = true;
 		if let Some(entry) = self.journal_entry.take() {
 			let _ = fs::remove_file(entry).await;
@@ -229,11 +230,23 @@ fn rename_by_link(from: &Path, to: &Path) -> std::io::Result<()> {
 /// The volume and file number behind `path`, without following a link. `None`
 /// when they cannot be read or the filesystem does not number its files.
 pub(crate) fn identity(path: &Path) -> Option<(u64, u64)> {
+	numbers(path).ok().filter(|&(_, file)| identifies(file))
+}
+
+/// Whether a file number tells one file from another. Some filesystems report
+/// 0, and ReFS reports all ones for an ID that does not fit.
+pub(crate) fn identifies(file: u64) -> bool {
+	file != 0 && file != u64::MAX
+}
+
+/// [`identity`] as reported, where the file number may be one that does not
+/// identify anything.
+pub(crate) fn numbers(path: &Path) -> std::io::Result<(u64, u64)> {
 	#[cfg(not(windows))]
 	let (volume, file) = {
 		use std::os::unix::fs::MetadataExt;
 
-		let meta = std::fs::symlink_metadata(path).ok()?;
+		let meta = std::fs::symlink_metadata(path)?;
 		(meta.dev(), meta.ino())
 	};
 	#[cfg(windows)]
@@ -250,18 +263,17 @@ pub(crate) fn identity(path: &Path) -> Option<(u64, u64)> {
 		let file = std::fs::OpenOptions::new()
 			.access_mode(0)
 			.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
-			.open(path)
-			.ok()?;
+			.open(path)?;
 		let mut info: BY_HANDLE_FILE_INFORMATION = unsafe { std::mem::zeroed() };
 		if unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } == 0 {
-			return None;
+			return Err(std::io::Error::last_os_error());
 		}
 		(
 			u64::from(info.dwVolumeSerialNumber),
 			(u64::from(info.nFileIndexHigh) << 32) | u64::from(info.nFileIndexLow),
 		)
 	};
-	(file != 0).then_some((volume, file))
+	Ok((volume, file))
 }
 
 /// Rename `from` to `to` in one call that fails with `AlreadyExists`

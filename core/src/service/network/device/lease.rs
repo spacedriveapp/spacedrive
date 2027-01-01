@@ -57,6 +57,15 @@ impl PairingLease {
 		async move { while pairing.changed().await.is_ok() {} }
 	}
 
+	/// Run `work`, and drop it with an error if the pairing ends first.
+	pub async fn while_paired<T>(&self, work: impl Future<Output = T>) -> io::Result<T> {
+		tokio::select! {
+			biased;
+			_ = self.ended() => Err(no_longer_paired()),
+			done = work => Ok(done),
+		}
+	}
+
 	/// Make `stream` fail once the pairing ends.
 	pub fn guard<S>(&self, stream: S) -> Guarded<S> {
 		Guarded {
@@ -64,6 +73,13 @@ impl PairingLease {
 			ended: Some(Box::pin(self.ended())),
 		}
 	}
+}
+
+fn no_longer_paired() -> io::Error {
+	io::Error::new(
+		io::ErrorKind::ConnectionAborted,
+		"the device is no longer paired",
+	)
 }
 
 /// A stream that fails once the pairing it serves has ended.
@@ -85,10 +101,7 @@ impl<S> Guarded<S> {
 			}
 			self.ended = None;
 		}
-		Err(io::Error::new(
-			io::ErrorKind::ConnectionAborted,
-			"the device is no longer paired",
-		))
+		Err(no_longer_paired())
 	}
 }
 

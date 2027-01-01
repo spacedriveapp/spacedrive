@@ -2,6 +2,7 @@
 
 mod helpers;
 use helpers::test_volumes::{TestVolume, TestVolumeBuilder, TestVolumeManager};
+use helpers::TestConfigBuilder;
 
 use sd_core::{
 	domain::volume::Volume,
@@ -12,12 +13,13 @@ use sd_core::{
 		track::{VolumeTrackAction, VolumeTrackInput},
 		untrack::{VolumeUntrackAction, VolumeUntrackInput},
 	},
-	volume::types::MountType,
+	volume::types::{MountType, VolumeFingerprint},
 	Core,
 };
 use std::sync::Arc;
 use tempfile::tempdir;
 use tracing::{info, warn};
+use uuid::Uuid;
 
 /// Find a volume the track action accepts, creating one when the machine has none.
 ///
@@ -785,6 +787,13 @@ async fn test_volume_speed_test() {
 	let data_dir = tempdir().unwrap();
 	let data_path = data_dir.path().to_path_buf();
 
+	// Detection stays off: the volume under test is a directory this test
+	// supplies, never one of the machine's disks.
+	let volume_dir = tempdir().unwrap();
+	TestConfigBuilder::new(data_path.clone())
+		.build()
+		.expect("Failed to save config");
+
 	let core = Arc::new(
 		Core::new(data_path.clone())
 			.await
@@ -803,18 +812,15 @@ async fn test_volume_speed_test() {
 		.expect("Failed to create library");
 	let library_id = library.id();
 
-	// Get first volume for testing
-	let test_volume = core
-		.volumes
-		.get_all_volumes()
-		.await
-		.first()
-		.cloned()
-		.expect("No volumes available");
-
-	let fingerprint = test_volume.fingerprint.clone();
-
-	info!("Testing speed test on volume '{}'", test_volume.name);
+	let fingerprint = VolumeFingerprint::from_primary_volume(volume_dir.path(), Uuid::new_v4());
+	let mut test_volume = Volume::new(
+		core.context.device_manager.device_id().expect("device"),
+		fingerprint.clone(),
+		"Speed Test Volume".to_string(),
+		volume_dir.path().to_path_buf(),
+	);
+	test_volume.mount_type = MountType::External;
+	core.volumes.register_cloud_volume(test_volume).await;
 
 	// Create speed test action
 	let speed_test_action = VolumeSpeedTestAction::new(VolumeSpeedTestInput {
@@ -833,26 +839,14 @@ async fn test_volume_speed_test() {
 		.dispatch_library(Some(library_id), speed_test_action)
 		.await;
 
-	match result {
-		Ok(output) => {
-			let read_speed_mbps = output.read_speed_mbps;
-			let write_speed_mbps = output.write_speed_mbps;
-			info!(
-				"Speed test completed: {:?} MB/s read, {:?} MB/s write",
-				read_speed_mbps, write_speed_mbps
-			);
-			if let Some(read_speed) = read_speed_mbps {
-				assert!(read_speed > 0, "Read speed should be positive");
-			}
-			if let Some(write_speed) = write_speed_mbps {
-				assert!(write_speed > 0, "Write speed should be positive");
-			}
-		}
-		Err(e) => {
-			// Speed test might fail on some volumes (e.g., read-only)
-			info!("Speed test failed (expected for some volumes): {:?}", e);
-		}
-	}
+	let output = result.expect("Speed test should run on a supplied volume");
+	assert!(output.read_speed_mbps.is_some_and(|speed| speed > 0));
+	assert!(output.write_speed_mbps.is_some_and(|speed| speed > 0));
+	assert_eq!(
+		std::fs::read_dir(volume_dir.path()).unwrap().count(),
+		0,
+		"the speed test removes what it wrote"
+	);
 
 	info!("Volume speed test completed");
 

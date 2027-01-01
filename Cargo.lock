@@ -10097,6 +10097,7 @@ dependencies = [
  "sd-client",
  "sd-core",
  "sd-fs-watcher",
+ "sd-volume-guard",
  "semver",
  "serde",
  "serde_json",
@@ -10233,6 +10234,7 @@ dependencies = [
  "sd-task-system",
  "sd-timeline",
  "sd-utils",
+ "sd-volume-guard",
  "sea-orm",
  "sea-orm-migration",
  "serde",
@@ -10259,6 +10261,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "trash",
+ "unicode-normalization",
  "url",
  "uuid",
  "wasmer",
@@ -10593,6 +10596,13 @@ name = "sd-utils"
 version = "0.1.0"
 dependencies = [
  "thiserror 2.0.16",
+ "tracing",
+]
+
+[[package]]
+name = "sd-volume-guard"
+version = "0.1.0"
+dependencies = [
  "tracing",
 ]
 

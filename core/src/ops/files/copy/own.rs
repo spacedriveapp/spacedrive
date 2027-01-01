@@ -10,7 +10,15 @@ use std::{
 	sync::{Arc, Mutex},
 };
 
-use crate::service::network::protocol::staged_receive::identity;
+use super::paths::folded;
+use crate::service::network::protocol::staged_receive::numbers;
+
+/// Any file number but 0. An all-ones number is kept here, unlike in
+/// `identity`: two items that share it are then taken for one, which only
+/// leaves more in place.
+fn identity(path: &Path) -> Option<(u64, u64)> {
+	numbers(path).ok().filter(|&(_, file)| file != 0)
+}
 
 /// Shared by everything one job run puts in place.
 #[derive(Debug, Clone, Default)]
@@ -21,8 +29,9 @@ struct Items {
 	/// A volume that takes two names for one answers with one identity.
 	identities: HashSet<(u64, u64)>,
 	/// For a volume whose identities are missing or not stable: each path
-	/// without regard to case, and as it was written.
-	paths: HashMap<String, PathBuf>,
+	/// without regard to case or Unicode form, and as it was written. A
+	/// volume that keeps such names apart can hold several.
+	paths: HashMap<String, Vec<PathBuf>>,
 }
 
 impl OwnItems {
@@ -32,9 +41,7 @@ impl OwnItems {
 		let (items, path) = (self.0.clone(), path.to_path_buf());
 		let _ = tokio::task::spawn_blocking(move || {
 			let identity = identity(&path);
-			let mut items = items.lock().unwrap();
-			items.identities.extend(identity);
-			items.paths.insert(folded(&path), path);
+			items.lock().unwrap().note(path, identity);
 		})
 		.await;
 	}
@@ -54,19 +61,25 @@ impl OwnItems {
 }
 
 impl Items {
+	fn note(&mut self, path: PathBuf, identity: Option<(u64, u64)>) {
+		self.identities.extend(identity);
+		let spellings = self.paths.entry(folded(path.as_os_str())).or_default();
+		if !spellings.contains(&path) {
+			spellings.push(path);
+		}
+	}
+
 	fn holds(&self, path: &Path) -> bool {
 		let there = identity(path);
 		if there.is_some_and(|there| self.identities.contains(&there)) {
 			return true;
 		}
 		self.paths
-			.get(&folded(path))
-			.is_some_and(|ours| ours == path || (there.is_some() && identity(ours) == there))
+			.get(&folded(path.as_os_str()))
+			.into_iter()
+			.flatten()
+			.any(|ours| ours == path || (there.is_some() && identity(ours) == there))
 	}
-}
-
-fn folded(path: &Path) -> String {
-	path.to_string_lossy().to_lowercase()
 }
 
 /// The refusal of an item whose name another item of the same job has.
@@ -122,9 +135,36 @@ mod tests {
 	fn a_path_is_enough_without_an_identity() {
 		let path = Path::new("/nowhere/at/all/A.txt");
 		let mut items = Items::default();
-		items.paths.insert(folded(path), path.to_path_buf());
+		items.note(path.to_path_buf(), None);
 		assert!(items.holds(path));
 		assert!(!items.holds(Path::new("/nowhere/at/all/b.txt")));
+	}
+
+	/// A volume without identities that keeps both spellings holds two items.
+	#[test]
+	fn one_spelling_does_not_displace_another() {
+		let paths = ["/nowhere/\u{e9}.txt", "/nowhere/e\u{301}.txt"].map(Path::new);
+		let mut items = Items::default();
+		for path in paths {
+			items.note(path.to_path_buf(), None);
+		}
+		assert!(paths.iter().all(|path| items.holds(path)));
+	}
+
+	/// The identity noted first is left out, as on a volume where it changes.
+	/// Where the volume keeps both spellings, a hard link stands in.
+	#[test]
+	fn another_unicode_form_of_an_own_path_is_recognized() {
+		let dir = tempfile::tempdir().expect("tempdir");
+		let composed = dir.path().join("\u{e9}.txt");
+		let decomposed = dir.path().join("e\u{301}.txt");
+		std::fs::write(&composed, b"12").unwrap();
+		if !decomposed.exists() {
+			std::fs::hard_link(&composed, &decomposed).unwrap();
+		}
+		let mut items = Items::default();
+		items.note(composed, None);
+		assert!(items.holds(&decomposed));
 	}
 
 	#[tokio::test]

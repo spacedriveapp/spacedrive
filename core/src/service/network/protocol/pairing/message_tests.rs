@@ -3,14 +3,17 @@
 //! messages are read from its command channel and handed to the other node.
 
 use super::*;
-use crate::crypto::key_manager::KeyManager;
+use crate::crypto::key_manager::{Access, KeyManager};
 use crate::device::DeviceManager;
-use crate::service::network::core::event_loop::EventLoopCommand;
+use crate::service::network::core::event_loop::{EventLoopCommand, NetworkingEventLoop};
 use crate::service::network::utils::SilentLogger;
 use std::collections::BTreeMap;
 use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
+
+#[path = "prompt_tests.rs"]
+mod prompt_tests;
 
 pub(super) struct Node {
 	pub(super) handler: PairingProtocolHandler,
@@ -19,6 +22,8 @@ pub(super) struct Node {
 	commands: UnboundedReceiver<EventLoopCommand>,
 	pub(super) info: DeviceInfo,
 	pub(super) dir: TempDir,
+	keys: Arc<KeyManager>,
+	devices: Arc<DeviceManager>,
 }
 
 impl Node {
@@ -31,8 +36,8 @@ impl Node {
 		let devices =
 			Arc::new(DeviceManager::init(&path, keys.clone(), Some(name.to_string())).unwrap());
 		let registry = Arc::new(RwLock::new(DeviceRegistry::new(
-			devices,
-			keys,
+			devices.clone(),
+			keys.clone(),
 			Arc::new(SilentLogger),
 		)));
 		let identity = NetworkIdentity::new().await.unwrap();
@@ -45,6 +50,8 @@ impl Node {
 			commands,
 			info,
 			dir,
+			keys,
+			devices,
 		}
 	}
 
@@ -76,6 +83,19 @@ impl Node {
 		self.commands = commands;
 	}
 
+	/// Start the registry over with only what it stored.
+	async fn restart_registry(&self) {
+		let (devices, keys) = (self.devices.clone(), self.keys.clone());
+		let mut restored = DeviceRegistry::new(devices, keys, Arc::new(SilentLogger));
+		restored.load_paired_devices().await.unwrap();
+		*self.registry.write().await = restored;
+	}
+
+	async fn revoke(&self, device: Uuid) -> bool {
+		let mut registry = self.registry.write().await;
+		registry.revoke_device(device).await.is_ok()
+	}
+
 	pub(super) fn id(&self) -> Uuid {
 		self.info.device_id
 	}
@@ -91,11 +111,17 @@ impl Node {
 	/// The next pairing message this node sent, with its destination.
 	fn sent(&mut self) -> Option<(EndpointId, PairingMessage)> {
 		while let Ok(command) = self.commands.try_recv() {
-			if let EventLoopCommand::SendMessageToNode { node_id, data, .. }
-			| EventLoopCommand::SendVouch { node_id, data, .. } = command
-			{
-				return Some((node_id, serde_json::from_slice(&data).unwrap()));
-			}
+			let (node_id, data) = match command {
+				EventLoopCommand::SendMessageToNode { node_id, data, .. }
+				| EventLoopCommand::SendVouch { node_id, data, .. } => (node_id, data),
+				EventLoopCommand::SendCompletion {
+					node_id,
+					completion,
+					..
+				} => (node_id, completion.encode().unwrap()),
+				_ => continue,
+			};
+			return Some((node_id, serde_json::from_slice(&data).unwrap()));
 		}
 		None
 	}
@@ -313,6 +339,18 @@ fn vouch_request(voucher: &Node, info: &DeviceInfo) -> PairingMessage {
 	}
 }
 
+/// Answer a session's prompt about the device and node it showed.
+async fn confirm(node: &Node, session_id: Uuid, accepted: bool) -> Result<()> {
+	let (device, vouchee_node) = {
+		let pending = node.handler.pending_proxy_confirmations.read().await;
+		let open = pending.get(&session_id).expect("a prompt is open");
+		(open.vouchee_device_info.device_id, open.vouchee_node_id)
+	};
+	node.handler
+		.confirm_proxy_pairing(session_id, device, vouchee_node, accepted)
+		.await
+}
+
 /// A registry change made while a message is being handled.
 enum Change<'a> {
 	Pair(&'a DeviceInfo),
@@ -477,11 +515,7 @@ async fn vouch(
 	target.receive(request, voucher.node()).await;
 	if !auto_accept {
 		assert!(target.keys_for(vouchee.id()).await.is_none());
-		target
-			.handler
-			.confirm_proxy_pairing(session_id, true)
-			.await
-			.unwrap();
+		confirm(&target, session_id, true).await.unwrap();
 	}
 	let (to, response) = target.sent().expect("target answers the voucher");
 	assert_eq!(to, voucher.node());
@@ -1033,9 +1067,14 @@ async fn completion_keeps_devices_already_paired() {
 		.start_proxy_vouching(session_id, vec![first.id(), second.id()])
 		.await
 		.unwrap();
+	let first_id = first.id();
 	for target in [&mut first, &mut second] {
 		let request = queued_request(&voucher, target.id()).await;
 		target.receive(request, voucher.node()).await;
+		if target.id() == first_id {
+			// It unpaired the vouchee, so it is asked.
+			confirm(target, session_id, true).await.unwrap();
+		}
 		let (_, response) = target.sent().unwrap();
 		voucher.receive(response, target.node()).await;
 	}
@@ -1092,7 +1131,7 @@ async fn confirmation_repeats_the_vouch_checks() {
 	target.receive(request, voucher.node()).await;
 	target.register(&vouchee, PairingType::Direct).await;
 	let before = target.paired().await;
-	let confirmed = target.handler.confirm_proxy_pairing(session_id, true).await;
+	let confirmed = confirm(&target, session_id, true).await;
 	assert!(before == target.paired().await);
 	assert!(confirmed.is_err());
 	assert_eq!(
@@ -1114,7 +1153,7 @@ async fn confirmation_repeats_the_vouch_checks() {
 		.await
 		.unwrap();
 	let before = target.paired().await;
-	let confirmed = target.handler.confirm_proxy_pairing(session_id, true).await;
+	let confirmed = confirm(&target, session_id, true).await;
 	assert!(before == target.paired().await);
 	assert!(confirmed.is_err());
 	assert_eq!(
@@ -1560,5 +1599,382 @@ async fn a_vouch_for_a_paired_device_is_sent() {
 		target.receive(request, voucher.node()).await;
 		assert!(target.keys_for(vouchee.id()).await.is_some());
 		drop(connection);
+	}
+}
+
+/// A target that paired `voucher` and then unpaired the returned device.
+async fn target_without(voucher: &Node) -> (Node, DeviceInfo) {
+	let target = Node::new("target").await;
+	pair(voucher, &target).await;
+	let removed = other_device("removed").await;
+	target.register(&removed, PairingType::Direct).await;
+	assert!(target.revoke(removed.device_id).await);
+	(target, removed)
+}
+
+/// Deliver a vouch for `info`. Returns its session and whether the device was
+/// accepted at once; if not, the target must be asking about it.
+async fn deliver(voucher: &Node, target: &mut Node, info: &DeviceInfo) -> (Uuid, bool) {
+	let request = vouch_request(voucher, info);
+	let PairingMessage::ProxyPairingRequest { session_id, .. } = &request else {
+		unreachable!();
+	};
+	let session_id = *session_id;
+	target.receive(request, voucher.node()).await;
+	let accepted = target.keys_for(info.device_id).await.is_some();
+	let pending = target.handler.pending_proxy_confirmations.read().await;
+	assert_eq!(pending.contains_key(&session_id), !accepted);
+	drop(pending);
+	assert_eq!(target.sent().is_some(), accepted, "only an answer is sent");
+	(session_id, accepted)
+}
+
+#[tokio::test]
+async fn a_vouch_for_an_unpaired_device_asks_first() {
+	let voucher = Node::new("voucher").await;
+	let (mut target, removed) = target_without(&voucher).await;
+	let mut same_node = removed.clone();
+	same_node.device_id = Uuid::new_v4();
+	let mut same_id = other_device("same id").await;
+	same_id.device_id = removed.device_id;
+
+	for restarted in [false, true] {
+		if restarted {
+			target.restart_registry().await;
+		}
+		for info in [&removed, &same_node, &same_id] {
+			assert!(!deliver(&voucher, &mut target, info).await.1);
+		}
+		// Others are still accepted at once.
+		let other = other_device("other").await;
+		assert!(deliver(&voucher, &mut target, &other).await.1);
+	}
+
+	// Accepting it here pairs it, and settles the matter.
+	let (session_id, _) = deliver(&voucher, &mut target, &removed).await;
+	let confirmed = confirm(&target, session_id, true).await;
+	confirmed.unwrap();
+	target.restart_registry().await;
+	assert!(target.keys_for(removed.device_id).await.is_some());
+	let registry = target.registry.read().await;
+	assert!(!registry.vouch_needs_confirmation(&removed).await);
+}
+
+#[tokio::test]
+async fn a_vouch_asks_first_when_the_record_cannot_be_read() {
+	let voucher = Node::new("voucher").await;
+	let mut target = Node::new("target").await;
+	pair(&voucher, &target).await;
+	let info = other_device("vouchee").await;
+	let node = &info.network_fingerprint.node_id;
+	for key in [
+		format!("revoked_node_{node}"),
+		format!("revoked_device_{}", info.device_id),
+	] {
+		target.keys.set_fault(Access::Read, &key, true);
+		assert!(!deliver(&voucher, &mut target, &info).await.1, "{key}");
+		target.keys.set_fault(Access::Read, &key, false);
+	}
+	assert!(deliver(&voucher, &mut target, &info).await.1);
+}
+
+#[tokio::test]
+async fn unpairing_reports_a_record_it_could_not_write() {
+	let voucher = Node::new("voucher").await;
+	for restarted in [false, true] {
+		let mut target = Node::new("target").await;
+		pair(&voucher, &target).await;
+		let info = other_device("removed").await;
+		target.register(&info, PairingType::Direct).await;
+		let key = format!("revoked_node_{}", info.network_fingerprint.node_id);
+
+		target.keys.set_fault(Access::Write, &key, true);
+		assert!(!target.revoke(info.device_id).await);
+		assert!(!target.revoke(info.device_id).await, "it still fails");
+		assert!(!target.paired().await.1.contains_key(&info.device_id));
+		if restarted {
+			target.restart_registry().await;
+		}
+		assert!(!deliver(&voucher, &mut target, &info).await.1);
+
+		// Repeating it saves the node, even when only the ID was saved before.
+		target.keys.set_fault(Access::Write, &key, false);
+		assert!(target.revoke(info.device_id).await);
+		assert!(target.keys.get_secret(&key).await.is_ok());
+	}
+}
+
+/// The same device, as a vouch might name it after it got a new ID.
+fn under_new_id(info: &DeviceInfo) -> DeviceInfo {
+	let mut info = info.clone();
+	info.device_id = Uuid::new_v4();
+	info
+}
+
+#[tokio::test]
+async fn unpairing_survives_a_restart_when_its_record_could_not_be_written() {
+	let voucher = Node::new("voucher").await;
+	let mut target = Node::new("target").await;
+	pair(&voucher, &target).await;
+	let info = other_device("removed").await;
+	target.register(&info, PairingType::Direct).await;
+	let keys = [
+		format!("revoked_node_{}", info.network_fingerprint.node_id),
+		format!("revoked_device_{}", info.device_id),
+	];
+	for key in &keys {
+		target.keys.set_fault(Access::Write, key, true);
+	}
+	assert!(!target.revoke(info.device_id).await);
+
+	target.restart_registry().await;
+	assert!(target.keys_for(info.device_id).await.is_none());
+	let registry = target.registry.read().await;
+	assert!(registry.get_device_state(info.device_id).is_none());
+	drop(registry);
+	assert!(!deliver(&voucher, &mut target, &under_new_id(&info)).await.1);
+	let mut same_id = other_device("same id").await;
+	same_id.device_id = info.device_id;
+	assert!(!deliver(&voucher, &mut target, &same_id).await.1);
+	assert!(!target.revoke(info.device_id).await, "nothing is recorded");
+
+	// The saved pairing still leads to the node.
+	for key in &keys {
+		target.keys.set_fault(Access::Write, key, false);
+	}
+	assert!(target.revoke(info.device_id).await);
+	target.restart_registry().await;
+	assert!(!deliver(&voucher, &mut target, &under_new_id(&info)).await.1);
+}
+
+#[tokio::test]
+async fn pairing_again_under_a_new_id_clears_what_a_failed_removal_left() {
+	let target = Node::new("target").await;
+	let info = other_device("removed").await;
+	target.register(&info, PairingType::Direct).await;
+	let key = format!("revoked_node_{}", info.network_fingerprint.node_id);
+	target.keys.set_fault(Access::Write, &key, true);
+	assert!(!target.revoke(info.device_id).await);
+	target.keys.set_fault(Access::Write, &key, false);
+
+	let renamed = under_new_id(&info);
+	target.register(&renamed, PairingType::Direct).await;
+	target.restart_registry().await;
+	assert!(target.keys_for(renamed.device_id).await.is_some());
+	assert!(target.keys_for(info.device_id).await.is_none());
+	let record = format!("paired_device_{}", info.device_id);
+	assert!(target.keys.get_secret(&record).await.is_err());
+}
+
+#[tokio::test]
+async fn unpairing_ends_access_when_every_write_fails() {
+	let target = Node::new("target").await;
+	let info = other_device("removed").await;
+	target.register(&info, PairingType::Direct).await;
+	let node = info.network_fingerprint.node_id.parse().unwrap();
+	for key in [
+		format!("revoked_node_{node}"),
+		format!("revoked_device_{}", info.device_id),
+		format!("paired_device_{}", info.device_id),
+		"paired_devices_list".to_string(),
+	] {
+		target.keys.set_fault(Access::Write, &key, true);
+	}
+	let lease = target.registry.read().await.lease_for_node(node).unwrap();
+
+	assert!(!target.revoke(info.device_id).await);
+	assert!(!lease.is_active());
+	let registry = target.registry.read().await;
+	assert!(registry.lease_for_node(node).is_none());
+	let reconnect = registry.get_auto_reconnect_devices().await.unwrap();
+	assert!(reconnect.is_empty());
+}
+
+#[tokio::test]
+async fn a_saved_pairing_with_a_revocation_record_does_not_load() {
+	let target = Node::new("target").await;
+	let device = Node::new("device").await;
+	pair(&target, &device).await;
+	for key in [
+		format!("revoked_node_{}", device.node()),
+		format!("revoked_device_{}", device.id()),
+	] {
+		// As left by a stop between saving the record and removing the pairing.
+		let node = device.node().to_string();
+		target.keys.set_secret(&key, node.as_bytes()).await.unwrap();
+		target.restart_registry().await;
+		assert!(target.keys_for(device.id()).await.is_none(), "{key}");
+		let registry = target.registry.read().await;
+		assert!(registry.get_device_state(device.id()).is_none(), "{key}");
+		drop(registry);
+
+		pair(&target, &device).await;
+		target.restart_registry().await;
+		assert!(target.keys_for(device.id()).await.is_some(), "{key}");
+	}
+}
+
+#[tokio::test]
+async fn unpairing_again_keeps_the_node_when_its_record_cannot_be_read() {
+	let voucher = Node::new("voucher").await;
+	let (mut target, info) = target_without(&voucher).await;
+	target.restart_registry().await;
+	let key = format!("revoked_device_{}", info.device_id);
+
+	target.keys.set_fault(Access::Read, &key, true);
+	assert!(!target.revoke(info.device_id).await);
+	target.keys.set_fault(Access::Read, &key, false);
+
+	let node = target.keys.get_secret(&key).await.unwrap();
+	assert_eq!(node, info.network_fingerprint.node_id.as_bytes());
+	assert!(target.revoke(info.device_id).await);
+	assert!(!deliver(&voucher, &mut target, &under_new_id(&info)).await.1);
+}
+
+#[tokio::test]
+async fn unpairing_an_unknown_device_is_not_a_success() {
+	let target = Node::new("target").await;
+	assert!(!target.revoke(Uuid::new_v4()).await);
+}
+
+#[tokio::test]
+async fn pairing_directly_again_settles_an_earlier_removal() {
+	let voucher = Node::new("voucher").await;
+	let target = Node::new("target").await;
+	let device = Node::new("device").await;
+	pair(&voucher, &target).await;
+	pair(&target, &device).await;
+	assert!(target.revoke(device.id()).await);
+	assert!(device.revoke(target.id()).await);
+	target.restart_registry().await;
+
+	pair(&target, &device).await;
+	for restarted in [false, true] {
+		if restarted {
+			target.restart_registry().await;
+		}
+		assert!(target.keys_for(device.id()).await.is_some());
+		let registry = target.registry.read().await;
+		assert!(!registry.vouch_needs_confirmation(&device.info).await);
+	}
+}
+
+#[tokio::test]
+async fn a_completion_leaves_out_a_device_that_was_unpaired_here() {
+	let voucher = Node::new("voucher").await;
+	let vouchee = Node::new("vouchee").await;
+	let session_id = pair(&voucher, &vouchee).await;
+	let removed = other_device("removed").await;
+	let added = other_device("added").await;
+	vouchee.register(&removed, PairingType::Direct).await;
+	assert!(vouchee.revoke(removed.device_id).await);
+	vouchee.restart_registry().await;
+
+	let only = completion(session_id, voucher.id(), vec![entry(&removed)]);
+	assert_refused(&vouchee, only, voucher.node(), "only the removed one").await;
+	let both = vec![entry(&removed), entry(&added)];
+	let both = completion(session_id, voucher.id(), both);
+	vouchee.receive(both, voucher.node()).await;
+	assert!(vouchee.keys_for(removed.device_id).await.is_none());
+	assert!(vouchee.keys_for(added.device_id).await.is_some());
+}
+
+/// Hand the voucher's queued messages to a real event loop, and return what
+/// reaches `remote` for the first one.
+async fn written(voucher: &mut Node, remote: &Endpoint) -> Vec<u8> {
+	let (events, _) = tokio::sync::broadcast::channel(8);
+	let event_loop = NetworkingEventLoop::new(
+		voucher.handler.endpoint.clone().unwrap(),
+		Arc::new(RwLock::new(
+			crate::service::network::protocol::ProtocolRegistry::new(),
+		)),
+		voucher.registry.clone(),
+		events,
+		voucher.identity.clone(),
+		Default::default(),
+		Default::default(),
+		Arc::new(SilentLogger),
+	);
+	let commands = event_loop.command_sender();
+	event_loop.start().await.unwrap();
+	while let Ok(command) = voucher.commands.try_recv() {
+		if matches!(
+			command,
+			EventLoopCommand::SendVouch { .. }
+				| EventLoopCommand::SendCompletion { .. }
+				| EventLoopCommand::SendMessageToNode { .. }
+		) {
+			commands.send(command).unwrap();
+		}
+	}
+	let read = async {
+		let conn = remote.accept().await.unwrap().await.unwrap();
+		let (_, mut recv) = conn.accept_bi().await.unwrap();
+		recv.read_to_end(MAX_MESSAGE_SIZE).await.unwrap()
+	};
+	let data = tokio::time::timeout(std::time::Duration::from_secs(30), read)
+		.await
+		.expect("the stream ends");
+	commands.send(EventLoopCommand::Shutdown).unwrap();
+	data
+}
+
+#[tokio::test]
+async fn a_waiting_vouch_is_written_only_while_both_devices_are_paired() {
+	for unpaired in [None, Some("target"), Some("vouchee")] {
+		let mut voucher = Node::new("voucher").await;
+		let vouchee = Node::new("vouchee").await;
+		let target = Node::new("target").await;
+		pair(&voucher, &target).await;
+		let session_id = pair(&voucher, &vouchee).await;
+		let (remote, _far) = reach(&mut voucher, &target).await;
+		voucher
+			.handler
+			.start_proxy_vouching(session_id, vec![target.id()])
+			.await
+			.unwrap();
+		for (name, id) in [("target", target.id()), ("vouchee", vouchee.id())] {
+			if unpaired == Some(name) {
+				assert!(voucher.revoke(id).await);
+			}
+		}
+		let data = written(&mut voucher, &remote).await;
+		assert_eq!(data.is_empty(), unpaired.is_some(), "{unpaired:?}");
+	}
+}
+
+#[tokio::test]
+async fn a_waiting_completion_is_written_only_while_its_devices_are_paired() {
+	for unpaired in [None, Some("accepted"), Some("vouchee")] {
+		let mut voucher = Node::new("voucher").await;
+		let vouchee = Node::new("vouchee").await;
+		let mut accepted = Node::new("accepted").await;
+		pair(&voucher, &accepted).await;
+		let session_id = pair(&voucher, &vouchee).await;
+		voucher
+			.handler
+			.start_proxy_vouching(session_id, vec![accepted.id()])
+			.await
+			.unwrap();
+		let request = queued_request(&voucher, accepted.id()).await;
+		accepted.receive(request, voucher.node()).await;
+		let (_, response) = accepted.sent().unwrap();
+		voucher.receive(response, accepted.node()).await;
+
+		let (remote, _far) = reach(&mut voucher, &vouchee).await;
+		for (name, id) in [("accepted", accepted.id()), ("vouchee", vouchee.id())] {
+			if unpaired == Some(name) {
+				assert!(voucher.revoke(id).await);
+			}
+		}
+		let data = written(&mut voucher, &remote).await;
+		// Without the accepted device, the rest of the completion still goes.
+		assert_eq!(data.is_empty(), unpaired == Some("vouchee"), "{unpaired:?}");
+		if let Some(message) = data.get(4..) {
+			let message = serde_json::from_slice(message).unwrap();
+			vouchee.receive(message, voucher.node()).await;
+		}
+		let registered = vouchee.keys_for(accepted.id()).await.is_some();
+		assert_eq!(registered, unpaired.is_none(), "{unpaired:?}");
 	}
 }

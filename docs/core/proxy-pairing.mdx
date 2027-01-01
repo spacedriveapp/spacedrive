@@ -160,6 +160,9 @@ The vouching session is driven by resource updates. Events are only needed for c
 pub enum Event {
     ProxyPairingConfirmationRequired {
         session_id: Uuid,
+        vouchee_device_id: Uuid,
+        vouchee_node_id: String,
+        reason: VouchPromptReason,
         vouchee_device_name: String,
         vouchee_device_os: String,
         voucher_device_name: String,
@@ -173,6 +176,20 @@ pub enum Event {
     },
 }
 ```
+
+The voucher chooses the device names in a prompt, so the device ID and node ID are what identify the device. `reason` says why this device is asking:
+
+- `ConfirmationRequired`: vouched devices are not accepted automatically here.
+- `UnpairedHere`: the device or its node was unpaired here and has not paired since.
+- `UnpairingUnknown`: whether it was unpaired here could not be read.
+
+A session has at most one open prompt. Further requests for it change nothing until it is answered or expires.
+
+### How long a prompt stays open
+
+A prompt stays open for `vouch_response_timeout`, at most 300 seconds, counted from when the voucher signed the request. A request that arrives late gets up to 15 seconds of slack. An answer after that pairs nothing.
+
+The voucher waits for the longer of its own `vouch_response_timeout` and 300 seconds, plus 30 seconds, so it is still waiting when any prompt closes. A target that does not answer therefore holds up the completion for at least 330 seconds.
 
 ## Actions
 
@@ -191,6 +208,9 @@ pub struct PairVouchOutput {
 
 pub struct PairConfirmProxyInput {
     pub session_id: Uuid,
+    /// The device and node the prompt showed
+    pub vouchee_device_id: Uuid,
+    pub vouchee_node_id: String,
     pub accepted: bool,
 }
 
@@ -213,7 +233,7 @@ pub struct PairConfirmProxyOutput {
    - Offline devices move to `Queued` and are stored in `vouching_queue`.
 8. Responses update the vouch status to `Accepted` or `Rejected`.
 9. When all vouches reach a terminal state, the session becomes `Completed`.
-10. The voucher sends `ProxyPairingComplete` to the vouchee.
+10. The voucher sends `ProxyPairingComplete` to the vouchee. It lists the accepted devices still paired with the voucher when it is written.
 
 The first `Accepted`, `Rejected` or `Unreachable` status a device gets in a round is final. Later changes to it are ignored.
 
@@ -331,7 +351,7 @@ Processing logic:
 
 1. A worker polls the queue every 10 seconds.
 2. If a target device is online, send `ProxyPairingRequest` and move the vouch to `Waiting`.
-3. Remove entries after success or after the max retry count.
+3. Remove entries after an answer, after the max retry count of failed sends, or when the wait for a sent vouch ends.
 4. Delete entries after `expires_at`.
 
 ## Configuration
@@ -350,7 +370,7 @@ Suggested defaults:
 - `auto_accept_vouched`: true
 - `auto_vouch_to_all`: false
 - `vouch_signature_max_age`: 300
-- `vouch_response_timeout`: 30
+- `vouch_response_timeout`: 60
 
 ## Security checks
 

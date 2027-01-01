@@ -9,7 +9,8 @@
 
 use crate::context::CoreContext;
 use crate::ops::indexing::arena::Arena;
-use crate::service::network::core::BYTERANGE_ALPN;
+use crate::service::network::core::{NetworkingService, BYTERANGE_ALPN};
+use crate::service::network::device::PairingLease;
 use crate::service::network::protocol::{
 	byterange::{
 		read_frame, write_frame, ByteRangeRequest, ByteRangeResponse, RemoteDeviceFacts,
@@ -375,7 +376,26 @@ async fn restore_artifact(replica_dir: &std::path::Path, info: &RemoteSourceInfo
 /// the evidence that it existed: the bytes move to `mounts-revoked` rather
 /// than being deleted, and re-pairing rebuilds replicas through an ordinary
 /// sync. Returns how many loaded shares were dropped.
+///
+/// Call it once the device was revoked. It waits for a sync that is finishing,
+/// which would otherwise put back what is dropped here; the end of the pairing
+/// stops one that waits for the device. A sync under a newer pairing that ran
+/// first has dropped them already, and what it holds now stays.
 pub async fn drop_device_replicas(context: &Arc<CoreContext>, device_id: Uuid) -> usize {
+	let lock = sync_lock(device_id);
+	let _guard = lock.lock().await;
+	let networking = context.networking.read().await.clone();
+	if let Some(networking) = networking {
+		let registry = networking.device_registry();
+		if !registry.write().await.take_revoked_replicas(device_id) {
+			return 0;
+		}
+	}
+	remove_replicas(context, device_id).await
+}
+
+/// Drop what is held of a device. The caller holds its sync lock.
+async fn remove_replicas(context: &Arc<CoreContext>, device_id: Uuid) -> usize {
 	let dropped = {
 		let mut shares = shares_map().write().await;
 		let ids: Vec<Uuid> = shares
@@ -466,6 +486,38 @@ pub async fn add_device_summaries(
 	}
 }
 
+/// The networking service, with the node of a paired device and a lease on its
+/// pairing.
+async fn paired_node(
+	context: &CoreContext,
+	device_id: Uuid,
+) -> anyhow::Result<(Arc<NetworkingService>, iroh::EndpointId, PairingLease)> {
+	let networking = context
+		.networking
+		.read()
+		.await
+		.clone()
+		.ok_or_else(|| anyhow::anyhow!("networking service not available"))?;
+	let (node_id, lease) = {
+		let registry = networking.device_registry();
+		let registry = registry.read().await;
+		registry
+			.lease_for_device(device_id)
+			.ok_or_else(|| anyhow::anyhow!("device {device_id} is not connected"))?
+	};
+	Ok((networking, node_id, lease))
+}
+
+/// Refuse to publish anything from a device whose pairing has ended.
+fn ensure_paired(lease: &PairingLease) -> anyhow::Result<()> {
+	anyhow::ensure!(
+		lease.is_active(),
+		"device {} is no longer paired",
+		lease.device_id()
+	);
+	Ok(())
+}
+
 /// Open a fresh bi-stream to a paired device and send one request.
 async fn request(
 	context: &Arc<CoreContext>,
@@ -475,36 +527,22 @@ async fn request(
 	ByteRangeResponse,
 	Box<dyn tokio::io::AsyncRead + Send + Unpin>,
 )> {
-	let networking = context
-		.networking
-		.read()
-		.await
-		.clone()
-		.ok_or_else(|| anyhow::anyhow!("networking service not available"))?;
-
-	let (node_id, lease) = {
-		let registry = networking.device_registry();
-		let registry = registry.read().await;
-		registry
-			.lease_for_device(device_id)
-			.ok_or_else(|| anyhow::anyhow!("device {device_id} is not connected"))?
-	};
+	let (networking, node_id, lease) = paired_node(context, device_id).await?;
 	let endpoint = networking
 		.endpoint()
 		.ok_or_else(|| anyhow::anyhow!("networking endpoint not available"))?
 		.clone();
 
-	let connection = endpoint
-		.connect(iroh::EndpointAddr::new(node_id), BYTERANGE_ALPN)
-		.await
+	let connection = lease
+		.while_paired(endpoint.connect(iroh::EndpointAddr::new(node_id), BYTERANGE_ALPN))
+		.await?
 		.map_err(|e| anyhow::anyhow!("connect failed: {e}"))?;
-	anyhow::ensure!(lease.is_active(), "device {device_id} is no longer paired");
-	let (mut send, recv) = connection
-		.open_bi()
-		.await
+	let (mut send, recv) = lease
+		.while_paired(connection.open_bi())
+		.await?
 		.map_err(|e| anyhow::anyhow!("open_bi failed: {e}"))?;
 
-	write_frame(&mut send, req).await?;
+	write_frame(&mut lease.guard(&mut send), req).await?;
 	// Half-close tells the server the request is complete.
 	let _ = send.finish();
 
@@ -683,7 +721,7 @@ static SIDECAR_PULLS: OnceLock<std::sync::Mutex<HashSet<Uuid>>> = OnceLock::new(
 /// has written past what this device holds. One copy per source at a time,
 /// run beside the replication pass rather than inside it, since the first one
 /// can be a gigabyte.
-fn copy_sidecars(context: &Arc<CoreContext>, device_id: Uuid, info: &RemoteSourceInfo) {
+fn copy_sidecars(context: &Arc<CoreContext>, lease: &PairingLease, info: &RemoteSourceInfo) {
 	if info.sidecar_cursor == 0 {
 		return;
 	}
@@ -692,9 +730,10 @@ fn copy_sidecars(context: &Arc<CoreContext>, device_id: Uuid, info: &RemoteSourc
 		return;
 	}
 	let context = context.clone();
+	let lease = lease.clone();
 	let info = info.clone();
 	tokio::spawn(async move {
-		match pull_sidecars(&context, device_id, &info).await {
+		match pull_sidecars(&context, &lease, &info).await {
 			Ok(0) => {}
 			Ok(copied) => {
 				tracing::info!(source = %info.id, copied, "copied thumbnail sidecars from peer")
@@ -709,15 +748,23 @@ fn copy_sidecars(context: &Arc<CoreContext>, device_id: Uuid, info: &RemoteSourc
 /// its owner has written. Returns how many were copied.
 async fn pull_sidecars(
 	context: &Arc<CoreContext>,
-	device_id: Uuid,
+	lease: &PairingLease,
 	info: &RemoteSourceInfo,
 ) -> anyhow::Result<usize> {
+	let device_id = lease.device_id();
 	let file = sidecar_copy_file(context, device_id, info.id);
-	let copy = context
-		.thumbs
-		.sidecar_store(&file)
-		.await
-		.ok_or_else(|| anyhow::anyhow!("cannot open {}", file.display()))?;
+	let copy = {
+		// Opening creates the replica folder, so it must not follow the drop
+		// of a device's replicas.
+		let lock = sync_lock(device_id);
+		let _guard = lock.lock().await;
+		ensure_paired(lease)?;
+		context
+			.thumbs
+			.sidecar_store(&file)
+			.await
+			.ok_or_else(|| anyhow::anyhow!("cannot open {}", file.display()))?
+	};
 	let (held, cursor) = copy.mark().await?;
 	if held == info.sidecar_store && cursor >= info.sidecar_cursor {
 		return Ok(0);
@@ -1221,7 +1268,7 @@ async fn receive_artifact<R: tokio::io::AsyncRead + Unpin + ?Sized>(
 /// routinely older, because the owner saves live state before serving.
 async fn validate_and_publish(
 	replica_dir: &std::path::Path,
-	device_id: Uuid,
+	lease: &PairingLease,
 	device_label: &str,
 	info: &RemoteSourceInfo,
 	generation: u64,
@@ -1241,11 +1288,12 @@ async fn validate_and_publish(
 		}
 	};
 
+	ensure_paired(lease)?;
 	let snapshot_path = replica_dir.join(format!("{}.snapshot", info.id.simple()));
 	tokio::fs::rename(tmp_path, &snapshot_path).await?;
 
 	let share = Arc::new(RemoteShare {
-		device_id,
+		device_id: lease.device_id(),
 		device_label: device_label.to_string(),
 		generation,
 		info: info.clone(),
@@ -1276,12 +1324,13 @@ async fn arena_from_database(
 /// siblings' metadata inside an arena snapshot.
 async fn fetch_database_and_publish(
 	context: &Arc<CoreContext>,
-	device_id: Uuid,
+	lease: &PairingLease,
 	device_label: &str,
 	replica_dir: &Path,
 	info: &RemoteSourceInfo,
 ) -> Result<(), FetchError> {
 	let started = std::time::Instant::now();
+	let device_id = lease.device_id();
 	let source_id = info.id;
 	let owner = TransferOwner {
 		events: Some(context.events.clone()),
@@ -1289,7 +1338,7 @@ async fn fetch_database_and_publish(
 		device_label,
 		info,
 	};
-	let (part, header) = transfer_artifact(replica_dir, &owner, |offset| async move {
+	let transfer = transfer_artifact(replica_dir, &owner, |offset| async move {
 		let req = if offset == 0 {
 			ByteRangeRequest::FetchDatabase { source_id }
 		} else {
@@ -1311,8 +1360,11 @@ async fn fetch_database_and_publish(
 			)),
 			other => anyhow::bail!("unexpected response: {other:?}"),
 		}
-	})
-	.await?;
+	});
+	let (part, header) = lease
+		.while_paired(transfer)
+		.await
+		.map_err(|err| FetchError::Failed(err.into()))??;
 
 	// The parse-and-rebuild is the gate: the complete database must open
 	// read-only and yield an arena before it may replace anything.
@@ -1336,6 +1388,7 @@ async fn fetch_database_and_publish(
 	// The pool must release its handle before the file moves.
 	db.pool().close().await;
 
+	ensure_paired(lease).map_err(FetchError::Failed)?;
 	let db_path = replica_dir.join(format!("{}.db", info.id.simple()));
 	tokio::fs::rename(&part, &db_path)
 		.await
@@ -1369,12 +1422,13 @@ async fn fetch_database_and_publish(
 /// attempt and the previously published artifact and share untouched.
 async fn fetch_and_publish(
 	context: &Arc<CoreContext>,
-	device_id: Uuid,
+	lease: &PairingLease,
 	device_label: &str,
 	replica_dir: &Path,
 	info: &RemoteSourceInfo,
 ) -> Result<(), FetchError> {
 	let started = std::time::Instant::now();
+	let device_id = lease.device_id();
 	let source_id = info.id;
 	let owner = TransferOwner {
 		events: Some(context.events.clone()),
@@ -1382,7 +1436,7 @@ async fn fetch_and_publish(
 		device_label,
 		info,
 	};
-	let (part, header) = transfer_artifact(replica_dir, &owner, |offset| async move {
+	let transfer = transfer_artifact(replica_dir, &owner, |offset| async move {
 		let req = if offset == 0 {
 			ByteRangeRequest::FetchSnapshot { source_id }
 		} else {
@@ -1404,8 +1458,11 @@ async fn fetch_and_publish(
 			)),
 			other => anyhow::bail!("unexpected response: {other:?}"),
 		}
-	})
-	.await?;
+	});
+	let (part, header) = lease
+		.while_paired(transfer)
+		.await
+		.map_err(|err| FetchError::Failed(err.into()))??;
 
 	// An owner that predates header identity sends zero; the listing's
 	// generation is then the only name these bytes have.
@@ -1414,16 +1471,9 @@ async fn fetch_and_publish(
 	} else {
 		info.generation
 	};
-	validate_and_publish(
-		replica_dir,
-		device_id,
-		device_label,
-		info,
-		generation,
-		&part,
-	)
-	.await
-	.map_err(FetchError::Failed)?;
+	validate_and_publish(replica_dir, lease, device_label, info, generation, &part)
+		.await
+		.map_err(FetchError::Failed)?;
 	tracing::info!(
 		source = %info.id,
 		generation,
@@ -1443,6 +1493,18 @@ pub async fn sync_device(
 ) -> anyhow::Result<usize> {
 	let lock = sync_lock(device_id);
 	let _guard = lock.lock().await;
+	// What this pass learns is published only while the pairing it started
+	// under lasts.
+	let (networking, _, lease) = paired_node(context, device_id).await?;
+	// Replicas from a revoked pairing go before this one adds its own.
+	let revoked = {
+		let registry = networking.device_registry();
+		let mut registry = registry.write().await;
+		registry.take_revoked_replicas(device_id)
+	};
+	if revoked {
+		remove_replicas(context, device_id).await;
+	}
 	let (response, _) = request(context, device_id, &ByteRangeRequest::ListSources).await?;
 	let sources = match response {
 		ByteRangeResponse::Sources(s) => s,
@@ -1456,6 +1518,7 @@ pub async fn sync_device(
 	// answers with an error; totals then just omit that device.
 	match request(context, device_id, &ByteRangeRequest::DeviceSummary).await {
 		Ok((ByteRangeResponse::DeviceSummary(summary), _)) => {
+			ensure_paired(&lease)?;
 			summaries_map().write().await.insert(device_id, summary);
 		}
 		Ok((other, _)) => {
@@ -1483,12 +1546,14 @@ pub async fn sync_device(
 		}
 	};
 
+	ensure_paired(&lease)?;
 	let replica_dir = replica_dir(context, device_id);
 	tokio::fs::create_dir_all(&replica_dir).await?;
 	prune_parts(&replica_dir, &sources).await;
 
 	let mut synced = 0usize;
 	for info in &sources {
+		ensure_paired(&lease)?;
 		// A replica built from the same snapshot the owner still holds is
 		// current. A moved generation always transfers; dirtiness alone is
 		// paced, since a machine that keeps writing would otherwise cost a
@@ -1518,7 +1583,7 @@ pub async fn sync_device(
 			// exactly its records. An owner too old to export one still
 			// answers on the snapshot path; a transfer that broke partway
 			// is retried as a database, since its partial file is waiting.
-			match fetch_database_and_publish(context, device_id, &device_label, &replica_dir, info)
+			match fetch_database_and_publish(context, &lease, &device_label, &replica_dir, info)
 				.await
 			{
 				Ok(()) => Ok(()),
@@ -1528,18 +1593,19 @@ pub async fn sync_device(
 						%err,
 						"database fetch unavailable; falling back to the arena snapshot"
 					);
-					fetch_and_publish(context, device_id, &device_label, &replica_dir, info).await
+					fetch_and_publish(context, &lease, &device_label, &replica_dir, info).await
 				}
 				Err(err) => Err(err),
 			}
 		} else {
-			fetch_and_publish(context, device_id, &device_label, &replica_dir, info).await
+			fetch_and_publish(context, &lease, &device_label, &replica_dir, info).await
 		};
 		match fetched {
 			Ok(()) => {
 				note_fetch_outcome(info.id, true);
 				synced += 1;
 			}
+			Err(err) if !lease.is_active() => return Err(anyhow::anyhow!("{err}")),
 			Err(err) if super::replication::paused() => {
 				// A pause is not the owner failing; no backoff accrues.
 				tracing::info!(source = %info.id, %err, "artifact fetch stopped by pause");
@@ -1557,7 +1623,7 @@ pub async fn sync_device(
 
 	if !super::replication::paused() {
 		for info in &sources {
-			copy_sidecars(context, device_id, info);
+			copy_sidecars(context, &lease, info);
 		}
 	}
 
@@ -1587,6 +1653,7 @@ pub async fn sync_device(
 			}
 		}
 	}
+	ensure_paired(&lease)?;
 	write_manifest(
 		&replica_dir,
 		&ReplicaManifest {
@@ -1603,10 +1670,19 @@ pub async fn sync_device(
 }
 
 #[cfg(test)]
+pub(crate) mod testing {
+	/// Stand in for a running sync of the device until the guard drops.
+	pub(crate) async fn hold_sync(device_id: super::Uuid) -> tokio::sync::OwnedMutexGuard<()> {
+		super::sync_lock(device_id).lock_owned().await
+	}
+}
+
+#[cfg(test)]
 mod tests {
 	use super::*;
 	use crate::ops::indexing::metadata::EntryMetadata;
 	use crate::ops::indexing::state::EntryKind;
+	use crate::service::network::utils::framing::testing::{pair, registry};
 
 	fn info(id: Uuid, root: &str, count: u64) -> RemoteSourceInfo {
 		RemoteSourceInfo {
@@ -1840,6 +1916,27 @@ mod tests {
 			.expect("artifact");
 	}
 
+	/// A delivery that is complete when the pairing ends is not published.
+	#[tokio::test]
+	async fn a_delivery_is_not_published_after_the_pairing() {
+		let base = tempfile::tempdir().expect("dir");
+		let (registry, _dir) = registry();
+		let (device_id, _) = pair(&registry).await;
+		let (_, lease) = registry.read().await.lease_for_device(device_id).unwrap();
+		let source_id = Uuid::now_v7();
+		let tmp = base.path().join("incoming.tmp");
+		snapshot_bytes_for(source_id, "/mnt/pool/kept", &tmp);
+		let listing = info(source_id, "/mnt/pool/kept", 2);
+		let mut registry = registry.write().await;
+		registry.revoke_device(device_id).await.unwrap();
+
+		let refused = validate_and_publish(base.path(), &lease, "owner", &listing, 7, &tmp).await;
+		assert!(refused.is_err());
+		assert!(remote_share(source_id).await.is_none());
+		let artifact = base.path().join(format!("{}.snapshot", source_id.simple()));
+		assert!(!artifact.exists());
+	}
+
 	/// The owner saves live state before serving, so the delivered artifact
 	/// is routinely newer than the listing that prompted the fetch. What gets
 	/// recorded is the header's generation for the bytes received, never the
@@ -1856,7 +1953,10 @@ mod tests {
 			listing.generation, 7,
 			"the listing advertises an older generation"
 		);
-		validate_and_publish(base.path(), Uuid::now_v7(), "owner", &listing, 42, &tmp)
+		let (registry, _dir) = registry();
+		let (device_id, _) = pair(&registry).await;
+		let (_, lease) = registry.read().await.lease_for_device(device_id).unwrap();
+		validate_and_publish(base.path(), &lease, "owner", &listing, 42, &tmp)
 			.await
 			.expect("publish");
 
@@ -1877,19 +1977,21 @@ mod tests {
 	async fn a_corrupt_delivery_never_replaces_a_good_artifact() {
 		let base = tempfile::tempdir().expect("dir");
 		let source_id = Uuid::now_v7();
-		let device_id = Uuid::now_v7();
+		let (registry, _dir) = registry();
+		let (device_id, _) = pair(&registry).await;
+		let (_, lease) = registry.read().await.lease_for_device(device_id).unwrap();
 
 		let good_tmp = base.path().join("good.tmp");
 		snapshot_bytes_for(source_id, "/mnt/pool/kept", &good_tmp);
 		let listing = info(source_id, "/mnt/pool/kept", 2);
-		validate_and_publish(base.path(), device_id, "owner", &listing, 7, &good_tmp)
+		validate_and_publish(base.path(), &lease, "owner", &listing, 7, &good_tmp)
 			.await
 			.expect("publish the good artifact");
 
 		let bad_tmp = base.path().join("bad.tmp");
 		std::fs::write(&bad_tmp, b"not a snapshot").expect("junk");
 		let refused =
-			validate_and_publish(base.path(), device_id, "owner", &listing, 9, &bad_tmp).await;
+			validate_and_publish(base.path(), &lease, "owner", &listing, 9, &bad_tmp).await;
 		assert!(refused.is_err(), "junk must not publish");
 		assert!(!bad_tmp.exists(), "the failed temporary is cleaned up");
 

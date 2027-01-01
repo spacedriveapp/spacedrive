@@ -124,9 +124,9 @@ impl CoreAction for DeviceRevokeAction {
 		}
 
 		if let Some(e) = unsaved {
-			tracing::error!("Failed to remove device from network persistence: {}", e);
+			tracing::error!("The revocation is incomplete: {}", e);
 			return Err(ActionError::Internal(format!(
-				"The device is disconnected, but its saved pairing could not be removed, so it may return after a restart. Revoke it again. {e}"
+				"Access for this device ID has ended, but the revocation is incomplete. If a read or write failed, access has ended only for now: one disk error can be enough for the device to come back as paired after a restart. In that case, revoke it again, and if that fails, restart Spacedrive, including its daemon, and then revoke it again. Cause: {e}"
 			)));
 		}
 
