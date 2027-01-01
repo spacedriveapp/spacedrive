@@ -6,8 +6,9 @@
 //! not" toast with its message. One that gets no answer may have been taken,
 //! so its toast says the result is unknown and the folder reloads.
 //!
-//! No client trait reads a job's outcome yet, so the folder reloads twice on
-//! a short timer to show whatever the job did.
+//! The folder reloads twice on a short timer after a job is queued, and again
+//! when the daemon says the job ended ([`crate::ops::basics`], which also
+//! says how it ended). "Finished" is not "succeeded" there either.
 //!
 //! Every op here reads the folder's selection, which a search hides, so none
 //! runs while the session searches, nor while the pane's rows are not those
@@ -148,7 +149,9 @@ impl ExplorerPane {
 		self.toast(Toast::error(title.into()).body(body.into()), cx);
 	}
 
-	pub(super) fn target(&self, window: &Window, cx: &mut App) -> Option<OpTarget> {
+	/// Where to send a file command. The job it starts is watched from here.
+	pub(super) fn target(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<OpTarget> {
+		self.watch_jobs(window, cx);
 		match OpTarget::of(window, cx) {
 			Ok(target) => Some(target),
 			Err(why) => {

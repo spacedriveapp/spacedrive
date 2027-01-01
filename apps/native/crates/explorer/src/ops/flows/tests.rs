@@ -17,8 +17,8 @@ use sd_native_model::{ExplorerSession, Row, RowId, RowSource as _, WindowCx};
 use sd_native_services::memory::{file, MemoryClient};
 use sd_native_services::wire::{
 	CreateFolderInput, CreateFolderOutput, Device, DirectoryListingInput, DirectoryListingOutput,
-	EntryKind, File, FileConflictResolution, FileCopyInput, FileDeleteInput, FileRenameInput,
-	JobReceipt, LibraryInfo, OperatingSystem,
+	EntryKind, Event, File, FileConflictResolution, FileCopyInput, FileDeleteInput,
+	FileRenameInput, JobReceipt, LibraryInfo, OperatingSystem,
 };
 use sd_native_services::{Clients, ExplorerClient, FileOpsClient};
 use sd_native_ui::ToastKind;
@@ -1762,4 +1762,85 @@ fn a_file_is_not_added_to_locations(cx: &mut TestAppContext) {
 	f.select(&["a.txt"]);
 	f.run(MenuCommand::AddToLocations);
 	assert!(f.toasts().is_empty());
+}
+
+impl Fixture {
+	fn hear(&mut self, event: Event) {
+		self.cx.update(|window, cx| {
+			let _ = WindowCx::get(window, cx).unwrap().events.send(event);
+		});
+		self.cx.run_until_parked();
+	}
+
+	fn titles(&self) -> Vec<String> {
+		self.pane.read_with(&self.cx, |pane, _| {
+			let log = pane.toast_log.borrow();
+			log.iter().map(|toast| toast.title.to_string()).collect()
+		})
+	}
+}
+
+#[gpui::test]
+fn a_file_job_says_how_it_ends_and_keeps_the_cut(cx: &mut TestAppContext) {
+	let mut f = fixture("job-events", cx);
+	f.select(&["a.txt"]);
+	f.press("secondary-x");
+	let cut = f.clip();
+	f.go(&f.scratch.0.join("Docs"));
+	f.press("secondary-v");
+	f.cx.run_until_parked();
+	let job = || ("j1".to_string(), "file_copy".to_string());
+	let (job_id, job_type) = job();
+	f.hear(Event::JobStarted { job_id, job_type });
+	// What the job made shows once it ends.
+	std::fs::write(f.scratch.0.join("Docs/a.txt"), "a").unwrap();
+	let (job_id, job_type) = job();
+	f.hear(Event::JobCompleted { job_id, job_type });
+	assert_eq!(f.names(), ["a.txt"]);
+	assert_eq!(f.clip(), cut, "finished is not proof of success");
+	let titles = f.titles();
+	assert!(
+		titles.ends_with(&[
+			"Copying or moving files\u{2026}".to_string(),
+			"Copy or move finished".to_string()
+		]),
+		"{titles:?}"
+	);
+}
+
+#[gpui::test]
+fn a_failed_job_says_so_and_other_jobs_are_not_told(cx: &mut TestAppContext) {
+	let mut f = fixture("job-failed", cx);
+	f.select(&["a.txt"]);
+	f.press(TRASH_KEYS);
+	f.cx.run_until_parked();
+	let before = f.titles().len();
+	f.hear(Event::JobStarted {
+		job_id: "i".into(),
+		job_type: "indexer".into(),
+	});
+	assert_eq!(f.titles().len(), before);
+	f.hear(Event::JobFailed {
+		job_id: "d".into(),
+		job_type: "delete_files".into(),
+		error: "Job failed".into(),
+	});
+	assert_eq!(
+		f.titles().last().map(String::as_str),
+		Some("Removal failed")
+	);
+}
+
+#[gpui::test]
+fn reveal_is_bound_to_command_shift_r(cx: &mut TestAppContext) {
+	let mut f = fixture("reveal-key", cx);
+	let bound = f.cx.update(|window, _| {
+		window
+			.bindings_for_action(&crate::ops::basics::RevealSelected)
+			.len()
+	});
+	assert_eq!(bound, 1);
+	// Nothing selected, so nothing to show. The test platform cannot reveal.
+	f.press("secondary-shift-r");
+	f.cx.run_until_parked();
 }

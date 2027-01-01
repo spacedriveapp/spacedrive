@@ -2,11 +2,15 @@
 //! panel, and the commands that reach the pane from outside its own element,
 //! the menu bar among them.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
-use gpui::{App, AsyncWindowContext, Context, Entity, Global, WeakEntity, Window};
+use gpui::{
+	App, AsyncWindowContext, Context, Entity, EntityId, Global, KeyBinding, Task, WeakEntity,
+	Window,
+};
+use tokio::sync::broadcast::error::RecvError;
 
 use sd_native_model::adapters::dir::{on_daemon, DaemonRuntime, DirSource};
 use sd_native_model::{RowId, RowSource as _, Selection, WindowCx};
@@ -14,14 +18,18 @@ use sd_native_services::wire::{
 	CreateFolderInput, DirectoryListingInput, Event, SdPath, TrackSourceInput,
 };
 use sd_native_services::{CommandError, FileOpsClient};
-use sd_native_ui::Toast;
+use sd_native_ui::{Toast, ToastId};
 
 use crate::actions::OpenParent;
 use crate::context_menu::MenuCommand;
 use crate::geometry::ViewGeometry as _;
 use crate::pane::ExplorerPane;
+use crate::KEY_CONTEXT;
 
-gpui::actions!(explorer, [NewFolder]);
+gpui::actions!(explorer, [NewFolder, RevealSelected]);
+
+/// Command-Shift-R, React's `explorer.revealInNativeExplorer`.
+const REVEAL_KEYS: &str = "secondary-shift-r";
 
 /// The inspector's toggle, which Command-I runs. Named, not imported: one
 /// feature crate never depends on another.
@@ -44,6 +52,19 @@ pub(super) fn register(cx: &mut App) {
 		cx.default_global::<Panes>().0.push(pane);
 	})
 	.detach();
+	cx.bind_keys([KeyBinding::new(
+		REVEAL_KEYS,
+		RevealSelected,
+		Some(KEY_CONTEXT),
+	)]);
+	cx.on_action(|_: &RevealSelected, cx| {
+		on_focused_pane(cx, |pane, window, cx| {
+			// One item, as the menu row has it.
+			if pane.selected_rows(cx).len() == 1 {
+				pane.run_command(MenuCommand::Reveal, window, cx)
+			}
+		})
+	});
 	cx.on_action(|_: &NewFolder, cx| {
 		on_focused_pane(cx, |pane, window, cx| {
 			pane.run_command(MenuCommand::NewFolder, window, cx)
@@ -277,6 +298,122 @@ impl ExplorerPane {
 			views.grid.read(cx).scroll_to(index);
 		}
 	}
+}
+
+/// Each pane's watch on the daemon's job events.
+#[derive(Default)]
+struct JobWatches(HashMap<EntityId, Task<()>>);
+
+impl Global for JobWatches {}
+
+impl ExplorerPane {
+	/// Say how file jobs start and end, from now on. Job events name no
+	/// library and no request, so every file job the daemon runs is told.
+	pub(super) fn watch_jobs(&mut self, window: &Window, cx: &mut Context<Self>) {
+		let id = cx.entity_id();
+		if cx.default_global::<JobWatches>().0.contains_key(&id) {
+			return;
+		}
+		let Some(window_cx) = WindowCx::get(window, cx) else {
+			return;
+		};
+		let mut events = window_cx.subscribe();
+		let watch = cx.spawn(async move |this, cx| {
+			// The toast of each job still running.
+			let mut running = HashMap::new();
+			loop {
+				let event = match events.recv().await {
+					Ok(event) => event,
+					// The end of a job may be among what was lost.
+					Err(RecvError::Lagged(_)) => Event::Refresh,
+					Err(RecvError::Closed) => break,
+				};
+				let told = this.update(cx, |pane, cx| pane.job_event(event, &mut running, cx));
+				if told.is_err() {
+					break;
+				}
+			}
+		});
+		cx.default_global::<JobWatches>().0.insert(id, watch);
+		cx.on_release(move |_, cx| {
+			cx.default_global::<JobWatches>().0.remove(&id);
+		})
+		.detach();
+	}
+
+	fn job_event(
+		&mut self,
+		event: Event,
+		running: &mut HashMap<String, ToastId>,
+		cx: &mut Context<Self>,
+	) {
+		let (job_id, job_type, end) = match event {
+			Event::JobStarted { job_id, job_type } => (job_id, job_type, None),
+			Event::JobCompleted { job_id, job_type } => (job_id, job_type, Some(End::Finished)),
+			Event::JobFailed {
+				job_id,
+				job_type,
+				error,
+			} => (job_id, job_type, Some(End::Failed(error))),
+			Event::JobCancelled { job_id, job_type } => (job_id, job_type, Some(End::Canceled)),
+			// The daemon was away: how a running job ended is not known.
+			Event::Refresh => {
+				for (_, toast) in running.drain() {
+					self.toasts.update(cx, |host, cx| host.dismiss(toast, cx));
+				}
+				return;
+			}
+			_ => return,
+		};
+		let Some(toast) = job_toast(&job_type, end.as_ref()) else {
+			return;
+		};
+		#[cfg(test)]
+		self.toast_log.borrow_mut().push(toast.clone());
+		let shown = running.remove(&job_id);
+		let shown = self.toasts.update(cx, |host, cx| match shown {
+			Some(id) if host.update(id, toast.clone(), cx) => id,
+			_ => host.show(toast, cx),
+		});
+		if end.is_none() {
+			running.insert(job_id, shown);
+		} else {
+			self.reload(cx);
+		}
+	}
+}
+
+enum End {
+	Finished,
+	Failed(String),
+	Canceled,
+}
+
+/// The toast for a file job that started (`end` is none) or ended; none for
+/// other jobs. A finished job may still have skipped or failed some items, so
+/// no title says more than that it finished.
+fn job_toast(job_type: &str, end: Option<&End>) -> Option<Toast> {
+	// A move made with `files.copy` runs as a `file_copy` job.
+	let (running, noun) = match job_type {
+		"file_copy" => ("Copying or moving files", "Copy or move"),
+		"move_files" => ("Moving files", "Move"),
+		"delete_files" => ("Removing files", "Removal"),
+		"rename_files" => ("Renaming", "Rename"),
+		_ => return None,
+	};
+	const CHECK: &str = "Skipped or failed items are not reported. Check the folder.";
+	Some(match end {
+		None => Toast::info(format!("{running}\u{2026}")).sticky(),
+		Some(End::Finished) if job_type == "rename_files" => {
+			Toast::info(format!("{noun} finished"))
+		}
+		Some(End::Finished) => Toast::info(format!("{noun} finished")).body(CHECK),
+		Some(End::Failed(why)) => Toast::error(format!("{noun} failed"))
+			.body(format!("{why}. Some items may have changed.")),
+		Some(End::Canceled) => {
+			Toast::info(format!("{noun} canceled")).body("Some items may have changed.")
+		}
+	})
 }
 
 /// Where the user was when they asked for a new folder.

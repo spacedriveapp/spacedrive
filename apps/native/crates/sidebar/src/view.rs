@@ -220,6 +220,10 @@ fn watched(event: &Event) -> bool {
 		| Event::ResourceDeleted { resource_type, .. } => WATCHED.contains(&resource_type.as_str()),
 		// Everything may have changed.
 		Event::Refresh => true,
+		Event::JobStarted { .. }
+		| Event::JobCompleted { .. }
+		| Event::JobFailed { .. }
+		| Event::JobCancelled { .. } => false,
 	}
 }
 
