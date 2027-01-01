@@ -1898,7 +1898,7 @@ async fn move_link(
 	let partial = partial_path(destination);
 	link::recreate(source, &partial).await?;
 	let ours = link_at(&partial).await;
-	if let Err(error) = placing.put(ctx, &partial, destination).await {
+	if let Err(error) = placing.put(ctx, &partial, destination, Some(source)).await {
 		let _ = link::remove(&partial).await;
 		return Err(error);
 	}
