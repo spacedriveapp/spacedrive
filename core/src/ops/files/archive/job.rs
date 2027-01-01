@@ -35,6 +35,19 @@ use crate::{
 
 const CHECKPOINT_EVERY: usize = 64;
 
+#[cfg(test)]
+use super::tests::{before_checkpoint, before_entry};
+
+/// Runs between recording an entry and saving the position after it.
+#[cfg(not(test))]
+#[inline(always)]
+fn before_checkpoint(_archive: &Path, _job: JobId) {}
+
+/// Runs on the writer's thread before it writes an entry.
+#[cfg(not(test))]
+#[inline(always)]
+fn before_entry(_path: &Path, _cancel: &AtomicBool) {}
+
 /// The suffix an archive carries until it is complete.
 const PARTIAL: &str = "sd-partial";
 
@@ -541,7 +554,8 @@ impl JobHandler for ExtractJob {
 
 	async fn run(&mut self, ctx: JobContext<'_>) -> JobResult<Self::Output> {
 		if let Some(resume) = ctx.load_state::<Resume>().await? {
-			self.next = resume.next;
+			// The job's own state is newer if the last checkpoint was not saved.
+			self.next = self.next.max(resume.next);
 			ctx.log(format!("Resuming at entry {}", self.next));
 		}
 		let (Some(archive), Some(destination)) = (
@@ -669,10 +683,15 @@ impl JobHandler for ExtractJob {
 			})
 		};
 
+		// Nothing returns from this loop: the writer has to be stopped and
+		// joined first, or a resumed run would write alongside it.
 		let mut since_checkpoint = 0;
 		let mut outcome = None;
+		let mut interrupted = false;
+		let mut not_saved = None;
 		while let Some(report) = report_rx.recv().await {
 			if ctx.check_interrupt().await.is_err() {
+				interrupted = true;
 				cancel.store(true, Ordering::Relaxed);
 			}
 			match report {
@@ -699,8 +718,11 @@ impl JobHandler for ExtractJob {
 					since_checkpoint += 1;
 					if since_checkpoint >= CHECKPOINT_EVERY {
 						since_checkpoint = 0;
-						ctx.checkpoint_with_state(&Resume { next: self.next })
-							.await?;
+						before_checkpoint(&archive, ctx.id());
+						if let Err(error) = ctx.save_state(&Resume { next: self.next }).await {
+							not_saved = Some(error);
+							cancel.store(true, Ordering::Relaxed);
+						}
 					}
 					ctx.progress(Progress::generic(
 						GenericProgress::new(
@@ -716,6 +738,7 @@ impl JobHandler for ExtractJob {
 					));
 				}
 				Report::Failed { index, error } => {
+					self.next = index + 1;
 					let path = by_index
 						.get(&index)
 						.map(|(path, _)| path.clone())
@@ -741,9 +764,14 @@ impl JobHandler for ExtractJob {
 		}
 		let _ = worker.await;
 		if cancel.load(Ordering::Relaxed) {
-			ctx.checkpoint_with_state(&Resume { next: self.next })
-				.await?;
-			return Err(JobError::Interrupted);
+			// Every entry the writer finished has been counted by now.
+			if let Err(error) = ctx.save_state(&Resume { next: self.next }).await {
+				ctx.log(format!("Could not save the position reached: {error}"));
+			}
+			return Err(match not_saved {
+				Some(error) if !interrupted => error,
+				_ => JobError::Interrupted,
+			});
 		}
 		if let Some(Err(error)) = outcome {
 			return Err(JobError::execution(format!(
@@ -798,6 +826,7 @@ fn extract_entries(
 				if cancel.load(Ordering::Relaxed) {
 					return Err(io::Error::new(io::ErrorKind::Interrupted, "cancelled"));
 				}
+				before_entry(path, cancel);
 				let written = if *is_dir {
 					std::fs::create_dir_all(path).map(|()| 0)
 				} else {
@@ -839,6 +868,7 @@ fn extract_entries(
 				let Some((path, is_dir)) = wanted.get(&index) else {
 					continue;
 				};
+				before_entry(path, cancel);
 				let kind = entry.header().entry_type();
 				let written = if *is_dir {
 					std::fs::create_dir_all(path).map(|()| 0)

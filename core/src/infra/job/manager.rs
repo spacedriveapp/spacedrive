@@ -1965,6 +1965,17 @@ impl JobManager {
 		Ok(())
 	}
 
+	/// The task running a job, for tests that watch a pause reach it.
+	#[cfg(test)]
+	pub(super) async fn run_controller(
+		&self,
+		job_id: JobId,
+	) -> Option<sd_task_system::TaskRemoteController> {
+		let run = self.running_jobs.read().await.get(&job_id)?.run.clone();
+		let run = run.lock().await;
+		run.as_ref().map(TaskHandle::remote_controller)
+	}
+
 	/// Write `to` on a job's row if the row still holds one of `from`. A job
 	/// that has recorded how it ended is left as it is.
 	async fn set_row_status(

@@ -176,6 +176,8 @@ async fn write_job_status(
 #[async_trait]
 impl<J: JobHandler> Task<JobError> for JobExecutor<J> {
 	fn id(&self) -> TaskId {
+		#[cfg(test)]
+		super::resume_tests::before_start(self.state.job_id);
 		TaskId::from(self.state.job_id.0)
 	}
 
@@ -340,7 +342,7 @@ impl<J: JobHandler> JobExecutor<J> {
 		// Store the final result in the handle for the manager to retrieve
 		*self.state.output.lock().await = Some(result.clone());
 
-		match result {
+		let ended = match result {
 			Ok(ref output) => {
 				// Update metrics
 				self.state.metrics = metrics_ref.lock().await.clone();
@@ -516,7 +518,7 @@ impl<J: JobHandler> JobExecutor<J> {
 						self.prune_history().await;
 					}
 
-					Err(e)
+					Err(e.clone())
 				}
 			}
 		};
@@ -534,18 +536,15 @@ impl<J: JobHandler> JobExecutor<J> {
 				if let Some(tx) = self.state.persistence_complete_tx.take() {
 					let _ = tx.send(());
 				}
-
-				Ok(ExecStatus::Done(().into()))
 			}
-			Err(e) => {
+			Err(_) => {
 				// Consume persistence channel if it wasn't used (job failed)
 				if let Some(tx) = self.state.persistence_complete_tx.take() {
 					let _ = tx.send(());
 				}
-
-				Err(e.clone())
 			}
 		}
+		ended
 	}
 }
 

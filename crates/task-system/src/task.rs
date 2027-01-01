@@ -4,7 +4,7 @@ use std::{
 	pin::{pin, Pin},
 	sync::{
 		atomic::{AtomicBool, Ordering},
-		Arc,
+		Arc, Mutex, MutexGuard, PoisonError,
 	},
 	task::{Context, Poll},
 	time::Duration,
@@ -416,17 +416,8 @@ impl TaskRemoteController {
 		trace!(%is_canceled, %is_done, "Received pause command task");
 
 		if !is_paused && !is_canceled && !is_done {
-			if self.worktable.is_running.load(Ordering::Acquire) {
-				let (tx, rx) = oneshot::channel();
-
-				trace!("Task is running, sending pause request");
-
-				self.worktable.pause(tx);
-
-				rx.await.expect("Worker failed to ack pause request");
-			} else {
-				trace!("Task is not running, setting is_paused flag and communicating with system");
-				self.worktable.is_paused.store(true, Ordering::Release);
+			if self.worktable.pause_if_not_running() {
+				trace!("Task is not running, set is_paused flag and communicating with system");
 
 				let (tx, rx) = oneshot::channel();
 
@@ -440,6 +431,14 @@ impl TaskRemoteController {
 					.await
 					.expect("Worker failed to ack pause not running task request");
 			}
+
+			let (tx, rx) = oneshot::channel();
+
+			trace!("Task is running, sending pause request");
+
+			self.worktable.pause(tx);
+
+			rx.await.expect("Worker failed to ack pause request");
 		}
 
 		Ok(())
@@ -463,19 +462,8 @@ impl TaskRemoteController {
 		trace!(%is_canceled, %is_done, "Received cancel command task");
 
 		if !is_canceled && !is_done {
-			if self.worktable.is_running() {
-				let (tx, rx) = oneshot::channel();
-
-				trace!("Task is running, sending cancel request");
-
-				self.worktable.cancel(tx);
-
-				rx.await.expect("Worker failed to ack cancel request");
-			} else {
-				trace!(
-					"Task is not running, setting is_canceled flag and communicating with system"
-				);
-				self.worktable.has_canceled.store(true, Ordering::Release);
+			if self.worktable.cancel_if_not_running() {
+				trace!("Task is not running, set has_canceled flag and communicating with system");
 
 				let (tx, rx) = oneshot::channel();
 
@@ -489,6 +477,14 @@ impl TaskRemoteController {
 					.await
 					.expect("Worker failed to ack cancel not running task request");
 			}
+
+			let (tx, rx) = oneshot::channel();
+
+			trace!("Task is running, sending cancel request");
+
+			self.worktable.cancel(tx);
+
+			rx.await.expect("Worker failed to ack cancel request");
 		}
 
 		Ok(())
@@ -661,6 +657,8 @@ pub struct TaskWorktable {
 	interrupt_tx: chan::Sender<InterruptionRequest>,
 	finalized: AtomicBool,
 	current_worker_id: AtomicWorkerId,
+	/// See [`TaskWorktable::lock_start`].
+	start_lock: Mutex<()>,
 }
 
 impl TaskWorktable {
@@ -677,7 +675,38 @@ impl TaskWorktable {
 			finalized: AtomicBool::new(false),
 			interrupt_tx,
 			current_worker_id: AtomicWorkerId::new(worker_id),
+			start_lock: Mutex::new(()),
 		}
+	}
+
+	/// Held while a worker decides whether the task starts, and while a pause
+	/// or cancel decides whether it is running. Without it, a request made
+	/// between the worker's check and the start would only set a flag that
+	/// nothing reads again.
+	pub fn lock_start(&self) -> MutexGuard<'_, ()> {
+		self.start_lock
+			.lock()
+			.unwrap_or_else(PoisonError::into_inner)
+	}
+
+	/// Mark the task paused, unless it is running and has to be interrupted.
+	fn pause_if_not_running(&self) -> bool {
+		let _starting = self.lock_start();
+		let waiting = !self.is_running();
+		if waiting {
+			self.is_paused.store(true, Ordering::Release);
+		}
+		waiting
+	}
+
+	/// Mark the task canceled, unless it is running and has to be interrupted.
+	fn cancel_if_not_running(&self) -> bool {
+		let _starting = self.lock_start();
+		let waiting = !self.is_running();
+		if waiting {
+			self.has_canceled.store(true, Ordering::Release);
+		}
+		waiting
 	}
 
 	#[inline]

@@ -15,7 +15,7 @@ pub mod output;
 pub mod progress;
 pub mod registry;
 #[cfg(test)]
-mod resume_tests;
+pub(crate) mod resume_tests;
 pub mod traits;
 pub mod types;
 

@@ -92,6 +92,73 @@ impl Gates {
 	}
 }
 
+static EXPECTED_INTERRUPTS: Mutex<Vec<JobId>> = Mutex::new(Vec::new());
+
+/// Have the job's next interrupt check wait for the pause or cancel that is
+/// on its way, so where it lands does not depend on how fast it travels.
+pub(crate) fn expect_interrupt(job: JobId) {
+	EXPECTED_INTERRUPTS.lock().unwrap().push(job);
+}
+
+pub(super) async fn meet_expected_interrupt(ctx: &JobContext<'_>) -> JobResult<()> {
+	let expected = {
+		let mut jobs = EXPECTED_INTERRUPTS.lock().unwrap();
+		let at = jobs.iter().position(|job| *job == ctx.id);
+		at.map(|at| jobs.swap_remove(at)).is_some()
+	};
+	if expected {
+		bounded(std::future::IntoFuture::into_future(ctx.interrupter)).await;
+		return Err(JobError::Interrupted);
+	}
+	Ok(())
+}
+
+/// Holds a dispatched run between its worker taking it on and its start.
+struct StartGate {
+	job: JobId,
+	/// The tasks that have asked for the run's id: whoever dispatched it,
+	/// then the worker, then the task that is about to start it.
+	callers: Mutex<Vec<Option<tokio::task::Id>>>,
+	reached: Semaphore,
+	go: Semaphore,
+}
+
+static START_GATES: Mutex<Vec<Arc<StartGate>>> = Mutex::new(Vec::new());
+
+fn hold_start(job: JobId) -> Arc<StartGate> {
+	let gate = Arc::new(StartGate {
+		job,
+		callers: Mutex::default(),
+		reached: Semaphore::new(0),
+		go: Semaphore::new(0),
+	});
+	START_GATES.lock().unwrap().push(gate.clone());
+	gate
+}
+
+pub(super) fn before_start(job: JobId) {
+	let gate = {
+		let mut gates = START_GATES.lock().unwrap();
+		let Some(at) = gates.iter().position(|gate| gate.job == job) else {
+			return;
+		};
+		let mut callers = gates[at].callers.lock().unwrap();
+		let caller = tokio::task::try_id();
+		if !callers.contains(&caller) {
+			callers.push(caller);
+		}
+		if callers.len() < 3 {
+			return;
+		}
+		drop(callers);
+		gates.swap_remove(at)
+	};
+	gate.reached.add_permits(1);
+	tokio::task::block_in_place(|| {
+		tokio::runtime::Handle::current().block_on(take(&gate.go));
+	});
+}
+
 async fn take(gate: &Semaphore) {
 	bounded(gate.acquire()).await.expect("gate").forget();
 }
@@ -559,6 +626,57 @@ async fn two_resumes_of_a_job_known_only_by_its_row_run_it_once() {
 	assert_eq!(gates.most_running.load(Ordering::SeqCst), 1);
 }
 
+/// A pause that lands after a resume and before its run starts ends that run,
+/// and the job can still be resumed and cancelled.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn a_pause_right_after_a_resume_ends_the_run_before_it_starts() {
+	let setup = Setup::new().await;
+	let job = StepsJob::new(2);
+	let gates = Gates::get(&job.key);
+	let handle = setup.jobs().dispatch(job).await.expect("dispatched");
+	take(&gates.arrived).await;
+	setup.pause(&handle, &gates).await;
+
+	let start = hold_start(handle.id());
+	setup.jobs().resume_job(handle.id()).await.expect("resumed");
+	take(&start.reached).await;
+	let controller = setup.jobs().run_controller(handle.id()).await;
+	let controller = controller.expect("a run");
+	let pausing = tokio::spawn({
+		let library = setup.library.clone();
+		let id = handle.id();
+		async move { library.jobs().pause_job(id).await }
+	});
+	// Both of a pause's requests are in before the run is let go.
+	bounded(async {
+		while !controller.is_done() {
+			tokio::task::yield_now().await;
+		}
+	})
+	.await;
+	start.go.add_permits(1);
+	bounded(pausing).await.expect("task").expect("paused");
+	assert_eq!(gates.runs(), 1, "the held run never reached the job");
+	assert_eq!(handle.status(), JobStatus::Paused);
+	assert_eq!(setup.row(handle.id()).await.status, "paused");
+
+	bounded(setup.jobs().resume_job(handle.id()))
+		.await
+		.expect("resumed again");
+	take(&gates.arrived).await;
+	gates.go.add_permits(1);
+	take(&gates.arrived).await;
+	assert_eq!(gates.runs(), 2);
+	assert_eq!(gates.steps_done.load(Ordering::SeqCst), 1);
+
+	gates.go_into_interrupt();
+	bounded(setup.jobs().cancel_job(handle.id()))
+		.await
+		.expect("cancelled");
+	assert!(setup.jobs().resume_job(handle.id()).await.is_err());
+	setup.core.shutdown().await.expect("shutdown");
+}
+
 /// A move paused partway moves the rest once resumed, and only once.
 #[cfg(unix)]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
@@ -584,25 +702,21 @@ async fn a_move_paused_partway_finishes_after_a_resume() {
 	);
 	job.options.copy_method = CopyMethod::Streaming;
 
-	// The pause is asked for while the first file is being moved, which
-	// leaves the other 63 for the interrupt to land among.
+	// The pause is asked for while the first file is being moved, and the
+	// check before the second waits for it.
 	let (id_tx, id_rx) = std::sync::mpsc::channel::<JobHandle>();
 	let library = fixture.library.clone();
 	let (pausing_tx, mut pausing_rx) = tokio::sync::mpsc::unbounded_channel();
 	let runtime = tokio::runtime::Handle::current();
 	when_unlinking(&fixture.source.join(&names[0]), move |_| {
 		tokio::task::block_in_place(|| {
-			let handle = id_rx.recv().expect("handle");
+			let handle = id_rx
+				.recv_timeout(Duration::from_secs(120))
+				.expect("handle");
 			let id = handle.id();
+			expect_interrupt(id);
 			let pausing = runtime.spawn(async move { library.jobs().pause_job(id).await });
 			pausing_tx.send(pausing).expect("the test waits");
-			runtime.block_on(async {
-				marked_paused(&handle).await;
-				// Let the request reach the job before it goes on.
-				for _ in 0..1000 {
-					tokio::task::yield_now().await;
-				}
-			});
 		});
 		Ok(())
 	});
@@ -618,9 +732,8 @@ async fn a_move_paused_partway_finishes_after_a_resume() {
 	bounded(pausing).await.expect("task").expect("paused");
 
 	let count = |folder: &std::path::Path| std::fs::read_dir(folder).expect("folder").count();
-	let moved = count(&fixture.destination);
-	assert!(moved > 0 && moved < names.len(), "paused after {moved}");
-	assert_eq!(count(&fixture.source), names.len() - moved);
+	assert_eq!(count(&fixture.destination), 1);
+	assert_eq!(count(&fixture.source), names.len() - 1);
 
 	fixture
 		.library

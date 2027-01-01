@@ -872,6 +872,14 @@ impl<E: RunError> Runner<E> {
 				send_complete_task_response(task_work_state, out);
 			}
 
+			// Canceled after it was paused, while it was still this worker's
+			// current task. The cancel was told the task would end itself, so
+			// parking it here would leave its handle waiting forever.
+			InternalTaskExecStatus::Paused if task_work_state.worktable.has_canceled() => {
+				self.task_kinds.remove(task_id);
+				send_cancel_task_response(task_work_state);
+			}
+
 			InternalTaskExecStatus::Paused => {
 				self.paused_tasks.insert(*task_id, task_work_state);
 				trace!("Task paused");
@@ -987,6 +995,14 @@ impl<E: RunError> Runner<E> {
 		}
 
 		if let Some(StoleTaskMessage(task_work_state)) = maybe_new_task {
+			// A cancel made while the task was between workers found it at
+			// neither, so it is honored here instead of after the queue.
+			if task_work_state.worktable.has_canceled() {
+				trace!("Task was canceled while it was being stolen");
+				send_cancel_task_response(task_work_state);
+				return;
+			}
+
 			self.system_comm.working_report(self.worker_id);
 
 			let stolen_task_id = task_work_state.id();
@@ -1040,6 +1056,7 @@ fn handle_run_task_attempt<E: RunError>(
 	interrupter: Arc<Interrupter>,
 ) -> JoinHandle<RunTaskOutput<E>> {
 	spawn({
+		let starting = worktable.lock_start();
 		let already_paused = worktable.is_paused();
 		let already_canceled = worktable.has_canceled();
 		let already_aborted = worktable.has_aborted();
@@ -1061,6 +1078,7 @@ fn handle_run_task_attempt<E: RunError>(
 			worktable.set_started();
 			None
 		};
+		drop(starting);
 
 		async move {
 			if let Some(res) = early_result {
@@ -1488,6 +1506,56 @@ mod tests {
 			.send(Ok(TaskStatus::Canceled))
 			.expect("receiver is alive");
 		assert!(matches!(done_rx.try_recv(), Ok(Ok(TaskStatus::Canceled))));
+	}
+
+	#[derive(Debug)]
+	struct StuckTask(TaskId);
+
+	#[async_trait::async_trait]
+	impl Task<TestError> for StuckTask {
+		fn id(&self) -> TaskId {
+			self.0
+		}
+
+		async fn run(&mut self, _: &Interrupter) -> Result<ExecStatus, TestError> {
+			pending().await
+		}
+	}
+
+	type DoneRx = oneshot::Receiver<Result<TaskStatus<TestError>, SystemError>>;
+
+	fn stuck_task() -> (TaskWorkState<TestError>, DoneRx) {
+		let task = StuckTask(TaskId::new_v4());
+		let (interrupt_tx, interrupt_rx) = chan::bounded(1);
+		let (done_tx, done_rx) = oneshot::channel();
+		let state = TaskWorkState {
+			done_tx: PanicOnSenderDrop::new(task.0, done_tx),
+			task: Box::new(task),
+			worktable: Arc::new(TaskWorktable::new(0, interrupt_tx)),
+			interrupter: Arc::new(Interrupter::new(interrupt_rx)),
+		};
+		(state, done_rx)
+	}
+
+	/// A task canceled while it was between two workers does not wait behind
+	/// what the one that took it is running.
+	#[tokio::test]
+	async fn a_task_canceled_while_being_stolen_ends_on_arrival() {
+		let (mut runner, _stolen_rx, _output_rx) =
+			Runner::new(0, WorkStealer::new(Vec::new()), SystemComm::detached());
+		let (busy, _busy_rx) = stuck_task();
+		runner.new_task(busy.id(), PendingTaskKind::Normal, busy);
+
+		let (stolen, mut done_rx) = stuck_task();
+		stolen.worktable.set_canceled();
+		runner
+			.process_stolen_task(Some(StoleTaskMessage(stolen)))
+			.await;
+
+		let ended = done_rx.try_recv();
+		// Nothing is left in the queue to trip the lost-result check.
+		runner.tasks.drain(..).for_each(send_cancel_task_response);
+		assert!(matches!(ended, Ok(Ok(TaskStatus::Canceled))), "{ended:?}");
 	}
 
 	/// A channel lost any other way is still loud in debug builds.
