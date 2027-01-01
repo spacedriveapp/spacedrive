@@ -108,6 +108,29 @@ pub enum FileConflictResolution {
 	Abort,
 }
 
+/// Mirrors `sd_core::ops::files::create_folder::input::CreateFolderInput`.
+/// Answers [`CreateFolderOutput`]. The folder exists once the answer comes.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateFolderInput {
+	pub parent: SdPath,
+	pub name: String,
+	/// Items to move into the new folder; this app sends none.
+	#[serde(default)]
+	pub items: Vec<SdPath>,
+}
+
+impl Op for CreateFolderInput {
+	const METHOD: &'static str = "action:files.createFolder.input";
+}
+
+/// Mirrors `sd_core::ops::files::create_folder::output::CreateFolderOutput`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CreateFolderOutput {
+	pub folder_path: SdPath,
+	#[serde(default, skip_serializing_if = "Option::is_none")]
+	pub job_receipt: Option<JobReceipt>,
+}
+
 /// Mirrors `sd_core::infra::job::handle::JobReceipt`, what a file command
 /// answers once its job is queued.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

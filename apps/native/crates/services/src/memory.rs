@@ -17,11 +17,11 @@ use crate::client::{
 	Client, ExplorerClient, FileOpsClient, SearchClient, SidebarClient, TagsClient, ThumbsClient,
 };
 use crate::wire::{
-	ApplyTagsOutput, ContentKind, CreateTagInput, CreateTagOutput, DeleteTargets, Device,
-	DirectoryListingInput, DirectoryListingOutput, EntryKind, File, FileCopyInput, FileDeleteInput,
-	FileRenameInput, FileSearchOutput, JobReceipt, Layout, LibraryInfo, PaginationInfo, SdPath,
-	SearchFilesInput, SearchScope, SidebarLayout, SourceInfo, SystemFolder, Tag,
-	ThumbRequestOutput, UnapplyTagsOutput, Volume,
+	ApplyTagsOutput, ContentKind, CreateFolderInput, CreateFolderOutput, CreateTagInput,
+	CreateTagOutput, DeleteTargets, Device, DirectoryListingInput, DirectoryListingOutput,
+	EntryKind, File, FileCopyInput, FileDeleteInput, FileRenameInput, FileSearchOutput, JobReceipt,
+	Layout, LibraryInfo, PaginationInfo, SdPath, SearchFilesInput, SearchScope, SidebarLayout,
+	SourceInfo, SystemFolder, Tag, ThumbRequestOutput, UnapplyTagsOutput, Volume,
 };
 
 #[derive(Default)]
@@ -368,6 +368,25 @@ impl FileOpsClient for MemoryClient {
 				}
 			}
 			Ok(state.receipt("delete_files"))
+		})
+	}
+
+	async fn create_folder(
+		&self,
+		_library: Uuid,
+		input: CreateFolderInput,
+	) -> anyhow::Result<CreateFolderOutput> {
+		self.answer(|state| {
+			let folder_path = child(&input.parent, &input.name);
+			if state.find(&folder_path).is_some() {
+				anyhow::bail!("Failed to create directory: {folder_path} already exists");
+			}
+			let row = file(&input.parent, &input.name, EntryKind::Directory);
+			state.folder_mut(&input.parent).push(row);
+			Ok(CreateFolderOutput {
+				folder_path,
+				job_receipt: None,
+			})
 		})
 	}
 

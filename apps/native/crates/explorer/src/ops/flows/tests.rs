@@ -15,8 +15,8 @@ use sd_native_model::session::SessionLink;
 use sd_native_model::{ExplorerSession, RowId, WindowCx};
 use sd_native_services::memory::{file, MemoryClient};
 use sd_native_services::wire::{
-	Device, EntryKind, FileConflictResolution, FileCopyInput, FileDeleteInput, FileRenameInput,
-	JobReceipt, LibraryInfo, OperatingSystem,
+	CreateFolderInput, CreateFolderOutput, Device, EntryKind, FileConflictResolution,
+	FileCopyInput, FileDeleteInput, FileRenameInput, JobReceipt, LibraryInfo, OperatingSystem,
 };
 use sd_native_services::{Clients, FileOpsClient};
 use sd_native_ui::ToastKind;
@@ -37,6 +37,7 @@ enum Request {
 	Rename(FileRenameInput),
 	Delete(FileDeleteInput),
 	Copy(FileCopyInput),
+	CreateFolder(CreateFolderInput),
 }
 
 type Reply<'a> = Pin<Box<dyn Future<Output = gpui::Result<JobReceipt>> + Send + 'a>>;
@@ -82,6 +83,28 @@ impl FileOpsClient for Recorder {
 			.unwrap()
 			.push(Request::Delete(input.clone()));
 		self.memory.delete(library, input)
+	}
+
+	fn create_folder<'life0, 'async_trait>(
+		&'life0 self,
+		library: RowId,
+		input: CreateFolderInput,
+	) -> std::pin::Pin<
+		Box<
+			dyn std::future::Future<Output = gpui::Result<CreateFolderOutput>>
+				+ Send
+				+ 'async_trait,
+		>,
+	>
+	where
+		'life0: 'async_trait,
+		Self: 'async_trait,
+	{
+		self.sent
+			.lock()
+			.unwrap()
+			.push(Request::CreateFolder(input.clone()));
+		self.memory.create_folder(library, input)
 	}
 
 	fn copy<'life0, 'async_trait>(
@@ -1241,4 +1264,84 @@ fn switching_library_drops_the_old_slug(cx: &mut TestAppContext) {
 	f.select(&["a.txt"]);
 	f.press(TRASH_KEYS);
 	assert_eq!(f.sent().len(), 1);
+}
+
+gpui::actions!(native_inspector, [ToggleInspector]);
+
+// The listing is read from disk and the in-memory daemon keeps its own rows,
+// so the test makes the folder on disk, as the daemon would.
+#[gpui::test]
+fn new_folder_sends_a_free_name_and_renames_it_once_listed(cx: &mut TestAppContext) {
+	let mut f = fixture("new-folder", cx);
+	f.run(MenuCommand::NewFolder);
+	let sent = f.sent();
+	let [Request::CreateFolder(input)] = sent.as_slice() else {
+		panic!("one createFolder, not {sent:?}");
+	};
+	assert_eq!(input.name, "Untitled Folder");
+	assert_eq!(input.parent, local(f.scratch.0.clone()));
+	assert!(input.items.is_empty());
+	assert!(!f.renaming(), "not listed yet");
+	std::fs::create_dir(f.scratch.0.join("Untitled Folder")).unwrap();
+	f.advance(RELOAD_AFTER[0]);
+	assert!(f.renaming());
+	assert_eq!(f.selected(), 1);
+}
+
+#[gpui::test]
+fn the_menu_bar_new_folder_reaches_the_pane_and_skips_a_taken_name(cx: &mut TestAppContext) {
+	let mut f = fixture("new-folder-menu", cx);
+	std::fs::create_dir(f.scratch.0.join("Untitled Folder")).unwrap();
+	f.cx.update(|window, cx| window.dispatch_action(Box::new(crate::ops::basics::NewFolder), cx));
+	f.cx.run_until_parked();
+	assert!(matches!(
+		f.sent().as_slice(),
+		[Request::CreateFolder(input)] if input.name == "Untitled Folder 2"
+	));
+}
+
+#[gpui::test]
+fn a_refused_new_folder_says_so(cx: &mut TestAppContext) {
+	let mut f = fixture("new-folder-refused", cx);
+	// The daemon has the name already, though the listing does not.
+	let dir = local(f.scratch.0.clone());
+	f.recorder.memory.set_folder(
+		dir.clone(),
+		vec![file(&dir, "Untitled Folder", EntryKind::Directory)],
+	);
+	f.run(MenuCommand::NewFolder);
+	let toasts = f.toasts();
+	assert!(
+		toasts.iter().any(|toast| toast.kind == ToastKind::Error
+			&& toast.title.as_ref() == "Could not create 'Untitled Folder'"),
+		"{toasts:?}"
+	);
+	assert!(!f.renaming());
+}
+
+#[gpui::test]
+fn command_up_goes_to_the_parent(cx: &mut TestAppContext) {
+	let mut f = fixture("command-up", cx);
+	let root = f.scratch.0.clone();
+	f.go(&root.join("Docs"));
+	f.press("secondary-up");
+	f.cx.run_until_parked();
+	assert_eq!(
+		f.session
+			.read_with(&f.cx, |session, _| session.path().cloned()),
+		Some(local(root))
+	);
+}
+
+#[gpui::test]
+fn get_info_dispatches_the_inspectors_toggle(cx: &mut TestAppContext) {
+	let mut f = fixture("get-info", cx);
+	let toggles = std::rc::Rc::new(std::cell::Cell::new(0));
+	f.cx.update(|_, cx| {
+		let toggles = toggles.clone();
+		cx.on_action(move |_: &ToggleInspector, _| toggles.set(toggles.get() + 1));
+	});
+	f.select(&["a.txt"]);
+	f.run(MenuCommand::GetInfo);
+	assert_eq!(toggles.get(), 1);
 }

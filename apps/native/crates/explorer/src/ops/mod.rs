@@ -24,6 +24,7 @@
 //! The pane runs the flows: it opens the dialogs, sends the op on the daemon
 //! runtime, shows the job toast and refetches.
 
+pub mod basics;
 pub mod dialogs;
 pub mod flows;
 
@@ -500,7 +501,7 @@ pub(crate) mod tests {
 	use std::task::{Context, Poll, Waker};
 
 	use sd_native_services::memory::{file, local, MemoryClient};
-	use sd_native_services::wire::{EntryKind, LibraryInfo};
+	use sd_native_services::wire::{CreateFolderInput, CreateFolderOutput, EntryKind, LibraryInfo};
 	use sd_native_services::Clients;
 	use sd_native_ui::dialog::oneshot;
 
@@ -752,6 +753,24 @@ pub(crate) mod tests {
 			Self: 'async_trait,
 		{
 			self.memory.delete(library, input)
+		}
+
+		fn create_folder<'life0, 'async_trait>(
+			&'life0 self,
+			library: RowId,
+			input: CreateFolderInput,
+		) -> std::pin::Pin<
+			Box<
+				dyn std::future::Future<Output = gpui::Result<CreateFolderOutput>>
+					+ Send
+					+ 'async_trait,
+			>,
+		>
+		where
+			'life0: 'async_trait,
+			Self: 'async_trait,
+		{
+			self.memory.create_folder(library, input)
 		}
 
 		fn copy<'life0, 'async_trait>(

@@ -30,7 +30,7 @@ use sd_native_ui::{DialogResult, Toast};
 use super::dialogs::{conflict_body, conflict_dialog, permanent_delete_dialog, trash_dialog};
 use super::{delete_if_confirmed, delete_input, is_physical, names_label, plan_paste, send_all};
 use super::{rename_input, OpTarget, PastePlan, Sent};
-use crate::actions::{QuickPreview, ToggleInspector};
+use crate::actions::QuickPreview;
 use crate::clipboard::{Clip, ClipOp, Clipboard};
 use crate::context_menu::{empty_space_menu, file_menu, FileMenuState, MenuCommand};
 use crate::list::local;
@@ -64,13 +64,15 @@ pub fn bind_keys(cx: &mut App) {
 	if !cx.has_global::<KeysBound>() {
 		cx.set_global(KeysBound);
 		cx.bind_keys(key_bindings());
+		super::basics::register(cx);
 	}
 }
 
 /// How long after a job is queued the folder reloads, then reloads again.
-const RELOAD_AFTER: [Duration; 2] = [Duration::from_millis(400), Duration::from_millis(1200)];
+pub(super) const RELOAD_AFTER: [Duration; 2] =
+	[Duration::from_millis(400), Duration::from_millis(1200)];
 
-fn local_path(row: &Row) -> Option<PathBuf> {
+pub(super) fn local_path(row: &Row) -> Option<PathBuf> {
 	match &row.sd_path {
 		SdPath::Physical { path, .. } => Some(path.clone()),
 		_ => None,
@@ -114,11 +116,11 @@ impl ExplorerPane {
 		self.toasts.update(cx, |host, cx| host.show(toast, cx));
 	}
 
-	fn error(&self, title: impl Into<String>, body: impl Into<String>, cx: &mut App) {
+	pub(super) fn error(&self, title: impl Into<String>, body: impl Into<String>, cx: &mut App) {
 		self.toast(Toast::error(title.into()).body(body.into()), cx);
 	}
 
-	fn target(&self, window: &Window, cx: &mut App) -> Option<OpTarget> {
+	pub(super) fn target(&self, window: &Window, cx: &mut App) -> Option<OpTarget> {
 		match OpTarget::of(window, cx) {
 			Ok(target) => Some(target),
 			Err(why) => {
@@ -138,7 +140,7 @@ impl ExplorerPane {
 	/// The daemon answered a request with an error: say so, and reload the
 	/// folder, since it may have queued the job all the same
 	/// ([`CommandError::Refused`]).
-	fn refused(
+	pub(super) fn refused(
 		&mut self,
 		title: impl Into<String>,
 		why: String,
@@ -151,7 +153,13 @@ impl ExplorerPane {
 
 	/// No answer came for `what`, which the daemon may have queued: say so,
 	/// and reload the folder to show whatever happened.
-	fn unconfirmed(&mut self, what: &str, why: &str, window: &mut Window, cx: &mut Context<Self>) {
+	pub(super) fn unconfirmed(
+		&mut self,
+		what: &str,
+		why: &str,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) {
 		self.error(
 			format!("Result unknown: {what}"),
 			format!("The daemon may have taken the request ({why})."),
@@ -259,7 +267,8 @@ impl ExplorerPane {
 		match command {
 			MenuCommand::Open => self.open_selected(cx),
 			MenuCommand::QuickLook => window.dispatch_action(Box::new(QuickPreview), cx),
-			MenuCommand::GetInfo => window.dispatch_action(Box::new(ToggleInspector), cx),
+			MenuCommand::GetInfo => super::basics::toggle_inspector(window, cx),
+			MenuCommand::NewFolder => self.new_folder(window, cx),
 			MenuCommand::OpenWithDefault => {
 				if let Some(path) = self.selected_rows(cx).first().and_then(local_path) {
 					cx.open_with_system(&path);
@@ -301,7 +310,10 @@ impl ExplorerPane {
 				physical: is_physical(clicked),
 				can_paste,
 			}),
-			None => empty_space_menu(can_paste),
+			None => empty_space_menu(
+				self.current_folder().is_some() && !self.session.read(cx).is_searching(),
+				can_paste,
+			),
 		};
 		let pane = cx.entity().downgrade();
 		sd_native_ui::menu::open_context_menu(window, cx, def, position, move |id, window, cx| {
@@ -487,7 +499,7 @@ impl ExplorerPane {
 	}
 
 	/// Put the rename field over the one selected row's name (R-FOP-8).
-	fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+	pub(super) fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		let rows = self.selected_rows(cx);
 		let [row] = rows.as_slice() else { return };
 		if !is_physical(row) || self.renaming.is_some() {
