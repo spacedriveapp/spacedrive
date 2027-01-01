@@ -14,7 +14,10 @@ use crate::{
 		preflight::{ExecutionFacts, Finding, PreviewContext, Validation},
 	},
 	ops::files::{
-		copy::{database::CopyDatabaseQuery, input::CopyMethod, routing::CopyStrategyRouter},
+		copy::{
+			database::CopyDatabaseQuery, input::CopyMethod, refuse_folder_in_itself,
+			routing::CopyStrategyRouter,
+		},
 		planner::Planner,
 	},
 };
@@ -29,6 +32,7 @@ pub const UNTRACKED: &str = "merge.untracked";
 pub const SPACE: &str = "merge.space";
 pub const ASSERTIONS_STRANDED: &str = "merge.assertions_stranded";
 pub const LAST_COPIES: &str = "merge.last_copies";
+pub const MIRROR_REFUSED: &str = "merge.mirror_refused";
 
 pub(super) async fn validate(
 	input: &FileMergeInput,
@@ -40,6 +44,11 @@ pub(super) async fn validate(
 		..Default::default()
 	};
 
+	if let Some(refusal) = input.mirror_refusal() {
+		findings.push(Finding::error(MIRROR_REFUSED, refusal));
+		return Ok(Validation { findings, facts });
+	}
+
 	let Some(destination) = input.destination.as_local_path() else {
 		findings.push(
 			Finding::error(
@@ -50,23 +59,29 @@ pub(super) async fn validate(
 		);
 		return Ok(Validation { findings, facts });
 	};
-	match tokio::fs::metadata(destination).await {
-		Ok(meta) if meta.is_dir() => {}
-		Ok(_) => findings.push(
-			Finding::error(
-				DESTINATION_NOT_DIRECTORY,
-				"the destination is a file; a merge writes into an existing directory",
-			)
-			.at(input.destination.clone()),
-		),
-		Err(_) => findings.push(
-			Finding::error(
-				DESTINATION_MISSING,
-				"the destination does not exist; a merge writes into an existing directory",
-			)
-			.at(input.destination.clone()),
-		),
-	}
+	let destination_is_dir = match tokio::fs::metadata(destination).await {
+		Ok(meta) if meta.is_dir() => true,
+		Ok(_) => {
+			findings.push(
+				Finding::error(
+					DESTINATION_NOT_DIRECTORY,
+					"the destination is a file; a merge writes into an existing directory",
+				)
+				.at(input.destination.clone()),
+			);
+			false
+		}
+		Err(_) => {
+			findings.push(
+				Finding::error(
+					DESTINATION_MISSING,
+					"the destination does not exist; a merge writes into an existing directory",
+				)
+				.at(input.destination.clone()),
+			);
+			false
+		}
+	};
 
 	let mut sources = Vec::new();
 	for source in &input.sources.paths {
@@ -80,14 +95,25 @@ pub(super) async fn validate(
 			);
 			continue;
 		};
-		if path == destination || path.starts_with(destination) || destination.starts_with(path) {
+		let spelled_nested =
+			path == destination || path.starts_with(destination) || destination.starts_with(path);
+		if spelled_nested {
 			findings.push(
 				Finding::error(NESTED, "a source and the destination contain one another")
 					.at(source.clone()),
 			);
 		}
 		match tokio::fs::metadata(path).await {
-			Ok(meta) if meta.is_dir() => {}
+			Ok(meta) if meta.is_dir() => {
+				// The job's own check, so a destination that is the source or a
+				// folder in it through a link is refused here too, not only
+				// once the job starts.
+				if destination_is_dir && !spelled_nested {
+					if let Err(error) = refuse_folder_in_itself(path, destination).await {
+						findings.push(Finding::error(NESTED, error).at(source.clone()));
+					}
+				}
+			}
 			Ok(_) => findings.push(
 				Finding::error(SOURCE_NOT_DIRECTORY, "a source is a file, not a folder")
 					.at(source.clone()),

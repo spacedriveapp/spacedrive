@@ -87,25 +87,22 @@ impl JobActivityClient {
 
 		// Get or create connection
 		let logger: Arc<dyn crate::service::network::NetworkLogger> = Arc::new(SilentLogger);
-		let conn = get_or_create_connection(
+		let dial = get_or_create_connection(
 			self.connections.clone(),
 			&self.endpoint,
 			node_id,
 			JOB_ACTIVITY_ALPN,
 			self.command_sender.as_ref(),
 			&logger,
-		)
-		.await?;
-
-		if !lease.is_active() {
-			return Err(NetworkingError::DeviceNotFound(device_id));
-		}
+		);
+		let conn = lease.while_paired(dial).await??;
 
 		// Open stream
-		let (mut send, recv) = conn
-			.open_bi()
-			.await
+		let (send, recv) = lease
+			.while_paired(conn.open_bi())
+			.await?
 			.map_err(|e| NetworkingError::ConnectionFailed(format!("open stream: {}", e)))?;
+		let mut send = lease.guard(send);
 
 		// Send subscribe message
 		let subscribe_msg = JobActivityMessage::Subscribe { library_id };
