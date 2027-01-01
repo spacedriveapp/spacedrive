@@ -37,9 +37,14 @@
 //! and its time is missed, as is a folder swapped for a link and back while
 //! the two files are read.
 //!
-//! A mirror removes extras only after every item merged. It also knows each
-//! source folder by its file number, so one that was replaced, as when a
-//! drive is unmounted and leaves an empty mount point, stops the removal.
+//! A mirror removes extras only after the whole merge ran and no item failed.
+//! A name conflict that is left alone is not a failure, so it does not keep
+//! them. The mirror also knows each source folder by its file number, so one
+//! that was replaced, as when a drive is unmounted and leaves an empty mount
+//! point, stops the removal. The numbers are not saved. After a pause, only a
+//! missing cursor leaf shows that a source changed: nothing does before the
+//! first checkpoint, or when that leaf is still there and another source or
+//! folder was emptied.
 
 use std::{
 	collections::HashMap,
@@ -1455,7 +1460,9 @@ impl Mirror {
 
 	/// Whether each folder on the way to `folder` in a source is still the
 	/// one the merge went into. A mount can disappear there and leave an empty
-	/// folder, or none. A folder the source never had is no concern.
+	/// folder, or none. A folder the source never had is no concern, but one
+	/// that is gone and that the destination spells another way looks the same,
+	/// and what was copied from it is then taken for extras.
 	async fn check_walked(&self, index: usize, source: &Path, folder: &Path) -> Result<(), String> {
 		use std::io::ErrorKind::{NotADirectory, NotFound};
 
@@ -1522,7 +1529,7 @@ async fn leads_to(folder: &Path) -> Result<PathBuf, String> {
 fn numbered(source: &Path, number: Option<FileNumber>) -> Result<FileNumber, String> {
 	number.ok_or_else(|| {
 		format!(
-			"{} has no usable file number, so a merge that removes extras could not tell if it was replaced",
+			"{} has no usable file number, so a merge that removes extras could not tell if it was replaced; this run changed nothing, and merging without removing extras does not need that number",
 			source.display()
 		)
 	})
