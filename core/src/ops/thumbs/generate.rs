@@ -66,7 +66,10 @@ impl LibraryAction for ThumbnailGenerateAction {
 		context: Arc<CoreContext>,
 	) -> Result<JobReceipt, ActionError> {
 		let path = self.input.scope.as_local_path().unwrap().to_path_buf();
-		let path = context.volume_manager.spelled_path(&path).await;
+		let path = context
+			.volume_index()
+			.spelled_path(&context.volume_manager, &path)
+			.await;
 		let metadata = tokio::fs::symlink_metadata(&path)
 			.await
 			.map_err(|error| ActionError::InvalidInput(format!("{}: {error}", path.display())))?;

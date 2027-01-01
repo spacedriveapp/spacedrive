@@ -77,7 +77,10 @@ impl LibraryAction for IndexingAction {
 			// Only macOS has a second spelling. Elsewhere the path is walked
 			// as it was asked for.
 			let path = if cfg!(target_os = "macos") {
-				context.volume_manager.spelled_path(path).await
+				context
+					.volume_index()
+					.spelled_path(&context.volume_manager, path)
+					.await
 			} else {
 				path.clone()
 			};

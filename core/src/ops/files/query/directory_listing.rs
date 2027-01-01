@@ -297,7 +297,10 @@ impl DirectoryListingQuery {
 		// and only the volume's spelling lands in the partition the volume
 		// map owns; taking the caller's spelling would grow a second tree of
 		// files the map already holds.
-		let local_path = context.volume_manager.spelled_path(&local_path).await;
+		let local_path = context
+			.volume_index()
+			.spelled_path(&context.volume_manager, &local_path)
+			.await;
 
 		let cache = context.volume_index();
 
@@ -936,7 +939,10 @@ impl DirectoryListingQuery {
 			return;
 		};
 		let mut spellings = vec![here.to_path_buf()];
-		let spelled = context.volume_manager.spelled_path(here).await;
+		let spelled = context
+			.volume_index()
+			.spelled_path(&context.volume_manager, here)
+			.await;
 		if spelled != here {
 			spellings.push(spelled);
 		}

@@ -68,7 +68,7 @@ pub async fn stores_beneath_in(
 	};
 	// The volume decides how a path is spelled, so a path reached through an
 	// alias such as /Users/me is rewritten before it meets any root.
-	let path = volumes.spelled_path(path).await;
+	let path = index.spelled_path(volumes, path).await;
 	reach(mounted_sources(index), &path)
 }
 

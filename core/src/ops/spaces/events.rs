@@ -384,7 +384,7 @@ async fn locate(
 	let (source_id, path) = match source_for(path) {
 		Some(id) => (id, path),
 		None => {
-			spelled = context.volume_manager.spelled_path(path).await;
+			spelled = index.spelled_path(&context.volume_manager, path).await;
 			(source_for(&spelled)?, spelled.as_path())
 		}
 	};

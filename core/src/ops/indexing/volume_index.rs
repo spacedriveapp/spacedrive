@@ -1046,38 +1046,8 @@ impl VolumeIndex {
 			}
 		}
 
-		let stored: HashMap<Uuid, PathBuf> = rows
-			.iter()
-			.filter(|row| row.volume_uuid.is_none())
-			.filter_map(|row| Some((row.uuid, PathBuf::from(row.root.as_ref()?))))
-			.collect();
-		let folders = self.described_folders(&rows).await;
-		let registry = SourceRegistry::from_rows_of(
-			rows,
-			|uuid| mounts.get(&uuid).cloned(),
-			|id| folders.get(&id).cloned(),
-		);
+		let registry = SourceRegistry::from_rows(rows, |uuid| mounts.get(&uuid).cloned());
 		let adopted = registry.all().len();
-		// Rows read as the folder their symlink leads to.
-		let resolved_links: Vec<Uuid> = registry
-			.all()
-			.iter()
-			.filter(|record| {
-				stored.get(&record.id).is_some_and(|stored| {
-					*crate::volume::spelling::index_spelling(stored) != *record.root
-				})
-			})
-			.map(|record| record.id)
-			.collect();
-		// Rows that keep their symlink because another row stands at the folder.
-		let kept_links: Vec<(Uuid, String)> = registry
-			.all()
-			.iter()
-			.filter_map(|record| {
-				let folder = record.led_to.as_ref()?;
-				(*folder != record.root).then(|| (record.id, folder.to_string_lossy().into_owned()))
-			})
-			.collect();
 
 		for record in registry.all() {
 			let (volume, volume_root) = registry.volume_of(record);
@@ -1093,30 +1063,13 @@ impl VolumeIndex {
 
 		// Only this library's registrations are replaced; every other open
 		// library keeps serving its own sources.
-		{
-			let mut libraries = self.libraries.lock();
-			libraries.retain(|attached| attached.library != Some(library));
-			libraries.push(LibrarySources {
-				library: Some(library),
-				db: Some(db),
-				registry,
-			});
-		}
-
-		// Saved now, so that pointing the symlink elsewhere before the next
-		// start does not hand this catalog to another folder.
-		for id in resolved_links {
-			let Some(located) = self.find_source(id) else {
-				continue;
-			};
-			if let Err(error) = self.persist(&located.record).await {
-				tracing::warn!(source = %id, %error, "could not save the folder a source's symlink leads to");
-			}
-			self.describe_folder(id, located.record.relative_root).await;
-		}
-		for (id, folder) in kept_links {
-			self.describe_folder(id, folder).await;
-		}
+		let mut libraries = self.libraries.lock();
+		libraries.retain(|attached| attached.library != Some(library));
+		libraries.push(LibrarySources {
+			library: Some(library),
+			db: Some(db),
+			registry,
+		});
 		Ok(adopted)
 	}
 
@@ -1438,62 +1391,23 @@ impl VolumeIndex {
 		volume: Option<VolumeAnchor>,
 	) -> anyhow::Result<Uuid> {
 		Ok(self
-			.register_source_with(library, root, root, volume, None)
+			.register_source_with(library, root, volume, None)
 			.await?
 			.0)
 	}
 
 	/// [`Self::register_source_in`], adopting `adopt` as the new source's id
 	/// when a store on disk already carries that identity for this root. See
-	/// [`Self::portable_identity`], which also explains `given`. When that
-	/// identity is a registered source whose path leads to `root`, the source
-	/// moves to `root` and keeps its store. The flag says whether the source
-	/// was already registered.
+	/// [`Self::portable_identity`]. The flag says whether the source was
+	/// already registered.
 	pub async fn register_source_with(
 		&self,
 		library: Option<Uuid>,
 		root: &Path,
-		given: &Path,
 		volume: Option<VolumeAnchor>,
 		adopt: Option<Uuid>,
 	) -> anyhow::Result<(Uuid, bool)> {
-		// A move excludes `relocate_source`, as two relocations exclude each
-		// other.
-		let spelled = crate::volume::spelling::index_spelling(root);
-		let registered = adopt.filter(|id| {
-			self.source_root(*id)
-				.is_some_and(|registered| registered != *spelled)
-		});
-		let _relocating = match registered {
-			Some(_) => Some(self.relocating.lock().await),
-			None => None,
-		};
-		let moving = match registered {
-			Some(id) => self
-				.source_leading_to(library, root, given, volume.as_ref())
-				.await
-				.map(|(leading, _)| leading)
-				.filter(|leading| *leading == id),
-			None => None,
-		};
-		let before = moving.and_then(|id| self.find_source(id));
-		// An open store is bound to the root it was opened under, so it is
-		// closed first, and no other opens until the root has changed.
-		let closed_store = match moving {
-			Some(id) => {
-				let gate = self
-					.store_open_gates
-					.lock()
-					.entry(id)
-					.or_insert_with(|| Arc::new(tokio::sync::Mutex::new(())))
-					.clone();
-				let closed = gate.lock_owned().await;
-				self.close_store_handles(id).await;
-				Some(closed)
-			}
-			None => None,
-		};
-		let (record, existed, moved, volume, volume_root) = {
+		let (record, existed, volume, volume_root) = {
 			let mut libraries = self.libraries.lock();
 			let position = libraries
 				.iter()
@@ -1512,45 +1426,13 @@ impl VolumeIndex {
 					libraries.last_mut().expect("just pushed")
 				}
 			};
-			let registry = &mut attached.registry;
-			let moved = moving
-				.filter(|_| !registry.holds(root, volume.as_ref()))
-				.and_then(|id| registry.relocate(id, root, None));
-			let (record, existed, moved) = match moved {
-				Some(record) => (record, true, true),
-				None => {
-					let (record, existed) = registry.register_with(root, volume.as_ref(), adopt);
-					(record, existed, false)
-				}
-			};
+			let (record, existed) = attached
+				.registry
+				.register_with(root, volume.as_ref(), adopt);
 			let (volume, volume_root) = attached.registry.volume_of(&record);
-			(record, existed, moved, volume, volume_root)
+			(record, existed, volume, volume_root)
 		};
-		let before = before.filter(|_| moved);
-		if let Err(error) = self.persist(&record).await {
-			if let Some(before) = before {
-				self.update_registry(record.id, |registry| registry.restore(before.record));
-			}
-			return Err(error);
-		}
-		drop(closed_store);
-		if let Some(before) = before.filter(|before| before.record.root != record.root) {
-			// `relocate_source` refuses when another source shares the old
-			// tree. Refusing here would start a second source, so the shared
-			// entries stay until their next walk instead.
-			let shared = self.all_sources().into_iter().any(|(_, other)| {
-				other.record.id != record.id
-					&& other.record.is_locatable()
-					&& other.volume == before.volume
-					&& (other.record.root.starts_with(&before.record.root)
-						|| before.record.root.starts_with(&other.record.root))
-			});
-			if shared {
-				self.announce(RootAnnouncement::Unavailable(before.record.root.clone()));
-			} else {
-				self.leave_root(&before).await;
-			}
-		}
+		self.persist(&record).await?;
 
 		// The partition belongs to the drive, so registering a source over an
 		// already-mapped one joins it rather than starting a second.
@@ -1592,17 +1474,9 @@ impl VolumeIndex {
 	/// wins. `None` when no store binds, which includes a store from another
 	/// library or another drive, and one whose identity is registered at
 	/// another root.
-	///
-	/// On macOS the folder can also be known by a path through a symlink,
-	/// which may since have been pointed at another folder. `given` is the path
-	/// the add named `root` by. A store that names the folder itself comes
-	/// first, then a registered source known to be of this folder (see
-	/// [`Self::source_leading_to`]), then a store that names `given`. A store
-	/// that names any other symlink is left alone, wherever it leads now.
 	pub async fn portable_identity(
 		&self,
 		root: &Path,
-		given: &Path,
 		volume: Option<&VolumeAnchor>,
 		placement: super::sources::StorePlacement,
 		library_id: Uuid,
@@ -1614,104 +1488,58 @@ impl VolumeIndex {
 		if placement == StorePlacement::OnSource {
 			candidates.reverse();
 		}
-		// A store whose identity is registered at another root is that source's.
-		let free = |descriptor: &SourceDescriptor| {
-			self.find_source(descriptor.source_id).is_none_or(|held| {
-				held.record.volume_uuid == volume_uuid && held.record.relative_root == key
-			})
-		};
-
-		let bound = Self::find_store(dirs, root, candidates, |descriptor| {
-			descriptor.binds(library_id, volume_uuid, &key) && free(descriptor)
-		})
-		.await;
-		if bound.is_some() {
-			return bound;
-		}
-		let leading = self
-			.source_leading_to(Some(library_id), root, given, volume)
-			.await;
-		if leading.is_some() || volume_uuid.is_some() || !cfg!(target_os = "macos") {
-			return leading;
-		}
-		Self::find_store(dirs, root, candidates, |descriptor| {
-			descriptor.names(library_id, root, given) && free(descriptor)
-		})
-		.await
-	}
-
-	/// The first store, in the order of `placements`, whose descriptor is
-	/// accepted, and where it is placed.
-	async fn find_store(
-		dirs: &SourceDirs,
-		root: &Path,
-		placements: [StorePlacement; 2],
-		accepts: impl Fn(&SourceDescriptor) -> bool,
-	) -> Option<(Uuid, StorePlacement)> {
-		for placement in placements {
-			let stores_dir = match placement {
+		for candidate in candidates {
+			let stores_dir = match candidate {
 				StorePlacement::InLibrary => dirs.root().to_path_buf(),
 				StorePlacement::OnSource => super::sources::on_source_stores_dir(root),
 			};
-			if let Some((id, _)) = SourceDescriptor::find_bound(&stores_dir, &accepts).await {
-				return Some((id, placement));
+			let found = SourceDescriptor::find_bound(&stores_dir, |descriptor| {
+				descriptor.binds(library_id, volume_uuid, &key)
+					&& self.find_source(descriptor.source_id).is_none_or(|held| {
+						held.record.volume_uuid == volume_uuid && held.record.relative_root == key
+					})
+			})
+			.await;
+			if let Some((id, _)) = found {
+				return Some((id, candidate));
 			}
 		}
 		None
 	}
 
-	/// The source of `library` whose registered path leads to `root`, with its
-	/// placement, when none is registered at `root` itself.
+	/// `given` as the index spells it, when `library_id` has a source or a
+	/// kept catalog saved under that path and the path goes through a symlink.
 	///
-	/// Roots are resolved as a library opens, so this is a source whose
-	/// symlink led to a folder another source stood at, or led nowhere. The
-	/// first is of the folder it led to then, and answers only for that one.
-	/// For the second no folder is known, so it answers only when the add came
-	/// through the same path, `given`. A symlink that leads elsewhere by now
-	/// answers for neither. The most recently seen source wins. Only macOS
-	/// resolves roots.
-	async fn source_leading_to(
-		&self,
-		library: Option<Uuid>,
-		root: &Path,
-		given: &Path,
-		volume: Option<&VolumeAnchor>,
-	) -> Option<(Uuid, StorePlacement)> {
+	/// An older version saved the path as it was given. An add through it goes
+	/// on with what is saved there, under the same path: the symlink may lead
+	/// to another folder by now, and that folder must not keep the source.
+	/// Only macOS resolves the roots it registers, so only there does this
+	/// differ from the root the add would take. Called when no volume is found.
+	pub async fn saved_behind_symlink(&self, given: &Path, library_id: Uuid) -> Option<PathBuf> {
 		if !cfg!(target_os = "macos") {
 			return None;
 		}
-		let root = crate::volume::spelling::index_spelling(root).into_owned();
-		let given = crate::volume::spelling::index_spelling(given);
-		let candidates: Vec<SourceRecord> = {
-			let libraries = self.libraries.lock();
-			let attached = libraries
-				.iter()
-				.find(|attached| attached.library == library)?;
-			if attached.registry.holds(&root, volume) {
-				return None;
-			}
-			attached
-				.registry
-				.all()
-				.iter()
-				.filter(|source| source.volume_uuid.is_none() && source.root.is_absolute())
-				.filter(|source| match &source.led_to {
-					Some(folder) => *folder == root,
-					None => *source.root == *given,
-				})
-				.cloned()
-				.collect()
-		};
-		tokio::task::spawn_blocking(move || {
-			candidates
-				.into_iter()
-				.filter(|source| crate::volume::spelling::resolved_spelling(&source.root) == root)
-				.max_by_key(|source| source.last_seen_at)
-				.map(|source| (source.id, source.config.placement))
-		})
-		.await
-		.ok()
-		.flatten()
+		// Without the trailing separator a caller may have typed.
+		let given: PathBuf = crate::volume::spelling::index_spelling(given)
+			.components()
+			.collect();
+		let folder = crate::volume::spelling::resolved_spelling(&given);
+		if folder == given {
+			return None;
+		}
+		let registered = self
+			.sources_of(library_id)
+			.into_iter()
+			.any(|source| source.root == given);
+		if registered
+			|| self
+				.portable_identity(&given, None, StorePlacement::InLibrary, library_id)
+				.await
+				.is_some()
+		{
+			return Some(given);
+		}
+		None
 	}
 
 	/// Write the source's descriptor beside its store, so the store can say
@@ -1740,85 +1568,10 @@ impl VolumeIndex {
 	/// the caller may delete, or a later add may reopen under a new
 	/// registration, would keep writing into a file nothing reads.
 	pub async fn forget_source(&self, id: Uuid) -> Option<(SourceRecord, Option<PathBuf>)> {
-		// Once the registration is gone, the descriptor is all that says which
-		// folder the catalog is of. A source that kept its symlink goes back to
-		// naming that, so it does not compete with the folder's own catalog.
-		if let Some(located) = self.find_source(id) {
-			if cfg!(target_os = "macos") && located.record.volume_uuid.is_none() {
-				self.describe_folder(id, located.record.relative_root).await;
-			}
-		}
 		let record = self.update_registry(id, |registry| registry.remove(id))?;
 		let dir = self.store_dir_of(&record);
 		self.release_store(id).await;
 		Some((record, dir))
-	}
-
-	/// The folder each unanchored source's descriptor names, for catalogs kept
-	/// in the library. See [`Self::describe_folder`].
-	async fn described_folders(&self, rows: &[source::Model]) -> HashMap<Uuid, PathBuf> {
-		let mut folders = HashMap::new();
-		let Some(dirs) = self.dirs.as_ref().filter(|_| cfg!(target_os = "macos")) else {
-			return folders;
-		};
-		for row in rows.iter().filter(|row| row.volume_uuid.is_none()) {
-			if SourceConfig::from_json(&row.config).placement != StorePlacement::InLibrary {
-				continue;
-			}
-			let Some(descriptor) = SourceDescriptor::read(&dirs.source_dir(row.uuid)).await else {
-				continue;
-			};
-			let named = Path::new(&descriptor.relative_root);
-			let named = crate::volume::spelling::index_spelling(named);
-			let stored = Path::new(row.root.as_deref().unwrap_or_default());
-			if descriptor.source_id == row.uuid
-				&& descriptor.binds(descriptor.library_id, None, &descriptor.relative_root)
-				&& named.is_absolute()
-				&& named != crate::volume::spelling::index_spelling(stored)
-			{
-				folders.insert(row.uuid, named.into_owned());
-			}
-		}
-		folders
-	}
-
-	/// Make an unanchored source's descriptor name `folder`. A source tracked
-	/// through a symlink by an older version has the symlink there, which can
-	/// be pointed at another folder later.
-	async fn describe_folder(&self, id: Uuid, folder: String) {
-		let Some(dir) = self.store_dir(id) else {
-			return;
-		};
-		let Some(mut descriptor) = SourceDescriptor::read(&dir).await else {
-			return;
-		};
-		if descriptor.source_id != id
-			|| descriptor.volume_uuid.is_some()
-			|| descriptor.relative_root == folder
-		{
-			return;
-		}
-		descriptor.relative_root = folder;
-		if let Err(error) = descriptor.write(&dir).await {
-			tracing::warn!(source = %id, %error, "could not name the source's folder in its catalog");
-		}
-	}
-
-	/// Take a source that moved off its old root: the watch goes, and so do
-	/// the entries there. They carry the source's record ids, which now belong
-	/// under the new root. A folder that was copied rather than moved is
-	/// walked afresh if it is browsed again.
-	async fn leave_root(&self, before: &Located) {
-		self.announce(RootAnnouncement::Unavailable(before.record.root.clone()));
-		let old_slot = self.slots.read().get(&before.volume).cloned();
-		if let Some(old_slot) = old_slot {
-			let index = old_slot.index();
-			index
-				.write()
-				.await
-				.remove_directory_tree(&before.record.root);
-			old_slot.indexed_paths.write().remove(&before.record.root);
-		}
 	}
 
 	/// Flush and close a source's open store handles. The next use opens
@@ -1925,7 +1678,19 @@ impl VolumeIndex {
 			.ok_or_else(|| anyhow::anyhow!("source {id} vanished while it was relocated"))?;
 
 		if before.record.is_locatable() && before.record.root != after.root {
-			self.leave_root(&before).await;
+			self.announce(RootAnnouncement::Unavailable(before.record.root.clone()));
+			// The old folder's entries carry the source's record ids, which
+			// now belong under the new root. A folder that was copied rather
+			// than moved is walked afresh if it is browsed again.
+			let old_slot = self.slots.read().get(&before.volume).cloned();
+			if let Some(old_slot) = old_slot {
+				let index = old_slot.index();
+				index
+					.write()
+					.await
+					.remove_directory_tree(&before.record.root);
+				old_slot.indexed_paths.write().remove(&before.record.root);
+			}
 		}
 
 		if before.volume != located.volume {
@@ -2600,24 +2365,76 @@ impl VolumeIndex {
 		self.resolve_source(path).map(|located| located.record.id)
 	}
 
+	/// `path` under the root of the source that owns it, when that root was
+	/// saved through a symlink by an older version and the file or folder is
+	/// in it. Its entries are mapped there, not where the symlink leads.
+	async fn path_behind_symlink(&self, path: &Path) -> Option<PathBuf> {
+		use crate::volume::spelling::existing_spelling;
+
+		if !cfg!(target_os = "macos") {
+			return None;
+		}
+		let record = self.resolve_source(path)?.record;
+		if record.volume_uuid.is_some() {
+			return None;
+		}
+		let path = path.to_path_buf();
+		tokio::task::spawn_blocking(move || {
+			let folder = existing_spelling(&record.root);
+			if folder == record.root {
+				return None;
+			}
+			let path = existing_spelling(&path);
+			// From the components, so an empty rest adds no separator.
+			let rest = path.strip_prefix(&folder).ok()?;
+			Some(record.root.components().chain(rest.components()).collect())
+		})
+		.await
+		.ok()
+		.flatten()
+	}
+
+	/// `path` as the index spells it, whether or not a volume answers for it.
+	/// See [`VolumeManager::spelled_path`]. With no volume, a path through a
+	/// symlink that a source is saved under stays under it.
+	///
+	/// [`VolumeManager::spelled_path`]: crate::volume::VolumeManager::spelled_path
+	pub async fn spelled_path(
+		&self,
+		volumes: &crate::volume::VolumeManager,
+		path: &Path,
+	) -> PathBuf {
+		if let Some(linked) = self.path_behind_symlink(path).await {
+			if volumes.locate_path(path).await.is_none() {
+				return linked;
+			}
+		}
+		volumes.spelled_path(path).await
+	}
+
 	/// The source owning the file or folder `path` leads to, and `path` as
 	/// that source spells it.
 	///
 	/// On macOS a source is rooted at the folder itself, whatever symlink it
-	/// was tracked through, so the path is resolved before it is looked up. A
-	/// symlink inside one source can lead into another, so the path as given
-	/// is only the fallback. Elsewhere a source keeps the path it was tracked
-	/// by and the path as given is the only one tried.
+	/// was tracked through, so the path is resolved before it is looked up,
+	/// unless an older version saved the source under that symlink. A symlink
+	/// inside one source can lead into another, so the path as given is only
+	/// the fallback. Elsewhere a source keeps the path it was tracked by and
+	/// the path as given is the only one tried.
 	pub async fn source_reached_by(&self, path: &Path) -> Option<(Uuid, PathBuf)> {
 		if cfg!(target_os = "macos") {
-			let given = path.to_path_buf();
-			let resolved = tokio::task::spawn_blocking(move || {
-				crate::volume::spelling::existing_spelling(&given)
-			})
-			.await
-			.ok();
-			if let Some(found) = resolved.and_then(|path| Some((self.source_id_for(&path)?, path)))
-			{
+			let spelled = match self.path_behind_symlink(path).await {
+				Some(linked) => Some(linked),
+				None => {
+					let given = path.to_path_buf();
+					tokio::task::spawn_blocking(move || {
+						crate::volume::spelling::existing_spelling(&given)
+					})
+					.await
+					.ok()
+				}
+			};
+			if let Some(found) = spelled.and_then(|path| Some((self.source_id_for(&path)?, path))) {
 				return Some(found);
 			}
 		}
@@ -7644,19 +7461,12 @@ pub(crate) mod tests {
 
 		// The same scope, the same library: the store's identity is adopted.
 		let found = cache
-			.portable_identity(
-				&root,
-				&root,
-				Some(&anchor),
-				StorePlacement::InLibrary,
-				library_id,
-			)
+			.portable_identity(&root, Some(&anchor), StorePlacement::InLibrary, library_id)
 			.await;
 		assert_eq!(found, Some((id, StorePlacement::InLibrary)));
 		let (again, existed) = cache
 			.register_source_with(
 				Some(LIBRARY),
-				&root,
 				&root,
 				Some(anchor.clone()),
 				found.map(|(id, _)| id),
@@ -7670,7 +7480,6 @@ pub(crate) mod tests {
 		assert!(cache
 			.portable_identity(
 				&root,
-				&root,
 				Some(&anchor),
 				StorePlacement::InLibrary,
 				Uuid::now_v7()
@@ -7682,26 +7491,14 @@ pub(crate) mod tests {
 			mount_point: root.clone(),
 		};
 		assert!(cache
-			.portable_identity(
-				&root,
-				&root,
-				Some(&other),
-				StorePlacement::InLibrary,
-				library_id
-			)
+			.portable_identity(&root, Some(&other), StorePlacement::InLibrary, library_id)
 			.await
 			.is_none());
 		// An add asking for the other placement still finds the catalog that
 		// exists, and learns where it is.
 		assert_eq!(
 			cache
-				.portable_identity(
-					&root,
-					&root,
-					Some(&anchor),
-					StorePlacement::OnSource,
-					library_id
-				)
+				.portable_identity(&root, Some(&anchor), StorePlacement::OnSource, library_id)
 				.await,
 			Some((id, StorePlacement::InLibrary))
 		);

@@ -78,9 +78,6 @@ impl LibraryQuery for GetSourceQuery {
 			.find(|source| source.id == source_id)
 		{
 			info.attached = live.attached;
-			if info.volume_uuid.is_none() {
-				info.root = Some(live.root.to_string_lossy().into_owned());
-			}
 			info.volume_state = live.volume_state;
 			info.store_path = live
 				.directory

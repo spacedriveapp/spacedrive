@@ -105,7 +105,10 @@ pub async fn search_arena(
 	// volume's spelling, so a scope reached through an alias such as
 	// /Users/me has to be rewritten before it can select a partition or
 	// filter its paths.
-	let local_path = context.volume_manager.spelled_path(local_path).await;
+	let local_path = context
+		.volume_index()
+		.spelled_path(&context.volume_manager, local_path)
+		.await;
 
 	// A registered source that has not been touched this session restores from
 	// its snapshot here, including detached drives, whose indexes serve
