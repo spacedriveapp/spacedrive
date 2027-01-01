@@ -32,17 +32,38 @@ pub use guarded::{permits_networking, permits_public_services, ALLOW_ENV};
 
 #[cfg(feature = "enforce")]
 mod guarded {
-	/// A test that needs networking sets this. It is an environment variable
-	/// so that the processes the test spawns inherit it.
+	use std::ffi::OsStr;
+
+	/// A test that needs networking sets this to `1`; any other value grants
+	/// nothing. It is an environment variable so that the processes the test
+	/// spawns inherit it.
 	pub const ALLOW_ENV: &str = "SD_TEST_NETWORK";
 
 	/// Whether networking may start.
 	pub fn permits_networking() -> bool {
-		std::env::var_os(ALLOW_ENV).is_some()
+		grants(std::env::var_os(ALLOW_ENV).as_deref())
+	}
+
+	fn grants(value: Option<&OsStr>) -> bool {
+		value.is_some_and(|value| value == "1")
 	}
 
 	/// Whether the public relays, pkarr and DNS discovery may be used.
 	pub fn permits_public_services() -> bool {
 		false
+	}
+
+	#[cfg(test)]
+	mod tests {
+		use super::*;
+
+		#[test]
+		fn only_one_grants_networking() {
+			assert!(grants(Some(OsStr::new("1"))));
+			assert!(!grants(None));
+			for value in ["", "0", "false", "true", " 1", "11"] {
+				assert!(!grants(Some(OsStr::new(value))), "{value:?}");
+			}
+		}
 	}
 }
