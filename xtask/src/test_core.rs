@@ -125,6 +125,11 @@ pub const CORE_TESTS: &[TestSuite] = &[
 		&["--test", "database_migration_test"],
 	),
 	core("Library test", &["--test", "library_test"]),
+	// A test build writes only to volumes its test supplied.
+	core(
+		"Volume write guard test",
+		&["--test", "volume_write_guard_test"],
+	),
 	// The RPC server's trust boundary: what it logs and whom it answers.
 	core("RPC security test", &["--test", "rpc_security_test"]),
 	// What a paired device may call over remote ops.

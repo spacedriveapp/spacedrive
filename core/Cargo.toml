@@ -182,6 +182,8 @@ rmp            = "0.8"                              # MessagePack core types
 rmp-serde      = "1.3"                              # MessagePack serialization for job state
 sd-task-system = { path = "../crates/task-system" }
 sd-utils       = { path = "../crates/utils" }
+# Which volumes may be written to; see the dev-dependency below.
+sd-volume-guard = { path = "../crates/volume-guard" }
 sd-core-types  = { path = "../crates/sd-core-types" }
 sd-client      = { path = "../crates/sd-client" }
 
@@ -375,6 +377,8 @@ path = "src/bin/daemon.rs"
 
 
 [dev-dependencies]
+# Keeps every test from writing to the disks of the machine it runs on.
+sd-volume-guard   = { path = "../crates/volume-guard", features = ["enforce"] }
 # The relay pairing suite runs its own relay in-process so CI never depends
 # on the public n0 relays.
 iroh-relay        = { version = "0.95.1", features = ["server"] }

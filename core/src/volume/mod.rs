@@ -15,6 +15,7 @@ pub mod speed;
 pub mod spelling;
 pub mod types;
 pub mod utils;
+pub mod write_guard;
 
 pub use backend::{
 	BackendType, CloudBackend, CloudServiceType, FlatEntry, LocalBackend, RawDirEntry, RawMetadata,
