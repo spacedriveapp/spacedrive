@@ -10,7 +10,7 @@ use super::{
 	input::CopyMethod,
 	itself::{refuse_folder_in_itself, refuse_replacing_own_target},
 	link,
-	merged::MergedFolder,
+	merged::{Earlier, MergedFolder},
 	own::{taken_by_own, OwnItems},
 	paths,
 	place::{before_unlinking, Placing, WhenTaken},
@@ -23,7 +23,10 @@ use crate::{
 	infra::job::journal::Effect,
 	infra::job::prelude::*,
 	ops::files::{
-		merge::{job::Merge, MergeConflictPolicy},
+		merge::{
+			job::{identical, Merge},
+			MergeConflictPolicy,
+		},
 		trash,
 	},
 	service::network::protocol::staged_receive::identity,
@@ -215,8 +218,8 @@ pub struct SourceTally {
 	pub skipped: usize,
 	pub failed: usize,
 	pub bytes: u64,
-	/// The job was interrupted after it made this source's folder at the
-	/// destination, so what a resumed job finds in there is its own.
+	/// This job made this source's folder at the destination, so what a
+	/// resumed job finds in there is its own.
 	pub made_folder: bool,
 }
 
@@ -377,6 +380,9 @@ impl JobHandler for FileCopyJob {
 		};
 		ctx.progress(Progress::generic(progress.to_generic_progress()));
 
+		// A move killed before it saved has sources that are gone.
+		self.settle_missing_moves(&ctx).await?;
+
 		// Calculate actual file count and total size, and collect file metadata
 		let actual_file_count = self.count_total_files().await?;
 		let estimated_total_bytes = self.calculate_total_size(&ctx).await?;
@@ -533,13 +539,33 @@ impl JobHandler for FileCopyJob {
 				total_bytes += saved.bytes;
 			}
 
-			// Determine the final destination path for this source
-			let final_destination = landing(
-				&self.destination,
-				resolved_source.file_name().unwrap_or_default(),
-				self.sources.paths.len(),
-			)
-			.await;
+			let entry = (self.job_metadata.files.iter_mut())
+				.find(|entry| entry.source_path == resolved_source);
+			// Whether a run that did not get to stop was on this source.
+			let in_flight = entry
+				.as_ref()
+				.is_some_and(|entry| entry.status == super::metadata::CopyFileStatus::Copying);
+
+			// Determine the final destination path for this source. A resumed
+			// job keeps the one it started with: by now a folder it made for a
+			// new name is there, and would be landed inside.
+			let final_destination = match entry
+				.as_ref()
+				.filter(|entry| entry.dest_path.as_local_path().is_some())
+			{
+				Some(entry) => entry.dest_path.clone(),
+				None => {
+					landing(
+						&self.destination,
+						resolved_source.file_name().unwrap_or_default(),
+						self.sources.paths.len(),
+					)
+					.await
+				}
+			};
+			if let Some(entry) = entry {
+				entry.dest_path = final_destination.clone();
+			}
 
 			ctx.log(format!(
 				"Final destination calculated: {} -> {}",
@@ -745,10 +771,12 @@ impl JobHandler for FileCopyJob {
 				(existing.as_ref(), &source_path, &dest_path)
 			{
 				// A folder onto a folder already there merges leaf by leaf,
-				// as the plan said it would, unless both are to be kept.
+				// as the plan said it would, unless both are to be kept. A
+				// folder this job made is its own half-done work, not a second
+				// item to keep beside it.
 				if source_is_dir
 					&& there.is_dir()
-					&& resolution != FileConflictResolution::AutoModifyName
+					&& (resolution != FileConflictResolution::AutoModifyName || since.made_folder)
 				{
 					let policy = match resolution {
 						FileConflictResolution::Overwrite => MergeConflictPolicy::Overwrite,
@@ -761,6 +789,17 @@ impl JobHandler for FileCopyJob {
 							Some(vm) => vm.same_volume(source_path, dest_path).await,
 							None => false,
 						};
+					// A copy reads again what an earlier run copied.
+					let earlier = if !is_move && (saved.is_some() || in_flight) {
+						self.copied_earlier(
+							&ctx,
+							dest_path,
+							saved.as_ref().map_or(0, |saved| saved.copied),
+						)
+						.await?
+					} else {
+						Earlier::default()
+					};
 					let mut merge = Merge::new(&ctx, policy, is_move, moving, HashMap::new())
 						.copying(method.clone(), self.options.verify_checksum)
 						.sparing(&own);
@@ -775,7 +814,9 @@ impl JobHandler for FileCopyJob {
 						}
 						walked => walked.is_err(),
 					};
-					let run = merge.finish().await?;
+					// Not `finish`: a second request would end the run
+					// before its tally is saved.
+					let run = merge.settle().await?;
 					if is_move && !interrupted && tokio::fs::remove_dir(source_path).await.is_ok() {
 						ctx.record(vec![Effect::removed(source_path.clone())]).await;
 					}
@@ -785,6 +826,7 @@ impl JobHandler for FileCopyJob {
 						dest_path,
 						is_move,
 						since.made_folder,
+						earlier,
 					)
 					.await;
 					self.landed |= merged.landed;
@@ -920,7 +962,37 @@ impl JobHandler for FileCopyJob {
 					}
 				}
 				(Some(_), Some(dest_path), FileConflictResolution::Overwrite) => {
-					let set_aside = if own.has(dest_path).await {
+					let ours = own.has(dest_path).await;
+					// A copy killed after it was journaled and before it was
+					// saved finds its own file. A move's source is never taken
+					// as copied on this: it is still there to lose.
+					let done = match &source_path {
+						Some(source_path) if ours && in_flight && !is_move => {
+							same_file(source_path, dest_path).await
+						}
+						_ => None,
+					};
+					if let Some(bytes) = done {
+						self.job_metadata.update_status(
+							&resolved_source,
+							super::metadata::CopyFileStatus::Completed,
+						);
+						progress_aggregator.complete_source();
+						copied_count += files_in_source;
+						total_bytes += bytes;
+						self.completed_indices.push(index);
+						since
+							.until(
+								copied_count,
+								skipped_count,
+								failed_copies.len(),
+								total_bytes,
+							)
+							.save(&mut self.tallies);
+						self.persist_job_state_to_db(&ctx).await?;
+						continue;
+					}
+					let set_aside = if ours {
 						Err(taken_by_own(dest_path).to_string())
 					} else {
 						trash::trash(dest_path, volume_manager.as_deref(), ctx.id())
@@ -1762,6 +1834,8 @@ impl FileCopyJob {
 			.filter_map(|entry| entry.dest_path.as_local_path())
 			.collect();
 		for recorded in ctx.library.jobs().database().journal(ctx.id).await? {
+			// A large journal takes a while to read against the disk.
+			ctx.check_interrupt().await?;
 			match &recorded.effect {
 				Effect::Moved { to, .. } => own.add(to).await,
 				Effect::Replaced { path, .. } => own.add(path).await,
@@ -1775,6 +1849,114 @@ impl FileCopyJob {
 				}
 				_ => {}
 			}
+		}
+		Ok(())
+	}
+
+	/// What the journal says earlier runs copied into `destination`, a folder
+	/// that was there before the job, for one source. `copied` is how many of
+	/// those its tally already counts.
+	async fn copied_earlier(
+		&self,
+		ctx: &JobContext<'_>,
+		destination: &Path,
+		copied: usize,
+	) -> JobResult<Earlier> {
+		let name = paths::folded(destination.as_os_str());
+		let landing_here = (self.job_metadata.files.iter())
+			.filter_map(|entry| entry.dest_path.as_local_path())
+			.filter(|path| paths::folded(path.as_os_str()) == name)
+			.count();
+		let mut placed = HashSet::new();
+		for recorded in ctx.library.jobs().database().journal(ctx.id).await? {
+			let path = match recorded.effect {
+				Effect::Created { path, subject }
+					if !subject.as_ref().is_some_and(|subject| subject.is_dir) =>
+				{
+					path
+				}
+				Effect::Replaced { path, .. } => path,
+				_ => continue,
+			};
+			if path.starts_with(destination) {
+				placed.insert(path);
+			}
+		}
+		Ok(Earlier {
+			placed,
+			counted: copied,
+			// The journal does not say which source a file came from.
+			only_source: landing_here == 1,
+		})
+	}
+
+	/// Settle the sources of a resumed move that are no longer there, as after
+	/// a run that was killed before it saved. One the journal shows this job
+	/// moved, and that is still where it put it, is done. Any other fails with
+	/// what is known: a source being gone does not say that it was moved.
+	async fn settle_missing_moves(&mut self, ctx: &JobContext<'_>) -> JobResult<()> {
+		use super::metadata::CopyFileStatus;
+
+		if !self.options.delete_after_copy {
+			return Ok(());
+		}
+		let mut journal = None;
+		for (index, source) in self.sources.paths.iter().enumerate() {
+			// A source listed twice was moved once.
+			let listed_before = (self.completed_indices.iter())
+				.any(|&done| self.sources.paths.get(done) == Some(source));
+			if self.completed_indices.contains(&index) || listed_before {
+				continue;
+			}
+			let resolved = source.resolve_in_job(ctx).await.map_err(|e| {
+				JobError::execution(format!("Failed to resolve source path: {}", e))
+			})?;
+			// Only a run before this one leaves an entry.
+			let Some(entry) =
+				(self.job_metadata.files.iter_mut()).find(|entry| entry.source_path == resolved)
+			else {
+				continue;
+			};
+			let Some(path) = resolved.as_local_path() else {
+				continue;
+			};
+			let gone = tokio::fs::symlink_metadata(path)
+				.await
+				.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound);
+			if entry.status == CopyFileStatus::Failed || !gone {
+				continue;
+			}
+			if journal.is_none() {
+				journal = Some(ctx.library.jobs().database().journal(ctx.id).await?);
+			}
+			let journal = journal.as_deref().unwrap_or_default();
+			let mut tally = SourceTally {
+				index,
+				..Default::default()
+			};
+			if let Some((landed, count, bytes)) = moved_by_journal(journal, path).await {
+				ctx.log(format!(
+					"Already moved before the job was interrupted: {}",
+					path.display()
+				));
+				if let (Some(landed), SdPath::Physical { path, .. }) =
+					(landed, &mut entry.dest_path)
+				{
+					*path = landed;
+				}
+				entry.status = CopyFileStatus::Completed;
+				tally.copied = count;
+				tally.bytes = bytes;
+				self.completed_indices.push(index);
+			} else {
+				entry.status = CopyFileStatus::Failed;
+				entry.error = Some(format!(
+					"the source is no longer there, and nothing shows that this job moved it; look for it at {}",
+					entry.dest_path.display()
+				));
+				tally.failed = 1;
+			}
+			tally.save(&mut self.tallies);
 		}
 		Ok(())
 	}
@@ -1846,54 +2028,66 @@ impl FileCopyJob {
 				continue;
 			}
 
-			// A path this machine cannot open cannot be measured or copied from
-			// here; it is skipped rather than guessed at.
-			let Some(local_path) = resolved_source.as_local_path() else {
+			// A resumed job keeps the destination it started with, and what a
+			// killed run was on.
+			let dest_path = match entry.filter(|entry| entry.dest_path.as_local_path().is_some()) {
+				Some(entry) => entry.dest_path.clone(),
+				None => {
+					landing(
+						&self.destination,
+						resolved_source.file_name().unwrap_or_default(),
+						self.sources.paths.len(),
+					)
+					.await
+				}
+			};
+			let status = match entry {
+				Some(entry) if entry.status == CopyFileStatus::Copying => CopyFileStatus::Copying,
+				_ => CopyFileStatus::Pending,
+			};
+
+			// A path this machine cannot open is listed, so that a failure
+			// has somewhere to be kept, but it cannot be measured.
+			let mut is_directory = false;
+			let mut size_bytes = 0;
+			let mut entry_id = None;
+			if let Some(local_path) = resolved_source.as_local_path() {
+				// A move takes a link itself. A copy follows it, and one whose
+				// target is missing fails on its own turn, not the whole job.
+				let moving = self.options.delete_after_copy;
+				let mut metadata = tokio::fs::symlink_metadata(local_path)
+					.await
+					.map_err(|e| JobError::execution(format!("Failed to read metadata: {}", e)))?;
+				if metadata.is_symlink() && !moving {
+					if let Ok(target) = tokio::fs::metadata(local_path).await {
+						metadata = target;
+					}
+				}
+
+				is_directory = metadata.is_dir();
+				size_bytes = measure(local_path, moving)
+					.await
+					.map_or(0, |(_, bytes)| bytes);
+
+				let owned = local_path.to_path_buf();
+				let cache = ctx.library.core_context().volume_index();
+				entry_id = match cache.get_for_search(&owned) {
+					Some(index) => index.read().await.get_entry_uuid(&owned),
+					None => None,
+				};
+			} else {
 				ctx.log(format!(
 					"Warning: source is not on this machine: {}",
 					resolved_source.display()
 				));
-				continue;
-			};
-
-			// A move takes a link itself. A copy follows it, and one whose
-			// target is missing fails on its own turn, not the whole job.
-			let moving = self.options.delete_after_copy;
-			let mut metadata = tokio::fs::symlink_metadata(local_path)
-				.await
-				.map_err(|e| JobError::execution(format!("Failed to read metadata: {}", e)))?;
-			if metadata.is_symlink() && !moving {
-				if let Ok(target) = tokio::fs::metadata(local_path).await {
-					metadata = target;
-				}
 			}
-
-			let is_directory = metadata.is_dir();
-			let size_bytes = measure(local_path, moving)
-				.await
-				.map_or(0, |(_, bytes)| bytes);
-
-			let owned = local_path.to_path_buf();
-			let cache = ctx.library.core_context().volume_index();
-			let entry_id = match cache.get_for_search(&owned) {
-				Some(index) => index.read().await.get_entry_uuid(&owned),
-				None => None,
-			};
-
-			// Calculate destination path
-			let dest_path = landing(
-				&self.destination,
-				resolved_source.file_name().unwrap_or_default(),
-				self.sources.paths.len(),
-			)
-			.await;
 
 			let entry = CopyFileEntry {
 				source_path: resolved_source.clone(),
 				dest_path,
 				size_bytes,
 				is_directory,
-				status: CopyFileStatus::Pending,
+				status,
 				error: None,
 				entry_id,
 			};
@@ -2088,6 +2282,55 @@ impl From<FileCopyOutput> for JobOutput {
 			}
 		}
 	}
+}
+
+/// The size of the file at `to`, when it holds exactly what `from` does.
+async fn same_file(from: &Path, to: &Path) -> Option<u64> {
+	let there = tokio::fs::symlink_metadata(to).await.ok()?;
+	let here = tokio::fs::metadata(from).await.ok()?;
+	let alike = there.is_file() && here.is_file() && there.len() == here.len();
+	(alike && identical(from, to).await == Ok(true)).then_some(there.len())
+}
+
+/// What the journal shows was moved from `source`: where to, when it landed
+/// as one item, and how many files and bytes. `None` unless the journal proves
+/// that this job finished the move.
+async fn moved_by_journal(
+	journal: &[crate::infra::job::journal::Recorded],
+	source: &Path,
+) -> Option<(Option<PathBuf>, usize, u64)> {
+	let moved = journal
+		.iter()
+		.rev()
+		.find_map(|recorded| match &recorded.effect {
+			Effect::Moved { from, to, subject } if from == source => Some((to, subject.as_ref()?)),
+			_ => None,
+		});
+	if let Some((to, subject)) = moved {
+		// A folder is only known again by when it was made.
+		if (subject.is_dir && subject.created_ms.is_none()) || !subject.still_holds(to).await {
+			return None;
+		}
+		let (count, bytes) = measure(to, true).await.ok()?;
+		return Some((Some(to.clone()), count, bytes));
+	}
+	// A merging move records its items one by one, and the source folder only
+	// once it was empty and this job removed it.
+	let removed = (journal.iter())
+		.any(|recorded| matches!(&recorded.effect, Effect::Removed { path } if path == source));
+	if !removed {
+		return None;
+	}
+	let (mut count, mut bytes) = (0, 0);
+	for recorded in journal {
+		if let Effect::Moved { from, subject, .. } = &recorded.effect {
+			if from.starts_with(source) {
+				count += 1;
+				bytes += subject.as_ref().map_or(0, |subject| subject.size);
+			}
+		}
+	}
+	Some((None, count, bytes))
 }
 
 /// The files already at the destination that more than one source is named

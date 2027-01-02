@@ -762,7 +762,18 @@ impl<'a, 'c> Merge<'a, 'c> {
 	/// the run.
 	pub(crate) async fn finish(mut self) -> JobResult<MergeRun> {
 		self.checkpoint().await?;
-		Ok(MergeRun {
+		Ok(self.into_run())
+	}
+
+	/// Like [`Self::finish`], but a pause or a cancel does not stop it, for a
+	/// caller that still has its own state to save.
+	pub(crate) async fn settle(mut self) -> JobResult<MergeRun> {
+		self.save().await?;
+		Ok(self.into_run())
+	}
+
+	fn into_run(self) -> MergeRun {
+		MergeRun {
 			outcomes: self.outcomes,
 			cursor: self.cursor,
 			pruned: self.pruned,
@@ -770,7 +781,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 			consumed: self.consumed,
 			unread: self.unread,
 			walked: self.walked,
-		})
+		}
 	}
 
 	/// Write the effects so far to the journal, for a run that stops early.
@@ -1565,7 +1576,7 @@ enum Resolution {
 }
 
 /// Whether two files hold the same bytes, by integrity hash computed now.
-async fn identical(a: &Path, b: &Path) -> Result<bool, String> {
+pub(crate) async fn identical(a: &Path, b: &Path) -> Result<bool, String> {
 	before_reading(a);
 	let ours = ContentHashGenerator::generate_integrity_hash(a)
 		.await

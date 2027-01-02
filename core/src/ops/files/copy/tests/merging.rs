@@ -217,6 +217,7 @@ async fn a_copy_kept_under_another_name_counts_as_landed_when_its_source_stays()
 		&fixture.destination,
 		true,
 		false,
+		Default::default(),
 	)
 	.await;
 	assert!(merged.landed, "a copy that landed was not counted");
