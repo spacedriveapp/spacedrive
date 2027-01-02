@@ -131,6 +131,8 @@ impl<'a> JobContext<'a> {
 
 	/// Check if the job should be interrupted
 	pub async fn check_interrupt(&self) -> JobResult<()> {
+		#[cfg(test)]
+		super::resume_tests::meet_expected_interrupt(self).await?;
 		if let Some(kind) = self.interrupter.try_check_interrupt() {
 			debug!("Job {} received interrupt signal: {:?}", self.id, kind);
 			return Err(JobError::Interrupted);
