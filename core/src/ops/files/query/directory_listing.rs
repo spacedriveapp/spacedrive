@@ -13,6 +13,7 @@ use crate::{
 	ops::files::plan::{ChangeKind, FsPlan, SkipReason},
 	ops::indexing::reconcile::READ_BOUND,
 	ops::indexing::{arena::Arena, state::EntryKind as ArenaKind, EntryId, SourceStore},
+	service::network::protocol::peer_paths::Shown,
 };
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
 use sea_orm::{
@@ -136,11 +137,16 @@ pub struct OverlaidRow {
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct DirectoryListingQuery {
 	pub input: DirectoryListingInput,
+	/// What the caller is shown, when it is a paired device.
+	#[serde(skip)]
+	#[specta(skip)]
+	shown: Option<Arc<Shown>>,
 }
 
 impl DirectoryListingQuery {
 	pub fn new(path: SdPath) -> Self {
 		Self {
+			shown: None,
 			input: DirectoryListingInput {
 				path,
 				limit: Some(1000),
@@ -161,6 +167,7 @@ impl DirectoryListingQuery {
 		sort_by: DirectorySortBy,
 	) -> Self {
 		Self {
+			shown: None,
 			input: DirectoryListingInput {
 				path,
 				limit,
@@ -184,7 +191,7 @@ impl LibraryQuery for DirectoryListingQuery {
 			"DirectoryListingQuery::from_input called with input: {:?}",
 			input
 		);
-		Ok(Self { input })
+		Ok(Self { input, shown: None })
 	}
 
 	async fn execute(
@@ -193,6 +200,7 @@ impl LibraryQuery for DirectoryListingQuery {
 		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
 		tracing::debug!("DirectoryListingQuery path={:?}", self.input.path);
+		self.shown = Shown::for_caller(&context, session.caller).await;
 
 		// A path that names this device by any of its spellings (the
 		// "local" placeholder, its slug, its uuid) is spelled with the
@@ -671,6 +679,9 @@ impl DirectoryListingQuery {
 			let last = (end > start).then(|| &order.rows[end - 1].0);
 			let mut listing = self.page_output(files, order.rows.len(), end, last);
 			listing.total_count -= lost as u32;
+			if let Some(shown) = self.shown.as_ref().filter(|_| self.input.path.is_local()) {
+				shown.trim(index, &mut listing.files).await;
+			}
 			return Ok(Some(listing));
 		}
 		Err(QueryError::Internal(
@@ -707,6 +718,7 @@ impl DirectoryListingQuery {
 			sort,
 			folders_first,
 			include_hidden,
+			peer: self.shown.as_ref().map(|shown| shown.fingerprint()),
 		};
 		if let Some(rows) = cached_order(&shape) {
 			return Ok(Some(Order { rows, layout }));
@@ -762,6 +774,43 @@ impl DirectoryListingQuery {
 			tokio::task::yield_now().await;
 			#[cfg(test)]
 			probe::between_pieces(index, dir, probe::Stage::Order).await;
+		}
+
+		if let Some(shown) = &self.shown {
+			let (shown, dir, local) =
+				(shown.clone(), dir.to_path_buf(), self.input.path.is_local());
+			// The map is read once for what it hides, and let go before the
+			// rows are checked against the disk.
+			let hidden = match local {
+				true => {
+					let (shown, index) = (shown.clone(), index.clone().read_owned().await);
+					tokio::task::spawn_blocking(move || shown.hidden_in(&index))
+						.await
+						.map_err(|error| OrderMiss::Failed(join_failed(error)))?
+				}
+				false => Default::default(),
+			};
+			facts = tokio::task::spawn_blocking(move || {
+				// Another device's folders are only known here by name.
+				if !local {
+					facts.retain(|fact| !Shown::hides_elsewhere(&dir.join(&fact.exact)));
+					return facts;
+				}
+				facts.retain_mut(|fact| {
+					let path = dir.join(&fact.exact);
+					let is_dir = fact.kind == ArenaKind::Directory;
+					if shown.hides(&path, is_dir) {
+						return false;
+					}
+					if is_dir {
+						fact.size = fact.size.saturating_sub(hidden.beneath(&path).bytes);
+					}
+					true
+				});
+				facts
+			})
+			.await
+			.map_err(|error| OrderMiss::Failed(join_failed(error)))?;
 		}
 
 		// Only a record the store knows has a capture date, and a record's
@@ -826,7 +875,8 @@ impl DirectoryListingQuery {
 		let (offset, limit) = (self.input.offset, self.input.limit);
 		let after = after.cloned();
 		let device_slug = crate::device::get_current_device_slug();
-		let large = children.len() > READ_CHUNK;
+		let shown = self.shown.clone();
+		let large = children.len() > READ_CHUNK || shown.is_some();
 		#[cfg(test)]
 		let probed = dir.to_path_buf();
 		let build = move || {
@@ -837,6 +887,13 @@ impl DirectoryListingQuery {
 					// Bundle internals are lensed out with hidden files,
 					// exactly as the arena path lenses them.
 					if !include_hidden && crate::ops::indexing::lens::is_bundle_internal(&absolute)
+					{
+						return None;
+					}
+					let is_dir = entry.kind == sd_store::FileKind::Directory;
+					if shown
+						.as_ref()
+						.is_some_and(|shown| shown.hides(&absolute, is_dir))
 					{
 						return None;
 					}
@@ -1012,6 +1069,16 @@ impl DirectoryListingQuery {
 		}
 		for name in inside {
 			rows.entry(name).or_insert(ChangeKind::MergeInto);
+		}
+
+		if let Some(shown) = &self.shown {
+			let here = here.to_path_buf();
+			let open = shown
+				.retain(rows.into_iter().collect(), move |(name, _)| {
+					Some((here.join(name), true))
+				})
+				.await;
+			rows = open.unwrap_or_default().into_iter().collect();
 		}
 
 		let present: HashSet<String> = listing
@@ -1449,6 +1516,8 @@ struct OrderShape {
 	sort: DirectorySortBy,
 	folders_first: bool,
 	include_hidden: bool,
+	/// Set for a paired device, whose order leaves rows out.
+	peer: Option<u64>,
 }
 
 impl OrderShape {
@@ -1457,6 +1526,7 @@ impl OrderShape {
 			&& self.sort == other.sort
 			&& self.folders_first == other.folders_first
 			&& self.include_hidden == other.include_hidden
+			&& self.peer == other.peer
 	}
 }
 
@@ -2774,6 +2844,7 @@ mod tests {
 
 	fn shape_of(dir: &str, stamp: u32) -> OrderShape {
 		OrderShape {
+			peer: None,
 			stamp,
 			layout: 1,
 			dir: PathBuf::from(dir),

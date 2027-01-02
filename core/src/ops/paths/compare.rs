@@ -28,6 +28,8 @@
 //! an operation over one set of files, like deleting from A what B holds,
 //! drains in the same order and resumes from the same cursor.
 
+use crate::infra::api::Caller;
+use crate::service::network::protocol::peer_paths::Shown;
 use std::cmp::Ordering;
 use std::collections::{HashMap, VecDeque};
 use std::path::PathBuf;
@@ -169,14 +171,20 @@ impl LibraryQuery for PathCompareQuery {
 	async fn execute(
 		self,
 		context: Arc<CoreContext>,
-		_session: crate::infra::api::SessionContext,
+		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
 		let PathCompareInput {
 			comparison,
 			after,
 			limit,
 		} = self.input;
-		let (a, b) = open_folders(&context, &comparison, after.as_ref()).await?;
+		let (mut a, mut b) = open_folders(&context, &comparison, after.as_ref()).await?;
+		// The call was refused if a folder on a mounted drive holds one of
+		// Spacedrive's own. A drive that is away is only known by name.
+		if session.caller != Caller::Local {
+			a = a.without_own();
+			b = b.without_own();
+		}
 		let page = Page {
 			show: comparison.show,
 			limit: limit as usize,
@@ -710,6 +718,7 @@ impl Folder {
 				scope: reach.scope,
 				prefix: reach.prefix,
 				buffer: VecDeque::new(),
+				without_own: false,
 			})
 			.collect();
 		Self {
@@ -723,6 +732,15 @@ impl Folder {
 	/// first read.
 	pub(crate) fn with_directories(mut self) -> Self {
 		self.directories = true;
+		self
+	}
+
+	/// Leave out what is named as one of Spacedrive's own folders. Set
+	/// before the first read.
+	fn without_own(mut self) -> Self {
+		for stream in &mut self.streams {
+			stream.without_own = true;
+		}
 		self
 	}
 
@@ -829,6 +847,7 @@ struct Stream {
 	prefix: String,
 	next: Next,
 	buffer: VecDeque<Keyed>,
+	without_own: bool,
 }
 
 /// Where a stream's next read starts, in its store's own terms.
@@ -885,7 +904,9 @@ impl Stream {
 	/// search.
 	fn keyed(&self, entry: FsEntry) -> Option<Keyed> {
 		let path = self.root.join(&entry.relative_path);
-		if crate::ops::indexing::lens::is_bundle_internal(&path) {
+		if crate::ops::indexing::lens::is_bundle_internal(&path)
+			|| (self.without_own && Shown::hides_elsewhere(&path))
+		{
 			return None;
 		}
 		let directory = join(&self.prefix, beneath(&self.scope, entry.directory()));

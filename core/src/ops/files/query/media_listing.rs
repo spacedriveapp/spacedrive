@@ -6,6 +6,7 @@
 //! disk.
 
 use crate::infra::query::{LibraryQuery, QueryError, QueryResult};
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	domain::{addressing::SdPath, file::File, ContentKind},
@@ -106,7 +107,7 @@ impl LibraryQuery for MediaListingQuery {
 	async fn execute(
 		self,
 		context: Arc<CoreContext>,
-		_session: crate::infra::api::SessionContext,
+		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
 		let SdPath::Physical { device_slug, path } = &self.input.path else {
 			return Err(QueryError::Internal(
@@ -179,6 +180,12 @@ impl LibraryQuery for MediaListingQuery {
 			}
 		}
 		drop(index);
+		if let Some(shown) = Shown::for_caller(&context, session.caller).await {
+			files = shown
+				.retain_files(files)
+				.await
+				.map_err(QueryError::Internal)?;
+		}
 
 		if matches!(self.input.sort_by, MediaSortBy::DateTaken) {
 			crate::ops::search::capture::decorate_files(cache, &mut files).await;

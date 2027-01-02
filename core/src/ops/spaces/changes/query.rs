@@ -1,5 +1,6 @@
 //! `spaces.changes`: what changed in a space, who changed it, and how.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use std::{collections::HashMap, sync::Arc};
 
 use sd_store::EventQuery;
@@ -135,6 +136,7 @@ impl ActorNames {
 
 /// One page of a space's changes, with each actor resolved.
 pub async fn page(
+	shown: Option<(&Arc<Shown>, Option<&std::path::Path>)>,
 	library: &Library,
 	context: &CoreContext,
 	source_id: Uuid,
@@ -150,13 +152,38 @@ pub async fn page(
 			next: start,
 		});
 	};
-	let rows = log
-		.read(&EventQuery {
-			limit: query.limit.clamp(1, CHANGES_PAGE_MAX),
-			..query
+	let limit = query.limit.clamp(1, CHANGES_PAGE_MAX);
+	let mut reading = EventQuery { limit, ..query };
+	let mut rows = Vec::new();
+	// Where rows are left out, more are read until the page is full or there
+	// are no more. The cursor is always a row that is shown.
+	loop {
+		let mut read = log.read(&reading).await.map_err(|e| e.to_string())?;
+		let Some((shown, base)) = shown else {
+			rows = read;
+			break;
+		};
+		let more = read.len() >= limit as usize;
+		reading.cursor = read.last().map(|row| row.seq);
+		let (judge, base) = (shown.clone(), base.map(std::path::Path::to_path_buf));
+		read = tokio::task::spawn_blocking(move || {
+			read.retain(|row| {
+				!judge.hides_in(base.as_deref(), &row.path)
+					&& !row
+						.to_path
+						.as_deref()
+						.is_some_and(|to| judge.hides_in(base.as_deref(), to))
+			});
+			read
 		})
 		.await
 		.map_err(|e| e.to_string())?;
+		rows.extend(read);
+		if !more || rows.len() >= limit as usize {
+			rows.truncate(limit as usize);
+			break;
+		}
+	}
 	let names = ActorNames::load(library, context).await?;
 	let next = rows.last().map_or(start, |row| row.seq);
 	let changes = rows
@@ -222,11 +249,13 @@ impl LibraryQuery for SpaceChangesQuery {
 			.get_library(library_id)
 			.await
 			.ok_or(QueryError::LibraryNotFound(library_id))?;
-		let space = store::find(&library, &context, self.input.id)
+		let shown = Shown::for_caller(&context, session.caller).await;
+		let space = store::find_shown(&library, &context, self.input.id, shown.as_ref())
 			.await
 			.map_err(QueryError::InvalidInput)?;
 		let newest = self.input.order == Some(ChangeOrder::Newest);
 		page(
+			shown.as_ref().map(|shown| (shown, space.path.as_deref())),
 			&library,
 			&context,
 			space.source_id,

@@ -1,5 +1,6 @@
 //! Read a focus group's current position.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -40,14 +41,24 @@ impl CoreQuery for NavigationFocusQuery {
 	async fn execute(
 		self,
 		context: Arc<CoreContext>,
-		_session: crate::infra::api::SessionContext,
+		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
 		// A group nobody has published to reads as empty rather than missing,
 		// so a follower that starts first has something to render.
-		let focus = context
+		let mut focus = context
 			.navigation_focus
 			.get(&self.group)
-			.unwrap_or_else(|| NavigationFocus::empty(self.group));
+			.unwrap_or_else(|| NavigationFocus::empty(self.group.clone()));
+		if let Some(shown) = Shown::for_caller(&context, session.caller).await {
+			let closed = match focus.path.as_ref().and_then(|path| path.as_local_path()) {
+				Some(path) => shown.hides_one(path, true).await,
+				None => false,
+			};
+			let searched = serde_json::to_string(&focus.search).unwrap_or_default();
+			if closed || shown.mentions(&searched) {
+				focus = NavigationFocus::empty(self.group);
+			}
+		}
 		Ok(NavigationFocusOutput { focus })
 	}
 }

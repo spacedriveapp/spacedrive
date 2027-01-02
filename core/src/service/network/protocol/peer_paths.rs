@@ -18,12 +18,13 @@
 //! be resolved is refused.
 //!
 //! The check runs before the operation starts, so a refusal changes nothing.
-//! A search also applies it to what it finds: its scope may hold one of these
-//! folders, and what is inside is left out. Only peers are checked.
+//! A query that lists, searches or counts also applies it to what it answers
+//! with, through [`Shown`]: its answer may reach one of these folders, and
+//! what is inside is left out. Only peers are checked.
 
 use std::{
 	borrow::Cow,
-	collections::HashSet,
+	collections::{HashMap, HashSet},
 	ffi::OsStr,
 	io::ErrorKind,
 	path::{Component, Path, PathBuf},
@@ -37,15 +38,19 @@ use parking_lot::Mutex;
 use same_file::Handle;
 use serde::{de::DeserializeOwned, Deserialize};
 use serde_json::Value;
-use tokio::sync::Semaphore;
+use tokio::sync::{RwLock, Semaphore};
 use uuid::Uuid;
 
 use crate::{
 	common::contain::Directory,
 	config::{default_data_dir_path, path_spellings, MANAGED_DIR, WORKSPACES_DIR},
 	context::CoreContext,
-	domain::addressing::SdPath,
+	domain::{
+		addressing::SdPath,
+		file::{EntryKind, File},
+	},
 	infra::api::Caller,
+	library::config::LibraryStatistics,
 	ops::{
 		files::{
 			archive::{directory, ArchiveFormat, FileArchiveInput, FileExtractInput},
@@ -60,11 +65,15 @@ use crate::{
 			CreateFolderInput, FileRenameBatchInput, FileRenameInput,
 		},
 		grants::{bucket::BucketUrl, scope::split_existing},
+		indexing::Arena,
 		media::footage::FootageExportInput,
-		search::grep::query::CancelOnDrop,
+		paths::compare::PathCompareInput,
+		search::{grep::query::CancelOnDrop, input::SearchScope},
+		sources::SourceInfo,
 		sources::{DeleteSourceInput, RelocateSourceInput, TrackSourceInput},
 		spaces::{self, SpaceCreateInput, SpaceExportInput, SpaceImportInput},
 	},
+	volume::spelling::existing_spelling,
 };
 
 /// The folder extension every library has.
@@ -169,6 +178,22 @@ pub(crate) struct Protected {
 #[derive(Deserialize)]
 struct NamedFile {
 	path: SdPath,
+}
+
+#[derive(Deserialize)]
+struct NamedFiles {
+	paths: Vec<SdPath>,
+}
+
+#[derive(Deserialize)]
+struct NamedPath {
+	path: PathBuf,
+}
+
+/// The input of a search, which may name a folder to look in.
+#[derive(Deserialize)]
+struct Scoped {
+	scope: SearchScope,
 }
 
 /// Refuse a peer's call to `name` when its input names a path it may not
@@ -445,7 +470,32 @@ async fn checks(
 		| "media.shots.list"
 		| "media.footage.read"
 		| "media.footage.status"
-		| "decisions.get" => add!(&parse!(NamedFile).path, Check::Entry),
+		| "decisions.get"
+		| "files.directory_listing"
+		| "files.media_listing"
+		| "files.local_path"
+		| "files.stream_url"
+		| "paths.context"
+		| "sources.validate_path" => add!(&parse!(NamedFile).path, Check::Entry),
+		"files.by_path" | "files.size_tree" => {
+			checks.push(Check::Entry(parse!(NamedPath).path));
+		}
+		"search.files" | "search.media" => {
+			if let SearchScope::Path { path } = &parse!(Scoped).scope {
+				add!(path, Check::Entry);
+			}
+		}
+		"media.footage.summaries" => {
+			for path in &parse!(NamedFiles).paths {
+				add!(path, Check::Entry);
+			}
+		}
+		// A comparison reads both trees, as the deletion made from one does.
+		"paths.compare" => {
+			let input = parse!(PathCompareInput);
+			add!(&input.comparison.a, Check::indexed);
+			add!(&input.comparison.b, Check::indexed);
+		}
 		"spaces.create" => checks.extend(parse!(SpaceCreateInput).path.and_then(on_disk)),
 		"spaces.export" => {
 			let input = parse!(SpaceExportInput);
@@ -656,35 +706,22 @@ impl Protected {
 	/// that was admitted and ask about a folder before what is in it. The way
 	/// down to the workspaces is walked, but nothing beside them is read.
 	pub(crate) fn leaves_out(&self) -> impl Fn(&Path, bool) -> bool + Send + Sync {
-		let on_disk: Vec<(Handle, bool)> = self
-			.roots
-			.iter()
-			.filter(|(root, _)| root.is_dir())
-			.filter_map(|(root, workspaces)| Some((Handle::from_path(root).ok()?, *workspaces)))
-			.collect();
-		// A folder is identified on disk once, when the walk reaches it. The
-		// name it was found under then settles everything beneath it.
-		let named = Mutex::new(self.roots.clone());
+		let found = Mutex::new(Found::of(self));
 		move |path, is_dir| {
 			if is_named_own(path) {
 				return true;
 			}
-			let mut named = named.lock();
+			let mut found = found.lock();
 			if !is_dir {
-				return path.parent().is_none_or(|parent| closed_in(&named, parent));
+				return path
+					.parent()
+					.is_none_or(|parent| closed_in(&found.named, parent));
 			}
-			if let Ok(folder) = Handle::from_path(path) {
-				if let Some((_, workspaces)) = on_disk.iter().find(|(root, _)| *root == folder) {
-					let root = (path.to_path_buf(), *workspaces);
-					if !named.contains(&root) {
-						named.push(root);
-					}
-				}
-			}
-			let leads_to_workspaces = named.iter().any(|(root, workspaces)| {
+			found.identify(path);
+			let leads_to_workspaces = found.named.iter().any(|(root, workspaces)| {
 				*workspaces && (path == root || path == root.join(WORKSPACES_DIR))
 			});
-			closed_in(&named, path) && !leads_to_workspaces
+			closed_in(&found.named, path) && !leads_to_workspaces
 		}
 	}
 
@@ -888,6 +925,494 @@ impl Protected {
 			}
 		}
 		Ok(false)
+	}
+}
+
+/// The protected folders, and the names folders on disk were found to have
+/// for them.
+struct Found {
+	on_disk: Vec<(Handle, bool)>,
+	named: Vec<(PathBuf, bool)>,
+}
+
+impl Found {
+	fn of(protected: &Protected) -> Self {
+		Self {
+			on_disk: protected
+				.roots
+				.iter()
+				.filter(|(root, _)| root.is_dir())
+				.filter_map(|(root, workspaces)| Some((Handle::from_path(root).ok()?, *workspaces)))
+				.collect(),
+			named: protected.roots.clone(),
+		}
+	}
+
+	/// Record `folder` if it is one of them under another name. A folder is
+	/// identified on disk once, when it is reached. The name it was found
+	/// under then settles everything beneath it.
+	fn identify(&mut self, folder: &Path) {
+		let Ok(handle) = Handle::from_path(folder) else {
+			return;
+		};
+		let found = self.on_disk.iter().find(|(root, _)| *root == handle);
+		if let Some((_, workspaces)) = found {
+			let root = (folder.to_path_buf(), *workspaces);
+			if !self.named.contains(&root) {
+				self.named.push(root);
+			}
+		}
+	}
+}
+
+/// What a paired device is shown of what this device has recorded. It judges
+/// many paths by what [`Protected`] closes, looking each folder up once.
+///
+/// A path is judged where its folder really is, so one recorded through a
+/// link is judged by where the link leads. A link that is itself an entry is
+/// judged where it sits.
+pub(crate) struct Shown {
+	protected: Arc<Protected>,
+	seen: Mutex<Seen>,
+}
+
+struct Seen {
+	found: Found,
+	/// Where each recorded folder really is; `None` when it cannot be told.
+	folders: HashMap<PathBuf, Option<PathBuf>>,
+	reached: HashSet<PathBuf>,
+}
+
+impl Seen {
+	fn reach(&mut self, folder: &Path) {
+		if self.reached.insert(folder.to_path_buf()) && folder.is_dir() {
+			self.found.identify(folder);
+		}
+	}
+
+	fn resolve(&mut self, folder: &Path) -> Option<PathBuf> {
+		if let Some(real) = self.folders.get(folder) {
+			return real.clone();
+		}
+		let real = resolve(folder).ok();
+		if let Some(real) = &real {
+			let above: Vec<&Path> = real.ancestors().collect();
+			for folder in above.into_iter().rev() {
+				self.reach(folder);
+			}
+		}
+		self.folders.insert(folder.to_path_buf(), real.clone());
+		real
+	}
+}
+
+/// A folder a paired device is not shown, as an index records it.
+#[derive(Debug)]
+struct Closed {
+	path: PathBuf,
+	bytes: u64,
+	files: u64,
+	entries: u64,
+}
+
+/// What an index holds that a paired device is not shown, to take out of
+/// the totals of the folders above it.
+#[derive(Debug, Default)]
+pub(crate) struct Hidden {
+	/// The outermost closed folders, so nothing is counted twice.
+	folders: Vec<Closed>,
+}
+
+/// The sums of some of [`Hidden`].
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct Sums {
+	pub bytes: u64,
+	pub files: u64,
+	pub entries: u64,
+}
+
+impl Sums {
+	pub(crate) fn is_zero(&self) -> bool {
+		self.bytes == 0 && self.files == 0 && self.entries == 0
+	}
+}
+
+impl std::ops::AddAssign for Sums {
+	fn add_assign(&mut self, other: Self) {
+		self.bytes += other.bytes;
+		self.files += other.files;
+		self.entries += other.entries;
+	}
+}
+
+impl Hidden {
+	/// What is hidden strictly beneath `folder`.
+	pub(crate) fn beneath(&self, folder: &Path) -> Sums {
+		let mut sums = Sums::default();
+		for closed in &self.folders {
+			if closed.path != folder && closed.path.starts_with(folder) {
+				sums += Sums {
+					bytes: closed.bytes,
+					files: closed.files,
+					entries: closed.entries,
+				};
+			}
+		}
+		sums
+	}
+
+	/// All that is hidden in the index.
+	pub(crate) fn beneath_all(&self) -> Sums {
+		self.beneath(Path::new(""))
+	}
+
+	pub(crate) fn is_empty(&self) -> bool {
+		self.folders.is_empty()
+	}
+}
+
+impl std::fmt::Debug for Shown {
+	fn fmt(&self, out: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+		out.write_str("Shown")
+	}
+}
+
+impl Shown {
+	/// What `caller` is shown: everything for a local one, which gets `None`.
+	pub(crate) async fn for_caller(context: &CoreContext, caller: Caller) -> Option<Arc<Self>> {
+		match caller {
+			Caller::Local => None,
+			Caller::Peer(_) => Some(Arc::new(Self::new(Protected::of(context).await))),
+		}
+	}
+
+	fn new(protected: Protected) -> Self {
+		let protected = Arc::new(protected);
+		let found = Found {
+			on_disk: Vec::new(),
+			named: protected.roots.clone(),
+		};
+		Self {
+			protected,
+			seen: Mutex::new(Seen {
+				found,
+				folders: HashMap::new(),
+				reached: HashSet::new(),
+			}),
+		}
+	}
+
+	/// Closes only what is closed by its name.
+	#[cfg(test)]
+	pub(super) fn none() -> Self {
+		Self::new(Protected::none())
+	}
+
+	/// Differs when what is closed does.
+	pub(crate) fn fingerprint(&self) -> u64 {
+		let mut hasher = blake3::Hasher::new();
+		for (own, workspaces) in &self.protected.roots {
+			hasher.update(own.as_os_str().as_encoded_bytes());
+			hasher.update(&[0, u8::from(*workspaces)]);
+		}
+		let mut word = [0u8; 8];
+		word.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+		u64::from_le_bytes(word)
+	}
+
+	/// Whether the recorded `path` is a protected folder or inside one. This
+	/// reads the disk, so it does not belong on an async thread.
+	///
+	/// What is on a drive that is away is judged by name.
+	pub(crate) fn hides(&self, path: &Path, is_dir: bool) -> bool {
+		if may_name_own(path) && is_named_own(path) {
+			return true;
+		}
+		// A bucket's objects are keyed by URL and hold none of these folders.
+		if !path.is_absolute() {
+			return false;
+		}
+		let path = native(path);
+		let mut seen = self.seen.lock();
+		if seen.found.on_disk.is_empty() {
+			seen.found.on_disk = Found::of(&self.protected).on_disk;
+		}
+		let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+			return closed_in(&seen.found.named, &path);
+		};
+		let Some(parent) = seen.resolve(parent) else {
+			return true;
+		};
+		if may_name_own(&parent) && is_named_own(&parent) {
+			return true;
+		}
+		if !is_dir {
+			return closed_in(&seen.found.named, &parent);
+		}
+		let folder = parent.join(name);
+		seen.reach(&folder);
+		closed_in(&seen.found.named, &folder)
+	}
+
+	/// Whether a folder another device recorded is closed, which only its
+	/// name can tell here.
+	pub(crate) fn hides_elsewhere(path: &Path) -> bool {
+		is_named_own(path)
+	}
+
+	/// The entries of `found` a peer is shown. `at` gives an entry's path on
+	/// this device and whether it is a folder; an entry with no path here is
+	/// kept. Dropping the future stops the work.
+	pub(crate) async fn retain<T: Send + 'static>(
+		self: &Arc<Self>,
+		mut found: Vec<T>,
+		at: impl Fn(&T) -> Option<(PathBuf, bool)> + Send + 'static,
+	) -> Result<Vec<T>, String> {
+		if found.is_empty() {
+			return Ok(found);
+		}
+		let unchecked = |error: String| format!("the results could not be checked: {error}");
+		let canceled = Arc::new(AtomicBool::new(false));
+		let _stop = CancelOnDrop(canceled.clone());
+		let permit = SCANS
+			.acquire()
+			.await
+			.map_err(|e| unchecked(e.to_string()))?;
+		let shown = self.clone();
+		tokio::task::spawn_blocking(move || {
+			let _permit = permit;
+			found.retain(|entry| {
+				!canceled.load(Ordering::Relaxed)
+					&& at(entry).is_none_or(|(path, is_dir)| !shown.hides(&path, is_dir))
+			});
+			found
+		})
+		.await
+		.map_err(|error| unchecked(error.to_string()))
+	}
+
+	/// The files of `found` a peer is shown. One that is on another device
+	/// or has no path here is kept.
+	pub(crate) async fn retain_files(
+		self: &Arc<Self>,
+		found: Vec<File>,
+	) -> Result<Vec<File>, String> {
+		self.retain(found, Self::place).await
+	}
+
+	/// Where `file` is on this device, and whether it is a folder.
+	pub(crate) fn place(file: &File) -> Option<(PathBuf, bool)> {
+		let path = file.sd_path.as_local_path()?;
+		Some((path.to_path_buf(), file.kind == EntryKind::Directory))
+	}
+
+	/// Whether the one recorded `path` is closed, off the async threads.
+	pub(crate) async fn hides_one(self: &Arc<Self>, path: &Path, is_dir: bool) -> bool {
+		let (shown, path) = (self.clone(), path.to_path_buf());
+		tokio::task::spawn_blocking(move || shown.hides(&path, is_dir))
+			.await
+			.unwrap_or(true)
+	}
+
+	/// What `index` holds that a peer is not shown. This reads the disk and
+	/// every name in the index, so it does not belong on an async thread.
+	pub(crate) fn hidden_in(&self, index: &Arena) -> Hidden {
+		// The index may hold a folder under its volume's spelling.
+		let mut candidates: Vec<PathBuf> = self
+			.protected
+			.roots
+			.iter()
+			.flat_map(|(root, _)| [root.clone(), existing_spelling(root)])
+			.collect();
+		candidates.extend(index.find_where(|name| {
+			names_a_library(name)
+				|| name
+					.trim_end_matches(['.', ' '])
+					.eq_ignore_ascii_case(CATALOGS)
+		}));
+		candidates.retain(|path| index.subtree_size(path).is_some() && self.hides(path, true));
+		candidates.sort();
+		candidates.dedup();
+		let mut hidden = Hidden::default();
+		for path in candidates {
+			// Sorted by component, a folder comes just before what is in it.
+			let inside = hidden
+				.folders
+				.last()
+				.is_some_and(|outer| path.starts_with(&outer.path));
+			if !inside {
+				hidden.folders.push(Closed {
+					bytes: index.subtree_size(&path).unwrap_or(0),
+					files: index.subtree_file_count(&path).unwrap_or(0).into(),
+					entries: index.count_entries_under_path(&path) as u64,
+					path,
+				});
+			}
+		}
+		hidden
+	}
+
+	/// What the map of `root` holds that a peer is not shown, restoring the
+	/// map first if this session has not read it.
+	pub(crate) async fn hidden_under(
+		self: &Arc<Self>,
+		context: &CoreContext,
+		root: &Path,
+	) -> Hidden {
+		let cache = context.volume_index();
+		cache.ensure_restored(root).await;
+		let index = cache.resolve_index(root).read_owned().await;
+		let shown = self.clone();
+		tokio::task::spawn_blocking(move || shown.hidden_in(&index))
+			.await
+			.unwrap_or_default()
+	}
+
+	/// What the sources of `library` on this device hold that a peer is not
+	/// shown, to take out of the library's totals. A source that is itself in
+	/// a closed folder counts whole.
+	pub(crate) async fn hidden_in_sources(
+		self: &Arc<Self>,
+		context: &CoreContext,
+		library: Uuid,
+	) -> Sums {
+		let mut roots: Vec<(PathBuf, Option<u64>, Option<u64>)> = context
+			.volume_index()
+			.sources_of(library)
+			.into_iter()
+			.filter(|source| !source.root.as_os_str().is_empty())
+			.map(|source| (source.root, source.entry_count, source.total_bytes))
+			.collect();
+		roots.sort();
+		let mut sums = Sums::default();
+		let mut counted: Vec<PathBuf> = Vec::new();
+		for (root, entries, bytes) in roots {
+			// A source nested in a counted one adds nothing.
+			if counted.iter().any(|outer| root.starts_with(outer)) {
+				continue;
+			}
+			if self.hides_one(&root, true).await {
+				sums += Sums {
+					bytes: bytes.unwrap_or(0),
+					files: entries.unwrap_or(0),
+					entries: entries.unwrap_or(0),
+				};
+			} else {
+				sums += self.hidden_under(context, &root).await.beneath(&root);
+			}
+			counted.push(root);
+		}
+		sums
+	}
+
+	/// Take what is not shown out of the sizes of the folders among `files`.
+	/// A folder's size is the sum of what is beneath it. `index` maps their
+	/// paths.
+	pub(crate) async fn trim(self: &Arc<Self>, index: &Arc<RwLock<Arena>>, files: &mut [File]) {
+		let folders = files.iter().any(|file| file.kind == EntryKind::Directory);
+		if !folders {
+			return;
+		}
+		let index = index.clone().read_owned().await;
+		let shown = self.clone();
+		let hidden = tokio::task::spawn_blocking(move || shown.hidden_in(&index)).await;
+		// A size that cannot be checked is not given.
+		let hidden = hidden.ok();
+		for file in files {
+			let SdPath::Physical { path, .. } = &file.sd_path else {
+				continue;
+			};
+			if file.kind == EntryKind::Directory {
+				file.size = match &hidden {
+					Some(hidden) => file.size.saturating_sub(hidden.beneath(path).bytes),
+					None => 0,
+				};
+			}
+		}
+	}
+
+	/// Whether the entry `relative` to the space folder `base` is closed. A
+	/// space whose drive is away has no folder here, so names decide. This
+	/// reads the disk, so it does not belong on an async thread.
+	pub(crate) fn hides_in(&self, base: Option<&Path>, relative: &str) -> bool {
+		match base {
+			Some(base) => {
+				let path = base.join(relative);
+				let is_dir = path.is_dir();
+				self.hides(&path, is_dir)
+			}
+			None => Self::hides_elsewhere(Path::new(relative)),
+		}
+	}
+
+	/// `source` as a peer is shown it, or `None` for one in a closed folder.
+	/// `root` is where the map holds it, when it does.
+	pub(crate) async fn source(
+		self: &Arc<Self>,
+		context: &CoreContext,
+		mut source: SourceInfo,
+		root: Option<PathBuf>,
+	) -> Option<SourceInfo> {
+		let root = root
+			.or_else(|| source.root.as_ref().map(PathBuf::from))
+			.filter(|root| !root.as_os_str().is_empty());
+		// The catalog's place on this device is not a file of the source.
+		source.store_path = None;
+		let Some(root) = root else {
+			return Some(source);
+		};
+		if self.hides_one(&root, true).await {
+			return None;
+		}
+		let hidden = self.hidden_under(context, &root).await.beneath(&root);
+		let less = |total: i64, hidden: u64| {
+			total
+				.saturating_sub(i64::try_from(hidden).unwrap_or(i64::MAX))
+				.max(0)
+		};
+		source.item_count = less(source.item_count, hidden.entries);
+		source.total_bytes = source.total_bytes.map(|bytes| less(bytes, hidden.bytes));
+		let waiting = std::mem::take(&mut source.awaiting_permission);
+		source.awaiting_permission = self
+			.retain(waiting, |folder| Some((PathBuf::from(folder), true)))
+			.await
+			.unwrap_or_default();
+		Some(source)
+	}
+
+	/// [`Self::for_caller`] for a route that only paired devices reach.
+	pub(super) async fn of(context: &CoreContext) -> Arc<Self> {
+		Arc::new(Self::new(Protected::of(context).await))
+	}
+
+	/// Take what is not shown out of a library's totals. The sizes of the
+	/// library's own files are not given at all.
+	pub(crate) async fn statistics(
+		self: &Arc<Self>,
+		context: &CoreContext,
+		library: Uuid,
+		statistics: &mut LibraryStatistics,
+	) {
+		let hidden = self.hidden_in_sources(context, library).await;
+		statistics.total_files = statistics.total_files.saturating_sub(hidden.files);
+		statistics.total_size = statistics.total_size.saturating_sub(hidden.bytes);
+		statistics.unique_content_count =
+			statistics.unique_content_count.saturating_sub(hidden.files);
+		statistics.database_size = 0;
+		statistics.sidecar_count = 0;
+		statistics.sidecar_size = 0;
+	}
+
+	/// Whether `text` names one of the protected folders. For messages and
+	/// stored inputs, which hold paths among other words.
+	pub(crate) fn mentions(&self, text: &str) -> bool {
+		let text = text.to_lowercase();
+		text.contains(LIBRARY_EXTENSION)
+			|| (text.contains(MANAGED_DIR) && text.contains(CATALOGS))
+			|| self.protected.roots.iter().any(|(root, _)| {
+				root.to_str()
+					.is_some_and(|root| text.contains(&root.to_lowercase()))
+			})
 	}
 }
 

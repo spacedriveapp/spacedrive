@@ -4,6 +4,7 @@
 //! drive's arena; this query fans out across every partition and
 //! assembles the flagged entries. No pattern matching happens here.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	domain::file::File,
@@ -46,12 +47,13 @@ impl CoreQuery for CollectionListingQuery {
 	async fn execute(
 		self,
 		context: Arc<CoreContext>,
-		_session: crate::infra::api::SessionContext,
+		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
 		// "recent" is a time-window collection: it decays, so it reads live
 		// metadata from the arena rather than index-time flags.
 		if self.input.slug == "recent" {
-			return recent_listing(context, self.input.limit.unwrap_or(500) as usize).await;
+			let shown = Shown::for_caller(&context, session.caller).await;
+			return recent_listing(context, self.input.limit.unwrap_or(500) as usize, shown).await;
 		}
 
 		let Some(mask) = collections::mask_for_slug(&self.input.slug) else {
@@ -105,6 +107,15 @@ impl CoreQuery for CollectionListingQuery {
 			}
 		}
 
+		if let Some(shown) = Shown::for_caller(&context, session.caller).await {
+			let found = files.len();
+			files = shown
+				.retain_files(files)
+				.await
+				.map_err(QueryError::Internal)?;
+			total -= found - files.len();
+		}
+
 		// Newest first; the natural order for captures.
 		files.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
 		files.truncate(limit);
@@ -120,6 +131,7 @@ impl CoreQuery for CollectionListingQuery {
 async fn recent_listing(
 	context: Arc<CoreContext>,
 	limit: usize,
+	shown: Option<Arc<Shown>>,
 ) -> QueryResult<CollectionListingOutput> {
 	let device_slug = crate::device::get_current_device_slug();
 	let cache = context.volume_index();
@@ -130,7 +142,16 @@ async fn recent_listing(
 		let mut index = index.write().await;
 		// Each partition contributes its own newest `limit`; the merged set
 		// is re-sorted and truncated below.
-		let recent = index.recent_files(limit);
+		// What is left out must not crowd out what is shown, so a peer's
+		// page is cut after the filter, from that much more.
+		let wanted = match &shown {
+			Some(shown) => {
+				let hidden = shown.hidden_in(&index);
+				limit.saturating_add(hidden.beneath_all().entries as usize)
+			}
+			None => limit,
+		};
+		let recent = index.recent_files(wanted);
 		for (path, metadata) in recent {
 			if metadata.is_hidden || crate::ops::indexing::lens::is_bundle_internal(&path) {
 				continue;
@@ -147,6 +168,12 @@ async fn recent_listing(
 		}
 	}
 
+	if let Some(shown) = &shown {
+		files = shown
+			.retain_files(files)
+			.await
+			.map_err(QueryError::Internal)?;
+	}
 	files.sort_by(|a, b| b.modified_at.cmp(&a.modified_at));
 	let total = files.len() as u32;
 	files.truncate(limit);

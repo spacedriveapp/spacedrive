@@ -20,7 +20,9 @@
 //! its files read as undated and unplaced under a capture filter, as they do
 //! in `search.files`.
 
-use std::path::Path;
+use crate::service::network::protocol::peer_paths::Shown;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -138,6 +140,7 @@ impl LibraryQuery for MediaSearchQuery {
 		}
 
 		let cache = context.volume_index();
+		let shown = Shown::for_caller(&context, session.caller).await;
 		let tags = TagScope::resolve_if_active(cache, input.filters.tags.as_ref()).await;
 		let mut partitions: Vec<Partition> = stores.into_iter().map(Partition::Store).collect();
 		// A replica's tags live with its owner, so under a tag filter its files
@@ -166,6 +169,7 @@ impl LibraryQuery for MediaSearchQuery {
 			registry: &registry,
 			extensions: &extensions,
 			device_slug: crate::device::get_current_device_slug(),
+			shown,
 		};
 		let limit = input.limit as usize;
 		let mut files = Vec::new();
@@ -236,6 +240,28 @@ struct Page {
 	full_at: Option<(String, String)>,
 }
 
+/// The entries of a store's batch a peer is not shown.
+async fn closed_among(
+	shown: &Arc<Shown>,
+	root: &Path,
+	batch: &[sd_store::FsEntry],
+) -> QueryResult<HashSet<Uuid>> {
+	let found: Vec<(Uuid, PathBuf)> = batch
+		.iter()
+		.map(|entry| (entry.uuid, root.join(&entry.relative_path)))
+		.collect();
+	let open = shown
+		.retain(found, |(_, path)| Some((path.clone(), false)))
+		.await
+		.map_err(QueryError::Internal)?;
+	let open: HashSet<Uuid> = open.into_iter().map(|(uuid, _)| uuid).collect();
+	Ok(batch
+		.iter()
+		.map(|entry| entry.uuid)
+		.filter(|uuid| !open.contains(uuid))
+		.collect())
+}
+
 /// Up to `wanted` images and videos from a store after `after`, in the order
 /// its indexes keep: directory path, then name.
 async fn store_page(
@@ -270,9 +296,16 @@ async fn store_page(
 		.await
 		.map_err(|error| QueryError::Internal(format!("media page failed: {error}")))?;
 		let exhausted = batch.len() < batch_size;
+		let closed = match &judge.shown {
+			Some(shown) => closed_among(shown, &source.root, &batch).await?,
+			None => HashSet::new(),
+		};
 
 		for entry in &batch {
 			after = Some((entry.directory().to_string(), entry.name.clone()));
+			if closed.contains(&entry.uuid) {
+				continue;
+			}
 			if let Some(file) = judge.admit(entry, &source.root) {
 				found.push(file);
 				if found.len() == wanted {
@@ -418,6 +451,8 @@ struct Judge<'a> {
 	/// The extensions a page reads, from [`media_extensions`]: sorted.
 	extensions: &'a [String],
 	device_slug: String,
+	/// What the caller is shown, when it is a paired device.
+	shown: Option<Arc<Shown>>,
 }
 
 impl Judge<'_> {
@@ -461,6 +496,7 @@ impl Judge<'_> {
 			.map(|name| name.to_string_lossy().to_lowercase())
 			.unwrap_or_default();
 		media
+			&& !(self.shown.is_some() && Shown::hides_elsewhere(path))
 			&& !crate::ops::indexing::lens::is_bundle_internal(path)
 			&& (self.needle.is_empty() || name.contains(&self.needle))
 			&& passes_arena_filters(metadata, self.filters, self.registry)
@@ -567,6 +603,7 @@ mod tests {
 			registry: &registry,
 			extensions: &extensions,
 			device_slug: "laptop".to_string(),
+			shown: None,
 		};
 		let root = Path::new("/vol/kept");
 
@@ -602,6 +639,7 @@ mod tests {
 			registry: &registry,
 			extensions: &extensions,
 			device_slug: "laptop".to_string(),
+			shown: None,
 		};
 		let root = Path::new("/vol/kept");
 
@@ -665,6 +703,7 @@ mod tests {
 			registry: &registry,
 			extensions: &extensions,
 			device_slug: "laptop".to_string(),
+			shown: None,
 		};
 		let root = Path::new("/mnt/pool/photos");
 		let mut index = replica_index(

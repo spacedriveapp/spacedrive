@@ -3,6 +3,7 @@
 //! `search.semantic.status`: whether semantic search runs for a source and
 //! how far its vectors are. The explorer asks before offering the mode.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -36,6 +37,7 @@ impl LibraryQuery for SemanticStatusQuery {
 		let scope =
 			resolve_local_scope(&context, &session, &self.input.scope, "semantic search").await?;
 		let store = source_indexes(&context, scope.source_id, &scope.registered_root).await?;
+		let scope_root = scope.registered_root.clone();
 		let internal = |e: anyhow::Error| QueryError::Internal(e.to_string());
 		let vectors = store.vector_index().await.map_err(internal)?;
 		let scope = store.deep_scope().await.map_err(internal)?;
@@ -58,7 +60,7 @@ impl LibraryQuery for SemanticStatusQuery {
 				embedder::NO_LOCAL_INFERENCE.to_string()
 			}
 		});
-		Ok(SemanticStatusOutput {
+		let mut output = SemanticStatusOutput {
 			available: reason.is_none(),
 			reason,
 			model: counts.model,
@@ -66,7 +68,24 @@ impl LibraryQuery for SemanticStatusQuery {
 			chunks: counts.chunks,
 			pending_documents,
 			size_bytes,
-		})
+		};
+		// The counts cover the whole source, so they are not given for one
+		// that holds what a peer is not shown.
+		if let Some(shown) = Shown::for_caller(&context, session.caller).await {
+			let root = &scope_root;
+			if !shown
+				.hidden_under(&context, root)
+				.await
+				.beneath(root)
+				.is_zero()
+			{
+				output.documents = 0;
+				output.chunks = 0;
+				output.pending_documents = 0;
+				output.size_bytes = 0;
+			}
+		}
+		Ok(output)
 	}
 }
 

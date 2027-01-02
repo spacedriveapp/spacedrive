@@ -1,5 +1,6 @@
 use super::output::{ActiveJobItem, ActiveJobsOutput};
 use crate::infra::job::types::JobStatus;
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	infra::query::{LibraryQuery, QueryError, QueryResult},
@@ -45,7 +46,7 @@ impl LibraryQuery for ActiveJobsQuery {
 		let mut running_count = 0u32;
 		let mut paused_count = 0u32;
 
-		let items: Vec<ActiveJobItem> = jobs
+		let mut items: Vec<ActiveJobItem> = jobs
 			.into_iter()
 			.map(|j| {
 				match j.status {
@@ -64,6 +65,15 @@ impl LibraryQuery for ActiveJobsQuery {
 				}
 			})
 			.collect();
+
+		if let Some(shown) = Shown::for_caller(&context, session.caller).await {
+			for item in &mut items {
+				let stored = serde_json::to_string(&item.action_context).unwrap_or_default();
+				if shown.mentions(&stored) {
+					item.action_context = None;
+				}
+			}
+		}
 
 		Ok(ActiveJobsOutput {
 			jobs: items,

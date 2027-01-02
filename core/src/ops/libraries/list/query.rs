@@ -1,6 +1,7 @@
 //! Library listing query implementation
 
 use super::output::LibraryInfo;
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	infra::query::{CoreQuery, QueryResult},
@@ -47,6 +48,7 @@ impl CoreQuery for ListLibrariesQuery {
 	) -> QueryResult<Self::Output> {
 		// Get all open libraries from the library manager
 		let libraries = context.libraries().await.list().await;
+		let shown = Shown::for_caller(&context, session.caller).await;
 		let mut result = Vec::new();
 
 		for library in libraries {
@@ -58,8 +60,11 @@ impl CoreQuery for ListLibrariesQuery {
 			// Get statistics if requested
 			let stats = if self.input.include_stats {
 				// Get the library config which contains statistics
-				let config = library.config().await;
-				Some(config.statistics)
+				let mut statistics = library.config().await.statistics;
+				if let Some(shown) = &shown {
+					shown.statistics(&context, id, &mut statistics).await;
+				}
+				Some(statistics)
 			} else {
 				None
 			};

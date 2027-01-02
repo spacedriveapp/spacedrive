@@ -1,6 +1,7 @@
 //! `spaces.history`: the stored versions of a space, one file's or all of
 //! them, newest first.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -97,7 +98,8 @@ impl LibraryQuery for SpaceHistoryQuery {
 			.get_library(library_id)
 			.await
 			.ok_or(QueryError::LibraryNotFound(library_id))?;
-		let space = store::find(&library, &context, self.input.id)
+		let shown = Shown::for_caller(&context, session.caller).await;
+		let space = store::find_shown(&library, &context, self.input.id, shown.as_ref())
 			.await
 			.map_err(QueryError::InvalidInput)?;
 		let start = self.input.before.unwrap_or(0);
@@ -112,14 +114,35 @@ impl LibraryQuery for SpaceHistoryQuery {
 		else {
 			return Ok(output);
 		};
-		let rows = versions
-			.history(
-				self.input.path.as_deref(),
-				self.input.before,
-				self.input.limit.unwrap_or(100).clamp(1, HISTORY_PAGE_MAX),
-			)
+		let limit = self.input.limit.unwrap_or(100).clamp(1, HISTORY_PAGE_MAX);
+		let mut before = self.input.before;
+		let mut rows = Vec::new();
+		// Where rows are left out, more are read until the page is full or
+		// there are no more. The cursor is always a row that is shown.
+		loop {
+			let mut read = versions
+				.history(self.input.path.as_deref(), before, limit)
+				.await
+				.map_err(|e| QueryError::Internal(e.to_string()))?;
+			let Some(shown) = &shown else {
+				rows = read;
+				break;
+			};
+			let more = read.len() >= limit as usize;
+			before = read.last().map(|row| row.id);
+			let (judge, base) = (shown.clone(), space.path.clone());
+			read = tokio::task::spawn_blocking(move || {
+				read.retain(|row| !judge.hides_in(base.as_deref(), &row.path));
+				read
+			})
 			.await
 			.map_err(|e| QueryError::Internal(e.to_string()))?;
+			rows.extend(read);
+			if !more || rows.len() >= limit as usize {
+				rows.truncate(limit as usize);
+				break;
+			}
+		}
 		let names = ActorNames::load(&library, &context)
 			.await
 			.map_err(QueryError::Internal)?;

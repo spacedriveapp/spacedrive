@@ -10,15 +10,20 @@
 //! be duplicated *somewhere* before it can be noticed at all. Finding the rest
 //! means asking each store which of the other stores' content ids it holds.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	domain::SdPath,
-	infra::query::{CoreQuery, QueryResult},
+	infra::query::{CoreQuery, QueryError, QueryResult},
 	ops::indexing::DuplicateCopy,
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
-use std::{collections::HashMap, path::PathBuf, sync::Arc};
+use std::{
+	collections::{HashMap, HashSet},
+	path::PathBuf,
+	sync::Arc,
+};
 use uuid::Uuid;
 
 /// Groups asked of each source. Merging happens afterwards, so the answer can
@@ -88,41 +93,67 @@ impl CoreQuery for DuplicatesQuery {
 	async fn execute(
 		self,
 		context: Arc<CoreContext>,
-		_session: crate::infra::api::SessionContext,
+		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
 		let min_size = self.input.min_size.unwrap_or(0);
 		let limit = self.input.limit.unwrap_or(50).min(MAX_GROUPS) as usize;
 
 		let cache = context.volume_index();
-		let mut groups: HashMap<Uuid, DuplicateGroup> = HashMap::new();
-		let mut sources_queried = 0;
+		let shown = Shown::for_caller(&context, session.caller).await;
+		// A store gives its largest groups. Where some are left out, more
+		// are asked for until the page is full or the stores have no more.
+		let mut asked = limit;
+		let (mut groups, sources_queried) = loop {
+			let mut groups: HashMap<Uuid, DuplicateGroup> = HashMap::new();
+			let mut sources_queried = 0;
+			let mut more = false;
 
-		for source in cache.sources() {
-			if self.input.source.is_some_and(|only| only != source.id) {
-				continue;
-			}
-			// A drive in a drawer has records and no files. Reporting them as
-			// duplicates would invite someone to delete the copy they can see.
-			if !source.attached {
-				continue;
-			}
-			let Some(store) = cache.store_for(&source.root).await else {
-				continue;
-			};
+			for source in cache.sources() {
+				if self.input.source.is_some_and(|only| only != source.id) {
+					continue;
+				}
+				// A drive in a drawer has records and no files. Reporting them
+				// as duplicates would invite someone to delete the copy they
+				// can see.
+				if !source.attached {
+					continue;
+				}
+				if let Some(shown) = &shown {
+					if shown.hides_one(&source.root, true).await {
+						continue;
+					}
+				}
+				let Some(store) = cache.store_for(&source.root).await else {
+					continue;
+				};
 
-			sources_queried += 1;
-			for copy in store.duplicates(min_size, limit).await {
-				merge(&mut groups, source.id, copy);
+				sources_queried += 1;
+				let mut copies = store.duplicates(min_size, asked).await;
+				let found: HashSet<Uuid> = copies.iter().map(|copy| copy.content_uuid).collect();
+				more |= found.len() >= asked && asked > 0;
+				if let Some(shown) = &shown {
+					copies = shown
+						.retain(copies, |copy| Some((copy.path.clone(), false)))
+						.await
+						.map_err(QueryError::Internal)?;
+				}
+				for copy in copies {
+					merge(&mut groups, source.id, copy);
+				}
 			}
-		}
 
-		let mut groups: Vec<DuplicateGroup> = groups
-			.into_values()
-			// A group can arrive from one store with a single copy in it, once
-			// the same bytes turn out to be duplicated in another. One copy is
-			// not a duplicate.
-			.filter(|group| group.copies.len() > 1)
-			.collect();
+			let groups: Vec<DuplicateGroup> = groups
+				.into_values()
+				// A group can arrive from one store with a single copy in it,
+				// once the same bytes turn out to be duplicated in another.
+				// One copy is not a duplicate.
+				.filter(|group| group.copies.len() > 1)
+				.collect();
+			if shown.is_none() || !more || groups.len() >= limit {
+				break (groups, sources_queried);
+			}
+			asked = asked.saturating_mul(2);
+		};
 
 		for group in &mut groups {
 			group.copies.sort_by(|a, b| a.path.cmp(&b.path));

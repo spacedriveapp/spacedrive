@@ -1,6 +1,7 @@
 //! Core status query (modular)
 
 use super::output::*;
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	infra::query::{CoreQuery, QueryError, QueryResult},
@@ -61,6 +62,7 @@ impl CoreQuery for CoreStatusQuery {
 		};
 
 		// Collect detailed library information
+		let shown = Shown::for_caller(&context, session.caller).await;
 		let mut libraries = Vec::new();
 		for lib in &libs {
 			// Get library path (not async)
@@ -68,7 +70,11 @@ impl CoreQuery for CoreStatusQuery {
 
 			// Get library statistics from config
 			let config = lib.config().await;
-			let stats = Some(config.statistics);
+			let mut statistics = config.statistics;
+			if let Some(shown) = &shown {
+				shown.statistics(&context, lib.id(), &mut statistics).await;
+			}
+			let stats = Some(statistics);
 
 			libraries.push(LibraryInfo {
 				id: lib.id(),

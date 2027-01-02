@@ -1,9 +1,10 @@
 //! Query to get a single file by local path with all related data
 
 use crate::infra::query::QueryResult;
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
-	domain::{addressing::SdPath, File},
+	domain::{addressing::SdPath, file::EntryKind, File},
 	infra::query::LibraryQuery,
 };
 use serde::{Deserialize, Serialize};
@@ -35,7 +36,7 @@ impl LibraryQuery for FileByPathQuery {
 		context: Arc<CoreContext>,
 		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
-		let _ = &session;
+		let shown = Shown::for_caller(&context, session.caller).await;
 
 		// The index holds the data volume's spelling, so a path reached through
 		// a firmlink such as /Users/me is rewritten before the lookup, whether
@@ -73,6 +74,14 @@ impl LibraryQuery for FileByPathQuery {
 			crate::ops::tags::decorate::decorate_files(&volume_index, &mut files).await;
 			crate::ops::indexing::kinds::decorate_content(&volume_index, &mut files).await;
 			let [mut file] = files;
+			if let Some(shown) = &shown {
+				let is_dir = file.kind == EntryKind::Directory;
+				if let Some(recorded) = file.sd_path.as_local_path() {
+					if shown.hides_one(recorded, is_dir).await {
+						return Ok(None);
+					}
+				}
+			}
 			file.sd_path = SdPath::local(self.path);
 			return Ok(Some(file));
 		}

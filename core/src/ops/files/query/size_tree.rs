@@ -6,9 +6,10 @@
 //! Depth and per-directory fan-out are capped so a whole-volume tree ships
 //! in kilobytes; everything below the cap is aggregated into `other_size`.
 
+use crate::service::network::protocol::peer_paths::{Hidden, Shown};
 use crate::{
 	context::CoreContext,
-	infra::query::{CoreQuery, QueryResult},
+	infra::query::{CoreQuery, QueryError, QueryResult},
 	ops::indexing::state::EntryKind,
 };
 use serde::{Deserialize, Serialize};
@@ -72,7 +73,7 @@ impl CoreQuery for SizeTreeQuery {
 	async fn execute(
 		self,
 		context: Arc<CoreContext>,
-		_session: crate::infra::api::SessionContext,
+		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
 		let depth = self.input.depth.unwrap_or(2).min(MAX_DEPTH);
 		let top = self.input.top.unwrap_or(12).min(MAX_TOP) as usize;
@@ -83,10 +84,12 @@ impl CoreQuery for SizeTreeQuery {
 		let attached = !cache.is_detached(&path);
 
 		let index = cache.resolve_index(&path);
-		let index = index.read().await;
+		let index = index.read_owned().await;
+		let shown = Shown::for_caller(&context, session.caller).await;
 
 		fn build(
 			index: &crate::ops::indexing::arena::Arena,
+			shown: Option<&(Arc<Shown>, Hidden)>,
 			path: PathBuf,
 			depth: u8,
 			top: usize,
@@ -118,8 +121,22 @@ impl CoreQuery for SizeTreeQuery {
 				};
 			}
 
-			let size = index.subtree_size(&path).unwrap_or(0);
-			let child_paths = index.list_directory(&path).unwrap_or_default();
+			let hidden = shown
+				.map(|(_, hidden)| hidden.beneath(&path))
+				.unwrap_or_default();
+			let size = index
+				.subtree_size(&path)
+				.unwrap_or(0)
+				.saturating_sub(hidden.bytes);
+			let mut child_paths = index.list_directory(&path).unwrap_or_default();
+			if let Some((shown, _)) = shown {
+				child_paths.retain(|child| {
+					let is_dir = index
+						.get_entry_ref(child)
+						.is_some_and(|m| m.kind == EntryKind::Directory);
+					!shown.hides(child, is_dir)
+				});
+			}
 			let child_count = child_paths.len() as u32;
 
 			let mut children = Vec::new();
@@ -133,7 +150,13 @@ impl CoreQuery for SizeTreeQuery {
 						let m = index.get_entry_ref(&child)?;
 						let is_dir = m.kind == EntryKind::Directory;
 						let sz = if is_dir {
-							index.subtree_size(&child).unwrap_or(0)
+							let closed = shown
+								.map(|(_, hidden)| hidden.beneath(&child).bytes)
+								.unwrap_or(0);
+							index
+								.subtree_size(&child)
+								.unwrap_or(0)
+								.saturating_sub(closed)
 						} else {
 							m.size
 						};
@@ -145,7 +168,7 @@ impl CoreQuery for SizeTreeQuery {
 				for (i, (child, sz, child_is_dir)) in sized.into_iter().enumerate() {
 					if i < top {
 						if child_is_dir {
-							children.push(build(index, child, depth - 1, top));
+							children.push(build(index, shown, child, depth - 1, top));
 						} else {
 							let child_name = child
 								.file_name()
@@ -170,7 +193,10 @@ impl CoreQuery for SizeTreeQuery {
 			}
 
 			SizeNode {
-				file_count: index.subtree_file_count(&path).unwrap_or(0),
+				file_count: index
+					.subtree_file_count(&path)
+					.unwrap_or(0)
+					.saturating_sub(u32::try_from(hidden.files).unwrap_or(u32::MAX)),
 				summarised: index.is_summarised(&path),
 				name,
 				path,
@@ -182,7 +208,15 @@ impl CoreQuery for SizeTreeQuery {
 			}
 		}
 
-		let root = build(&index, path, depth, top);
+		let root = match shown {
+			None => build(&index, None, path, depth, top),
+			Some(shown) => tokio::task::spawn_blocking(move || {
+				let hidden = shown.hidden_in(&index);
+				build(&index, Some(&(shown, hidden)), path, depth, top)
+			})
+			.await
+			.map_err(|error| QueryError::Internal(error.to_string()))?,
+		};
 		Ok(SizeTreeOutput { root, attached })
 	}
 }

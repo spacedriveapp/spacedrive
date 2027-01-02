@@ -1,9 +1,10 @@
 //! Query to get a single file by ID with all related data
 
 use crate::infra::query::QueryResult;
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
-	domain::{addressing::SdPath, File},
+	domain::{addressing::SdPath, file::EntryKind, File},
 	infra::query::LibraryQuery,
 };
 use serde::{Deserialize, Serialize};
@@ -36,7 +37,7 @@ impl LibraryQuery for FileByIdQuery {
 		context: Arc<CoreContext>,
 		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
-		let _ = &session;
+		let shown = Shown::for_caller(&context, session.caller).await;
 
 		let cache = context.volume_index();
 		let Some(path) = cache.path_of_record(self.file_id).await else {
@@ -58,7 +59,15 @@ impl LibraryQuery for FileByIdQuery {
 		crate::ops::tags::decorate::decorate_files(&cache, &mut files).await;
 		crate::ops::indexing::kinds::decorate_content(&cache, &mut files).await;
 		crate::ops::search::capture::decorate_files(&cache, &mut files).await;
-		let [file] = files;
+		let [mut file] = files;
+		if let Some(shown) = &shown {
+			if let Some(path) = file.sd_path.as_local_path() {
+				let is_dir = file.kind == EntryKind::Directory;
+				if shown.hides_one(path, is_dir).await {
+					return Ok(None);
+				}
+			}
+		}
 
 		Ok(Some(file))
 	}

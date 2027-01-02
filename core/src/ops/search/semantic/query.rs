@@ -3,6 +3,7 @@
 //! The `search.semantic` query: resolve the scope on this device, embed the
 //! query, and rank the source's files by words and meaning.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use std::{path::Path, sync::Arc};
 
 use serde::{Deserialize, Serialize};
@@ -90,6 +91,7 @@ impl LibraryQuery for SemanticSearchQuery {
 			"semantic search",
 		)
 		.await?;
+		let (caller, counted) = (session.caller, registered_root.clone());
 		let store = source_indexes(&context, source_id, &registered_root).await?;
 		let embedder = embedder::resolve(&context).await.map_err(|reason| {
 			QueryError::InvalidInput(format!("semantic search is unavailable: {reason}"))
@@ -165,10 +167,20 @@ impl LibraryQuery for SemanticSearchQuery {
 				})
 			})
 			.collect();
-		let pending_documents = vectors
+		let mut pending_documents = vectors
 			.pending_count(&deep)
 			.await
 			.map_err(|e| QueryError::Internal(e.to_string()))?;
+		if let Some(shown) = Shown::for_caller(&context, caller).await {
+			if !shown
+				.hidden_under(&context, &counted)
+				.await
+				.beneath(&counted)
+				.is_zero()
+			{
+				pending_documents = 0;
+			}
+		}
 		Ok(SemanticSearchOutput {
 			hits,
 			next_cursor: more.then(|| (offset + limit).to_string()),
