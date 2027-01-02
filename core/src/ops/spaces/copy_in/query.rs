@@ -42,7 +42,8 @@ pub struct SpaceProvenance {
 	pub size: i64,
 	/// `copy_in`.
 	pub kind: String,
-	/// The absolute path the bytes were read from, on `from_device`.
+	/// The absolute path the bytes were read from, on `from_device`. Empty
+	/// in an answer to a paired device: it is outside the space.
 	pub from_path: String,
 	pub from_device: Uuid,
 	pub from_size: i64,
@@ -122,6 +123,7 @@ impl LibraryQuery for SpaceProvenanceQuery {
 			)
 			.await
 			.map_err(|e| QueryError::Internal(e.to_string()))?;
+		let peer = session.caller.peer().is_some();
 		output.copies = rows
 			.into_iter()
 			.map(|row| SpaceProvenance {
@@ -130,10 +132,13 @@ impl LibraryQuery for SpaceProvenanceQuery {
 				content_hash: row.content_hash,
 				size: row.size,
 				kind: row.kind,
-				from_path: row.from_path,
+				from_path: match peer {
+					true => String::new(),
+					false => row.from_path,
+				},
 				from_device: row.from_device,
 				from_size: row.from_size,
-				from_modified_ns: row.from_modified_ns,
+				from_modified_ns: row.from_modified_ns.filter(|_| !peer),
 				copied_at: row.copied_at,
 				actor_id: row.actor_id,
 				actor_label: row.actor_label,

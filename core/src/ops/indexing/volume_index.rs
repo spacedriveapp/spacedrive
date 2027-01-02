@@ -1103,6 +1103,14 @@ impl VolumeIndex {
 			slot.set_detached(!self.root_attached(&slot.volume, &volume_root));
 		}
 
+		// What an earlier run was exporting when it stopped.
+		if let Some(dirs) = &self.dirs {
+			for record in registry.all() {
+				let dir = dirs.source_dir(record.id);
+				crate::service::network::protocol::byterange::sweep_exports(&dir);
+			}
+		}
+
 		// Only this library's registrations are replaced; every other open
 		// library keeps serving its own sources.
 		let mut libraries = self.libraries.lock();

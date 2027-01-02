@@ -2,8 +2,9 @@
 //!
 //! Takes folders out of a copy of a filesystem store before the copy leaves
 //! this device: their records, and every other row that names something in
-//! them. Only a copy is ever filtered. The rows of a store itself include a
-//! person's assertions, which nothing can rebuild.
+//! them. It also takes out where a file was copied into a space from, which
+//! is a path outside that space. Only a copy is ever filtered. The rows of a
+//! store itself include a person's assertions, which nothing can rebuild.
 //!
 //! The file is vacuumed afterwards, since a deleted row stays readable in a
 //! free page. Filtering the same copy the same way gives the same bytes, which
@@ -33,8 +34,8 @@ pub trait LeftOut: Sync {
 	fn names_like(&self) -> &str;
 }
 
-/// Take `left_out` out of the store copy at `copy`. Returns whether anything
-/// was; when not, the file is as it was.
+/// Take `left_out`, and the origins of copied files, out of the store copy at
+/// `copy`. Returns whether anything was; when not, the file is as it was.
 ///
 /// A folder that is left out is kept, alone, when it leads to one that is not.
 pub async fn filter_copy(copy: &Path, left_out: &dyn LeftOut) -> Result<bool> {
@@ -119,6 +120,15 @@ async fn filter(db: &mut SqliteConnection, left_out: &dyn LeftOut) -> Result<boo
 	)
 	.execute(&mut *tx)
 	.await?;
+	// A file under a folder that has no path cannot be placed, so neither can
+	// it be told apart from one that is left out.
+	sqlx::query(
+		"INSERT OR IGNORE INTO gone SELECT uuid FROM record \
+		 WHERE parent_uuid NOT IN (SELECT record_uuid FROM directory_path) \
+		 AND uuid NOT IN (SELECT record_uuid FROM directory_path)",
+	)
+	.execute(&mut *tx)
+	.await?;
 	// What is directly in the source root has no parent record.
 	if left_out.path("") {
 		sqlx::query(
@@ -161,7 +171,12 @@ async fn filter(db: &mut SqliteConnection, left_out: &dyn LeftOut) -> Result<boo
 	.await?;
 
 	// The facet tables and `edge` go with their records.
-	for table in ["record_overlay", "tag_assertion", "directory_path"] {
+	for table in [
+		"record_overlay",
+		"tag_assertion",
+		"decision",
+		"directory_path",
+	] {
 		if tables.contains(table) {
 			changed |= execute(
 				&mut tx,
@@ -264,6 +279,7 @@ async fn spaces(
 		.fetch_all(&mut *tx)
 		.await?;
 	for (uuid, root) in spaces {
+		let root = clean(&root);
 		if !left_out.path(&root) {
 			roots.insert(uuid, root);
 			continue;
@@ -290,7 +306,7 @@ async fn spaces(
 				.await?;
 		for (uuid, space, subtree) in grants {
 			let root = roots.get(&space).map(String::as_str);
-			if left_out.path(&join(root, &subtree)) {
+			if left_out.path(&clean(&join(root, &subtree))) {
 				sqlx::query("DELETE FROM space_grant WHERE uuid = ?")
 					.bind(uuid)
 					.execute(&mut *tx)
@@ -306,7 +322,7 @@ async fn spaces(
 				.await?;
 		for (uuid, space, path, from) in copies {
 			let root = roots.get(&space).map(String::as_str);
-			if left_out.elsewhere(Path::new(&from)) || left_out.path(&join(root, &path)) {
+			if left_out.elsewhere(Path::new(&from)) || left_out.path(&clean(&join(root, &path))) {
 				sqlx::query("DELETE FROM space_provenance WHERE uuid = ?")
 					.bind(uuid)
 					.execute(&mut *tx)
@@ -314,8 +330,75 @@ async fn spaces(
 				changed = true;
 			}
 		}
+		// Where a file came from is for the owner of the space alone.
+		changed |= execute(
+			&mut *tx,
+			"UPDATE space_provenance \
+			 SET from_path = '', from_inode = NULL, from_modified_ns = NULL \
+			 WHERE from_path <> '' OR from_inode IS NOT NULL OR from_modified_ns IS NOT NULL",
+		)
+		.await?;
+	}
+	if tables.contains("space") {
+		changed |= protected(tx, &roots, left_out).await?;
 	}
 	Ok(changed)
+}
+
+/// Take out the protected patterns of the spaces that stay which name
+/// something left out.
+async fn protected(
+	tx: &mut SqliteConnection,
+	roots: &HashMap<Uuid, String>,
+	left_out: &dyn LeftOut,
+) -> Result<bool> {
+	// A store from before protected patterns has no column for them.
+	let column: Option<i64> =
+		sqlx::query_scalar("SELECT 1 FROM pragma_table_info('space') WHERE name = 'protected'")
+			.fetch_optional(&mut *tx)
+			.await?;
+	if column.is_none() {
+		return Ok(false);
+	}
+	let mut changed = false;
+	let spaces: Vec<(Uuid, String)> =
+		sqlx::query_as("SELECT uuid, protected FROM space WHERE protected <> '[]'")
+			.fetch_all(&mut *tx)
+			.await?;
+	for (uuid, patterns) in spaces {
+		let Some(root) = roots.get(&uuid) else {
+			continue;
+		};
+		// Patterns that cannot be read cannot be checked.
+		let mut patterns: Vec<String> = serde_json::from_str(&patterns).unwrap_or_default();
+		patterns.retain(|pattern| !names_left_out(root, pattern, left_out));
+		let kept = serde_json::to_string(&patterns)?;
+		changed |=
+			sqlx::query("UPDATE space SET protected = ?1 WHERE uuid = ?2 AND protected <> ?1")
+				.bind(kept)
+				.bind(uuid)
+				.execute(&mut *tx)
+				.await?
+				.rows_affected()
+				> 0;
+	}
+	Ok(changed)
+}
+
+/// Whether a pattern of the space at `root` spells the name of something left
+/// out: in the folders before its first wildcard, or as a whole name.
+fn names_left_out(root: &str, pattern: &str, left_out: &dyn LeftOut) -> bool {
+	let literal = |part: &&str| !part.contains(['*', '?', '[', '{']);
+	let pattern = clean(pattern);
+	let prefix: Vec<&str> = pattern.split('/').take_while(literal).collect();
+	let prefix = prefix.join("/");
+	if !prefix.is_empty() && left_out.path(&clean(&join(Some(root), &prefix))) {
+		return true;
+	}
+	pattern
+		.split('/')
+		.filter(literal)
+		.any(|part| part.to_ascii_lowercase().ends_with(".sdlibrary"))
 }
 
 async fn deep_scope(tx: &mut SqliteConnection, left_out: &dyn LeftOut) -> Result<bool> {
@@ -329,7 +412,7 @@ async fn deep_scope(tx: &mut SqliteConnection, left_out: &dyn LeftOut) -> Result
 	let mut subtrees: Vec<String> = serde_json::from_str(&subtrees)?;
 	let before = subtrees.len();
 	// An empty path is the whole source, which names nothing.
-	subtrees.retain(|path| path.is_empty() || !left_out.path(path));
+	subtrees.retain(|path| path.is_empty() || !left_out.path(&clean(path)));
 	if subtrees.len() == before {
 		return Ok(false);
 	}
@@ -351,6 +434,22 @@ async fn insert(tx: &mut SqliteConnection, table: &str, uuid: Uuid) -> Result<()
 /// Whether `sql` changed any row.
 async fn execute(tx: &mut SqliteConnection, sql: &str) -> Result<bool> {
 	Ok(sqlx::query(sql).execute(&mut *tx).await?.rows_affected() > 0)
+}
+
+/// `path` relative to the source root without the parts that name nothing:
+/// empty ones, `.`, and `..` with the folder it leaves.
+fn clean(path: &str) -> String {
+	let mut parts = Vec::new();
+	for part in path.split('/') {
+		match part {
+			"" | "." => {}
+			".." => {
+				parts.pop();
+			}
+			part => parts.push(part),
+		}
+	}
+	parts.join("/")
 }
 
 fn join(folder: Option<&str>, name: &str) -> String {

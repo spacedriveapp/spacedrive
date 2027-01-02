@@ -14,7 +14,8 @@
 //!
 //! `from_path` is an absolute path on the device that made the copy and can
 //! name a person. It is shown to the space's owner and nowhere else: never
-//! logged, and not carried in a `.sdspace` export.
+//! logged, not carried in a `.sdspace` export, and blank in what a paired
+//! device is sent ([`crate::filter`]) or asks for.
 
 use uuid::Uuid;
 

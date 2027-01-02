@@ -933,6 +933,18 @@ impl Listed {
 	/// Whether a link in the folder `folder` beneath the root that says
 	/// `target` names one of these folders. The disk is not read.
 	pub(super) fn holds_link(&self, folder: &str, target: &str) -> bool {
+		self.holds(&self.named_by(folder, target))
+	}
+
+	/// Whether such a link names something outside the indexed root. The
+	/// disk is not read.
+	pub(super) fn leads_outside(&self, folder: &str, target: &str) -> bool {
+		use crate::volume::spelling::index_spelling;
+		let named = folded(&index_spelling(&self.named_by(folder, target))).into_owned();
+		!named.starts_with(folded(&index_spelling(&self.root)))
+	}
+
+	fn named_by(&self, folder: &str, target: &str) -> PathBuf {
 		let mut named = PathBuf::new();
 		let at = self.root.join(folder).join(native(Path::new(target)));
 		for part in native(&at).components() {
@@ -944,7 +956,7 @@ impl Listed {
 				part => named.push(part),
 			}
 		}
-		self.holds(&named)
+		named
 	}
 
 	/// Differs when what is held does.
