@@ -23,8 +23,11 @@ use tracing::{debug, warn};
 use uuid::Uuid;
 
 use crate::{
-	infra::job::prelude::JobContext,
-	ops::files::copy::{before_unlinking, strategy::partial_path, Placing},
+	infra::job::{prelude::JobContext, types::JobId},
+	ops::files::{
+		copy::{before_unlinking, strategy::partial_path, Placing},
+		trash,
+	},
 };
 
 /// Directory under the data directory that names every open partial.
@@ -87,25 +90,6 @@ impl StagedReceive {
 	pub(crate) fn path(&self) -> &Path {
 		&self.partial
 	}
-
-	/// Flush the partial to disk and rename it over `destination`.
-	///
-	/// Call this only after the size and hash have been verified: the rename
-	/// replaces whatever is at the destination.
-	pub(crate) async fn commit(mut self, destination: &Path) -> std::io::Result<()> {
-		fs::OpenOptions::new()
-			.write(true)
-			.open(&self.partial)
-			.await?
-			.sync_all()
-			.await?;
-		fs::rename(&self.partial, destination).await?;
-		self.settled = true;
-		if let Some(entry) = self.journal_entry.take() {
-			let _ = fs::remove_file(entry).await;
-		}
-		Ok(())
-	}
 }
 
 impl StagedReceive {
@@ -153,6 +137,189 @@ impl StagedReceive {
 			let _ = fs::remove_file(entry).await;
 		}
 		Ok(())
+	}
+
+	/// Whether `destination` is a regular file holding exactly the bytes in
+	/// the partial. Contents are read only when the sizes match, and off the
+	/// async threads. Anything that cannot be read counts as different.
+	pub(crate) async fn matches(&self, destination: &Path) -> bool {
+		let (partial, destination) = (self.partial.clone(), destination.to_path_buf());
+		tokio::task::spawn_blocking(move || {
+			let there = std::fs::symlink_metadata(&destination)?;
+			if !there.is_file() || there.len() != std::fs::metadata(&partial)?.len() {
+				return Ok(false);
+			}
+			Ok::<_, std::io::Error>(hash(&destination)? == hash(&partial)?)
+		})
+		.await
+		.is_ok_and(|same| same.unwrap_or(false))
+	}
+
+	/// Put the partial at `destination`, moving what is there to the Trash
+	/// first. A link is moved as itself and a folder is refused. Nothing is
+	/// ever renamed over another item.
+	///
+	/// On an error the old item is where it was, or in the Trash when the
+	/// message says so. The message goes to the sending device, so it names no
+	/// path; the details are logged here.
+	///
+	/// Run this to completion: dropping it between the two steps leaves the
+	/// old file in the Trash and nothing at `destination`.
+	pub(crate) async fn replace(mut self, destination: &Path) -> Result<(), String> {
+		// Whatever can fail without touching the old file goes first.
+		let prepared = async {
+			fs::OpenOptions::new()
+				.write(true)
+				.open(&self.partial)
+				.await?
+				.sync_all()
+				.await?;
+			// Linux finds the item in the Trash by the path with links in the
+			// parents resolved. Windows records it without the verbatim prefix
+			// that resolving adds, so there the given path is kept.
+			if cfg!(windows) {
+				return Ok(destination.to_path_buf());
+			}
+			let parent = destination
+				.parent()
+				.ok_or(std::io::ErrorKind::InvalidInput)?;
+			let name = destination
+				.file_name()
+				.ok_or(std::io::ErrorKind::InvalidInput)?;
+			Ok::<_, std::io::Error>(fs::canonicalize(parent).await?.join(name))
+		};
+		let target = prepared
+			.await
+			.map_err(|e| format!("The received file could not be prepared: {e}"))?;
+
+		match fs::symlink_metadata(&target).await {
+			Ok(there) if there.is_dir() => {
+				return Err("A folder is at that name, so nothing was replaced".into());
+			}
+			Ok(_) => {}
+			Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+				return self.commit_new(&target).await.map_err(|e| unplaced(&e));
+			}
+			Err(e) => return Err(format!("The file at that name could not be read: {e}")),
+		}
+
+		// A second name for the old file while the Trash has it: Windows can
+		// delete outright on a drive without a Recycle Bin and report success.
+		let hold = target.with_file_name(format!(".sd-{}.sdhold", Uuid::new_v4().simple()));
+		let linked = {
+			let (from, to) = (target.clone(), hold.clone());
+			tokio::task::spawn_blocking(move || std::fs::hard_link(from, to))
+				.await
+				.map_err(std::io::Error::other)
+				.and_then(|linked| linked)
+		};
+		let hold = match linked {
+			Ok(()) => Some(hold),
+			Err(e) if cfg!(windows) => {
+				warn!(path = %target.display(), error = %e, "Cannot hold a file while it is trashed");
+				return Err(
+					"The file at that name cannot be safely moved to the Trash on this drive, so it was left as it was"
+						.into(),
+				);
+			}
+			// Elsewhere the Trash only moves, and fails where there is none.
+			Err(_) => None,
+		};
+
+		// No volume manager: a drive without a Trash of its own is refused
+		// rather than given a Spacedrive trash folder.
+		let trashed = trash::trash(&target, None, JobId::new()).await;
+		#[cfg(test)]
+		let trashed = tests::after_trash(&target, trashed);
+
+		let gone = fs::symlink_metadata(&target)
+			.await
+			.is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound);
+		let location = match trashed {
+			Err(e) => {
+				warn!(path = %target.display(), error = %e, "Could not move a replaced file to the Trash");
+				let refusal = "The file at that name could not be moved to the Trash";
+				return Err(match hold {
+					Some(hold) if gone => put_back_held(&hold, &target, refusal).await,
+					hold => {
+						release(hold).await;
+						format!("{refusal}, so it was left as it was")
+					}
+				});
+			}
+			// The item left its name and the Trash cannot show it.
+			Ok(None) if hold.is_some() => {
+				warn!(path = %target.display(), "A replaced file could not be found in the Trash");
+				let hold = hold.expect("checked");
+				let refusal = "This drive has no Trash that can be confirmed";
+				return Err(put_back_held(&hold, &target, refusal).await);
+			}
+			Ok(location) => location,
+		};
+
+		let Err(error) = self.commit_new(&target).await else {
+			release(hold).await;
+			return Ok(());
+		};
+		warn!(path = %target.display(), %error, "Could not place a received file");
+		let refusal = unplaced(&error);
+		let restored = match &location {
+			Some(location) => trash::restore(location, &target).await,
+			None => Err(std::io::Error::other(
+				"the Trash did not report where it went",
+			)),
+		};
+		// Either way the old file has a home, at its name or in the Trash.
+		release(hold).await;
+		Err(match restored {
+			Ok(()) => format!("{refusal}. The file that was there was put back"),
+			Err(e) => {
+				warn!(path = %target.display(), error = %e, "A replaced file stays in the Trash");
+				format!("{refusal}. The file that was there could not be put back and is in the Trash on the receiving device")
+			}
+		})
+	}
+}
+
+fn hash(path: &Path) -> std::io::Result<blake3::Hash> {
+	let mut hasher = blake3::Hasher::new();
+	hasher.update_reader(std::fs::File::open(path)?)?;
+	Ok(hasher.finalize())
+}
+
+/// Why a received file did not get its name, without the name.
+pub(crate) fn unplaced(error: &std::io::Error) -> String {
+	match error.kind() {
+		std::io::ErrorKind::AlreadyExists => {
+			"A file already exists at that name, so nothing was replaced".into()
+		}
+		_ => format!("Failed to move the received file into place: {error}"),
+	}
+}
+
+/// Give a held file its old name again, if the name is still free. The held
+/// name stays when that fails, since it may be the only one left.
+async fn put_back_held(hold: &Path, target: &Path, refusal: &str) -> String {
+	let (from, to) = (hold.to_path_buf(), target.to_path_buf());
+	let restored = tokio::task::spawn_blocking(move || rename_noreplace(&from, &to))
+		.await
+		.map_err(std::io::Error::other)
+		.and_then(|restored| restored);
+	match restored {
+		Ok(()) => format!("{refusal}, so the file was left as it was"),
+		Err(error) => {
+			warn!(kept = %hold.display(), %error, "A replaced file could not be put back");
+			format!("{refusal}. The old file is kept in a hidden file beside that name")
+		}
+	}
+}
+
+/// Drop the extra name of a file that is safe elsewhere.
+async fn release(hold: Option<PathBuf>) {
+	if let Some(hold) = hold {
+		if let Err(error) = fs::remove_file(&hold).await {
+			warn!(path = %hold.display(), %error, "Left a second name for a replaced file");
+		}
 	}
 }
 
@@ -457,6 +624,38 @@ fn is_staging_name(path: &Path) -> bool {
 pub(crate) mod tests {
 	use super::*;
 	use crate::ops::files::copy::{assert_unlink_hook_ran, when_unlinking};
+	use std::sync::Mutex;
+
+	type Hook = Box<dyn FnOnce(&mut std::io::Result<Option<PathBuf>>) + Send>;
+
+	static AFTER_TRASH: Mutex<Vec<(PathBuf, Hook)>> = Mutex::new(Vec::new());
+
+	/// Run `hook` once, after `target` is trashed and before its replacement
+	/// is placed. It may change what the Trash answered.
+	pub(crate) fn when_trashed(
+		target: &Path,
+		hook: impl FnOnce(&mut std::io::Result<Option<PathBuf>>) + Send + 'static,
+	) {
+		AFTER_TRASH
+			.lock()
+			.unwrap()
+			.push((target.to_path_buf(), Box::new(hook)));
+	}
+
+	pub(super) fn after_trash(
+		target: &Path,
+		mut trashed: std::io::Result<Option<PathBuf>>,
+	) -> std::io::Result<Option<PathBuf>> {
+		let hook = {
+			let mut hooks = AFTER_TRASH.lock().unwrap();
+			let at = hooks.iter().position(|(path, _)| path == target);
+			at.map(|at| hooks.remove(at).1)
+		};
+		if let Some(hook) = hook {
+			hook(&mut trashed);
+		}
+		trashed
+	}
 
 	/// Wait for a drop's cleanup, which runs on the blocking pool.
 	pub(crate) async fn eventually(what: &str, check: impl Fn() -> bool) {
@@ -601,26 +800,6 @@ pub(crate) mod tests {
 		})
 		.await;
 		assert!(!destination.exists());
-	}
-
-	#[tokio::test]
-	async fn commit_replaces_destination_and_clears_journal() {
-		let dir = tempfile::tempdir().unwrap();
-		let journal = dir.path().join("journal");
-		let destination = dir.path().join("file.bin");
-		std::fs::write(&destination, b"old").unwrap();
-
-		let staged = StagedReceive::create(&destination, Some(&journal))
-			.await
-			.unwrap();
-		std::fs::write(staged.path(), b"new contents").unwrap();
-		assert_eq!(std::fs::read(&destination).unwrap(), b"old");
-		staged.commit(&destination).await.unwrap();
-
-		assert_eq!(std::fs::read(&destination).unwrap(), b"new contents");
-		// Only the destination and the journal directory remain.
-		assert_eq!(std::fs::read_dir(dir.path()).unwrap().count(), 2);
-		assert_eq!(std::fs::read_dir(&journal).unwrap().count(), 0);
 	}
 
 	#[tokio::test]
