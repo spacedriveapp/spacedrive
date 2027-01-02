@@ -1,8 +1,9 @@
 //! Query for the mounts share: where it listens and what it serves.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
-	infra::query::{CoreQuery, QueryResult},
+	infra::query::{CoreQuery, QueryError, QueryResult},
 	service::mounts,
 };
 use serde::{Deserialize, Serialize};
@@ -61,7 +62,7 @@ impl CoreQuery for MountsStatusQuery {
 	async fn execute(
 		self,
 		context: Arc<CoreContext>,
-		_session: crate::infra::api::SessionContext,
+		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
 		let addr = mounts::bound_addr();
 		let base_url = addr.map(|a| format!("http://{a}/dav"));
@@ -105,6 +106,19 @@ impl CoreQuery for MountsStatusQuery {
 				shares
 			}
 		};
+
+		let mut shares = shares;
+		if let Some(shown) = Shown::for_caller(&context, session.caller).await {
+			shares = shown
+				.retain(shares, |share| match share.device {
+					None => Some((share.root.clone(), true)),
+					Some(_) => None,
+				})
+				.await
+				.map_err(QueryError::Internal)?;
+			// Only its name tells what another device shares.
+			shares.retain(|share| share.device.is_none() || !Shown::hides_elsewhere(&share.root));
+		}
 
 		let smb_url = mounts::smb::mount_url();
 		let smb_mount_hint =

@@ -470,22 +470,146 @@ pub const PEER_READS: &[&str] = &[
 	"processes.leases",
 ];
 
-/// Queries that open a file their input names, or answer with what was
-/// derived from it. Each needs an arm in `peer_paths`, as [`PEER_LIMITED`]
-/// does. The searches are not listed: they check the folder they resolve and
-/// what they find in it.
+/// Queries whose input names a file or folder of this device. Each needs an
+/// arm in `peer_paths`, as [`PEER_LIMITED`] does, which refuses one in
+/// Spacedrive's own folders before the query runs. Those that answer with
+/// what is beneath the named folder also filter it, through
+/// `peer_paths::Shown`.
 pub const PEER_LIMITED_READS: &[&str] = &[
 	"files.sidecars",
+	"files.directory_listing",
+	"files.by_path",
+	"files.media_listing",
+	"files.size_tree",
+	"files.local_path",
+	"files.stream_url",
+	"search.files",
+	"search.media",
+	"paths.compare",
+	"paths.context",
+	"sources.validate_path",
 	"media.sidecars",
 	"media.shots.list",
 	"media.footage.read",
 	"media.footage.status",
+	"media.footage.summaries",
 	"decisions.get",
 ];
 
-/// Queries a peer may never make. Verifying a backup opens the files its
-/// manifest lists, which the input does not name.
-pub const PEER_REFUSED_READS: &[&str] = &["libraries.backup.verify"];
+/// Queries that answer with what this device recorded, or with sums of it.
+/// Each leaves out what is in Spacedrive's own folders when a peer asks,
+/// through `peer_paths`. The searches resolve the folder they look in and
+/// check that too.
+pub const PEER_FILTERED_READS: &[&str] = &[
+	"files.by_id",
+	"files.alternate_instances",
+	"files.by_tag",
+	"files.trash_list",
+	"files.duplicates",
+	"files.collection_listing",
+	"search.grep",
+	"search.content",
+	"search.semantic",
+	"search.semantic.status",
+	"media.clips.search",
+	"sources.list",
+	"sources.get",
+	"sources.list_items",
+	"sources.list_records",
+	"sources.media_listing",
+	"sources.search",
+	"spaces.list",
+	"spaces.get",
+	"spaces.provenance",
+	"spaces.history",
+	"spaces.changes",
+	"spaces.snapshot.list",
+	"layouts.get_sidebar",
+	"navigation.focus",
+	"mounts.status",
+	"volumes.list",
+	"libraries.list",
+	"libraries.info",
+	"core.status",
+	"jobs.list",
+	"jobs.active",
+	"jobs.info",
+	"agent.stat",
+];
+
+/// Queries that answer with settings, devices, installed software or labels,
+/// and not with the names, paths or sizes of files.
+pub const PEER_STATE_READS: &[&str] = &[
+	"actors.list",
+	"actors.me",
+	"adapters.config",
+	"adapters.list",
+	"ai.providers.list",
+	"backup.cloud.credentials.list",
+	"backup.cloud.drives.list",
+	"backup.cloud.keys.pending",
+	"backup.cloud.status",
+	"backup.devices.list",
+	"backup.status",
+	"cli.status",
+	"config.app.get",
+	"config.library.get",
+	"core.events.list",
+	"decisions.schemas.list",
+	"devices.list",
+	"extensions.list",
+	"extensions.models",
+	"grants.audit",
+	"grants.list",
+	"grants.setup",
+	"jobs.remote.all_devices",
+	"jobs.remote.for_device",
+	"layouts.get",
+	"layouts.list",
+	"media.footage.capabilities",
+	"models.whisper.list",
+	"mounts.cache_status",
+	"mounts.fuse_list",
+	"mounts.nfs_list",
+	"mounts.read_trace",
+	"mounts.replication_status",
+	"network.devices.list",
+	"network.pair.status",
+	"network.pair.vouching_session",
+	"network.status",
+	"network.sync_setup.discover",
+	"paths.system_folders",
+	"processes.leases",
+	"redundancy.summary",
+	"sync.activity",
+	"sync.eventLog",
+	"sync.metrics",
+	"sync.partners",
+	"tags.ancestors",
+	"tags.by_id",
+	"tags.children",
+	"tags.search",
+	"test.ping",
+	"tools.list",
+	"worktree.snapshot.status",
+];
+
+/// Queries a peer may never make. They answer from records that cannot be
+/// checked entry by entry: a backup's manifest, sums over a whole store, the
+/// state of the index, or what a job did.
+pub const PEER_REFUSED_READS: &[&str] = &[
+	"libraries.backup.verify",
+	"backup.read.list",
+	"backup.read.stat",
+	"core.index_status",
+	"files.content_kind_stats",
+	"jobs.get_copy_metadata",
+	"jobs.journal",
+];
+
+/// Preflights a peer may never make: they describe an undo, which it cannot
+/// run, from the journal of what this device did.
+pub const PEER_REFUSED_PREFLIGHTS: &[&str] = &["files.undo"];
 
 /// Ops under these prefixes act for a registered client on this device or
 /// manage those clients, so none of them runs for a peer.
@@ -498,10 +622,10 @@ pub const PEER_GUARDED_PREFIXES: &[&str] = &["agent.", "grants.", "processes."];
 
 /// Classify a wire method for a call from a paired device.
 ///
-/// An action runs only when a list above says so. A query runs unless it is
-/// refused or its prefix is closed or guarded, and one that opens a file it
-/// names is limited. Validation and preview handlers change nothing, but they
-/// read what the action's input names, so they are limited where it is.
+/// An action or a query runs only when a list above says so, and one whose
+/// input names a path it has to check is limited. Validation and preview
+/// handlers change nothing, but they read what the action's input names, so
+/// they are limited where it is.
 pub fn peer_access(method: &str) -> PeerAccess {
 	let name = op_name(method);
 	let under = |prefixes: &[&str]| prefixes.iter().any(|prefix| name.starts_with(prefix));
@@ -525,16 +649,23 @@ pub fn peer_access(method: &str) -> PeerAccess {
 	if under(PEER_GUARDED_PREFIXES) && !preflight && !PEER_READS.contains(&name) {
 		return PeerAccess::Refused;
 	}
-	let (limited, refused) = match preflight {
-		true => (PEER_LIMITED, &[][..]),
-		false => (PEER_LIMITED_READS, PEER_REFUSED_READS),
-	};
-	if refused.contains(&name) {
+	if preflight {
+		return if PEER_REFUSED_PREFLIGHTS.contains(&name) {
+			PeerAccess::Refused
+		} else if PEER_LIMITED.contains(&name) {
+			PeerAccess::Limited
+		} else {
+			PeerAccess::Open
+		};
+	}
+	if PEER_REFUSED_READS.contains(&name) {
 		PeerAccess::Refused
-	} else if limited.contains(&name) {
+	} else if PEER_LIMITED_READS.contains(&name) {
 		PeerAccess::Limited
-	} else {
+	} else if PEER_FILTERED_READS.contains(&name) || PEER_STATE_READS.contains(&name) {
 		PeerAccess::Open
+	} else {
+		PeerAccess::Refused
 	}
 }
 
@@ -856,7 +987,7 @@ mod tests {
 			"query:agent.stat",
 			"action:tags.apply.input",
 			"query:core.status",
-			"validate:files.undo",
+			"validate:files.copy.unlisted",
 		] {
 			assert_eq!(peer_access(method), PeerAccess::Open, "{method}");
 		}
@@ -1020,16 +1151,61 @@ mod tests {
 		}
 	}
 
+	/// Fails when a query is registered without a decision about what a peer
+	/// is shown of it, or with two. Add it to one of the `PEER_*_READS` lists.
+	#[test]
+	fn every_registered_query_has_one_peer_decision() {
+		let reads = [
+			PEER_LIMITED_READS,
+			PEER_FILTERED_READS,
+			PEER_STATE_READS,
+			PEER_REFUSED_READS,
+		];
+		for method in LIBRARY_QUERIES.keys().chain(CORE_QUERIES.keys()) {
+			let name = op_name(method);
+			let closed = PEER_CLOSED_PREFIXES
+				.iter()
+				.any(|prefix| name.starts_with(prefix));
+			// A guarded query that stays local needs no entry.
+			let guarded = PEER_GUARDED_PREFIXES
+				.iter()
+				.any(|prefix| name.starts_with(prefix))
+				&& !PEER_READS.contains(&name);
+			if closed || guarded {
+				continue;
+			}
+			let found = reads
+				.iter()
+				.flat_map(|list| list.iter())
+				.filter(|decided| **decided == name)
+				.count();
+			assert_eq!(
+				found, 1,
+				"{name} needs one peer decision in remote_ops.rs, found {found}"
+			);
+		}
+		assert_eq!(peer_access("query:files.unlisted"), PeerAccess::Refused);
+		assert_eq!(peer_access("preview:files.undo"), PeerAccess::Refused);
+	}
+
 	/// Fails when a listed op is renamed or removed, so the lists cannot
 	/// drift into naming nothing.
 	#[test]
 	fn every_listed_op_is_registered() {
 		let names: Vec<&str> = registered().into_iter().map(op_name).collect();
-		let reads = [PEER_READS, PEER_LIMITED_READS, PEER_REFUSED_READS];
+		let reads = [
+			PEER_READS,
+			PEER_LIMITED_READS,
+			PEER_FILTERED_READS,
+			PEER_STATE_READS,
+			PEER_REFUSED_READS,
+		];
 		for name in decisions().chain(reads.into_iter().flatten().copied()) {
 			// These are built only with their feature.
 			let left_out = match name {
-				"media.timeline.export" | "media.footage.read" => !cfg!(feature = "footage-clips"),
+				"media.timeline.export" | "media.footage.read" | "media.clips.search" => {
+					!cfg!(feature = "footage-clips")
+				}
 				"media.proxies.generate" => !cfg!(feature = "video-proxies"),
 				"media.shots.detect" | "media.shots.list" => !cfg!(feature = "video-shots"),
 				"media.transcribe" => !cfg!(feature = "speech-to-text"),

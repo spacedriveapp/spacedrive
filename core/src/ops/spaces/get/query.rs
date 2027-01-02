@@ -1,5 +1,6 @@
 //! `spaces.get`: one space by id.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -50,7 +51,8 @@ impl LibraryQuery for SpaceGetQuery {
 			.get_library(library_id)
 			.await
 			.ok_or(QueryError::LibraryNotFound(library_id))?;
-		let space = store::find(&library, &context, self.input.id)
+		let shown = Shown::for_caller(&context, session.caller).await;
+		let space = store::find_shown(&library, &context, self.input.id, shown.as_ref())
 			.await
 			.map_err(QueryError::InvalidInput)?;
 		Ok(SpaceGetQueryOutput { space })

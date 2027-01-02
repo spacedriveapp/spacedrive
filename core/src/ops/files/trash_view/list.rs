@@ -1,5 +1,6 @@
 use std::{path::PathBuf, sync::Arc};
 
+use crate::service::network::protocol::peer_paths::Shown;
 use chrono::{DateTime, Utc};
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -76,6 +77,7 @@ impl LibraryQuery for TrashListQuery {
 			.trashed()
 			.await
 			.map_err(|e| QueryError::Internal(e.to_string()))?;
+		let shown = Shown::for_caller(&context, session.caller).await;
 		let mut items = Vec::new();
 		for (job, recorded) in trashed {
 			let Effect::Trashed {
@@ -89,6 +91,14 @@ impl LibraryQuery for TrashListQuery {
 			let Ok(job) = job.parse::<Uuid>() else {
 				continue;
 			};
+			// Left out before the limit, so a page is not cut short.
+			if let Some(shown) = &shown {
+				let is_dir = subject.as_ref().is_some_and(|subject| subject.is_dir);
+				if shown.hides_one(&from, is_dir).await || shown.hides_one(&location, is_dir).await
+				{
+					continue;
+				}
+			}
 			let present = tokio::fs::symlink_metadata(&location).await.is_ok();
 			items.push(TrashedItem {
 				job,

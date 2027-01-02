@@ -17,7 +17,9 @@ use crate::ops::indexing::VolumeIndex;
 use crate::ops::search::input::{DateField, PaginationOptions, SearchFilters, SortOptions};
 use crate::ops::search::output::{FileSearchResult, ScoreBreakdown, SearchFacets};
 use crate::ops::search::pipeline;
+use crate::service::network::protocol::peer_paths::Shown;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use uuid::Uuid;
 
 /// One page of search results with the whole match set's accounting: the
@@ -45,6 +47,7 @@ pub async fn search_arena(
 	context: &std::sync::Arc<crate::context::CoreContext>,
 	cache: &VolumeIndex,
 	file_type_registry: &FileTypeRegistry,
+	shown: Option<&Arc<Shown>>,
 ) -> Result<SearchPage, QueryError> {
 	let bucket;
 	let here;
@@ -80,10 +83,13 @@ pub async fn search_arena(
 			return Ok(SearchPage::empty());
 		};
 
-		let matching_paths = {
+		let mut matching_paths = {
 			let index = share.index.read().await;
 			matches_in(&index, query, Some(local_path), filters)
 		};
+		if shown.is_some() {
+			matching_paths.retain(|path| !Shown::hides_elsewhere(path));
+		}
 		let mut results = collect_results(
 			&share.index,
 			matching_paths,
@@ -128,6 +134,7 @@ pub async fn search_arena(
 			pagination,
 			cache,
 			file_type_registry,
+			shown,
 		)
 		.await?
 		{
@@ -146,6 +153,7 @@ pub async fn search_arena(
 	if let Some(scope) = &tag_scope {
 		matching_paths.retain(|path| scope.admits(path));
 	}
+	let matching_paths = open_paths(shown, &index_arc, matching_paths).await?;
 
 	let mut results = collect_results(
 		&index_arc,
@@ -172,6 +180,7 @@ async fn store_scoped_page(
 	pagination: &PaginationOptions,
 	cache: &VolumeIndex,
 	file_type_registry: &FileTypeRegistry,
+	shown: Option<&Arc<Shown>>,
 ) -> Result<Option<SearchPage>, QueryError> {
 	let Some(source) = cache
 		.sources()
@@ -195,6 +204,7 @@ async fn store_scoped_page(
 		file_type_registry,
 	)
 	.await?;
+	partition.results = open_results(shown, partition.results).await?;
 	retain_tagged(&mut partition.results, tag_scope);
 	crate::ops::search::capture::retain_matching(&mut partition.results, filters);
 
@@ -256,6 +266,7 @@ pub async fn search_every_index(
 	context: &std::sync::Arc<crate::context::CoreContext>,
 	cache: &VolumeIndex,
 	file_type_registry: &FileTypeRegistry,
+	shown: Option<&Arc<Shown>>,
 ) -> Result<SearchPage, QueryError> {
 	let mut candidates = Vec::new();
 	let mut total: u64 = 0;
@@ -280,6 +291,7 @@ pub async fn search_every_index(
 		if let Some(scope) = &tag_scope {
 			matching_paths.retain(|path| scope.admits(path));
 		}
+		let matching_paths = open_paths(shown, &index_arc, matching_paths).await?;
 
 		let mut partition = collect_results(
 			&index_arc,
@@ -321,10 +333,13 @@ pub async fn search_every_index(
 			continue;
 		};
 
-		let matching_paths = {
+		let mut matching_paths = {
 			let index = share.index.read().await;
 			matches_in(&index, query, None, filters)
 		};
+		if shown.is_some() {
+			matching_paths.retain(|path| !Shown::hides_elsewhere(path));
+		}
 
 		let mut partition = collect_results(
 			&share.index,
@@ -373,7 +388,7 @@ pub async fn search_every_index(
 			file_type_registry,
 		)
 		.await?;
-		let mut partition = store_partition.results;
+		let mut partition = open_results(shown, store_partition.results).await?;
 		retain_tagged(&mut partition, tag_scope.as_ref());
 		crate::ops::search::capture::retain_matching(&mut partition, filters);
 		partition.retain(|result| match result.file.sd_path.index_key() {
@@ -394,6 +409,48 @@ pub async fn search_every_index(
 		facets,
 		approximate,
 	})
+}
+
+/// The matches a peer is shown, out of one partition's.
+async fn open_paths(
+	shown: Option<&Arc<Shown>>,
+	index: &Arc<tokio::sync::RwLock<crate::ops::indexing::Arena>>,
+	paths: Vec<PathBuf>,
+) -> Result<Vec<PathBuf>, QueryError> {
+	let Some(shown) = shown else {
+		return Ok(paths);
+	};
+	let found: Vec<(PathBuf, bool)> = {
+		let index = index.read().await;
+		paths
+			.into_iter()
+			.map(|path| {
+				let is_dir = index
+					.get_entry_ref(&path)
+					.is_some_and(|entry| entry.kind == EntryKind::Directory);
+				(path, is_dir)
+			})
+			.collect()
+	};
+	let open = shown
+		.retain(found, |(path, is_dir)| Some((path.clone(), *is_dir)))
+		.await
+		.map_err(QueryError::Internal)?;
+	Ok(open.into_iter().map(|(path, _)| path).collect())
+}
+
+/// The store results a peer is shown.
+async fn open_results(
+	shown: Option<&Arc<Shown>>,
+	results: Vec<FileSearchResult>,
+) -> Result<Vec<FileSearchResult>, QueryError> {
+	let Some(shown) = shown else {
+		return Ok(results);
+	};
+	shown
+		.retain(results, |result| Shown::place(&result.file))
+		.await
+		.map_err(QueryError::Internal)
 }
 
 /// Keep the results a tag scope admits, matched by their local path.

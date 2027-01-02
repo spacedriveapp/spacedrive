@@ -707,6 +707,7 @@ async fn list_changes(
 		.ok_or_else(|| "the library is not open".to_string())?;
 	let limit = args.limit.unwrap_or(PAGE_DEFAULT).clamp(1, PAGE_MAX);
 	let page = crate::ops::spaces::page(
+		None,
 		&library,
 		context,
 		at.source_id,
@@ -1760,6 +1761,7 @@ async fn search(
 		context,
 		context.volume_index(),
 		&context.file_type_registry(),
+		None,
 	)
 	.await
 	.map_err(|e| format!("search failed: {e}"))?;

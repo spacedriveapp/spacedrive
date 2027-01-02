@@ -137,6 +137,15 @@ impl NameRegistry {
 			.collect()
 	}
 
+	/// Every entry whose name `wanted` accepts.
+	pub fn find_where(&self, wanted: impl Fn(&str) -> bool) -> Vec<EntryId> {
+		self.map
+			.iter()
+			.filter(|(name, _)| wanted(name.as_str()))
+			.flat_map(|(_, ids)| ids.iter().copied())
+			.collect()
+	}
+
 	/// Get the number of unique names
 	pub fn unique_names(&self) -> usize {
 		self.map.len()

@@ -5,6 +5,7 @@
 //! tables of each source store, so this fans out across the stores, resolves
 //! state per record, and builds files from the arena.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	domain::{addressing::SdPath, File},
@@ -119,6 +120,12 @@ impl LibraryQuery for GetFilesByTagQuery {
 			files.append(&mut batch);
 		}
 
+		if let Some(shown) = Shown::for_caller(&context, session.caller).await {
+			files = shown
+				.retain_files(files)
+				.await
+				.map_err(QueryError::Internal)?;
+		}
 		files.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
 
 		Ok(GetFilesByTagOutput { files })

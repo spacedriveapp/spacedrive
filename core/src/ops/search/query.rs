@@ -34,7 +34,7 @@ impl LibraryQuery for FileSearchQuery {
 	async fn execute(
 		self,
 		context: Arc<CoreContext>,
-		_session: crate::infra::api::SessionContext,
+		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
 		let start_time = std::time::Instant::now();
 
@@ -53,7 +53,13 @@ impl LibraryQuery for FileSearchQuery {
 			self.input.pagination.offset
 		);
 
-		self.search_index(context, search_id, start_time).await
+		let shown = crate::service::network::protocol::peer_paths::Shown::for_caller(
+			&context,
+			session.caller,
+		)
+		.await;
+		self.search_index(context, search_id, start_time, shown)
+			.await
 	}
 }
 
@@ -65,6 +71,7 @@ impl FileSearchQuery {
 		context: Arc<CoreContext>,
 		search_id: Uuid,
 		start_time: std::time::Instant,
+		shown: Option<Arc<crate::service::network::protocol::peer_paths::Shown>>,
 	) -> QueryResult<FileSearchOutput> {
 		use crate::ops::search::arena_search::{search_arena, search_every_index};
 
@@ -82,6 +89,7 @@ impl FileSearchQuery {
 					&context,
 					cache,
 					&registry,
+					shown.as_ref(),
 				)
 				.await?
 			}
@@ -94,6 +102,7 @@ impl FileSearchQuery {
 					&context,
 					cache,
 					&registry,
+					shown.as_ref(),
 				)
 				.await?
 			}

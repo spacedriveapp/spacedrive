@@ -1,5 +1,6 @@
 //! Finding the store a space lives in.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use std::{
 	path::{Path, PathBuf},
 	sync::Arc,
@@ -241,6 +242,38 @@ pub async fn find(library: &Library, context: &CoreContext, id: Uuid) -> Result<
 		.await?
 		.into_iter()
 		.find(|space| space.id == id)
+		.ok_or_else(|| format!("no space {id} in this library"))
+}
+
+/// The spaces a peer is shown out of `spaces`: those not in one of
+/// Spacedrive's own folders. All of them for a local caller.
+pub async fn shown_to(
+	shown: Option<&Arc<Shown>>,
+	spaces: Vec<Space>,
+) -> Result<Vec<Space>, String> {
+	let Some(shown) = shown else {
+		return Ok(spaces);
+	};
+	shown
+		.retain(spaces, |space| match &space.path {
+			Some(path) => Some((path.clone(), true)),
+			None => Some((std::path::PathBuf::from(&space.root), true)),
+		})
+		.await
+}
+
+/// [`find`] for a caller who is not shown a space in one of Spacedrive's own
+/// folders, which reads as no space.
+pub async fn find_shown(
+	library: &Library,
+	context: &CoreContext,
+	id: Uuid,
+	shown: Option<&Arc<Shown>>,
+) -> Result<Space, String> {
+	let space = find(library, context, id).await?;
+	shown_to(shown, vec![space])
+		.await?
+		.pop()
 		.ok_or_else(|| format!("no space {id} in this library"))
 }
 

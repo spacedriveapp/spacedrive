@@ -1,4 +1,5 @@
 use super::output::JobInfoOutput;
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	infra::query::{LibraryQuery, QueryError, QueryResult},
@@ -44,7 +45,8 @@ impl LibraryQuery for JobInfoQuery {
 			.get_job_info(self.input.job_id)
 			.await
 			.map_err(|e| QueryError::Internal(e.to_string()))?;
-		Ok(info.map(|j| JobInfoOutput {
+		let shown = Shown::for_caller(&context, session.caller).await;
+		let mut output = info.map(|j| JobInfoOutput {
 			id: j.id,
 			name: j.name,
 			status: j.status,
@@ -53,7 +55,17 @@ impl LibraryQuery for JobInfoQuery {
 			started_at: j.started_at,
 			completed_at: j.completed_at,
 			error_message: j.error_message,
-		}))
+		});
+		if let (Some(shown), Some(job)) = (shown, &mut output) {
+			if job
+				.error_message
+				.as_deref()
+				.is_some_and(|m| shown.mentions(m))
+			{
+				job.error_message = None;
+			}
+		}
+		Ok(output)
 	}
 }
 

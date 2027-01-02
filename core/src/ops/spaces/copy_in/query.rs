@@ -1,5 +1,6 @@
 //! `spaces.provenance`: where the files copied into a space came from.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -97,7 +98,8 @@ impl LibraryQuery for SpaceProvenanceQuery {
 			.get_library(library_id)
 			.await
 			.ok_or(QueryError::LibraryNotFound(library_id))?;
-		let space = store::find(&library, &context, self.input.id)
+		let shown = Shown::for_caller(&context, session.caller).await;
+		let space = store::find_shown(&library, &context, self.input.id, shown.as_ref())
 			.await
 			.map_err(QueryError::InvalidInput)?;
 		let mut output = SpaceProvenanceOutput {
@@ -107,21 +109,49 @@ impl LibraryQuery for SpaceProvenanceQuery {
 		let Some(db) = context.volume_index().read_store(space.source_id).await else {
 			return Ok(output);
 		};
-		let rows = db
-			.provenance(
-				space.id,
-				&sd_store::ProvenanceQuery {
-					path: self.input.path,
-					content_hash: self.input.content_hash,
-					limit: self
-						.input
-						.limit
-						.unwrap_or(100)
-						.clamp(1, PROVENANCE_PAGE_MAX),
-				},
-			)
+		let limit = self
+			.input
+			.limit
+			.unwrap_or(100)
+			.clamp(1, PROVENANCE_PAGE_MAX);
+		let mut query = sd_store::ProvenanceQuery {
+			path: self.input.path,
+			content_hash: self.input.content_hash,
+			limit,
+		};
+		// Where rows are left out, more are read until the page is full or
+		// there are no more.
+		let rows = loop {
+			let mut rows = db
+				.provenance(space.id, &query)
+				.await
+				.map_err(|e| QueryError::Internal(e.to_string()))?;
+			let Some(shown) = &shown else {
+				break rows;
+			};
+			let more = rows.len() >= query.limit as usize;
+			let (judge, base) = (shown.clone(), space.path.clone());
+			let this_device = context.device_manager.device_id().ok();
+			rows = tokio::task::spawn_blocking(move || {
+				rows.retain(|row| {
+					let from = std::path::Path::new(&row.from_path);
+					let closed_from = if Some(row.from_device) == this_device {
+						judge.hides(from, from.is_dir())
+					} else {
+						Shown::hides_elsewhere(from)
+					};
+					!closed_from && !judge.hides_in(base.as_deref(), &row.path)
+				});
+				rows
+			})
 			.await
 			.map_err(|e| QueryError::Internal(e.to_string()))?;
+			if !more || rows.len() >= limit as usize {
+				rows.truncate(limit as usize);
+				break rows;
+			}
+			query.limit = query.limit.saturating_mul(2);
+		};
 		output.copies = rows
 			.into_iter()
 			.map(|row| SpaceProvenance {

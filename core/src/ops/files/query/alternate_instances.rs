@@ -8,10 +8,11 @@
 //! A record whose bytes have not been hashed yet has no identity and therefore
 //! no alternates, which is the honest answer rather than a guess from size.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	domain::{addressing::SdPath, file::File},
-	infra::query::{LibraryQuery, QueryResult},
+	infra::query::{LibraryQuery, QueryError, QueryResult},
 };
 use serde::{Deserialize, Serialize};
 use specta::Type;
@@ -59,7 +60,7 @@ impl LibraryQuery for AlternateInstancesQuery {
 	async fn execute(
 		self,
 		context: Arc<CoreContext>,
-		_session: crate::infra::api::SessionContext,
+		session: crate::infra::api::SessionContext,
 	) -> QueryResult<Self::Output> {
 		let cache = context.volume_index();
 
@@ -87,6 +88,19 @@ impl LibraryQuery for AlternateInstancesQuery {
 			);
 			file.content_kind = kind;
 			instances.push(file);
+		}
+
+		if let Some(shown) = Shown::for_caller(&context, session.caller).await {
+			// A record the peer is not shown leads nowhere.
+			if let Some(path) = cache.path_of_record(self.input.entry_uuid).await {
+				if shown.hides_one(&path, false).await {
+					instances.clear();
+				}
+			}
+			instances = shown
+				.retain_files(instances)
+				.await
+				.map_err(QueryError::Internal)?;
 		}
 
 		crate::ops::indexing::kinds::decorate_content(&cache, &mut instances).await;

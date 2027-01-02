@@ -1,6 +1,8 @@
 //! Job activity protocol for sharing job status across devices
 
 use super::{ProtocolEvent, ProtocolHandler};
+use crate::context::CoreContext;
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	infra::{
 		event::{Event, EventBus},
@@ -177,6 +179,9 @@ pub struct JobActivityProtocolHandler {
 
 	/// Progress throttle for network efficiency
 	throttle: Arc<Mutex<ProgressThrottle>>,
+
+	/// The core whose own folders a job's details must not name.
+	context: Arc<std::sync::OnceLock<std::sync::Weak<CoreContext>>>,
 }
 
 impl JobActivityProtocolHandler {
@@ -200,12 +205,20 @@ impl JobActivityProtocolHandler {
 			throttle: Arc::new(Mutex::new(ProgressThrottle::new(Duration::from_millis(
 				500,
 			)))),
+			context: Arc::default(),
 		};
 
 		// Start listening to event bus for job events
 		handler.start_event_listener();
 
 		handler
+	}
+
+	/// Keep the names of `context`'s own folders out of what is sent.
+	pub fn shown_by(self, context: &Arc<CoreContext>) -> Self {
+		// Set once, by whoever built the handler.
+		let _ = self.context.set(Arc::downgrade(context));
+		self
 	}
 
 	/// Start listening to the event bus and broadcasting job events
@@ -215,6 +228,7 @@ impl JobActivityProtocolHandler {
 		let device_id = self.device_id;
 		let library_id = self.library_id;
 		let throttle = self.throttle.clone();
+		let context = self.context.clone();
 
 		tokio::spawn(async move {
 			let mut subscriber = event_bus.subscribe();
@@ -233,6 +247,17 @@ impl JobActivityProtocolHandler {
 								Some(e) => e,
 								None => continue,
 							};
+
+						let remote_event = match context.get() {
+							Some(context) => match context.upgrade() {
+								Some(context) => {
+									let shown = Shown::of(&context).await;
+									Self::shown(&shown, remote_event)
+								}
+								None => break,
+							},
+							None => remote_event,
+						};
 
 						// Broadcast to all subscribed devices
 						let message = JobActivityMessage::JobEvent {
@@ -361,6 +386,47 @@ impl JobActivityProtocolHandler {
 			}),
 			_ => None,
 		}
+	}
+
+	/// The event as a paired device is shown it: without the details that
+	/// name Spacedrive's own folders or what is in them.
+	fn shown(shown: &Shown, mut event: RemoteJobEvent) -> RemoteJobEvent {
+		let names = |value: &dyn Fn() -> serde_json::Result<String>| {
+			value().map_or(true, |text| shown.mentions(&text))
+		};
+		match &mut event {
+			RemoteJobEvent::JobProgress {
+				message,
+				generic_progress,
+				..
+			} => {
+				if message.as_deref().is_some_and(|m| shown.mentions(m)) {
+					*message = None;
+				}
+				let closed = generic_progress.as_ref().is_some_and(|progress| {
+					let current = progress.current_path.as_ref();
+					names(&|| serde_json::to_string(progress))
+						|| current
+							.and_then(|path| path.as_local_path())
+							.is_some_and(|path| shown.hides(path, path.is_dir()))
+				});
+				if closed {
+					*generic_progress = None;
+				}
+			}
+			RemoteJobEvent::JobCompleted { output, .. } => {
+				if names(&|| serde_json::to_string(output)) {
+					*output = JobOutput::Success;
+				}
+			}
+			RemoteJobEvent::JobFailed { error, .. } => {
+				if shown.mentions(error) {
+					*error = "the job failed; see the device it ran on".to_string();
+				}
+			}
+			_ => {}
+		}
+		event
 	}
 
 	/// Broadcast a message to all subscribed devices
@@ -579,6 +645,49 @@ impl ProtocolHandler for JobActivityProtocolHandler {
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	/// A job's error or progress message that names one of Spacedrive's own
+	/// folders reaches a paired device without the name.
+	#[test]
+	fn job_details_naming_own_folders_are_not_sent() {
+		let shown = Shown::none();
+		let sent = |event| JobActivityProtocolHandler::shown(&shown, event);
+		let failed = |error: &str| RemoteJobEvent::JobFailed {
+			job_id: "job".to_string(),
+			job_type: "file_copy".to_string(),
+			error: error.to_string(),
+			timestamp: Utc::now(),
+		};
+		let progress = |message: &str| RemoteJobEvent::JobProgress {
+			job_id: "job".to_string(),
+			job_type: "file_copy".to_string(),
+			progress: 0.5,
+			message: Some(message.to_string()),
+			generic_progress: None,
+			timestamp: Utc::now(),
+		};
+		let RemoteJobEvent::JobFailed { error, .. } =
+			sent(failed("cannot read /a/Old.sdlibrary/name"))
+		else {
+			panic!("another event");
+		};
+		assert!(!error.contains("Old"), "{error}");
+		let RemoteJobEvent::JobFailed { error, .. } = sent(failed("disk full")) else {
+			panic!("another event");
+		};
+		assert_eq!(error, "disk full");
+		let RemoteJobEvent::JobProgress { message, .. } =
+			sent(progress("reading /d/.spacedrive/sources/one"))
+		else {
+			panic!("another event");
+		};
+		assert_eq!(message, None);
+		let RemoteJobEvent::JobProgress { message, .. } = sent(progress("reading /d/photos"))
+		else {
+			panic!("another event");
+		};
+		assert_eq!(message.as_deref(), Some("reading /d/photos"));
+	}
 	use crate::service::network::utils::framing::testing::{
 		claim, frame, oversized, pair, pairing_node, registry, run_stream, unknown_node, Reads,
 		LENGTH_ONLY,

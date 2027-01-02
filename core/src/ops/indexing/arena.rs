@@ -1166,6 +1166,15 @@ impl Arena {
 			.collect()
 	}
 
+	/// Every path whose own name `wanted` accepts.
+	pub fn find_where(&self, wanted: impl Fn(&str) -> bool) -> Vec<PathBuf> {
+		self.registry
+			.find_where(wanted)
+			.iter()
+			.filter_map(|&id| self.reconstruct_path(id))
+			.collect()
+	}
+
 	pub fn age(&self) -> Duration {
 		self.created_at.elapsed()
 	}

@@ -5,6 +5,7 @@
 //! past retention until the snapshot is deleted. Creating one copies no
 //! bytes.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -179,7 +180,8 @@ impl LibraryQuery for SpaceSnapshotListQuery {
 			.get_library(library_id)
 			.await
 			.ok_or(QueryError::LibraryNotFound(library_id))?;
-		let space = store::find(&library, &context, self.input.id)
+		let shown = Shown::for_caller(&context, session.caller).await;
+		let space = store::find_shown(&library, &context, self.input.id, shown.as_ref())
 			.await
 			.map_err(QueryError::InvalidInput)?;
 		if !space.versioning && !versioning::has_versions(&context, space.source_id, space.id) {
@@ -204,6 +206,21 @@ impl LibraryQuery for SpaceSnapshotListQuery {
 					.await
 					.map_err(QueryError::Internal)?,
 			);
+		}
+		// A snapshot's counts cover the whole folder, so they are not given for
+		// one that holds what a peer is not shown.
+		if let (Some(shown), Some(path)) = (&shown, &space.path) {
+			if !shown
+				.hidden_under(&context, path)
+				.await
+				.beneath(path)
+				.is_zero()
+			{
+				for snapshot in &mut snapshots {
+					snapshot.files = 0;
+					snapshot.bytes = 0;
+				}
+			}
 		}
 		Ok(SpaceSnapshotListOutput { snapshots })
 	}

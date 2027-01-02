@@ -1,6 +1,7 @@
 //! Volume list query
 
 use super::output::VolumeListOutput;
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	infra::{
@@ -212,6 +213,29 @@ impl LibraryQuery for VolumeListQuery {
 				.or_else(|| subtree_sum.get(&volume.id));
 			volume.unique_bytes = figures.map(|(unique, _)| (*unique).max(0) as u64);
 			volume.indexed_bytes = figures.map(|(_, total)| (*total).max(0) as u64);
+		}
+
+		if let Some(shown) = Shown::for_caller(&context, session.caller).await {
+			for source in context.volume_index().sources_of(library_id) {
+				let Some(volume) = volumes
+					.iter_mut()
+					.find(|volume| Some(volume.id) == source.volume_uuid)
+				else {
+					continue;
+				};
+				let hidden = if shown.hides_one(&source.root, true).await {
+					source.total_bytes.unwrap_or(0)
+				} else {
+					shown
+						.hidden_under(&context, &source.root)
+						.await
+						.beneath(&source.root)
+						.bytes
+				};
+				let less = |bytes: u64| bytes.saturating_sub(hidden);
+				volume.unique_bytes = volume.unique_bytes.map(less);
+				volume.indexed_bytes = volume.indexed_bytes.map(less);
+			}
 		}
 
 		tracing::info!(

@@ -5,6 +5,7 @@
 //! same rows an inspector reads camera fields from. The shape follows the
 //! adapter's declared model, so the op stays adapter-agnostic.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	infra::query::{LibraryQuery, QueryError, QueryResult},
@@ -74,10 +75,38 @@ impl LibraryQuery for ListSourceRecordsQuery {
 			.await
 			.map_err(|e| QueryError::Internal(format!("{e:#}")))?
 		{
-			Some(db) => db
-				.list_records_full(limit, offset)
-				.await
-				.map_err(|e| QueryError::Internal(e.to_string())),
+			Some(db) => {
+				let shown = Shown::for_caller(&context, session.caller).await;
+				let root = uuid::Uuid::parse_str(&self.input.source_id)
+					.ok()
+					.and_then(|id| context.volume_index().source_root(id));
+				match (shown, root) {
+					(Some(shown), Some(root)) => {
+						crate::ops::sources::shown_page(&shown, limit, offset, |limit, offset| {
+							let (db, root) = (db.clone(), root.clone());
+							async move {
+								let rows = db
+									.list_records_full(limit, offset)
+									.await
+									.map_err(|e| e.to_string())?;
+								let found = rows.len();
+								let rows =
+									crate::ops::sources::with_paths(&db, &root, rows, |record| {
+										uuid::Uuid::parse_str(record.get("id")?.as_str()?).ok()
+									})
+									.await?;
+								Ok((found, rows))
+							}
+						})
+						.await
+						.map_err(QueryError::Internal)
+					}
+					_ => db
+						.list_records_full(limit, offset)
+						.await
+						.map_err(|e| QueryError::Internal(e.to_string())),
+				}
+			}
 			None => source_manager
 				.list_records_full(&store_id, limit, offset)
 				.await

@@ -1,6 +1,7 @@
 //! Library information query implementation
 
 use super::output::LibraryInfoOutput;
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	infra::query::{LibraryQuery, QueryError, QueryResult},
@@ -115,6 +116,12 @@ impl LibraryQuery for LibraryInfoQuery {
 		let mut statistics = statistics;
 		crate::service::mounts::peer::add_device_summaries(&mut statistics, library.db().conn())
 			.await;
+
+		if let Some(shown) = Shown::for_caller(&context, session.caller).await {
+			shown
+				.statistics(&context, library_id, &mut statistics)
+				.await;
+		}
 
 		tracing::debug!(
 			library_id = %config.id,

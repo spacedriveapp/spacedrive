@@ -1,6 +1,7 @@
 //! `spaces.list`: every space in the library, by name. Spaces a registered
 //! client declared out of sight are left out unless the owner asks for them.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
@@ -60,7 +61,11 @@ impl LibraryQuery for SpacesListQuery {
 		let users = crate::ops::bindings::list::users_by_space(&library)
 			.await
 			.unwrap_or_default();
+		let shown = Shown::for_caller(&context, session.caller).await;
 		let spaces = store::all(&library, &context)
+			.await
+			.map_err(QueryError::Internal)?;
+		let spaces = store::shown_to(shown.as_ref(), spaces)
 			.await
 			.map_err(QueryError::Internal)?
 			.into_iter()

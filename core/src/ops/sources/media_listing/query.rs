@@ -12,6 +12,7 @@
 //! stable archive identity, as known-but-not-resident. Foreign sources have
 //! no file root and project their records directly.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	domain::{addressing::SdPath, file::EntryKind, file::File, ContentKind},
@@ -87,30 +88,63 @@ impl LibraryQuery for SourceMediaListingQuery {
 
 		let limit = (self.input.limit as usize).min(2000);
 		let offset = self.input.offset as usize;
-		let (records, file_root) = match registry::filesystem_store(&context, &self.input.source_id)
+		let filesystem = registry::filesystem_store(&context, &self.input.source_id)
 			.await
-			.map_err(|e| QueryError::Internal(format!("{e:#}")))?
-		{
-			Some(db) => (
-				db.list_records_full(limit, offset)
-					.await
-					.map_err(|e| QueryError::Internal(e.to_string()))?,
-				db.get_cursor(sd_store::db::FILE_ROOT_CURSOR)
-					.await
-					.map_err(|e| QueryError::Internal(e.to_string()))?
-					.map(PathBuf::from),
-			),
-			None => (
-				source_manager
-					.list_records_full(&store_id, limit, offset)
-					.await
-					.map_err(QueryError::Internal)?,
-				source_manager
-					.file_root(&store_id)
-					.await
-					.map_err(QueryError::Internal)?,
-			),
+			.map_err(|e| QueryError::Internal(format!("{e:#}")))?;
+		let file_root = match &filesystem {
+			Some(db) => db
+				.get_cursor(sd_store::db::FILE_ROOT_CURSOR)
+				.await
+				.map_err(|e| QueryError::Internal(e.to_string()))?
+				.map(PathBuf::from),
+			None => source_manager
+				.file_root(&store_id)
+				.await
+				.map_err(QueryError::Internal)?,
 		};
+		let fetch = |limit: usize, offset: usize| {
+			let (filesystem, manager, store_id) =
+				(filesystem.clone(), source_manager.clone(), store_id.clone());
+			async move {
+				match filesystem {
+					Some(db) => db
+						.list_records_full(limit, offset)
+						.await
+						.map_err(|e| e.to_string()),
+					None => manager.list_records_full(&store_id, limit, offset).await,
+				}
+			}
+		};
+		let records = match Shown::for_caller(&context, session.caller).await {
+			// A filesystem source's records name no path of their own, so they
+			// are no media here. An adapter's do.
+			Some(shown) => {
+				let root = file_root.clone();
+				let fetch = &fetch;
+				crate::ops::sources::shown_page(&shown, limit, offset, |limit, offset| {
+					let root = root.clone();
+					async move {
+						let records = fetch(limit, offset).await?;
+						let found = records.len();
+						let placed = records
+							.into_iter()
+							.filter_map(|record| {
+								let path = PathBuf::from(record.get("original_path")?.as_str()?);
+								let path = match &root {
+									Some(root) => root.join(path),
+									None => path,
+								};
+								Some((record, path))
+							})
+							.collect();
+						Ok((found, placed))
+					}
+				})
+				.await
+			}
+			None => fetch(limit, offset).await,
+		}
+		.map_err(QueryError::Internal)?;
 
 		let has_more = records.len() >= limit;
 		let device_slug = crate::device::get_current_device_slug();

@@ -1,5 +1,6 @@
 use super::output::{JobListItem, JobListOutput};
 use crate::infra::job::types::JobStatus;
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	infra::query::{LibraryQuery, QueryError, QueryResult},
@@ -56,7 +57,7 @@ impl LibraryQuery for JobListQuery {
 			.journal_summaries()
 			.await
 			.map_err(|e| QueryError::Internal(e.to_string()))?;
-		let items = jobs
+		let mut items: Vec<JobListItem> = jobs
 			.into_iter()
 			.map(|j| JobListItem {
 				journal: journals.get(&j.id.to_string()).copied(),
@@ -72,6 +73,15 @@ impl LibraryQuery for JobListQuery {
 				completed_at: j.completed_at,
 			})
 			.collect();
+		if let Some(shown) = Shown::for_caller(&context, session.caller).await {
+			for item in &mut items {
+				let stored = serde_json::to_string(&item.action_context).unwrap_or_default();
+				if shown.mentions(&stored) {
+					item.action_context = None;
+					item.journal = None;
+				}
+			}
+		}
 		Ok(JobListOutput { jobs: items })
 	}
 }

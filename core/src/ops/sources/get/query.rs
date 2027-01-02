@@ -1,6 +1,7 @@
 //! Single source query implementation
 
 use crate::ops::sources::list::SourceInfo;
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	infra::query::{LibraryQuery, QueryError, QueryResult},
@@ -71,12 +72,13 @@ impl LibraryQuery for GetSourceQuery {
 		let mut info = SourceInfo::from_row(row, mount.as_deref());
 		// The volume index knows whether the drive is mounted or locked, which
 		// the row cannot tell from a mount point left behind as a directory.
-		if let Some(live) = context
+		let live = context
 			.volume_index()
 			.sources_of(library.id())
 			.into_iter()
-			.find(|source| source.id == source_id)
-		{
+			.find(|source| source.id == source_id);
+		let root = live.as_ref().map(|live| live.root.clone());
+		if let Some(live) = live {
 			info.attached = live.attached;
 			info.volume_state = live.volume_state;
 			info.store_path = live
@@ -85,6 +87,11 @@ impl LibraryQuery for GetSourceQuery {
 				.map(|dir| dir.to_string_lossy().into_owned());
 			info.offline_copy =
 				crate::service::mounts::offline::info(context.volume_index(), info.id).await;
+		}
+		if let Some(shown) = Shown::for_caller(&context, session.caller).await {
+			info = shown.source(&context, info, root).await.ok_or_else(|| {
+				QueryError::Internal(format!("source {source_id} is not shown to a peer"))
+			})?;
 		}
 		Ok(info)
 	}

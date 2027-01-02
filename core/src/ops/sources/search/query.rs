@@ -4,6 +4,7 @@
 //! merging) as an op, so imported notes, mail, and history answer queries
 //! the moment their sync completes.
 
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	infra::query::{LibraryQuery, QueryError, QueryResult},
@@ -107,10 +108,35 @@ impl LibraryQuery for SourceSearchQuery {
 			.await
 			.map_err(|e| QueryError::Internal(format!("Failed to list sources: {e}")))?;
 
-		let results = source_manager
-			.search(&self.input.query, Some(filter), &sources)
-			.await
-			.map_err(QueryError::Internal)?;
+		let results = match Shown::for_caller(&context, session.caller).await {
+			None => source_manager
+				.search(&self.input.query, Some(filter), &sources)
+				.await
+				.map_err(QueryError::Internal)?,
+			Some(shown) => {
+				// Where some are left out, more are asked for until the page
+				// is full or there are no more.
+				let wanted = filter.limit.unwrap_or(DEFAULT_LIMIT);
+				let mut asked = wanted;
+				loop {
+					let mut asking = filter.clone();
+					asking.limit = Some(asked);
+					let found = source_manager
+						.search(&self.input.query, Some(asking), &sources)
+						.await
+						.map_err(QueryError::Internal)?;
+					let more = found.len() >= asked && asked > 0;
+					let mut open = shown_hits(&context, &shown, found)
+						.await
+						.map_err(QueryError::Internal)?;
+					if !more || open.len() >= wanted {
+						open.truncate(wanted);
+						break open;
+					}
+					asked = asked.saturating_mul(2);
+				}
+			}
+		};
 
 		Ok(results
 			.into_iter()
@@ -133,5 +159,39 @@ impl LibraryQuery for SourceSearchQuery {
 			.collect())
 	}
 }
+
+/// The hits a peer is shown. A filesystem source's hit is a file, found by
+/// its record; another source's holds no path of this device.
+async fn shown_hits(
+	context: &CoreContext,
+	shown: &Arc<Shown>,
+	hits: Vec<sd_archive::SearchResult>,
+) -> Result<Vec<sd_archive::SearchResult>, String> {
+	let index = context.volume_index();
+	let mut placed = Vec::with_capacity(hits.len());
+	for hit in hits {
+		let source = uuid::Uuid::parse_str(&hit.source_id).ok();
+		let Some((source, root)) = source.and_then(|id| Some((id, index.source_root(id)?))) else {
+			placed.push((hit, None));
+			continue;
+		};
+		// A store that cannot be read cannot be checked.
+		let Some(db) = index.read_store(source).await else {
+			continue;
+		};
+		let found = crate::ops::sources::with_paths(&db, &root, vec![hit], |hit| {
+			uuid::Uuid::parse_str(&hit.id).ok()
+		})
+		.await?;
+		placed.extend(found.into_iter().map(|(hit, path)| (hit, Some(path))));
+	}
+	let open = shown
+		.retain(placed, |(_, path)| Some((path.clone()?, false)))
+		.await?;
+	Ok(open.into_iter().map(|(hit, _)| hit).collect())
+}
+
+/// The engine's page size when a search names none.
+const DEFAULT_LIMIT: usize = 20;
 
 crate::register_library_query!(SourceSearchQuery, "sources.search");

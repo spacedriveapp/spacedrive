@@ -5,6 +5,7 @@ use crate::domain::{
 };
 use crate::infra::db::entities::layout_item;
 use crate::infra::query::{QueryError, QueryResult};
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{context::CoreContext, infra::query::LibraryQuery};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter, QueryOrder};
 use serde::{Deserialize, Serialize};
@@ -179,6 +180,20 @@ impl LibraryQuery for SidebarLayoutQuery {
 			groups.push(LayoutGroupWithItems { group, items });
 		}
 
+		let (mut layout_items, mut groups) = (layout_items, groups);
+		if let Some(shown) = Shown::for_caller(&context, session.caller).await {
+			layout_items = shown
+				.retain(layout_items, pinned_place)
+				.await
+				.map_err(QueryError::Internal)?;
+			for group in &mut groups {
+				group.items = shown
+					.retain(std::mem::take(&mut group.items), pinned_place)
+					.await
+					.map_err(QueryError::Internal)?;
+			}
+		}
+
 		let layout = SidebarLayout {
 			id: self.layout_id,
 			layout,
@@ -198,6 +213,15 @@ crate::register_library_query!(SidebarLayoutQuery, "layouts.get_sidebar");
 /// the time. The path is what makes it findable: the arena is keyed by path, so
 /// a pinned file that has since been renamed resolves to nothing rather than to
 /// whatever now sits at that path.
+/// Where a pinned path is on this device.
+fn pinned_place(item: &LayoutItem) -> Option<(std::path::PathBuf, bool)> {
+	let ItemType::Path { sd_path } = &item.item_type else {
+		return None;
+	};
+	let path = sd_path.as_local_path()?;
+	Some((path.to_path_buf(), true))
+}
+
 async fn pinned_file(
 	entry_uuid: Uuid,
 	item_type: &ItemType,

@@ -1,5 +1,6 @@
 //! Source items listing query implementation
 
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	infra::query::{LibraryQuery, QueryError, QueryResult},
@@ -8,6 +9,7 @@ use crate::{
 use serde::{Deserialize, Serialize};
 use specta::Type;
 use std::sync::Arc;
+use uuid::Uuid;
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct ListSourceItemsInput {
@@ -75,14 +77,37 @@ impl LibraryQuery for ListSourceItemsQuery {
 
 		let limit = self.input.limit as usize;
 		let offset = self.input.offset as usize;
+		let shown = Shown::for_caller(&context, session.caller).await;
 		let items = match registry::filesystem_store(&context, &self.input.source_id)
 			.await
 			.map_err(|e| QueryError::Internal(format!("{e:#}")))?
 		{
-			Some(db) => db
-				.list_items(limit, offset)
-				.await
-				.map_err(|e| QueryError::Internal(e.to_string()))?,
+			// A filesystem item is keyed by its path under the root.
+			Some(db) => match (&shown, source_root(&context, &self.input.source_id)) {
+				(Some(shown), Some(root)) => {
+					crate::ops::sources::shown_page(shown, limit, offset, |limit, offset| {
+						let (db, root) = (db.clone(), root.clone());
+						async move {
+							let rows = db
+								.list_items(limit, offset)
+								.await
+								.map_err(|e| e.to_string())?;
+							let found = rows.len();
+							let rows = crate::ops::sources::with_paths(&db, &root, rows, |item| {
+								Some(item.id)
+							})
+							.await?;
+							Ok((found, rows))
+						}
+					})
+					.await
+					.map_err(QueryError::Internal)?
+				}
+				_ => db
+					.list_items(limit, offset)
+					.await
+					.map_err(|e| QueryError::Internal(e.to_string()))?,
+			},
 			None => source_manager
 				.list_items(&store_id, limit, offset)
 				.await
@@ -100,6 +125,12 @@ impl LibraryQuery for ListSourceItemsQuery {
 			})
 			.collect())
 	}
+}
+
+fn source_root(context: &CoreContext, id: &str) -> Option<std::path::PathBuf> {
+	context
+		.volume_index()
+		.source_root(Uuid::parse_str(id).ok()?)
 }
 
 crate::register_library_query!(ListSourceItemsQuery, "sources.list_items");

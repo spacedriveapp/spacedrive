@@ -1,6 +1,7 @@
 //! Source listing query implementation
 
 use super::output::SourceInfo;
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::{
 	context::CoreContext,
 	domain::volume::VolumeType,
@@ -115,6 +116,7 @@ impl LibraryQuery for ListSourcesQuery {
 			.await
 			.map_err(|e| QueryError::Internal(format!("Failed to list sources: {e}")))?;
 
+		let shown = Shown::for_caller(&context, session.caller).await;
 		let mut sources: Vec<SourceInfo> = Vec::new();
 		let hidden = |row: &crate::infra::db::entities::source::Model| {
 			crate::ops::indexing::SourceConfig::from_json(&row.config).hidden
@@ -152,6 +154,13 @@ impl LibraryQuery for ListSourcesQuery {
 					.map(|dir| dir.to_string_lossy().into_owned())
 					.collect();
 			}
+			if let Some(shown) = &shown {
+				let root = live_sources.get(&info.id).map(|live| live.root.clone());
+				match shown.source(&context, info, root).await {
+					Some(open) => info = open,
+					None => continue,
+				}
+			}
 			sources.push(info);
 		}
 
@@ -188,6 +197,17 @@ impl LibraryQuery for ListSourcesQuery {
 					sources.push(SourceInfo::from_transfer(&transfer));
 				}
 			}
+		}
+
+		// Replicas come after the local rows, and only their names are known.
+		if shown.is_some() {
+			sources.retain(|source| {
+				source.device_id.is_none()
+					|| !source
+						.root
+						.as_deref()
+						.is_some_and(|root| Shown::hides_elsewhere(root.as_ref()))
+			});
 		}
 
 		Ok(sources)

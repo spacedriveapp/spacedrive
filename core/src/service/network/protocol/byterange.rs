@@ -23,6 +23,7 @@ use crate::domain::volume::{
 };
 use crate::ops::indexing::volume_index::{is_cloud_root, SourceStatus};
 use crate::service::network::device::registry::DeviceRegistry;
+use crate::service::network::protocol::peer_paths::Shown;
 use crate::service::network::protocol::peer_paths::{Listed, Protected};
 use crate::service::thumbs::{remote::OpenedFile, sidecars::SidecarRow};
 use async_trait::async_trait;
@@ -1145,8 +1146,22 @@ impl ByteRangeProtocolHandler {
 			} => self.serve_sidecars(source_id, after, limit, send).await,
 			ByteRangeRequest::ListSources => {
 				let cache = self.context.volume_index();
+				let shown = Shown::of(&self.context).await;
 				let mut sources = Vec::new();
-				for s in cache.sources() {
+				for mut s in cache.sources() {
+					// Spacedrive's own folders are left out of the list and
+					// out of each source's totals.
+					if !s.root.as_os_str().is_empty() {
+						if shown.hides_one(&s.root, true).await {
+							continue;
+						}
+						let hidden = shown
+							.hidden_under(&self.context, &s.root)
+							.await
+							.beneath(&s.root);
+						s.entry_count = s.entry_count.map(|n| n.saturating_sub(hidden.entries));
+						s.total_bytes = s.total_bytes.map(|n| n.saturating_sub(hidden.bytes));
+					}
 					// A source at its volume's mount point travels as the
 					// volume's arena snapshot; one nested inside travels as
 					// its own database, whose generation is its store's
@@ -1221,6 +1236,22 @@ impl ByteRangeProtocolHandler {
 					crate::library::Library::calculate_volume_capacity_static(db, &live)
 						.await
 						.unwrap_or((0, 0));
+				let shown = Shown::of(&self.context).await;
+				let hidden = shown.hidden_in_sources(&self.context, library.id()).await;
+				let (file_count, total_size) = (
+					file_count.saturating_sub(hidden.files),
+					total_size.saturating_sub(hidden.bytes),
+				);
+				let unique_content_count = unique_content_count.saturating_sub(hidden.files);
+				let mut closed = 0;
+				for source in self.context.volume_index().sources_of(library.id()) {
+					if !source.root.as_os_str().is_empty()
+						&& shown.hides_one(&source.root, true).await
+					{
+						closed += 1;
+					}
+				}
+				let source_count = source_count.saturating_sub(closed);
 				write_frame(
 					send,
 					&ByteRangeResponse::DeviceSummary(RemoteDeviceSummary {
@@ -2813,6 +2844,76 @@ mod tests {
 			}
 			db.pool().close().await;
 		}
+	}
+
+	/// The source list leaves out a source in one of Spacedrive's own
+	/// folders, and the totals of the others leave out what such folders
+	/// hold.
+	#[tokio::test]
+	async fn a_source_listing_leaves_out_own_folders() {
+		use crate::{
+			infra::{action::LibraryAction, job::types::JobId},
+			ops::sources::track::{TrackSourceAction, TrackSourceInput},
+		};
+
+		let data = tempfile::tempdir().expect("tempdir");
+		let files = tempfile::tempdir().expect("tempdir");
+		let root = files.path().canonicalize().expect("root");
+		// Networking, volume detection and the watcher stay off.
+		let mut config =
+			crate::config::AppConfig::load_or_create(&data.path().to_path_buf()).expect("config");
+		config.services.networking_enabled = false;
+		config.services.volume_monitoring_enabled = false;
+		config.services.fs_watcher_enabled = false;
+		config.services.statistics_listener_enabled = false;
+		config.save().expect("saved");
+		let core = crate::Core::new(data.path().to_path_buf())
+			.await
+			.expect("core");
+		let library = core
+			.libraries
+			.create_library("Host", None, core.context.clone())
+			.await
+			.expect("library");
+		let context = core.context.clone();
+
+		for (path, content) in [
+			("outer/open.txt", "open"),
+			("outer/Old.sdlibrary/inner/closed.txt", "closed words"),
+		] {
+			let path = root.join(path);
+			std::fs::create_dir_all(path.parent().expect("parent")).expect("folder");
+			std::fs::write(path, content).expect("file");
+		}
+		for folder in ["outer", "outer/Old.sdlibrary/inner"] {
+			let tracked = TrackSourceAction::from_input(TrackSourceInput {
+				path: root.join(folder),
+				name: None,
+				overrides: Default::default(),
+			})
+			.expect("input")
+			.execute(library.clone(), context.clone())
+			.await
+			.expect("tracked");
+			let walk = JobId(tracked.job_id.expect("a walk"));
+			if let Some(walk) = library.jobs().get_job(walk).await {
+				walk.wait().await.expect("walked");
+			}
+		}
+		let held = context.volume_index().sources();
+		assert_eq!(held.len(), 2);
+
+		let (handler, node) = paired_handler(&context).await;
+		let listed = listing(&handler, node).await;
+		assert_eq!(listed.len(), 1, "{listed:?}");
+		assert!(listed[0].root.ends_with("outer"), "{listed:?}");
+		let outer = held
+			.iter()
+			.find(|source| source.id == listed[0].id)
+			.expect("the outer source");
+		assert_eq!(listed[0].total_bytes, Some("open".len() as u64));
+		assert!(outer.total_bytes > listed[0].total_bytes, "{outer:?}");
+		assert!(outer.entry_count > listed[0].entry_count, "{outer:?}");
 	}
 
 	/// The sources a paired device is told about.

@@ -767,7 +767,8 @@ async fn register_default_protocol_handlers(
 		networking.active_connections(),
 		device_id,
 		None, // No library filter for now
-	);
+	)
+	.shown_by(&context);
 
 	// Byte-range reads and snapshot fetch for peer mounts
 	let byterange_handler = service::network::protocol::ByteRangeProtocolHandler::new(
