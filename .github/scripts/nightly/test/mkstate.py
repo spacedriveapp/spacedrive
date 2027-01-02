@@ -20,18 +20,27 @@ RCOMMIT = o.get("rec_commit", REL)
 RUN = 4242
 plats = ["macos-aarch64", "linux-x86_64", "windows-x86_64"]
 arts, rec_arts, assets, aid = [], [], [], 100
-content = {}
-for i, p in enumerate(plats):
+def build(commit, i, p, zid):
     exe = ".exe" if p.startswith("windows") else ""
     files = {}
     for b in ("sd", "sd-daemon"):
-        n = f"{b}-{p}{exe}"; data = f"binary {n} {REL}".encode()
+        n = f"{b}-{p}{exe}"; data = f"binary {n} {commit}".encode()
         files[n] = data; files[n + ".sha256"] = f"{sh(data)}  {n}\n".encode()
     buf = io.BytesIO()
     with zipfile.ZipFile(buf, "w") as z:
         for n, d in files.items(): z.writestr(n, d)
-    zb = buf.getvalue(); zid = 500 + i
+    zb = buf.getvalue()
     put(f"actions__artifacts__{zid}__zip", zb, raw=True)
+    return files, zb
+# Run 5000 is this run: what it built for NEW, not yet on the release.
+new_arts = []
+for i, p in enumerate(plats):
+    _, zb = build(NEW, i, p, 600 + i)
+    new_arts.append({"id": 600 + i, "name": f"nightly-{p}", "digest": "sha256:" + sh(zb), "expired": False})
+put("actions__runs__5000__artifacts", {"artifacts": new_arts})
+for i, p in enumerate(plats):
+    zid = 500 + i
+    files, zb = build(REL, i, p, zid)
     arts.append({"id": zid, "name": f"nightly-{p}", "digest": "sha256:" + sh(zb), "expired": False})
     rec_arts.append({"id": zid, "name": f"nightly-{p}", "digest": "sha256:" + sh(zb),
                      "files": [{"name": n, "sha256": sh(d)} for n, d in sorted(files.items())]})
@@ -53,8 +62,18 @@ if o.get("no_nightly_sha"):
 if not o.get("no_record"):
     rb = json.dumps(record).encode(); aid += 1
     assets.append({"id": aid, "name": "nightly-provenance.json", "digest": "sha256:" + sh(rb)}); put(f"releases__assets__{aid}", rb, raw=True)
+if o.get("incident"):   # run 52904260427: a --clobber upload of NEW died midway
+    gone = {"sd-linux-x86_64", "sd-daemon-macos-aarch64", "sd-daemon-linux-x86_64", "sd-daemon-windows-x86_64.exe"}
+    assets = [a for a in assets if a["name"] not in gone]
+    for a in assets:
+        if a["name"].startswith("sd-daemon-") and a["name"].endswith(".sha256"):
+            n = a["name"][:-len(".sha256")]
+            a["digest"] = "sha256:" + sh(f"{sh(f'binary {n} {NEW}'.encode())}  {n}\n".encode())
+    NOTES = NEW
+for n in o.get("leftovers", []):
+    aid += 1; assets.append({"id": aid, "name": n, "digest": None})
 if not o.get("no_release"):
-    put("releases__tags__nightly", {"name": "Nightly " + NOTES[:12],
+    put("releases__tags__nightly", {"id": 1, "name": "Nightly " + NOTES[:12],
         "body": f"Rolling nightly build of the CLI and daemon from `main` at {NOTES}." + ("" if o.get("old_notes") else "\n\nThis release is edited in place"), "assets": assets})
 if o.get("annotated"):
     put("git__ref__tags__nightly", {"object": {"type": "tag", "sha": "c" * 40}})

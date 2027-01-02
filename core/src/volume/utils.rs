@@ -495,6 +495,10 @@ mod tests {
 /// drive left behind resolves to the parent volume's root. Platforms with
 /// neither answer by existence, which is the check this replaces.
 pub fn is_mount_point(path: &Path) -> bool {
+	#[cfg(test)]
+	if stand_in::is_mounted(path) {
+		return true;
+	}
 	#[cfg(any(target_os = "macos", target_os = "ios"))]
 	{
 		is_mount_point_by_statfs(path, statfs_mounted_on)
@@ -547,6 +551,28 @@ pub fn is_mount_point(path: &Path) -> bool {
 	#[cfg(not(any(unix, windows)))]
 	{
 		path.exists()
+	}
+}
+
+/// Directories tests treat as mount points, since a test cannot mount one.
+#[cfg(test)]
+pub(crate) mod stand_in {
+	use std::path::{Path, PathBuf};
+
+	use parking_lot::Mutex;
+
+	static MOUNTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+	pub fn mount(path: &Path) {
+		MOUNTS.lock().push(path.to_path_buf());
+	}
+
+	pub fn unmount(path: &Path) {
+		MOUNTS.lock().retain(|mounted| mounted != path);
+	}
+
+	pub(super) fn is_mounted(path: &Path) -> bool {
+		MOUNTS.lock().iter().any(|mounted| mounted == path)
 	}
 }
 

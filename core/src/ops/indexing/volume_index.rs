@@ -660,6 +660,11 @@ async fn fill_around_nested(
 			}
 		}
 		drop(index);
+		#[cfg(test)]
+		{
+			use crate::ops::indexing::job::held;
+			held::wait(root, held::Stage::Filling).await;
+		}
 
 		if done {
 			break;

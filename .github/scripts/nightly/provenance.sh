@@ -14,8 +14,9 @@
 # (artifact digest, per-file digests). The metadata assets (`nightly.sha`, and
 # the record itself) are not payload: the record never lists its own hash.
 #
-#   provenance.sh map <artifact-id> <sha256:digest> <out-file>
-#       read-only; writes "<name> <sha256>" lines, sorted, for the zip's files
+#   provenance.sh map <artifact-id> <sha256:digest> <out-file> [<files-dir>]
+#       read-only; writes "<name> <sha256>" lines, sorted, for the zip's files,
+#       and copies those files into <files-dir> when one is given
 #   provenance.sh build
 #       env: GH_REPO RUN_ID RUN_ATTEMPT SHA DIST OUT; reads the Actions API
 #       (GET only), writes $OUT; nothing on GitHub is changed
@@ -31,7 +32,7 @@ sha256_of() {
 die() { echo "provenance: $*" >&2; exit 1; }
 
 map_artifact() {
-  local id=$1 want=$2 out=$3
+  local id=$1 want=$2 out=$3 keep=${4:-}
   [[ $id =~ ^[0-9]+$ ]] || die "bad artifact id"
   [[ $want =~ ^sha256:[0-9a-f]{64}$ ]] || die "artifact $id: no usable digest from the artifacts API"
   local tmp
@@ -50,6 +51,7 @@ map_artifact() {
     [[ $name =~ ^[A-Za-z0-9._-]+$ ]] || { rm -rf "$tmp"; die "artifact $id: unexpected entry '$name'"; }
     [ -f "$f" ] && [ ! -L "$f" ] || { rm -rf "$tmp"; die "artifact $id: '$name' is not a regular file"; }
     echo "$name $(sha256_of "$f")" >> "$out"
+    [ -z "$keep" ] || cp "$f" "$keep/$name" || { rm -rf "$tmp"; die "artifact $id: cannot copy '$name'"; }
   done < <(find "$tmp/files" -mindepth 1 -print0)
   LC_ALL=C sort -o "$out" "$out"
   [ -s "$out" ] || { rm -rf "$tmp"; die "artifact $id: empty"; }
@@ -106,7 +108,7 @@ build_record() {
 }
 
 case ${1:-} in
-  map) shift; : "${GH_REPO:?}"; [ $# -eq 3 ] || die "usage: map <id> <digest> <out>"; map_artifact "$@" ;;
+  map) shift; : "${GH_REPO:?}"; [ $# -eq 3 ] || [ $# -eq 4 ] || die "usage: map <id> <digest> <out> [<files-dir>]"; map_artifact "$@" ;;
   build) build_record ;;
   *) die "usage: provenance.sh map|build" ;;
 esac

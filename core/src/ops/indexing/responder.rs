@@ -40,7 +40,8 @@ pub async fn apply_batch(
 	let store = context.volume_index().store_for(root_path).await;
 	let event_bus = context.events.clone();
 
-	let mut writer = ArenaWriter::new(index, event_bus, store);
+	let mut writer =
+		ArenaWriter::new(index, event_bus, store).forgetting_walked(context.volume_index().clone());
 
 	let config = ChangeConfig {
 		rule_toggles,
@@ -90,7 +91,8 @@ pub async fn recount_summaries(context: &Arc<CoreContext>) -> usize {
 			continue;
 		}
 
-		let writer = ArenaWriter::new(index, context.events.clone(), cache.store_for(&path).await);
+		let writer = ArenaWriter::new(index, context.events.clone(), cache.store_for(&path).await)
+			.forgetting_walked(cache.clone());
 
 		// The change that marked it may have been the directory itself going
 		// away, which is a deletion like any other.
