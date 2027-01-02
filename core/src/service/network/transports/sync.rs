@@ -407,6 +407,12 @@ impl NetworkTransport for NetworkingService {
 		Ok(sync_partners)
 	}
 
+	async fn is_device_paired(&self, device_uuid: Uuid) -> bool {
+		let device_registry_arc = self.device_registry();
+		let registry = device_registry_arc.read().await;
+		registry.lease_for_device(device_uuid).is_some()
+	}
+
 	/// Check if a specific device is currently reachable
 	///
 	/// Returns true if:

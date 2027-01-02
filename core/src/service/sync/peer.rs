@@ -787,32 +787,7 @@ impl PeerSync {
 				))
 				.await;
 
-				// Get messages ready for retry
-				let ready_messages = retry_queue.get_ready().await;
-
-				if !ready_messages.is_empty() {
-					debug!(count = ready_messages.len(), "Processing retry queue");
-				}
-
-				// Attempt to send each message
-				for (target_device, message) in ready_messages {
-					match network
-						.send_sync_message(target_device, message.clone())
-						.await
-					{
-						Ok(()) => {
-							debug!(target = %target_device, "Retry successful");
-						}
-						Err(e) => {
-							warn!(
-								target = %target_device,
-								error = %e,
-								"Retry failed, will retry again"
-							);
-							// Message will be re-queued automatically by get_ready()
-						}
-					}
-				}
+				retry_queue.send_ready(network.as_ref()).await;
 			}
 
 			info!("Retry queue processor stopped");
@@ -1459,6 +1434,7 @@ impl PeerSync {
 				match result {
 					Ok(()) => {
 						success_count += 1;
+						retry_queue.delivered(partner_uuid, &message);
 						debug!(partner = %partner_uuid, "StateBatch sent successfully");
 					}
 					Err(e) => {
@@ -1655,6 +1631,7 @@ impl PeerSync {
 			match result {
 				Ok(()) => {
 					success_count += 1;
+					retry_queue.delivered(partner_uuid, &message);
 					debug!(partner = %partner_uuid, "State change sent successfully");
 				}
 				Err(e) => {
@@ -1812,6 +1789,7 @@ impl PeerSync {
 			match result {
 				Ok(()) => {
 					success_count += 1;
+					retry_queue.delivered(partner_uuid, &message);
 					debug!(partner = %partner_uuid, "Shared change sent successfully");
 				}
 				Err(e) => {
@@ -1964,6 +1942,7 @@ impl PeerSync {
 			match result {
 				Ok(()) => {
 					success_count += 1;
+					self.retry_queue.delivered(partner_uuid, &message);
 					debug!(partner = %partner_uuid, "State change sent successfully");
 				}
 				Err(e) => {
@@ -2116,6 +2095,7 @@ impl PeerSync {
 			match result {
 				Ok(()) => {
 					success_count += 1;
+					self.retry_queue.delivered(partner_uuid, &message);
 					debug!(partner = %partner_uuid, "Shared change sent successfully");
 				}
 				Err(e) => {
