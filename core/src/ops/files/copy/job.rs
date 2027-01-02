@@ -771,10 +771,12 @@ impl JobHandler for FileCopyJob {
 				(existing.as_ref(), &source_path, &dest_path)
 			{
 				// A folder onto a folder already there merges leaf by leaf,
-				// as the plan said it would, unless both are to be kept.
+				// as the plan said it would, unless both are to be kept. A
+				// folder this job made is its own half-done work, not a second
+				// item to keep beside it.
 				if source_is_dir
 					&& there.is_dir()
-					&& resolution != FileConflictResolution::AutoModifyName
+					&& (resolution != FileConflictResolution::AutoModifyName || since.made_folder)
 				{
 					let policy = match resolution {
 						FileConflictResolution::Overwrite => MergeConflictPolicy::Overwrite,

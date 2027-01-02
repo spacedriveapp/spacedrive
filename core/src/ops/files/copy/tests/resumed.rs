@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 
 use sea_orm::{ActiveModelTrait, ActiveValue::Set};
 
-use super::*;
+use super::{super::action::FileConflictResolution, *};
 use crate::{infra::job::database::jobs, ops::files::trash::diverted};
 
 /// Send what the test would trash to temporary folders. On macOS the fixture
@@ -221,27 +221,32 @@ async fn a_resumed_move_spares_a_folder_it_had_half_made() {
 }
 
 /// The folder made for a new name is there by the time the job resumes, and
-/// the job still puts its source there, not inside it.
+/// the job still puts its source there: not inside it, and not under a
+/// numbered name beside it when both are to be kept.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_resumed_folder_job_keeps_its_new_name() {
-	for is_move in [false, true] {
+	for (is_move, keep_both) in [(false, false), (true, false), (false, true), (true, true)] {
+		let case = format!("move {is_move}, keep both {keep_both}");
 		let fixture = Fixture::new().await;
 		let _bins = divert(&fixture);
 		write(&fixture.source.join("two/a.txt"), "a");
 
 		let build = if is_move { moving } else { copying };
-		let job = build(
+		let mut job = build(
 			&fixture.source.join("two"),
 			&fixture.destination.join("new"),
 			CopyMethod::Streaming,
 		);
+		if keep_both {
+			job.options.conflict_resolution = Some(FileConflictResolution::AutoModifyName);
+		}
 		let (id, _) = pause(&fixture, job, "new", 0).await;
 		restart(&fixture, id).await;
 
-		assert_eq!(names(&fixture.destination), ["new"], "move {is_move}");
+		assert_eq!(names(&fixture.destination), ["new"], "{case}");
 		let landed = fixture.destination.join("new");
-		assert_eq!(names(&landed), ["a.txt"], "move {is_move}");
-		assert_eq!(there(&fixture.source.join("two")), !is_move);
+		assert_eq!(names(&landed), ["a.txt"], "{case}");
+		assert_eq!(there(&fixture.source.join("two")), !is_move, "{case}");
 	}
 }
 
