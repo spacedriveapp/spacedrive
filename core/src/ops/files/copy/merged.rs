@@ -15,6 +15,17 @@ use crate::ops::files::{
 	plan::{ConflictKind, SkipReason},
 };
 
+/// What earlier runs of a copy put into a folder that was there before the
+/// job, which the resumed run reads again.
+#[derive(Default)]
+pub(super) struct Earlier {
+	pub(super) placed: HashSet<PathBuf>,
+	/// How many of them are already counted as copied.
+	pub(super) counted: usize,
+	/// No other source lands in the same folder, so `placed` is this one's.
+	pub(super) only_source: bool,
+}
+
 #[derive(Default)]
 pub(super) struct MergedFolder {
 	pub(super) copied: usize,
@@ -32,13 +43,15 @@ pub(super) struct MergedFolder {
 impl MergedFolder {
 	/// `made_folder` says this job made the destination folder before it was
 	/// interrupted. The copies in there are then its own, and an item that
-	/// differs from its copy changed since, which nobody chose to skip.
+	/// differs from its copy changed since, which nobody chose to skip. The
+	/// same goes for the files `earlier` runs copied.
 	pub(super) async fn of(
 		outcomes: &[MergeOutcome],
 		source: &Path,
 		destination: &Path,
 		is_move: bool,
 		made_folder: bool,
+		mut earlier: Earlier,
 	) -> Self {
 		let mut merged = Self::default();
 		let mut accounted_for = HashSet::new();
@@ -51,6 +64,8 @@ impl MergedFolder {
 				MergeResult::Failed { .. } => outcome.copy_kept,
 				_ => false,
 			};
+			let ours = earlier.placed.contains(&to);
+			let changed = made_folder || (ours && earlier.only_source);
 			let error = match &outcome.result {
 				MergeResult::CreatedDirectory | MergeResult::MergedInto => continue,
 				MergeResult::Copied { bytes } | MergeResult::Replaced { bytes } if !stayed => {
@@ -68,9 +83,24 @@ impl MergedFolder {
 					};
 					continue;
 				}
+				// Counted when it was copied.
+				MergeResult::Skipped {
+					reason: SkipReason::DuplicateConfirmed,
+				} if ours && earlier.counted > 0 && !stayed => {
+					earlier.counted -= 1;
+					continue;
+				}
 				MergeResult::Skipped {
 					reason: SkipReason::Policy,
-				} if stayed && !made_folder => {
+				} if changed => "it differs from the copy at the destination, so both were kept".to_string(),
+				MergeResult::Conflict {
+					kind: ConflictKind::Sources,
+				} if ours && earlier.only_source => {
+					"it differs from the copy at the destination, so both were kept".to_string()
+				}
+				MergeResult::Skipped {
+					reason: SkipReason::Policy,
+				} if stayed => {
 					merged.skipped += 1;
 					merged.kept.push(outcome.path.clone());
 					accounted_for.insert(PathBuf::from(&outcome.path));
@@ -80,9 +110,6 @@ impl MergedFolder {
 					merged.skipped += 1;
 					continue;
 				}
-				MergeResult::Skipped {
-					reason: SkipReason::Policy,
-				} => "it differs from the copy at the destination, so both were kept".to_string(),
 				MergeResult::Copied { .. }
 				| MergeResult::Replaced { .. }
 				| MergeResult::Skipped { .. } => "it is still at the source".to_string(),
@@ -133,8 +160,13 @@ async fn left_in(folder: &Path) -> Vec<PathBuf> {
 			let mut empty = true;
 			match std::fs::read_dir(&folder) {
 				Ok(entries) => {
-					for entry in entries.flatten() {
+					for entry in entries {
 						empty = false;
+						let Ok(entry) = entry else {
+							// What it was is unknown, so the folder is left.
+							left.push(folder.clone());
+							continue;
+						};
 						if entry.file_type().is_ok_and(|kind| kind.is_dir()) {
 							folders.push(entry.path());
 						} else {
@@ -158,5 +190,6 @@ async fn left_in(folder: &Path) -> Vec<PathBuf> {
 			.collect()
 	})
 	.await
-	.unwrap_or_default()
+	// A scan that failed did not find the folder empty.
+	.unwrap_or_else(|_| vec![PathBuf::new()])
 }
