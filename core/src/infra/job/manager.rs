@@ -27,6 +27,38 @@ use std::{collections::HashMap, path::PathBuf, sync::Arc, time::Duration};
 use tokio::sync::{broadcast, mpsc, watch, Mutex, RwLock};
 use tracing::{debug, error, info, warn};
 
+/// Lets a test fix how many workers the libraries under one directory get, so
+/// an ordering that needs every worker taken happens on any machine.
+#[cfg(test)]
+pub(crate) mod test_workers {
+	use super::{JobError, TaskSystem};
+	use std::{
+		num::NonZeroUsize,
+		path::{Path, PathBuf},
+	};
+
+	static FIXED: std::sync::Mutex<Vec<(PathBuf, NonZeroUsize)>> =
+		std::sync::Mutex::new(Vec::new());
+
+	pub(crate) fn fix(under: &Path, count: NonZeroUsize) {
+		FIXED
+			.lock()
+			.expect("worker counts")
+			.push((under.to_path_buf(), count));
+	}
+
+	pub(super) fn task_system(data_dir: &Path) -> TaskSystem<JobError> {
+		FIXED
+			.lock()
+			.expect("worker counts")
+			.iter()
+			.find(|(under, _)| data_dir.starts_with(under))
+			.map_or_else(TaskSystem::new, |(_, count)| {
+				TaskSystem::with_workers_count(*count)
+			})
+	}
+}
+
 /// Manages job execution for a library
 pub struct JobManager {
 	db: Arc<JobDb>,
@@ -115,7 +147,10 @@ impl JobManager {
 		let db = database::init_database(&job_db_path).await?;
 
 		// Create task system
+		#[cfg(not(test))]
 		let dispatcher = TaskSystem::new();
+		#[cfg(test)]
+		let dispatcher = test_workers::task_system(&data_dir);
 
 		let (shutdown_tx, _) = watch::channel(false);
 

@@ -63,6 +63,9 @@ const BATCH: usize = 1_000;
 /// How long to wait for a map still filling from its store.
 const FILL_WAIT: Duration = Duration::from_secs(600);
 
+/// How often a wait for a map still being built looks again.
+const FILL_POLL: Duration = Duration::from_millis(200);
+
 /// How often a long reconcile logs how far it got.
 const PROGRESS_EVERY: Duration = Duration::from_secs(30);
 
@@ -117,6 +120,10 @@ pub struct ReconcileReport {
 	/// unread and what the map held under them is removed.
 	#[serde(default)]
 	pub excluded: u64,
+	/// A job found the map still being built and compared nothing. Its
+	/// dispatcher waits off the job worker and dispatches the pass again.
+	#[serde(default)]
+	pub deferred: bool,
 }
 
 /// How far a running reconcile has got.
@@ -443,35 +450,120 @@ pub async fn revisit_awaiting_access(context: &Arc<CoreContext>) {
 /// Reconcile one source as a job of its library, so job lists, the app and
 /// the CLI show the pass and its progress, and wait for it to finish. A
 /// source no open library holds is reconciled directly.
+///
+/// The job never waits for the map to be built: the walk building it can be
+/// queued behind the job, for the worker the job would be holding. A job that
+/// finds the map unfinished ends, the wait happens here, and the pass is
+/// dispatched again.
 pub async fn run_reconcile(
 	context: &Arc<CoreContext>,
 	library: Option<Uuid>,
 	root: &Path,
 	walked_empty: bool,
 ) {
-	let library_handle = match library {
-		Some(id) => context.libraries().await.get_library(id).await,
-		None => None,
+	let open_library = || async {
+		match library {
+			Some(id) => context.libraries().await.get_library(id).await,
+			None => None,
+		}
 	};
-	let Some(library_handle) = library_handle else {
+	let Some(mut library_handle) = open_library().await else {
 		reconcile_source(context, library, root, walked_empty).await;
 		return;
 	};
-	let job = ReconcileJob {
-		root: root.to_path_buf(),
-		walked_empty,
-	};
-	match library_handle.jobs().dispatch(job).await {
-		Ok(handle) => {
-			if let Err(error) = handle.wait().await {
+	// Time spent waiting for the map, across every dispatch.
+	let mut waited = Duration::ZERO;
+	loop {
+		let job = ReconcileJob {
+			root: root.to_path_buf(),
+			walked_empty,
+		};
+		let handle = match library_handle.jobs().dispatch(job).await {
+			Ok(handle) => handle,
+			Err(error) => {
+				warn!(root = %root.display(), %error, "could not dispatch the reconcile job; reconciling inline");
+				reconcile_source(context, library, root, walked_empty).await;
+				return;
+			}
+		};
+		// Not held across the wait, so the library can close meanwhile.
+		drop(library_handle);
+		match handle.wait().await {
+			Ok(output) if is_deferred(&output) => {}
+			Ok(_) => return,
+			Err(error) => {
 				warn!(root = %root.display(), %error, "the reconcile job did not finish");
+				return;
 			}
 		}
-		Err(error) => {
-			warn!(root = %root.display(), %error, "could not dispatch the reconcile job; reconciling inline");
-			reconcile_source(context, library, root, walked_empty).await;
+		let started = Instant::now();
+		let built = wait_for_map(context, root, FILL_WAIT.saturating_sub(waited)).await;
+		waited += started.elapsed();
+		if !built {
+			return;
 		}
+		library_handle = match open_library().await {
+			Some(library_handle) => library_handle,
+			None => return,
+		};
 	}
+}
+
+fn is_deferred(output: &JobOutput) -> bool {
+	let JobOutput::Custom(report) = output else {
+		return false;
+	};
+	report
+		.get("deferred")
+		.and_then(serde_json::Value::as_bool)
+		.unwrap_or(false)
+}
+
+/// Whether the map under `root` is still being built. A store rebuild fills it
+/// in the background, and a restore can start a browse of a root it holds
+/// nothing under; comparing against a half-built map would read the rest as
+/// new, and records not read back yet as deleted.
+fn map_is_building(context: &CoreContext, root: &Path) -> bool {
+	let cache = context.volume_index();
+	cache.is_filling_from_store(root) || cache.is_indexing(root)
+}
+
+/// Wait up to `bound` for the map under `root` to be built, and say whether it
+/// was. Never called on a job worker: a queued walk may be what it waits for.
+async fn wait_for_map(context: &CoreContext, root: &Path, bound: Duration) -> bool {
+	let cache = context.volume_index();
+	let waited = Instant::now();
+	if map_is_building(context, root) {
+		info!(
+			root = %root.display(),
+			filling_from_store = cache.is_filling_from_store(root),
+			walking = cache.is_indexing(root),
+			"reconcile waiting for the map to finish building"
+		);
+	}
+	while map_is_building(context, root) && waited.elapsed() < bound {
+		tokio::time::sleep(FILL_POLL).await;
+	}
+	if map_is_building(context, root) {
+		info!(
+			root = %root.display(),
+			filling_from_store = cache.is_filling_from_store(root),
+			walking = cache.is_indexing(root),
+			waited_secs = waited.elapsed().as_secs(),
+			"not reconciling: the map is still being built"
+		);
+		return false;
+	}
+	true
+}
+
+/// What a pass does about a map that is still being built.
+#[derive(Clone, Copy)]
+enum Building {
+	/// Wait for it. Only for a caller that holds no job worker.
+	Wait,
+	/// Report it and compare nothing.
+	Defer,
 }
 
 /// The startup reconcile of one source, as a job.
@@ -538,7 +630,7 @@ impl JobHandler for ReconcileJob {
 			.unwrap_or(0);
 
 		let (sender, mut progress) = watch::channel(ReconcileProgress::default());
-		let pass = reconcile_source_with(
+		let pass = reconcile_pass(
 			&context,
 			Some(ctx.library().id()),
 			&self.root,
@@ -547,6 +639,7 @@ impl JobHandler for ReconcileJob {
 				progress: Some(sender),
 				..Pass::default()
 			},
+			Building::Defer,
 		);
 		tokio::pin!(pass);
 		let started = Instant::now();
@@ -574,7 +667,12 @@ impl JobHandler for ReconcileJob {
 		};
 
 		match report {
-			Some(report) => Ok(report),
+			Some(report) => {
+				if report.deferred {
+					ctx.log("Deferred until the map is built");
+				}
+				Ok(report)
+			}
 			None => {
 				ctx.log("Skipped; daemon.log names the reason");
 				Ok(ReconcileReport::default())
@@ -633,6 +731,18 @@ pub async fn reconcile_source_with(
 	walked_empty: bool,
 	pass: Pass,
 ) -> Option<ReconcileReport> {
+	reconcile_pass(context, library, root, walked_empty, pass, Building::Wait).await
+}
+
+/// One reconcile pass, `None` when it was skipped.
+async fn reconcile_pass(
+	context: &Arc<CoreContext>,
+	library: Option<Uuid>,
+	root: &Path,
+	walked_empty: bool,
+	pass: Pass,
+	building: Building,
+) -> Option<ReconcileReport> {
 	let cache = context.volume_index();
 	// The directory an unmounted drive leaves behind lists empty without an
 	// error, so every record under it would read as deleted.
@@ -642,31 +752,20 @@ pub async fn reconcile_source_with(
 	}
 	cache.ensure_restored(root).await;
 
-	// A store rebuild fills the map in the background, and a restore can
-	// start a browse of a root it holds nothing under; comparing against a
-	// half-built map would read the rest as new.
-	let busy = || cache.is_filling_from_store(root) || cache.is_indexing(root);
-	let waited = Instant::now();
-	if busy() {
-		info!(
-			root = %root.display(),
-			filling_from_store = cache.is_filling_from_store(root),
-			walking = cache.is_indexing(root),
-			"reconcile waiting for the map to finish building"
-		);
-	}
-	while busy() && waited.elapsed() < FILL_WAIT {
-		tokio::time::sleep(Duration::from_millis(200)).await;
-	}
-	if busy() {
-		info!(
-			root = %root.display(),
-			filling_from_store = cache.is_filling_from_store(root),
-			walking = cache.is_indexing(root),
-			waited_secs = waited.elapsed().as_secs(),
-			"not reconciling: the map is still being built"
-		);
-		return None;
+	match building {
+		Building::Wait => {
+			if !wait_for_map(context, root, FILL_WAIT).await {
+				return None;
+			}
+		}
+		Building::Defer => {
+			if map_is_building(context, root) {
+				return Some(ReconcileReport {
+					deferred: true,
+					..ReconcileReport::default()
+				});
+			}
+		}
 	}
 
 	let partition = cache.resolve(root);
@@ -1314,6 +1413,196 @@ mod tests {
 	use super::*;
 	use crate::infra::action::LibraryAction;
 	use crate::ops::sources::track::action::{TrackSourceAction, TrackSourceInput};
+
+	/// Holds its job worker until the test adds a permit.
+	#[derive(Debug, Serialize, Deserialize, Job)]
+	struct HoldsAWorker {
+		number: usize,
+	}
+
+	static HOLDING: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+	static LET_GO: tokio::sync::Semaphore = tokio::sync::Semaphore::const_new(0);
+
+	impl Job for HoldsAWorker {
+		const NAME: &'static str = "test_holds_a_worker";
+		const RESUMABLE: bool = false;
+	}
+
+	impl crate::infra::job::traits::DynJob for HoldsAWorker {
+		fn job_name(&self) -> &'static str {
+			Self::NAME
+		}
+	}
+
+	#[async_trait::async_trait]
+	impl JobHandler for HoldsAWorker {
+		type Output = JobOutput;
+
+		async fn run(&mut self, _ctx: JobContext<'_>) -> JobResult<Self::Output> {
+			HOLDING.add_permits(1);
+			LET_GO.acquire().await.expect("open").forget();
+			Ok(JobOutput::Success)
+		}
+	}
+
+	/// With every worker held, queue one reconcile per worker, then the walk
+	/// each of them has to wait for, and let the workers go. The reconciles
+	/// run first, so they must leave the workers to the walks, and still find
+	/// afterwards what was added while nothing was watching.
+	async fn reconciles_queued_ahead_of_their_walks(workers: usize) {
+		use crate::ops::indexing::job::{IndexScope, IndexerJob, IndexerJobConfig};
+
+		let data = tempfile::tempdir().expect("data dir");
+		let files = tempfile::tempdir().expect("files dir");
+		crate::infra::job::manager::test_workers::fix(
+			data.path(),
+			std::num::NonZeroUsize::new(workers).expect("at least one worker"),
+		);
+		let mut config =
+			crate::config::AppConfig::load_or_create(&data.path().to_path_buf()).expect("config");
+		// Only the reconcile can find what is added below.
+		config.services.fs_watcher_enabled = false;
+		config.save().expect("save config");
+		let core = crate::Core::new(data.path().to_path_buf())
+			.await
+			.expect("core");
+		let library = core
+			.libraries
+			.create_library("Queued", None, core.context.clone())
+			.await
+			.expect("library");
+
+		let mut roots = Vec::new();
+		for number in 0..workers {
+			let root = files.path().join(format!("source{number}"));
+			std::fs::create_dir_all(root.join("below")).expect("mkdir");
+			let output = TrackSourceAction::from_input(TrackSourceInput {
+				path: root.canonicalize().expect("root"),
+				name: None,
+				overrides: Default::default(),
+			})
+			.expect("input")
+			.execute(library.clone(), core.context.clone())
+			.await
+			.expect("track");
+			library
+				.jobs()
+				.get_job(JobId(output.job_id.expect("tracking dispatched a walk")))
+				.await
+				.expect("walk job")
+				.wait()
+				.await
+				.expect("walk");
+			roots.push(output.root);
+		}
+
+		tokio::time::timeout(Duration::from_secs(120), async {
+			for number in 0..workers {
+				library
+					.jobs()
+					.dispatch(HoldsAWorker { number })
+					.await
+					.expect("dispatch");
+			}
+			HOLDING
+				.acquire_many(workers as u32)
+				.await
+				.expect("open")
+				.forget();
+		})
+		.await
+		.expect("every worker is held");
+
+		// A walk of one level does not read this, so the reconcile has to.
+		for root in &roots {
+			std::fs::write(root.join("below/added.txt"), "added").expect("write");
+		}
+
+		let reconciles: Vec<_> = roots
+			.iter()
+			.map(|root| {
+				let context = core.context.clone();
+				let library = library.id();
+				let root = root.clone();
+				tokio::spawn(
+					async move { run_reconcile(&context, Some(library), &root, false).await },
+				)
+			})
+			.collect();
+		tokio::time::timeout(Duration::from_secs(60), async {
+			for root in &roots {
+				let reconcile = ReconcileJob {
+					root: root.clone(),
+					walked_empty: false,
+				};
+				while !library.jobs().has_live(&reconcile).await {
+					tokio::task::yield_now().await;
+				}
+			}
+		})
+		.await
+		.expect("the reconciles are queued");
+
+		let cache = core.context.volume_index();
+		for root in &roots {
+			let walk = cache.claim_walk(root);
+			let mut walker = IndexerJob::new(IndexerJobConfig::new(
+				crate::domain::addressing::SdPath::local(root.clone()),
+				IndexScope::Current,
+				false,
+			));
+			walker.set_walk(walk, false);
+			if let Some(store) = cache.store_for(root).await {
+				walker.set_source_store(store);
+			}
+			library
+				.jobs()
+				.dispatch(walker)
+				.await
+				.expect("dispatch walk");
+		}
+		LET_GO.add_permits(workers);
+
+		// Well under `FILL_WAIT`, which a reconcile holding a worker would run
+		// out.
+		tokio::time::timeout(Duration::from_secs(60), async {
+			for reconcile in reconciles {
+				reconcile.await.expect("reconcile");
+			}
+		})
+		.await
+		.expect("the reconciles left the workers to the walks they wait for");
+
+		for root in &roots {
+			let index = cache.resolve_index(root);
+			assert!(
+				index
+					.read()
+					.await
+					.get_entry_uuid(&root.join("below/added.txt"))
+					.is_some(),
+				"the reconcile found what was added once the walk finished"
+			);
+		}
+
+		drop(library);
+		core.shutdown().await.expect("shutdown");
+	}
+
+	// One test at a time uses the holding semaphores.
+	static HOLDS: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn a_reconcile_leaves_the_only_worker_to_the_walk_it_waits_for() {
+		let _holds = HOLDS.lock().await;
+		reconciles_queued_ahead_of_their_walks(1).await;
+	}
+
+	#[tokio::test(flavor = "multi_thread")]
+	async fn reconciles_on_every_worker_leave_them_to_the_walks_they_wait_for() {
+		let _holds = HOLDS.lock().await;
+		reconciles_queued_ahead_of_their_walks(2).await;
+	}
 
 	/// Whether the cloud folder's listing may answer. Shut until the test opens
 	/// it, so a pass that returns at all returned without that listing, on any
