@@ -10,11 +10,13 @@
 //! not one the client can compute), the store asks for a refetch, which the
 //! source debounces as React debounces `Refresh`.
 
-use std::path::Path;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use sd_native_services::wire::{DirectorySortBy, Event, File, SdPath};
 
+use crate::row::user_spelling;
 use crate::rowstore::RowStore;
 use crate::{Row, RowChange, RowId};
 
@@ -33,9 +35,7 @@ pub enum LiveEvent {
 	Refresh,
 }
 
-/// The file events in `event`. The wire mirror now carries `ResourceDeleted`
-/// and `Refresh` too, but only the two `ResourceChanged` variants decode to a
-/// [`LiveEvent`] here until a source acts on the others.
+/// The file events in `event`.
 pub fn decode(event: &Event) -> Option<LiveEvent> {
 	match event {
 		Event::ResourceChanged {
@@ -57,7 +57,46 @@ pub fn decode(event: &Event) -> Option<LiveEvent> {
 				.collect();
 			(!files.is_empty()).then_some(LiveEvent::Changed(files))
 		}
+		Event::ResourceDeleted {
+			resource_type,
+			resource_id,
+		} if resource_type == File::RESOURCE_TYPE => Some(LiveEvent::Removed(vec![*resource_id])),
+		Event::Refresh => Some(LiveEvent::Refresh),
 		_ => None,
+	}
+}
+
+/// Other names the folder of a listing goes by in the daemon's events.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Aliases {
+	/// This device's slug, which `"local"` stands for.
+	pub device: Option<String>,
+	/// The folder as the daemon's own rows spell it, which differs from the
+	/// path asked for behind a symlink.
+	pub daemon_dir: Option<PathBuf>,
+}
+
+/// The most changed files applied one at a time. Each one is placed against
+/// every row held, so a first walk of a large folder, which arrives as one
+/// event, would hold the UI for seconds; the listing is read again instead.
+pub const MAX_APPLIED: usize = 200;
+
+/// The device slug every daemon reads as its own.
+pub const LOCAL_DEVICE: &str = "local";
+
+/// `path` for comparing two spellings of one folder: the data volume's mount
+/// point and macOS's `/private` links are left out.
+fn comparable(path: &Path) -> PathBuf {
+	let path = user_spelling(path);
+	match path.strip_prefix("/private") {
+		Ok(rest)
+			if ["tmp", "var", "etc"]
+				.iter()
+				.any(|first| rest.starts_with(first)) =>
+		{
+			Path::new("/").join(rest)
+		}
+		_ => path,
 	}
 }
 
@@ -84,6 +123,10 @@ pub enum Placement {
 /// Whether `path` sits directly in `folder`: the same device, and a parent
 /// equal to the folder's path, as React's `filterBatchResources` checks.
 pub fn placement(path: &SdPath, folder: &SdPath) -> Placement {
+	placement_with(path, folder, &Aliases::default())
+}
+
+fn placement_with(path: &SdPath, folder: &SdPath, aliases: &Aliases) -> Placement {
 	match (path, folder) {
 		(
 			SdPath::Physical {
@@ -95,7 +138,17 @@ pub fn placement(path: &SdPath, folder: &SdPath) -> Placement {
 				path: folder,
 			},
 		) => {
-			if device == folder_device && path.parent() == Some(folder.as_path()) {
+			let here = |slug: &str| slug == LOCAL_DEVICE || aliases.device.as_deref() == Some(slug);
+			let same_device = device == folder_device || (here(device) && here(folder_device));
+			let parent = path.parent().map(comparable);
+			let same_folder = parent.as_ref().is_some_and(|parent| {
+				*parent == comparable(folder)
+					|| aliases
+						.daemon_dir
+						.as_ref()
+						.is_some_and(|dir| *parent == comparable(dir))
+			});
+			if same_device && same_folder {
 				Placement::In
 			} else {
 				Placement::Out
@@ -166,7 +219,42 @@ pub struct Applied {
 
 /// Apply `event` to `store`, which holds the listing `shape` names.
 pub fn apply(store: &mut RowStore, shape: &ListingShape, event: &LiveEvent) -> Applied {
+	apply_with(store, shape, &Aliases::default(), event)
+}
+
+/// [`apply`], knowing the folder's other names.
+pub fn apply_with(
+	store: &mut RowStore,
+	shape: &ListingShape,
+	aliases: &Aliases,
+	event: &LiveEvent,
+) -> Applied {
 	let mut applied = Applied::default();
+	if let LiveEvent::Changed(files) = event {
+		if files.len() > MAX_APPLIED {
+			// A file now elsewhere costs no sort keys, so its row leaves at
+			// once. Anything else is read again, once. A row that left is no
+			// reason to read: core may not have dropped the old path yet.
+			let mut out = HashSet::new();
+			for file in files {
+				if placement_with(&file.sd_path, &shape.path, aliases) == Placement::Out {
+					out.insert(file.id);
+				} else {
+					applied.refetch = true;
+				}
+			}
+			// One look over the held rows, not one for each file.
+			let held: HashSet<RowId> = (0..store.len())
+				.filter_map(|index| store.get(index))
+				.map(|row| row.id)
+				.filter(|id| out.contains(id))
+				.collect();
+			for file in files.iter().filter(|file| held.contains(&file.id)) {
+				changed(store, shape, aliases, file, &mut applied);
+			}
+			return applied;
+		}
+	}
 	match event {
 		LiveEvent::Refresh => applied.refetch = true,
 		LiveEvent::Removed(ids) => {
@@ -184,17 +272,23 @@ pub fn apply(store: &mut RowStore, shape: &ListingShape, event: &LiveEvent) -> A
 		}
 		LiveEvent::Changed(files) => {
 			for file in files {
-				changed(store, shape, file, &mut applied);
+				changed(store, shape, aliases, file, &mut applied);
 			}
 		}
 	}
 	applied
 }
 
-fn changed(store: &mut RowStore, shape: &ListingShape, file: &File, applied: &mut Applied) {
+fn changed(
+	store: &mut RowStore,
+	shape: &ListingShape,
+	aliases: &Aliases,
+	file: &File,
+	applied: &mut Applied,
+) {
 	let row = Row::from(file);
 	let held = store.locate(row.id);
-	let belongs = match placement(&file.sd_path, &shape.path) {
+	let belongs = match placement_with(&file.sd_path, &shape.path, aliases) {
 		Placement::In => shape.include_hidden || !row.name.starts_with('.'),
 		Placement::Out => false,
 		Placement::Unknown => return,
@@ -312,6 +406,117 @@ mod tests {
 			metadata: None,
 		};
 		assert_eq!(decode(&other), None);
+	}
+
+	#[test]
+	fn decodes_deletes_and_refresh() {
+		let id = RowId::from_u128(3);
+		let deleted = Event::ResourceDeleted {
+			resource_type: "file".into(),
+			resource_id: id,
+		};
+		assert_eq!(decode(&deleted), Some(LiveEvent::Removed(vec![id])));
+		let tag = Event::ResourceDeleted {
+			resource_type: "tag".into(),
+			resource_id: id,
+		};
+		assert_eq!(decode(&tag), None);
+		assert_eq!(decode(&Event::Refresh), Some(LiveEvent::Refresh));
+	}
+
+	#[test]
+	fn places_the_daemons_spelling_of_a_folder() {
+		let folder = SdPath::Physical {
+			device_slug: LOCAL_DEVICE.into(),
+			path: "/Users/me".into(),
+		};
+		let row = SdPath::Physical {
+			device_slug: "studio".into(),
+			path: "/System/Volumes/Data/Users/me/a".into(),
+		};
+		assert_eq!(placement(&row, &folder), Placement::Out);
+		let aliases = Aliases {
+			device: Some("studio".into()),
+			daemon_dir: None,
+		};
+		assert_eq!(placement_with(&row, &folder, &aliases), Placement::In);
+	}
+
+	/// Files moved away while nothing watched arrive as one large batch.
+	#[test]
+	fn a_large_batch_removes_rows_that_moved_out() {
+		let elsewhere = |n: usize| file(&local("/elsewhere"), &format!("m{n}"), EntryKind::File);
+		let event = |held_id: RowId, extra: Option<File>| {
+			let mut files: Vec<File> = (0..=MAX_APPLIED).map(elsewhere).collect();
+			files[7].id = held_id;
+			files.extend(extra);
+			LiveEvent::Changed(files)
+		};
+		let names = [("a", EntryKind::File), ("b", EntryKind::File)];
+		let gone = file(&local("/d"), "a", EntryKind::File).id;
+
+		let mut held = store(&names);
+		let applied = apply(&mut held, &shape(), &event(gone, None));
+		assert_eq!(held.len(), 1);
+		assert_eq!(held.get(0).unwrap().name, "b");
+		assert_eq!(applied.changes, [RowChange::Removed(0..1)]);
+		// The old path may still be listed: reading now could bring it back.
+		assert!(!applied.refetch);
+
+		let mut held = store(&names);
+		let arrived = file(&local("/d"), "c", EntryKind::File);
+		let applied = apply(&mut held, &shape(), &event(gone, Some(arrived)));
+		assert_eq!(held.len(), 1);
+		assert_eq!(applied.changes, [RowChange::Removed(0..1)]);
+		assert!(applied.refetch);
+	}
+
+	#[test]
+	fn a_large_batch_removes_rows_that_are_not_neighbors() {
+		let names: Vec<(&str, EntryKind)> = ["a", "b", "c", "d", "e", "f"]
+			.map(|name| (name, EntryKind::File))
+			.to_vec();
+		let mut files: Vec<File> = (0..=MAX_APPLIED)
+			.map(|n| file(&local("/elsewhere"), &format!("m{n}"), EntryKind::File))
+			.collect();
+		for (at, name) in [(3, "b"), (90, "d"), (150, "f")] {
+			files[at].id = file(&local("/d"), name, EntryKind::File).id;
+		}
+		let mut held = store(&names);
+		let applied = apply(&mut held, &shape(), &LiveEvent::Changed(files));
+		let left: Vec<_> = (0..held.len())
+			.map(|index| held.get(index).unwrap().name.to_string())
+			.collect();
+		assert_eq!(left, ["a", "c", "e"]);
+		// Each index counts the removals before it.
+		assert_eq!(
+			applied.changes,
+			[1, 2, 3].map(|at| RowChange::Removed(at..at + 1))
+		);
+		assert!(applied.shifted && !applied.refetch);
+	}
+
+	#[test]
+	fn a_large_batch_is_one_refetch() {
+		let files = |dir: &str, count: usize| {
+			(0..count)
+				.map(|n| file(&local(dir), &format!("f{n}"), EntryKind::File))
+				.collect::<Vec<_>>()
+		};
+		let mut held = store(&[]);
+		let event = LiveEvent::Changed(files("/d", MAX_APPLIED + 1));
+		let applied = apply(&mut held, &shape(), &event);
+		assert!(applied.refetch && applied.changes.is_empty());
+		assert_eq!(held.len(), 0);
+
+		// Another folder's walk is not this listing's business.
+		let event = LiveEvent::Changed(files("/elsewhere", MAX_APPLIED + 1));
+		assert!(!apply(&mut held, &shape(), &event).refetch);
+
+		let event = LiveEvent::Changed(files("/d", 3));
+		let applied = apply(&mut held, &shape(), &event);
+		assert!(!applied.refetch);
+		assert_eq!(held.len(), 3);
 	}
 
 	#[test]

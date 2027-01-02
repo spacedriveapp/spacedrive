@@ -28,6 +28,7 @@ macro_rules! icons {
 icons! {
 ArrowLeft => "icons/phosphor/regular/arrow-left.svg",
 ArrowRight => "icons/phosphor/regular/arrow-right.svg",
+ArrowUp => "icons/phosphor/regular/arrow-up.svg",
 	Books => "icons/phosphor/regular/books.svg",
 CaretDown => "icons/phosphor/regular/caret-down.svg",
 CaretRight => "icons/phosphor/regular/caret-right.svg",

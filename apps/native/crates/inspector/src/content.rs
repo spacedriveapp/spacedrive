@@ -109,7 +109,7 @@ pub fn file_sections(row: &Row, detail: Option<&File>) -> Vec<Section> {
 		format_bytes(detail.map_or(row.size, |f| f.size)),
 	)];
 	if let Some(ext) = row.ext.as_deref().filter(|ext| !ext.is_empty()) {
-		details.push(info("Extension", ext));
+		details.push(info("Extension", ext.to_lowercase()));
 	}
 	details.push(info("Kind", header.kind));
 	sections.push(Section {

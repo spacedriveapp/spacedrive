@@ -251,11 +251,11 @@ jobs:
 
       - name: Run Clippy
         working-directory: apps/native
-        run: cargo clippy -p sd-native -p sd-native-theme -p sd-native-ui -p sd-native-services -p sd-native-platform -p sd-native-explorer -p sd-native-sidebar --all-targets --locked -- -D warnings
+        run: cargo clippy -p sd-native -p sd-native-theme -p sd-native-ui -p sd-native-services -p sd-native-platform -p sd-native-explorer -p sd-native-sidebar -p sd-native-model -p sd-native-inspector -p sd-native-quickpreview -p sd-native-topbar --all-targets --locked -- -D warnings
 
       - name: Run tests
         working-directory: apps/native
-        run: cargo test -p sd-native -p sd-native-theme -p sd-native-ui -p sd-native-services -p sd-native-platform -p sd-native-explorer -p sd-native-sidebar --locked
+        run: cargo test -p sd-native -p sd-native-theme -p sd-native-ui -p sd-native-services -p sd-native-platform -p sd-native-explorer -p sd-native-sidebar -p sd-native-model -p sd-native-inspector -p sd-native-quickpreview -p sd-native-topbar --locked
 
       # Previews (apps/native/PREVIEWS.md): the registered scenes rendered by
       # the dev-only sd-native-preview crate, the live ones against the nightly

@@ -6,8 +6,9 @@
 //! not" toast with its message. One that gets no answer may have been taken,
 //! so its toast says the result is unknown and the folder reloads.
 //!
-//! No client trait reads a job's outcome yet, so the folder reloads twice on
-//! a short timer to show whatever the job did.
+//! The folder reloads twice on a short timer after a job is queued, and again
+//! when the daemon says the job ended ([`crate::ops::basics`], which also
+//! says how it ended). "Finished" is not "succeeded" there either.
 //!
 //! Every op here reads the folder's selection, which a search hides, so none
 //! runs while the session searches, nor while the pane's rows are not those
@@ -22,15 +23,17 @@ use gpui::{
 };
 
 use sd_native_model::adapters::dir::{on_daemon, DaemonRuntime};
-use sd_native_model::{ExplorerMode, Row, RowSource as _};
-use sd_native_services::wire::SdPath;
+use sd_native_model::{ExplorerMode, Row, RowSource as _, WindowCx};
+use sd_native_services::wire::{
+	DirectoryListingInput, DirectoryListingOutput, DirectorySortBy, SdPath,
+};
 use sd_native_services::CommandError;
 use sd_native_ui::{DialogResult, Toast};
 
 use super::dialogs::{conflict_body, conflict_dialog, permanent_delete_dialog, trash_dialog};
 use super::{delete_if_confirmed, delete_input, is_physical, names_label, plan_paste, send_all};
 use super::{rename_input, OpTarget, PastePlan, Sent};
-use crate::actions::{QuickPreview, ToggleInspector};
+use crate::actions::QuickPreview;
 use crate::clipboard::{Clip, ClipOp, Clipboard};
 use crate::context_menu::{empty_space_menu, file_menu, FileMenuState, MenuCommand};
 use crate::list::local;
@@ -64,13 +67,15 @@ pub fn bind_keys(cx: &mut App) {
 	if !cx.has_global::<KeysBound>() {
 		cx.set_global(KeysBound);
 		cx.bind_keys(key_bindings());
+		super::basics::register(cx);
 	}
 }
 
 /// How long after a job is queued the folder reloads, then reloads again.
-const RELOAD_AFTER: [Duration; 2] = [Duration::from_millis(400), Duration::from_millis(1200)];
+pub(super) const RELOAD_AFTER: [Duration; 2] =
+	[Duration::from_millis(400), Duration::from_millis(1200)];
 
-fn local_path(row: &Row) -> Option<PathBuf> {
+fn path_of(row: &Row) -> Option<PathBuf> {
 	match &row.sd_path {
 		SdPath::Physical { path, .. } => Some(path.clone()),
 		_ => None,
@@ -78,47 +83,75 @@ fn local_path(row: &Row) -> Option<PathBuf> {
 }
 
 impl ExplorerPane {
-	/// The selected rows, in display order.
-	pub(crate) fn selected_rows(&self, cx: &App) -> Vec<Row> {
-		let source = self.source.read(cx);
-		self.selection
-			.read(cx)
-			.selected(source)
-			.into_iter()
-			.filter_map(|id| {
-				source
-					.locate(id)
-					.and_then(|index| source.row(index))
-					.cloned()
-			})
-			.collect()
+	/// Where `row` of the folder on screen is on this device's disk.
+	pub(crate) fn local_path(&self, row: &Row) -> Option<PathBuf> {
+		self.folder_is_here().then(|| path_of(row)).flatten()
 	}
 
-	/// The folder being shown, as the daemon addresses it. The pane shows
-	/// only folders on this device. It is named as its rows are, whatever slug
-	/// the session used: core deletes the source of a move between volumes
-	/// only when both ends carry the same slug.
-	pub(crate) fn current_folder(&self) -> Option<SdPath> {
-		match self.dir.as_ref()? {
-			SdPath::Physical { path, .. } => Some(SdPath::Physical {
-				device_slug: local::DEVICE.into(),
-				path: path.clone(),
-			}),
-			_ => None,
+	/// The selected rows, in display order. None while any selected row is
+	/// not loaded, so no action takes a part of the selection for all of it.
+	pub(crate) fn selected_rows(&self, cx: &App) -> Vec<Row> {
+		let Some(source) = &self.source else {
+			return Vec::new();
+		};
+		let source = source.read(cx);
+		let selection = self.selection.read(cx);
+		let rows: Vec<Row> = selection
+			.selected(source)
+			.into_iter()
+			.filter_map(|id| source.locate(id).and_then(|index| source.row(index)))
+			.cloned()
+			.collect();
+		if rows.len() == selection.len() {
+			rows
+		} else {
+			Vec::new()
 		}
 	}
 
-	fn toast(&self, toast: Toast, cx: &mut App) {
+	/// The folder being shown, as the daemon addresses it. It is named as its
+	/// rows are, whatever slug the session used: core deletes the source of a
+	/// move between volumes only when both ends carry the same slug.
+	pub(crate) fn current_folder(&self, cx: &App) -> Option<SdPath> {
+		if !self.shows_session_folder(cx) {
+			return None;
+		}
+		let Some(SdPath::Physical { device_slug, path }) = &self.place else {
+			return None;
+		};
+		let listed =
+			self.source
+				.as_ref()
+				.and_then(|source| match &source.read(cx).row(0)?.sd_path {
+					SdPath::Physical { device_slug, .. } => Some(device_slug.clone()),
+					_ => None,
+				});
+		let device_slug = listed
+			.or_else(|| {
+				(device_slug == local::DEVICE)
+					.then(|| self.device.clone())
+					.flatten()
+			})
+			.unwrap_or_else(|| device_slug.clone());
+		Some(SdPath::Physical {
+			device_slug,
+			path: path.clone(),
+		})
+	}
+
+	pub(super) fn toast(&self, toast: Toast, cx: &mut App) {
 		#[cfg(test)]
 		self.toast_log.borrow_mut().push(toast.clone());
 		self.toasts.update(cx, |host, cx| host.show(toast, cx));
 	}
 
-	fn error(&self, title: impl Into<String>, body: impl Into<String>, cx: &mut App) {
+	pub(super) fn error(&self, title: impl Into<String>, body: impl Into<String>, cx: &mut App) {
 		self.toast(Toast::error(title.into()).body(body.into()), cx);
 	}
 
-	fn target(&self, window: &Window, cx: &mut App) -> Option<OpTarget> {
+	/// Where to send a file command. The job it starts is watched from here.
+	pub(super) fn target(&mut self, window: &Window, cx: &mut Context<Self>) -> Option<OpTarget> {
+		self.watch_jobs(window, cx);
 		match OpTarget::of(window, cx) {
 			Ok(target) => Some(target),
 			Err(why) => {
@@ -138,7 +171,7 @@ impl ExplorerPane {
 	/// The daemon answered a request with an error: say so, and reload the
 	/// folder, since it may have queued the job all the same
 	/// ([`CommandError::Refused`]).
-	fn refused(
+	pub(super) fn refused(
 		&mut self,
 		title: impl Into<String>,
 		why: String,
@@ -151,7 +184,13 @@ impl ExplorerPane {
 
 	/// No answer came for `what`, which the daemon may have queued: say so,
 	/// and reload the folder to show whatever happened.
-	fn unconfirmed(&mut self, what: &str, why: &str, window: &mut Window, cx: &mut Context<Self>) {
+	pub(super) fn unconfirmed(
+		&mut self,
+		what: &str,
+		why: &str,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) {
 		self.error(
 			format!("Result unknown: {what}"),
 			format!("The daemon may have taken the request ({why})."),
@@ -164,7 +203,7 @@ impl ExplorerPane {
 		cx.spawn_in(window, async move |this, cx| {
 			for wait in RELOAD_AFTER {
 				cx.background_executor().timer(wait).await;
-				let _ = this.update_in(cx, |pane, window, cx| pane.reload(window, cx));
+				let _ = this.update(cx, |pane, cx| pane.reload(cx));
 			}
 		})
 		.detach();
@@ -237,6 +276,13 @@ impl ExplorerPane {
 			|| !self.shows_session_folder(cx)
 	}
 
+	/// Whether nothing may change files here: [`ExplorerPane::is_busy`], or
+	/// a folder of another device, which is listed but read only for now:
+	/// paste planning compares paths on this disk.
+	pub(crate) fn cannot_change(&self, cx: &App) -> bool {
+		self.is_busy(cx) || !self.folder_is_here()
+	}
+
 	/// A search covers the folder, or the pane is leaving it: end what is
 	/// still open over its rows, a rename without committing it and a dialog
 	/// as if canceled.
@@ -253,25 +299,39 @@ impl ExplorerPane {
 		window: &mut Window,
 		cx: &mut Context<Self>,
 	) {
-		if self.is_busy(cx) {
+		let changes = matches!(
+			command,
+			MenuCommand::Rename | MenuCommand::Copy | MenuCommand::Cut | MenuCommand::NewFolder
+		);
+		if self.is_busy(cx) || (changes && self.cannot_change(cx)) {
 			return;
 		}
 		match command {
 			MenuCommand::Open => self.open_selected(cx),
 			MenuCommand::QuickLook => window.dispatch_action(Box::new(QuickPreview), cx),
-			MenuCommand::GetInfo => window.dispatch_action(Box::new(ToggleInspector), cx),
+			MenuCommand::GetInfo => super::basics::toggle_inspector(window, cx),
+			MenuCommand::NewFolder => self.new_folder(window, cx),
+			MenuCommand::AddToLocations => self.add_to_locations(window, cx),
 			MenuCommand::OpenWithDefault => {
-				if let Some(path) = self.selected_rows(cx).first().and_then(local_path) {
+				if let Some(path) = self
+					.selected_rows(cx)
+					.first()
+					.and_then(|row| self.local_path(row))
+				{
 					cx.open_with_system(&path);
 				}
 			}
 			MenuCommand::Reveal => {
-				if let Some(path) = self.selected_rows(cx).first().and_then(local_path) {
+				if let Some(path) = self
+					.selected_rows(cx)
+					.first()
+					.and_then(|row| self.local_path(row))
+				{
 					cx.reveal_path(&path);
 				}
 			}
 			MenuCommand::CopyPath => {
-				if let Some(path) = self.selected_rows(cx).first().and_then(local_path) {
+				if let Some(path) = self.selected_rows(cx).first().and_then(path_of) {
 					cx.write_to_clipboard(ClipboardItem::new_string(
 						path.to_string_lossy().into_owned(),
 					));
@@ -294,14 +354,21 @@ impl ExplorerPane {
 		cx: &mut Context<Self>,
 	) {
 		let can_paste = Clipboard::has_files(cx);
-		let def = match row.and_then(|id| self.rows.iter().find(|row| row.id == id)) {
+		if !self.shows_session_folder(cx) {
+			return;
+		}
+		let def = match row.and_then(|id| self.row(id, cx)) {
 			Some(clicked) => file_menu(FileMenuState {
 				count: self.selection.read(cx).len().max(1),
 				is_dir: clicked.is_dir,
-				physical: is_physical(clicked),
+				physical: is_physical(&clicked),
 				can_paste,
+				can_add: clicked.is_dir && self.local_path(&clicked).is_some(),
 			}),
-			None => empty_space_menu(can_paste),
+			None => empty_space_menu(
+				self.current_folder(cx).is_some() && !self.cannot_change(cx),
+				can_paste,
+			),
 		};
 		let pane = cx.entity().downgrade();
 		sd_native_ui::menu::open_context_menu(window, cx, def, position, move |id, window, cx| {
@@ -318,7 +385,7 @@ impl ExplorerPane {
 			let mode = ExplorerMode::Browse(row.sd_path.clone());
 			self.session
 				.update(cx, |session, cx| session.navigate(mode, cx));
-		} else if let Some(path) = local_path(row) {
+		} else if let Some(path) = self.local_path(row) {
 			cx.open_with_system(&path);
 		}
 	}
@@ -335,23 +402,79 @@ impl ExplorerPane {
 	/// `move_files`, a copy otherwise. Names already there open the conflict
 	/// dialog; nothing is ever overwritten without its Replace.
 	pub(crate) fn paste(&mut self, move_files: bool, window: &mut Window, cx: &mut Context<Self>) {
-		if self.is_busy(cx) {
+		if self.cannot_change(cx) || self.preparing_paste {
 			return;
 		}
 		let Some(clip) = Clipboard::get(cx).cloned() else {
 			return;
 		};
-		let names: Vec<&str> = clip.names.iter().map(String::as_str).collect();
-		let what = super::items_label(&names);
-		// Read the folder now, so the dialog names what is really there.
-		self.reload(window, cx);
-		let Some(dest) = self.current_folder() else {
-			let why = self.notice.clone().unwrap_or_default();
-			self.error(format!("Could not paste {what}"), why, cx);
+		let Some(dest) = self.current_folder(cx) else {
 			return;
 		};
+		let Some(window_cx) = WindowCx::get(window, cx) else {
+			return;
+		};
+		let Some(library) = window_cx.library_id else {
+			return;
+		};
+		let explorer = window_cx.clients.explorer.clone();
+		let runtime = cx.try_global::<DaemonRuntime>().cloned();
+		// Ask for the folder now, hidden names too, so the dialog names what
+		// is really there.
+		let input = DirectoryListingInput {
+			path: dest.clone(),
+			limit: None,
+			include_hidden: Some(true),
+			sort_by: DirectorySortBy::Name,
+			folders_first: Some(false),
+			overlay: None,
+			offset: None,
+			after: None,
+		};
+		self.preparing_paste = true;
+		cx.spawn_in(window, async move |this, cx| {
+			let call = async move {
+				explorer
+					.directory_listing(library, input)
+					.await
+					.map_err(|error| error.to_string())
+			};
+			let listing = on_daemon(runtime, call)
+				.await
+				.unwrap_or_else(|| Err("the daemon runtime dropped the listing".into()));
+			let _ = this.update_in(cx, |pane, window, cx| {
+				pane.preparing_paste = false;
+				pane.paste_into(dest, listing, clip, move_files, window, cx)
+			});
+		})
+		.detach();
+	}
+
+	fn paste_into(
+		&mut self,
+		dest: SdPath,
+		listing: Result<DirectoryListingOutput, String>,
+		clip: Clip,
+		move_files: bool,
+		window: &mut Window,
+		cx: &mut Context<Self>,
+	) {
+		let names: Vec<&str> = clip.names.iter().map(String::as_str).collect();
+		let what = super::items_label(&names);
+		let listing = match listing {
+			Ok(listing) => listing,
+			Err(why) => {
+				self.error(format!("Could not paste {what}"), why, cx);
+				return;
+			}
+		};
+		// The user has gone elsewhere since: paste nothing there.
+		if self.cannot_change(cx) || self.current_folder(cx).as_ref() != Some(&dest) {
+			return;
+		}
 		let move_files = move_files || clip.op == ClipOp::Cut;
-		let existing = self.rows.iter().map(|row| row.name.as_ref());
+		let existing: Vec<Row> = listing.files.iter().map(Row::from).collect();
+		let existing = existing.iter().map(|row| row.name.as_ref());
 		let batches = match plan_paste(&clip.paths, &clip.names, existing, &dest, move_files) {
 			PastePlan::Refused(why) => {
 				self.toast(Toast::error(why), cx);
@@ -410,7 +533,7 @@ impl ExplorerPane {
 	}
 
 	fn delete(&mut self, permanent: bool, window: &mut Window, cx: &mut Context<Self>) {
-		if self.is_busy(cx) {
+		if self.cannot_change(cx) {
 			return;
 		}
 		let rows: Vec<Row> = self
@@ -458,13 +581,32 @@ impl ExplorerPane {
 		} else {
 			("trash", format!("move of {what} to the Trash"))
 		};
+		let folder = permanent && rows.iter().any(|row| row.is_dir);
 		cx.spawn_in(window, async move |this, cx| {
+			let answer = answer.await;
+			let asked = folder && matches!(answer, Ok(DialogResult::Confirmed));
+			if asked {
+				let _ = this.update(cx, |pane, _| pane.folder_deletes.unanswered += 1);
+			}
 			let sent = on_daemon(
 				runtime,
-				delete_if_confirmed(target.client, target.library, input, answer),
+				delete_if_confirmed(
+					target.client,
+					target.library,
+					input,
+					std::future::ready(answer),
+				),
 			)
 			.await
 			.unwrap_or_else(|| Err(CommandError::dropped()));
+			if asked {
+				let _ = this.update(cx, |pane, _| {
+					pane.folder_deletes.unanswered -= 1;
+					if let Ok(Some(receipt)) = &sent {
+						pane.folder_deletes.jobs.insert(receipt.id.to_string());
+					}
+				});
+			}
 			let _ = this.update_in(cx, |pane, window, cx| match sent {
 				Ok(None) => {}
 				Ok(Some(_)) => {
@@ -487,7 +629,7 @@ impl ExplorerPane {
 	}
 
 	/// Put the rename field over the one selected row's name (R-FOP-8).
-	fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+	pub(super) fn start_rename(&mut self, window: &mut Window, cx: &mut Context<Self>) {
 		let rows = self.selected_rows(cx);
 		let [row] = rows.as_slice() else { return };
 		if !is_physical(row) || self.renaming.is_some() {
@@ -504,9 +646,12 @@ impl ExplorerPane {
 		let editor =
 			field.map(|field| (field.read(cx).row_id(), gpui::AnyView::from(field.clone())));
 		let for_grid = editor.clone();
-		self.list
+		let Some(views) = &self.views else { return };
+		views
+			.list
 			.update(cx, |list, cx| list.set_name_editor(editor, cx));
-		self.grid
+		views
+			.grid
 			.update(cx, |grid, cx| grid.set_name_editor(for_grid, cx));
 	}
 
@@ -544,7 +689,7 @@ impl ExplorerPane {
 			}
 			RenameEvent::Commit { new_name, .. } => {
 				// The row is no longer on screen to be renamed.
-				if !self.shows_session_folder(cx) {
+				if !self.shows_session_folder(cx) || !self.folder_is_here() {
 					self.end_rename(window, cx);
 					return;
 				}

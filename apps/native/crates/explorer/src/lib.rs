@@ -21,6 +21,7 @@ pub mod ops;
 pub mod pane;
 pub mod rename;
 pub mod search;
+mod surface;
 pub mod typeahead;
 pub mod view_settings;
 

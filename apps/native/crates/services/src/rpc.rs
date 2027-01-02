@@ -46,11 +46,68 @@ impl From<anyhow::Error> for CommandError {
 	fn from(error: anyhow::Error) -> Self {
 		let message = error.to_string();
 		if error.is::<Refused>() {
-			CommandError::Refused(message)
+			CommandError::Refused(readable(message))
 		} else {
 			CommandError::Unconfirmed(message)
 		}
 	}
+}
+
+/// A refusal in core's own sentences where it arrives as JSON. Any other
+/// text is left as it is.
+fn readable(message: String) -> String {
+	findings(&message)
+		.or_else(|| validation_errors(&message))
+		.unwrap_or(message)
+}
+
+/// The JSON value that follows `marker` in `message`.
+fn json_after(message: &str, marker: &str) -> Option<serde_json::Value> {
+	let (_, rest) = message.split_once(marker)?;
+	serde_json::Deserializer::from_str(rest)
+		.into_iter()
+		.next()?
+		.ok()
+}
+
+/// `refused:{"findings": [..]}`: each error's message, and the file it names.
+fn findings(message: &str) -> Option<String> {
+	let refusal = json_after(message, "refused:")?;
+	let all = refusal.get("findings")?.as_array()?;
+	let errors: Vec<_> = all
+		.iter()
+		.filter(|finding| finding["severity"] == "error")
+		.collect();
+	let told = if errors.is_empty() {
+		all.iter().collect()
+	} else {
+		errors
+	};
+	let sentences: Vec<String> = told
+		.into_iter()
+		.filter_map(|finding| {
+			let what = finding["message"].as_str()?;
+			let name = finding["path"]["Physical"]["path"]
+				.as_str()
+				.and_then(|path| std::path::Path::new(path).file_name()?.to_str());
+			Some(match name {
+				Some(name) => format!("{what}: {name}"),
+				None => what.to_string(),
+			})
+		})
+		.collect();
+	(!sentences.is_empty()).then(|| sentences.join("; "))
+}
+
+/// `Validation errors: ["..", ..]`.
+fn validation_errors(message: &str) -> Option<String> {
+	let errors = json_after(message, "Validation errors: ")?;
+	let sentences: Vec<&str> = errors
+		.as_array()?
+		.iter()
+		.filter_map(serde_json::Value::as_str)
+		.collect();
+	(!sentences.is_empty()).then(|| sentences.join("; "))
 }
 
 /// Run a query and decode its answer.
@@ -146,6 +203,23 @@ mod tests {
 		};
 		let sent = client.rename(Uuid::nil(), input).await;
 		sent.expect_err("no receipt").into()
+	}
+
+	#[test]
+	fn a_refusal_in_json_reads_as_sentences() {
+		let findings = r#"Operation failed: refused:{"findings":[{"severity":"error","code":"delete.missing","message":"a file is not there","path":{"Physical":{"device_slug":"local","path":"/d/never.txt"}}}],"facts":{}}"#;
+		assert_eq!(
+			super::readable(findings.into()),
+			"a file is not there: never.txt"
+		);
+		let invalid = r#"Operation failed: Invalid input: Validation errors: ["Cannot read directory: /d/x"]"#;
+		assert_eq!(
+			super::readable(invalid.into()),
+			"Cannot read directory: /d/x"
+		);
+		for plain in ["Operation failed: the disk is full", "refused:{not json"] {
+			assert_eq!(super::readable(plain.into()), plain);
+		}
 	}
 
 	#[tokio::test]

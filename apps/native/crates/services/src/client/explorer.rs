@@ -8,7 +8,7 @@ use uuid::Uuid;
 use super::LiveClient;
 use crate::wire::{
 	DirectoryListingInput, DirectoryListingOutput, File, FileByIdQuery, LocalPathInput,
-	LocalPathOutput, SdPath,
+	LocalPathOutput, SdPath, SetNavigationFocusInput,
 };
 
 #[async_trait]
@@ -23,6 +23,11 @@ pub trait ExplorerClient: Send + Sync + 'static {
 	async fn by_id(&self, library: Uuid, file_id: Uuid) -> anyhow::Result<Option<File>>;
 	/// Where a path lives on this machine's disk, `files.local_path`.
 	async fn local_path(&self, path: SdPath) -> anyhow::Result<PathBuf>;
+	/// Publish where a window is (`navigation.set_focus`). A client with
+	/// nowhere to publish does nothing.
+	async fn set_focus(&self, _input: SetNavigationFocusInput) -> anyhow::Result<()> {
+		Ok(())
+	}
 }
 
 #[async_trait]
@@ -42,5 +47,10 @@ impl ExplorerClient for LiveClient {
 	async fn local_path(&self, path: SdPath) -> anyhow::Result<PathBuf> {
 		let output: LocalPathOutput = self.query(&LocalPathInput { path }, None).await?;
 		Ok(output.path)
+	}
+
+	async fn set_focus(&self, input: SetNavigationFocusInput) -> anyhow::Result<()> {
+		let _: serde_json::Value = self.action(&input, None).await?;
+		Ok(())
 	}
 }

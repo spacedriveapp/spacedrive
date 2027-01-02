@@ -95,7 +95,9 @@ impl SessionLink {
 			search: Some(window.clients.search.clone()),
 			events: Some(Arc::new(move || events.subscribe())),
 			group,
-			paging: Paging::Paged,
+			// Every row at once, React's own request: file actions and
+			// select all need the whole folder.
+			paging: Paging::Whole,
 		})
 	}
 }
@@ -236,6 +238,25 @@ impl ExplorerSession {
 	pub fn connect(&mut self, link: SessionLink, cx: &mut Context<Self>) {
 		self.link = Some(link);
 		self.moved(cx);
+	}
+
+	/// Let go of the library: nothing is listed until the next
+	/// [`ExplorerSession::connect`].
+	pub fn disconnect(&mut self, cx: &mut Context<Self>) {
+		self.link = None;
+		self.reopen(cx);
+	}
+
+	/// Open the listing again when a view setting was written straight to
+	/// the field, as the top bar's sort button does.
+	pub fn sync_listing(&mut self, cx: &mut Context<Self>) {
+		let stale = self
+			.source
+			.as_ref()
+			.is_some_and(|source| Some(source.read(cx).listing().shape()) != self.shape().as_ref());
+		if stale {
+			self.reopen(cx);
+		}
 	}
 
 	/// Go to `mode`, pushing the current place onto the back stack.

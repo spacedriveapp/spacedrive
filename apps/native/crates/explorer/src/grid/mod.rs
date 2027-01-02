@@ -39,6 +39,8 @@ pub use layout::GridLayout;
 /// What the grid asks of the pane around it (SD-123).
 #[derive(Clone, Debug, PartialEq)]
 pub enum GridEvent {
+	/// A double-click on a file.
+	Open(RowId),
 	/// A right-click, after the cell was selected if it was not: the file
 	/// menu, or the empty-space menu when `row` is none.
 	ContextMenu {
@@ -48,6 +50,31 @@ pub enum GridEvent {
 }
 
 impl<S: RowSource> EventEmitter<GridEvent> for GridView<S> {}
+
+/// The grid's cells as [`ViewGeometry`], held apart from the view.
+pub struct GridGeometry {
+	layout: GridLayout,
+	scroll: UniformListScrollHandle,
+}
+
+impl ViewGeometry for GridGeometry {
+	fn cols(&self) -> usize {
+		self.layout.cols()
+	}
+
+	fn index_at(&self, point: Point<Pixels>) -> Option<usize> {
+		self.layout.index_at(point)
+	}
+
+	fn rect_range(&self, rect: Bounds<Pixels>) -> Vec<usize> {
+		self.layout.rect_range(rect)
+	}
+
+	fn scroll_to(&self, index: usize) {
+		self.scroll
+			.scroll_to_item(index / self.layout.cols(), ScrollStrategy::Nearest);
+	}
+}
 
 pub struct GridView<S: RowSource> {
 	source: Entity<S>,
@@ -74,7 +101,7 @@ impl<S: RowSource> GridView<S> {
 		selection: Entity<Selection>,
 		cx: &mut Context<Self>,
 	) -> Self {
-		let subscriptions = vec![
+		let mut subscriptions = vec![
 			// Once W1-10 (SD-114) adds `Selection::retain_present`, drop ids
 			// the source no longer holds here, so `contains` and `len` stay
 			// right under select-all.
@@ -82,6 +109,10 @@ impl<S: RowSource> GridView<S> {
 			cx.observe(&session, |_, _, cx| cx.notify()),
 			cx.observe(&selection, |_, _, cx| cx.notify()),
 		];
+		// Thumbnails land after the cells that ask for them were drawn.
+		if let Some(changes) = Thumbs::get(cx).and_then(|thumbs| thumbs.changes()) {
+			subscriptions.push(cx.observe(&changes, |_, _, cx| cx.notify()));
+		}
 		let settings = GridSettings::default();
 		let layout = GridLayout::new(
 			f32::from(session.read(cx).grid_size),
@@ -102,6 +133,32 @@ impl<S: RowSource> GridView<S> {
 			name_editor: None,
 			_subscriptions: subscriptions,
 		}
+	}
+
+	/// Draw another source's rows, keeping the settings.
+	pub fn set_source(&mut self, source: Entity<S>, cx: &mut Context<Self>) {
+		self._subscriptions
+			.push(cx.observe(&source, |_, _, cx| cx.notify()));
+		self.source = source;
+		cx.notify();
+	}
+
+	/// Where the cells sit, from the last render.
+	pub fn geometry(&self) -> GridGeometry {
+		GridGeometry {
+			layout: self.layout,
+			scroll: self.scroll.clone(),
+		}
+	}
+
+	/// Where the cells scroll.
+	pub fn scroll_handle(&self) -> UniformListScrollHandle {
+		self.scroll.clone()
+	}
+
+	/// Scroll back to the first row, as a folder change does.
+	pub fn scroll_to_top(&self) {
+		self.scroll.scroll_to_item(0, ScrollStrategy::Top);
 	}
 
 	/// Draw `editor` in place of row `row`'s name pill, or no editor.
@@ -256,22 +313,28 @@ impl<S: RowSource> Frame<S> {
 		let (id, is_dir, path) = (row.id, row.is_dir, row.sd_path.clone());
 		let (selection, session) = (self.selection.clone(), self.session.clone());
 		let right_selection = self.selection.clone();
+		let source = self.source.clone();
 		let view = self.view.clone();
+		let open_view = self.view.clone();
 		cell.on_click(move |event: &ClickEvent, _, cx| {
 			cx.stop_propagation();
-			let multi = event.modifiers().secondary();
+			let modifiers = event.modifiers();
+			let multi = modifiers.secondary() || modifiers.shift;
 			let double = event.click_count() == 2;
 			selection.update(cx, |selection, cx| {
-				if multi {
-					selection.toggle(id);
-				} else if !(double && selection.contains(id)) {
-					selection.select_only(id);
+				// Shift ranges and Command toggles, as in the list.
+				if multi || !(double && selection.contains(id)) {
+					selection.click(id, &modifiers, source.read(cx));
 				}
 				cx.notify();
 			});
 			if double && is_dir && !multi {
 				let mode = ExplorerMode::Browse(path.clone());
 				session.update(cx, |session, cx| session.navigate(mode, cx));
+			} else if double && !multi {
+				open_view
+					.update(cx, |_, cx| cx.emit(GridEvent::Open(id)))
+					.ok();
 			}
 		})
 		.on_mouse_down(MouseButton::Right, move |event, _, cx| {
@@ -298,7 +361,7 @@ impl<S: RowSource> Frame<S> {
 /// and everything else the generic document.
 fn icon_for(thumbs: Option<&dyn ThumbProvider>, row: &Row, mode: ThemeMode) -> SharedString {
 	match thumbs {
-		Some(thumbs) => thumbs.icon(row.kind, row.ext.as_deref(), mode),
+		Some(thumbs) => thumbs.row_icon(row, mode),
 		None if row.is_dir => Assets::kind("Folder").into(),
 		None => Assets::kind("Document").into(),
 	}
@@ -333,10 +396,14 @@ impl<S: RowSource> Render for GridView<S> {
 		let list = uniform_list(
 			"explorer-grid",
 			self.layout.rows(),
-			move |lines, window, cx| {
-				// Once SD-120 adds `RowSource::request`, ask the source for
-				// the rows in view here:
-				// `frame.source.read(cx).request(first..last)`.
+			move |lines: std::ops::Range<usize>, window, cx| {
+				// A paged source loads what the view shows.
+				let cols = frame.layout.cols();
+				let len = frame.layout.len;
+				frame
+					.source
+					.read(cx)
+					.request((lines.start * cols).min(len)..(lines.end * cols).min(len));
 				lines.map(|line| frame.row(line, window, cx)).collect()
 			},
 		)
@@ -428,4 +495,44 @@ pub fn build_fixture(
 	let session = cx.new(|_| session);
 	let selection = cx.new(|_| Selection::default());
 	cx.new(|cx| GridView::new(source, session, selection, cx))
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+
+	use gpui::RenderImage;
+	use sd_native_services::wire::ContentKind;
+
+	use super::*;
+
+	/// Answers every kind with the document, as an unknown kind does.
+	struct Documents;
+
+	impl ThumbProvider for Documents {
+		fn icon(&self, _: ContentKind, _: Option<&str>, _: ThemeMode) -> SharedString {
+			Assets::kind("Document").into()
+		}
+
+		fn thumb(&self, _: &Row, _: u32) -> Option<Arc<RenderImage>> {
+			None
+		}
+	}
+
+	#[test]
+	fn folders_draw_the_folder_icon_with_and_without_a_provider() {
+		let rows = super::fixture::fixture_rows(10);
+		let (folder, file) = (&rows[0], &rows[9]);
+		assert!(folder.is_dir && !file.is_dir);
+		for thumbs in [None, Some(&Documents as &dyn ThumbProvider)] {
+			assert_eq!(
+				icon_for(thumbs, folder, ThemeMode::Dark),
+				SharedString::from(Assets::kind("Folder"))
+			);
+			assert_eq!(
+				icon_for(thumbs, file, ThemeMode::Dark),
+				SharedString::from(Assets::kind("Document"))
+			);
+		}
+	}
 }

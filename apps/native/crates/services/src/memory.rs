@@ -17,11 +17,12 @@ use crate::client::{
 	Client, ExplorerClient, FileOpsClient, SearchClient, SidebarClient, TagsClient, ThumbsClient,
 };
 use crate::wire::{
-	ApplyTagsOutput, ContentKind, CreateTagInput, CreateTagOutput, DeleteTargets, Device,
-	DirectoryListingInput, DirectoryListingOutput, EntryKind, File, FileCopyInput, FileDeleteInput,
-	FileRenameInput, FileSearchOutput, JobReceipt, Layout, LibraryInfo, PaginationInfo, SdPath,
-	SearchFilesInput, SearchScope, SidebarLayout, SourceInfo, SystemFolder, Tag,
-	ThumbRequestOutput, UnapplyTagsOutput, Volume,
+	ApplyTagsOutput, ContentKind, CreateFolderInput, CreateFolderOutput, CreateTagInput,
+	CreateTagOutput, DeleteTargets, Device, DirectoryListingInput, DirectoryListingOutput,
+	EntryKind, File, FileCopyInput, FileDeleteInput, FileRenameInput, FileSearchOutput, JobReceipt,
+	Layout, LibraryInfo, PaginationInfo, SdPath, SearchFilesInput, SearchScope, SidebarLayout,
+	SourceInfo, SystemFolder, Tag, ThumbRequestOutput, TrackSourceInput, TrackSourceOutput,
+	UnapplyTagsOutput, Volume,
 };
 
 #[derive(Default)]
@@ -177,7 +178,7 @@ pub fn file(dir: &SdPath, name: &str, kind: EntryKind) -> File {
 	let extension = match kind {
 		EntryKind::File => Path::new(name)
 			.extension()
-			.map(|ext| ext.to_string_lossy().into_owned()),
+			.map(|ext| ext.to_string_lossy().to_lowercase()),
 		_ => None,
 	};
 	File {
@@ -371,6 +372,25 @@ impl FileOpsClient for MemoryClient {
 		})
 	}
 
+	async fn create_folder(
+		&self,
+		_library: Uuid,
+		input: CreateFolderInput,
+	) -> anyhow::Result<CreateFolderOutput> {
+		self.answer(|state| {
+			let folder_path = child(&input.parent, &input.name);
+			if state.find(&folder_path).is_some() {
+				anyhow::bail!("Failed to create directory: {folder_path} already exists");
+			}
+			let row = file(&input.parent, &input.name, EntryKind::Directory);
+			state.folder_mut(&input.parent).push(row);
+			Ok(CreateFolderOutput {
+				folder_path,
+				job_receipt: None,
+			})
+		})
+	}
+
 	async fn copy(&self, _library: Uuid, input: FileCopyInput) -> anyhow::Result<JobReceipt> {
 		self.answer(|state| {
 			let mut copies = Vec::new();
@@ -410,13 +430,34 @@ impl SidebarClient for MemoryClient {
 	}
 
 	async fn volumes(&self, _library: Uuid) -> anyhow::Result<Vec<Volume>> {
+		self.answer(|state| Ok(state.volumes.clone()))
+	}
+
+	async fn track_source(
+		&self,
+		_library: Uuid,
+		input: TrackSourceInput,
+	) -> anyhow::Result<TrackSourceOutput> {
 		self.answer(|state| {
-			Ok(state
-				.volumes
-				.iter()
-				.filter(|v| v.is_tracked)
-				.cloned()
-				.collect())
+			let id = state.id();
+			let name = input
+				.path
+				.file_name()
+				.map(|name| name.to_string_lossy().into_owned())
+				.unwrap_or_else(|| input.path.display().to_string());
+			state.sources.push(SourceInfo {
+				id,
+				name: name.clone(),
+				data_type: "filesystem".into(),
+				adapter_id: None,
+				item_count: 0,
+				status: "idle".into(),
+				root: Some(input.path.to_string_lossy().into_owned()),
+				volume_uuid: None,
+				attached: true,
+				device_id: None,
+			});
+			Ok(TrackSourceOutput { id, name })
 		})
 	}
 

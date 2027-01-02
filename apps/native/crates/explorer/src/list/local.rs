@@ -1,132 +1,17 @@
-//! Rows without a daemon: a folder read straight from the disk, and a
-//! synthetic fixture. They keep the list usable until the live row source
-//! (W1-2, SD-120) feeds it, and they give previews and tests something to
-//! draw. The daemon's own listing replaces [`read_dir`] in the app.
+//! A synthetic fixture for previews and tests, and the device slug every
+//! daemon reads as its own. The app's rows come from the daemon.
 
-use std::collections::hash_map::DefaultHasher;
-use std::hash::{Hash, Hasher};
-use std::io;
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::time::SystemTime;
 
 use gpui::SharedString;
 use sd_native_model::{Row, RowId};
-use sd_native_services::wire::{ContentKind, DirectorySortBy, SdPath, Tag};
+use sd_native_services::wire::{ContentKind, SdPath, Tag};
 
 use super::format::rfc3339;
 
-/// The device slug local rows carry, which the daemon reads as its own
-/// device. The daemon's real slug replaces it once rows come from the daemon.
+/// The device slug every daemon reads as its own.
 pub(crate) const DEVICE: &str = "local";
-
-/// The visible entries of `dir`, sorted by name. Dot files are skipped, as the
-/// session's `show_hidden` default is off.
-pub fn read_dir(dir: &Path) -> io::Result<Vec<Row>> {
-	let mut rows = Vec::new();
-	for entry in std::fs::read_dir(dir)? {
-		// An entry that vanishes or cannot be read is left out, as a listing
-		// that raced a delete would.
-		let Ok(entry) = entry else { continue };
-		let name = entry.file_name().to_string_lossy().into_owned();
-		if name.starts_with('.') {
-			continue;
-		}
-		let Ok(metadata) = entry.metadata() else {
-			continue;
-		};
-		// `metadata` does not follow a symlink; a link to a folder is a folder
-		// to open.
-		let is_dir =
-			metadata.is_dir() || (metadata.file_type().is_symlink() && entry.path().is_dir());
-		let ext = if is_dir {
-			None
-		} else {
-			Path::new(&name)
-				.extension()
-				.map(|ext| ext.to_string_lossy().into_owned())
-		};
-		let modified = metadata.modified().unwrap_or(SystemTime::UNIX_EPOCH);
-		rows.push(Row {
-			id: id_for(&entry.path()),
-			sd_path: SdPath::Physical {
-				device_slug: DEVICE.into(),
-				path: entry.path(),
-			},
-			kind: if is_dir {
-				ContentKind::Unknown
-			} else {
-				kind_for(ext.as_deref())
-			},
-			name: name.into(),
-			ext: ext.map(SharedString::from),
-			is_dir,
-			size: if is_dir { 0 } else { metadata.len() },
-			modified: rfc3339(modified).into(),
-			tags: Vec::new(),
-		});
-	}
-	sort_rows(&mut rows, DirectorySortBy::Name);
-	Ok(rows)
-}
-
-/// Sort rows the way the list's headers ask. Names compare without case;
-/// time and size put the largest first. The daemon decides this in the app.
-pub fn sort_rows(rows: &mut [Row], by: DirectorySortBy) {
-	let name = |row: &Row| row.name.to_lowercase();
-	match by {
-		DirectorySortBy::Name => rows.sort_by_cached_key(name),
-		DirectorySortBy::Size => {
-			rows.sort_by_cached_key(|row| (std::cmp::Reverse(row.size), name(row)))
-		}
-		DirectorySortBy::Modified | DirectorySortBy::DateTaken => rows.sort_by_cached_key(|row| {
-			(
-				std::cmp::Reverse(super::format::parse_rfc3339(&row.modified)),
-				name(row),
-			)
-		}),
-		DirectorySortBy::Type => rows.sort_by_cached_key(|row| {
-			(
-				!row.is_dir,
-				row.ext.as_deref().unwrap_or_default().to_lowercase(),
-				name(row),
-			)
-		}),
-	}
-}
-
-/// A stable id for a path, so a reload keeps its selection.
-fn id_for(path: &Path) -> RowId {
-	let mut high = DefaultHasher::new();
-	path.hash(&mut high);
-	let mut low = DefaultHasher::new();
-	(path, 1u8).hash(&mut low);
-	RowId::from_u128(u128::from(high.finish()) << 64 | u128::from(low.finish()))
-}
-
-/// A coarse content kind from the extension, enough to pick an icon.
-fn kind_for(ext: Option<&str>) -> ContentKind {
-	let Some(ext) = ext else {
-		return ContentKind::Unknown;
-	};
-	match ext.to_lowercase().as_str() {
-		"png" | "jpg" | "jpeg" | "gif" | "webp" | "heic" | "tiff" | "bmp" | "svg" | "raw" => {
-			ContentKind::Image
-		}
-		"mp4" | "mov" | "mkv" | "avi" | "webm" | "m4v" => ContentKind::Video,
-		"mp3" | "wav" | "flac" | "aac" | "m4a" | "ogg" => ContentKind::Audio,
-		"pdf" | "doc" | "docx" | "pages" | "rtf" => ContentKind::Document,
-		"zip" | "tar" | "gz" | "tgz" | "7z" | "rar" | "dmg" => ContentKind::Archive,
-		"rs" | "ts" | "tsx" | "js" | "jsx" | "py" | "go" | "c" | "h" | "cpp" | "swift" | "sh"
-		| "java" | "rb" => ContentKind::Code,
-		"txt" | "md" | "log" => ContentKind::Text,
-		"json" | "toml" | "yaml" | "yml" | "plist" | "ini" => ContentKind::Config,
-		"db" | "sqlite" | "sqlite3" => ContentKind::Database,
-		"xls" | "xlsx" | "csv" | "numbers" => ContentKind::Spreadsheet,
-		"ppt" | "pptx" | "key" => ContentKind::Presentation,
-		"app" | "exe" => ContentKind::Executable,
-		_ => ContentKind::Unknown,
-	}
-}
 
 /// `count` synthetic rows in a folder at `/Users/demo`: every sixth is a
 /// folder, sizes and dates spread across the ranges the list formats, and some
@@ -208,49 +93,5 @@ mod tests {
 	#[test]
 	fn a_hundred_thousand_rows_build() {
 		assert_eq!(fixture(100_000).len(), 100_000);
-	}
-
-	#[test]
-	fn sorts_by_each_header() {
-		let mut rows = fixture(60);
-		sort_rows(&mut rows, DirectorySortBy::Size);
-		assert!(rows.windows(2).all(|pair| pair[0].size >= pair[1].size));
-		sort_rows(&mut rows, DirectorySortBy::Name);
-		assert!(rows
-			.windows(2)
-			.all(|pair| pair[0].name.to_lowercase() <= pair[1].name.to_lowercase()));
-		sort_rows(&mut rows, DirectorySortBy::Type);
-		let folders = rows.iter().take_while(|row| row.is_dir).count();
-		assert!(rows[folders..].iter().all(|row| !row.is_dir));
-		sort_rows(&mut rows, DirectorySortBy::Modified);
-		assert!(rows
-			.windows(2)
-			.all(|pair| pair[0].modified >= pair[1].modified));
-	}
-
-	#[test]
-	fn reads_a_real_folder() {
-		let dir = std::env::temp_dir().join(format!("sd-list-test-{}", std::process::id()));
-		std::fs::create_dir_all(dir.join("Sub")).expect("mkdir");
-		std::fs::write(dir.join("b.txt"), b"hello").expect("write");
-		std::fs::write(dir.join("A.png"), b"x").expect("write");
-		std::fs::write(dir.join(".hidden"), b"x").expect("write");
-		let rows = read_dir(&dir).expect("lists");
-		std::fs::remove_dir_all(&dir).expect("cleanup");
-
-		let names: Vec<_> = rows.iter().map(|row| row.name.as_ref()).collect();
-		assert_eq!(names, ["A.png", "b.txt", "Sub"]);
-		assert_eq!(rows[0].kind, ContentKind::Image);
-		assert_eq!(rows[1].size, 5);
-		assert_eq!(rows[1].ext.as_deref(), Some("txt"));
-		assert!(rows[2].is_dir);
-		assert_eq!(rows[2].size, 0);
-		assert!(rows[0].modified.ends_with('Z'));
-	}
-
-	#[test]
-	fn ids_follow_the_path() {
-		assert_eq!(id_for(Path::new("/a/b")), id_for(Path::new("/a/b")));
-		assert_ne!(id_for(Path::new("/a/b")), id_for(Path::new("/a/c")));
 	}
 }

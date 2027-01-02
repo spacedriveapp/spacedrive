@@ -8,7 +8,13 @@ description = "The native client's explorer pane: list and grid views, selection
 [features]
 # The explorer's preview scenes, for sd-native-preview. Dev only: `sd-native`'s
 # `preview` feature turns it on, and a release build refuses it.
-preview = ["sd-native-ui/preview", "sd-native-services/test-support", "dep:tokio"]
+preview = [
+	"sd-native-ui/preview",
+	"sd-native-services/test-support",
+	"tokio/rt",
+	"tokio/rt-multi-thread",
+	"tokio/time",
+]
 
 # A feature crate: it may depend on model, ui, theme and services, never on
 # another feature crate. crates/model/tests/dependency_direction.rs checks it.
@@ -18,10 +24,13 @@ sd-native-model    = { path = "../model" }
 sd-native-services = { path = "../services" }
 sd-native-theme    = { path = "../theme" }
 sd-native-ui       = { path = "../ui" }
-# Runs the live search scene's daemon calls. Only the preview feature uses it.
-tokio              = { workspace = true, features = ["rt", "rt-multi-thread", "time"], optional = true }
+# The window's event channel, which job messages are read from. The preview
+# feature adds a runtime for the live search scene's daemon calls.
+tokio              = { workspace = true, features = ["sync"] }
 
 [dev-dependencies]
+# Job outputs in the shapes core sends.
+serde_json         = { workspace = true }
 # TestAppContext and the in-memory client, for the search field and
 # file-op (SD-123) tests.
 gpui               = { workspace = true, features = ["test-support"] }

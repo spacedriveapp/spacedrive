@@ -25,13 +25,11 @@ use sd_native::appearance;
 use sd_native::root::WindowRoot;
 use sd_native::shell::Shell;
 use sd_native::state::{self, AppState};
+use sd_native_model::session::SessionLink;
 use sd_native_model::WindowCx;
 use sd_native_services::wire::Event;
 use sd_native_services::{ConnectionState, Signal, Uuid};
 use sd_native_theme::ActiveTheme as _;
-
-/// How many recent events a window lists.
-const RECENT: usize = 5;
 
 /// Which library each open window is bound to.
 #[derive(Default)]
@@ -98,8 +96,6 @@ pub struct LibraryWindow {
 	shell: Entity<Shell>,
 	/// The app's connection state as this window shows it.
 	shown: Entity<ConnectionState>,
-	/// The latest events for this window's library, newest last.
-	recent: Vec<String>,
 	_listener: Option<Task<()>>,
 	/// Daemon events for the window's [`WindowCx`] readers.
 	events: tokio::sync::broadcast::Sender<Event>,
@@ -128,7 +124,6 @@ impl LibraryWindow {
 			closed: false,
 			shell,
 			shown,
-			recent: Vec::new(),
 			_listener: None,
 			events: tokio::sync::broadcast::channel(64).0,
 		};
@@ -169,7 +164,7 @@ impl LibraryWindow {
 	}
 
 	/// Give the window's readers (sidebar, inspector, Quick Look) the
-	/// handle's clients and `library`.
+	/// handle's clients and `library`, and connect the explorer to it.
 	fn install_context(&mut self, library: Option<Uuid>, window: &Window, cx: &mut App) {
 		self.installed = library;
 		WindowCx {
@@ -178,6 +173,13 @@ impl LibraryWindow {
 			events: self.events.clone(),
 		}
 		.install(window, cx);
+		let link = WindowCx::get(window, cx)
+			.and_then(|window_cx| SessionLink::from_window(window_cx, None));
+		let session = self.shell.read(cx).session().clone();
+		session.update(cx, |session, cx| match link {
+			Some(link) => session.connect(link, cx),
+			None => session.disconnect(cx),
+		});
 	}
 
 	/// Follow the app's connection and library list.
@@ -225,31 +227,21 @@ impl LibraryWindow {
 		if let Some(event) = signal.wire_event() {
 			let _ = self.events.send(event);
 		}
-		let line = match &signal {
-			Signal::Resource { resource_type, .. } => match signal.resource_name() {
-				Some(name) => format!("{resource_type} changed: {name}"),
-				None => format!("{resource_type} changed"),
-			},
+		match &signal {
+			Signal::Resource { .. } => {}
 			Signal::Library { kind } => {
 				// The bus hands a window only its own library's events.
 				if kind == "LibraryClosed" || kind == "LibraryDeleted" {
 					self.release(cx);
 				}
 				handle.connection().refetch();
-				kind.clone()
 			}
 			Signal::Resync => {
-				// A full refetch: drop what the window holds and reload. Each
-				// surface reloads its own data here as it lands.
-				self.recent.clear();
+				// The listing hears it as a `Refresh` and reads itself again.
 				handle.connection().refetch();
 				info!(library = ?self.library, "window refetched after a resync");
-				"Refetched everything".to_owned()
 			}
-		};
-		self.recent.push(line);
-		let excess = self.recent.len().saturating_sub(RECENT);
-		self.recent.drain(..excess);
+		}
 		cx.notify();
 	}
 
@@ -299,26 +291,6 @@ impl Render for LibraryWindow {
 								.text_size(theme.text_sm)
 								.child("Reconnecting to Spacedrive…"),
 						),
-				)
-			})
-			.when(!self.recent.is_empty(), |root| {
-				root.child(
-					div()
-						.absolute()
-						.bottom(px(22.0))
-						.right(px(22.0))
-						.flex()
-						.flex_col()
-						.gap(px(2.0))
-						.px(px(10.0))
-						.py(px(8.0))
-						.rounded(theme.radius_lg)
-						.border_1()
-						.border_color(theme.app_line)
-						.bg(theme.app_box)
-						.text_color(theme.ink_dull)
-						.text_size(theme.text_sm)
-						.children(self.recent.iter().cloned()),
 				)
 			})
 	}
@@ -396,6 +368,17 @@ mod tests {
 			.expect("the window is open")
 	}
 
+	/// Whether the window's explorer is connected and listing.
+	fn listing(window: &WindowHandle<LibraryWindow>, cx: &mut TestAppContext) -> bool {
+		window
+			.update(cx, |this, _, cx| {
+				let session = this.shell.read(cx).session().clone();
+				let listing = session.read(cx).source().is_some();
+				listing
+			})
+			.expect("the window is open")
+	}
+
 	/// Let the app and the daemon's thread run until `done`.
 	fn settle(cx: &mut TestAppContext, mut done: impl FnMut(&mut TestAppContext) -> bool) {
 		let limit = Instant::now() + Duration::from_secs(5);
@@ -404,6 +387,259 @@ mod tests {
 			std::thread::sleep(Duration::from_millis(5));
 			cx.run_until_parked();
 		}
+	}
+
+	/// A window on a folder with three rows, focused and listed.
+	fn browsing(
+		cx: &mut TestAppContext,
+	) -> (
+		Arc<MemoryClient>,
+		gpui::VisualTestContext,
+		Entity<LibraryWindow>,
+	) {
+		use sd_native_services::memory::file;
+		use sd_native_services::wire::{EntryKind, SdPath};
+
+		let home = SdPath::Physical {
+			device_slug: "local".into(),
+			path: std::env::var_os("HOME").map_or_else(|| "/".into(), Into::into),
+		};
+		let Fixture { memory, window, .. } = fixture(ALPHA, cx);
+		memory.set_folder(
+			home.clone(),
+			vec![
+				file(&home, "a.txt", EntryKind::File),
+				file(&home, "b.txt", EntryKind::File),
+				file(&home, "c.txt", EntryKind::File),
+			],
+		);
+		// Not `shell::register`: its thumbnail provider would call a daemon
+		// on this machine.
+		cx.update(|cx| {
+			sd_native_model::register(cx);
+			sd_native_explorer::register(cx);
+			sd_native_inspector::register(cx);
+			sd_native_quickpreview::register(cx);
+		});
+		let view = window.root(cx).expect("the window is open");
+		let mut vcx = gpui::VisualTestContext::from_window(window.into(), cx);
+		vcx.update(|window, cx| {
+			window.activate_window();
+			let session = view.read(cx).shell.read(cx).session().clone();
+			// The folder was filled after the window first listed it.
+			session.update(cx, |session, cx| session.set_show_hidden(true, cx));
+			window.refresh();
+		});
+		let shown = view.clone();
+		settle_window(&mut vcx, move |cx| {
+			let session = shown.read(cx).shell.read(cx).session().clone();
+			let source = session.read(cx).source().cloned();
+			source.is_some_and(|source| {
+				use sd_native_model::RowSource as _;
+				source.read(cx).len() == 3
+			})
+		});
+		(memory, vcx, view)
+	}
+
+	fn settle_window(cx: &mut gpui::VisualTestContext, mut done: impl FnMut(&App) -> bool) {
+		let limit = Instant::now() + Duration::from_secs(5);
+		loop {
+			// Reloads after a file action wait on timers.
+			cx.executor().advance_clock(Duration::from_millis(100));
+			cx.run_until_parked();
+			if cx.update(|_, cx| done(cx)) {
+				break;
+			}
+			assert!(Instant::now() < limit, "the window did not settle");
+			std::thread::sleep(Duration::from_millis(5));
+		}
+	}
+
+	fn inspected(view: &Entity<LibraryWindow>, cx: &mut gpui::VisualTestContext) -> usize {
+		use sd_native_inspector::content::Variant;
+		cx.update(|_, cx| {
+			let shell = view.read(cx).shell.read(cx);
+			match shell.inspector_panel().read(cx).variant() {
+				Variant::Empty => 0,
+				Variant::File => 1,
+				_ => 2,
+			}
+		})
+	}
+
+	fn previewing(
+		view: &Entity<LibraryWindow>,
+		cx: &mut gpui::VisualTestContext,
+	) -> Option<String> {
+		cx.update(|_, cx| {
+			let shell = view.read(cx).shell.read(cx);
+			let current = shell.preview_layer().read(cx).current();
+			current.map(|row| row.name.to_string())
+		})
+	}
+
+	#[gpui::test]
+	fn keys_select_preview_and_escape_clears(cx: &mut TestAppContext) {
+		let (_memory, mut cx, view) = browsing(cx);
+		assert_eq!(inspected(&view, &mut cx), 0);
+		cx.simulate_keystrokes("right");
+		assert_eq!(inspected(&view, &mut cx), 1);
+
+		cx.simulate_keystrokes("space");
+		assert_eq!(previewing(&view, &mut cx).as_deref(), Some("a.txt"));
+		cx.simulate_keystrokes("right space");
+		assert_eq!(previewing(&view, &mut cx), None);
+
+		// The selection followed the preview to the second file.
+		cx.simulate_keystrokes("space");
+		assert_eq!(previewing(&view, &mut cx).as_deref(), Some("b.txt"));
+		cx.simulate_keystrokes("escape");
+		assert_eq!(previewing(&view, &mut cx), None);
+
+		cx.simulate_keystrokes("shift-right");
+		assert_eq!(inspected(&view, &mut cx), 2);
+		// No search is open, so Escape goes on to clear the selection.
+		cx.simulate_keystrokes("escape");
+		assert_eq!(inspected(&view, &mut cx), 0);
+
+		cx.simulate_keystrokes("secondary-a");
+		assert_eq!(inspected(&view, &mut cx), 2);
+	}
+
+	#[gpui::test]
+	fn space_in_a_rename_field_opens_no_preview(cx: &mut TestAppContext) {
+		let (_memory, mut cx, view) = browsing(cx);
+		cx.simulate_keystrokes("right enter");
+		cx.simulate_input("my");
+		cx.simulate_keystrokes("space");
+		assert_eq!(previewing(&view, &mut cx), None);
+		cx.simulate_input("file");
+		cx.simulate_keystrokes("enter");
+		let shown = view.clone();
+		settle_window(&mut cx, move |cx| {
+			listed(&shown, cx).contains(&"my file.txt".to_owned())
+		});
+	}
+
+	fn listed(view: &Entity<LibraryWindow>, cx: &App) -> Vec<String> {
+		use sd_native_model::RowSource as _;
+		let session = view.read(cx).shell.read(cx).session().clone();
+		let Some(source) = session.read(cx).source().cloned() else {
+			return Vec::new();
+		};
+		let source = source.read(cx);
+		(0..source.len())
+			.filter_map(|index| source.row(index).map(|row| row.name.to_string()))
+			.collect()
+	}
+
+	#[gpui::test]
+	fn an_empty_folder_offers_new_folder(cx: &mut TestAppContext) {
+		use sd_native_model::ExplorerMode;
+		use sd_native_services::wire::SdPath;
+
+		let (memory, mut cx, view) = browsing(cx);
+		let empty = SdPath::Physical {
+			device_slug: "local".into(),
+			path: std::env::var_os("HOME")
+				.map_or_else(|| std::path::PathBuf::from("/"), Into::into)
+				.join("empty"),
+		};
+		memory.set_folder(empty.clone(), Vec::new());
+		cx.update(|_, cx| {
+			let session = view.read(cx).shell.read(cx).session().clone();
+			session.update(cx, |session, cx| {
+				session.navigate(ExplorerMode::Browse(empty.clone()), cx)
+			});
+		});
+		let shown = view.clone();
+		settle_window(&mut cx, move |cx| {
+			let session = shown.read(cx).shell.read(cx).session().clone();
+			let source = session.read(cx).source().cloned();
+			source.is_some_and(|source| source.read(cx).listing().answered())
+		});
+		let size = cx.update(|window, _| window.viewport_size());
+		let middle = gpui::point(size.width / 2.0, size.height / 2.0);
+		cx.simulate_mouse_down(middle, gpui::MouseButton::Right, Default::default());
+		cx.run_until_parked();
+		cx.simulate_keystrokes("end enter");
+		let shown = view.clone();
+		settle_window(&mut cx, move |cx| listed(&shown, cx) == ["Untitled Folder"]);
+		// Its rename field opens and takes the typed name.
+		for _ in 0..5 {
+			cx.executor().advance_clock(Duration::from_millis(100));
+			cx.run_until_parked();
+		}
+		cx.simulate_input("Photos");
+		cx.simulate_keystrokes("enter");
+		let shown = view.clone();
+		settle_window(&mut cx, move |cx| listed(&shown, cx) == ["Photos"]);
+	}
+
+	#[gpui::test]
+	fn command_i_and_the_top_bar_button_agree(cx: &mut TestAppContext) {
+		let (_memory, mut cx, view) = browsing(cx);
+		let shown = |cx: &mut gpui::VisualTestContext| {
+			cx.update(|_, cx| {
+				let shell = view.read(cx).shell.read(cx);
+				(
+					shell.inspector_panel().read(cx).is_open(),
+					shell.toolbar().read(cx).inspector_visible(),
+				)
+			})
+		};
+		assert_eq!(shown(&mut cx), (true, true));
+		cx.simulate_keystrokes("secondary-i");
+		cx.run_until_parked();
+		assert_eq!(shown(&mut cx), (false, false));
+	}
+
+	#[gpui::test]
+	fn a_drag_selects_a_box_and_keeps_it(cx: &mut TestAppContext) {
+		let (_memory, mut cx, view) = browsing(cx);
+		let size = cx.update(|window, _| window.viewport_size());
+		// From the empty space under the first line of cells up across it.
+		let from = gpui::point(size.width - px(300.0), size.height - px(40.0));
+		let to = gpui::point(px(240.0), px(70.0));
+		cx.simulate_mouse_down(from, gpui::MouseButton::Left, Default::default());
+		cx.simulate_mouse_move(to, gpui::MouseButton::Left, Default::default());
+		cx.run_until_parked();
+		cx.simulate_mouse_up(to, gpui::MouseButton::Left, Default::default());
+		cx.run_until_parked();
+		assert_eq!(
+			inspected(&view, &mut cx),
+			2,
+			"the release kept the box's rows"
+		);
+	}
+
+	#[gpui::test]
+	fn search_results_select_and_preview_but_change_nothing(cx: &mut TestAppContext) {
+		let (memory, mut cx, view) = browsing(cx);
+		cx.simulate_keystrokes("right");
+		cx.update(|_, cx| {
+			let session = view.read(cx).shell.read(cx).session().clone();
+			session.update(cx, |session, cx| session.search("txt".into(), true, cx));
+		});
+		cx.run_until_parked();
+		let shown = view.clone();
+		settle_window(&mut cx, move |cx| {
+			use sd_native_model::RowSource as _;
+			let session = shown.read(cx).shell.read(cx).session().clone();
+			let results = session.read(cx).search_source().cloned();
+			results.is_some_and(|results| results.read(cx).len() == 3)
+		});
+		assert_eq!(
+			inspected(&view, &mut cx),
+			0,
+			"the folder's selection is hidden"
+		);
+		cx.simulate_keystrokes("right");
+		assert_eq!(inspected(&view, &mut cx), 1);
+		cx.simulate_keystrokes("secondary-backspace space");
+		assert!(memory.trash().is_empty());
+		assert!(previewing(&view, &mut cx).is_some());
 	}
 
 	#[gpui::test]
@@ -474,6 +710,7 @@ mod tests {
 		// Libraries menu no longer finds it on Beta.
 		cx.run_until_parked();
 		assert_eq!(installed(&window, cx), None);
+		assert!(!listing(&window, cx), "the explorer disconnected");
 		let (library, shown, registered) = window
 			.update(cx, |this, _, cx| {
 				(
@@ -545,8 +782,10 @@ mod tests {
 		let Fixture { memory, window, .. } = fixture(BETA, cx);
 		assert_eq!(installed(&window, cx), Some(BETA));
 
+		assert!(listing(&window, cx), "a bound window lists");
 		memory.set_libraries(Vec::new());
 		settle(cx, |cx| installed(&window, cx).is_none());
+		assert!(!listing(&window, cx), "the explorer disconnected");
 		let (bound, closed, shown) = window
 			.update(cx, |this, _, cx| {
 				(this.library, this.closed, this.shown.read(cx).clone())
@@ -559,6 +798,7 @@ mod tests {
 		// Alpha lists first, but the window waits for its own library.
 		memory.set_libraries(vec![library("Alpha", ALPHA), library("Beta", BETA)]);
 		settle(cx, |cx| installed(&window, cx) == Some(BETA));
+		assert!(listing(&window, cx), "the explorer reconnected");
 		let shown = window
 			.update(cx, |this, _, cx| this.shown.read(cx).clone())
 			.expect("the window is open");

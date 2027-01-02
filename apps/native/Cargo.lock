@@ -5848,6 +5848,7 @@ dependencies = [
  "sd-native-services",
  "sd-native-theme",
  "sd-native-ui",
+ "serde_json",
  "tokio",
  "uuid",
 ]

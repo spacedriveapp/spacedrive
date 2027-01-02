@@ -26,10 +26,12 @@ pub enum MenuCommand {
 	CopyPath,
 	GetInfo,
 	Trash,
+	NewFolder,
+	AddToLocations,
 }
 
 impl MenuCommand {
-	const ALL: [MenuCommand; 11] = [
+	const ALL: [MenuCommand; 13] = [
 		MenuCommand::Open,
 		MenuCommand::QuickLook,
 		MenuCommand::OpenWithDefault,
@@ -41,6 +43,8 @@ impl MenuCommand {
 		MenuCommand::CopyPath,
 		MenuCommand::GetInfo,
 		MenuCommand::Trash,
+		MenuCommand::NewFolder,
+		MenuCommand::AddToLocations,
 	];
 
 	pub fn id(self) -> &'static str {
@@ -56,6 +60,8 @@ impl MenuCommand {
 			MenuCommand::CopyPath => "copy-path",
 			MenuCommand::GetInfo => "get-info",
 			MenuCommand::Trash => "trash",
+			MenuCommand::NewFolder => "new-folder",
+			MenuCommand::AddToLocations => "add-to-locations",
 		}
 	}
 
@@ -76,6 +82,8 @@ pub struct FileMenuState {
 	pub physical: bool,
 	/// The clipboard holds files.
 	pub can_paste: bool,
+	/// The clicked row is a folder of this device.
+	pub can_add: bool,
 }
 
 /// "Copy" for one row, "Copy 3 items" for more (R-MENU-3).
@@ -147,6 +155,9 @@ pub fn file_menu(state: FileMenuState) -> MenuDef {
 	if state.physical && one {
 		def = def.item(action(MenuCommand::CopyPath, "Copy Path").icon("link-simple"));
 	}
+	if state.can_add && one {
+		def = def.item(action(MenuCommand::AddToLocations, "Add to Locations").icon("books"));
+	}
 	def.separator()
 		.item(
 			action(MenuCommand::GetInfo, "Get Info")
@@ -162,20 +173,22 @@ pub fn file_menu(state: FileMenuState) -> MenuDef {
 		)
 }
 
-/// The menu for a right-click on empty space: Paste when there is something
-/// to paste (R-MENU-5; Regenerate Thumbnails and New Folder belong to other
-/// cards).
-pub fn empty_space_menu(can_paste: bool) -> MenuDef {
-	let def = MenuDef::new();
+/// The menu for a right-click on empty space: New Folder when a folder is
+/// shown, then Paste when there is something to paste (R-MENU-5; Regenerate
+/// Thumbnails belongs to another card).
+pub fn empty_space_menu(has_folder: bool, can_paste: bool) -> MenuDef {
+	let mut def = MenuDef::new();
+	if has_folder {
+		def = def.item(action(MenuCommand::NewFolder, "New Folder").icon("folder-plus"));
+	}
 	if can_paste {
-		def.item(
+		def = def.item(
 			action(MenuCommand::Paste, "Paste")
 				.icon("copy")
 				.keybind("⌘V"),
-		)
-	} else {
-		def
+		);
 	}
+	def
 }
 
 #[cfg(test)]
@@ -210,6 +223,7 @@ mod tests {
 			is_dir: false,
 			physical: true,
 			can_paste: false,
+			can_add: false,
 		});
 		assert_eq!(
 			ids(&def),
@@ -239,6 +253,7 @@ mod tests {
 			is_dir: false,
 			physical: true,
 			can_paste: true,
+			can_add: false,
 		});
 		let ids = ids(&def);
 		assert!(!ids.contains(&"rename".to_string()));
@@ -260,13 +275,29 @@ mod tests {
 			is_dir: true,
 			physical: true,
 			can_paste: false,
+			can_add: false,
 		});
 		assert!(!ids(&def).contains(&"open-with-default".to_string()));
 	}
 
 	#[test]
-	fn empty_space_offers_paste_only_with_a_clip() {
-		assert!(empty_space_menu(false).collapsed().items.is_empty());
-		assert_eq!(ids(&empty_space_menu(true)), ["paste"]);
+	fn empty_space_offers_new_folder_and_paste_with_a_clip() {
+		assert!(empty_space_menu(false, false).collapsed().items.is_empty());
+		assert_eq!(ids(&empty_space_menu(true, false)), ["new-folder"]);
+		assert_eq!(ids(&empty_space_menu(true, true)), ["new-folder", "paste"]);
+	}
+
+	#[test]
+	fn a_folder_of_this_device_can_be_added_to_locations() {
+		let state = FileMenuState {
+			count: 1,
+			is_dir: true,
+			physical: true,
+			can_paste: false,
+			can_add: true,
+		};
+		assert!(ids(&file_menu(state)).contains(&"add-to-locations".to_string()));
+		let two = FileMenuState { count: 2, ..state };
+		assert!(!ids(&file_menu(two)).contains(&"add-to-locations".to_string()));
 	}
 }

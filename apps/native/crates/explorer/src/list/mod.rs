@@ -89,6 +89,13 @@ impl<S: RowSource> ListView<S> {
 		}
 	}
 
+	/// Draw another source's rows, keeping the columns.
+	pub fn set_source(&mut self, source: Entity<S>, cx: &mut Context<Self>) {
+		cx.observe(&source, |_, _, cx| cx.notify()).detach();
+		self.source = source;
+		cx.notify();
+	}
+
 	/// Draw `editor` in place of row `row`'s name, or no editor.
 	pub fn set_name_editor(&mut self, editor: Option<(RowId, AnyView)>, cx: &mut Context<Self>) {
 		self.name_editor = editor;
@@ -98,6 +105,11 @@ impl<S: RowSource> ListView<S> {
 	/// Scroll back to the first row, as a folder change does.
 	pub fn scroll_to_top(&self) {
 		self.scroll.scroll_to_item(0, gpui::ScrollStrategy::Top);
+	}
+
+	/// Where the rows scroll.
+	pub fn scroll_handle(&self) -> UniformListScrollHandle {
+		self.scroll.clone()
 	}
 
 	/// The sort the header shows.

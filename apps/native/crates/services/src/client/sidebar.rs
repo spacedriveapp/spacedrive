@@ -7,8 +7,8 @@ use super::LiveClient;
 use crate::wire::{
 	Device, Layout, LayoutsListOutput, LayoutsListQueryInput, ListLibraryDevicesInput,
 	ListSourcesInput, SidebarLayout, SidebarLayoutQueryInput, SourceInfo, SystemFolder,
-	SystemFoldersInput, SystemFoldersOutput, Volume, VolumeFilter, VolumeListOutput,
-	VolumeListQueryInput,
+	SystemFoldersInput, SystemFoldersOutput, TrackSourceInput, TrackSourceOutput, Volume,
+	VolumeFilter, VolumeListOutput, VolumeListQueryInput,
 };
 
 #[async_trait]
@@ -17,10 +17,16 @@ pub trait SidebarClient: Send + Sync + 'static {
 	async fn system_folders(&self, library: Uuid) -> anyhow::Result<Vec<SystemFolder>>;
 	/// Every device, paired ones too, `devices.list`.
 	async fn devices(&self, library: Uuid) -> anyhow::Result<Vec<Device>>;
-	/// Tracked volumes, `volumes.list`.
+	/// Tracked volumes and every user-visible mounted one, `volumes.list`.
 	async fn volumes(&self, library: Uuid) -> anyhow::Result<Vec<Volume>>;
 	/// Visible sources, `sources.list`.
 	async fn sources(&self, library: Uuid) -> anyhow::Result<Vec<SourceInfo>>;
+	/// `sources.track`: index a folder and list it under Locations.
+	async fn track_source(
+		&self,
+		library: Uuid,
+		input: TrackSourceInput,
+	) -> anyhow::Result<TrackSourceOutput>;
 	/// The library's sidebar layouts, `layouts.list`.
 	async fn layouts(&self, library: Uuid) -> anyhow::Result<Vec<Layout>>;
 	/// One layout with its groups and items, `layouts.get_sidebar`.
@@ -44,7 +50,7 @@ impl SidebarClient for LiveClient {
 		let output: VolumeListOutput = self
 			.query(
 				&VolumeListQueryInput {
-					filter: VolumeFilter::TrackedOnly,
+					filter: VolumeFilter::All,
 				},
 				Some(library),
 			)
@@ -61,6 +67,14 @@ impl SidebarClient for LiveClient {
 			Some(library),
 		)
 		.await
+	}
+
+	async fn track_source(
+		&self,
+		library: Uuid,
+		input: TrackSourceInput,
+	) -> anyhow::Result<TrackSourceOutput> {
+		self.action(&input, Some(library)).await
 	}
 
 	async fn layouts(&self, library: Uuid) -> anyhow::Result<Vec<Layout>> {

@@ -37,18 +37,22 @@ const BUTTON: f32 = 32.0;
 /// The path pill: `h-8 rounded-full px-3 gap-1.5` (`PathBar.tsx:860-866`).
 const PILL_HEIGHT: Pixels = px(32.0);
 
+/// The inspector's toggle, named and not imported: one feature crate never
+/// depends on another.
+const TOGGLE_INSPECTOR: &str = "native_inspector::ToggleInspector";
+
 /// What the bar asks of the rest of the window.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TopBarEvent {
-	/// The inspector button was pressed; the flag is the new visibility.
-	InspectorToggled(bool),
 	/// The search button was pressed. W1-11 fills the slot.
 	SearchRequested,
 }
 
 pub struct TopBar {
 	session: Entity<ExplorerSession>,
-	/// `inspectorVisible`, visible by default (`context.tsx`).
+	/// `inspectorVisible`, visible by default (`context.tsx`). Command-I
+	/// toggles the panel too, which only whoever holds the panel sees; it
+	/// keeps this right through [`TopBar::set_inspector_visible`].
 	inspector_visible: bool,
 	/// The pointer is over the path pill, which then shows its breadcrumbs.
 	path_hovered: bool,
@@ -89,10 +93,25 @@ impl TopBar {
 		self.inspector_visible
 	}
 
-	fn toggle_inspector(&mut self, cx: &mut Context<Self>) {
-		self.inspector_visible = !self.inspector_visible;
-		cx.emit(TopBarEvent::InspectorToggled(self.inspector_visible));
-		cx.notify();
+	/// Whether the panel is shown, which is how the button is drawn.
+	pub fn set_inspector_visible(&mut self, visible: bool, cx: &mut Context<Self>) {
+		if self.inspector_visible != visible {
+			self.inspector_visible = visible;
+			cx.notify();
+		}
+	}
+
+	/// Dispatch the inspector's own toggle, the action Command-I runs.
+	fn toggle_inspector(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+		// Only a build without the inspector lacks the action.
+		if let Ok(action) = cx.build_action(TOGGLE_INSPECTOR, None) {
+			window.dispatch_action(action, cx);
+			self.set_inspector_visible(!self.inspector_visible, cx);
+		}
+	}
+
+	fn go_up(&mut self, cx: &mut Context<Self>) {
+		self.session.update(cx, |session, cx| session.go_up(cx));
 	}
 
 	fn navigate_to(&mut self, segment: &Segment, cx: &mut Context<Self>) {
@@ -148,6 +167,7 @@ impl Render for TopBar {
 		let session = self.session.read(cx);
 		let can_back = session.can_go_back();
 		let can_forward = session.can_go_forward();
+		let can_up = session.can_go_up();
 		let view_mode = session.view_mode;
 		let sort = session.sort;
 		let segments = session.path().map(breadcrumb::segments).unwrap_or_default();
@@ -163,7 +183,7 @@ impl Render for TopBar {
 		// Priorities as ExplorerView registers them (`ExplorerView.tsx:258-417`).
 		let mut left_items = vec![Item {
 			id: "navigation",
-			width: BUTTON * 2.0,
+			width: BUTTON * 3.0,
 			priority: Priority::High,
 		}];
 		if !segments.is_empty() {
@@ -201,7 +221,7 @@ impl Render for TopBar {
 		let mut left: Vec<AnyElement> = Vec::new();
 		for id in left_visible {
 			match id {
-				"navigation" => left.push(self.navigation(can_back, can_forward, cx)),
+				"navigation" => left.push(self.navigation(can_back, can_forward, can_up, cx)),
 				"path-bar" => left.push(self.path_bar(&segments, path_width, cx)),
 				_ => {}
 			}
@@ -258,8 +278,15 @@ fn section(items: Vec<AnyElement>) -> impl IntoElement {
 }
 
 impl TopBar {
-	/// Back and forward, each disabled at the end of its history (R-NAV-8).
-	fn navigation(&self, can_back: bool, can_forward: bool, _cx: &mut Context<Self>) -> AnyElement {
+	/// Back and forward, each disabled at the end of its history (R-NAV-8),
+	/// and up, disabled where there is no parent.
+	fn navigation(
+		&self,
+		can_back: bool,
+		can_forward: bool,
+		can_up: bool,
+		cx: &mut Context<Self>,
+	) -> AnyElement {
 		let back = self.session.clone();
 		let forward = self.session.clone();
 		div()
@@ -275,11 +302,18 @@ impl TopBar {
 			.child(
 				Button::icon_only("forward", Icon::ArrowRight)
 					.size(ButtonSize::Icon)
-					.rounding(ButtonRounding::Right)
+					.rounding(ButtonRounding::None)
 					.disabled(!can_forward)
 					.on_click(move |_, _, cx| {
 						forward.update(cx, |session, cx| session.go_forward(cx))
 					}),
+			)
+			.child(
+				Button::icon_only("up", Icon::ArrowUp)
+					.size(ButtonSize::Icon)
+					.rounding(ButtonRounding::Right)
+					.disabled(!can_up)
+					.on_click(cx.listener(|this, _, _, cx| this.go_up(cx))),
 			)
 			.into_any_element()
 	}
@@ -410,14 +444,59 @@ impl TopBar {
 			.size(ButtonSize::Icon)
 			.rounding(ButtonRounding::Full)
 			.variant(variant)
-			.on_click(cx.listener(|this, _, _, cx| this.toggle_inspector(cx)))
+			.on_click(cx.listener(|this, _, window, cx| this.toggle_inspector(window, cx)))
 			.into_any_element()
 	}
 }
 
 #[cfg(test)]
 mod tests {
+	use std::cell::Cell;
+	use std::rc::Rc;
+
+	use gpui::TestAppContext;
+	use sd_native_services::wire::SdPath;
+
 	use super::*;
+
+	gpui::actions!(native_inspector, [ToggleInspector]);
+
+	#[gpui::test]
+	fn the_inspector_button_dispatches_the_inspectors_toggle(cx: &mut TestAppContext) {
+		let toggles = Rc::new(Cell::new(0));
+		cx.update(|cx| {
+			cx.set_global(sd_native_theme::Theme::dark());
+			let toggles = toggles.clone();
+			cx.on_action(move |_: &ToggleInspector, _| toggles.set(toggles.get() + 1));
+		});
+		let session = cx.new(|_| ExplorerSession::new(browse("/a/b")));
+		let (bar, cx) = cx.add_window_view(|_, cx| TopBar::new(session, SHELL_CHROME, cx));
+		bar.update_in(cx, |bar, window, cx| bar.toggle_inspector(window, cx));
+		cx.run_until_parked();
+		assert_eq!(toggles.get(), 1);
+	}
+
+	#[gpui::test]
+	fn up_goes_to_the_parent_and_stops_at_the_root(cx: &mut TestAppContext) {
+		cx.update(|cx| cx.set_global(sd_native_theme::Theme::dark()));
+		let session = cx.new(|_| ExplorerSession::new(browse("/a")));
+		let (bar, cx) = cx.add_window_view(|_, cx| TopBar::new(session.clone(), SHELL_CHROME, cx));
+		bar.update(cx, |bar, cx| bar.go_up(cx));
+		session.read_with(cx, |session, _| {
+			let ExplorerMode::Browse(root) = browse("/") else {
+				unreachable!("browse() browses");
+			};
+			assert_eq!(session.path(), Some(&root));
+			assert!(!session.can_go_up());
+		});
+	}
+
+	fn browse(path: &str) -> ExplorerMode {
+		ExplorerMode::Browse(SdPath::Physical {
+			device_slug: "local".into(),
+			path: path.into(),
+		})
+	}
 
 	#[test]
 	fn sort_cycles_through_every_key() {

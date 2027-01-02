@@ -5,7 +5,10 @@ use async_trait::async_trait;
 use uuid::Uuid;
 
 use super::LiveClient;
-use crate::wire::{FileCopyInput, FileDeleteInput, FileRenameInput, JobReceipt};
+use crate::wire::{
+	CreateFolderInput, CreateFolderOutput, FileCopyInput, FileDeleteInput, FileRenameInput,
+	JobReceipt,
+};
 
 #[async_trait]
 pub trait FileOpsClient: Send + Sync + 'static {
@@ -13,6 +16,12 @@ pub trait FileOpsClient: Send + Sync + 'static {
 	async fn rename(&self, library: Uuid, input: FileRenameInput) -> anyhow::Result<JobReceipt>;
 	/// `files.delete`; `permanent: false` moves to the trash.
 	async fn delete(&self, library: Uuid, input: FileDeleteInput) -> anyhow::Result<JobReceipt>;
+	/// `files.createFolder`.
+	async fn create_folder(
+		&self,
+		library: Uuid,
+		input: CreateFolderInput,
+	) -> anyhow::Result<CreateFolderOutput>;
 	/// `files.copy`; `move_files: true` moves.
 	async fn copy(&self, library: Uuid, input: FileCopyInput) -> anyhow::Result<JobReceipt>;
 }
@@ -24,6 +33,14 @@ impl FileOpsClient for LiveClient {
 	}
 
 	async fn delete(&self, library: Uuid, input: FileDeleteInput) -> anyhow::Result<JobReceipt> {
+		self.action(&input, Some(library)).await
+	}
+
+	async fn create_folder(
+		&self,
+		library: Uuid,
+		input: CreateFolderInput,
+	) -> anyhow::Result<CreateFolderOutput> {
 		self.action(&input, Some(library)).await
 	}
 

@@ -16,16 +16,18 @@ mod status;
 #[cfg(feature = "preview")]
 pub mod scenes;
 
+use gpui::prelude::FluentBuilder as _;
 use gpui::{
-	div, App, AppContext as _, Context, Entity, FocusHandle, Focusable, InteractiveElement as _,
-	IntoElement, ParentElement as _, Render, Styled as _, Window,
+	div, px, App, AppContext as _, Context, Entity, FocusHandle, Focusable,
+	InteractiveElement as _, IntoElement, ParentElement as _, Render, Styled as _, Window,
 };
 
+use sd_native_explorer::actions::QuickPreview;
 use sd_native_explorer::search::SearchField;
 use sd_native_explorer::ExplorerPane;
 use sd_native_inspector::InspectorPanel;
 use sd_native_model::{ExplorerMode, ExplorerSession};
-use sd_native_quickpreview::QuickPreviewLayer;
+use sd_native_quickpreview::{Navigation, PreviewEvent, QuickPreviewLayer};
 use sd_native_sidebar::Sidebar;
 use sd_native_topbar::TopBar;
 
@@ -67,7 +69,12 @@ struct Mounts {
 
 pub struct Shell {
 	connection: Entity<ConnectionState>,
+	session: Entity<ExplorerSession>,
 	mounts: Mounts,
+	/// Where the session was when Quick Preview opened.
+	previewing: Option<ExplorerMode>,
+	/// The inspector width Quick Preview was last told.
+	inspector_width: f32,
 	focus: FocusHandle,
 }
 
@@ -88,22 +95,97 @@ impl Shell {
 			inspector: InspectorPanel::build(cx),
 			quick_preview: QuickPreviewLayer::build(cx),
 		};
+		cx.observe(&session, |_, _, cx| cx.notify()).detach();
+		// The inspector shows what the explorer has selected.
+		cx.observe(&mounts.explorer, |shell, pane, cx| {
+			let rows = pane.read(cx).inspected_rows(cx);
+			shell
+				.mounts
+				.inspector
+				.update(cx, |inspector, cx| inspector.set_selection(rows, cx));
+		})
+		.detach();
+		// The top bar draws its button by whether the panel is shown.
+		cx.observe(&mounts.inspector, |shell, inspector, cx| {
+			let open = inspector.read(cx).is_open();
+			shell
+				.mounts
+				.top_bar
+				.update(cx, |bar, cx| bar.set_inspector_visible(open, cx));
+			cx.notify();
+		})
+		.detach();
+		// The selection follows Quick Preview as it steps.
+		cx.subscribe(
+			&mounts.quick_preview,
+			|shell, _, event: &PreviewEvent, cx| {
+				if let PreviewEvent::Navigated(id) = event {
+					shell
+						.mounts
+						.explorer
+						.update(cx, |pane, cx| pane.select_shown(*id, cx));
+				}
+			},
+		)
+		.detach();
 		mounts.sidebar.update(cx, |sidebar, cx| {
-			sidebar.set_session(session, cx);
+			sidebar.set_session(session.clone(), cx);
 			if sd_native_platform::chrome().transparent_titlebar {
 				sidebar.set_top_inset(layout::NAV_PADDING_TOP_UNDER_CHROME, cx);
 			}
 		});
 		Shell {
 			connection,
+			session,
 			mounts,
+			previewing: None,
+			inspector_width: 0.0,
 			focus: cx.focus_handle(),
 		}
+	}
+
+	fn quick_preview(&mut self, _: &QuickPreview, window: &mut Window, cx: &mut Context<Self>) {
+		let nav = self
+			.mounts
+			.explorer
+			.read(cx)
+			.preview_rows(cx)
+			.and_then(|(rows, index)| Navigation::new(rows, index));
+		let Some(nav) = nav else {
+			// A rename field still gets its space.
+			cx.propagate();
+			return;
+		};
+		self.previewing = Some(self.session.read(cx).mode().clone());
+		self.mounts
+			.quick_preview
+			.update(cx, |layer, cx| layer.open(nav, window, cx));
 	}
 
 	/// A shell over `connection`, as its own entity.
 	pub fn build(connection: Entity<ConnectionState>, cx: &mut App) -> Entity<Shell> {
 		cx.new(|cx| Shell::new(connection, cx))
+	}
+
+	/// What the window's explorer browses. The window connects it to its
+	/// library.
+	pub fn session(&self) -> &Entity<ExplorerSession> {
+		&self.session
+	}
+
+	/// For the window's tests.
+	pub fn inspector_panel(&self) -> &Entity<InspectorPanel> {
+		&self.mounts.inspector
+	}
+
+	/// For the window's tests.
+	pub fn toolbar(&self) -> &Entity<TopBar> {
+		&self.mounts.top_bar
+	}
+
+	/// For the window's tests.
+	pub fn preview_layer(&self) -> &Entity<QuickPreviewLayer> {
+		&self.mounts.quick_preview
 	}
 
 	pub fn connection(&self) -> &Entity<ConnectionState> {
@@ -118,7 +200,29 @@ impl Focusable for Shell {
 }
 
 impl Render for Shell {
-	fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+	fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+		// Quick Preview does not outlive the listing it opened on.
+		if self
+			.previewing
+			.as_ref()
+			.is_some_and(|mode| mode != self.session.read(cx).mode())
+		{
+			self.previewing = None;
+			self.mounts
+				.quick_preview
+				.update(cx, |layer, cx| layer.close(window, cx));
+		}
+		let width = if self.mounts.inspector.read(cx).is_open() {
+			sd_native_inspector::view::WIDTH
+		} else {
+			0.0
+		};
+		if width != self.inspector_width {
+			self.inspector_width = width;
+			self.mounts
+				.quick_preview
+				.update(cx, |layer, cx| layer.set_inspector_width(px(width), cx));
+		}
 		let state = self.connection.read(cx).clone();
 		let theme = cx.theme();
 		// `text-sidebar-ink relative flex h-screen flex-col overflow-hidden`,
@@ -126,6 +230,7 @@ impl Render for Shell {
 		// min-h-0 flex-1 overflow-hidden` (`ShellLayout.tsx:116`).
 		div()
 			.track_focus(&self.focus)
+			.on_action(cx.listener(Self::quick_preview))
 			.relative()
 			.size_full()
 			.flex()
@@ -141,7 +246,7 @@ impl Render for Shell {
 					.flex()
 					.overflow_hidden()
 					.child(self.mounts.sidebar.clone())
-					.child(workspace(&state, &self.mounts, cx)),
+					.child(workspace(&state, &self.session, &self.mounts, cx)),
 			)
 			.child(self.mounts.quick_preview.clone())
 	}
@@ -151,8 +256,19 @@ impl Render for Shell {
 /// relative my-[10px] mr-[10px] overflow-hidden rounded-2xl border`
 /// (`ShellLayout.tsx:143-145`). The sidebar is always shown here, so
 /// `ml-[10px]` (`ShellLayout.tsx:146`) never applies.
-fn workspace(state: &ConnectionState, mounts: &Mounts, cx: &App) -> impl IntoElement {
+fn workspace(
+	state: &ConnectionState,
+	session: &Entity<ExplorerSession>,
+	mounts: &Mounts,
+	cx: &App,
+) -> impl IntoElement {
 	let theme = cx.theme();
+	// The pane once the window is on a library, and the daemon's state until
+	// then. Never both.
+	let listing = {
+		let session = session.read(cx);
+		session.source().is_some() || session.is_searching()
+	};
 	div()
 		.relative()
 		.flex_1()
@@ -193,9 +309,18 @@ fn workspace(state: &ConnectionState, mounts: &Mounts, cx: &App) -> impl IntoEle
 								.flex()
 								.items_center()
 								.justify_center()
-								.child(status::render(state))
-								// The explorer pane, over the status until its views land.
-								.child(div().absolute().inset_0().child(mounts.explorer.clone())),
+								.map(|content| {
+									if listing {
+										content.child(
+											div()
+												.absolute()
+												.inset_0()
+												.child(mounts.explorer.clone()),
+										)
+									} else {
+										content.child(status::render(state))
+									}
+								}),
 						)
 						.child(mounts.inspector.clone()),
 				),
