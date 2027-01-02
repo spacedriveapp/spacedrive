@@ -787,7 +787,12 @@ impl PeerSync {
 				))
 				.await;
 
-				retry_queue.send_ready(network.as_ref()).await;
+				retry_queue
+					.send_ready(
+						network.as_ref(),
+						std::time::Duration::from_secs(config.network.message_timeout_secs),
+					)
+					.await;
 			}
 
 			info!("Retry queue processor stopped");
@@ -1364,6 +1369,7 @@ impl PeerSync {
 				device_id,
 				records,
 			};
+			let made = retry_queue.next_order();
 
 			// Get connected partners
 			let connected_partners = match network.get_connected_sync_partners(library_id, db).await
@@ -1390,7 +1396,9 @@ impl PeerSync {
 				// Queue for all devices except self
 				for target_device_id in library_devices {
 					if target_device_id != device_id {
-						retry_queue.enqueue(target_device_id, message.clone()).await;
+						retry_queue
+							.enqueue(target_device_id, message.clone(), made)
+							.await;
 					}
 				}
 
@@ -1406,6 +1414,7 @@ impl PeerSync {
 				.map(|&partner| {
 					let network = network.clone();
 					let msg = message.clone();
+					let (retry_queue, message) = (retry_queue, &message);
 					async move {
 						match tokio::time::timeout(
 							std::time::Duration::from_secs(timeout_secs),
@@ -1413,7 +1422,12 @@ impl PeerSync {
 						)
 						.await
 						{
-							Ok(Ok(())) => (partner, Ok(())),
+							Ok(Ok(())) => {
+								// Now, not after the slowest partner: a retry of older data
+								// must not reach this one in the meantime.
+								retry_queue.delivered(partner, message, made);
+								(partner, Ok(()))
+							}
 							Ok(Err(e)) => (partner, Err(e)),
 							Err(_) => (
 								partner,
@@ -1434,7 +1448,6 @@ impl PeerSync {
 				match result {
 					Ok(()) => {
 						success_count += 1;
-						retry_queue.delivered(partner_uuid, &message);
 						debug!(partner = %partner_uuid, "StateBatch sent successfully");
 					}
 					Err(e) => {
@@ -1444,7 +1457,9 @@ impl PeerSync {
 							error = %e,
 							"Failed to send StateBatch to partner, enqueuing for retry"
 						);
-						retry_queue.enqueue(partner_uuid, message.clone()).await;
+						retry_queue
+							.enqueue(partner_uuid, message.clone(), made)
+							.await;
 					}
 				}
 			}
@@ -1549,6 +1564,7 @@ impl PeerSync {
 			data: change.data.clone(),
 			timestamp: Utc::now(),
 		};
+		let made = retry_queue.next_order();
 
 		// Get all connected sync partners (library-scoped)
 		debug!("About to call network.get_connected_sync_partners() on handle_state_change_event_static");
@@ -1577,7 +1593,7 @@ impl PeerSync {
 			// Queue for all devices except self
 			for device_id in library_devices {
 				if device_id != change.device_id {
-					retry_queue.enqueue(device_id, message.clone()).await;
+					retry_queue.enqueue(device_id, message.clone(), made).await;
 				}
 			}
 
@@ -1603,6 +1619,7 @@ impl PeerSync {
 			.map(|&partner| {
 				let network = network.clone();
 				let msg = message.clone();
+				let (retry_queue, message) = (retry_queue, &message);
 				async move {
 					match tokio::time::timeout(
 						std::time::Duration::from_secs(timeout_secs),
@@ -1610,7 +1627,12 @@ impl PeerSync {
 					)
 					.await
 					{
-						Ok(Ok(())) => (partner, Ok(())),
+						Ok(Ok(())) => {
+							// Now, not after the slowest partner: a retry of older data
+							// must not reach this one in the meantime.
+							retry_queue.delivered(partner, message, made);
+							(partner, Ok(()))
+						}
 						Ok(Err(e)) => (partner, Err(e)),
 						Err(_) => (
 							partner,
@@ -1631,7 +1653,6 @@ impl PeerSync {
 			match result {
 				Ok(()) => {
 					success_count += 1;
-					retry_queue.delivered(partner_uuid, &message);
 					debug!(partner = %partner_uuid, "State change sent successfully");
 				}
 				Err(e) => {
@@ -1642,7 +1663,9 @@ impl PeerSync {
 						"Failed to send state change to partner, enqueuing for retry"
 					);
 					// Enqueue for retry
-					retry_queue.enqueue(partner_uuid, message.clone()).await;
+					retry_queue
+						.enqueue(partner_uuid, message.clone(), made)
+						.await;
 				}
 			}
 		}
@@ -1716,6 +1739,7 @@ impl PeerSync {
 			library_id,
 			entry: entry.clone(),
 		};
+		let made = retry_queue.next_order();
 
 		// Get all connected sync partners (library-scoped)
 		let connected_partners = network
@@ -1735,7 +1759,7 @@ impl PeerSync {
 			// Queue for all devices except self
 			for device_id in library_devices {
 				if device_id != entry.hlc.device_id {
-					retry_queue.enqueue(device_id, message.clone()).await;
+					retry_queue.enqueue(device_id, message.clone(), made).await;
 				}
 			}
 
@@ -1761,6 +1785,7 @@ impl PeerSync {
 			.map(|&partner| {
 				let network = network.clone();
 				let msg = message.clone();
+				let (retry_queue, message) = (retry_queue, &message);
 				async move {
 					match tokio::time::timeout(
 						std::time::Duration::from_secs(timeout_secs),
@@ -1768,7 +1793,12 @@ impl PeerSync {
 					)
 					.await
 					{
-						Ok(Ok(())) => (partner, Ok(())),
+						Ok(Ok(())) => {
+							// Now, not after the slowest partner: a retry of older data
+							// must not reach this one in the meantime.
+							retry_queue.delivered(partner, message, made);
+							(partner, Ok(()))
+						}
 						Ok(Err(e)) => (partner, Err(e)),
 						Err(_) => (
 							partner,
@@ -1789,7 +1819,6 @@ impl PeerSync {
 			match result {
 				Ok(()) => {
 					success_count += 1;
-					retry_queue.delivered(partner_uuid, &message);
 					debug!(partner = %partner_uuid, "Shared change sent successfully");
 				}
 				Err(e) => {
@@ -1800,7 +1829,9 @@ impl PeerSync {
 						"Failed to send shared change to partner, enqueuing for retry"
 					);
 					// Enqueue for retry
-					retry_queue.enqueue(partner_uuid, message.clone()).await;
+					retry_queue
+						.enqueue(partner_uuid, message.clone(), made)
+						.await;
 				}
 			}
 		}
@@ -1871,6 +1902,7 @@ impl PeerSync {
 			data: change.data.clone(),
 			timestamp: Utc::now(),
 		};
+		let made = self.retry_queue.next_order();
 
 		// Get all connected sync partners
 		let connected_partners = self
@@ -1891,7 +1923,9 @@ impl PeerSync {
 			// Queue for all devices except self
 			for device_id in library_devices {
 				if device_id != self.device_id {
-					self.retry_queue.enqueue(device_id, message.clone()).await;
+					self.retry_queue
+						.enqueue(device_id, message.clone(), made)
+						.await;
 				}
 			}
 
@@ -1916,6 +1950,7 @@ impl PeerSync {
 			.map(|&partner| {
 				let network = self.network.clone();
 				let msg = message.clone();
+				let (retry_queue, message) = (&self.retry_queue, &message);
 				async move {
 					// Add timeout to prevent hanging indefinitely
 					match tokio::time::timeout(
@@ -1924,7 +1959,12 @@ impl PeerSync {
 					)
 					.await
 					{
-						Ok(Ok(())) => (partner, Ok(())),
+						Ok(Ok(())) => {
+							// Now, not after the slowest partner: a retry of older data
+							// must not reach this one in the meantime.
+							retry_queue.delivered(partner, message, made);
+							(partner, Ok(()))
+						}
 						Ok(Err(e)) => (partner, Err(e)),
 						Err(_) => (partner, Err(anyhow::anyhow!("Send timeout after 30s"))),
 					}
@@ -1942,7 +1982,6 @@ impl PeerSync {
 			match result {
 				Ok(()) => {
 					success_count += 1;
-					self.retry_queue.delivered(partner_uuid, &message);
 					debug!(partner = %partner_uuid, "State change sent successfully");
 				}
 				Err(e) => {
@@ -1954,7 +1993,7 @@ impl PeerSync {
 					);
 					// Enqueue for retry
 					self.retry_queue
-						.enqueue(partner_uuid, message.clone())
+						.enqueue(partner_uuid, message.clone(), made)
 						.await;
 				}
 			}
@@ -2023,6 +2062,7 @@ impl PeerSync {
 			library_id: self.library_id,
 			entry: entry.clone(),
 		};
+		let made = self.retry_queue.next_order();
 
 		// Get all connected sync partners
 		let connected_partners = self
@@ -2043,7 +2083,9 @@ impl PeerSync {
 			// Queue for all devices except self
 			for device_id in library_devices {
 				if device_id != self.device_id {
-					self.retry_queue.enqueue(device_id, message.clone()).await;
+					self.retry_queue
+						.enqueue(device_id, message.clone(), made)
+						.await;
 				}
 			}
 
@@ -2069,6 +2111,7 @@ impl PeerSync {
 			.map(|&partner| {
 				let network = self.network.clone();
 				let msg = message.clone();
+				let (retry_queue, message) = (&self.retry_queue, &message);
 				async move {
 					// Add timeout to prevent hanging indefinitely
 					match tokio::time::timeout(
@@ -2077,7 +2120,12 @@ impl PeerSync {
 					)
 					.await
 					{
-						Ok(Ok(())) => (partner, Ok(())),
+						Ok(Ok(())) => {
+							// Now, not after the slowest partner: a retry of older data
+							// must not reach this one in the meantime.
+							retry_queue.delivered(partner, message, made);
+							(partner, Ok(()))
+						}
 						Ok(Err(e)) => (partner, Err(e)),
 						Err(_) => (partner, Err(anyhow::anyhow!("Send timeout after 30s"))),
 					}
@@ -2095,7 +2143,6 @@ impl PeerSync {
 			match result {
 				Ok(()) => {
 					success_count += 1;
-					self.retry_queue.delivered(partner_uuid, &message);
 					debug!(partner = %partner_uuid, "Shared change sent successfully");
 				}
 				Err(e) => {
@@ -2107,7 +2154,7 @@ impl PeerSync {
 					);
 					// Enqueue for retry
 					self.retry_queue
-						.enqueue(partner_uuid, message.clone())
+						.enqueue(partner_uuid, message.clone(), made)
 						.await;
 				}
 			}
@@ -3145,5 +3192,128 @@ impl PeerSync {
 			.await;
 
 		info!("Sync state manually set to {:?} (test helper)", new_state);
+	}
+}
+
+#[cfg(test)]
+mod tests {
+	use super::super::retry_queue::tests::Network;
+	use super::*;
+	use crate::service::network::protocol::sync::messages::StateRecord;
+
+	/// One partner has answered and another has not: the first one's older
+	/// queued data is already gone.
+	#[tokio::test(start_paused = true)]
+	async fn a_slow_partner_does_not_delay_another_partners_cleanup() {
+		let (library, owner, record) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+		let (fast, slow) = (Uuid::new_v4(), Uuid::new_v4());
+		let network = Arc::new(Network::default());
+		*network.partners.lock().unwrap() = vec![slow, fast];
+		network.hanging_devices.lock().unwrap().insert(slow);
+		let transport: Arc<dyn NetworkTransport> = network.clone();
+		let state = Arc::new(RwLock::new(DeviceSyncState::Ready));
+		let buffer = Arc::new(BufferQueue::new());
+		let db = Arc::new(sea_orm::DatabaseConnection::Disconnected);
+		let config = Arc::new(crate::infra::sync::SyncConfig::default());
+		let activity = Arc::new(RwLock::new(None));
+		let metrics = Arc::new(super::super::metrics::SyncMetricsCollector::new());
+
+		let change = serde_json::json!({
+			"model_type": "volume",
+			"record_uuid": record,
+			"device_id": owner,
+			"data": "new",
+			"timestamp": Utc::now(),
+		});
+		let older_state = || SyncMessage::StateBatch {
+			library_id: library,
+			model_type: "volume".to_string(),
+			device_id: owner,
+			records: vec![StateRecord {
+				uuid: record,
+				data: "old".into(),
+				timestamp: chrono::DateTime::<Utc>::MIN_UTC,
+			}],
+		};
+		let entry = |time| SharedChangeEntry {
+			hlc: HLC {
+				timestamp: time,
+				counter: 0,
+				device_id: owner,
+			},
+			model_type: "layout".to_string(),
+			record_uuid: record,
+			change_type: crate::infra::sync::ChangeType::Update,
+			data: "new".into(),
+		};
+
+		// State change, state batch, then shared change.
+		for path in 0..3 {
+			let queue = Arc::new(RetryQueue::new());
+			let older = if path == 2 {
+				SyncMessage::SharedChange {
+					library_id: library,
+					entry: entry(1),
+				}
+			} else {
+				older_state()
+			};
+			let made = queue.next_order();
+			queue.enqueue(fast, older, made).await;
+
+			let send = async {
+				match path {
+					0 => PeerSync::handle_state_change_event_static(
+						library,
+						change.clone(),
+						&transport,
+						&state,
+						&buffer,
+						&queue,
+						&db,
+						&config,
+						&activity,
+						&metrics,
+					)
+					.await
+					.unwrap(),
+					1 => {
+						PeerSync::flush_state_change_batch(
+							library,
+							&mut vec![change.clone()],
+							&transport,
+							&state,
+							&buffer,
+							&queue,
+							&db,
+							&config,
+							&activity,
+							&metrics,
+						)
+						.await
+					}
+					_ => PeerSync::handle_shared_change_event_static(
+						library,
+						serde_json::json!({ "entry": entry(2) }),
+						&transport,
+						&state,
+						&buffer,
+						&queue,
+						&db,
+						&config,
+						&metrics,
+					)
+					.await
+					.unwrap(),
+				}
+			};
+
+			tokio::select! {
+				biased;
+				_ = send => panic!("path {path}: finished while a partner was hung"),
+				_ = network.hung.notified() => {}
+			}
+			assert!(queue.is_empty().await, "path {path}: still queued");
+		}
 	}
 }

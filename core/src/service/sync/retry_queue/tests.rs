@@ -9,14 +9,18 @@ use tokio::sync::Notify;
 
 /// What the next send of a message does. Sends succeed unless told otherwise.
 #[derive(Default)]
-struct Network {
+pub(in crate::service::sync) struct Network {
 	/// Every send attempted, by label
 	sent: Mutex<Vec<String>>,
 	failing: Mutex<HashSet<String>>,
 	hanging: Mutex<HashSet<String>>,
 	panicking: Mutex<HashSet<String>>,
 	unpaired: Mutex<HashSet<Uuid>>,
-	hung: Notify,
+	pub(in crate::service::sync) hung: Notify,
+	/// Lets one hung send finish
+	release: Notify,
+	pub(in crate::service::sync) hanging_devices: Mutex<HashSet<Uuid>>,
+	pub(in crate::service::sync) partners: Mutex<Vec<Uuid>>,
 }
 
 impl Network {
@@ -51,15 +55,17 @@ fn label(message: &SyncMessage) -> String {
 
 #[async_trait::async_trait]
 impl NetworkTransport for Network {
-	async fn send_sync_message(&self, _: Uuid, message: SyncMessage) -> anyhow::Result<()> {
+	async fn send_sync_message(&self, device: Uuid, message: SyncMessage) -> anyhow::Result<()> {
 		let label = label(&message);
 		self.sent.lock().unwrap().push(label.clone());
 		if self.panicking.lock().unwrap().contains(&label) {
 			panic!("send panicked");
 		}
-		if self.hanging.lock().unwrap().contains(&label) {
+		if self.hanging.lock().unwrap().contains(&label)
+			|| self.hanging_devices.lock().unwrap().contains(&device)
+		{
 			self.hung.notify_one();
-			std::future::pending::<()>().await;
+			self.release.notified().await;
 		}
 		anyhow::ensure!(!self.failing.lock().unwrap().contains(&label), "offline");
 		Ok(())
@@ -74,7 +80,7 @@ impl NetworkTransport for Network {
 		_: Uuid,
 		_: &sea_orm::DatabaseConnection,
 	) -> anyhow::Result<Vec<Uuid>> {
-		unreachable!()
+		Ok(self.partners.lock().unwrap().clone())
 	}
 
 	async fn is_device_paired(&self, device_uuid: Uuid) -> bool {
@@ -89,9 +95,22 @@ fn text(label: &str) -> SyncMessage {
 	}
 }
 
+const SEND_TIMEOUT: Duration = Duration::from_secs(30);
+
 async fn pass(queue: &RetryQueue, network: &Network, seconds: u64) {
 	tokio::time::advance(Duration::from_secs(seconds)).await;
-	queue.send_ready(network).await;
+	queue.send_ready(network, SEND_TIMEOUT).await;
+}
+
+/// Queue a message made just now.
+async fn queue_new(queue: &RetryQueue, device: Uuid, message: SyncMessage) {
+	let made = queue.next_order();
+	queue.enqueue(device, message, made).await;
+}
+
+/// Report a direct send of a message made just now.
+fn send_new(queue: &RetryQueue, device: Uuid, message: &SyncMessage) {
+	queue.delivered(device, message, queue.next_order());
 }
 
 /// Warnings logged on this thread while the guard lives.
@@ -128,7 +147,7 @@ fn drop_warnings(log: &Mutex<Vec<u8>>) -> usize {
 async fn a_successful_retry_removes_the_message() {
 	let (log, _guard) = capture_warnings();
 	let (queue, network) = (RetryQueue::new(), Network::default());
-	queue.enqueue(Uuid::new_v4(), text("a")).await;
+	queue_new(&queue, Uuid::new_v4(), text("a")).await;
 
 	pass(&queue, &network, 4).await;
 	assert!(network.sent().is_empty());
@@ -148,7 +167,7 @@ async fn repeated_failure_backs_off_and_drops_at_the_limit() {
 	let (log, _guard) = capture_warnings();
 	let (queue, network) = (RetryQueue::new(), Network::default());
 	network.fail("a");
-	queue.enqueue(Uuid::new_v4(), text("a")).await;
+	queue_new(&queue, Uuid::new_v4(), text("a")).await;
 
 	for delay in [5, 10, 20, 40, 80] {
 		pass(&queue, &network, delay - 1).await;
@@ -169,7 +188,7 @@ async fn mixed_results_in_one_batch() {
 	let device = Uuid::new_v4();
 	network.fail("b");
 	for name in ["a", "b", "c"] {
-		queue.enqueue(device, text(name)).await;
+		queue_new(&queue, device, text(name)).await;
 	}
 
 	pass(&queue, &network, 5).await;
@@ -189,19 +208,19 @@ async fn a_canceled_send_keeps_the_batch() {
 	network.hanging.lock().unwrap().insert("b".to_string());
 	let device = Uuid::new_v4();
 	for name in ["a", "b", "c"] {
-		queue.enqueue(device, text(name)).await;
+		queue_new(&queue, device, text(name)).await;
 	}
 	tokio::time::advance(Duration::from_secs(5)).await;
 
 	let sender = tokio::spawn({
 		let (queue, network) = (queue.clone(), network.clone());
-		async move { queue.send_ready(network.as_ref()).await }
+		async move { queue.send_ready(network.as_ref(), SEND_TIMEOUT).await }
 	});
 	network.hung.notified().await;
 	assert_eq!(network.sent(), ["a", "b"]);
 
 	// Nothing leased is handed out twice.
-	queue.send_ready(network.as_ref()).await;
+	queue.send_ready(network.as_ref(), SEND_TIMEOUT).await;
 	assert!(network.sent().is_empty());
 
 	sender.abort();
@@ -209,7 +228,7 @@ async fn a_canceled_send_keeps_the_batch() {
 	assert_eq!(queue.len().await, 2);
 
 	network.recover("b");
-	queue.send_ready(network.as_ref()).await;
+	queue.send_ready(network.as_ref(), SEND_TIMEOUT).await;
 	assert_eq!(network.sent(), ["b", "c"]);
 	assert!(queue.is_empty().await);
 }
@@ -219,18 +238,18 @@ async fn a_panicking_send_keeps_the_message() {
 	let queue = Arc::new(RetryQueue::new());
 	let network = Arc::new(Network::default());
 	network.panicking.lock().unwrap().insert("a".to_string());
-	queue.enqueue(Uuid::new_v4(), text("a")).await;
+	queue_new(&queue, Uuid::new_v4(), text("a")).await;
 	tokio::time::advance(Duration::from_secs(5)).await;
 
 	let sender = tokio::spawn({
 		let (queue, network) = (queue.clone(), network.clone());
-		async move { queue.send_ready(network.as_ref()).await }
+		async move { queue.send_ready(network.as_ref(), SEND_TIMEOUT).await }
 	});
 	assert!(sender.await.unwrap_err().is_panic());
 	assert_eq!(network.sent(), ["a"]);
 
 	network.recover("a");
-	queue.send_ready(network.as_ref()).await;
+	queue.send_ready(network.as_ref(), SEND_TIMEOUT).await;
 	assert_eq!(network.sent(), ["a"]);
 	assert!(queue.is_empty().await);
 }
@@ -242,8 +261,8 @@ async fn messages_for_an_unpaired_device_are_discarded() {
 	let (gone, kept) = (Uuid::new_v4(), Uuid::new_v4());
 	network.fail("gone");
 	network.fail("kept");
-	queue.enqueue(gone, text("gone")).await;
-	queue.enqueue(kept, text("kept")).await;
+	queue_new(&queue, gone, text("gone")).await;
+	queue_new(&queue, kept, text("kept")).await;
 	pass(&queue, &network, 5).await;
 	assert_eq!(network.sent(), ["gone", "kept"]);
 
@@ -309,9 +328,9 @@ async fn an_older_change_is_not_retried_after_a_newer_one_succeeds() {
 	let (queue, network) = (RetryQueue::new(), Network::default());
 	let (device, record, other) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
 	network.fail("old");
-	queue.enqueue(device, shared("old", record, 1)).await;
-	queue.enqueue(device, shared("other", other, 1)).await;
-	queue.enqueue(device, shared("new", record, 2)).await;
+	queue_new(&queue, device, shared("old", record, 1)).await;
+	queue_new(&queue, device, shared("other", other, 1)).await;
+	queue_new(&queue, device, shared("new", record, 2)).await;
 	network.fail("other");
 
 	pass(&queue, &network, 5).await;
@@ -327,14 +346,12 @@ async fn a_direct_send_replaces_older_queued_data_for_that_device() {
 	let (queue, network) = (RetryQueue::new(), Network::default());
 	let (device, second) = (Uuid::new_v4(), Uuid::new_v4());
 	let (a, b) = (Uuid::new_v4(), Uuid::new_v4());
-	queue
-		.enqueue(device, batch(&[(a, "a1", 1), (b, "b1", 1)]))
-		.await;
-	queue.enqueue(device, state(a, "a0", 0)).await;
-	queue.enqueue(device, state(a, "a3", 3)).await;
-	queue.enqueue(second, state(a, "second", 1)).await;
+	queue_new(&queue, device, batch(&[(a, "a1", 1), (b, "b1", 1)])).await;
+	queue_new(&queue, device, state(a, "a0", 0)).await;
+	queue_new(&queue, device, state(a, "a3", 3)).await;
+	queue_new(&queue, second, state(a, "second", 1)).await;
 
-	queue.delivered(device, &batch(&[(a, "a2", 2)]));
+	send_new(&queue, device, &batch(&[(a, "a2", 2)]));
 
 	pass(&queue, &network, 5).await;
 	assert_eq!(network.sent(), ["b1", "a3", "second"]);
@@ -344,9 +361,159 @@ async fn a_direct_send_replaces_older_queued_data_for_that_device() {
 async fn an_older_shared_change_does_not_replace_a_newer_one() {
 	let (queue, network) = (RetryQueue::new(), Network::default());
 	let (device, record) = (Uuid::new_v4(), Uuid::new_v4());
-	queue.enqueue(device, shared("new", record, 2)).await;
-	queue.delivered(device, &shared("old", record, 1));
+	queue_new(&queue, device, shared("new", record, 2)).await;
+	send_new(&queue, device, &shared("old", record, 1));
 
 	pass(&queue, &network, 5).await;
 	assert_eq!(network.sent(), ["new"]);
+}
+
+/// Spawn a pass and wait until its send of a hanging message has started.
+async fn start_pass(
+	queue: &Arc<RetryQueue>,
+	network: &Arc<Network>,
+) -> tokio::task::JoinHandle<()> {
+	tokio::time::advance(Duration::from_secs(5)).await;
+	let sender = tokio::spawn({
+		let (queue, network) = (queue.clone(), network.clone());
+		async move { queue.send_ready(network.as_ref(), SEND_TIMEOUT).await }
+	});
+	network.hung.notified().await;
+	sender
+}
+
+/// The clock steps back between two changes, so the newer one has the
+/// earlier timestamp.
+#[tokio::test(start_paused = true)]
+async fn a_retry_keeps_a_later_change_stamped_earlier_by_the_clock() {
+	let (queue, network) = (RetryQueue::new(), Network::default());
+	let (device, record) = (Uuid::new_v4(), Uuid::new_v4());
+	queue_new(&queue, device, state(record, "a", 100)).await;
+	queue_new(&queue, device, state(record, "b", 90)).await;
+	queue_new(&queue, device, batch(&[(record, "c", 80)])).await;
+
+	pass(&queue, &network, 5).await;
+	assert_eq!(network.sent(), ["a", "b", "c"]);
+	assert!(queue.is_empty().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_direct_send_keeps_a_change_made_after_it() {
+	let (queue, network) = (RetryQueue::new(), Network::default());
+	let (device, record) = (Uuid::new_v4(), Uuid::new_v4());
+	let earlier = queue.next_order();
+	queue_new(&queue, device, state(record, "b", 90)).await;
+	queue_new(&queue, device, batch(&[(record, "c", 80)])).await;
+
+	queue.delivered(device, &state(record, "a", 100), earlier);
+
+	pass(&queue, &network, 5).await;
+	assert_eq!(network.sent(), ["b", "c"]);
+}
+
+/// A send that fails late queues its message after newer ones.
+#[tokio::test(start_paused = true)]
+async fn a_change_made_earlier_but_queued_later_is_replaced() {
+	let (queue, network) = (RetryQueue::new(), Network::default());
+	let (device, record) = (Uuid::new_v4(), Uuid::new_v4());
+	let (older, newer) = (queue.next_order(), queue.next_order());
+	queue.enqueue(device, state(record, "new", 2), newer).await;
+	queue.enqueue(device, state(record, "old", 1), older).await;
+
+	pass(&queue, &network, 5).await;
+	assert_eq!(network.sent(), ["new"]);
+	assert!(queue.is_empty().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_hung_send_times_out_and_the_others_still_go() {
+	let (queue, network) = (RetryQueue::new(), Network::default());
+	network.hanging.lock().unwrap().insert("a".to_string());
+	let device = Uuid::new_v4();
+	queue_new(&queue, device, text("a")).await;
+	queue_new(&queue, device, text("b")).await;
+
+	let started = Instant::now() + Duration::from_secs(5);
+	tokio::time::timeout(Duration::from_secs(3600), pass(&queue, &network, 5))
+		.await
+		.expect("the hung send stalled the queue");
+	assert_eq!(started.elapsed(), SEND_TIMEOUT);
+	assert_eq!(network.sent(), ["a", "b"]);
+	assert_eq!(queue.len().await, 1);
+
+	// It counts as a failed attempt, with the usual backoff.
+	network.recover("a");
+	pass(&queue, &network, 9).await;
+	assert!(network.sent().is_empty());
+	pass(&queue, &network, 1).await;
+	assert_eq!(network.sent(), ["a"]);
+	assert!(queue.is_empty().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_message_replaced_while_in_flight_is_not_sent_again() {
+	for fails in [false, true] {
+		let queue = Arc::new(RetryQueue::new());
+		let network = Arc::new(Network::default());
+		network.hanging.lock().unwrap().insert("old".to_string());
+		if fails {
+			network.fail("old");
+		}
+		let (device, record) = (Uuid::new_v4(), Uuid::new_v4());
+		queue_new(&queue, device, shared("old", record, 1)).await;
+		let sender = start_pass(&queue, &network).await;
+
+		send_new(&queue, device, &shared("new", record, 2));
+		assert!(queue.is_empty().await);
+		network.release.notify_one();
+		sender.await.unwrap();
+
+		assert!(queue.is_empty().await);
+		assert_eq!(network.sent(), ["old"]);
+	}
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_batch_trimmed_while_in_flight_retries_only_the_rest() {
+	let queue = Arc::new(RetryQueue::new());
+	let network = Arc::new(Network::default());
+	network.hanging.lock().unwrap().insert("a1+b1".to_string());
+	network.fail("a1+b1");
+	let (device, a, b) = (Uuid::new_v4(), Uuid::new_v4(), Uuid::new_v4());
+	queue_new(&queue, device, batch(&[(a, "a1", 1), (b, "b1", 1)])).await;
+	let sender = start_pass(&queue, &network).await;
+
+	send_new(&queue, device, &state(a, "a2", 2));
+	network.release.notify_one();
+	sender.await.unwrap();
+	assert_eq!(network.sent(), ["a1+b1"]);
+
+	pass(&queue, &network, 10).await;
+	assert_eq!(network.sent(), ["b1"]);
+	assert!(queue.is_empty().await);
+}
+
+#[tokio::test(start_paused = true)]
+async fn unpairing_while_a_send_is_in_flight() {
+	for fails in [false, true] {
+		let (log, _guard) = capture_warnings();
+		let queue = Arc::new(RetryQueue::new());
+		let network = Arc::new(Network::default());
+		network.hanging.lock().unwrap().insert("a".to_string());
+		if fails {
+			network.fail("a");
+		}
+		let device = Uuid::new_v4();
+		queue_new(&queue, device, text("a")).await;
+		queue_new(&queue, device, text("b")).await;
+		let sender = start_pass(&queue, &network).await;
+
+		network.unpaired.lock().unwrap().insert(device);
+		network.release.notify_one();
+		sender.await.unwrap();
+
+		assert!(queue.is_empty().await);
+		assert_eq!(network.sent(), ["a"]);
+		assert_eq!(drop_warnings(&log), 0);
+	}
 }
