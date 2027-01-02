@@ -100,7 +100,10 @@ impl LibraryAction for DecisionRunAction {
 					path.display()
 				))
 			};
-			let source_id = index.source_id_for(&path).ok_or_else(not_tracked)?;
+			let (source_id, _) = index
+				.source_reached_by(&path)
+				.await
+				.ok_or_else(not_tracked)?;
 			registry::get(library.db().conn(), source_id)
 				.await
 				.map_err(|_| not_tracked())?;

@@ -73,6 +73,17 @@ impl LibraryAction for IndexingAction {
 		let mut last_handle: Option<JobHandle> = None;
 
 		for path in &self.input.paths {
+			// The walk fills the map under the spelling every lookup uses.
+			// Only macOS has a second spelling. Elsewhere the path is walked
+			// as it was asked for.
+			let path = if cfg!(target_os = "macos") {
+				context
+					.volume_index()
+					.spelled_path(&context.volume_manager, path)
+					.await
+			} else {
+				path.clone()
+			};
 			let sd_path = crate::domain::addressing::SdPath::local(path.clone());
 
 			let mut config = IndexerJobConfig::new(sd_path, self.input.scope, false);
@@ -82,7 +93,7 @@ impl LibraryAction for IndexingAction {
 
 			let mut job = IndexerJob::new(config);
 			// A folder already being walked is joined, which takes its claim.
-			if let Some(walk) = context.volume_index().running_walk(path) {
+			if let Some(walk) = context.volume_index().running_walk(&path) {
 				job.set_walk(walk, false);
 			}
 			let handle = library

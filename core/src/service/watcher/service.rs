@@ -87,6 +87,8 @@ pub struct FsWatcherService {
 	is_running: AtomicBool,
 	/// Configuration
 	config: FsWatcherServiceConfig,
+	/// Set once the startup reconcile of the registered sources has finished.
+	startup_reconciled: tokio::sync::watch::Sender<bool>,
 }
 
 impl FsWatcherService {
@@ -104,6 +106,7 @@ impl FsWatcherService {
 			fs_event_handler: FsEventHandler::new_unconnected(context),
 			is_running: AtomicBool::new(false),
 			config,
+			startup_reconciled: tokio::sync::watch::channel(false).0,
 		}
 	}
 
@@ -337,7 +340,16 @@ impl FsWatcherService {
 			// The maps hold what was true when the daemon stopped; this is
 			// where what changed since reaches them.
 			crate::ops::indexing::reconcile::reconcile_attached_sources(self.context.clone()).await;
+			self.startup_reconciled.send_replace(true);
 		});
+	}
+
+	/// Wait for the startup reconcile to finish. It runs whether or not the
+	/// watcher itself is enabled.
+	pub async fn startup_reconciled(&self) {
+		let mut reconciled = self.startup_reconciled.subscribe();
+		// The sender lives as long as `self`, so this cannot fail.
+		let _ = reconciled.wait_for(|done| *done).await;
 	}
 
 	/// Subscribe to filesystem events

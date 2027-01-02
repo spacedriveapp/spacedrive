@@ -2,9 +2,12 @@
 
 use super::{
 	input::FileCopyInput,
-	job::{CopyOptions, FileCopyJob},
+	job::{CopyOptions, FileCopyJob, CROSS_DEVICE_MOVE},
 	paths,
-	preflight::{cyclic_sources, refuse_cycle, CYCLE},
+	preflight::{
+		cross_device_moves, cyclic_sources, refuse_cross_device_move, refuse_cycle, CROSS_DEVICE,
+		CYCLE,
+	},
 };
 use crate::{
 	context::CoreContext,
@@ -22,6 +25,12 @@ use std::{path::PathBuf, sync::Arc};
 /// The `copy.cycle` refusal, spelled the same on every path that raises it.
 pub(super) fn cycle_message(source: &SdPath) -> String {
 	format!("{CYCLE}: a folder cannot be copied into itself: {source}")
+}
+
+/// The `copy.cross_device` refusal of a move, spelled the same on every path
+/// that raises it.
+pub(super) fn cross_device_move_message(source: &SdPath) -> String {
+	format!("{CROSS_DEVICE}: {}: {source}", CROSS_DEVICE_MOVE)
 }
 
 /// Internal enum for file conflict resolution strategies
@@ -180,6 +189,19 @@ impl FileCopyActionBuilder {
 		}
 	}
 
+	/// Refuse a move with a source on another device than the destination:
+	/// the transfer copies and never removes the source. Every source is
+	/// checked, and a copy across devices is left alone.
+	fn validate_cross_device_move(&mut self) {
+		for source in cross_device_moves(
+			&self.input.sources.paths,
+			&self.input.destination,
+			self.input.move_files,
+		) {
+			self.errors.push(cross_device_move_message(&source));
+		}
+	}
+
 	/// Fill in the device and spell every local source the way the filesystem
 	/// reads it, so a trailing separator or a `/` in a Windows path cannot fail
 	/// the existence check or hide a cycle.
@@ -220,6 +242,7 @@ impl ActionBuilder for FileCopyActionBuilder {
 		builder.validate_sources();
 		builder.validate_destination();
 		builder.validate_cycle();
+		builder.validate_cross_device_move();
 
 		if !builder.errors.is_empty() {
 			return Err(ActionBuildError::validations(builder.errors));
@@ -292,6 +315,11 @@ impl LibraryAction for FileCopyAction {
 		_context: Arc<CoreContext>,
 	) -> Result<Self::Output, ActionError> {
 		// An action built by hand skips the builder, so check again here.
+		refuse_cross_device_move(
+			&self.sources.paths,
+			&self.destination,
+			self.options.delete_after_copy,
+		)?;
 		refuse_cycle(
 			&self.sources.paths,
 			&self.destination,

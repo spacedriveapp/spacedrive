@@ -11,11 +11,11 @@
 //!
 //! The plan is read again from the index when the job starts, so each leaf's
 //! outcome records whether it matched what the plan said; the filesystem is
-//! live and a divergence is information, not a failure. The cursor is the
-//! last leaf settled, so a paused or interrupted job resumes past it rather
-//! than repeating a half-merged tree. With `consume_sources` a settled leaf
-//! is removed from its source and emptied directories are pruned from the
-//! bottom up, so the source ends holding exactly what the merge left
+//! live and a divergence is information, not a failure. A checkpoint holds
+//! every outcome and the last leaf settled, by its name in the source, and
+//! is written again as a run is interrupted. With `consume_sources` a settled
+//! leaf is removed from its source and emptied directories are pruned from
+//! the bottom up, so the source ends holding exactly what the merge left
 //! unsettled; on one volume a consumed leaf is renamed into place rather
 //! than copied and removed. A leaf is removed from its source only when it is
 //! what it was before it was read, its copy or duplicate is still in place,
@@ -41,13 +41,17 @@
 //! A name conflict that is left alone is not a failure, so it does not keep
 //! them. The mirror also knows each source folder by its file number, so one
 //! that was replaced, as when a drive is unmounted and leaves an empty mount
-//! point, stops the removal. The numbers are not saved. After a pause, only a
-//! missing cursor leaf shows that a source changed: nothing does before the
-//! first checkpoint, or when that leaf is still there and another source or
-//! folder was emptied.
+//! point, stops the removal. The numbers are not saved, so a resumed mirror
+//! removes nothing.
+//!
+//! A resumed merge that consumes goes by what is still in its sources: all of
+//! it is merged except what the checkpoint says was left there. One that
+//! copies passes everything up to the last leaf settled, whether or not that
+//! leaf is still there. Under Keep both, a numbered copy that already holds a
+//! leaf's bytes, and that no outcome accounts for, is taken for its copy.
 
 use std::{
-	collections::HashMap,
+	collections::{HashMap, HashSet},
 	ffi::OsString,
 	path::{Path, PathBuf},
 	time::Instant,
@@ -62,7 +66,11 @@ use crate::{
 	infra::{
 		action::preflight::PreviewContext,
 		api::SessionContext,
-		job::{generic_progress::GenericProgress, journal::Effect, prelude::*},
+		job::{
+			generic_progress::GenericProgress,
+			journal::{Effect, Recorded},
+			prelude::*,
+		},
 	},
 	ops::{
 		files::{
@@ -99,7 +107,7 @@ type Walked = HashMap<(usize, PathBuf), Option<FileNumber>>;
 #[derive(Debug, Serialize, Deserialize, Job)]
 pub struct FolderMergeJob {
 	pub input: FileMergeInput,
-	/// The last leaf settled, which a resumed job walks up to and past.
+	/// The last leaf settled, by its path in the source.
 	pub cursor: Option<Cursor>,
 	pub outcomes: Vec<MergeOutcome>,
 
@@ -202,9 +210,9 @@ impl crate::infra::job::traits::DynJob for FolderMergeJob {
 
 /// What a checkpoint carries, so an interrupted job picks up where it was.
 #[derive(Debug, Serialize, Deserialize)]
-struct Resume {
-	cursor: Option<Cursor>,
-	outcomes: Vec<MergeOutcome>,
+pub(super) struct Resume {
+	pub(super) cursor: Option<Cursor>,
+	pub(super) outcomes: Vec<MergeOutcome>,
 }
 
 impl FolderMergeJob {
@@ -228,13 +236,36 @@ impl JobHandler for FolderMergeJob {
 		if let Some(refusal) = self.input.mirror_refusal() {
 			return Err(JobError::execution(refusal));
 		}
-		if let Some(resume) = ctx.load_state::<Resume>().await? {
-			self.cursor = resume.cursor;
-			self.outcomes = resume.outcomes;
+		// A run before this one left a checkpoint, or, if it was saved by a
+		// build that wrote none this early, a journal.
+		let saved = ctx.load_state::<Resume>().await?;
+		let journaled = ctx.library().jobs().database().journal(ctx.id()).await?;
+		let resumed = saved.is_some() || self.cursor.is_some() || !journaled.is_empty();
+		match saved {
+			Some(saved) => {
+				self.cursor = saved.cursor;
+				self.outcomes = saved.outcomes;
+			}
+			// Written before anything changes, so that no later run takes
+			// itself for the first.
+			None => {
+				ctx.save_state(&Resume {
+					cursor: self.cursor.clone(),
+					outcomes: self.outcomes.clone(),
+				})
+				.await?
+			}
 		}
-		if let Some(cursor) = &self.cursor {
-			ctx.log(format!("Resuming past {}", cursor.path));
+		if resumed {
+			ctx.log(match &self.cursor {
+				Some(cursor) => format!("Resuming after {}", cursor.path),
+				None => "Resuming".to_string(),
+			});
 		}
+		let nothing = match resumed {
+			true => "nothing more was merged or removed",
+			false => "nothing was merged or removed",
+		};
 
 		let destination = self
 			.input
@@ -252,9 +283,7 @@ impl JobHandler for FolderMergeJob {
 		let mut sources = Vec::with_capacity(self.input.sources.paths.len());
 		for source in &self.input.sources.paths {
 			let path = source.as_local_path().ok_or_else(|| {
-				JobError::execution(format!(
-					"{source} is not on this device, so nothing was merged or removed"
-				))
+				JobError::execution(format!("{source} is not on this device, so {nothing}"))
 			})?;
 			sources.push(path.to_path_buf());
 		}
@@ -267,7 +296,7 @@ impl JobHandler for FolderMergeJob {
 				.is_ok_and(|meta| meta.is_dir())
 			{
 				return Err(JobError::execution(format!(
-					"{} is not a folder, so nothing was merged or removed",
+					"{} is not a folder, so {nothing}",
 					source.display()
 				)));
 			}
@@ -306,34 +335,52 @@ impl JobHandler for FolderMergeJob {
 			moving,
 			plan,
 		);
-		merge.resuming = self.cursor.clone();
-		merge.cursor = self.cursor.take();
-		merge.outcomes = std::mem::take(&mut self.outcomes);
+		if resumed {
+			let (cursor, outcomes) = (self.cursor.take(), std::mem::take(&mut self.outcomes));
+			merge.resume(&sources, &destination, cursor, outcomes).await;
+		}
 		merge.total = total;
 
 		for (index, source) in sources.iter().enumerate() {
 			if let Err(error) = merge.folder(index, source, &destination).await {
-				merge.journal().await;
+				if let Err(unsaved) = merge.save().await {
+					ctx.log(format!("Could not save where the merge stopped: {unsaved}"));
+				}
 				return Err(error);
 			}
 		}
 		let mut run = merge.finish().await?;
 
-		let kept = mirror.as_ref().and_then(|_| run.keeps_extras());
+		// A run that was stopped while it removed extras had removed these.
+		let removed_before = match mirror {
+			Some(_) => trashed_extras(&journaled, &destination, &run.outcomes),
+			None => 0,
+		};
+		let kept = mirror.as_ref().and_then(|_| {
+			run.keeps_extras().or_else(|| {
+				resumed.then(|| {
+					"the merge was resumed, so it cannot tell whether a source changed while it was stopped; run it again to remove them".to_string()
+				})
+			})
+		});
 		let removed_extras = match &mut mirror {
 			Some(_) if kept.is_some() => {
 				let why = kept.as_deref().unwrap_or_default();
-				ctx.log(format!(
-					"No extras were removed from the destination: {why}"
-				));
+				ctx.log(match removed_before {
+					0 => format!("No extras were removed from the destination: {why}"),
+					_ => format!(
+						"{removed_before} extras were removed from the destination before the merge was stopped, and no more since: {why}"
+					),
+				});
 				for outcome in &mut run.outcomes {
 					if let MergeResult::Failed { error } = &mut outcome.result {
-						error.push_str(
-							"; because of this, no extras were removed from the destination",
-						);
+						error.push_str(match removed_before {
+							0 => "; because of this, no extras were removed from the destination",
+							_ => "; because of this, no more extras were removed from the destination",
+						});
 					}
 				}
-				0
+				removed_before
 			}
 			Some(mirror) => {
 				mirror.walked = std::mem::take(&mut run.walked);
@@ -394,8 +441,11 @@ impl JobHandler for FolderMergeJob {
 					output.copied,
 					output.skipped_duplicates + output.skipped_policy + output.junk,
 					output.conflicts,
-					kept.map(|why| format!("; extras were kept because {why}"))
-						.unwrap_or_default()
+					kept.map(|why| match removed_extras {
+						0 => format!("; extras were kept because {why}"),
+						_ => format!("; the remaining extras were kept because {why}"),
+					})
+					.unwrap_or_default()
 				),
 			)
 			.with_completion(total, total)
@@ -448,8 +498,6 @@ pub(crate) struct MergeRun {
 	pub(crate) consumed: u64,
 	/// Whether something in a source could not be read.
 	pub(crate) unread: bool,
-	/// Whether a resumed merge never came to the leaf it had stopped at.
-	lost_place: bool,
 	walked: Walked,
 }
 
@@ -464,9 +512,6 @@ impl MergeRun {
 			.count();
 		match failed {
 			_ if self.unread => Some("something in a source could not be read".to_string()),
-			_ if self.lost_place => {
-				Some("the item the merge had stopped at is no longer in its source".to_string())
-			}
 			0 => None,
 			1 => Some("1 item failed".to_string()),
 			_ => Some(format!("{failed} items failed")),
@@ -491,8 +536,16 @@ pub(crate) struct Merge<'a, 'c> {
 	own: OwnItems,
 	plan: HashMap<String, ChangeKind>,
 	total: u64,
-	/// The cursor a resumed job walks up to; leaves before it are done.
-	resuming: Option<Cursor>,
+	/// Whether a run before this one did part of the merge.
+	resumed: bool,
+	/// Where a resumed merge that copies had stopped.
+	stopped_at: Option<Cursor>,
+	/// What an earlier run settled and is still in its source, each with
+	/// whether it is a folder to stay out of.
+	settled: HashMap<(usize, String), bool>,
+	/// Where a resumed merge writes, and the copies its outcomes account for.
+	destination: PathBuf,
+	accounted: HashSet<String>,
 	cursor: Option<Cursor>,
 	outcomes: Vec<MergeOutcome>,
 	since_checkpoint: usize,
@@ -514,6 +567,8 @@ struct Settled {
 	previous: Option<PathBuf>,
 	/// What a confirmed duplicate was before the two were compared.
 	compared: Option<Stamp>,
+	/// Where a duplicate is, when not at the leaf's own name.
+	held: Option<PathBuf>,
 	/// Whether the leaf was renamed into place, so nothing is left to
 	/// remove from the source.
 	moved: bool,
@@ -528,6 +583,7 @@ impl Settled {
 			written: None,
 			previous: None,
 			compared: None,
+			held: None,
 			moved: false,
 			interrupted: false,
 		}
@@ -563,7 +619,11 @@ impl<'a, 'c> Merge<'a, 'c> {
 			own: OwnItems::default(),
 			total: plan.len() as u64,
 			plan,
-			resuming: None,
+			resumed: false,
+			stopped_at: None,
+			settled: HashMap::new(),
+			destination: PathBuf::new(),
+			accounted: HashSet::new(),
 			cursor: None,
 			outcomes: Vec::new(),
 			since_checkpoint: 0,
@@ -581,6 +641,93 @@ impl<'a, 'c> Merge<'a, 'c> {
 		self.method = method;
 		self.verify = verify;
 		self
+	}
+
+	/// Take up what an earlier run of this merge saved.
+	async fn resume(
+		&mut self,
+		sources: &[PathBuf],
+		destination: &Path,
+		cursor: Option<Cursor>,
+		outcomes: Vec<MergeOutcome>,
+	) {
+		self.resumed = true;
+		self.destination = destination.to_path_buf();
+		for outcome in &outcomes {
+			let stays = matches!(
+				outcome.result,
+				MergeResult::Conflict { .. }
+					| MergeResult::Failed { .. }
+					| MergeResult::Skipped {
+						reason: SkipReason::Policy
+					}
+			);
+			let folder = matches!(
+				outcome.result,
+				MergeResult::CreatedDirectory | MergeResult::MergedInto
+			);
+			// Only a copy kept beside a file can have a name that is not
+			// the one in the source.
+			let named_as_source = self.policy != MergeConflictPolicy::KeepBoth
+				|| !matches!(outcome.result, MergeResult::Copied { .. });
+			// A merge that consumes removed the rest, so a file at such a
+			// name now is one it has not seen.
+			if stays || folder || (!self.consume && named_as_source) {
+				let shut = matches!(
+					outcome.result,
+					MergeResult::Conflict { .. } | MergeResult::Failed { .. }
+				);
+				self.settled
+					.insert((outcome.source, outcome.path.clone()), shut);
+			}
+			if let MergeResult::Copied { bytes } | MergeResult::Replaced { bytes } = outcome.result
+			{
+				self.bytes += bytes;
+				// Not the folders: one stands for everything in it, and that
+				// can include files the merge did not put there.
+				self.own.add(&destination.join(&outcome.path)).await;
+			}
+			if !self.consume {
+				continue;
+			}
+			if folder {
+				let gone = match sources.get(outcome.source) {
+					Some(source) => tokio::fs::symlink_metadata(source.join(&outcome.path))
+						.await
+						.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
+					None => false,
+				};
+				self.pruned += u64::from(gone);
+			} else if !stays {
+				self.consumed += 1;
+			}
+		}
+		if !self.consume {
+			self.stopped_at = cursor.clone();
+		}
+		for outcome in &outcomes {
+			if !matches!(outcome.result, MergeResult::Copied { .. }) {
+				continue;
+			}
+			// A build that ended its cursor on a numbered name comes back to
+			// the leaf it is the copy of, which may then claim it.
+			let claimable = match (unnumbered(&outcome.path), sources.get(outcome.source)) {
+				(Some(original), Some(source)) => {
+					!self.done(outcome.source, &original)
+						&& tokio::fs::symlink_metadata(source.join(&original))
+							.await
+							.is_ok() && tokio::fs::symlink_metadata(source.join(&outcome.path))
+						.await
+						.is_err()
+				}
+				_ => false,
+			};
+			if !claimable {
+				self.accounted.insert(outcome.path.clone());
+			}
+		}
+		self.cursor = cursor;
+		self.outcomes = outcomes;
 	}
 
 	/// Share what the job has put in place outside this merge.
@@ -612,7 +759,6 @@ impl<'a, 'c> Merge<'a, 'c> {
 			bytes: self.bytes,
 			consumed: self.consumed,
 			unread: self.unread,
-			lost_place: self.resuming.is_some(),
 			walked: self.walked,
 		})
 	}
@@ -620,6 +766,19 @@ impl<'a, 'c> Merge<'a, 'c> {
 	/// Write the effects so far to the journal, for a run that stops early.
 	pub(crate) async fn journal(&mut self) {
 		self.ctx.record(std::mem::take(&mut self.effects)).await;
+	}
+
+	/// The journal first, so a checkpoint never claims a leaf whose effects
+	/// are not written. Saved even when the job has been told to stop.
+	async fn save(&mut self) -> JobResult<()> {
+		self.since_checkpoint = 0;
+		self.journal().await;
+		self.ctx
+			.save_state(&Resume {
+				cursor: self.cursor.clone(),
+				outcomes: self.outcomes.clone(),
+			})
+			.await
 	}
 
 	/// Merge one source folder into `destination`.
@@ -660,6 +819,8 @@ impl<'a, 'c> Merge<'a, 'c> {
 				};
 				let from = directory.join(&name);
 				let to = destination.join(&relative);
+				#[cfg(test)]
+				hold::reached(self.ctx, &from).await?;
 				let meta = match tokio::fs::symlink_metadata(&from).await {
 					Ok(meta) => meta,
 					// Named rather than passed over: the source still has it,
@@ -670,7 +831,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 							let result = MergeResult::Failed {
 								error: error.to_string(),
 							};
-							self.record(source, relative, result).await?;
+							// Not a place to resume from: the name may not be
+							// the one the walk sorted.
+							self.record(source, relative, None, result).await?;
 						}
 						continue;
 					}
@@ -688,6 +851,10 @@ impl<'a, 'c> Merge<'a, 'c> {
 					}
 				});
 				if meta.is_dir() {
+					// Left as it was by an earlier run, with all that is in it.
+					if self.settled.get(&(source, relative.clone())) == Some(&true) {
+						continue;
+					}
 					let done = self.done(source, &relative);
 					self.walked
 						.insert((source, PathBuf::from(&relative)), identity(&from));
@@ -702,7 +869,8 @@ impl<'a, 'c> Merge<'a, 'c> {
 										"the folder could not be read, so it was left as it is: {error}"
 									),
 								};
-								self.record(source, relative, result).await?;
+								let at = Some(relative.clone());
+								self.record(source, relative, at, result).await?;
 							}
 							continue;
 						}
@@ -730,9 +898,8 @@ impl<'a, 'c> Merge<'a, 'c> {
 							self.effects
 								.push(Effect::created(to.clone(), subject.as_ref()));
 						}
-						if !done || !self.failed_before(source, &relative) {
-							self.record(source, relative.clone(), result).await?;
-						}
+						let at = Some(relative.clone());
+						self.record(source, relative.clone(), at, result).await?;
 					}
 					if descend {
 						self.directory(source, names, &from, destination, &relative)
@@ -781,7 +948,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 					self.put_back(settled.previous, &to).await;
 					return Err(JobError::Interrupted);
 				}
-				let landed = settled.written.clone().unwrap_or_else(|| to.clone());
+				let landed = (settled.written.clone())
+					.or_else(|| settled.held.clone())
+					.unwrap_or_else(|| to.clone());
 				let consumed = self.consume
 					&& matches!(
 						settled.result,
@@ -817,10 +986,13 @@ impl<'a, 'c> Merge<'a, 'c> {
 							.is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound),
 					};
 					if let (Err(error), false) = (gone, removed) {
-						let done = match &settled.result {
-							MergeResult::Skipped { .. } => "",
-							_ => "copied, but ",
+						let done = match (&settled.result, &settled.written) {
+							(MergeResult::Skipped { .. }, _) => String::new(),
+							(_, None) => "copied, but ".to_string(),
+							(_, Some(at)) => format!("copied to {}, but ", at.display()),
 						};
+						// Recorded under the name that is still in the source.
+						settled.written = None;
 						settled.result = MergeResult::Failed {
 							error: format!(
 								"{done}the source {} was not removed: {error}",
@@ -844,8 +1016,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 						path.to_string_lossy()
 							.replace(std::path::MAIN_SEPARATOR, "/")
 					})
-					.unwrap_or(relative);
-				self.record(source, written, settled.result).await?;
+					.unwrap_or_else(|| relative.clone());
+				self.record(source, written, Some(relative), settled.result)
+					.await?;
 			}
 			Ok(())
 		})
@@ -897,25 +1070,53 @@ impl<'a, 'c> Merge<'a, 'c> {
 		}
 	}
 
-	/// Whether a resumed job has already settled this leaf. The cursor is
-	/// the last leaf done; reaching it ends the skipping.
-	fn done(&mut self, source: usize, relative: &str) -> bool {
-		let Some(cursor) = &self.resuming else {
-			return false;
-		};
-		if cursor.source == source && cursor.path == relative {
-			self.resuming = None;
-		}
-		true
+	/// Whether an earlier run has already settled this leaf.
+	fn done(&self, source: usize, relative: &str) -> bool {
+		self.settled.contains_key(&(source, relative.to_string()))
+			|| self.stopped_at.as_ref().is_some_and(|at| {
+				// The walk's order: by source, then name by name.
+				(source, Path::new(relative)) <= (at.source, Path::new(&at.path))
+			})
 	}
 
-	/// Whether a run before this one already reported this leaf as failed.
-	fn failed_before(&self, source: usize, relative: &str) -> bool {
-		self.outcomes.iter().any(|outcome| {
-			outcome.source == source
-				&& outcome.path == relative
-				&& matches!(outcome.result, MergeResult::Failed { .. })
-		})
+	/// A leaf of a resumed Keep both merge whose numbered copy is already
+	/// there, made by a run that did not get to record it.
+	async fn kept_already(&self, from: &Path, to: &Path) -> Option<Settled> {
+		if !self.resumed {
+			return None;
+		}
+		let meta = tokio::fs::symlink_metadata(from).await.ok()?;
+		let target = tokio::fs::read_link(from).await.ok();
+		for counter in 1.. {
+			let candidate = numbered_name(to, counter);
+			let there = tokio::fs::symlink_metadata(&candidate).await.ok()?;
+			let relative = candidate
+				.strip_prefix(&self.destination)
+				.ok()?
+				.to_string_lossy()
+				.replace(std::path::MAIN_SEPARATOR, "/");
+			if self.accounted.contains(&relative) {
+				continue;
+			}
+			let was = if let Some(target) = &target {
+				(tokio::fs::read_link(&candidate).await.ok().as_ref() == Some(target))
+					.then(|| Stamp::Link(target.clone()))
+			} else if there.is_file()
+				&& there.len() == meta.len()
+				&& identical(from, &candidate).await == Ok(true)
+			{
+				Some(Stamp::of_file(&there))
+			} else {
+				None
+			};
+			if let Some(was) = was {
+				return Some(Settled {
+					held: Some(candidate),
+					..Settled::duplicate(was)
+				});
+			}
+		}
+		None
 	}
 
 	async fn settle_directory(&self, to: &Path) -> MergeResult {
@@ -975,9 +1176,10 @@ impl<'a, 'c> Merge<'a, 'c> {
 					Resolution::Own => Settled::of(MergeResult::Conflict {
 						kind: ConflictKind::Sources,
 					}),
-					Resolution::KeepBoth(renamed) => {
-						self.place_link(from, &renamed, to, WhenTaken::Number).await
-					}
+					Resolution::KeepBoth(renamed) => match self.kept_already(from, to).await {
+						Some(settled) => settled,
+						None => self.place_link(from, &renamed, to, WhenTaken::Number).await,
+					},
 					Resolution::Skip => Settled::of(MergeResult::Skipped {
 						reason: SkipReason::Policy,
 					}),
@@ -1088,9 +1290,10 @@ impl<'a, 'c> Merge<'a, 'c> {
 					Resolution::Own => Settled::of(MergeResult::Conflict {
 						kind: ConflictKind::Sources,
 					}),
-					Resolution::KeepBoth(renamed) => {
-						self.place(from, &renamed, to, WhenTaken::Number).await
-					}
+					Resolution::KeepBoth(renamed) => match self.kept_already(from, to).await {
+						Some(settled) => settled,
+						None => self.place(from, &renamed, to, WhenTaken::Number).await,
+					},
 					Resolution::Skip => Settled::of(MergeResult::Skipped {
 						reason: SkipReason::Policy,
 					}),
@@ -1160,6 +1363,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 	) -> Settled {
 		let landed = placing.landed().unwrap_or(to);
 		let moved = self.moving && placed.is_ok();
+		// A failure is recorded under the name in the source: a resumed merge
+		// would take a numbered one for another item there.
+		let written = (placed.is_ok() && landed != asked).then(|| landed.to_path_buf());
 		Settled {
 			result: match placed {
 				Ok(bytes) => MergeResult::Copied { bytes },
@@ -1172,9 +1378,10 @@ impl<'a, 'c> Merge<'a, 'c> {
 					error: error.to_string(),
 				},
 			},
-			written: (landed != asked).then(|| landed.to_path_buf()),
+			written,
 			previous: None,
 			compared: None,
+			held: None,
 			moved,
 			interrupted: false,
 		}
@@ -1226,9 +1433,18 @@ impl<'a, 'c> Merge<'a, 'c> {
 			.await
 	}
 
-	/// Keep the outcome, move the cursor past the leaf, and checkpoint every
-	/// so often.
-	async fn record(&mut self, source: usize, path: String, result: MergeResult) -> JobResult<()> {
+	/// Keep the outcome, move the cursor to `at`, the leaf's path in its
+	/// source, and checkpoint every so often.
+	async fn record(
+		&mut self,
+		source: usize,
+		path: String,
+		at: Option<String>,
+		result: MergeResult,
+	) -> JobResult<()> {
+		if self.resumed && matches!(result, MergeResult::Copied { .. }) {
+			self.accounted.insert(path.clone());
+		}
 		if let MergeResult::Copied { bytes } | MergeResult::Replaced { bytes } = &result {
 			self.bytes += *bytes;
 		}
@@ -1252,14 +1468,12 @@ impl<'a, 'c> Merge<'a, 'c> {
 		}
 		self.outcomes.push(MergeOutcome {
 			source,
-			path: path.clone(),
+			path,
 			result,
 			planned,
 			diverged,
 		});
-		// Until a resumed job is past the old cursor, that is still the last
-		// leaf settled.
-		if self.resuming.is_none() {
+		if let Some(path) = at {
 			self.cursor = Some(Cursor { source, path });
 		}
 
@@ -1281,17 +1495,9 @@ impl<'a, 'c> Merge<'a, 'c> {
 		Ok(())
 	}
 
-	/// The journal first, so a checkpoint never claims a leaf whose effects
-	/// are not written.
 	async fn checkpoint(&mut self) -> JobResult<()> {
-		self.since_checkpoint = 0;
-		self.journal().await;
-		self.ctx
-			.checkpoint_with_state(&Resume {
-				cursor: self.cursor.clone(),
-				outcomes: self.outcomes.clone(),
-			})
-			.await
+		self.save().await?;
+		self.ctx.check_interrupt().await
 	}
 }
 
@@ -1341,6 +1547,16 @@ async fn identical(a: &Path, b: &Path) -> Result<bool, String> {
 /// A numbered name beside `path` that nothing holds, in the convention copy
 /// uses.
 pub(crate) async fn unique_name(path: &Path) -> PathBuf {
+	for counter in 1.. {
+		let candidate = numbered_name(path, counter);
+		if tokio::fs::symlink_metadata(&candidate).await.is_err() {
+			return candidate;
+		}
+	}
+	unreachable!("the counter never runs out")
+}
+
+fn numbered_name(path: &Path, counter: u32) -> PathBuf {
 	let parent = path.parent().unwrap_or(Path::new(""));
 	let name = path
 		.file_name()
@@ -1350,13 +1566,20 @@ pub(crate) async fn unique_name(path: &Path) -> PathBuf {
 		Some((stem, extension)) => (stem.to_string(), format!(".{extension}")),
 		None => (name.clone(), String::new()),
 	};
-	for counter in 1.. {
-		let candidate = parent.join(format!("{stem} ({counter}){extension}"));
-		if tokio::fs::symlink_metadata(&candidate).await.is_err() {
-			return candidate;
+	parent.join(format!("{stem} ({counter}){extension}"))
+}
+
+/// The name a numbered name was made from.
+fn unnumbered(path: &str) -> Option<String> {
+	let (stem, extension) = match path.rsplit_once('.') {
+		Some((stem, extension)) if !extension.contains(['/', ')']) => {
+			(stem, format!(".{extension}"))
 		}
-	}
-	unreachable!("the counter never runs out")
+		_ => (path, String::new()),
+	};
+	let (stem, counter) = stem.strip_suffix(')')?.rsplit_once(" (")?;
+	counter.parse::<u32>().ok()?;
+	Some(format!("{stem}{extension}"))
 }
 
 /// Whether an outcome is what the plan said. A candidate duplicate the job
@@ -1558,6 +1781,31 @@ fn stopped(why: String, removed: u64) -> JobError {
 	})
 }
 
+/// How many files an earlier run removed as extras: what the journal says
+/// was trashed from the destination at a path the merge settled nothing at.
+fn trashed_extras(journaled: &[Recorded], destination: &Path, outcomes: &[MergeOutcome]) -> u64 {
+	let settled: HashSet<&Path> = outcomes
+		.iter()
+		.map(|outcome| Path::new(&outcome.path))
+		.collect();
+	// By number, not by spelling: a resumed job can spell its paths another
+	// way than the run that journaled them.
+	let number = identity(destination);
+	journaled
+		.iter()
+		.filter(|recorded| {
+			let Effect::Trashed { from, .. } = &recorded.effect else {
+				return false;
+			};
+			let at = from.ancestors().skip(1).find(|folder| {
+				*folder == destination || (number.is_some() && identity(folder) == number)
+			});
+			at.and_then(|folder| from.strip_prefix(folder).ok())
+				.is_some_and(|relative| !settled.contains(relative))
+		})
+		.count() as u64
+}
+
 /// Trash every file beneath the destination that no source holds at the
 /// same relative path, then prune the directories no source has, bottom
 /// up. Junk is left alone, as it is never copied. Answers with how many
@@ -1623,8 +1871,10 @@ async fn remove_extras(ctx: &JobContext<'_>, mirror: &Mirror) -> JobResult<u64> 
 		(folder.to_path_buf(), numbers.get(folder).copied().flatten())
 	};
 	for relative in extras {
-		ctx.check_interrupt().await?;
 		let path = destination.join(&relative);
+		#[cfg(test)]
+		hold::reached(ctx, &path).await?;
+		ctx.check_interrupt().await?;
 		before_unlinking(&path).map_err(|error| stopped(error.to_string(), removed))?;
 		let (folder, number) = number(&relative);
 		if mirror
@@ -1691,9 +1941,76 @@ async fn assertions_left(ctx: &JobContext<'_>, sources: &[SdPath]) -> i64 {
 	count
 }
 
+/// Holds a merge before an entry, so that a test can pause it there through
+/// the job manager.
+#[cfg(test)]
+pub(super) mod hold {
+	use std::{
+		path::{Path, PathBuf},
+		sync::Mutex,
+	};
+
+	use tokio::sync::oneshot::{self, error::TryRecvError};
+
+	use crate::infra::job::prelude::*;
+
+	type Held = (PathBuf, oneshot::Sender<()>, oneshot::Receiver<()>);
+
+	static HELD: Mutex<Vec<Held>> = Mutex::new(Vec::new());
+
+	/// The first answers when a merge is at `path`, where it stays until it
+	/// is interrupted or the second is sent.
+	pub(in super::super) fn at(path: &Path) -> (oneshot::Receiver<()>, oneshot::Sender<()>) {
+		let (reached, is_reached) = oneshot::channel();
+		let (release, released) = oneshot::channel();
+		HELD.lock()
+			.unwrap()
+			.push((path.to_path_buf(), reached, released));
+		(is_reached, release)
+	}
+
+	pub(super) async fn reached(ctx: &JobContext<'_>, path: &Path) -> JobResult<()> {
+		// A resumed job can spell a temporary folder through the data
+		// volume's mount.
+		// Compared as paths: Windows takes either separator.
+		let plain = |path: &Path| {
+			path.strip_prefix("/System/Volumes/Data")
+				.map(|rest| Path::new("/").join(rest))
+				.unwrap_or_else(|_| path.to_path_buf())
+		};
+		let held = {
+			let mut held = HELD.lock().unwrap();
+			let index = held.iter().position(|(at, ..)| plain(at) == plain(path));
+			index.map(|index| held.remove(index))
+		};
+		let Some((_, reached, mut released)) = held else {
+			return Ok(());
+		};
+		let _ = reached.send(());
+		while released.try_recv() == Err(TryRecvError::Empty) {
+			ctx.check_interrupt().await?;
+			tokio::task::yield_now().await;
+		}
+		Ok(())
+	}
+}
+
 #[cfg(test)]
 mod tests {
 	use super::*;
+
+	#[test]
+	fn a_numbered_name_gives_back_the_name_it_was_made_from() {
+		for (numbered, name) in [
+			("a (1).txt", "a.txt"),
+			("sub.d/a (12)", "sub.d/a"),
+			("a (1) (2).txt", "a (1).txt"),
+		] {
+			assert_eq!(unnumbered(numbered).as_deref(), Some(name));
+		}
+		assert_eq!(unnumbered("a (one).txt"), None);
+		assert_eq!(unnumbered("a.txt"), None);
+	}
 
 	/// The refusal where a replaced source could not be noticed.
 	#[test]

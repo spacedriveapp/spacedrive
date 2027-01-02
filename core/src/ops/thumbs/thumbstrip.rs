@@ -45,8 +45,9 @@ impl CoreAction for ThumbstripRequestAction {
 	}
 
 	async fn execute(self, context: Arc<CoreContext>) -> Result<Self::Output, ActionError> {
+		let path = context.volume_index().path_in_source(self.path).await;
 		Ok(ThumbstripRequestOutput {
-			thumbstrip: context.thumbs.request_thumbstrip(&self.path).await,
+			thumbstrip: context.thumbs.request_thumbstrip(&path).await,
 		})
 	}
 
