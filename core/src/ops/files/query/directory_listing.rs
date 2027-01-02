@@ -297,10 +297,10 @@ impl DirectoryListingQuery {
 		// and only the volume's spelling lands in the partition the volume
 		// map owns; taking the caller's spelling would grow a second tree of
 		// files the map already holds.
-		let local_path = match context.volume_manager.locate_path(&local_path).await {
-			Some((_, spelled)) => spelled,
-			None => local_path,
-		};
+		let local_path = context
+			.volume_index()
+			.spelled_path(&context.volume_manager, &local_path)
+			.await;
 
 		let cache = context.volume_index();
 
@@ -929,10 +929,12 @@ impl DirectoryListingQuery {
 			return;
 		};
 		let mut spellings = vec![here.to_path_buf()];
-		if let Some((_, spelled)) = context.volume_manager.locate_path(here).await {
-			if spelled != here {
-				spellings.push(spelled);
-			}
+		let spelled = context
+			.volume_index()
+			.spelled_path(&context.volume_manager, here)
+			.await;
+		if spelled != here {
+			spellings.push(spelled);
 		}
 		let device_slug = match &self.input.path {
 			SdPath::Physical { device_slug, .. } => device_slug.clone(),

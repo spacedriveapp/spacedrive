@@ -88,7 +88,7 @@ impl LibraryQuery for DecisionGetQuery {
 			decisions: Vec::new(),
 		};
 		let index = context.volume_index();
-		let Some(source_id) = index.source_id_for(&path) else {
+		let Some((source_id, path)) = index.source_reached_by(&path).await else {
 			return Ok(not_found);
 		};
 		// Tracking refuses a path two libraries would share, so a source

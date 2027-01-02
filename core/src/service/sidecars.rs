@@ -174,8 +174,12 @@ impl SidecarRegistry {
 			.filter(|source| source.derived.join(&directory).is_dir())
 			.map(|source| source.id)
 			.collect();
+		let origin = match origin {
+			Some(path) => self.volume_index.source_reached_by(path).await,
+			None => None,
+		};
 		let origin = origin
-			.and_then(|path| self.volume_index.source_id_for(path))
+			.map(|(id, _)| id)
 			.filter(|id| sources.iter().any(|source| source.id == *id));
 		let mut holders = Vec::new();
 		if existing.is_empty() && origin.is_none() {
