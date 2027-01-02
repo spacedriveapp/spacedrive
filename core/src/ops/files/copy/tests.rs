@@ -18,7 +18,7 @@ use crate::{
 	infra::job::{
 		database::jobs, error::JobError, handle::JobHandle, output::JobOutput, types::JobId,
 	},
-	ops::files::fixture::Fixture,
+	ops::files::fixture::{Ended, Fixture},
 };
 
 /// A path on this device. `SdPath::local` would take the device's current
@@ -40,13 +40,17 @@ fn copying(from: &Path, to: &Path, method: CopyMethod) -> FileCopyJob {
 	job
 }
 
-async fn run(fixture: &Fixture, job: FileCopyJob) -> JobOutput {
-	run_reporting(fixture, job).await.0
+async fn run(fixture: &Fixture, job: FileCopyJob, expected: Ended) -> JobOutput {
+	run_reporting(fixture, job, expected).await.0
 }
 
 /// The output, and the error the job's file list shows for its one source.
-async fn run_reporting(fixture: &Fixture, job: FileCopyJob) -> (JobOutput, String) {
-	let (output, job) = run_saving(fixture, job).await;
+async fn run_reporting(
+	fixture: &Fixture,
+	job: FileCopyJob,
+	expected: Ended,
+) -> (JobOutput, String) {
+	let (output, job) = run_saving(fixture, job, expected).await;
 	let error = job.job_metadata.files[0].error.clone().unwrap_or_default();
 	(output, error)
 }
@@ -75,10 +79,14 @@ async fn ended(fixture: &Fixture, job: FileCopyJob) -> (Result<JobOutput, JobErr
 }
 
 /// The output, and the job as it was saved when it finished.
-async fn run_saving(fixture: &Fixture, job: FileCopyJob) -> (JobOutput, FileCopyJob) {
+async fn run_saving(
+	fixture: &Fixture,
+	job: FileCopyJob,
+	expected: Ended,
+) -> (JobOutput, FileCopyJob) {
 	let (waited, row) = ended(fixture, job).await;
 	let id = row.id.parse::<uuid::Uuid>().map(JobId).expect("job id");
-	let output = fixture.copy_output(id, waited).await;
+	let output = fixture.copy_output(id, waited, expected).await;
 	let job = rmp_serde::from_slice(&row.state).expect("job state");
 	(output, job)
 }
@@ -194,6 +202,87 @@ async fn a_move_where_every_source_fails_keeps_them_all() {
 		.all(|entry| entry.status == CopyFileStatus::Failed));
 }
 
+/// A move of a folder whose files landed, with one entry that cannot be
+/// copied, moved part of it: the job is completed, and names the failure.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_folder_move_that_lands_files_and_leaves_one_out_completes() {
+	let fixture = Fixture::new().await;
+	let folder = fixture.source.join("f");
+	std::fs::create_dir_all(&folder).unwrap();
+	for name in ["a", "b", "c"] {
+		std::fs::write(folder.join(name), name).unwrap();
+	}
+	fifo(&folder.join("pipe"));
+
+	let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
+	let (waited, row) = ended(&fixture, job).await;
+
+	let output = waited.expect("files landed, so the job completed");
+	assert_eq!(row.status, "completed");
+	assert_eq!(row.error_message, None);
+	assert!(
+		matches!(
+			output,
+			JobOutput::FileMove {
+				failed_count: 1,
+				..
+			}
+		),
+		"{output:?}"
+	);
+	let landed = fixture.destination.join("f");
+	for name in ["a", "b", "c"] {
+		assert_eq!(std::fs::read(landed.join(name)).unwrap(), name.as_bytes());
+		assert!(
+			there(&folder.join(name)),
+			"the source of a part keeps {name}"
+		);
+	}
+	assert!(there(&folder.join("pipe")));
+	let saved: FileCopyJob = rmp_serde::from_slice(&row.state).expect("job state");
+	let entry = &saved.job_metadata.files[0];
+	assert_eq!(entry.status, CopyFileStatus::Failed);
+	assert!(entry.error.as_deref().unwrap_or_default().contains("pipe"));
+}
+
+/// A move of an empty folder and something that cannot be copied: the folder
+/// moved, so the job is completed.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_move_of_an_empty_folder_and_an_uncopyable_entry_completes() {
+	let fixture = Fixture::new().await;
+	let empty = fixture.source.join("empty");
+	let pipe = fixture.source.join("pipe");
+	std::fs::create_dir_all(&empty).unwrap();
+	fifo(&pipe);
+
+	let mut job = FileCopyJob::new_move(
+		SdPathBatch::new(vec![here(&empty), here(&pipe)]),
+		here(&fixture.destination),
+		MoveMode::Move,
+	);
+	job.options.copy_method = CopyMethod::Streaming;
+	let (waited, row) = ended(&fixture, job).await;
+
+	let output = waited.expect("a folder moved, so the job completed");
+	assert_eq!(row.status, "completed");
+	assert!(
+		matches!(
+			output,
+			JobOutput::FileMove {
+				failed_count: 1,
+				..
+			}
+		),
+		"{output:?}"
+	);
+	assert!(fixture.destination.join("empty").is_dir());
+	assert!(!there(&empty), "the empty folder was moved");
+	assert!(there(&pipe), "the pipe stays");
+	assert_eq!(names(&fixture.destination), ["empty"]);
+}
+
 /// A job that took something and failed at the rest is still completed: it
 /// reports the failures in its output.
 #[cfg(unix)]
@@ -239,7 +328,7 @@ async fn a_streamed_folder_move_loses_nothing() {
 	fifo(&folder.join("sub/pipe"));
 
 	let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
-	let (output, error) = run_reporting(&fixture, job).await;
+	let (output, error) = run_reporting(&fixture, job, Ended::Completed).await;
 
 	let landed = fixture.destination.join("f");
 	let names = ["a.txt", "sub/b.txt", "valid", "sub/broken", "sub/pipe"];
@@ -284,7 +373,7 @@ async fn a_streamed_folder_move_recreates_links() {
 	symlink("../missing", &folder.join("sub/broken"));
 
 	let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
-	let output = run(&fixture, job).await;
+	let output = run(&fixture, job, Ended::Completed).await;
 
 	let landed = fixture.destination.join("f");
 	for (name, target) in [
@@ -324,7 +413,7 @@ async fn a_single_broken_link_moves() {
 		symlink("missing", &link);
 
 		let job = moving(&link, &fixture.destination, method.clone());
-		let output = run(&fixture, job).await;
+		let output = run(&fixture, job, Ended::Completed).await;
 
 		assert_eq!(
 			std::fs::read_link(fixture.destination.join("broken")).expect("landed"),
@@ -371,7 +460,7 @@ async fn a_folder_copy_names_what_it_left_out() {
 		}
 
 		let job = copying(&folder, &fixture.destination, CopyMethod::Auto);
-		let (output, error) = run_reporting(&fixture, job).await;
+		let (output, error) = run_reporting(&fixture, job, Ended::Completed).await;
 
 		assert!(
 			matches!(
@@ -412,7 +501,7 @@ async fn an_unreadable_file_keeps_the_source_of_a_move() {
 	}
 
 	let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
-	let (output, error) = run_reporting(&fixture, job).await;
+	let (output, error) = run_reporting(&fixture, job, Ended::Completed).await;
 
 	assert_eq!(names(&folder), ["a.txt", "secret.txt"]);
 	assert_eq!(names(&fixture.destination.join("f")), ["a.txt"]);
@@ -445,7 +534,7 @@ async fn a_source_that_changes_during_a_move_is_kept() {
 		});
 
 		let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
-		let (output, error) = run_reporting(&fixture, job).await;
+		let (output, error) = run_reporting(&fixture, job, Ended::Completed).await;
 
 		assert_eq!(
 			std::fs::read(folder.join(changed)).expect("kept"),
@@ -477,7 +566,7 @@ async fn a_failed_verification_leaves_no_partial_file() {
 
 	let mut job = copying(&from, &fixture.destination, CopyMethod::Atomic);
 	job.options.verify_checksum = true;
-	let output = run(&fixture, job).await;
+	let output = run(&fixture, job, Ended::Failed).await;
 
 	assert_unlink_hook_ran(&from);
 	assert!(
@@ -536,7 +625,7 @@ async fn a_merging_move_keeps_a_folder_it_cannot_make() {
 	}
 
 	let job = moving(&folder, &fixture.destination, CopyMethod::Auto);
-	let (output, error) = run_reporting(&fixture, job).await;
+	let (output, error) = run_reporting(&fixture, job, Ended::Failed).await;
 	std::fs::set_permissions(&landed, std::fs::Permissions::from_mode(0o755)).unwrap();
 
 	assert!(there(&folder.join("empty")), "the folder is gone");
@@ -565,7 +654,7 @@ async fn a_file_that_changes_right_before_its_removal_is_kept() {
 	when_unlinking(&file, |file| std::fs::write(file, b"written later"));
 
 	let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
-	let (_, error) = run_reporting(&fixture, job).await;
+	let (_, error) = run_reporting(&fixture, job, Ended::Completed).await;
 
 	assert_unlink_hook_ran(&file);
 	assert_eq!(std::fs::read(&file).expect("kept"), b"written later");
@@ -583,7 +672,7 @@ async fn a_source_removed_in_part_is_reported_as_such() {
 	when_unlinking(&sub, |sub| std::fs::write(sub.join("late.txt"), b"late"));
 
 	let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
-	let (_, error) = run_reporting(&fixture, job).await;
+	let (_, error) = run_reporting(&fixture, job, Ended::Completed).await;
 
 	assert_unlink_hook_ran(&sub);
 	assert_eq!(names(&sub), ["late.txt"]);
@@ -605,7 +694,7 @@ async fn a_folder_with_hard_links_moves() {
 	std::fs::hard_link(folder.join("a.txt"), folder.join("b.txt")).unwrap();
 
 	let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
-	let (_, error) = run_reporting(&fixture, job).await;
+	let (_, error) = run_reporting(&fixture, job, Ended::Completed).await;
 
 	assert!(!there(&folder), "the source stays: {error}");
 	assert_eq!(names(&fixture.destination.join("f")), ["a.txt", "b.txt"]);
@@ -638,7 +727,9 @@ async fn undoing_a_failed_move_leaves_the_retried_one_alone() {
 		let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
 		let handle = fixture.library.jobs().dispatch(job).await.unwrap();
 		let first = handle.id();
-		let output = fixture.copy_output(first, handle.wait().await).await;
+		let output = fixture
+			.copy_output(first, handle.wait().await, Ended::Completed)
+			.await;
 		assert!(
 			matches!(
 				output,
@@ -656,7 +747,7 @@ async fn undoing_a_failed_move_leaves_the_retried_one_alone() {
 			std::fs::remove_file(&pipe).unwrap();
 		}
 		let job = moving(&folder, &fixture.destination, CopyMethod::Streaming);
-		run(&fixture, job).await;
+		run(&fixture, job, Ended::Completed).await;
 		assert!(!there(&folder), "the retry moved everything");
 
 		let input = FileUndoInput {
@@ -794,7 +885,7 @@ async fn a_pause_during_a_source_resumes_with_it() {
 	assert_stopped_at_two(&fixture);
 	assert!(saved.job_metadata.files[1].error.is_none());
 
-	let (output, _) = run_reporting(&fixture, saved).await;
+	let (output, _) = run_reporting(&fixture, saved, Ended::Completed).await;
 	assert!(
 		matches!(
 			output,
@@ -825,7 +916,7 @@ async fn a_resumed_move_still_reports_an_earlier_failure() {
 	// Landed before the pause, as far as the resumed job can tell.
 	std::fs::write(fixture.destination.join("two/a.txt"), b"a").unwrap();
 
-	let (output, job) = run_saving(&fixture, saved).await;
+	let (output, job) = run_saving(&fixture, saved, Ended::Completed).await;
 
 	let after = &job.job_metadata.files[0];
 	assert_eq!(after.status, CopyFileStatus::Failed);
@@ -867,7 +958,7 @@ async fn a_resumed_move_counts_everything_it_moved() {
 		std::fs::write(fixture.destination.join(name), b"123").unwrap();
 	}
 
-	let (output, job) = run_saving(&fixture, saved).await;
+	let (output, job) = run_saving(&fixture, saved, Ended::Completed).await;
 
 	assert!(
 		matches!(
@@ -900,7 +991,7 @@ async fn a_resumed_merge_counts_what_it_moved_before_the_pause() {
 	let saved = saved_by_pause(&fixture, &handle, 0).await;
 	assert_eq!(names(&fixture.source.join("two")), ["b"]);
 
-	let (output, job) = run_saving(&fixture, saved).await;
+	let (output, job) = run_saving(&fixture, saved, Ended::Completed).await;
 
 	assert!(
 		matches!(
@@ -930,7 +1021,7 @@ async fn a_resumed_move_names_a_file_edited_during_the_pause() {
 	let edited = fixture.source.join("two/a.txt");
 	std::fs::write(&edited, b"edited").unwrap();
 
-	let (output, job) = run_saving(&fixture, saved).await;
+	let (output, job) = run_saving(&fixture, saved, Ended::Completed).await;
 
 	assert_eq!(std::fs::read(&edited).expect("kept"), b"edited");
 	assert_eq!(std::fs::read(&landed).expect("kept"), b"a");
@@ -966,7 +1057,7 @@ async fn a_merging_move_says_what_it_skipped() {
 	}
 
 	let job = moving(&folder, &fixture.destination, CopyMethod::Auto);
-	let (output, job) = run_saving(&fixture, job).await;
+	let (output, job) = run_saving(&fixture, job, Ended::Completed).await;
 
 	assert_eq!(names(&folder), ["differs.txt"]);
 	assert_eq!(std::fs::read(landed.join("differs.txt")).unwrap(), b"your");
@@ -1005,7 +1096,9 @@ async fn undoing_a_failed_replacing_move_waits_for_the_name() {
 	let job = moving(&file, &fixture.destination, CopyMethod::Streaming);
 	let handle = fixture.library.jobs().dispatch(job).await.unwrap();
 	let id = handle.id();
-	let _ = fixture.copy_output(id, handle.wait().await).await;
+	let _ = fixture
+		.copy_output(id, handle.wait().await, Ended::Completed)
+		.await;
 	let landed = fixture.destination.join("a.txt");
 	assert!(there(&file) && there(&landed), "the move kept its source");
 

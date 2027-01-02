@@ -8,7 +8,10 @@ use super::{FileMergeInput, FolderMergeJob, MergeConflictPolicy, MergeOutput, Me
 use crate::{
 	domain::{SdPath, SdPathBatch},
 	infra::job::output::JobOutput,
-	ops::files::{fixture::Fixture, trash::diverted},
+	ops::files::{
+		fixture::{Ended, Fixture},
+		trash::diverted,
+	},
 };
 
 /// Not `SdPath::local`: other tests in this process change the device's slug.
@@ -297,7 +300,7 @@ mod swapped {
 			let waited = tokio::time::timeout(Duration::from_secs(60), handle.wait())
 				.await
 				.expect("in time");
-			let output = fixture.copy_output(id, waited).await;
+			let output = fixture.copy_output(id, waited, Ended::Failed).await;
 
 			let case = format!("{method:?}, moving: {moving}, {output:?}");
 			assert!(folder.is_symlink(), "never swapped: {case}");

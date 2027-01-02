@@ -32,6 +32,15 @@ pub(crate) type Entry<'a> = (
 	Option<&'a str>,
 );
 
+/// How a copy or move job is expected to end.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Ended {
+	/// Something landed: failures, if any, are in its output.
+	Completed,
+	/// Nothing landed: the job ended failed.
+	Failed,
+}
+
 pub(crate) struct Fixture {
 	_data: tempfile::TempDir,
 	_files: tempfile::TempDir,
@@ -43,22 +52,21 @@ pub(crate) struct Fixture {
 }
 
 impl Fixture {
-	/// The output of a copy or move job that was waited for.
+	/// The output of a copy or move job that was waited for, after checking
+	/// that it ended the way the caller expects.
 	///
-	/// A job where nothing was copied, moved or skipped ends failed, and
-	/// waiting for it is an error. What it did with each source is in the state
-	/// it saved, so its output is read from there, after checking that its row
-	/// says it failed and why.
+	/// A job where nothing landed ends failed, and waiting for it is an
+	/// error. What it did with each source is in the state it saved, so its
+	/// output is read from there, after checking that its row says it failed
+	/// and why.
 	pub(crate) async fn copy_output(
 		&self,
 		id: crate::infra::job::types::JobId,
 		waited: Result<crate::infra::job::output::JobOutput, crate::infra::job::error::JobError>,
+		expected: Ended,
 	) -> crate::infra::job::output::JobOutput {
 		use crate::{infra::job::output::JobOutput, ops::files::copy::FileCopyJob};
 
-		if let Ok(output) = waited {
-			return output;
-		}
 		let row = self
 			.library
 			.jobs()
@@ -67,29 +75,45 @@ impl Fixture {
 			.await
 			.expect("jobs database")
 			.expect("job row");
-		assert_eq!(row.status, "failed", "a job that did nothing");
-		let error = row.error_message.as_deref().unwrap_or_default();
-		assert!(error.starts_with("Error in job execution: All "), "{error}");
-		let job: FileCopyJob = rmp_serde::from_slice(&row.state).expect("job state");
-		let taken: usize = job
-			.tallies
-			.iter()
-			.map(|tally| tally.copied + tally.skipped)
-			.sum();
-		assert_eq!(taken, 0, "a job that took something ended failed");
-		let failed = job.tallies.iter().map(|tally| tally.failed).sum();
-		let total_bytes = job.tallies.iter().map(|tally| tally.bytes).sum();
-		if job.options.delete_after_copy {
-			JobOutput::FileMove {
-				moved_count: 0,
-				failed_count: failed,
-				total_bytes,
+		match (expected, waited) {
+			(Ended::Completed, Ok(output)) => {
+				assert_eq!(row.status, "completed");
+				output
 			}
-		} else {
-			JobOutput::FileCopy {
-				copied_count: 0,
-				failed_count: failed,
-				total_bytes,
+			(Ended::Completed, Err(error)) => {
+				panic!(
+					"expected the job to complete: {error:?}, {:?}",
+					row.error_message
+				)
+			}
+			(Ended::Failed, Ok(output)) => panic!("expected the job to fail: {output:?}"),
+			(Ended::Failed, Err(_)) => {
+				assert_eq!(row.status, "failed", "a job that did nothing");
+				let error = row.error_message.as_deref().unwrap_or_default();
+				assert!(error.starts_with("Error in job execution: All "), "{error}");
+				let job: FileCopyJob = rmp_serde::from_slice(&row.state).expect("job state");
+				let taken: usize = job
+					.tallies
+					.iter()
+					.map(|tally| tally.copied + tally.skipped)
+					.sum();
+				assert_eq!(taken, 0, "a job that took something ended failed");
+				assert!(!job.landed, "a job that landed something ended failed");
+				let failed = job.tallies.iter().map(|tally| tally.failed).sum();
+				let total_bytes = job.tallies.iter().map(|tally| tally.bytes).sum();
+				if job.options.delete_after_copy {
+					JobOutput::FileMove {
+						moved_count: 0,
+						failed_count: failed,
+						total_bytes,
+					}
+				} else {
+					JobOutput::FileCopy {
+						copied_count: 0,
+						failed_count: failed,
+						total_bytes,
+					}
+				}
 			}
 		}
 	}

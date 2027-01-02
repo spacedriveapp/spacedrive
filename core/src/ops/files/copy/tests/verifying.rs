@@ -19,6 +19,7 @@ async fn verified(
 	merging: bool,
 	bytes: &[u8],
 	meanwhile: Option<fn(&Path)>,
+	expected: Ended,
 ) -> (JobOutput, std::path::PathBuf) {
 	let (from, into) = match merging {
 		true => (fixture.source.join("f"), fixture.destination.join("f")),
@@ -38,7 +39,7 @@ async fn verified(
 	let source = if merging { &from } else { &file };
 	let mut job = copying(source, &fixture.destination, method);
 	job.options.verify_checksum = true;
-	(run(fixture, job).await, into)
+	(run(fixture, job, expected).await, into)
 }
 
 /// Change one byte of the unfinished copy in `folder`, at a place that a hash
@@ -59,7 +60,15 @@ async fn a_damaged_copy_fails_verification() {
 		let fixture = Fixture::new().await;
 		let bytes = vec![7u8; 300 * 1024];
 		let way = format!("{method:?}, merging {merging}");
-		let (output, into) = verified(&fixture, method, merging, &bytes, Some(damage)).await;
+		let (output, into) = verified(
+			&fixture,
+			method,
+			merging,
+			&bytes,
+			Some(damage),
+			Ended::Failed,
+		)
+		.await;
 		let failed = matches!(
 			output,
 			JobOutput::FileCopy {
@@ -83,7 +92,15 @@ async fn an_intact_copy_passes_verification() {
 			let fixture = Fixture::new().await;
 			let bytes = vec![7u8; size];
 			let way = format!("{method:?}, merging {merging}, {size} bytes");
-			let (_, into) = verified(&fixture, method.clone(), merging, &bytes, None).await;
+			let (_, into) = verified(
+				&fixture,
+				method.clone(),
+				merging,
+				&bytes,
+				None,
+				Ended::Completed,
+			)
+			.await;
 			if std::fs::read(into.join("a.bin")).ok() != Some(bytes) {
 				refused.push(way);
 			}
@@ -97,7 +114,15 @@ async fn an_intact_copy_passes_verification() {
 #[tokio::test]
 async fn a_streamed_copy_is_completed_only_after_it_is_read_back() {
 	let fixture = Fixture::new().await;
-	verified(&fixture, CopyMethod::Streaming, false, b"a", None).await;
+	verified(
+		&fixture,
+		CopyMethod::Streaming,
+		false,
+		b"a",
+		None,
+		Ended::Completed,
+	)
+	.await;
 
 	let log = std::fs::read_dir(fixture.library.job_logs_dir())
 		.expect("job logs")

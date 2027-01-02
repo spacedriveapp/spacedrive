@@ -114,6 +114,11 @@ pub struct Cursor {
 	pub path: String,
 }
 
+/// How the error of an item that was copied but could not be removed from its
+/// source starts, so what is made of the outcomes can tell that its copy
+/// landed.
+pub(crate) const COPIED_BUT: &str = "copied, but ";
+
 /// What became of one leaf.
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
 pub struct MergeOutcome {
@@ -819,7 +824,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 					if let (Err(error), false) = (gone, removed) {
 						let done = match &settled.result {
 							MergeResult::Skipped { .. } => "",
-							_ => "copied, but ",
+							_ => COPIED_BUT,
 						};
 						settled.result = MergeResult::Failed {
 							error: format!(

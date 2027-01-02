@@ -13,7 +13,7 @@ use crate::{
 			metadata::CopyFileStatus,
 			place::when_placing,
 		},
-		fixture::Fixture,
+		fixture::{Ended, Fixture},
 		merge::{FileMergeInput, FolderMergeJob, MergeConflictPolicy, MergeOutput, MergeResult},
 		trash::diverted,
 	},
@@ -36,14 +36,18 @@ fn job(from: &Path, to: &Path, moving: bool, policy: FileConflictResolution) -> 
 }
 
 /// What the job did and failed at, and how it reports its one source.
-async fn run(fixture: &Fixture, job: FileCopyJob) -> (usize, usize, CopyFileStatus, String) {
+async fn run(
+	fixture: &Fixture,
+	job: FileCopyJob,
+	expected: Ended,
+) -> (usize, usize, CopyFileStatus, String) {
 	let jobs = fixture.library.jobs();
 	let handle = jobs.dispatch(job).await.expect("dispatched");
 	let id = handle.id();
 	let waited = tokio::time::timeout(Duration::from_secs(60), handle.wait())
 		.await
 		.expect("in time");
-	let output = fixture.copy_output(id, waited).await;
+	let output = fixture.copy_output(id, waited, expected).await;
 	let (done, failed) = match output {
 		JobOutput::FileMove {
 			moved_count,
@@ -67,7 +71,7 @@ async fn run(fixture: &Fixture, job: FileCopyJob) -> (usize, usize, CopyFileStat
 
 async fn assert_refused(fixture: &Fixture, job: FileCopyJob) {
 	let before = tree(&fixture.source);
-	let (done, failed, status, error) = run(fixture, job).await;
+	let (done, failed, status, error) = run(fixture, job, Ended::Failed).await;
 	assert_eq!(tree(&fixture.source), before, "files changed");
 	assert_eq!((done, failed), (0, 1), "{error}");
 	assert_eq!(status, CopyFileStatus::Failed);
@@ -211,7 +215,7 @@ async fn a_folder_moves_to_a_sibling_folder() {
 	std::fs::create_dir(&sibling).unwrap();
 
 	let job = job(&into, &sibling, true, FileConflictResolution::Skip);
-	let (done, failed, status, error) = run(&fixture, job).await;
+	let (done, failed, status, error) = run(&fixture, job, Ended::Completed).await;
 
 	assert_eq!((done, failed), (2, 0), "{error}");
 	assert_eq!(status, CopyFileStatus::Completed);
@@ -227,7 +231,7 @@ async fn keep_both_in_the_same_parent_takes_a_numbered_name() {
 		let into = populate(&fixture.source);
 		let policy = FileConflictResolution::AutoModifyName;
 		let job = job(&into, &fixture.source, moving, policy);
-		let (done, failed, _, error) = run(&fixture, job).await;
+		let (done, failed, _, error) = run(&fixture, job, Ended::Completed).await;
 
 		assert_eq!((done, failed), (2, 0), "{error}");
 		let numbered = fixture.source.join("into (1)");
@@ -246,7 +250,7 @@ async fn a_link_moves_into_the_folder_it_points_at() {
 	symlink(&into, &link);
 
 	let job = job(&link, &into, true, FileConflictResolution::Skip);
-	let (done, failed, _, error) = run(&fixture, job).await;
+	let (done, failed, _, error) = run(&fixture, job, Ended::Completed).await;
 
 	assert_eq!((done, failed), (1, 0), "{error}");
 	assert_eq!(std::fs::read_link(into.join("link")).unwrap(), into);
@@ -395,7 +399,7 @@ async fn a_file_that_leads_back_to_itself_is_kept() {
 		if through_copy_job {
 			let mut job = job(&into, &fixture.other, true, FileConflictResolution::Skip);
 			job.options.copy_method = CopyMethod::Streaming;
-			let (_, failed, _, error) = run(&fixture, job).await;
+			let (_, failed, _, error) = run(&fixture, job, Ended::Failed).await;
 			assert!(failed > 0, "{error}");
 		} else {
 			let mut input = merge_input(&[&into], &fixture.other.join("into"));
@@ -524,7 +528,7 @@ async fn a_link_does_not_replace_what_it_points_at() {
 
 			let policy = FileConflictResolution::Overwrite;
 			let job = job(&link, &fixture.source, moving, policy);
-			let (done, failed, _, error) = run(&fixture, job).await;
+			let (done, failed, _, error) = run(&fixture, job, Ended::Failed).await;
 
 			assert_eq!(std::fs::read_dir(bin.path()).unwrap().count(), 0);
 			assert_eq!((done, failed), (0, 1), "{error}");
@@ -573,7 +577,7 @@ async fn two_sources_with_one_name_replace_nothing() {
 	let policy = FileConflictResolution::Overwrite;
 	let mut job = job(&files[0].0, &fixture.destination, true, policy);
 	job.sources.paths.push(here(&files[1].0));
-	let (done, failed, _, error) = run(&fixture, job).await;
+	let (done, failed, _, error) = run(&fixture, job, Ended::Failed).await;
 
 	assert_eq!(std::fs::read_dir(bin.path()).unwrap().count(), 0);
 	assert_eq!((done, failed), (0, 2), "{error}");
@@ -739,7 +743,7 @@ async fn a_move_to_another_device_is_refused() {
 	let mut job = FileCopyJob::new_move(sources, remote, MoveMode::Move);
 	job.options.conflict_resolution = Some(FileConflictResolution::Skip);
 	let before = tree(&fixture.source);
-	let (done, failed, status, error) = run(&fixture, job).await;
+	let (done, failed, status, error) = run(&fixture, job, Ended::Failed).await;
 	assert_eq!(tree(&fixture.source), before, "files changed");
 	assert_eq!((done, failed), (0, 1), "{error}");
 	assert_eq!(status, CopyFileStatus::Failed);
