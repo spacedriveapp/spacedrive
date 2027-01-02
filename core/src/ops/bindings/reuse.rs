@@ -62,7 +62,9 @@ pub async fn back(
 				identify_content: Some(false),
 				..AddOverrides::default()
 			};
-			let before = context.volume_index().source_id_for(path);
+			let source_of =
+				|| async { Some(context.volume_index().source_reached_by(path).await?.0) };
+			let before = source_of().await;
 			let tracked =
 				track_and_index_as(library, context, path.to_path_buf(), name, &overrides, true)
 					.await
@@ -81,7 +83,7 @@ pub async fn back(
 				Err(error) => {
 					// Tracking can register the source and then fail, so a
 					// hidden source this attempt left at the folder goes again.
-					let after = context.volume_index().source_id_for(path);
+					let after = source_of().await;
 					if let Some(source_id) = after.filter(|after| Some(*after) != before) {
 						let in_use =
 							super::store::source_in_use(library.db().conn(), source_id, &[])

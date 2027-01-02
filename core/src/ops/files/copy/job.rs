@@ -425,8 +425,9 @@ impl JobHandler for FileCopyJob {
 		// Update destination to the resolved physical path
 		self.destination = resolved_destination;
 
-		// What this run has put in place, which a later source never replaces.
+		// What this job has put in place, which a later source never replaces.
 		let own = OwnItems::default();
+		self.recall_own(&ctx, &own, &failed_earlier).await?;
 
 		// Known before anything changes, so that neither of two such items
 		// replaces the file that is there.
@@ -454,16 +455,6 @@ impl JobHandler for FileCopyJob {
 					"Skipping already completed file: {}",
 					resolved_source.display()
 				));
-				let entry = (self.job_metadata.files.iter())
-					.find(|entry| entry.source_path == resolved_source);
-				if let Some(landed) = entry.and_then(|entry| entry.dest_path.as_local_path()) {
-					// A folder may have been there before, with files of its own.
-					let there = tokio::fs::symlink_metadata(landed).await;
-					if there.is_ok_and(|there| !there.is_dir()) {
-						own.add(landed).await;
-					}
-				}
-
 				if let Some(saved) = &saved {
 					progress_aggregator
 						.skip_completed_file(saved.bytes, saved.copied + saved.skipped);
@@ -813,6 +804,10 @@ impl JobHandler for FileCopyJob {
 						);
 						return Err(JobError::Interrupted);
 					}
+					// What an interrupted run put in there was not journaled.
+					if since.made_folder {
+						own.add(dest_path).await;
+					}
 					copied_count += merged.copied;
 					skipped_count += merged.skipped;
 					total_bytes += merged.bytes;
@@ -994,6 +989,11 @@ impl JobHandler for FileCopyJob {
 			if is_move {
 				placing = placing.for_move();
 			}
+			// Whether the folder now at the destination is one made for
+			// this source.
+			let made_folder = |placing: &Placing| {
+				source_is_dir && dest_path.is_some() && placing.landed() == dest_path.as_deref()
+			};
 			let result = match link_move {
 				Some((source_path, dest_path)) => {
 					move_link(&ctx, &mut placing, &source_path, &dest_path)
@@ -1222,23 +1222,21 @@ impl JobHandler for FileCopyJob {
 							failed_copies.len(),
 							total_bytes,
 						);
-						tally.made_folder |= source_is_dir
-							&& dest_path.is_some()
-							&& placing.landed() == dest_path.as_deref();
+						tally.made_folder |= made_folder(&placing);
 						tally.save(&mut self.tallies);
 						return Err(JobError::Interrupted);
 					}
 				}
 			}
 
-			since
-				.until(
-					copied_count,
-					skipped_count,
-					failed_copies.len(),
-					total_bytes,
-				)
-				.save(&mut self.tallies);
+			let mut tally = since.until(
+				copied_count,
+				skipped_count,
+				failed_copies.len(),
+				total_bytes,
+			);
+			tally.made_folder |= made_folder(&placing);
+			tally.save(&mut self.tallies);
 
 			// Persist after every file so UI can show real-time checkbox updates
 			self.persist_job_state_to_db(&ctx).await?;
@@ -1725,6 +1723,60 @@ impl FileCopyJob {
 			Some(saved) if moving => (count + saved.copied, bytes + saved.bytes),
 			_ => (count, bytes),
 		}
+	}
+
+	/// Note in `own` what earlier runs of this job put in place. Without it a
+	/// resumed job would replace its own work, which after a move can be the
+	/// only copy.
+	async fn recall_own(
+		&self,
+		ctx: &JobContext<'_>,
+		own: &OwnItems,
+		failed_earlier: &[usize],
+	) -> JobResult<()> {
+		for (index, source) in self.sources.paths.iter().enumerate() {
+			let completed = self.completed_indices.contains(&index);
+			if !completed && !failed_earlier.contains(&index) {
+				continue;
+			}
+			let resolved = source.resolve_in_job(ctx).await.map_err(|e| {
+				JobError::execution(format!("Failed to resolve source path: {}", e))
+			})?;
+			let entry =
+				(self.job_metadata.files.iter()).find(|entry| entry.source_path == resolved);
+			let Some(landed) = entry.and_then(|entry| entry.dest_path.as_local_path()) else {
+				continue;
+			};
+			// A folder may have been there before, with files of its own,
+			// unless the job made it.
+			let made = (self.tallies.iter()).any(|tally| tally.index == index && tally.made_folder);
+			let there = tokio::fs::symlink_metadata(landed).await;
+			if made || (completed && there.is_ok_and(|there| !there.is_dir())) {
+				own.add(landed).await;
+			}
+		}
+
+		// The journal has each item a merge put in place, and each folder
+		// placed whole, which a job saved by an older build does not say.
+		let landings: HashSet<&Path> = (self.job_metadata.files.iter())
+			.filter_map(|entry| entry.dest_path.as_local_path())
+			.collect();
+		for recorded in ctx.library.jobs().database().journal(ctx.id).await? {
+			match &recorded.effect {
+				Effect::Moved { to, .. } => own.add(to).await,
+				Effect::Replaced { path, .. } => own.add(path).await,
+				// A merge also journals folders it made inside a folder,
+				// which do not stand for everything in them.
+				Effect::Created { path, subject }
+					if !subject.as_ref().is_some_and(|subject| subject.is_dir)
+						|| landings.contains(path.as_path()) =>
+				{
+					own.add(path).await
+				}
+				_ => {}
+			}
+		}
+		Ok(())
 	}
 
 	/// Persist the job state to the database so metadata can be queried

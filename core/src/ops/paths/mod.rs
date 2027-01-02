@@ -22,6 +22,7 @@ use crate::{
 	context::CoreContext,
 	domain::addressing::SdPath,
 	infra::query::{LibraryQuery, QueryError, QueryResult},
+	volume::spelling::index_spelling_owned,
 };
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]
@@ -141,7 +142,9 @@ impl LibraryQuery for PathContextQuery {
 		let canonical = located_volume
 			.as_ref()
 			.map(|(_, path)| path.clone())
-			.unwrap_or_else(|| input_path.canonicalize().unwrap_or(input_path));
+			.unwrap_or_else(|| {
+				index_spelling_owned(input_path.canonicalize().unwrap_or(input_path))
+			});
 		let canonical_path = SdPath::local(canonical.clone());
 
 		let availability = availability(&canonical).await;
@@ -317,7 +320,9 @@ async fn canonical_spelling(context: &Arc<CoreContext>, path: &Path) -> PathBuf 
 		.locate_path(path)
 		.await
 		.map(|(_, spelled)| spelled)
-		.unwrap_or_else(|| path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+		.unwrap_or_else(|| {
+			index_spelling_owned(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+		})
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, Type)]

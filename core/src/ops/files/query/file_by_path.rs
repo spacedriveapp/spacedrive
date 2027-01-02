@@ -40,10 +40,11 @@ impl LibraryQuery for FileByPathQuery {
 		// The index holds the data volume's spelling, so a path reached through
 		// a firmlink such as /Users/me is rewritten before the lookup, whether
 		// or not a volume is detected for it. The path as given is tried first:
-		// with no volume, a source tracked through a symlink keeps that path,
-		// and one tracked by an older version can still be mapped under the
-		// short spelling. The answer goes back in the caller's spelling once
-		// the decorators, which find the store by path, are done with it.
+		// with no volume, a source tracked through a symlink keeps that path
+		// off macOS, and one tracked by an older version can still be mapped
+		// under the spelling it came in. The answer goes back in the caller's
+		// spelling once the decorators, which find the store by path, are done
+		// with it.
 		let spelled = context.volume_manager.index_spelling(&self.path).await;
 		let mut candidates = vec![self.path.clone()];
 		if spelled != self.path {

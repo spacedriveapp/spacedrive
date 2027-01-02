@@ -229,8 +229,10 @@ jobs:
         run: cargo check --locked -p sd-core --features wasm
 
   # The macOS containment walk, F_GETPATH check and firmlink and case alias
-  # tests run only here. Building sd-core's lib tests is a separate compile
-  # from check-macos's cargo check, so it gets its own job and budget.
+  # tests run only here. Most path spelling unit tests also run on Linux;
+  # the ones that need two spellings or a resolved symlink run only here.
+  # Building sd-core's lib tests is a separate compile from check-macos's
+  # cargo check, so it gets its own job and budget.
   contain-macos:
     name: Path containment (macos)
     needs: changes
@@ -273,9 +275,10 @@ jobs:
           add-rust-environment-hash-key: "false"
           cache-on-failure: "true"
 
-      - name: Test path containment
+      - name: Test path containment and spelling
         if: steps.filter.outcome != 'success' || steps.filter.outputs.changes == 'true'
-        run: cargo test --locked -p sd-core --lib common::contain
+        run: |
+          cargo test --locked -p sd-core --lib -- common::contain volume::spelling:: ops::indexing::sources:: ops::indexing::descriptor:: ops::indexing::volume_index::tests::a_source_saved_without_its_volume volume::manager::tests::a_
 
   # The backup format vectors must regenerate byte for byte on every
   # platform; this is the macOS half (Windows runs them in core_tests.yml).

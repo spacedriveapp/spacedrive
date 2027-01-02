@@ -38,6 +38,9 @@ pub struct Alias {
 	pub long: PathBuf,
 }
 
+/// Where macOS mounts the volume it starts from, the writable half of it.
+pub const DATA_VOLUME: &str = "/System/Volumes/Data";
+
 static ALIASES: OnceLock<Vec<Alias>> = OnceLock::new();
 
 /// `path` as the index spells it.
@@ -54,6 +57,38 @@ pub fn index_spelling_owned(path: PathBuf) -> PathBuf {
 		Cow::Borrowed(_) => path,
 		Cow::Owned(spelled) => spelled,
 	}
+}
+
+/// `path` with its symlinks resolved, as the index spells it, for a path
+/// that no volume answers for. [`VolumeManager::locate_path`] resolves the
+/// same way when it finds one.
+///
+/// Every platform but macOS gets the path back as given. It has one spelling
+/// per directory, and a root tracked through a symlink keeps that path.
+///
+/// [`VolumeManager::locate_path`]: crate::volume::VolumeManager::locate_path
+pub fn resolved_spelling(path: &Path) -> PathBuf {
+	if !cfg!(target_os = "macos") {
+		return path.to_path_buf();
+	}
+	index_spelling_owned(path.canonicalize().unwrap_or_else(|_| path.to_path_buf()))
+}
+
+/// [`resolved_spelling`] for a path that may be gone: the part of it that
+/// exists is resolved and the rest is kept as given. Resolves on every
+/// platform.
+pub fn existing_spelling(path: &Path) -> PathBuf {
+	let resolved = path.ancestors().find_map(|ancestor| {
+		let resolved = ancestor.canonicalize().ok()?;
+		let rest = path.strip_prefix(ancestor).ok()?;
+		// Joining an empty path would add a trailing separator.
+		Some(if rest.as_os_str().is_empty() {
+			resolved
+		} else {
+			resolved.join(rest)
+		})
+	});
+	index_spelling_owned(resolved.unwrap_or_else(|| path.to_path_buf()))
 }
 
 /// Read the alias table now. Core startup calls this on a blocking thread,
@@ -94,7 +129,6 @@ fn rewrite<'a>(aliases: &[Alias], path: &'a Path) -> Cow<'a, Path> {
 
 #[cfg(target_os = "macos")]
 fn discover() -> Vec<Alias> {
-	const DATA_VOLUME: &str = "/System/Volumes/Data";
 	let listed = std::fs::read_to_string("/usr/share/firmlinks").unwrap_or_default();
 	parse_firmlinks(&listed, Path::new(DATA_VOLUME))
 		.into_iter()

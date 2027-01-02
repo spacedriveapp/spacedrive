@@ -352,7 +352,9 @@ jobs:
         run: cargo test --locked -p sd-core --lib --features footage-clips
 
   # The NFS mount is the macOS mount frontend, so its suite runs on macOS,
-  # where mount_nfs mounts as the runner's unprivileged user.
+  # where mount_nfs mounts as the runner's unprivileged user. The path
+  # spelling tests run here too: only macOS reaches one directory by two
+  # paths. They detect no volumes. The `nfs` feature reuses the dependencies built here.
   macos-nfs:
     name: Core Tests (nfs mount, macos)
     runs-on: macos-latest
@@ -385,6 +387,9 @@ jobs:
 
       - name: Run the thin mount client suite over NFS
         run: SD_REQUIRE_NFS=1 RUST_LOG=sd_core=info cargo test --locked -p sd-core --features nfs --test mount_client_test -- --test-threads=1 --nocapture
+
+      - name: Run the path spelling suites
+        run: RUST_LOG=sd_core=info cargo test --locked -p sd-core --features nfs --test path_spelling_acceptance_test --test stopped_daemon_reconcile_acceptance_test -- --test-threads=1 --nocapture
 
   # Windows is the one supported desktop platform the rewrite has never been
   # built on, so this job is the evidence for the cross-platform gate in

@@ -93,7 +93,7 @@ pub struct VolumeManager {
 
 	/// Set once the first detection pass has run, so callers can tell an
 	/// empty volume list from detection that never happened.
-	detected: std::sync::atomic::AtomicBool,
+	detected: Arc<std::sync::atomic::AtomicBool>,
 }
 
 impl VolumeManager {
@@ -113,7 +113,7 @@ impl VolumeManager {
 			is_monitoring: Arc::new(RwLock::new(false)),
 			volume_watcher: Arc::new(RwLock::new(None)),
 			library_manager: Arc::new(RwLock::new(None)),
-			detected: std::sync::atomic::AtomicBool::new(false),
+			detected: Arc::default(),
 		}
 	}
 
@@ -144,9 +144,21 @@ impl VolumeManager {
 		info!("Initializing volume manager");
 
 		// Perform initial volume detection (for local volumes)
-		self.refresh_volumes().await?;
-		self.detected
-			.store(true, std::sync::atomic::Ordering::Release);
+		let first = self.refresh_volumes().await;
+		self.monitor_after(first).await
+	}
+
+	/// The rest of [`Self::initialize`], given how the first detection went.
+	/// On macOS a failed one still starts monitoring, so a later refresh can
+	/// recover without a restart.
+	async fn monitor_after(&self, first: VolumeResult<()>) -> VolumeResult<()> {
+		if first.is_err() && !cfg!(target_os = "macos") {
+			return first;
+		}
+		if first.is_ok() {
+			self.detected
+				.store(true, std::sync::atomic::Ordering::Release);
+		}
 
 		// Start monitoring if configured
 		if self.config.refresh_interval_secs > 0 {
@@ -158,7 +170,7 @@ impl VolumeManager {
 			self.volumes.read().await.len()
 		);
 
-		Ok(())
+		first
 	}
 
 	/// Load cloud volumes from the database and restore them to the in-memory HashMap
@@ -485,6 +497,7 @@ impl VolumeManager {
 		let is_monitoring = self.is_monitoring.clone();
 		let library_manager = self.library_manager.clone();
 		let device_id = self.device_id;
+		let detected = self.detected.clone();
 
 		tokio::spawn(async move {
 			info!(
@@ -498,7 +511,7 @@ impl VolumeManager {
 			while *is_monitoring.read().await {
 				interval.tick().await;
 
-				if let Err(e) = Self::refresh_volumes_internal(
+				match Self::refresh_volumes_internal(
 					device_id,
 					&volumes,
 					&path_cache,
@@ -509,7 +522,8 @@ impl VolumeManager {
 				)
 				.await
 				{
-					error!("Error during volume refresh: {}", e);
+					Ok(()) => detected.store(true, std::sync::atomic::Ordering::Release),
+					Err(e) => error!("Error during volume refresh: {}", e),
 				}
 			}
 
@@ -532,6 +546,7 @@ impl VolumeManager {
 		let library_manager = self.library_manager.clone();
 		let device_id = self.device_id;
 		let is_monitoring = self.is_monitoring.clone();
+		let detected = self.detected.clone();
 
 		// Create the watcher
 		let (tx, mut rx) = tokio::sync::mpsc::channel(100);
@@ -593,6 +608,7 @@ impl VolumeManager {
 							.await
 							{
 								Ok(()) => {
+									detected.store(true, std::sync::atomic::Ordering::Release);
 									let elapsed = start_time.elapsed();
 									info!(
 										"Event-triggered volume refresh completed in {:?}",
@@ -1132,12 +1148,18 @@ impl VolumeManager {
 	///
 	/// Comparing inodes settles it without a platform-specific table.
 	pub async fn locate_path(&self, path: &Path) -> Option<(Volume, PathBuf)> {
-		// Mount points are written without the `\\?\` prefix Windows'
-		// canonicalize adds, so a verbatim path would never sit under one.
-		let canonical = crate::common::utils::strip_windows_extended_prefix(
-			path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
-		);
+		self.locate_canonical(Self::canonical(path)).await
+	}
 
+	/// Mount points are written without the `\\?\` prefix Windows'
+	/// canonicalize adds, so a verbatim path would never sit under one.
+	fn canonical(path: &Path) -> PathBuf {
+		crate::common::utils::strip_windows_extended_prefix(
+			path.canonicalize().unwrap_or_else(|_| path.to_path_buf()),
+		)
+	}
+
+	async fn locate_canonical(&self, canonical: PathBuf) -> Option<(Volume, PathBuf)> {
 		// Finding the volume is not the same as being able to strip its mount
 		// point off. `contains_path` knows about firmlinks and answers yes for
 		// `/Users/me` on the Data volume, which is correct and still leaves a
@@ -1162,6 +1184,18 @@ impl VolumeManager {
 		}
 
 		None
+	}
+
+	/// `path` as the index spells it, whether or not a volume answers for it.
+	pub async fn spelled_path(&self, path: &Path) -> PathBuf {
+		let canonical = Self::canonical(path);
+		match self.locate_canonical(canonical.clone()).await {
+			Some((_, spelled)) => spelled,
+			None if cfg!(target_os = "macos") => {
+				crate::volume::spelling::index_spelling_owned(canonical)
+			}
+			None => path.to_path_buf(),
+		}
 	}
 
 	/// `path` as the index spells it, for a lookup of one entry.
@@ -2452,6 +2486,30 @@ mod tests {
 
 	fn create_test_events() -> Arc<EventBus> {
 		Arc::new(EventBus::default())
+	}
+
+	/// A first detection that fails, as when `diskutil` does, is not the
+	/// last one: the periodic refresh still starts.
+	#[cfg(target_os = "macos")]
+	#[tokio::test]
+	async fn a_failed_first_detection_still_starts_monitoring() {
+		let manager = VolumeManager::new(
+			Uuid::new_v4(),
+			VolumeDetectionConfig::default(),
+			create_test_events(),
+		);
+
+		let failed = manager
+			.monitor_after(Err(crate::volume::VolumeError::platform("diskutil failed")))
+			.await;
+		let monitoring = *manager.is_monitoring.read().await;
+		// Stopped before this current-thread runtime first runs the refresh
+		// task, so no volume of this machine is ever detected.
+		manager.stop_monitoring().await;
+
+		assert!(failed.is_err());
+		assert!(monitoring);
+		assert!(!manager.has_detected());
 	}
 
 	#[tokio::test]

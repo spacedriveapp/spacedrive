@@ -3,6 +3,7 @@
 //! without being named.
 
 mod merging;
+mod resumed;
 mod verifying;
 
 use std::{path::Path, sync::mpsc, time::Duration};
@@ -786,9 +787,22 @@ async fn interrupt_during_two(fixture: &Fixture, ask: Ask) -> JobHandle {
 /// Move `names`, with the request waiting at the first check after `at` was
 /// put at the destination.
 async fn interrupt_moving(fixture: &Fixture, names: &[&str], at: &str, ask: Ask) -> JobHandle {
+	let mut job = moving(&fixture.source, &fixture.destination, CopyMethod::Streaming);
+	job.sources = SdPathBatch::new(
+		names
+			.iter()
+			.map(|name| here(&fixture.source.join(name)))
+			.collect(),
+	);
+	interrupt_at(fixture, job, &fixture.destination.join(at), ask).await
+}
+
+/// Run `job`, with the request waiting at the first check after `at` was put
+/// at the destination.
+async fn interrupt_at(fixture: &Fixture, job: FileCopyJob, at: &Path, ask: Ask) -> JobHandle {
 	let (id_tx, id_rx) = mpsc::channel::<JobId>();
 	let library = fixture.library.clone();
-	when_placing(&fixture.destination.join(at), move |_| {
+	when_placing(at, move |_| {
 		tokio::task::block_in_place(|| {
 			let id = id_rx.recv().expect("job id");
 			let (asked_tx, asked_rx) = mpsc::channel();
@@ -818,13 +832,6 @@ async fn interrupt_moving(fixture: &Fixture, names: &[&str], at: &str, ask: Ask)
 		});
 	});
 
-	let mut job = moving(&fixture.source, &fixture.destination, CopyMethod::Streaming);
-	job.sources = SdPathBatch::new(
-		names
-			.iter()
-			.map(|name| here(&fixture.source.join(name)))
-			.collect(),
-	);
 	let handle = fixture.library.jobs().dispatch(job).await.unwrap();
 	id_tx.send(handle.id()).expect("the hook waits");
 	handle

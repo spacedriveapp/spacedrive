@@ -42,16 +42,8 @@ pub struct Located {
 /// not the one a person types: /Users/me lives at /System/Volumes/Data/Users/me.
 pub async fn locate(library: &Library, context: &CoreContext, path: &Path) -> Option<Located> {
 	let index = context.volume_index();
-	let spelled = context
-		.volume_manager
-		.locate_path(path)
-		.await
-		.map(|(_, spelled)| spelled);
-	let candidates: Vec<&Path> = spelled
-		.iter()
-		.map(PathBuf::as_path)
-		.chain(std::iter::once(path))
-		.collect();
+	let spelled = index.spelled_path(&context.volume_manager, path).await;
+	let candidates = [spelled.as_path(), path];
 	let source_id = candidates
 		.iter()
 		.find_map(|candidate| index.source_id_for(candidate))?;
