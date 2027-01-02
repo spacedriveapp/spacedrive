@@ -18,6 +18,7 @@
 use super::{Arena, EntryId, NameCache, NameRegistry};
 use crate::domain::ContentKind;
 use crate::ops::indexing::state::IndexerStats;
+use crate::volume::spelling::index_spelling;
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::{
@@ -648,10 +649,34 @@ impl<R: std::io::Read> Elements<R> {
 	}
 }
 
-/// The root of the drive `snapshot` maps, and whether the file holds a path
-/// `closed` picks or names that no entry has. `closed` is made from the root.
+/// The part of a drive a filtered copy is for: everything at and under one
+/// folder, and the folders that lead to it.
+struct Scope(PathBuf);
+
+impl Scope {
+	fn new(source: &Path) -> Self {
+		Self(index_spelling(source).into_owned())
+	}
+
+	/// Whether `path` is neither in the folder nor on the way to it.
+	fn outside(&self, path: &Path) -> bool {
+		let path = index_spelling(path);
+		!path.starts_with(&self.0) && !self.0.starts_with(&path)
+	}
+
+	/// Whether `path` is only on the way to the folder.
+	fn leads_to(&self, path: &Path) -> bool {
+		let path = index_spelling(path);
+		path != self.0 && self.0.starts_with(&path)
+	}
+}
+
+/// Whether the copy of `snapshot` that covers `source` differs from the file:
+/// the drive it maps is more than the source, or it holds a path `closed`
+/// picks or names that no entry has. `closed` is made from the drive's root.
 pub(crate) fn needs_filter<C: Fn(&Path) -> bool>(
 	snapshot: &File,
+	source: &Path,
 	closed: impl FnOnce(&Path) -> C,
 ) -> Result<bool> {
 	let mut elements = Elements {
@@ -668,11 +693,18 @@ pub(crate) fn needs_filter<C: Fn(&Path) -> bool>(
 		"snapshot version {version} is not {SNAPSHOT_VERSION}"
 	);
 	elements.next::<Uuid>()?;
-	let closed = closed(&elements.next::<PathBuf>()?);
+	let root = elements.next::<PathBuf>()?;
+	let closed = closed(&root);
+	let scope = Scope::new(source);
+	// The totals, and what is kept of the folders above the source, are the
+	// drive's, whatever paths the file holds.
+	if scope.leads_to(&root) {
+		return Ok(true);
+	}
 	elements.next::<u64>()?;
 	for _ in 0..elements.next::<usize>()? {
 		let (path, _) = elements.next::<(PathBuf, EntryId)>()?;
-		if closed(&path) {
+		if scope.outside(&path) || closed(&path) {
 			return Ok(true);
 		}
 	}
@@ -686,23 +718,27 @@ pub(crate) fn needs_filter<C: Fn(&Path) -> bool>(
 	Ok(elements.next::<usize>()? > 0)
 }
 
-/// Write `snapshot` to `target` without the entries `closed` picks, or any
-/// name that is left of them. A folder it picks is kept, alone, when it leads
-/// to an entry that stays.
+/// Write to `target` the part of `snapshot` that covers `source`, without the
+/// entries `closed` picks. Nothing else is in the file: no other name, and no
+/// total that counts anything else. A folder above `source` is a name alone.
+/// A folder `closed` picks is kept, alone, when it leads to an entry that
+/// stays.
 pub(crate) fn write_filtered<C: Fn(&Path) -> bool>(
 	snapshot: &File,
 	target: &Path,
+	source: &Path,
 	closed: impl FnOnce(&Path) -> C,
 ) -> Result<()> {
 	let bytes = zstd::decode_all(snapshot).context("Failed to read snapshot")?;
 	let snapshot = postcard::from_bytes(&bytes).context("Failed to decode snapshot")?;
 	drop(bytes);
-	let (mut index, meta) = rebuild(snapshot)?;
+	let (index, meta) = rebuild(snapshot)?;
+	let scope = Scope::new(source);
 	let closed = closed(&meta.root_path);
 
 	let (mut left_out, mut stay) = (std::collections::HashSet::new(), Vec::new());
 	for path in index.snapshot_data().3.keys() {
-		match closed(path) {
+		match scope.outside(path) || closed(path) {
 			true => {
 				left_out.insert(path.clone());
 			}
@@ -714,13 +750,16 @@ pub(crate) fn write_filtered<C: Fn(&Path) -> bool>(
 			left_out.remove(above);
 		}
 	}
-	// A folder takes what is in it along, so the highest go first.
-	let mut left_out: Vec<PathBuf> = left_out.into_iter().collect();
-	left_out.sort_by_key(|path| path.components().count());
-	for path in left_out {
-		index.remove_entry(&path);
-	}
-	save_snapshot_impl(&index, target, meta.source_id, &meta.root_path)
+	let mut kept: Vec<&PathBuf> = index
+		.snapshot_data()
+		.3
+		.keys()
+		.filter(|path| !left_out.contains(*path))
+		.collect();
+	kept.sort();
+	let kept: Vec<PathBuf> = kept.into_iter().cloned().collect();
+	let copy = index.only(&kept, |path| scope.leads_to(path))?;
+	save_snapshot_impl(&copy, target, meta.source_id, &meta.root_path)
 }
 
 #[cfg(test)]
@@ -779,10 +818,10 @@ mod tests {
 		};
 
 		let file = || File::open(&whole).unwrap();
-		assert!(needs_filter(&file(), closed).unwrap());
-		assert!(!needs_filter(&file(), |_| |_: &Path| false).unwrap());
+		assert!(needs_filter(&file(), root, closed).unwrap());
+		assert!(!needs_filter(&file(), root, |_| |_: &Path| false).unwrap());
 
-		write_filtered(&file(), &filtered, closed).unwrap();
+		write_filtered(&file(), &filtered, root, closed).unwrap();
 		let bytes = decoded(&filtered);
 		for (name, there) in [
 			("a.txt", true),
@@ -804,9 +843,35 @@ mod tests {
 		assert_eq!(left.subtree_file_count(&root.join("data")), Some(1));
 
 		// Everything can be left out.
-		write_filtered(&file(), &filtered, |_| |_: &Path| true).unwrap();
+		write_filtered(&file(), &filtered, root, |_| |_: &Path| true).unwrap();
 		let (left, _) = Arena::load_snapshot(&filtered).unwrap().unwrap();
 		assert!(left.is_empty());
+	}
+
+	/// A copy for a folder names the folders above it and says nothing more of
+	/// them: no identity, no times and no totals, and nothing beside them.
+	#[test]
+	fn a_copy_for_a_folder_says_nothing_of_the_folders_above() {
+		let temp = tempfile::tempdir().unwrap();
+		let (whole, filtered) = (temp.path().join("whole"), temp.path().join("filtered"));
+		let root = Path::new("/drive");
+		let mut index = arena(root, &["above/source/in.txt", "above/beside.txt"]);
+		let above = root.join("above");
+		index.set_uuid(&above, Uuid::now_v7());
+		index.stats.files = 100;
+		index.save_snapshot(&whole, Uuid::now_v7(), root).unwrap();
+
+		let source = above.join("source");
+		let open = |_: &Path| |_: &Path| false;
+		let file = || File::open(&whole).unwrap();
+		assert!(needs_filter(&file(), &source, open).unwrap());
+		write_filtered(&file(), &filtered, &source, open).unwrap();
+		assert!(!holds(&decoded(&filtered), "beside"));
+		let (left, _) = Arena::load_snapshot(&filtered).unwrap().unwrap();
+		assert_eq!(left.get_entry_uuid(&above), None);
+		// The source folder and its file.
+		assert_eq!((left.stats.files, left.stats.dirs), (1, 1));
+		assert_eq!(left.subtree_file_count(root), Some(1));
 	}
 
 	/// Names of removed entries are not written, and a file an earlier build
@@ -822,14 +887,14 @@ mod tests {
 		assert!(holds(&decoded(&path), "a.txt"));
 		assert!(!holds(&decoded(&path), "removed.txt"));
 		let open = |_: &Path| |_: &Path| false;
-		assert!(!needs_filter(&File::open(&path).unwrap(), open).unwrap());
+		assert!(!needs_filter(&File::open(&path).unwrap(), root, open).unwrap());
 
 		let mut earlier: IndexSnapshot = postcard::from_bytes(&decoded(&path)).unwrap();
 		earlier.name_cache_strings = vec!["a.txt".into(), "removed.txt".into()];
 		let bytes = postcard::to_allocvec(&earlier).unwrap();
 		fs::write(&path, zstd::encode_all(bytes.as_slice(), 6).unwrap()).unwrap();
-		assert!(needs_filter(&File::open(&path).unwrap(), open).unwrap());
-		write_filtered(&File::open(&path).unwrap(), &filtered, open).unwrap();
+		assert!(needs_filter(&File::open(&path).unwrap(), root, open).unwrap());
+		write_filtered(&File::open(&path).unwrap(), &filtered, root, open).unwrap();
 		assert!(!holds(&decoded(&filtered), "removed.txt"));
 		let (left, _) = Arena::load_snapshot(&filtered).unwrap().unwrap();
 		assert!(left.has_entry(&root.join("a.txt")));
@@ -854,7 +919,7 @@ mod tests {
 				false
 			}
 		};
-		assert!(!needs_filter(&File::open(&path).unwrap(), count).unwrap());
+		assert!(!needs_filter(&File::open(&path).unwrap(), root, count).unwrap());
 		assert_eq!(seen.get(), names.len());
 	}
 }

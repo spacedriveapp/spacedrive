@@ -117,6 +117,12 @@ The copy leaves out Spacedrive's own folders: its data directory, its libraries
 and the catalogs it keeps on a source. The owner takes them out of what it
 sends, so its own index is unchanged and the generation still matches.
 
+What is sent for a source covers that source. A source inside a drive gets its
+own copy of the drive's snapshot: its entries, the names of the folders above
+it, and totals counted from those entries alone. An export of a database leaves
+out where files were copied into a space from, and `spaces.provenance` answers
+a paired device without it.
+
 ### Partial transfers
 
 A transfer lands in `<source>.<generation>.<blake3 prefix>.part` and stays

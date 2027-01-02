@@ -2038,6 +2038,42 @@ impl Arena {
 		}
 	}
 
+	/// A new arena of the entries at `paths` and nothing else, for a copy
+	/// that leaves this device: no name, identity or total of any other
+	/// entry is in it. A path `bare` picks is there only to lead to others,
+	/// so it is a folder with a name and nothing more. `paths` must list a
+	/// folder before what is in it.
+	pub(crate) fn only(
+		&self,
+		paths: &[PathBuf],
+		bare: impl Fn(&Path) -> bool,
+	) -> std::io::Result<Arena> {
+		let mut copy = Arena::new()?;
+		for path in paths {
+			if bare(path) {
+				copy.ensure_directory(path)?;
+				continue;
+			}
+			let Some(&id) = self.path_index.get(path) else {
+				continue;
+			};
+			let (Some(node), Some(metadata)) = (self.arena.get(id), self.get_entry_ref(path))
+			else {
+				continue;
+			};
+			copy.adopt_entries(vec![AdoptedEntry {
+				uuid: self.entry_uuids.get(&id).copied(),
+				metadata,
+				meta: node.meta,
+				content_kind: self.content_kinds.get(&id).copied(),
+				flags: self.collection_flags.get(&id).copied(),
+				stub: self.stubs.get(&id).copied(),
+				stamp: None,
+			}]);
+		}
+		Ok(copy)
+	}
+
 	/// Add entries read out of another arena by [`Arena::read_subtree`], and
 	/// answer how many were added.
 	///

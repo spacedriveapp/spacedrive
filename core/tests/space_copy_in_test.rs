@@ -195,6 +195,26 @@ async fn a_copy_lands_with_its_provenance_and_leaves_the_source_alone() -> anyho
 		tokio::fs::canonicalize(&source).await?
 	);
 	assert_eq!(row.from_size, 1024);
+
+	// A paired device is told of the copy, and not where it came from.
+	let mut paired = session(&harness);
+	paired.caller = sd_core::infra::api::Caller::Peer(uuid::Uuid::now_v7());
+	let told = SpaceProvenanceQuery::from_input(SpaceProvenanceInput {
+		id: project.id,
+		path: None,
+		content_hash: None,
+		limit: None,
+	})
+	.map_err(|error| anyhow::anyhow!("{error}"))?
+	.execute(harness.core.context.clone(), paired)
+	.await
+	.map_err(|error| anyhow::anyhow!("{error}"))?;
+	assert_eq!(told.copies.len(), 1);
+	assert_eq!(told.copies[0].id, row.id);
+	assert_eq!(told.copies[0].path, row.path);
+	assert_eq!(told.copies[0].from_path, "");
+	assert_eq!(told.copies[0].from_modified_ns, None);
+	assert!(row.from_modified_ns.is_some());
 	assert_eq!(row.actor_label.as_deref(), Some("builder"));
 	assert_eq!(row.consent, "user");
 	assert_eq!(row.state, "kept");

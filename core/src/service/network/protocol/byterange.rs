@@ -68,6 +68,11 @@ const FAILURE_FORGOTTEN: Duration = Duration::from_secs(24 * 60 * 60);
 const MAX_FAILURES: usize = 16 * 1024;
 /// Starts the names of filtered snapshots, beside the snapshots they are of.
 const PEER_COPY: &str = "peer-";
+/// Starts the names of database exports, in their sources' folders.
+const EXPORT: &str = "export-";
+/// Changes when what an export leaves out does, so that a replica holding an
+/// earlier one fetches it again.
+const EXPORT_CONTENTS: &[u8] = b"no-origin-paths";
 /// What a path in Spacedrive's own folders is answered with.
 const NOT_SERVED: &str = "path is not served to paired devices";
 /// Why no sidecars are sent while a source cannot be read.
@@ -538,7 +543,7 @@ impl sd_store::filter::LeftOut for Own {
 	}
 
 	fn link(&self, folder: &str, target: &str) -> bool {
-		self.0.holds_link(folder, target)
+		self.0.holds_link(folder, target) || self.0.leads_outside(folder, target)
 	}
 
 	fn names_like(&self) -> &str {
@@ -960,12 +965,20 @@ impl ByteRangeProtocolHandler {
 			)
 			.await;
 		};
-		let (file, generation) = match self.peer_snapshot(snapshot_path).await {
+		// Without its root there is no telling what of the drive is the
+		// source's.
+		if source.root.as_os_str().is_empty() {
+			return write_frame(send, &ByteRangeResponse::Error(SOURCE_AWAY.into())).await;
+		}
+		let opened = self.peer_snapshot(snapshot_path, source_id, source.root);
+		let (file, generation) = match opened.await {
 			Ok(opened) => opened,
+			// The error can name paths of this device.
 			Err(err) => {
+				tracing::warn!(source = %source_id, %err, "could not prepare a snapshot");
 				return write_frame(
 					send,
-					&ByteRangeResponse::Error(format!("snapshot unavailable: {err}")),
+					&ByteRangeResponse::Error("snapshot unavailable".into()),
 				)
 				.await;
 			}
@@ -973,17 +986,25 @@ impl ByteRangeProtocolHandler {
 		serve_file_with_identity(send, file, Some(generation), false, offset).await
 	}
 
-	/// The snapshot at `path` as a paired device may have it, with the
-	/// generation of the original, which is the one a listing names.
+	/// The snapshot at `path` as a paired device may have it for the source
+	/// at `root`, with the generation of the original, which is the one a
+	/// listing names.
 	///
-	/// One that holds nothing of Spacedrive's own folders is sent as it is. Of
-	/// any other a filtered copy is kept beside it until the snapshot changes,
-	/// so that an interrupted transfer resumes against the same bytes.
-	async fn peer_snapshot(&self, path: PathBuf) -> anyhow::Result<(tokio::fs::File, u64)> {
+	/// A snapshot that maps the source alone and holds nothing of
+	/// Spacedrive's own folders is sent as it is. Of any other a filtered
+	/// copy for the source is kept beside it until the snapshot changes, so
+	/// that an interrupted transfer resumes against the same bytes.
+	async fn peer_snapshot(
+		&self,
+		path: PathBuf,
+		source_id: Uuid,
+		root: PathBuf,
+	) -> anyhow::Result<(tokio::fs::File, u64)> {
 		let _one = self.filtering.lock().await;
 		let protected = Protected::of(&self.context).await;
 		let (file, generation) =
-			tokio::task::spawn_blocking(move || open_filtered(&protected, &path)).await??;
+			tokio::task::spawn_blocking(move || open_filtered(&protected, &path, source_id, &root))
+				.await??;
 		Ok((tokio::fs::File::from_std(file), generation))
 	}
 
@@ -998,6 +1019,10 @@ impl ByteRangeProtocolHandler {
 		let Some(source) = cache.sources().into_iter().find(|s| s.id == source_id) else {
 			return write_frame(send, &ByteRangeResponse::Error("unknown source".into())).await;
 		};
+		// Without its root the export cannot be checked.
+		if source.root.as_os_str().is_empty() {
+			return write_frame(send, &ByteRangeResponse::Error(SOURCE_AWAY.into())).await;
+		}
 		let Some(db) = cache.read_store(source_id).await else {
 			return write_frame(
 				send,
@@ -1013,76 +1038,45 @@ impl ByteRangeProtocolHandler {
 			.await;
 		};
 		let source_dir = dirs.source_dir(source_id);
+		sweep_exports(&source_dir);
 
 		// The generation names the store revision this export starts
 		// from, read before the export runs: a write landing mid-export
 		// moves the next listing instead of mislabeling this delivery
 		// as current.
 		let generation = match db.revision().await {
-			Ok(revision) => revision_generation(revision),
+			Ok(revision) => export_generation(revision),
 			Err(err) => {
+				tracing::warn!(source = %source_id, %err, "store revision unreadable");
 				return write_frame(
 					send,
-					&ByteRangeResponse::Error(format!("store revision unreadable: {err}")),
+					&ByteRangeResponse::Error("store revision unreadable".into()),
 				)
 				.await;
 			}
 		};
 
-		// VACUUM INTO produces a consistent, compact single-file copy
-		// from one read transaction; walkers keep writing meanwhile. The
-		// copy is byte-identical for an unchanged store, which is what
-		// lets a resumed fetch continue against a fresh export.
-		let export_path = source_dir.join(format!("export-{}.db", Uuid::now_v7().simple()));
-		let exported = sqlx::query("VACUUM INTO ?")
-			.bind(export_path.to_string_lossy().into_owned())
-			.execute(db.pool())
-			.await;
-		if let Err(err) = exported {
-			let _ = tokio::fs::remove_file(&export_path).await;
-			return write_frame(
-				send,
-				&ByteRangeResponse::Error(format!("export failed: {err}")),
-			)
-			.await;
-		}
-
-		if let Err(err) = self.filter_export(&export_path, source.root).await {
-			let _ = tokio::fs::remove_file(&export_path).await;
-			return write_frame(
-				send,
-				&ByteRangeResponse::Error(format!("export failed: {err}")),
-			)
-			.await;
-		}
-
-		let served = match tokio::fs::File::open(&export_path).await {
-			Ok(file) => serve_file_with_identity(send, file, Some(generation), true, offset).await,
-			Err(err) => {
-				write_frame(
-					send,
-					&ByteRangeResponse::Error(format!("export unavailable: {err}")),
-				)
-				.await
+		// A task of its own: a request that is dropped would leave behind a
+		// file that is still being written, and not yet filtered. The task
+		// ends either way, and what no one takes from it is removed.
+		let context = self.context.clone();
+		let exported = tokio::spawn(export_database(context, db, source_dir, source.root));
+		let export = match exported.await.map_err(anyhow::Error::from) {
+			Ok(Ok(export)) => export,
+			// The error or panic can name paths of this device.
+			Ok(Err(err)) | Err(err) => {
+				tracing::warn!(source = %source_id, %err, "could not export a source");
+				return write_frame(send, &ByteRangeResponse::Error("export failed".into())).await;
 			}
 		};
-		let _ = tokio::fs::remove_file(&export_path).await;
-		served
-	}
 
-	/// Take Spacedrive's own folders out of an exported copy of the store of
-	/// the source at `root`.
-	async fn filter_export(&self, export: &Path, root: PathBuf) -> anyhow::Result<()> {
-		let protected = Protected::of(&self.context).await;
-		let export = export.to_path_buf();
-		let runtime = tokio::runtime::Handle::current();
-		// Matching every path of a large store would hold up the runtime.
-		tokio::task::spawn_blocking(move || {
-			let own = Own(protected.listed_under(&root));
-			runtime.block_on(sd_store::filter::filter_copy(&export, &own))
-		})
-		.await??;
-		Ok(())
+		match tokio::fs::File::open(&export.0).await {
+			Ok(file) => serve_file_with_identity(send, file, Some(generation), true, offset).await,
+			Err(err) => {
+				tracing::warn!(source = %source_id, %err, "export unavailable");
+				write_frame(send, &ByteRangeResponse::Error("export unavailable".into())).await
+			}
+		}
 	}
 
 	async fn respond<W: AsyncWrite + Send + Unpin>(
@@ -1176,6 +1170,12 @@ impl ByteRangeProtocolHandler {
 					} else {
 						false
 					};
+					// A nested source's recorded totals are the drive's
+					// until its store holds something.
+					let (entry_count, total_bytes) = match nested {
+						true => store_totals(cache, s.id).await,
+						false => (s.entry_count, s.total_bytes),
+					};
 					let (sidecar_store, sidecar_cursor) =
 						self.context.thumbs.sidecar_mark(s.id).await;
 					sources.push(RemoteSourceInfo {
@@ -1184,8 +1184,8 @@ impl ByteRangeProtocolHandler {
 						volume_uuid: s.volume_uuid,
 						attached: s.attached,
 						volume_state: s.volume_state,
-						entry_count: s.entry_count,
-						total_bytes: s.total_bytes,
+						entry_count,
+						total_bytes,
 						generation,
 						dirty,
 						nested,
@@ -1413,10 +1413,85 @@ fn tile_file(protected: Protected, root: PathBuf, relative: PathBuf) -> Option<O
 	})
 }
 
+/// A database export on disk, removed when it is dropped.
+struct Export(PathBuf);
+
+impl Drop for Export {
+	fn drop(&mut self) {
+		let _ = std::fs::remove_file(&self.0);
+	}
+}
+
+/// The process whose exports these are, as their names carry it.
+fn export_run() -> &'static str {
+	static RUN: std::sync::LazyLock<String> =
+		std::sync::LazyLock::new(|| Uuid::now_v7().simple().to_string());
+	&RUN
+}
+
+/// Remove the exports an earlier run left in a source's folder, which may
+/// hold what was never to be sent. This run's are in use, or remove
+/// themselves.
+pub(crate) fn sweep_exports(source_dir: &Path) {
+	for entry in std::fs::read_dir(source_dir)
+		.into_iter()
+		.flatten()
+		.flatten()
+	{
+		let name = entry.file_name();
+		let Some(rest) = name.to_str().and_then(|name| name.strip_prefix(EXPORT)) else {
+			continue;
+		};
+		if !rest.starts_with(export_run()) {
+			if let Err(err) = std::fs::remove_file(entry.path()) {
+				tracing::warn!(path = %entry.path().display(), %err, "could not remove an old export");
+			}
+		}
+	}
+}
+
+/// An export of `db` in `source_dir`, without what a paired device may not
+/// have of the source at `root`.
+async fn export_database(
+	context: Arc<CoreContext>,
+	db: Arc<sd_store::SourceDb>,
+	source_dir: PathBuf,
+	root: PathBuf,
+) -> anyhow::Result<Export> {
+	// VACUUM INTO produces a consistent, compact single-file copy from one
+	// read transaction; walkers keep writing meanwhile. The copy is
+	// byte-identical for an unchanged store, which is what lets a resumed
+	// fetch continue against a fresh export.
+	let export = Export(source_dir.join(format!(
+		"{EXPORT}{}-{}.db",
+		export_run(),
+		Uuid::now_v7().simple()
+	)));
+	sqlx::query("VACUUM INTO ?")
+		.bind(export.0.to_string_lossy().into_owned())
+		.execute(db.pool())
+		.await?;
+
+	let protected = Protected::of(&context).await;
+	let runtime = tokio::runtime::Handle::current();
+	// Matching every path of a large store would hold up the runtime.
+	tokio::task::spawn_blocking(move || {
+		let own = Own(protected.listed_under(&root));
+		runtime.block_on(sd_store::filter::filter_copy(&export.0, &own))?;
+		anyhow::Ok(export)
+	})
+	.await?
+}
+
 /// The snapshot at `path`, or the filtered copy of it a paired device may
-/// have, and the snapshot's own generation. The copy is made when there is
-/// none for this generation and these folders.
-fn open_filtered(protected: &Protected, path: &Path) -> anyhow::Result<(std::fs::File, u64)> {
+/// have of the source at `root`, and the snapshot's own generation. The copy
+/// is made when there is none for this source, generation and these folders.
+fn open_filtered(
+	protected: &Protected,
+	path: &Path,
+	source_id: Uuid,
+	root: &Path,
+) -> anyhow::Result<(std::fs::File, u64)> {
 	use crate::ops::indexing::snapshot;
 	use std::io::Seek;
 
@@ -1424,8 +1499,8 @@ fn open_filtered(protected: &Protected, path: &Path) -> anyhow::Result<(std::fs:
 	let meta = file.metadata()?;
 	let generation = crate::infra::source_version::source_version(meta.len(), meta.modified()?);
 	let mut folders = 0;
-	let needed = snapshot::needs_filter(&file, |root| {
-		let listed = protected.listed_under(root);
+	let needed = snapshot::needs_filter(&file, root, |drive| {
+		let listed = protected.listed_under(drive);
 		folders = listed.fingerprint();
 		move |path: &Path| listed.holds(path)
 	})?;
@@ -1434,9 +1509,12 @@ fn open_filtered(protected: &Protected, path: &Path) -> anyhow::Result<(std::fs:
 		return Ok((file, generation));
 	}
 
-	let copy = path.with_file_name(format!(
-		"{PEER_COPY}{generation:016x}-{folders:016x}.snapshot"
-	));
+	let mut hasher = blake3::Hasher::new();
+	hasher.update(&folders.to_le_bytes());
+	hasher.update(root.as_os_str().as_encoded_bytes());
+	let covers = &hasher.finalize().to_hex()[..16];
+	let own = format!("{PEER_COPY}{}-", source_id.simple());
+	let copy = path.with_file_name(format!("{own}{generation:016x}-{covers}.snapshot"));
 	if !copy.try_exists()? {
 		// Copies of earlier snapshots. One still being sent stays readable
 		// through its open handle.
@@ -1447,12 +1525,19 @@ fn open_filtered(protected: &Protected, path: &Path) -> anyhow::Result<(std::fs:
 			.flatten()
 		{
 			let Ok(entry) = entry else { continue };
-			if entry.file_name().to_string_lossy().starts_with(PEER_COPY) {
+			let name = entry.file_name();
+			let name = name.to_string_lossy();
+			// Earlier builds named no source, and their copies covered the
+			// whole drive.
+			let unnamed = name
+				.strip_prefix(PEER_COPY)
+				.is_some_and(|rest| rest.find('-') == Some(16));
+			if name.starts_with(&own) || unnamed {
 				let _ = std::fs::remove_file(entry.path());
 			}
 		}
-		snapshot::write_filtered(&file, &copy, |root| {
-			let listed = protected.listed_under(root);
+		snapshot::write_filtered(&file, &copy, root, |drive| {
+			let listed = protected.listed_under(drive);
 			move |path: &Path| listed.holds(path)
 		})?;
 	}
@@ -1581,11 +1666,46 @@ async fn store_generation(
 		return 0;
 	};
 	match db.revision().await {
-		Ok(revision) => revision_generation(revision),
+		Ok(revision) => export_generation(revision),
 		Err(err) => {
 			tracing::debug!(source = %source_id, %err, "store revision unreadable");
 			0
 		}
+	}
+}
+
+/// The generation of an export of a store at `revision`.
+fn export_generation(revision: sd_store::Revision) -> u64 {
+	let mut hasher = blake3::Hasher::new();
+	hasher.update(&revision_generation(revision).to_le_bytes());
+	hasher.update(EXPORT_CONTENTS);
+	let mut word = [0u8; 8];
+	word.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+	u64::from_le_bytes(word).max(1)
+}
+
+/// How many records a source's store holds and the bytes of its files, or
+/// neither while it holds none.
+async fn store_totals(
+	cache: &crate::ops::indexing::volume_index::VolumeIndex,
+	source_id: Uuid,
+) -> (Option<u64>, Option<u64>) {
+	let Some(db) = cache.read_store(source_id).await else {
+		return (None, None);
+	};
+	let totals: Result<(i64, Option<i64>), _> = sqlx::query_as(
+		"SELECT (SELECT COUNT(*) FROM record),
+		        (SELECT SUM(f.size) FROM facet_file f
+		          JOIN record r ON r.uuid = f.record_uuid
+		         WHERE r.type <> 'directory')",
+	)
+	.fetch_one(db.pool())
+	.await;
+	match totals {
+		Ok((records, bytes)) if records > 0 => {
+			(Some(records as u64), Some(bytes.unwrap_or(0).max(0) as u64))
+		}
+		_ => (None, None),
 	}
 }
 
@@ -2813,6 +2933,307 @@ mod tests {
 			}
 			db.pool().close().await;
 		}
+	}
+
+	/// Index files of a source inside a drive hold its entries and nothing
+	/// else of the drive: no name, record, total or origin of a copied file.
+	/// Sources inside it are part of it, and one over the whole drive still
+	/// gets all of it.
+	#[tokio::test]
+	async fn index_files_of_a_nested_source_hold_nothing_outside_it() {
+		use crate::ops::files::fixture::{Fixture, T};
+		use crate::ops::indexing::{sources::VolumeAnchor, state::EntryKind, Arena};
+		use crate::volume::spelling::index_spelling;
+		use sd_store::{provenance::ProvenanceRow, space::SpaceRow};
+
+		let fixture = Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let index = context.volume_index();
+		let (handler, node) = paired_handler(&context).await;
+
+		let drive = index_spelling(&fixture.source.with_file_name("drive")).into_owned();
+		let (inner, deeper) = (
+			drive.join("projects/inner"),
+			drive.join("projects/inner/deeper"),
+		);
+		std::fs::create_dir_all(&deeper).expect("folders");
+		let anchor = VolumeAnchor {
+			uuid: Uuid::now_v7(),
+			mount_point: drive.clone(),
+		};
+		let mut sources = Vec::new();
+		for root in [&drive, &inner, &deeper] {
+			let id = index
+				.register_source_in(Some(fixture.library.id()), root, Some(anchor.clone()))
+				.await
+				.expect("registered");
+			sources.push(id);
+		}
+		let [whole, nested, innermost] = sources[..] else {
+			unreachable!()
+		};
+
+		// Siblings of the source and of a folder above it, one whose name
+		// starts like the source's.
+		let outside = [
+			"Elsewhere entirely/tax-return.pdf",
+			"projects/sibling-plan.txt",
+			"projects/inner-lookalike/other-note.txt",
+		];
+		for name in outside {
+			map_entry(&context, &drive.join(name), EntryKind::File, Uuid::now_v7()).await;
+		}
+		let file = |name| (name, FileKind::File, 1, T, None, None, None);
+		fixture
+			.index(
+				&inner,
+				&[
+					file("docs/a.txt"),
+					(
+						"docs/shortcut",
+						FileKind::Symlink,
+						1,
+						T,
+						None,
+						None,
+						Some("../../sibling-target.txt"),
+					),
+					file("deeper/b.txt"),
+				],
+			)
+			.await;
+		fixture.index(&deeper, &[file("b.txt")]).await;
+
+		let store = index.store_for(&inner).await.expect("store");
+		let mut ids = HashMap::new();
+		for name in ["docs/a.txt", "deeper/b.txt"] {
+			let uuid = store.db().resolve_path(name).await.expect("lookup");
+			let uuid = uuid.expect("recorded");
+			map_entry(&context, &inner.join(name), EntryKind::File, uuid).await;
+			ids.insert(name, uuid);
+		}
+		let (space, me) = (Uuid::now_v7(), Uuid::now_v7());
+		let at = "2026-11-27T00:00:00Z".to_string();
+		store
+			.db()
+			.put_space(&SpaceRow {
+				uuid: space,
+				name: "Docs".into(),
+				kind: "folder".into(),
+				root: "docs".into(),
+				content_indexing: true,
+				versioning: false,
+				protected: "[]".into(),
+				authority_epoch: 0,
+				retention_days: 30,
+				origin: "user".into(),
+				visibility: "visible".into(),
+				created_at: at.clone(),
+				deleted: false,
+				updated_hlc: "0001".into(),
+				origin_device: me,
+			})
+			.await
+			.expect("space");
+		store
+			.db()
+			.put_provenance(&ProvenanceRow {
+				uuid: Uuid::now_v7(),
+				space_uuid: space,
+				path: "a.txt".into(),
+				content_hash: "x".into(),
+				size: 1,
+				kind: "copy_in".into(),
+				from_path: "/somewhere/Borrowed from there/passport-scan.pdf".into(),
+				from_device: me,
+				from_size: 1,
+				from_modified_ns: Some(1),
+				from_inode: Some(77),
+				copied_at: at,
+				actor_id: me,
+				actor_label: None,
+				consent: "user".into(),
+				event_seq: None,
+				undo_id: None,
+				state: "kept".into(),
+				updated_hlc: "0001".into(),
+				origin_device: me,
+			})
+			.await
+			.expect("provenance");
+		drop(store);
+		// Totals of the drive, as a walk of it would have left them.
+		index.resolve_index(&drive).write().await.stats.files = 987_654;
+
+		let private = [
+			"Elsewhere entirely",
+			"tax-return",
+			"sibling-plan",
+			"inner-lookalike",
+			"other-note",
+			"sibling-target",
+			"Borrowed from there",
+			"passport-scan",
+		];
+		let holds =
+			|bytes: &[u8], text: &str| bytes.windows(text.len()).any(|at| at == text.as_bytes());
+		let received = |bytes: &[u8]| {
+			let got = fixture.other.join("received.snapshot");
+			std::fs::write(&got, bytes).expect("written");
+			Arena::load_snapshot(&got).expect("loads").expect("whole").0
+		};
+		let inside = ["docs/a.txt", "deeper/b.txt"];
+
+		let mut sent = HashMap::new();
+		for (source, database) in [(nested, false), (nested, true), (innermost, false)] {
+			let request = match database {
+				true => ByteRangeRequest::FetchDatabase { source_id: source },
+				false => ByteRangeRequest::FetchSnapshot { source_id: source },
+			};
+			let (header, bytes) = artifact(&handler, node, request).await;
+			let case = format!("database: {database}, innermost: {}", source == innermost);
+			assert_eq!(header.2, *blake3::hash(&bytes).as_bytes(), "{case}");
+			let text = match database {
+				true => bytes.clone(),
+				false => zstd::decode_all(bytes.as_slice()).expect("decoded"),
+			};
+			for name in private {
+				assert!(!holds(&text, name), "{case}: {name}");
+			}
+			sent.insert((source, database), (header, bytes));
+		}
+
+		// What a receiver makes of the nested source's two files.
+		let arena = received(&sent[&(nested, false)].1);
+		for name in inside {
+			assert_eq!(
+				arena.get_entry_uuid(&inner.join(name)),
+				Some(ids[name]),
+				"{name}"
+			);
+		}
+		for above in inner.ancestors().skip(1) {
+			assert_eq!(arena.get_entry_uuid(&above.to_path_buf()), None);
+		}
+		// The drive's root down to the source, then `docs`, `a.txt`,
+		// `deeper` and `b.txt`.
+		assert_eq!(
+			arena.get_stats().total_entries,
+			inner.ancestors().count() + 4
+		);
+		assert_eq!((arena.stats.files, arena.stats.bytes), (2, 2));
+		assert_eq!(arena.subtree_file_count(&drive), Some(2));
+
+		let got = fixture.other.join("received.db");
+		std::fs::write(&got, &sent[&(nested, true)].1).expect("written");
+		let db = sd_store::SourceManager::open_file_read_only(&got)
+			.await
+			.expect("opens");
+		for name in inside {
+			assert_eq!(
+				db.resolve_path(name).await.expect("lookup"),
+				Some(ids[name]),
+				"{name}"
+			);
+		}
+		let origin: (String, Option<i64>, Option<i64>) =
+			sqlx::query_as("SELECT from_path, from_inode, from_modified_ns FROM space_provenance")
+				.fetch_one(db.pool())
+				.await
+				.expect("the copy is still recorded");
+		assert_eq!(origin, (String::new(), None, None));
+		db.pool().close().await;
+
+		let innermost_arena = received(&sent[&(innermost, false)].1);
+		assert_eq!(
+			innermost_arena.get_entry_uuid(&inner.join("deeper/b.txt")),
+			Some(ids["deeper/b.txt"])
+		);
+		assert!(!innermost_arena.has_entry(&inner.join("docs")));
+
+		// The listing names the export's generation and counts the source's
+		// records, not the drive's.
+		let listed = listing(&handler, node).await;
+		let listed = listed
+			.iter()
+			.find(|source| source.id == nested)
+			.expect("listed");
+		assert!(listed.nested);
+		assert_eq!(listed.generation, sent[&(nested, true)].0 .1);
+		let store = index.store_for(&inner).await.expect("store");
+		let counts = store.counts().await.expect("counts");
+		assert_eq!(
+			(listed.entry_count, listed.total_bytes),
+			(Some(counts.records), Some(counts.bytes))
+		);
+
+		// The source over the whole drive still has all of it.
+		let request = ByteRangeRequest::FetchSnapshot { source_id: whole };
+		let (_, bytes) = artifact(&handler, node, request).await;
+		let arena = received(&bytes);
+		for name in outside {
+			assert!(arena.has_entry(&drive.join(name)), "{name}");
+		}
+
+		// Each source's transfer resumes, whatever was fetched since.
+		for ((source, database), (header, bytes)) in &sent {
+			let offset = header.0 / 2;
+			let (source_id, database) = (*source, *database);
+			let rest = match database {
+				true => ByteRangeRequest::FetchDatabaseFrom { source_id, offset },
+				false => ByteRangeRequest::FetchSnapshotFrom { source_id, offset },
+			};
+			let (resumed, tail) = artifact(&handler, node, rest).await;
+			assert_eq!(resumed, *header);
+			assert_eq!(tail, bytes[offset as usize..]);
+		}
+
+		// This device still has all of it.
+		let rows = store
+			.db()
+			.provenance(space, &Default::default())
+			.await
+			.expect("rows");
+		assert!(rows[0].from_path.ends_with("passport-scan.pdf"));
+		let map = index.resolve_index(&drive);
+		for name in outside {
+			assert!(map.read().await.has_entry(&drive.join(name)), "{name}");
+		}
+	}
+
+	/// An export an earlier run left behind is removed, and an export leaves
+	/// none.
+	#[tokio::test]
+	async fn no_export_is_left_on_disk() {
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let index = context.volume_index();
+		let (handler, node) = paired_handler(&context).await;
+		let source_id = index.source_id_for(&fixture.source).expect("source");
+		index.store_for(&fixture.source).await.expect("store");
+		let folder = index.source_dirs().expect("layout").source_dir(source_id);
+		std::fs::create_dir_all(&folder).expect("folder");
+		let left = [
+			folder.join("export-0190.db"),
+			folder.join("export-0190.db-journal"),
+		];
+		let in_use = folder.join(format!("export-{}-1.db", export_run()));
+		for path in left.iter().chain([&in_use]) {
+			std::fs::write(path, "left").expect("file");
+		}
+
+		let request = ByteRangeRequest::FetchDatabase { source_id };
+		artifact(&handler, node, request).await;
+		for path in &left {
+			assert!(!path.exists(), "{}", path.display());
+		}
+		let exports: Vec<_> = std::fs::read_dir(&folder)
+			.expect("listing")
+			.flatten()
+			.map(|entry| entry.path())
+			.filter(|path| path.to_string_lossy().contains("export-"))
+			.collect();
+		assert_eq!(exports, [in_use]);
 	}
 
 	/// The sources a paired device is told about.

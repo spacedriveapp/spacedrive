@@ -402,3 +402,176 @@ async fn a_copy_keeps_only_grants_on_what_stays() {
 	}
 	left.pool().close().await;
 }
+
+fn provenance(id: u128, space: u128, path: &str, from: &str) -> ProvenanceRow {
+	ProvenanceRow {
+		uuid: Uuid::from_u128(id),
+		space_uuid: Uuid::from_u128(space),
+		path: path.into(),
+		content_hash: "x".into(),
+		size: 1,
+		kind: "copy_in".into(),
+		from_path: from.into(),
+		from_device: Uuid::from_u128(9),
+		from_size: 1,
+		from_modified_ns: Some(5),
+		from_inode: Some(7),
+		copied_at: "2026-11-27T00:00:00Z".into(),
+		actor_id: Uuid::from_u128(9),
+		actor_label: None,
+		consent: "user".into(),
+		event_seq: None,
+		undo_id: None,
+		state: "kept".into(),
+		updated_hlc: "0001".into(),
+		origin_device: Uuid::from_u128(9),
+	}
+}
+
+/// Where a file came from is never in a copy, even with no folder to leave
+/// out, and the record of the copy stays.
+#[tokio::test]
+async fn a_copy_does_not_say_where_files_came_from() {
+	let dir = tempfile::tempdir().unwrap();
+	let db = store(dir.path()).await;
+	db.put_space(&space(1, "Docs", "docs")).await.unwrap();
+	db.put_provenance(&provenance(11, 1, "a.txt", "/home/origin-name/a.txt"))
+		.await
+		.unwrap();
+
+	let sent = copy(&db, dir.path().join("sent.db")).await;
+	assert!(holds(&sent, "origin-name"));
+	assert!(filter_copy(&sent, &Nothing).await.unwrap());
+	assert!(!holds(&sent, "origin-name"));
+	let left = SourceManager::open_file_read_only(&sent).await.unwrap();
+	let rows = left
+		.provenance(Uuid::from_u128(1), &Default::default())
+		.await
+		.unwrap();
+	assert_eq!(rows.len(), 1);
+	assert_eq!(
+		(rows[0].path.as_str(), rows[0].from_path.as_str()),
+		("a.txt", "")
+	);
+	assert_eq!((rows[0].from_inode, rows[0].from_modified_ns), (None, None));
+	left.pool().close().await;
+}
+
+/// Protected patterns that name something left out go, and the others stay.
+#[tokio::test]
+async fn a_copy_keeps_only_protected_patterns_on_what_stays() {
+	let dir = tempfile::tempdir().unwrap();
+	let db = store(dir.path()).await;
+	let mut all = space(1, "All", "");
+	all.protected = serde_json::to_string(&[
+		"own/hidden-one/**",
+		"./docs/../own/hidden-two",
+		"**/Old.sdlibrary/**",
+		"docs/**",
+		"*.key",
+		"own/spaces/one/*.md",
+	])
+	.unwrap();
+	db.put_space(&all).await.unwrap();
+
+	let sent = copy(&db, dir.path().join("sent.db")).await;
+	assert!(filter_copy(&sent, &Own).await.unwrap());
+	for text in ["hidden-one", "hidden-two", "Old.sdlibrary"] {
+		assert!(!holds(&sent, text), "{text}");
+	}
+	let left = SourceManager::open_file_read_only(&sent).await.unwrap();
+	assert_eq!(
+		left.spaces().await.unwrap()[0].protected,
+		r#"["docs/**","*.key","own/spaces/one/*.md"]"#
+	);
+	left.pool().close().await;
+}
+
+/// A path spelled with parts that name nothing is still left out.
+#[tokio::test]
+async fn a_copy_reads_past_empty_and_parent_parts() {
+	let dir = tempfile::tempdir().unwrap();
+	let db = store(dir.path()).await;
+	db.put_space(&space(1, "All", "")).await.unwrap();
+	for (id, subtree, label) in [
+		(21, "/own/a", "leading-slash"),
+		(22, "x/../own/a", "parent-first"),
+		(23, "own/spaces/../a", "parent-inside"),
+		(24, "docs", "stays-label"),
+	] {
+		db.put_grant(&GrantRow {
+			uuid: Uuid::from_u128(id),
+			space_uuid: Uuid::from_u128(1),
+			actor_uuid: None,
+			kind: "standing".into(),
+			token_format: "signed".into(),
+			subtree: subtree.into(),
+			caps: "read".into(),
+			label: Some(label.into()),
+			issuer: Uuid::from_u128(9),
+			epoch: 0,
+			created_at: "2026-11-27T00:00:00Z".into(),
+			expires_at: "2026-11-28T00:00:00Z".into(),
+			updated_hlc: "0001".into(),
+			origin_device: Uuid::from_u128(9),
+		})
+		.await
+		.unwrap();
+	}
+	let sent = copy(&db, dir.path().join("sent.db")).await;
+	assert!(filter_copy(&sent, &Own).await.unwrap());
+	for text in ["leading-slash", "parent-first", "parent-inside"] {
+		assert!(!holds(&sent, text), "{text}");
+	}
+	assert!(holds(&sent, "stays-label"));
+}
+
+/// A file under a folder that has no path cannot be placed, so it goes.
+#[tokio::test]
+async fn a_copy_drops_files_of_a_folder_with_no_path() {
+	let dir = tempfile::tempdir().unwrap();
+	let db = store(dir.path()).await;
+	let logs = uuid_of(&db, "own/logs").await;
+	sqlx::query("DELETE FROM directory_path WHERE record_uuid = ?")
+		.bind(logs)
+		.execute(db.pool())
+		.await
+		.unwrap();
+	let sent = copy(&db, dir.path().join("sent.db")).await;
+	assert!(holds(&sent, "old.log"));
+	filter_copy(&sent, &Nothing).await.unwrap();
+	let left = SourceManager::open_file_read_only(&sent).await.unwrap();
+	let titles: Vec<String> = sqlx::query_scalar("SELECT title FROM record")
+		.fetch_all(left.pool())
+		.await
+		.unwrap();
+	assert!(!titles.contains(&"old.log".to_string()), "{titles:?}");
+	assert!(titles.contains(&"key".to_string()), "{titles:?}");
+	left.pool().close().await;
+}
+
+/// A source that is itself left out loses what is directly in it.
+#[tokio::test]
+async fn a_copy_of_a_closed_source_root_drops_what_is_directly_in_it() {
+	struct All;
+	impl LeftOut for All {
+		fn path(&self, _: &str) -> bool {
+			true
+		}
+		fn elsewhere(&self, _: &Path) -> bool {
+			false
+		}
+		fn link(&self, _: &str, _: &str) -> bool {
+			false
+		}
+		fn names_like(&self) -> &str {
+			"%.private%"
+		}
+	}
+	let dir = tempfile::tempdir().unwrap();
+	let db = store(dir.path()).await;
+	let sent = copy(&db, dir.path().join("sent.db")).await;
+	assert!(holds(&sent, "owner.txt"));
+	assert!(filter_copy(&sent, &All).await.unwrap());
+	assert!(!holds(&sent, "owner.txt"));
+}
