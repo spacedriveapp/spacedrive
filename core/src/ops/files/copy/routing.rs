@@ -34,7 +34,7 @@ pub struct CopyStrategyMetadata {
 }
 
 /// Whether two paths name different devices. A cloud or content path names none.
-fn crosses_devices(source: &SdPath, destination: &SdPath) -> bool {
+pub(super) fn crosses_devices(source: &SdPath, destination: &SdPath) -> bool {
 	match (source.device_slug(), destination.device_slug()) {
 		(Some(source), Some(destination)) => !SdPath::same_device(source, destination),
 		_ => false,

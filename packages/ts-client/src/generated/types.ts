@@ -7308,7 +7308,12 @@ export type SkipReason =
 /**
  * The policy leaves the existing file as it is.
  */
-"policy";
+"policy" | 
+/**
+ * The file is in a trash folder, or its only other copy is, so a
+ * deletion of copies leaves it in place. Counted with the policy's.
+ */
+"in_trash";
 
 export type Skips = { duplicate_candidates: Tally; duplicates_confirmed: Tally; junk: number; policy: Tally };
 

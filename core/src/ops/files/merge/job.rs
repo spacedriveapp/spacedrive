@@ -415,7 +415,7 @@ impl JobHandler for FolderMergeJob {
 					reason: SkipReason::DuplicateCandidate | SkipReason::DuplicateConfirmed,
 				} => output.skipped_duplicates += 1,
 				MergeResult::Skipped {
-					reason: SkipReason::Policy,
+					reason: SkipReason::Policy | SkipReason::InTrash,
 				} => output.skipped_policy += 1,
 				MergeResult::Skipped {
 					reason: SkipReason::Junk,

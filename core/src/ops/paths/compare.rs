@@ -373,6 +373,15 @@ impl<'f> Matcher<'f> {
 		}
 	}
 
+	/// Every file in the other folder holding one of `contents`, where
+	/// [`Matcher::holders`] answers with one per content row.
+	pub(crate) async fn copies(&self, contents: &[String]) -> QueryResult<Vec<Keyed>> {
+		match &self.matching {
+			Matching::Path { b, .. } => b.copies(contents).await,
+			Matching::Content { other, .. } => other.copies(contents).await,
+		}
+	}
+
 	/// The next file in key order, sorted.
 	pub(crate) async fn next(&mut self) -> QueryResult<Option<Sorted>> {
 		match &mut self.matching {
@@ -793,6 +802,19 @@ impl Folder {
 			holders.extend(found.into_iter().filter_map(|entry| stream.keyed(entry)));
 		}
 		Ok(holders)
+	}
+
+	/// Every file beneath this side's folder holding one of `contents`, by
+	/// sampled hash.
+	async fn copies(&self, contents: &[String]) -> QueryResult<Vec<Keyed>> {
+		let mut copies = Vec::new();
+		for stream in &self.streams {
+			let found = sd_store::read::copies_beneath(stream.db.pool(), contents, &stream.scope)
+				.await
+				.map_err(read_failed)?;
+			copies.extend(found.into_iter().filter_map(|entry| stream.keyed(entry)));
+		}
+		Ok(copies)
 	}
 }
 

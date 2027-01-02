@@ -62,6 +62,7 @@ pub mod decisions;
 pub mod deep_scope;
 pub mod error;
 pub mod file;
+pub mod filter;
 pub mod fts;
 pub mod grants;
 pub mod image;

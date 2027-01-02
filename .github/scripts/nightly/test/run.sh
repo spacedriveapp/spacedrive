@@ -298,11 +298,11 @@ t_bnogate() { ! grep -q 'core-tests-gate' <<<"$b"; }
 t_first() { [ "$(awk '/set -eux/{f=1;next} f&&!/^ *#/&&NF{print;exit}' <<<"$pb" | sed 's/^ *//')" = "bash .github/scripts/nightly/gate.sh" ]; }
 t_order() {
   local got want
-  got=$(grep -oE 'gh release (edit|create|upload) [^\\]*|git push --force origin "\$sha:refs/tags/\$NIGHTLY_TAG"|verify-nightly-tag\.sh|gate\.sh|provenance\.sh build' <<<"$pb" | sed 's/ *$//' | tr '\n' '|')
-  want='gate.sh|provenance.sh build|git push --force origin "$sha:refs/tags/$NIGHTLY_TAG"|gh release edit "$NIGHTLY_TAG" |gh release create "$NIGHTLY_TAG" |gh release upload "$NIGHTLY_TAG" --clobber dist/sd-*|gh release upload "$NIGHTLY_TAG" --clobber dist/nightly.sha|gh release upload "$NIGHTLY_TAG" --clobber dist/nightly-provenance.json|git push --force origin "$sha:refs/tags/$NIGHTLY_TAG"|verify-nightly-tag.sh|'
+  got=$(grep -oE 'gh release (edit|create|upload) [^\\]*|publish-assets\.sh|restore\.sh|git push --force origin "\$sha:refs/tags/\$NIGHTLY_TAG"|verify-nightly-tag\.sh|gate\.sh|provenance\.sh build' <<<"$(grep -v '^ *#' <<<"$pb")" | sed 's/ *$//' | tr '\n' '|')
+  want='restore.sh|gate.sh|provenance.sh build|git push --force origin "$sha:refs/tags/$NIGHTLY_TAG"|gh release create "$NIGHTLY_TAG" |publish-assets.sh|gh release edit "$NIGHTLY_TAG" |git push --force origin "$sha:refs/tags/$NIGHTLY_TAG"|verify-nightly-tag.sh|'
   [ "$(sed 's/ *|/|/g' <<<"$got")" = "$(sed 's/ *|/|/g' <<<"$want")" ]
 }
-t_provafter() { grep -A1 -F 'dist/nightly.sha' <<<"$pb" | grep -q 'dist/nightly-provenance.json'; }
+t_noclobber() { ! grep -vE '^ *#' "$nyml" "$nd"/*.sh | grep -q -- '--clobber'; }
 t_conc() { grep -q 'group: nightly-' "$nyml" && grep -q 'cancel-in-progress: false' "$nyml"; }
 t_nocred() {
   [ "$(grep -c 'secrets\.' "$nyml")" = "$(grep -c 'secrets\.GITHUB_TOKEN' "$nyml")" ] \
@@ -318,95 +318,17 @@ chk "publish needs build and core-tests-gate" t_pneeds
 chk "publish permissions are exactly contents write + actions read" t_pperms
 chk "builders do not need the gate" t_bnogate
 chk "gate.sh is the first statement of the publish step" t_first
-chk "publication order unchanged" t_order
-chk "provenance upload sits right after nightly.sha" t_provafter
+chk "restore, gate, assets, title and notes, tag: in that order" t_order
+chk "nothing uploads with --clobber" t_noclobber
 chk "concurrency group kept" t_conc
 chk "no workflow-capable credential, input or secret" t_nocred
 chk "gate scripts have no skip/bootstrap/override switch" t_noswitch
 chk "scripts do not claim atomicity or tag-push prediction" t_noclaim
 
-# --- the publish step, run for real against the mock gh/git/sleep ------------
-# The step's `run:` block is cut out of nightly.yml and executed in a scratch
-# directory with the real gate.sh, provenance.sh and verify-nightly-tag.sh. The
-# gate passes (consistent fixture), so every mutating call in the log comes
-# from the step itself. Expected sequences are the a8f346ec (pre-PR) step:
-#   delete-and-recreate: gh release delete nightly --yes; git push --force
-#     origin $sha:refs/tags/nightly; create (up to 5 attempts, `sleep 15`
-#     after each 403, exit 1 on the 5th); upload dist/sd-*; upload
-#     dist/nightly.sha; git push --force origin $sha:refs/tags/nightly
-#   in place: gh release edit nightly --prerelease --title ... --notes-file
-#     notes.md; the same two uploads; the same tag push
-# The one deliberate difference is `gh release upload ... dist/nightly-provenance.json`
-# right after the nightly.sha upload.
-echo "== publish step: mutating calls vs a8f346ec =="
-publish_script() {  # <workflow file>
-  awk '/- name: Move the nightly release to this commit/{f=1;next}
-       f&&/^        run: \|/{r=1;next}
-       r{ if ($0 ~ /^          / || $0 == "") { sub(/^          /, ""); print } else exit }' "$1" \
-    | sed -e 's/\${{ github\.sha }}/${SHA}/g' -e 's/\${{ github\.ref_name }}/main/g'
-}
-root=$(cd "$wf/../.." && pwd)
-short=${NEW:0:12}
-# <scenario> <create 403s> -> runs the step; sets pub_rc, pub_out; log in $MOCK_LOG
-run_publish() {
-  export MOCK_S=$tmp/p MOCK_LOG=$tmp/log; rm -rf "$MOCK_S" "$tmp/w"; : > "$MOCK_LOG"
-  python3 -I "$here/mkstate.py" "$MOCK_S" "$1" || return 1
-  [ "$2" -gt 0 ] && echo "$2" > "$MOCK_S/create_fail"
-  mkdir -p "$tmp/w/dist" "$tmp/w/.github/scripts" "$tmp/w/scripts/ci"
-  ln -s "$nd" "$tmp/w/.github/scripts/nightly"
-  ln -s "$root/scripts/ci/verify-nightly-tag.sh" "$tmp/w/scripts/ci/verify-nightly-tag.sh"
-  local z; for z in "$MOCK_S"/api/actions__artifacts__*__zip; do unzip -q "$z" -d "$tmp/w/dist"; done
-  publish_script "$nyml" > "$tmp/publish.sh"
-  pub_out=$(cd "$tmp/w" && PATH="$here/bin:$PATH" GH_REPO=o/r SHA=$NEW RUN_ID=4242 RUN_ATTEMPT=1 \
-    NIGHTLY_TAG=nightly GITHUB_STEP_SUMMARY=$tmp/summary bash "$tmp/publish.sh" 2>&1); pub_rc=$?
-}
-sd_glob() { (cd "$tmp/w" && echo dist/sd-*); }
-mut_log() { grep -E '^(git push|gh release (create|edit|upload|delete)|sleep )' "$MOCK_LOG"; }
-no_api_writes() { ! grep -qE '^gh api .*(-X|--method|-f |-F |--field|--input)' "$MOCK_LOG"; }
-create_line() { echo "gh release create nightly --target $NEW --prerelease --title Nightly $short --notes-file notes.md"; }
-push_line() { echo "git push --force origin $NEW:refs/tags/nightly"; }
-uploads() {  # with_prov: 1 adds the one new upload
-  echo "gh release upload nightly --clobber $(sd_glob)"
-  echo "gh release upload nightly --clobber dist/nightly.sha"
-  [ "$1" = 1 ] && echo "gh release upload nightly --clobber dist/nightly-provenance.json"
-  return 0
-}
-recreate_seq() {  # <403s before success> <with_prov>
-  echo "gh release delete nightly --yes"; push_line
-  local i; for ((i = 0; i < $1; i++)); do create_line; echo "sleep 15"; done
-  create_line; uploads "$2"; push_line
-}
-inplace_seq() {
-  echo "gh release edit nightly --prerelease --title Nightly $short --notes-file notes.md"
-  uploads "$1"; push_line
-}
-# <name> <scenario> <403s> <expected sequence fn + args, as a command>
-pub_case() {
-  local name=$1 sc=$2 n=$3; shift 3
-  run_publish "$sc" "$n" || { bad "$name: fixture"; return; }
-  local want got; want=$("$@"); got=$(mut_log)
-  if [ "$pub_rc" = 0 ] && [ "$got" = "$want" ] && no_api_writes; then ok "$name"
-  else bad "$name: rc=$pub_rc"; diff <(echo "$want") <(echo "$got") | sed 's/^/     | /'; fi
-}
-OLD_NOTES='{"old_notes":true}'
-pub_case "old-style release: delete, tag push, create, uploads, tag push" "$OLD_NOTES" 0 recreate_seq 0 1
-pub_case "create answers 403 twice: same create, sleep 15, retry sequence" "$OLD_NOTES" 2 recreate_seq 2 1
-pub_case "create answers 403 four times: succeeds on the 5th attempt" "$OLD_NOTES" 4 recreate_seq 4 1
-pub_case "release already in place: edit, uploads, tag push" '{}' 0 inplace_seq 1
-# The sequence minus the one new upload is exactly the pre-PR sequence.
-run_publish "$OLD_NOTES" 2
-if [ "$pub_rc" = 0 ] && [ "$(mut_log | grep -vF nightly-provenance.json)" = "$(recreate_seq 2 0)" ]; then
-  ok "minus the provenance upload, the calls are the a8f346ec calls"
-else bad "pre-PR sequence differs"; fi
-# 403 on all five attempts: the step fails, and nothing is uploaded or pushed after.
-run_publish "$OLD_NOTES" 5
-want=$( { echo "gh release delete nightly --yes"; push_line; for _ in 1 2 3 4; do create_line; echo "sleep 15"; done; create_line; } )
-if [ "$pub_rc" != 0 ] && [ "$(mut_log)" = "$want" ] && no_api_writes; then ok "five 403s fail the step with no upload and no second tag push"
-else bad "exhausted retries: rc=$pub_rc"; diff <(echo "$want") <(mut_log) | sed 's/^/     | /'; fi
+. "$here/publish.sh"
 
 # --- provenance.sh build -> gate.sh --------------------------------------------
 echo "== provenance.sh build -> gate.sh round trip =="
-sha256f() { if command -v sha256sum >/dev/null; then sha256sum "$1" | cut -d' ' -f1; else shasum -a 256 "$1" | cut -d' ' -f1; fi; }
 rt_install() {  # <record file>: serve it as the release's nightly-provenance.json
   local d; d=$(sha256f "$1")
   cp "$1" "$MOCK_S/api/releases__assets__9001"
@@ -431,7 +353,7 @@ rt_gate() {  # <name> <expect pass|halt> <record file | NORECORD> [pattern]
 export MOCK_S=$tmp/r MOCK_LOG=$tmp/log; rm -rf "$MOCK_S" "$tmp/rd" "$tmp/rec"; : > "$MOCK_LOG"
 python3 -I "$here/mkstate.py" "$MOCK_S" '{"no_record":true}'      # release at $OLD with no record
 mkdir -p "$tmp/rd" "$tmp/rec"
-for z in "$MOCK_S"/api/actions__artifacts__*__zip; do unzip -q "$z" -d "$tmp/rd"; done
+for z in "$MOCK_S"/api/actions__artifacts__50?__zip; do unzip -q "$z" -d "$tmp/rd"; done
 printf '%s\n' "$OLD" > "$tmp/rd/nightly.sha"
 if PATH="$here/bin:$PATH" GH_REPO=o/r RUN_ID=4242 RUN_ATTEMPT=1 SHA=$OLD DIST=$tmp/rd OUT=$tmp/rec/built.json \
      bash "$nd/provenance.sh" build >/dev/null 2>&1 && [ "$(mutating)" = 0 ]; then ok "provenance.sh build writes a record from the fixtures (GET only)"

@@ -22,7 +22,9 @@
 //! folders, and what is inside is left out. Only peers are checked.
 
 use std::{
+	borrow::Cow,
 	collections::HashSet,
+	ffi::OsStr,
 	io::ErrorKind,
 	path::{Component, Path, PathBuf},
 	sync::{
@@ -39,6 +41,7 @@ use tokio::sync::Semaphore;
 use uuid::Uuid;
 
 use crate::{
+	common::contain::Directory,
 	config::{default_data_dir_path, path_spellings, MANAGED_DIR, WORKSPACES_DIR},
 	context::CoreContext,
 	domain::addressing::SdPath,
@@ -563,7 +566,8 @@ impl Protected {
 	}
 
 	/// The entries of `found` outside these folders. `name` gives where an
-	/// entry is beneath `root`.
+	/// entry is beneath `root`. One that is gone cannot be checked, so it is
+	/// dropped.
 	pub(crate) async fn keep_open<T: Send + 'static>(
 		self: Arc<Self>,
 		root: PathBuf,
@@ -572,7 +576,9 @@ impl Protected {
 	) -> Result<Vec<T>, String> {
 		tokio::task::spawn_blocking(move || {
 			found.retain(|entry| {
-				resolve(&root.join(name(entry))).is_ok_and(|real| !self.holds(&real))
+				native(&root.join(name(entry)))
+					.canonicalize()
+					.is_ok_and(|real| !self.holds(&real))
 			});
 			found
 		})
@@ -581,15 +587,17 @@ impl Protected {
 	}
 
 	/// Whether the file recorded at `path` is outside these folders and
-	/// `reads` accepts it. The folder it is in is resolved once, and both look
-	/// at the file there. Its own name is not followed, so a link stays one.
+	/// `reads` accepts it. The folder it is in is opened once: its handle says
+	/// where it is, and `reads` looks the file up through it, so nothing that
+	/// takes the folder's place counts. The file's own name is not followed, so
+	/// a link stays one.
 	///
-	/// A file that is gone is not accepted. One that cannot be looked up, or
-	/// whose folder is not in place, is an error.
+	/// A file that is gone is not accepted. One that cannot be looked up is an
+	/// error.
 	pub(super) fn open_file(
 		&self,
 		path: &Path,
-		reads: impl FnOnce(&Path) -> std::io::Result<bool>,
+		reads: impl FnOnce(&Directory, &OsStr) -> std::io::Result<bool>,
 	) -> std::io::Result<bool> {
 		let path = native(path);
 		let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
@@ -598,8 +606,9 @@ impl Protected {
 		if !path.is_absolute() {
 			return Ok(false);
 		}
-		let folder = match parent.canonicalize() {
-			Ok(folder) => folder,
+		let opened = Directory::follow(parent).and_then(|folder| Ok((folder.real_path()?, folder)));
+		let (real, folder) = match opened {
+			Ok(opened) => opened,
 			Err(error)
 				if matches!(error.kind(), ErrorKind::NotFound | ErrorKind::NotADirectory) =>
 			{
@@ -607,13 +616,38 @@ impl Protected {
 			}
 			Err(error) => return Err(error),
 		};
-		let file = folder.join(name);
-		if !reads(&file)? || self.holds(&file) {
+		if self.holds(&real.join(name)) {
 			return Ok(false);
 		}
-		match folder.canonicalize()? == folder {
-			true => Ok(true),
-			false => Err(std::io::Error::other("its folder is not in place")),
+		reads(&folder, name)
+	}
+
+	/// These folders as an index of `root` names what is in them. It looks at
+	/// the disk once, here, so it can be asked about every entry of an index.
+	pub(super) fn listed_under(&self, root: &Path) -> Listed {
+		let real = root.canonicalize().ok();
+		let mut roots = self.roots.clone();
+		if let Some(real) = &real {
+			for (own, workspaces) in &self.roots {
+				let Ok(own) = own.canonicalize() else {
+					continue;
+				};
+				// `root` may be reached by a name that resolving does not
+				// settle, such as a second mount of the same folder.
+				if let Some(rest) = beneath(&own, real) {
+					roots.push((real.join(rest), *workspaces));
+				}
+			}
+		}
+		for (own, _) in &mut roots {
+			*own = folded(own).into_owned();
+		}
+		roots.sort();
+		roots.dedup();
+		Listed {
+			root: root.to_path_buf(),
+			real: real.filter(|real| real != root),
+			roots,
 		}
 	}
 
@@ -665,6 +699,12 @@ impl Protected {
 			}
 		}
 		Self::new(&data, &libraries)
+	}
+
+	/// Only what is closed by its name.
+	#[cfg(test)]
+	pub(super) fn none() -> Self {
+		Self::new(&[], &[])
 	}
 
 	fn new(data: &[PathBuf], libraries: &[PathBuf]) -> Self {
@@ -759,7 +799,7 @@ impl Protected {
 	}
 
 	/// Whether the resolved `path` is a protected folder or inside one.
-	fn holds(&self, path: &Path) -> bool {
+	pub(super) fn holds(&self, path: &Path) -> bool {
 		if is_named_own(path) {
 			return true;
 		}
@@ -849,6 +889,96 @@ impl Protected {
 		}
 		Ok(false)
 	}
+}
+
+/// The protected folders as one index names them; see
+/// [`Protected::listed_under`].
+pub(super) struct Listed {
+	root: PathBuf,
+	/// Where `root` really is, when that is spelled another way.
+	real: Option<PathBuf>,
+	/// Each folder as [`folded`] spells it, and whether it holds workspaces.
+	roots: Vec<(PathBuf, bool)>,
+}
+
+impl Listed {
+	/// Whether the recorded `path` is a protected folder or inside one.
+	pub(super) fn holds(&self, path: &Path) -> bool {
+		// Joined to a verbatim path, `a/b` would be one name.
+		match cfg!(windows) {
+			true => self.holds_native(&native(path)),
+			false => self.holds_native(path),
+		}
+	}
+
+	fn holds_native(&self, path: &Path) -> bool {
+		if may_name_own(path) && is_named_own(path) {
+			return true;
+		}
+		if closed_in(&self.roots, &folded(path)) {
+			return true;
+		}
+		let Some(real) = &self.real else {
+			return false;
+		};
+		path.strip_prefix(&self.root)
+			.is_ok_and(|rest| closed_in(&self.roots, &folded(&real.join(rest))))
+	}
+
+	/// The same for a path beneath the indexed root, `/`-separated.
+	pub(super) fn holds_relative(&self, relative: &str) -> bool {
+		self.holds(&self.root.join(relative))
+	}
+
+	/// Whether a link in the folder `folder` beneath the root that says
+	/// `target` names one of these folders. The disk is not read.
+	pub(super) fn holds_link(&self, folder: &str, target: &str) -> bool {
+		let mut named = PathBuf::new();
+		let at = self.root.join(folder).join(native(Path::new(target)));
+		for part in native(&at).components() {
+			match part {
+				Component::ParentDir => {
+					named.pop();
+				}
+				Component::CurDir => {}
+				part => named.push(part),
+			}
+		}
+		self.holds(&named)
+	}
+
+	/// Differs when what is held does.
+	pub(super) fn fingerprint(&self) -> u64 {
+		let mut hasher = blake3::Hasher::new();
+		for (own, workspaces) in &self.roots {
+			hasher.update(own.as_os_str().as_encoded_bytes());
+			hasher.update(&[0, u8::from(*workspaces)]);
+		}
+		let mut word = [0u8; 8];
+		word.copy_from_slice(&hasher.finalize().as_bytes()[..8]);
+		u64::from_le_bytes(word)
+	}
+}
+
+/// `path` with letter case removed where volumes usually ignore it. An index
+/// can hold the case a folder had when it was recorded.
+fn folded(path: &Path) -> Cow<'_, Path> {
+	match path.to_str() {
+		Some(text) if cfg!(any(windows, target_os = "macos")) => {
+			Cow::Owned(PathBuf::from(text.to_lowercase()))
+		}
+		_ => Cow::Borrowed(path),
+	}
+}
+
+/// Whether `path` is worth asking [`is_named_own`] about, which takes it
+/// apart. Every name it looks for has `.sd` or `.sp` in it.
+fn may_name_own(path: &Path) -> bool {
+	path.as_os_str().as_encoded_bytes().windows(3).any(|at| {
+		at[0] == b'.'
+			&& at[1].eq_ignore_ascii_case(&b's')
+			&& matches!(at[2].to_ascii_lowercase(), b'd' | b'p')
+	})
 }
 
 /// Fails once the check was canceled, so that a walk cut short is never read
@@ -1323,7 +1453,9 @@ mod tests {
 			("opened/d.txt", false),
 		];
 		let open = |path: PathBuf| {
-			let read = |file: &Path| Ok(file.symlink_metadata()?.is_file());
+			let read = |folder: &Directory, name: &OsStr| {
+				Ok(folder.stat(name)?.kind == crate::common::contain::Kind::File)
+			};
 			tree.protected.open_file(&path, read).unwrap()
 		};
 		// On Windows only the second is a verbatim path.
@@ -1346,6 +1478,113 @@ mod tests {
 			assert_eq!(open(link.join(name)), expected, "{path} through a link");
 			std::fs::remove_file(link).unwrap();
 		}
+		// A source whose root is a link.
+		#[cfg(unix)]
+		for (root, files) in [
+			("home/files", &[("a.txt", true)][..]),
+			(
+				"home",
+				&[("files/a.txt", true), ("data/adapters/c.txt", false)],
+			),
+			(
+				"home/data",
+				&[("spaces/one/b.txt", true), ("adapters/c.txt", false)],
+			),
+		] {
+			let link = tree.base.join("source");
+			std::os::unix::fs::symlink(tree.base.join(root), &link).unwrap();
+			for (path, expected) in files {
+				assert_eq!(
+					open(link.join(path)),
+					*expected,
+					"{path} in a linked {root}"
+				);
+			}
+			std::fs::remove_file(link).unwrap();
+		}
+	}
+
+	/// The folder that was opened is the one that counts, whatever has its
+	/// name while the file is looked up.
+	#[cfg(unix)]
+	#[test]
+	fn a_file_is_looked_up_in_the_folder_that_was_opened() {
+		use std::os::unix::fs::symlink;
+		let tree = tree();
+		let folder = tree.base.join("home/files/folder");
+		let aside = tree.base.join("home/files/aside");
+		std::fs::write(tree.base.join("home/data/adapters/b.txt"), "own").unwrap();
+		let found = tree
+			.protected
+			.open_file(&folder.join("b.txt"), |opened, name| {
+				std::fs::rename(&folder, &aside).unwrap();
+				symlink(tree.base.join("home/data/adapters"), &folder).unwrap();
+				let found = opened.stat(name);
+				std::fs::remove_file(&folder).unwrap();
+				std::fs::rename(&aside, &folder).unwrap();
+				match found {
+					Ok(_) => Ok(true),
+					Err(error) if error.kind() == ErrorKind::NotFound => Ok(false),
+					Err(error) => Err(error),
+				}
+			});
+		assert!(!found.unwrap());
+	}
+
+	/// What an index lists is matched by name alone, under each spelling its
+	/// root can have.
+	#[test]
+	fn an_index_is_matched_by_name() {
+		let tree = tree();
+		let cases = [
+			("home", true, false),
+			("home/files/a.txt", true, false),
+			("home/files/gone.txt", true, false),
+			("home/data-other", true, false),
+			("home/data", false, false),
+			("home/data/gone/x", false, false),
+			("home/data/spaces", false, false),
+			("home/data/spaces/one/note.md", true, false),
+			("opened/library.db", false, false),
+			("away/Old.sdlibrary/library.db", false, true),
+			("away/.spacedrive/sources/one/data.db", false, true),
+			("away/.spacedrive/trash/a.txt", true, true),
+			("away/my.sdk/a.txt", true, true),
+		];
+		let mut bases = vec![tree._temp.path().to_path_buf(), tree.base.clone()];
+		// How an index spells paths on the macOS data volume.
+		let on_data = Path::new("/System/Volumes/Data")
+			.join(tree.base.strip_prefix("/").unwrap_or(&tree.base));
+		if cfg!(target_os = "macos") && on_data.exists() {
+			bases.push(on_data);
+		}
+		for base in &bases {
+			let listed = tree.protected.listed_under(base);
+			for (path, open, _) in cases {
+				assert_eq!(!listed.holds(&base.join(path)), open, "{path}");
+				assert_eq!(!listed.holds_relative(path), open, "{path}");
+			}
+			assert!(listed.holds_link("home/files", "../data/adapters"));
+			assert!(!listed.holds_link("home/files", "../files/a.txt"));
+			let own = tree.base.join("home/data/key").display().to_string();
+			assert!(listed.holds_link("", &own));
+		}
+		// A drive that is away is matched by the names on it.
+		let away = tree.base.join("not mounted");
+		let listed = tree.protected.listed_under(&away);
+		for (path, open, named) in cases {
+			if named {
+				assert_eq!(!listed.holds(&away.join(path)), open, "{path}");
+			}
+		}
+		// Each root has an answer of its own.
+		let all = tree.protected.listed_under(&tree.base);
+		let fewer = Protected::new(&[], &[]).listed_under(&tree.base);
+		assert_ne!(all.fingerprint(), fewer.fingerprint());
+		assert_eq!(
+			all.fingerprint(),
+			tree.protected.listed_under(&tree.base).fingerprint()
+		);
 	}
 
 	#[test]
@@ -1440,7 +1679,18 @@ mod tests {
 			"elsewhere/Mine.sdlibrary/x",
 			"drive/.spacedrive/sources/one/x",
 			"drive/photos/x",
+			"drive/photos/gone",
+			"gone/x",
 		];
+		for (path, kept) in [
+			("home/data/adapters/x", false),
+			("home/data/spaces/one/note.md", true),
+			("elsewhere/Mine.sdlibrary/x", false),
+			("drive/.spacedrive/sources/one/x", false),
+			("drive/photos/x", true),
+		] {
+			std::fs::write(tree.base.join(path), kept.to_string()).unwrap();
+		}
 		let kept = Arc::new(tree.protected)
 			.keep_open(tree.base.clone(), found.to_vec(), |name| name)
 			.await

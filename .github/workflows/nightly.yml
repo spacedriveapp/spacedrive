@@ -222,7 +222,9 @@ jobs:
     needs: [build, core-tests-gate]
     if: ${{ github.event_name != 'pull_request' && github.ref == 'refs/heads/main' && needs.core-tests-gate.outputs.publish == 'true' }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    # Normally a few minutes. The rest is room for upload retries: one asset
+    # that hangs on every attempt takes under 30.
+    timeout-minutes: 60
     permissions:
       contents: write
       actions: read
@@ -242,6 +244,17 @@ jobs:
           merge-multiple: true
           path: dist
 
+      # Repairs what a publish that died midway left, and only when the tag,
+      # nightly.sha and a verified record agree. It never fails the job and
+      # never decides: the gate in the next step does.
+      - name: Restore a half-updated nightly release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          RUN_ID: ${{ github.run_id }}
+          RUN_ATTEMPT: ${{ github.run_attempt }}
+        run: bash .github/scripts/nightly/restore.sh
+
       - name: Move the nightly release to this commit
         env:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
@@ -257,12 +270,14 @@ jobs:
           # make the multi-object update below atomic and does not predict
           # whether the tag push will be accepted; the post-push check at the
           # end stays. The concurrency group does not exclude manual or API
-          # writers: a run that died midway leaves state the next gate halts on.
+          # writers. A run that died midway leaves state the gate halts on
+          # unless restore.sh, above, could put the previous build back.
           # No input, secret or branch here replaces a failed gate with a
           # workflow-capable credential; that needs its own authorization.
           bash .github/scripts/nightly/gate.sh
           sha=${{ github.sha }}
           short=$(echo "$sha" | cut -c1-12)
+          echo "publish decision: publishing $sha (run $RUN_ID attempt $RUN_ATTEMPT): gate passed"
           # The updater reads this asset when the git ref API is rate limited.
           echo "$sha" > dist/nightly.sha
           # Build-to-artifact record for the next run's gate (GET calls only).
@@ -270,19 +285,14 @@ jobs:
           ls -l dist
           # Also the probe below for a release the old scheme created.
           marker="This release is edited in place"
-          cat > notes.md <<EOF
-          Rolling nightly build of the CLI and daemon from \`${{ github.ref_name }}\` at $sha.
+          bash .github/scripts/nightly/notes.sh "$sha" notes.md
 
-          Unsigned, may break, replaced on every push. $marker: its tag moves to the commit above and the assets are replaced, so watching the repository for releases does not notify on nightly builds. Opt in with \`sd config set update.channel nightly\` and run \`sd update\`; see docs/core/releases.mdx.
-          EOF
-
-          # Writes the release's notes to body.txt and its asset names to
-          # assets.txt; false only when the release does not exist, so a
-          # transient API error cannot send the script down the create branch.
+          # Writes the release's notes to body.txt; false only when the
+          # release does not exist, so a transient API error cannot send the
+          # script down the create branch.
           release_exists() {
-            if gh release view "$NIGHTLY_TAG" --json body,assets > view.json 2> view.err; then
+            if gh release view "$NIGHTLY_TAG" --json body > view.json 2> view.err; then
               jq -r .body view.json > body.txt
-              jq -r '.assets[].name' view.json > assets.txt
               return 0
             fi
             grep -q "release not found" view.err || { cat view.err; exit 1; }
@@ -294,9 +304,9 @@ jobs:
           # compare the release's target_commitish, which is frozen at
           # creation, so such a release is recreated once with this commit as
           # target; every later run edits it in place and those updaters have
-          # been replaced by then. The notes are the marker because both the
-          # create and the edit below write them before any asset upload, so
-          # a run cancelled mid-upload cannot re-arm this branch. The tag
+          # been replaced by then. The notes are the marker because the create
+          # below writes them before any asset upload, so a run cancelled
+          # mid-upload cannot re-arm this branch. The tag
           # moves here as well, because GitHub keeps an existing tag's commit
           # over --target; with the release gone there are no assets for it
           # to mismatch.
@@ -306,20 +316,7 @@ jobs:
             git push --force origin "$sha:refs/tags/$NIGHTLY_TAG"
           fi
 
-          if release_exists; then
-            gh release edit "$NIGHTLY_TAG" \
-              --prerelease \
-              --title "Nightly $short" \
-              --notes-file notes.md
-            # Assets whose platform no longer builds would otherwise stay on
-            # the release forever at an old commit.
-            while read -r name; do
-              if [ ! -e "dist/$name" ]; then
-                echo "removing stale asset $name"
-                gh release delete-asset "$NIGHTLY_TAG" "$name" --yes < /dev/null
-              fi
-            done < assets.txt
-          else
+          if ! release_exists; then
             # GitHub occasionally answers a create with HTTP 403 right after
             # the tag was deleted; a short retry rides it out.
             for attempt in 1 2 3 4 5; do
@@ -335,18 +332,35 @@ jobs:
               sleep 15
             done
           fi
-          # The sha marker is the updater's fallback for the tag, so like the
-          # tag it is written only after the binaries it names.
-          gh release upload "$NIGHTLY_TAG" --clobber dist/sd-*
-          gh release upload "$NIGHTLY_TAG" --clobber dist/nightly.sha
-          gh release upload "$NIGHTLY_TAG" --clobber dist/nightly-provenance.json
+          # Uploads one asset at a time under a temporary name, with retries, and
+          # swaps them in only once all have arrived; see the script. The sha
+          # marker is the updater's fallback for the tag, so like the tag it is
+          # replaced only after the binaries it names.
+          bash .github/scripts/nightly/publish-assets.sh dist
+
+          # Both calls below come after the assets are already new, so a passing
+          # error is worth a few more tries.
+          retry() {
+            local n
+            for n in 1 2 3 4; do
+              "$@" && return 0
+              sleep $((n * 10))
+            done
+            "$@"
+          }
+
+          # The title and notes change only once every upload has succeeded.
+          retry gh release edit "$NIGHTLY_TAG" \
+            --prerelease \
+            --title "Nightly $short" \
+            --notes-file notes.md
 
           # The tag moves last. The updater keys on it, so a tag that already
           # named this commit while the release still served the previous
           # build would install the wrong binaries under this commit's name;
           # the other way round, an updater only learns about the new build a
           # little later.
-          git push --force origin "$sha:refs/tags/$NIGHTLY_TAG"
+          retry git push --force origin "$sha:refs/tags/$NIGHTLY_TAG"
 
           # A tag that did not move must fail the job rather than leave the
           # binaries published under the wrong commit. The ref API can lag

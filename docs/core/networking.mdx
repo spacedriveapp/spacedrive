@@ -113,6 +113,10 @@ names the whole artifact: its length, its generation, and the blake3 hash of
 its bytes. A delivery must match that hash and parse before it replaces the
 replica already published.
 
+The copy leaves out Spacedrive's own folders: its data directory, its libraries
+and the catalogs it keeps on a source. The owner takes them out of what it
+sends, so its own index is unchanged and the generation still matches.
+
 ### Partial transfers
 
 A transfer lands in `<source>.<generation>.<blake3 prefix>.part` and stays
