@@ -7812,7 +7812,8 @@ content_hash: string; size: number;
  */
 kind: string; 
 /**
- * The absolute path the bytes were read from, on `from_device`.
+ * The absolute path the bytes were read from, on `from_device`. Empty
+ * in an answer to a paired device: it is outside the space.
  */
 from_path: string; from_device: string; from_size: number; 
 /**
