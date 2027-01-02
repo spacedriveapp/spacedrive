@@ -52,6 +52,13 @@ impl<E: RunError> System<E> {
 			1,
 		);
 
+		Self::with_workers_count(NonZeroUsize::new(workers_count).unwrap_or(NonZeroUsize::MIN))
+	}
+
+	/// Creates a task system with exactly this many workers.
+	pub fn with_workers_count(workers_count: NonZeroUsize) -> Self {
+		let workers_count = workers_count.get();
+
 		let (msgs_tx, msgs_rx) = chan::bounded(8);
 		let system_comm = SystemComm(msgs_tx.clone());
 
