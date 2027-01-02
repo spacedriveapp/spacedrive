@@ -106,7 +106,7 @@ function JobCard({ job, onPause, onResume, onCancel }: JobCardProps) {
 
 				<View className="items-end">
 					<Text className={`text-xs font-medium capitalize ${statusColor}`}>
-						{hasFailures ? "Completed with errors" : job.status}
+						{hasFailures && isCompleted ? "Completed with errors" : job.status}
 					</Text>
 					{job.started_at && (
 						<Text className="text-ink-faint text-xs mt-1">

@@ -29,9 +29,9 @@ pub(crate) use link::{recreate as recreate_link, remove as remove_link};
 pub use metadata::{CopyFileEntry, CopyFileStatus, CopyJobMetadata};
 pub use output::FileCopyActionOutput;
 pub(crate) use own::OwnItems;
+pub(crate) use place::{across_volumes, before_reading, before_unlinking};
 #[cfg(test)]
-pub(crate) use place::{assert_unlink_hook_ran, when_placing, when_unlinking};
-pub(crate) use place::{before_reading, before_unlinking};
+pub(crate) use place::{assert_unlink_hook_ran, when_across_volumes, when_placing, when_unlinking};
 pub use place::{Placing, WhenTaken};
 pub use routing::{CopyStrategyMetadata, CopyStrategyRouter};
 pub use strategy::{

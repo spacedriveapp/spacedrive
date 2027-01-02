@@ -24,6 +24,9 @@ pub(super) struct MergedFolder {
 	/// Items a move left at the source on purpose, because the destination
 	/// has something else with their name.
 	pub(super) kept: Vec<String>,
+	/// A file was written at the destination, whether or not its source could
+	/// be removed, so a move counts none of it as moved.
+	pub(super) landed: bool,
 }
 
 impl MergedFolder {
@@ -43,6 +46,11 @@ impl MergedFolder {
 			let from = source.join(&outcome.path);
 			let to = destination.join(&outcome.path);
 			let stayed = is_move && tokio::fs::symlink_metadata(&from).await.is_ok();
+			merged.landed |= match &outcome.result {
+				MergeResult::Copied { .. } | MergeResult::Replaced { .. } => true,
+				MergeResult::Failed { .. } => outcome.copy_kept,
+				_ => false,
+			};
 			let error = match &outcome.result {
 				MergeResult::CreatedDirectory | MergeResult::MergedInto => continue,
 				MergeResult::Copied { bytes } | MergeResult::Replaced { bytes } if !stayed => {

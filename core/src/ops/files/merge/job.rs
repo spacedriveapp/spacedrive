@@ -75,7 +75,7 @@ use crate::{
 	ops::{
 		files::{
 			copy::{
-				before_reading, before_unlinking,
+				across_volumes, before_reading, before_unlinking,
 				input::CopyMethod,
 				recreate_link, refuse_file_on_itself, refuse_folder_in_itself,
 				refuse_mirror_over_source, refuse_replacing_own_target, remove_link,
@@ -135,6 +135,11 @@ pub struct MergeOutcome {
 	/// Whether the outcome differs from the plan, or the plan did not know
 	/// the leaf at all.
 	pub diverged: bool,
+	/// The leaf was written at the destination, but its source could not be
+	/// removed afterwards, so the result is a failure that still landed
+	/// something. Carried here so nothing has to read it from the error text.
+	#[serde(default)]
+	pub copy_kept: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Type)]
@@ -317,6 +322,7 @@ impl JobHandler for FolderMergeJob {
 
 		// A consuming merge on one volume renames each leaf into place.
 		let moving = self.input.consume_sources
+			&& !across_volumes(&destination)
 			&& match ctx.volume_manager() {
 				Some(volumes) => {
 					let mut same = true;
@@ -574,6 +580,9 @@ struct Settled {
 	moved: bool,
 	/// Whether a pause or a cancel stopped it, so it is not settled at all.
 	interrupted: bool,
+	/// Whether the leaf was written at the destination but could not be
+	/// removed from its source afterwards.
+	copy_kept: bool,
 }
 
 impl Settled {
@@ -586,6 +595,7 @@ impl Settled {
 			held: None,
 			moved: false,
 			interrupted: false,
+			copy_kept: false,
 		}
 	}
 
@@ -992,6 +1002,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 							(_, Some(at)) => format!("copied to {}, but ", at.display()),
 						};
 						// Recorded under the name that is still in the source.
+						settled.copy_kept = !matches!(settled.result, MergeResult::Skipped { .. });
 						settled.written = None;
 						settled.result = MergeResult::Failed {
 							error: format!(
@@ -1017,8 +1028,14 @@ impl<'a, 'c> Merge<'a, 'c> {
 							.replace(std::path::MAIN_SEPARATOR, "/")
 					})
 					.unwrap_or_else(|| relative.clone());
-				self.record(source, written, Some(relative), settled.result)
-					.await?;
+				self.record_leaf(
+					source,
+					written,
+					Some(relative),
+					settled.result,
+					settled.copy_kept,
+				)
+				.await?;
 			}
 			Ok(())
 		})
@@ -1384,6 +1401,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 			held: None,
 			moved,
 			interrupted: false,
+			copy_kept: false,
 		}
 	}
 
@@ -1442,6 +1460,19 @@ impl<'a, 'c> Merge<'a, 'c> {
 		at: Option<String>,
 		result: MergeResult,
 	) -> JobResult<()> {
+		self.record_leaf(source, path, at, result, false).await
+	}
+
+	/// `copy_kept` says the leaf was written at the destination though its
+	/// source could not be removed.
+	async fn record_leaf(
+		&mut self,
+		source: usize,
+		path: String,
+		at: Option<String>,
+		result: MergeResult,
+		copy_kept: bool,
+	) -> JobResult<()> {
 		if self.resumed && matches!(result, MergeResult::Copied { .. }) {
 			self.accounted.insert(path.clone());
 		}
@@ -1472,6 +1503,7 @@ impl<'a, 'c> Merge<'a, 'c> {
 			result,
 			planned,
 			diverged,
+			copy_kept,
 		});
 		if let Some(path) = at {
 			self.cursor = Some(Cursor { source, path });

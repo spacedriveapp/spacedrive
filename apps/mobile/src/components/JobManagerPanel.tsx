@@ -69,7 +69,9 @@ function JobCard({job, onPause, onResume, onCancel}: JobCardProps) {
 						{getJobDisplayName(job)}
 					</Text>
 					<Text className="text-ink-dull text-xs mt-0.5" numberOfLines={1}>
-						{hasFailures ? 'Completed with errors' : getJobSubtext(job)}
+						{hasFailures && job.status === 'completed'
+							? 'Completed with errors'
+							: getJobSubtext(job)}
 					</Text>
 				</View>
 

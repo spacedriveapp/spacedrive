@@ -351,6 +351,7 @@ async fn a_keep_both_merge_resumed_from_an_old_checkpoint_makes_no_second_copies
 			result: MergeResult::Copied { bytes: 5 },
 			planned: None,
 			diverged: false,
+			copy_kept: false,
 		};
 		merge
 			.set_checkpoint(Some(Resume {

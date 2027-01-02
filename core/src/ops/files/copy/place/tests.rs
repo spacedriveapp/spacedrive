@@ -22,7 +22,7 @@ use crate::{
 			input::CopyMethod,
 			job::{CopyOptions, FileCopyJob, MoveMode},
 		},
-		fixture::Fixture,
+		fixture::{Ended, Fixture},
 		merge::{
 			job::{FolderMergeJob, MergeOutput, MergeResult},
 			FileMergeInput, MergeConflictPolicy,
@@ -63,6 +63,22 @@ pub(crate) fn before_placing(to: &Path) {
 /// [`when_placing`].
 pub(crate) fn before_reading(from: &Path) {
 	before_placing(from);
+}
+
+static ACROSS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Make a merge into `destination` act as one across volumes: its leaves are
+/// copied and their sources removed, not renamed into place.
+pub(crate) fn when_across_volumes(destination: &Path) {
+	ACROSS
+		.lock()
+		.unwrap()
+		.push(strip_windows_extended_prefix(destination.to_path_buf()));
+}
+
+pub(crate) fn across_volumes(destination: &Path) -> bool {
+	let wanted = strip_windows_extended_prefix(destination.to_path_buf());
+	ACROSS.lock().unwrap().iter().any(|path| *path == wanted)
 }
 
 type UnlinkHook = Box<dyn FnOnce(&Path) -> std::io::Result<()> + Send>;
@@ -125,7 +141,7 @@ fn assert_hooks_ran(root: &Path) {
 	);
 }
 
-async fn run<J>(fixture: &Fixture, job: J) -> (JobId, JobOutput)
+async fn run<J>(fixture: &Fixture, job: J, expected: Ended) -> (JobId, JobOutput)
 where
 	J: Job + JobHandler + crate::infra::job::types::ErasedJob + crate::infra::job::traits::DynJob,
 {
@@ -136,10 +152,10 @@ where
 		.await
 		.expect("dispatched");
 	let id = handle.id();
-	let output = tokio::time::timeout(Duration::from_secs(60), handle.wait())
+	let waited = tokio::time::timeout(Duration::from_secs(60), handle.wait())
 		.await
-		.expect("in time")
-		.expect("completed");
+		.expect("in time");
+	let output = fixture.copy_output(id, waited, expected).await;
 	assert_hooks_ran(&fixture.destination);
 	(id, output)
 }
@@ -265,7 +281,7 @@ async fn skips(moving: bool, method: CopyMethod) {
 		method,
 		FileConflictResolution::Skip,
 	);
-	let (id, output) = run(&fixture, job).await;
+	let (id, output) = run(&fixture, job, Ended::Completed).await;
 
 	assert_eq!(
 		read(&to),
@@ -291,7 +307,7 @@ async fn keeps_both(moving: bool, method: CopyMethod) {
 		method,
 		FileConflictResolution::AutoModifyName,
 	);
-	let (id, output) = run(&fixture, job).await;
+	let (id, output) = run(&fixture, job, Ended::Completed).await;
 
 	assert_eq!(
 		read(&to),
@@ -366,7 +382,7 @@ async fn keep_both_takes_the_next_number() {
 		CopyMethod::Atomic,
 		FileConflictResolution::AutoModifyName,
 	);
-	run(&fixture, job).await;
+	run(&fixture, job, Ended::Completed).await;
 
 	assert_eq!(read(fixture.destination.join("a.txt")), "old");
 	assert_eq!(read(fixture.destination.join("a (1).txt")), "theirs");
@@ -390,7 +406,7 @@ async fn replace_trashes_the_file_it_really_replaces() {
 		CopyMethod::Streaming,
 		FileConflictResolution::Overwrite,
 	);
-	let (id, _) = run(&fixture, job).await;
+	let (id, _) = run(&fixture, job, Ended::Completed).await;
 
 	assert_eq!(read(&to), "mine");
 	assert_trashed(&fixture, id, &["old", "theirs"]).await;
@@ -414,7 +430,7 @@ async fn a_file_that_appears_inside_a_moving_folder_keeps_the_source() {
 		CopyMethod::Streaming,
 		FileConflictResolution::Skip,
 	);
-	let (_, output) = run(&fixture, job).await;
+	let (_, output) = run(&fixture, job, Ended::Completed).await;
 
 	assert_eq!(read(&to), "theirs");
 	assert_eq!(read(fixture.source.join("f/a.txt")), "mine");
@@ -451,7 +467,7 @@ async fn a_folder_copy_keeps_both_when_a_folder_appears() {
 		CopyMethod::Streaming,
 		FileConflictResolution::AutoModifyName,
 	);
-	run(&fixture, job).await;
+	run(&fixture, job, Ended::Completed).await;
 
 	assert_eq!(read(to.join("a.txt")), "theirs");
 	assert_eq!(read(fixture.destination.join("f (1)/a.txt")), "mine");
@@ -475,7 +491,7 @@ async fn a_streamed_link_move_applies_the_policy() {
 		appears(&to);
 
 		let job = job(&fixture, "link", true, CopyMethod::Streaming, on_conflict);
-		run(&fixture, job).await;
+		run(&fixture, job, Ended::Completed).await;
 
 		assert_eq!(read(&to), "theirs");
 		if on_conflict == FileConflictResolution::Skip {
@@ -494,6 +510,7 @@ async fn a_streamed_link_move_applies_the_policy() {
 /// the destination and whether the job counted the link as moved.
 #[cfg(unix)]
 async fn link_move(
+	expected: Ended,
 	meanwhile: impl FnOnce(&Path, &Path) -> std::io::Result<()> + Send + 'static,
 ) -> (Fixture, PathBuf, PathBuf, bool) {
 	let fixture = Fixture::new().await;
@@ -514,7 +531,7 @@ async fn link_move(
 		CopyMethod::Streaming,
 		FileConflictResolution::Skip,
 	);
-	let (_, output) = run(&fixture, job).await;
+	let (_, output) = run(&fixture, job, expected).await;
 	assert_unlink_hook_ran(&link);
 	let JobOutput::FileMove {
 		moved_count,
@@ -536,7 +553,8 @@ fn unlink_fails() -> std::io::Result<()> {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_link_that_vanishes_before_its_removal_is_moved() {
-	let (_fixture, link, to, moved) = link_move(|link, _| std::fs::remove_file(link)).await;
+	let (_fixture, link, to, moved) =
+		link_move(Ended::Completed, |link, _| std::fs::remove_file(link)).await;
 	assert!(to.is_symlink(), "the only link");
 	assert_eq!(read(&to), "target");
 	assert!(!link.is_symlink());
@@ -546,7 +564,7 @@ async fn a_link_that_vanishes_before_its_removal_is_moved() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_link_that_cannot_be_removed_takes_back_only_the_new_one() {
-	let (_fixture, link, to, moved) = link_move(|_, _| unlink_fails()).await;
+	let (_fixture, link, to, moved) = link_move(Ended::Failed, |_, _| unlink_fails()).await;
 	assert!(!moved);
 	assert!(link.is_symlink());
 	assert!(!to.is_symlink());
@@ -557,7 +575,7 @@ async fn a_link_that_cannot_be_removed_takes_back_only_the_new_one() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_failed_link_move_leaves_what_replaced_the_new_link() {
-	let (_fixture, link, to, moved) = link_move(|_, to| {
+	let (_fixture, link, to, moved) = link_move(Ended::Failed, |_, to| {
 		std::fs::remove_file(to)?;
 		std::fs::write(to, b"theirs")?;
 		unlink_fails()
@@ -567,7 +585,7 @@ async fn a_failed_link_move_leaves_what_replaced_the_new_link() {
 	assert!(link.is_symlink());
 	assert_eq!(read(&to), "theirs");
 
-	let (_fixture, link, to, moved) = link_move(|_, to| {
+	let (_fixture, link, to, moved) = link_move(Ended::Failed, |_, to| {
 		// Made before the old one goes, so its number cannot be reused.
 		let other = to.with_file_name("other");
 		std::os::unix::fs::symlink(std::fs::read_link(to)?, &other)?;
@@ -584,7 +602,7 @@ async fn a_failed_link_move_leaves_what_replaced_the_new_link() {
 #[cfg(unix)]
 #[tokio::test]
 async fn a_failed_link_move_keeps_the_only_link() {
-	let (_fixture, link, to, moved) = link_move(|link, _| {
+	let (_fixture, link, to, moved) = link_move(Ended::Completed, |link, _| {
 		std::fs::remove_file(link)?;
 		unlink_fails()
 	})
@@ -606,7 +624,7 @@ async fn merge(policy: MergeConflictPolicy, consume: bool) -> (Fixture, MergeOut
 		consume_sources: consume,
 		remove_extras: false,
 	};
-	let (_, output) = run(&fixture, FolderMergeJob::new(input)).await;
+	let (_, output) = run(&fixture, FolderMergeJob::new(input), Ended::Completed).await;
 	let JobOutput::Custom(value) = output else {
 		panic!("not a merge output: {output:?}");
 	};
@@ -670,7 +688,7 @@ async fn a_keep_newer_merge_leaves_a_file_that_appears() {
 		consume_sources: true,
 		remove_extras: false,
 	};
-	let (id, _) = run(&fixture, FolderMergeJob::new(input)).await;
+	let (id, _) = run(&fixture, FolderMergeJob::new(input), Ended::Completed).await;
 
 	assert_eq!(
 		read(&to),
@@ -691,6 +709,7 @@ async fn a_case_only_rename_still_works() {
 	run(
 		&fixture,
 		RenameJob::named(SdPath::local(&from), "A.txt".to_string()),
+		Ended::Completed,
 	)
 	.await;
 	assert_eq!(names(&fixture.source), ["A.txt"]);

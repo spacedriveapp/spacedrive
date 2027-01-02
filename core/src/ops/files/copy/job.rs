@@ -196,6 +196,14 @@ pub struct FileCopyJob {
 	/// `skipped_indices` for the same reason that one is after the rest.
 	#[serde(default)]
 	pub tallies: Vec<SourceTally>,
+
+	/// Something landed at the destination that the counts do not show: the
+	/// part of a folder that a move copied before it stopped, or what a
+	/// move copied but could not remove the source of. A job that did
+	/// nothing else is still not one where every item failed. Last, for the
+	/// same reason as the fields before it.
+	#[serde(default)]
+	pub landed: bool,
 }
 
 /// What one source came to.
@@ -779,6 +787,7 @@ impl JobHandler for FileCopyJob {
 						since.made_folder,
 					)
 					.await;
+					self.landed |= merged.landed;
 					if interrupted {
 						// A resumed copy into a folder it made finds these
 						// again and counts them then. Anything else would not.
@@ -1063,6 +1072,8 @@ impl JobHandler for FileCopyJob {
 									copied_count -= files_in_source;
 									total_bytes -= bytes;
 									self.completed_indices.retain(|done| *done != index);
+									// The data is at the destination.
+									self.landed = true;
 									let error = format!(
 										"copied, but the source was not {}removed: {e}",
 										if in_part { "fully " } else { "" }
@@ -1135,8 +1146,10 @@ impl JobHandler for FileCopyJob {
 						);
 					} else {
 						if let Some(part) = CopiedInPart::of(&e) {
-							// The source of a move stays whole, so nothing
-							// in it counts as moved.
+							// What could be copied is in the destination. The
+							// source of a move stays whole, so nothing in it
+							// counts as moved, but the job did land files.
+							self.landed |= part.copied > 0;
 							if !is_move {
 								copied_count += part.copied;
 								total_bytes += part.bytes;
@@ -1152,6 +1165,21 @@ impl JobHandler for FileCopyJob {
 								error: error.to_string(),
 							}));
 						} else {
+							// A link move that failed as it removed the source
+							// can still have left the only link at the
+							// destination, the source gone.
+							if moving_link && !renames {
+								if let (Some(from), Some(to)) = (
+									resolved_source.as_local_path(),
+									final_destination.as_local_path(),
+								) {
+									if tokio::fs::symlink_metadata(from).await.is_err()
+										&& tokio::fs::symlink_metadata(to).await.is_ok()
+									{
+										self.landed = true;
+									}
+								}
+							}
 							failed_copies.push(CopyError {
 								source,
 								destination,
@@ -1253,6 +1281,32 @@ impl JobHandler for FileCopyJob {
 			skipped_count,
 			failed_copies.len()
 		));
+
+		// Nothing landed, and no source was moved or skipped: the job did not
+		// do what it was asked to. It ends Failed, not Completed, so nothing
+		// that watches the job reads a refused transfer as done. The state is
+		// already saved above, so the per-file errors stay readable. A job
+		// that landed anything stays Completed and reports its failures in the
+		// output. Counts of files are not enough to tell: a source with no
+		// files in it (an empty folder) is done without adding to them, and
+		// a folder moved in part landed files that a move does not count.
+		// `completed_indices` holds every source that was copied, moved or
+		// skipped.
+		if copied_count == 0
+			&& skipped_count == 0
+			&& !self.landed
+			&& self.completed_indices.is_empty()
+		{
+			if let Some(first) = failed_copies.first() {
+				let count = failed_copies.len();
+				return Err(JobError::execution(format!(
+					"All {} {} failed: {}",
+					count,
+					if count == 1 { "item" } else { "items" },
+					first.error
+				)));
+			}
+		}
 
 		Ok(FileCopyOutput {
 			copied_count,
@@ -1565,6 +1619,7 @@ impl FileCopyJob {
 			completed_indices: Vec::new(),
 			skipped_indices: Vec::new(),
 			tallies: Vec::new(),
+			landed: false,
 			started_at: Instant::now(),
 			job_metadata: super::metadata::CopyJobMetadata::default(),
 		}
@@ -1579,6 +1634,7 @@ impl FileCopyJob {
 			completed_indices: Vec::new(),
 			skipped_indices: Vec::new(),
 			tallies: Vec::new(),
+			landed: false,
 			started_at: Instant::now(),
 			job_metadata: super::metadata::CopyJobMetadata::default(),
 		}
@@ -1607,6 +1663,7 @@ impl FileCopyJob {
 			completed_indices: Vec::new(),
 			skipped_indices: Vec::new(),
 			tallies: Vec::new(),
+			landed: false,
 			started_at: Instant::now(),
 			job_metadata: super::metadata::CopyJobMetadata::new(true),
 		}
@@ -2140,6 +2197,7 @@ impl JobHandler for MoveJob {
 			completed_indices: Vec::new(),
 			skipped_indices: Vec::new(),
 			tallies: Vec::new(),
+			landed: false,
 			started_at: Instant::now(),
 			job_metadata: super::metadata::CopyJobMetadata::new(true),
 		};
@@ -2262,6 +2320,7 @@ fn format_bytes(bytes: u64) -> String {
 #[cfg(test)]
 mod tests {
 	use super::*;
+	use crate::ops::files::fixture::Ended;
 	use std::thread;
 
 	/// A link to a folder is a folder source to the job as it is to the cycle
@@ -2363,17 +2422,23 @@ mod tests {
 		);
 	}
 
-	async fn run_job(fixture: &crate::ops::files::fixture::Fixture, job: FileCopyJob) -> JobOutput {
+	/// Runs the job, and checks that it ended the way `expected` says.
+	async fn run_job(
+		fixture: &crate::ops::files::fixture::Fixture,
+		job: FileCopyJob,
+		expected: crate::ops::files::fixture::Ended,
+	) -> JobOutput {
 		let handle = fixture
 			.library
 			.jobs()
 			.dispatch(job)
 			.await
 			.expect("dispatched");
-		tokio::time::timeout(std::time::Duration::from_secs(60), handle.wait())
+		let id = handle.id();
+		let waited = tokio::time::timeout(std::time::Duration::from_secs(60), handle.wait())
 			.await
-			.expect("in time")
-			.expect("completed")
+			.expect("in time");
+		fixture.copy_output(id, waited, expected).await
 	}
 
 	/// A file left alone because one is already at the destination is not
@@ -2392,7 +2457,7 @@ mod tests {
 			SdPathBatch::new(vec![SdPath::local(&from)]),
 			SdPath::local(&fixture.destination),
 		);
-		let output = run_job(&fixture, copy).await;
+		let output = run_job(&fixture, copy, Ended::Completed).await;
 		assert!(
 			matches!(
 				output,
@@ -2409,7 +2474,7 @@ mod tests {
 			SdPath::local(&fixture.destination),
 			MoveMode::Move,
 		);
-		let output = run_job(&fixture, moving).await;
+		let output = run_job(&fixture, moving, Ended::Completed).await;
 		assert!(
 			matches!(output, JobOutput::FileMove { moved_count: 0, .. }),
 			"a skip was counted: {output:?}"
@@ -2440,7 +2505,7 @@ mod tests {
 			MoveMode::Move,
 		);
 		job.options.copy_method = CopyMethod::Streaming;
-		run_job(&fixture, job).await;
+		run_job(&fixture, job, Ended::Completed).await;
 
 		let landed = fixture.destination.join("shared");
 		assert!(
@@ -2591,6 +2656,7 @@ mod tests {
 	async fn streamed_move(
 		fixture: &crate::ops::files::fixture::Fixture,
 		link: &Path,
+		expected: Ended,
 	) -> JobOutput {
 		let mut job = FileCopyJob::new_move(
 			SdPathBatch::new(vec![SdPath::local(link)]),
@@ -2598,7 +2664,7 @@ mod tests {
 			MoveMode::Move,
 		);
 		job.options.copy_method = CopyMethod::Streaming;
-		run_job(fixture, job).await
+		run_job(fixture, job, expected).await
 	}
 
 	/// A junction moved across volumes lands as a junction, not as a
@@ -2614,7 +2680,7 @@ mod tests {
 		junction(&real, &link);
 		let target = std::fs::read_link(&link).expect("junction target");
 
-		streamed_move(&fixture, &link).await;
+		streamed_move(&fixture, &link, Ended::Completed).await;
 
 		let landed = fixture.destination.join("shared");
 		assert_eq!(
@@ -2649,7 +2715,7 @@ mod tests {
 		}
 		let target = std::fs::read_link(&link).expect("symlink target");
 
-		streamed_move(&fixture, &link).await;
+		streamed_move(&fixture, &link, Ended::Completed).await;
 
 		let landed = fixture.destination.join("shared");
 		assert_eq!(
@@ -2687,7 +2753,7 @@ mod tests {
 		let landed = fixture.destination.join("shared");
 
 		let held = hold_link(&link);
-		let output = streamed_move(&fixture, &link).await;
+		let output = streamed_move(&fixture, &link, Ended::Failed).await;
 		drop(held);
 
 		assert!(
@@ -2728,7 +2794,7 @@ mod tests {
 		let landed = fixture.destination.join("shared");
 
 		let held = hold_link(&link);
-		let output = streamed_move(&fixture, &link).await;
+		let output = streamed_move(&fixture, &link, Ended::Failed).await;
 		drop(held);
 
 		assert!(
