@@ -495,6 +495,10 @@ mod tests {
 /// drive left behind resolves to the parent volume's root. Platforms with
 /// neither answer by existence, which is the check this replaces.
 pub fn is_mount_point(path: &Path) -> bool {
+	#[cfg(test)]
+	if stand_in::is_mounted(path) {
+		return true;
+	}
 	#[cfg(any(target_os = "macos", target_os = "ios"))]
 	{
 		is_mount_point_by_statfs(path, statfs_mounted_on)
@@ -550,6 +554,28 @@ pub fn is_mount_point(path: &Path) -> bool {
 	}
 }
 
+/// Directories tests treat as mount points, since a test cannot mount one.
+#[cfg(test)]
+pub(crate) mod stand_in {
+	use std::path::{Path, PathBuf};
+
+	use parking_lot::Mutex;
+
+	static MOUNTS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+	pub fn mount(path: &Path) {
+		MOUNTS.lock().push(path.to_path_buf());
+	}
+
+	pub fn unmount(path: &Path) {
+		MOUNTS.lock().retain(|mounted| mounted != path);
+	}
+
+	pub(super) fn is_mounted(path: &Path) -> bool {
+		MOUNTS.lock().iter().any(|mounted| mounted == path)
+	}
+}
+
 /// Whether `path` is the mount point `mounted_on` reports for it.
 ///
 /// The path may reach the mount through a symlink, such as `/tmp` for
@@ -565,6 +591,22 @@ fn is_mount_point_by_statfs(
 		return false;
 	};
 	mount == path || std::fs::canonicalize(path).is_ok_and(|resolved| mount == resolved)
+}
+
+/// Whether `path` is on the startup data volume right now, by asking the
+/// system. A drive mounted somewhere inside that volume is not on it, whatever
+/// its path says. Always false off macOS. Blocks.
+pub fn on_data_volume(path: &Path) -> bool {
+	#[cfg(target_os = "macos")]
+	{
+		statfs_mounted_on(path)
+			.is_ok_and(|mount| mount == Path::new(crate::volume::spelling::DATA_VOLUME))
+	}
+	#[cfg(not(target_os = "macos"))]
+	{
+		let _ = path;
+		false
+	}
 }
 
 /// The mount point of the filesystem holding `path`, from `statfs`'s

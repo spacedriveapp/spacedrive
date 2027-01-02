@@ -12,6 +12,7 @@ use tempfile::TempDir;
 use tokio::io::AsyncWriteExt;
 use tokio::sync::mpsc::{unbounded_channel, UnboundedReceiver};
 
+mod disk_errors;
 #[path = "prompt_tests.rs"]
 mod prompt_tests;
 

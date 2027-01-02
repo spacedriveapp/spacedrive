@@ -44,9 +44,6 @@ pub struct FileTransferProtocolHandler {
 	/// Partials for pushes this device is receiving, keyed by transfer id.
 	/// Removing an entry without committing it deletes the partial.
 	staged: Arc<std::sync::Mutex<HashMap<Uuid, StagedReceive>>>,
-	/// Pushes whose sender asked to replace what is at the destination.
-	/// Every other push lands only where nothing is.
-	replacing: Arc<std::sync::Mutex<std::collections::HashSet<Uuid>>>,
 	/// Protocol configuration
 	config: TransferConfig,
 	/// Device registry for session keys
@@ -253,7 +250,6 @@ impl FileTransferProtocolHandler {
 		Self {
 			sessions: Arc::new(RwLock::new(HashMap::new())),
 			staged: Arc::new(std::sync::Mutex::new(HashMap::new())),
-			replacing: Arc::new(std::sync::Mutex::new(std::collections::HashSet::new())),
 			config,
 			device_registry: None,
 			logger,
@@ -441,14 +437,18 @@ impl FileTransferProtocolHandler {
 	/// and the sender sent one, hash to `final_checksum`. Only then is it
 	/// renamed over the destination. On any failure the partial is removed and
 	/// the destination is left as it was.
+	///
+	/// `replace` says whether the push may take the place of a file already at
+	/// the destination. Without it the push lands only where nothing is.
 	async fn finish_push(
 		&self,
 		transfer_id: Uuid,
 		final_checksum: &str,
 		total_bytes: u64,
+		replace: bool,
 	) -> Result<()> {
 		let result = self
-			.verify_and_commit_push(transfer_id, final_checksum, total_bytes)
+			.verify_and_commit_push(transfer_id, final_checksum, total_bytes, replace)
 			.await;
 		match &result {
 			Ok(()) => self.update_session_state(&transfer_id, TransferState::Completed)?,
@@ -465,6 +465,7 @@ impl FileTransferProtocolHandler {
 		transfer_id: Uuid,
 		final_checksum: &str,
 		total_bytes: u64,
+		replace: bool,
 	) -> Result<()> {
 		let destination = self
 			.get_session(&transfer_id)
@@ -476,8 +477,6 @@ impl FileTransferProtocolHandler {
 			.unwrap()
 			.remove(&transfer_id)
 			.ok_or_else(|| NetworkingError::transfer_not_found_error(transfer_id))?;
-		// Taken first, so a push that fails below leaves nothing behind.
-		let replace = self.replacing.lock().unwrap().remove(&transfer_id);
 
 		let landed = tokio::fs::metadata(staged.path())
 			.await
@@ -529,11 +528,6 @@ impl FileTransferProtocolHandler {
 				))
 			}
 		})
-	}
-
-	/// Let the push `transfer_id` replace what is at its destination.
-	pub(crate) fn allow_replacing(&self, transfer_id: Uuid) {
-		self.replacing.lock().unwrap().insert(transfer_id);
 	}
 
 	/// Get all allowed paths by combining static allowed_paths with every
@@ -1023,7 +1017,8 @@ impl FileTransferProtocolHandler {
 		} = completion
 		{
 			if let Err(e) = self
-				.finish_push(transfer_id, &final_checksum, total_bytes)
+				// This path carries no `TransferPolicy`, so it never replaces.
+				.finish_push(transfer_id, &final_checksum, total_bytes, false)
 				.await
 			{
 				return Ok(FileTransferMessage::TransferError {
@@ -1288,6 +1283,7 @@ impl FileTransferProtocolHandler {
 		transfer_id: Uuid,
 		final_checksum: String,
 		total_bytes: u64,
+		replace: bool,
 	) -> Result<()> {
 		let truncated_checksum = if final_checksum.len() > 16 {
 			format!("{}...", &final_checksum[..16])
@@ -1301,7 +1297,7 @@ impl FileTransferProtocolHandler {
 			))
 			.await;
 
-		self.finish_push(transfer_id, &final_checksum, total_bytes)
+		self.finish_push(transfer_id, &final_checksum, total_bytes, replace)
 			.await?;
 
 		self.logger
@@ -1656,6 +1652,7 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 					staged: self.staged.clone(),
 					sessions: self.sessions.clone(),
 					transfer_ids: Vec::new(),
+					replacing: std::collections::HashSet::new(),
 				};
 
 				loop {
@@ -1762,8 +1759,10 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 								transfer_id,
 								replace,
 							} => {
+								// Held by this stream alone: it ends with
+								// the stream and no other stream can use it.
 								if replace {
-									self.allow_replacing(transfer_id);
+									receives.replacing.insert(transfer_id);
 								}
 							}
 							FileTransferMessage::FileChunk {
@@ -1794,7 +1793,9 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 								final_checksum,
 								total_bytes,
 							} => {
-								// Handle transfer completion
+								// Handle transfer completion. The permission
+								// is spent here, used or not.
+								let replace = receives.replacing.remove(&transfer_id);
 								// Hashing a large file takes a while. Dropping it
 								// partway removes the partial.
 								let landed = tokio::select! {
@@ -1810,6 +1811,7 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 										transfer_id,
 										final_checksum.clone(),
 										total_bytes,
+										replace,
 									) => landed,
 								};
 								if let Err(e) = landed {
@@ -2077,6 +2079,10 @@ struct StreamReceives {
 	staged: Arc<std::sync::Mutex<HashMap<Uuid, StagedReceive>>>,
 	sessions: Arc<RwLock<HashMap<Uuid, TransferSession>>>,
 	transfer_ids: Vec<Uuid>,
+	/// Pushes on this stream whose sender asked to replace what is at the
+	/// destination. Every other push lands only where nothing is. The set
+	/// belongs to the stream, so it goes when the stream does.
+	replacing: std::collections::HashSet<Uuid>,
 }
 
 impl Drop for StreamReceives {
@@ -2236,7 +2242,7 @@ mod tests {
 
 		let good = blake3::hash(&payload).to_hex().to_string();
 		handler
-			.handle_incoming_transfer_complete(transfer_id, good, payload.len() as u64)
+			.handle_incoming_transfer_complete(transfer_id, good, payload.len() as u64, false)
 			.await
 			.expect("matching full hash completes the transfer");
 		assert_eq!(
@@ -2254,7 +2260,6 @@ mod tests {
 		let payload = vec![2u8; 1024];
 		let (transfer_id, destination) =
 			accept_push(&handler, &root, "shrunk.bin", payload.len() as u64).await;
-		handler.allow_replacing(transfer_id);
 		tokio::fs::write(&destination, vec![1u8; 10 * 1024])
 			.await
 			.unwrap();
@@ -2262,7 +2267,7 @@ mod tests {
 		push_chunks(&handler, transfer_id, &payload).await;
 		let hash = blake3::hash(&payload).to_hex().to_string();
 		handler
-			.handle_incoming_transfer_complete(transfer_id, hash, payload.len() as u64)
+			.handle_incoming_transfer_complete(transfer_id, hash, payload.len() as u64, true)
 			.await
 			.unwrap();
 		assert_eq!(tokio::fs::read(&destination).await.unwrap(), payload);
@@ -2278,7 +2283,6 @@ mod tests {
 			.unwrap();
 
 		let (transfer_id, destination) = accept_push(&handler, &root, "emptied.bin", 0).await;
-		handler.allow_replacing(transfer_id);
 		assert_eq!(
 			tokio::fs::metadata(&destination).await.unwrap().len(),
 			10 * 1024,
@@ -2287,7 +2291,7 @@ mod tests {
 
 		let empty_hash = blake3::hash(&[]).to_hex().to_string();
 		handler
-			.handle_incoming_transfer_complete(transfer_id, empty_hash, 0)
+			.handle_incoming_transfer_complete(transfer_id, empty_hash, 0, true)
 			.await
 			.expect("a zero-byte push verifies against the empty partial");
 		assert_eq!(tokio::fs::metadata(&destination).await.unwrap().len(), 0);
@@ -2310,15 +2314,13 @@ mod tests {
 			let payload = vec![4u8; 100 * 1024];
 			let (transfer_id, destination) =
 				accept_push(&handler, &root, "there.bin", payload.len() as u64).await;
-			if replace {
-				handler.allow_replacing(transfer_id);
-			}
 			push_chunks(&handler, transfer_id, &payload).await;
 			let result = handler
 				.handle_incoming_transfer_complete(
 					transfer_id,
 					blake3::hash(&payload).to_hex().to_string(),
 					payload.len() as u64,
+					replace,
 				)
 				.await;
 			if replace {
@@ -2387,6 +2389,128 @@ mod tests {
 		assert_eq!(std::fs::read(&destination).unwrap(), payload);
 	}
 
+	/// Whether a reply is the refusal for a push onto a file that is there.
+	fn refused_as_existing(reply: &[u8]) -> bool {
+		matches!(
+			&messages(reply)[..],
+			[FileTransferMessage::TransferError { message, .. }] if message.contains("already exists")
+		)
+	}
+
+	/// A replace policy belongs to the stream that sent it. While stream A
+	/// holds one for a transfer id, stream B pushing that same id is still
+	/// refused, and A keeps its own permission.
+	#[tokio::test]
+	async fn a_replace_policy_on_one_stream_does_not_reach_another() {
+		use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+		let served = Served::new();
+		let peer = NetworkIdentity::new().await.unwrap();
+		let node = peer.node_id();
+		served.pair(Uuid::new_v4(), &peer).await;
+		let payload = vec![8u8; 70 * 1024];
+		let destination = served.root.join("pushed.bin");
+		std::fs::write(&destination, b"old").unwrap();
+		let transfer_id = Uuid::new_v4();
+
+		let (mut a_sender, a_recv) = tokio::io::duplex(64 * 1024);
+		let (a_send, mut a_reply) = tokio::io::duplex(64 * 1024);
+		let stream_a = served
+			.handler
+			.handle_stream(Box::new(a_send), Box::new(a_recv), node);
+		let driver = async {
+			a_sender
+				.write_all(&frame(&FileTransferMessage::TransferPolicy {
+					transfer_id,
+					replace: true,
+				}))
+				.await
+				.unwrap();
+			// Stream A stays open, and gets time to read its policy.
+			tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+			let (reply, _) = run_stream(
+				&served.handler,
+				node,
+				push_stream(transfer_id, &destination, &payload),
+			)
+			.await;
+			assert!(refused_as_existing(&reply), "{:?}", messages(&reply));
+			assert_eq!(std::fs::read(&destination).unwrap(), b"old");
+
+			// Stream A still holds its own permission.
+			a_sender
+				.write_all(&push_stream(transfer_id, &destination, &payload))
+				.await
+				.unwrap();
+			a_sender.shutdown().await.unwrap();
+			let mut reply = Vec::new();
+			a_reply.read_to_end(&mut reply).await.unwrap();
+			reply
+		};
+		let ((), reply) = tokio::join!(stream_a, driver);
+		assert!(
+			matches!(
+				messages(&reply)[..],
+				[FileTransferMessage::TransferFinalAck { transfer_id: id }] if id == transfer_id
+			),
+			"{:?}",
+			messages(&reply)
+		);
+		assert_eq!(std::fs::read(&destination).unwrap(), payload);
+	}
+
+	/// A stream that ends early leaves no permission behind: the policy it
+	/// carried, even with its push cut short, does not let a later stream
+	/// push the same transfer id over the file, and a policy for a transfer
+	/// that never starts does not either.
+	#[tokio::test]
+	async fn a_dropped_stream_leaves_no_replace_permission_behind() {
+		let served = Served::new();
+		let peer = NetworkIdentity::new().await.unwrap();
+		let node = peer.node_id();
+		served.pair(Uuid::new_v4(), &peer).await;
+		let payload = vec![8u8; 70 * 1024];
+		let destination = served.root.join("pushed.bin");
+		std::fs::write(&destination, b"old").unwrap();
+
+		// A policy for a transfer that never starts.
+		let never_started = Uuid::new_v4();
+		let stream = frame(&FileTransferMessage::TransferPolicy {
+			transfer_id: never_started,
+			replace: true,
+		});
+		run_stream(&served.handler, node, stream).await;
+
+		// A push that is cut off before its completion arrives.
+		let cut_off = Uuid::new_v4();
+		let mut stream = frame(&FileTransferMessage::TransferPolicy {
+			transfer_id: cut_off,
+			replace: true,
+		});
+		let whole = push_stream(cut_off, &destination, &payload);
+		let completion = frame(&FileTransferMessage::TransferComplete {
+			transfer_id: cut_off,
+			final_checksum: blake3::hash(&payload).to_hex().to_string(),
+			total_bytes: payload.len() as u64,
+		});
+		stream.extend(&whole[..whole.len() - completion.len()]);
+		run_stream(&served.handler, node, stream).await;
+		assert_eq!(std::fs::read(&destination).unwrap(), b"old");
+		assert!(served.handler.staged.lock().unwrap().is_empty());
+
+		for transfer_id in [never_started, cut_off] {
+			let (reply, _) = run_stream(
+				&served.handler,
+				node,
+				push_stream(transfer_id, &destination, &payload),
+			)
+			.await;
+			assert!(refused_as_existing(&reply), "{:?}", messages(&reply));
+			assert_eq!(std::fs::read(&destination).unwrap(), b"old");
+		}
+	}
+
 	#[tokio::test]
 	async fn test_push_keeps_destination_until_verified() {
 		let handler = FileTransferProtocolHandler::new_default(Arc::new(SilentLogger));
@@ -2422,7 +2546,7 @@ mod tests {
 		push_chunks(&handler, transfer_id, &payload).await;
 
 		let result = handler
-			.handle_incoming_transfer_complete(transfer_id, sent_hash, payload.len() as u64)
+			.handle_incoming_transfer_complete(transfer_id, sent_hash, payload.len() as u64, false)
 			.await;
 		assert!(result.is_err(), "a flipped byte must fail verification");
 		assert!(
@@ -2460,6 +2584,7 @@ mod tests {
 				transfer_id,
 				blake3::hash(&payload).to_hex().to_string(),
 				payload.len() as u64,
+				false,
 			)
 			.await;
 		assert!(result.is_err(), "missing bytes must fail the size check");
@@ -2485,6 +2610,7 @@ mod tests {
 			staged: handler.staged.clone(),
 			sessions: handler.sessions.clone(),
 			transfer_ids: vec![transfer_id],
+			replacing: std::collections::HashSet::new(),
 		});
 
 		crate::service::network::protocol::staged_receive::tests::eventually(

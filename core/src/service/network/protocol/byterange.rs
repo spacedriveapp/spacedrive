@@ -14,6 +14,7 @@
 //! is the one request answered by many frames: one `Tile` per ask, each with
 //! its bytes behind it, in the order the owner finishes them.
 
+use crate::common::contain::{self, Directory, Kind, Stat};
 use crate::context::CoreContext;
 use crate::device::DeviceConfig;
 use crate::domain::device::{parse_device_form_factor_from_string, Device};
@@ -22,8 +23,8 @@ use crate::domain::volume::{
 };
 use crate::ops::indexing::volume_index::{is_cloud_root, SourceStatus};
 use crate::service::network::device::registry::DeviceRegistry;
-use crate::service::network::protocol::peer_paths::Protected;
-use crate::service::thumbs::sidecars::SidecarRow;
+use crate::service::network::protocol::peer_paths::{Listed, Protected};
+use crate::service::thumbs::{remote::OpenedFile, sidecars::SidecarRow};
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use futures::stream::{FuturesUnordered, StreamExt};
@@ -32,8 +33,10 @@ use same_file::Handle;
 use sd_store::file::FileKind;
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::sync::RwLock;
 use uuid::Uuid;
@@ -53,6 +56,20 @@ pub const MAX_SIDECAR_PAGE: u32 = 256;
 /// Rows without a record held back before they are looked up in the drive's map,
 /// about 10 MB of WebP.
 const MAX_UNRECORDED: usize = 1024;
+/// Files that fail in one look before the rest of the page waits. Each can
+/// take as long as its drive's timeout.
+const MAX_FAILING: usize = 16;
+/// How often, and over how long, a file must fail before a page goes out
+/// without it. A replica asks again about every 30 seconds.
+const GIVE_UP_AFTER: (u32, Duration) = (3, Duration::from_secs(60));
+/// A failure this old says nothing about the next one.
+const FAILURE_FORGOTTEN: Duration = Duration::from_secs(24 * 60 * 60);
+/// Most failing files remembered.
+const MAX_FAILURES: usize = 16 * 1024;
+/// Starts the names of filtered snapshots, beside the snapshots they are of.
+const PEER_COPY: &str = "peer-";
+/// What a path in Spacedrive's own folders is answered with.
+const NOT_SERVED: &str = "path is not served to paired devices";
 /// Why no sidecars are sent while a source cannot be read.
 const SOURCE_AWAY: &str = "the source is unavailable";
 /// Largest encoded tile either side will transfer. No encoding of a tile
@@ -442,6 +459,91 @@ where
 pub struct ByteRangeProtocolHandler {
 	context: Arc<CoreContext>,
 	device_registry: Arc<RwLock<DeviceRegistry>>,
+	failures: parking_lot::Mutex<Failures>,
+	/// Held while a filtered snapshot is made, so two requests make one.
+	filtering: tokio::sync::Mutex<()>,
+}
+
+/// Files whose tiles could not be checked, by source and record.
+#[derive(Default)]
+struct Failures(HashMap<(Uuid, Uuid), Failure>);
+
+struct Failure {
+	times: u32,
+	first: Instant,
+	last: Instant,
+}
+
+impl Failure {
+	/// Whether the last failure still counts at `now`.
+	fn recent(&self, now: Instant) -> bool {
+		now.saturating_duration_since(self.last) < FAILURE_FORGOTTEN
+	}
+}
+
+impl Failures {
+	/// Count a failure of `file`.
+	fn note(&mut self, file: (Uuid, Uuid), now: Instant) {
+		if self.0.len() >= MAX_FAILURES && !self.0.contains_key(&file) {
+			self.0.retain(|_, failure| failure.recent(now));
+			if self.0.len() >= MAX_FAILURES {
+				return;
+			}
+		}
+		let failure = self
+			.0
+			.entry(file)
+			.and_modify(|failure| {
+				if !failure.recent(now) {
+					(failure.times, failure.first) = (0, now);
+				}
+			})
+			.or_insert(Failure {
+				times: 0,
+				first: now,
+				last: now,
+			});
+		failure.times += 1;
+		failure.last = now;
+	}
+
+	/// Whether `file` has failed often enough, for long enough, that it is the
+	/// file rather than the moment.
+	fn lasting(&self, file: (Uuid, Uuid), now: Instant) -> bool {
+		let (times, span) = GIVE_UP_AFTER;
+		self.0.get(&file).is_some_and(|failure| {
+			failure.recent(now)
+				&& failure.times >= times
+				&& now.saturating_duration_since(failure.first) >= span
+		})
+	}
+}
+
+/// A peer's file, opened beneath its source and checked where it really is.
+struct Opened {
+	file: std::fs::File,
+	real: PathBuf,
+}
+
+/// What [`filter_copy`](sd_store::filter::filter_copy) leaves out of a store.
+struct Own(Listed);
+
+impl sd_store::filter::LeftOut for Own {
+	fn path(&self, path: &str) -> bool {
+		self.0.holds_relative(path)
+	}
+
+	fn elsewhere(&self, path: &Path) -> bool {
+		self.0.holds(path)
+	}
+
+	fn link(&self, folder: &str, target: &str) -> bool {
+		self.0.holds_link(folder, target)
+	}
+
+	fn names_like(&self) -> &str {
+		"%.sdlibrary%"
+	}
 }
 
 impl ByteRangeProtocolHandler {
@@ -449,6 +551,8 @@ impl ByteRangeProtocolHandler {
 		Self {
 			context,
 			device_registry,
+			failures: Default::default(),
+			filtering: Default::default(),
 		}
 	}
 
@@ -464,18 +568,47 @@ impl ByteRangeProtocolHandler {
 			.map(|s| s.root);
 		let located = locate(roots, path)?;
 		if !super::peer_paths::may_open(&self.context, path).await {
-			return Err("path is not served to paired devices".into());
+			return Err(NOT_SERVED.into());
 		}
 		Ok(located)
 	}
 
 	/// Opens a peer's path beneath the attached source that holds it, so a
-	/// symlink inside a source cannot serve a file outside every source.
-	async fn open_path(&self, path: &Path) -> Result<tokio::fs::File, String> {
+	/// symlink inside a source cannot serve a file outside every source. What
+	/// was opened is checked, whatever its path leads to by then.
+	async fn open_path(&self, path: &Path) -> Result<Opened, String> {
 		let (root, relative) = self.locate_path(path).await?;
-		open_located(root, relative)
+		let protected = Protected::of(&self.context).await;
+		tokio::task::spawn_blocking(move || open_checked(&protected, &root, &relative))
 			.await
+			.map_err(|err| err.to_string())?
 			.map_err(|err| err.to_string())
+	}
+
+	/// Describes a peer's path the way [`Self::open_path`] opens it, without
+	/// opening it: opening a cloud placeholder would download it.
+	async fn describe_path(&self, path: &Path) -> Result<Stat, String> {
+		let (root, relative) = self.locate_path(path).await?;
+		let protected = Protected::of(&self.context).await;
+		tokio::task::spawn_blocking(move || {
+			let (stat, real) =
+				contain::locate_beneath(&root, &relative).map_err(|err| err.to_string())?;
+			match protected.holds(&real) {
+				true => Err(NOT_SERVED.to_string()),
+				false => Ok(stat),
+			}
+		})
+		.await
+		.map_err(|err| err.to_string())?
+	}
+
+	/// The file behind one tile ask, or `None` for anything else.
+	async fn open_for_tile(&self, path: &Path) -> Option<OpenedFile> {
+		let (root, relative) = self.locate_path(path).await.ok()?;
+		let protected = Protected::of(&self.context).await;
+		tokio::task::spawn_blocking(move || tile_file(protected, root, relative))
+			.await
+			.ok()?
 	}
 
 	/// Answer every ask on one stream, each as soon as its tile is ready
@@ -495,18 +628,12 @@ impl ByteRangeProtocolHandler {
 			.map(|(index, ask)| {
 				let thumbs = self.context.thumbs.clone();
 				async move {
-					let located = self.locate_path(&ask.path).await;
-					// The bake reopens the file by path, so this check stops
-					// a link out of the source but not one swapped in during
-					// the bake.
-					let authorized = match located {
-						Ok((root, relative)) => open_located(root, relative).await.is_ok(),
-						Err(_) => false,
-					};
-					let answer = if authorized {
-						crate::service::thumbs::remote::answer(&thumbs, ask, index, total).await
-					} else {
-						(TileAnswer::Missing, Vec::new())
+					let answer = match self.open_for_tile(&ask.path).await {
+						Some(file) => {
+							crate::service::thumbs::remote::answer(&thumbs, ask, file, index, total)
+								.await
+						}
+						None => (TileAnswer::Missing, Vec::new()),
 					};
 					(index, answer)
 				}
@@ -652,7 +779,7 @@ impl ByteRangeProtocolHandler {
 		for (path, _) in &mut located {
 			*path = source.root.join(&*path);
 		}
-		let open = self.open_sidecars(protected, located).await?;
+		let open = self.open_sidecars(protected, source, located).await?;
 		Ok((open, unrecorded))
 	}
 
@@ -682,7 +809,7 @@ impl ByteRangeProtocolHandler {
 			.into_iter()
 			.filter_map(|row| Some((files.remove(&row.uuid)?, row)))
 			.collect();
-		self.open_sidecars(protected, located).await
+		self.open_sidecars(protected, source, located).await
 	}
 
 	/// The rows whose tile was made from the regular file now at the path
@@ -690,13 +817,68 @@ impl ByteRangeProtocolHandler {
 	async fn open_sidecars(
 		&self,
 		protected: &Arc<Protected>,
+		source: &SourceStatus,
 		located: Vec<(PathBuf, SidecarRow)>,
 	) -> anyhow::Result<Vec<SidecarRow>> {
-		let protected = protected.clone();
-		tokio::task::spawn_blocking(move || {
-			open_rows(&protected, located, crate::service::thumbs::made_from)
+		let made_from = crate::service::thumbs::made_from;
+		self.open_sidecars_at(protected, source, located, Instant::now(), made_from)
+			.await
+	}
+
+	/// [`Self::open_sidecars`] at `now`, with what reads the files.
+	///
+	/// A file that cannot be looked up fails the page, so that a replica asks
+	/// again, until it has failed for long enough while its source answers.
+	/// Then the page goes out without it. A replica asks for the tile by path
+	/// when it shows the file.
+	async fn open_sidecars_at(
+		&self,
+		protected: &Arc<Protected>,
+		source: &SourceStatus,
+		located: Vec<(PathBuf, SidecarRow)>,
+		now: Instant,
+		made_from: impl Fn(&Directory, &OsStr, u64) -> std::io::Result<bool> + Send + 'static,
+	) -> anyhow::Result<Vec<SidecarRow>> {
+		let id = source.id;
+		let lasting: HashSet<Uuid> = {
+			let failures = self.failures.lock();
+			located
+				.iter()
+				.map(|(_, row)| row.uuid)
+				.filter(|uuid| failures.lasting((id, *uuid), now))
+				.collect()
+		};
+		let (protected, root, known) = (protected.clone(), source.root.clone(), lasting.clone());
+		let (open, failed, checked, answers) = tokio::task::spawn_blocking(move || {
+			let (open, failed, checked) = open_rows(&protected, located, &known, made_from);
+			let answers = failed.is_empty() || answers(&root);
+			(open, failed, checked, answers)
 		})
-		.await?
+		.await?;
+
+		let mut failures = self.failures.lock();
+		// Whatever else failed, these were checked without an error.
+		for uuid in checked {
+			failures.0.remove(&(id, uuid));
+		}
+		if failed.is_empty() {
+			return Ok(open);
+		}
+		anyhow::ensure!(answers, SOURCE_AWAY);
+		for (uuid, _) in &failed {
+			failures.note((id, *uuid), now);
+		}
+		match failed.iter().find(|(uuid, _)| !lasting.contains(uuid)) {
+			Some((_, error)) => {
+				anyhow::bail!("a file of the source cannot be checked: {}", error.kind())
+			}
+			None => {
+				for (uuid, error) in &failed {
+					tracing::warn!(source = %id, %uuid, %error, "left out a sidecar whose file keeps failing");
+				}
+				Ok(open)
+			}
+		}
 	}
 
 	/// One page of a registered source's sidecars, as its WebP is stored,
@@ -778,8 +960,8 @@ impl ByteRangeProtocolHandler {
 			)
 			.await;
 		};
-		let file = match tokio::fs::File::open(&snapshot_path).await {
-			Ok(f) => f,
+		let (file, generation) = match self.peer_snapshot(snapshot_path).await {
+			Ok(opened) => opened,
 			Err(err) => {
 				return write_frame(
 					send,
@@ -788,7 +970,21 @@ impl ByteRangeProtocolHandler {
 				.await;
 			}
 		};
-		serve_file_with_identity(send, file, None, false, offset).await
+		serve_file_with_identity(send, file, Some(generation), false, offset).await
+	}
+
+	/// The snapshot at `path` as a paired device may have it, with the
+	/// generation of the original, which is the one a listing names.
+	///
+	/// One that holds nothing of Spacedrive's own folders is sent as it is. Of
+	/// any other a filtered copy is kept beside it until the snapshot changes,
+	/// so that an interrupted transfer resumes against the same bytes.
+	async fn peer_snapshot(&self, path: PathBuf) -> anyhow::Result<(tokio::fs::File, u64)> {
+		let _one = self.filtering.lock().await;
+		let protected = Protected::of(&self.context).await;
+		let (file, generation) =
+			tokio::task::spawn_blocking(move || open_filtered(&protected, &path)).await??;
+		Ok((tokio::fs::File::from_std(file), generation))
 	}
 
 	/// A consistent export of one source's database from `offset`.
@@ -799,9 +995,9 @@ impl ByteRangeProtocolHandler {
 		send: &mut W,
 	) -> anyhow::Result<()> {
 		let cache = self.context.volume_index();
-		if !cache.sources().into_iter().any(|s| s.id == source_id) {
+		let Some(source) = cache.sources().into_iter().find(|s| s.id == source_id) else {
 			return write_frame(send, &ByteRangeResponse::Error("unknown source".into())).await;
-		}
+		};
 		let Some(db) = cache.read_store(source_id).await else {
 			return write_frame(
 				send,
@@ -851,6 +1047,15 @@ impl ByteRangeProtocolHandler {
 			.await;
 		}
 
+		if let Err(err) = self.filter_export(&export_path, source.root).await {
+			let _ = tokio::fs::remove_file(&export_path).await;
+			return write_frame(
+				send,
+				&ByteRangeResponse::Error(format!("export failed: {err}")),
+			)
+			.await;
+		}
+
 		let served = match tokio::fs::File::open(&export_path).await {
 			Ok(file) => serve_file_with_identity(send, file, Some(generation), true, offset).await,
 			Err(err) => {
@@ -865,6 +1070,21 @@ impl ByteRangeProtocolHandler {
 		served
 	}
 
+	/// Take Spacedrive's own folders out of an exported copy of the store of
+	/// the source at `root`.
+	async fn filter_export(&self, export: &Path, root: PathBuf) -> anyhow::Result<()> {
+		let protected = Protected::of(&self.context).await;
+		let export = export.to_path_buf();
+		let runtime = tokio::runtime::Handle::current();
+		// Matching every path of a large store would hold up the runtime.
+		tokio::task::spawn_blocking(move || {
+			let own = Own(protected.listed_under(&root));
+			runtime.block_on(sd_store::filter::filter_copy(&export, &own))
+		})
+		.await??;
+		Ok(())
+	}
+
 	async fn respond<W: AsyncWrite + Send + Unpin>(
 		&self,
 		request: ByteRangeRequest,
@@ -872,42 +1092,22 @@ impl ByteRangeProtocolHandler {
 	) -> anyhow::Result<()> {
 		match request {
 			ByteRangeRequest::Stat { path } => {
-				let (root, relative) = match self.locate_path(&path).await {
-					Ok(located) => located,
-					Err(reason) => {
-						return write_frame(send, &ByteRangeResponse::Error(reason)).await;
-					}
-				};
-				// Described without opening the file: opening a cloud
-				// placeholder would download it just to report its size.
-				let described = tokio::task::spawn_blocking(move || {
-					crate::common::contain::metadata_beneath(&root, &relative)
-				})
-				.await
-				.map_err(std::io::Error::other)
-				.and_then(|described| described);
-				match described {
-					Ok(meta) => {
-						let modified_secs = meta.modified.and_then(|m| {
+				let answer = match self.describe_path(&path).await {
+					Ok(meta) => ByteRangeResponse::Stat {
+						size: meta.len,
+						modified_secs: meta.modified.and_then(|m| {
 							m.duration_since(std::time::UNIX_EPOCH)
 								.ok()
 								.map(|d| d.as_secs())
-						});
-						write_frame(
-							send,
-							&ByteRangeResponse::Stat {
-								size: meta.len,
-								modified_secs,
-							},
-						)
-						.await
-					}
-					Err(err) => write_frame(send, &ByteRangeResponse::Error(err.to_string())).await,
-				}
+						}),
+					},
+					Err(reason) => ByteRangeResponse::Error(reason),
+				};
+				write_frame(send, &answer).await
 			}
 			ByteRangeRequest::Read { path, offset, len } => {
 				let mut file = match self.open_path(&path).await {
-					Ok(f) => f,
+					Ok(opened) => tokio::fs::File::from_std(opened.file),
 					Err(reason) => {
 						return write_frame(send, &ByteRangeResponse::Error(reason)).await;
 					}
@@ -1092,29 +1292,171 @@ fn locate(
 }
 
 /// The rows of `located` whose file is outside Spacedrive's own folders and is
-/// the one `made_from` finds the row's tile was made from.
+/// the one `made_from` finds the row's tile was made from, the rows whose file
+/// could not be looked up, and the rows checked without an error. It stops once
+/// too many fail that are not in `known`.
 fn open_rows(
 	protected: &Protected,
 	located: Vec<(PathBuf, SidecarRow)>,
-	made_from: impl Fn(&Path, u64) -> std::io::Result<bool>,
-) -> anyhow::Result<Vec<SidecarRow>> {
+	known: &HashSet<Uuid>,
+	made_from: impl Fn(&Directory, &OsStr, u64) -> std::io::Result<bool>,
+) -> (Vec<SidecarRow>, Vec<(Uuid, std::io::Error)>, Vec<Uuid>) {
 	let mut open = Vec::with_capacity(located.len());
+	let mut failed = Vec::new();
+	let mut checked = Vec::with_capacity(located.len());
+	let mut unknown = 0;
 	for (path, row) in located {
-		match protected.open_file(&path, |file| made_from(file, row.tile.version)) {
-			Ok(true) => open.push(row),
-			Ok(false) => {}
+		let (uuid, version) = (row.uuid, row.tile.version);
+		match protected.open_file(&path, |folder, name| made_from(folder, name, version)) {
+			Ok(made) => {
+				checked.push(uuid);
+				if made {
+					open.push(row);
+				}
+			}
 			// One closed folder must not hold up the rest of the source. A
 			// replica asks for the tile by path when it shows the file. A
 			// closed root fails the whole page.
 			Err(error) if never_readable(&error) => {
-				tracing::debug!(uuid = %row.uuid, %error, "left out a sidecar");
+				tracing::debug!(%uuid, %error, "left out a sidecar");
 			}
 			Err(error) => {
-				anyhow::bail!("a file of the source cannot be checked: {}", error.kind())
+				unknown += usize::from(!known.contains(&uuid));
+				failed.push((uuid, error));
+				if unknown >= MAX_FAILING {
+					break;
+				}
 			}
 		}
 	}
-	Ok(open)
+	(open, failed, checked)
+}
+
+/// Whether the folder at `root` can be listed and something in it looked up,
+/// when there is anything in it. A file that fails while this holds is not the
+/// whole drive failing.
+fn answers(root: &Path) -> bool {
+	let Ok(mut entries) = std::fs::read_dir(root) else {
+		return false;
+	};
+	match entries.next() {
+		None => true,
+		first => first
+			.into_iter()
+			.chain(entries.take(MAX_FAILING))
+			.any(|entry| entry.is_ok_and(|entry| entry.path().symlink_metadata().is_ok())),
+	}
+}
+
+/// Opens `relative` beneath a source root and checks where what was opened
+/// is. The root itself is the folder the user chose, so it opens directly;
+/// anything below it goes through the handle-based containment check.
+fn open_checked(protected: &Protected, root: &Path, relative: &Path) -> std::io::Result<Opened> {
+	let file = match relative.as_os_str().is_empty() {
+		true => contain::open_root(root)?,
+		false => contain::open_beneath(root, relative)?,
+	};
+	let real = contain::real_path(&file)?;
+	match protected.holds(&real) {
+		true => Err(std::io::Error::new(
+			std::io::ErrorKind::PermissionDenied,
+			NOT_SERVED,
+		)),
+		false => Ok(Opened { file, real }),
+	}
+}
+
+/// What a tile of `relative` beneath `root` is made from, when that is a
+/// regular file a paired device may read.
+///
+/// Producers open files by name, so the tile is made at the file's own path
+/// and dropped when, by then, the file asked for is another one.
+fn tile_file(protected: Protected, root: PathBuf, relative: PathBuf) -> Option<OpenedFile> {
+	let found = |protected: &Protected| {
+		let Opened { file, real } = open_checked(protected, &root, &relative).ok()?;
+		let stat = Stat::from(&file.metadata().ok()?);
+		(stat.kind == Kind::File).then_some((real, stat))
+	};
+	let (real, stat) = found(&protected)?;
+	// Spelled from the source's root where it can be, which producers read
+	// more widely than the form Windows gives.
+	let root_real = contain::open_root(&root)
+		.and_then(|root| contain::real_path(&root))
+		.ok()?;
+	let path = match real.strip_prefix(&root_real) {
+		Ok(inner) if !inner.as_os_str().is_empty() => root.join(inner),
+		_ => real.clone(),
+	};
+	let modified = stat.modified?;
+	let len = stat.len;
+	let unchanged = {
+		let (root, relative) = (root.clone(), relative.clone());
+		move || {
+			let Ok(Opened { file, real: now }) = open_checked(&protected, &root, &relative) else {
+				return false;
+			};
+			let Ok(metadata) = file.metadata() else {
+				return false;
+			};
+			let now_stat = Stat::from(&metadata);
+			now == real
+				&& now_stat.identity == stat.identity
+				&& now_stat.len == stat.len
+				&& now_stat.modified == stat.modified
+		}
+	};
+	Some(OpenedFile {
+		path,
+		len,
+		modified,
+		unchanged: Box::new(unchanged),
+	})
+}
+
+/// The snapshot at `path`, or the filtered copy of it a paired device may
+/// have, and the snapshot's own generation. The copy is made when there is
+/// none for this generation and these folders.
+fn open_filtered(protected: &Protected, path: &Path) -> anyhow::Result<(std::fs::File, u64)> {
+	use crate::ops::indexing::snapshot;
+	use std::io::Seek;
+
+	let mut file = std::fs::File::open(path)?;
+	let meta = file.metadata()?;
+	let generation = crate::infra::source_version::source_version(meta.len(), meta.modified()?);
+	let mut folders = 0;
+	let needed = snapshot::needs_filter(&file, |root| {
+		let listed = protected.listed_under(root);
+		folders = listed.fingerprint();
+		move |path: &Path| listed.holds(path)
+	})?;
+	file.rewind()?;
+	if !needed {
+		return Ok((file, generation));
+	}
+
+	let copy = path.with_file_name(format!(
+		"{PEER_COPY}{generation:016x}-{folders:016x}.snapshot"
+	));
+	if !copy.try_exists()? {
+		// Copies of earlier snapshots. One still being sent stays readable
+		// through its open handle.
+		for entry in path
+			.parent()
+			.into_iter()
+			.flat_map(std::fs::read_dir)
+			.flatten()
+		{
+			let Ok(entry) = entry else { continue };
+			if entry.file_name().to_string_lossy().starts_with(PEER_COPY) {
+				let _ = std::fs::remove_file(entry.path());
+			}
+		}
+		snapshot::write_filtered(&file, &copy, |root| {
+			let listed = protected.listed_under(root);
+			move |path: &Path| listed.holds(path)
+		})?;
+	}
+	Ok((std::fs::File::open(copy)?, generation))
 }
 
 /// Whether a file cannot be looked up because of what is at its path, rather
@@ -1131,22 +1473,6 @@ fn never_readable(error: &std::io::Error) -> bool {
 	}
 	use std::io::ErrorKind::{InvalidFilename, PermissionDenied};
 	matches!(error.kind(), PermissionDenied | InvalidFilename)
-}
-
-/// Opens `relative` beneath a source root. The root itself is the folder the
-/// user chose, so it opens directly; anything below it goes through the
-/// handle-based containment check.
-async fn open_located(root: PathBuf, relative: PathBuf) -> std::io::Result<tokio::fs::File> {
-	let file = tokio::task::spawn_blocking(move || {
-		if relative.as_os_str().is_empty() {
-			crate::common::contain::open_root(&root)
-		} else {
-			crate::common::contain::open_beneath(&root, &relative)
-		}
-	})
-	.await
-	.map_err(std::io::Error::other)??;
-	Ok(tokio::fs::File::from_std(file))
 }
 
 /// Hash an open file, emit its identity header, and stream its bytes from
@@ -1971,25 +2297,26 @@ mod tests {
 
 		let located = located(&context, root, source_id, &ids).await;
 		let protected = Protected::of(&context).await;
-		let open = open_rows(&protected, located, |file, version| {
-			let made = made_from(file, version);
+		let none = HashSet::new();
+		let (open, failed, _) = open_rows(&protected, located, &none, |folder, file, version| {
+			let made = made_from(folder, file, version);
 			for (name, link) in [("b.png", "folder"), ("c.png", "linked")] {
-				if file.ends_with(name) {
+				if file == name {
 					std::fs::rename(root.join(link), root.join("moved ".to_string() + link))
 						.expect("moved");
 				}
 			}
 			made
-		})
-		.expect("rows");
+		});
+		assert!(failed.is_empty());
 		let open: Vec<Uuid> = open.iter().map(|row| row.uuid).collect();
 		assert_eq!(open, ordinary);
 	}
 
-	/// A page needs the folders of its files to stay in place.
+	/// What takes a folder's place while its file is looked up is not read.
 	#[cfg(unix)]
 	#[tokio::test]
-	async fn a_page_needs_its_folders_in_place() {
+	async fn a_row_is_looked_up_in_the_folder_that_was_opened() {
 		use crate::service::thumbs::made_from;
 		use std::os::unix::fs::symlink;
 
@@ -2006,16 +2333,16 @@ mod tests {
 
 		let located = located(&context, root, source_id, &ids).await;
 		let protected = Protected::of(&context).await;
-		let matched = std::cell::Cell::new(false);
-		let page = open_rows(&protected, located, |file, version| {
+		let looked = std::cell::Cell::new(false);
+		let none = HashSet::new();
+		let (open, failed, _) = open_rows(&protected, located, &none, |opened, file, version| {
 			std::fs::remove_dir(&folder).expect("removed");
 			symlink(&own, &folder).expect("link");
-			let made = made_from(file, version);
-			matched.set(matches!(made, Ok(true)));
-			made
+			looked.set(true);
+			made_from(opened, file, version)
 		});
-		assert!(matched.get());
-		assert!(page.is_err());
+		assert!(looked.get());
+		assert!(open.is_empty() && failed.is_empty());
 	}
 
 	/// Files that are gone or cannot be read for what they are leave out only
@@ -2033,11 +2360,13 @@ mod tests {
 		let protected = Protected::of(&context).await;
 		std::os::unix::fs::symlink(root.join("loop"), root.join("loop")).expect("link");
 
+		let none = HashSet::new();
 		let long = "n".repeat(4096);
 		for folder in ["gone", "a.png", "loop", long.as_str()] {
 			let mut located = located(&context, root, source_id, &ids).await;
 			located[0].0 = root.join(folder).join("a.png");
-			let open = open_rows(&protected, located, made_from).expect("rows");
+			let (open, failed, _) = open_rows(&protected, located, &none, made_from);
+			assert!(failed.is_empty(), "{folder:.10}");
 			let open: Vec<Uuid> = open.iter().map(|row| row.uuid).collect();
 			assert_eq!(open, [ids["b.png"]], "{folder:.10}");
 		}
@@ -2053,17 +2382,459 @@ mod tests {
 			let case = error.to_string();
 			let error = std::cell::Cell::new(Some(error));
 			let located = located(&context, root, source_id, &ids).await;
-			let page = open_rows(&protected, located, |file, version| {
-				match file.ends_with("a.png") {
-					true => Err(error.take().expect("read once")),
-					false => made_from(file, version),
-				}
-			});
-			let open = page
-				.ok()
-				.map(|rows| rows.iter().map(|row| row.uuid).collect());
-			assert_eq!(open, left_out.then(|| vec![ids["b.png"]]), "{case}");
+			let (open, failed, _) =
+				open_rows(&protected, located, &none, |folder, file, version| {
+					match file == "a.png" {
+						true => Err(error.take().expect("read once")),
+						false => made_from(folder, file, version),
+					}
+				});
+			let open: Vec<Uuid> = open.iter().map(|row| row.uuid).collect();
+			assert_eq!(open, [ids["b.png"]], "{case}");
+			let failed: Vec<Uuid> = failed.iter().map(|(uuid, _)| *uuid).collect();
+			let expected = match left_out {
+				true => vec![],
+				false => vec![ids["a.png"]],
+			};
+			assert_eq!(failed, expected, "{case}");
 		}
+	}
+
+	#[cfg(windows)]
+	#[test]
+	fn a_loop_of_links_is_never_readable() {
+		assert!(never_readable(&std::io::Error::from_raw_os_error(1921)));
+		assert!(!never_readable(&std::io::Error::from_raw_os_error(21)));
+	}
+
+	/// The rows of a page read at `now` while `failing` cannot be looked up, or
+	/// `None` when the page fails.
+	async fn page_at(
+		handler: &ByteRangeProtocolHandler,
+		context: &CoreContext,
+		protected: &Arc<Protected>,
+		source: &SourceStatus,
+		ids: &HashMap<&'static str, Uuid>,
+		now: Instant,
+		failing: &'static [&'static str],
+	) -> Option<Vec<Uuid>> {
+		use crate::service::thumbs::made_from;
+
+		let index = context.volume_index();
+		let root = index.source_root(source.id).expect("root");
+		let located = located(context, &root, source.id, ids).await;
+		let looks = move |folder: &Directory, file: &OsStr, version| match failing
+			.iter()
+			.any(|name| file == *name)
+		{
+			true => Err(std::io::ErrorKind::TimedOut.into()),
+			false => made_from(folder, file, version),
+		};
+		let open = handler
+			.open_sidecars_at(protected, source, located, now, looks)
+			.await;
+		open.ok()
+			.map(|rows| rows.iter().map(|row| row.uuid).collect())
+	}
+
+	/// A file that keeps failing is left out of the page once it has done so
+	/// for long enough. Until then, and while the source does not answer, the
+	/// page fails and a replica asks again.
+	#[tokio::test]
+	async fn a_file_that_keeps_failing_is_left_out() {
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let root = &fixture.source;
+		let (handler, _) = paired_handler(&context).await;
+		let (source_id, ids) = tiled(&fixture, &["a.png", "b.png"]).await;
+		let (source, _) = handler.reach_source(source_id).await.expect("there");
+		let protected = Arc::new(Protected::of(&context).await);
+		let start = Instant::now();
+		let page = |after: u64, fails: bool| {
+			let failing: &[&str] = if fails { &["a.png"] } else { &[] };
+			let now = start + Duration::from_secs(after);
+			page_at(&handler, &context, &protected, &source, &ids, now, failing)
+		};
+		let (both, one) = (
+			Some(vec![ids["a.png"], ids["b.png"]]),
+			Some(vec![ids["b.png"]]),
+		);
+
+		// Often, but not for long.
+		for after in [0, 1, 2, 3, 59] {
+			assert_eq!(page(after, true).await, None, "{after}");
+		}
+		// It reads again: nothing was lost, and the count starts over.
+		assert_eq!(page(60, false).await, both);
+		for after in [100, 130, 159] {
+			assert_eq!(page(after, true).await, None, "{after}");
+		}
+		assert_eq!(page(160, true).await, one);
+		assert_eq!(page(161, true).await, one);
+
+		// With the source away the file is not to blame.
+		let away = root.with_file_name("away");
+		std::fs::rename(root, &away).expect("moved");
+		std::fs::create_dir(root).expect("folder");
+		std::fs::remove_dir(root).expect("removed");
+		assert!(!answers(root));
+		std::fs::rename(&away, root).expect("returned");
+		assert!(answers(root));
+		assert_eq!(page(162, false).await, both);
+
+		// Failures far apart are not one lasting failure.
+		let day = FAILURE_FORGOTTEN.as_secs();
+		for after in [1_000, 1_000 + day, 1_000 + 2 * day, 1_000 + 3 * day] {
+			assert_eq!(page(after, true).await, None, "{after}");
+		}
+	}
+
+	/// A file that reads fine between errors stays in the page, even beside one
+	/// that always fails.
+	#[tokio::test]
+	async fn errors_between_good_reads_do_not_add_up() {
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let (handler, _) = paired_handler(&context).await;
+		let (source_id, ids) = tiled(&fixture, &["a.png", "b.png"]).await;
+		let (source, _) = handler.reach_source(source_id).await.expect("there");
+		let protected = Arc::new(Protected::of(&context).await);
+		let start = Instant::now();
+		let page = |source, after: u64, failing| {
+			let now = start + Duration::from_secs(after);
+			page_at(&handler, &context, &protected, source, &ids, now, failing)
+		};
+		let healthy = Some(vec![ids["b.png"]]);
+
+		for after in [0, 30, 60] {
+			assert_eq!(page(&source, after, &["a.png"]).await, None, "{after}");
+		}
+		assert_eq!(page(&source, 90, &["a.png"]).await, healthy);
+		for hour in 1..=6 {
+			let after = hour * 3600;
+			let both = page(&source, after, &["a.png", "b.png"]).await;
+			assert_eq!(both, None, "hour {hour}");
+			let one = page(&source, after + 30, &["a.png"]).await;
+			assert_eq!(one, healthy, "hour {hour}");
+		}
+
+		// A source that does not answer fails the page, whatever its files did.
+		let mut away = source.clone();
+		away.root = source.root.join("away");
+		assert_eq!(page(&away, 6 * 3600 + 60, &["a.png"]).await, None);
+	}
+
+	/// Errors from days ago do not make a new one lasting.
+	#[tokio::test]
+	async fn old_errors_are_forgotten() {
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let (handler, _) = paired_handler(&context).await;
+		let (source_id, ids) = tiled(&fixture, &["a.png", "b.png"]).await;
+		let (source, _) = handler.reach_source(source_id).await.expect("there");
+		let protected = Arc::new(Protected::of(&context).await);
+		let start = Instant::now();
+		let page = |after: u64| {
+			let now = start + Duration::from_secs(after);
+			page_at(
+				&handler,
+				&context,
+				&protected,
+				&source,
+				&ids,
+				now,
+				&["a.png"],
+			)
+		};
+		let later = 3 * FAILURE_FORGOTTEN.as_secs();
+		for after in [0, 30, 60, later, later + 30, later + 60] {
+			assert_eq!(page(after).await, None, "{after}");
+		}
+		assert_eq!(page(later + 90).await, Some(vec![ids["b.png"]]));
+	}
+
+	/// The files a tile may be made from, and when one is no longer the file
+	/// that was asked for.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_tile_is_made_from_the_file_that_was_checked() {
+		use std::os::unix::fs::symlink;
+
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		// One source that holds the data folder, so a link stays inside it.
+		let root = context.data_dir.canonicalize().expect("root");
+		std::fs::create_dir_all(root.join("own")).expect("folder");
+		std::fs::create_dir_all(root.join("spaces/one/photos")).expect("folder");
+		std::fs::write(root.join("own/a.png"), "own").expect("file");
+		std::fs::write(root.join("spaces/one/photos/a.png"), "photo").expect("file");
+		symlink("photos", root.join("spaces/one/linked")).expect("link");
+		symlink("../../own", root.join("spaces/one/other")).expect("link");
+		let file = |relative: &str| {
+			let (root, relative) = (root.clone(), PathBuf::from(relative));
+			let context = &context;
+			async move { tile_file(Protected::of(context).await, root, relative) }
+		};
+		for closed in [
+			"own/a.png",
+			"spaces/one/other/a.png",
+			"spaces/one/photos",
+			"gone.png",
+		] {
+			assert!(file(closed).await.is_none(), "{closed}");
+		}
+
+		let photos = root.join("spaces/one/photos");
+		for asked in ["spaces/one/photos/a.png", "spaces/one/linked/a.png"] {
+			let found = file(asked).await.expect("a file");
+			assert_eq!(
+				(&found.path, found.len),
+				(&photos.join("a.png"), 5),
+				"{asked}"
+			);
+			assert!((found.unchanged)(), "{asked}");
+
+			let found = file(asked).await.expect("a file");
+			let aside = photos.with_file_name("aside");
+			std::fs::rename(&photos, &aside).expect("moved");
+			symlink(root.join("own"), &photos).expect("link");
+			assert!(!(found.unchanged)(), "{asked} replaced");
+			std::fs::remove_file(&photos).expect("removed");
+			std::fs::rename(&aside, &photos).expect("returned");
+
+			let found = file(asked).await.expect("a file");
+			std::fs::write(photos.join("a.png"), "other").expect("file");
+			std::fs::write(photos.join("a.png"), "longer").expect("file");
+			assert!(!(found.unchanged)(), "{asked} written");
+			std::fs::write(photos.join("a.png"), "photo").expect("file");
+		}
+	}
+
+	/// The artifact a paired device gets for `request`: its length,
+	/// generation and checksum, and the bytes that follow.
+	async fn artifact(
+		handler: &ByteRangeProtocolHandler,
+		node: EndpointId,
+		request: ByteRangeRequest,
+	) -> ((u64, u64, [u8; 32]), Vec<u8>) {
+		use crate::service::network::protocol::ProtocolHandler;
+		let mut frame = Vec::new();
+		write_frame(&mut frame, &request).await.expect("request");
+		let (send, mut answer) = tokio::io::duplex(1024 * 1024);
+		let recv = Box::new(std::io::Cursor::new(frame));
+		let serve = handler.handle_stream(Box::new(send), recv, node);
+		let read = async {
+			let header = match read_frame(&mut answer).await.expect("header") {
+				ByteRangeResponse::SnapshotHeader {
+					len,
+					generation,
+					checksum,
+				}
+				| ByteRangeResponse::DatabaseHeader {
+					len,
+					generation,
+					checksum,
+				} => (len, generation, checksum),
+				other => panic!("expected an artifact, got {other:?}"),
+			};
+			let mut bytes = Vec::new();
+			answer.read_to_end(&mut bytes).await.expect("bytes");
+			(header, bytes)
+		};
+		tokio::join!(serve, read).1
+	}
+
+	/// Index files leave out Spacedrive's own folders, and are otherwise what
+	/// a replica expects: whole, resumable, and of the listed generation.
+	#[tokio::test]
+	async fn index_files_leave_out_spacedrives_own_folders() {
+		use crate::ops::files::fixture::{Fixture, T};
+		use crate::ops::indexing::{sources::VolumeAnchor, state::EntryKind, Arena};
+
+		let mut fixture = Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let index = context.volume_index();
+		let (handler, node) = paired_handler(&context).await;
+
+		// A drive only this process knows, whose source is all of it.
+		let root = fixture.source.with_file_name("drive");
+		std::fs::create_dir(&root).expect("folder");
+		let drive = VolumeAnchor {
+			uuid: Uuid::now_v7(),
+			mount_point: root.clone(),
+		};
+		let source_id = index
+			.register_source_in(Some(fixture.library.id()), &root, Some(drive))
+			.await
+			.expect("registered");
+		fixture.source = root.clone();
+		let listed = |handler| {
+			let info = listing(handler, node);
+			async move {
+				let sources = info.await;
+				let source = sources.into_iter().find(|source| source.id == source_id);
+				source.expect("listed").generation
+			}
+		};
+
+		let (open, own) = (
+			["a.txt", "photos/b.png"],
+			[
+				"Old.sdlibrary/library-file.db",
+				"Old.sdlibrary/deep/hidden-name.txt",
+			],
+		);
+		let mut ids = HashMap::new();
+		let file = |name| (name, FileKind::File, 1, T, None, None, None);
+		for round in [&open[..], &own[..]] {
+			fixture
+				.index(
+					&root,
+					&round.iter().map(|name| file(*name)).collect::<Vec<_>>(),
+				)
+				.await;
+			let store = index.store_for(&root).await.expect("store");
+			for name in round {
+				let uuid = store.db().resolve_path(name).await.expect("lookup");
+				let uuid = uuid.expect("recorded");
+				map_entry(&context, &root.join(name), EntryKind::File, uuid).await;
+				ids.insert(*name, uuid);
+			}
+			drop(store);
+
+			for database in [false, true] {
+				let whole = match database {
+					true => ByteRangeRequest::FetchDatabase { source_id },
+					false => ByteRangeRequest::FetchSnapshot { source_id },
+				};
+				let (header, bytes) = artifact(&handler, node, whole).await;
+				let case = format!("database: {database}, {round:?}");
+				assert_eq!(header.0, bytes.len() as u64, "{case}");
+				assert_eq!(header.2, *blake3::hash(&bytes).as_bytes(), "{case}");
+				if !database {
+					assert_eq!(header.1, listed(&handler).await, "{case}");
+				}
+
+				// What is left is read the way a replica reads it.
+				let got = fixture.other.join("received");
+				std::fs::write(&got, &bytes).expect("written");
+				let text = match database {
+					true => bytes.clone(),
+					false => zstd::decode_all(bytes.as_slice()).expect("decoded"),
+				};
+				for name in ["Old.sdlibrary", "library-file", "hidden-name"] {
+					let held = text.windows(name.len()).any(|at| at == name.as_bytes());
+					assert!(!held, "{case}: {name}");
+				}
+				if database {
+					let db = sd_store::SourceManager::open_file_read_only(&got)
+						.await
+						.expect("opens");
+					for name in open {
+						let found = db.resolve_path(name).await.expect("lookup");
+						assert_eq!(found, Some(ids[name]), "{case}: {name}");
+					}
+					db.pool().close().await;
+				} else {
+					let (arena, _) = Arena::load_snapshot(&got).expect("loads").expect("whole");
+					for name in open {
+						let found = arena.get_entry_uuid(&root.join(name));
+						assert_eq!(found, Some(ids[name]), "{case}: {name}");
+					}
+				}
+
+				let offset = header.0 / 2;
+				let rest = match database {
+					true => ByteRangeRequest::FetchDatabaseFrom { source_id, offset },
+					false => ByteRangeRequest::FetchSnapshotFrom { source_id, offset },
+				};
+				let (resumed, tail) = artifact(&handler, node, rest).await;
+				assert_eq!(resumed, header, "{case}");
+				assert_eq!(tail, bytes[offset as usize..], "{case}");
+			}
+		}
+
+		// This device still has all of it.
+		let store = index.store_for(&root).await.expect("store");
+		for name in own {
+			let found = store.db().resolve_path(name).await.expect("lookup");
+			assert_eq!(found, Some(ids[name]), "{name}");
+		}
+	}
+
+	/// A database export of a source that is itself one of Spacedrive's own
+	/// folders leaves out what is directly in it too, and keeps its workspaces.
+	#[tokio::test]
+	async fn an_export_of_an_own_folder_keeps_only_its_workspaces() {
+		use crate::ops::files::fixture::{Fixture, T};
+
+		let fixture = Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let index = context.volume_index();
+		let (handler, node) = paired_handler(&context).await;
+		let library = fixture.source.with_file_name("Old.sdlibrary");
+		std::fs::create_dir(&library).expect("folder");
+
+		let own = ["toplevel-name.db", "deep/inner-name.txt"];
+		let cases = [
+			(library, None),
+			(context.data_dir.clone(), Some("spaces/one/kept-note.md")),
+		];
+		for (folder, kept) in cases {
+			let source_id = index
+				.register_source_in(Some(fixture.library.id()), &folder, None)
+				.await
+				.expect("registered");
+			let root = index.source_root(source_id).expect("root");
+			let names: Vec<&str> = own.into_iter().chain(kept).collect();
+			let entries: Vec<_> = names
+				.iter()
+				.map(|name| (*name, FileKind::File, 1, T, None, None, None))
+				.collect();
+			fixture.index(&root, &entries).await;
+
+			let whole = ByteRangeRequest::FetchDatabase { source_id };
+			let (_, bytes) = artifact(&handler, node, whole).await;
+			for name in ["toplevel-name", "inner-name"] {
+				let held = bytes.windows(name.len()).any(|at| at == name.as_bytes());
+				assert!(!held, "{}: {name}", folder.display());
+			}
+			let got = fixture.other.join("received");
+			std::fs::write(&got, &bytes).expect("written");
+			let db = sd_store::SourceManager::open_file_read_only(&got)
+				.await
+				.expect("opens");
+			let store = index.store_for(&root).await.expect("store");
+			for name in &names {
+				let here = store.db().resolve_path(name).await.expect("lookup");
+				assert!(here.is_some(), "this device still has {name}");
+				let sent = db.resolve_path(name).await.expect("lookup");
+				assert_eq!(sent, here.filter(|_| kept == Some(*name)), "{name}");
+			}
+			db.pool().close().await;
+		}
+	}
+
+	/// The sources a paired device is told about.
+	async fn listing(
+		handler: &ByteRangeProtocolHandler,
+		node: EndpointId,
+	) -> Vec<RemoteSourceInfo> {
+		use crate::service::network::protocol::ProtocolHandler;
+		let mut frame = Vec::new();
+		write_frame(&mut frame, &ByteRangeRequest::ListSources)
+			.await
+			.expect("request");
+		let (send, mut answer) = tokio::io::duplex(1024 * 1024);
+		let recv = Box::new(std::io::Cursor::new(frame));
+		let serve = handler.handle_stream(Box::new(send), recv, node);
+		let read = async {
+			match read_frame(&mut answer).await.expect("listing") {
+				ByteRangeResponse::Sources(sources) => sources,
+				other => panic!("expected sources, got {other:?}"),
+			}
+		};
+		tokio::join!(serve, read).1
 	}
 
 	/// Only tiles of regular files are served, and only when they were made
@@ -2473,8 +3244,9 @@ mod tests {
 		let roots = || vec![dir.path().join("elsewhere"), root.clone()];
 		let open = |path: PathBuf| async move {
 			let (root, relative) = locate(roots(), &path)?;
-			open_located(root, relative)
-				.await
+			let none = Protected::none();
+			open_checked(&none, &root, &relative)
+				.map(|opened| tokio::fs::File::from_std(opened.file))
 				.map_err(|err| err.to_string())
 		};
 

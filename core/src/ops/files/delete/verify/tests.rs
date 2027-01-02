@@ -79,6 +79,53 @@ async fn a_failure_names_the_file_and_what_is_wrong() {
 	assert_eq!(error, format!("it {CHANGED}"));
 }
 
+/// A trashed file stands for nothing, and the reason says so.
+#[tokio::test]
+async fn a_file_in_the_trash_does_not_stand_for_a_copy() {
+	let (fixture, mut a, b) = pair().await;
+	let trash = fixture.source.join(".Trash");
+	std::fs::create_dir(&trash).expect("folder");
+	std::fs::rename(&a.path, trash.join("a.txt")).expect("moved");
+	a.path = trash.join("a.txt");
+	match check(&b, &mut [Kept::new(a)], &mut Vec::new()).await {
+		Err(Refusal::Skip(SkipReason::CopyInTrash)) => {}
+		other => panic!("not left because of the trash: {other:?}"),
+	}
+}
+
+/// A folder above the kept file goes to the trash, with a link left in its
+/// place, once the first checks have passed or after an earlier copy relied on
+/// the file. Its bytes and stamp are unchanged.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_kept_file_that_moves_to_the_trash_behind_a_link_stands_for_nothing() {
+	for read_before in [false, true] {
+		let (fixture, mut a, b) = pair().await;
+		let folder = fixture.source.join("Backup");
+		std::fs::create_dir(&folder).expect("folder");
+		std::fs::rename(&a.path, folder.join("a.txt")).expect("moved");
+		a.path = folder.join("a.txt");
+		let trash = fixture.source.join(".Trash");
+		std::fs::create_dir(&trash).expect("trash");
+		let to_trash = move || {
+			std::fs::rename(&folder, trash.join("Backup")).expect("trashed");
+			std::os::unix::fs::symlink(trash.join("Backup"), &folder).expect("link");
+		};
+		let mut kept = Kept::new(a);
+		if read_before {
+			let first = check(&b, std::slice::from_mut(&mut kept), &mut Vec::new()).await;
+			assert!(first.is_ok(), "{first:?}");
+			to_trash();
+		} else {
+			kept.on_confirm = Some(Box::new(to_trash));
+		}
+		match check(&b, &mut [kept], &mut Vec::new()).await {
+			Err(Refusal::Skip(SkipReason::CopyInTrash)) => {}
+			other => panic!("read before: {read_before}, {other:?}"),
+		}
+	}
+}
+
 /// Two spellings of one file, through a linked folder, are not two copies.
 #[cfg(unix)]
 #[tokio::test]

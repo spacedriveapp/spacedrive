@@ -74,6 +74,15 @@ impl SourceDescriptor {
 			&& self.relative_root == relative_root
 	}
 
+	/// [`Self::binds`] for a store with no volume that an older version wrote
+	/// under the short spelling of `relative_root`, which is the index's. Both
+	/// spellings are one path, and only the paths are compared.
+	pub fn binds_in_short_spelling(&self, library_id: Uuid, relative_root: &str) -> bool {
+		let stored = crate::volume::spelling::index_spelling(Path::new(&self.relative_root));
+		matches!(&stored, std::borrow::Cow::Owned(long) if long == Path::new(relative_root))
+			&& self.binds(library_id, None, &self.relative_root)
+	}
+
 	/// Write the descriptor beside the store, replacing it atomically so a
 	/// crash mid-write leaves the previous descriptor rather than half of
 	/// this one.
@@ -96,15 +105,13 @@ impl SourceDescriptor {
 		serde_json::from_slice(&bytes).ok()
 	}
 
-	/// The source id of the store under `stores_dir` whose descriptor binds
-	/// to this library, volume and path, and the directory it was found in.
+	/// The source id of the store under `stores_dir` whose descriptor is
+	/// accepted, normally by [`Self::binds`], and the directory it is in.
 	/// The newest registration wins when several bind, which happens when a
 	/// source was removed and re-added with its catalog deleted in between.
 	pub async fn find_bound(
 		stores_dir: &Path,
-		library_id: Uuid,
-		volume_uuid: Option<Uuid>,
-		relative_root: &str,
+		accepts: impl Fn(&Self) -> bool,
 	) -> Option<(Uuid, PathBuf)> {
 		let mut entries = tokio::fs::read_dir(stores_dir).await.ok()?;
 		let mut best: Option<(Self, PathBuf)> = None;
@@ -113,7 +120,7 @@ impl SourceDescriptor {
 			let Some(descriptor) = Self::read(&dir).await else {
 				continue;
 			};
-			if !descriptor.binds(library_id, volume_uuid, relative_root) {
+			if !accepts(&descriptor) {
 				continue;
 			}
 			if best
@@ -172,6 +179,23 @@ mod tests {
 		assert!(!read.binds(library, Some(Uuid::from_u128(7)), "Photos/2024"));
 	}
 
+	/// A store an older version described by the short path is the one of the
+	/// long path, for its own library and with no volume only.
+	#[cfg(target_os = "macos")]
+	#[test]
+	fn a_short_spelling_binds_to_the_long_one() {
+		let library = Uuid::from_u128(100);
+		let long = "/System/Volumes/Data/Users/someone/Photos";
+		let short = record(1, None, "/Users/someone/Photos");
+		let short = SourceDescriptor::for_record(&short, library);
+		assert!(short.binds_in_short_spelling(library, long));
+		assert!(!short.binds_in_short_spelling(Uuid::from_u128(101), long));
+		assert!(!short.binds_in_short_spelling(library, "/System/Volumes/Data/Users/someone"));
+		let anchored = record(1, Some(7), "/Users/someone/Photos");
+		assert!(!SourceDescriptor::for_record(&anchored, library)
+			.binds_in_short_spelling(library, long));
+	}
+
 	/// Scanning a stores directory finds the bound store among unrelated
 	/// ones, and ignores a directory with no descriptor or a broken one.
 	#[tokio::test]
@@ -189,27 +213,23 @@ mod tests {
 		std::fs::create_dir_all(dir.path().join("three")).unwrap();
 		std::fs::write(dir.path().join("three").join(DESCRIPTOR_FILE), b"{").unwrap();
 
-		let found =
-			SourceDescriptor::find_bound(dir.path(), library, Some(Uuid::from_u128(7)), "Video")
-				.await
-				.unwrap();
+		let volume = Some(Uuid::from_u128(7));
+		let found = SourceDescriptor::find_bound(dir.path(), |descriptor| {
+			descriptor.binds(library, volume, "Video")
+		})
+		.await
+		.unwrap();
 		assert_eq!(found.0, Uuid::from_u128(2));
 		assert_eq!(found.1, dir.path().join("two"));
-		assert!(SourceDescriptor::find_bound(
-			dir.path(),
-			library,
-			Some(Uuid::from_u128(7)),
-			"Music"
-		)
+		assert!(SourceDescriptor::find_bound(dir.path(), |descriptor| {
+			descriptor.binds(library, volume, "Music")
+		})
 		.await
 		.is_none());
-		assert!(SourceDescriptor::find_bound(
-			dir.path().join("missing").as_path(),
-			library,
-			None,
-			""
-		)
-		.await
-		.is_none());
+		assert!(
+			SourceDescriptor::find_bound(&dir.path().join("missing"), |_| true)
+				.await
+				.is_none()
+		);
 	}
 }

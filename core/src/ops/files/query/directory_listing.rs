@@ -297,10 +297,10 @@ impl DirectoryListingQuery {
 		// and only the volume's spelling lands in the partition the volume
 		// map owns; taking the caller's spelling would grow a second tree of
 		// files the map already holds.
-		let local_path = match context.volume_manager.locate_path(&local_path).await {
-			Some((_, spelled)) => spelled,
-			None => local_path,
-		};
+		let local_path = context
+			.volume_index()
+			.spelled_path(&context.volume_manager, &local_path)
+			.await;
 
 		let cache = context.volume_index();
 
@@ -312,17 +312,6 @@ impl DirectoryListingQuery {
 		// Read before the arena, so a walk that finishes while this looks is told
 		// apart from one that finished and left nothing to serve.
 		let was_walked = cache.is_indexed(&local_path);
-
-		// Read here for the same reason: only rows that were there when this
-		// looked can be stale. What arrives before the walk starts, such as the
-		// startup reconcile filling a source restored empty, is newer than this
-		// look and reaches below the one level the walk would put back.
-		let had_rows = cache
-			.resolve_index(&local_path)
-			.read()
-			.await
-			.child_count(&local_path)
-			.is_some_and(|children| children > 0);
 
 		// Check if we have a cached index that covers this path (or a parent path)
 		if let Some(index) = cache.get_for_search(&local_path) {
@@ -407,8 +396,7 @@ impl DirectoryListingQuery {
 		// A source whose map is being filled from its store is in that state
 		// for the length of the fill, and its records are already true, so
 		// the store answers for anything beneath the root until the arena
-		// does; a browse dispatched into that tree would clear the subtree
-		// the fill has already placed.
+		// does; a browse dispatched into that tree would only race the fill.
 		if cache.is_filling_from_store(&local_path) {
 			if let Some(listing) = self.list_from_store(&context, &local_path, after).await? {
 				tracing::debug!(
@@ -503,9 +491,11 @@ impl DirectoryListingQuery {
 
 			let mut indexer_job = IndexerJob::new(config);
 
-			// The walk clears what an earlier one left (prevents ghost files).
-			// Without the clear it drops only what its own read finds gone.
-			indexer_job.set_walk(walk, had_rows);
+			// Nothing is cleared first: this walk reads one level at a time
+			// and would not put back what lies below. It drops what its reads
+			// find gone instead.
+			indexer_job.set_walk(walk, false);
+			indexer_job.refresh_held_folders();
 			if let Some(store) = cache.store_for(&local_path).await {
 				indexer_job.set_source_store(store);
 			}
@@ -939,10 +929,12 @@ impl DirectoryListingQuery {
 			return;
 		};
 		let mut spellings = vec![here.to_path_buf()];
-		if let Some((_, spelled)) = context.volume_manager.locate_path(here).await {
-			if spelled != here {
-				spellings.push(spelled);
-			}
+		let spelled = context
+			.volume_index()
+			.spelled_path(&context.volume_manager, here)
+			.await;
+		if spelled != here {
+			spellings.push(spelled);
 		}
 		let device_slug = match &self.input.path {
 			SdPath::Physical { device_slug, .. } => device_slug.clone(),

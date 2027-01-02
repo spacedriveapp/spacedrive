@@ -218,10 +218,7 @@ async fn files_beneath(
 	let local = scope
 		.as_local_path()
 		.ok_or_else(|| PlanError::Remote(scope.clone()))?;
-	let root = match volumes.locate_path(local).await {
-		Some((_, spelled)) => spelled,
-		None => local.to_path_buf(),
-	};
+	let root = index.spelled_path(volumes, local).await;
 	let reaches = stores_beneath_in(volumes, index, scope).await;
 	if reaches.is_empty() {
 		return Err(PlanError::Untracked(scope.clone()));

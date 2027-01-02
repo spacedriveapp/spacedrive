@@ -26,6 +26,7 @@ use uuid::Uuid;
 use crate::{
 	context::CoreContext,
 	domain::{Space, SpaceVisibility},
+	volume::spelling::existing_spelling,
 };
 
 /// Who is searching, which decides the hidden spaces they may enter.
@@ -75,10 +76,15 @@ pub struct LeftOut {
 }
 
 impl LeftOut {
-	/// The rule for `searcher` under `folder` in a library, with space
-	/// folders resolved the way `folder` was, so links and firmlinks
-	/// compare equal. Unreadable spaces leave nothing out; the grant root
-	/// still bounds every search.
+	/// The rule for `searcher` under `folder` in a library. Folders are
+	/// compared resolved and in the index's spelling, so links and firmlinks
+	/// compare equal, and the rule names them under `folder` as it was given,
+	/// which is how the caller names what it finds.
+	///
+	/// A hidden folder that cannot be resolved is left out by the part of its
+	/// path that can, and a visible one is not searched on its own account.
+	/// Unreadable spaces leave nothing out; the grant root still bounds every
+	/// search.
 	pub async fn below(
 		context: &CoreContext,
 		library_id: Uuid,
@@ -94,12 +100,26 @@ impl LeftOut {
 		let mut spaces = super::store::all(&library, context)
 			.await
 			.unwrap_or_default();
-		for space in &mut spaces {
-			if let Some(path) = space.path.take() {
-				space.path = Some(tokio::fs::canonicalize(&path).await.unwrap_or(path));
-			}
+		let given = folder.to_path_buf();
+		tokio::task::spawn_blocking(move || {
+			respell_under(&mut spaces, &given, searcher);
+			Self::of(&spaces, &given, searcher)
+		})
+		.await
+		.unwrap_or_else(|error| {
+			// Shutdown cancels the task. Without an answer, nothing below the
+			// folder is shown, since any of it could be hidden.
+			tracing::warn!(%error, "could not compare space folders; leaving all of them out");
+			Self::everything(folder)
+		})
+	}
+
+	/// The rule that leaves out all of `folder`.
+	fn everything(folder: &Path) -> Self {
+		Self {
+			hidden: vec![folder.to_path_buf()],
+			kept: Vec::new(),
 		}
-		Self::of(&spaces, folder, searcher)
 	}
 
 	/// The rule over spaces whose `path` is already resolved.
@@ -171,6 +191,25 @@ impl LeftOut {
 				.kept
 				.iter()
 				.any(|kept| kept != dir && kept.starts_with(dir))
+	}
+}
+
+/// Name each space folder below `folder` by its path under `folder` as given,
+/// and drop the path of every other one. A bucket's folders are not absolute
+/// paths and have nothing to resolve, so they are compared as they are.
+fn respell_under(spaces: &mut [Space], folder: &Path, searcher: Searcher) {
+	let resolved = existing_spelling(folder);
+	for space in spaces {
+		let hidden = searcher.leaves_out(space);
+		space.path = space
+			.path
+			.take()
+			.filter(|path| hidden || !path.is_absolute() || path.canonicalize().is_ok())
+			.and_then(|path| {
+				let below = existing_spelling(&path);
+				let below = below.strip_prefix(&resolved).ok()?;
+				(!below.as_os_str().is_empty()).then(|| folder.join(below))
+			});
 	}
 }
 
@@ -294,6 +333,60 @@ mod tests {
 		);
 		assert!(!inside.excludes(Path::new("/home/work/x")));
 		assert!(inside.excludes(Path::new("/home/work/mine/tmp/x")));
+	}
+
+	/// A space's folder can be named by another path than the searched one,
+	/// and can be gone by the time it is compared.
+	#[cfg(unix)]
+	#[test]
+	fn a_hidden_folder_is_left_out_under_another_path_and_when_unresolved() {
+		use SpaceVisibility::*;
+		let dir = tempfile::tempdir().unwrap();
+		let real = dir.path().canonicalize().unwrap().join("real");
+		std::fs::create_dir_all(real.join("here")).unwrap();
+		let link = dir.path().join("link");
+		std::os::unix::fs::symlink(&real, &link).unwrap();
+		let mut spaces = vec![
+			space("here", "here", Hidden, client(1)),
+			space("gone", "gone", Hidden, client(1)),
+			space("inner", "gone/inner", Visible, SpaceOrigin::User),
+		];
+		for space in &mut spaces {
+			space.path = Some(link.join(&space.root));
+		}
+		let searcher = Searcher::Grant(Uuid::nil());
+		respell_under(&mut spaces, &real, searcher);
+		let rule = LeftOut::of(&spaces, &real, searcher);
+		assert!(rule.excludes(&real.join("here/x")));
+		assert!(rule.excludes(&real.join("gone/x")));
+		assert!(rule.excludes(&real.join("gone/inner/x")));
+		assert!(!rule.excludes(&real.join("other/x")));
+	}
+
+	/// What a search falls back to when the folders could not be compared.
+	#[test]
+	fn leaving_out_everything_holds_for_absolute_and_relative_paths() {
+		let folder = Path::new("/home/work");
+		let rule = LeftOut::everything(folder);
+		assert!(!rule.is_empty());
+		assert!(rule.excludes(&folder.join("a/b")));
+		assert!(rule.prunes(&folder.join("a")));
+		assert!(rule.relative_to(folder).excludes(Path::new("a/b")));
+	}
+
+	/// A bucket's folders are on no filesystem, and compare as written.
+	#[test]
+	fn a_bucket_keeps_a_visible_space_inside_a_hidden_one() {
+		let bucket = Path::new("s3://bucket");
+		let mut spaces = nest();
+		for space in &mut spaces {
+			space.path = Some(bucket.join(&space.root));
+		}
+		let searcher = Searcher::Grant(Uuid::nil());
+		respell_under(&mut spaces, bucket, searcher);
+		let rule = LeftOut::of(&spaces, bucket, searcher);
+		assert!(rule.excludes(&bucket.join("work/x")));
+		assert!(!rule.excludes(&bucket.join("work/mine/x")));
 	}
 
 	#[test]

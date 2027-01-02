@@ -16,6 +16,7 @@ use super::{
 	action::FileDeleteAction,
 	duplicates::{duplicated_in, keeper_at, other_copies, size_of, surplus},
 	input::{DeleteTargets, Duplicates, FileDeleteInput, Keep},
+	trashed::{self, Role},
 };
 use crate::{
 	domain::SdPath,
@@ -219,15 +220,32 @@ pub(super) async fn overlapping(comparison: &Comparison) -> Option<Finding> {
 }
 
 fn folders_overlap(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<bool> {
-	use crate::service::network::protocol::staged_receive::identity;
+	use crate::service::network::protocol::staged_receive::numbers;
 	let (a, b) = (std::fs::canonicalize(a)?, std::fs::canonicalize(b)?);
 	if a.starts_with(&b) || b.starts_with(&a) {
 		return Ok(true);
 	}
-	// One folder can have two canonical paths, such as through a macOS
-	// firmlink or a bind mount. Where a file number cannot tell two folders
-	// apart (none, zero, or one a filesystem does not keep), they are not
-	// assumed to be separate: the check fails and the comparison is refused.
+	aliased(&a, &b, &numbers)
+}
+
+/// Whether one of two canonical folders is the other, or inside it, under
+/// another spelling. One folder can have two canonical paths, such as through
+/// a macOS firmlink or a bind mount. `read` gives the `(volume, file)` numbers
+/// of a path.
+///
+/// An alias of the outer folder is on the outer folder's volume, so an
+/// ancestor on another volume cannot be it and is skipped, whatever file
+/// number it reports. Where a file number cannot tell two folders apart
+/// (zero, or all ones for an ID a filesystem does not keep) on the outer
+/// folder, or on an ancestor sharing its volume, they are not assumed to be
+/// separate: the check fails and the comparison is refused. So is a path
+/// whose numbers cannot be read, as its volume is not known.
+fn aliased(
+	a: &std::path::Path,
+	b: &std::path::Path,
+	read: &dyn Fn(&std::path::Path) -> std::io::Result<(u64, u64)>,
+) -> std::io::Result<bool> {
+	use crate::service::network::protocol::staged_receive::identifies;
 	let within = |inner: &std::path::Path, outer: &std::path::Path| -> std::io::Result<bool> {
 		let unknown = |path: &std::path::Path| {
 			std::io::Error::other(format!(
@@ -235,15 +253,25 @@ fn folders_overlap(a: &std::path::Path, b: &std::path::Path) -> std::io::Result<
 				path.display()
 			))
 		};
-		let outer_identity = identity(outer).ok_or_else(|| unknown(outer))?;
+		let (outer_volume, outer_file) = read(outer)?;
+		if !identifies(outer_file) {
+			return Err(unknown(outer));
+		}
 		for ancestor in inner.ancestors() {
-			if identity(ancestor).ok_or_else(|| unknown(ancestor))? == outer_identity {
+			let (volume, file) = read(ancestor)?;
+			if volume != outer_volume {
+				continue;
+			}
+			if !identifies(file) {
+				return Err(unknown(ancestor));
+			}
+			if file == outer_file {
 				return Ok(true);
 			}
 		}
 		Ok(false)
 	};
-	Ok(within(&a, &b)? || within(&b, &a)?)
+	Ok(within(a, b)? || within(b, a)?)
 }
 
 /// Why a folder or a file to keep cannot be used on this device, if it cannot:
@@ -327,6 +355,13 @@ async fn validate_duplicates(
 					);
 					continue;
 				}
+				let chosen = std::slice::from_ref(path);
+				if let Some(finding) =
+					trashed::keeper_refused(ctx.volumes(), ctx.index(), chosen).await
+				{
+					findings.push(finding);
+					continue;
+				}
 				match keeper_at(ctx.volumes(), ctx.index(), path).await {
 					Some(file) if file.entry.sampled_hash.is_some() => kept.push(file),
 					_ => findings.push(
@@ -356,6 +391,16 @@ async fn validate_duplicates(
 			)
 			.await
 			.map_err(read_failed)?;
+			let (copies, left) = trashed::set_aside(copies);
+			if !left.is_empty() {
+				findings.push(Finding::info(
+					trashed::IN_TRASH,
+					format!(
+						"{} other copies are in the trash and are left there",
+						left.len()
+					),
+				));
+			}
 			facts.estimated_files = Some(copies.len() as u64);
 			facts.estimated_bytes = Some(copies.iter().map(|copy| size_of(&copy.entry)).sum());
 			let unverified = copies
@@ -429,25 +474,32 @@ async fn preview(input: &FileDeleteInput, ctx: &PreviewContext) -> Result<FsPlan
 			};
 			// The last-copy lookup is one query per batch across every
 			// store, so the stream is recorded in batches rather than per file.
-			let mut batch: Vec<Keyed> = Vec::new();
+			let mut batch = Vec::new();
 			loop {
 				let next = matcher.next().await.map_err(read_failed)?;
 				let drained = next.is_none();
-				if let Some(file) = next
-					.filter(|sorted| sorted.set == comparison.show)
-					.and_then(|sorted| sorted.a)
-				{
-					batch.push(file);
+				if let Some(sorted) = next.filter(|sorted| sorted.set == comparison.show) {
+					batch.push(sorted);
 				}
 				if batch.len() >= BATCH || (drained && !batch.is_empty()) {
-					record_batch(
-						ctx,
-						&device,
-						std::mem::take(&mut batch),
-						&mut summary,
-						&mut changes,
-					)
-					.await;
+					let (go, stay) =
+						trashed::split(&matcher, comparison, std::mem::take(&mut batch))
+							.await
+							.map_err(read_failed)?;
+					for file in stay {
+						let change = ChangeKind::Skip {
+							reason: SkipReason::InTrash,
+						};
+						summary.count(&change, size_of(&file.entry));
+						changes.push(PlannedChange {
+							path: SdPath::Physical {
+								device_slug: device.clone(),
+								path: file.path,
+							},
+							change,
+						});
+					}
+					record_batch(ctx, &device, go, &mut summary, &mut changes).await;
 				}
 				if drained {
 					break;
@@ -480,14 +532,16 @@ async fn preview(input: &FileDeleteInput, ctx: &PreviewContext) -> Result<FsPlan
 				}
 			}
 			let min_size = duplicates.min_size.unwrap_or(0);
-			let mut note = |file: Keyed, keeper: bool| {
+			let mut note = |file: Keyed, role: Role| {
 				let size = size_of(&file.entry);
-				let change = if keeper {
-					ChangeKind::Skip {
+				let change = match role {
+					Role::Stays => ChangeKind::Skip {
 						reason: SkipReason::Policy,
-					}
-				} else {
-					ChangeKind::Delete { last_copy: false }
+					},
+					Role::Goes => ChangeKind::Delete { last_copy: false },
+					Role::Trashed => ChangeKind::Skip {
+						reason: SkipReason::InTrash,
+					},
 				};
 				summary.count(&change, size);
 				changes.push(PlannedChange {
@@ -503,14 +557,19 @@ async fn preview(input: &FileDeleteInput, ctx: &PreviewContext) -> Result<FsPlan
 					let duplicated = duplicated_in(ctx.index(), &reaches, min_size)
 						.await
 						.map_err(read_failed)?;
-					for (file, keeper) in surplus(ctx.index(), &reaches, &duplicated)
+					for (file, role) in surplus(ctx.index(), &reaches, &duplicated)
 						.await
 						.map_err(read_failed)?
 					{
-						note(file, keeper);
+						note(file, role);
 					}
 				}
 				Keep::These { paths } => {
+					if let Some(finding) =
+						trashed::keeper_refused(ctx.volumes(), ctx.index(), paths).await
+					{
+						return Err(ActionError::InvalidInput(describe(finding)));
+					}
 					let mut kept = Vec::new();
 					for path in paths {
 						if let Some(file) = keeper_at(ctx.volumes(), ctx.index(), path).await {
@@ -530,10 +589,14 @@ async fn preview(input: &FileDeleteInput, ctx: &PreviewContext) -> Result<FsPlan
 							.await
 							.map_err(read_failed)?;
 					for file in kept {
-						note(file, true);
+						note(file, Role::Stays);
 					}
+					let (copies, left) = trashed::set_aside(copies);
 					for file in copies {
-						note(file, false);
+						note(file, Role::Goes);
+					}
+					for file in left {
+						note(file, Role::Trashed);
 					}
 				}
 			}
@@ -709,6 +772,118 @@ mod tests {
 			("c/z.jpg", file, 3, T, Some("h2"), None, None),
 			("d/only.jpg", file, 5, T, Some("u"), None, None),
 		]
+	}
+
+	/// A file-number reader over a table of paths. A path not in the table
+	/// cannot be read.
+	fn reader<'a>(
+		table: &'a [(&'a str, (u64, u64))],
+	) -> impl Fn(&std::path::Path) -> std::io::Result<(u64, u64)> + 'a {
+		move |path| {
+			table
+				.iter()
+				.find(|(name, _)| std::path::Path::new(name) == path)
+				.map(|&(_, numbers)| numbers)
+				.ok_or_else(|| std::io::Error::other("unreadable"))
+		}
+	}
+
+	fn aliased_with(table: &[(&str, (u64, u64))]) -> std::io::Result<bool> {
+		aliased(
+			std::path::Path::new("/keep/inner"),
+			std::path::Path::new("/delete"),
+			&reader(table),
+		)
+	}
+
+	/// An ancestor on another volume cannot be an alias of the outer folder,
+	/// so its file number, even one that tells nothing, does not refuse.
+	#[test]
+	fn an_unnumbered_ancestor_on_another_volume_passes() {
+		for file in [0, u64::MAX] {
+			let table = [
+				("/delete", (1, 50)),
+				("/keep/inner", (2, 70)),
+				("/keep", (2, file)),
+				("/", (2, 2)),
+			];
+			assert!(!aliased_with(&table).expect("checked"), "file {file}");
+		}
+	}
+
+	/// An ancestor on the outer folder's volume that has no usable number
+	/// could be the outer folder, so the check is refused.
+	#[test]
+	fn an_unnumbered_ancestor_on_the_same_volume_refuses() {
+		for file in [0, u64::MAX] {
+			let table = [
+				("/delete", (1, 50)),
+				("/keep/inner", (1, 70)),
+				("/keep", (1, file)),
+				("/", (1, 2)),
+			];
+			assert!(aliased_with(&table).is_err(), "file {file}");
+		}
+	}
+
+	/// An outer folder whose number tells nothing is refused, on whatever
+	/// volume the ancestors are.
+	#[test]
+	fn an_unnumbered_outer_folder_refuses() {
+		for file in [0, u64::MAX] {
+			let table = [
+				("/delete", (1, file)),
+				("/keep/inner", (2, 70)),
+				("/keep", (2, 60)),
+				("/", (2, 2)),
+			];
+			assert!(aliased_with(&table).is_err(), "file {file}");
+		}
+	}
+
+	/// A path whose numbers cannot be read has no known volume and is refused.
+	#[test]
+	fn an_unreadable_ancestor_refuses() {
+		let table = [
+			("/delete", (1, 50)),
+			("/keep/inner", (2, 70)),
+			("/", (2, 2)),
+		];
+		assert!(aliased_with(&table).is_err());
+	}
+
+	/// An ancestor with the outer folder's volume and file number is the
+	/// outer folder under another spelling.
+	#[test]
+	fn an_ancestor_with_the_outer_identity_overlaps() {
+		let table = [
+			("/delete", (1, 50)),
+			("/keep/inner", (1, 70)),
+			("/keep", (1, 50)),
+			("/", (1, 2)),
+		];
+		assert!(aliased_with(&table).expect("checked"));
+	}
+
+	/// The same file number on another volume is another folder.
+	#[test]
+	fn the_same_file_number_on_another_volume_is_not_the_folder() {
+		let table = [
+			("/delete", (1, 50)),
+			("/keep/inner", (2, 70)),
+			("/keep", (2, 50)),
+			("/", (2, 2)),
+		];
+		assert!(!aliased_with(&table).expect("checked"));
+	}
+
+	/// Two real folders still overlap when one is in the other.
+	#[test]
+	fn a_folder_inside_another_overlaps() {
+		let root = tempfile::tempdir().expect("tempdir");
+		let inner = root.path().join("inner");
+		std::fs::create_dir(&inner).expect("create");
+		assert!(folders_overlap(root.path(), &inner).expect("checked"));
 	}
 
 	fn change_at(plan: &FsPlan, path: &std::path::Path) -> Option<ChangeKind> {

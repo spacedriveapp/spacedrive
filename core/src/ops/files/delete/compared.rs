@@ -37,6 +37,7 @@ use crate::{
 
 use super::job::{DeleteMode, DeleteOutput, Tally};
 use super::strategy::{DeleteStrategy, LocalDeleteStrategy};
+use super::trashed::holders;
 use super::verify::{remove, Kept};
 
 /// Files settled and removed between checkpoints.
@@ -196,7 +197,7 @@ async fn remove_held(
 				.filter_map(|file| file.entry.sampled_hash.clone())
 				.collect();
 			let mut held: HashMap<String, Vec<Kept>> = HashMap::new();
-			for holder in matcher.holders(&contents).await.map_err(failed)? {
+			for holder in holders(matcher, &contents).await.map_err(failed)? {
 				if let Some(sampled) = holder.entry.sampled_hash.clone() {
 					held.entry(sampled).or_default().push(Kept::new(holder));
 				}

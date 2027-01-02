@@ -5,7 +5,9 @@
 //! one copy at a time and just before its deletion: both files must be regular
 //! files, must not be the same file under two names, and must hold the same
 //! bytes, read in full by this job. Where the store has an integrity hash for
-//! a file, its bytes must still match that too.
+//! a file, its bytes must still match that too. A file in a trash folder
+//! stands for nothing, whoever chose it, and neither does one whose path now
+//! leads into a trash folder through a link.
 //!
 //! A file that stays is read once and then used for its other copies for as
 //! long as its [`Stamp`] is unchanged. A stamp only vouches for a file on Unix,
@@ -32,7 +34,7 @@ use super::{
 use crate::{
 	domain::{content_identity::ContentHashGenerator, SdPath},
 	infra::job::prelude::*,
-	ops::paths::compare::Keyed,
+	ops::{files::trash::is_in_trash, paths::compare::Keyed},
 };
 
 /// How much older than a read a file's last change must be for its stamp to
@@ -85,15 +87,19 @@ async fn check(copy: &Keyed, kept: &mut [Kept], learned: &mut Vec<Learned>) -> R
 	}
 	// Nothing to read the copy for when no file is there to stand for it.
 	let mut failure = None;
-	let mut standing = false;
+	let mut standing = Vec::new();
 	for file in kept.iter_mut() {
-		match file.is_there().await {
-			Ok(()) => standing = true,
+		match file.may_stand().await {
+			Ok(true) => standing.push(file),
+			Ok(false) => {}
 			Err(error) => failure = Some(error),
 		}
 	}
-	if let (false, Some(error)) = (standing, failure.take()) {
-		return Err(Refusal::Failed(error));
+	if standing.is_empty() {
+		return Err(match failure {
+			Some(error) => Refusal::Failed(error),
+			None => Refusal::Skip(SkipReason::CopyInTrash),
+		});
 	}
 
 	let ours = Reading::of(&copy.path)
@@ -114,10 +120,24 @@ async fn check(copy: &Keyed, kept: &mut [Kept], learned: &mut Vec<Learned>) -> R
 	}
 
 	// The copy is read first, so that what stays is checked last.
-	for file in kept.iter_mut() {
+	let mut trashed = false;
+	for file in standing {
 		match file.confirm(learned).await {
 			Ok(hash) if hash == ours.hash => {}
 			Ok(_) => continue,
+			Err(error) => {
+				failure = Some(error);
+				continue;
+			}
+		}
+		// Reading takes time, and a folder above the file can move meanwhile
+		// without the file's stamp showing it.
+		match file.may_stand().await {
+			Ok(true) => {}
+			Ok(false) => {
+				trashed = true;
+				continue;
+			}
 			Err(error) => {
 				failure = Some(error);
 				continue;
@@ -153,6 +173,7 @@ async fn check(copy: &Keyed, kept: &mut [Kept], learned: &mut Vec<Learned>) -> R
 	}
 	Err(match failure {
 		Some(error) => Refusal::Failed(error),
+		None if trashed => Refusal::Skip(SkipReason::CopyInTrash),
 		None => Refusal::Skip(SkipReason::Differs),
 	})
 }
@@ -186,13 +207,22 @@ impl Kept {
 		}
 	}
 
-	async fn is_there(&mut self) -> Result<(), String> {
+	/// Whether the file is there and outside every trash folder, both by the
+	/// path the index has for it and by where that path leads now. Asked anew
+	/// for each copy.
+	async fn may_stand(&mut self) -> Result<bool, String> {
+		if is_in_trash(&self.file.path) {
+			return Ok(false);
+		}
 		if let Some(error) = &self.failed {
 			return Err(error.clone());
 		}
-		match Stamp::at(&self.file.path).await {
-			Ok(_) => Ok(()),
-			Err(error) => Err(self.fail(error)),
+		if let Err(error) = Stamp::at(&self.file.path).await {
+			return Err(self.fail(error));
+		}
+		match tokio::fs::canonicalize(&self.file.path).await {
+			Ok(leads_to) => Ok(!is_in_trash(&leads_to)),
+			Err(error) => Err(self.fail(format!("could not be located: {error}"))),
 		}
 	}
 

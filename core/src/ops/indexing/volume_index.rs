@@ -10,6 +10,7 @@
 //! Paths on no tracked drive land in the **scratch** partition, which serves
 //! ad-hoc browsing and never snapshots.
 
+use super::descriptor::SourceDescriptor;
 use super::sources::{SourceRecord, SourceRegistry, StorePlacement, VolumeAnchor, VolumeKey};
 use super::store::{DuplicateCopy, SourceStore};
 use super::Arena;
@@ -525,6 +526,43 @@ pub enum RootAnnouncement {
 /// cost a page holds the lock for a few milliseconds.
 const REBUILD_PAGE: usize = 2_000;
 
+/// Whether the file at `path` is the one a catalog entry was made from.
+#[cfg(unix)]
+fn is_recorded_file(path: &Path, entry: &sd_store::read::RebuildEntry) -> bool {
+	use std::os::unix::fs::MetadataExt;
+
+	let Ok(found) = std::fs::symlink_metadata(path) else {
+		return false;
+	};
+	let created = found
+		.created()
+		.ok()
+		.and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok())
+		.map(|since| since.as_millis() as i64);
+	entry.inode == Some(found.ino() as i64) && created.is_some() && entry.created_ms == created
+}
+
+/// Only macOS asks.
+#[cfg(not(unix))]
+fn is_recorded_file(_path: &Path, _entry: &sd_store::read::RebuildEntry) -> bool {
+	false
+}
+
+/// `path` under `root`, when `root` goes through a symlink and `path` leads
+/// into the folder it reaches. Blocks.
+fn behind_symlink(root: &Path, path: &Path) -> Option<PathBuf> {
+	use crate::volume::spelling::existing_spelling;
+
+	let folder = existing_spelling(root);
+	if folder == root {
+		return None;
+	}
+	let path = existing_spelling(path);
+	// From the components, so an empty rest adds no separator.
+	let rest = path.strip_prefix(&folder).ok()?;
+	Some(root.components().chain(rest.components()).collect())
+}
+
 /// A stored Unix-millisecond time as the arena can hold it, or `None`.
 ///
 /// The arena packs times as whole seconds in a `u32`; the time returned
@@ -622,6 +660,11 @@ async fn fill_around_nested(
 			}
 		}
 		drop(index);
+		#[cfg(test)]
+		{
+			use crate::ops::indexing::job::held;
+			held::wait(root, held::Stage::Filling).await;
+		}
 
 		if done {
 			break;
@@ -1471,7 +1514,8 @@ impl VolumeIndex {
 	/// default placement is, and the catalog is the one to reopen whichever
 	/// placement the add asked for. When both exist the one under `placement`
 	/// wins. `None` when no store binds, which includes a store from another
-	/// library or another drive.
+	/// library or another drive, and one whose identity is registered at
+	/// another root.
 	pub async fn portable_identity(
 		&self,
 		root: &Path,
@@ -1486,21 +1530,151 @@ impl VolumeIndex {
 		if placement == StorePlacement::OnSource {
 			candidates.reverse();
 		}
-		for candidate in candidates {
-			let stores_dir = match candidate {
-				StorePlacement::InLibrary => dirs.root().to_path_buf(),
-				StorePlacement::OnSource => super::sources::on_source_stores_dir(root),
-			};
-			if let Some((id, _)) = super::descriptor::SourceDescriptor::find_bound(
-				&stores_dir,
-				library_id,
-				volume_uuid,
-				&key,
-			)
-			.await
-			{
-				return Some((id, candidate));
+		// A catalog written in this spelling comes before one an older version
+		// wrote in the short one.
+		let registered_elsewhere = |descriptor: &SourceDescriptor| {
+			self.find_source(descriptor.source_id).is_some_and(|held| {
+				held.record.volume_uuid != volume_uuid || held.record.relative_root != key
+			})
+		};
+		for short in [false, true] {
+			if short && (volume_uuid.is_some() || !cfg!(target_os = "macos")) {
+				break;
 			}
+			for candidate in candidates {
+				let stores_dir = match candidate {
+					StorePlacement::InLibrary => dirs.root().to_path_buf(),
+					StorePlacement::OnSource => super::sources::on_source_stores_dir(root),
+				};
+				let found = SourceDescriptor::find_bound(&stores_dir, |descriptor| {
+					let binds = if short {
+						descriptor.binds_in_short_spelling(library_id, &key)
+					} else {
+						descriptor.binds(library_id, volume_uuid, &key)
+					};
+					binds && !registered_elsewhere(descriptor)
+				})
+				.await;
+				if let Some((id, _)) = found {
+					return Some((id, candidate));
+				}
+			}
+		}
+		None
+	}
+
+	/// The source of `library` that is the folder at `root`, saved with a volume
+	/// when none is found now, or without one when there is one now. Ask only
+	/// when no kept catalog matches exactly, since that one comes first.
+	///
+	/// The path does not show it is the same folder, so two things have to:
+	/// `root` is on the startup data volume and that is the volume in question,
+	/// and something the source's catalog holds is still there, by inode and
+	/// creation time. A source whose catalog cannot show that is left alone.
+	pub async fn source_found_otherwise(
+		&self,
+		library: Uuid,
+		root: &Path,
+		volume: Option<&VolumeAnchor>,
+	) -> Option<Uuid> {
+		let candidates = self
+			.libraries
+			.lock()
+			.iter()
+			.find(|attached| attached.library == Some(library))?
+			.registry
+			.registered_otherwise(root, volume);
+		if candidates.is_empty() {
+			return None;
+		}
+		let asked = root.to_path_buf();
+		let on_data_volume =
+			tokio::task::spawn_blocking(move || crate::volume::utils::on_data_volume(&asked))
+				.await
+				.unwrap_or(false);
+		if !on_data_volume {
+			return None;
+		}
+		for candidate in candidates {
+			if self.catalog_is_of(&candidate).await {
+				return Some(candidate.id);
+			}
+		}
+		None
+	}
+
+	/// Whether anything in a source's catalog is still at its path under the
+	/// source's root, as the same file: the same inode, created at the same
+	/// time.
+	async fn catalog_is_of(&self, record: &SourceRecord) -> bool {
+		// What a walk just found may still be queued for the catalog.
+		let open = self.stores.read().get(&record.id).cloned();
+		if let Some(store) = open {
+			if let Err(error) = store.flush().await {
+				tracing::warn!(source = %record.id, %error, "could not flush a source's catalog");
+			}
+		}
+		let Some(db) = self.read_store(record.id).await else {
+			return false;
+		};
+		let mut after_rowid = 0i64;
+		loop {
+			let (entries, last, more) =
+				match sd_store::read::rebuild_entries_page(db.pool(), after_rowid, REBUILD_PAGE)
+					.await
+				{
+					Ok(page) => page,
+					Err(error) => {
+						tracing::warn!(source = %record.id, %error, "could not read a source's catalog");
+						return false;
+					}
+				};
+			let root = record.root.clone();
+			let found = tokio::task::spawn_blocking(move || {
+				entries
+					.iter()
+					.any(|entry| is_recorded_file(&root.join(&entry.relative_path), entry))
+			})
+			.await
+			.unwrap_or(false);
+			if found || !more {
+				return found;
+			}
+			after_rowid = last;
+		}
+	}
+
+	/// `given` as the index spells it, when `library_id` has a source or a
+	/// kept catalog saved under that path and the path goes through a symlink.
+	///
+	/// An older version saved the path as it was given. An add through it goes
+	/// on with what is saved there, under the same path: the symlink may lead
+	/// to another folder by now, and that folder must not keep the source.
+	/// Only macOS resolves the roots it registers, so only there does this
+	/// differ from the root the add would take. Called when no volume is found.
+	pub async fn saved_behind_symlink(&self, given: &Path, library_id: Uuid) -> Option<PathBuf> {
+		if !cfg!(target_os = "macos") {
+			return None;
+		}
+		// Without the trailing separator a caller may have typed.
+		let given: PathBuf = crate::volume::spelling::index_spelling(given)
+			.components()
+			.collect();
+		let folder = crate::volume::spelling::resolved_spelling(&given);
+		if folder == given {
+			return None;
+		}
+		let registered = self
+			.sources_of(library_id)
+			.into_iter()
+			.any(|source| source.volume_uuid.is_none() && source.root == given);
+		if registered
+			|| self
+				.portable_identity(&given, None, StorePlacement::InLibrary, library_id)
+				.await
+				.is_some()
+		{
+			return Some(given);
 		}
 		None
 	}
@@ -1516,7 +1690,7 @@ impl VolumeIndex {
 		let Some(dir) = self.store_dir_of(&record) else {
 			return Ok(());
 		};
-		super::descriptor::SourceDescriptor::for_record(&record, library_id)
+		SourceDescriptor::for_record(&record, library_id)
 			.write(&dir)
 			.await
 			.map_err(|e| anyhow::anyhow!("write descriptor for {id}: {e}"))
@@ -2328,6 +2502,109 @@ impl VolumeIndex {
 		self.resolve_source(path).map(|located| located.record.id)
 	}
 
+	/// `path` under the root of the source that owns it, when that root was
+	/// saved through a symlink by an older version and the file or folder is
+	/// in it. Its entries are mapped there, not where the symlink leads.
+	async fn path_behind_symlink(&self, path: &Path) -> Option<PathBuf> {
+		let root = self.unanchored_root_of(path)?;
+		let path = path.to_path_buf();
+		tokio::task::spawn_blocking(move || behind_symlink(&root, &path))
+			.await
+			.ok()
+			.flatten()
+	}
+
+	/// The root of the source that owns `path`, when it can be one saved
+	/// through a symlink: on macOS, with no volume.
+	fn unanchored_root_of(&self, path: &Path) -> Option<PathBuf> {
+		if !cfg!(target_os = "macos") {
+			return None;
+		}
+		let record = self.resolve_source(path)?.record;
+		record.volume_uuid.is_none().then_some(record.root)
+	}
+
+	/// `path` as the index spells it, whether or not a volume answers for it.
+	/// See [`VolumeManager::spelled_path`]. With no volume, a path through a
+	/// symlink that a source is saved under stays under it.
+	///
+	/// [`VolumeManager::spelled_path`]: crate::volume::VolumeManager::spelled_path
+	pub async fn spelled_path(
+		&self,
+		volumes: &crate::volume::VolumeManager,
+		path: &Path,
+	) -> PathBuf {
+		let linked = self.path_behind_symlink(path).await;
+		Self::spelled_or(linked, volumes, path).await
+	}
+
+	/// [`Self::spelled_path`] for a caller already on a blocking thread, which
+	/// must not wait there for a second one.
+	pub async fn spelled_path_blocking(
+		&self,
+		volumes: &crate::volume::VolumeManager,
+		path: &Path,
+	) -> PathBuf {
+		let linked = self
+			.unanchored_root_of(path)
+			.and_then(|root| behind_symlink(&root, path));
+		Self::spelled_or(linked, volumes, path).await
+	}
+
+	async fn spelled_or(
+		linked: Option<PathBuf>,
+		volumes: &crate::volume::VolumeManager,
+		path: &Path,
+	) -> PathBuf {
+		if let Some(linked) = linked {
+			if volumes.locate_path(path).await.is_none() {
+				return linked;
+			}
+		}
+		volumes.spelled_path(path).await
+	}
+
+	/// The source owning the file or folder `path` leads to, and `path` as
+	/// that source spells it.
+	///
+	/// On macOS a source is rooted at the folder itself, whatever symlink it
+	/// was tracked through, so the path is resolved before it is looked up,
+	/// unless an older version saved the source under that symlink. A symlink
+	/// inside one source can lead into another, so the path as given is only
+	/// the fallback. Elsewhere a source keeps the path it was tracked by and
+	/// the path as given is the only one tried.
+	pub async fn source_reached_by(&self, path: &Path) -> Option<(Uuid, PathBuf)> {
+		if cfg!(target_os = "macos") {
+			let spelled = match self.path_behind_symlink(path).await {
+				Some(linked) => Some(linked),
+				None => {
+					let given = path.to_path_buf();
+					tokio::task::spawn_blocking(move || {
+						crate::volume::spelling::existing_spelling(&given)
+					})
+					.await
+					.ok()
+				}
+			};
+			if let Some(found) = spelled.and_then(|path| Some((self.source_id_for(&path)?, path))) {
+				return Some(found);
+			}
+		}
+		Some((self.source_id_for(path)?, path.to_path_buf()))
+	}
+
+	/// `path`, or where it leads when no source owns it as given and one owns
+	/// that. A symlink inside a source stays itself.
+	pub async fn path_in_source(&self, path: PathBuf) -> PathBuf {
+		if self.source_id_for(&path).is_some() {
+			return path;
+		}
+		match self.source_reached_by(&path).await {
+			Some((_, spelled)) => spelled,
+			None => path,
+		}
+	}
+
 	/// The library that registered the source owning `path`, when one did.
 	/// The innermost registered source wins, as it does for
 	/// [`Self::source_id_for`]. Work for a source, such as its hashing pass,
@@ -2351,6 +2628,11 @@ impl VolumeIndex {
 	/// path to open must ask here rather than read the row.
 	pub fn source_root(&self, id: Uuid) -> Option<PathBuf> {
 		self.find_source(id).map(|located| located.record.root)
+	}
+
+	/// The volume a registered source is saved on, when it is saved on one.
+	pub fn source_volume(&self, id: Uuid) -> Option<Uuid> {
+		self.find_source(id)?.record.volume_uuid
 	}
 
 	/// The durable store that should hold `path`, opened on first use.
@@ -4203,6 +4485,57 @@ pub(crate) mod tests {
 
 	fn isolated_cache() -> VolumeIndex {
 		VolumeIndex::with_sources_dir(None).expect("failed to create cache")
+	}
+
+	/// A source saved without its volume is the same folder once the startup
+	/// data volume is found, but only while its catalog holds something that is
+	/// still there. A drive mounted inside that volume, at the same path and not
+	/// found, would have left other files. No other volume qualifies.
+	#[cfg(target_os = "macos")]
+	#[tokio::test]
+	async fn a_source_saved_without_its_volume_is_found_by_its_catalog() {
+		let dir = tempfile::tempdir().expect("dir");
+		let base = crate::volume::spelling::resolved_spelling(dir.path());
+		let root = base.join("folder");
+		for name in ["folder", "other"] {
+			std::fs::create_dir(base.join(name)).expect("mkdir");
+			std::fs::write(base.join(name).join("a.txt"), name).expect("write");
+		}
+		let db = test_library(dir.path()).await;
+		let cache = VolumeIndex::with_sources_dir(Some(base.join("sources"))).expect("cache");
+		cache.attach_library(LIBRARY, db).await.expect("attach");
+		let id = cache.register_source(&root, None).await.expect("register");
+		let store = cache.store_for(&root).await.expect("store");
+		let file = crate::ops::indexing::metadata::extract_metadata(&root.join("a.txt"), None)
+			.await
+			.expect("metadata");
+		store.identify_one(&file, None).await.expect("recorded");
+
+		let at = |mount_point: &Path| VolumeAnchor {
+			uuid: Uuid::from_u128(7),
+			mount_point: mount_point.to_path_buf(),
+		};
+		let data = at(Path::new(crate::volume::spelling::DATA_VOLUME));
+		let elsewhere = at(&base);
+		let found = |anchor| {
+			let (cache, root) = (&cache, &root);
+			async move { cache.source_found_otherwise(LIBRARY, root, anchor).await }
+		};
+		assert_eq!(found(Some(&data)).await, Some(id));
+		assert_eq!(found(Some(&elsewhere)).await, None, "another volume");
+		assert_eq!(
+			found(None).await,
+			None,
+			"matches exactly, so nothing else is asked"
+		);
+
+		std::fs::rename(&root, base.join("parked")).expect("take the folder away");
+		std::fs::rename(base.join("other"), &root).expect("put another there");
+		assert_eq!(
+			found(Some(&data)).await,
+			None,
+			"other files at the same path"
+		);
 	}
 
 	/// A read a count left blocked is forgotten when it returns, unless a
