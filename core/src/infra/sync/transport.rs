@@ -131,6 +131,12 @@ pub trait NetworkTransport: Send + Sync {
 		db: &sea_orm::DatabaseConnection,
 	) -> Result<Vec<Uuid>>;
 
+	/// Whether this device still holds a pairing with `device_uuid`, connected
+	/// or not. Messages for a device that does not are not kept for retry.
+	async fn is_device_paired(&self, device_uuid: Uuid) -> bool {
+		true
+	}
+
 	/// Check if a specific device is currently reachable
 	///
 	/// Useful before attempting to send, to avoid unnecessary errors.
