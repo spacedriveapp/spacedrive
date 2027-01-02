@@ -8,7 +8,7 @@ use async_trait::async_trait;
 use iroh::EndpointId;
 use serde::{Deserialize, Serialize};
 use std::{
-	collections::HashMap,
+	collections::{HashMap, VecDeque},
 	path::{Path, PathBuf},
 	sync::{Arc, RwLock},
 	time::{Duration, SystemTime},
@@ -30,6 +30,20 @@ use sha2::Sha256;
 /// array of integers, up to two bytes each, so a chunk takes about 128 KiB.
 const MAX_MESSAGE_SIZE: usize = 1024 * 1024;
 
+/// Finished pushes remembered, so a repeated completion changes nothing.
+const FINISHED_PUSHES: usize = 1024;
+
+/// Refused requests one stream remembers, to answer their completions.
+const REFUSED_PER_STREAM: usize = 64;
+
+/// A push that landed: who sent it, and what its completion declared.
+struct FinishedPush {
+	device_id: Uuid,
+	transfer_id: Uuid,
+	total_bytes: u64,
+	final_checksum: String,
+}
+
 /// Session keys for device-to-device encryption
 #[derive(Debug, Clone)]
 pub struct SessionKeys {
@@ -44,6 +58,8 @@ pub struct FileTransferProtocolHandler {
 	/// Partials for pushes this device is receiving, keyed by transfer id.
 	/// Removing an entry without committing it deletes the partial.
 	staged: Arc<std::sync::Mutex<HashMap<Uuid, StagedReceive>>>,
+	/// The latest pushes that landed, oldest first.
+	finished: Arc<std::sync::Mutex<VecDeque<FinishedPush>>>,
 	/// Protocol configuration
 	config: TransferConfig,
 	/// Device registry for session keys
@@ -250,6 +266,7 @@ impl FileTransferProtocolHandler {
 		Self {
 			sessions: Arc::new(RwLock::new(HashMap::new())),
 			staged: Arc::new(std::sync::Mutex::new(HashMap::new())),
+			finished: Arc::new(std::sync::Mutex::new(VecDeque::new())),
 			config,
 			device_registry: None,
 			logger,
@@ -435,21 +452,51 @@ impl FileTransferProtocolHandler {
 	///
 	/// The partial must hold exactly `total_bytes` and, when checksums are on
 	/// and the sender sent one, hash to `final_checksum`. Only then is it
-	/// renamed over the destination. On any failure the partial is removed and
-	/// the destination is left as it was.
+	/// given the destination's name. On any failure the partial is removed.
 	///
 	/// `replace` says whether the push may take the place of a file already at
-	/// the destination. Without it the push lands only where nothing is.
+	/// the destination, which then goes to the Trash. Without it the push
+	/// lands only where nothing is.
+	///
+	/// A completion repeated for a push that landed changes nothing.
+	///
+	/// Success does not say this push wrote what is at the destination: a
+	/// replacement identical to the file there leaves that file. It must never
+	/// be taken as leave to delete a move's source.
+	///
+	/// Errors go to the sending device, so they name no path.
 	async fn finish_push(
 		&self,
+		device_id: Uuid,
 		transfer_id: Uuid,
 		final_checksum: &str,
 		total_bytes: u64,
 		replace: bool,
 	) -> Result<()> {
-		let result = self
-			.verify_and_commit_push(transfer_id, final_checksum, total_bytes, replace)
-			.await;
+		let earlier = self
+			.finished
+			.lock()
+			.unwrap()
+			.iter()
+			.find(|done| done.device_id == device_id && done.transfer_id == transfer_id)
+			.map(|done| done.total_bytes == total_bytes && done.final_checksum == final_checksum);
+		let result = match earlier {
+			Some(true) => Ok(()),
+			Some(false) => Err(NetworkingError::file_system_error(
+				"This transfer already finished with other contents, so nothing was changed"
+					.to_string(),
+			)),
+			None => {
+				self.verify_and_commit_push(
+					device_id,
+					transfer_id,
+					final_checksum,
+					total_bytes,
+					replace,
+				)
+				.await
+			}
+		};
 		match &result {
 			Ok(()) => self.update_session_state(&transfer_id, TransferState::Completed)?,
 			Err(e) => {
@@ -462,6 +509,7 @@ impl FileTransferProtocolHandler {
 
 	async fn verify_and_commit_push(
 		&self,
+		device_id: Uuid,
 		transfer_id: Uuid,
 		final_checksum: &str,
 		total_bytes: u64,
@@ -509,25 +557,64 @@ impl FileTransferProtocolHandler {
 			}
 		}
 
-		let mut staged = staged;
-		let committed = if replace {
-			staged.commit(&destination).await
-		} else {
-			staged.commit_new(&destination).await
+		let identical = replace && staged.matches(&destination).await;
+
+		// Asked again now: what may be changed can differ from what was true
+		// when the push was accepted.
+		let there = tokio::fs::symlink_metadata(&destination).await;
+		if there.is_ok_and(|there| there.is_dir()) {
+			return Err(NetworkingError::file_system_error(
+				"A folder is at that name, so nothing was replaced".to_string(),
+			));
+		}
+		if !self.may_commit(&destination).await {
+			return Err(NetworkingError::file_system_error(
+				"Destination path not allowed, so nothing was changed".to_string(),
+			));
+		}
+
+		// Its own task: a stream or pairing that ends must not stop it between
+		// moving the old file away and placing the new one.
+		let finished = self.finished.clone();
+		let done = FinishedPush {
+			device_id,
+			transfer_id,
+			total_bytes,
+			final_checksum: final_checksum.to_string(),
 		};
-		committed.map_err(|e| {
-			if e.kind() == std::io::ErrorKind::AlreadyExists {
-				NetworkingError::file_system_error(format!(
-					"{} already exists, so nothing was replaced",
-					destination.display()
-				))
+		tokio::spawn(async move {
+			let mut staged = staged;
+			if identical {
+				drop(staged);
+			} else if replace {
+				staged.replace(&destination).await?;
 			} else {
-				NetworkingError::file_system_error(format!(
-					"Failed to move received file into place: {}",
-					e
-				))
+				staged
+					.commit_new(&destination)
+					.await
+					.map_err(|e| staged_receive::unplaced(&e))?;
 			}
+			let mut finished = finished.lock().unwrap();
+			finished.push_back(done);
+			if finished.len() > FINISHED_PUSHES {
+				finished.pop_front();
+			}
+			Ok::<_, String>(())
 		})
+		.await
+		.map_err(|e| NetworkingError::file_system_error(e.to_string()))?
+		.map_err(NetworkingError::file_system_error)
+	}
+
+	/// Whether a received file may take `destination`'s name now.
+	async fn may_commit(&self, destination: &Path) -> bool {
+		if !self.is_path_allowed(destination).await {
+			return false;
+		}
+		match &self.core_context {
+			Some(context) => super::peer_paths::may_change(context, destination).await,
+			None => true,
+		}
 	}
 
 	/// Get all allowed paths by combining static allowed_paths with every
@@ -1018,7 +1105,13 @@ impl FileTransferProtocolHandler {
 		{
 			if let Err(e) = self
 				// This path carries no `TransferPolicy`, so it never replaces.
-				.finish_push(transfer_id, &final_checksum, total_bytes, false)
+				.finish_push(
+					from_device,
+					transfer_id,
+					&final_checksum,
+					total_bytes,
+					false,
+				)
 				.await
 			{
 				return Ok(FileTransferMessage::TransferError {
@@ -1143,10 +1236,10 @@ impl FileTransferProtocolHandler {
 					transfer_id, destination_path
 				))
 				.await;
-			return Err(NetworkingError::Protocol(format!(
-				"Destination path not allowed: {}",
-				destination_path
-			)));
+			// Sent to the peer, so it names no path.
+			return Err(NetworkingError::Protocol(
+				"Destination path not allowed".to_string(),
+			));
 		}
 
 		// Every byte lands in a partial that replaces the destination only once
@@ -1280,6 +1373,7 @@ impl FileTransferProtocolHandler {
 	/// Handle incoming transfer completion
 	async fn handle_incoming_transfer_complete(
 		&self,
+		device_id: Uuid,
 		transfer_id: Uuid,
 		final_checksum: String,
 		total_bytes: u64,
@@ -1297,8 +1391,14 @@ impl FileTransferProtocolHandler {
 			))
 			.await;
 
-		self.finish_push(transfer_id, &final_checksum, total_bytes, replace)
-			.await?;
+		self.finish_push(
+			device_id,
+			transfer_id,
+			&final_checksum,
+			total_bytes,
+			replace,
+		)
+		.await?;
 
 		self.logger
 			.info(&format!("Transfer {} completed successfully", transfer_id))
@@ -1654,6 +1754,9 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 					transfer_ids: Vec::new(),
 					replacing: std::collections::HashSet::new(),
 				};
+				// Why a request was refused, told when its completion
+				// arrives: a sender reads one reply, after sending it all.
+				let mut refused = HashMap::new();
 
 				loop {
 					// For messages after the first, read the type byte
@@ -1741,6 +1844,7 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 								..
 							} => {
 								receives.transfer_ids.push(transfer_id);
+								refused.remove(&transfer_id);
 								if let Err(e) = self
 									.handle_incoming_transfer_request(
 										lease.device_id(),
@@ -1753,6 +1857,9 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 									self.logger
 										.error(&format!("Failed to handle transfer request: {}", e))
 										.await;
+									if refused.len() < REFUSED_PER_STREAM {
+										refused.insert(transfer_id, e.to_string());
+									}
 								}
 							}
 							FileTransferMessage::TransferPolicy {
@@ -1772,6 +1879,10 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 								nonce,
 								chunk_checksum,
 							} => {
+								// A refused push has nowhere for its bytes.
+								if refused.contains_key(&transfer_id) {
+									continue;
+								}
 								// Handle file chunk
 								if let Err(e) = self
 									.handle_incoming_file_chunk(
@@ -1796,8 +1907,10 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 								// Handle transfer completion. The permission
 								// is spent here, used or not.
 								let replace = receives.replacing.remove(&transfer_id);
+								let refusal = refused.remove(&transfer_id);
 								// Hashing a large file takes a while. Dropping it
-								// partway removes the partial.
+								// partway removes the partial. Once the old file is
+								// being moved, the swap finishes on its own task.
 								let landed = tokio::select! {
 									biased;
 									_ = lease.ended() => {
@@ -1807,12 +1920,20 @@ impl super::ProtocolHandler for FileTransferProtocolHandler {
 										);
 										break;
 									}
-									landed = self.handle_incoming_transfer_complete(
-										transfer_id,
-										final_checksum.clone(),
-										total_bytes,
-										replace,
-									) => landed,
+									landed = async {
+										match refusal {
+											Some(reason) => Err(NetworkingError::Protocol(reason)),
+											None => self
+												.handle_incoming_transfer_complete(
+													lease.device_id(),
+													transfer_id,
+													final_checksum.clone(),
+													total_bytes,
+													replace,
+												)
+												.await,
+										}
+									} => landed,
 								};
 								if let Err(e) = landed {
 									self.logger
@@ -2146,6 +2267,7 @@ mod tests {
 	use crate::service::network::device::{
 		DeviceInfo, DeviceRegistry, DeviceType, DisconnectionReason, PairingType,
 	};
+	use crate::service::network::protocol::staged_receive::tests::{eventually, when_trashed};
 	use crate::service::network::protocol::ProtocolHandler;
 	use crate::service::network::utils::logging::SilentLogger;
 	use crate::service::network::utils::NetworkIdentity;
@@ -2221,10 +2343,118 @@ mod tests {
 			.collect()
 	}
 
-	fn temp_root() -> (tempfile::TempDir, PathBuf) {
+	/// A scratch folder whose trashed items land in the second folder, so no
+	/// test reaches the real Trash. Both go when the pair is dropped.
+	fn temp_root() -> ((tempfile::TempDir, tempfile::TempDir), PathBuf) {
 		let dir = tempfile::tempdir().unwrap();
 		let root = dir.path().canonicalize().unwrap();
-		(dir, root)
+		let bin = crate::ops::files::trash::diverted::under(&root);
+		((dir, bin), root)
+	}
+
+	/// The contents of every file in the diverted Trash.
+	fn trashed(bin: &Path) -> Vec<Vec<u8>> {
+		let mut items: Vec<_> = std::fs::read_dir(bin)
+			.unwrap()
+			.map(|entry| std::fs::read(entry.unwrap().path()).unwrap())
+			.collect();
+		items.sort();
+		items
+	}
+
+	fn replace_stream(transfer_id: Uuid, destination: &Path, payload: &[u8]) -> Vec<u8> {
+		let mut stream = frame(&FileTransferMessage::TransferPolicy {
+			transfer_id,
+			replace: true,
+		});
+		stream.extend(push_stream(transfer_id, destination, payload));
+		stream
+	}
+
+	/// Run `stream`, calling `meanwhile` once the handler has taken all of it
+	/// but the completion.
+	async fn run_stream_pausing(
+		handler: &FileTransferProtocolHandler,
+		node: EndpointId,
+		mut stream: Vec<u8>,
+		payload: &[u8],
+		meanwhile: impl FnOnce(),
+	) -> Vec<u8> {
+		use tokio::io::AsyncWriteExt;
+
+		let completion = frame(&FileTransferMessage::TransferComplete {
+			transfer_id: Uuid::nil(),
+			final_checksum: blake3::hash(payload).to_hex().to_string(),
+			total_bytes: payload.len() as u64,
+		});
+		let completion = stream.split_off(stream.len() - completion.len());
+		// Far smaller than the stream, so the write returns only once the
+		// handler has read past the request.
+		let (mut sender, recv) = tokio::io::duplex(1024);
+		let (send, mut reply) = tokio::io::duplex(64 * 1024);
+		let driver = async {
+			sender.write_all(&stream).await.unwrap();
+			meanwhile();
+			sender.write_all(&completion).await.unwrap();
+			sender.shutdown().await.unwrap();
+			let mut answer = Vec::new();
+			reply.read_to_end(&mut answer).await.unwrap();
+			answer
+		};
+		let ((), answer) = tokio::join!(
+			handler.handle_stream(Box::new(send), Box::new(recv), node),
+			driver
+		);
+		answer
+	}
+
+	fn acknowledged(reply: &[u8], transfer_id: Uuid) -> bool {
+		matches!(
+			messages(reply)[..],
+			[FileTransferMessage::TransferFinalAck { transfer_id: id }] if id == transfer_id
+		)
+	}
+
+	/// A paired peer and the handler serving it.
+	async fn paired() -> (Served, EndpointId) {
+		let served = Served::new();
+		let peer = NetworkIdentity::new().await.unwrap();
+		served.pair(Uuid::new_v4(), &peer).await;
+		(served, peer.node_id())
+	}
+
+	#[tokio::test]
+	async fn a_replaced_file_is_in_the_trash() {
+		let (served, node) = paired().await;
+		let destination = served.root.join("pushed.bin");
+		std::fs::write(&destination, b"the old bytes").unwrap();
+		let payload = vec![6u8; 70 * 1024];
+		let id = Uuid::new_v4();
+
+		let stream = replace_stream(id, &destination, &payload);
+		let (reply, _) = run_stream(&served.handler, node, stream).await;
+
+		assert!(acknowledged(&reply, id), "{:?}", messages(&reply));
+		assert_eq!(std::fs::read(&destination).unwrap(), payload);
+		assert_eq!(trashed(served.bin()), [b"the old bytes".to_vec()]);
+	}
+
+	#[tokio::test]
+	async fn a_file_that_appeared_during_the_transfer_is_in_the_trash() {
+		let (served, node) = paired().await;
+		let destination = served.root.join("pushed.bin");
+		let payload = vec![6u8; 70 * 1024];
+		let id = Uuid::new_v4();
+
+		let stream = replace_stream(id, &destination, &payload);
+		let reply = run_stream_pausing(&served.handler, node, stream, &payload, || {
+			std::fs::write(&destination, b"arrived meanwhile").unwrap();
+		})
+		.await;
+
+		assert!(acknowledged(&reply, id), "{:?}", messages(&reply));
+		assert_eq!(std::fs::read(&destination).unwrap(), payload);
+		assert_eq!(trashed(served.bin()), [b"arrived meanwhile".to_vec()]);
 	}
 
 	#[tokio::test]
@@ -2242,7 +2472,13 @@ mod tests {
 
 		let good = blake3::hash(&payload).to_hex().to_string();
 		handler
-			.handle_incoming_transfer_complete(transfer_id, good, payload.len() as u64, false)
+			.handle_incoming_transfer_complete(
+				Uuid::new_v4(),
+				transfer_id,
+				good,
+				payload.len() as u64,
+				false,
+			)
 			.await
 			.expect("matching full hash completes the transfer");
 		assert_eq!(
@@ -2267,7 +2503,13 @@ mod tests {
 		push_chunks(&handler, transfer_id, &payload).await;
 		let hash = blake3::hash(&payload).to_hex().to_string();
 		handler
-			.handle_incoming_transfer_complete(transfer_id, hash, payload.len() as u64, true)
+			.handle_incoming_transfer_complete(
+				Uuid::new_v4(),
+				transfer_id,
+				hash,
+				payload.len() as u64,
+				true,
+			)
 			.await
 			.unwrap();
 		assert_eq!(tokio::fs::read(&destination).await.unwrap(), payload);
@@ -2291,7 +2533,7 @@ mod tests {
 
 		let empty_hash = blake3::hash(&[]).to_hex().to_string();
 		handler
-			.handle_incoming_transfer_complete(transfer_id, empty_hash, 0, true)
+			.handle_incoming_transfer_complete(Uuid::new_v4(), transfer_id, empty_hash, 0, true)
 			.await
 			.expect("a zero-byte push verifies against the empty partial");
 		assert_eq!(tokio::fs::metadata(&destination).await.unwrap().len(), 0);
@@ -2317,6 +2559,7 @@ mod tests {
 			push_chunks(&handler, transfer_id, &payload).await;
 			let result = handler
 				.handle_incoming_transfer_complete(
+					Uuid::new_v4(),
 					transfer_id,
 					blake3::hash(&payload).to_hex().to_string(),
 					payload.len() as u64,
@@ -2387,6 +2630,426 @@ mod tests {
 			messages(&reply)
 		);
 		assert_eq!(std::fs::read(&destination).unwrap(), payload);
+	}
+
+	/// Everything Spacedrive put beside a file, partials and held names.
+	fn leftovers(dir: &Path) -> Vec<String> {
+		std::fs::read_dir(dir)
+			.unwrap()
+			.map(|entry| entry.unwrap().file_name().to_string_lossy().to_string())
+			.filter(|name| name.starts_with(".sd-"))
+			.collect()
+	}
+
+	/// The one message of a refusal, which may not name any path.
+	fn refusal(served: &Served, reply: &[u8]) -> String {
+		match &messages(reply)[..] {
+			[FileTransferMessage::TransferError { message, .. }] => {
+				for path in [&served.root, served.bin()] {
+					let name = path.file_name().unwrap().to_string_lossy();
+					assert!(!message.contains(&*name), "a path in {message}");
+				}
+				message.clone()
+			}
+			other => panic!("expected one refusal, got {other:?}"),
+		}
+	}
+
+	async fn replace_once(served: &Served, node: EndpointId, to: &Path, payload: &[u8]) -> Vec<u8> {
+		let stream = replace_stream(Uuid::new_v4(), to, payload);
+		run_stream(&served.handler, node, stream).await.0
+	}
+
+	#[tokio::test]
+	async fn a_trash_that_fails_keeps_the_old_file() {
+		let (served, node) = paired().await;
+		let destination = served.root.join("pushed.bin");
+		std::fs::write(&destination, b"old").unwrap();
+		// Nothing can be moved into a Trash that is not there.
+		std::fs::remove_dir(served.bin()).unwrap();
+
+		let reply = replace_once(&served, node, &destination, b"new bytes").await;
+
+		let message = refusal(&served, &reply);
+		assert!(
+			message.contains("could not be moved to the Trash, so it was left"),
+			"{message}"
+		);
+		assert_eq!(std::fs::read(&destination).unwrap(), b"old");
+		eventually("the partial to go", || leftovers(&served.root).is_empty()).await;
+	}
+
+	/// Replace `pushed.bin`, which holds `old`, with `meanwhile` run between
+	/// the Trash step and the placement.
+	async fn replace_interrupted(
+		served: &Served,
+		node: EndpointId,
+		meanwhile: impl FnOnce(&Path, &mut std::io::Result<Option<PathBuf>>) + Send + 'static,
+	) -> (PathBuf, String) {
+		let destination = served.root.join("pushed.bin");
+		std::fs::write(&destination, b"old").unwrap();
+		let at = destination.clone();
+		when_trashed(&destination, move |trashed| meanwhile(&at, trashed));
+		let reply = replace_once(served, node, &destination, b"new bytes").await;
+		(destination, refusal(served, &reply))
+	}
+
+	fn lose_the_partial(destination: &Path) {
+		let root = destination.parent().unwrap();
+		for name in leftovers(root) {
+			if name.ends_with(".sdpart") {
+				std::fs::remove_file(root.join(name)).unwrap();
+			}
+		}
+	}
+
+	#[tokio::test]
+	async fn a_placement_that_fails_puts_the_old_file_back() {
+		let (served, node) = paired().await;
+
+		let (destination, message) =
+			replace_interrupted(&served, node, |to, _| lose_the_partial(to)).await;
+
+		assert!(message.contains("was put back"), "{message}");
+		assert_eq!(std::fs::read(&destination).unwrap(), b"old");
+		assert!(trashed(served.bin()).is_empty());
+		assert!(leftovers(&served.root).is_empty());
+	}
+
+	#[tokio::test]
+	async fn a_name_taken_during_the_swap_is_not_overwritten() {
+		let (served, node) = paired().await;
+
+		let (destination, message) = replace_interrupted(&served, node, |to, _| {
+			std::fs::write(to, b"someone else's").unwrap();
+		})
+		.await;
+
+		assert!(message.contains("is in the Trash"), "{message}");
+		assert_eq!(std::fs::read(&destination).unwrap(), b"someone else's");
+		assert_eq!(trashed(served.bin()), [b"old".to_vec()]);
+		eventually("the partial to go", || leftovers(&served.root).is_empty()).await;
+	}
+
+	/// What Windows does on a drive without a Recycle Bin: the file is gone
+	/// and nothing in the Trash answers for it.
+	fn destroy(served_bin: &Path, trashed: &mut std::io::Result<Option<PathBuf>>) {
+		for entry in std::fs::read_dir(served_bin).unwrap() {
+			std::fs::remove_file(entry.unwrap().path()).unwrap();
+		}
+		*trashed = Ok(None);
+	}
+
+	#[tokio::test]
+	async fn a_file_the_trash_cannot_show_is_put_back() {
+		let (served, node) = paired().await;
+		let bin = served.bin().to_path_buf();
+
+		let (destination, message) =
+			replace_interrupted(&served, node, move |_, trashed| destroy(&bin, trashed)).await;
+
+		assert!(message.contains("no Trash"), "{message}");
+		assert_eq!(std::fs::read(&destination).unwrap(), b"old");
+		eventually("the partial to go", || leftovers(&served.root).is_empty()).await;
+	}
+
+	#[tokio::test]
+	async fn a_file_the_trash_cannot_show_is_kept_when_its_name_is_taken() {
+		let (served, node) = paired().await;
+		let bin = served.bin().to_path_buf();
+
+		let (destination, message) = replace_interrupted(&served, node, move |to, trashed| {
+			destroy(&bin, trashed);
+			std::fs::write(to, b"someone else's").unwrap();
+		})
+		.await;
+
+		assert!(message.contains("hidden file"), "{message}");
+		assert_eq!(std::fs::read(&destination).unwrap(), b"someone else's");
+		eventually("the partial to go", || leftovers(&served.root).len() == 1).await;
+		let held = served.root.join(&leftovers(&served.root)[0]);
+		assert_eq!(std::fs::read(held).unwrap(), b"old");
+	}
+
+	#[tokio::test]
+	async fn a_folder_at_the_name_is_never_trashed() {
+		let (served, node) = paired().await;
+		let destination = served.root.join("pushed.bin");
+		std::fs::create_dir(&destination).unwrap();
+		std::fs::write(destination.join("inside"), b"kept").unwrap();
+
+		let reply = replace_once(&served, node, &destination, b"new bytes").await;
+
+		let message = refusal(&served, &reply);
+		assert!(message.contains("A folder is at that name"), "{message}");
+		assert_eq!(std::fs::read(destination.join("inside")).unwrap(), b"kept");
+		assert!(trashed(served.bin()).is_empty());
+	}
+
+	/// A link is what gets replaced, even when what it leads to holds the
+	/// same bytes as the file arriving.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn a_link_is_trashed_itself() {
+		use std::os::unix::fs::symlink;
+
+		let (served, node) = paired().await;
+		let file = served.root.join("file");
+		std::fs::write(&file, b"new bytes").unwrap();
+		let folder = served.root.join("folder");
+		std::fs::create_dir(&folder).unwrap();
+		let gone = served.root.join("gone");
+		for (name, target) in [
+			("to file", &file),
+			("to folder", &folder),
+			("to gone", &gone),
+		] {
+			let link = served.root.join(name);
+			symlink(target, &link).unwrap();
+
+			let id = Uuid::new_v4();
+			let stream = replace_stream(id, &link, b"new bytes");
+			let (reply, _) = run_stream(&served.handler, node, stream).await;
+
+			assert!(acknowledged(&reply, id), "{name}: {:?}", messages(&reply));
+			assert!(
+				std::fs::symlink_metadata(&link).unwrap().is_file(),
+				"{name}"
+			);
+			let moved: Vec<_> = std::fs::read_dir(served.bin())
+				.unwrap()
+				.map(|entry| std::fs::read_link(entry.unwrap().path()).unwrap())
+				.filter(|to| to == target)
+				.collect();
+			assert_eq!(moved.len(), 1, "{name}: the link is in the Trash");
+		}
+		assert_eq!(std::fs::read(&file).unwrap(), b"new bytes");
+		assert!(folder.is_dir() && !gone.exists());
+	}
+
+	#[tokio::test]
+	async fn an_identical_file_is_left_alone() {
+		let (served, node) = paired().await;
+		let destination = served.root.join("pushed.bin");
+		let payload = vec![6u8; 70 * 1024];
+		std::fs::write(&destination, &payload).unwrap();
+		let before = staged_receive::identity(&destination);
+		let id = Uuid::new_v4();
+
+		let stream = replace_stream(id, &destination, &payload);
+		let (reply, _) = run_stream(&served.handler, node, stream).await;
+
+		assert!(acknowledged(&reply, id), "{:?}", messages(&reply));
+		assert_eq!(staged_receive::identity(&destination), before);
+		assert!(trashed(served.bin()).is_empty());
+		eventually("the partial to go", || leftovers(&served.root).is_empty()).await;
+
+		// The same size with one different byte is another file.
+		let mut other = payload.clone();
+		other[40_000] ^= 1;
+		replace_once(&served, node, &destination, &other).await;
+		assert_eq!(std::fs::read(&destination).unwrap(), other);
+		assert_eq!(trashed(served.bin()), [payload]);
+	}
+
+	#[tokio::test]
+	async fn a_repeated_completion_changes_nothing() {
+		let (served, node) = paired().await;
+		let destination = served.root.join("pushed.bin");
+		std::fs::write(&destination, b"old").unwrap();
+		let id = Uuid::new_v4();
+		let completion = |payload: &[u8]| {
+			frame(&FileTransferMessage::TransferComplete {
+				transfer_id: id,
+				final_checksum: blake3::hash(payload).to_hex().to_string(),
+				total_bytes: payload.len() as u64,
+			})
+		};
+
+		let mut stream = replace_stream(id, &destination, b"new bytes");
+		stream.extend(completion(b"new bytes"));
+		let (reply, _) = run_stream(&served.handler, node, stream).await;
+		assert!(
+			matches!(
+				messages(&reply)[..],
+				[
+					FileTransferMessage::TransferFinalAck { .. },
+					FileTransferMessage::TransferFinalAck { .. }
+				]
+			),
+			"{:?}",
+			messages(&reply)
+		);
+
+		// Again on another stream, after the receiver edited the file: alone,
+		// and with the whole push sent again under the same id.
+		std::fs::write(&destination, b"edited here").unwrap();
+		for stream in [
+			completion(b"new bytes"),
+			replace_stream(id, &destination, b"new bytes"),
+		] {
+			let (reply, _) = run_stream(&served.handler, node, stream).await;
+			assert!(acknowledged(&reply, id), "{:?}", messages(&reply));
+		}
+		// Other contents under a finished id are not acknowledged.
+		let (reply, _) = run_stream(&served.handler, node, completion(b"other")).await;
+		let message = refusal(&served, &reply);
+		assert!(message.contains("already finished"), "{message}");
+
+		assert_eq!(std::fs::read(&destination).unwrap(), b"edited here");
+		assert_eq!(trashed(served.bin()), [b"old".to_vec()]);
+		eventually("the partials to go", || leftovers(&served.root).is_empty()).await;
+	}
+
+	#[tokio::test]
+	async fn the_finished_pushes_remembered_are_bounded() {
+		let (served, node) = paired().await;
+		served
+			.handler
+			.finished
+			.lock()
+			.unwrap()
+			.extend((0..FINISHED_PUSHES).map(|n| FinishedPush {
+				device_id: Uuid::nil(),
+				transfer_id: Uuid::from_u128(n as u128),
+				total_bytes: 0,
+				final_checksum: String::new(),
+			}));
+
+		replace_once(&served, node, &served.root.join("pushed.bin"), b"new").await;
+
+		let finished = served.handler.finished.lock().unwrap();
+		assert_eq!(finished.len(), FINISHED_PUSHES);
+		assert_eq!(finished[0].transfer_id, Uuid::from_u128(1));
+	}
+
+	/// A sender that lost the reply sends again under a new transfer id.
+	#[tokio::test]
+	async fn a_resend_after_a_lost_reply() {
+		for edited in [false, true] {
+			let (served, node) = paired().await;
+			let destination = served.root.join("pushed.bin");
+			std::fs::write(&destination, b"old").unwrap();
+			replace_once(&served, node, &destination, b"new bytes").await;
+			if edited {
+				std::fs::write(&destination, b"edited here").unwrap();
+			}
+
+			replace_once(&served, node, &destination, b"new bytes").await;
+
+			assert_eq!(std::fs::read(&destination).unwrap(), b"new bytes");
+			let mut kept = vec![b"old".to_vec()];
+			if edited {
+				kept.insert(0, b"edited here".to_vec());
+			}
+			assert_eq!(trashed(served.bin()), kept, "edited: {edited}");
+		}
+	}
+
+	#[tokio::test]
+	async fn a_root_withdrawn_before_the_commit_refuses_it() {
+		for replace in [false, true] {
+			let (served, node) = paired().await;
+			let destination = served.root.join("pushed.bin");
+			if replace {
+				std::fs::write(&destination, b"old").unwrap();
+			}
+			let mut stream = push_stream(Uuid::new_v4(), &destination, b"new bytes");
+			if replace {
+				stream = replace_stream(Uuid::new_v4(), &destination, b"new bytes");
+			}
+
+			let reply = run_stream_pausing(&served.handler, node, stream, b"new bytes", || {
+				served.handler.set_allowed_paths(Vec::new());
+			})
+			.await;
+
+			let message = refusal(&served, &reply);
+			assert!(message.contains("not allowed"), "{message}");
+			assert_eq!(
+				std::fs::read(&destination).ok(),
+				replace.then(|| b"old".to_vec())
+			);
+			assert!(trashed(served.bin()).is_empty());
+		}
+	}
+
+	/// A link that appears during the transfer and leads above the data
+	/// directory may be opened but not changed.
+	#[cfg(unix)]
+	#[tokio::test]
+	async fn the_commit_asks_whether_the_peer_may_change_the_path() {
+		let fixture = crate::ops::files::fixture::Fixture::new().await;
+		let context = fixture.core.context.clone();
+		let above = context.data_dir.parent().unwrap().to_path_buf();
+		let (mut served, node) = paired().await;
+		served.handler.set_context(context.clone());
+		served.handler.add_allowed_path(above.clone());
+		let destination = served.root.join("pushed.bin");
+		let stream = replace_stream(Uuid::new_v4(), &destination, b"new bytes");
+
+		let reply = run_stream_pausing(&served.handler, node, stream, b"new bytes", || {
+			std::os::unix::fs::symlink(&above, &destination).unwrap();
+		})
+		.await;
+
+		assert!(served.handler.is_path_allowed(&destination).await);
+		let message = refusal(&served, &reply);
+		assert!(message.contains("not allowed"), "{message}");
+		assert_eq!(std::fs::read_link(&destination).unwrap(), above);
+		assert!(trashed(served.bin()).is_empty());
+	}
+
+	/// A sender reads one reply, after its completion.
+	#[tokio::test]
+	async fn a_refused_request_tells_the_sender_why() {
+		let (served, node) = paired().await;
+		let outside = tempfile::tempdir().unwrap();
+		let file = served.root.join("a file");
+		std::fs::write(&file, b"").unwrap();
+
+		for (destination, why) in [
+			(outside.path().join("x"), "Destination path not allowed"),
+			(file.join("x"), "Failed to stage received file"),
+		] {
+			let reply = replace_once(&served, node, &destination, b"new bytes").await;
+			let message = refusal(&served, &reply);
+			assert!(message.contains(why), "{message}");
+			assert!(!message.contains(&*outside.path().to_string_lossy()));
+			assert!(!destination.exists());
+		}
+	}
+
+	/// The swap finishes even when the stream that asked for it is dropped
+	/// between the two steps.
+	#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+	async fn a_dropped_stream_does_not_stop_a_started_swap() {
+		let (served, node) = paired().await;
+		let served = Arc::new(served);
+		let destination = served.root.join("pushed.bin");
+		std::fs::write(&destination, b"old").unwrap();
+		let (reached, at_the_swap) = tokio::sync::oneshot::channel();
+		let (resume, resumed) = std::sync::mpsc::channel();
+		when_trashed(&destination, move |_| {
+			reached.send(()).unwrap();
+			resumed.recv().unwrap();
+		});
+
+		let stream = replace_stream(Uuid::new_v4(), &destination, b"new bytes");
+		let handling = tokio::spawn({
+			let served = served.clone();
+			async move { run_stream(&served.handler, node, stream).await }
+		});
+		at_the_swap.await.unwrap();
+		handling.abort();
+		assert!(handling.await.unwrap_err().is_cancelled());
+		resume.send(()).unwrap();
+
+		eventually("the new file to be placed", || {
+			std::fs::read(&destination).is_ok_and(|bytes| bytes == b"new bytes")
+		})
+		.await;
+		assert_eq!(trashed(served.bin()), [b"old".to_vec()]);
 	}
 
 	/// Whether a reply is the refusal for a push onto a file that is there.
@@ -2546,7 +3209,13 @@ mod tests {
 		push_chunks(&handler, transfer_id, &payload).await;
 
 		let result = handler
-			.handle_incoming_transfer_complete(transfer_id, sent_hash, payload.len() as u64, false)
+			.handle_incoming_transfer_complete(
+				Uuid::new_v4(),
+				transfer_id,
+				sent_hash,
+				payload.len() as u64,
+				false,
+			)
 			.await;
 		assert!(result.is_err(), "a flipped byte must fail verification");
 		assert!(
@@ -2581,6 +3250,7 @@ mod tests {
 
 		let result = handler
 			.handle_incoming_transfer_complete(
+				Uuid::new_v4(),
 				transfer_id,
 				blake3::hash(&payload).to_hex().to_string(),
 				payload.len() as u64,
@@ -2742,10 +3412,15 @@ mod tests {
 		handler: FileTransferProtocolHandler,
 		registry: Arc<tokio::sync::RwLock<DeviceRegistry>>,
 		root: PathBuf,
-		_dirs: [tempfile::TempDir; 2],
+		_dirs: (tempfile::TempDir, (tempfile::TempDir, tempfile::TempDir)),
 	}
 
 	impl Served {
+		/// Where this handler's trashed files land.
+		fn bin(&self) -> &Path {
+			self._dirs.1 .1.path()
+		}
+
 		fn new() -> Self {
 			let config = tempfile::tempdir().unwrap();
 			let path = config.path().to_path_buf();
@@ -2768,7 +3443,7 @@ mod tests {
 				handler,
 				registry,
 				root,
-				_dirs: [config, dir],
+				_dirs: (config, dir),
 			}
 		}
 
