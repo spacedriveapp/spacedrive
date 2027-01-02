@@ -17,7 +17,7 @@ use super::{
 	input::FileCopyInput,
 	job::landing,
 	paths,
-	routing::CopyStrategyRouter,
+	routing::{crosses_devices, CopyStrategyRouter},
 };
 use crate::{
 	domain::SdPath,
@@ -151,6 +151,45 @@ pub(in crate::ops::files) async fn refuse_cycle(
 	}
 }
 
+/// The sources of a move that sit on a different device from the
+/// destination. A transfer copies and never removes the source on the other
+/// end, so a move across devices would be a copy reported as a move.
+///
+/// Every source is checked, not only the first: a batch can mix devices. A
+/// copy is never refused here, because a copy across devices runs as a
+/// transfer. The job keeps its own per-item check as a backstop.
+pub(super) fn cross_device_moves(
+	sources: &[SdPath],
+	destination: &SdPath,
+	moving: bool,
+) -> Vec<SdPath> {
+	if !moving {
+		return Vec::new();
+	}
+	sources
+		.iter()
+		.filter(|source| crosses_devices(source, destination))
+		.cloned()
+		.collect()
+}
+
+/// Refuse a move with a source on another device than its destination, before
+/// a job is queued. The shared check for the builder, the preflight and
+/// `files.copy`'s execute, so no caller starts a move the job would fail item
+/// by item.
+pub(in crate::ops::files) fn refuse_cross_device_move(
+	sources: &[SdPath],
+	destination: &SdPath,
+	moving: bool,
+) -> Result<(), ActionError> {
+	match cross_device_moves(sources, destination, moving).first() {
+		Some(source) => Err(ActionError::InvalidInput(
+			super::action::cross_device_move_message(source),
+		)),
+		None => Ok(()),
+	}
+}
+
 /// A path as the filesystem spells it: canonical where it exists, and the
 /// canonical nearest existing ancestor plus the names beneath it where it
 /// does not.
@@ -237,6 +276,12 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 		return Ok(Validation { findings, facts });
 	}
 
+	// A move across devices cannot run, whichever source it is: say so for
+	// each one, as the job would fail them one by one.
+	for source in cross_device_moves(&input.sources.paths, &input.destination, input.move_files) {
+		findings.push(Finding::error(CROSS_DEVICE, super::job::CROSS_DEVICE_MOVE).at(source));
+	}
+
 	if let Some(source) = input.sources.paths.first() {
 		let (_, metadata) = CopyStrategyRouter::select_strategy_with_metadata(
 			source,
@@ -247,7 +292,12 @@ async fn validate(input: &FileCopyInput, ctx: &PreviewContext) -> Result<Validat
 		)
 		.await;
 		facts.strategy = Some(metadata.strategy_name);
-		if metadata.is_cross_device {
+		let crosses = input
+			.sources
+			.paths
+			.iter()
+			.any(|source| crosses_devices(source, &input.destination));
+		if (metadata.is_cross_device || crosses) && !input.move_files {
 			findings.push(Finding::info(
 				CROSS_DEVICE,
 				"runs across devices as a transfer; the plan cannot be read from this index",
@@ -396,6 +446,7 @@ async fn preview(input: &FileCopyInput, ctx: &PreviewContext) -> Result<FsPlan, 
 	let mut input = input.clone();
 	paths::normalize_sources(&mut input);
 	let input = &input;
+	refuse_cross_device_move(&input.sources.paths, &input.destination, input.move_files)?;
 	if input.destination.as_local_path().is_none() {
 		return Err(ActionError::InvalidInput(
 			"the destination is not on this device".into(),
@@ -996,5 +1047,153 @@ mod tests {
 		assert!(validation
 			.errors()
 			.any(|finding| finding.code == SOURCE_MISSING));
+	}
+
+	/// A path on another device. `SdPath::local` takes the process-wide slug,
+	/// which other tests change, so the local side is spelled `local` too.
+	fn elsewhere(path: &std::path::Path) -> SdPath {
+		SdPath::physical("another-device".to_string(), path)
+	}
+
+	fn here(path: &std::path::Path) -> SdPath {
+		SdPath::physical("local".to_string(), path)
+	}
+
+	/// A move from `sources` into `destination`, whatever device each is on.
+	fn move_of(sources: Vec<SdPath>, destination: SdPath, moving: bool) -> FileCopyInput {
+		FileCopyInput {
+			sources: SdPathBatch { paths: sources },
+			destination,
+			overwrite: false,
+			verify_checksum: false,
+			preserve_timestamps: true,
+			move_files: moving,
+			copy_method: CopyMethod::Auto,
+			on_conflict: None,
+		}
+	}
+
+	/// A move with a source on another device is refused, naming why, wherever
+	/// the batch is checked: the preflight's validation and plan, the builder, and
+	/// `files.copy`'s execute, which queues no job. A copy of the same paths is
+	/// still a transfer.
+	#[tokio::test]
+	async fn a_move_across_devices_is_refused_before_a_job_is_queued() {
+		use crate::infra::action::LibraryAction;
+
+		let fixture = Fixture::new().await;
+		let file = FileKind::File;
+		let tree = [("a.txt", file, 4, T, Some("a"), None, None)];
+		fixture.materialize(&fixture.source, &tree);
+		fixture.index(&fixture.source, &tree).await;
+		fixture.index(&fixture.destination, &[]).await;
+		let a = fixture.source.join("a.txt");
+		let far = std::path::Path::new("/far/b.txt");
+
+		// Several sources where only the later one is on another device, a
+		// source on another device alone, and a local source to another device.
+		let batches = [
+			(vec![here(&a), elsewhere(far)], here(&fixture.destination)),
+			(vec![elsewhere(far)], here(&fixture.destination)),
+			(vec![here(&a)], elsewhere(&fixture.destination)),
+		];
+		let jobs_before = fixture
+			.library
+			.jobs()
+			.list_jobs(None)
+			.await
+			.expect("jobs")
+			.len();
+		for (sources, destination) in batches {
+			let moving = move_of(sources.clone(), destination.clone(), true);
+
+			let validation = validate(&moving, &fixture.preview())
+				.await
+				.expect("validated");
+			assert!(validation.refuses(), "{:?}", validation.findings);
+			let refusal = validation
+				.errors()
+				.find(|finding| finding.code == CROSS_DEVICE)
+				.expect("the cross-device move is an error");
+			assert!(
+				refusal.message.contains("another device"),
+				"{}",
+				refusal.message
+			);
+			assert!(refusal.path.is_some());
+
+			let error = preview(&moving, &fixture.preview())
+				.await
+				.expect_err("a move across devices has no plan");
+			let message = error.to_string();
+			assert!(
+				message.contains(CROSS_DEVICE) && message.contains("another device"),
+				"{message}"
+			);
+			assert!(!message.contains("not on this device"), "{message}");
+
+			let built = FileCopyAction::from_input(moving.clone())
+				.expect_err("the builder accepted a move across devices");
+			assert!(built.contains(CROSS_DEVICE), "{built}");
+
+			// A hand-built action skips the builder.
+			let action = FileCopyAction {
+				sources: moving.sources.clone(),
+				destination: moving.destination.clone(),
+				options: moving.to_copy_options(),
+				on_conflict: None,
+			};
+			let error = action
+				.execute(fixture.library.clone(), fixture.core.context.clone())
+				.await
+				.expect_err("a job was queued");
+			let message = error.to_string();
+			assert!(
+				message.contains(CROSS_DEVICE) && message.contains("another device"),
+				"{message}"
+			);
+		}
+		let jobs_after = fixture
+			.library
+			.jobs()
+			.list_jobs(None)
+			.await
+			.expect("jobs")
+			.len();
+		assert_eq!(jobs_before, jobs_after, "a job was dispatched");
+		assert!(a.exists(), "the source was touched");
+
+		// The same paths as a copy are a transfer: validation passes and says so.
+		for (sources, destination) in [
+			(vec![here(&a), elsewhere(far)], here(&fixture.destination)),
+			(vec![here(&a)], elsewhere(&fixture.destination)),
+		] {
+			let copying = move_of(sources, destination, false);
+			let validation = validate(&copying, &fixture.preview())
+				.await
+				.expect("validated");
+			assert!(!validation.refuses(), "{:?}", validation.findings);
+			assert!(validation
+				.findings
+				.iter()
+				.any(|finding| finding.code == CROSS_DEVICE && finding.severity == Severity::Info));
+			FileCopyAction::from_input(copying).expect("a copy across devices builds");
+		}
+	}
+
+	/// A move whose sources are all on the destination's device is not affected.
+	#[test]
+	fn a_move_on_one_device_is_not_a_cross_device_move() {
+		let dir = std::path::Path::new("/tmp");
+		let sources = [here(dir), SdPath::local(dir)];
+		assert!(cross_device_moves(&sources, &here(dir), true).is_empty());
+		let mixed = [here(dir), elsewhere(dir)];
+		assert_eq!(
+			cross_device_moves(&mixed, &here(dir), true),
+			vec![elsewhere(dir)]
+		);
+		assert!(cross_device_moves(&mixed, &here(dir), false).is_empty());
+		assert!(refuse_cross_device_move(&mixed, &here(dir), false).is_ok());
+		assert!(refuse_cross_device_move(&mixed, &here(dir), true).is_err());
 	}
 }

@@ -173,6 +173,56 @@ async fn a_merge_counts_a_source_it_could_not_remove() {
 	assert!(error.contains("same.txt"), "not named: {error}");
 }
 
+/// A file kept beside another at the destination lands under a numbered name,
+/// and the failure to remove its source says where (`copied to <path>, but`).
+/// What the job makes of that comes from the outcome, not from its text: the
+/// file landed, so a move that did nothing else is not a failed one.
+#[tokio::test]
+async fn a_copy_kept_under_another_name_counts_as_landed_when_its_source_stays() {
+	let fixture = Fixture::new().await;
+	std::fs::write(fixture.source.join("a.txt"), b"source").unwrap();
+	std::fs::write(fixture.destination.join("a.txt"), b"theirs").unwrap();
+	let file = fixture.source.join("a.txt");
+	when_unlinking(&file, |_| Err(std::io::ErrorKind::PermissionDenied.into()));
+	// Renamed into place on one volume; across volumes it is copied, and
+	// only then is the source removed.
+	when_across_volumes(&fixture.destination);
+
+	let mut input = consuming(&fixture);
+	input.on_conflict = MergeConflictPolicy::KeepBoth;
+	let output = run_merge(&fixture, input).await;
+
+	assert_unlink_hook_ran(&file);
+	assert!(there(&file));
+	assert_eq!(
+		std::fs::read(fixture.destination.join("a (1).txt")).expect("the copy landed"),
+		b"source"
+	);
+	assert_eq!((output.failed, output.consumed), (1, 0));
+	let outcome = &output.outcomes[0];
+	let MergeResult::Failed { error } = &outcome.result else {
+		panic!("{:?}", output.outcomes);
+	};
+	let at = fixture.destination.join("a (1).txt");
+	assert!(
+		error.starts_with(&format!("copied to {}, but ", at.display())),
+		"the message is not the one this test is about: {error}"
+	);
+	assert!(outcome.copy_kept, "{outcome:?}");
+
+	// What the copy job takes from those outcomes for a move.
+	let merged = super::super::merged::MergedFolder::of(
+		&output.outcomes,
+		&fixture.source,
+		&fixture.destination,
+		true,
+		false,
+	)
+	.await;
+	assert!(merged.landed, "a copy that landed was not counted");
+	assert_eq!((merged.copied, merged.failed.len()), (0, 1));
+}
+
 /// A link to a folder at the destination may lead anywhere.
 #[cfg(unix)]
 #[tokio::test]

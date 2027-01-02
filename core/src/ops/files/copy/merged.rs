@@ -11,10 +11,7 @@ use std::{
 
 use super::job::CopyError;
 use crate::ops::files::{
-	merge::{
-		job::{MergeOutcome, COPIED_BUT},
-		MergeResult,
-	},
+	merge::{job::MergeOutcome, MergeResult},
 	plan::{ConflictKind, SkipReason},
 };
 
@@ -51,7 +48,7 @@ impl MergedFolder {
 			let stayed = is_move && tokio::fs::symlink_metadata(&from).await.is_ok();
 			merged.landed |= match &outcome.result {
 				MergeResult::Copied { .. } | MergeResult::Replaced { .. } => true,
-				MergeResult::Failed { error } => error.starts_with(COPIED_BUT),
+				MergeResult::Failed { .. } => outcome.copy_kept,
 				_ => false,
 			};
 			let error = match &outcome.result {

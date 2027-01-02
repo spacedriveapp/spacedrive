@@ -231,13 +231,21 @@ impl Placing {
 
 #[cfg(test)]
 pub(crate) use tests::{
-	assert_unlink_hook_ran, before_placing, before_reading, before_unlinking, before_verifying,
-	when_placing, when_unlinking,
+	across_volumes, assert_unlink_hook_ran, before_placing, before_reading, before_unlinking,
+	before_verifying, when_across_volumes, when_placing, when_unlinking,
 };
 
 #[cfg(not(test))]
 #[inline(always)]
 fn before_placing(_to: &Path) {}
+
+/// Whether a merge into `_destination` is across volumes, which a test can
+/// say of one folder when the fixture has only one volume.
+#[cfg(not(test))]
+#[inline(always)]
+pub(crate) fn across_volumes(_destination: &Path) -> bool {
+	false
+}
 
 /// Runs right before a streaming copy opens `from`.
 #[cfg(not(test))]

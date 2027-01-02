@@ -11,7 +11,7 @@ use super::{
 	input::CopyMethod,
 	job::{FileCopyJob, MoveMode},
 	metadata::CopyFileStatus,
-	place::{assert_unlink_hook_ran, when_placing, when_unlinking},
+	place::{assert_unlink_hook_ran, when_across_volumes, when_placing, when_unlinking},
 };
 use crate::{
 	domain::{SdPath, SdPathBatch},

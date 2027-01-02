@@ -65,6 +65,22 @@ pub(crate) fn before_reading(from: &Path) {
 	before_placing(from);
 }
 
+static ACROSS: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
+
+/// Make a merge into `destination` act as one across volumes: its leaves are
+/// copied and their sources removed, not renamed into place.
+pub(crate) fn when_across_volumes(destination: &Path) {
+	ACROSS
+		.lock()
+		.unwrap()
+		.push(strip_windows_extended_prefix(destination.to_path_buf()));
+}
+
+pub(crate) fn across_volumes(destination: &Path) -> bool {
+	let wanted = strip_windows_extended_prefix(destination.to_path_buf());
+	ACROSS.lock().unwrap().iter().any(|path| *path == wanted)
+}
+
 type UnlinkHook = Box<dyn FnOnce(&Path) -> std::io::Result<()> + Send>;
 
 static UNLINK_HOOKS: Mutex<Vec<(PathBuf, UnlinkHook)>> = Mutex::new(Vec::new());
