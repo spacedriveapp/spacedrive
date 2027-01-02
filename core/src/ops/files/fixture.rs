@@ -67,14 +67,31 @@ impl Fixture {
 	) -> crate::infra::job::output::JobOutput {
 		use crate::{infra::job::output::JobOutput, ops::files::copy::FileCopyJob};
 
-		let row = self
-			.library
-			.jobs()
-			.database()
-			.get_job(id)
-			.await
-			.expect("jobs database")
-			.expect("job row");
+		// The waiter is told how the job ended before the row says so, so the
+		// row is read once it has reached a status a job does not leave.
+		let row = {
+			let limit = std::time::Duration::from_secs(30);
+			let started = std::time::Instant::now();
+			loop {
+				let row = self
+					.library
+					.jobs()
+					.database()
+					.get_job(id)
+					.await
+					.expect("jobs database")
+					.expect("job row");
+				if matches!(row.status.as_str(), "completed" | "failed" | "cancelled") {
+					break row;
+				}
+				assert!(
+					started.elapsed() < limit,
+					"job {id} row is still {:?} {limit:?} after it was waited for",
+					row.status
+				);
+				tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+			}
+		};
 		match (expected, waited) {
 			(Ended::Completed, Ok(output)) => {
 				assert_eq!(row.status, "completed");
