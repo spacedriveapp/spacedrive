@@ -13,6 +13,8 @@ pub mod job;
 #[cfg(test)]
 mod removal_tests;
 #[cfg(test)]
+mod resume_tests;
+#[cfg(test)]
 mod tests;
 mod validate;
 
