@@ -361,7 +361,7 @@ impl<S: RowSource> Frame<S> {
 /// and everything else the generic document.
 fn icon_for(thumbs: Option<&dyn ThumbProvider>, row: &Row, mode: ThemeMode) -> SharedString {
 	match thumbs {
-		Some(thumbs) => thumbs.icon(row.kind, row.ext.as_deref(), mode),
+		Some(thumbs) => thumbs.row_icon(row, mode),
 		None if row.is_dir => Assets::kind("Folder").into(),
 		None => Assets::kind("Document").into(),
 	}
@@ -495,4 +495,44 @@ pub fn build_fixture(
 	let session = cx.new(|_| session);
 	let selection = cx.new(|_| Selection::default());
 	cx.new(|cx| GridView::new(source, session, selection, cx))
+}
+
+#[cfg(test)]
+mod tests {
+	use std::sync::Arc;
+
+	use gpui::RenderImage;
+	use sd_native_services::wire::ContentKind;
+
+	use super::*;
+
+	/// Answers every kind with the document, as an unknown kind does.
+	struct Documents;
+
+	impl ThumbProvider for Documents {
+		fn icon(&self, _: ContentKind, _: Option<&str>, _: ThemeMode) -> SharedString {
+			Assets::kind("Document").into()
+		}
+
+		fn thumb(&self, _: &Row, _: u32) -> Option<Arc<RenderImage>> {
+			None
+		}
+	}
+
+	#[test]
+	fn folders_draw_the_folder_icon_with_and_without_a_provider() {
+		let rows = super::fixture::fixture_rows(10);
+		let (folder, file) = (&rows[0], &rows[9]);
+		assert!(folder.is_dir && !file.is_dir);
+		for thumbs in [None, Some(&Documents as &dyn ThumbProvider)] {
+			assert_eq!(
+				icon_for(thumbs, folder, ThemeMode::Dark),
+				SharedString::from(Assets::kind("Folder"))
+			);
+			assert_eq!(
+				icon_for(thumbs, file, ThemeMode::Dark),
+				SharedString::from(Assets::kind("Document"))
+			);
+		}
+	}
 }

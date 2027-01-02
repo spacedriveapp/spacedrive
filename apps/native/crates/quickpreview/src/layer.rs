@@ -580,7 +580,7 @@ impl QuickPreviewLayer {
 		// The preview is dark in every theme, so it draws the dark icon set.
 		let mode = ThemeMode::Dark;
 		let icon: SharedString = match Thumbs::get(cx) {
-			Some(provider) => provider.icon(row.kind, row.ext.as_deref(), mode),
+			Some(provider) => provider.row_icon(row, mode),
 			None => Assets::kind(fallback_icon_name(row)).into(),
 		};
 		let theme = cx.theme();
