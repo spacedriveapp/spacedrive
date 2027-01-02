@@ -17,7 +17,7 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::{Duration, UNIX_EPOCH};
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use sd_store::{
@@ -918,10 +918,11 @@ fn shallowest_first(observations: &[Observation]) -> Vec<usize> {
 	order
 }
 
+/// A time as the store keeps it: signed milliseconds, negative before the
+/// epoch, never the `mtime` column's 0 for a real time. See
+/// [`crate::ops::indexing::types::stored_millis`].
 fn unix_millis(time: std::time::SystemTime) -> i64 {
-	time.duration_since(UNIX_EPOCH)
-		.map(|d| d.as_millis() as i64)
-		.unwrap_or(0)
+	crate::ops::indexing::types::stored_millis(time)
 }
 
 /// The containing directory's key, or `None` at the source root.
@@ -3328,5 +3329,324 @@ COALESCE(own.path, parent.path || '/' || r.title, r.title)
 			"tag must not attach to a file whose content differs: \
 			 stale_content={stale_content}, old_c={old_c}, new_c={new_c}, tagged={tagged:?}"
 		);
+	}
+
+	/// SD-182: one on-disk modification time read every way the indexer
+	/// reads it. The live walk packs it into the arena; the writer stores
+	/// it; a rebuild from the store and the store-path listing read it
+	/// back. All three agree on the packed value, the rank and the date
+	/// shown, and a real time in 1970's second second is never the
+	/// pre-epoch marker.
+	mod pre_epoch_times {
+		use super::*;
+		use crate::ops::files::query::directory_listing::store_modified_secs;
+		use crate::ops::indexing::types::{
+			pack_secs, pack_stored_millis, unpack_secs, FIRST_DATED_SECS, PRE_EPOCH_SECS,
+		};
+		use std::time::{SystemTime, UNIX_EPOCH};
+
+		/// One second past what 32 bits of seconds hold, in milliseconds.
+		const BEYOND_MS: i64 = (u32::MAX as i64 + 1) * 1_000;
+		const MODERN_MS: i64 = 1_700_000_000_123;
+
+		/// `(file name, on-disk ms since the epoch, ms stored, packed)`.
+		const CASES: [(&str, i64, i64, u32); 11] = [
+			("minus_1s.bin", -1_000, -1_000, PRE_EPOCH_SECS),
+			("minus_1ms.bin", -1, -1, PRE_EPOCH_SECS),
+			("epoch.bin", 0, 1, FIRST_DATED_SECS),
+			("at_1ms.bin", 1, 1, FIRST_DATED_SECS),
+			("at_999ms.bin", 999, 999, FIRST_DATED_SECS),
+			("at_1000ms.bin", 1_000, 1_000, FIRST_DATED_SECS),
+			("at_1500ms.bin", 1_500, 1_500, FIRST_DATED_SECS),
+			("at_1999ms.bin", 1_999, 1_999, FIRST_DATED_SECS),
+			("at_2000ms.bin", 2_000, 2_000, 2),
+			("modern.bin", MODERN_MS, MODERN_MS, 1_700_000_000),
+			("beyond.bin", BEYOND_MS, BEYOND_MS, u32::MAX),
+		];
+
+		fn at_ms(ms: i64) -> SystemTime {
+			if ms < 0 {
+				UNIX_EPOCH - Duration::from_millis(ms.unsigned_abs())
+			} else {
+				UNIX_EPOCH + Duration::from_millis(ms as u64)
+			}
+		}
+
+		/// What a walk hands the writer for a file with this time. No
+		/// inode, so the ledger matches by path alone.
+		fn walked(dir: &Path, name: &str, ms: i64) -> DirEntry {
+			DirEntry {
+				path: dir.join(name),
+				kind: EntryKind::File,
+				size: 1,
+				modified: Some(at_ms(ms)),
+				created: None,
+				accessed: None,
+				inode: None,
+				permissions: None,
+				uid: None,
+				gid: None,
+				link_target: None,
+			}
+		}
+
+		/// The rank an arena lists a child by, and the date it shows.
+		async fn arena_view(
+			index: &RwLock<Arena>,
+			dir: &Path,
+			name: &str,
+		) -> (Option<u32>, Option<SystemTime>) {
+			let mut index = index.write().await;
+			let (_, ids) = index.child_ids(dir).expect("directory held");
+			let rank = ids
+				.iter()
+				.filter_map(|&id| index.child_facts(id))
+				.find(|facts| facts.name == name)
+				.expect("child")
+				.modified_secs;
+			let shown = index.get_entry(&dir.join(name)).expect("entry").modified;
+			(rank, shown)
+		}
+
+		#[test]
+		fn a_time_packs_and_stores_as_the_table_says() {
+			for (name, ms, stored, packed) in CASES {
+				let time = at_ms(ms);
+				assert_eq!(pack_secs(Some(time)), packed, "{name}: live pack");
+				assert_eq!(unix_millis(time), stored, "{name}: stored");
+				assert_eq!(
+					pack_stored_millis(Some(stored)),
+					packed,
+					"{name}: stored value packs as the time itself does"
+				);
+			}
+			assert_eq!(pack_secs(None), 0);
+			assert_eq!(pack_stored_millis(None), 0);
+			assert_eq!(pack_stored_millis(Some(0)), 0, "0 stays no time");
+			assert_eq!(pack_stored_millis(Some(i64::MIN)), PRE_EPOCH_SECS);
+			assert_eq!(pack_stored_millis(Some(i64::MAX)), u32::MAX);
+			// Half a millisecond either side of the epoch stores off 0 on
+			// its own side, so it is never read back as no time.
+			assert_eq!(unix_millis(UNIX_EPOCH - Duration::from_micros(500)), -1);
+			assert_eq!(unix_millis(UNIX_EPOCH + Duration::from_micros(500)), 1);
+		}
+
+		/// Walked by the real writer into a live arena and a store, then
+		/// rebuilt from the store and ranked as the store-path listing
+		/// ranks it: one packed value, one rank and one shown date for
+		/// every case.
+		#[tokio::test]
+		async fn live_walk_rebuild_and_store_listing_agree_on_every_time() {
+			let mut fixture = Fixture::new().await;
+			let root = fixture.root.path().to_path_buf();
+			for (name, ms, _, _) in CASES {
+				fixture
+					.adapter
+					.create(&walked(&root, name, ms), &root)
+					.await
+					.expect("walked");
+			}
+			fixture.store.flush().await.expect("flush");
+
+			let stored: std::collections::HashMap<String, i64> =
+				sqlx::query_as::<_, (String, i64)>(
+					"SELECT r.title, f.mtime FROM facet_file f
+					  JOIN record r ON r.uuid = f.record_uuid",
+				)
+				.fetch_all(fixture.store.db().pool())
+				.await
+				.expect("rows")
+				.into_iter()
+				.collect();
+
+			let rebuilt = RwLock::new(Arena::new().expect("arena"));
+			crate::ops::indexing::volume_index::fill_arena_from_store(
+				&rebuilt,
+				fixture.store.db(),
+				&root,
+			)
+			.await
+			.expect("rebuilt");
+
+			for (name, _, expect_stored, packed) in CASES {
+				let stored = stored[name];
+				assert_eq!(stored, expect_stored, "{name}: persisted as itself");
+
+				let shown = unpack_secs(packed);
+				let (live_rank, live_shown) = arena_view(&fixture.index, &root, name).await;
+				let (rebuilt_rank, rebuilt_shown) = arena_view(&rebuilt, &root, name).await;
+				assert_eq!(live_rank, Some(packed), "{name}: live walk");
+				assert_eq!(rebuilt_rank, Some(packed), "{name}: rebuild");
+				assert_eq!(
+					store_modified_secs(Some(stored)),
+					Some(i64::from(packed)),
+					"{name}: store listing"
+				);
+				assert_eq!(live_shown, shown, "{name}: live walk shows");
+				assert_eq!(rebuilt_shown, shown, "{name}: rebuild shows");
+				assert_eq!(
+					unpack_secs(pack_stored_millis(Some(stored))),
+					shown,
+					"{name}: store row shows"
+				);
+
+				if packed == PRE_EPOCH_SECS {
+					assert_eq!(shown, None, "{name}: before 1970 shows no date");
+				} else {
+					assert!(shown.is_some(), "{name}: after 1970 shows a date");
+				}
+			}
+
+			// The collision reported on #3540: 1970-01-01T00:00:01.xxx ranks
+			// after every pre-epoch row and shows as 00:00:02.
+			for name in ["at_1000ms.bin", "at_1500ms.bin", "at_1999ms.bin"] {
+				let (rank, shown) = arena_view(&rebuilt, &root, name).await;
+				assert!(rank > Some(PRE_EPOCH_SECS), "{name}");
+				assert_eq!(shown, Some(UNIX_EPOCH + Duration::from_secs(2)), "{name}");
+			}
+		}
+
+		/// A file walked again with the time it already has writes
+		/// nothing, so storing negatives costs no rewrite on later walks.
+		#[tokio::test]
+		async fn a_pre_epoch_file_walked_again_is_unchanged() {
+			let mut fixture = Fixture::new().await;
+			let root = fixture.root.path().to_path_buf();
+			let entry = walked(&root, "old.bin", -86_400_000);
+			fixture.adapter.create(&entry, &root).await.expect("walked");
+			fixture.store.flush().await.expect("flush");
+			let mut ledger = sd_store::file::Ledger::load(fixture.store.db().pool())
+				.await
+				.expect("ledger");
+			let observation = sd_store::file::Observation {
+				external_id: "old.bin".to_string(),
+				kind: FileKind::File,
+				name: "old.bin".to_string(),
+				size: 1,
+				mtime: unix_millis(at_ms(-86_400_000)),
+				created: None,
+				accessed: None,
+				inode: None,
+				mode: None,
+				uid: None,
+				gid: None,
+				link_target: None,
+				extension: Some("bin".to_string()),
+				is_hidden: false,
+				identity: None,
+			};
+			assert!(!ledger.resolve(&observation).is_dirty());
+		}
+
+		/// A store written before negatives were kept holds 0 for a
+		/// pre-1970 file, exactly what it holds for a file with no time;
+		/// nothing in the row recovers the real time. Rebuilt, the row is
+		/// undated. The next normal walk stats the file, the ledger finds
+		/// 0 differs from the negative it now reads and rewrites that one
+		/// row with the fresh time; a file whose time really is unknown
+		/// stays unchanged and is not rewritten, so the upgrade alone
+		/// rereads nothing.
+		#[tokio::test]
+		async fn a_legacy_zero_row_stays_undated_until_a_walk_restats_it() {
+			let mut fixture = Fixture::new().await;
+			let root = fixture.root.path().to_path_buf();
+			let mtime_of = |name: &'static str| {
+				let pool = fixture.store.db().pool().clone();
+				async move {
+					sqlx::query_scalar::<_, i64>(
+						"SELECT f.mtime FROM facet_file f
+						  JOIN record r ON r.uuid = f.record_uuid WHERE r.title = ?",
+					)
+					.bind(name)
+					.fetch_one(&pool)
+					.await
+					.expect("row")
+				}
+			};
+
+			// The legacy shape: both rows hold 0.
+			let mut legacy = walked(&root, "legacy.bin", 0);
+			legacy.modified = None;
+			let mut unknown = walked(&root, "unknown.bin", 0);
+			unknown.modified = None;
+			fixture
+				.adapter
+				.create(&legacy, &root)
+				.await
+				.expect("walked");
+			fixture
+				.adapter
+				.create(&unknown, &root)
+				.await
+				.expect("walked");
+			fixture.store.flush().await.expect("flush");
+			assert_eq!(mtime_of("legacy.bin").await, 0);
+
+			let rebuilt = RwLock::new(Arena::new().expect("arena"));
+			crate::ops::indexing::volume_index::fill_arena_from_store(
+				&rebuilt,
+				fixture.store.db(),
+				&root,
+			)
+			.await
+			.expect("rebuilt");
+			assert_eq!(
+				arena_view(&rebuilt, &root, "legacy.bin").await,
+				(None, None),
+				"a legacy 0 row is undated, not pre-epoch"
+			);
+			assert_eq!(store_modified_secs(Some(0)), None);
+
+			// The ledger's verdict on the next walk, read before applying it.
+			let mut ledger = sd_store::file::Ledger::load(fixture.store.db().pool())
+				.await
+				.expect("ledger");
+			let restat = |name: &str, mtime: i64| sd_store::file::Observation {
+				external_id: name.to_string(),
+				kind: FileKind::File,
+				name: name.to_string(),
+				size: 1,
+				mtime,
+				created: None,
+				accessed: None,
+				inode: None,
+				mode: None,
+				uid: None,
+				gid: None,
+				link_target: None,
+				extension: Some("bin".to_string()),
+				is_hidden: false,
+				identity: None,
+			};
+			assert!(ledger
+				.resolve(&restat("legacy.bin", unix_millis(at_ms(-86_400_000))))
+				.is_dirty());
+			assert!(!ledger.resolve(&restat("unknown.bin", 0)).is_dirty());
+
+			// The walk itself: the stat'd time overwrites the 0, the
+			// unknown one is left as it was.
+			let fresh = walked(&root, "legacy.bin", -86_400_000);
+			fixture
+				.adapter
+				.create(&fresh, &root)
+				.await
+				.expect("re-walked");
+			fixture
+				.adapter
+				.create(&unknown, &root)
+				.await
+				.expect("re-walked");
+			fixture.store.flush().await.expect("flush");
+			assert_eq!(mtime_of("legacy.bin").await, -86_400_000);
+			assert_eq!(mtime_of("unknown.bin").await, 0);
+			assert_eq!(
+				arena_view(&fixture.index, &root, "legacy.bin").await,
+				(Some(PRE_EPOCH_SECS), None)
+			);
+			assert_eq!(
+				store_modified_secs(Some(mtime_of("legacy.bin").await)),
+				Some(i64::from(PRE_EPOCH_SECS))
+			);
+		}
 	}
 }

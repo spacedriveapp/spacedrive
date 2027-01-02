@@ -566,15 +566,26 @@ fn behind_symlink(root: &Path, path: &Path) -> Option<PathBuf> {
 /// A stored Unix-millisecond time as the arena can hold it, or `None`.
 ///
 /// The arena packs times as whole seconds in a `u32`; the time returned
-/// here packs to the rank the store-path listing (`store_modified_secs`)
-/// gives the same row. A negative value comes back undated, as it does
-/// there. A value past the last second 32 bits hold is that second, which
-/// is what `pack_secs` clamps a later time to, so it never wraps. Bounding
-/// first also keeps the addition inside every platform's `SystemTime`:
-/// Windows' is narrower than Unix's, and an unchecked add of an extreme
-/// stored value panics there.
+/// here packs (`pack_secs`) to exactly what `pack_stored_millis` gives the
+/// stored value, which is also what the store-path listing
+/// (`store_modified_secs`) ranks the row by and what a live walk packs the
+/// file's own time to. 0 is no time. A negative value is a time before the
+/// epoch and comes back as one, so it packs to the pre-epoch marker; past
+/// what the platform's `SystemTime` holds it is the epoch's last
+/// millisecond before, which packs the same. A value past the last second
+/// 32 bits hold is that second, which is what `pack_secs` clamps a later
+/// time to, so it never wraps. Bounding first also keeps the arithmetic
+/// inside every platform's `SystemTime`: Windows' is narrower than Unix's,
+/// and an unchecked add of an extreme stored value panics there.
 fn stored_time(ms: Option<i64>) -> Option<std::time::SystemTime> {
-	let ms = u64::try_from(ms?).ok()?;
+	let ms = ms?;
+	if ms < 0 {
+		let before = std::time::Duration::from_millis(ms.unsigned_abs());
+		return std::time::UNIX_EPOCH
+			.checked_sub(before)
+			.or_else(|| std::time::UNIX_EPOCH.checked_sub(std::time::Duration::from_millis(1)));
+	}
+	let ms = u64::try_from(ms).ok().filter(|&ms| ms != 0)?;
 	let last = u64::from(u32::MAX);
 	let since = if ms / 1_000 > last {
 		std::time::Duration::from_secs(last)
@@ -5805,17 +5816,27 @@ pub(crate) mod tests {
 		];
 
 		/// A stored time never panics (Windows' `SystemTime` overflows on an
-		/// unchecked add) or wraps: a negative one is undated, one past the
+		/// unchecked add) or wraps: 0 is no time, a negative one is before
+		/// the epoch (exactly, where the platform holds it), one past the
 		/// last second 32 bits hold is that second, and one inside the
 		/// range converts exactly as before.
 		#[test]
 		fn a_stored_time_out_of_range_never_panics_or_wraps() {
 			let last = std::time::UNIX_EPOCH + Duration::from_secs(u64::from(u32::MAX));
+			let before_epoch =
+				|ms: i64| stored_time(Some(ms)).is_some_and(|time| time < std::time::UNIX_EPOCH);
 			assert_eq!(stored_time(None), None);
-			assert_eq!(stored_time(Some(i64::MIN)), None);
-			assert_eq!(stored_time(Some(-62_135_596_800_000)), None);
-			assert_eq!(stored_time(Some(-1_000)), None);
-			assert_eq!(stored_time(Some(-1)), None);
+			assert_eq!(stored_time(Some(0)), None);
+			assert!(before_epoch(i64::MIN));
+			assert!(before_epoch(-62_135_596_800_000));
+			assert_eq!(
+				stored_time(Some(-1_000)),
+				Some(std::time::UNIX_EPOCH - Duration::from_secs(1))
+			);
+			assert_eq!(
+				stored_time(Some(-1)),
+				Some(std::time::UNIX_EPOCH - Duration::from_millis(1))
+			);
 			assert_eq!(stored_time(Some(i64::MAX)), Some(last));
 			assert_eq!(stored_time(Some(LAST_MS + 1)), Some(last));
 
@@ -5823,7 +5844,6 @@ pub(crate) mod tests {
 				stored_time(Some(LAST_MS)),
 				Some(std::time::UNIX_EPOCH + Duration::from_millis(LAST_MS as u64))
 			);
-			assert_eq!(stored_time(Some(0)), Some(std::time::UNIX_EPOCH));
 			assert_eq!(
 				stored_time(Some(999)),
 				Some(std::time::UNIX_EPOCH + Duration::from_millis(999))
@@ -5837,13 +5857,13 @@ pub(crate) mod tests {
 		/// A rebuilt row ranks exactly as the store-path listing ranks the
 		/// same row (`store_modified_secs`), and as `pack_secs` packs the
 		/// time read, across negatives, the epoch's first seconds and the
-		/// 32-bit boundary. A time before 1970 is stored as 0 or not at all
-		/// by the indexer, so this pins the rebuild against what is stored,
-		/// not against a live walk of the file (SD-182 tracks that gap).
+		/// 32-bit boundary. A negative row is the pre-epoch marker; a row in
+		/// the epoch's first two seconds is the first dated second, never a
+		/// marker. `pre_epoch_times` pins the same against a live walk.
 		#[test]
 		fn a_rebuilt_rank_matches_the_store_listing_and_pack_secs() {
 			use crate::ops::files::query::directory_listing::store_modified_secs;
-			use crate::ops::indexing::types::pack_secs;
+			use crate::ops::indexing::types::{pack_secs, FIRST_DATED_SECS, PRE_EPOCH_SECS};
 
 			for ms in PROBES.map(Some).into_iter().chain([None]) {
 				let rank = rebuilt_rank(ms);
@@ -5857,14 +5877,14 @@ pub(crate) mod tests {
 			}
 
 			let expect = [
-				(i64::MIN, None),
-				(-62_135_596_800_000, None),
-				(-1_000, None),
-				(-1, None),
+				(i64::MIN, Some(PRE_EPOCH_SECS)),
+				(-62_135_596_800_000, Some(PRE_EPOCH_SECS)),
+				(-1_000, Some(PRE_EPOCH_SECS)),
+				(-1, Some(PRE_EPOCH_SECS)),
 				(0, None),
-				(999, None),
-				(1_000, Some(1)),
-				(1_999, Some(1)),
+				(999, Some(FIRST_DATED_SECS)),
+				(1_000, Some(FIRST_DATED_SECS)),
+				(1_999, Some(FIRST_DATED_SECS)),
 				(2_000, Some(2)),
 				(u32::MAX as i64 * 1_000 - 1, Some(u32::MAX - 1)),
 				(u32::MAX as i64 * 1_000, Some(u32::MAX)),
@@ -5878,7 +5898,8 @@ pub(crate) mod tests {
 		}
 
 		/// Sorted by the rebuilt rank, rows come out in the order the
-		/// store-path listing sorts them, undated ones first.
+		/// store-path listing sorts them: undated first, then every
+		/// pre-epoch row, then the dated ones.
 		#[test]
 		fn rebuilt_rows_sort_as_the_store_listing_sorts_them() {
 			use crate::ops::files::query::directory_listing::store_modified_secs;
@@ -5890,7 +5911,9 @@ pub(crate) mod tests {
 			listed.reverse();
 			listed.sort_by_key(|&ms| (store_modified_secs(Some(ms)), ms));
 			assert_eq!(rebuilt, listed);
-			assert_eq!(rebuilt, PROBES.to_vec());
+			let mut expected: Vec<i64> = vec![0];
+			expected.extend(PROBES.iter().copied().filter(|&ms| ms != 0));
+			assert_eq!(rebuilt, expected);
 		}
 
 		/// The same through a real store: rows whose mtime is `i64::MAX`
@@ -5977,7 +6000,11 @@ pub(crate) mod tests {
 					.expect("child")
 					.modified_secs
 			};
-			assert_eq!(rank("negative.dat"), None);
+			assert_eq!(
+				rank("negative.dat"),
+				Some(crate::ops::indexing::types::PRE_EPOCH_SECS),
+				"a time before the epoch ranks oldest, shown undated"
+			);
 			assert_eq!(rank("normal.dat"), Some(1_700_000_000));
 			assert_eq!(rank("extreme.dat"), Some(u32::MAX));
 		}
@@ -9177,6 +9204,81 @@ pub(crate) mod tests {
 					 scratch_writer_max={writer_worst:?}"
 				);
 			}
+		}
+	}
+}
+
+/// SD-182: what a binary from before negatives were stored makes of a
+/// row this one writes, and what this one makes of the rows it wrote.
+#[cfg(test)]
+mod pre_epoch_times {
+	use super::stored_time;
+	use crate::ops::indexing::types::{pack_secs, pack_stored_millis, unpack_secs, PRE_EPOCH_SECS};
+
+	/// `stored_time` as main had it at 937157f5 (#3540), verbatim.
+	fn old_stored_time(ms: Option<i64>) -> Option<std::time::SystemTime> {
+		let ms = u64::try_from(ms?).ok()?;
+		let last = u64::from(u32::MAX);
+		let since = if ms / 1_000 > last {
+			std::time::Duration::from_secs(last)
+		} else {
+			std::time::Duration::from_millis(ms)
+		};
+		std::time::UNIX_EPOCH.checked_add(since)
+	}
+
+	/// `store_modified_secs` as main had it at 937157f5, verbatim.
+	fn old_store_modified_secs(mtime_ms: Option<i64>) -> Option<i64> {
+		let ms = u64::try_from(mtime_ms?).ok()?;
+		match u32::try_from(ms / 1_000).unwrap_or(u32::MAX) {
+			0 => None,
+			secs => Some(i64::from(secs)),
+		}
+	}
+
+	/// An old binary reads a negative row as undated on both paths and
+	/// never panics: degraded, as it was before this change wrote the
+	/// row. The 1–1999 ms rows the new writer stores read on the old one
+	/// as they always did, and every other row reads the same on both.
+	#[test]
+	fn an_old_reader_reads_new_rows_degraded_never_panicking() {
+		for ms in [i64::MIN, -86_400_000, -1_000, -1] {
+			assert_eq!(old_stored_time(Some(ms)), None, "{ms}");
+			assert_eq!(old_store_modified_secs(Some(ms)), None, "{ms}");
+			assert_eq!(pack_secs(old_stored_time(Some(ms))), 0, "{ms}: undated");
+		}
+		for ms in [
+			2_000,
+			1_700_000_000_123,
+			(u32::MAX as i64 + 1) * 1_000,
+			i64::MAX,
+		] {
+			assert_eq!(
+				pack_secs(old_stored_time(Some(ms))),
+				pack_secs(stored_time(Some(ms))),
+				"{ms}: same on both"
+			);
+			assert_eq!(
+				old_store_modified_secs(Some(ms)),
+				Some(i64::from(pack_stored_millis(Some(ms)))),
+				"{ms}"
+			);
+		}
+	}
+
+	/// The new binary on legacy rows: 0 is no time (it cannot be told
+	/// from a pre-1970 file the old writer flattened), a legacy 1000–1999
+	/// ms row is dated and ranks after every pre-epoch row, and the
+	/// rebuild packs every stored value as the listing ranks it.
+	#[test]
+	fn a_new_reader_reads_legacy_rows() {
+		assert_eq!(stored_time(Some(0)), None);
+		assert_eq!(pack_stored_millis(Some(0)), 0);
+		for ms in [1, 999, 1_000, 1_500, 1_999] {
+			let packed = pack_secs(stored_time(Some(ms)));
+			assert_eq!(packed, pack_stored_millis(Some(ms)), "{ms}");
+			assert!(packed > PRE_EPOCH_SECS, "{ms}");
+			assert!(unpack_secs(packed).is_some(), "{ms}: dated");
 		}
 	}
 }

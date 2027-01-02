@@ -291,7 +291,7 @@ impl File {
 			sd_store::FileKind::Symlink => EntryKind::Symlink,
 		};
 
-		let from_ms = |ms: Option<i64>| ms.and_then(DateTime::from_timestamp_millis);
+		let from_ms = shown_store_time;
 		let content_kind = entry
 			.content_kind
 			.and_then(|kind| i32::try_from(kind).ok())
@@ -472,6 +472,16 @@ impl File {
 	}
 }
 
+/// A stored millisecond time as a listing shows it: packed and unpacked
+/// exactly as the arena holds the same file's time, so a row shows one date
+/// whichever path lists it. `None` and 0 are no time, a time before 1970 is
+/// the pre-epoch marker and shows no date, and a time in the epoch's first
+/// two seconds shows as 1970-01-01T00:00:02.
+fn shown_store_time(ms: Option<i64>) -> Option<DateTime<Utc>> {
+	use crate::ops::indexing::types::{pack_stored_millis, unpack_secs};
+	unpack_secs(pack_stored_millis(ms)).map(DateTime::<Utc>::from)
+}
+
 // Register File as a virtual resource (has dependencies on entry, content_identity, etc.)
 crate::register_resource!(File, virtual);
 
@@ -544,5 +554,153 @@ mod tests {
 	fn a_directory_row_takes_no_kind_from_its_name() {
 		let folder = store_entry("Trip.jpg", sd_store::FileKind::Directory, None);
 		assert_eq!(content_kind_of(&folder), ContentKind::Unknown);
+	}
+}
+
+/// SD-182: a store row shows the date an arena shows for the same file, so
+/// one file never shows two dates depending on which path lists it.
+#[cfg(test)]
+mod pre_epoch_display {
+	use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+	use super::*;
+	use crate::ops::indexing::metadata::EntryMetadata;
+	use crate::ops::indexing::types::{
+		pack_secs, pack_stored_millis, stored_millis, unpack_secs, FIRST_DATED_SECS, PRE_EPOCH_SECS,
+	};
+
+	fn at_ms(ms: i64) -> SystemTime {
+		if ms < 0 {
+			UNIX_EPOCH - Duration::from_millis(ms.unsigned_abs())
+		} else {
+			UNIX_EPOCH + Duration::from_millis(ms as u64)
+		}
+	}
+
+	/// `(on-disk ms, stored ms, packed)`: the on-disk time a live walk
+	/// sees, the value the writer stores for it, and what both pack to.
+	/// `None` on disk is a file with no time, which the writer stores as 0.
+	const CASES: [(Option<i64>, Option<i64>, u32); 11] = [
+		(Some(-1_000), Some(-1_000), PRE_EPOCH_SECS),
+		(Some(-1), Some(-1), PRE_EPOCH_SECS),
+		(None, None, 0),
+		(None, Some(0), 0),
+		(Some(0), Some(1), FIRST_DATED_SECS),
+		(Some(999), Some(999), FIRST_DATED_SECS),
+		(Some(1_000), Some(1_000), FIRST_DATED_SECS),
+		(Some(1_500), Some(1_500), FIRST_DATED_SECS),
+		(Some(1_999), Some(1_999), FIRST_DATED_SECS),
+		(Some(2_000), Some(2_000), 2),
+		(
+			Some(1_700_000_000_123),
+			Some(1_700_000_000_123),
+			1_700_000_000,
+		),
+	];
+
+	fn store_row(stored: Option<i64>) -> sd_store::FsEntry {
+		sd_store::FsEntry {
+			uuid: Uuid::nil(),
+			kind: sd_store::FileKind::File,
+			name: "t.bin".to_string(),
+			relative_path: "t.bin".to_string(),
+			size: Some(1),
+			mtime_ms: stored,
+			atime_ms: None,
+			created_ms: stored,
+			is_hidden: false,
+			extension: Some("bin".to_string()),
+			link_target: None,
+			inode: None,
+			mode: None,
+			uid: None,
+			gid: None,
+			content_uuid: None,
+			sampled_hash: None,
+			integrity_hash: None,
+			content_kind: None,
+			content_kind_name: None,
+			content_error: None,
+			image: None,
+		}
+	}
+
+	/// The arena's entry for a file walked with this on-disk time: the
+	/// times it holds are the live walk's packed ones, unpacked.
+	fn arena_entry(disk: Option<i64>) -> EntryMetadata {
+		let shown = unpack_secs(pack_secs(disk.map(at_ms)));
+		EntryMetadata {
+			path: "/t/t.bin".into(),
+			kind: crate::ops::indexing::state::EntryKind::File,
+			size: 1,
+			modified: shown,
+			accessed: None,
+			created: shown,
+			inode: None,
+			permissions: None,
+			uid: None,
+			gid: None,
+			link_target: None,
+			is_hidden: false,
+		}
+	}
+
+	#[test]
+	fn the_writer_stores_each_case_as_the_table_says() {
+		for (disk, stored, packed) in CASES {
+			if let Some(disk) = disk {
+				assert_eq!(Some(stored_millis(at_ms(disk))), stored, "{disk}: stored");
+			}
+			assert_eq!(pack_secs(disk.map(at_ms)), packed, "{disk:?}: live pack");
+			assert_eq!(
+				pack_stored_millis(stored),
+				packed,
+				"{stored:?}: stored pack"
+			);
+		}
+	}
+
+	/// What the store path really displays: the dates on the `File` that
+	/// `from_store_entry` builds, against the dates `from_arena` builds from
+	/// the live walk's packed times. The store-level tests check packing;
+	/// this checks the date a listing shows.
+	#[test]
+	fn a_store_row_shows_the_date_the_arena_shows() {
+		let path = SdPath::local("/t/t.bin");
+		for (disk, stored, packed) in CASES {
+			let arena_shown = unpack_secs(pack_secs(disk.map(at_ms))).map(DateTime::<Utc>::from);
+			assert_eq!(shown_store_time(stored), arena_shown, "{stored:?}");
+
+			let from_store = File::from_store_entry(&store_row(stored), path.clone());
+			let from_arena = File::from_arena(Uuid::nil(), &arena_entry(disk), path.clone());
+			match arena_shown {
+				Some(shown) => {
+					assert_eq!(from_store.modified_at, shown, "{stored:?}: modified");
+					assert_eq!(from_store.created_at, shown, "{stored:?}: created");
+					assert_eq!(from_arena.modified_at, shown, "{stored:?}: arena modified");
+					assert_eq!(from_arena.created_at, shown, "{stored:?}: arena created");
+				}
+				None => {
+					// Undated on both paths: neither shows the stored
+					// time, and a pre-1970 row never shows its 1969 date.
+					for file in [&from_store, &from_arena] {
+						for at in [file.modified_at, file.created_at] {
+							assert!(at.timestamp() > i64::from(FIRST_DATED_SECS), "{stored:?}");
+						}
+					}
+				}
+			}
+
+			// Ranking: undated first, then pre-1970, then dated.
+			assert_eq!(pack_stored_millis(stored), packed, "{stored:?}: rank");
+			if packed == PRE_EPOCH_SECS {
+				assert_eq!(arena_shown, None, "{stored:?}: pre-1970 shows no date");
+			}
+		}
+
+		let second_two = DateTime::<Utc>::from(UNIX_EPOCH + Duration::from_secs(2));
+		for ms in [1, 999, 1_000, 1_500, 1_999] {
+			assert_eq!(shown_store_time(Some(ms)), Some(second_two), "{ms}");
+		}
 	}
 }

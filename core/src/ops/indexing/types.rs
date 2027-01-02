@@ -191,19 +191,59 @@ pub struct PackedMetadata {
 /// The packed value of a time before the epoch, which the unsigned field
 /// cannot hold. It ranks oldest among dated entries, but it is a marker and
 /// not a time, so [`unpack_secs`] reads it as no time rather than showing
-/// 1970-01-01T00:00:01.
+/// 1970-01-01T00:00:01. No real time packs to it: see [`FIRST_DATED_SECS`].
 pub const PRE_EPOCH_SECS: u32 = 1;
+
+/// The lowest packed value a real time on or after the epoch takes. The
+/// first two seconds after the epoch would pack to 0 (no time) and 1
+/// ([`PRE_EPOCH_SECS`]), so every time before 1970-01-01T00:00:02 packs
+/// here instead: it ranks and shows as that second, at most two seconds
+/// late, and never as undated or as before the epoch.
+pub const FIRST_DATED_SECS: u32 = 2;
 
 /// A time as the packed fields hold it: whole seconds since the epoch, 0
 /// for no time. A time before the epoch is [`PRE_EPOCH_SECS`], so it still
-/// ranks oldest rather than reading as no time; one past what 32 bits hold
-/// is the last second they do. The epoch's own second is the field's "no
-/// time".
+/// ranks oldest rather than reading as no time; a time in the epoch's first
+/// two seconds is [`FIRST_DATED_SECS`], so it never reads as either marker;
+/// one past what 32 bits hold is the last second they do.
 pub fn pack_secs(time: Option<SystemTime>) -> u32 {
 	match time.map(|time| time.duration_since(UNIX_EPOCH)) {
 		None => 0,
 		Some(Err(_)) => PRE_EPOCH_SECS,
-		Some(Ok(since)) => u32::try_from(since.as_secs()).unwrap_or(u32::MAX),
+		Some(Ok(since)) => u32::try_from(since.as_secs())
+			.unwrap_or(u32::MAX)
+			.max(FIRST_DATED_SECS),
+	}
+}
+
+/// A time as the store's millisecond columns hold it: signed milliseconds
+/// since the epoch, negative before it. 0 is the `mtime` column's "no time",
+/// so a real time that would round to 0 is stored a millisecond off the
+/// epoch on its own side, and [`pack_stored_millis`] reads back exactly what
+/// [`pack_secs`] packs the time itself to.
+pub fn stored_millis(time: SystemTime) -> i64 {
+	match time.duration_since(UNIX_EPOCH) {
+		Ok(since) => i64::try_from(since.as_millis()).unwrap_or(i64::MAX).max(1),
+		Err(before) => -i64::try_from(before.duration().as_millis())
+			.unwrap_or(i64::MAX)
+			.max(1),
+	}
+}
+
+/// A stored millisecond time packed as [`pack_secs`] packs the time it
+/// stands for, worked on the integer so no stored value can overflow a
+/// platform's `SystemTime` (Windows' ends in 30828). `None` and 0 are no
+/// time; 0 is also what stores written before negatives were kept hold for
+/// a time before 1970, which cannot be told apart from no time and stays
+/// undated until a walk stats the file again. A negative value is
+/// [`PRE_EPOCH_SECS`].
+pub fn pack_stored_millis(ms: Option<i64>) -> u32 {
+	match ms {
+		None | Some(0) => 0,
+		Some(ms) if ms < 0 => PRE_EPOCH_SECS,
+		Some(ms) => u32::try_from(ms / 1_000)
+			.unwrap_or(u32::MAX)
+			.max(FIRST_DATED_SECS),
 	}
 }
 
